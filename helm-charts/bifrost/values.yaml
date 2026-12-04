@@ -473,7 +473,7 @@ bifrost:
     # skipAccessProfileUserVirtualKeyDeletion: false # Enterprise: when true, removing a user's last access profile does not delete their virtual keys (deleting the user still does)
     # entityAccessProfileMode: "union"  # Enterprise: "union" (team/BU/customer access profiles add to a user's access) or "intersect" (each level with a profile caps it), like a project's access rule
     # whitelistedRoutes: []                  # Routes that bypass auth middleware
-    # routingChainMaxDepth: 10               # Maximum depth for routing rule chain evaluation
+    # routingChainMaxDepth: 10               # Most times the model routers are walked for one request, the first walk included (bounds routing.chain)
     # allowDirectKeys: false                 # Allow callers to bypass the key pool via x-bf-direct-key + Authorization header
     # vkRotationCooldown: "5m"              # Grace period after a virtual key rotation during which the previous value still authenticates ("0" disables; max 30d)
     # mcpExternalClientUrl: ""               # Public base URL used as redirect_uri when Bifrost is an OAuth client to MCP servers
@@ -1244,7 +1244,7 @@ bifrost:
       #   config:
       #     key: value
 
-  # Governance configuration for budgets, rate limits, customers, teams, virtual keys, and routing rules
+  # Governance configuration for budgets, rate limits, customers, teams, and virtual keys
   governance:
     budgets: []
       # - id: "budget-1"
@@ -1301,7 +1301,7 @@ bifrost:
       #   dac: "team-data"           # own-data | team-data | business-unit-data | customer-data | all-data (default: all-data)
       #   # Optional per-entity overrides of the role's global dac. Resources supported as of
       #   # this chart release: Logs, MCPLogs, AuditLogs, VirtualKeys, Users, Teams, Customers,
-      #   # BusinessUnits, RBAC, APIKeys, AccessProfiles, PromptRepository, RoutingRules,
+      #   # BusinessUnits, RBAC, APIKeys, AccessProfiles, PromptRepository, Routers,
       #   # GuardrailsConfig, MCPGateway, VirtualMCPs, Projects.
       #   entity_dac:
       #     VirtualKeys: "own-data"  # team-data everywhere else, but only their own keys
@@ -1404,25 +1404,6 @@ bifrost:
       #     - virtual_mcp_name: "Platform Tools"
       #   relay_grants:  # Relays requests scoped to this project may call; the file's list replaces the stored one
       #     - relay_name: "textract"
-    routingRules: []
-      # - id: "route-1"
-      #   name: "Route to Azure"
-      #   description: "Route GPT requests to Azure"
-      #   enabled: true
-      #   cel_expression: "model.startsWith('gpt-')"
-      #   chain_rule: false         # true re-evaluates the routing chain after this rule matches
-      #   targets:
-      #     - provider: "azure"
-      #       # model: "gpt-4o"     # Omit to keep the incoming model
-      #       # provider_key_name: "azure-eu"  # Optional: pin a key by name (resolved to its key_id at load time)
-      #       # key_id: "<key-id>"  # Optional: pin a key by ID instead; never together with provider_key_name
-      #       weight: 1.0           # Weights across targets must sum to 1
-      #       ttft_timeout_ms: 5000  # Optional: cut off a streaming attempt with no first token in 5s and run the next fallback
-      #   fallbacks: ["openai/", "anthropic/claude-sonnet-4-5"]  # "provider/" keeps the incoming model; name one a provider lacks
-      #   # fallbacks: [{ provider: "azure", model: "gpt-4o", provider_key_name: "azure-eu" }]
-      #   scope: "global"           # Options: global, team, customer, virtual_key (user-scoped rules are API/UI only)
-      #   # scope_id: "team-1"      # Required for team, customer, virtual_key: the entity's ID, not its name
-      #   priority: 0               # Lower = evaluated first. Must be unique within a scope
     pricingOverrides: []
       # - id: "override-1"
       #   name: "Provider key pricing override"
@@ -1432,49 +1413,6 @@ bifrost:
       #   pattern: "gpt-4o-mini"
       #   request_types: ["chat_completion"]
       #   pricing_patch: "{\"input_cost_per_token\":0.000001,\"output_cost_per_token\":0.000002}"
-    complexityAnalyzerConfig: null
-      # classifier: "decision"             # Primary classifier: semantic (default) or decision
-      # decision:                          # Decision model; credentials come from its provider's enabled key
-      #   provider: "typesafe"             # Provider serving the model (typesafe, or a custom provider with base_provider_type typesafe)
-      #   model: "jev-latest"              # Set together with provider; omit both for typesafe/jev-latest
-      #   previous_message_count: 1        # Earlier user messages sent with the current request (0-5)
-      #   timeout: "1.5s"                  # Maximum wait for one decision-model call; usage counts toward request cost and budgets
-      #   min_confidence: 0.7              # Optional: an answer below this publishes no tier (0-1; 0 keeps every answer)
-      #   criteria:                        # Optional: per-tier overrides; tiers are SIMPLE, MEDIUM, COMPLEX
-      #     COMPLEX:
-      #       definition: "..."            # Replaces the shipped definition of this tier (max 500 chars)
-      #       signals: ["..."]             # Replaces the shipped signals (max 12 items, 300 chars each)
-      #       examples: ["..."]            # Replaces the shipped examples (same limits)
-      # semantic:                          # Semantic (embedding-based) complexity classification
-      #   provider: "openai"               # Embedding provider (must have an enabled key in bifrost.providers)
-      #   embedding_model: "text-embedding-3-small"
-      #                                      # Bifrost detects the embedding dimension during warmup
-      #   timeout: "1.5s"                  # Ceiling on the inline embedding call; exceeding it skips tier routing for that request
-      #   min_similarity: 0                # Similarity floor for the nearest reference phrase; 0 accepts the nearest phrase unconditionally
-      #   message_history_count: 1         # Recent user messages joined into the embedded text (1 = latest only)
-      #   count_toward_budgets: false      # Count embedding usage toward virtual-key budgets (record-only, never enforced)
-      #   vector_store: "embedded"         # Where phrase vectors live.
-      #                                      #   embedded      = in-memory, private to one pod, re-embeds every phrase on restart
-      #                                      #   vector_store  = the configured vectorStore below; shared between pods, re-embeds nothing on restart,
-      #                                      #                   and one pod embeds on a config change while the rest adopt what it wrote.
-      #                                      #                   Falls back to embedded when no vectorStore is configured (reported as
-      #                                      #                   storage_mode on /api/routing/complexity-analyzer-status, and logged).
-      #                                      #                   Qdrant, Weaviate, Redis, Pinecone and pgvector are all supported here; chromem is
-      #                                      #                   node-local even with a path, so it is private per pod.
-      #   fallback: "none"                 # none (default) | llm (requires llm below) | decision (uses the decision block); runs when semantic produces no tier
-      # llm:                                # Chat-completion fallback classifier — inert unless semantic.fallback is "llm"
-      #   provider: "openai"               # Provider used for the classification chat completion (must have an enabled key in bifrost.providers)
-      #   model: "gpt-4o-mini"             # Small, fast chat model — every fallback classification waits on one completion from it
-      #   timeout: "4s"                    # Per-request classification timeout; on timeout no tier is published and the request is recorded as skipped
-      #   prompt: ""                       # Replaces the shipped classification guidance (max 4000 chars); empty uses the shipped guidance
-      #   message_history_count: 1         # Recent user messages sent to the classifier, oldest first (1 = latest only)
-      #   count_toward_budgets: false      # Count classification completion cost toward virtual-key budgets (record-only, never enforced)
-      # session:                            # Optional session-aware routing; works with semantic or decision primary
-      #   enabled: true                     # Retain the highest tier across sequential turns for 24 hours; overlapping requests are best-effort
-      # keywords:                          # Required when complexityAnalyzerConfig is non-null; the decision model does not read these phrases
-      #   simple_keywords: ["what is a mutex?", "fix the grammar in this sentence."]
-      #   medium_keywords: ["add api-key auth: hash the keys, reject revoked ones, and never log them."]
-      #   complex_keywords: ["balance testing, prescribing rules, and staffing against rising resistant infections."]
     authConfig:
       adminUsername: ""
       adminPassword: ""
@@ -2067,30 +2005,67 @@ bifrost:
   #         headers: { X-Amz-Target: "Textract.Get*" }
   #         billable: false
 
-  # Model routers: named complexity classifiers that each take the requests their routing matches,
-  # after governance.routingRules. Each entry takes id, name and description, the settings of
-  # governance.complexityAnalyzerConfig (keywords, classifier, semantic, decision, llm, session,
-  # tier_boundaries), targets: the model each tier gets, and routing: which requests it takes.
-  # Routers are tried narrowest scope first (virtual key, user, team, customer, then global), by
-  # priority within a scope; the first enabled router whose condition holds classifies the
-  # request as SIMPLE, MEDIUM or COMPLEX, and its target for that tier replaces the provider and model.
+  # Model routers: named routers that each take the requests their routing matches. A conditional
+  # router (mode "conditional") sends them to weighted targets; a classifier router (the default)
+  # classifies each one as SIMPLE, MEDIUM or COMPLEX with its own classifier, phrases and settings,
+  # and sends it to that tier's targets. Routers are tried narrowest scope first (virtual key, user,
+  # team, customer, then global), by priority within a scope; the first enabled router whose
+  # condition holds takes the request, and a router that applies a target ends the walk unless its
+  # routing sets chain. Keys are spelled as in config.json and rendered verbatim.
   # Rendered as top-level `model_routers` in config.json whenever declared. With sourceOfTruth "config.json",
-  # an explicit list (including []) removes stored routers it does not name; omit the key to leave them.
-  # Routers are separate from governance.complexityAnalyzerConfig, which routing rules read
-  # complexity_tier from.
+  # an explicit list (including []) removes stored routers it does not name, except a router the upgrade
+  # made from routing rules that the file has never declared; omit the key to leave them.
   # modelRouters:
-  #   - id: "support"                    # letters, digits, _ and - (max 64)
-  #     name: "Support"                  # unique across routers
+  #   - id: "support"                    # any text up to 255 characters; "defaults" is reserved
+  #     name: "Support"                  # display name, up to 255 characters
   #     description: "Classifies support traffic"
-  #     classifier: "decision"           # semantic (default) | decision | llm (needs an llm block)
-  #     decision:
-  #       provider: "typesafe"
-  #       model: "jev-latest"
-  #     keywords:                        # required, as in governance.complexityAnalyzerConfig
+  #     mode: "classifier"               # classifier (default) | conditional; set when the router is created
+  #     classifier: "semantic"           # semantic (default) | decision | llm (needs the llm block)
+  #     semantic:                        # Embedding-based classification: embeds keywords as reference phrases
+  #       provider: "openai"             # Embedding provider (must have an enabled key in bifrost.providers)
+  #       embedding_model: "text-embedding-3-small"
+  #       timeout: "1.5s"                # Ceiling on the inline embedding call; exceeding it publishes no tier for that request
+  #       min_similarity: 0              # Similarity floor for the nearest reference phrase; 0 accepts the nearest phrase unconditionally
+  #       message_history_count: 1       # Recent user messages joined into the embedded text (1 = latest only)
+  #       count_toward_budgets: false    # Count embedding usage toward budgets (record-only, never enforced)
+  #       vector_store: "embedded"       # Where phrase vectors live.
+  #                                      #   embedded      = in-memory, private to one pod, re-embeds every phrase on restart
+  #                                      #   vector_store  = the configured vectorStore below; shared between pods, re-embeds nothing on restart,
+  #                                      #                   and one pod embeds on a config change while the rest adopt what it wrote.
+  #                                      #                   Falls back to embedded when no vectorStore is configured (reported as
+  #                                      #                   storage_mode on /api/routing/model-routers/{router_id}/status, and logged).
+  #                                      #                   Qdrant, Weaviate, Redis and Pinecone are all supported here; chromem is
+  #                                      #                   node-local even with a path, so it is private per pod.
+  #       fallback: "none"               # none (default) | llm (requires the llm block) | decision (uses the decision block); runs when semantic produces no tier
+  #     # decision:                      # Decision model; credentials come from its provider's enabled key
+  #     #   provider: "typesafe"         # Provider serving the model (typesafe, or a custom provider with base_provider_type typesafe)
+  #     #   model: "jev-latest"          # Set together with provider; omit both for typesafe/jev-latest
+  #     #   previous_message_count: 1    # Earlier user messages sent with the current request (0-5)
+  #     #   timeout: "1.5s"              # Maximum wait for one decision-model call; usage counts toward request cost and budgets
+  #     #   min_confidence: 0.7          # Optional: an answer below this publishes no tier (0-1; 0 keeps every answer)
+  #     #   criteria:                    # Optional: per-tier overrides; tiers are SIMPLE, MEDIUM, COMPLEX
+  #     #     COMPLEX:
+  #     #       definition: "..."        # Replaces the shipped definition of this tier (max 500 chars)
+  #     #       signals: ["..."]         # Replaces the shipped signals (max 12 items, 300 chars each)
+  #     #       examples: ["..."]        # Replaces the shipped examples (same limits)
+  #     # llm:                           # Chat-completion classifier: primary with classifier "llm", or semantic's fallback "llm"
+  #     #   provider: "openai"           # Provider used for the classification chat completion (must have an enabled key in bifrost.providers)
+  #     #   model: "gpt-4o-mini"         # Small, fast chat model: every classification waits on one completion from it
+  #     #   timeout: "4s"                # Per-request classification timeout; on timeout no tier is published and the request is recorded as skipped
+  #     #   prompt: ""                   # Replaces the shipped classification guidance (max 4000 chars); empty uses the shipped guidance
+  #     #   message_history_count: 1     # Recent user messages sent to the classifier, oldest first (1 = latest only)
+  #     #   count_toward_budgets: false  # Count classification completion cost toward budgets (record-only, never enforced)
+  #     # session:                       # Optional session-aware routing; needs semantic unless decision or llm is the primary classifier
+  #     #   enabled: true                # Retain the highest tier across sequential turns for 24 hours; overlapping requests are best-effort
+  #     # suggestions:                   # Optional phrase suggestions from captured traffic; enabled needs semantic as the primary
+  #     #   enabled: true                # classifier, a model (provider and model here, or the llm block's) and a shared vectorStore
+  #     #   provider: "openai"
+  #     #   model: "gpt-4o-mini"
+  #     keywords:                        # Required for a classifier router: reference phrases per tier
   #       simple_keywords: ["how do I reset my password?"]
   #       medium_keywords: ["why is my invoice higher than last month?"]
   #       complex_keywords: ["plan a zero-downtime migration of our SSO setup."]
-  #     targets:                         # Optional; omit to keep the dashboard's. A tier with no target keeps the request's model; weights within a tier sum to 1
+  #     targets:                         # Optional; omit to keep the dashboard's, [] clears them. A tier with no target keeps the request's model; weights within a tier sum to 1
   #       - tier: "SIMPLE"
   #         provider: "openai"
   #         model: "gpt-4o-mini"
@@ -2099,14 +2074,33 @@ bifrost:
   #         provider: "anthropic"
   #         model: "claude-sonnet-4-5"
   #         weight: 1
-  #         # key_id: "<key-id>"         # Optional key pin; requires provider
+  #         # provider_key_name: "anthropic-main"  # Optional key pin by name, resolved to its key_id at load; requires provider
+  #         # key_id: "<key-id>"         # Or pin by ID; never together with provider_key_name
+  #         # ttft_timeout_ms: 5000      # Streaming first-token deadline (1-300000 ms); takes effect only when the request has fallbacks
   #         # fallbacks: ["openai/gpt-4o"]  # Replaces the request's fallback chain when this target is chosen
-  #     routing:                         # Optional; omit to keep the dashboard's. A new router without it starts off, global, after the other global routers
-  #       enabled: true                  # Default false
+  #     routing:                         # Optional; omit to keep the dashboard's. A new router without it is global, after the other global routers, and on only if conditional
+  #       enabled: true                  # Left out: on for a conditional router, off for a classifier router
   #       cel_expression: "model == 'support-assistant'"  # Optional; empty takes every request in scope. Cannot use complexity_tier
   #       scope: "global"                # global, team, customer, virtual_key (user-scoped routing is API/UI only)
   #       # scope_id: "team-1"           # Required for non-global scopes: the entity's ID, not its name
   #       priority: 0                    # Lower = tried first; unique within the scope among model routers
+  #       # empty_target: "next_router"  # No target for the tier: original_model (default) keeps the request's model and ends the walk, next_router passes it on
+  #   - id: "gpt-to-azure"
+  #     name: "GPT to Azure"
+  #     mode: "conditional"              # classifies nothing: no keywords or classifier settings, and its targets name no tier
+  #     targets:
+  #       - provider: "azure"            # model omitted: keeps the request's model
+  #         weight: 0.8
+  #       - provider: "openai"
+  #         weight: 0.2
+  #     fallbacks: ["anthropic/claude-sonnet-4-5"]  # A conditional router's chain, whichever target is chosen; replaces the request's
+  #     # fallbacks: [{ provider: "azure", model: "gpt-4o", provider_key_name: "azure-eu" }]  # an object form pins a key
+  #     routing:                         # enabled left out: a conditional router's routing is on
+  #       cel_expression: "model.startsWith('gpt-')"
+  #       scope: "team"
+  #       scope_id: "team-1"
+  #       priority: 0
+  #       chain: true                    # Walk the routers again on the model this router chose (bounded by client.routingChainMaxDepth)
 
   # Datasheet overrides: edits to the synced model datasheet (pricing and model parameters) that
   # survive every datasheet sync. Rendered directly as top-level `datasheet_overrides` in config.json

@@ -53,31 +53,25 @@ LogEntry:
       type: array
       items:
         type: string
-      description: Routing engines that acted on this request (governance, routing-rule, loadbalancing, model-catalog, circuit-breaker, session-affinity, core). core records fallback transitions; loadbalancing and circuit-breaker appear only in Bifrost Enterprise. Returned only by GET /api/logs/{id}; GET /api/logs leaves it out.
+      description: Routing engines that acted on this request (governance, model-router, loadbalancing, model-catalog, circuit-breaker, session-affinity, core; older rows may also carry routing-rule). core records fallback transitions; loadbalancing and circuit-breaker appear only in Bifrost Enterprise. Returned only by GET /api/logs/{id}; GET /api/logs leaves it out.
     tool_call_names:
       type: array
       items:
         type: string
       description: Distinct function names the response called. Always recorded, even when content logging is disabled, and kept on the log row in hybrid storage mode. Use the tool_call_names query filter to search on it. Full tool calls with arguments are in tool_calls and are available only when content is retained.
       nullable: true
-    routing_rule_id:
-      type: string
-      nullable: true
-    routing_rule_name:
-      type: string
-      nullable: true
     model_router_id:
       type: string
       nullable: true
-      description: The model router that took the request; omitted when none did. Returned only by GET /api/logs/{id}; GET /api/logs leaves it out.
+      description: The model router that took the request; omitted when none did. A row that names a routing rule and no router is returned under the router made from that rule, or under the rule's id when no router was made from it.
     model_router_name:
       type: string
       nullable: true
-      description: Returned only by GET /api/logs/{id}; GET /api/logs leaves it out.
+      description: The router's name as logged with the request; for a row that names a routing rule, the rule's name.
     complexity_tier:
       type: string
       enum: ["SIMPLE", "MEDIUM", "COMPLEX", "REASONING"]
-      description: Complexity tier used for routing; null when no routing rule referenced complexity_tier. REASONING is historical-only — it was merged into COMPLEX and is never emitted for new requests, but survives in log rows recorded under the old scheme.
+      description: Complexity tier used for routing; null when no model router classified the request. REASONING is historical-only — it was merged into COMPLEX and is never emitted for new requests, but survives in log rows recorded under the old scheme.
       nullable: true
     complexity_mechanism:
       type: [string, 'null']
@@ -622,15 +616,22 @@ SearchFilters:
       type: array
       items:
         type: string
-    routing_rule_ids:
+    model_router_ids:
       type: array
       items:
         type: string
+      description: Requests a model router took; a row that names a routing rule and no router matches the router made from that rule.
+    routing_rule_ids:
+      type: array
+      deprecated: true
+      items:
+        type: string
+      description: Deprecated; send model_router_ids. Each id is read as model_router_ids reads it - a model router's id, or the id of a routing rule a router was made from.
     routing_engine_used:
       type: array
       items:
         type: string
-      description: Filter by routing engine (governance, routing-rule, loadbalancing, model-catalog, circuit-breaker, session-affinity, core)
+      description: Filter by routing engine (governance, model-router, loadbalancing, model-catalog, circuit-breaker, session-affinity, core; older rows may also carry routing-rule)
     start_time:
       type: string
       format: date-time
@@ -895,16 +896,21 @@ FilterDataResponse:
       type: array
       items:
         $ref: '../../schemas/management/governance.yaml#/VirtualKey'
-    routing_rules:
+    model_routers:
       type: array
       items:
-        $ref: '../../schemas/management/governance.yaml#/RoutingRule'
-      description: Available routing rules for filtering
+        $ref: '#/FilterKeyPair'
+      description: >-
+        Model routers that appear in the logs, for the `model_routers` dimension,
+        each once under its current name. A row that names a routing rule and no
+        router is listed under the router made from that rule. A router that no
+        longer exists keeps the name it was last logged under, followed by
+        ` (deleted)`, so its logs can still be filtered.
     routing_engines:
       type: array
       items:
         type: string
-      description: Available routing engine types (governance, routing-rule, loadbalancing, model-catalog, circuit-breaker, session-affinity, core)
+      description: Available routing engine types (governance, model-router, loadbalancing, model-catalog, circuit-breaker, session-affinity, core; older rows may also carry routing-rule)
     tool_call_names:
       type: array
       items:
@@ -2229,8 +2235,9 @@ LogSearchRow:
       type: string
     status_code:
       type: integer
-    routing_rule:
+    model_router:
       type: string
+      description: The model router that took the request, by name, or by id when no name was logged. Absent when none did.
     provider_key:
       type: string
     alias:
