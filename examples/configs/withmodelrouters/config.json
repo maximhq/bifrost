@@ -1,0 +1,105 @@
+{
+  "$schema": "https://www.getbifrost.ai/schema",
+  "config_store": {
+    "enabled": true,
+    "type": "sqlite",
+    "config": {
+      "path": "./config.db"
+    }
+  },
+  "model_routers": [
+    {
+      "id": "rule-gpt4-to-azure",
+      "name": "Route GPT-4 to Azure",
+      "description": "Route all GPT-4 model requests to Azure provider",
+      "mode": "conditional",
+      "targets": [
+        {
+          "provider": "azure",
+          "weight": 1,
+          "fallbacks": [
+            "openai/"
+          ]
+        }
+      ],
+      "routing": {
+        "enabled": true,
+        "scope": "global",
+        "cel_expression": "model.startsWith('gpt-4')",
+        "priority": 0
+      }
+    },
+    {
+      "id": "rule-embedding-lightweight",
+      "name": "Use lightweight embeddings",
+      "description": "Route embedding requests to cost-effective provider",
+      "mode": "conditional",
+      "targets": [
+        {
+          "provider": "openai",
+          "model": "text-embedding-3-small",
+          "weight": 1
+        }
+      ],
+      "routing": {
+        "enabled": true,
+        "scope": "global",
+        "cel_expression": "request_type == 'embedding'",
+        "priority": 5
+      }
+    },
+    {
+      "id": "rule-high-budget-fallback",
+      "name": "Use fallback when budget high",
+      "description": "Route to fallback providers when budget usage exceeds 80%",
+      "mode": "conditional",
+      "targets": [
+        {
+          "provider": "anthropic",
+          "weight": 0.5,
+          "fallbacks": [
+            "anthropic/",
+            "openai/"
+          ]
+        },
+        {
+          "provider": "openai",
+          "weight": 0.5,
+          "fallbacks": [
+            "anthropic/",
+            "openai/"
+          ]
+        }
+      ],
+      "routing": {
+        "enabled": true,
+        "scope": "global",
+        "cel_expression": "budget_used >= 80.0",
+        "priority": 10
+      }
+    },
+    {
+      "id": "rule-premium-vk-azure",
+      "name": "Premium VK gets Azure",
+      "description": "Premium virtual keys always use Azure",
+      "mode": "conditional",
+      "targets": [
+        {
+          "provider": "azure",
+          "weight": 1,
+          "fallbacks": [
+            "openai/",
+            "anthropic/"
+          ]
+        }
+      ],
+      "routing": {
+        "enabled": true,
+        "scope": "virtual_key",
+        "scope_id": "premium-tier",
+        "cel_expression": "virtual_key_name == 'premium-tier'",
+        "priority": 0
+      }
+    }
+  ]
+}

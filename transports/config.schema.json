@@ -7277,7 +7277,7 @@
       ]
     },
     "routing_fallback": {
-      "description": "A fallback in a model router's chain. Either the 'provider/model' string ('provider/' keeps the incoming model), or an object that additionally pins a provider key. A string must start with a provider and a slash: a bare provider name such as 'openai' names no provider and is skipped at request time.",
+      "description": "A fallback in a model router's chain. Either the 'provider/model' string ('provider/' keeps the incoming model), or an object that additionally pins a provider key. Either form must name a provider Bifrost knows, built in or configured: a router with a fallback that names none is skipped at load with an error.",
       "oneOf": [
         {
           "type": "string",
@@ -7473,7 +7473,7 @@
           "not": {
             "const": "defaults"
           },
-          "description": "Stable router id: any text of up to 255 characters, so a router made from a routing rule keeps the rule's id. `defaults` is reserved: it names the endpoint that serves a new router's defaults."
+          "description": "Stable router id: any text of up to 255 characters, trimmed of surrounding whitespace. `defaults` is reserved: it names the endpoint that serves a new router's defaults."
         },
         "name": {
           "type": "string",
@@ -7493,7 +7493,7 @@
             "conditional"
           ],
           "default": "classifier",
-          "description": "How the router routes. classifier (the default) classifies each request it takes as SIMPLE, MEDIUM or COMPLEX and sends it to its target for that tier. conditional classifies nothing: it sends every request its routing takes to one of its targets, which name no tier, and needs none of the classifier settings. The mode is set when the router is created and a later change in the file is not applied."
+          "description": "How the router routes. classifier (the default) classifies each request it takes as SIMPLE, MEDIUM or COMPLEX and sends it to its target for that tier. conditional classifies nothing: it sends every request its routing takes to one of its targets, which name no tier, and needs none of the classifier settings. The mode is set when the router is created: an entry whose mode differs from the stored router's is skipped with a warning."
         },
         "keywords": {
           "$ref": "#/$defs/complexity_keywords"
@@ -7580,151 +7580,168 @@
           }
         },
         {
-          "description": "The llm classifier answers with the llm block's model, so choosing it needs that block; the loader rejects it otherwise.",
+          "description": "A conditional router classifies nothing, and the loader drops any classifier settings it writes, so these rules hold for classifier routers only.",
           "if": {
             "required": [
-              "classifier"
+              "mode"
             ],
             "properties": {
-              "classifier": {
-                "const": "llm"
+              "mode": {
+                "const": "conditional"
               }
             }
           },
-          "then": {
-            "required": [
-              "llm"
-            ]
-          }
-        },
-        {
-          "if": {
-            "properties": {
-              "session": {
-                "properties": {
-                  "enabled": {
-                    "const": true
-                  }
-                },
-                "required": [
-                  "enabled"
-                ]
-              }
-            },
-            "required": [
-              "session"
-            ],
-            "not": {
-              "required": [
-                "classifier"
-              ],
-              "properties": {
-                "classifier": {
-                  "enum": [
-                    "decision",
-                    "llm"
-                  ]
-                }
-              }
-            }
-          },
-          "then": {
-            "required": [
-              "semantic"
-            ]
-          }
-        },
-        {
-          "description": "Selecting the llm fallback without configuring the classifier it names loads a semantic classifier whose non-answers have nothing to fall back to; the loader rejects it for the same reason.",
-          "if": {
-            "required": [
-              "semantic"
-            ],
-            "properties": {
-              "semantic": {
-                "required": [
-                  "fallback"
-                ],
-                "properties": {
-                  "fallback": {
-                    "const": "llm"
-                  }
-                }
-              }
-            }
-          },
-          "then": {
-            "required": [
-              "llm"
-            ]
-          }
-        },
-        {
-          "description": "Enabled suggestions capture the semantic classifier's vectors and cluster in its embedding space, so they need it as the primary classifier; the loader rejects them otherwise.",
-          "if": {
-            "properties": {
-              "suggestions": {
-                "properties": {
-                  "enabled": {
-                    "const": true
-                  }
-                },
-                "required": [
-                  "enabled"
-                ]
-              }
-            },
-            "required": [
-              "suggestions"
-            ]
-          },
-          "then": {
-            "required": [
-              "semantic"
-            ],
-            "not": {
-              "required": [
-                "classifier"
-              ],
-              "properties": {
-                "classifier": {
-                  "enum": [
-                    "decision",
-                    "llm"
-                  ]
-                }
-              }
-            }
-          }
-        },
-        {
-          "description": "Enabled suggestions need a model: their own provider and model (set together), or else the llm block's.",
-          "if": {
-            "properties": {
-              "suggestions": {
-                "properties": {
-                  "enabled": {
-                    "const": true
-                  }
-                },
-                "required": [
-                  "enabled"
-                ],
-                "not": {
+          "else": {
+            "allOf": [
+              {
+                "description": "The llm classifier answers with the llm block's model, so choosing it needs that block; the loader rejects it otherwise.",
+                "if": {
                   "required": [
-                    "provider",
-                    "model"
+                    "classifier"
+                  ],
+                  "properties": {
+                    "classifier": {
+                      "const": "llm"
+                    }
+                  }
+                },
+                "then": {
+                  "required": [
+                    "llm"
+                  ]
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "session": {
+                      "properties": {
+                        "enabled": {
+                          "const": true
+                        }
+                      },
+                      "required": [
+                        "enabled"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "session"
+                  ],
+                  "not": {
+                    "required": [
+                      "classifier"
+                    ],
+                    "properties": {
+                      "classifier": {
+                        "enum": [
+                          "decision",
+                          "llm"
+                        ]
+                      }
+                    }
+                  }
+                },
+                "then": {
+                  "required": [
+                    "semantic"
+                  ]
+                }
+              },
+              {
+                "description": "Selecting the llm fallback without configuring the classifier it names loads a semantic classifier whose non-answers have nothing to fall back to; the loader rejects it for the same reason.",
+                "if": {
+                  "required": [
+                    "semantic"
+                  ],
+                  "properties": {
+                    "semantic": {
+                      "required": [
+                        "fallback"
+                      ],
+                      "properties": {
+                        "fallback": {
+                          "const": "llm"
+                        }
+                      }
+                    }
+                  }
+                },
+                "then": {
+                  "required": [
+                    "llm"
+                  ]
+                }
+              },
+              {
+                "description": "Enabled suggestions capture the semantic classifier's vectors and cluster in its embedding space, so they need it as the primary classifier; the loader rejects them otherwise.",
+                "if": {
+                  "properties": {
+                    "suggestions": {
+                      "properties": {
+                        "enabled": {
+                          "const": true
+                        }
+                      },
+                      "required": [
+                        "enabled"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "suggestions"
+                  ]
+                },
+                "then": {
+                  "required": [
+                    "semantic"
+                  ],
+                  "not": {
+                    "required": [
+                      "classifier"
+                    ],
+                    "properties": {
+                      "classifier": {
+                        "enum": [
+                          "decision",
+                          "llm"
+                        ]
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "description": "Enabled suggestions need a model: their own provider and model (set together), or else the llm block's.",
+                "if": {
+                  "properties": {
+                    "suggestions": {
+                      "properties": {
+                        "enabled": {
+                          "const": true
+                        }
+                      },
+                      "required": [
+                        "enabled"
+                      ],
+                      "not": {
+                        "required": [
+                          "provider",
+                          "model"
+                        ]
+                      }
+                    }
+                  },
+                  "required": [
+                    "suggestions"
+                  ]
+                },
+                "then": {
+                  "required": [
+                    "llm"
                   ]
                 }
               }
-            },
-            "required": [
-              "suggestions"
-            ]
-          },
-          "then": {
-            "required": [
-              "llm"
             ]
           }
         }
@@ -7733,7 +7750,7 @@
     },
     "model_router_target": {
       "type": "object",
-      "description": "One target of a model router: one model for one tier of a classifier router, or one of a conditional router's targets. Omitting provider or model keeps the request's value, and a target that names neither keeps both while still applying its key, fallbacks and first-token deadline.",
+      "description": "One target of a model router: one model for one tier of a classifier router, or one of a conditional router's targets. Omitting provider or model keeps the request's value, and a target that names neither keeps both while still applying its fallbacks and first-token deadline (a key needs a provider).",
       "properties": {
         "tier": {
           "type": "string",
@@ -7811,8 +7828,7 @@
       "properties": {
         "enabled": {
           "type": "boolean",
-          "default": false,
-          "description": "Whether the router takes requests."
+          "description": "Whether the router takes requests. Left out, a conditional router's routing is on and a classifier router's is off."
         },
         "scope": {
           "type": "string",

@@ -20,7 +20,7 @@ logs:
       - Response payloads are left out. Realtime turn rows keep `output_message`.
       - Of the other request payloads, only `speech_input`, `transcription_input` and `image_generation_input` are returned.
       - Provider error payloads are left out, except for guardrail blocks.
-      - These fields are left out: `alias_model_family`, `server_side_fallback_model`, `served_model`, `routing_engines_used`, `complexity_mechanism`, `model_router_id`, `model_router_name`, `video_generation_input` and `cache_debug`.
+      - These fields are left out: `alias_model_family`, `server_side_fallback_model`, `served_model`, `routing_engines_used`, `complexity_mechanism`, `video_generation_input` and `cache_debug`.
 
       Fetch a single entry with `GET /api/logs/{id}` for the full log.
     tags:
@@ -60,12 +60,13 @@ logs:
       - $ref: "#/_histogram-parameters/topic_ids"
       - name: routing_rule_ids
         in: query
-        description: Comma-separated list of routing rule IDs to filter by
+        deprecated: true
+        description: Deprecated; send model_router_ids. Each id is read as model_router_ids reads it - a model router's id, or the id of a routing rule a router was made from.
         schema:
           type: string
       - name: routing_engine_used
         in: query
-        description: Comma-separated list of routing engines to filter by (governance, routing-rule, loadbalancing, model-catalog, circuit-breaker, session-affinity, core)
+        description: Comma-separated list of routing engines to filter by (governance, model-router, loadbalancing, model-catalog, circuit-breaker, session-affinity, core; older rows may also carry routing-rule)
         schema:
           type: string
       - name: tool_call_names
@@ -85,7 +86,7 @@ logs:
           type: string
       - name: model_router_ids
         in: query
-        description: Comma-separated list of model router IDs. Matches requests a model router took.
+        description: Comma-separated list of model router IDs. Matches requests a model router took; a row that names a routing rule and no router matches the router made from that rule.
         schema:
           type: string
       - name: session_id
@@ -313,12 +314,13 @@ logs-stats:
       - $ref: "#/_histogram-parameters/topic_ids"
       - name: routing_rule_ids
         in: query
-        description: Comma-separated list of routing rule IDs to filter by
+        deprecated: true
+        description: Deprecated; send model_router_ids. Each id is read as model_router_ids reads it - a model router's id, or the id of a routing rule a router was made from.
         schema:
           type: string
       - name: routing_engine_used
         in: query
-        description: Comma-separated list of routing engines to filter by (governance, routing-rule, loadbalancing, model-catalog, circuit-breaker, session-affinity, core)
+        description: Comma-separated list of routing engines to filter by (governance, model-router, loadbalancing, model-catalog, circuit-breaker, session-affinity, core; older rows may also carry routing-rule)
         schema:
           type: string
       - name: tool_call_names
@@ -338,7 +340,7 @@ logs-stats:
           type: string
       - name: model_router_ids
         in: query
-        description: Comma-separated list of model router IDs. Matches requests a model router took.
+        description: Comma-separated list of model router IDs. Matches requests a model router took; a row that names a routing rule and no router matches the router made from that rule.
         schema:
           type: string
       - name: session_id
@@ -502,7 +504,7 @@ logs-filterdata:
         in: query
         description: >-
           Comma-separated dimensions to return. One or more of `models`,
-          `aliases`, `selected_keys`, `virtual_keys`, `routing_rules`,
+          `aliases`, `selected_keys`, `virtual_keys`, `model_routers`,
           `routing_engines`, `stop_reasons`, `tool_call_names`, `apps`, `user_agents`,
           `teams`, `customers`, `users`, `business_units`, `projects`, `topics`, `metadata_keys`.
           Unrecognised values are ignored, and asking for none returns every
@@ -1833,19 +1835,20 @@ _histogram-parameters:
   routing_rule_ids:
     name: routing_rule_ids
     in: query
-    description: Comma-separated list of routing rule IDs to filter by
+    deprecated: true
+    description: Deprecated; send model_router_ids. Each id is read as model_router_ids reads it - a model router's id, or the id of a routing rule a router was made from.
     schema:
       type: string
   model_router_ids:
     name: model_router_ids
     in: query
-    description: Comma-separated list of model router IDs. Matches requests a model router took.
+    description: Comma-separated list of model router IDs. Matches requests a model router took; a row that names a routing rule and no router matches the router made from that rule.
     schema:
       type: string
   routing_engine_used:
     name: routing_engine_used
     in: query
-    description: Comma-separated list of routing engines to filter by (governance, routing-rule, loadbalancing, model-catalog, circuit-breaker, session-affinity, core)
+    description: Comma-separated list of routing engines to filter by (governance, model-router, loadbalancing, model-catalog, circuit-breaker, session-affinity, core; older rows may also carry routing-rule)
     schema:
       type: string
   complexity_tiers:
