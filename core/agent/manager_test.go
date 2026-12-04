@@ -523,7 +523,7 @@ func TestAgentOAuthTokenAccepts2xxStatusCodes(t *testing.T) {
 	}}
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 
-	headers, err := m.resolveAuthHeaders(ctx, auth, upstreamCredentialID("agent-201", "runtime"))
+	headers, err := m.resolveAuthHeaders(ctx, auth, upstreamCredentialID("agent-201", "runtime"), tokenExchangeCall{})
 	require.NoError(t, err)
 	require.Equal(t, "Bearer created-token", headers.Get("Authorization"))
 }
