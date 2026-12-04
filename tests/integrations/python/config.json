@@ -745,6 +745,19 @@
           },
           "weight": 1,
           "models": ["stability.stable-image-core-v1:1"]
+        },
+        {
+          "name": "Bedrock List Models Profile Alias",
+          "bedrock_key_config": {
+            "access_key": "env.AWS_ACCESS_KEY_ID",
+            "secret_key": "env.AWS_SECRET_ACCESS_KEY",
+            "region": "env.AWS_REGION"
+          },
+          "weight": 1,
+          "models": ["bf-listmodels-profile-alias"],
+          "aliases": {
+            "bf-listmodels-profile-alias": { "model_id": "global.anthropic.claude-sonnet-4-6" }
+          }
         }
       ],
       "network_config": {
