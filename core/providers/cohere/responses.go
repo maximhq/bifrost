@@ -1577,28 +1577,38 @@ func ConvertCohereMessagesToBifrostMessages(cohereMessages []CohereMessage, isOu
 	return bifrostMessages
 }
 
-// convertBifrostToolChoiceToCohere converts schemas.ToolChoice to CohereToolChoice
+// convertBifrostToolChoiceToCohereToolChoice converts a Responses tool choice
+// to Cohere's. Cohere only accepts REQUIRED and NONE; leaving tool_choice unset
+// lets the model decide, which is what "auto" means. Both the string form and
+// the struct form (for example {"type":"function","name":"get_weather"}) are
+// handled, matching the chat converter.
 func convertBifrostToolChoiceToCohereToolChoice(toolChoice schemas.ResponsesToolChoice) *CohereToolChoice {
-	toolChoiceString := toolChoice.ResponsesToolChoiceStr
+	if isResponsesToolChoiceNone(toolChoice) {
+		choice := ToolChoiceNone
+		return &choice
+	}
+	if toolChoice.IsForced() {
+		choice := ToolChoiceRequired
+		return &choice
+	}
+	return nil
+}
 
-	if toolChoiceString != nil {
-		switch *toolChoiceString {
-		case "none":
-			choice := ToolChoiceNone
-			return &choice
-		case "required", "function":
-			choice := ToolChoiceRequired
-			return &choice
-		case "auto":
-			choice := ToolChoiceAuto
-			return &choice
-		default:
-			choice := ToolChoiceRequired
-			return &choice
+// isResponsesToolChoiceNone reports whether the choice is "none", as a bare
+// string, a {"type":"none"} struct, or a mode-only struct with mode "none".
+func isResponsesToolChoiceNone(toolChoice schemas.ResponsesToolChoice) bool {
+	if toolChoice.ResponsesToolChoiceStr != nil {
+		return schemas.ResponsesToolChoiceType(*toolChoice.ResponsesToolChoiceStr) == schemas.ResponsesToolChoiceTypeNone
+	}
+	if s := toolChoice.ResponsesToolChoiceStruct; s != nil {
+		switch s.Type {
+		case schemas.ResponsesToolChoiceTypeNone:
+			return true
+		case "":
+			return s.Mode != nil && schemas.ResponsesToolChoiceType(*s.Mode) == schemas.ResponsesToolChoiceTypeNone
 		}
 	}
-
-	return nil
+	return false
 }
 
 // Helper functions for converting individual Cohere message types
