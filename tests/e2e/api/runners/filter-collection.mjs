@@ -397,6 +397,15 @@ const itemMatchesProvider = (item, ancestorNames, provider = PROVIDER) => {
     buildHaystack({ ...item, request: { ...item.request, body: undefined } }, ancestorNames).includes("soniox");
   if (provider === "soniox") return isSoniox;
   if (isSoniox) return false;
+  // Dagon rows include its Anthropic-compatible Messages cases on /anthropic/v1/messages, whose
+  // route and name contain "anthropic", and chat rows whose bodies can hold openai keyword
+  // substrings, yet every one calls Dagon with a Dagon key. Route them exclusively to dagon.
+  // A Dagon row is known by its model prefix, name, URL or folder; prose in a request body is not identity.
+  const isDagon =
+    /"model"\s*:\s*"dagon\//.test(item.request?.body?.raw || "") ||
+    buildHaystack({ ...item, request: { ...item.request, body: undefined } }, ancestorNames).includes("dagon");
+  if (provider === "dagon") return isDagon;
+  if (isDagon) return false;
   // Hugging Face's router reaches Baseten-hosted models ("huggingface/baseten/..."), so those rows
   // contain "baseten" too. They call Hugging Face with a Hugging Face token, never the baseten
   // provider, so keep them out of the baseten partition. A Hugging Face row is known by what it

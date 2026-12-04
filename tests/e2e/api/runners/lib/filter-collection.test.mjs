@@ -44,11 +44,14 @@ const rowNames = (collection) => {
 const scratch = mkdtempSync(join(tmpdir(), "filter-collection-"));
 const partitions = {};
 let machgenRows;
+let dagonRows;
 try {
   const augmented = join(scratch, "augmented.json");
   execFileSync("node", [AUGMENT, "--source", SOURCE, "--out", augmented], { stdio: "pipe" });
-  machgenRows = rowNames(JSON.parse(readFileSync(augmented, "utf8"))).filter((n) => n.includes("MachGen Provider Coverage"));
-  for (const provider of ["machgen", "minimax", "replicate", "runware", "gemini", "openai"]) {
+  const allRows = rowNames(JSON.parse(readFileSync(augmented, "utf8")));
+  machgenRows = allRows.filter((n) => n.includes("MachGen Provider Coverage"));
+  dagonRows = allRows.filter((n) => n.includes("Dagon provider (dagon provider)"));
+  for (const provider of ["machgen", "minimax", "replicate", "runware", "gemini", "openai", "dagon", "anthropic"]) {
     const out = join(scratch, `${provider}.json`);
     execFileSync("node", [FILTER, "--source", augmented, "--out", out, "--provider", provider], { stdio: "pipe" });
     partitions[provider] = rowNames(JSON.parse(readFileSync(out, "utf8")));
@@ -76,6 +79,16 @@ test("MachGen rows stay out of the partitions their model ids name", () => {
   for (const provider of ["minimax", "replicate", "runware"]) {
     const leaked = machgenRows.filter((n) => partitions[provider].includes(n));
     assert.deepEqual(leaked, [], `MachGen rows claimed by the ${provider} partition`);
+  }
+});
+
+// Dagon's Messages cases run on /anthropic/v1/messages, so "anthropic" is in their route and
+// name, but they call Dagon with a Dagon key. An anthropic run must not send them.
+test("the dagon partition selects every Dagon row and no other partition claims one", () => {
+  assert.ok(dagonRows.some((n) => n.includes("/anthropic/v1/messages")), "no Dagon Messages rows found");
+  assert.deepEqual(dagonRows.filter((n) => !partitions.dagon.includes(n)), [], "Dagon rows dropped from the dagon partition");
+  for (const provider of ["anthropic", "openai"]) {
+    assert.deepEqual(dagonRows.filter((n) => partitions[provider].includes(n)), [], `Dagon rows claimed by the ${provider} partition`);
   }
 });
 
