@@ -43,7 +43,7 @@ func (p *OAuth2Provider) GetClientCredentialsAccessToken(ctx context.Context, co
 		return "", err
 	}
 	entry, bErr := p.clientCredentialsTokens().Get(ctx, clientCredentialsCacheKey(config.ID, serverURL, cfg), func(mintCtx context.Context, _ *tokencache.Entry[string]) (*tokencache.Entry[string], *schemas.BifrostError) {
-		mintCtx = withRequirePublicTarget(mintCtx, config.RequirePublicTarget)
+		mintCtx = withMCPClient(mintCtx, config)
 		response, err := p.mintClientCredentialsToken(mintCtx, cfg, serverURL)
 		if err != nil {
 			return nil, clientCredentialsMintError(config.Name, err)
@@ -71,12 +71,17 @@ func (p *OAuth2Provider) forceRefreshClientCredentials(ctx context.Context, conf
 // ResolveClientCredentials prepares a client_credentials block for storage (see
 // PrepareClientCredentials), then requests one token with it, so credentials the
 // authorization server refuses are reported on save rather than at the first call.
-func (p *OAuth2Provider) ResolveClientCredentials(ctx context.Context, serverURL string, requirePublicTarget bool, cfg *schemas.MCPClientCredentialsConfig) (*schemas.MCPClientCredentialsConfig, error) {
-	resolved, err := PrepareClientCredentials(ctx, serverURL, requirePublicTarget, cfg)
+func (p *OAuth2Provider) ResolveClientCredentials(ctx context.Context, serverURL string, requirePublicTarget bool, cfg *schemas.MCPClientCredentialsConfig, tlsConfig *schemas.MCPTLSConfig) (*schemas.MCPClientCredentialsConfig, error) {
+	resolved, err := PrepareClientCredentials(ctx, serverURL, requirePublicTarget, cfg, tlsConfig)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := p.mintClientCredentialsToken(withRequirePublicTarget(ctx, requirePublicTarget), resolved, serverURL); err != nil {
+	mcpCtx := withMCPClient(ctx, &schemas.MCPClientConfig{
+		ConnectionString:    schemas.NewSecretVar(serverURL),
+		RequirePublicTarget: requirePublicTarget,
+		TLSConfig:           tlsConfig,
+	})
+	if _, err := p.mintClientCredentialsToken(mcpCtx, resolved, serverURL); err != nil {
 		var permanent *PermanentOAuthError
 		if errors.As(err, &permanent) {
 			return nil, fmt.Errorf("the token endpoint refused the client credentials: %s", sanitizeTokenExchangeRejection(permanent.Body))
@@ -93,7 +98,7 @@ func (p *OAuth2Provider) ResolveClientCredentials(ctx context.Context, serverURL
 // algorithm Bifrost will use. It fills in token_url, auth_method and
 // signing_algorithm, so later token requests use only stored values, never what
 // the upstream advertises then.
-func PrepareClientCredentials(ctx context.Context, serverURL string, requirePublicTarget bool, cfg *schemas.MCPClientCredentialsConfig) (*schemas.MCPClientCredentialsConfig, error) {
+func PrepareClientCredentials(ctx context.Context, serverURL string, requirePublicTarget bool, cfg *schemas.MCPClientCredentialsConfig, tlsConfig *schemas.MCPTLSConfig) (*schemas.MCPClientCredentialsConfig, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
@@ -105,7 +110,12 @@ func PrepareClientCredentials(ctx context.Context, serverURL string, requirePubl
 	if resolved.TokenURL == "" {
 		// An MCP URL can carry an API key in its query, so errors name only its scheme, host and path.
 		server := providerUtils.RedactURLForError(serverURL)
-		discovered, err := DiscoverTokenEndpointMetadata(withRequirePublicTarget(ctx, requirePublicTarget), serverURL)
+		mcpCtx := withMCPClient(ctx, &schemas.MCPClientConfig{
+			ConnectionString:    schemas.NewSecretVar(serverURL),
+			RequirePublicTarget: requirePublicTarget,
+			TLSConfig:           tlsConfig,
+		})
+		discovered, err := DiscoverTokenEndpointMetadata(mcpCtx, serverURL)
 		if err != nil {
 			return nil, fmt.Errorf("could not discover the token endpoint for %s: %s; set client_credentials.token_url", server, redactedURLError(err, serverURL))
 		}
