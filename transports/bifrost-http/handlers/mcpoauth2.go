@@ -422,7 +422,7 @@ func (h *OAuthHandler) redirectCallbackFailure(ctx *fasthttp.RequestCtx, state, 
 // its upstream. A failed lookup is logged and returns no origin, which keeps
 // the default page.
 func (h *OAuthHandler) flowOrigin(ctx context.Context, state string) (origin string, upstream schemas.UpstreamRef) {
-	if state == "" || h.store == nil || h.store.ConfigStore == nil {
+	if state == "" || h.store.ConfigStore == nil {
 		return "", upstream
 	}
 	flow, err := h.store.ConfigStore.GetOauthUserSessionByState(ctx, state)
