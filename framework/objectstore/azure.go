@@ -30,6 +30,17 @@ var (
 	_ OptionsPutter = (*AzureObjectStore)(nil)
 )
 
+// AzureServiceURL returns the Blob service URL a connection string selects,
+// which is what names the storage account. It is parsed locally, with no
+// network call.
+func AzureServiceURL(connectionString string) (string, error) {
+	client, err := azblob.NewClientFromConnectionString(strings.TrimSpace(connectionString), nil)
+	if err != nil {
+		return "", err
+	}
+	return client.URL(), nil
+}
+
 // NewAzureObjectStore uses an explicit connection string or the default Azure
 // credential chain with a Blob service endpoint. It never creates containers.
 func NewAzureObjectStore(_ context.Context, cfg *Config, _ schemas.Logger) (*AzureObjectStore, error) {

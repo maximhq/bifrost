@@ -260,7 +260,12 @@ func ClearPayload(l *Log) {
 	l.RoutingEngineLogs = ""
 	l.PluginLogs = ""
 
-	// Clear Parsed virtual fields so GORM's SerializeFields won't re-serialize them.
+	clearParsedPayload(l)
+}
+
+// clearParsedPayload clears the Parsed virtual fields so SerializeFields
+// won't re-serialize them over the TEXT columns.
+func clearParsedPayload(l *Log) {
 	l.InputHistoryParsed = nil
 	l.ResponsesInputHistoryParsed = nil
 	l.OutputMessageParsed = nil
@@ -436,6 +441,55 @@ func MergePayloadFromJSON(l *Log, data []byte) error {
 	// corrupted DB value (e.g. from client/server encoding mismatch).
 	l.ContentSummary = l.BuildContentSummary()
 	return nil
+}
+
+// payloadTextBytes is the size of l's payload columns, the large TEXT fields
+// listed in payloadFields. It is what a retained row costs in memory beyond a
+// fixed overhead, and it allocates nothing.
+func payloadTextBytes(l *Log) int64 {
+	if l == nil {
+		return 0
+	}
+	return int64(len(l.InputHistory) +
+		len(l.ResponsesInputHistory) +
+		len(l.OutputMessage) +
+		len(l.ResponsesOutput) +
+		len(l.EmbeddingInput) +
+		len(l.EmbeddingOutput) +
+		len(l.RerankOutput) +
+		len(l.OCRInput) +
+		len(l.OCROutput) +
+		len(l.Params) +
+		len(l.Tools) +
+		len(l.ToolCalls) +
+		len(l.SpeechInput) +
+		len(l.TranscriptionInput) +
+		len(l.ImageGenerationInput) +
+		len(l.ImageEditInput) +
+		len(l.ImageVariationInput) +
+		len(l.VideoGenerationInput) +
+		len(l.VideoEditInput) +
+		len(l.SpeechOutput) +
+		len(l.TranscriptionOutput) +
+		len(l.ImageGenerationOutput) +
+		len(l.ListModelsOutput) +
+		len(l.VideoGenerationOutput) +
+		len(l.VideoRetrieveOutput) +
+		len(l.VideoDownloadOutput) +
+		len(l.VideoListOutput) +
+		len(l.VideoDeleteOutput) +
+		len(l.LiveSession) +
+		len(l.CacheDebug) +
+		len(l.GuardrailDebug) +
+		len(l.RoutingMetadata) +
+		len(l.TokenUsage) +
+		len(l.ErrorDetails) +
+		len(l.RawRequest) +
+		len(l.RawResponse) +
+		len(l.PassthroughRequestBody) +
+		len(l.PassthroughResponseBody) +
+		len(l.RoutingEngineLogs) +
+		len(l.PluginLogs))
 }
 
 // ExtractPayloadFiltered is like ExtractPayload but omits fields present in

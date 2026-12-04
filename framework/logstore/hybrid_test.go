@@ -2,11 +2,13 @@ package logstore
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -4183,4 +4185,985 @@ func TestApplyRelayTagUpdatesMirrorsSavedRow(t *testing.T) {
 	assert.Equal(t, "", row.Method)
 	assert.Nil(t, row.App, "nil clears a nullable column")
 	assert.Equal(t, "", row.Kind, "a nil required column is cleared, as the ClickHouse write stores it")
+}
+
+// newTestHybridWithRoutes builds a hybrid store whose mirror has one
+// in-memory store per route, keyed by route name.
+func newTestHybridWithRoutes(t *testing.T, excludeFields []string, routes map[string]ObjectStorageRouteMatch) (*HybridLogStore, LogStore, *objectstore.InMemoryObjectStore, map[string]*objectstore.InMemoryObjectStore) {
+	t.Helper()
+	inner, err := newSqliteLogStore(context.Background(), &SQLiteConfig{Path: filepath.Join(t.TempDir(), "hybrid.db")}, hybridTestLogger{})
+	require.NoError(t, err)
+	primary := objectstore.NewInMemoryObjectStore()
+	hybrid := newHybridLogStore(inner, primary, "test", hybridTestLogger{}, excludeFields, nil)
+	stores := make(map[string]*objectstore.InMemoryObjectStore, len(routes))
+	var mirrorRoutes []*mirrorRoute
+	for name, match := range routes {
+		stores[name] = objectstore.NewInMemoryObjectStore()
+		mirrorRoutes = append(mirrorRoutes, testMirrorRoute(name, match, stores[name], ""))
+	}
+	hybrid.mirror = newObjectMirror(mirrorRoutes, hybridTestLogger{})
+	// Tests close the store themselves to drain the mirror; Close is not idempotent.
+	t.Cleanup(func() {
+		if !hybrid.closed.Load() {
+			_ = hybrid.Close(context.Background())
+		}
+	})
+	return hybrid, inner, primary, stores
+}
+
+// routeCopy waits for the copy of id in a route's store that satisfies ready
+// and returns it decoded.
+func routeCopy(t *testing.T, store *objectstore.InMemoryObjectStore, route string, at time.Time, id string, ready func(map[string]string) bool) map[string]string {
+	t.Helper()
+	key := objectKey(route, "logs", at, id, jsonObjectExt)
+	var payload map[string]string
+	waitForUploads(t, func() bool {
+		data, err := store.Get(context.Background(), key)
+		if err != nil {
+			return false
+		}
+		payload = nil
+		return sonic.Unmarshal(data, &payload) == nil && ready(payload)
+	})
+	return payload
+}
+
+// chatEntry returns a chat log with one user message.
+func chatEntry(id string, at time.Time, status, input string) *Log {
+	return &Log{
+		ID: id, Timestamp: at, CreatedAt: at, Object: "chat.completion", Provider: "openai", Model: "gpt-4o", Status: status,
+		InputHistoryParsed: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: &input}}},
+	}
+}
+
+// inputBlock returns the error and guardrail metadata of an input-phase block.
+func inputBlock(l *Log) *Log {
+	l.ErrorDetailsParsed = &schemas.BifrostError{StatusCode: new(400), Error: &schemas.ErrorField{Type: new(guardrailInterventionErrorType), Message: "PII detected"}}
+	l.GuardrailDebugParsed = &schemas.BifrostGuardrailMetadata{Interventions: []schemas.BifrostGuardrailIntervention{
+		{Phase: "input", RuleName: "pii", GuardrailProvider: "bedrock", Reason: "PII detected"},
+	}}
+	return l
+}
+
+// TestHybridRoutes_MirrorsOnlyMatchingCreates checks that a blocked log is
+// copied complete, DB-resident and excluded fields included, while a clean
+// log reaches only the primary store.
+func TestHybridRoutes_MirrorsOnlyMatchingCreates(t *testing.T) {
+	hybrid, inner, primary, stores := newTestHybridWithRoutes(t, []string{"params"}, map[string]ObjectStorageRouteMatch{
+		"flagged": {GuardrailOutcomes: []string{GuardrailOutcomeBlocked}},
+	})
+	ctx := context.Background()
+	at := time.Now().UTC()
+
+	blocked := inputBlock(chatEntry("blocked", at, "error", "my ssn is 123-45-6789"))
+	blocked.ParamsParsed = map[string]any{"temperature": 0.2}
+	blocked.StopReason = new("content_filter")
+	blocked.NumberOfRetries, blocked.FallbackIndex, blocked.OverheadLatency = 2, 1, new(12.5)
+	require.NoError(t, hybrid.BatchCreateIfNotExists(ctx, []*Log{blocked, chatEntry("clean", at, "success", "hello")}))
+	waitForOffload(t, inner, "blocked")
+	waitForOffload(t, inner, "clean")
+
+	copied := routeCopy(t, stores["flagged"], "flagged", at, "blocked", func(map[string]string) bool { return true })
+	assert.Equal(t, "blocked", copied["id"])
+	assert.Equal(t, "chat.completion", copied["object_type"])
+	assert.Contains(t, copied["input_history"], "123-45-6789")
+	assert.Contains(t, copied["guardrail_debug"], `"rule_name":"pii"`, "DB-resident guardrail_debug is in the copy")
+	assert.Contains(t, copied["error_details"], guardrailInterventionErrorType, "DB-resident error_details is in the copy")
+	assert.Contains(t, copied["params"], "0.2", "a field excluded from offload is in the copy")
+	assert.Equal(t, "content_filter", copied["stop_reason"], "the row's stop reason is in the copy")
+	assert.Equal(t, "2", copied["number_of_retries"], "columns only the row holds are in the copy")
+	assert.Equal(t, "1", copied["fallback_index"])
+	assert.Equal(t, "12.5", copied["overhead_latency"])
+
+	hybrid.Close(ctx)
+	assert.Equal(t, 1, stores["flagged"].Len(), "the clean log is not copied")
+	assert.Equal(t, 2, primary.Len(), "primary offload is unchanged")
+}
+
+// TestHybridRoutes_LateCompletionMirrorsMergedLog checks that a log which only
+// matches once its completion arrives is copied with its input and output.
+func TestHybridRoutes_LateCompletionMirrorsMergedLog(t *testing.T) {
+	hybrid, inner, _, stores := newTestHybridWithRoutes(t, nil, map[string]ObjectStorageRouteMatch{
+		"redacted": {GuardrailOutcomes: []string{GuardrailOutcomeRedacted}, GuardrailPhases: []string{"output"}},
+	})
+	ctx := context.Background()
+	at := time.Now().UTC()
+
+	require.NoError(t, hybrid.CreateIfNotExists(ctx, chatEntry("late", at, "processing", "the question")))
+	waitForOffload(t, inner, "late")
+	assert.Zero(t, stores["redacted"].Len(), "the partial row does not match yet")
+
+	output := "the [REDACTED] answer"
+	require.NoError(t, hybrid.BatchUpdate(ctx, []*Log{{
+		ID: "late", Status: "success", StopReason: new("stop"),
+		OutputMessageParsed: &schemas.ChatMessage{Role: schemas.ChatMessageRoleAssistant, Content: &schemas.ChatMessageContent{ContentStr: &output}},
+		GuardrailDebugParsed: &schemas.BifrostGuardrailMetadata{Detections: []schemas.BifrostGuardrailDetection{
+			{Phase: "output", RuleName: "pii", GuardrailProvider: "presidio", Action: schemas.GuardrailDetectionActionRedact},
+		}},
+	}}))
+
+	copied := routeCopy(t, stores["redacted"], "redacted", at, "late", func(p map[string]string) bool {
+		return strings.Contains(p["output_message"], "REDACTED")
+	})
+	assert.Contains(t, copied["input_history"], "the question", "the stored input is in the copy")
+	assert.Contains(t, copied["guardrail_debug"], "presidio")
+	assert.Equal(t, "success", copied["status"])
+	assert.Equal(t, "stop", copied["stop_reason"], "the stop reason the completion set is in the copy")
+}
+
+// TestHybridRoutes_BlockUpdateWithoutPayloadIsMirrored checks that a
+// completion carrying only DB-resident fields, as an input block does, still
+// copies the log with the input its object holds, though there is nothing
+// new to offload.
+func TestHybridRoutes_BlockUpdateWithoutPayloadIsMirrored(t *testing.T) {
+	hybrid, inner, primary, stores := newTestHybridWithRoutes(t, nil, map[string]ObjectStorageRouteMatch{
+		"flagged": {GuardrailOutcomes: []string{GuardrailOutcomeBlocked}},
+	})
+	ctx := context.Background()
+	at := time.Now().UTC()
+
+	require.NoError(t, hybrid.CreateIfNotExists(ctx, chatEntry("block-update", at, "processing", "my ssn is 123-45-6789")))
+	waitForOffload(t, inner, "block-update")
+	stored, err := primary.Get(ctx, hybrid.logKey(at, "block-update"))
+	require.NoError(t, err)
+
+	require.NoError(t, hybrid.BatchUpdate(ctx, []*Log{inputBlock(&Log{ID: "block-update", Status: "error"})}))
+	hybrid.Close(ctx)
+
+	require.Equal(t, 1, stores["flagged"].Len(), "the blocked log is copied though its update offloads nothing")
+	copied := routeCopy(t, stores["flagged"], "flagged", at, "block-update", func(map[string]string) bool { return true })
+	assert.Contains(t, copied["input_history"], "123-45-6789", "the input held only by the object is in the copy")
+	assert.Contains(t, copied["guardrail_debug"], `"rule_name":"pii"`)
+	assert.Equal(t, "error", copied["status"])
+	after, err := primary.Get(ctx, hybrid.logKey(at, "block-update"))
+	require.NoError(t, err)
+	assert.Equal(t, stored, after, "the primary object is not rewritten")
+}
+
+// TestHybridRoutes_CreateWithoutPayloadIsMirrored checks that a matching log
+// whose every field stays in the DB, so it has no upload, is still copied.
+func TestHybridRoutes_CreateWithoutPayloadIsMirrored(t *testing.T) {
+	hybrid, _, primary, stores := newTestHybridWithRoutes(t, []string{"input_history"}, map[string]ObjectStorageRouteMatch{
+		"flagged": {GuardrailOutcomes: []string{GuardrailOutcomeBlocked}},
+	})
+	ctx := context.Background()
+	at := time.Now().UTC()
+
+	dbOnly := inputBlock(chatEntry("db-only", at, "error", "my ssn is 123-45-6789"))
+	dbOnly.StopReason = new("content_filter")
+	dbOnly.NumberOfRetries, dbOnly.FallbackIndex, dbOnly.OverheadLatency = 2, 1, new(12.5)
+	require.NoError(t, hybrid.Create(ctx, dbOnly))
+	require.NoError(t, hybrid.BatchCreateIfNotExists(ctx, []*Log{inputBlock(chatEntry("db-only-batch", at, "error", "card 4111"))}))
+	hybrid.Close(ctx)
+
+	assert.Zero(t, primary.Len(), "nothing was offloadable")
+	require.Equal(t, 2, stores["flagged"].Len(), "both blocked logs are copied")
+	copied := routeCopy(t, stores["flagged"], "flagged", at, "db-only", func(map[string]string) bool { return true })
+	assert.Contains(t, copied["input_history"], "123-45-6789")
+	assert.Contains(t, copied["guardrail_debug"], `"rule_name":"pii"`)
+	assert.Equal(t, "content_filter", copied["stop_reason"], "a row copied without an upload carries its stop reason")
+	assert.Equal(t, "2", copied["number_of_retries"], "and the other columns only the row holds")
+	assert.Equal(t, "1", copied["fallback_index"])
+	assert.Equal(t, "12.5", copied["overhead_latency"])
+}
+
+// TestHybridRoutes_UpdatedErrorReplacesStoredError checks that a later error
+// without raw bodies, kept only in the DB, is what routes match and copy,
+// not the earlier error the stored object still holds.
+func TestHybridRoutes_UpdatedErrorReplacesStoredError(t *testing.T) {
+	hybrid, inner, _, stores := newTestHybridWithRoutes(t, nil, map[string]ObjectStorageRouteMatch{
+		"chat":       {RequestTypes: []string{"chat.completion"}},
+		"rate-limit": {StatusCodes: []int{429}},
+	})
+	ctx := context.Background()
+	at := time.Now().UTC()
+
+	first := chatEntry("retried", at, "processing", "q")
+	first.ErrorDetailsParsed = &schemas.BifrostError{
+		StatusCode:  new(500),
+		Error:       &schemas.ErrorField{Type: new("server_error"), Message: "upstream failed"},
+		ExtraFields: schemas.BifrostErrorExtraFields{RawResponse: "RAW-RESPONSE-BODY"},
+	}
+	require.NoError(t, hybrid.Create(ctx, first))
+	waitForOffload(t, inner, "retried")
+
+	output := "the answer"
+	require.NoError(t, hybrid.BatchUpdate(ctx, []*Log{{
+		ID: "retried", Status: "error",
+		OutputMessageParsed: &schemas.ChatMessage{Role: schemas.ChatMessageRoleAssistant, Content: &schemas.ChatMessageContent{ContentStr: &output}},
+		ErrorDetailsParsed:  &schemas.BifrostError{StatusCode: new(429), Error: &schemas.ErrorField{Type: new("rate_limit_error"), Message: "slow down"}},
+	}}))
+	hybrid.Close(ctx)
+
+	copied := routeCopy(t, stores["chat"], "chat", at, "retried", func(map[string]string) bool { return true })
+	assert.Contains(t, copied["output_message"], "the answer")
+	assert.Contains(t, copied["error_details"], "rate_limit_error", "the copy holds the current error")
+	assert.NotContains(t, copied["error_details"], "server_error", "the stored object's earlier error is not copied")
+	assert.Equal(t, 1, stores["rate-limit"].Len(), "routes match the current error")
+}
+
+// partialBatchInner commits the first entries of its first batch insert and
+// then fails it, as a store that inserts a batch in chunks can.
+type partialBatchInner struct {
+	LogStore
+	commit int
+	failed atomic.Bool
+	// failSingle is how many single-row inserts fail next, writing nothing.
+	failSingle atomic.Int32
+	// failFind is how many row lookups fail next.
+	failFind atomic.Int32
+}
+
+func (p *partialBatchInner) FindAll(ctx context.Context, query any, fields ...string) ([]*Log, error) {
+	if p.failFind.Add(-1) >= 0 {
+		return nil, errors.New("lookup failed")
+	}
+	return p.LogStore.FindAll(ctx, query, fields...)
+}
+
+func (p *partialBatchInner) CreateIfNotExists(ctx context.Context, entry *Log) error {
+	if p.failSingle.Add(-1) >= 0 {
+		return errors.New("single insert failed")
+	}
+	return p.LogStore.CreateIfNotExists(ctx, entry)
+}
+
+func (p *partialBatchInner) BatchCreateIfNotExists(ctx context.Context, entries []*Log) error {
+	if p.failed.CompareAndSwap(false, true) {
+		if err := p.LogStore.BatchCreateIfNotExists(ctx, entries[:p.commit]); err != nil {
+			return err
+		}
+		return errors.New("a later chunk failed")
+	}
+	return p.LogStore.BatchCreateIfNotExists(ctx, entries)
+}
+
+// TestHybridRoutes_RetryAfterPartlyCommittedBatchIsCopied checks a batch
+// insert that commits some rows and then fails. Nothing is copied on the
+// failure, and the retry finds those rows already saved: they are still
+// copied, since their only insert was the failed attempt. A log that existed
+// before the batch keeps its copy.
+func TestHybridRoutes_RetryAfterPartlyCommittedBatchIsCopied(t *testing.T) {
+	ctx := context.Background()
+	sqlite, err := newSqliteLogStore(ctx, &SQLiteConfig{Path: filepath.Join(t.TempDir(), "hybrid.db")}, hybridTestLogger{})
+	require.NoError(t, err)
+	inner := &partialBatchInner{LogStore: sqlite, commit: 2}
+	hybrid := newHybridLogStore(inner, objectstore.NewInMemoryObjectStore(), "test", hybridTestLogger{}, nil, nil)
+	chat := objectstore.NewInMemoryObjectStore()
+	hybrid.mirror = newObjectMirror([]*mirrorRoute{
+		testMirrorRoute("chat", ObjectStorageRouteMatch{RequestTypes: []string{"chat.completion"}}, chat, ""),
+	}, hybridTestLogger{})
+	t.Cleanup(func() {
+		if !hybrid.closed.Load() {
+			_ = hybrid.Close(context.Background())
+		}
+	})
+	at := time.Now().UTC()
+	require.NoError(t, hybrid.Create(ctx, chatEntry("saved-earlier", at, "success", "saved question")))
+
+	batch := func() []*Log {
+		return []*Log{
+			chatEntry("committed", at, "success", "committed question"),
+			chatEntry("saved-earlier", at, "success", "stale retry"),
+			chatEntry("not-committed", at, "success", "late question"),
+		}
+	}
+	require.Error(t, hybrid.BatchCreateIfNotExists(ctx, batch()), "the batch fails after its first rows are saved")
+	// The writer falls back to one insert per row.
+	for _, entry := range batch() {
+		require.NoError(t, hybrid.CreateIfNotExists(ctx, entry))
+	}
+	// A second retry of a row is an ordinary ignored insert again.
+	stale := chatEntry("committed", at, "success", "second retry")
+	require.NoError(t, hybrid.CreateIfNotExists(ctx, stale))
+	require.NoError(t, hybrid.Close(ctx))
+
+	require.Equal(t, 3, chat.Len(), "every saved log has a copy")
+	copied := func(id string) string {
+		return routeCopy(t, chat, "chat", at, id, func(map[string]string) bool { return true })["input_history"]
+	}
+	assert.Contains(t, copied("committed"), "committed question", "the row the failed batch saved is copied on its retry")
+	assert.Contains(t, copied("not-committed"), "late question")
+	assert.Contains(t, copied("saved-earlier"), "saved question", "a log saved before the batch keeps its copy")
+}
+
+// TestHybridRoutes_ExcludedErrorDetailsKeepsRowBody checks a store that keeps
+// error_details whole in the row. An object written before that setting can
+// hold the same error with an older raw body: the copy takes the row's.
+func TestHybridRoutes_ExcludedErrorDetailsKeepsRowBody(t *testing.T) {
+	hybrid, inner, _, stores := newTestHybridWithRoutes(t, nil, map[string]ObjectStorageRouteMatch{
+		"chat": {RequestTypes: []string{"chat.completion"}},
+	})
+	ctx := context.Background()
+	at := time.Now().UTC()
+	failure := func(raw string) *schemas.BifrostError {
+		return &schemas.BifrostError{
+			StatusCode:  new(500),
+			Error:       &schemas.ErrorField{Type: new("server_error"), Message: "upstream failed"},
+			ExtraFields: schemas.BifrostErrorExtraFields{RawResponse: raw},
+		}
+	}
+	failed := chatEntry("kept-error", at, "error", "q")
+	failed.ErrorDetailsParsed = failure("OLD-RAW-BODY")
+	require.NoError(t, hybrid.Create(ctx, failed))
+	waitForOffload(t, inner, "kept-error")
+	// error_details is now excluded from offload: the row holds the whole error.
+	hybrid.offloadErrorRawBodies = false
+
+	require.NoError(t, hybrid.BatchUpdate(ctx, []*Log{{ID: "kept-error", Status: "error", ErrorDetailsParsed: failure("NEW-RAW-BODY")}}))
+	row, err := inner.FindByID(ctx, "kept-error")
+	require.NoError(t, err)
+	require.Contains(t, row.ErrorDetails, "NEW-RAW-BODY", "the row keeps the whole error")
+	hybrid.Close(ctx)
+
+	copied := routeCopy(t, stores["chat"], "chat", at, "kept-error", func(map[string]string) bool { return true })
+	assert.Contains(t, copied["error_details"], "NEW-RAW-BODY")
+	assert.NotContains(t, copied["error_details"], "OLD-RAW-BODY", "the object's older body does not replace the row's")
+}
+
+// TestHybridRoutes_RetryAfterPartlyCommittedBatchCopiesSavedRow checks which
+// values the recovered copy holds when the retry differs from the row the
+// failed batch saved: the row's columns, since the database ignores the
+// retry, and the retry's content, since the failed batch stored no object.
+func TestHybridRoutes_RetryAfterPartlyCommittedBatchCopiesSavedRow(t *testing.T) {
+	ctx := context.Background()
+	sqlite, err := newSqliteLogStore(ctx, &SQLiteConfig{Path: filepath.Join(t.TempDir(), "hybrid.db")}, hybridTestLogger{})
+	require.NoError(t, err)
+	hybrid := newHybridLogStore(&partialBatchInner{LogStore: sqlite, commit: 1}, objectstore.NewInMemoryObjectStore(), "test", hybridTestLogger{}, nil, nil)
+	chat := objectstore.NewInMemoryObjectStore()
+	hybrid.mirror = newObjectMirror([]*mirrorRoute{
+		testMirrorRoute("chat", ObjectStorageRouteMatch{RequestTypes: []string{"chat.completion"}}, chat, ""),
+	}, hybridTestLogger{})
+	t.Cleanup(func() {
+		if !hybrid.closed.Load() {
+			_ = hybrid.Close(context.Background())
+		}
+	})
+	at := time.Now().UTC()
+	require.Error(t, hybrid.BatchCreateIfNotExists(ctx, []*Log{chatEntry("committed", at, "processing", "committed question")}))
+
+	retry := chatEntry("committed", at, "success", "retry question")
+	retry.Model = "another-model"
+	require.NoError(t, hybrid.CreateIfNotExists(ctx, retry))
+	require.NoError(t, hybrid.Close(ctx))
+
+	copied := routeCopy(t, chat, "chat", at, "committed", func(map[string]string) bool { return true })
+	assert.Equal(t, "processing", copied["status"], "the saved row's status")
+	assert.Equal(t, "gpt-4o", copied["model"], "the saved row's model")
+	assert.Contains(t, copied["input_history"], "retry question", "the only stored object is the retry's")
+}
+
+// TestHybridRoutes_RetryAfterUpdateFillsStoredObject checks a row a failed
+// batch saved whose completion arrives before its insert is retried. The
+// completion stores an object without the input; the retry adds the input to
+// it and replaces nothing, and the copy keeps the row's completed state.
+func TestHybridRoutes_RetryAfterUpdateFillsStoredObject(t *testing.T) {
+	ctx := context.Background()
+	sqlite, err := newSqliteLogStore(ctx, &SQLiteConfig{Path: filepath.Join(t.TempDir(), "hybrid.db")}, hybridTestLogger{})
+	require.NoError(t, err)
+	primary := objectstore.NewInMemoryObjectStore()
+	hybrid := newHybridLogStore(&partialBatchInner{LogStore: sqlite, commit: 1}, primary, "test", hybridTestLogger{}, nil, nil)
+	chat := objectstore.NewInMemoryObjectStore()
+	hybrid.mirror = newObjectMirror([]*mirrorRoute{
+		testMirrorRoute("chat", ObjectStorageRouteMatch{RequestTypes: []string{"chat.completion"}}, chat, ""),
+	}, hybridTestLogger{})
+	t.Cleanup(func() {
+		if !hybrid.closed.Load() {
+			_ = hybrid.Close(context.Background())
+		}
+	})
+	at := time.Now().UTC()
+	require.Error(t, hybrid.BatchCreateIfNotExists(ctx, []*Log{chatEntry("late-insert", at, "processing", "the question")}))
+	output := "the answer"
+	require.NoError(t, hybrid.BatchUpdate(ctx, []*Log{{
+		ID: "late-insert", Status: "success",
+		OutputMessageParsed: &schemas.ChatMessage{Role: schemas.ChatMessageRoleAssistant, Content: &schemas.ChatMessageContent{ContentStr: &output}},
+	}}))
+	waitForOffload(t, sqlite, "late-insert")
+
+	require.NoError(t, hybrid.CreateIfNotExists(ctx, chatEntry("late-insert", at, "processing", "the question")))
+	require.NoError(t, hybrid.Close(ctx))
+
+	stored, err := primary.Get(ctx, objectKey("test", "logs", at, "late-insert", jsonObjectExt))
+	require.NoError(t, err)
+	assert.Contains(t, string(stored), "the answer", "the completion's content is kept")
+	assert.Contains(t, string(stored), "the question", "the insert's content is added")
+	copied := routeCopy(t, chat, "chat", at, "late-insert", func(map[string]string) bool { return true })
+	assert.Equal(t, "success", copied["status"], "the saved row's status, not the retried insert's")
+	assert.Contains(t, copied["output_message"], "the answer")
+	assert.Contains(t, copied["input_history"], "the question")
+}
+
+// TestHybridRoutes_FailedLookupLeavesNoRecoveryState checks an insert whose
+// existence lookup and write both fail: whether the log had a row is unknown,
+// so its next retry is not taken for the first copy of a partly committed
+// row, and a log copied earlier keeps that copy.
+func TestHybridRoutes_FailedLookupLeavesNoRecoveryState(t *testing.T) {
+	for name, create := range map[string]func(*HybridLogStore, *Log) error{
+		"single": func(h *HybridLogStore, l *Log) error { return h.CreateIfNotExists(context.Background(), l) },
+		"batch": func(h *HybridLogStore, l *Log) error {
+			return h.BatchCreateIfNotExists(context.Background(), []*Log{l})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			sqlite, err := newSqliteLogStore(ctx, &SQLiteConfig{Path: filepath.Join(t.TempDir(), "hybrid.db")}, hybridTestLogger{})
+			require.NoError(t, err)
+			inner := &partialBatchInner{LogStore: sqlite}
+			inner.failed.Store(true) // batch inserts go straight through
+			hybrid := newHybridLogStore(inner, objectstore.NewInMemoryObjectStore(), "test", hybridTestLogger{}, nil, nil)
+			chat := objectstore.NewInMemoryObjectStore()
+			hybrid.mirror = newObjectMirror([]*mirrorRoute{
+				testMirrorRoute("chat", ObjectStorageRouteMatch{RequestTypes: []string{"chat.completion"}}, chat, ""),
+			}, hybridTestLogger{})
+			t.Cleanup(func() {
+				if !hybrid.closed.Load() {
+					_ = hybrid.Close(context.Background())
+				}
+			})
+			at := time.Now().UTC()
+			require.NoError(t, hybrid.Create(ctx, chatEntry("saved", at, "success", "saved question")))
+			routeCopy(t, chat, "chat", at, "saved", func(map[string]string) bool { return true })
+
+			// A cancelled request context fails the lookup and the write alike.
+			inner.failFind.Store(1)
+			inner.failSingle.Store(1)
+			inner.failed.Store(false)
+			inner.commit = 0
+			require.Error(t, create(hybrid, chatEntry("saved", at, "success", "stale retry")))
+			require.NoError(t, create(hybrid, chatEntry("saved", at, "success", "stale retry")))
+			require.NoError(t, hybrid.Close(ctx))
+
+			copied := routeCopy(t, chat, "chat", at, "saved", func(map[string]string) bool { return true })
+			assert.Contains(t, copied["input_history"], "saved question", "the stale retry did not replace the copy")
+		})
+	}
+}
+
+// TestHybridRoutes_FailedSingleRetryStillCopiesPartlyCommittedRow checks the
+// retry of a row a failed batch saved, when that retry fails too: the row is
+// copied by the retry that succeeds. A log saved before the batch is still
+// not copied again, however many of its retries fail.
+func TestHybridRoutes_FailedSingleRetryStillCopiesPartlyCommittedRow(t *testing.T) {
+	ctx := context.Background()
+	sqlite, err := newSqliteLogStore(ctx, &SQLiteConfig{Path: filepath.Join(t.TempDir(), "hybrid.db")}, hybridTestLogger{})
+	require.NoError(t, err)
+	inner := &partialBatchInner{LogStore: sqlite, commit: 2}
+	hybrid := newHybridLogStore(inner, objectstore.NewInMemoryObjectStore(), "test", hybridTestLogger{}, nil, nil)
+	chat := objectstore.NewInMemoryObjectStore()
+	hybrid.mirror = newObjectMirror([]*mirrorRoute{
+		testMirrorRoute("chat", ObjectStorageRouteMatch{RequestTypes: []string{"chat.completion"}}, chat, ""),
+	}, hybridTestLogger{})
+	t.Cleanup(func() {
+		if !hybrid.closed.Load() {
+			_ = hybrid.Close(context.Background())
+		}
+	})
+	at := time.Now().UTC()
+	require.NoError(t, hybrid.Create(ctx, chatEntry("saved-earlier", at, "success", "saved question")))
+	require.Error(t, hybrid.BatchCreateIfNotExists(ctx, []*Log{
+		chatEntry("committed", at, "success", "committed question"),
+		chatEntry("saved-earlier", at, "success", "stale retry"),
+	}), "the batch fails after its rows are saved")
+
+	for _, id := range []string{"committed", "saved-earlier"} {
+		inner.failSingle.Store(1)
+		require.Error(t, hybrid.CreateIfNotExists(ctx, chatEntry(id, at, "success", "retry of "+id)), "the first retry fails")
+		require.NoError(t, hybrid.CreateIfNotExists(ctx, chatEntry(id, at, "success", "retry of "+id)))
+	}
+	require.NoError(t, hybrid.Close(ctx))
+
+	require.Equal(t, 2, chat.Len(), "the row the failed batch saved is copied once a retry succeeds")
+	copied := func(id string) string {
+		return routeCopy(t, chat, "chat", at, id, func(map[string]string) bool { return true })["input_history"]
+	}
+	assert.Contains(t, copied("committed"), "retry of committed")
+	assert.Contains(t, copied("saved-earlier"), "saved question", "a log saved before the batch is not copied again")
+}
+
+// TestHybridRoutes_IgnoredCreateKeepsCopy checks that a retried insert the
+// store ignores, because the log already exists, does not replace the copy
+// of the saved log with the stale incoming one.
+func TestHybridRoutes_IgnoredCreateKeepsCopy(t *testing.T) {
+	for name, create := range map[string]func(*HybridLogStore, *Log) error{
+		"single": func(h *HybridLogStore, l *Log) error { return h.CreateIfNotExists(context.Background(), l) },
+		"batch": func(h *HybridLogStore, l *Log) error {
+			return h.BatchCreateIfNotExists(context.Background(), []*Log{l})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			hybrid, inner, primary, stores := newTestHybridWithRoutes(t, nil, map[string]ObjectStorageRouteMatch{
+				"chat": {RequestTypes: []string{"chat.completion"}},
+			})
+			ctx := context.Background()
+			at := time.Now().UTC()
+
+			require.NoError(t, create(hybrid, chatEntry("dup", at, "processing", "q")))
+			waitForOffload(t, inner, "dup")
+			output := "the answer"
+			require.NoError(t, hybrid.BatchUpdate(ctx, []*Log{{
+				ID: "dup", Status: "success",
+				OutputMessageParsed: &schemas.ChatMessage{Role: schemas.ChatMessageRoleAssistant, Content: &schemas.ChatMessageContent{ContentStr: &output}},
+			}}))
+			routeCopy(t, stores["chat"], "chat", at, "dup", func(p map[string]string) bool { return p["status"] == "success" })
+
+			require.NoError(t, create(hybrid, chatEntry("dup", at, "processing", "q")))
+			// The ignored retry must not become the row's object either: this
+			// update copies whatever the primary store holds.
+			require.NoError(t, hybrid.BatchUpdate(ctx, []*Log{{ID: "dup", Status: "success", Model: "gpt-4o-mini"}}))
+			hybrid.Close(ctx)
+
+			copied := routeCopy(t, stores["chat"], "chat", at, "dup", func(map[string]string) bool { return true })
+			assert.Equal(t, "success", copied["status"], "the ignored retry did not replace the copy")
+			assert.Equal(t, "gpt-4o-mini", copied["model"], "the last update is copied")
+			assert.Contains(t, copied["output_message"], "the answer")
+			stored, err := primary.Get(ctx, objectKey("test", "logs", at, "dup", jsonObjectExt))
+			require.NoError(t, err)
+			assert.Contains(t, string(stored), "the answer", "the ignored retry did not replace the stored object")
+		})
+	}
+}
+
+// TestHybridRoutes_CopyKeepsRowStatus checks that the copy carries the row's
+// current status, not the one the stored object was last written with: a
+// status-only update refreshes the copy without rewriting the object, so the
+// object's status can lag the row.
+func TestHybridRoutes_CopyKeepsRowStatus(t *testing.T) {
+	hybrid, inner, _, stores := newTestHybridWithRoutes(t, nil, map[string]ObjectStorageRouteMatch{
+		"chat": {RequestTypes: []string{"chat.completion"}},
+	})
+	ctx := context.Background()
+	at := time.Now().UTC()
+
+	require.NoError(t, hybrid.Create(ctx, chatEntry("lagging", at, "processing", "q")))
+	waitForOffload(t, inner, "lagging")
+	require.NoError(t, hybrid.BatchUpdate(ctx, []*Log{{ID: "lagging", Status: "error"}}))
+	routeCopy(t, stores["chat"], "chat", at, "lagging", func(p map[string]string) bool { return p["status"] == "error" })
+
+	output := "the answer"
+	require.NoError(t, hybrid.BatchUpdate(ctx, []*Log{{
+		ID:                  "lagging",
+		OutputMessageParsed: &schemas.ChatMessage{Role: schemas.ChatMessageRoleAssistant, Content: &schemas.ChatMessageContent{ContentStr: &output}},
+	}}))
+	hybrid.Close(ctx)
+
+	copied := routeCopy(t, stores["chat"], "chat", at, "lagging", func(map[string]string) bool { return true })
+	assert.Contains(t, copied["output_message"], "the answer", "the object restores offloaded content")
+	assert.Contains(t, copied["input_history"], `"q"`)
+	assert.Equal(t, "error", copied["status"], "the row's status wins over the object's older one")
+}
+
+// TestHybridRoutes_RepeatedIDInBatchCopiesFirst checks that an id repeated in
+// one batch, which the store inserts once, is copied once: the entry the
+// store ignored does not replace the copy of the saved one.
+func TestHybridRoutes_RepeatedIDInBatchCopiesFirst(t *testing.T) {
+	hybrid, inner, _, stores := newTestHybridWithRoutes(t, nil, map[string]ObjectStorageRouteMatch{
+		"chat": {RequestTypes: []string{"chat.completion"}},
+	})
+	ctx := context.Background()
+	at := time.Now().UTC()
+
+	require.NoError(t, hybrid.BatchCreateIfNotExists(ctx, []*Log{
+		chatEntry("twice", at, "processing", "saved question"),
+		chatEntry("twice", at, "processing", "ignored question"),
+	}))
+	waitForOffload(t, inner, "twice")
+	hybrid.Close(ctx)
+
+	copied := routeCopy(t, stores["chat"], "chat", at, "twice", func(map[string]string) bool { return true })
+	assert.Contains(t, copied["input_history"], "saved question")
+	assert.NotContains(t, copied["input_history"], "ignored question", "the entry the store ignored is not copied")
+}
+
+// TestHybridRoutes_SerializedGuardrailUpdateIsMatched checks an update that
+// sets only the serialized guardrail_debug column: routes match the new value,
+// not the parsed one the saved row was read with.
+func TestHybridRoutes_SerializedGuardrailUpdateIsMatched(t *testing.T) {
+	hybrid, inner, _, stores := newTestHybridWithRoutes(t, nil, map[string]ObjectStorageRouteMatch{
+		"blocked": {GuardrailOutcomes: []string{GuardrailOutcomeBlocked}},
+	})
+	ctx := context.Background()
+	at := time.Now().UTC()
+
+	detected := chatEntry("escalated", at, "success", "q")
+	detected.GuardrailDebugParsed = &schemas.BifrostGuardrailMetadata{Detections: []schemas.BifrostGuardrailDetection{
+		{Phase: "output", RuleName: "toxicity", GuardrailProvider: "azure", Action: schemas.GuardrailDetectionActionDetect},
+	}}
+	require.NoError(t, hybrid.Create(ctx, detected))
+	waitForOffload(t, inner, "escalated")
+
+	blocked, err := sonic.MarshalString(&schemas.BifrostGuardrailMetadata{Interventions: []schemas.BifrostGuardrailIntervention{
+		{Phase: "output", RuleName: "toxicity", GuardrailProvider: "azure", Reason: "blocked on review"},
+	}})
+	require.NoError(t, err)
+	require.NoError(t, hybrid.BatchUpdate(ctx, []*Log{{ID: "escalated", Status: "error", GuardrailDebug: blocked}}))
+	hybrid.Close(ctx)
+
+	require.Equal(t, 1, stores["blocked"].Len(), "the block the update saved reaches the blocked route")
+	copied := routeCopy(t, stores["blocked"], "blocked", at, "escalated", func(map[string]string) bool { return true })
+	assert.Contains(t, copied["guardrail_debug"], "blocked on review")
+}
+
+// TestHybridRoutes_ExcludedFieldKeepsRowValue checks a field excluded from
+// offload: the row holds its current value, so an object written before the
+// exclusion does not put its older value in the copy.
+func TestHybridRoutes_ExcludedFieldKeepsRowValue(t *testing.T) {
+	hybrid, inner, _, stores := newTestHybridWithRoutes(t, nil, map[string]ObjectStorageRouteMatch{
+		"chat": {RequestTypes: []string{"chat.completion"}},
+	})
+	ctx := context.Background()
+	at := time.Now().UTC()
+
+	entry := chatEntry("retuned", at, "processing", "q")
+	entry.ParamsParsed = map[string]any{"temperature": 0.2}
+	require.NoError(t, hybrid.Create(ctx, entry))
+	waitForOffload(t, inner, "retuned")
+
+	// params becomes DB-resident; the stored object still holds 0.2.
+	hybrid.excludedPayloadFields = map[string]struct{}{"params": {}}
+	require.NoError(t, hybrid.BatchUpdate(ctx, []*Log{{
+		ID: "retuned", Status: "success",
+		ParamsParsed:        map[string]any{"temperature": 0.9},
+		OutputMessageParsed: &schemas.ChatMessage{Role: schemas.ChatMessageRoleAssistant, Content: &schemas.ChatMessageContent{ContentStr: new("the answer")}},
+	}}))
+	row, err := inner.FindByID(ctx, "retuned")
+	require.NoError(t, err)
+	require.Contains(t, row.Params, "0.9", "the row holds the current value")
+	hybrid.Close(ctx)
+
+	copied := routeCopy(t, stores["chat"], "chat", at, "retuned", func(map[string]string) bool { return true })
+	assert.Contains(t, copied["output_message"], "the answer")
+	assert.Contains(t, copied["params"], "0.9", "the row's value of an excluded field wins over the object's")
+	assert.NotContains(t, copied["params"], "0.2")
+}
+
+// TestHybridRoutes_UpdateCopyFollowsDatabaseColumnRules checks the two
+// columns a database update does not treat as "non-zero wins": content_hidden
+// is always written, and content_summary is kept unless a realtime correction
+// replaces it. The route copy of an updated log must say what the row says.
+func TestHybridRoutes_UpdateCopyFollowsDatabaseColumnRules(t *testing.T) {
+	ctx := context.Background()
+	at := time.Now().UTC()
+	answer := func(text string) *schemas.ChatMessage {
+		return &schemas.ChatMessage{Role: schemas.ChatMessageRoleAssistant, Content: &schemas.ChatMessageContent{ContentStr: new(text)}}
+	}
+	setup := func(t *testing.T, requestType string) (*HybridLogStore, LogStore, *objectstore.InMemoryObjectStore) {
+		hybrid, inner, _, stores := newTestHybridWithRoutes(t, nil, map[string]ObjectStorageRouteMatch{
+			"all": {RequestTypes: []string{requestType}},
+		})
+		return hybrid, inner, stores["all"]
+	}
+
+	t.Run("a hidden log made visible is copied as visible", func(t *testing.T) {
+		hybrid, inner, route := setup(t, "chat.completion")
+		saved := chatEntry("was-hidden", at, "processing", "hidden question")
+		saved.ContentHidden = true
+		require.NoError(t, hybrid.Create(ctx, saved))
+		waitForOffload(t, inner, "was-hidden")
+
+		require.NoError(t, hybrid.BatchUpdate(ctx, []*Log{{ID: "was-hidden", Status: "success", OutputMessageParsed: answer("the answer")}}))
+		row, err := inner.FindByID(ctx, "was-hidden")
+		require.NoError(t, err)
+		require.False(t, row.ContentHidden, "the update cleared the hidden flag in the database")
+		hybrid.Close(ctx)
+
+		copied := routeCopy(t, route, "all", at, "was-hidden", func(map[string]string) bool { return true })
+		assert.Equal(t, "success", copied["status"])
+		assert.Equal(t, "false", copied["content_hidden"], "the copy states the visibility the database holds")
+	})
+	t.Run("a log updated while hidden stays hidden in the copy", func(t *testing.T) {
+		hybrid, inner, route := setup(t, "chat.completion")
+		saved := chatEntry("stays-hidden", at, "processing", "hidden question")
+		saved.ContentHidden = true
+		require.NoError(t, hybrid.Create(ctx, saved))
+		waitForOffload(t, inner, "stays-hidden")
+
+		require.NoError(t, hybrid.BatchUpdate(ctx, []*Log{{ID: "stays-hidden", Status: "success", ContentHidden: true, OutputMessageParsed: answer("the answer")}}))
+		hybrid.Close(ctx)
+
+		copied := routeCopy(t, route, "all", at, "stays-hidden", func(map[string]string) bool { return true })
+		assert.Equal(t, "success", copied["status"])
+		assert.Equal(t, "true", copied["content_hidden"])
+	})
+	t.Run("an output-only update keeps the saved summary", func(t *testing.T) {
+		hybrid, inner, route := setup(t, "chat.completion")
+		require.NoError(t, hybrid.Create(ctx, chatEntry("summarised", at, "processing", "the question")))
+		waitForOffload(t, inner, "summarised")
+
+		require.NoError(t, hybrid.BatchUpdate(ctx, []*Log{{ID: "summarised", Status: "success", OutputMessageParsed: answer("the answer")}}))
+		row, err := inner.FindByID(ctx, "summarised")
+		require.NoError(t, err)
+		require.Contains(t, row.ContentSummary, "the question", "the database keeps the input summary")
+		hybrid.Close(ctx)
+
+		copied := routeCopy(t, route, "all", at, "summarised", func(map[string]string) bool { return true })
+		assert.Contains(t, copied["output_message"], "the answer")
+		assert.Equal(t, row.ContentSummary, copied["content_summary"], "the copy's summary is the row's")
+	})
+	t.Run("a realtime correction's summary reaches the copy", func(t *testing.T) {
+		hybrid, inner, route := setup(t, "realtime.turn")
+		spoken := func(text string) schemas.ChatMessage {
+			return schemas.ChatMessage{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new(text)}}
+		}
+		require.NoError(t, hybrid.Create(ctx, &Log{
+			ID: "audio", Timestamp: at, Object: "realtime.turn", Provider: "openai", Model: "gpt-realtime", Status: "success",
+			InputHistoryParsed: []schemas.ChatMessage{spoken("missing")}, OutputMessageParsed: answer("the answer"),
+		}))
+		waitForOffload(t, inner, "audio")
+
+		require.NoError(t, hybrid.BatchUpdate(ctx, []*Log{{
+			ID: "audio", InputHistoryParsed: []schemas.ChatMessage{spoken("corrected words")},
+			RealtimeInputCorrection: &RealtimeInputCorrection{Index: 0, ItemID: "item", Transcript: "corrected words", Summary: "corrected words"},
+		}}))
+		hybrid.Close(ctx)
+
+		copied := routeCopy(t, route, "all", at, "audio", func(map[string]string) bool { return true })
+		assert.Contains(t, copied["input_history"], "corrected words")
+		assert.Contains(t, copied["content_summary"], "corrected words", "the corrected summary is in the copy")
+		assert.NotContains(t, copied["content_summary"], "missing")
+	})
+}
+
+// TestHybridRoutes_RouteRowCountsTowardUploadBudget checks that the row an
+// upload keeps for its routes is charged to the in-flight byte budget while
+// the upload is queued, and released with it.
+func TestHybridRoutes_RouteRowCountsTowardUploadBudget(t *testing.T) {
+	ctx := context.Background()
+	inner, err := newSqliteLogStore(ctx, &SQLiteConfig{Path: filepath.Join(t.TempDir(), "hybrid.db")}, hybridTestLogger{})
+	require.NoError(t, err)
+	primary := &putHookObjectStore{InMemoryObjectStore: objectstore.NewInMemoryObjectStore()}
+	// input_history stays in the DB row, so the route row carries it and the payload does not.
+	hybrid := newHybridLogStore(inner, primary, "test", hybridTestLogger{}, []string{"input_history"}, nil)
+	routeStore := objectstore.NewInMemoryObjectStore()
+	hybrid.mirror = newObjectMirror([]*mirrorRoute{
+		testMirrorRoute("chat", ObjectStorageRouteMatch{RequestTypes: []string{"chat.completion"}}, routeStore, ""),
+	}, hybridTestLogger{})
+	// The test closes the store itself to check the charge is released; Close is not idempotent.
+	t.Cleanup(func() {
+		if !hybrid.closed.Load() {
+			_ = hybrid.Close(context.Background())
+		}
+	})
+	var inFlight atomic.Int64
+	// submitUpload queues the work before it adds the charge, so the worker is
+	// held until Create has returned.
+	charged := make(chan struct{})
+	primary.beforePut = func() {
+		<-charged
+		inFlight.Store(hybrid.pendingBytes.Load())
+	}
+
+	at := time.Now().UTC()
+	input := strings.Repeat("x", 64<<10)
+	entry := chatEntry("large", at, "success", input)
+	entry.OutputMessageParsed = &schemas.ChatMessage{Role: schemas.ChatMessageRoleAssistant, Content: &schemas.ChatMessageContent{ContentStr: new("ok")}}
+	err = hybrid.Create(ctx, entry)
+	close(charged) // before the assert, so a failed Create cannot leave the worker blocked
+	require.NoError(t, err)
+	waitForOffload(t, inner, "large")
+	require.NoError(t, hybrid.Close(ctx))
+
+	assert.GreaterOrEqual(t, inFlight.Load(), int64(len(input)), "the queued upload is charged for the row it keeps for routes")
+	assert.Zero(t, hybrid.pendingBytes.Load(), "the charge is released when the upload is processed")
+	assert.Equal(t, 1, routeStore.Len())
+}
+
+// TestNewLogStoreRejectsRouteOverPrimaryStore checks that a route writing to
+// the primary store's own bucket and prefix fails startup: both would use the
+// same object keys, and a route copy could replace a newer primary object.
+func TestNewLogStoreRejectsRouteOverPrimaryStore(t *testing.T) {
+	s3 := func(bucket, prefix string) *objectstore.Config {
+		return &objectstore.Config{Type: objectstore.StoreTypeS3, Bucket: *schemas.NewSecretVar(bucket), Prefix: prefix}
+	}
+	route := func(cfg *objectstore.Config) []ObjectStorageRoute {
+		return []ObjectStorageRoute{{Name: "blocked", Match: ObjectStorageRouteMatch{GuardrailOutcomes: []string{GuardrailOutcomeBlocked}}, ObjectStorage: cfg}}
+	}
+	endpoint := func(cfg *objectstore.Config, url string) *objectstore.Config {
+		cfg.Endpoint = schemas.NewSecretVar(url)
+		return cfg
+	}
+	azure := func(container string) *objectstore.Config {
+		return &objectstore.Config{Type: objectstore.StoreTypeAzure, Bucket: *schemas.NewSecretVar(container)}
+	}
+	gcs := func(bucket string) *objectstore.Config {
+		return &objectstore.Config{Type: objectstore.StoreTypeGCS, Bucket: *schemas.NewSecretVar(bucket)}
+	}
+	// account builds an Azure config authenticated by a connection string, which is what names the account.
+	account := func(cfg *objectstore.Config, name, key string) *objectstore.Config {
+		cfg.ConnectionString = schemas.NewSecretVar("DefaultEndpointsProtocol=https;AccountName=" + name + ";AccountKey=" + base64.StdEncoding.EncodeToString([]byte(key)) + ";EndpointSuffix=core.windows.net")
+		return cfg
+	}
+
+	t.Run("fails startup before any store is opened", func(t *testing.T) {
+		cfg := &Config{
+			Enabled:             true,
+			Type:                LogStoreTypeSQLite,
+			Config:              &SQLiteConfig{Path: filepath.Join(t.TempDir(), "logs.db")},
+			ObjectStorage:       s3("logs", ""),
+			ObjectStorageRoutes: route(s3("logs", "")),
+		}
+		_, err := NewLogStore(context.Background(), cfg, hybridTestLogger{})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), `object storage route "blocked"`)
+		assert.Contains(t, err.Error(), "same bucket and prefix as object_storage")
+	})
+
+	t.Run("a route over a peer's store fails startup", func(t *testing.T) {
+		withID := func(cfg *objectstore.Config, id string) *objectstore.Config {
+			cfg.ID = id
+			return cfg
+		}
+		peers := []*objectstore.Config{nil, withID(s3("logs-b", "node-b"), "b")}
+		cfg := &Config{
+			Enabled:             true,
+			Type:                LogStoreTypeSQLite,
+			Config:              &SQLiteConfig{Path: filepath.Join(t.TempDir(), "logs.db")},
+			ObjectStorage:       withID(s3("logs-a", ""), "a"),
+			ObjectStoragePeers:  peers[1:],
+			ObjectStorageRoutes: route(s3("logs-b", "node-b")),
+		}
+		_, err := NewLogStore(context.Background(), cfg, hybridTestLogger{})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), `object storage route "blocked"`)
+		assert.Contains(t, err.Error(), `same bucket and prefix as object_storage_peers store "b"`)
+
+		// A missing peer entry is reported by peer validation, not here.
+		require.Error(t, validateRouteDestinations(s3("logs-a", ""), peers, route(s3("logs-b", "node-b"))))
+		assert.NoError(t, validateRouteDestinations(s3("logs-a", ""), peers, route(s3("logs-b", "copies"))), "a route with its own prefix in a peer's bucket is allowed")
+		assert.NoError(t, validateRouteDestinations(s3("logs-a", ""), peers, route(s3("logs-c", "node-b"))))
+	})
+
+	cases := []struct {
+		name     string
+		primary  *objectstore.Config
+		route    *objectstore.Config
+		overlaps bool
+	}{
+		{"same bucket, both on the default prefix", s3("logs", ""), s3("logs", ""), true},
+		{"default prefix spelled out", s3("logs", ""), s3("logs", "bifrost"), true},
+		{"prefix with other slashes, so other keys", s3("logs", "audit"), s3("logs", "/audit/"), false},
+		{"prefix with a trailing slash, so other keys", s3("logs", "audit"), s3("logs", "audit/"), false},
+		{"s3, padded bucket name is another bucket", s3("logs", ""), s3(" logs ", ""), false},
+		{"gcs, same bucket", gcs("logs"), gcs("logs"), true},
+		{"gcs, an endpoint the store never reads", gcs("logs"), endpoint(gcs("logs"), "https://storage.googleapis.com"), true},
+		{"gcs, two endpoints the store never reads", endpoint(gcs("logs"), "https://a.example"), endpoint(gcs("logs"), "https://b.example"), true},
+		{"gcs, other bucket", gcs("logs"), endpoint(gcs("audit"), "https://storage.googleapis.com"), false},
+		{"other format, same keys but for the extension", s3("logs", ""), &objectstore.Config{Type: objectstore.StoreTypeS3, Bucket: *schemas.NewSecretVar("logs"), Format: objectstore.FormatParquet}, true},
+		{"same bucket, own prefix", s3("logs", ""), s3("logs", "blocked"), false},
+		{"other bucket", s3("logs", ""), s3("audit", ""), false},
+		{"other store type", s3("logs", ""), &objectstore.Config{Type: objectstore.StoreTypeGCS, Bucket: *schemas.NewSecretVar("logs")}, false},
+		{"same bucket name on another endpoint", endpoint(s3("logs", ""), "https://a.example"), endpoint(s3("logs", ""), "https://b.example"), false},
+		{"same endpoint in another spelling", endpoint(s3("logs", ""), "https://minio.example"), endpoint(s3("logs", ""), "HTTPS://MinIO.example:443/"), true},
+		{"same host on another port", endpoint(s3("logs", ""), "https://minio.example"), endpoint(s3("logs", ""), "https://minio.example:9000"), false},
+		{"azure, same container name in another account", account(azure("logs"), "primaryacct", "one"), account(azure("logs"), "auditacct", "two"), false},
+		{"azure, same account with another key", account(azure("logs"), "primaryacct", "one"), account(azure("logs"), "primaryacct", "two"), true},
+		{"azure, same account named by connection string and by endpoint", account(azure("logs"), "primaryacct", "one"), endpoint(azure("logs"), "https://primaryacct.blob.core.windows.net"), true},
+		{"azure, another account named by endpoint", account(azure("logs"), "primaryacct", "one"), endpoint(azure("logs"), "https://auditacct.blob.core.windows.net"), false},
+		{"s3, default endpoint omitted and spelled out", s3("logs", ""), endpoint(s3("logs", ""), "https://s3.amazonaws.com"), true},
+		{"s3, default endpoint omitted and spelled out with a region", s3("logs", ""), endpoint(s3("logs", ""), "https://s3.us-east-1.amazonaws.com"), true},
+		{"s3, two AWS regional endpoints, one bucket namespace", endpoint(s3("logs", ""), "https://s3.us-east-1.amazonaws.com"), endpoint(s3("logs", ""), "https://s3.dualstack.eu-west-1.amazonaws.com"), true},
+		{"s3, AWS and a custom endpoint", s3("logs", ""), endpoint(s3("logs", ""), "https://minio.example"), false},
+		{"s3, a custom host that only contains the AWS name", s3("logs", ""), endpoint(s3("logs", ""), "https://s3.amazonaws.com.minio.example"), false},
+		{"s3, an S3-compatible service on an EC2 hostname", s3("logs", ""), endpoint(s3("logs", ""), "https://ec2-203-0-113-25.compute-1.amazonaws.com:9000"), false},
+		{"s3, another AWS service's hostname", s3("logs", ""), endpoint(s3("logs", ""), "https://logs.us-east-1.amazonaws.com"), false},
+		{"s3, AWS FIPS endpoint", s3("logs", ""), endpoint(s3("logs", ""), "https://s3-fips.us-gov-west-1.amazonaws.com"), true},
+		{"s3, AWS VPC endpoint", s3("logs", ""), endpoint(s3("logs", ""), "https://bucket.vpce-0a1b2c3d-4e5f.s3.us-east-1.vpce.amazonaws.com"), true},
+		{"s3, AWS China endpoint", s3("logs", ""), endpoint(s3("logs", ""), "https://s3.cn-north-1.amazonaws.com.cn"), true},
+		{"azure, same container with a padded name", account(azure("logs"), "primaryacct", "one"), account(azure(" logs "), "primaryacct", "one"), true},
+		{"azure, another container with a padded name", account(azure("logs"), "primaryacct", "one"), account(azure(" audit "), "primaryacct", "one"), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateRouteDestinations(tc.primary, nil, route(tc.route))
+			if tc.overlaps {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
+// TestHybridRoutes_ExistingLookupCoversLargeBatches checks that the lookup of
+// already saved logs is not cut off at the store's query limit: a saved log it
+// missed would be copied again from the ignored insert.
+func TestHybridRoutes_ExistingLookupCoversLargeBatches(t *testing.T) {
+	hybrid, inner, _, _ := newTestHybridWithRoutes(t, nil, map[string]ObjectStorageRouteMatch{
+		"chat": {RequestTypes: []string{"chat.completion"}},
+	})
+	ctx := context.Background()
+	at := time.Now().UTC()
+
+	entries := make([]*Log, defaultMaxQueryLimit+25)
+	for i := range entries {
+		entries[i] = &Log{ID: fmt.Sprintf("bulk-%05d", i), Timestamp: at, CreatedAt: at, Object: "chat.completion", Provider: "openai", Model: "gpt-4o", Status: "success"}
+	}
+	for start := 0; start < len(entries); start += 500 {
+		require.NoError(t, inner.BatchCreateIfNotExists(ctx, entries[start:min(start+500, len(entries))]))
+	}
+
+	existing := hybrid.existingRouteMatches(ctx, entries)
+	assert.Len(t, existing, len(entries), "every saved log is found, past the query limit")
+}
+
+// TestHybridRoutes_HiddenContentIsMirrored checks a content-hidden row: it
+// matches on guardrail metadata that only the object holds, is copied with
+// its content, and its DB row stays content-free.
+func TestHybridRoutes_HiddenContentIsMirrored(t *testing.T) {
+	hybrid, inner, _, stores := newTestHybridWithRoutes(t, nil, map[string]ObjectStorageRouteMatch{
+		"flagged": {GuardrailOutcomes: []string{GuardrailOutcomeBlocked}, GuardrailPhases: []string{"input"}},
+	})
+	ctx := context.Background()
+	at := time.Now().UTC()
+
+	entry := inputBlock(chatEntry("hidden", at, "error", "sensitive question"))
+	entry.ContentHidden = true
+	require.NoError(t, hybrid.Create(ctx, entry))
+	waitForOffload(t, inner, "hidden")
+
+	copied := routeCopy(t, stores["flagged"], "flagged", at, "hidden", func(map[string]string) bool { return true })
+	assert.Contains(t, copied["input_history"], "sensitive question")
+	assert.Contains(t, copied["guardrail_debug"], "bedrock")
+
+	row, err := inner.FindByID(ctx, "hidden")
+	require.NoError(t, err)
+	assert.Empty(t, row.InputHistory)
+	assert.Empty(t, row.GuardrailDebug)
+}
+
+// TestHybridRoutes_LogMatchingSeveralRoutes checks that every matching route
+// receives its own copy.
+func TestHybridRoutes_LogMatchingSeveralRoutes(t *testing.T) {
+	hybrid, inner, _, stores := newTestHybridWithRoutes(t, nil, map[string]ObjectStorageRouteMatch{
+		"flagged":     {GuardrailOutcomes: []string{GuardrailOutcomeBlocked}},
+		"bad-request": {StatusCodes: []int{400}},
+		"rate-limit":  {StatusCodes: []int{429}},
+	})
+	ctx := context.Background()
+	at := time.Now().UTC()
+
+	require.NoError(t, hybrid.Create(ctx, inputBlock(chatEntry("multi", at, "error", "q"))))
+	waitForOffload(t, inner, "multi")
+	routeCopy(t, stores["flagged"], "flagged", at, "multi", func(map[string]string) bool { return true })
+	routeCopy(t, stores["bad-request"], "bad-request", at, "multi", func(map[string]string) bool { return true })
+	hybrid.Close(ctx)
+	assert.Zero(t, stores["rate-limit"].Len())
+}
+
+// TestNewLogStoreRoutesRequireObjectStorage checks that routes without a
+// primary object store are rejected rather than silently ignored.
+func TestNewLogStoreRoutesRequireObjectStorage(t *testing.T) {
+	cfg := &Config{
+		Enabled: true,
+		Type:    LogStoreTypeSQLite,
+		Config:  &SQLiteConfig{Path: filepath.Join(t.TempDir(), "logs.db")},
+		ObjectStorageRoutes: []ObjectStorageRoute{{
+			Name:          "flagged",
+			Match:         ObjectStorageRouteMatch{GuardrailOutcomes: []string{GuardrailOutcomeBlocked}},
+			ObjectStorage: &objectstore.Config{Type: objectstore.StoreTypeS3, Bucket: *schemas.NewSecretVar("b")},
+		}},
+	}
+	_, err := NewLogStore(context.Background(), cfg, hybridTestLogger{})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "require object_storage")
 }

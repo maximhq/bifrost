@@ -2,8 +2,12 @@ package logstore
 
 import (
 	"context"
+	"fmt"
 	"hash/fnv"
+	"net"
+	"net/url"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -311,4 +315,156 @@ func (m *objectMirror) close(ctx context.Context) {
 			m.logger.Warn("objectstore mirror: error closing store for route %s: %v", route.name, err)
 		}
 	}
+}
+
+// openMirrorRoutes opens and pings each route's store. A route whose bucket
+// cannot be reached fails startup, as the primary object store does, and
+// closes the stores already opened.
+func openMirrorRoutes(ctx context.Context, routes []ObjectStorageRoute, logger schemas.Logger) ([]*mirrorRoute, error) {
+	opened := make([]*mirrorRoute, 0, len(routes))
+	closeOpened := func() {
+		for _, route := range opened {
+			_ = route.store.Close()
+		}
+	}
+	for _, cfg := range routes {
+		store, err := objectstore.NewObjectStore(ctx, cfg.ObjectStorage, logger)
+		if err != nil {
+			closeOpened()
+			return nil, fmt.Errorf("object storage route %q: %w", cfg.Name, err)
+		}
+		if err := store.Ping(ctx); err != nil {
+			_ = store.Close()
+			closeOpened()
+			return nil, fmt.Errorf("object storage route %q: ping: %w", cfg.Name, err)
+		}
+		opened = append(opened, newMirrorRoute(cfg.Name, cfg.Match, store, cfg.ObjectStorage))
+	}
+	return opened, nil
+}
+
+// validateRouteDestinations rejects a route that writes where the primary
+// object store or a peer's does: same store type, bucket, service and key
+// prefix. Both would use the same object keys on separate queues, so a route
+// copy could replace a newer primary object, this node's or, for a row whose
+// object is still in a peer's store, that node's. The object format is not
+// compared: reads fall back to the other format's key, so the two would still
+// collide.
+func validateRouteDestinations(primary *objectstore.Config, peers []*objectstore.Config, routes []ObjectStorageRoute) error {
+	if primary == nil {
+		return nil
+	}
+	for _, route := range routes {
+		if route.ObjectStorage == nil {
+			continue
+		}
+		if sameDestination(route.ObjectStorage, primary) {
+			return fmt.Errorf("object storage route %q uses the same bucket and prefix as object_storage; give the route its own prefix or bucket", route.Name)
+		}
+		for _, peer := range peers {
+			// A missing peer is reported by ValidateObjectStoragePeers.
+			if peer != nil && sameDestination(route.ObjectStorage, peer) {
+				return fmt.Errorf("object storage route %q uses the same bucket and prefix as object_storage_peers store %q; give the route its own prefix or bucket", route.Name, peer.ID)
+			}
+		}
+	}
+	return nil
+}
+
+// sameDestination reports whether two stores write the same object keys. Each
+// field is compared the way the store that writes with it uses it, no more
+// loosely: a looser match would reject two destinations that never collide.
+// The prefix goes into the key as written, slashes included.
+func sameDestination(a, b *objectstore.Config) bool {
+	return a.Type == b.Type &&
+		storeBucket(a) == storeBucket(b) &&
+		storeService(a) == storeService(b) &&
+		a.GetPrefix() == b.GetPrefix()
+}
+
+// storeBucket returns the bucket name a store uses. Only Azure trims it.
+func storeBucket(cfg *objectstore.Config) string {
+	if cfg.Type == objectstore.StoreTypeAzure {
+		return strings.TrimSpace(cfg.Bucket.GetValue())
+	}
+	return cfg.Bucket.GetValue()
+}
+
+// storeService identifies the service a store's bucket lives in, so two
+// spellings of one service compare equal. For Azure that is the storage
+// account: a container name is unique only inside one account, and a
+// connection string names the account without an endpoint.
+func storeService(cfg *objectstore.Config) string {
+	if cfg.Type == objectstore.StoreTypeAzure && cfg.ConnectionString != nil {
+		connectionString := cfg.ConnectionString.GetValue()
+		serviceURL, err := objectstore.AzureServiceURL(connectionString)
+		if err != nil {
+			// Startup rejects this string later; until then it only equals itself.
+			return "connection_string:" + connectionString
+		}
+		return normalizeEndpoint(serviceURL)
+	}
+	if cfg.Type == objectstore.StoreTypeGCS {
+		// The GCS store never reads endpoint: every GCS bucket is in the one service.
+		return ""
+	}
+	endpoint := cfg.Endpoint.GetValue()
+	if cfg.Type == objectstore.StoreTypeS3 && isAWSS3Endpoint(endpoint) {
+		// AWS bucket names are unique across its regions and endpoint kinds, so
+		// every AWS S3 endpoint, like no endpoint at all, is the one service.
+		return ""
+	}
+	return normalizeEndpoint(endpoint)
+}
+
+// isAWSS3Endpoint reports whether an endpoint URL names Amazon S3 itself: a
+// regional, dual-stack, FIPS, accelerate or VPC endpoint. A bucket name on two
+// of them is the same bucket. Every such host is under amazonaws.com and has
+// a label that is "s3" or starts with "s3-"; other AWS hosts, such as an EC2
+// instance's public name running an S3-compatible service, are custom
+// endpoints. The China and GovCloud partitions have their own bucket
+// namespaces and are not told apart: a route that shares a bucket name and
+// prefix with the primary across partitions is rejected too, and is fixed
+// with its own prefix.
+func isAWSS3Endpoint(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	host, aws := strings.CutSuffix(strings.TrimSuffix(host, ".cn"), ".amazonaws.com")
+	if !aws {
+		return false
+	}
+	for label := range strings.SplitSeq(host, ".") {
+		if label == "s3" || strings.HasPrefix(label, "s3-") {
+			return true
+		}
+	}
+	return false
+}
+
+// normalizeEndpoint writes an endpoint URL one way: scheme and host in lower
+// case, without the scheme's default port, a trailing slash, or a query (an
+// Azure SAS token rides there). A value that is not an absolute URL is
+// compared as written.
+func normalizeEndpoint(raw string) string {
+	raw = strings.TrimSpace(raw)
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return strings.TrimRight(raw, "/")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+	if (scheme == "https" && port == "443") || (scheme == "http" && port == "80") {
+		port = ""
+	}
+	switch {
+	case port != "":
+		host = net.JoinHostPort(host, port)
+	case strings.Contains(host, ":"):
+		host = "[" + host + "]" // an IPv6 literal keeps its brackets
+	}
+	return scheme + "://" + host + strings.TrimRight(u.Path, "/")
 }
