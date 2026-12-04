@@ -163,6 +163,58 @@ The [API reference](/api-reference/agent-gateway/register-agent) documents regis
 `PUT /api/agents/{name}` replaces the registration. Include the settings and collections you intend to keep. Omitting authentication or virtual-key IDs can remove them. The registration name stays fixed; use a new registration if you need a different route name.
 </Accordion>
 
+## Link the agent's identity-provider client
+
+When your agent calls other agents through Bifrost on a user's behalf with that user's identity-provider token, **Agent Logs** record the client the token was issued to as the [calling agent](./authentication#record-the-calling-agent). Set the registration's **identity-provider client ID** to the client ID your agent uses at your identity provider, and those rows also name this agent.
+
+<Note>
+The identity-provider client ID is a **Bifrost Enterprise** setting. Other builds refuse a non-empty value with `400 idp_client_id is not supported`, and skip a config.json declaration that sets one with a warning.
+</Note>
+
+- Enter the client ID exactly as your identity provider issues it, such as an Okta client ID or a Microsoft Entra application ID. Surrounding spaces are trimmed; the value must be at most 255 characters with no spaces or control characters.
+- A client ID can be linked to one agent only. Linking a client ID another agent already holds is refused with `409 client ID "<id>" is already linked to agent "<name>"`.
+- Client IDs are not secrets. They are returned as stored in API responses and shown in logs.
+- Linking only names the agent in logs. It grants no access and does not require the agent to be enabled.
+
+<Tabs group="config-method">
+<Tab title="Web UI">
+In **Agents → Agent Catalog**, add or edit an agent and enter the client ID in **Identity-provider client ID**. The field appears on Bifrost Enterprise with an identity provider configured, and on any agent that already has a client ID linked, so it can be cleared. Leave it empty to link none, then save.
+</Tab>
+<Tab title="API">
+Send `idp_client_id` on `POST /api/agents` or `PUT /api/agents/{name}`. A `PUT` that omits `idp_client_id` keeps the stored value, as it does for the caller header lists; send `""` to clear it.
+
+```bash
+curl -X POST http://localhost:8080/api/agents \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "library-research",
+    "agent_card_url": "https://research.example.com/.well-known/agent-card.json",
+    "enabled": true,
+    "virtual_key_ids": ["YOUR_VIRTUAL_KEY_ID"],
+    "idp_client_id": "0oa1b2c3d4e5f6g7h8i9"
+  }'
+```
+</Tab>
+<Tab title="config.json">
+Set `idp_client_id` on the `agents` entry:
+
+```json
+{
+  "agents": [
+    {
+      "name": "library-research",
+      "agent_card_url": "https://research.example.com/.well-known/agent-card.json",
+      "enabled": true,
+      "idp_client_id": "0oa1b2c3d4e5f6g7h8i9"
+    }
+  ]
+}
+```
+
+On Helm, set `idp_client_id` on the entry in `bifrost.agents`. A configuration that moves a client ID from one agent to another is applied in a single load, whatever the order of the entries.
+</Tab>
+</Tabs>
+
 ## Make your first request
 
 Use a virtual key granted access to this registration:

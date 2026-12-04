@@ -9,7 +9,7 @@ Start with the conversation, then narrow down to the task and operation that nee
 ## Find the request
 
 1. Choose a time window that includes the request.
-2. Filter by agent, status, task state, or caller. Enterprise deployments also expose the available user, project, team, customer, and business-unit filters according to your access.
+2. Filter by agent, status, task state, caller, or [calling agent](#see-who-called). Enterprise deployments also expose the available user, project, team, customer, and business-unit filters according to your access.
 3. Open an operation to inspect its details, or use session grouping to follow the conversation.
 
 Search matches log metadata such as agent, operation, IDs, and errors. It does not search the contents of every message or artifact.
@@ -109,6 +109,19 @@ We opened our research agent's `SendMessage` operation. The summary shows its st
 An ID may be absent because the operation never had it. A card fetch has no task; an authentication failure may happen before the agent creates a context.
 
 A request refused for its credentials is recorded as an error row with the status the caller received and a refusal reason, but with no caller identity or payload. See [When authentication fails](./authentication#when-authentication-fails).
+
+### See who called
+
+On Bifrost Enterprise, an operation whose caller authenticated with an identity-provider token shows two actors: the **User**, and the **Calling agent** that made the call on the user's behalf. See [Record the calling agent](./authentication#record-the-calling-agent) for when Bifrost records it.
+
+| Field | Shows |
+| --- | --- |
+| **Calling agent** | The registered agent linked to the client, or **Not linked to a registered agent** when none was linked at the time. |
+| **Calling agent client ID** | The identity-provider client the caller's token was issued to. Click it to filter by it. |
+
+Both rows are absent when no calling agent was recorded, for example for a virtual-key caller. Rows keep the agent name they were written with, so relinking or deleting a registration changes only later rows.
+
+To find every call an agent made, open the **Calling agent** filter. It lists each client once, named by the agent recorded on its rows, or by its client ID when none was, and its search matches either. Through the API, pass `calling_agent_client_id` (repeated or comma-separated) to `GET /api/agents/history` and its `stats`, `histogram` and `top-agents` views, and read the available values from the `calling_agents` dimension of `GET /api/agents/history/filterdata`.
 
 Agent operation timing measures the agent-facing work. Tokens and model cost belong to the correlated LLM logs; they are not separate token charges on the A2A operation itself.
 

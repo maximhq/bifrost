@@ -475,6 +475,32 @@ The setting applies only when the bearer token is an identity-provider JWT and a
 
 You cannot choose `error` while any MCP client uses `token_exchange` authentication or any agent's `runtime_auth` uses `token_exchange`, because token exchange relies on requests that carry both credentials. Bifrost rejects the change until those clients and agents are removed or switched to another authentication type, and it refuses a new token-exchange MCP client or agent while the behavior is `error`.
 
+### Calling agent claims (Generic OIDC)
+
+When an agent calls the [Agent Gateway](/features/agent-gateway/authentication#record-the-calling-agent) with a user's identity-provider token, Agent Logs record the client the token was issued to as the calling agent. Okta, Microsoft Entra ID, Keycloak, Google Workspace, Auth0 and ZITADEL have built-in rules. For a Generic OIDC provider, name the claims that hold the client in **Calling Agent Claims** on the provider's configuration step in the dashboard, or in `callingAgentClaims` in `config.json`:
+
+```json
+{
+  "scim_config": {
+    "enabled": true,
+    "provider": "generic",
+    "config": {
+      "issuerUrl": "https://idp.company.com",
+      "clientId": "bifrost",
+      "audience": "https://bifrost.company.com",
+      "callingAgentClaims": ["client_id", "azp"]
+    }
+  }
+}
+```
+
+- Bifrost reads the claims in order after validating the token, and the first non-empty string is the calling agent. A dot path reads a nested claim, such as `act.sub`.
+- Common choices: `client_id` (RFC 9068 access tokens), `azp` (OpenID Connect authorized party), `cid`, and `act.sub` (RFC 8693 token exchange, when your provider puts a client ID there).
+- Nothing is recorded unless `audience`, or an additional allowed audience, is set, so that only tokens issued for Bifrost are accepted. A value equal to `clientId`, Bifrost's own sign-in client, is never recorded.
+- Empty or omitted (the default) records no calling agent.
+
+Saving the provider refuses a list of more than 5 claims, a claim longer than 128 characters, one with whitespace or an empty dot segment (`act..sub`), and any claim whose first segment is an OpenID Connect standard user claim, such as `sub`, `email`, `name` or `preferred_username` (`callingAgentClaims[0]: "sub" names the user, not a client`): a userinfo response can overwrite those, and they describe the user, not a client. Choose a claim your userinfo endpoint does not return: a custom claim that userinfo also returns is read from the userinfo response. `azp`, `cid`, `appid` and `client_id` are always read from the token.
+
 ## Inbound SCIM 2.0 provisioning
 
 Bifrost exposes a SCIM 2.0 endpoint that identity providers can use to push user and group changes in real time, without waiting for the next 24-hour reconciliation cycle.
