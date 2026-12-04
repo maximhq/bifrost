@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
 	cstables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/framework/modelcatalog"
@@ -102,7 +103,8 @@ func (s *fakeAccountingStore) GetProviderJob(ctx context.Context, jobID string) 
 	}
 	job, ok := s.jobs[jobID]
 	if !ok {
-		return nil, errors.New("missing batch job")
+		// The config store answers a missing row with ErrNotFound.
+		return nil, fmt.Errorf("missing batch job: %w", configstore.ErrNotFound)
 	}
 	copied := *job
 	return &copied, nil

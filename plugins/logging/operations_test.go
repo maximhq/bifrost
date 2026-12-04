@@ -6922,19 +6922,22 @@ func TestRelayJobRowFollowsTheStatusCheckAcrossStartRouteEdits(t *testing.T) {
 	require.Contains(t, store.jobs, gen2, "a reused id after settlement opens the next generation of the same job")
 }
 
-// Past the last generation slot each start gets its own row, even when callers share an x-request-id.
-func TestRelayJobRowPastTheLastGenerationIsKeyedByItsCall(t *testing.T) {
+// An id reused more than 64 times still takes the next generation slot, and a retried start of it
+// (here sharing the caller's x-request-id) dedupes against that slot.
+func TestRelayJobRowPastSixtyFourGenerationsTakesTheNextSlot(t *testing.T) {
 	store := &endpointJobStore{jobs: map[string]*cstables.TableProviderJob{}}
 	plugin := policyTestPlugin(nil, nil, true)
 	plugin.batchStore = store
-	for gen := 1; gen <= jobaccounting.MaxRelayJobGenerations; gen++ {
+	for gen := 1; gen <= 64; gen++ {
 		id, scoped := jobaccounting.RelayJobRowID("textract", "", "j-1", gen)
 		store.jobs[id] = &cstables.TableProviderJob{ID: id, JobID: scoped, AccountingStatus: cstables.ProviderJobAccountingStatusAccounted}
 	}
 	reusing := &schemas.RelayJobHandle{ID: "j-1", Params: `{"job":{}}`, ReusedIDIsNewJob: true}
 	plugin.recordEndpointJob(&logstore.RelayLog{ID: "row-a", RequestID: "shared", RelayName: "textract"}, "", reusing, nil)
 	plugin.recordEndpointJob(&logstore.RelayLog{ID: "row-b", RequestID: "shared", RelayName: "textract"}, "", reusing, nil)
-	require.Len(t, store.jobs, jobaccounting.MaxRelayJobGenerations+2)
+	require.Len(t, store.jobs, 65)
+	gen65, _ := jobaccounting.RelayJobRowID("textract", "", "j-1", 65)
+	require.Contains(t, store.jobs, gen65)
 }
 
 func clientIPTestContext(requestID string) *schemas.BifrostContext {

@@ -917,7 +917,7 @@ test.describe("Relays", () => {
     await expect(access).toBeVisible({ timeout: 10000 });
     await expect(access).toContainText("Relay access");
     await expect(virtualKeysPage.page.getByTestId(`vk-details-relay-grant-${relayName}`)).toBeVisible();
-    await expect(virtualKeysPage.page.getByTestId(`vk-details-relay-grant-${relayName}`)).toHaveText(relayName);
+    await expect(virtualKeysPage.page.getByTestId(`vk-details-relay-grant-${relayName}`)).toHaveText(`${relayName} · All routes`);
     await expect(virtualKeysPage.page.getByTestId("vk-details-relay-none")).toHaveCount(0);
   });
 
@@ -973,8 +973,79 @@ test.describe("Relays", () => {
     await expect(virtualKeysPage.getVirtualKeyRow(vkName)).toBeVisible({ timeout: 10000 });
     await virtualKeysPage.getVirtualKeyRow(vkName).getByText(vkName, { exact: true }).click();
     await expect(virtualKeysPage.page.getByTestId(`vk-details-relay-grant-${relayName}`)).toBeVisible({ timeout: 10000 });
-    await expect(virtualKeysPage.page.getByTestId(`vk-details-relay-grant-${relayName}`)).toHaveText(relayName);
+    await expect(virtualKeysPage.page.getByTestId(`vk-details-relay-grant-${relayName}`)).toHaveText(`${relayName} · All routes`);
     await expect(virtualKeysPage.page.getByTestId("vk-details-relay-none")).toHaveCount(0);
+  });
+
+  test("virtual key edit sheet narrows a relay grant to one route, then back to all routes", async ({ virtualKeysPage, request }) => {
+    const stamp = Date.now();
+    const relayName = `e2e-pte-vk-route-${stamp}`;
+    created.push(relayName);
+    const relayRes = await request.post(API, {
+      data: {
+        name: relayName,
+        base_url: "https://api.example.com",
+        auth: { type: "bearer" },
+        credential: { value: { value: "sk-e2e" } },
+        routes: [
+          { method: "POST", path: "/search" },
+          { method: "POST", path: "/extract" },
+        ],
+      },
+    });
+    expect(relayRes.status(), await relayRes.text()).toBe(201);
+    const routes = (await getRelay(request, relayName)).routes as { id: string; path: string }[];
+    const searchId = routes.find((route) => route.path === "/search")?.id;
+    expect(searchId, JSON.stringify(routes)).toBeTruthy();
+
+    const vkName = `e2e-pte-vk-route-${stamp}`;
+    const vkRes = await request.post(VK_API, { data: { name: vkName, is_active: true, relay_configs: [{ relay_name: relayName, routes: ["*"] }] } });
+    expect(vkRes.ok(), await vkRes.text()).toBeTruthy();
+    const vkId = (await vkRes.json()).virtual_key.id as string;
+    createdVkIds.push(vkId);
+    const savedRoutes = async () => {
+      const saved = await request.get(`${VK_API}/${vkId}`);
+      expect(saved.status(), await saved.text()).toBe(200);
+      const configs = (await saved.json()).virtual_key.relay_configs as { relay_name: string; routes: string[] }[];
+      return configs.find((config) => config.relay_name === relayName)?.routes;
+    };
+
+    // Picking one route while "All routes" is on replaces it.
+    await virtualKeysPage.goto();
+    await virtualKeysPage.viewVirtualKey(vkName);
+    const picker = virtualKeysPage.page.getByTestId(`vk-relays-grant-${relayName}-routes`);
+    await expect(picker).toBeVisible({ timeout: 10000 });
+    const trigger = picker.getByRole("button", { name: /^Multi-select/ });
+    await trigger.click();
+    await virtualKeysPage.page.getByRole("option", { name: "POST /search, not selected" }).click();
+    await expect(virtualKeysPage.page.getByRole("option", { name: "All routes, not selected" })).toBeVisible();
+    // The modal picker hides its trigger while open, so Escape closes it (the sheet stays open).
+    await virtualKeysPage.page.keyboard.press("Escape");
+    await expect(virtualKeysPage.page.getByRole("listbox")).toBeHidden();
+    await virtualKeysPage.saveBtn.click();
+    await virtualKeysPage.waitForSuccessToast();
+    await expect(virtualKeysPage.sheet).toBeHidden({ timeout: 10000 });
+    expect(await savedRoutes()).toEqual([searchId]);
+
+    await virtualKeysPage.searchVirtualKeys(vkName);
+    await virtualKeysPage.getVirtualKeyRow(vkName).getByText(vkName, { exact: true }).click();
+    await expect(virtualKeysPage.page.getByTestId(`vk-details-relay-grant-${relayName}`)).toHaveText(`${relayName} · POST /search`, { timeout: 10000 });
+    await virtualKeysPage.page.keyboard.press("Escape");
+    await expect(virtualKeysPage.page.getByTestId("vk-details-relay-access")).toBeHidden();
+
+    // Picking "All routes" again replaces the chosen route.
+    await virtualKeysPage.viewVirtualKey(vkName);
+    await expect(picker).toBeVisible({ timeout: 10000 });
+    await trigger.click();
+    await virtualKeysPage.page.getByRole("option", { name: "All routes, not selected" }).click();
+    await expect(virtualKeysPage.page.getByRole("option", { name: "POST /search, not selected" })).toBeVisible();
+    // The modal picker hides its trigger while open, so Escape closes it (the sheet stays open).
+    await virtualKeysPage.page.keyboard.press("Escape");
+    await expect(virtualKeysPage.page.getByRole("listbox")).toBeHidden();
+    await virtualKeysPage.saveBtn.click();
+    await virtualKeysPage.waitForSuccessToast();
+    await expect(virtualKeysPage.sheet).toBeHidden({ timeout: 10000 });
+    expect(await savedRoutes()).toEqual(["*"]);
   });
 
   test("scrolls to the routes toolbar when a long description outgrows the pane", async ({ relaysPage: page, request }) => {

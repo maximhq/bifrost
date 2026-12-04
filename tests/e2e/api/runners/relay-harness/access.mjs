@@ -1,6 +1,6 @@
 // Relay harness cases: relay grants on virtual keys.
 // build-relay-harness.mjs generates the collection from these; an item's name gets the " - relays-e2e" suffix.
-import { folder, item, mint } from "../lib/relay-harness.mjs";
+import { folder, item, matrix, mint } from "../lib/relay-harness.mjs";
 
 export const accessGrants = folder("Access: relay grants on virtual keys",
   "Deny by default: a key needs a relay_grants entry for the relay. A refusal is 403 relay_blocked and never reaches the upstream. Credential injection and caller credential/x-bf-* header stripping are asserted from what the fixture echoes back.", [
@@ -475,4 +475,6 @@ export const accessGrants = folder("Access: relay grants on virtual keys",
       "});",
     ],
   }),
+  // Table rows (lib/relay-harness.mjs ROUTE_GRANT_CASES): a key granted some routes reaches only those.
+  ...matrix("rgrant"),
 ]);
