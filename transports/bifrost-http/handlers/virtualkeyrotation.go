@@ -91,12 +91,22 @@ func (r *VirtualKeyRotator) RotateVirtualKey(ctx context.Context, vkID string) (
 	}
 	preloadedVk, err := r.governanceManager.ReloadVirtualKey(ctx, vk.ID)
 	if err != nil {
-		// vk was read before the write: answer with what the rotation stored.
-		vk.Value, vk.IsActive = rotated.Value, rotated.IsActive
-		vk.RotatedAt, vk.PreviousValueExpiresAt = rotated.RotatedAt, rotated.PreviousValueExpiresAt
-		hydrateVKGovernanceFromStore(ctx, r.configStore, vk)
-		return vk, &lib.SavedNotAppliedError{Err: fmt.Errorf("virtual key rotated in database but failed to reload in-memory state: %w", err)}
+		stored := rotatedKeyWithRelations(rotated, vk)
+		hydrateVKGovernanceFromStore(ctx, r.configStore, stored)
+		return stored, &lib.SavedNotAppliedError{Err: fmt.Errorf("virtual key rotated in database but failed to reload in-memory state: %w", err)}
 	}
 	hydrateVKGovernanceFromStore(ctx, r.configStore, preloadedVk)
 	return preloadedVk, nil
+}
+
+// rotatedKeyWithRelations is the answer when memory could not be reloaded: the row as the
+// rotation stored it, so a column another request changed since the first read is not
+// answered from that read, with the relations and resolver-filled fields of the first
+// read, which the store's row does not carry.
+func rotatedKeyWithRelations(rotated, read *configstoreTables.TableVirtualKey) *configstoreTables.TableVirtualKey {
+	out := *rotated
+	out.ProviderConfigs, out.MCPConfigs, out.AgentGrants, out.RelayGrants = read.ProviderConfigs, read.MCPConfigs, read.AgentGrants, read.RelayGrants
+	out.Team, out.Customer, out.RateLimit, out.Budgets = read.Team, read.Customer, read.RateLimit, read.Budgets
+	out.IsAccessProfileManaged, out.AssignedUser, out.AssigneeResolved, out.BusinessUnit = read.IsAccessProfileManaged, read.AssignedUser, read.AssigneeResolved, read.BusinessUnit
+	return &out
 }
