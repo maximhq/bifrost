@@ -208,6 +208,10 @@ const TIME = fn("get_time", "Get the current local time for a city.", { city: { 
 const FORECAST = fn("get_forecast", "Get the current weather for a city.", { city: { type: "string" } });
 const FORCE_WEATHER = { type: "function", function: { name: "get_weather" } };
 // A chat tool in the shape the Responses API declares it.
+// A Responses text.format that asks for {"word": "..."}; name and strict are part of the cache key.
+const wordFormat = (name, strict = true) => ({
+  format: { type: "json_schema", name, strict, schema: { type: "object", properties: { word: { type: "string" } }, required: ["word"], additionalProperties: false } },
+});
 const responsesTool = (tool) => ({ type: "function", ...tool.function });
 
 // --------------------------------------------------------------------------- //
@@ -461,6 +465,7 @@ function folderD() {
     ["service_tier", { service_tier: "default" }],
     ["store", { store: false }],
     ["prompt_cache_key", { prompt_cache_key: "scw-pck-1" }],
+    ["n", { n: 2 }],
   ];
   // logprobs stays on in every D17 request so top_logprobs can be added on its own.
   const d17 = (extra = {}) => chat("D17: reply with one word: ready.", { logprobs: true, ...extra });
@@ -585,6 +590,19 @@ function folderD() {
     infer("D23 unknown model: A is an error", "chat", chat("D23: reply.", { model: "openai/gpt-scw-does-not-exist" }), [H.key("d23")], { status: "4xx", outcome: "none" }),
     infer("D23 unknown model: B is still an error", "chat", chat("D23: reply.", { model: "openai/gpt-scw-does-not-exist" }), [H.key("d23")], { status: "4xx", outcome: "none" }, { wait: 2 }),
     infer("D24 input_tokens is not cached", "inputTokens", { model: MODEL, input: "D24: hello there" }, [H.key("d24")], { outcome: "none" }),
+    // D26: a field Bifrost does not know lands in extra params, which sit under their own key in
+    // the cache identity. It still keeps entries apart, and a field named like a key the plugin
+    // derives (tools_hash) is just another extra param.
+    write("D26 write without extra params", "chat", chat("D26: reply with one word: ready."), [H.key("d26")], { save: "d26" }),
+    hit("D26 the same request hits", "chat", chat("D26: reply with one word: ready."), [H.key("d26")], { same: "d26" }),
+    write("D26 an extra param writes its own entry", "chat", chat("D26: reply with one word: ready.", { scw_extra: "a" }), [H.key("d26")], { save: "d26a", distinct: ["d26"] }),
+    hit("D26 the same extra param hits its entry", "chat", chat("D26: reply with one word: ready.", { scw_extra: "a" }), [H.key("d26")], { same: "d26a" }),
+    miss("D26 another extra param value misses", "chat", chat("D26: reply with one word: ready.", { scw_extra: "b" }), [H.key("d26")], { distinct: ["d26", "d26a"] }),
+    miss("D26 an extra param named tools_hash misses", "chat", chat("D26: reply with one word: ready.", { tools_hash: "0" }), [H.key("d26")], { distinct: ["d26", "d26a"] }),
+    // D27: n on a chat stream keeps entries apart like it does on a plain request (D17).
+    write("D27 chat stream write", "chat", chatStream("D27: reply with one word: ready."), [H.key("d27")], { save: "d27", stream: { finalOnly: true } }),
+    hit("D27 the same stream hits", "chat", chatStream("D27: reply with one word: ready."), [H.key("d27")], { same: "d27", stream: { finalOnly: true } }),
+    miss("D27 the stream with n changed misses", "chat", chatStream("D27: reply with one word: ready.", { n: 2 }), [H.key("d27")], { distinct: ["d27"] }),
     putPlugin("D cleanup: direct baseline", DIRECT()),
   ]);
 }
@@ -657,6 +675,24 @@ function folderX() {
     hit("X12 Anthropic SDK route hits", "anthropic", anthropicBody, [H.key("x12"), H.anthropicVersion()], { source: "headers", noBodyCacheDebug: true, same: "x12", saveReq: "x12b" }),
     logRow("X12 the write's log row is a miss", "x12a", { outcome: "miss", same: "x12" }),
     logRow("X12 the read's log row is a direct hit", "x12b", { outcome: "direct", same: "x12" }),
+    // X13: Responses text.format is part of the cache key: its type, its schema name and strict,
+    // streamed and not. Before, only the format type was keyed, so two json_schema formats shared an entry.
+    write("X13 responses write without text.format", "responses", responses("X13: reply with one word: ready."), [H.key("x13")], { save: "x13" }),
+    hit("X13 the same request hits", "responses", responses("X13: reply with one word: ready."), [H.key("x13")], { same: "x13" }),
+    miss("X13 text.format text misses", "responses", responses("X13: reply with one word: ready.", { text: { format: { type: "text" } } }), [H.key("x13")], { distinct: ["x13"] }),
+    write("X13 a json_schema format writes its own entry", "responses", responses("X13: reply with one word: ready.", { text: wordFormat("scw_word") }), [H.key("x13")], { save: "x13s", distinct: ["x13"] }),
+    hit("X13 the same json_schema format hits", "responses", responses("X13: reply with one word: ready.", { text: wordFormat("scw_word") }), [H.key("x13")], { same: "x13s" }),
+    miss("X13 another schema name misses", "responses", responses("X13: reply with one word: ready.", { text: wordFormat("scw_other") }), [H.key("x13")], { distinct: ["x13", "x13s"] }),
+    miss("X13 strict false misses", "responses", responses("X13: reply with one word: ready.", { text: wordFormat("scw_word", false) }), [H.key("x13")], { distinct: ["x13", "x13s"] }),
+    write("X13 responses stream write with a json_schema format", "responses", responses("X13 stream: reply with one word: ready.", { stream: true, text: wordFormat("scw_word") }), [H.key("x13t")], {
+      save: "x13t",
+      stream: { finalOnly: true, save: "x13t" },
+    }),
+    hit("X13 the same stream replays", "responses", responses("X13 stream: reply with one word: ready.", { stream: true, text: wordFormat("scw_word") }), [H.key("x13t")], {
+      same: "x13t",
+      stream: { finalOnly: true, compare: "x13t" },
+    }),
+    miss("X13 the stream with another schema name misses", "responses", responses("X13 stream: reply with one word: ready.", { stream: true, text: wordFormat("scw_other") }), [H.key("x13t")], { distinct: ["x13t"] }),
     putPlugin("X cleanup: direct baseline", DIRECT()),
   ]);
 }
@@ -1203,6 +1239,11 @@ function folderS() {
       noBodyCacheDebug: true,
       ...semanticHit("k7"),
     }),
+    // S32: in semantic mode a paraphrase with the same text.format is a semantic hit, and the same
+    // paraphrase with another format misses, since the format is part of the exact key.
+    write("S32 responses write with a json_schema format", "responses", responses(p1.canonical, { text: wordFormat("scw_word") }), [H.key("s32")], { save: "s32", ...embedded }),
+    hit("S32 the paraphrase with the same format is a semantic hit", "responses", responses(p1.paraphrase, { text: wordFormat("scw_word") }), [H.key("s32")], semanticHit("s32")),
+    miss("S32 the paraphrase with another format misses", "responses", responses(p1.paraphrase, { text: wordFormat("scw_other") }), [H.key("s32")], { distinct: ["s32"], ...embedded }),
     putPlugin("S cleanup: semantic baseline", SEMANTIC()),
   ]);
 }
