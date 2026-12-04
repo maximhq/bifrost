@@ -49,21 +49,34 @@ func cloneUpstreamAuth(auth *schemas.UpstreamAuth) *schemas.UpstreamAuth {
 }
 
 func registrationToTable(r *schemas.AgentRegistration) tables.TableAgentRegistration {
-	return tables.TableAgentRegistration{Name: r.Name, AgentCardURL: r.AgentCardURL, Enabled: r.Enabled, AllowByDefault: r.AllowByDefault, ForwardAcceptedCredential: r.ForwardAcceptedCredential, ForwardAcceptedCredentialOverridesAuth: r.ForwardAcceptedCredentialOverridesAuth, DiscoveryAuth: cloneUpstreamAuth(r.DiscoveryAuth), CredentialOrigins: slices.Clone(r.CredentialOrigins), AllowedCallerHeaders: slices.Clone(r.AllowedCallerHeaders), DeniedCallerHeaders: slices.Clone(r.DeniedCallerHeaders), RequirePublicTarget: r.RequirePublicTarget, RuntimeAuth: cloneUpstreamAuth(r.RuntimeAuth), ConfigHash: r.ConfigHash, CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt}
+	return tables.TableAgentRegistration{Name: r.Name, AgentCardURL: r.AgentCardURL, Enabled: r.Enabled, AllowByDefault: r.AllowByDefault, ForwardAcceptedCredential: r.ForwardAcceptedCredential, ForwardAcceptedCredentialOverridesAuth: r.ForwardAcceptedCredentialOverridesAuth, DiscoveryAuth: cloneUpstreamAuth(r.DiscoveryAuth), CredentialOrigins: slices.Clone(r.CredentialOrigins), AllowedCallerHeaders: slices.Clone(r.AllowedCallerHeaders), DeniedCallerHeaders: slices.Clone(r.DeniedCallerHeaders), RequirePublicTarget: r.RequirePublicTarget, RuntimeAuth: cloneUpstreamAuth(r.RuntimeAuth), IdPClientID: idpClientIDColumn(r.IdPClientID), ConfigHash: r.ConfigHash, CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt}
+}
+
+// idpClientIDColumn stores an empty identity-provider client ID as NULL, so the
+// unique index holds only linked clients.
+func idpClientIDColumn(clientID string) *string {
+	if clientID == "" {
+		return nil
+	}
+	return &clientID
 }
 
 // tableToRegistration rebuilds the domain registration from its row and its grant
 // rows. Grants are sorted here so the runtime can binary-search authorization
 // without re-sorting, and a credential is reconstructed only when a usable secret
 // exists. A NULL caller header allowlist, on rows written before the column
-// existed, reads as the default ["*"].
+// existed, reads as the default ["*"], and a NULL client ID as none.
 func tableToRegistration(r tables.TableAgentRegistration, grants []string) schemas.AgentRegistration {
 	sort.Strings(grants)
 	allowedCallerHeaders := schemas.WhiteList(slices.Clone(r.AllowedCallerHeaders))
 	if allowedCallerHeaders == nil {
 		allowedCallerHeaders = schemas.WhiteList{"*"}
 	}
-	return schemas.AgentRegistration{AllowedCallerHeaders: allowedCallerHeaders, DeniedCallerHeaders: slices.Clone(r.DeniedCallerHeaders), Name: r.Name, AgentCardURL: r.AgentCardURL, Enabled: r.Enabled, AllowByDefault: r.AllowByDefault, ForwardAcceptedCredential: r.ForwardAcceptedCredential, ForwardAcceptedCredentialOverridesAuth: r.ForwardAcceptedCredentialOverridesAuth, DiscoveryAuth: r.DiscoveryAuth, RuntimeAuth: r.RuntimeAuth, CredentialOrigins: slices.Clone(r.CredentialOrigins), RequirePublicTarget: r.RequirePublicTarget, VirtualKeyIDs: grants, ConfigHash: r.ConfigHash, CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt}
+	registration := schemas.AgentRegistration{AllowedCallerHeaders: allowedCallerHeaders, DeniedCallerHeaders: slices.Clone(r.DeniedCallerHeaders), Name: r.Name, AgentCardURL: r.AgentCardURL, Enabled: r.Enabled, AllowByDefault: r.AllowByDefault, ForwardAcceptedCredential: r.ForwardAcceptedCredential, ForwardAcceptedCredentialOverridesAuth: r.ForwardAcceptedCredentialOverridesAuth, DiscoveryAuth: r.DiscoveryAuth, RuntimeAuth: r.RuntimeAuth, CredentialOrigins: slices.Clone(r.CredentialOrigins), RequirePublicTarget: r.RequirePublicTarget, VirtualKeyIDs: grants, ConfigHash: r.ConfigHash, CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt}
+	if r.IdPClientID != nil {
+		registration.IdPClientID = *r.IdPClientID
+	}
+	return registration
 }
 
 // missingFrom returns the requested items that are absent from found, preserving
@@ -125,6 +138,9 @@ func (s *RDBConfigStore) CreateAgentRegistration(ctx context.Context, registrati
 		if count > 0 {
 			return errors.New("agent with name '" + registration.Name + "' already exists")
 		}
+		if err := checkAgentIdPClientIDFree(tx, registration); err != nil {
+			return err
+		}
 		// An agent of the same name deleted earlier may have left state a
 		// sign-in wrote after the delete.
 		var err error
@@ -133,7 +149,7 @@ func (s *RDBConfigStore) CreateAgentRegistration(ctx context.Context, registrati
 		}
 		row := registrationToTable(registration)
 		if err := tx.Create(&row).Error; err != nil {
-			return err
+			return agentIdPClientIDWriteError(err, registration)
 		}
 		for _, vkID := range registration.VirtualKeyIDs {
 			if err := tx.Create(&tables.TableVirtualKeyAgentGrant{VirtualKeyID: vkID, AgentName: registration.Name, CreatedAt: registration.CreatedAt}).Error; err != nil {
@@ -144,6 +160,55 @@ func (s *RDBConfigStore) CreateAgentRegistration(ctx context.Context, registrati
 	})
 	if err == nil {
 		s.removeAgentClientSecrets(ctx, registration.Name, cleared)
+	}
+	return s.nameAgentIdPClientIDHolder(ctx, err)
+}
+
+// checkAgentIdPClientIDFree refuses a registration whose identity-provider
+// client ID another agent already holds, naming that agent.
+func checkAgentIdPClientIDFree(tx *gorm.DB, registration *schemas.AgentRegistration) error {
+	if registration.IdPClientID == "" {
+		return nil
+	}
+	var holders []string
+	if err := tx.Model(&tables.TableAgentRegistration{}).Where("idp_client_id = ? AND name <> ?", registration.IdPClientID, registration.Name).Limit(1).Pluck("name", &holders).Error; err != nil {
+		return err
+	}
+	if len(holders) > 0 {
+		return &ErrAgentIdPClientIDInUse{ClientID: registration.IdPClientID, AgentName: holders[0]}
+	}
+	return nil
+}
+
+// agentIdPClientIDWriteError turns the unique index on idp_client_id refusing a
+// registration write, when another writer linked the client after the check,
+// into ErrAgentIdPClientIDInUse without the holder, which the transaction can
+// no longer read; nameAgentIdPClientIDHolder fills it in.
+func agentIdPClientIDWriteError(err error, registration *schemas.AgentRegistration) error {
+	if registration.IdPClientID != "" && isUniqueConstraintError(err) && isAgentIdPClientIDViolation(err) {
+		return &ErrAgentIdPClientIDInUse{ClientID: registration.IdPClientID}
+	}
+	return err
+}
+
+// isAgentIdPClientIDViolation reports whether err names the idp_client_id
+// unique index (SQLite names the column, Postgres the index).
+func isAgentIdPClientIDViolation(err error) bool {
+	msg := err.Error()
+	return strings.Contains(msg, "config_agent_registrations.idp_client_id") || strings.Contains(msg, "idx_config_agent_registrations_idp_client_id")
+}
+
+// nameAgentIdPClientIDHolder reads the agent holding the client ID of an
+// ErrAgentIdPClientIDInUse raised by the unique index, after its transaction
+// ended. The holder stays empty when that read fails or finds none.
+func (s *RDBConfigStore) nameAgentIdPClientIDHolder(ctx context.Context, err error) error {
+	var inUse *ErrAgentIdPClientIDInUse
+	if !errors.As(err, &inUse) || inUse.AgentName != "" {
+		return err
+	}
+	var holders []string
+	if readErr := s.DB().WithContext(ctx).Model(&tables.TableAgentRegistration{}).Where("idp_client_id = ?", inUse.ClientID).Limit(1).Pluck("name", &holders).Error; readErr == nil && len(holders) > 0 {
+		inUse.AgentName = holders[0]
 	}
 	return err
 }
@@ -177,6 +242,9 @@ func (s *RDBConfigStore) UpdateAgentRegistration(ctx context.Context, registrati
 				}
 			}
 		}
+		if err := checkAgentIdPClientIDFree(tx, registration); err != nil {
+			return err
+		}
 		row := registrationToTable(registration)
 		row.CreatedAt = existing.CreatedAt
 		row.EncryptionStatus = existing.EncryptionStatus
@@ -187,12 +255,12 @@ func (s *RDBConfigStore) UpdateAgentRegistration(ctx context.Context, registrati
 		// sync). API updates carry an empty hash and must not clear the stored
 		// checkpoint: leaving it stale is what lets split-mode reconciliation keep
 		// UI/API edits when the file itself has not changed.
-		fields := []string{"agent_card_url", "enabled", "allow_by_default", "forward_accepted_credential", "forward_accepted_credential_overrides_auth", "discovery_auth", "credential_origins", "allowed_caller_headers", "denied_caller_headers", "require_public_target", "runtime_auth", "encryption_status", "updated_at"}
+		fields := []string{"agent_card_url", "enabled", "allow_by_default", "forward_accepted_credential", "forward_accepted_credential_overrides_auth", "discovery_auth", "credential_origins", "allowed_caller_headers", "denied_caller_headers", "require_public_target", "runtime_auth", "idp_client_id", "encryption_status", "updated_at"}
 		if registration.ConfigHash != "" {
 			fields = append(fields, "config_hash")
 		}
 		if err := tx.Model(&row).Select(fields).Updates(&row).Error; err != nil {
-			return err
+			return agentIdPClientIDWriteError(err, registration)
 		}
 		if err := tx.Where("agent_name = ?", registration.Name).Delete(&tables.TableVirtualKeyAgentGrant{}).Error; err != nil {
 			return err
@@ -207,7 +275,7 @@ func (s *RDBConfigStore) UpdateAgentRegistration(ctx context.Context, registrati
 	if err == nil {
 		s.removeAgentClientSecrets(ctx, registration.Name, cleared)
 	}
-	return err
+	return s.nameAgentIdPClientIDHolder(ctx, err)
 }
 
 // ListAgentRegistrations loads every registration plus all grants in two ordered

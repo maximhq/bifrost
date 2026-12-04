@@ -6042,6 +6042,46 @@ func TestMigrationAddAgentCallerHeaderLists(t *testing.T) {
 	require.NoError(t, migrationAddAgentCallerHeaderLists(context.Background(), db, testMigrationLogger))
 }
 
+// TestMigrationAddAgentIdPClientID adds the column, leaving existing rows NULL,
+// and its unique index, which leaves NULLs apart and refuses a second agent with
+// the same client ID; both are idempotent. The index rollback drops the index;
+// the column rollback is refused while an agent links a client, and once none
+// does it drops an index still present and then the column, keeping the
+// registrations.
+func TestMigrationAddAgentIdPClientID(t *testing.T) {
+	db := setupTestDB(t)
+	ctx := context.Background()
+	require.NoError(t, db.Exec("CREATE TABLE config_agent_registrations (name TEXT PRIMARY KEY, agent_card_url TEXT NOT NULL)").Error)
+	for _, name := range []string{"first", "second", "third"} {
+		require.NoError(t, db.Exec("INSERT INTO config_agent_registrations (name, agent_card_url) VALUES (?, ?)", name, "https://cards.example.com").Error)
+	}
+	for range 2 {
+		require.NoError(t, migrationAddAgentIdPClientIDColumn(ctx, db, testMigrationLogger))
+		require.NoError(t, migrationAddAgentIdPClientIDIndex(ctx, db, testMigrationLogger))
+	}
+	require.True(t, db.Migrator().HasColumn(&tables.TableAgentRegistration{}, "idp_client_id"))
+	require.True(t, db.Migrator().HasIndex(&tables.TableAgentRegistration{}, agentIdPClientIDIndex))
+	var nulls int64
+	require.NoError(t, db.Table("config_agent_registrations").Where("idp_client_id IS NULL").Count(&nulls).Error)
+	require.EqualValues(t, 3, nulls, "existing rows keep NULL, which links no client")
+	require.NoError(t, db.Exec("UPDATE config_agent_registrations SET idp_client_id = ? WHERE name = ?", "client-a", "first").Error)
+	require.ErrorContains(t, db.Exec("UPDATE config_agent_registrations SET idp_client_id = ? WHERE name = ?", "client-a", "second").Error, "UNIQUE constraint failed")
+
+	require.NoError(t, agentIdPClientIDIndexMigration(ctx, "add_agent_idp_client_id_index").Rollback(db))
+	require.False(t, db.Migrator().HasIndex(&tables.TableAgentRegistration{}, agentIdPClientIDIndex))
+	require.NoError(t, agentIdPClientIDIndexMigration(ctx, "add_agent_idp_client_id_index").Migrate(db))
+	require.True(t, db.Migrator().HasIndex(&tables.TableAgentRegistration{}, agentIdPClientIDIndex))
+	require.ErrorContains(t, agentIdPClientIDColumnMigration(ctx, "add_agent_idp_client_id_column", testMigrationLogger).Rollback(db), "cannot roll back add_agent_idp_client_id_column while 1 agent registrations link an idp_client_id")
+	require.True(t, db.Migrator().HasColumn(&tables.TableAgentRegistration{}, "idp_client_id"), "a refused rollback keeps the links")
+	require.NoError(t, db.Exec("UPDATE config_agent_registrations SET idp_client_id = NULL").Error)
+	require.NoError(t, agentIdPClientIDColumnMigration(ctx, "add_agent_idp_client_id_column", testMigrationLogger).Rollback(db))
+	require.False(t, db.Migrator().HasIndex(&tables.TableAgentRegistration{}, agentIdPClientIDIndex))
+	require.False(t, db.Migrator().HasColumn(&tables.TableAgentRegistration{}, "idp_client_id"))
+	var rows int64
+	require.NoError(t, db.Table("config_agent_registrations").Count(&rows).Error)
+	require.EqualValues(t, 3, rows)
+}
+
 // TestDropAgentRegistrationOptions preserves registrations and protocol tenants during upgrade.
 func TestDropAgentRegistrationOptions(t *testing.T) {
 	db := setupTestDB(t)

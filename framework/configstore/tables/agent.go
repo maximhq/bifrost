@@ -31,6 +31,7 @@ type TableAgentRegistration struct {
 	DeniedCallerHeaders  []string              `gorm:"serializer:json;type:text"`
 	RequirePublicTarget  bool                  `gorm:"not null;default:false"`
 	RuntimeAuth          *schemas.UpstreamAuth `gorm:"serializer:json;type:text"`
+	IdPClientID          *string               `gorm:"column:idp_client_id;type:varchar(255);uniqueIndex:idx_config_agent_registrations_idp_client_id"` // NULL when no client is linked
 	// EncryptionStatus records whether the persisted secrets are ciphertext, so
 	// rows written before encryption was enabled remain readable.
 	EncryptionStatus string `gorm:"type:varchar(20);default:'plain_text'"`

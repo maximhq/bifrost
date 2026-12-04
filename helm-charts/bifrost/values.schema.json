@@ -5886,6 +5886,12 @@
                 "type": "array",
                 "items": { "type": "string" },
                 "description": "Virtual key IDs granted access to this agent. Declares the exact grant set: changes here are reconciled like any other field."
+              },
+              "idp_client_id": {
+                "type": "string",
+                "maxLength": 255,
+                "pattern": "^\\s*[^\\s\\x00-\\x1f\\x7f-\\x9f]*\\s*$",
+                "description": "The identity-provider client ID this agent uses when it calls Bifrost on a user's behalf, with no spaces or control characters. Enterprise only; unique across agents."
               }
             },
             "required": ["name", "agent_card_url"],

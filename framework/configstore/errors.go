@@ -27,6 +27,21 @@ var ErrRoutingRulePriorityTaken = fmt.Errorf("%w", ErrAlreadyExists)
 // ErrAlreadyExists.
 var ErrDatasheetPricingClaimTaken = fmt.Errorf("pricing for this datasheet row is already set by another override: %w", ErrAlreadyExists)
 
+// ErrAgentIdPClientIDInUse is returned when an agent registration write links
+// an identity-provider client ID another agent already holds. AgentName names
+// that agent; it is empty when the holder could not be read.
+type ErrAgentIdPClientIDInUse struct {
+	ClientID  string
+	AgentName string
+}
+
+func (e *ErrAgentIdPClientIDInUse) Error() string {
+	if e.AgentName == "" {
+		return fmt.Sprintf("client ID %q is already linked to another agent", e.ClientID)
+	}
+	return fmt.Sprintf("client ID %q is already linked to agent %q", e.ClientID, e.AgentName)
+}
+
 // ErrInvalidAgentGrant marks malformed Agent grant input supplied by a caller.
 var ErrInvalidAgentGrant = errors.New("invalid agent grant")
 

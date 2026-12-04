@@ -24514,6 +24514,109 @@ func TestLoadAgentsConfigTokenExchangeNeedsEnterprise(t *testing.T) {
 	}
 }
 
+// An idp_client_id in config.json loads only on Enterprise, trimmed and in a
+// valid shape, and changes the stored config hash; one another declaration
+// already holds is not stored.
+func TestLoadAgentsConfigIdPClientIDNeedsEnterprise(t *testing.T) {
+	initTestLogger()
+	configData := parseConfigData(t, `{
+		"agents": [
+			{"name": "unlinked", "agent_card_url": "https://example.com/card"},
+			{"name": "linked", "agent_card_url": "https://example.com/card", "idp_client_id": " client-a "},
+			{"name": "spaced", "agent_card_url": "https://example.com/card", "idp_client_id": "client b"},
+			{"name": "taken", "agent_card_url": "https://example.com/card", "idp_client_id": "client-a"}
+		]
+	}`)
+	for _, isEnterprise := range []bool{false, true} {
+		t.Run(fmt.Sprintf("enterprise=%t", isEnterprise), func(t *testing.T) {
+			store := createTestSQLiteConfigStore(t, t.TempDir())
+			ctx := context.WithValue(context.Background(), schemas.BifrostContextKeyIsEnterprise, isEnterprise)
+			loadAgentsConfig(ctx, &Config{ConfigStore: store}, configData)
+			names := agentNamesInStore(t, store)
+			if !isEnterprise {
+				assert.Equal(t, map[string]string{"unlinked": "https://example.com/card"}, names)
+				return
+			}
+			assert.Len(t, names, 2)
+			assert.Contains(t, names, "unlinked")
+			linked, err := store.GetAgentRegistration(context.Background(), "linked")
+			require.NoError(t, err)
+			assert.Equal(t, "client-a", linked.IdPClientID)
+			unlinked, err := store.GetAgentRegistration(context.Background(), "unlinked")
+			require.NoError(t, err)
+			assert.NotEqual(t, unlinked.ConfigHash, linked.ConfigHash)
+		})
+	}
+
+	declared := &AgentRegistrationFileConfig{Name: "linked", AgentCardURL: "https://example.com/card"}
+	unlinkedHash, err := configstore.GenerateAgentRegistrationHash(declared.toRegistration())
+	require.NoError(t, err)
+	declared.IdPClientID = " client-a "
+	registration := declared.toRegistration()
+	assert.Equal(t, "client-a", registration.IdPClientID)
+	linkedHash, err := configstore.GenerateAgentRegistrationHash(registration)
+	require.NoError(t, err)
+	assert.NotEqual(t, unlinkedHash, linkedHash)
+	assert.EqualError(t, declared.validate(false), "idp_client_id is not supported")
+	assert.NoError(t, declared.validate(true))
+}
+
+// TestLoadAgentsConfigMovesIdPClientIDRegardlessOfOrder moves a client ID from
+// one agent to another declared before it in the same load, and, with
+// config.json as the source of truth, gives a new agent the client ID of an
+// agent the same load deletes: both land in one load.
+func TestLoadAgentsConfigMovesIdPClientIDRegardlessOfOrder(t *testing.T) {
+	initTestLogger()
+	ctx := context.WithValue(context.Background(), schemas.BifrostContextKeyIsEnterprise, true)
+	linkedAgent := func(t *testing.T, store configstore.ConfigStore, name, clientID string) {
+		t.Helper()
+		now := time.Now().UTC()
+		require.NoError(t, store.CreateAgentRegistration(context.Background(), &schemas.AgentRegistration{
+			Name: name, AgentCardURL: "https://example.com/" + name, Enabled: true, IdPClientID: clientID, CreatedAt: now, UpdatedAt: now,
+		}))
+	}
+	clientOf := func(t *testing.T, store configstore.ConfigStore, name string) string {
+		t.Helper()
+		registration, err := store.GetAgentRegistration(context.Background(), name)
+		require.NoError(t, err)
+		return registration.IdPClientID
+	}
+
+	for _, sourceOfTruth := range []bool{false, true} {
+		t.Run(fmt.Sprintf("moved between declared agents, source_of_truth=%t", sourceOfTruth), func(t *testing.T) {
+			store := createTestSQLiteConfigStore(t, t.TempDir())
+			linkedAgent(t, store, "first", "client-x")
+			linkedAgent(t, store, "second", "")
+			source := ""
+			if sourceOfTruth {
+				source = `"source_of_truth": "config.json",`
+			}
+			loadAgentsConfig(ctx, &Config{ConfigStore: store}, parseConfigData(t, fmt.Sprintf(`{
+				%s
+				"agents": [
+					{"name": "second", "agent_card_url": "https://example.com/second", "idp_client_id": "client-x"},
+					{"name": "first", "agent_card_url": "https://example.com/first"}
+				]
+			}`, source)))
+			assert.Equal(t, "client-x", clientOf(t, store, "second"))
+			assert.Empty(t, clientOf(t, store, "first"))
+		})
+	}
+
+	t.Run("taken from an agent the load deletes", func(t *testing.T) {
+		store := createTestSQLiteConfigStore(t, t.TempDir())
+		linkedAgent(t, store, "api-created", "client-x")
+		loadAgentsConfig(ctx, &Config{ConfigStore: store}, parseConfigData(t, `{
+			"source_of_truth": "config.json",
+			"agents": [
+				{"name": "declared", "agent_card_url": "https://example.com/declared", "idp_client_id": "client-x"}
+			]
+		}`))
+		assert.Equal(t, map[string]string{"declared": "https://example.com/declared"}, agentNamesInStore(t, store))
+		assert.Equal(t, "client-x", clientOf(t, store, "declared"))
+	})
+}
+
 func TestLoadAgentsConfigDuplicateNamesAreSkipped(t *testing.T) {
 	initTestLogger()
 

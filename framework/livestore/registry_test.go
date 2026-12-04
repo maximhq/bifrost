@@ -13,6 +13,7 @@ import (
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/livestore/registry"
+	"github.com/stretchr/testify/require"
 )
 
 // keyOrderStore returns a store from New loaded, without a database, with one provider per entry
@@ -238,4 +239,44 @@ func TestSingletonsFollowTheLoadAndEveryRefresh(t *testing.T) {
 	if allocs := testing.AllocsPerRun(100, func() { _ = settings.ClientSettings.Get() }); !raceEnabled && allocs != 0 {
 		t.Fatalf("reading the client settings allocates %v times", allocs)
 	}
+}
+
+// TestAgentsByIdPClientIDFollowsRegistrationWrites checks that an agent is found by its
+// identity-provider client ID once a refresh reads it, that agents without one are not indexed,
+// and that a cleared or moved client ID follows the refresh of the agents that wrote it.
+func TestAgentsByIdPClientIDFollowsRegistrationWrites(t *testing.T) {
+	ctx := context.Background()
+	cs := settingsDB(t)
+	s, err := New()
+	require.NoError(t, err)
+	t.Cleanup(s.Close)
+	require.NoError(t, s.LoadAll(ctx, cs.DB()))
+
+	holder := &schemas.AgentRegistration{Name: "holder", AgentCardURL: "https://cards.example.com", IdPClientID: "client-a"}
+	other := &schemas.AgentRegistration{Name: "other", AgentCardURL: "https://cards.example.com"}
+	require.NoError(t, cs.CreateAgentRegistration(ctx, holder))
+	require.NoError(t, cs.CreateAgentRegistration(ctx, other))
+	refresh := func(names ...string) {
+		t.Helper()
+		refs := make([]Ref, 0, len(names))
+		for _, name := range names {
+			refs = append(refs, Ref{Kind: KindAgent, ID: name})
+		}
+		require.NoError(t, s.Refresh(ctx, refs))
+	}
+	refresh("holder", "other")
+	found, ok := s.Collections.Agents.GetBy(registry.AgentsByIdPClientID, "client-a")
+	require.True(t, ok)
+	require.Equal(t, "holder", found.Name)
+	_, ok = s.Collections.Agents.GetBy(registry.AgentsByIdPClientID, "")
+	require.False(t, ok, "an agent without a client ID is not indexed")
+
+	holder.IdPClientID = ""
+	require.NoError(t, cs.UpdateAgentRegistration(ctx, holder))
+	other.IdPClientID = "client-a"
+	require.NoError(t, cs.UpdateAgentRegistration(ctx, other))
+	refresh("holder", "other")
+	found, ok = s.Collections.Agents.GetBy(registry.AgentsByIdPClientID, "client-a")
+	require.True(t, ok)
+	require.Equal(t, "other", found.Name)
 }

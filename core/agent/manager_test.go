@@ -876,6 +876,64 @@ func TestNormalizeRequiresURLSafeName(t *testing.T) {
 	}
 }
 
+// An identity-provider client ID is trimmed and optional; one longer than 255
+// characters or holding whitespace or control characters is refused.
+func TestNormalizeValidatesIdPClientID(t *testing.T) {
+	for raw, want := range map[string]string{
+		"":                       "",
+		"   ":                    "",
+		"0oa1b2c3d4":             "0oa1b2c3d4",
+		" agent-client@realm ":   "agent-client@realm",
+		strings.Repeat("é", 255): strings.Repeat("é", 255),
+	} {
+		reg, err := normalize(CreateRequest{Name: "linked", AgentCardURL: "https://example.com", IdPClientID: raw})
+		require.NoError(t, err, "client ID %q", raw)
+		require.Equal(t, want, reg.IdPClientID)
+	}
+	for _, raw := range []string{strings.Repeat("a", 256), "agent client", "agent\tclient", "agent\u0000client", "agent\u007fclient", "agent\u00a0client"} {
+		_, err := normalize(CreateRequest{Name: "linked", AgentCardURL: "https://example.com", IdPClientID: raw})
+		require.EqualError(t, err, "idp_client_id must be at most 255 characters with no spaces or control characters", "client ID %q", raw)
+	}
+}
+
+// An update that omits idp_client_id keeps the stored one, an empty value
+// clears it, and a new value replaces it; a refused value is a client error.
+func TestIdPClientIDSurvivesOmittingUpdates(t *testing.T) {
+	m, err := NewManager(context.Background(), &memoryStore{regs: map[string]schemas.AgentRegistration{}}, nil, "http://gateway", nil, ManagerConfig{})
+	require.NoError(t, err)
+	t.Cleanup(m.Close)
+	disabled, cardURL := false, "https://example.com/card"
+	view, err := m.Create(context.Background(), CreateRequest{Name: "linked", AgentCardURL: cardURL, Enabled: &disabled, IdPClientID: " client-a "})
+	require.NoError(t, err)
+	require.Equal(t, "client-a", view.IdPClientID)
+
+	update := func(clientID *string) (schemas.AgentRegistrationView, error) {
+		t.Helper()
+		return m.Update(context.Background(), "linked", UpdateRequest{AgentCardURL: &cardURL, Enabled: &disabled, IdPClientID: clientID})
+	}
+	view, err = update(nil)
+	require.NoError(t, err)
+	require.Equal(t, "client-a", view.IdPClientID, "an omitted client ID keeps its stored value")
+
+	view, err = update(schemas.Ptr("client-b"))
+	require.NoError(t, err)
+	require.Equal(t, "client-b", view.IdPClientID)
+
+	_, err = update(schemas.Ptr("client b"))
+	require.ErrorIs(t, err, ErrInvalidRegistration)
+	require.ErrorContains(t, err, "idp_client_id must be at most 255 characters with no spaces or control characters")
+
+	view, err = update(schemas.Ptr(""))
+	require.NoError(t, err)
+	require.Empty(t, view.IdPClientID, "an empty client ID clears the stored one")
+
+	var omitted, cleared UpdateRequest
+	require.NoError(t, json.Unmarshal([]byte(`{}`), &omitted))
+	require.NoError(t, json.Unmarshal([]byte(`{"idp_client_id": ""}`), &cleared))
+	require.Nil(t, omitted.IdPClientID)
+	require.Equal(t, schemas.Ptr(""), cleared.IdPClientID)
+}
+
 func TestPublicAgentCardRunsOnePipelineLifecycleAndDenialSkipsDiscovery(t *testing.T) {
 	upstream, _, cardState := fixture(t, nil, nil)
 	defer upstream.Close()

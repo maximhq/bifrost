@@ -1,3 +1,4 @@
+- feat: agents - `config_agent_registrations.idp_client_id` with a unique index, `ErrAgentIdPClientIDInUse` naming the agent that holds a client ID, and a live-store `AgentsByIdPClientID` index
 - feat: oauth2 - per-user OAuth signs callers in to Agent Gateway agents as well as MCP clients; `mcp_oauth_tokens` and `mcp_oauth_flows` gain `upstream_kind` and `agent_name`, and an agent's registration writes clear the OAuth state its old settings prepared
 - feat: oauth2 - token exchange serves Agent Gateway agents as well as MCP clients; exchanged tokens and ID-JAG grants are cached separately per MCP client and per agent
 - feat: model routers - `model_routers` and `model_router_targets` tables with config.json support, and the log-store tables and columns for phrase suggestions and routed requests

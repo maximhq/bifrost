@@ -2028,6 +2028,7 @@ bifrost:
   #     allowed_caller_headers: ["*"]                  # Caller headers forwarded upstream; ["*"] (default) for all, [] for none
   #     denied_caller_headers: ["authorization"]       # Caller headers never forwarded, even if allowed; defaults to none
   #     virtual_key_ids: []                            # Virtual key IDs granted access to this agent
+  #     idp_client_id: "0oa1b2c3d4"                    # Enterprise only: identity-provider client the agent calls Bifrost with; unique across agents
   #     discovery_auth:                                # Auth for fetching the agent card (types: none, headers, oauth)
   #       type: "headers"
   #       headers:
