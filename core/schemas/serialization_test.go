@@ -1132,6 +1132,27 @@ func TestToolFunctionParameters_RawJSONPassthrough(t *testing.T) {
 	assert.Equal(t, string(marshaled), string(normalized))
 }
 
+// RawJSON returns the bytes MarshalJSON forwards, and nil once typed fields describe
+// the schema, so a caller that rewrites raw schemas never drops typed fields.
+func TestToolFunctionParameters_RawJSON(t *testing.T) {
+	const schema = `{"type":"object","properties":{"query":{"type":"string"}}}`
+	raw, err := NewRawToolFunctionParameters([]byte(schema))
+	require.NoError(t, err)
+	assert.Equal(t, schema, string(raw.RawJSON()))
+
+	var typed ToolFunctionParameters
+	require.NoError(t, Unmarshal([]byte(schema), &typed))
+	assert.Nil(t, typed.RawJSON(), "typed parameters have no raw form")
+
+	filled, err := NewRawToolFunctionParameters([]byte(`{}`))
+	require.NoError(t, err)
+	filled.Type = "object"
+	assert.Nil(t, filled.RawJSON(), "typed fields set after construction win")
+
+	var missing *ToolFunctionParameters
+	assert.Nil(t, missing.RawJSON())
+}
+
 func TestToolFunctionParameters_RawJSONValidation(t *testing.T) {
 	tests := []struct {
 		name    string

@@ -735,6 +735,17 @@ func (t *ToolFunctionParameters) HasRawJSON() bool {
 	return t != nil && len(t.rawJSON) > 0
 }
 
+// RawJSON returns the raw schema that MarshalJSON forwards unchanged, or nil when
+// the typed fields describe the schema, which includes raw parameters the caller
+// has filled in since. The bytes are shared with the parameters; callers must not
+// modify them.
+func (t *ToolFunctionParameters) RawJSON() []byte {
+	if t == nil || len(t.rawJSON) == 0 || t.hasDefinedSchemaFields() {
+		return nil
+	}
+	return t.rawJSON
+}
+
 // IsExplicitEmptyObject reports whether the parameters were explicitly supplied
 // as an empty JSON object. It inspects raw parameters without decoding them.
 // A {} that the caller filled in afterwards is not empty: MarshalJSON emits the
