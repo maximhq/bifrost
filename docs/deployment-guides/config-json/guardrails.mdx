@@ -546,6 +546,33 @@ Calls Noma Security AI-DR. The Runtime Protection profile assigned to the Noma a
 `base_url` is optional and defaults to `https://api.noma.security`. Use your Noma regional endpoint or broker URL when needed. See [Noma Security](/integrations/guardrails/noma-security) for setup, streaming behavior, and supported content.
 
 </Tab>
+<Tab title="Dash Security">
+
+Calls Dash Security at `<base_url>/guardrail`. The Interactions policies in your Dash console decide whether content is allowed, redacted, or blocked.
+
+```json
+{
+  "guardrails_config": {
+    "guardrail_providers": [
+      {
+        "id": 12,
+        "provider_name": "dash-security",
+        "policy_name": "dash-production",
+        "enabled": true,
+        "timeout": 30,
+        "config": {
+          "base_url": "env.DASH_BASE_URL",
+          "api_key": "env.DASH_API_KEY"
+        }
+      }
+    ]
+  }
+}
+```
+
+`base_url` is the full base URL of your Bifrost integration from the Dash console, ending in the integration ID. See [Dash Security](/integrations/guardrails/dash-security) for setup and supported content.
+
+</Tab>
 <Tab title="A10 Guardrails">
 
 Calls an A10 Guardrails firewall at `<base_url>/v1/validateParsedText`. A10 blocks content or returns rewritten text, which Bifrost applies in place.
@@ -580,7 +607,7 @@ Calls an A10 Guardrails firewall at `<base_url>/v1/validateParsedText`. A10 bloc
 | Field | Required | Description |
 |-------|----------|-------------|
 | `id` | Yes | Unique integer ID - referenced by rules via `provider_config_ids` |
-| `provider_name` | Yes | Backend: `"regex"`, `"secrets"`, `"prompt-guardrail"`, `"presidio"`, `"azure-pii"`, `"bedrock"`, `"azure"`, `"model-armor"`, `"crowdstrike-aidr"`, `"patronus-ai"`, `"grayswan"`, `"lakera"`, `"repelloai-argus"`, `"singulr-ai"`, `"noma-security"`, `"a10"` |
+| `provider_name` | Yes | Backend: `"regex"`, `"secrets"`, `"prompt-guardrail"`, `"presidio"`, `"azure-pii"`, `"bedrock"`, `"azure"`, `"model-armor"`, `"crowdstrike-aidr"`, `"patronus-ai"`, `"grayswan"`, `"lakera"`, `"repelloai-argus"`, `"singulr-ai"`, `"noma-security"`, `"dash-security"`, `"a10"` |
 | `policy_name` | Yes | Human-readable policy label |
 | `enabled` | Yes | `true` to activate |
 | `timeout` | No | Execution timeout in seconds |
@@ -756,6 +783,14 @@ Any field marked **env.\* supported** accepts a bare `"env.VAR_NAME"` string in 
 | `redaction_strategy` | No | **Plain only** | `replace` (default), `mask`, or `hash` for masked values |
 | `redaction_mode` | No | **Plain only** | `runtime` (default), `logs_only`, or `runtime_reversible` |
 | `timeout` | No | **Plain only** | Provider execution timeout in seconds |
+
+### Dash Security
+
+| Field | Required | env.* supported | Notes |
+|-------|----------|-----------------|-------|
+| `base_url` | Yes | Yes | Base URL of your Dash Bifrost integration, e.g. `https://ddc.dashruntime.com/api/v1/bifrost/<integration_id>` |
+| `api_key` | Yes | Yes | API key of the Dash integration |
+| `timeout` | No | **Plain only** | Seconds Bifrost waits for each Dash check. Defaults to `30` |
 
 ### A10 Guardrails
 
