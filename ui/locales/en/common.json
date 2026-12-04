@@ -143,6 +143,7 @@
 	"failedToLoadMoreEntities": "Failed to load more {{entity}}",
 	"validation": {
 		"modeIsRequired": "Mode is required",
+		"agentIdPClientIdInvalid": "Client ID must be at most 255 characters with no spaces or control characters",
 		"valueMustBeAPositiveWholeNumber": "Must be a positive whole number",
 		"mustBeAJsonObject": "Must be a JSON object",
 		"providerCannotBePatched": "provider cannot be patched; it identifies the entry",

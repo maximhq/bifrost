@@ -377,6 +377,7 @@
 	},
 	"validation": {
 		"modeIsRequired": "모드는 필수입니다",
+		"agentIdPClientIdInvalid": "클라이언트 ID는 공백이나 제어 문자 없이 최대 255자여야 합니다",
 		"valueMustBeAPositiveWholeNumber": "양의 정수여야 합니다",
 		"mustBeAJsonObject": "JSON 객체여야 합니다",
 		"providerCannotBePatched": "provider는 항목을 식별하므로 패치할 수 없습니다",

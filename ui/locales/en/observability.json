@@ -1585,6 +1585,8 @@
 		},
 		"sheet": {
 			"nameLength": "Name must be 1-255 characters.",
+			"idpClientId": "Identity-provider client ID",
+			"idpClientIdHelp": "The client ID this agent is registered with in your identity provider. Agent Logs name this agent as the calling agent on requests it makes on a user's behalf. Leave empty to link none.",
 			"namePattern": "Use lowercase letters, digits, and hyphens; no leading, trailing, or consecutive hyphens.",
 			"gapMissingScheme": "The card references a missing security scheme.",
 			"gapOneOauth": "The gateway supports one OAuth client per upstream.",
@@ -1736,6 +1738,8 @@
 			"deliveryId": "Delivery ID",
 			"attemptId": "Attempt ID",
 			"searchOrAddAnAgent": "Search or add an agent",
+			"callingAgent": "Calling agent",
+			"searchOrAddACallingAgent": "Search or add a client ID",
 			"exactValue": "Exact value"
 		},
 		"page": {
@@ -1935,6 +1939,9 @@
 			"pushNotification": "push notification",
 			"pushConfig": "Push Config",
 			"virtualKey": "Virtual key",
+			"callingAgent": "Calling agent",
+			"callingAgentClientId": "Calling agent client ID",
+			"callingAgentNotLinked": "Not linked to a registered agent",
 			"task": "Task",
 			"context": "Context",
 			"downstream": "Downstream",

@@ -138,6 +138,8 @@ export interface AgentRegistrationView {
 	allowed_caller_headers: string[];
 	denied_caller_headers?: string[];
 	virtual_key_ids?: string[];
+	// Identity-provider client the agent calls Bifrost with (Enterprise); unique across agents.
+	idp_client_id?: string;
 	created_at: string;
 	updated_at: string;
 }
@@ -231,11 +233,13 @@ export interface CreateAgentRequest {
 	allowed_caller_headers?: string[];
 	// Caller headers never forwarded, even when allowed.
 	denied_caller_headers?: string[];
+	// Identity-provider client ID (Enterprise); "" clears it.
+	idp_client_id?: string;
 }
 
 // PUT is a full replacement. Every field, including empty collections, must be
-// sent or the stored value is removed. The exception is the caller header
-// lists: an omitted list keeps its stored value.
+// sent or the stored value is removed. The exceptions are the caller header
+// lists and the identity-provider client ID: an omitted value keeps its stored value.
 export type UpdateAgentRequest = Omit<CreateAgentRequest, "name" | "enabled"> & {
 	agent_card_url: string;
 	enabled: boolean;

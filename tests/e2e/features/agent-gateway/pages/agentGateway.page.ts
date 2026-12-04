@@ -11,6 +11,8 @@ export class AgentGatewayPage extends BasePage {
   readonly saveButton: Locator;
   readonly manualAuthSwitch: Locator;
   readonly runtimeAuthTypeSelect: Locator;
+  readonly idpClientIdInput: Locator;
+  readonly idpClientIdError: Locator;
 
   constructor(page: Page) {
     super(page);
@@ -22,6 +24,8 @@ export class AgentGatewayPage extends BasePage {
     this.saveButton = page.getByTestId("agent-save-button");
     this.manualAuthSwitch = page.getByTestId("agent-manual-auth-switch");
     this.runtimeAuthTypeSelect = page.getByTestId("agent-runtime-auth-type-select");
+    this.idpClientIdInput = page.getByTestId("agent-idp-client-id-input");
+    this.idpClientIdError = page.getByTestId("agent-idp-client-id-error");
   }
 
   async goto(): Promise<void> {

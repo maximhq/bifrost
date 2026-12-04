@@ -143,6 +143,7 @@
 	"failedToLoadMoreEntities": "無法載入更多 {{entity}}",
 	"validation": {
 		"modeIsRequired": "模式為必填",
+		"agentIdPClientIdInvalid": "用戶端 ID 最多 255 個字元，且不得包含空格或控制字元",
 		"valueMustBeAPositiveWholeNumber": "必須是正整數",
 		"mustBeAJsonObject": "必須是 JSON 物件",
 		"providerCannotBePatched": "provider 用於識別項目，無法修改",
