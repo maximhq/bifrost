@@ -27,6 +27,7 @@ import (
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/grant"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/livestore/registry"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/framework/tracing"
@@ -312,8 +313,8 @@ func TestAgentGatewayCapturesOnlyAcceptedForwardableCredentials(t *testing.T) {
 	active := true
 	vk := &tables.TableVirtualKey{ID: "vk-1", Value: *schemas.NewSecretVar("sk-bf-one"), IsActive: &active}
 	store := &agentAuthStore{byID: map[string]*tables.TableVirtualKey{"vk-1": vk}, byValue: map[string]*tables.TableVirtualKey{"sk-bf-one": vk}}
-	resolver := AgentGatewayIdentityResolver(func(_ context.Context, credential string) (string, bool) {
-		return "user-1", credential == "Bearer valid-jwt"
+	resolver := AgentGatewayIdentityResolver(func(_ context.Context, credential string) (AgentGatewayIdentity, bool) {
+		return AgentGatewayIdentity{UserID: "user-1"}, credential == "Bearer valid-jwt"
 	})
 	middleware := AgentGatewayAuthenticationMiddleware(libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{A2AExternalClientURL: schemas.NewSecretVar("http://gateway"), EnforceAuthOnInference: true}}), &agentAuthCache{store: store}, resolver)
 
@@ -546,7 +547,7 @@ func TestAgentGatewayManagementHistoryRoutesUseAdminMiddlewareAndHydrateDetail(t
 
 func TestParseAgentHistorySearchValidation(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
-	validRange := "?agent_name=fixture&operation=tasks/get&user_id=user-1&virtual_key_id=vk-1&team_id=team-1&customer_id=customer-1&business_unit_id=bu-1&project_id=project-1&request_id=req-1&trace_id=trace-1&task_id=task-1&context_id=context-1&push_config_id=push-1&delivery_id=delivery-1&attempt_id=attempt-1&caller_correlation_id=task-parent&event_type=status-update&task_state=completed&selected_id=log-1&start_time=" + now.Format(time.RFC3339) + "&end_time=" + now.Add(time.Hour).Format(time.RFC3339) + "&limit=25&offset=5"
+	validRange := "?agent_name=fixture&operation=tasks/get&user_id=user-1&virtual_key_id=vk-1&team_id=team-1&customer_id=customer-1&business_unit_id=bu-1&project_id=project-1&request_id=req-1&trace_id=trace-1&task_id=task-1&context_id=context-1&push_config_id=push-1&delivery_id=delivery-1&attempt_id=attempt-1&caller_correlation_id=task-parent&calling_agent_client_id=client-a,client-b&event_type=status-update&task_state=completed&selected_id=log-1&start_time=" + now.Format(time.RFC3339) + "&end_time=" + now.Add(time.Hour).Format(time.RFC3339) + "&limit=25&offset=5"
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.SetRequestURI("/api/agents/history" + validRange)
@@ -568,6 +569,7 @@ func TestParseAgentHistorySearchValidation(t *testing.T) {
 	require.Equal(t, "delivery-1", filter.DeliveryID)
 	require.Equal(t, "attempt-1", filter.AttemptID)
 	require.Equal(t, "task-parent", filter.CallerCorrelationID)
+	require.Equal(t, []string{"client-a", "client-b"}, filter.CallingAgentClientID)
 	require.Equal(t, []string{"status-update"}, filter.EventType)
 	require.Equal(t, []string{"completed"}, filter.TaskState)
 	require.Equal(t, 25, pagination.Limit)
@@ -609,6 +611,89 @@ func TestAgentGatewayAuthenticationPreAuthenticatedUserPreservesIdentity(t *test
 	require.Equal(t, recordedCredential, settledGrant.Identity().Credential())
 	require.Equal(t, "user-1", settledGrant.Identity().User().ID)
 	require.Nil(t, settledGrant.Identity().VirtualKey())
+}
+
+// liveStoreWithLinkedAgent returns a live store holding one agent registration, name, linked to the
+// identity-provider client clientID.
+func liveStoreWithLinkedAgent(tb testing.TB, name, clientID string, client *configstore.ClientConfig) *livestore.Store {
+	tb.Helper()
+	store := liveStoreForTest(tb)
+	require.NoError(tb, store.LoadRecords(context.Background(), []livestore.Record{
+		livestore.Rec(store.Singletons.ClientSettings.Collection, client),
+		livestore.Rec(store.Collections.Agents, &registry.Agent{Name: name, IdPClientID: clientID}),
+	}))
+	return store
+}
+
+// TestAgentGatewayAuthenticationRecordsTheCallingAgent checks that the calling agent reaches the
+// request context only for a user whose identity-provider token the resolver accepts as that same
+// user: its client ID always, and the name of the agent linked to it when one is.
+func TestAgentGatewayAuthenticationRecordsTheCallingAgent(t *testing.T) {
+	active := true
+	vk := &tables.TableVirtualKey{ID: "vk-1", Value: *schemas.NewSecretVar("sk-bf-one"), IsActive: &active}
+	store := &agentAuthStore{byID: map[string]*tables.TableVirtualKey{"vk-1": vk}, byValue: map[string]*tables.TableVirtualKey{"sk-bf-one": vk}}
+	resolved := AgentGatewayIdentity{UserID: "user-1", UserName: "User One", CallingClientID: "client-a"}
+	resolver := AgentGatewayIdentityResolver(func(context.Context, string) (AgentGatewayIdentity, bool) { return resolved, true })
+
+	for _, tc := range []struct {
+		name       string
+		linkedTo   string
+		identity   AgentGatewayIdentity
+		userID     string
+		virtualKey string
+		wantClient string
+		wantName   string
+	}{
+		{name: "linked client", linkedTo: "client-a", identity: resolved, userID: "user-1", wantClient: "client-a", wantName: "planner"},
+		{name: "client no agent links", linkedTo: "client-b", identity: resolved, userID: "user-1", wantClient: "client-a"},
+		{name: "token of another user", linkedTo: "client-a", identity: AgentGatewayIdentity{UserID: "user-2", CallingClientID: "client-a"}, userID: "user-1"},
+		{name: "no calling client", linkedTo: "client-a", identity: AgentGatewayIdentity{UserID: "user-1"}, userID: "user-1"},
+		{name: "virtual key", linkedTo: "client-a", identity: resolved, userID: "user-1", virtualKey: "sk-bf-one"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resolved = tc.identity
+			config := &lib.Config{LiveStore: liveStoreWithLinkedAgent(t, "planner", tc.linkedTo, &configstore.ClientConfig{A2AExternalClientURL: schemas.NewSecretVar("http://gateway"), EnforceAuthOnInference: true})}
+			middleware := AgentGatewayAuthenticationMiddleware(config, &agentAuthCache{store: store}, resolver)
+
+			ctx := &fasthttp.RequestCtx{}
+			ctx.SetUserValue(schemas.BifrostContextKeyUserID, tc.userID)
+			ctx.Request.Header.Set(fasthttp.HeaderAuthorization, "Bearer idp-token")
+			if tc.virtualKey != "" {
+				ctx.Request.Header.Set("x-bf-vk", tc.virtualKey)
+			}
+			authentication, called := runAgentAuthentication(ctx, middleware)
+			require.True(t, called)
+			require.Equal(t, tc.wantClient, authentication.callingAgentClientID)
+			require.Equal(t, tc.wantName, authentication.callingAgentName)
+
+			bifrostCtx, ok := ctx.UserValue(agentGatewayBifrostContextKey).(*schemas.BifrostContext)
+			require.True(t, ok)
+			if tc.wantClient == "" {
+				require.Nil(t, bifrostCtx.Value(schemas.BifrostContextKeyCallingAgentClientID))
+			} else {
+				require.Equal(t, tc.wantClient, bifrostCtx.Value(schemas.BifrostContextKeyCallingAgentClientID))
+			}
+			if tc.wantName == "" {
+				require.Nil(t, bifrostCtx.Value(schemas.BifrostContextKeyCallingAgentName))
+			} else {
+				require.Equal(t, tc.wantName, bifrostCtx.Value(schemas.BifrostContextKeyCallingAgentName))
+			}
+		})
+	}
+
+	t.Run("resolver refuses the credential", func(t *testing.T) {
+		refusing := AgentGatewayIdentityResolver(func(context.Context, string) (AgentGatewayIdentity, bool) {
+			return AgentGatewayIdentity{UserID: "user-1", CallingClientID: "client-a"}, false
+		})
+		config := &lib.Config{LiveStore: liveStoreWithLinkedAgent(t, "planner", "client-a", &configstore.ClientConfig{A2AExternalClientURL: schemas.NewSecretVar("http://gateway")})}
+		ctx := &fasthttp.RequestCtx{}
+		ctx.SetUserValue(schemas.BifrostContextKeyUserID, "user-1")
+		ctx.Request.Header.Set(fasthttp.HeaderAuthorization, "Bearer idp-token")
+		authentication, called := runAgentAuthentication(ctx, AgentGatewayAuthenticationMiddleware(config, &agentAuthCache{store: store}, refusing))
+		require.True(t, called)
+		require.Empty(t, authentication.callingAgentClientID)
+		require.Empty(t, authentication.callingAgentName)
+	})
 }
 
 func TestAgentGatewayAuthenticationUserAndInvalidSelectedIdentity(t *testing.T) {
@@ -1866,6 +1951,45 @@ func BenchmarkAgentGatewayRefusalObserverAdmitted(b *testing.B) {
 				ctx.SetUserValue("name", agentName)
 				ctx.Request.Header.Set("x-bf-vk", "sk-bf-one")
 				handler(ctx)
+			}
+			if ctx.UserValue(authenticationAdmittedKey) == nil {
+				b.Fatal("request was not admitted")
+			}
+		})
+	}
+}
+
+// BenchmarkAgentGatewayAuthenticationMiddleware measures the Agent Gateway's authentication of a
+// virtual-key caller and of a user whose identity-provider token the resolver accepts, issued to a
+// client a registered agent links.
+func BenchmarkAgentGatewayAuthenticationMiddleware(b *testing.B) {
+	active := true
+	vk := &tables.TableVirtualKey{ID: "vk-1", Value: *schemas.NewSecretVar("sk-bf-one"), IsActive: &active}
+	store := &agentAuthStore{byID: map[string]*tables.TableVirtualKey{"vk-1": vk}, byValue: map[string]*tables.TableVirtualKey{"sk-bf-one": vk}}
+	config := &lib.Config{LiveStore: liveStoreWithLinkedAgent(b, "planner", "client-a", &configstore.ClientConfig{A2AExternalClientURL: schemas.NewSecretVar("http://gateway"), EnforceAuthOnInference: true})}
+	resolver := AgentGatewayIdentityResolver(func(context.Context, string) (AgentGatewayIdentity, bool) {
+		return AgentGatewayIdentity{UserID: "user-1", CallingClientID: "client-a"}, true
+	})
+	middleware := AgentGatewayAuthenticationMiddleware(config, &agentAuthCache{store: store}, resolver)(func(*fasthttp.RequestCtx) {})
+	for _, tc := range []struct {
+		name    string
+		prepare func(*fasthttp.RequestCtx)
+	}{
+		{"virtual key", func(ctx *fasthttp.RequestCtx) { ctx.Request.Header.Set("x-bf-vk", "sk-bf-one") }},
+		{"identity-provider user", func(ctx *fasthttp.RequestCtx) {
+			ctx.SetUserValue(schemas.BifrostContextKeyUserID, "user-1")
+			ctx.Request.Header.Set(fasthttp.HeaderAuthorization, "Bearer idp-token")
+		}},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			ctx := &fasthttp.RequestCtx{}
+			ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+			ctx.Request.SetRequestURI("/agents/a2a/bench" + agent.GatewayRESTPathSuffix + "/message:send")
+			b.ReportAllocs()
+			for b.Loop() {
+				ctx.ResetUserValues()
+				tc.prepare(ctx)
+				middleware(ctx)
 			}
 			if ctx.UserValue(authenticationAdmittedKey) == nil {
 				b.Fatal("request was not admitted")

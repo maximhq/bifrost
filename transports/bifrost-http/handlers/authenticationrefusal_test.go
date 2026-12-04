@@ -205,6 +205,9 @@ var identityKeys = []schemas.BifrostContextKey{
 	schemas.BifrostContextKeyRequestHeaders,
 	schemas.BifrostContextKeyExtraHeaders,
 	schemas.BifrostContextKeyMCPExtraHeaders,
+	schemas.BifrostContextKeyUserName,
+	schemas.BifrostContextKeyCallingAgentClientID,
+	schemas.BifrostContextKeyCallingAgentName,
 }
 
 func TestAuthenticationRefusalContextCarriesOnlyTraceLinkageAndRequestID(t *testing.T) {
@@ -222,6 +225,9 @@ func TestAuthenticationRefusalContextCarriesOnlyTraceLinkageAndRequestID(t *test
 	source.SetValue(schemas.BifrostContextKeyRequestHeaders, map[string]string{"x-bf-vk": "sk-bf-secret"})
 	source.SetValue(schemas.BifrostContextKeyExtraHeaders, map[string][]string{"authorization": {"Bearer upstream"}})
 	source.SetValue(schemas.BifrostContextKeyMCPExtraHeaders, map[string][]string{"authorization": {"Bearer upstream"}})
+	source.SetValue(schemas.BifrostContextKeyUserName, "User One")
+	source.SetValue(schemas.BifrostContextKeyCallingAgentClientID, "client-a")
+	source.SetValue(schemas.BifrostContextKeyCallingAgentName, "planner")
 
 	refusalCtx := authenticationRefusalContext(source)
 	assert.Same(t, tracer, refusalCtx.Value(schemas.BifrostContextKeyTracer))
