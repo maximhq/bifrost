@@ -32,10 +32,12 @@ import (
 // agentAuthenticationResult is the authentication decision established by the
 // Agent Gateway HTTP middleware and propagated through generic request context.
 type agentAuthenticationResult struct {
-	credentialSource   lib.VirtualKeyHeaderSource
-	userID             string
-	rawVirtualKey      string
-	acceptedCredential *schemas.AcceptedBifrostCredential
+	credentialSource     lib.VirtualKeyHeaderSource
+	userID               string
+	rawVirtualKey        string
+	acceptedCredential   *schemas.AcceptedBifrostCredential
+	callingAgentClientID string // identity-provider client of the accepted token; "" when none is verified
+	callingAgentName     string // registered agent linked to callingAgentClientID; "" when none is
 }
 
 type agentGatewayContextKey string
@@ -64,9 +66,28 @@ const (
 	agentGatewayBifrostContextKey        agentGatewayContextKey = "bifrost-agent-gateway-context"
 )
 
-// AgentGatewayIdentityResolver validates an Authorization credential and returns
-// the local user identity it represents. When nil, no credential identity is resolved.
-type AgentGatewayIdentityResolver func(context.Context, string) (string, bool)
+// AgentGatewayIdentity is who an Authorization credential belongs to.
+type AgentGatewayIdentity struct {
+	UserID          string
+	UserName        string
+	CallingClientID string // the identity-provider client the credential was issued to; "" when none is verified
+}
+
+// AgentGatewayIdentityResolver validates an Authorization credential and returns the identity it
+// represents. When nil, no credential identity is resolved.
+type AgentGatewayIdentityResolver func(context.Context, string) (AgentGatewayIdentity, bool)
+
+// callingAgentName returns the name of the registered agent linked to the identity-provider client
+// clientID, enabled or not, or "" when clientID is empty, there is no live store or no agent links it.
+func callingAgentName(store *livestore.Store, clientID string) string {
+	if clientID == "" || store == nil {
+		return ""
+	}
+	if linked, ok := store.Collections.Agents.GetBy(registry.AgentsByIdPClientID, clientID); ok {
+		return linked.Name
+	}
+	return ""
+}
 
 // AgentGatewayVirtualKeyValidator is the narrow governance-cache contract used
 // by Agent Gateway authentication middleware. Authentication remains DB-free.
@@ -748,7 +769,7 @@ func parseAgentHistorySearch(ctx *fasthttp.RequestCtx) (logstore.AgentLogHistory
 		BusinessUnitID: values("business_unit_id"), ProjectID: values("project_id"), RequestID: value("request_id"), TraceID: value("trace_id"),
 		TaskID: value("task_id"), ContextID: value("context_id"), PushConfigID: value("push_config_id"),
 		DeliveryID: value("delivery_id"), AttemptID: value("attempt_id"), CallerCorrelationID: value("caller_correlation_id"), EventType: values("event_type"), TaskState: values("task_state"), Status: values("status"), RecordKind: values("record_kind"),
-		Search: value("search"), GroupSessions: args.GetBool("group_sessions"),
+		Search: value("search"), GroupSessions: args.GetBool("group_sessions"), CallingAgentClientID: values("calling_agent_client_id"),
 	}
 	for name, target := range map[string]**time.Time{"start_time": &filter.StartTime, "end_time": &filter.EndTime} {
 		if raw := value(name); raw != "" {
@@ -1242,8 +1263,10 @@ func AgentGatewayAuthenticationMiddleware(config *lib.Config, validator AgentGat
 				authentication := agentAuthenticationResult{userID: userID}
 				if identityResolver != nil {
 					authorization := strings.TrimSpace(string(ctx.Request.Header.Peek(fasthttp.HeaderAuthorization)))
-					if resolvedUserID, ok := identityResolver(ctx, authorization); ok && resolvedUserID == userID {
+					if identity, ok := identityResolver(ctx, authorization); ok && identity.UserID == userID {
 						authentication.acceptedCredential = &schemas.AcceptedBifrostCredential{Header: fasthttp.HeaderAuthorization, Value: authorization}
+						authentication.callingAgentClientID = identity.CallingClientID
+						authentication.callingAgentName = callingAgentName(config.LiveStore, identity.CallingClientID)
 					}
 				}
 				removeBifrostIdentityHeader(ctx, authentication)
@@ -1633,6 +1656,12 @@ func bifrostIdentityContext(fastCtx *fasthttp.RequestCtx, parent context.Context
 	}
 	if authentication.userID != "" {
 		bifrostCtx.SetValue(schemas.BifrostContextKeyUserID, authentication.userID)
+	}
+	if authentication.callingAgentClientID != "" {
+		bifrostCtx.SetValue(schemas.BifrostContextKeyCallingAgentClientID, authentication.callingAgentClientID)
+	}
+	if authentication.callingAgentName != "" {
+		bifrostCtx.SetValue(schemas.BifrostContextKeyCallingAgentName, authentication.callingAgentName)
 	}
 	lib.SettleIdentity(bifrostCtx)
 	return bifrostCtx

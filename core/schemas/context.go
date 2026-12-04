@@ -64,6 +64,8 @@ var reservedKeys = map[BifrostContextKey]struct{}{
 	BifrostContextKeyRequestedModel:          {},
 	BifrostContextKeyProviderProxyConfig:     {},
 	BifrostContextKeyExchangeSubjectToken:    {},
+	BifrostContextKeyCallingAgentClientID:    {},
+	BifrostContextKeyCallingAgentName:        {},
 	BifrostContextKeyOpencodeSession:         {},
 	BifrostContextKeyAuthCredential:          {},
 	BifrostContextKeyMCPAgentServedRoute:     {},
