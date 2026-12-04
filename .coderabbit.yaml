@@ -142,6 +142,9 @@ reviews:
           records naming it, or a separate reloadGrantingVirtualKeys call), a 200 after a failed re-read, an audit event
           recorded after the manager call, and a 404 that still changes memory. Deleting a prompt version updates its
           prompt, so it follows the update rule.
+        - Owner update: the update refreshes the owner alone; its owned children (budgets, rate limits, scoped model
+          configs, discovery bindings) are re-read with it. Flag an update that gathers the children it deleted to remove
+          them by ID.
         - A committed write is never rolled back because only its re-read failed; it answers handlers.SendReloadFailure.
           A row a reload reads before its refresh, and a row a handler reads back after its write to answer, are read with
           retries (lib.ReadDBRowWithRetries); a failed read-back is answered through sendReadBackFailure (a row gone or
@@ -381,7 +384,7 @@ reviews:
         For logstore/configstore changes, check migration behavior, duration serialization, and map-copy race prevention.
         When migrations are added or changed, verify they avoid deadlocks on large tables and create indexes concurrently.
         If a migration cannot be rolled back, explicitly flag it as non-rollbackable.
-        Live-store links: a record type that names another kind's record links to it where the kind registers (`ChildOf`/`ChildIDsOf` for owned children a parent's refresh re-reads, `References`/`ReferencesByIndex` for records a parent's removal must follow). Flag a new record field naming another kind's record with no link, and engine code in framework/livestore (outside registry.go and the registry package) that names a specific kind.
+        Live-store links: a record type that names another kind's record links to it where the kind registers (`ChildOf`/`ChildIDsOf` for owned children a parent's refresh re-reads, `References`/`ReferencesByIndex` for records a parent's removal must follow). Flag a new record field naming another kind's record with no link, a new held table or reference column missing from `heldTables` or `unkeyedReferences` in TestEveryReferenceIsALink (framework/livestore/registry/linkcontract_test.go), an `unlinkedReferences` entry whose reason the code does not bear out, and engine code in framework/livestore (outside registry.go and the registry package) that names a specific kind.
     - path: "transports/**"
       instructions: |
         Treat transports/config.schema.json as the source of truth for config fields.

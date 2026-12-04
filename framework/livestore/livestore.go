@@ -418,6 +418,35 @@ func (s *Store) DB() *gorm.DB {
 	return s.db
 }
 
+// Link is a relation a registration declares, through ChildOf, ChildIDsOf or References: Child's
+// records name a Parent record.
+type Link struct {
+	Parent, Child Kind
+}
+
+// Links lists the links of every registered kind, by parent and then child, for a check that each
+// relation in the database has one. The registry is fixed once the store loads; before that it is
+// read under the registry lock.
+func (s *Store) Links() []Link {
+	if !s.frozen.Load() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+	}
+	var out []Link
+	for parent, links := range s.children {
+		for _, l := range links {
+			out = append(out, Link{Parent: parent, Child: l.child.kindName()})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Parent != out[j].Parent {
+			return out[i].Parent < out[j].Parent
+		}
+		return out[i].Child < out[j].Child
+	})
+	return out
+}
+
 // LoadAll fixes the registry and fills every collection from db. The kinds' rows are read
 // concurrently, since no loader reads another collection; the records are then published page by
 // page in dependency order, IDs shared as each page is published, exactly as a kind-by-kind load
