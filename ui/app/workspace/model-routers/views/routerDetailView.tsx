@@ -29,7 +29,7 @@ import { RouterConfigurationSheets } from "./routerConfigurationEditor";
 import { RouterSheet } from "./routerSheet";
 import { useRouterConfigForm } from "./useRouterConfigForm";
 import { TrafficPeriodPicker } from "./trafficPeriodPicker";
-import { type RouterTrafficRead, type TrafficFilter, trafficLogsSearch } from "./useRouterTraffic";
+import { trafficLogsSearch, useRouterTraffic, useTrafficFilter } from "./useRouterTraffic";
 
 export const ROUTER_TABS = ["overview", "configuration", "suggestions"] as const;
 export type RouterTab = (typeof ROUTER_TABS)[number];
@@ -41,10 +41,6 @@ function TabCount({ children }: { children: React.ReactNode }) {
 
 interface RouterDetailViewProps {
 	routerId: string;
-	// What every router took over the chosen period, read once by the page, with the state of that read.
-	traffic: RouterTrafficRead;
-	// That period, so the overview's tier split reads the same one, and what the picker needs to change it.
-	trafficFilter: TrafficFilter;
 	onBack: () => void;
 }
 
@@ -56,12 +52,16 @@ interface RouterDetailViewProps {
 // and each has a tab; a conditional router's page is its overview alone, with
 // no tab bar. A save that turns it on lands on the overview, whose status line
 // then says it is taking requests.
-export default function RouterDetailView({ routerId, traffic, trafficFilter, onBack }: RouterDetailViewProps) {
+export default function RouterDetailView({ routerId, onBack }: RouterDetailViewProps) {
 	const { t } = useTranslation("models");
 	const { t: tc } = useTranslation("common");
 	const { t: tmr } = useTranslation("models", { keyPrefix: "routing.modelRouters" });
 	const canUpdate = useRbac(RbacResource.Routers, RbacOperation.Update);
 	const canDelete = useRbac(RbacResource.Routers, RbacOperation.Delete);
+	// The period the overview's figures cover, kept in the URL, and what every
+	// router took over it, read in one call.
+	const trafficFilter = useTrafficFilter();
+	const traffic = useRouterTraffic(trafficFilter.window);
 	const [tab, setTab] = useQueryState("tab", parseAsStringLiteral(ROUTER_TABS).withDefault("overview").withOptions({ history: "push" }));
 	const [suggestionsView, setSuggestionsView] = useQueryState("view", suggestionsViewParser);
 	// The suggestions dashboard ships behind a flag; their APIs work either way.
