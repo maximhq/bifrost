@@ -4544,6 +4544,8 @@ func TestUpsertModelPricesBatch_VoiceLiveColumns_SurviveResync(t *testing.T) {
 		OutputCostPerStandardSpeechAudioTokenVoiceLive: cost(0.000031),
 		InputCostPerCustomSpeechAudioTokenVoiceLive:    cost(0.00004),
 		OutputCostPerCustomSpeechAudioTokenVoiceLive:   cost(0.000055),
+		OutputCostPerAvatarSecond:             cost(0.50 / 60),
+		OutputCostPerCustomAvatarSecond:       cost(0.60 / 60),
 	}}
 	require.NoError(t, s.UpsertModelPricesBatch(ctx, pricing))
 	pricing[0].InputCostPerTokenVoiceLive = cost(0.00000066)
@@ -4555,6 +4557,8 @@ func TestUpsertModelPricesBatch_VoiceLiveColumns_SurviveResync(t *testing.T) {
 	pricing[0].OutputCostPerStandardSpeechAudioTokenVoiceLive = cost(0.000026)
 	pricing[0].InputCostPerCustomSpeechAudioTokenVoiceLive = cost(0.000039)
 	pricing[0].OutputCostPerCustomSpeechAudioTokenVoiceLive = cost(0.00005)
+	pricing[0].OutputCostPerAvatarSecond = cost(0.70 / 60)
+	pricing[0].OutputCostPerCustomAvatarSecond = cost(0.80 / 60)
 	require.NoError(t, s.UpsertModelPricesBatch(ctx, pricing))
 
 	got, err := s.GetModelPrices(ctx)
@@ -4579,6 +4583,10 @@ func TestUpsertModelPricesBatch_VoiceLiveColumns_SurviveResync(t *testing.T) {
 	assert.InDelta(t, 0.000026, *row.OutputCostPerStandardSpeechAudioTokenVoiceLive, 1e-12)
 	assert.InDelta(t, 0.000039, *row.InputCostPerCustomSpeechAudioTokenVoiceLive, 1e-12)
 	assert.InDelta(t, 0.00005, *row.OutputCostPerCustomSpeechAudioTokenVoiceLive, 1e-12)
+	require.NotNil(t, row.OutputCostPerAvatarSecond)
+	require.NotNil(t, row.OutputCostPerCustomAvatarSecond)
+	assert.InDelta(t, 0.70/60, *row.OutputCostPerAvatarSecond, 1e-12)
+	assert.InDelta(t, 0.80/60, *row.OutputCostPerCustomAvatarSecond, 1e-12)
 }
 
 func TestUpsertModelPricesBatch_DecisionRateColumns_SurviveResync(t *testing.T) {

@@ -510,7 +510,8 @@
 				"perRequestFee": "リクエスト単位の料金",
 				"reasoning": "推論",
 				"citations": "引用",
-				"webSearch": "Web 検索"
+				"webSearch": "Web 検索",
+				"avatar": "アバター"
 			},
 			"costPerSecond": "≈ {{value}}＄ / 秒",
 			"costPer1k": "≈ {{value}}＄ / 1k",

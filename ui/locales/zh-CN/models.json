@@ -1645,6 +1645,8 @@
 			"output_cost_per_standard_speech_audio_token_voice_live": "输出 / 标准语音音频 token（Voice Live）",
 			"input_cost_per_custom_speech_audio_token_voice_live": "输入 / 自定义语音音频 token（Voice Live）",
 			"output_cost_per_custom_speech_audio_token_voice_live": "输出 / 自定义语音音频 token（Voice Live）",
+			"output_cost_per_avatar_second": "输出 / 虚拟形象秒",
+			"output_cost_per_custom_avatar_second": "输出 / 自定义虚拟形象秒",
 			"output_cost_per_video_token": "输出 / 视频 token",
 			"input_cost_per_image_token": "输入 / 图像 token",
 			"input_cost_per_image": "输入 / 图像",

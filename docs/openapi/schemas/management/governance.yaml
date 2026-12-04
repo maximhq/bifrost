@@ -2714,6 +2714,17 @@ PricingPatch:
     output_cost_per_custom_speech_audio_token_voice_live:
       type: number
       minimum: 0
+    output_cost_per_avatar_second:
+      type: number
+      minimum: 0
+      description: >-
+        Rate per billable second a realtime avatar runs.
+    output_cost_per_custom_avatar_second:
+      type: number
+      minimum: 0
+      description: >-
+        Rate per billable second a custom avatar runs. Falls back to
+        output_cost_per_avatar_second when unset.
     output_cost_per_video_per_second_480p:
       type: number
       minimum: 0

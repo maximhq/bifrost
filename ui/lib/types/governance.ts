@@ -701,6 +701,9 @@ export interface PricingOverridePatch {
 	output_cost_per_standard_speech_audio_token_voice_live?: number;
 	input_cost_per_custom_speech_audio_token_voice_live?: number;
 	output_cost_per_custom_speech_audio_token_voice_live?: number;
+	// Realtime avatar
+	output_cost_per_avatar_second?: number;
+	output_cost_per_custom_avatar_second?: number;
 	// Other
 	web_search_cost_per_request?: number;
 	input_cost_per_query?: number;

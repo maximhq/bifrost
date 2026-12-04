@@ -1645,6 +1645,8 @@
 			"output_cost_per_standard_speech_audio_token_voice_live": "輸出 / 標準語音音訊權杖（Voice Live）",
 			"input_cost_per_custom_speech_audio_token_voice_live": "輸入 / 自訂語音音訊權杖（Voice Live）",
 			"output_cost_per_custom_speech_audio_token_voice_live": "輸出 / 自訂語音音訊權杖（Voice Live）",
+			"output_cost_per_avatar_second": "輸出 / 虛擬形象秒",
+			"output_cost_per_custom_avatar_second": "輸出 / 自訂虛擬形象秒",
 			"output_cost_per_video_token": "輸出 / 影片權杖",
 			"input_cost_per_image_token": "輸入 / 圖片 token",
 			"input_cost_per_image": "輸入 / 圖片",

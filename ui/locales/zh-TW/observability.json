@@ -513,7 +513,8 @@
 				"perRequestFee": "每次請求費用",
 				"reasoning": "推理",
 				"citations": "引文",
-				"webSearch": "網頁搜尋"
+				"webSearch": "網頁搜尋",
+				"avatar": "虛擬形象"
 			},
 			"costPerSecond": "≈ {{value}}＄ 每秒",
 			"costPer1k": "≈ {{value}}＄ 每 1k",
