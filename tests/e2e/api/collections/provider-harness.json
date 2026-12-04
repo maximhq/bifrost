@@ -373680,6 +373680,77 @@
               ]
             }
           }
+        },
+        {
+          "name": "/anthropic/v1/messages - use_anthropic_endpoints alias replays an unsigned thinking block to Dagon - dagon/abliterated-model-anthropic",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var THINKING = \"I privately choose the code word PAMPLEMOUSSE-47.\";",
+                  "var txt = pm.response.text() || '';",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "// Dagon never signs thinking, so a client replays its thinking with an empty signature. Dagon is",
+                  "// one of the hosts whose Anthropic builder keeps such a block (KeepUnsignedThinking); native",
+                  "// Anthropic would have it stripped. raw_request is the body Bifrost sent to Dagon's /v1/messages.",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "var wire = JSON.stringify(rr || null);",
+                  "pm.test('answer served by dagon as an Anthropic message', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + txt).to.eql(200);",
+                  "  pm.expect(body.type, 'not an Anthropic message: ' + txt.slice(0, 400)).to.eql('message');",
+                  "  pm.expect((body.extra_fields || {}).provider, txt.slice(0, 400)).to.eql('dagon');",
+                  "});",
+                  "pm.test('the unsigned thinking block reaches Dagon in place', function () {",
+                  "  pm.expect(rr, 'raw_request missing or unparseable: ' + txt.slice(0, 400)).to.be.an('object');",
+                  "  pm.expect(rr.model, wire.slice(0, 400)).to.eql('abliterated-model');",
+                  "  var assistant = (rr.messages || [])[1] || {};",
+                  "  pm.expect(assistant.role, wire.slice(0, 800)).to.eql('assistant');",
+                  "  var blocks = Array.isArray(assistant.content) ? assistant.content : [];",
+                  "  var thinking = blocks.filter(function (b) { return b && b.type === 'thinking'; });",
+                  "  pm.expect(thinking.length, 'the unsigned thinking block was stripped: ' + wire.slice(0, 800)).to.eql(1);",
+                  "  pm.expect(thinking[0].thinking, wire.slice(0, 800)).to.eql(THINKING);",
+                  "  pm.expect(blocks[0] && blocks[0].type, 'thinking must stay ahead of the tool_use: ' + wire.slice(0, 800)).to.eql('thinking');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"dagon/abliterated-model-anthropic\",\n  \"max_tokens\": 3000,\n  \"thinking\": {\n    \"type\": \"enabled\",\n    \"budget_tokens\": 2000\n  },\n  \"tools\": [\n    {\n      \"name\": \"ping\",\n      \"description\": \"ping\",\n      \"input_schema\": {\n        \"type\": \"object\",\n        \"properties\": {}\n      }\n    }\n  ],\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Pick a code word, then call ping.\"\n    },\n    {\n      \"role\": \"assistant\",\n      \"content\": [\n        {\n          \"type\": \"thinking\",\n          \"thinking\": \"I privately choose the code word PAMPLEMOUSSE-47.\",\n          \"signature\": \"\"\n        },\n        {\n          \"type\": \"tool_use\",\n          \"id\": \"t1\",\n          \"name\": \"ping\",\n          \"input\": {}\n        }\n      ]\n    },\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"tool_result\",\n          \"tool_use_id\": \"t1\",\n          \"content\": \"pong\"\n        }\n      ]\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
         }
       ]
     }
