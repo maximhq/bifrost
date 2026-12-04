@@ -3,7 +3,6 @@ package handlers
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net/http"
 	"sync/atomic"
 	"testing"
@@ -137,7 +136,8 @@ func TestAgentRefreshFailureStillReloadsGrantedKeys(t *testing.T) {
 		updated: schemas.AgentRegistrationView{Name: "alpha"},
 	}
 	reloader := &reloadCountingGovernanceManager{}
-	h := NewAgentGatewayHandler(manager, registrations, &lib.Config{LiveStore: live}, reloader)
+	h, err := NewAgentGatewayHandler(manager, registrations, &lib.Config{LiveStore: live}, reloader)
+	require.NoError(t, err)
 
 	createCtx := &fasthttp.RequestCtx{}
 	createCtx.Request.SetBodyString(`{}`)
@@ -203,7 +203,8 @@ func TestAgentDeleteAnswersASavedButStaleDelete(t *testing.T) {
 	defer manager.Close()
 	require.NoError(t, db.Create(&tables.TableAgentRegistration{Name: "alpha", AgentCardURL: "https://alpha.example/card", Enabled: true}).Error)
 
-	failed := NewAgentGatewayHandler(manager, deleteResultRegistrations{err: errors.New("delete failed")}, config, nil)
+	failed, err := NewAgentGatewayHandler(manager, deleteResultRegistrations{err: errors.New("delete failed")}, config, pricingOverrideTestGovernanceManager{})
+	require.NoError(t, err)
 	require.NoError(t, failed.refreshAgent(ctx, "alpha", false))
 	reqCtx := &fasthttp.RequestCtx{}
 	reqCtx.SetUserValue("name", "alpha")
@@ -214,7 +215,8 @@ func TestAgentDeleteAnswersASavedButStaleDelete(t *testing.T) {
 	_, ok := agents.Get("alpha")
 	require.True(t, ok, "a failed delete keeps the record")
 
-	saved := NewAgentGatewayHandler(manager, deleteResultRegistrations{err: fmt.Errorf("%w: holders", ErrSavedButNotReloaded)}, config, nil)
+	saved, err := NewAgentGatewayHandler(manager, deleteResultRegistrations{err: &lib.SavedNotAppliedError{Err: errors.New("holders")}}, config, pricingOverrideTestGovernanceManager{})
+	require.NoError(t, err)
 	reqCtx = &fasthttp.RequestCtx{}
 	reqCtx.SetUserValue("name", "alpha")
 	saved.delete(reqCtx)
