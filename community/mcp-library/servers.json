@@ -2518,6 +2518,25 @@
         "hosted"
       ],
       "icon_url": "https://raw.githubusercontent.com/mohamedalani/mimikflow-mcp/f660de6/logo-400.png"
+    },
+    {
+      "name": "LogBrew",
+      "description": "Connect AI tools to LogBrew to read production errors with their stack traces, logs, traces, and releases, query product analytics, and triage issues. Hosted remotely by LogBrew.",
+      "category": "Developer Tools",
+      "connection_type": "http",
+      "connection_url": "https://logbrew.co/mcp",
+      "auth_type": "oauth",
+      "docs_url": "https://docs.logbrew.co/guides/mcp",
+      "publisher": "LogBrew",
+      "tags": [
+        "logbrew",
+        "errors",
+        "logs",
+        "tracing",
+        "observability",
+        "developer-tools"
+      ],
+      "icon_url": "/images/mcp-servers/logbrew.svg"
     }
   ]
 }
