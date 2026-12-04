@@ -804,7 +804,7 @@ UpdateProjectRequest:
     relay_configs:
       type: array
       nullable: true
-      description: Replaces the project's relay access. Omit to leave it unchanged; [] clears it.
+      description: Replaces the project's relay access. Omit to leave it unchanged; [] or null clears it. A null does not count as sent, so relay_grants applies when it is also present.
       items:
         $ref: '#/ProjectRelayConfig'
     relay_grants:
