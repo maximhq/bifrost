@@ -334,7 +334,8 @@ func registerCollections(s *Store, o *storeOptions) (*Collections, error) {
 		ID:   registry.AgentName,
 		Page: registry.AgentsPage,
 		ByID: registry.AgentsByName,
-	}, MultiIndex(registry.AgentsAllowedByDefault, registry.AgentAllowedByDefault)); err != nil {
+	}, MultiIndex(registry.AgentsAllowedByDefault, registry.AgentAllowedByDefault),
+		UniqueIndex(registry.AgentsByIdPClientID, registry.AgentIdPClientID)); err != nil {
 		return nil, err
 	}
 	if c.ModelRouters, err = s.Register(KindModelRouter, nil, Loader[registry.ModelRouter]{

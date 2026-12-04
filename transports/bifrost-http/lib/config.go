@@ -463,6 +463,7 @@ type AgentRegistrationFileConfig struct {
 	AllowedCallerHeaders                   schemas.WhiteList     `json:"allowed_caller_headers"` // omitted means ["*"]
 	DeniedCallerHeaders                    schemas.BlackList     `json:"denied_caller_headers,omitempty"`
 	VirtualKeyIDs                          []string              `json:"virtual_key_ids,omitempty"`
+	IdPClientID                            string                `json:"idp_client_id,omitempty"` // Enterprise only
 }
 
 // agentFileNamePattern matches the agent manager's name rule: a lowercase
@@ -472,7 +473,7 @@ var agentFileNamePattern = regexp.MustCompile(`^[a-z0-9]+(?:-[a-z0-9]+)*$`)
 // validate applies the minimal subset of the agent manager's create-time
 // validation that a file declaration must pass before touching the store.
 // The manager re-validates everything else when the gateway is initialized.
-// token_exchange runtime auth needs an Enterprise deployment.
+// token_exchange runtime auth and idp_client_id need an Enterprise deployment.
 func (a *AgentRegistrationFileConfig) validate(isEnterprise bool) error {
 	name := strings.TrimSpace(a.Name)
 	if name == "" || len(name) > 255 || !agentFileNamePattern.MatchString(name) {
@@ -491,6 +492,12 @@ func (a *AgentRegistrationFileConfig) validate(isEnterprise bool) error {
 	if err = agent.ValidateCallerBoundAuth(a.DiscoveryAuth, a.RuntimeAuth, a.ForwardAcceptedCredentialOverridesAuth); err != nil {
 		return err
 	}
+	if strings.TrimSpace(a.IdPClientID) != "" && !isEnterprise {
+		return errors.New("idp_client_id is not supported")
+	}
+	if _, err = agent.NormalizeIdPClientID(a.IdPClientID); err != nil {
+		return err
+	}
 	return agent.ValidateCallerHeaderLists(a.AllowedCallerHeaders, a.DeniedCallerHeaders)
 }
 
@@ -505,6 +512,7 @@ func (a *AgentRegistrationFileConfig) toRegistration() *schemas.AgentRegistratio
 	ids := slices.Clone(a.VirtualKeyIDs)
 	sort.Strings(ids)
 	origins, _ := agent.ValidateCredentialOrigins(a.CredentialOrigins)
+	idpClientID, _ := agent.NormalizeIdPClientID(a.IdPClientID)
 	allowedCallerHeaders := slices.Clone(a.AllowedCallerHeaders)
 	if allowedCallerHeaders == nil {
 		allowedCallerHeaders = schemas.WhiteList{"*"}
@@ -523,6 +531,7 @@ func (a *AgentRegistrationFileConfig) toRegistration() *schemas.AgentRegistratio
 		AllowedCallerHeaders:                   allowedCallerHeaders,
 		DeniedCallerHeaders:                    slices.Clone(a.DeniedCallerHeaders),
 		VirtualKeyIDs:                          ids,
+		IdPClientID:                            idpClientID,
 		CreatedAt:                              now,
 		UpdatedAt:                              now,
 	}
@@ -4272,6 +4281,7 @@ func mergeAgentRegistrations(ctx context.Context, config *Config, fileAgents []*
 	for i := range existing {
 		existingByName[existing[i].Name] = &existing[i]
 	}
+	var blocked []blockedAgentWrite
 	for _, agent := range fileAgents {
 		fileHash, err := configstore.GenerateAgentRegistrationHash(agent)
 		if err != nil {
@@ -4283,15 +4293,63 @@ func mergeAgentRegistrations(ctx context.Context, config *Config, fileAgents []*
 			if match.ConfigHash == fileHash {
 				continue
 			}
-			if err := config.ConfigStore.UpdateAgentRegistration(ctx, agent); err != nil {
-				logger.Warn("failed to update agent registration %q: %v", agent.Name, err)
-			}
+			blocked = writeFileAgentRegistration(ctx, config, agent, true, blocked)
 			continue
 		}
-		if err := config.ConfigStore.CreateAgentRegistration(ctx, agent); err != nil {
-			logger.Warn("failed to create agent registration %q: %v", agent.Name, err)
+		blocked = writeFileAgentRegistration(ctx, config, agent, false, blocked)
+	}
+	retryFileAgentRegistrations(ctx, config, blocked)
+}
+
+// blockedAgentWrite is a file declaration whose write was refused because
+// another registration still held its identity-provider client ID.
+type blockedAgentWrite struct {
+	agent  *schemas.AgentRegistration
+	update bool
+}
+
+// writeFileAgentRegistration creates or updates one file declaration, warning
+// on failure. A write refused because another registration holds its
+// identity-provider client ID is appended to blocked instead: a later write in
+// the same load may release that client ID.
+func writeFileAgentRegistration(ctx context.Context, config *Config, agent *schemas.AgentRegistration, update bool, blocked []blockedAgentWrite) []blockedAgentWrite {
+	err := storeFileAgentRegistration(ctx, config, agent, update)
+	if err == nil {
+		return blocked
+	}
+	var inUse *configstore.ErrAgentIdPClientIDInUse
+	if errors.As(err, &inUse) {
+		return append(blocked, blockedAgentWrite{agent: agent, update: update})
+	}
+	logFileAgentWriteFailure(agent.Name, update, err)
+	return blocked
+}
+
+// retryFileAgentRegistrations writes once more the declarations whose client
+// ID was held when they were first written, after every other write of the
+// load, so moving a client ID between agents in config.json does not depend
+// on their order in the file.
+func retryFileAgentRegistrations(ctx context.Context, config *Config, blocked []blockedAgentWrite) {
+	for _, write := range blocked {
+		if err := storeFileAgentRegistration(ctx, config, write.agent, write.update); err != nil {
+			logFileAgentWriteFailure(write.agent.Name, write.update, err)
 		}
 	}
+}
+
+func storeFileAgentRegistration(ctx context.Context, config *Config, agent *schemas.AgentRegistration, update bool) error {
+	if update {
+		return config.ConfigStore.UpdateAgentRegistration(ctx, agent)
+	}
+	return config.ConfigStore.CreateAgentRegistration(ctx, agent)
+}
+
+func logFileAgentWriteFailure(name string, update bool, err error) {
+	if update {
+		logger.Warn("failed to update agent registration %q: %v", name, err)
+		return
+	}
+	logger.Warn("failed to create agent registration %q: %v", name, err)
 }
 
 // syncAgentRegistrationsFromFile makes the database mirror the config file:
@@ -4311,6 +4369,7 @@ func syncAgentRegistrationsFromFile(ctx context.Context, config *Config, fileAge
 	}
 
 	keepNames := make(map[string]bool, len(fileAgents))
+	var blocked []blockedAgentWrite
 	for _, agent := range fileAgents {
 		match := existingByName[agent.Name]
 		// Mark the matched existing registration as kept before anything that
@@ -4331,16 +4390,10 @@ func syncAgentRegistrationsFromFile(ctx context.Context, config *Config, fileAge
 			if match.ConfigHash == fileHash {
 				continue
 			}
-			if err := config.ConfigStore.UpdateAgentRegistration(ctx, agent); err != nil {
-				logger.Warn("failed to update agent registration %q: %v", agent.Name, err)
-			}
+			blocked = writeFileAgentRegistration(ctx, config, agent, true, blocked)
 			continue
 		}
-		if err := config.ConfigStore.CreateAgentRegistration(ctx, agent); err != nil {
-			logger.Warn("failed to create agent registration %q: %v", agent.Name, err)
-			continue
-		}
-		keepNames[agent.Name] = true
+		blocked = writeFileAgentRegistration(ctx, config, agent, false, blocked)
 	}
 
 	for i := range existing {
@@ -4351,6 +4404,7 @@ func syncAgentRegistrationsFromFile(ctx context.Context, config *Config, fileAge
 			logger.Warn("failed to delete agent registration %q: %v", existing[i].Name, err)
 		}
 	}
+	retryFileAgentRegistrations(ctx, config, blocked)
 }
 
 // loadGovernanceConfig loads and merges governance config from file
