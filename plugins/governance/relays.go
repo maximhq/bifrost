@@ -31,7 +31,20 @@ func (p *GovernancePlugin) PreRelayHook(ctx *schemas.BifrostContext, req *schema
 		return req, &schemas.RelayPluginShortCircuit{Error: bifrostErr}, nil
 	}
 	access := ctx.Grant().Access()
-	if access != nil && !relayCallAllowed(access, req) {
+	if access == nil {
+		return req, nil, nil
+	}
+	allowed, lookupErr := relayCallAllowed(ctx, access, req, p.relayJobStartRoute)
+	if lookupErr != nil {
+		// A failed store read is no refusal: the caller retries instead of being told it lacks access.
+		return req, &schemas.RelayPluginShortCircuit{Error: &schemas.BifrostError{
+			IsBifrostError: true,
+			StatusCode:     bifrost.Ptr(503),
+			Error:          &schemas.ErrorField{Message: fmt.Sprintf("Relay '%s': could not check access for this status check: %v", req.RelayName, lookupErr)},
+			ExtraFields:    schemas.BifrostErrorExtraFields{RequestType: schemas.RelayRequest},
+		}}, nil
+	}
+	if !allowed {
 		ctx.SetValue(governanceRejectedContextKey, true)
 		denied := deniedRelayRoute(access, req)
 		return req, &schemas.RelayPluginShortCircuit{Error: &schemas.BifrostError{
@@ -125,23 +138,51 @@ func (p *GovernancePlugin) ReportRelayUsage(ctx context.Context, report jobaccou
 	return errors.Join(errs...)
 }
 
+// relayJobStartRouteLookup names the route that started a relay job, "" when its row predates
+// recording it.
+type relayJobStartRouteLookup func(ctx context.Context, relayName, routeKey, jobID string) (string, error)
+
+// relayJobStartRoute reads the route that started a relay job from the config store, the way the
+// provider-job ownership checks read their job rows (see providerjobs.go). With no config store it
+// names none, so the routes sharing the job's template stand in.
+func (p *GovernancePlugin) relayJobStartRoute(ctx context.Context, relayName, routeKey, jobID string) (string, error) {
+	if p.configStore == nil {
+		return "", nil
+	}
+	return jobaccounting.RelayJobStartRoute(ctx, p.configStore, relayName, routeKey, jobID)
+}
+
 // relayCallAllowed reports whether access allows this relay call: its matched route along with
 // every route a variant of its path would match, or for a status check on a job Bifrost started,
-// the route that started the job.
-func relayCallAllowed(access schemas.Access, req *schemas.BifrostRelayRequest) bool {
+// the route that started the job. That route is read only when the matched route does not already
+// allow the call, and a failed read is returned.
+func relayCallAllowed(ctx context.Context, access schemas.Access, req *schemas.BifrostRelayRequest, startRoute relayJobStartRouteLookup) (bool, error) {
 	allowed := access.IsRelayAllowed(req.RelayName, req.RouteID)
 	for _, routeID := range req.ShadowRouteIDs {
 		allowed = allowed && access.IsRelayAllowed(req.RelayName, routeID)
 	}
 	if allowed {
-		return true
+		return true, nil
 	}
-	for _, routeID := range req.JobRouteIDs {
-		if access.IsRelayAllowed(req.RelayName, routeID) {
-			return true
+	if req.StatusJob == nil {
+		return false, nil
+	}
+	for _, template := range req.StatusJob.Templates {
+		routeIDs := template.FallbackRouteIDs
+		startID, err := startRoute(ctx, req.RelayName, template.RouteKey, req.StatusJob.JobID)
+		if err != nil {
+			return false, err
+		}
+		if startID != "" {
+			routeIDs = []string{startID}
+		}
+		for _, routeID := range routeIDs {
+			if access.IsRelayAllowed(req.RelayName, routeID) {
+				return true, nil
+			}
 		}
 	}
-	return false
+	return false, nil
 }
 
 // deniedRelayRoute returns the route a refusal is about: the matched route when it is not granted,

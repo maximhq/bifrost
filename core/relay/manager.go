@@ -63,8 +63,6 @@ type Manager struct {
 	// knownJob reports whether a relay started a job with this id on this job route; nil (no job
 	// store) relays no call as a status check.
 	knownJob atomic.Pointer[JobLookup]
-	// jobStartRoute names the route that started a job, for authorising its status checks.
-	jobStartRoute atomic.Pointer[JobStartRouteLookup]
 }
 
 // NewManager returns an empty manager. store may be nil, in which case endpoints can only be made
@@ -404,20 +402,6 @@ func (m *Manager) Names() []string {
 // real status check is not charged or refused over a blip.
 type JobLookup func(ctx context.Context, relayName, routeKey, jobID string) (bool, error)
 
-// JobStartRouteLookup returns the ID of the route that started the job relayName recorded under
-// routeKey and this upstream id, "" when its row predates recording it.
-type JobStartRouteLookup func(ctx context.Context, relayName, routeKey, jobID string) (string, error)
-
-// SetJobStartRouteLookup sets how a status check finds the route that started its job, so access
-// to the job follows that route rather than every route sharing its poll template.
-func (m *Manager) SetJobStartRouteLookup(lookup JobStartRouteLookup) {
-	if lookup == nil {
-		m.jobStartRoute.Store(nil)
-		return
-	}
-	m.jobStartRoute.Store(&lookup)
-}
-
 // errJobLookupFailed is a status check whose job could not be confirmed because the lookup failed.
 var errJobLookupFailed = errors.New("could not confirm the job this status check names; try again")
 
@@ -588,11 +572,7 @@ func (m *Manager) Serve(ctx *schemas.BifrostContext, in Request) (*Result, *sche
 	}
 	req.ShadowRouteIDs = p.shadowIDs
 	if p.statusJobID != "" {
-		jobRouteIDs, lookupErr := m.statusCheckRouteIDs(ctx, e, p.statusJobID, p.statusMatches)
-		if lookupErr != nil {
-			return nil, statusError(http.StatusServiceUnavailable, lookupErr.Error())
-		}
-		req.JobRouteIDs = jobRouteIDs
+		req.StatusJob = e.statusJob(p.statusJobID, p.statusMatches)
 	}
 	if p.route != nil {
 		req.RouteID = p.route.id
