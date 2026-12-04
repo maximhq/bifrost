@@ -166,8 +166,8 @@ func loadBuiltinPlugin(ctx context.Context, name string, pluginConfig any, bifro
 		// core session routing, and warm coordination its own shared table.
 		// Both fields are runtime-only and never persisted in plugin
 		// configuration.
-		routingConfig.Sessions = bifrostConfig.Shared.Sessions
-		routingConfig.Warm = bifrostConfig.Shared.Warm
+		routingConfig.Sessions = bifrostConfig.SharedTables.Sessions
+		routingConfig.Warm = bifrostConfig.SharedTables.Warm
 		// Routing rules read the virtual key and its live budget/rate-limit usage, so the
 		// governance plugin must already be registered when this runs.
 		governancePlugin, err := lib.FindPluginAs[governance.BaseGovernancePlugin](bifrostConfig, governancePluginNameFromContext(ctx))
@@ -248,7 +248,7 @@ func (s *BifrostHTTPServer) getPluginConfig(name string) *schemas.PluginConfig {
 	return nil
 }
 
-// IsFixedBuiltinPlugin implements handlers.PluginsLoader: the built-in plugins Bifrost configures
+// IsFixedBuiltinPlugin implements handlers.PluginManager: the built-in plugins Bifrost configures
 // itself, which the plugins API may not create, change or delete.
 func (s *BifrostHTTPServer) IsFixedBuiltinPlugin(name string) bool {
 	return lib.IsFixedBuiltinPlugin(name)

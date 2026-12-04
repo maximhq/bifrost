@@ -552,9 +552,31 @@ export function LogAppCell({
 	const icon = app ? customAppIcons[app] || clientApp.icon : clientApp.icon;
 	const label = logAppDisplayName(clientApp, userAgent ?? undefined);
 	return (
-		<div className="flex min-w-0 items-center gap-2" title={userAgent || undefined}>
-			{icon ? <img className="rounded-sm" src={icon} alt={label} width={20} height={20} loading="lazy" decoding="async" /> : null}
-			<span className="truncate text-[12px]">{label}</span>
+		<div className="flex min-w-0 items-center gap-2">
+			{icon ? (
+				<img
+					className="shrink-0 rounded-sm"
+					src={icon}
+					alt={label}
+					title={userAgent || undefined}
+					width={20}
+					height={20}
+					loading="lazy"
+					decoding="async"
+				/>
+			) : null}
+			<TruncatedLabel
+				className="text-[12px]"
+				tooltipSide="top"
+				tooltip={
+					<div className="flex max-w-xs flex-col gap-0.5">
+						<span>{label}</span>
+						{userAgent ? <span className="text-muted-foreground font-mono text-[11px] break-all">{userAgent}</span> : null}
+					</div>
+				}
+			>
+				{label}
+			</TruncatedLabel>
 		</div>
 	);
 }

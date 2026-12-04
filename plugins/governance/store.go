@@ -232,8 +232,8 @@ type GovernanceStore interface {
 	// In-memory usage updates for scoped model configs (mirror the global model updates).
 	// scope/scopeID identify the owning entity; an empty scope or scopeID is a no-op.
 	// In-memory reset checks (return items that need DB sync)
-	ResetExpiredRateLimitsInMemory(ctx context.Context, rateLimitIDs ...string) []*RateLimitReset
-	ResetExpiredBudgetsInMemory(ctx context.Context, budgetIDs ...string) []*configstoreTables.TableBudget
+	ResetExpiredRateLimitsInMemory(ctx context.Context, refreshReferences bool, rateLimitIDs ...string) []*RateLimitReset
+	ResetExpiredBudgetsInMemory(ctx context.Context, refreshReferences bool, budgetIDs ...string) []*configstoreTables.TableBudget
 	// ResetBudgetUsageInMemory clears one budget's usage on operator request,
 	// leaving its reset boundary untouched.
 	ResetBudgetUsageInMemory(ctx context.Context, budgetID string) (*configstoreTables.TableBudget, bool)
@@ -310,10 +310,10 @@ func (gs *LocalGovernanceStore) createTables(ctx context.Context) error {
 	if gs.modelConfigKeyOf, err = gs.live.NewTable[string, string](ctx, modelConfigKeyOfTable); err != nil {
 		return err
 	}
-	if gs.budgetUsage, err = gs.live.RegisterState[LimitState](ctx, budgetUsageTable, livestore.KindBudget); err != nil {
+	if gs.budgetUsage, err = gs.live.NewTable[string, *LimitState](ctx, budgetUsageTable, livestore.KeyedBy(livestore.KindBudget)); err != nil {
 		return err
 	}
-	if gs.rateLimitUsage, err = gs.live.RegisterState[LimitState](ctx, rateLimitUsageTable, livestore.KindRateLimit); err != nil {
+	if gs.rateLimitUsage, err = gs.live.NewTable[string, *LimitState](ctx, rateLimitUsageTable, livestore.KeyedBy(livestore.KindRateLimit)); err != nil {
 		return err
 	}
 	if gs.permitViews, err = gs.live.NewTable[livestore.Hash, *permitView](ctx, permitViewsTable, livestore.WithGeneration(gs.permitGen.Load)); err != nil {
@@ -622,7 +622,7 @@ func (gs *LocalGovernanceStore) BumpBudgetUsage(ctx context.Context, budgetID st
 		target := gs.budgetResetTarget(&view, time.Now())
 		if target != nil && resetAttempts < maxRequestTimeResetAttempts {
 			resetAttempts++
-			gs.ResetExpiredBudgetsInMemory(ctx, budgetID)
+			gs.ResetExpiredBudgetsInMemory(ctx, false, budgetID)
 			continue
 		}
 		next := *cur
@@ -700,7 +700,7 @@ func (gs *LocalGovernanceStore) BumpRateLimitUsage(ctx context.Context, rateLimi
 		tokenNewLastReset, requestNewLastReset := gs.rateLimitResetTargets(&view, time.Now())
 		if (tokenNewLastReset != nil || requestNewLastReset != nil) && resetAttempts < maxRequestTimeResetAttempts {
 			resetAttempts++
-			gs.ResetExpiredRateLimitsInMemory(ctx, rateLimitID)
+			gs.ResetExpiredRateLimitsInMemory(ctx, false, rateLimitID)
 			continue
 		}
 		next := *cur
@@ -884,6 +884,12 @@ type RateLimitReset struct {
 	tokenReset   bool
 	requestReset bool
 }
+
+// TokenReset reports whether the token counter was reset.
+func (r *RateLimitReset) TokenReset() bool { return r.tokenReset }
+
+// RequestReset reports whether the request counter was reset.
+func (r *RateLimitReset) RequestReset() bool { return r.requestReset }
 
 // ResetRateLimitAt atomically resets one or both rate-limit counters on the
 // rate limit identified by rateLimitID. A non-nil tokenNewLastReset resets the
@@ -1507,8 +1513,8 @@ func (gs *LocalGovernanceStore) grantKeys(p *registry.ProviderGrant) []configsto
 // of their own: MCP configs carry no row ID, and agent and relay grants no creation time.
 func (gs *LocalGovernanceStore) virtualKeyView(ctx context.Context, k *registry.VirtualKey) *configstoreTables.TableVirtualKey {
 	active := k.Active
-	set, ok := gs.live.Collections.GrantSet(k.Grants)
-	if !ok {
+	set := k.Grants
+	if set == nil {
 		set = &registry.GrantSet{}
 	}
 	vk := &configstoreTables.TableVirtualKey{
@@ -2226,28 +2232,21 @@ func idList(id string) []string {
 // checkRateLimit reports whether one rate limit, held by the named entity, is exhausted once the
 // remote baselines are added to its local usage. A counter whose window has closed but has not been
 // swept yet is skipped, and the request counter is skipped for a live session's continuation.
-func checkRateLimit(entity string, rateLimit *configstoreTables.TableRateLimit, tokensBaselines map[string]int64, requestsBaselines map[string]int64, sessionContinuation bool) (Decision, error) {
+func (gs *LocalGovernanceStore) checkRateLimit(entity string, rateLimit *configstoreTables.TableRateLimit, tokensBaselines map[string]int64, requestsBaselines map[string]int64, sessionContinuation bool, now time.Time) (Decision, error) {
 	var violations []string
-	// Check if rate limit needs reset (in-memory check)
-	// Track which limits are expired so we can skip only those specific checks
-	tokenLimitExpired := false
-	if rateLimit.TokenResetDuration != nil {
-		if duration, err := configstoreTables.ParseDuration(*rateLimit.TokenResetDuration); err == nil {
-			if time.Since(rateLimit.TokenLastReset) >= duration {
-				// Token rate limit expired but hasn't been reset yet - skip token check only
-				tokenLimitExpired = true
-			}
-		}
-	}
-	requestLimitExpired := false
-	if rateLimit.RequestResetDuration != nil {
-		if duration, err := configstoreTables.ParseDuration(*rateLimit.RequestResetDuration); err == nil {
-			if time.Since(rateLimit.RequestLastReset) >= duration {
-				// Request rate limit expired but hasn't been reset yet - skip request check only
-				requestLimitExpired = true
-			}
-		}
-	}
+	// Whether a window has closed must be decided by exactly the same
+	// predicate the reset path uses, as checkBudget does. Open-coding it
+	// here as time.Since(LastReset) >= ParseDuration(...) disagreed with
+	// rateLimitResetTarget in two ways: it judged a calendar-aligned
+	// 1M/1Q/1Y window as 30/90/365 days, so on the last day of a longer
+	// period it skipped enforcement while no reset was due; and a
+	// non-positive duration skipped enforcement forever.
+	//
+	// An expired-but-unswept counter is skipped rather than denied, as
+	// before: the reset lands on the next sweep or in the post-request
+	// usage bump.
+	_, tokenLimitExpired := gs.rateLimitResetDue(rateLimit.TokenResetDuration, rateLimit.IsCalendarAligned, rateLimit.CreatedAt, rateLimit.TokenLastReset, now, false)
+	_, requestLimitExpired := gs.rateLimitResetDue(rateLimit.RequestResetDuration, rateLimit.IsCalendarAligned, rateLimit.CreatedAt, rateLimit.RequestLastReset, now, false)
 
 	tokensBaseline, exists := tokensBaselines[rateLimit.ID]
 	if !exists {
@@ -2769,6 +2768,16 @@ func (gs *LocalGovernanceStore) budgetResetTarget(budget *configstoreTables.Tabl
 			gs.logger.Error("non-positive budget reset duration %s: budget will not auto-reset", budget.ResetDuration)
 			return nil
 		}
+		// WindowStart anchors a rolling window at CreatedAt, or LastReset when it is unset.
+		anchor := budget.CreatedAt
+		if anchor.IsZero() {
+			anchor = budget.LastReset
+		}
+		target := budget.WindowStart(now)
+		if configstoreTables.RollingResetDue(anchor, budget.LastReset, target, duration) {
+			return &target
+		}
+		return nil
 	}
 	target := budget.WindowStart(now)
 	if target.After(budget.LastReset) {
@@ -2880,7 +2889,8 @@ func (gs *LocalGovernanceStore) AdoptRateLimitCalendarAlignmentInMemory(ctx cont
 
 // ResetExpiredBudgetsInMemory checks and resets budgets that have exceeded their reset duration.
 // With no budgetIDs it scans every budget; with IDs it only checks those budgets.
-func (gs *LocalGovernanceStore) ResetExpiredBudgetsInMemory(ctx context.Context, budgetIDs ...string) []*configstoreTables.TableBudget {
+func (gs *LocalGovernanceStore) ResetExpiredBudgetsInMemory(ctx context.Context, refreshReferences bool, budgetIDs ...string) []*configstoreTables.TableBudget {
+	_ = refreshReferences
 	now := time.Now()
 	var resetBudgets []*configstoreTables.TableBudget
 	resetOne := func(id string, st *LimitState) {
@@ -2928,35 +2938,52 @@ func (gs *LocalGovernanceStore) ResetExpiredBudgetsInMemory(ctx context.Context,
 // matters; the two must stay in step because a rate limit and a budget on the
 // same owner are expected to roll over together.
 func (gs *LocalGovernanceStore) rateLimitResetTarget(resetDuration *string, calendarAligned bool, anchor, lastReset time.Time, now time.Time) *time.Time {
-	if resetDuration == nil {
+	target, due := gs.rateLimitResetDue(resetDuration, calendarAligned, anchor, lastReset, now, true)
+	if !due {
 		return nil
+	}
+	return &target
+}
+
+// rateLimitResetDue is rateLimitResetTarget returning the target by value, so
+// checkRateLimit can ask whether a window has closed on every request without
+// a heap allocation for the pointer. logInvalid reports an invalid or
+// non-positive duration; checkRateLimit passes false so a misconfigured limit
+// is not logged on every request it checks.
+func (gs *LocalGovernanceStore) rateLimitResetDue(resetDuration *string, calendarAligned bool, anchor, lastReset time.Time, now time.Time, logInvalid bool) (time.Time, bool) {
+	if resetDuration == nil {
+		return time.Time{}, false
 	}
 	if calendarAligned && configstoreTables.IsCalendarAlignableDuration(*resetDuration) {
 		period := configstoreTables.GetCalendarPeriodStart(*resetDuration, now, configstoreTables.QuarterStartNotApplicable)
 		if period.After(lastReset) {
-			return &period
+			return period, true
 		}
-		return nil
+		return time.Time{}, false
 	}
 	duration, err := configstoreTables.ParseDuration(*resetDuration)
 	if err != nil {
-		gs.logger.Error("invalid rate limit reset duration %s: %v", *resetDuration, err)
-		return nil
+		if logInvalid {
+			gs.logger.Error("invalid rate limit reset duration %s: %v", *resetDuration, err)
+		}
+		return time.Time{}, false
 	}
 	// A non-positive duration would be perpetually due, spinning BumpRateLimitUsage
 	// forever (issue #4851 class); treat it as invalid, same as unparseable.
 	if duration <= 0 {
-		gs.logger.Error("non-positive rate limit reset duration %s: counter will not auto-reset", *resetDuration)
-		return nil
+		if logInvalid {
+			gs.logger.Error("non-positive rate limit reset duration %s: counter will not auto-reset", *resetDuration)
+		}
+		return time.Time{}, false
 	}
 	if anchor.IsZero() {
 		anchor = lastReset
 	}
 	target := configstoreTables.RollingWindowStart(anchor, duration, now)
-	if target.After(lastReset) {
-		return &target
+	if configstoreTables.RollingResetDue(anchor, lastReset, target, duration) {
+		return target, true
 	}
-	return nil
+	return time.Time{}, false
 }
 
 // rateLimitResetTargets returns reset targets for the token and request counters.
@@ -2989,7 +3016,8 @@ func (gs *LocalGovernanceStore) resetExpiredRateLimitFromSnapshot(ctx context.Co
 
 // ResetExpiredRateLimitsInMemory performs reset of expired rate limits for both provider-level and VK-level.
 // With no rateLimitIDs it scans every rate limit; with IDs it only checks those rate limits.
-func (gs *LocalGovernanceStore) ResetExpiredRateLimitsInMemory(ctx context.Context, rateLimitIDs ...string) []*RateLimitReset {
+func (gs *LocalGovernanceStore) ResetExpiredRateLimitsInMemory(ctx context.Context, refreshReferences bool, rateLimitIDs ...string) []*RateLimitReset {
+	_ = refreshReferences
 	now := time.Now()
 	var resetRateLimits []*RateLimitReset
 	resetOne := func(id string, st *LimitState) {
@@ -4153,13 +4181,14 @@ func (gs *LocalGovernanceStore) CheckRateLimits(ctx context.Context, limits []sc
 		return DecisionAllow, nil
 	}
 	sessionContinuation := isLiveSessionContinuation(ctx)
+	now := time.Now()
 	for _, limit := range limits {
 		settings, st, ok := gs.rateLimitAt(limit.ID)
 		if !ok {
 			continue
 		}
 		rateLimit := rateLimitView(settings, st)
-		if decision, err := checkRateLimit(limitLabel(limit), &rateLimit, tokensBaselines, requestsBaselines, sessionContinuation); err != nil {
+		if decision, err := gs.checkRateLimit(limitLabel(limit), &rateLimit, tokensBaselines, requestsBaselines, sessionContinuation, now); err != nil {
 			return decision, err
 		}
 	}
