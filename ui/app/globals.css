@@ -846,3 +846,8 @@ div.content-container:has(.no-border-parent) #trial-notification-banner {
 		animation: none;
 	}
 }
+/* Radix portals each TooltipContent inside a popper wrapper div and sets pointer-events inline, so both need overriding. */
+[data-radix-popper-content-wrapper]:has(> [data-slot="tooltip-content"].pointer-events-none),
+[data-slot="tooltip-content"].pointer-events-none {
+	pointer-events: none !important;
+}

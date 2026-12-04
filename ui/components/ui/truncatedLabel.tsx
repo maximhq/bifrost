@@ -10,6 +10,8 @@ type TruncatedLabelProps = {
 	className?: string;
 	tooltip?: React.ReactNode;
 	tooltipSide?: React.ComponentProps<typeof TooltipContent>["side"];
+	tooltipClassName?: string;
+	disableHoverableContent?: boolean;
 	/**
 	 * Which end of the string loses characters. `"start"` puts the ellipsis on
 	 * the left so the distinctive tail survives. See {@link StartTruncatedLabel}.
@@ -17,7 +19,16 @@ type TruncatedLabelProps = {
 	truncateFrom?: "start" | "end";
 } & Omit<React.ComponentProps<"span">, "children">;
 
-function TruncatedLabel({ children, className, tooltip, tooltipSide = "right", truncateFrom = "end", ...props }: TruncatedLabelProps) {
+function TruncatedLabel({
+	children,
+	className,
+	tooltip,
+	tooltipSide = "right",
+	tooltipClassName,
+	disableHoverableContent,
+	truncateFrom = "end",
+	...props
+}: TruncatedLabelProps) {
 	const [measureEl, setMeasureEl] = useState<HTMLSpanElement | null>(null);
 	const [isTruncated, setIsTruncated] = useState(false);
 
@@ -50,9 +61,11 @@ function TruncatedLabel({ children, className, tooltip, tooltipSide = "right", t
 	if (!isTruncated || tooltipContent == null) return inner;
 
 	return (
-		<Tooltip>
+		<Tooltip disableHoverableContent={disableHoverableContent}>
 			<TooltipTrigger asChild>{inner}</TooltipTrigger>
-			<TooltipContent side={tooltipSide}>{tooltipContent}</TooltipContent>
+			<TooltipContent side={tooltipSide} className={tooltipClassName}>
+				{tooltipContent}
+			</TooltipContent>
 		</Tooltip>
 	);
 }

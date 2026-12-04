@@ -10,6 +10,7 @@ import {
 	ComboboxList,
 } from "@/components/ui/combobox";
 import { PopoverTrigger } from "@/components/ui/popover";
+import { TruncatedLabel } from "@/components/ui/truncatedLabel";
 import { useDebouncedValue } from "@/hooks/useDebounce";
 import { getProviderLabel } from "@/lib/constants/logs";
 import { useGetBaseModelsQuery, useGetModelsQuery } from "@/lib/store/apis/providersApi";
@@ -130,6 +131,8 @@ interface ListedModel {
 
 const DEFAULT_PAGE_SIZE = 20;
 const CUSTOM_VALUE_PREFIX = "__custom__";
+// Above PopoverContent (z-[100]) so tooltips on options and chips are not hidden behind the dropdown.
+const MODEL_TOOLTIP_CLASS = "pointer-events-none z-[110] max-w-sm font-mono break-all";
 
 /** Substring match, used only when serverSearch is off. */
 function clientFilter(value: string, search: string): number {
@@ -406,7 +409,14 @@ export function ModelSelector(props: ModelSelectorProps) {
 			}}
 			className={cn(option.disabled && "cursor-not-allowed")}
 		>
-			<span className={cn("min-w-0 grow truncate", option.disabled && "text-muted-foreground")}>{option.label}</span>
+			<TruncatedLabel
+				className={cn("grow", option.disabled && "text-muted-foreground")}
+				tooltipSide="top"
+				tooltipClassName={MODEL_TOOLTIP_CLASS}
+				disableHoverableContent
+			>
+				{option.label}
+			</TruncatedLabel>
 			{!provider && option.provider && <span className="text-muted-foreground shrink-0 text-xs">{getProviderLabel(option.provider)}</span>}
 			{option.disabled && option.disabledReason && (
 				<Badge variant="outline" className="shrink-0 text-[10px] font-medium tracking-wide uppercase">
@@ -441,7 +451,7 @@ export function ModelSelector(props: ModelSelectorProps) {
 					aria-invalid={ariaInvalid}
 					data-testid={props["data-testid"] ?? "model-selector-trigger"}
 					className={cn(
-						"h-auto min-h-9 w-full justify-between !bg-transparent py-1.5 font-normal active:scale-none",
+						"flex h-auto min-h-9 w-full min-w-0 max-w-full justify-between overflow-hidden !bg-transparent py-1.5 font-normal active:scale-none",
 						shown.length === 0 && "text-muted-foreground",
 						className,
 					)}
@@ -453,7 +463,13 @@ export function ModelSelector(props: ModelSelectorProps) {
 						<span className="flex min-w-0 flex-1 flex-wrap items-center gap-1">
 							{shown.map((value) => (
 								<span key={value} className="bg-accent dark:bg-card flex max-w-[180px] items-center gap-1 rounded-sm px-1 py-0.5 text-xs">
-									{renderValueLabel ? renderValueLabel(value) : <span className="min-w-0 truncate">{labelFor(value)}</span>}
+									{renderValueLabel ? (
+										renderValueLabel(value)
+									) : (
+										<TruncatedLabel tooltipSide="top" tooltipClassName={MODEL_TOOLTIP_CLASS} disableHoverableContent>
+											{labelFor(value)}
+										</TruncatedLabel>
+									)}
 									{/*
 									 * The handler sits on the span, not the icon: the trigger is a Button, and
 									 * its variants set [&_svg]:pointer-events-none, so an icon inside it never
@@ -487,7 +503,9 @@ export function ModelSelector(props: ModelSelectorProps) {
 					) : renderValueLabel ? (
 						renderValueLabel(shown[0])
 					) : (
-						<span className="min-w-0 truncate">{labelFor(shown[0])}</span>
+						<TruncatedLabel tooltipSide="top" tooltipClassName={MODEL_TOOLTIP_CLASS} disableHoverableContent>
+							{labelFor(shown[0])}
+						</TruncatedLabel>
 					)}
 					<span className="ml-2 flex shrink-0 items-center gap-1">
 						{/* The magnifier on the closed trigger is what tells the user this opens into a search. */}
