@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -70,7 +71,8 @@ func TestTraceAcknowledgementHTTP(t *testing.T) {
 		{name: "html 200 succeeds", body: []byte("<html><body>ok</body></html>"), wantAckWarning: "non-protobuf"},
 		{name: "unsupported encoding 200 succeeds", contentEncoding: "br", body: []byte("compressed"), wantAckWarning: "unsupported OTLP trace acknowledgement encoding"},
 		{name: "oversized unsupported encoding is not reflected", contentEncoding: "br-reflected-secret-" + strings.Repeat("s", 8192), body: []byte("compressed"), wantAckWarning: "unsupported OTLP trace acknowledgement encoding"},
-		{name: "over 64KiB 200 succeeds without failing export", body: make([]byte, maxTraceResponseBytes+1), gzip: true, wantAckWarning: "exceeds"},
+		{name: "over 64KiB 200 succeeds without failing export", body: make([]byte, maxTraceResponseBytes+1), gzip: true, wantAckWarning: fmt.Sprintf("OTLP trace acknowledgement exceeds %d bytes", maxTraceResponseBytes)},
+		{name: "over 64KiB plain body 200 succeeds without compressed label", body: make([]byte, maxTraceResponseBytes+1), wantAckWarning: fmt.Sprintf("OTLP trace acknowledgement exceeds %d bytes", maxTraceResponseBytes)},
 		{name: "non-2xx fails export", status: http.StatusBadGateway, body: []byte("bad gateway"), wantError: "502"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -157,7 +159,7 @@ func TestTraceAcknowledgementHTTPBoundsCompressedInput(t *testing.T) {
 			result, err := client.emit(t.Context(), nil)
 			require.NoError(t, err, "oversized compressed 2xx ack must not fail the export")
 			require.Zero(t, result.partialSuccess.GetRejectedSpans())
-			require.Contains(t, result.ackWarning, "compressed OTLP trace acknowledgement exceeds")
+			require.Equal(t, fmt.Sprintf("OTLP trace acknowledgement exceeds %d bytes", maxTraceResponseBytes), result.ackWarning)
 		}
 	}
 }

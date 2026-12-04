@@ -117,7 +117,7 @@ func (c *OtelClientHTTP) emit(ctx context.Context, rs []*ResourceSpan) (traceExp
 	}
 	bodyBytes, err := io.ReadAll(io.LimitReader(responseBody, maxTraceResponseBytes+1))
 	if compressed.N == 0 {
-		return traceExportResult{ackWarning: fmt.Sprintf("compressed OTLP trace acknowledgement exceeds %d bytes", maxTraceResponseBytes)}, nil
+		return traceExportResult{ackWarning: fmt.Sprintf("OTLP trace acknowledgement exceeds %d bytes", maxTraceResponseBytes)}, nil
 	}
 	if err != nil {
 		return traceExportResult{ackWarning: fmt.Sprintf("read OTLP trace acknowledgement: %v", err)}, nil
