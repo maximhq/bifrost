@@ -33,9 +33,11 @@ func DefaultStreamFunctionCallArguments(model string) bool {
 // writes object keys raw into piece paths, so it is set only when every tool is a plain
 // function declaration whose property names cannot be read as path syntax. A /genai client
 // decides for itself (RecordStreamFunctionCallArguments): one that did not ask never gets
-// it. The field is only ever written true; a request that does not qualify is left untouched.
-func ApplyStreamFunctionCallArguments(ctx *schemas.BifrostContext, req *GeminiGenerationRequest, caps schemas.ModelCaps) {
-	if req == nil || len(req.Tools) == 0 {
+// it. On other routes eagerInputStreamingOff turns it off: the caller sets it when every
+// function tool sets eager_input_streaming false, Bedrock's rule for its request-wide beta.
+// The field is only ever written true; a request that does not qualify is left untouched.
+func ApplyStreamFunctionCallArguments(ctx *schemas.BifrostContext, req *GeminiGenerationRequest, caps schemas.ModelCaps, eagerInputStreamingOff bool) {
+	if req == nil || len(req.Tools) == 0 || eagerInputStreamingOff {
 		return
 	}
 	if asked, recorded := streamFunctionCallArgumentsChoice(ctx); recorded && !asked {

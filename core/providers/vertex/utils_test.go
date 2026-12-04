@@ -2229,6 +2229,21 @@ func TestVertexGeminiStreamFunctionCallArguments(t *testing.T) {
 		gemini.RecordStreamFunctionCallArguments(ctx, &in)
 		return ctx, in.ToBifrostResponsesRequest(ctx), nil
 	}
+	// anthropicStream converts a /anthropic body with the given tools array the way the route does.
+	anthropicStream := func(tools string) func() (string, error) {
+		return func() (string, error) {
+			var in anthropic.AnthropicMessageRequest
+			body := `{"model":"vertex/gemini-3.8-flash","max_tokens":64,"messages":[{"role":"user","content":"hi"}],"tools":` + tools + `}`
+			if err := json.Unmarshal([]byte(body), &in); err != nil {
+				return "", fmt.Errorf("anthropic body: %w", err)
+			}
+			ctx := newCtx()
+			return collect(provider.ResponsesStream(ctx, noHooks, nil, key, in.ToBifrostResponsesRequest(ctx)))
+		}
+	}
+	eagerChatTool := func(name string, eager *bool) schemas.ChatTool {
+		return schemas.ChatTool{Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{Name: name}, EagerInputStreaming: eager}
+	}
 	const genaiBody = `{"model":"vertex/gemini-3.8-flash","contents":[{"role":"user","parts":[{"text":"hi"}]}],"tools":[{"functionDeclarations":[{"name":"search"}]}]`
 	genaiStream := func(rest string) func() (string, error) {
 		return func() (string, error) {
@@ -2252,6 +2267,27 @@ func TestVertexGeminiStreamFunctionCallArguments(t *testing.T) {
 		{"/v1/responses stream", func() (string, error) {
 			return collect(provider.ResponsesStream(newCtx(), noHooks, nil, key, responses(functionTool)))
 		}, true, `{"q":"lighthouse"}`},
+		{"/v1/chat/completions stream, every tool eager_input_streaming false", func() (string, error) {
+			params := &schemas.ChatParameters{Tools: []schemas.ChatTool{eagerChatTool("search", new(false)), eagerChatTool("lookup", new(false))}}
+			return collect(provider.ChatCompletionStream(newCtx(), noHooks, nil, key, chat("gemini-3.8-flash", params)))
+		}, false, `{"q":"lighthouse"}`},
+		{"/v1/chat/completions stream, one tool eager_input_streaming false and one unset", func() (string, error) {
+			params := &schemas.ChatParameters{Tools: []schemas.ChatTool{eagerChatTool("search", new(false)), eagerChatTool("lookup", nil)}}
+			return collect(provider.ChatCompletionStream(newCtx(), noHooks, nil, key, chat("gemini-3.8-flash", params)))
+		}, true, `{"q":"lighthouse"}`},
+		{"/v1/chat/completions stream, one tool eager_input_streaming false and one true", func() (string, error) {
+			params := &schemas.ChatParameters{Tools: []schemas.ChatTool{eagerChatTool("search", new(false)), eagerChatTool("lookup", new(true))}}
+			return collect(provider.ChatCompletionStream(newCtx(), noHooks, nil, key, chat("gemini-3.8-flash", params)))
+		}, true, `{"q":"lighthouse"}`},
+		{"/v1/responses stream, eager_input_streaming false", func() (string, error) {
+			tool := functionTool
+			tool.EagerInputStreaming = new(false)
+			return collect(provider.ResponsesStream(newCtx(), noHooks, nil, key, responses(tool)))
+		}, false, `{"q":"lighthouse"}`},
+		{"/anthropic stream, eager_input_streaming false", anthropicStream(`[{"name":"search","input_schema":{"type":"object"},"eager_input_streaming":false}]`), false, `{"q":"lighthouse"}`},
+		{"/anthropic stream, eager_input_streaming unset", anthropicStream(`[{"name":"search","input_schema":{"type":"object"}}]`), true, `{"q":"lighthouse"}`},
+		{"/anthropic stream, schema-free tool with eager_input_streaming false", anthropicStream(`[{"name":"search","eager_input_streaming":false}]`), false, `{"q":"lighthouse"}`},
+		{"/anthropic stream, eager_input_streaming false and a schema-free tool unset", anthropicStream(`[{"name":"search","input_schema":{"type":"object"},"eager_input_streaming":false},{"name":"lookup"}]`), true, `{"q":"lighthouse"}`},
 		{"/genai stream, client did not ask", genaiStream(""), false, `{"q":"lighthouse"}`},
 		{"/genai stream, client asked", genaiStream(`,"toolConfig":{"functionCallingConfig":{"streamFunctionCallArguments":true}}`), true, `{"q":"lighthouse"}`},
 		{"/genai stream, client asked in snake_case", genaiStream(`,"tool_config":{"function_calling_config":{"stream_function_call_arguments":true}}`), true, `{"q":"lighthouse"}`},
