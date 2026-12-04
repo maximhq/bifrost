@@ -111,7 +111,35 @@ fi
 
 mkdir -p "$REPORT_DIR"
 
-cmd=(newman run "$COLLECTION" "${ENV_FLAG[@]}" -r cli,htmlextra)
+# A loopback-only vLLM model list keeps the served-name regression deterministic.
+VLLM_FIXTURE_LOG="$(mktemp)"
+VLLM_FIXTURE_PID=""
+source "$SCRIPT_DIR/../lib/clean-bifrost.sh"
+# shellcheck disable=SC2317 # Invoked by the EXIT trap.
+cleanup() {
+    stop_clean_bifrost "$API_DIR/$REPORT_DIR" || true
+    if [ -n "$VLLM_FIXTURE_PID" ]; then
+        kill "$VLLM_FIXTURE_PID" 2>/dev/null || true
+        wait "$VLLM_FIXTURE_PID" 2>/dev/null || true
+    fi
+    rm -f "$VLLM_FIXTURE_LOG"
+}
+trap 'cleanup' EXIT
+node "$SCRIPT_DIR/../vllm-model-names-fixture.mjs" > "$VLLM_FIXTURE_LOG" &
+VLLM_FIXTURE_PID=$!
+for ((attempt = 0; attempt < 50; attempt++)); do
+    [ -s "$VLLM_FIXTURE_LOG" ] && break
+    kill -0 "$VLLM_FIXTURE_PID" 2>/dev/null || break
+    sleep 0.1
+done
+VLLM_FIXTURE_URL="$(cat "$VLLM_FIXTURE_LOG")"
+if [ -z "$VLLM_FIXTURE_URL" ]; then
+    echo "Error: vLLM model-list fixture did not start" >&2
+    exit 1
+fi
+
+cmd=(newman run "$COLLECTION" "${ENV_FLAG[@]}" -r "cli,htmlextra")
+cmd+=(--env-var "vllm_fixture_url=$VLLM_FIXTURE_URL")
 
 # Forward a seed-env value if present, falling back to the process environment
 # so local runs work with credentials exported in the shell.
@@ -130,9 +158,7 @@ add_env_var_if_set() {
 # the collection's keys use Bifrost's `env.<NAME>` resolution, so each key reads
 # its credential from the Bifrost process env at request time (the Bifrost server
 # must have the provider env vars, e.g. OPENAI_API_KEY/ANTHROPIC_API_KEY/...).
-for v in e2e_seed_prefix; do
-    add_env_var_if_set "$v"
-done
+add_env_var_if_set e2e_seed_prefix
 
 # The live-model cache populates with one upstream round-trip's latency, and the
 # in-collection poll loop can busy-wait up to ~4s per attempt. Give scripts and
@@ -146,8 +172,6 @@ if [ "$ci_normalized" = "1" ] || [ "$ci_normalized" = "true" ]; then
 fi
 
 if [ -n "$BIFROST_BINARY" ]; then
-    source "$SCRIPT_DIR/../lib/clean-bifrost.sh"
-    trap 'stop_clean_bifrost "$API_DIR/$REPORT_DIR"' EXIT
     boot_clean_bifrost "$BIFROST_BINARY" "$PORT" || exit 1
     BIFROST_BASE_URL="http://localhost:$PORT"
 fi

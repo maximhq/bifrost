@@ -8,6 +8,7 @@ import (
 	"io"
 	"mime/multipart"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -98,7 +99,7 @@ func (provider *VLLMProvider) listModelsByKey(ctx *schemas.BifrostContext, key s
 		return nil, bifrostErr
 	}
 	url := baseURL + providerUtils.GetPathFromContext(ctx, "/v1/models")
-	return openai.ListModelsByKey(
+	response, bifrostErr := openai.ListModelsByKey(
 		ctx,
 		provider.client,
 		url,
@@ -109,6 +110,17 @@ func (provider *VLLMProvider) listModelsByKey(ctx *schemas.BifrostContext, key s
 		providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest),
 		providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse),
 	)
+	if bifrostErr != nil {
+		return nil, bifrostErr
+	}
+	if !request.Unfiltered && key.VLLMKeyConfig.ModelName != "" {
+		// Apply the same served-model constraint as key selection, after resolving key aliases.
+		response.Data = slices.DeleteFunc(response.Data, func(model schemas.Model) bool {
+			name := strings.TrimPrefix(model.ID, string(provider.GetProviderKey())+"/")
+			return key.Aliases.Resolve(name) != key.VLLMKeyConfig.ModelName
+		})
+	}
+	return response, nil
 }
 
 // ListModels performs a list models request to vLLM's API.

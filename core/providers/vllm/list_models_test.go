@@ -37,6 +37,117 @@ func modelsJSON(ids ...string) string {
 	return fmt.Sprintf(`{"object":"list","data":[%s]}`, data)
 }
 
+func TestListModels_ConfiguredModelName(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" {
+			t.Errorf("request path = %q, want /v1/models", r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, modelsJSON("alias-a", "alias-b"))
+	}))
+	defer server.Close()
+
+	tests := []struct {
+		name        string
+		modelName   string
+		models      schemas.WhiteList
+		blacklisted schemas.BlackList
+		aliases     schemas.KeyAliases
+		unfiltered  bool
+		wantIDs     []string
+	}{
+		{
+			name:      "wildcard lists only the configured upstream name",
+			modelName: "alias-a",
+			models:    schemas.WhiteList{"*"},
+			wantIDs:   []string{"vllm/alias-a"},
+		},
+		{
+			name:      "explicit allowlist still applies",
+			modelName: "alias-a",
+			models:    schemas.WhiteList{"alias-a"},
+			wantIDs:   []string{"vllm/alias-a"},
+		},
+		{
+			name:      "allowlist cannot admit another served name",
+			modelName: "alias-a",
+			models:    schemas.WhiteList{"alias-b"},
+		},
+		{
+			name:      "empty allowlist admits no models",
+			modelName: "alias-a",
+			models:    schemas.WhiteList{},
+		},
+		{
+			name:        "blacklist can exclude the configured name",
+			modelName:   "alias-a",
+			models:      schemas.WhiteList{"*"},
+			blacklisted: schemas.BlackList{"alias-a"},
+		},
+		{
+			name:      "key aliases resolve to the configured name",
+			modelName: "alias-a",
+			models:    schemas.WhiteList{"friendly", "other"},
+			aliases: schemas.KeyAliases{
+				"friendly": {ModelID: "alias-a"},
+				"other":    {ModelID: "alias-b"},
+			},
+			wantIDs: []string{"vllm/friendly"},
+		},
+		{
+			name:       "unfiltered discovery lists both upstream names",
+			modelName:  "alias-a",
+			models:     schemas.WhiteList{"*"},
+			unfiltered: true,
+			wantIDs:    []string{"vllm/alias-a", "vllm/alias-b"},
+		},
+		{
+			name:    "keys without a model name retain upstream discovery",
+			models:  schemas.WhiteList{"*"},
+			wantIDs: []string{"vllm/alias-a", "vllm/alias-b"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			key := schemas.Key{
+				ID:                "configured-key",
+				Models:            tt.models,
+				BlacklistedModels: tt.blacklisted,
+				Aliases:           tt.aliases,
+				VLLMKeyConfig: &schemas.VLLMKeyConfig{
+					URL:       schemas.SecretVar{Val: server.URL},
+					ModelName: tt.modelName,
+				},
+			}
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			response, bifrostErr := newTestVLLMProvider().ListModels(ctx, []schemas.Key{key}, &schemas.BifrostListModelsRequest{
+				Provider:   schemas.VLLM,
+				Unfiltered: tt.unfiltered,
+			})
+			if bifrostErr != nil {
+				t.Fatalf("ListModels returned error: %v", bifrostErr.Error)
+			}
+			got := make(map[string]bool, len(response.Data))
+			for _, model := range response.Data {
+				got[model.ID] = true
+			}
+			if len(response.Data) != len(tt.wantIDs) {
+				t.Errorf("model IDs = %v, want %v", got, tt.wantIDs)
+			}
+			for _, id := range tt.wantIDs {
+				if !got[id] {
+					t.Errorf("missing model %q in %v", id, got)
+				}
+			}
+			if len(response.KeyStatuses) != 1 || response.KeyStatuses[0].Status != schemas.KeyStatusSuccess {
+				t.Errorf("key statuses = %v, want one success", response.KeyStatuses)
+			}
+		})
+	}
+}
+
 func TestListModels_QueriesAllBackends(t *testing.T) {
 	t.Parallel()
 
