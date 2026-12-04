@@ -741,6 +741,66 @@ Through the API, an update that omits a list keeps its stored value, unlike the 
 
 The lists apply to every binding (JSON-RPC, HTTP+JSON, gRPC) and every upstream transport, for unary and streaming calls.
 
+## Record the calling agent
+
+When an agent calls another agent through Bifrost on a user's behalf, **Agent Logs** record both actors: the user, and the **calling agent**, the identity-provider client the user's token was issued to. Bifrost reads the client from a claim your identity provider signs, after it has validated the token for its own audience. Callers send nothing new, and nothing is forwarded to the agent being called.
+
+<Note>
+Recording the calling agent is a **Bifrost Enterprise** feature and needs an identity provider configured under [User Provisioning](/enterprise/user-provisioning).
+</Note>
+
+The row carries:
+
+- `calling_agent_client_id`: the client ID read from the token.
+- `calling_agent_name`: the registered agent linked to that client ID, when one is. Link an agent by setting its [identity-provider client ID](./registration#link-the-agents-identity-provider-client). A client no registration links is still recorded, by its ID alone.
+
+Both are recorded on JSON-RPC, HTTP+JSON and gRPC, on the operation and on its stream events. See [Read Agent Logs](./observability#see-who-called) to view and filter them.
+
+### When it is recorded
+
+All of these must hold:
+
+1. The identity provider has a calling-agent rule (see the [table below](#what-each-identity-provider-records)).
+2. The provider checks the audience of access tokens: `audience`, or an additional allowed audience, is set in its configuration, so only tokens issued for Bifrost validate. Without an enforced audience, Bifrost would also accept a token the agent obtained for any other API, so it records no calling agent.
+3. The caller authenticates with an identity-provider token: `Authorization: Bearer <token>` over HTTP, or the `authorization` metadata over gRPC. The token resolves to a Bifrost user, and the user and the calling agent come from that same token.
+4. The claim value is not Bifrost's own sign-in client (the `clientId` in User Provisioning), is at most 255 characters, and has no control characters.
+
+Nothing is recorded, and the rest of the call is unchanged, for:
+
+- Virtual-key callers, including a request that carries both a virtual key and an identity-provider token while [`dual_credential_conflict_behavior`](/enterprise/user-provisioning#requests-with-both-an-identity-token-and-a-virtual-key) is `prefer_vk`.
+- Dashboard session cookies, anonymous calls, and tokens Bifrost issued itself (Bifrost CLI and Edge sessions, MCP OAuth, Cross App Access).
+- Tokens that resolve no Bifrost user, such as Keycloak lightweight access tokens.
+- Requests authenticated by an identity-aware proxy or workload identity.
+- Tokens issued to Bifrost's own sign-in client, such as a dashboard or CLI sign-in or a token refreshed from one.
+- [Refusal rows](#when-authentication-fails), which never carry a caller identity.
+
+The calling agent is attribution, not authorization. The name is recorded whether or not the linked agent is enabled, and it does not change which agents the caller can reach. Rows keep the name they were written with: deleting a registration or linking the client to another agent changes only later rows.
+
+### What each identity provider records
+
+Bifrost reads the listed claims in order. The first non-empty string is the calling agent; if that value fails a check above, nothing is recorded.
+
+| Identity provider | Claims read | Status | What it yields |
+| --- | --- | --- | --- |
+| Okta | `cid` | Verified on a custom authorization server | The agent's client. After an Okta token exchange, `cid` names the client that exchanged (not yet tested). Org authorization server tokens are issued for Okta only, never for Bifrost's audience, so they record nothing. |
+| Microsoft Entra ID | `azp`, then `appid` | Verified | The agent's application ID: `azp` in v2.0 tokens, `appid` in v1.0 tokens. On-behalf-of and Entra Agent ID tokens name the agent that obtained them. |
+| Keycloak | `azp` | Verified | The agent's client, when an audience mapper puts Bifrost's audience in the agent's tokens. |
+| Google Workspace | `azp` | Verified for web clients | Nothing for web clients (see [Limits](#limits)). Cross-client ID tokens from Android or iOS clients carry the native client in `azp` (not yet tested). |
+| Auth0 | `azp`, then `client_id` | Documented by Auth0, not yet tested | The agent's client, when it requests a JWT access token for Bifrost's API audience. Tokens for other audiences are opaque. |
+| ZITADEL | `azp` | Documented by ZITADEL, not yet tested | The agent's client, when its application issues JWT access tokens (opaque tokens are ZITADEL's default). Exchanged tokens may carry no `azp`. |
+| SailPoint | None | Not supported | Nothing. SailPoint tokens are validated by introspection with no audience binding, so the audience condition can never be met. |
+| Generic OIDC | Your [`callingAgentClaims`](/enterprise/user-provisioning#calling-agent-claims-generic-oidc) | Depends on your identity provider | Whatever claims you configure. Empty by default, which records nothing. |
+
+### Calls that pass through several agents
+
+Each agent in a chain must call Bifrost with its own token issued for Bifrost's audience: from its own user sign-in, or from its own on-behalf-of exchange. A token Bifrost [exchanged for an agent](#call-the-agent-as-the-caller-token-exchange) names Bifrost's exchange client and that agent's audience. If the agent sends it back to Bifrost, it fails the audience check (Microsoft Entra ID, Okta), or, on Keycloak, names Bifrost's own client and is not recorded. It is never attributed to the agent that sent it.
+
+### Limits
+
+- **Bearer tokens are not bound to their sender.** The claim proves which client the identity provider issued the token to, not that this client presented it. Anyone holding the token is recorded as that client.
+- **Google web clients cannot be attributed.** A web client cannot obtain a Google ID token for another client, so with an enforced audience the only token Bifrost accepts names Bifrost's own client.
+- **Keycloak delegation tokens cannot be exchanged.** Keycloak refuses a token carrying `act` as the subject of a standard token exchange (`Subject token with a delegation claim is not allowed`), so callers using delegation tokens cannot reach agents whose request authentication is [token exchange](#call-the-agent-as-the-caller-token-exchange).
+
 ## TLS and certificates
 
 Expand **TLS and certificates** for card authentication or request authentication. Each connection has its own settings.
@@ -845,6 +905,7 @@ Agent registrations are reconciled at startup. Keep the complete registration, i
 | Registration reports a requirement mismatch | Refetch the card and choose a complete requirement, or deliberately configure authentication manually. |
 | LLM or MCP logs show a service key | Confirm your server reuses the forwarded caller credential instead of its shared service key. |
 | Bifrost refuses the caller | Check the client's Bifrost credential and [agent access](/features/agent-gateway/access-control). The refusal appears in Agent Logs with its reason. |
+| Agent Logs show the user but no calling agent | The identity provider's `audience`, the caller's credential, and the provider's rule. See [When it is recorded](#when-it-is-recorded). |
 
 Every A2A request Bifrost refuses for its credentials, on the card, JSON-RPC, REST or gRPC binding, is recorded in **Agent Logs** as an error row for the operation it asked for. The row carries the status the caller received (`401` for a gRPC `Unauthenticated` refusal) and a reason, and the operation's span reports `error.type="unauthenticated"` to the A2A metrics. Recording does not change the response the caller receives. Rows record refusals for registered, enabled agents only, and never include the credential, headers, identity or request body.
 

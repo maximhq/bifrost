@@ -13593,6 +13593,19 @@
           "type": "string",
           "description": "JWT claim field for role names (optional)"
         },
+        "callingAgentClaims": {
+          "type": "array",
+          "maxItems": 5,
+          "description": "Claims, in order, that name the client a user's token was issued to; the first non-empty string is recorded as the calling agent in Agent Logs. Dot paths read nested claims (e.g. act.sub). Recorded only when an access-token audience is enforced (audience or an additional allowed audience set). Empty (default) records no calling agent. OpenID Connect standard user claims (sub, email, name, ...) are refused.",
+          "items": {
+            "type": "string",
+            "maxLength": 128,
+            "pattern": "^[^\\s.]+(\\.[^\\s.]+)*$",
+            "not": {
+              "pattern": "^(sub|name|given_name|family_name|middle_name|nickname|preferred_username|profile|picture|website|email|email_verified|gender|birthdate|zoneinfo|locale|phone_number|phone_number_verified|address|updated_at)(\\.|$)"
+            }
+          }
+        },
         "scopes": {
           "type": "array",
           "description": "Override the default OIDC scopes requested during login",
