@@ -1528,6 +1528,8 @@
 		},
 		"sheet": {
 			"nameLength": "이름은 1~255자여야 해요.",
+			"idpClientId": "ID 공급자 클라이언트 ID",
+			"idpClientIdHelp": "이 에이전트가 ID 공급자에 등록된 클라이언트 ID입니다. 사용자를 대신해 보내는 요청에서 에이전트 로그에 이 에이전트가 호출 에이전트로 표시됩니다. 연결하지 않으려면 비워 두세요.",
 			"namePattern": "소문자, 숫자, 하이픈을 사용하세요. 하이픈은 처음, 끝, 연속으로 올 수 없어요.",
 			"gapMissingScheme": "카드가 존재하지 않는 보안 스킴을 참조해요.",
 			"gapOneOauth": "게이트웨이는 업스트림당 하나의 OAuth 클라이언트만 지원해요.",
@@ -1708,6 +1710,8 @@
 			"deliveryId": "전달 ID",
 			"attemptId": "시도 ID",
 			"searchOrAddAnAgent": "에이전트 검색 또는 추가",
+			"callingAgent": "호출 에이전트",
+			"searchOrAddACallingAgent": "클라이언트 ID 검색 또는 추가",
 			"exactValue": "정확한 값"
 		},
 		"page": {
@@ -1866,6 +1870,9 @@
 			"pushNotification": "푸시 알림",
 			"pushConfig": "푸시 구성",
 			"virtualKey": "가상 키",
+			"callingAgent": "호출 에이전트",
+			"callingAgentClientId": "호출 에이전트 클라이언트 ID",
+			"callingAgentNotLinked": "등록된 에이전트에 연결되지 않음",
 			"task": "작업",
 			"context": "컨텍스트",
 			"downstream": "다운스트림",

@@ -1534,6 +1534,8 @@
 		},
 		"sheet": {
 			"nameLength": "Le nom doit comporter de 1 à 255 caractères.",
+			"idpClientId": "ID client du fournisseur d'identité",
+			"idpClientIdHelp": "L'ID client sous lequel cet agent est enregistré auprès de votre fournisseur d'identité. Les journaux des agents indiquent cet agent comme agent appelant pour les requêtes qu'il effectue au nom d'un utilisateur. Laissez vide pour n'en lier aucun.",
 			"namePattern": "Utilisez des minuscules, des chiffres et des tirets ; pas de tiret en début, en fin ou consécutif.",
 			"gapMissingScheme": "La fiche référence un schéma de sécurité manquant.",
 			"gapOneOauth": "La passerelle prend en charge un seul client OAuth par service en amont.",
@@ -1714,6 +1716,8 @@
 			"deliveryId": "ID de remise",
 			"attemptId": "ID de tentative",
 			"searchOrAddAnAgent": "Rechercher ou ajouter un agent",
+			"callingAgent": "Agent appelant",
+			"searchOrAddACallingAgent": "Rechercher ou ajouter un ID client",
 			"exactValue": "Valeur exacte"
 		},
 		"page": {
@@ -1872,6 +1876,9 @@
 			"pushNotification": "notification push",
 			"pushConfig": "Configuration push",
 			"virtualKey": "Clé virtuelle",
+			"callingAgent": "Agent appelant",
+			"callingAgentClientId": "ID client de l'agent appelant",
+			"callingAgentNotLinked": "Lié à aucun agent enregistré",
 			"task": "Tâche",
 			"context": "Contexte",
 			"downstream": "Aval",

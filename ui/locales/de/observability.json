@@ -1534,6 +1534,8 @@
 		},
 		"sheet": {
 			"nameLength": "Der Name muss 1–255 Zeichen lang sein.",
+			"idpClientId": "Client-ID beim Identitätsanbieter",
+			"idpClientIdHelp": "Die Client-ID, unter der dieser Agent bei Ihrem Identitätsanbieter registriert ist. Die Agent-Protokolle nennen diesen Agent als aufrufenden Agent bei Anfragen, die er im Namen eines Benutzers stellt. Leer lassen, um keine zu verknüpfen.",
 			"namePattern": "Verwende Kleinbuchstaben, Ziffern und Bindestriche; keine Bindestriche am Anfang oder Ende und keine aufeinanderfolgenden Bindestriche.",
 			"gapMissingScheme": "Die Karte verweist auf ein fehlendes Sicherheitsschema.",
 			"gapOneOauth": "Das Gateway unterstützt pro Upstream einen OAuth-Client.",
@@ -1714,6 +1716,8 @@
 			"deliveryId": "Zustell-ID",
 			"attemptId": "Versuchs-ID",
 			"searchOrAddAnAgent": "Agent suchen oder hinzufügen",
+			"callingAgent": "Aufrufender Agent",
+			"searchOrAddACallingAgent": "Client-ID suchen oder hinzufügen",
 			"exactValue": "Exakter Wert"
 		},
 		"page": {
@@ -1872,6 +1876,9 @@
 			"pushNotification": "Push-Benachrichtigung",
 			"pushConfig": "Push-Konfiguration",
 			"virtualKey": "Virtueller Schlüssel",
+			"callingAgent": "Aufrufender Agent",
+			"callingAgentClientId": "Client-ID des aufrufenden Agents",
+			"callingAgentNotLinked": "Mit keinem registrierten Agent verknüpft",
 			"task": "Task",
 			"context": "Kontext",
 			"downstream": "Downstream",

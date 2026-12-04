@@ -377,6 +377,7 @@
 	},
 	"validation": {
 		"modeIsRequired": "El modo es obligatorio",
+		"agentIdPClientIdInvalid": "El ID de cliente debe tener como máximo 255 caracteres, sin espacios ni caracteres de control",
 		"valueMustBeAPositiveWholeNumber": "Debe ser un número entero positivo",
 		"mustBeAJsonObject": "Debe ser un objeto JSON",
 		"providerCannotBePatched": "provider no se puede modificar; identifica la entrada",

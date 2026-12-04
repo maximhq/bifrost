@@ -32,6 +32,7 @@ const Agent_MULTI_FILTER_KEYS = [
 	"customer_id",
 	"business_unit_id",
 	"project_id",
+	"calling_agent_client_id",
 	"status",
 	"record_kind",
 	"event_type",
@@ -80,6 +81,8 @@ export interface AgentFilterData {
 	customers?: { id: string; name: string }[];
 	business_units?: { id: string; name: string }[];
 	projects?: { id: string; name: string }[];
+	// Each client ID with the agent name recorded on its rows, or the client ID itself.
+	calling_agents?: { id: string; name: string }[];
 }
 
 export const agentLogsApi = baseApi.injectEndpoints({

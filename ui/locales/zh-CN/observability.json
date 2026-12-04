@@ -1528,6 +1528,8 @@
 		},
 		"sheet": {
 			"nameLength": "名称长度必须为 1-255 个字符。",
+			"idpClientId": "身份提供商客户端 ID",
+			"idpClientIdHelp": "此代理在身份提供商中注册的客户端 ID。对于它代表用户发出的请求，代理日志会将此代理显示为调用方代理。留空则不关联。",
 			"namePattern": "请使用小写字母、数字和连字符；连字符不能位于开头或结尾，也不能连续出现。",
 			"gapMissingScheme": "代理卡片引用了不存在的安全方案。",
 			"gapOneOauth": "网关对每个上游仅支持一个 OAuth 客户端。",
@@ -1708,6 +1710,8 @@
 			"deliveryId": "投递 ID",
 			"attemptId": "尝试 ID",
 			"searchOrAddAnAgent": "搜索或添加代理",
+			"callingAgent": "调用方代理",
+			"searchOrAddACallingAgent": "搜索或添加客户端 ID",
 			"exactValue": "精确值"
 		},
 		"page": {
@@ -1866,6 +1870,9 @@
 			"pushNotification": "推送通知",
 			"pushConfig": "推送配置",
 			"virtualKey": "虚拟密钥",
+			"callingAgent": "调用方代理",
+			"callingAgentClientId": "调用方代理客户端 ID",
+			"callingAgentNotLinked": "未关联到已注册的代理",
 			"task": "任务",
 			"context": "上下文",
 			"downstream": "下游",
