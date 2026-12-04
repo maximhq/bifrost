@@ -2278,6 +2278,50 @@ func requireParquetObject(t *testing.T, objStore *objectstore.InMemoryObjectStor
 	return string(decoded)
 }
 
+// TestPutEncodedPayload checks the shared encoder against a store and a
+// compression the caller passes in, independent of any HybridLogStore: a json
+// key is written as is, a parquet key is encoded with the given codec and the
+// parquet content type, and a payload that cannot be encoded writes nothing.
+func TestPutEncodedPayload(t *testing.T) {
+	ctx := context.Background()
+	payload := []byte(`{"input_history":"[{\"role\":\"user\"}]","status":"success"}`)
+	tags := map[string]string{"provider": "openai"}
+
+	t.Run("json key is written as is", func(t *testing.T) {
+		store := objectstore.NewInMemoryObjectStore()
+		require.NoError(t, putEncodedPayload(ctx, store, "p/logs/a"+jsonObjectExt, payload, objectstore.CompressionZstd, tags))
+		raw, err := store.Get(ctx, "p/logs/a"+jsonObjectExt)
+		require.NoError(t, err)
+		assert.Equal(t, payload, raw)
+		assert.Equal(t, tags, store.GetTags("p/logs/a"+jsonObjectExt))
+	})
+
+	t.Run("parquet key is encoded with the given compression", func(t *testing.T) {
+		store := objectstore.NewInMemoryObjectStore()
+		bodies := make(map[string][]byte)
+		for _, codec := range []string{objectstore.CompressionNone, objectstore.CompressionGzip} {
+			key := "p/logs/" + codec + parquetObjectExt
+			require.NoError(t, putEncodedPayload(ctx, store, key, payload, codec, tags))
+			assert.JSONEq(t, string(payload), requireParquetObject(t, store, key))
+			assert.Equal(t, tags, store.GetTags(key))
+			raw, err := store.Get(ctx, key)
+			require.NoError(t, err)
+			want, err := objectstore.EncodeJSONObjectToParquet(payload, codec)
+			require.NoError(t, err)
+			assert.Equal(t, want, raw, "the body is the parquet encoding for codec %s, with no outer compression", codec)
+			bodies[codec] = raw
+		}
+		assert.NotEqual(t, bodies[objectstore.CompressionNone], bodies[objectstore.CompressionGzip], "the codec passed in is the one used")
+	})
+
+	t.Run("an encode error writes nothing", func(t *testing.T) {
+		store := objectstore.NewInMemoryObjectStore()
+		require.Error(t, putEncodedPayload(ctx, store, "p/logs/bad"+parquetObjectExt, []byte(`not json`), objectstore.CompressionSnappy, tags))
+		require.Error(t, putEncodedPayload(ctx, store, "p/logs/codec"+parquetObjectExt, payload, "lz77", tags))
+		assert.Zero(t, store.Len())
+	})
+}
+
 func TestHybrid_ParquetFormat_LogRoundTrip(t *testing.T) {
 	hybrid, inner, objStore := newParquetTestHybrid(t)
 	defer hybrid.Close(context.Background())
