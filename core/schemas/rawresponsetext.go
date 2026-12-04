@@ -1266,8 +1266,11 @@ func geminiInteractionsDeltaTextPath(frame gjson.Result) string {
 	case "thought_summary":
 		return "delta.content.text"
 	case "arguments_delta":
-		if frame.Get("delta.arguments").Type == gjson.String {
-			return "delta.arguments"
+		// The Gemini API sends the fragment as arguments, Vertex as partial_arguments.
+		for _, path := range [...]string{"delta.arguments", "delta.partial_arguments"} {
+			if frame.Get(path).Type == gjson.String {
+				return path
+			}
 		}
 	}
 	return ""
@@ -1354,6 +1357,10 @@ func geminiInteractionsStreamedText(frame gjson.Result, pieces rawStreamedPieces
 		}
 		for _, path := range geminiInteractionsStepTextPaths(frame.Get("step"), "step") {
 			pieces.add(rawStreamedValue{kind: kind, index: rawStreamIndex(frame, "index")}, frame.Get(path))
+		}
+		// A function call can start with its arguments whole; each of their strings is a value of its own.
+		if frame.Get("step.type").String() == "function_call" {
+			addWholeStrings(frame.Get("step.arguments"), pieces)
 		}
 		return
 	}
