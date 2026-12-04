@@ -1352,10 +1352,17 @@ bifrost:
       #   mcp_configs:
       #     - mcp_client_id: 1
       #       tools_to_execute: ["tool1", "tool2"]
-      #   # Relays this key may call (names from bifrost.relays). When the key syncs from this file the
-      #   # list replaces the stored one, so grants made in the dashboard need to be listed here too.
-      #   relay_grants:
+      #   # Relays this key may call (names from bifrost.relays) and which routes: ["*"] all, route IDs
+      #   # only those, [] or omitted none. When the key syncs from this file the list replaces the
+      #   # stored one, so grants made in the dashboard need to be listed here too.
+      #   relay_configs:
       #     - relay_name: "tavily"
+      #       routes: ["*"]
+      #     - relay_name: "textract"
+      #       routes: ["6f1c2a9e-3b4d-4e5f-8a7b-9c0d1e2f3a4b"]  # a route id pinned under bifrost.relays
+      #   # DEPRECATED: relay_grants grants whole relays and is ignored when relay_configs is set.
+      #   # relay_grants:
+      #   #   - relay_name: "tavily"
     modelConfigs: []
       # - id: "model-config-1"
       #   model_name: "gpt-4o"       # model name, or "*" for all models
@@ -1410,8 +1417,9 @@ bifrost:
       #       tools_to_execute: ["*"]
       #   virtual_mcps:
       #     - virtual_mcp_name: "Platform Tools"
-      #   relay_grants:  # Relays requests scoped to this project may call; the file's list replaces the stored one
+      #   relay_configs:  # Relays requests scoped to this project may call; the file's list replaces the stored one
       #     - relay_name: "textract"
+      #       routes: ["*"]  # ["*"] all routes, route IDs only those, [] or omitted none
     routingRules: []
       # - id: "route-1"
       #   name: "Route to Azure"
@@ -1914,8 +1922,9 @@ bifrost:
     #   mcp_configs:  # Per-client tool allowlists: ["*"] all tools, [] none, named list only those
     #     - mcp_client_id: "github"
     #       tools_to_execute: ["create_pull_request", "list_issues"]
-    #   relay_grants:  # Relays keys governed by this profile may call
+    #   relay_configs:  # Relays keys governed by this profile may call: ["*"] all routes, route IDs only those, [] none
     #     - relay_name: "tavily"
+    #       routes: ["*"]
     #   # DEPRECATED — folded into virtual_mcps / mcp_configs at load time:
     #   # mcp_tool_groups:
     #   #   - tool_group_id: 1
@@ -2018,7 +2027,7 @@ bifrost:
   # relay's credential, prices each counted call and charges it to the caller's budgets. Rendered
   # directly as top-level `relays` in config.json and reconciled by name. With sourceOfTruth
   # "config.json", an explicit list (including []) prunes stored relays it does not name, and their
-  # grants with them; omit the key to leave stored relays alone. Callers need a relay_grants entry
+  # grants with them; omit the key to leave stored relays alone. Callers need a relay_configs entry
   # on their virtual key, project or access profile.
   # relays:
   #   - name: "tavily"                       # served at /relay/tavily; letters, digits, . _ - (max 64); immutable
@@ -2048,7 +2057,8 @@ bifrost:
   #     credential:
   #       aws: { region: "us-east-1" }       # omit access_key/secret_key to use the pod's AWS credentials (IRSA)
   #     routes:
-  #       - method: "POST"
+  #       - id: "6f1c2a9e-3b4d-4e5f-8a7b-9c0d1e2f3a4b"  # optional; pin it so relay_configs in this file can name the route
+  #         method: "POST"
   #         path: "/"
   #         headers: { X-Amz-Target: "Textract.AnalyzeDocument" }
   #       - method: "POST"                   # starts an async job, charged once when it finishes
