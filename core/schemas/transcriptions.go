@@ -1,6 +1,12 @@
 package schemas
 
-import "encoding/json"
+import (
+	"bytes"
+	"encoding/json"
+
+	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
+)
 
 type BifrostTranscriptionRequest struct {
 	Provider       ModelProvider            `json:"provider"`
@@ -78,14 +84,27 @@ func (r BifrostTranscriptionResponse) MarshalJSON() ([]byte, error) {
 // one, which is exactly why new writes always include the marker.
 func (r *BifrostTranscriptionResponse) UnmarshalJSON(data []byte) error {
 	type Alias BifrostTranscriptionResponse
-	aux := &struct {
+	type auxShape struct {
 		Segments   json.RawMessage `json:"segments"`
 		IsDiarized bool            `json:"is_diarized,omitempty"`
 		*Alias
-	}{Alias: (*Alias)(r)}
+	}
+	newAux := func() *auxShape { return &auxShape{Alias: (*Alias)(r)} }
+	aux := newAux()
 
 	if err := json.Unmarshal(data, aux); err != nil {
-		return err
+		// Some providers send diarization speaker labels as numbers. The strict
+		// decode above fails on the first one; rewrite those labels to the string
+		// form and retry once. The common response takes the strict path above and
+		// pays nothing for this fallback.
+		normalized, changed := normalizeTranscriptionSpeakers(data)
+		if !changed {
+			return err
+		}
+		aux = newAux()
+		if retryErr := json.Unmarshal(normalized, aux); retryErr != nil {
+			return retryErr
+		}
 	}
 
 	if len(aux.Segments) == 0 || string(aux.Segments) == "null" {
@@ -110,12 +129,100 @@ func (r *BifrostTranscriptionResponse) UnmarshalJSON(data []byte) error {
 		return nil
 	}
 
+	// Segments arrive as a raw sub-document, so a numeric segment speaker never fails
+	// the top-level decode and never reaches its retry. Normalize this array and try
+	// the verbose shape once more before falling back to diarized.
+	if items := gjson.ParseBytes(aux.Segments); items.IsArray() {
+		if rewritten, ok := normalizeSpeakerItems(items); ok {
+			if err := json.Unmarshal(rewritten, &verbose); err == nil {
+				r.Segments = verbose
+				return nil
+			}
+		}
+	}
+
 	var diarized []TranscriptionDiarizedSegment
 	if err := json.Unmarshal(aux.Segments, &diarized); err != nil {
 		return err
 	}
 	r.DiarizedSegments = diarized
 	return nil
+}
+
+// normalizeTranscriptionSpeakers rewrites numeric diarization speaker labels in a
+// transcription body to the string form. Providers disagree on the type: ElevenLabs
+// sends strings ("speaker_id"), OpenRouter's diarization sends numbers (0, 1). It
+// returns the original body and false when no label changed, so a caller only retries
+// a decode that can actually succeed.
+func normalizeTranscriptionSpeakers(data []byte) ([]byte, bool) {
+	if !bytes.Contains(data, []byte(`"speaker"`)) {
+		return data, false
+	}
+	normalized := data
+	changed := false
+	for _, collection := range []string{"words", "segments"} {
+		items := gjson.GetBytes(normalized, collection)
+		if !items.IsArray() {
+			continue
+		}
+		rewritten, ok := normalizeSpeakerItems(items)
+		if !ok {
+			continue
+		}
+		next, err := sjson.SetRawBytes(normalized, collection, rewritten)
+		if err != nil {
+			continue
+		}
+		normalized, changed = next, true
+	}
+	return normalized, changed
+}
+
+// normalizeSpeakerItems rewrites the numeric speaker label of every item in an array,
+// copying each item once. It reports false when none needed rewriting.
+func normalizeSpeakerItems(items gjson.Result) ([]byte, bool) {
+	var out bytes.Buffer
+	out.WriteByte('[')
+	first := true
+	changed := false
+	items.ForEach(func(_, item gjson.Result) bool {
+		if !first {
+			out.WriteByte(',')
+		}
+		first = false
+		if speaker := item.Get("speaker"); speaker.Type == gjson.Number {
+			if writeQuotedSpeaker(&out, item.Raw, item.Index, speaker) {
+				changed = true
+				return true
+			}
+		}
+		out.WriteString(item.Raw)
+		return true
+	})
+	out.WriteByte(']')
+	if !changed {
+		return nil, false
+	}
+	return out.Bytes(), true
+}
+
+// writeQuotedSpeaker copies a JSON object, wrapping the numeric speaker value at the
+// position gjson reported in quotes. Splicing on the parsed value's offset keeps a word
+// whose text is "speaker" from being mistaken for the field. gjson reports the value's
+// offset relative to the parsed array, so the item's own offset is subtracted.
+func writeQuotedSpeaker(out *bytes.Buffer, raw string, itemStart int, speaker gjson.Result) bool {
+	start := speaker.Index - itemStart
+	end := start + len(speaker.Raw)
+	// Offset 0 means gjson did not report one; an object value is never at offset 0.
+	if start <= 0 || end > len(raw) || raw[start:end] != speaker.Raw {
+		return false
+	}
+	out.WriteString(raw[:start])
+	out.WriteByte('"')
+	out.WriteString(speaker.Raw)
+	out.WriteByte('"')
+	out.WriteString(raw[end:])
+	return true
 }
 
 func (r *BifrostTranscriptionResponse) BackfillParams(req *BifrostTranscriptionRequest) {
@@ -221,6 +328,7 @@ type TranscriptionSegment struct {
 	AvgLogProb       float64 `json:"avg_logprob"`
 	CompressionRatio float64 `json:"compression_ratio"`
 	NoSpeechProb     float64 `json:"no_speech_prob"`
+	Speaker          *string `json:"speaker,omitempty"` // Speaker label/id when diarization is enabled
 }
 
 // TranscriptionDiarizedSegment represents a speaker-diarized segment of transcript

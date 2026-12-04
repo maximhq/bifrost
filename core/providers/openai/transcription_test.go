@@ -310,6 +310,43 @@ func TestTranscription_JSONFormat_EmptyBodyIsStillAnError(t *testing.T) {
 	}
 }
 
+// OpenRouter's diarization labels speakers with numbers on both words and
+// segments ("speaker": 0). The OpenAI-compatible handler must decode them
+// instead of failing the whole response on a string field.
+func TestTranscription_VerboseJSON_NumericSpeakerLabels(t *testing.T) {
+	body := `{
+		"task": "transcribe",
+		"language": "english",
+		"duration": 5.0,
+		"text": "Good morning. Did you finish the quarterly report? Almost.",
+		"words": [
+			{"word": "Good", "start": 0.16, "end": 0.36, "speaker": 0},
+			{"word": "Almost.", "start": 3.4, "end": 3.8, "speaker": 1}
+		],
+		"segments": [
+			{"id": 0, "start": 0.16, "end": 3.2, "text": "Good morning. Did you finish the quarterly report?", "speaker": 0},
+			{"id": 1, "start": 3.4, "end": 5.0, "text": "Almost.", "speaker": 1}
+		]
+	}`
+
+	resp, bifrostErr := runTranscriptionAgainstBody(t, "verbose_json", body)
+	if bifrostErr != nil {
+		t.Fatalf("expected numeric speaker labels to decode, got: %s", bifrostErr.Error.Message)
+	}
+	if len(resp.Words) != 2 {
+		t.Fatalf("expected 2 words, got %+v", resp.Words)
+	}
+	if resp.Words[0].Speaker == nil || *resp.Words[0].Speaker != "0" {
+		t.Fatalf("expected word speaker %q, got %+v", "0", resp.Words[0].Speaker)
+	}
+	if len(resp.Segments) != 2 {
+		t.Fatalf("expected 2 segments, got %+v", resp.Segments)
+	}
+	if resp.Segments[1].Speaker == nil || *resp.Segments[1].Speaker != "1" {
+		t.Fatalf("expected segment speaker %q, got %+v", "1", resp.Segments[1].Speaker)
+	}
+}
+
 func multipartPartOrder(t *testing.T, contentType string, body []byte) []string {
 	t.Helper()
 	_, params, err := mime.ParseMediaType(contentType)
