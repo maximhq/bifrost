@@ -31,6 +31,12 @@ type MultipartFileUpload struct {
 // NewMultipartFileUpload builds a streamed multipart body. The file part is written as
 // CreateFormFile writes it, so the bytes match a body built in memory with multipart.Writer.
 func NewMultipartFileUpload(fields []MultipartField, fileField, filename string, file schemas.BodySource) (*MultipartFileUpload, error) {
+	return NewMultipartFileUploadWithContentType(fields, fileField, filename, "", file)
+}
+
+// NewMultipartFileUploadWithContentType is NewMultipartFileUpload with an explicit Content-Type
+// on the file part; an empty fileContentType keeps CreateFormFile's application/octet-stream.
+func NewMultipartFileUploadWithContentType(fields []MultipartField, fileField, filename, fileContentType string, file schemas.BodySource) (*MultipartFileUpload, error) {
 	size := file.Size()
 	if size < 0 {
 		return nil, fmt.Errorf("file size must be known to stream a multipart upload")
@@ -42,7 +48,14 @@ func NewMultipartFileUpload(fields []MultipartField, fileField, filename string,
 			return nil, fmt.Errorf("failed to write %s field: %w", f.Name, err)
 		}
 	}
-	if _, err := writer.CreateFormFile(fileField, filename); err != nil {
+	if fileContentType == "" {
+		if _, err := writer.CreateFormFile(fileField, filename); err != nil {
+			return nil, fmt.Errorf("failed to create form file: %w", err)
+		}
+	} else if _, err := writer.CreatePart(map[string][]string{
+		"Content-Disposition": {multipart.FileContentDisposition(fileField, filename)},
+		"Content-Type":        {fileContentType},
+	}); err != nil {
 		return nil, fmt.Errorf("failed to create form file: %w", err)
 	}
 	headLen := head.Len()

@@ -2526,6 +2526,12 @@ func IsBasetenDecisionModel(model string) bool {
 	return strings.HasPrefix(strings.ToLower(model), "decision-models/")
 }
 
+// IsSubqDecisionModel checks if the model is a Subq Snap model ("subq-snap-1.2"),
+// served on Subq's /v1/systemone route rather than chat or Responses.
+func IsSubqDecisionModel(model string) bool {
+	return strings.HasPrefix(strings.ToLower(model), "subq-snap-")
+}
+
 // IsGeminiDecisionModel checks if the model is a Gemini Decision model
 // ("gemini-decision-1"), served on the Gemini API's /v1beta/decisions rather
 // than generateContent. The API's "models/" resource prefix is accepted.
