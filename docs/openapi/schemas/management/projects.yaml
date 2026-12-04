@@ -804,14 +804,14 @@ UpdateProjectRequest:
     relay_configs:
       type: array
       nullable: true
-      description: Replaces the project's relay access. Omit to leave it unchanged; [] or null clears it. A null does not count as sent, so relay_grants applies when it is also present.
+      description: Replaces the project's relay access. Omit to leave it unchanged; [] clears it. null also clears it, unless relay_grants is sent too, which then applies.
       items:
         $ref: '#/ProjectRelayConfig'
     relay_grants:
       type: array
       deprecated: true
       nullable: true
-      description: 'Deprecated: use relay_configs. Replaces the project''s relay access with each named relay on every route; ignored when relay_configs is sent.'
+      description: 'Deprecated: use relay_configs. Replaces the project''s relay access with each named relay on every route; ignored when relay_configs is a list, including [].'
       items:
         $ref: '#/ProjectRelayGrant'
     reset_budget_usage:
