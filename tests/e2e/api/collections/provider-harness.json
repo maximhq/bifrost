@@ -151320,6 +151320,150 @@
       ]
     },
     {
+      "name": "74.1 Chat->Responses streaming commentary phase (local fixture)",
+      "description": "Local fixture regression for the duplicated-reply bug (#10755): a Responses stream can carry a phase \"commentary\" message and then a phase \"final_answer\" message with the same text; the converted chat stream must contain that text once, while commentary that a function call follows keeps its text as reply content. Uses the same fixture and isolated profile as folder 74 (azure-stream-preamble-fixture.mjs, tests/e2e/api/provider_config/azure-stream-preamble.config.json); the fixture serves gpt-5.3-codex on the responses route only, so a chat-route hit fails loudly. x-bf-compat enables the datasheet-driven chat->responses conversion; the second case selects the tool-call scenario via x-bf-eh-fixture-scenario. Set azureStreamPreambleFixture=1 to enable; see the Azure streaming preamble README section for setup.",
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "if (pm.variables.get('azureStreamPreambleFixture') !== '1') {",
+              "  pm.execution.skipRequest();",
+              "}"
+            ]
+          }
+        }
+      ],
+      "item": [
+        {
+          "name": "openai/gpt-5.3-codex chat->responses stream: commentary repeated by final_answer sent once - commentary-phase",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-compat",
+                "value": "[\"convert_chat_to_responses\"]"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"openai/gpt-5.3-codex\",\"messages\":[{\"role\":\"user\",\"content\":\"What is the capital of France? Answer in one sentence.\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Get the current weather for a city.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}}],\"stream\":true}"
+            },
+            "url": "{{baseUrl}}/v1/chat/completions"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('chat->responses conversion fired - commentary-phase', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  pm.expect(pm.response.headers.get('Content-Type')).to.include('text/event-stream');",
+                  "});",
+                  "pm.test('commentary repeated by final_answer is sent once - commentary-phase', function () {",
+                  "  var body = pm.response.text();",
+                  "  var text = '';",
+                  "  var converted = false;",
+                  "  var terminal = false;",
+                  "  body.split('\\n').forEach(function (line) {",
+                  "    if (line.indexOf('data:') !== 0) return;",
+                  "    var data = line.slice(5).trim();",
+                  "    if (!data || data === '[DONE]') return;",
+                  "    var chunk = JSON.parse(data);",
+                  "    pm.expect(chunk.error, data).not.to.be.ok;",
+                  "    if (chunk.extra_fields && chunk.extra_fields.converted_request_type === 'responses') converted = true;",
+                  "    (chunk.choices || []).forEach(function (choice) {",
+                  "      if (choice.delta && choice.delta.content) text += choice.delta.content;",
+                  "      if (choice.finish_reason === 'stop') terminal = true;",
+                  "    });",
+                  "  });",
+                  "  pm.expect(converted, 'chat->responses conversion did not fire, so this row proves nothing: ' + body).to.equal(true);",
+                  "  pm.expect(text, 'commentary text must not be duplicated into the reply: ' + body).to.equal('The capital of France is Paris.');",
+                  "  pm.expect(terminal, body).to.equal(true);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "openai/gpt-5.3-codex chat->responses stream: commentary before a function call keeps its text - commentary-phase",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-compat",
+                "value": "[\"convert_chat_to_responses\"]"
+              },
+              {
+                "key": "x-bf-eh-fixture-scenario",
+                "value": "tool-call"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"openai/gpt-5.3-codex\",\"messages\":[{\"role\":\"user\",\"content\":\"What is the capital of France? Answer in one sentence.\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Get the current weather for a city.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}}],\"stream\":true}"
+            },
+            "url": "{{baseUrl}}/v1/chat/completions"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('chat->responses conversion fired - commentary-phase', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  pm.expect(pm.response.headers.get('Content-Type')).to.include('text/event-stream');",
+                  "});",
+                  "pm.test('commentary before a function call keeps its text - commentary-phase', function () {",
+                  "  var body = pm.response.text();",
+                  "  var text = '';",
+                  "  var converted = false;",
+                  "  var terminal = false;",
+                  "  var toolName = '', toolId = '', args = '';",
+                  "  body.split('\\n').forEach(function (line) {",
+                  "    if (line.indexOf('data:') !== 0) return;",
+                  "    var data = line.slice(5).trim();",
+                  "    if (!data || data === '[DONE]') return;",
+                  "    var chunk = JSON.parse(data);",
+                  "    pm.expect(chunk.error, data).not.to.be.ok;",
+                  "    if (chunk.extra_fields && chunk.extra_fields.converted_request_type === 'responses') converted = true;",
+                  "    (chunk.choices || []).forEach(function (choice) {",
+                  "      if (choice.delta && choice.delta.content) text += choice.delta.content;",
+                  "      if (choice.finish_reason === 'tool_calls') terminal = true;",
+                  "      if (choice.delta && choice.delta.tool_calls) choice.delta.tool_calls.forEach(function (tc) {",
+                  "        if (tc.id) toolId = tc.id;",
+                  "        if (tc.function && tc.function.name) toolName += tc.function.name;",
+                  "        if (tc.function && tc.function.arguments) args += tc.function.arguments;",
+                  "      });",
+                  "    });",
+                  "  });",
+                  "  pm.expect(converted, 'chat->responses conversion did not fire, so this row proves nothing: ' + body).to.equal(true);",
+                  "  pm.expect(text, 'pre-tool-call commentary must survive as reply content: ' + body).to.equal('Let me check the weather.');",
+                  "  pm.expect(toolName, body).to.equal('get_weather');",
+                  "  pm.expect(toolId, body).to.equal('call_weather');",
+                  "  pm.expect(args, body).to.equal('{\"city\":\"Paris\"}');",
+                  "  pm.expect(terminal, body).to.equal(true);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
       "name": "Cowork inline text data URL regression",
       "description": "Base64 text file_data must become an Anthropic text source in Chat Completions and Responses, without an origin file upload.",
       "item": [

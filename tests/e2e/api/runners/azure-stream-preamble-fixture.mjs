@@ -45,6 +45,63 @@ const openaiResponsesFailure = [
 	'{"type":"response.failed","sequence_number":4,"response":{"id":"azure-preamble-failed","status":"failed","error":{"code":"server_is_overloaded","message":"The server is overloaded. Please try again later."}}}',
 ];
 
+// gpt-5.3-codex sometimes answers with a phase "commentary" message followed by
+// a phase "final_answer" message carrying the same text; the chat conversion
+// must send that text once. With fixture-scenario: tool-call the commentary
+// precedes a function call instead, and its text must survive as reply content.
+// Bifrost forwards x-bf-eh-fixture-scenario as fixture-scenario.
+const codexText = "The capital of France is Paris.";
+const codexDeltas = ["The capital ", "of France is Paris."];
+const codexPreamble = "Let me check the weather.";
+
+const codexMessageEvents = (seq, outputIndex, id, phase, deltas) => {
+	const text = deltas.join("");
+	const events = [
+		{ type: "response.output_item.added", output_index: outputIndex, item: { id, type: "message", role: "assistant", status: "in_progress", phase, content: [] } },
+		{ type: "response.content_part.added", item_id: id, output_index: outputIndex, content_index: 0, part: { type: "output_text", text: "", annotations: [] } },
+		...deltas.map((delta) => ({ type: "response.output_text.delta", item_id: id, output_index: outputIndex, content_index: 0, delta })),
+		{ type: "response.output_text.done", item_id: id, output_index: outputIndex, content_index: 0, text },
+		{ type: "response.content_part.done", item_id: id, output_index: outputIndex, content_index: 0, part: { type: "output_text", text, annotations: [] } },
+		{ type: "response.output_item.done", output_index: outputIndex, item: { id, type: "message", role: "assistant", status: "completed", phase, content: [{ type: "output_text", text, annotations: [] }] } },
+	];
+	return events.map((event) => JSON.stringify({ ...event, sequence_number: seq++ }));
+};
+
+const codexStream = (scenario) => {
+	const events = [
+		'{"type":"response.created","sequence_number":0,"response":{"id":"resp-codex-phase","object":"response","status":"in_progress","model":"gpt-5.3-codex","output":[]}}',
+		'{"type":"response.in_progress","sequence_number":1,"response":{"id":"resp-codex-phase","object":"response","status":"in_progress","model":"gpt-5.3-codex","output":[]}}',
+	];
+	let seq = 2;
+	const commentary = codexMessageEvents(seq, 0, "msg_commentary", "commentary", scenario === "tool-call" ? [codexPreamble] : codexDeltas);
+	seq += commentary.length;
+	events.push(...commentary);
+	const output = [
+		{ id: "msg_commentary", type: "message", role: "assistant", status: "completed", phase: "commentary", content: [{ type: "output_text", text: scenario === "tool-call" ? codexPreamble : codexText, annotations: [] }] },
+	];
+	if (scenario === "tool-call") {
+		const callEvents = [
+			{ type: "response.output_item.added", output_index: 1, item: { id: "fc_1", type: "function_call", status: "in_progress", call_id: "call_weather", name: "get_weather", arguments: "" } },
+			{ type: "response.function_call_arguments.delta", item_id: "fc_1", output_index: 1, delta: '{"city":"Paris"}' },
+			{ type: "response.function_call_arguments.done", item_id: "fc_1", output_index: 1, arguments: '{"city":"Paris"}' },
+			{ type: "response.output_item.done", output_index: 1, item: { id: "fc_1", type: "function_call", status: "completed", call_id: "call_weather", name: "get_weather", arguments: '{"city":"Paris"}' } },
+		];
+		events.push(...callEvents.map((event) => JSON.stringify({ ...event, sequence_number: seq++ })));
+		output.push({ id: "fc_1", type: "function_call", status: "completed", call_id: "call_weather", name: "get_weather", arguments: '{"city":"Paris"}' });
+	} else {
+		const finalAnswer = codexMessageEvents(seq, 1, "msg_final", "final_answer", codexDeltas);
+		seq += finalAnswer.length;
+		events.push(...finalAnswer);
+		output.push({ id: "msg_final", type: "message", role: "assistant", status: "completed", phase: "final_answer", content: [{ type: "output_text", text: codexText, annotations: [] }] });
+	}
+	events.push(JSON.stringify({
+		type: "response.completed",
+		sequence_number: seq,
+		response: { id: "resp-codex-phase", object: "response", status: "completed", model: "gpt-5.3-codex", output, usage: { input_tokens: 10, output_tokens: 20, total_tokens: 30 } },
+	}));
+	return events;
+};
+
 // Azure deployments are served under /openai/v1, direct OpenAI under /v1.
 const routes = {
 	"/openai/v1/chat/completions": { responses: false, openai: false },
@@ -71,6 +128,19 @@ const server = http.createServer(async (req, res) => {
 		let body = "";
 		for await (const chunk of req) body += chunk;
 		const { model } = JSON.parse(body);
+		if (model === "gpt-5.3-codex") {
+			// The chat->responses conversion must route this model to /v1/responses;
+			// a chat-route hit means the conversion never fired.
+			if (!responses) {
+				res.writeHead(400).end("codex fixture model served only on the responses route");
+				return;
+			}
+			res.writeHead(200, { "Content-Type": "text/event-stream" });
+			res.flushHeaders();
+			for (const event of codexStream(req.headers["fixture-scenario"])) res.write(`data: ${event}\n\n`);
+			res.end("data: [DONE]\n\n");
+			return;
+		}
 		if (model !== "preamble-error" && model !== "preamble-success" && model !== "preamble-retry") {
 			res.writeHead(400).end("unknown fixture model");
 			return;
