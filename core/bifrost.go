@@ -57,6 +57,7 @@ import (
 	"github.com/maximhq/bifrost/core/providers/runway"
 	"github.com/maximhq/bifrost/core/providers/sagemaker"
 	"github.com/maximhq/bifrost/core/providers/sarvam"
+	"github.com/maximhq/bifrost/core/providers/scxai"
 	"github.com/maximhq/bifrost/core/providers/sgl"
 	"github.com/maximhq/bifrost/core/providers/soniox"
 	"github.com/maximhq/bifrost/core/providers/typesafe"
@@ -5181,6 +5182,8 @@ func (bifrost *Bifrost) createBaseProvider(providerKey schemas.ModelProvider, co
 		return baseten.NewBasetenProvider(config, bifrost.logger)
 	case schemas.Kimchi:
 		return kimchi.NewKimchiProvider(config, bifrost.logger)
+	case schemas.SCXAI:
+		return scxai.NewSCXAIProvider(config, bifrost.logger)
 	case schemas.Cloudflare:
 		return cloudflare.NewCloudflareProvider(config, bifrost.logger)
 	case schemas.Gemini:
