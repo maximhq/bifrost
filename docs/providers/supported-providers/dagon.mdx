@@ -243,7 +243,7 @@ Token counting through Bifrost (`/v1/responses/input_tokens`, or `/anthropic/v1/
 ## Caveats
 
 <Note>
-On the Anthropic-compatible surface, Bifrost's shared error parser preserves HTTP status, error type and message, but does not yet expose Dagon's optional `error.code`. The OpenAI-compatible surface preserves it.
+On both surfaces, Bifrost keeps Dagon's HTTP status, error type and message, and its optional `error.code` when Dagon sends one.
 </Note>
 
 <Accordion title="Pricing">
