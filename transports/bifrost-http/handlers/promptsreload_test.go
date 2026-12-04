@@ -8,6 +8,7 @@ import (
 
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 	"gorm.io/gorm"
@@ -72,7 +73,7 @@ type countingPromptReloader struct {
 	err     error
 }
 
-func (r *countingPromptReloader) RefreshPrompts(_ context.Context, promptIDs []string, removed bool) error {
+func (r *countingPromptReloader) RefreshPrompts(_ context.Context, promptIDs []string, removed bool, opts ...livestore.RefreshOption) error {
 	r.calls++
 	r.ids, r.removed = promptIDs, removed
 	return r.err
@@ -172,7 +173,8 @@ func TestPromptMutationsReloadCache(t *testing.T) {
 	for _, m := range promptMutations() {
 		t.Run(m.name, func(t *testing.T) {
 			reloader := &countingPromptReloader{}
-			handler := NewPromptsHandler(&promptReloadStore{}, reloader)
+			handler, err := NewPromptsHandler(&promptReloadStore{}, reloader)
+			require.NoError(t, err)
 			ctx := promptRequestCtx(t, m)
 
 			m.invoke(handler, ctx)
@@ -188,7 +190,8 @@ func TestPromptMutationsDoNotReloadOnStoreFailure(t *testing.T) {
 	for _, m := range promptMutations() {
 		t.Run(m.name, func(t *testing.T) {
 			reloader := &countingPromptReloader{}
-			handler := NewPromptsHandler(&promptReloadStore{writeErr: errors.New("database unavailable")}, reloader)
+			handler, err := NewPromptsHandler(&promptReloadStore{writeErr: errors.New("database unavailable")}, reloader)
+			require.NoError(t, err)
 			ctx := promptRequestCtx(t, m)
 
 			m.invoke(handler, ctx)
@@ -199,27 +202,18 @@ func TestPromptMutationsDoNotReloadOnStoreFailure(t *testing.T) {
 	}
 }
 
-// Without a reloader a write answers as usual; a failed refresh answers 500 naming the write, which
-// stands in the database while memory still holds the previous prompts.
+// A failed refresh answers 500 naming the write, which stands in the database while memory still
+// holds the previous prompts.
 func TestPromptMutationsReportReloaderProblems(t *testing.T) {
 	SetLogger(&mockLogger{})
 	body := CreatePromptRequest{Name: "greeting"}
 	payload, err := json.Marshal(body)
 	require.NoError(t, err)
 
-	t.Run("nil reloader", func(t *testing.T) {
-		handler := NewPromptsHandler(&promptReloadStore{}, nil)
-		ctx := &fasthttp.RequestCtx{}
-		ctx.Request.SetBody(payload)
-
-		handler.createPrompt(ctx)
-
-		require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode())
-	})
-
 	t.Run("failing reloader", func(t *testing.T) {
 		reloader := &countingPromptReloader{err: errors.New("database unavailable")}
-		handler := NewPromptsHandler(&promptReloadStore{}, reloader)
+		handler, err := NewPromptsHandler(&promptReloadStore{}, reloader)
+		require.NoError(t, err)
 		ctx := &fasthttp.RequestCtx{}
 		ctx.Request.SetBody(payload)
 
@@ -251,7 +245,8 @@ func TestPromptMutationsNameTheirPrompts(t *testing.T) {
 		}
 		t.Run(m.name, func(t *testing.T) {
 			reloader := &countingPromptReloader{}
-			handler := NewPromptsHandler(&promptReloadStore{}, reloader)
+			handler, err := NewPromptsHandler(&promptReloadStore{}, reloader)
+			require.NoError(t, err)
 			ctx := promptRequestCtx(t, m)
 
 			m.invoke(handler, ctx)
@@ -259,6 +254,42 @@ func TestPromptMutationsNameTheirPrompts(t *testing.T) {
 			require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
 			require.Equal(t, w.ids, reloader.ids)
 			require.Equal(t, w.removed, reloader.removed)
+		})
+	}
+}
+
+// promptMutationEvents is the typed audit event each write endpoint records.
+var promptMutationEvents = map[string]string{
+	"deleteFolder":  "prompt_folder.deleted",
+	"createPrompt":  "prompt.created",
+	"updatePrompt":  "prompt.updated",
+	"deletePrompt":  "prompt.deleted",
+	"createVersion": "prompt_version.created",
+	"deleteVersion": "prompt_version.deleted",
+	"createSession": "prompt_session.created",
+	"updateSession": "prompt_session.updated",
+	"deleteSession": "prompt_session.deleted",
+	"renameSession": "prompt_session.renamed",
+	"commitSession": "prompt_session.committed",
+}
+
+// A write that is saved before the reload fails keeps its typed event; a write that fails records none.
+func TestPromptMutationsRecordTheSavedWriteWhenReloadFails(t *testing.T) {
+	SetLogger(&mockLogger{})
+	for _, m := range promptMutations() {
+		t.Run(m.name, func(t *testing.T) {
+			handler, err := NewPromptsHandler(&promptReloadStore{}, &countingPromptReloader{err: errors.New("database unavailable")})
+			require.NoError(t, err)
+			ctx := promptRequestCtx(t, m)
+			m.invoke(handler, ctx)
+			require.Equal(t, fasthttp.StatusInternalServerError, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+			requireSingleAuditChange(t, ctx, promptMutationEvents[m.name])
+
+			failed := promptRequestCtx(t, m)
+			failing, err := NewPromptsHandler(&promptReloadStore{writeErr: errors.New("database unavailable")}, &countingPromptReloader{})
+			require.NoError(t, err)
+			m.invoke(failing, failed)
+			require.Empty(t, liveAuditChanges(failed), "a write that did not land records nothing")
 		})
 	}
 }

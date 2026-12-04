@@ -31,14 +31,17 @@ type WSLiveHandler struct {
 	sessions *bfws.SessionManager
 }
 
-// NewWSLiveHandler creates a new GPT Live WebSocket handler.
-func NewWSLiveHandler(client *bifrost.Bifrost, config *lib.Config, pool *bfws.Pool) *WSLiveHandler {
+// NewWSLiveHandler creates a new GPT Live WebSocket handler. client, config and pool are required.
+func NewWSLiveHandler(client *bifrost.Bifrost, config *lib.Config, pool *bfws.Pool) (*WSLiveHandler, error) {
+	if err := requireWSDependencies("ws live", client, config, pool); err != nil {
+		return nil, err
+	}
 	return &WSLiveHandler{
 		gateway:  &liveGateway{client: client, config: config, handlerStore: config},
 		config:   config,
 		pool:     pool,
 		sessions: bfws.NewSessionManager(config.WebSocketConfig.MaxConnections),
-	}
+	}, nil
 }
 
 // RegisterRoutes registers the GPT Live primary and sideband endpoints at the base path and the

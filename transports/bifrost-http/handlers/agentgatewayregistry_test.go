@@ -3,7 +3,6 @@ package handlers
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net/http"
 	"sync/atomic"
 	"testing"
@@ -137,13 +136,15 @@ func TestAgentRefreshFailureStillReloadsGrantedKeys(t *testing.T) {
 		updated: schemas.AgentRegistrationView{Name: "alpha"},
 	}
 	reloader := &reloadCountingGovernanceManager{}
-	h := NewAgentGatewayHandler(manager, registrations, &lib.Config{LiveStore: live}, reloader)
+	h, err := NewAgentGatewayHandler(manager, registrations, &lib.Config{LiveStore: live}, reloader)
+	require.NoError(t, err)
 
 	createCtx := &fasthttp.RequestCtx{}
 	createCtx.Request.SetBodyString(`{}`)
 	h.create(createCtx)
 	require.Equal(t, fasthttp.StatusInternalServerError, createCtx.Response.StatusCode(), string(createCtx.Response.Body()))
 	require.Contains(t, string(createCtx.Response.Body()), "Agent created in database but failed to reload in-memory state")
+	requireSingleAuditChange(t, createCtx, "agent.created")
 	require.Equal(t, [][]string{{"vk-w"}}, reloader.reloadedBatches, "the key the new agent granted is reloaded")
 
 	reloader.reloadedBatches = nil
@@ -153,6 +154,7 @@ func TestAgentRefreshFailureStillReloadsGrantedKeys(t *testing.T) {
 	h.update(updateCtx)
 	require.Equal(t, fasthttp.StatusInternalServerError, updateCtx.Response.StatusCode(), string(updateCtx.Response.Body()))
 	require.Contains(t, string(updateCtx.Response.Body()), "Agent updated in database but failed to reload in-memory state")
+	requireSingleAuditChange(t, updateCtx, "agent.updated")
 	require.Equal(t, [][]string{{"vk-v"}}, reloader.reloadedBatches, "the key the update dropped is reloaded")
 
 	reloader.reloadedBatches = nil
@@ -161,6 +163,7 @@ func TestAgentRefreshFailureStillReloadsGrantedKeys(t *testing.T) {
 	h.delete(deleteCtx)
 	require.Equal(t, fasthttp.StatusInternalServerError, deleteCtx.Response.StatusCode(), string(deleteCtx.Response.Body()))
 	require.Contains(t, string(deleteCtx.Response.Body()), "Agent deleted in database but failed to reload in-memory state")
+	requireSingleAuditChange(t, deleteCtx, "agent.deleted")
 	require.Equal(t, [][]string{{"vk-v"}}, reloader.reloadedBatches, "the key the deleted agent granted is reloaded")
 }
 
@@ -200,22 +203,26 @@ func TestAgentDeleteAnswersASavedButStaleDelete(t *testing.T) {
 	defer manager.Close()
 	require.NoError(t, db.Create(&tables.TableAgentRegistration{Name: "alpha", AgentCardURL: "https://alpha.example/card", Enabled: true}).Error)
 
-	failed := NewAgentGatewayHandler(manager, deleteResultRegistrations{err: errors.New("delete failed")}, config, nil)
+	failed, err := NewAgentGatewayHandler(manager, deleteResultRegistrations{err: errors.New("delete failed")}, config, pricingOverrideTestGovernanceManager{})
+	require.NoError(t, err)
 	require.NoError(t, failed.refreshAgent(ctx, "alpha", false))
 	reqCtx := &fasthttp.RequestCtx{}
 	reqCtx.SetUserValue("name", "alpha")
 	failed.delete(reqCtx)
 	require.Equal(t, fasthttp.StatusInternalServerError, reqCtx.Response.StatusCode())
 	require.NotContains(t, string(reqCtx.Response.Body()), "deleted in database", "a failed delete is not answered as saved")
+	require.Empty(t, liveAuditChanges(reqCtx), "a failed delete records nothing")
 	_, ok := agents.Get("alpha")
 	require.True(t, ok, "a failed delete keeps the record")
 
-	saved := NewAgentGatewayHandler(manager, deleteResultRegistrations{err: fmt.Errorf("%w: holders", ErrSavedButNotReloaded)}, config, nil)
+	saved, err := NewAgentGatewayHandler(manager, deleteResultRegistrations{err: &lib.SavedNotAppliedError{Err: errors.New("holders")}}, config, pricingOverrideTestGovernanceManager{})
+	require.NoError(t, err)
 	reqCtx = &fasthttp.RequestCtx{}
 	reqCtx.SetUserValue("name", "alpha")
 	saved.delete(reqCtx)
 	require.Equal(t, fasthttp.StatusInternalServerError, reqCtx.Response.StatusCode())
 	require.Contains(t, string(reqCtx.Response.Body()), "Agent deleted in database but failed to reload in-memory state")
+	requireSingleAuditChange(t, reqCtx, "agent.deleted")
 	_, ok = agents.Get("alpha")
 	require.False(t, ok, "a saved delete still drops the record")
 }

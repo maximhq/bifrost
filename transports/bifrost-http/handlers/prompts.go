@@ -14,41 +14,42 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/valyala/fasthttp"
 )
 
-// PromptCacheReloader keeps memory in step with prompt repository writes.
-type PromptCacheReloader interface {
+// PromptManager keeps memory in step with prompt repository writes.
+type PromptManager interface {
 	// RefreshPrompts brings the named prompts, with their versions, into memory after a write, or
 	// drops them when removed is set, and tells listeners the repository changed. With no IDs it
 	// refreshes nothing: a session write changes nothing memory holds.
-	RefreshPrompts(ctx context.Context, promptIDs []string, removed bool) error
+	RefreshPrompts(ctx context.Context, promptIDs []string, removed bool, opts ...livestore.RefreshOption) error
 }
 
 // PromptsHandler handles prompt repository endpoints
 type PromptsHandler struct {
-	store    configstore.ConfigStore
-	reloader PromptCacheReloader // optional; nil when the prompts plugin is not loaded
+	store   configstore.ConfigStore
+	manager PromptManager // refreshes the in-memory prompts after a write
 }
 
 // NewPromptsHandler creates a new PromptsHandler. store is nil when the config store is
-// disabled; the routes then answer 503 from RequireConfigStoreMiddleware.
-// reloader may be nil; when set, the in-memory prompt cache is refreshed after mutations.
-func NewPromptsHandler(store configstore.ConfigStore, reloader PromptCacheReloader) *PromptsHandler {
-	return &PromptsHandler{store: store, reloader: reloader}
+// disabled; the routes then answer 503 from RequireConfigStoreMiddleware. manager is required: it
+// refreshes the in-memory prompt cache after mutations.
+func NewPromptsHandler(store configstore.ConfigStore, manager PromptManager) (*PromptsHandler, error) {
+	if manager == nil {
+		return nil, MissingDependency("prompts", "manager")
+	}
+	return &PromptsHandler{store: store, manager: manager}, nil
 }
 
 // refreshPrompts brings the prompts a write changed into memory, or drops them when removed is set.
 // A failure is logged and answered 500, naming what was written, and false is returned so the
 // caller stops there: the write stands, but memory still holds the previous prompts.
 func (h *PromptsHandler) refreshPrompts(ctx *fasthttp.RequestCtx, subject, action string, promptIDs []string, removed bool) bool {
-	if h.reloader == nil {
-		return true
-	}
-	if err := h.reloader.RefreshPrompts(ctx, promptIDs, removed); err != nil {
+	if err := h.manager.RefreshPrompts(ctx, promptIDs, removed); err != nil {
 		logger.Error("failed to reload %s after it was %s: %v", strings.ToLower(subject), action, err)
-		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("%s %s in database but failed to reload in-memory state", subject, action))
+		SendReloadFailure(ctx, subject+" "+action)
 		return false
 	}
 	return true
@@ -322,16 +323,14 @@ func (h *PromptsHandler) deleteFolder(ctx *fasthttp.RequestCtx) {
 	existing, _ := h.store.GetFolderByID(ctx, id)
 	// The delete takes the folder's prompts with it, so they are listed first to be dropped after.
 	var promptIDs []string
-	if h.reloader != nil {
-		prompts, err := h.store.GetPrompts(ctx, &id)
-		if err != nil {
-			logger.Error("failed to list the prompts of folder %s: %v", id, err)
-			SendError(ctx, fasthttp.StatusInternalServerError, "failed to list the folder's prompts")
-			return
-		}
-		for i := range prompts {
-			promptIDs = append(promptIDs, prompts[i].ID)
-		}
+	prompts, err := h.store.GetPrompts(ctx, &id)
+	if err != nil {
+		logger.Error("failed to list the prompts of folder %s: %v", id, err)
+		SendError(ctx, fasthttp.StatusInternalServerError, "failed to list the folder's prompts")
+		return
+	}
+	for i := range prompts {
+		promptIDs = append(promptIDs, prompts[i].ID)
 	}
 	if err := h.store.DeleteFolder(ctx, id); err != nil {
 		if errors.Is(err, configstore.ErrNotFound) {
@@ -347,14 +346,14 @@ func (h *PromptsHandler) deleteFolder(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	if !h.refreshPrompts(ctx, "Folder", "deleted", promptIDs, true) {
-		return
-	}
 	name := id
 	if existing != nil {
 		name = existing.Name
 	}
 	lib.RecordAuditChange(ctx, "prompt_folder.deleted", "prompt_folder", id, name, auditPromptFolder(existing), nil)
+	if !h.refreshPrompts(ctx, "Folder", "deleted", promptIDs, true) {
+		return
+	}
 	SendJSON(ctx, map[string]any{
 		"message": "folder deleted successfully",
 	})
@@ -453,10 +452,10 @@ func (h *PromptsHandler) createPrompt(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
+	lib.RecordAuditChange(ctx, "prompt.created", "prompt", prompt.ID, prompt.Name, nil, auditPrompt(prompt))
 	if !h.refreshPrompts(ctx, "Prompt", "created", []string{prompt.ID}, false) {
 		return
 	}
-	lib.RecordAuditChange(ctx, "prompt.created", "prompt", prompt.ID, prompt.Name, nil, auditPrompt(prompt))
 	SendJSON(ctx, map[string]any{
 		"prompt": prompt,
 	})
@@ -531,10 +530,10 @@ func (h *PromptsHandler) updatePrompt(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
+	lib.RecordAuditChange(ctx, "prompt.updated", "prompt", prompt.ID, prompt.Name, before, auditPrompt(prompt))
 	if !h.refreshPrompts(ctx, "Prompt", "updated", []string{prompt.ID}, false) {
 		return
 	}
-	lib.RecordAuditChange(ctx, "prompt.updated", "prompt", prompt.ID, prompt.Name, before, auditPrompt(prompt))
 	SendJSON(ctx, map[string]any{
 		"prompt": prompt,
 	})
@@ -564,14 +563,14 @@ func (h *PromptsHandler) deletePrompt(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	if !h.refreshPrompts(ctx, "Prompt", "deleted", []string{id}, true) {
-		return
-	}
 	name := id
 	if existing != nil {
 		name = existing.Name
 	}
 	lib.RecordAuditChange(ctx, "prompt.deleted", "prompt", id, name, auditPrompt(existing), nil)
+	if !h.refreshPrompts(ctx, "Prompt", "deleted", []string{id}, true) {
+		return
+	}
 	SendJSON(ctx, map[string]any{
 		"message": "prompt deleted successfully",
 	})
@@ -709,10 +708,10 @@ func (h *PromptsHandler) createVersion(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
+	lib.RecordAuditChange(ctx, "prompt_version.created", "prompt_version", strconv.FormatUint(uint64(version.ID), 10), promptVersionAuditName(prompt.Name, version), nil, auditPromptVersion(version))
 	if !h.refreshPrompts(ctx, "Prompt version", "created", []string{version.PromptID}, false) {
 		return
 	}
-	lib.RecordAuditChange(ctx, "prompt_version.created", "prompt_version", strconv.FormatUint(uint64(version.ID), 10), promptVersionAuditName(prompt.Name, version), nil, auditPromptVersion(version))
 	SendJSON(ctx, map[string]any{
 		"version": version,
 	})
@@ -757,9 +756,6 @@ func (h *PromptsHandler) deleteVersion(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	if !h.refreshPrompts(ctx, "Prompt version", "deleted", []string{existing.PromptID}, false) {
-		return
-	}
 	name := idStr
 	if existing != nil {
 		promptName := existing.PromptID
@@ -769,6 +765,9 @@ func (h *PromptsHandler) deleteVersion(ctx *fasthttp.RequestCtx) {
 		name = promptVersionAuditName(promptName, existing)
 	}
 	lib.RecordAuditChange(ctx, "prompt_version.deleted", "prompt_version", idStr, name, auditPromptVersion(existing), nil)
+	if !h.refreshPrompts(ctx, "Prompt version", "deleted", []string{existing.PromptID}, false) {
+		return
+	}
 	SendJSON(ctx, map[string]any{
 		"message": "version deleted successfully",
 	})
@@ -939,10 +938,10 @@ func (h *PromptsHandler) createSession(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
+	lib.RecordAuditChange(ctx, "prompt_session.created", "prompt_session", strconv.FormatUint(uint64(session.ID), 10), promptSessionAuditName(session), nil, auditPromptSession(session))
 	if !h.refreshPrompts(ctx, "Prompt session", "created", nil, false) {
 		return
 	}
-	lib.RecordAuditChange(ctx, "prompt_session.created", "prompt_session", strconv.FormatUint(uint64(session.ID), 10), promptSessionAuditName(session), nil, auditPromptSession(session))
 
 	SendJSON(ctx, map[string]any{
 		"session": session,
@@ -1011,10 +1010,10 @@ func (h *PromptsHandler) updateSession(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
+	lib.RecordAuditChange(ctx, "prompt_session.updated", "prompt_session", idStr, promptSessionAuditName(session), before, auditPromptSession(session))
 	if !h.refreshPrompts(ctx, "Prompt session", "updated", nil, false) {
 		return
 	}
-	lib.RecordAuditChange(ctx, "prompt_session.updated", "prompt_session", idStr, promptSessionAuditName(session), before, auditPromptSession(session))
 
 	SendJSON(ctx, map[string]any{
 		"session": session,
@@ -1050,15 +1049,14 @@ func (h *PromptsHandler) deleteSession(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	if !h.refreshPrompts(ctx, "Prompt session", "deleted", nil, false) {
-		return
-	}
-
 	name := idStr
 	if existing != nil {
 		name = promptSessionAuditName(existing)
 	}
 	lib.RecordAuditChange(ctx, "prompt_session.deleted", "prompt_session", idStr, name, auditPromptSession(existing), nil)
+	if !h.refreshPrompts(ctx, "Prompt session", "deleted", nil, false) {
+		return
+	}
 	SendJSON(ctx, map[string]any{
 		"message": "session deleted successfully",
 	})
@@ -1105,13 +1103,12 @@ func (h *PromptsHandler) renameSession(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	if !h.refreshPrompts(ctx, "Prompt session", "renamed", nil, false) {
-		return
-	}
-
 	before := auditPromptSession(session)
 	session.Name = req.Name
 	lib.RecordAuditChange(ctx, "prompt_session.renamed", "prompt_session", idStr, promptSessionAuditName(session), before, auditPromptSession(session))
+	if !h.refreshPrompts(ctx, "Prompt session", "renamed", nil, false) {
+		return
+	}
 	SendJSON(ctx, map[string]any{
 		"session": session,
 	})
@@ -1216,9 +1213,6 @@ func (h *PromptsHandler) commitSession(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	if !h.refreshPrompts(ctx, "Prompt version", "committed", []string{version.PromptID}, false) {
-		return
-	}
 	lib.RecordAuditChange(ctx, "prompt_session.committed", "prompt_session", idStr, promptSessionAuditName(session), nil, map[string]any{
 		"session_id":     session.ID,
 		"prompt_id":      session.PromptID,
@@ -1229,6 +1223,9 @@ func (h *PromptsHandler) commitSession(ctx *fasthttp.RequestCtx) {
 		"model":          version.Model,
 		"message_count":  len(version.Messages),
 	})
+	if !h.refreshPrompts(ctx, "Prompt version", "committed", []string{version.PromptID}, false) {
+		return
+	}
 	SendJSON(ctx, map[string]any{
 		"version": version,
 	})
