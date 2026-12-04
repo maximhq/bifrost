@@ -7800,3 +7800,23 @@ func TestUsageResetEpochConfigUpdatesPreserveRuntime(t *testing.T) {
 	require.Equal(t, epoch-1, loadedRate.RequestUsageResetEpoch)
 	require.Equal(t, 7.0, loadedBudget.CurrentUsage)
 }
+
+func TestUpdateClientConfig_DisableProviderUserAgentRoundTrip(t *testing.T) {
+	store := setupRDBTestStore(t)
+	ctx := context.Background()
+
+	for _, disabled := range []bool{true, false} {
+		err := store.UpdateClientConfig(ctx, &ClientConfig{
+			EnableLogging:            new(true),
+			InitialPoolSize:          100,
+			LogRetentionDays:         30,
+			MaxRequestBodySizeMB:     50,
+			DisableProviderUserAgent: disabled,
+		})
+		require.NoError(t, err)
+
+		result, err := store.GetClientConfig(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, disabled, result.DisableProviderUserAgent)
+	}
+}

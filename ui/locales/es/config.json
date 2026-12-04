@@ -35,6 +35,8 @@
 		"disableDbPingsHelp": "Si está habilitado, el punto final /salud evitará las comprobaciones de conectividad de la base de datos y devolverá OK inmediatamente.",
 		"dumpErrors": "Errores de bomba en los registros de consola",
 		"dumpErrorsHelp": "Si está habilitado, los detalles completos de error se escriben en los registros de consolas del servidor. Útil para depurar, pero puede ser ruidoso en la producción.",
+		"providerUserAgent": "Enviar el User-Agent de Bifrost a los proveedores",
+		"providerUserAgentHelp": "Si está habilitado, las solicitudes a la API de los proveedores llevan el User-Agent <code>bifrost/&lt;version&gt;</code> para que un proveedor sepa que el tráfico viene de Bifrost. Si está deshabilitado, se envía el valor predeterminado de la biblioteca HTTP. Un proveedor que define su propio User-Agent lo conserva. Requiere un reinicio.",
 		"asyncJobTtl": "Resultado del trabajo de Async TTL (segundos)",
 		"asyncJobTtlHelp": "Tiempo a vida predeterminado para resultados de trabajo asinc en segundos. Los resultados se limpian automáticamente después de la expiración.",
 		"bifrostUrl": "URL de Bifrost",

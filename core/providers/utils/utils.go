@@ -580,6 +580,7 @@ func (b *upstreamTimingBody) Close() error { return b.inner.Close() }
 // runs on a child context that the abort cancels, so a missed deadline ends
 // both the header wait and the body read without cancelling the request.
 func DoHTTPRequest(client *http.Client, req *http.Request) (*http.Response, error) {
+	SetUserAgentHTTP(req)
 	if abort := AttemptAbortFromContext(req.Context()); abort != nil {
 		if abort.Fired() {
 			return nil, ErrStreamFirstTokenTimeout
@@ -615,6 +616,7 @@ func ConfigureRetry(client *fasthttp.Client) *fasthttp.Client {
 //  1. Sets up the stale-connection retry policy (see network.StaleConnectionRetryIfErr).
 //  2. Wraps the Dial function to enable TCP keepalive on all connections,
 //     proactively detecting dead connections before fasthttp tries to reuse them.
+//  3. Sets client.Name to the provider User-Agent (see network.ApplyProviderUserAgent).
 //
 // Must be called AFTER ConfigureProxy (which may set client.Dial to a proxy
 // dialer), so the keepalive wrapper composes on top of the proxy connection.
@@ -632,6 +634,9 @@ func ConfigureDialer(client *fasthttp.Client, allowPrivateNetwork bool) *fasthtt
 	if network.IsLiveFasthttpClient(client) {
 		return client
 	}
+	// Set once here rather than per request: fasthttp sends Name only when a request
+	// has no User-Agent of its own.
+	network.ApplyProviderUserAgent(client)
 
 	return configureDialer(client, allowPrivateNetwork, func(ctx context.Context, network, host string) ([]net.IP, error) {
 		return net.DefaultResolver.LookupIP(ctx, network, host)
@@ -1785,6 +1790,33 @@ func SetExtraHeaders(ctx context.Context, req *fasthttp.Request, extraHeaders ma
 // internalHeaderPrefix marks Bifrost's own request headers (x-bf-vk and friends). They carry
 // gateway credentials and must never be forwarded to a provider.
 const internalHeaderPrefix = "x-bf-"
+
+// netHTTPDefaultUserAgent is what net/http sends when a request sets no User-Agent.
+const netHTTPDefaultUserAgent = "Go-http-client/1.1"
+
+// SetUserAgentHTTP sets the provider User-Agent (network.ProviderUserAgent) on a net/http
+// request, the net/http counterpart of the Name ConfigureDialer gives fasthttp clients.
+// Only the library default is replaced: net/http omits the header when the value is
+// empty, so a present key other than the default is a deliberate choice and is kept.
+// When the provider User-Agent is turned off, the request is left untouched.
+func SetUserAgentHTTP(req *http.Request) {
+	ua := network.ProviderUserAgent()
+	if ua == "" {
+		return
+	}
+	// A struct-literal request can carry a nil Header, which http.Client would
+	// initialize later. DoHTTPRequest is exported, so initialize it here before
+	// the write below.
+	if req.Header == nil {
+		req.Header = make(http.Header)
+	}
+	if values, ok := req.Header["User-Agent"]; ok {
+		if len(values) == 0 || values[0] != netHTTPDefaultUserAgent {
+			return
+		}
+	}
+	req.Header.Set("User-Agent", ua)
+}
 
 // supportedBufferedContentEncodings are the response codings handled by
 // CheckAndDecodeBody. Accept-Encoding passthrough is intersected with this set

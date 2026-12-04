@@ -35,6 +35,8 @@
 		"disableDbPingsHelp": "활성화되면 /health 엔드포인트는 데이터베이스 연결 확인을 건너뛰고 즉시 OK를 반환해요.",
 		"dumpErrors": "콘솔 로그의 덤프 오류",
 		"dumpErrorsHelp": "활성화되면 전체 오류 세부 정보가 서버 콘솔 로그에 기록돼요. 디버깅에는 유용하지만 프로덕션 환경에서는 노이즈가 발생할 수 있어요.",
+		"providerUserAgent": "공급자에게 Bifrost User-Agent 보내기",
+		"providerUserAgentHelp": "활성화하면 공급자 API 요청에 <code>bifrost/&lt;version&gt;</code> User-Agent가 붙어 공급자가 Bifrost에서 온 트래픽임을 알 수 있어요. 비활성화하면 HTTP 라이브러리의 기본값이 대신 전송돼요. 자체 User-Agent를 설정하는 공급자는 그 값을 유지해요. 재시작이 필요해요.",
 		"asyncJobTtl": "비동기 작업 결과 TTL(초)",
 		"asyncJobTtlHelp": "비동기 작업의 기본 수명은 초 단위이에요. 결과는 만료 후 자동으로 정리돼요.",
 		"bifrostUrl": "Bifrost URL",

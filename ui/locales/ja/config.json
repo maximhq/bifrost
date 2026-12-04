@@ -35,6 +35,8 @@
 		"disableDbPingsHelp": "有効にすると、/health エンドポイントはデータベース接続チェックをスキップし、すぐに OK を返します。",
 		"dumpErrors": "コンソールログにエラーを出力",
 		"dumpErrorsHelp": "有効にすると、詳細なエラーがサーバーのコンソールログに書き込まれます。デバッグに便利ですが、本番ではノイズが多くなることがあります。",
+		"providerUserAgent": "プロバイダーに Bifrost の User-Agent を送信",
+		"providerUserAgentHelp": "有効にすると、プロバイダー API へのリクエストに <code>bifrost/&lt;version&gt;</code> の User-Agent が付き、プロバイダーは Bifrost からのトラフィックだと判別できます。無効にすると、HTTP ライブラリの既定値が送信されます。独自の User-Agent を設定するプロバイダーはその値を維持します。再起動が必要です。",
 		"asyncJobTtl": "非同期ジョブ結果の TTL（秒）",
 		"asyncJobTtlHelp": "非同期ジョブ結果のデフォルト有効期間（秒）。期限後に結果は自動削除されます。",
 		"bifrostUrl": "Bifrost の URL",
