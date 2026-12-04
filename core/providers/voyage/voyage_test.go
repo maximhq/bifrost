@@ -208,6 +208,33 @@ func TestEmbeddingRejectsInvalidRequestsBeforeSending(t *testing.T) {
 	}
 }
 
+// Cohere, GenAI and Bedrock embedding responses hold one flat vector per input, so a chunked document
+// would reach the client as null vectors after the call was billed. The refusal comes before the call.
+func TestChunkedDocumentsRefusedOnFlatVectorRoutes(t *testing.T) {
+	t.Parallel()
+	for _, route := range []string{"cohere", "genai", "bedrock"} {
+		t.Run(route, func(t *testing.T) {
+			t.Parallel()
+			s := newStub(t, http.StatusOK, `{}`)
+			c := ctx()
+			c.SetValue(schemas.BifrostContextKeyIntegrationType, route)
+			_, bifrostErr := s.provider(t).Embedding(c, testKey, embeddingRequest("voyage-context-4", textInput("doc"), extra("input_type", "document")))
+			if bifrostErr == nil {
+				t.Fatalf("want a refusal on the %s route, got success", route)
+			}
+			if bifrostErr.StatusCode == nil || *bifrostErr.StatusCode != http.StatusBadRequest {
+				t.Errorf("status = %v, want 400", bifrostErr.StatusCode)
+			}
+			if msg := bifrostErr.Error.Message; !strings.Contains(msg, "one vector per chunk") {
+				t.Errorf("message %q does not name the problem", msg)
+			}
+			if n := s.hits.Load(); n != 0 {
+				t.Errorf("%d request(s) reached the API; the refusal must come first", n)
+			}
+		})
+	}
+}
+
 // Voyage's auto-chunking accepts one string per document and document input_type only; sending a
 // nested list or a query with it is a 400 from the API, so the body shape is part of the contract.
 func TestContextualizedRequestShape(t *testing.T) {
