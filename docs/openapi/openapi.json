@@ -146057,6 +146057,13 @@
                   ],
                   "description": "Set when the provider returns several representations of the same input\n(Cohere `embedding_types`), since int8/binary and uint8/ubinary are otherwise\nindistinguishable once decoded.\n"
                 },
+                "chunks": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "description": "Text of each vector of a 2D `embedding`, in the same order, when the provider chunked the\ninput itself (Voyage contextualized embeddings with `input_type: document`).\n"
+                },
                 "embedding": {
                   "anyOf": [
                     {

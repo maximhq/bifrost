@@ -392728,6 +392728,45 @@
               }
             }
           ]
+        },
+        {
+          "name": "[EXPECT-400] voyage/voyage-context-4 documents are refused on the Cohere route, which cannot carry one vector per chunk via POST /cohere/v2/embed - voyage embeddings",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"voyage/voyage-context-4\",\n  \"texts\": [\n    \"a document that would be chunked\"\n  ],\n  \"input_type\": \"document\",\n  \"embedding_types\": [\n    \"float\"\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/cohere/v2/embed",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "cohere",
+                "v2",
+                "embed"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('rejected with 400 before reaching Voyage', function () { pm.expect(pm.response.code, pm.response.text()).to.equal(400); });",
+                  "pm.test('names the problem', function () { pm.expect(pm.response.text(), pm.response.text()).to.include('one vector per chunk'); });"
+                ]
+              }
+            }
+          ]
         }
       ]
     }

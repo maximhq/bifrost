@@ -8,6 +8,11 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
+// flatVectorRoutes are the provider-native inbound routes whose embedding response holds one flat vector
+// per input. Contextualized documents come back as one vector per chunk, which those responses cannot
+// carry, so the request is refused before Voyage is called and billed.
+var flatVectorRoutes = map[string]bool{"cohere": true, "genai": true, "bedrock": true}
+
 const (
 	// maxEmbeddingInputs is Voyage's per-request cap on inputs, for every embedding endpoint.
 	maxEmbeddingInputs = 1000
