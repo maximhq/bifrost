@@ -377,7 +377,7 @@ assert_field_value 'providers.bedrock.keys[0].bedrock_key_config.session_token' 
 assert_field_value 'providers.bedrock.keys[0].bedrock_key_config.arn' '.providers.bedrock.keys.[0].bedrock_key_config.arn' '"arn:aws:iam::role/test"'
 
 ###############################################################################
-# 4. Governance (budgets, rate_limits, customers, teams, virtual_keys, routing_rules, auth_config)
+# 4. Governance (budgets, rate_limits, customers, teams, virtual_keys, auth_config) and model routers
 ###############################################################################
 echo ""
 echo -e "${CYAN}🏛️  4/10 - Governance Configuration${NC}"
@@ -458,31 +458,6 @@ bifrost:
         rate_limit_id: "rl-1"
         send_back_raw_request: false
         send_back_raw_response: false
-    routingRules:
-      - id: "route-1"
-        name: "Route GPT to Azure"
-        description: "Redirect GPT models to Azure"
-        enabled: true
-        cel_expression: "request.model.startsWith('gpt-')"
-        targets:
-          - provider: "azure"
-            model: "gpt-4o"
-            weight: 0.8
-          - provider: "openai"
-            model: "gpt-4o"
-            weight: 0.2
-        scope: "global"
-        priority: 10
-      - id: "route-2"
-        name: "Team-scoped route"
-        enabled: true
-        cel_expression: "true"
-        targets:
-          - provider: "openai"
-            weight: 1
-        scope: "team"
-        scope_id: "team-1"
-        priority: 0
     authConfig:
       adminUsername: "admin"
       adminPassword: "secret"
@@ -539,24 +514,6 @@ assert_field 'governance.virtual_keys[0].mcp_configs' '.governance.virtual_keys.
 assert_field_value 'governance.virtual_keys[0].mcp_configs[0].mcp_client_id' '.governance.virtual_keys.[0].mcp_configs.[0].mcp_client_id' '1'
 assert_field 'governance.virtual_keys[0].mcp_configs[0].tools_to_execute' '.governance.virtual_keys.[0].mcp_configs.[0].tools_to_execute'
 
-# Routing rules
-assert_field_value 'governance.routing_rules[0].id' '.governance.routing_rules.[0].id' '"route-1"'
-assert_field_value 'governance.routing_rules[0].name' '.governance.routing_rules.[0].name' '"Route GPT to Azure"'
-assert_field_value 'governance.routing_rules[0].description' '.governance.routing_rules.[0].description' '"Redirect GPT models to Azure"'
-assert_field_value 'governance.routing_rules[0].enabled' '.governance.routing_rules.[0].enabled' 'true'
-assert_field_value 'governance.routing_rules[0].cel_expression' '.governance.routing_rules.[0].cel_expression' '"request.model.startsWith('\''gpt-'\'')"'
-assert_field 'governance.routing_rules[0].targets' '.governance.routing_rules.[0].targets'
-assert_field_value 'governance.routing_rules[0].targets[0].provider' '.governance.routing_rules.[0].targets.[0].provider' '"azure"'
-assert_field_value 'governance.routing_rules[0].targets[0].model' '.governance.routing_rules.[0].targets.[0].model' '"gpt-4o"'
-assert_field_value 'governance.routing_rules[0].targets[0].weight' '.governance.routing_rules.[0].targets.[0].weight' '0.8'
-assert_field_value 'governance.routing_rules[0].targets[1].provider' '.governance.routing_rules.[0].targets.[1].provider' '"openai"'
-assert_field_value 'governance.routing_rules[0].targets[1].weight' '.governance.routing_rules.[0].targets.[1].weight' '0.2'
-assert_field_value 'governance.routing_rules[0].scope' '.governance.routing_rules.[0].scope' '"global"'
-assert_field_value 'governance.routing_rules[0].priority' '.governance.routing_rules.[0].priority' '10'
-assert_field_value 'governance.routing_rules[1].scope' '.governance.routing_rules.[1].scope' '"team"'
-assert_field_value 'governance.routing_rules[1].scope_id' '.governance.routing_rules.[1].scope_id' '"team-1"'
-assert_field 'governance.routing_rules[1].targets' '.governance.routing_rules.[1].targets'
-
 # Model configs (Gap 5a)
 assert_field 'governance.model_configs' '.governance.model_configs'
 assert_field_value 'governance.model_configs[0].id' '.governance.model_configs.[0].id' '"mc-1"'
@@ -575,6 +532,91 @@ assert_field_value 'governance.providers[0].rate_limit_id' '.governance.provider
 assert_field_value 'governance.auth_config.admin_username' '.governance.auth_config.admin_username' '"admin"'
 assert_field_value 'governance.auth_config.admin_password' '.governance.auth_config.admin_password' '"secret"'
 assert_field_value 'governance.auth_config.is_enabled' '.governance.auth_config.is_enabled' 'true'
+
+# Model routers render verbatim as top-level model_routers: a classifier router with a tier target
+# that pins a key by name and carries its own fallbacks, and a conditional router with router-level
+# fallbacks and chained, team-scoped routing.
+cat > "$TMPDIR/values-model-routers.yaml" << 'VALS'
+image:
+  tag: v1.0.0
+bifrost:
+  modelRouters:
+    - id: "support"
+      name: "Support"
+      description: "Classifies support traffic"
+      mode: "classifier"
+      classifier: "decision"
+      decision:
+        provider: "typesafe"
+        model: "jev-latest"
+      keywords:
+        simple_keywords: ["reset my password"]
+        medium_keywords: ["invoice question"]
+        complex_keywords: ["SSO migration"]
+      targets:
+        - tier: "COMPLEX"
+          provider: "anthropic"
+          model: "claude-sonnet-4-5"
+          provider_key_name: "anthropic-main"
+          weight: 1
+          ttft_timeout_ms: 5000
+          fallbacks:
+            - "openai/gpt-4o"
+            - provider: "azure"
+              model: "gpt-4o"
+              provider_key_name: "azure-eu"
+      routing:
+        enabled: true
+        scope: "global"
+        priority: 3
+        empty_target: "next_router"
+    - id: "gpt-to-azure"
+      name: "GPT to Azure"
+      mode: "conditional"
+      targets:
+        - provider: "azure"
+          key_id: "key-azure-1"
+          weight: 1
+      fallbacks:
+        - "anthropic/claude-sonnet-4-5"
+        - provider: "openai"
+          model: "gpt-4o"
+          provider_key_name: "openai-eu"
+      routing:
+        cel_expression: "model.startsWith('gpt-')"
+        scope: "team"
+        scope_id: "team-1"
+        priority: 0
+        chain: true
+VALS
+
+render_config "$TMPDIR/values-model-routers.yaml"
+assert_field_value 'model_routers[0].id' '.model_routers.[0].id' '"support"'
+assert_field_value 'model_routers[0].description' '.model_routers.[0].description' '"Classifies support traffic"'
+assert_field_value 'model_routers[0].mode' '.model_routers.[0].mode' '"classifier"'
+assert_field_value 'model_routers[0].classifier' '.model_routers.[0].classifier' '"decision"'
+assert_field_value 'model_routers[0].decision.model' '.model_routers.[0].decision.model' '"jev-latest"'
+assert_field_value 'model_routers[0].keywords.complex_keywords' '.model_routers.[0].keywords.complex_keywords' '["SSO migration"]'
+assert_field_value 'model_routers[0].targets[0].tier' '.model_routers.[0].targets.[0].tier' '"COMPLEX"'
+assert_field_value 'model_routers[0].targets[0].provider_key_name' '.model_routers.[0].targets.[0].provider_key_name' '"anthropic-main"'
+assert_field_value 'model_routers[0].targets[0].weight' '.model_routers.[0].targets.[0].weight' '1'
+assert_field_value 'model_routers[0].targets[0].ttft_timeout_ms' '.model_routers.[0].targets.[0].ttft_timeout_ms' '5000'
+assert_field_value 'model_routers[0].targets[0].fallbacks[0] (string)' '.model_routers.[0].targets.[0].fallbacks.[0]' '"openai/gpt-4o"'
+assert_field_value 'model_routers[0].targets[0].fallbacks[1].provider_key_name (object)' '.model_routers.[0].targets.[0].fallbacks.[1].provider_key_name' '"azure-eu"'
+assert_field_value 'model_routers[0].routing.enabled' '.model_routers.[0].routing.enabled' 'true'
+assert_field_value 'model_routers[0].routing.scope' '.model_routers.[0].routing.scope' '"global"'
+assert_field_value 'model_routers[0].routing.priority' '.model_routers.[0].routing.priority' '3'
+assert_field_value 'model_routers[0].routing.empty_target' '.model_routers.[0].routing.empty_target' '"next_router"'
+assert_field_value 'model_routers[1].mode' '.model_routers.[1].mode' '"conditional"'
+assert_field_value 'model_routers[1].targets[0].provider' '.model_routers.[1].targets.[0].provider' '"azure"'
+assert_field_value 'model_routers[1].targets[0].key_id' '.model_routers.[1].targets.[0].key_id' '"key-azure-1"'
+assert_field_value 'model_routers[1].fallbacks[0] (string)' '.model_routers.[1].fallbacks.[0]' '"anthropic/claude-sonnet-4-5"'
+assert_field_value 'model_routers[1].fallbacks[1].provider_key_name (object)' '.model_routers.[1].fallbacks.[1].provider_key_name' '"openai-eu"'
+assert_field_value 'model_routers[1].routing.cel_expression' '.model_routers.[1].routing.cel_expression' '"model.startsWith('\''gpt-'\'')"'
+assert_field_value 'model_routers[1].routing.scope' '.model_routers.[1].routing.scope' '"team"'
+assert_field_value 'model_routers[1].routing.scope_id' '.model_routers.[1].routing.scope_id' '"team-1"'
+assert_field_value 'model_routers[1].routing.priority' '.model_routers.[1].routing.priority' '0'
+assert_field_value 'model_routers[1].routing.chain' '.model_routers.[1].routing.chain' 'true'
 
 ###############################################################################
 # 5. Top-level Auth Config
@@ -1836,18 +1878,6 @@ bifrost:
       - id: "vk-sync-empty"
         name: "vk-sync-empty"
         metadata: {}
-    routingRules:
-      - id: "rr-sync"
-        name: "rr-sync"
-        cel_expression: "true"
-        targets:
-          - provider: "openai"
-            weight: 1
-        fallbacks:
-          - "anthropic/claude-sonnet-4-5"
-          - provider: "azure"
-            model: "gpt-4o"
-            provider_key_name: "azure-eu"
   plugins:
     semanticCache:
       enabled: true
@@ -1888,8 +1918,6 @@ assert_field_value 'governance.virtual_keys[0].metadata.cost_center' '.governanc
 # An explicitly empty map must survive: config sync leaves metadata alone when the
 # field is absent, so dropping it would silently keep whatever was stored before.
 assert_field_value 'governance.virtual_keys[1].metadata ({} kept)' '.governance.virtual_keys.[1].metadata' '{}'
-assert_field_value 'governance.routing_rules[0].fallbacks[0] (string)' '.governance.routing_rules.[0].fallbacks.[0]' '"anthropic/claude-sonnet-4-5"'
-assert_field_value 'governance.routing_rules[0].fallbacks[1].provider_key_name (object)' '.governance.routing_rules.[0].fallbacks.[1].provider_key_name' '"azure-eu"'
 assert_field_value 'plugins: semantic_cache cache_tool_call_responses' '.plugins.[0].config.cache_tool_call_responses' 'true'
 assert_field_value 'plugins: datadog otel_llmobs_conversion' '.plugins.[1].config.otel_llmobs_conversion' '"inherit"'
 assert_field_value 'plugins: datadog llmobs_gateway_mode' '.plugins.[1].config.llmobs_gateway_mode' 'true'

@@ -6998,7 +6998,7 @@
       ]
     },
     "routing_fallback": {
-      "description": "A fallback in a model router's chain. Either the 'provider/model' string ('provider/' keeps the incoming model), or an object that additionally pins a provider key. A string must start with a provider and a slash: a bare provider name such as 'openai' names no provider and is skipped at request time.",
+      "description": "A fallback in a model router's chain. Either the 'provider/model' string ('provider/' keeps the incoming model), or an object that additionally pins a provider key. Either form must name a provider Bifrost knows, built in or configured: a router with a fallback that names none is skipped at load with an error.",
       "oneOf": [
         {
           "type": "string",
@@ -7194,7 +7194,7 @@
           "not": {
             "const": "defaults"
           },
-          "description": "Stable router id: any text of up to 255 characters, so a router made from a routing rule keeps the rule's id. `defaults` is reserved: it names the endpoint that serves a new router's defaults."
+          "description": "Stable router id: any text of up to 255 characters, trimmed of surrounding whitespace. `defaults` is reserved: it names the endpoint that serves a new router's defaults."
         },
         "name": {
           "type": "string",
@@ -7214,7 +7214,7 @@
             "conditional"
           ],
           "default": "classifier",
-          "description": "How the router routes. classifier (the default) classifies each request it takes as SIMPLE, MEDIUM or COMPLEX and sends it to its target for that tier. conditional classifies nothing: it sends every request its routing takes to one of its targets, which name no tier, and needs none of the classifier settings. The mode is set when the router is created and a later change in the file is not applied."
+          "description": "How the router routes. classifier (the default) classifies each request it takes as SIMPLE, MEDIUM or COMPLEX and sends it to its target for that tier. conditional classifies nothing: it sends every request its routing takes to one of its targets, which name no tier, and needs none of the classifier settings. The mode is set when the router is created: an entry whose mode differs from the stored router's is skipped with a warning."
         },
         "keywords": {
           "$ref": "#/$defs/complexity_keywords"
@@ -7553,8 +7553,7 @@
       "properties": {
         "enabled": {
           "type": "boolean",
-          "default": false,
-          "description": "Whether the router takes requests."
+          "description": "Whether the router takes requests. Left out, a conditional router's routing is on and a classifier router's is off."
         },
         "scope": {
           "type": "string",

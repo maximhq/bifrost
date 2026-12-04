@@ -72,7 +72,7 @@ variable "providers_config" {
 }
 
 variable "governance" {
-  description = "Governance configuration (budgets, rate_limits, customers, teams, virtual_keys, routing_rules)."
+  description = "Governance configuration (budgets, rate_limits, customers, teams, virtual_keys). Model routers are the top-level model_routers section: pass them through config_json or config_json_file."
   type        = any
   default     = null
 }
