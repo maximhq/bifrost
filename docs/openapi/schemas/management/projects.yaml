@@ -728,10 +728,12 @@ UpdateProjectRequest:
   description: >-
     Read-then-patch. A field this body omits is left as stored. For
     `description`, `expires_at`, `disable_content_logging`, `rate_limit`,
-    `budgets`, `provider_configs`, `mcp_configs` and `virtual_mcps`, an explicit
-    `null` clears what is stored, and for the four list fields that means
-    deleting every stored child. The
-    remaining fields cannot be cleared: `null` reads the same as omitted. Child
+    `budgets`, `provider_configs`, `mcp_configs`, `virtual_mcps`,
+    `relay_configs` and `relay_grants`, an explicit `null` clears what is
+    stored, and for the list fields that means deleting every stored child. A
+    `null` `relay_configs` sent with a `relay_grants` list lets `relay_grants`
+    apply instead. The remaining fields cannot be cleared: `null` reads the
+    same as omitted. Child
     lists are matched to their stored rows by `id`, so restate the ids you read;
     a stored child the body does not name is deleted. A `members` field is
     ignored rather than refused.
