@@ -236,6 +236,9 @@ func (provider *VoyageProvider) Rerank(ctx *schemas.BifrostContext, key schemas.
 	if err := providerUtils.CheckOperationAllowed(schemas.Voyage, provider.customProviderConfig, schemas.RerankRequest); err != nil {
 		return nil, err
 	}
+	if _, err := resolveRerankModel(request); err != nil {
+		return nil, badRequest(err)
+	}
 	jsonBody, bifrostErr := providerUtils.CheckContextAndGetRequestBody(ctx, request, func() (*VoyageRerankRequest, error) {
 		return ToVoyageRerankRequest(request)
 	})
