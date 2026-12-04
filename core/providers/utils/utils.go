@@ -5772,11 +5772,70 @@ func normalizeSchemaMap(schema *schemas.OrderedMap, p ToolSchemaPolicy, names bo
 	return updated, true
 }
 
+// Keywords a tool schema policy rewrites, searched for in raw schemas before any decode.
+var (
+	rawSchemaPatternKey = []byte(`"pattern"`)
+	rawSchemaFormatKey  = []byte(`"format"`)
+	rawJSONEscape       = []byte(`\u`)
+)
+
+// rawSchemaMayNeedPolicy reports whether a raw schema can hold a keyword p rewrites.
+// It is a byte search, so a property named "format" also matches, and so does any
+// \u escape, because a key may be spelled with one. Either only costs a decode that
+// finds nothing to change.
+func rawSchemaMayNeedPolicy(raw []byte, p ToolSchemaPolicy) bool {
+	if p.IsZero() {
+		return false
+	}
+	if (p.NormalizeNULEscape || p.StripLookaround || p.DropPattern) && bytes.Contains(raw, rawSchemaPatternKey) {
+		return true
+	}
+	if p.StringFormats != nil && bytes.Contains(raw, rawSchemaFormatKey) {
+		return true
+	}
+	return bytes.Contains(raw, rawJSONEscape)
+}
+
+// applyRawToolSchemaPolicy applies p to parameters that MarshalJSON forwards as raw
+// bytes. The schema is decoded only when the bytes can hold a keyword p rewrites. The
+// whole document is walked, so root members without a typed field (patternProperties,
+// vendor keys) are handled like nested ones, and a rewritten schema stays raw, in the
+// client's key order. A schema with nothing to change is returned as is.
+func applyRawToolSchemaPolicy(params *schemas.ToolFunctionParameters, raw []byte, p ToolSchemaPolicy) (*schemas.ToolFunctionParameters, bool) {
+	if !rawSchemaMayNeedPolicy(raw, p) {
+		return params, false
+	}
+	// NewRawToolFunctionParameters validated the bytes as a JSON object, so the decode
+	// and the marshal below do not fail in practice; if one did, the schema is sent
+	// as the caller built it.
+	var root schemas.OrderedMap
+	if err := root.UnmarshalJSON(raw); err != nil {
+		return params, false
+	}
+	normalized, changed := normalizeSchemaMap(&root, p, false)
+	if !changed {
+		return params, false
+	}
+	data, err := normalized.MarshalJSON()
+	if err != nil {
+		return params, false
+	}
+	rewritten, err := schemas.NewRawToolFunctionParameters(data)
+	if err != nil {
+		return params, false
+	}
+	return rewritten, true
+}
+
 // ApplyToolSchemaPolicy applies p to a tool parameter schema, copy-on-write: a schema
-// with nothing to change is returned as-is and allocates nothing.
+// with nothing to change is returned as-is and allocates nothing. Raw parameters are
+// rewritten as raw JSON by applyRawToolSchemaPolicy.
 func ApplyToolSchemaPolicy(params *schemas.ToolFunctionParameters, p ToolSchemaPolicy) (*schemas.ToolFunctionParameters, bool) {
 	if params == nil {
 		return params, false
+	}
+	if raw := params.RawJSON(); raw != nil {
+		return applyRawToolSchemaPolicy(params, raw, p)
 	}
 
 	// The struct is copied on the first change only, so an unchanged schema does not
