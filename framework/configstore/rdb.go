@@ -2655,9 +2655,11 @@ func (s *RDBConfigStore) UpdateMCPClientConfig(ctx context.Context, id string, c
 	})
 }
 
-// DeleteMCPClientConfig deletes an MCP client configuration from the database.
-func (s *RDBConfigStore) DeleteMCPClientConfig(ctx context.Context, id string) error {
-	return s.DB().Transaction(func(tx *gorm.DB) error {
+// DeleteMCPClientConfig deletes an MCP client with the virtual key grants, credentials and
+// discoveries that name it, in tx when one is given, so a caller can delete its own rows naming the
+// client in the same transaction.
+func (s *RDBConfigStore) DeleteMCPClientConfig(ctx context.Context, id string, tx ...*gorm.DB) error {
+	deleteClient := func(tx *gorm.DB) error {
 		// Find existing client
 		var existingClient tables.TableMCPClient
 		if err := dbForUpdate(tx.WithContext(ctx)).Where("client_id = ?", id).First(&existingClient).Error; err != nil {
@@ -2730,7 +2732,11 @@ func (s *RDBConfigStore) DeleteMCPClientConfig(ctx context.Context, id string) e
 		// which is why each needed its own explicit delete rather than
 		// relying on cascades.
 		return tx.WithContext(ctx).Delete(&existingClient).Error
-	})
+	}
+	if len(tx) > 0 {
+		return deleteClient(tx[0])
+	}
+	return s.DB().Transaction(deleteClient)
 }
 
 // GetVectorStoreConfig retrieves the vector store configuration from the database.

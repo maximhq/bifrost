@@ -7092,6 +7092,22 @@ func TestPerUserDiscovery_CascadesWithClientAndVirtualKey(t *testing.T) {
 	assert.Nil(t, got)
 }
 
+// TestDeleteMCPClientConfigRunsInTheCallersTransaction checks that a client delete given a
+// transaction is undone with it.
+func TestDeleteMCPClientConfigRunsInTheCallersTransaction(t *testing.T) {
+	store := setupMCPSessionsTestStore(t)
+	require.NoError(t, store.DB().AutoMigrate(&tables.TableMCPPerUserDiscovery{}))
+	seedMCPSessionsFixture(t, store)
+	ctx := context.Background()
+	undo := errors.New("the caller's own write failed")
+	require.ErrorIs(t, store.DB().Transaction(func(tx *gorm.DB) error {
+		require.NoError(t, store.DeleteMCPClientConfig(ctx, "github-prod", tx))
+		return undo
+	}), undo)
+	_, err := store.GetMCPClientByID(ctx, "github-prod")
+	require.NoError(t, err, "the client is back with the caller's rollback")
+}
+
 // seedCredentialDiscoveries stores clients "notes" (OAuth config "cfg-notes")
 // and "wiki" (OAuth config "cfg-wiki"), the virtual key vk-1, OAuth tokens and
 // header credentials for alice and vk-1 on notes and for alice on wiki, and a
