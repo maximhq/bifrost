@@ -89,7 +89,9 @@ func TestInlineChatFileURLs_LeavesResolvedBlocksUntouched(t *testing.T) {
 				}},
 			}}
 			req := &OpenAIChatRequest{Messages: msgs}
+			originalContent := req.Messages[0].Content
 			require.NoError(t, ResolveChatFileURLs(nil, schemas.OpenAI, req))
+			require.Same(t, originalContent, req.Messages[0].Content, "unchanged content must not be copied")
 			tc.check(t, req.Messages[0].Content.ContentBlocks[0].File)
 		})
 	}

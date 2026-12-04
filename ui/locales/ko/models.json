@@ -440,6 +440,8 @@
 			"tokenPlaceholder": "dapi... 또는 env.DATABRICKS_TOKEN"
 		},
 		"custom": {
+			"supportsStructuredToolOutputs": "구조화된 도구 이미지",
+			"supportsStructuredToolOutputsHelp": "OpenAI 호환 사용자 지정 제공자의 도구 결과에서 URL이 있는 이미지를 유지합니다",
 			"waitForUsage": "후행 사용량 청크를 기다리시겠습니까?",
 			"waitForUsageHelp": "후행 사용 청크가 수집되도록 Finish_reason 이후 계속 읽으세요. 이것이 없으면 요청은 토큰 0개와 비용 0을 기록해요."
 		},

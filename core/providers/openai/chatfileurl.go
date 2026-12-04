@@ -143,11 +143,7 @@ func resolveChatFileURLs(
 		if msg.Content == nil || msg.Content.ContentBlocks == nil {
 			continue
 		}
-		// The converted content shares pointers with the caller's input. Clone before
-		// rewriting so retries and fallbacks see the original request, even on error.
-		contentCopy := *msg.Content
-		contentCopy.ContentBlocks = slices.Clone(msg.Content.ContentBlocks)
-		msg.Content = &contentCopy
+		contentCloned := false
 		for j := range msg.Content.ContentBlocks {
 			file := msg.Content.ContentBlocks[j].File
 			if file == nil || file.FileURL == nil || *file.FileURL == "" {
@@ -176,6 +172,14 @@ func resolveChatFileURLs(
 			}
 
 			fileData, filename := buildChatFileFromFetch(mediaType, encoded, *file.FileURL)
+			// The converted content shares pointers with the caller's input. Copy only
+			// when a fetched file will be rewritten, so ordinary messages allocate nothing.
+			if !contentCloned {
+				contentCopy := *msg.Content
+				contentCopy.ContentBlocks = slices.Clone(msg.Content.ContentBlocks)
+				msg.Content = &contentCopy
+				contentCloned = true
+			}
 			fileCopy := *file
 			fileCopy.FileData = schemas.Ptr(fileData)
 			if fileCopy.Filename == nil || *fileCopy.Filename == "" {
