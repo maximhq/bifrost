@@ -668,6 +668,7 @@
 	},
 	"apiErrors": {
 		"networkUnreachable": "Erro de rede: não é possível ligar ao servidor",
+		"savedNotApplied": "A sua alteração foi guardada, mas este servidor ainda não a carregou. Entra em vigor quando o servidor a carregar, ou quando o servidor reiniciar.",
 		"unexpected": "Ocorreu um erro inesperado",
 		"requestTimeout": "Tempo limite do pedido excedido",
 		"network": "Erro de rede"

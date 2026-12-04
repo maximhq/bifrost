@@ -22609,6 +22609,45 @@ func TestAddProvider_AlreadyExistsInDB_SyncsToMemory(t *testing.T) {
 	}
 }
 
+// TestAddProvider_AlreadyExistsInDB_UnreadableRowFailsAsANotSavedAdd checks that adding a provider
+// whose row is already stored, when that row cannot be read into memory, fails as an add that wrote
+// nothing: the error is neither saved-not-applied nor ErrAlreadyExists, so the caller answers a
+// failed add rather than a created provider.
+func TestAddProvider_AlreadyExistsInDB_UnreadableRowFailsAsANotSavedAdd(t *testing.T) {
+	initTestLogger()
+	const provider schemas.ModelProvider = "test-provider"
+	schemas.UnregisterKnownProvider(provider)
+	t.Cleanup(func() { schemas.UnregisterKnownProvider(provider) })
+	cfg := providerStore(t, nil, nil)
+	if err := cfg.ConfigStore.AddProvider(context.Background(), provider, configstore.ProviderConfig{}); err != nil {
+		t.Fatalf("seeding the database: %v", err)
+	}
+	reads := &failingReads{}
+	reads.install(t, cfg.ConfigStore.DB(), "config_providers")
+	reads.on.Store(true)
+	cfg.ConfigStore = &mockConfigStoreAddProvider{ConfigStore: cfg.ConfigStore, addProviderErr: fmt.Errorf("duplicate provider: %w", configstore.ErrAlreadyExists)}
+	short, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+
+	err := cfg.AddProvider(short, provider, configstore.ProviderConfig{})
+
+	if err == nil {
+		t.Fatal("expected an error when the stored row cannot be read")
+	}
+	if reads.failed.Load() == 0 {
+		t.Fatal("expected the stored row to be read")
+	}
+	if IsSavedNotApplied(err) {
+		t.Fatalf("an add that wrote nothing reported saved-not-applied: %v", err)
+	}
+	if errors.Is(err, ErrAlreadyExists) {
+		t.Fatalf("an unreadable stored row reported ErrAlreadyExists: %v", err)
+	}
+	if cfg.IsProviderConfigured(provider) {
+		t.Fatal("an unreadable stored row should not be in memory")
+	}
+}
+
 func TestAddProvider_DBError_DoesNotSyncToMemory(t *testing.T) {
 	initTestLogger()
 	// Non-duplicate DB errors should NOT add the provider to memory
