@@ -4,8 +4,8 @@ set -euo pipefail
 # API integrations test: compiles bifrost-http, runs it against PostgreSQL using
 # tests/config.json (with a runtime config_store/logs_store overlay), then runs
 # the api-management newman collection via tests/e2e/api/runners/run-newman-api-tests.sh.
-# The Warp (unless SKIP_WARP=1), routing-wiring and model-catalog-wiring collections follow, each on a
-# server of its own.
+# The Warp (unless SKIP_WARP=1), routing-wiring, model-catalog-wiring and model-router-wiring collections
+# follow, each on a server of its own.
 
 if command -v readlink >/dev/null 2>&1 && readlink -f "$0" >/dev/null 2>&1; then
   SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
@@ -63,6 +63,8 @@ fi
 # Pin collection assertion behavior and provider/secret-field coverage before
 # spending time building the gateway or starting backing services.
 node "$REPO_ROOT/tests/e2e/api/collections/collection-scripts.test.mjs"
+# The model router collection is what its generator writes, and every router it creates is scoped to its scenario.
+node --test "$REPO_ROOT/tests/e2e/api/runners/build-model-router-wiring.test.mjs"
 
 source "$SCRIPT_DIR/setup-go-workspace.sh"
 
@@ -249,6 +251,13 @@ echo "🧪 Running routing-wiring newman collection..."
 echo ""
 echo "🧪 Running model-catalog-wiring newman collection..."
 "$REPO_ROOT/tests/e2e/api/runners/individual/run-newman-model-catalog-wiring-tests.sh" --binary "$BIFROST_BINARY" --port "$((PORT + 10))"
+
+# The model router suite routes through the provider error fixture, which it starts, classifiers
+# included: no keys and no paid calls. It also checks how the gateway boots from a config.json that
+# declares routing rules (refused) and one that declares model routers (loaded and routing).
+echo ""
+echo "🧪 Running model-router-wiring newman collection..."
+"$REPO_ROOT/tests/e2e/api/runners/individual/run-newman-model-router-wiring-tests.sh" --binary "$BIFROST_BINARY" --port "$((PORT + 12))" --fixture-port "$((PORT + 13))"
 
 # The semantic cache suite boots two clean servers of its own, one on the compose
 # stack's Redis and one on its Weaviate, and runs the collection against both at once.

@@ -51,6 +51,9 @@ POSTGRES_DB="${POSTGRES_DB:-bifrost_migration_test}"
 POSTGRES_SSLMODE="${POSTGRES_SSLMODE:-disable}"
 BIFROST_PORT="${BIFROST_PORT:-8089}"
 VERSIONS_TO_TEST="${VERSIONS_TO_TEST:-3}"
+# The current version is started with this setup token, which unlocks the management API
+# (/api) while dashboard auth is off, so the upgraded routing can be read through it.
+MIGRATION_SETUP_TOKEN="migration-test-setup-token"
 
 # Colors for output
 RED='\033[0;31m'
@@ -702,10 +705,14 @@ ON CONFLICT DO NOTHING;
 -- routing_rules (with all columns including config_hash, description, model, fallbacks, query, scope_id)
 -- NOTE: provider and model excluded - dropped from routing_rules (moved to routing_targets);
 -- set via guarded UPDATEs in append_dynamic_columns_* for schemas that still have them
+-- The upgrade makes a model router from each rule (routing_rules_to_model_routers): rules 1 and 2
+-- become conditional routers, and rule 3, whose condition reads complexity_tier, a classifier
+-- router. verify_routing_rule_routers checks what each became.
 INSERT INTO routing_rules (id, config_hash, name, description, cel_expression, fallbacks, query, scope, scope_id, enabled, priority, created_at, updated_at)
 VALUES
   ('rule-migration-test-1', 'rule-hash-001', 'Migration Test Rule One', 'Routes all traffic to openai', 'true', '["anthropic", "azure"]', '{"temperature": 0.7}', 'global', NULL, true, 1, $now, $now),
-  ('rule-migration-test-2', 'rule-hash-002', 'Migration Test Rule Two', 'Fallback rule for anthropic', 'true', NULL, NULL, 'team', 'team-migration-test-1', false, 2, $now, $now)
+  ('rule-migration-test-2', 'rule-hash-002', 'Migration Test Rule Two', 'Fallback rule for anthropic', 'true', NULL, NULL, 'team', 'team-migration-test-1', false, 2, $now, $now),
+  ('rule-migration-test-3', 'rule-hash-003', 'Migration Test Tier Rule', 'Sends complex requests to openai', 'complexity_tier == "COMPLEX"', '["anthropic/claude-3-5-sonnet"]', NULL, 'global', NULL, true, 3, $now, $now)
 ON CONFLICT DO NOTHING;
 
 -- ============================================================================
@@ -1816,9 +1823,9 @@ query|NULL
 priority|0
 simple_medium_boundary|NULL
 medium_complex_boundary|NULL
-simple_phrases_json|NULL
-medium_phrases_json|NULL
-complex_phrases_json|NULL
+simple_phrases_json|'["say hello"]'
+medium_phrases_json|'["summarize this document"]'
+complex_phrases_json|'["design a distributed system"]'
 semantic_provider|NULL
 semantic_embedding_model|NULL
 semantic_timeout_ns|NULL
@@ -2762,10 +2769,12 @@ append_dynamic_columns_postgres() {
   if column_exists_postgres "routing_rules" "provider"; then
     echo "UPDATE routing_rules SET provider = 'openai' WHERE id = 'rule-migration-test-1';" >> "$output_file"
     echo "UPDATE routing_rules SET provider = 'anthropic' WHERE id = 'rule-migration-test-2';" >> "$output_file"
+    echo "UPDATE routing_rules SET provider = 'openai' WHERE id = 'rule-migration-test-3';" >> "$output_file"
   fi
   if column_exists_postgres "routing_rules" "model"; then
     echo "UPDATE routing_rules SET model = 'gpt-4' WHERE id = 'rule-migration-test-1';" >> "$output_file"
     echo "UPDATE routing_rules SET model = '' WHERE id = 'rule-migration-test-2';" >> "$output_file"
+    echo "UPDATE routing_rules SET model = 'gpt-4o' WHERE id = 'rule-migration-test-3';" >> "$output_file"
   fi
 
   # -------------------------------------------------------------------------
@@ -2828,6 +2837,7 @@ append_dynamic_columns_postgres() {
   if column_exists_postgres "routing_rules" "chain_rule"; then
     echo "UPDATE routing_rules SET chain_rule = false WHERE id = 'rule-migration-test-1';" >> "$output_file"
     echo "UPDATE routing_rules SET chain_rule = false WHERE id = 'rule-migration-test-2';" >> "$output_file"
+    echo "UPDATE routing_rules SET chain_rule = false WHERE id = 'rule-migration-test-3';" >> "$output_file"
   fi
 
   # governance_virtual_key_provider_configs.allow_all_keys (added in v1.5.0-prerelease2)
@@ -4392,10 +4402,12 @@ append_dynamic_columns_sqlite() {
     if column_exists_sqlite "$config_db" "routing_rules" "provider"; then
       echo "UPDATE routing_rules SET provider = 'openai' WHERE id = 'rule-migration-test-1';" >> "$output_file"
       echo "UPDATE routing_rules SET provider = 'anthropic' WHERE id = 'rule-migration-test-2';" >> "$output_file"
+      echo "UPDATE routing_rules SET provider = 'openai' WHERE id = 'rule-migration-test-3';" >> "$output_file"
     fi
     if column_exists_sqlite "$config_db" "routing_rules" "model"; then
       echo "UPDATE routing_rules SET model = 'gpt-4' WHERE id = 'rule-migration-test-1';" >> "$output_file"
       echo "UPDATE routing_rules SET model = '' WHERE id = 'rule-migration-test-2';" >> "$output_file"
+      echo "UPDATE routing_rules SET model = 'gpt-4o' WHERE id = 'rule-migration-test-3';" >> "$output_file"
     fi
   fi
 
@@ -4457,6 +4469,7 @@ append_dynamic_columns_sqlite() {
     if column_exists_sqlite "$config_db" "routing_rules" "chain_rule"; then
       echo "UPDATE routing_rules SET chain_rule = 0 WHERE id = 'rule-migration-test-1';" >> "$output_file"
       echo "UPDATE routing_rules SET chain_rule = 0 WHERE id = 'rule-migration-test-2';" >> "$output_file"
+      echo "UPDATE routing_rules SET chain_rule = 0 WHERE id = 'rule-migration-test-3';" >> "$output_file"
     fi
 
     # governance_virtual_key_provider_configs.allow_all_keys (added in v1.5.0-prerelease2)
@@ -6153,6 +6166,7 @@ generate_routing_targets_insert_postgres() {
   echo "INSERT INTO routing_targets (rule_id, provider, model, key_id, weight) VALUES ('rule-migration-test-1', 'openai', 'gpt-4', NULL, 1.0) ON CONFLICT DO NOTHING;" >> "$output_file"
   echo "INSERT INTO routing_targets (rule_id, provider, model, key_id, weight) VALUES ('rule-migration-test-2', 'anthropic', 'claude-3-opus', NULL, 0.7) ON CONFLICT DO NOTHING;" >> "$output_file"
   echo "INSERT INTO routing_targets (rule_id, provider, model, key_id, weight) VALUES ('rule-migration-test-2', NULL, NULL, NULL, 0.3) ON CONFLICT DO NOTHING;" >> "$output_file"
+  echo "INSERT INTO routing_targets (rule_id, provider, model, key_id, weight) VALUES ('rule-migration-test-3', 'openai', 'gpt-4o', NULL, 1.0) ON CONFLICT DO NOTHING;" >> "$output_file"
 }
 
 # Generate routing_targets INSERT for SQLite
@@ -6178,6 +6192,7 @@ generate_routing_targets_insert_sqlite() {
   echo "INSERT INTO routing_targets (rule_id, provider, model, key_id, weight) VALUES ('rule-migration-test-1', 'openai', 'gpt-4', NULL, 1.0) ON CONFLICT DO NOTHING;" >> "$output_file"
   echo "INSERT INTO routing_targets (rule_id, provider, model, key_id, weight) VALUES ('rule-migration-test-2', 'anthropic', 'claude-3-opus', NULL, 0.7) ON CONFLICT DO NOTHING;" >> "$output_file"
   echo "INSERT INTO routing_targets (rule_id, provider, model, key_id, weight) VALUES ('rule-migration-test-2', NULL, NULL, NULL, 0.3) ON CONFLICT DO NOTHING;" >> "$output_file"
+  echo "INSERT INTO routing_targets (rule_id, provider, model, key_id, weight) VALUES ('rule-migration-test-3', 'openai', 'gpt-4o', NULL, 1.0) ON CONFLICT DO NOTHING;" >> "$output_file"
 }
 
 # Generate governance_pricing_overrides INSERT for PostgreSQL
@@ -6504,7 +6519,12 @@ compare_postgres_snapshots() {
   # migrate_virtual_key_governance_to_model_configs) create wildcard model-config rows from provider/VK
   # governance, so the row count grows by design (e.g. seed 2 -> 5). The migration-added rows have random
   # UUID ids; the seeded model-config-migration-test-* rows must survive unchanged.
-  local rowcount_grow_tables="governance_model_configs"
+  # model_routers, model_router_targets: routing_rules_to_model_routers makes a model router, with
+  # its targets, from each seeded routing rule (rule-migration-test-*), so a release that already
+  # had model routers grows by design. The seeded router-migration-test-001 rows must survive
+  # unchanged, except the router's priority (see the per-table ignore below);
+  # verify_routing_rule_routers checks the routers the rules became.
+  local rowcount_grow_tables="governance_model_configs model_routers model_router_targets"
 
   # Tables intentionally removed by migrations — their disappearance is by design,
   # not data loss. The four oauth_per_user_* tables backed the Bifrost-as-OAuth-server
@@ -6730,6 +6750,12 @@ compare_postgres_snapshots() {
       if [ "$table" = "framework_configs" ]; then
         table_ignore_columns="$table_ignore_columns model_parameters_url"
       fi
+      # priority: routing rules ran before model routers, so routing_rules_to_model_routers moves
+      # an existing router whose priority would put it ahead of, or level with, a router it makes
+      # from the same scope's rules behind them. verify_routing_rule_routers checks where it moved.
+      if [ "$table" = "model_routers" ]; then
+        table_ignore_columns="$table_ignore_columns priority"
+      fi
       if [[ " $table_ignore_columns " == *" $col "* ]]; then
         col_idx=$((col_idx + 1))
         continue
@@ -6846,6 +6872,7 @@ compare_postgres_snapshots() {
       local seed_pattern=""
       case "$table" in
         governance_model_configs) seed_pattern="model-config-migration-test" ;;
+        model_routers|model_router_targets) seed_pattern="router-migration-test-001" ;;
       esac
       if [ -n "$seed_pattern" ]; then
         grep -F "$seed_pattern" "$before_comparable" > "${before_comparable}.seed" || true
@@ -7040,6 +7067,193 @@ validate_sqlite_data() {
 }
 
 # ============================================================================
+# Routing rules to model routers
+# ============================================================================
+
+# dump_routing_rule_rows writes the routing_rules and routing_targets rows, one line per row in
+# the columns listed in state_dir, so the dump before the upgrade and the one after compare
+# column for column. The first call (before the upgrade) records each table's columns there.
+dump_routing_rule_rows() {
+  local db_type="$1" config_db="$2" state_dir="$3" output_file="$4"
+  local table columns
+  : > "$output_file"
+  for table in routing_rules routing_targets; do
+    if [ ! -f "$state_dir/$table.columns" ]; then
+      if [ "$db_type" = "postgres" ]; then
+        get_postgres_columns "$table" | tr '\n' ',' | sed 's/,$//' > "$state_dir/$table.columns"
+      else
+        get_sqlite_columns "$config_db" "$table" | tr '\n' ',' | sed 's/,$//' > "$state_dir/$table.columns"
+      fi
+    fi
+    columns=$(cat "$state_dir/$table.columns")
+    echo "## $table: $columns" >> "$output_file"
+    if [ -z "$columns" ]; then
+      continue
+    fi
+    if [ "$db_type" = "postgres" ]; then
+      docker exec "$(get_postgres_container)" \
+        psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -t -A -F'|' \
+        -c "SELECT $columns FROM $table;" 2>/dev/null | sort >> "$output_file"
+    else
+      sqlite3 -separator '|' "$config_db" "SELECT $columns FROM $table;" 2>/dev/null | sort >> "$output_file"
+    fi
+  done
+}
+
+# capture_routing_rule_state records, before the current version starts, what the upgrade of
+# routing rules to model routers is checked against: the rule rows, whether the old release
+# had the seeded model router, and the first-token deadline of the first rule's target, which
+# only releases with that column carry.
+capture_routing_rule_state() {
+  local db_type="$1" config_db="$2" state_dir="$3"
+  rm -rf "$state_dir"
+  mkdir -p "$state_dir"
+  dump_routing_rule_rows "$db_type" "$config_db" "$state_dir" "$state_dir/rules-before.txt"
+  local seeded ttft
+  if [ "$db_type" = "postgres" ]; then
+    seeded=$(run_postgres_scalar "SELECT COUNT(*) FROM model_routers WHERE id = 'router-migration-test-001';" || true)
+    ttft=$(run_postgres_scalar "SELECT ttft_timeout_ms FROM routing_targets WHERE rule_id = 'rule-migration-test-1';" || true)
+  else
+    seeded=$(run_sqlite_sql "$config_db" "SELECT COUNT(*) FROM model_routers WHERE id = 'router-migration-test-001';" || true)
+    ttft=$(run_sqlite_sql "$config_db" "SELECT ttft_timeout_ms FROM routing_targets WHERE rule_id = 'rule-migration-test-1';" || true)
+  fi
+  echo "${seeded:-0}" > "$state_dir/seeded-router"
+  echo "${ttft:-}" > "$state_dir/rule1-ttft"
+}
+
+# verify_routing_rule_routers checks, with the current version running, the model routers the
+# upgrade made from the seeded routing rules, through the management API: each rule keeps its
+# id as a router, routing as the rule did (mode, targets, fallbacks, scope, condition, priority,
+# enabled state) and marked migrated_from_routing_rules; the tier rule is a classifier router
+# that passes other tiers on; and a router the old release already had is kept, unmarked, and
+# after the routers made from its scope's rules.
+verify_routing_rule_routers() {
+  local state_dir="$1"
+  local base="http://localhost:$BIFROST_PORT/api/routing/model-routers"
+  local id status attempts=0
+  log_info "Verifying the model routers made from routing rules..."
+  while [ $attempts -lt 10 ] && ! curl -sf "http://localhost:$BIFROST_PORT/health" >/dev/null 2>&1; do
+    sleep 1
+    attempts=$((attempts + 1))
+  done
+  for id in rule-migration-test-1 rule-migration-test-2 rule-migration-test-3 router-migration-test-001; do
+    status=$(curl -s -o "$state_dir/$id.json" -w '%{http_code}' -H "X-Bifrost-Setup-Token: $MIGRATION_SETUP_TOKEN" "$base/$id" 2>/dev/null || true)
+    echo "${status:-000}" > "$state_dir/$id.status"
+  done
+  node - "$state_dir" <<'NODE'
+const fs = require('fs');
+const path = require('path');
+const dir = process.argv[2];
+const read = (name) => fs.readFileSync(path.join(dir, name), 'utf8').trim();
+const failures = [];
+const same = (actual, expected, what) => {
+  if (JSON.stringify(actual) !== JSON.stringify(expected)) {
+    failures.push(`${what}: expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`);
+  }
+};
+const router = (id) => {
+  const status = read(`${id}.status`);
+  if (status !== '200') {
+    failures.push(`GET /api/routing/model-routers/${id} answered ${status}: ${read(`${id}.json`)}`);
+    return null;
+  }
+  return JSON.parse(read(`${id}.json`));
+};
+// Targets compare as a set, with the fields a target routes on.
+const targets = (list) => (list || [])
+  .map((t) => JSON.stringify({
+    tier: t.tier || '',
+    provider: t.provider || null,
+    model: t.model || null,
+    key_id: t.key_id || null,
+    weight: Math.round(Number(t.weight) * 1000) / 1000,
+    ttft_timeout_ms: t.ttft_timeout_ms || null,
+    fallbacks: t.fallbacks || [],
+  }))
+  .sort();
+const routing = (r) => {
+  const g = (r && r.routing) || {};
+  return {
+    enabled: !!g.enabled,
+    scope: g.scope || '',
+    scope_id: g.scope_id || null,
+    cel_expression: g.cel_expression || '',
+    priority: g.priority,
+    chain: !!g.chain,
+    empty_target: g.empty_target || '',
+  };
+};
+const ttft = Number(read('rule1-ttft')) || null;
+
+const one = router('rule-migration-test-1');
+if (one) {
+  same(one.mode, 'conditional', 'rule-migration-test-1 mode');
+  same(one.name, 'Migration Test Rule One', 'rule-migration-test-1 name');
+  same(one.migrated_from_routing_rules, true, 'rule-migration-test-1 migrated_from_routing_rules');
+  same(targets(one.targets), targets([{ provider: 'openai', model: 'gpt-4', weight: 1, ttft_timeout_ms: ttft }]), 'rule-migration-test-1 targets');
+  same(one.fallbacks || [], ['anthropic', 'azure'], 'rule-migration-test-1 fallbacks');
+  same(routing(one), { enabled: true, scope: 'global', scope_id: null, cel_expression: 'true', priority: 1, chain: false, empty_target: '' }, 'rule-migration-test-1 routing');
+}
+
+const two = router('rule-migration-test-2');
+if (two) {
+  same(two.mode, 'conditional', 'rule-migration-test-2 mode');
+  same(two.name, 'Migration Test Rule Two', 'rule-migration-test-2 name');
+  same(two.migrated_from_routing_rules, true, 'rule-migration-test-2 migrated_from_routing_rules');
+  same(targets(two.targets), targets([{ provider: 'anthropic', model: 'claude-3-opus', weight: 0.7 }, { weight: 0.3 }]), 'rule-migration-test-2 targets');
+  same(two.fallbacks || [], [], 'rule-migration-test-2 fallbacks');
+  same(routing(two), { enabled: false, scope: 'team', scope_id: 'team-migration-test-1', cel_expression: 'true', priority: 2, chain: false, empty_target: '' }, 'rule-migration-test-2 routing');
+}
+
+// A rule that is a choice on the tier becomes a classifier router with its targets on that tier,
+// each carrying the rule's fallbacks, and passes a request on any other tier to the next router.
+const three = router('rule-migration-test-3');
+if (three) {
+  same(three.mode, 'classifier', 'rule-migration-test-3 mode');
+  same(three.name, 'Migration Test Tier Rule', 'rule-migration-test-3 name');
+  same(three.migrated_from_routing_rules, true, 'rule-migration-test-3 migrated_from_routing_rules');
+  same(targets(three.targets), targets([{ tier: 'COMPLEX', provider: 'openai', model: 'gpt-4o', weight: 1, fallbacks: ['anthropic/claude-3-5-sonnet'] }]), 'rule-migration-test-3 targets');
+  same(three.fallbacks || [], [], 'rule-migration-test-3 router fallbacks');
+  same(routing(three), { enabled: true, scope: 'global', scope_id: null, cel_expression: '', priority: 3, chain: false, empty_target: 'next_router' }, 'rule-migration-test-3 routing');
+}
+
+if (read('seeded-router') === '1') {
+  const seeded = router('router-migration-test-001');
+  if (seeded) {
+    same(!!seeded.migrated_from_routing_rules, false, 'router-migration-test-001 migrated_from_routing_rules');
+    same(seeded.name, 'migration-test-router', 'router-migration-test-001 name');
+    same(routing(seeded).scope, 'global', 'router-migration-test-001 scope');
+    const ahead = [one, three].filter(Boolean).map((r) => routing(r).priority);
+    const priority = routing(seeded).priority;
+    if (!(typeof priority === 'number' && ahead.every((p) => priority > p))) {
+      failures.push(`router-migration-test-001 priority ${priority} is not after the global routers made from rules (${ahead.join(', ')})`);
+    }
+  }
+} else {
+  console.log('router-migration-test-001: the old release had no model routers; nothing to keep');
+}
+
+if (failures.length) {
+  for (const f of failures) console.error(`  ${f}`);
+  process.exit(1);
+}
+console.log('model routers made from routing rules: all checks passed');
+NODE
+}
+
+# verify_routing_rules_unchanged checks that the upgrade left the routing rules and their
+# targets as they were, so a release that still reads routing rules finds them.
+verify_routing_rules_unchanged() {
+  local db_type="$1" config_db="$2" state_dir="$3"
+  dump_routing_rule_rows "$db_type" "$config_db" "$state_dir" "$state_dir/rules-after.txt"
+  if ! diff -u "$state_dir/rules-before.txt" "$state_dir/rules-after.txt"; then
+    log_error "routing_rules or routing_targets rows changed in the upgrade"
+    return 1
+  fi
+  log_info "routing_rules and routing_targets rows unchanged ✓"
+}
+
+# ============================================================================
 # PostgreSQL Migration Test
 # ============================================================================
 
@@ -7203,13 +7417,15 @@ EOF
     # STEP 3: Capture snapshot BEFORE migration (after inserting faker data)
     log_info "Capturing pre-migration snapshot..."
     capture_postgres_snapshot "$before_snapshot"
+    local routing_state="$TEMP_DIR/routing-rules-$version"
+    capture_routing_rule_state "postgres" "" "$routing_state"
 
     # Now run current version to test migration
     log_info "Running current version to test migration..."
 
     # Start current version (already built)
     local current_log="$TEMP_DIR/server-current-$version.log"
-    "$current_binary" --app-dir "$TEMP_DIR" --port "$BIFROST_PORT" > "$current_log" 2>&1 &
+    BIFROST_SETUP_TOKEN="$MIGRATION_SETUP_TOKEN" "$current_binary" --app-dir "$TEMP_DIR" --port "$BIFROST_PORT" > "$current_log" 2>&1 &
     BIFROST_PID=$!
 
     if ! wait_for_bifrost "$current_log" 300; then
@@ -7243,6 +7459,13 @@ EOF
       return 1
     fi
 
+    # The routing rules are served as the model routers the upgrade made from them
+    if ! verify_routing_rule_routers "$routing_state"; then
+      log_error "Model routers made from routing rules are wrong after migration from $version"
+      stop_bifrost
+      return 1
+    fi
+
     # Stop current version before taking snapshot
     stop_bifrost
 
@@ -7261,6 +7484,12 @@ EOF
     if ! verify_budget_migration_postgres; then
       log_error "Budget migration verification failed after migration from $version"
       stop_bifrost
+      return 1
+    fi
+
+    # STEP 7: The routing rules themselves are left as they were
+    if ! verify_routing_rules_unchanged "postgres" "" "$routing_state"; then
+      log_error "Routing rules changed after migration from $version"
       return 1
     fi
 
@@ -7421,12 +7650,15 @@ EOF
       return 1
     fi
 
+    local routing_state="$TEMP_DIR/routing-rules-$version"
+    capture_routing_rule_state "sqlite" "$config_db" "$routing_state"
+
     # Now run current version to test migration
     log_info "Running current version to test migration..."
 
     # Start current version (already built)
     local current_log="$TEMP_DIR/server-current-$version.log"
-    "$current_binary" --app-dir "$TEMP_DIR" --port "$BIFROST_PORT" > "$current_log" 2>&1 &
+    BIFROST_SETUP_TOKEN="$MIGRATION_SETUP_TOKEN" "$current_binary" --app-dir "$TEMP_DIR" --port "$BIFROST_PORT" > "$current_log" 2>&1 &
     BIFROST_PID=$!
 
     if ! wait_for_bifrost "$current_log" 300; then
@@ -7438,6 +7670,14 @@ EOF
 
     log_info "Current version started successfully after migration from $version"
 
+    # The routing rules are served as the model routers the upgrade made from them
+    if ! verify_routing_rule_routers "$routing_state"; then
+      log_error "Model routers made from routing rules are wrong after migration from $version"
+      cat "$current_log"
+      stop_bifrost
+      return 1
+    fi
+
     # Stop server before reading SQLite databases to avoid locks
     stop_bifrost
     sleep 2
@@ -7446,6 +7686,12 @@ EOF
     if ! validate_sqlite_data "$config_db" "$logs_db"; then
       log_error "Data validation failed after migration from $version"
       cat "$current_log"
+      return 1
+    fi
+
+    # The routing rules themselves are left as they were
+    if ! verify_routing_rules_unchanged "sqlite" "$config_db" "$routing_state"; then
+      log_error "Routing rules changed after migration from $version"
       return 1
     fi
 
