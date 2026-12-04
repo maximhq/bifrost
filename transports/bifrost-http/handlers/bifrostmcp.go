@@ -699,9 +699,12 @@ type BifrostMCPHandler struct {
 	mcp *BifrostMCP
 }
 
-// NewBifrostMCPHandler returns the /v1/mcp handler for m.
-func NewBifrostMCPHandler(m *BifrostMCP) *BifrostMCPHandler {
-	return &BifrostMCPHandler{mcp: m}
+// NewBifrostMCPHandler returns the /v1/mcp handler for m, which is required.
+func NewBifrostMCPHandler(m *BifrostMCP) (*BifrostMCPHandler, error) {
+	if m == nil {
+		return nil, MissingDependency("bifrost mcp", "m")
+	}
+	return &BifrostMCPHandler{mcp: m}, nil
 }
 
 // RegisterRoutes registers /v1/mcp behind middlewares, which a gateway passes as
