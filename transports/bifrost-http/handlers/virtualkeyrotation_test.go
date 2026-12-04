@@ -143,8 +143,8 @@ type failingUpdateStore struct {
 	*configstore.RDBConfigStore
 }
 
-func (s failingUpdateStore) UpdateVirtualKey(context.Context, *configstoreTables.TableVirtualKey, ...*gorm.DB) error {
-	return errors.New("virtual key write failed")
+func (s failingUpdateStore) RotateVirtualKeyValue(context.Context, string, string, time.Duration, ...*gorm.DB) (*configstoreTables.TableVirtualKey, error) {
+	return nil, errors.New("virtual key write failed")
 }
 
 // TestRotateVirtualKeyRollsBackGrantRevocationWhenKeyUpdateFails: revoking the key's grants and
@@ -169,4 +169,56 @@ func TestRotateVirtualKeyRollsBackGrantRevocationWhenKeyUpdateFails(t *testing.T
 	stored, err := rdb.GetVirtualKey(ctx, "vk-rotated")
 	require.NoError(t, err)
 	assert.Equal(t, "sk-bf-vk-rotated", stored.Value.GetValue())
+}
+
+// writeAfterReadStore is a real SQLite config store that runs afterRead once, right after
+// the rotator has read the key and before it writes: the window in which another admin
+// request can commit.
+type writeAfterReadStore struct {
+	*configstore.RDBConfigStore
+	afterRead func()
+}
+
+func (s *writeAfterReadStore) GetVirtualKey(ctx context.Context, id string) (*configstoreTables.TableVirtualKey, error) {
+	vk, err := s.RDBConfigStore.GetVirtualKey(ctx, id)
+	if hook := s.afterRead; hook != nil {
+		s.afterRead = nil
+		hook()
+	}
+	return vk, err
+}
+
+// TestRotateVirtualKeyKeepsAConcurrentDeactivation: an admin switches the key off after
+// the rotation has read it and before the rotation writes. Rotation owns the value and the
+// grace-period fields only, so the key is still inactive afterwards (and keeps the other
+// fields that update changed), and the value is rotated all the same.
+func TestRotateVirtualKeyKeepsAConcurrentDeactivation(t *testing.T) {
+	rdb := newRotationTestStore(t)
+	ctx := context.Background()
+	require.NoError(t, rdb.CreateVirtualKey(ctx, &configstoreTables.TableVirtualKey{
+		ID: "vk-rotated", Name: "vk-rotated", Description: "before", Value: *schemas.NewSecretVar("sk-bf-vk-rotated"), IsActive: schemas.Ptr(true),
+	}))
+
+	store := &writeAfterReadStore{RDBConfigStore: rdb}
+	store.afterRead = func() {
+		// What PUT /api/governance/virtual-keys/{id} does with {"is_active": false}.
+		vk, err := rdb.GetVirtualKey(ctx, "vk-rotated")
+		require.NoError(t, err)
+		vk.IsActive = schemas.Ptr(false)
+		vk.Description = "switched off"
+		require.NoError(t, rdb.UpdateVirtualKey(ctx, vk))
+	}
+
+	rotated, err := NewVirtualKeyRotator(store, rotationTestGovernanceManager{store: rdb}).RotateVirtualKey(ctx, "vk-rotated")
+	require.NoError(t, err)
+	require.Nil(t, store.afterRead, "the deactivation ran inside the rotation")
+
+	stored, err := rdb.GetVirtualKey(ctx, "vk-rotated")
+	require.NoError(t, err)
+	assert.False(t, stored.IsActiveValue(), "rotation must not switch the key back on")
+	assert.Equal(t, "switched off", stored.Description, "rotation must not write back fields it did not change")
+	assert.NotEqual(t, "sk-bf-vk-rotated", stored.Value.GetValue(), "the value is rotated")
+	assert.Equal(t, rotated.Value.GetValue(), stored.Value.GetValue())
+	require.NotNil(t, stored.RotatedAt)
+	assert.False(t, rotated.IsActiveValue(), "the rotation answers with the key as stored")
 }

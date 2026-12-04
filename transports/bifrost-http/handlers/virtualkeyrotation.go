@@ -55,26 +55,16 @@ func (r *VirtualKeyRotator) RotateVirtualKey(ctx context.Context, vkID string) (
 	if err != nil {
 		return nil, err
 	}
-	oldValue := vk.Value.GetValue()
-	vk.Value = *schemas.NewSecretVar(governance.GenerateVirtualKey())
-	newValue := vk.Value
-	if vk.Value.GetValue() == oldValue {
-		return nil, fmt.Errorf("generated virtual key matched existing value")
-	}
-	// RotatedAt marks this update as a rotation, making the grace-period fields
-	// authoritative in UpdateVirtualKey (a plain update carries them over
-	// instead). With a cooldown the retired value keeps authenticating until
-	// the expiry; repeated rotation overwrites the previous value, so only one
-	// grace value exists at a time and the second-oldest dies immediately.
-	now := time.Now().UTC()
-	vk.RotatedAt = &now
-	if cooldown := r.VKRotationCooldown(ctx); cooldown > 0 {
-		vk.PreviousValue = *schemas.NewSecretVar(oldValue)
-		expiresAt := now.Add(cooldown)
-		vk.PreviousValueExpiresAt = &expiresAt
-	} else {
-		vk.ClearPreviousValue()
-	}
+	// The key read above answers "does it exist, and may this caller see it" and
+	// carries the relations for the answer. It is not what gets written: another
+	// request can commit between that read and this write (an admin switching the
+	// key off), so the store rotates the row as it is under the row lock and writes
+	// only the value, the grace-period fields and rotated_at. With a cooldown the
+	// retired value keeps authenticating until the expiry; repeated rotation
+	// overwrites the previous value, so only one grace value exists at a time and
+	// the second-oldest dies immediately.
+	newValue := governance.GenerateVirtualKey()
+	cooldown := r.VKRotationCooldown(ctx)
 	// MCP OAuth grants minted in vk mode are bound to this key's row id, not to
 	// its value, so they would keep refreshing under the new value forever, and a
 	// consented code not yet exchanged would mint a fresh grant after the fact.
@@ -84,12 +74,14 @@ func (r *VirtualKeyRotator) RotateVirtualKey(ctx context.Context, vkID string) (
 	// and storing the new value commit in one transaction: if either fails,
 	// neither happens, and in-memory governance is reloaded only after commit.
 	var revokedGrants int64
+	var rotated *configstoreTables.TableVirtualKey
 	if err := r.configStore.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
 		var err error
 		if revokedGrants, err = r.configStore.RevokeOAuth2GrantsBySubject(ctx, string(schemas.MCPAuthModeVK), vk.ID, tx); err != nil {
 			return fmt.Errorf("failed to revoke the virtual key's MCP OAuth grants, rotation aborted: %w", err)
 		}
-		return r.configStore.UpdateVirtualKey(ctx, vk, tx)
+		rotated, err = r.configStore.RotateVirtualKeyValue(ctx, vk.ID, newValue, cooldown, tx)
+		return err
 	}); err != nil {
 		return nil, err
 	}
@@ -99,7 +91,9 @@ func (r *VirtualKeyRotator) RotateVirtualKey(ctx context.Context, vkID string) (
 	}
 	preloadedVk, err := r.governanceManager.ReloadVirtualKey(ctx, vk.ID)
 	if err != nil {
-		vk.Value = newValue // saving encrypted the value in place
+		// vk was read before the write: answer with what the rotation stored.
+		vk.Value, vk.IsActive = rotated.Value, rotated.IsActive
+		vk.RotatedAt, vk.PreviousValueExpiresAt = rotated.RotatedAt, rotated.PreviousValueExpiresAt
 		hydrateVKGovernanceFromStore(ctx, r.configStore, vk)
 		return vk, &lib.SavedNotAppliedError{Err: fmt.Errorf("virtual key rotated in database but failed to reload in-memory state: %w", err)}
 	}
