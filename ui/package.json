@@ -108,7 +108,7 @@
 		"vitest": "4.1.12"
 	},
 	"overrides": {
-		"dompurify": "3.4.17",
+		"dompurify": "3.4.18",
 		"esbuild": "0.28.1",
 		"follow-redirects": "1.16.2",
 		"seroval": "1.6.11",
