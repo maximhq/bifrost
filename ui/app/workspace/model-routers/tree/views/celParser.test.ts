@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
+import type { ModelRouter } from "@/lib/types/complexityRouter";
 import { evalChainCondition, expandCEL, normalizeCond } from "./celParser";
+import { treeRoutes } from "./constants";
 
 describe("celParser - Regression Tests", () => {
 	it("expands simple AND expression", () => {
@@ -131,5 +133,67 @@ describe("celParser - Bug Fix Cases (Quoted Literals & Escape Handling)", () => 
 			expect(normalizeCond('model == """He said "a > b" today"""')).toBe('model == """He said "a > b" today"""');
 			expect(expandCEL("model == '''He said 'x && y' today'''")).toEqual([["model == '''He said 'x && y' today'''"]]);
 		});
+	});
+});
+describe("treeRoutes", () => {
+	// The routers a gateway holds after its routing rules moved over: a merged
+	// tier router whose targets carry their tier, and a chained conditional router.
+	const routers = [
+		{
+			id: "tier-simple",
+			name: "Simple tier",
+			mode: "classifier",
+			keywords: { simple_keywords: [], medium_keywords: [], complex_keywords: [] },
+			targets: [
+				{ tier: "SIMPLE", provider: "openai", model: "gpt-4o-mini", weight: 1 },
+				{ tier: "COMPLEX", provider: "anthropic", model: "claude-opus", weight: 1 },
+			],
+			routing: { enabled: true, scope: "global", priority: 3 },
+		},
+		{
+			id: "eu-azure",
+			name: "EU to Azure",
+			mode: "conditional",
+			keywords: { simple_keywords: [], medium_keywords: [], complex_keywords: [] },
+			targets: [{ provider: "azure", model: "gpt-4o", weight: 1 }],
+			routing: {
+				enabled: false,
+				chain: true,
+				scope: "team",
+				scope_id: "team-platform",
+				priority: 0,
+				cel_expression: 'headers["x-env"] == "prod"',
+			},
+		},
+	] as unknown as ModelRouter[];
+
+	it("draws each router in priority order with its condition, scope, state and targets", () => {
+		expect(treeRoutes(routers)).toEqual([
+			{
+				id: "eu-azure",
+				name: "EU to Azure",
+				cel_expression: 'headers["x-env"] == "prod"',
+				targets: [{ provider: "azure", model: "gpt-4o", weight: 1, tier: undefined }],
+				scope: "team",
+				scope_id: "team-platform",
+				priority: 0,
+				enabled: false,
+				chain: true,
+			},
+			{
+				id: "tier-simple",
+				name: "Simple tier",
+				cel_expression: "",
+				targets: [
+					{ provider: "openai", model: "gpt-4o-mini", weight: 1, tier: "SIMPLE" },
+					{ provider: "anthropic", model: "claude-opus", weight: 1, tier: "COMPLEX" },
+				],
+				scope: "global",
+				scope_id: undefined,
+				priority: 3,
+				enabled: true,
+				chain: false,
+			},
+		]);
 	});
 });

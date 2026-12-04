@@ -247,7 +247,8 @@
 			"prompt": "프롬프트 만들기",
 			"promptFolder": "프롬프트 폴더 만들기",
 			"skill": "스킬 만들기",
-			"apiKey": "API 키 만들기"
+			"apiKey": "API 키 만들기",
+			"modelRouter": "라우터 만들기"
 		},
 		"toast": {
 			"linkCopied": "링크를 복사했습니다",
@@ -571,7 +572,9 @@
 			"no_bifrost_mcp": {
 				"summary": "이 배포에는 Warp가 설정되어 있지 않습니다.",
 				"cause": "Warp는 이 배포의 구성을 읽으려면 Bifrost MCP가 필요하지만, 로드되어 있지 않습니다.",
-				"suggestions": ["관리자에게 클라이언트 설정에서 Bifrost URL을 설정하도록 요청하세요."]
+				"suggestions": [
+					"관리자에게 클라이언트 설정에서 Bifrost URL을 설정하도록 요청하세요."
+				]
 			},
 			"not_configured": {
 				"summary": "Warp가 아직 구성되지 않았습니다.",

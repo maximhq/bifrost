@@ -1,6 +1,8 @@
-import { createFileRoute } from "@tanstack/react-router";
-import RoutingTreePage from "./page";
+import { createFileRoute, redirect } from "@tanstack/react-router";
 
+// The routing tree moved under model routers; see ../layout.tsx.
 export const Route = createFileRoute("/workspace/routing-rules/tree")({
-	component: RoutingTreePage,
+	beforeLoad: () => {
+		throw redirect({ to: "/workspace/model-routers/tree", replace: true });
+	},
 });

@@ -27,7 +27,6 @@ import { metadataFilterQueryValue, normalizeMetadataFilters } from "@/lib/utils/
 import { getPeriodTimezone, withPeriodTimezone } from "@/lib/utils/timeRange";
 import { baseApi } from "./baseApi";
 import { GetLogByIdArg, normalizeGetLogByIdArg } from "./logsApi.utils";
-import { RoutingRule } from "@/lib/types/routingRules";
 
 // Helper function to build filter params
 function buildFilterParams(filters: LogFilters): Record<string, string | number> {
@@ -433,7 +432,7 @@ export const logsApi = baseApi.injectEndpoints({
 				aliases?: string[];
 				selected_keys?: RedactedDBKey[];
 				virtual_keys?: VirtualKey[];
-				routing_rules?: RoutingRule[];
+				model_routers?: { id: string; name: string }[];
 				routing_engines?: string[];
 				stop_reasons?: string[];
 				tool_call_names?: string[];

@@ -28,7 +28,6 @@
 		"toolName": "工具名称",
 		"serviceTier": "服务层级",
 		"virtualKey": "虚拟密钥",
-		"routingRule": "路由规则",
 		"team": "团队",
 		"customer": "客户",
 		"user": "用户",
@@ -1238,7 +1237,6 @@
 		"searchVirtualKeys": "搜索虚拟密钥",
 		"routingEngines": "路由引擎",
 		"searchEngines": "搜索引擎",
-		"searchRules": "搜索规则",
 		"exactSessionID": "完整会话 ID",
 		"searchOrAddAUser": "搜索或添加用户",
 		"searchOrAddATeam": "搜索或添加团队",
@@ -1254,7 +1252,6 @@
 		"status": "状态",
 		"models": "模型",
 		"virtualKeys": "虚拟密钥",
-		"routingRules": "路由规则",
 		"sessionID": "会话 ID",
 		"useValue": "使用“{{value}}”",
 		"search": "搜索…",
@@ -1268,8 +1265,7 @@
 		"topics": "主题",
 		"searchTopics": "搜索主题",
 		"modelRouters": "路由器",
-		"searchModelRouters": "搜索路由器",
-		"loadFailed": "无法加载此列表。"
+		"searchModelRouters": "搜索路由器"
 	},
 	"requestTypes": {
 		"chat_completion": "对话",

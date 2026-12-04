@@ -29,7 +29,7 @@ export const LOGS_CSV_HEADERS = [
 	"Session ID",
 	"Service Tier",
 	"Virtual Key",
-	"Routing Rule",
+	"Router",
 	"Team",
 	"Customer",
 	"User",
@@ -136,7 +136,7 @@ export function logEntryToCSVRow(log: LogEntry): unknown[] {
 	const cost = getLogCost(log);
 
 	const virtualKey = log.virtual_key_name || log.virtual_key?.name || log.virtual_key_id || "";
-	const routingRule = log.routing_rule_name || log.routing_rule?.name || log.routing_rule_id || "";
+	const modelRouter = log.model_router_name || log.model_router_id || "";
 	const team =
 		log.team_name ||
 		(log.team_names && log.team_names.length > 0
@@ -174,7 +174,7 @@ export function logEntryToCSVRow(log: LogEntry): unknown[] {
 		log.session_id || "",
 		log.service_tier || "",
 		virtualKey,
-		routingRule,
+		modelRouter,
 		team,
 		customer,
 		user,

@@ -980,10 +980,10 @@ export const createColumns = (
 			cell: ({ row }) => <AttributionCell name={row.original.virtual_key_name} id={row.original.virtual_key_id} />,
 		},
 		{
-			id: "routing_rule",
-			header: t("labels.routingRule"),
+			id: "model_router",
+			header: t("labels.modelRouter"),
 			size: 170,
-			cell: ({ row }) => <AttributionCell name={row.original.routing_rule_name} id={row.original.routing_rule_id} />,
+			cell: ({ row }) => <AttributionCell name={row.original.model_router_name} id={row.original.model_router_id} />,
 		},
 		{
 			id: "team",

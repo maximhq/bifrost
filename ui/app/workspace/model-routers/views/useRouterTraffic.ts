@@ -1,8 +1,8 @@
 import { type MetricsState, metricsState } from "@/app/workspace/logs/views/metricStrip.utils";
 import { useTimezonePreference } from "@/lib/hooks/useTimezonePreference";
-import { useGetDimensionRankingsQuery } from "@/lib/store/apis/logsApi";
+import { useGetDimensionRankingsQuery, useGetModelRankingsQuery } from "@/lib/store/apis/logsApi";
 import { COMPLEXITY_TIER_VALUES } from "@/lib/types/complexityRouter";
-import { dateUtils, type DimensionRankingEntry } from "@/lib/types/logs";
+import { dateUtils, type DimensionRankingEntry, type ModelRankingEntry } from "@/lib/types/logs";
 import { getRangeForPeriod, TIME_PERIODS } from "@/lib/utils/timeRange";
 import { parseAsInteger, parseAsString, useQueryStates } from "nuqs";
 import { useCallback, useMemo } from "react";
@@ -43,16 +43,6 @@ export function trafficWindow(selection: TrafficSelection): TrafficWindow {
 export function trafficLogsSearch(selection: TrafficSelection): { period?: string; start_time?: number; end_time?: number } {
 	if (selection.period !== undefined) return { period: selection.period };
 	return { start_time: selection.start, end_time: selection.end };
-}
-
-// customRangeLabel names a custom range by its two dates, in the UI language
-// and in the timezone the picker shows the range in, so the two never name
-// different days for a range that ends near midnight.
-export function customRangeLabel(start: number, end: number, locale: string, timezone: string): string {
-	return new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeZone: timezone }).formatRange(
-		new Date(start * 1000),
-		new Date(end * 1000),
-	);
 }
 
 // TrafficFilter is the period the Routers pages show traffic for, with what
@@ -184,12 +174,43 @@ export function tierSplit(rankings: DimensionRankingEntry[]): TierCount[] {
 }
 
 // useRouterTierSplit reads how one router's requests over the window split
-// across tiers: the tier rankings filtered to this router, which reads only
-// that router's rows through the model_router_id index. A request the
+// across tiers: the tier rankings filtered to this router. The gateway serves
+// it from the hourly materialized view for a window of a day or more; a
+// shorter window reads the logs table, bounded by that window. A request the
 // classifier gave no tier is not counted, so the split can sum to less than
 // the router's requests. Undefined while it loads or fails.
-export function useRouterTierSplit(routerId: string, window: TrafficWindow): TierCount[] | undefined {
+export function useRouterTierSplit(routerId: string, window: TrafficWindow, skip = false): TierCount[] | undefined {
 	const filters = useMemo(() => ({ ...window, model_router_ids: [routerId] }), [window, routerId]);
-	const { data } = useGetDimensionRankingsQuery({ filters, dimension: "complexity_tier", all: true });
+	const { data } = useGetDimensionRankingsQuery({ filters, dimension: "complexity_tier", all: true }, { skip });
 	return useMemo(() => (data ? tierSplit(data.rankings ?? []) : undefined), [data]);
+}
+
+// TargetCount is how many of a router's requests ran on one provider and model.
+export interface TargetCount {
+	provider: string;
+	model: string;
+	requests: number;
+}
+
+// targetSplit is a router's requests by the provider and model they ran on,
+// busiest first, leaving out pairs that took nothing.
+export function targetSplit(rankings: ModelRankingEntry[]): TargetCount[] {
+	return rankings
+		.filter((entry) => entry.total_requests > 0)
+		.map((entry) => ({ provider: entry.provider, model: entry.model, requests: entry.total_requests }))
+		.sort((a, b) => b.requests - a.requests);
+}
+
+// useRouterTargetSplit reads how one router's requests over the window split
+// across the providers and models they ran on: the model rankings filtered to
+// this router, the same read the logs dashboard uses. Every pair is read, so
+// each share is of all the router's requests: a target that keeps the
+// request's model can run on as many models as clients ask for. The gateway serves it
+// from the hourly materialized view for a window of a day or more; a shorter
+// window reads the logs table, bounded by that window, as every dashboard
+// total does. Undefined while it loads or fails.
+export function useRouterTargetSplit(routerId: string, window: TrafficWindow, skip = false): TargetCount[] | undefined {
+	const filters = useMemo(() => ({ ...window, model_router_ids: [routerId] }), [window, routerId]);
+	const { data } = useGetModelRankingsQuery({ filters, all: true }, { skip });
+	return useMemo(() => (data ? targetSplit(data.rankings ?? []) : undefined), [data]);
 }

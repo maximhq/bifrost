@@ -28,7 +28,6 @@
 		"toolName": "Nome da Ferramenta",
 		"serviceTier": "Nível de serviço",
 		"virtualKey": "Chave virtual",
-		"routingRule": "Regra de Roteamento",
 		"team": "Equipa",
 		"customer": "Cliente",
 		"user": "Utilizador",
@@ -1243,7 +1242,6 @@
 		"searchVirtualKeys": "Procurar chaves virtuais",
 		"routingEngines": "Motores de Roteamento",
 		"searchEngines": "Motores de busca",
-		"searchRules": "Regras de pesquisa",
 		"exactSessionID": "Sessão exata",
 		"searchOrAddAUser": "Procurar ou adicionar um utilizador",
 		"searchOrAddATeam": "Procurar ou adicionar uma equipa",
@@ -1259,7 +1257,6 @@
 		"status": "Estado",
 		"models": "Modelos",
 		"virtualKeys": "Teclas Virtuais",
-		"routingRules": "Regras de Roteamento",
 		"sessionID": "Sessão",
 		"useValue": "Utilizar \"{{value}}\"",
 		"search": "Procurar...",
@@ -1273,8 +1270,7 @@
 		"topics": "Tópicos",
 		"searchTopics": "Pesquisar tópicos",
 		"modelRouters": "Roteadores",
-		"searchModelRouters": "Pesquisar encaminhadores",
-		"loadFailed": "Não foi possível carregar esta lista."
+		"searchModelRouters": "Pesquisar encaminhadores"
 	},
 	"requestTypes": {
 		"chat_completion": "Conversar",

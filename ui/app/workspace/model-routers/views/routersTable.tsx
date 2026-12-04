@@ -1,20 +1,23 @@
 import { LoadErrorView } from "@/components/loadErrorView";
-import PageTitle from "@/components/pageTitle";
+import PageTitle, { PageTagBadge } from "@/components/pageTitle";
 import { PIN_SHADOW_RIGHT } from "@/components/table/columnPinning";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { ProviderIcons, ProviderIconType, RenderProviderIcon } from "@/lib/constants/icons";
 import { getLocale } from "@/lib/i18n";
 import { getErrorMessage } from "@/lib/store";
 import { useDeleteModelRouterMutation, useGetModelRoutersQuery, useSetModelRouterRoutingMutation } from "@/lib/store/apis/governanceApi";
-import { ModelRouter } from "@/lib/types/complexityRouter";
+import { COMPLEXITY_TIER_VALUES, DecisionTier, isConditionalRouter, ModelRouter, ModelRouterTarget } from "@/lib/types/complexityRouter";
 import { getScopeLabel } from "@/lib/utils/labels";
 import { showLoadError } from "@/lib/utils/loadError";
 import { getPriorityBadgeClass } from "@/lib/utils/routingRules";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
-import { Plus, Search } from "lucide-react";
+import { Box, GitBranch, Plus, Search } from "lucide-react";
+import { Link } from "@tanstack/react-router";
 import { parseAsString, useQueryState } from "nuqs";
 import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -23,6 +26,7 @@ import { DeleteConfirmDialog, RowActionsMenu } from "./formParts";
 import { classifierSummary } from "./overviewTab";
 import { RouterSheet } from "./routerSheet";
 import { matchesRouterSearch } from "./routersTable.utils";
+import { distinctModelCount, heaviestTarget, targetsByTier, targetShare } from "./tierTargets";
 import { TrafficPeriodPicker } from "./trafficPeriodPicker";
 import { routerRequests, type RouterTrafficRead, type TrafficFilter } from "./useRouterTraffic";
 
@@ -49,6 +53,106 @@ export function RouterEnabledSwitch({ router, disabled }: { router: ModelRouter;
 	);
 }
 
+// The tier label keys under routing.complexityUi, in tier order.
+const TIER_LABEL_KEYS = { SIMPLE: "tierSimple", MEDIUM: "tierMedium", COMPLEX: "tierComplex" } as const satisfies Record<
+	DecisionTier,
+	string
+>;
+
+// TargetGlyph is a target's provider icon, or a plain box for a provider
+// without one and for a target that keeps the request's model.
+function TargetGlyph({ provider }: { provider?: string }) {
+	if (provider && Object.prototype.hasOwnProperty.call(ProviderIcons, provider)) {
+		return <RenderProviderIcon provider={provider as ProviderIconType} size="xs" className="h-4 w-4 shrink-0" />;
+	}
+	return <Box className="text-muted-foreground h-4 w-4 shrink-0" aria-hidden />;
+}
+
+// targetName is how the list names a target: provider and model, or the
+// request's model for a target that names none.
+function targetName(target: ModelRouterTarget, requestModel: string): string {
+	if (!target.provider && !target.model) return requestModel;
+	return [target.provider, target.model || requestModel].filter(Boolean).join("/");
+}
+
+// RoutesTo shows where a router sends requests. A conditional router shows its
+// heaviest target and how many more it has. A classifier router shows one chip
+// per tier with the provider of that tier's heaviest target; hovering a chip
+// lists the tier's targets with their share, or, for a tier without one, what
+// the router does then.
+function RoutesTo({ router }: { router: ModelRouter }) {
+	const { t } = useTranslation("models", { keyPrefix: "routing.modelRouters" });
+	const { t: tcpx } = useTranslation("models", { keyPrefix: "routing.complexityUi" });
+	const { t: tm } = useTranslation("models");
+	const targets = router.targets ?? [];
+	const requestModel = t("overview.facts.requestModel");
+
+	if (isConditionalRouter(router)) {
+		const heaviest = heaviestTarget(targets);
+		if (!heaviest) return <span className="text-muted-foreground">-</span>;
+		return (
+			<div className="flex min-w-0 flex-col gap-0.5" data-testid={`model-router-row-${router.id}-routes`}>
+				<div className="flex min-w-0 items-center gap-1.5">
+					<TargetGlyph provider={heaviest.provider} />
+					<span className="truncate text-sm">{heaviest.model || requestModel}</span>
+				</div>
+				{targets.length > 1 && (
+					<span className="text-muted-foreground text-xs">{tm("modelCatalog.moreCount", { count: targets.length - 1 })}</span>
+				)}
+			</div>
+		);
+	}
+
+	const byTier = targetsByTier(targets);
+	const emptyTier = t(`routing.emptyTarget.${router.routing.empty_target ?? "original_model"}`);
+	return (
+		<div className="flex min-w-0 flex-col gap-1" data-testid={`model-router-row-${router.id}-routes`}>
+			<div className="flex items-center gap-1">
+				{COMPLEXITY_TIER_VALUES.map((tier) => {
+					const tierTargets = byTier[tier];
+					const label = tcpx(TIER_LABEL_KEYS[tier]);
+					return (
+						<Tooltip key={tier}>
+							<TooltipTrigger asChild>
+								<span
+									className="bg-muted/40 inline-flex h-6 items-center gap-1 rounded-md border px-1.5 text-xs"
+									data-testid={`model-router-row-${router.id}-tier-${tier.toLowerCase()}`}
+									aria-label={label}
+								>
+									<span className="text-muted-foreground font-medium">{label.charAt(0)}</span>
+									{tierTargets.length > 0 ? (
+										<TargetGlyph provider={tierTargets[0].provider} />
+									) : (
+										<span className="text-muted-foreground">-</span>
+									)}
+								</span>
+							</TooltipTrigger>
+							<TooltipContent className="max-w-xs">
+								<p className="font-medium">{label}</p>
+								{tierTargets.length === 0 ? (
+									<p>{emptyTier}</p>
+								) : (
+									tierTargets.map((target, index) => {
+										const share = targetShare(target, tierTargets);
+										return (
+											<p key={index} className="flex items-center gap-1.5">
+												<TargetGlyph provider={target.provider} />
+												<span className="truncate">{targetName(target, requestModel)}</span>
+												{tierTargets.length > 1 && share !== undefined && <span className="tabular-nums">{share}%</span>}
+											</p>
+										);
+									})
+								)}
+							</TooltipContent>
+						</Tooltip>
+					);
+				})}
+			</div>
+			<span className="text-muted-foreground text-xs">{t("routesModelCount", { count: distinctModelCount(targets) })}</span>
+		</div>
+	);
+}
+
 interface RoutersTableProps {
 	// What each router took over the chosen period, read once by the page, with the state of that read.
 	traffic: RouterTrafficRead;
@@ -59,9 +163,9 @@ interface RoutersTableProps {
 }
 
 // RoutersTable is the Routers section's list: each router with what it
-// classifies with, where it takes requests (scope and priority), how many it
-// took over the chosen period, and whether it is on, with the same row actions as
-// routing rules.
+// classifies with, where it sends requests, where it takes them (scope and
+// priority), how many it took over the chosen period, and whether it is on,
+// with the same row actions as routing rules.
 export function RoutersTable({ traffic, trafficFilter, onOpenRouter, onCreate }: RoutersTableProps) {
 	const { t } = useTranslation("models", { keyPrefix: "routing.modelRouters" });
 	const { t: tcpx } = useTranslation("models", { keyPrefix: "routing.complexityUi" });
@@ -99,9 +203,7 @@ export function RoutersTable({ traffic, trafficFilter, onOpenRouter, onCreate }:
 
 	return (
 		<div className="flex min-h-0 flex-col gap-4 overflow-y-auto" data-testid="model-routers-view">
-			<PageTitle title={t("title")} beta>
-				{t("pageDescription")}
-			</PageTitle>
+			<PageTitle title={t("title")}>{t("pageDescription")}</PageTitle>
 
 			{/* Toolbar: search on the left, actions on the right, as the routing rules and projects lists lay it out. */}
 			<div className="flex flex-wrap items-center gap-3">
@@ -118,6 +220,13 @@ export function RoutersTable({ traffic, trafficFilter, onOpenRouter, onCreate }:
 				</div>
 				<div className="flex items-center gap-2 sm:ml-auto">
 					<TrafficPeriodPicker filter={trafficFilter} testId="model-routers-filter-daterange" />
+					{/* The label is hidden below sm, so the name is carried on the control itself. */}
+					<Button asChild variant="outline" className="h-9 gap-2" data-testid="model-routers-tree-button">
+						<Link to="/workspace/model-routers/tree" aria-label={trouting("viewTreeAria")}>
+							<GitBranch className="size-4" />
+							<span className="hidden sm:inline">{trouting("viewTree")}</span>
+						</Link>
+					</Button>
 					{canCreate && (
 						<Button type="button" className="h-9" onClick={onCreate} data-testid="model-router-create-button">
 							<Plus className="size-4" />
@@ -129,36 +238,37 @@ export function RoutersTable({ traffic, trafficFilter, onOpenRouter, onCreate }:
 
 			<div className="overflow-hidden rounded-sm border">
 				{/* Laid out fixed with a width per column, as the projects table is: the content
-				    columns share the width, and the switch sits in a narrow Active column beside the actions. */}
-				<Table containerClassName="h-full overflow-auto" className="w-full min-w-[1000px] table-fixed">
+				    columns share the width, and the switch sits in a narrow Enabled column beside the actions. */}
+				<Table containerClassName="h-full overflow-auto" className="w-full min-w-[1100px] table-fixed">
 					<TableHeader className="bg-muted sticky top-0 z-10">
 						<TableRow className="bg-muted/50">
-							<TableHead className="w-[24%] font-semibold">{t("columnName")}</TableHead>
-							<TableHead className="w-[26%] font-semibold">{tcpx("stepClassifier")}</TableHead>
-							<TableHead className="w-[15%] font-semibold">{trouting("scope")}</TableHead>
-							<TableHead className="w-[11%] text-right font-semibold">{trouting("priority")}</TableHead>
-							<TableHead className="w-[14%] text-right font-semibold">{t("columnRequests")}</TableHead>
-							<TableHead className="w-[80px] font-semibold">{t("columnActive")}</TableHead>
+							<TableHead className="w-[21%] font-semibold">{t("columnName")}</TableHead>
+							<TableHead className="w-[19%] font-semibold">{t("columnType")}</TableHead>
+							<TableHead className="w-[19%] font-semibold">{t("columnRoutesTo")}</TableHead>
+							<TableHead className="w-[11%] font-semibold">{trouting("scope")}</TableHead>
+							<TableHead className="w-[8%] text-right font-semibold">{trouting("priority")}</TableHead>
+							<TableHead className="w-[10%] text-right font-semibold">{t("columnRequests")}</TableHead>
+							<TableHead className="w-[80px] font-semibold">{t("columnEnabled")}</TableHead>
 							<TableHead className={`bg-muted sticky right-0 z-30 w-[56px] text-right font-semibold ${PIN_SHADOW_RIGHT}`} />
 						</TableRow>
 					</TableHeader>
 					<TableBody>
 						{isLoading ? (
 							<TableRow>
-								<TableCell colSpan={7} className="h-10">
+								<TableCell colSpan={8} className="h-10">
 									<div className="bg-muted h-2 w-32 animate-pulse rounded" />
 								</TableCell>
 							</TableRow>
 						) : routers.length === 0 ? (
 							<TableRow>
-								<TableCell colSpan={7} className="h-24 text-center" data-testid="model-routers-empty">
+								<TableCell colSpan={8} className="h-24 text-center" data-testid="model-routers-empty">
 									<p className="text-sm font-medium">{t("emptyTitle")}</p>
 									<p className="text-muted-foreground text-sm">{t("emptyDescription")}</p>
 								</TableCell>
 							</TableRow>
 						) : shown.length === 0 ? (
 							<TableRow>
-								<TableCell colSpan={7} className="text-muted-foreground h-24 text-center text-sm" data-testid="model-routers-no-match">
+								<TableCell colSpan={8} className="text-muted-foreground h-24 text-center text-sm" data-testid="model-routers-no-match">
 									{tc("noMatchingEntities", { entity })}
 								</TableCell>
 							</TableRow>
@@ -175,17 +285,40 @@ export function RoutersTable({ traffic, trafficFilter, onOpenRouter, onCreate }:
 									>
 										<TableCell className="font-medium">
 											<div className="flex flex-col gap-1">
-												<span className="max-w-xs truncate">{router.name}</span>
+												<div className="flex min-w-0 items-center gap-2">
+													<span className="max-w-xs truncate">{router.name}</span>
+													{router.migrated_from_routing_rules && (
+														<PageTagBadge
+															tag={{
+																label: t("migrated"),
+																title: t("migratedHint"),
+																"data-testid": `model-router-row-${router.id}-migrated`,
+															}}
+														/>
+													)}
+												</div>
 												{router.description && (
 													<span className="text-muted-foreground max-w-md truncate text-xs">{router.description}</span>
 												)}
 											</div>
 										</TableCell>
+										<TableCell data-testid={`model-router-row-${router.id}-type`}>
+											{isConditionalRouter(router) ? (
+												<div className="flex flex-col gap-0.5">
+													<span>{t("mode.conditional.title")}</span>
+													<span className="text-muted-foreground text-xs">
+														{t("overview.facts.targetCount", { count: router.targets?.length ?? 0 })}
+													</span>
+												</div>
+											) : (
+												<div className="flex flex-col gap-0.5">
+													<span>{t("typeClassifier", { classifier: classifier.name })}</span>
+													<span className="text-muted-foreground text-xs">{classifier.model || t("overview.facts.notConfigured")}</span>
+												</div>
+											)}
+										</TableCell>
 										<TableCell>
-											<div className="flex flex-col gap-0.5">
-												<span>{classifier.name}</span>
-												<span className="text-muted-foreground text-xs">{classifier.model || t("overview.facts.notConfigured")}</span>
-											</div>
+											<RoutesTo router={router} />
 										</TableCell>
 										<TableCell>
 											<Badge variant="secondary">{getScopeLabel(router.routing.scope)}</Badge>
@@ -225,7 +358,7 @@ export function RoutersTable({ traffic, trafficFilter, onOpenRouter, onCreate }:
 				</Table>
 			</div>
 
-			{editing && <RouterSheet key={editing.id} router={editing} onClose={() => setEditingId(null)} />}
+			{editing && <RouterSheet key={editing.id} router={editing} canUpdate={canUpdate} onClose={() => setEditingId(null)} />}
 			<DeleteConfirmDialog
 				open={deleting !== null}
 				onOpenChange={(open) => !open && setDeleting(null)}

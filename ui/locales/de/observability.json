@@ -28,7 +28,6 @@
 		"toolName": "Tool-Name",
 		"serviceTier": "Service-Tarif",
 		"virtualKey": "Virtueller Schlüssel",
-		"routingRule": "Routing-Regel",
 		"team": "Team",
 		"customer": "Kunde",
 		"user": "Benutzer",
@@ -1243,7 +1242,6 @@
 		"searchVirtualKeys": "Virtuelle Schlüssel suchen",
 		"routingEngines": "Routing-Engines",
 		"searchEngines": "Engines suchen",
-		"searchRules": "Regeln suchen",
 		"exactSessionID": "Exakte Session-ID",
 		"searchOrAddAUser": "Benutzer suchen oder hinzufügen",
 		"searchOrAddATeam": "Team suchen oder hinzufügen",
@@ -1259,7 +1257,6 @@
 		"status": "Status",
 		"models": "Modelle",
 		"virtualKeys": "Virtuelle Schlüssel",
-		"routingRules": "Routing-Regeln",
 		"sessionID": "Session-ID",
 		"useValue": "„{{value}}“ verwenden",
 		"search": "Suchen...",
@@ -1273,8 +1270,7 @@
 		"topics": "Themen",
 		"searchTopics": "Themen suchen",
 		"modelRouters": "Router",
-		"searchModelRouters": "Router suchen",
-		"loadFailed": "Diese Liste konnte nicht geladen werden."
+		"searchModelRouters": "Router suchen"
 	},
 	"requestTypes": {
 		"chat_completion": "Chat",

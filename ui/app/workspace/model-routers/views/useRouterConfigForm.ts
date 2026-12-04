@@ -41,7 +41,7 @@ import {
 	tierCriteriaReseedValues,
 	toAnalyzerPayload,
 	toFormValues,
-} from "@/app/workspace/complexity-router/formSchema";
+} from "./classifierFormSchema";
 import {
 	addPhrases,
 	newPhrases,
@@ -50,7 +50,7 @@ import {
 	StagedSuggestion,
 	stagedPhraseCount,
 	stillStaged,
-} from "@/app/workspace/complexity-router/views/suggestions.utils";
+} from "./suggestions.utils";
 
 // Embedding-capable providers gate the semantic classifier: built-ins are listed
 // in EmbeddingSupportedProviders, and a custom provider qualifies when its base
@@ -230,8 +230,10 @@ export function useRouterConfigForm({ saved, routerId, canUpdate, createDefaults
 		refetch: refetchStatus,
 	} = useGetModelRouterStatusQuery(routerId ?? "", {
 		// Suggestions read the tier step's generated text from it too.
+		// A conditional router has no classifier, so the gateway has no status for it.
 		skip:
 			isCreating ||
+			savedRouter?.mode === "conditional" ||
 			(!savedRouter?.semantic &&
 				!savedRouter?.llm &&
 				!isLLMInUse &&
@@ -247,7 +249,7 @@ export function useRouterConfigForm({ saved, routerId, canUpdate, createDefaults
 	// The suggestions tab's pending count: the counts alone, so one row is read.
 	const { data: openSuggestions } = useGetComplexitySuggestionsQuery(
 		{ statuses: ["open"], routerId: routerId ?? "", limit: 1 },
-		{ skip: isCreating || liveClassifier !== "semantic" },
+		{ skip: isCreating || savedRouter?.mode === "conditional" || liveClassifier !== "semantic" },
 	);
 
 	const totalPhrases = useMemo(

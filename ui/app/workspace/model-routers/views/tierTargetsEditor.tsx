@@ -1,31 +1,43 @@
 import { Button } from "@/components/ui/button";
+import { Label } from "@/components/ui/label";
 import { type ProviderSelectorOption } from "@/components/ui/providerSelector";
 import { resolveProviderIconKey } from "@/lib/constants/icons";
 import { getProviderLabel } from "@/lib/constants/logs";
 import { COMPLEXITY_TIER_VALUES, DecisionTier, ModelRouterTarget, TIER_PHRASE_LIST_DEFINITIONS } from "@/lib/types/complexityRouter";
 import { DBKey } from "@/lib/types/governance";
-import { DEFAULT_ROUTING_FALLBACK } from "@/lib/types/routingRules";
+import { DEFAULT_ROUTING_FALLBACK, RoutingFallbackFormData } from "@/lib/types/routingRules";
 import { denormalizeFallback, normalizeFallback } from "@/lib/utils/routingRules";
 import type { TFunction } from "i18next";
 import { Plus } from "lucide-react";
 import { useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import { FallbackRow, TargetRow } from "./formParts";
-import { addTargetTo, removeTargetAt, TierTargetFormData, TierTargetsUpdate, updateTargetAt } from "./tierTargets";
+import {
+	addTargetTo,
+	removeTargetAt,
+	TierTargetFormData,
+	tierFallbacks,
+	TierTargetsUpdate,
+	updateTargetAt,
+	updateTierFallbacks,
+} from "./tierTargets";
 
 export type { TierTargetFormData, TierTargetsUpdate } from "./tierTargets";
 
 export type TierTargetErrors = Partial<Record<DecisionTier, string>>;
 
 export function toTierTargetForms(targets: ModelRouterTarget[] | undefined): TierTargetFormData[] {
-	return (targets ?? []).map((target) => ({
-		tier: target.tier,
-		provider: target.provider ?? "",
-		model: target.model ?? "",
-		key_id: target.key_id ?? "",
-		weight: target.weight,
-		fallbacks: (target.fallbacks ?? []).map(normalizeFallback),
-	}));
+	return (targets ?? [])
+		.filter((target): target is ModelRouterTarget & { tier: DecisionTier } => Boolean(target.tier))
+		.map((target) => ({
+			tier: target.tier,
+			provider: target.provider ?? "",
+			model: target.model ?? "",
+			key_id: target.key_id ?? "",
+			weight: target.weight,
+			ttft_timeout_ms: target.ttft_timeout_ms,
+			fallbacks: (target.fallbacks ?? []).map(normalizeFallback),
+		}));
 }
 
 export function toTierTargetPayload(targets: TierTargetFormData[]): ModelRouterTarget[] {
@@ -35,6 +47,8 @@ export function toTierTargetPayload(targets: TierTargetFormData[]): ModelRouterT
 		model: target.model || undefined,
 		key_id: target.key_id || undefined,
 		weight: target.weight,
+		// The router's one first-token cutoff, resolved per target by withRouterTTFT.
+		...(target.ttft_timeout_ms ? { ttft_timeout_ms: target.ttft_timeout_ms } : {}),
 		fallbacks: target.fallbacks.filter((fallback) => fallback.provider.trim()).map(denormalizeFallback),
 	}));
 }
@@ -46,9 +60,8 @@ export function validateTierTargets(targets: TierTargetFormData[], t: TFunction<
 	for (const tier of COMPLEXITY_TIER_VALUES) {
 		const inTier = targets.filter((target) => target.tier === tier);
 		if (inTier.length === 0) continue;
-		if (inTier.some((target) => !target.provider.trim() && !target.model.trim())) {
-			tiers[tier] = t("routing.modelRouters.models.providerOrModel");
-		} else if (inTier.some((target) => !(target.weight > 0))) {
+		// A target that names neither keeps the request's provider and model.
+		if (inTier.some((target) => !(target.weight > 0))) {
 			tiers[tier] = t("routing.modelRouters.models.weightPositive");
 		} else {
 			const total = inTier.reduce((sum, target) => sum + target.weight, 0);
@@ -77,8 +90,8 @@ interface TierTargetsEditorProps {
 }
 
 // TierTargetsEditor picks the model each tier gets: one row per tier, each
-// with its models, the weights that split the tier between them, and each
-// model's fallbacks.
+// with its models, the weights that split the tier between them, and the
+// tier's fallbacks, as a conditional router has once for all its targets.
 export function TierTargetsEditor({ targets, onChange, errors, configuredProviders, keys, disabled }: TierTargetsEditorProps) {
 	const { t } = useTranslation("models");
 	const { t: tmr } = useTranslation("models", { keyPrefix: "routing.modelRouters.models" });
@@ -107,6 +120,9 @@ export function TierTargetsEditor({ targets, onChange, errors, configuredProvide
 				const tierKey = tier.toLowerCase();
 				const definition = TIER_DEFINITIONS[tier];
 				const inTier = targets.map((target, index) => ({ target, index })).filter(({ target }) => target.tier === tier);
+				const fallbacks = tierFallbacks(targets, tier);
+				const editFallbacks = (update: (current: RoutingFallbackFormData[]) => RoutingFallbackFormData[]) =>
+					onChange(updateTierFallbacks(tier, update));
 				return (
 					<div
 						key={tier}
@@ -119,64 +135,19 @@ export function TierTargetsEditor({ targets, onChange, errors, configuredProvide
 						</div>
 						<div className="min-w-0 space-y-3">
 							{inTier.length === 0 && <p className="text-muted-foreground text-sm">{tmr("tierKeepsModel")}</p>}
-							{inTier.map(({ target, index }, position) => {
-								const prefix = `model-routing-target-${tierKey}-${position}`;
-								return (
-									<div key={`${tier}-${index}`} className="space-y-2">
-										<TargetRow
-											target={target}
-											index={position}
-											idPrefix={prefix}
-											referencedProviderOptions={referencedProviderOptions}
-											allKeys={keys}
-											showRemove={!disabled}
-											onUpdate={(_, field, value) => updateTarget(index, { [field]: value } as Partial<TierTargetFormData>)}
-											onRemove={() => removeTarget(index)}
-										/>
-										<div className="ml-3 space-y-2 border-l pl-3">
-											{target.fallbacks.map((fallback, fallbackIndex) => (
-												<FallbackRow
-													key={`${prefix}-fallback-${fallbackIndex}`}
-													fallback={fallback}
-													index={fallbackIndex}
-													idPrefix={`${prefix}-fallback-${fallbackIndex}`}
-													referencedProviderOptions={referencedProviderOptions}
-													allKeys={keys}
-													onUpdate={(_, changes) =>
-														onChange((current) =>
-															updateTargetAt(index, {
-																fallbacks: current[index].fallbacks.map((item, i) =>
-																	i === fallbackIndex ? { ...item, ...changes } : item,
-																),
-															})(current),
-														)
-													}
-													onRemove={() =>
-														onChange((current) =>
-															updateTargetAt(index, { fallbacks: current[index].fallbacks.filter((_, i) => i !== fallbackIndex) })(current),
-														)
-													}
-												/>
-											))}
-											<Button
-												type="button"
-												variant="ghost"
-												size="sm"
-												disabled={disabled}
-												onClick={() =>
-													onChange((current) =>
-														updateTargetAt(index, { fallbacks: [...current[index].fallbacks, { ...DEFAULT_ROUTING_FALLBACK }] })(current),
-													)
-												}
-												data-testid={`${prefix}-add-fallback-button`}
-											>
-												<Plus className="size-3.5" />
-												{t("routing.addFallback")}
-											</Button>
-										</div>
-									</div>
-								);
-							})}
+							{inTier.map(({ target, index }, position) => (
+								<TargetRow
+									key={`${tier}-${index}`}
+									target={target}
+									index={position}
+									idPrefix={`model-routing-target-${tierKey}-${position}`}
+									referencedProviderOptions={referencedProviderOptions}
+									allKeys={keys}
+									showRemove={!disabled}
+									onUpdate={(_, field, value) => updateTarget(index, { [field]: value } as Partial<TierTargetFormData>)}
+									onRemove={() => removeTarget(index)}
+								/>
+							))}
 							<Button
 								type="button"
 								variant="outline"
@@ -192,6 +163,49 @@ export function TierTargetsEditor({ targets, onChange, errors, configuredProvide
 								<p className="text-destructive text-sm" data-testid={`model-router-tier-${tierKey}-error`}>
 									{errors[tier]}
 								</p>
+							)}
+							{/* A tier's fallbacks go with its models, so a tier without models has none to set. */}
+							{inTier.length > 0 && (
+								<div className="space-y-2" data-testid={`model-router-tier-${tierKey}-fallbacks`}>
+									<div className="flex items-center justify-between gap-2">
+										<Label>{t("routing.fallbacks")}</Label>
+										<Button
+											type="button"
+											variant="ghost"
+											size="sm"
+											disabled={disabled}
+											onClick={() => editFallbacks((current) => [...current, { ...DEFAULT_ROUTING_FALLBACK }])}
+											data-testid={`model-router-tier-${tierKey}-add-fallback-button`}
+										>
+											<Plus className="size-3.5" />
+											{t("routing.addFallback")}
+										</Button>
+									</div>
+									{fallbacks.mixed && (
+										<p className="text-xs text-amber-600 dark:text-amber-500" data-testid={`model-router-tier-${tierKey}-fallbacks-mixed`}>
+											{tmr("fallbacksMixed")}
+										</p>
+									)}
+									{fallbacks.fallbacks.length === 0 ? (
+										<p className="text-muted-foreground text-sm">{t("routing.noFallbacks")}</p>
+									) : (
+										fallbacks.fallbacks.map((fallback, fallbackIndex) => (
+											<FallbackRow
+												// Rows have no identity of their own; a removal re-renders those after it.
+												key={fallbackIndex}
+												fallback={fallback}
+												index={fallbackIndex}
+												idPrefix={`model-router-tier-${tierKey}-fallback-${fallbackIndex}`}
+												referencedProviderOptions={referencedProviderOptions}
+												allKeys={keys}
+												onUpdate={(_, changes) =>
+													editFallbacks((current) => current.map((item, i) => (i === fallbackIndex ? { ...item, ...changes } : item)))
+												}
+												onRemove={() => editFallbacks((current) => current.filter((_, i) => i !== fallbackIndex))}
+											/>
+										))
+									)}
+								</div>
 							)}
 						</div>
 					</div>

@@ -20,8 +20,8 @@ import { ArrowRight, Info, LoaderCircle, Save, TriangleAlert } from "lucide-reac
 import { useCallback, type ReactNode } from "react";
 import { Controller, type Control, type FieldErrors, type UseFormRegister, type UseFormSetValue } from "react-hook-form";
 import { useTranslation } from "react-i18next";
-import type { AnalyzerFormValues, LLMFormValues, SemanticFormValues } from "../formSchema";
-import { semanticTimeoutFieldValue } from "../formSchema";
+import type { AnalyzerFormValues, LLMFormValues, SemanticFormValues } from "./classifierFormSchema";
+import { semanticTimeoutFieldValue } from "./classifierFormSchema";
 import { FieldLabel } from "./formPrimitives";
 import { LLMClassifierFields } from "./llmClassifierFields";
 

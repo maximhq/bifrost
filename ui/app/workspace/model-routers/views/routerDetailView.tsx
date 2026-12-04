@@ -6,10 +6,15 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useFeatureFlag } from "@/hooks/useFeatureFlag";
 import { FEATURE_FLAGS } from "@/lib/constants/featureFlags";
 import { getErrorMessage } from "@/lib/store";
-import { useDeleteModelRouterMutation, useGetModelRouterQuery, useUpdateModelRouterMutation } from "@/lib/store/apis/governanceApi";
-import { MAX_SEMANTIC_PHRASES } from "@/lib/types/complexityRouter";
-import SuggestionsDraftBar from "@/app/workspace/complexity-router/views/suggestionsDraftBar";
-import SuggestionsTab, { suggestionsViewParser } from "@/app/workspace/complexity-router/views/suggestionsTab";
+import {
+	useDeleteModelRouterMutation,
+	useGetModelRouterQuery,
+	useSetModelRouterRoutingMutation,
+	useUpdateModelRouterMutation,
+} from "@/lib/store/apis/governanceApi";
+import { isConditionalRouter, MAX_SEMANTIC_PHRASES } from "@/lib/types/complexityRouter";
+import SuggestionsDraftBar from "./suggestionsDraftBar";
+import SuggestionsTab, { suggestionsViewParser } from "./suggestionsTab";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
 import { Link } from "@tanstack/react-router";
 import { ArrowLeft, MoreHorizontal, Pencil, ScrollText, Trash2 } from "lucide-react";
@@ -19,16 +24,14 @@ import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { ConfigurationTab } from "./configurationTab";
 import { DeleteConfirmDialog } from "./formParts";
-import { ModelsTab } from "./modelsTab";
-import { modelCount, OverviewTab } from "./overviewTab";
+import { OverviewTab } from "./overviewTab";
 import { RouterConfigurationSheets } from "./routerConfigurationEditor";
 import { RouterSheet } from "./routerSheet";
-import { RoutingTab } from "./routingTab";
 import { useRouterConfigForm } from "./useRouterConfigForm";
 import { TrafficPeriodPicker } from "./trafficPeriodPicker";
 import { type RouterTrafficRead, type TrafficFilter, trafficLogsSearch } from "./useRouterTraffic";
 
-export const ROUTER_TABS = ["overview", "configuration", "models", "routing", "suggestions"] as const;
+export const ROUTER_TABS = ["overview", "configuration", "suggestions"] as const;
 export type RouterTab = (typeof ROUTER_TABS)[number];
 
 // A count beside a tab's name, as the project page shows them.
@@ -47,9 +50,12 @@ interface RouterDetailViewProps {
 
 // RouterDetailView is one model router's page, laid out like a project's: the
 // router's name in the topbar, its tabs, and beside them its actions (the
-// requests it took, editing it, deleting it). Editing opens the router sheet,
-// which also turns the router on; a save that turns it on lands on the
-// overview, whose status line then says it is taking requests.
+// requests it took, editing it, deleting it). The router is edited in its
+// sheet: its details, which requests it takes and where it sends them. Only a
+// classifier router has more to set up, its classifier and its suggestions,
+// and each has a tab; a conditional router's page is its overview alone, with
+// no tab bar. A save that turns it on lands on the overview, whose status line
+// then says it is taking requests.
 export default function RouterDetailView({ routerId, traffic, trafficFilter, onBack }: RouterDetailViewProps) {
 	const { t } = useTranslation("models");
 	const { t: tc } = useTranslation("common");
@@ -62,9 +68,10 @@ export default function RouterDetailView({ routerId, traffic, trafficFilter, onB
 	const suggestionsFlagOn = useFeatureFlag(FEATURE_FLAGS.phraseSuggestions);
 	const { data, isLoading, error, refetch } = useGetModelRouterQuery(routerId, { refetchOnMountOrArgChange: true });
 	const [updateRouter] = useUpdateModelRouterMutation();
+	const [setRouting] = useSetModelRouterRoutingMutation();
 	const [deleteRouter, { isLoading: isDeleting }] = useDeleteModelRouterMutation();
-	// The router sheet while it is open; turnOn opens it with the switch on.
-	const [sheet, setSheet] = useState<{ turnOn: boolean } | null>(null);
+	// Whether the router sheet is open.
+	const [sheetOpen, setSheetOpen] = useState(false);
 	const [deleteOpen, setDeleteOpen] = useState(false);
 
 	const config = useRouterConfigForm({
@@ -89,7 +96,7 @@ export default function RouterDetailView({ routerId, traffic, trafficFilter, onB
 	if (isLoading && !data) {
 		return (
 			<>
-				<PageTitle breadcrumbs={[{ label: tmr("title"), to: "/workspace/model-routers" }, { label: routerId }]} beta />
+				<PageTitle breadcrumbs={[{ label: tmr("title"), to: "/workspace/model-routers" }, { label: routerId }]} />
 				<FullPageLoader />
 			</>
 		);
@@ -98,7 +105,7 @@ export default function RouterDetailView({ routerId, traffic, trafficFilter, onB
 	if (!data) {
 		return (
 			<div className="flex flex-col gap-4" data-testid="model-router-missing">
-				<PageTitle breadcrumbs={[{ label: tmr("title"), to: "/workspace/model-routers" }, { label: routerId }]} beta />
+				<PageTitle breadcrumbs={[{ label: tmr("title"), to: "/workspace/model-routers" }, { label: routerId }]} />
 				<p className="text-sm font-medium">{t("routing.complexityLoadFailed")}</p>
 				{error ? <p className="text-muted-foreground text-sm">{getErrorMessage(error)}</p> : null}
 				<div className="flex gap-2">
@@ -114,10 +121,19 @@ export default function RouterDetailView({ routerId, traffic, trafficFilter, onB
 		);
 	}
 
-	const showSuggestions = suggestionsFlagOn && config.live.classifier === "semantic";
+	// A conditional router has no classifier, so it has no Classifier or
+	// Suggestions tab, and its overview is its whole page.
+	const conditional = isConditionalRouter(data);
+	const showSuggestions = !conditional && suggestionsFlagOn && config.live.classifier === "semantic";
 	// Suggestions only serve the semantic classifier, and only show with their
-	// flag on, so a link to them otherwise lands on the router's overview.
-	const currentTab: RouterTab = tab === "suggestions" && !showSuggestions ? "overview" : tab;
+	// flag on, so a link to a tab the router does not have lands on its overview.
+	const currentTab: RouterTab = (tab === "suggestions" && !showSuggestions) || (tab === "configuration" && conditional) ? "overview" : tab;
+	const turnOn = () => {
+		setRouting({ id: routerId, routing: { enabled: true } })
+			.unwrap()
+			.then(() => toast.success(tmr("turnedOn", { name: data.name }), { position: "top-right" }))
+			.catch((err) => toast.error(tmr("toggleFailed", { name: data.name, error: getErrorMessage(err) })));
+	};
 
 	const confirmDelete = () => {
 		deleteRouter(routerId)
@@ -136,41 +152,43 @@ export default function RouterDetailView({ routerId, traffic, trafficFilter, onB
 	return (
 		<div className="flex min-h-0 grow flex-col gap-3 overflow-hidden p-0.5" data-testid="model-router-detail">
 			{/* The topbar carries the router's name; the page itself starts at the tabs. */}
-			<PageTitle breadcrumbs={[{ label: tmr("title"), to: "/workspace/model-routers" }, { label: data.name }]} beta>
+			<PageTitle
+				breadcrumbs={[{ label: tmr("title"), to: "/workspace/model-routers" }, { label: data.name }]}
+				tags={
+					data.migrated_from_routing_rules
+						? [{ label: tmr("migrated"), title: tmr("migratedHint"), "data-testid": "model-router-migrated" }]
+						: []
+				}
+			>
 				{data.description || tmr("noDescription")}
 			</PageTitle>
 
 			<Tabs value={currentTab} onValueChange={(value) => void setTab(value as RouterTab)} className="min-h-0 grow gap-3">
 				<div className="flex flex-wrap items-center gap-2" data-testid="model-router-header">
 					<div className="custom-scrollbar min-w-0 flex-1 overflow-x-auto">
-						<TabsList className="w-max min-w-max rounded-sm [&_[data-state=active]]:shadow-none">
-							<TabsTrigger value="overview" data-testid="model-router-tab-overview">
-								{tmr("tabs.overview")}
-							</TabsTrigger>
-							<TabsTrigger value="configuration" data-testid="model-router-tab-configuration">
-								{tmr("wizard.configuration")}
-								{config.derived.isDirty && (
-									<span className="ml-1.5 size-1.5 rounded-full bg-amber-500" role="status" aria-label={tmr("tabs.unsaved")} />
-								)}
-							</TabsTrigger>
-							<TabsTrigger value="models" data-testid="model-router-tab-models">
-								{tmr("tabs.models")}
-								<TabCount>{modelCount(data)}</TabCount>
-							</TabsTrigger>
-							<TabsTrigger value="routing" data-testid="model-router-tab-routing">
-								{tmr("tabs.routing")}
-							</TabsTrigger>
-							{showSuggestions && (
-								<TabsTrigger value="suggestions" data-testid="complexity-router-tab-suggestions">
-									{tmr("tabs.suggestions")}
-									{config.staging.pendingSuggestions > 0 && (
-										<span data-testid="complexity-router-tab-suggestions-count">
-											<TabCount>{config.staging.pendingSuggestions}</TabCount>
-										</span>
+						{!conditional && (
+							<TabsList className="w-max min-w-max rounded-sm [&_[data-state=active]]:shadow-none">
+								<TabsTrigger value="overview" data-testid="model-router-tab-overview">
+									{tmr("tabs.overview")}
+								</TabsTrigger>
+								<TabsTrigger value="configuration" data-testid="model-router-tab-configuration">
+									{t("routing.complexityUi.stepClassifier")}
+									{config.derived.isDirty && (
+										<span className="ml-1.5 size-1.5 rounded-full bg-amber-500" role="status" aria-label={tmr("tabs.unsaved")} />
 									)}
 								</TabsTrigger>
-							)}
-						</TabsList>
+								{showSuggestions && (
+									<TabsTrigger value="suggestions" data-testid="complexity-router-tab-suggestions">
+										{tmr("tabs.suggestions")}
+										{config.staging.pendingSuggestions > 0 && (
+											<span data-testid="complexity-router-tab-suggestions-count">
+												<TabCount>{config.staging.pendingSuggestions}</TabCount>
+											</span>
+										)}
+									</TabsTrigger>
+								)}
+							</TabsList>
+						)}
 					</div>
 					<div className="ml-auto flex items-center gap-3">
 						{/* The period only changes the overview's figures, so it shows there alone. */}
@@ -195,11 +213,7 @@ export default function RouterDetailView({ routerId, traffic, trafficFilter, onB
 									</Link>
 								</DropdownMenuItem>
 								{canUpdate && (
-									<DropdownMenuItem
-										onClick={() => setSheet({ turnOn: false })}
-										data-testid="model-router-edit-button"
-										className="cursor-pointer"
-									>
+									<DropdownMenuItem onClick={() => setSheetOpen(true)} data-testid="model-router-edit-button" className="cursor-pointer">
 										<Pencil className="h-4 w-4" />
 										{tc("edit")}
 									</DropdownMenuItem>
@@ -227,18 +241,13 @@ export default function RouterDetailView({ routerId, traffic, trafficFilter, onB
 						trafficState={traffic.state}
 						trafficFilter={trafficFilter}
 						onNavigate={(next) => void setTab(next)}
+						onEdit={() => setSheetOpen(true)}
 						canUpdate={canUpdate}
-						onTurnOn={() => setSheet({ turnOn: true })}
+						onTurnOn={turnOn}
 					/>
 				</TabsContent>
 				<TabsContent value="configuration" className="flex min-h-0 flex-col overflow-hidden">
 					<ConfigurationTab config={config} />
-				</TabsContent>
-				<TabsContent value="models" className="flex min-h-0 flex-col overflow-hidden">
-					<ModelsTab router={data} canUpdate={canUpdate} providers={config.providers.all} keys={config.providers.keys} />
-				</TabsContent>
-				<TabsContent value="routing" className="flex min-h-0 flex-col overflow-hidden">
-					<RoutingTab router={data} canUpdate={canUpdate} onEdit={() => setSheet({ turnOn: false })} />
 				</TabsContent>
 				{showSuggestions && (
 					<TabsContent value="suggestions" className="custom-scrollbar flex min-h-0 flex-col overflow-y-auto">
@@ -293,11 +302,11 @@ export default function RouterDetailView({ routerId, traffic, trafficFilter, onB
 			)}
 
 			<RouterConfigurationSheets config={config} />
-			{sheet && (
+			{sheetOpen && (
 				<RouterSheet
 					router={data}
-					turnOn={sheet.turnOn}
-					onClose={() => setSheet(null)}
+					canUpdate={canUpdate}
+					onClose={() => setSheetOpen(false)}
 					onSaved={({ turnedOn }) => {
 						if (turnedOn) void setTab("overview");
 					}}

@@ -28,7 +28,6 @@
 		"toolName": "Имя инструмента",
 		"serviceTier": "Уровень сервиса",
 		"virtualKey": "Виртуальный ключ",
-		"routingRule": "Правило маршрутизации",
 		"team": "Команда",
 		"customer": "Клиент",
 		"user": "Пользователь",
@@ -1293,7 +1292,6 @@
 		"searchVirtualKeys": "Поиск виртуальных ключей",
 		"routingEngines": "Движки маршрутизации",
 		"searchEngines": "Поиск движков",
-		"searchRules": "Поиск правил",
 		"exactSessionID": "Точный ID сеанса",
 		"searchOrAddAUser": "Найти или добавить пользователя",
 		"searchOrAddATeam": "Найти или добавить команду",
@@ -1309,7 +1307,6 @@
 		"status": "Статус",
 		"models": "Модели",
 		"virtualKeys": "Виртуальные ключи",
-		"routingRules": "Правила маршрутизации",
 		"sessionID": "ID сеанса",
 		"useValue": "Использовать «{{value}}»",
 		"search": "Поиск...",
@@ -1323,8 +1320,7 @@
 		"topics": "Темы",
 		"searchTopics": "Поиск тем",
 		"modelRouters": "Маршрутизаторы",
-		"searchModelRouters": "Поиск маршрутизаторов",
-		"loadFailed": "Не удалось загрузить этот список."
+		"searchModelRouters": "Поиск маршрутизаторов"
 	},
 	"requestTypes": {
 		"chat_completion": "Чат",

@@ -1,7 +1,6 @@
 // Types for the logs interface based on BifrostResponse schema
 
 import { DBKey, VirtualKey } from "./governance";
-import { RoutingRule } from "./routingRules";
 
 // Speech and Transcription types
 export interface VoiceConfig {
@@ -808,9 +807,7 @@ export interface LogEntry {
 	virtual_key_id?: string;
 	virtual_key_name?: string;
 	routing_engines_used?: string[];
-	routing_rule_id?: string;
-	routing_rule_name?: string;
-	model_router_id?: string; // The model router that took the request after the routing rules
+	model_router_id?: string; // The model router that took the request
 	model_router_name?: string;
 	complexity_tier?: string; // Complexity tier used for routing ("SIMPLE", "MEDIUM", "COMPLEX"); absent when no routing rule referenced complexity_tier
 	complexity_mechanism?: string; // How the complexity tier was classified ("semantic", "decision", "llm", "session", "skipped"); absent when no routing rule referenced complexity_tier
@@ -820,7 +817,6 @@ export interface LogEntry {
 	plugin_logs?: string; // JSON string of plugin execution logs grouped by plugin name
 	selected_key?: DBKey;
 	virtual_key?: VirtualKey;
-	routing_rule?: RoutingRule;
 	input_history: ChatMessage[];
 	responses_input_history: ResponsesMessage[];
 	content_summary?: string;
@@ -923,7 +919,7 @@ export interface LogFilters {
 	parent_request_id?: string;
 	selected_key_ids?: string[];
 	virtual_key_ids?: string[];
-	routing_rule_ids?: string[];
+	routing_rule_ids?: string[]; // Deprecated: from links made before model routers; the API lists the rule's router
 	model_router_ids?: string[]; // Requests a model router took
 	routing_engine_used?: string[]; // For filtering by routing engine (routing-rule, governance, loadbalancing)
 	status?: string[];
