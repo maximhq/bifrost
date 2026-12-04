@@ -1772,15 +1772,20 @@ func mapBifrostServiceTierToGemini(tier schemas.BifrostServiceTier) ServiceTier 
 }
 
 // geminiToolParametersJSON marshals a tool's parameters for Gemini's parametersJsonSchema.
-// Gemini has no strict mode that needs an empty root required, so it is omitted as before.
 func geminiToolParametersJSON(params *schemas.ToolFunctionParameters, flattenRoot bool) ([]byte, error) {
 	params = schemas.FlattenRootCompositionIf(params, flattenRoot && params.Properties.Len() == 0)
-	if params != nil && params.Required != nil && len(params.Required) == 0 {
-		cp := *params
-		cp.Required = nil
-		params = &cp
+	return providerUtils.MarshalSorted(withoutEmptyRootRequired(params))
+}
+
+// withoutEmptyRootRequired returns params without an explicit empty root required, copying
+// rather than mutating. Gemini has no strict mode that needs it, so it is omitted as before.
+func withoutEmptyRootRequired(params *schemas.ToolFunctionParameters) *schemas.ToolFunctionParameters {
+	if params == nil || params.Required == nil || len(params.Required) > 0 {
+		return params
 	}
-	return providerUtils.MarshalSorted(params)
+	cp := *params
+	cp.Required = nil
+	return &cp
 }
 
 // convertBifrostToolsToGemini converts Bifrost tools to Gemini format. flattenRoot merges a

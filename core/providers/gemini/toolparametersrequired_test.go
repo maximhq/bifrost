@@ -8,9 +8,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestGeminiToolParametersOmitEmptyRequired checks that both Gemini tool converters leave an
-// explicit empty root required out of parametersJsonSchema, keep a non-empty one, and do not
-// modify the caller's schema.
+// TestGeminiToolParametersOmitEmptyRequired checks that every Gemini tool converter leaves an
+// explicit empty root required out of the tool schema it sends, keeps a non-empty one, and
+// does not modify the caller's schema.
 func TestGeminiToolParametersOmitEmptyRequired(t *testing.T) {
 	t.Parallel()
 
@@ -29,12 +29,16 @@ func TestGeminiToolParametersOmitEmptyRequired(t *testing.T) {
 			var params schemas.ToolFunctionParameters
 			require.NoError(t, schemas.Unmarshal([]byte(tc.schema), &params))
 			before := params.Required
+			sent := map[string]any{}
 
 			chatTools, err := convertBifrostToolsToGemini([]schemas.ChatTool{{
 				Type:     schemas.ChatToolTypeFunction,
 				Function: &schemas.ChatToolFunction{Name: "get_time", Parameters: &params},
 			}}, false)
 			require.NoError(t, err)
+			require.Len(t, chatTools, 1)
+			require.Len(t, chatTools[0].FunctionDeclarations, 1)
+			sent["chat"] = chatTools[0].FunctionDeclarations[0].ParametersJSONSchema
 
 			responsesTools, err := convertResponsesToolsToGemini([]schemas.ResponsesTool{{
 				Type:                  schemas.ResponsesToolTypeFunction,
@@ -42,11 +46,30 @@ func TestGeminiToolParametersOmitEmptyRequired(t *testing.T) {
 				ResponsesToolFunction: &schemas.ResponsesToolFunction{Parameters: &params},
 			}}, false, schemas.Gemini, "gemini-2.5-flash", false)
 			require.NoError(t, err)
+			require.Len(t, responsesTools, 1)
+			require.Len(t, responsesTools[0].FunctionDeclarations, 1)
+			sent["responses"] = responsesTools[0].FunctionDeclarations[0].ParametersJSONSchema
 
-			for route, tools := range map[string][]Tool{"chat": chatTools, "responses": responsesTools} {
-				require.Len(t, tools, 1, route)
-				require.Len(t, tools[0].FunctionDeclarations, 1, route)
-				raw, err := json.Marshal(tools[0].FunctionDeclarations[0].ParametersJSONSchema)
+			interactionsTools, err := toGeminiInteractionsTools([]schemas.ResponsesTool{{
+				Type:                  schemas.ResponsesToolTypeFunction,
+				Name:                  schemas.Ptr("get_time"),
+				ResponsesToolFunction: &schemas.ResponsesToolFunction{Parameters: &params},
+			}})
+			require.NoError(t, err)
+			require.Len(t, interactionsTools, 1)
+			sent["interactions function"] = interactionsTools[0].Parameters
+
+			search := toGeminiInteractionsToolSearchTool(schemas.ResponsesTool{
+				Type: schemas.ResponsesToolTypeToolSearch,
+				ResponsesToolToolSearch: &schemas.ResponsesToolToolSearch{
+					Execution:  schemas.Ptr(schemas.ToolSearchExecutionClient),
+					Parameters: &params,
+				},
+			})
+			sent["interactions tool search"] = search.Parameters
+
+			for route, schema := range sent {
+				raw, err := json.Marshal(schema)
 				require.NoError(t, err, route)
 				var got map[string]any
 				require.NoError(t, json.Unmarshal(raw, &got), route)
