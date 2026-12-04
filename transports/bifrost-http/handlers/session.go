@@ -27,12 +27,15 @@ type SessionHandler struct {
 	setupLock *AuthMiddleware
 }
 
-// NewSessionHandler creates a new session handler instance
-func NewSessionHandler(configStore configstore.ConfigStore, wsTicketStore *WSTicketStore) *SessionHandler {
+// NewSessionHandler creates a new session handler instance. configStore and wsTicketStore are nil
+// when the config store is disabled: the auth routes then report that authentication is not
+// enabled, and the WebSocket ticket route answers 503. Nothing is required, so the error is always
+// nil.
+func NewSessionHandler(configStore configstore.ConfigStore, wsTicketStore *WSTicketStore) (*SessionHandler, error) {
 	return &SessionHandler{
 		configStore:   configStore,
 		wsTicketStore: wsTicketStore,
-	}
+	}, nil
 }
 
 // SetSetupLock tells the handler the OSS setup-lock gate is installed, so is-auth-enabled
