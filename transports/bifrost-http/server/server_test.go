@@ -308,15 +308,18 @@ func TestReloadVirtualKeysDropsAKeyDeletedMeanwhile(t *testing.T) {
 }
 
 // TestReloadModelConfigKeepsLiveUsage checks that a model config reload installs the row's new
-// budget settings, keeps the usage and reset evidence governance counted since the budget was
-// loaded, answers with them and writes nothing back to the database.
+// budget settings, keeps the usage and reset evidence governance counted since its budget and
+// rate limit were loaded, answers with them and writes nothing back to the database.
 func TestReloadModelConfigKeepsLiveUsage(t *testing.T) {
 	server, gs := governedServer(t)
 	ctx := context.Background()
 	store := server.Config.ConfigStore
 	mcID := "mc-1"
+	rateLimitID := "rate-mc"
+	hour := "1h"
 
-	require.NoError(t, store.CreateModelConfig(ctx, &configstoreTables.TableModelConfig{ID: mcID, ModelName: "gpt-4o", Scope: configstoreTables.ModelConfigScopeGlobal}))
+	require.NoError(t, store.CreateRateLimit(ctx, &configstoreTables.TableRateLimit{ID: rateLimitID, TokenResetDuration: &hour, RequestResetDuration: &hour, TokenLastReset: time.Now(), RequestLastReset: time.Now()}))
+	require.NoError(t, store.CreateModelConfig(ctx, &configstoreTables.TableModelConfig{ID: mcID, ModelName: "gpt-4o", Scope: configstoreTables.ModelConfigScopeGlobal, RateLimitID: &rateLimitID}))
 	require.NoError(t, store.CreateBudget(ctx, &configstoreTables.TableBudget{ID: "budget-mc", MaxLimit: 10, ResetDuration: "1d", LastReset: time.Now(), ModelConfigID: &mcID}))
 	_, err := server.ReloadModelConfig(ctx, mcID)
 	require.NoError(t, err)
@@ -324,6 +327,7 @@ func TestReloadModelConfigKeepsLiveUsage(t *testing.T) {
 	_, ok := gs.ResetBudgetAt(ctx, "budget-mc", resetAt)
 	require.True(t, ok)
 	require.NoError(t, gs.BumpBudgetUsage(ctx, "budget-mc", 4))
+	require.NoError(t, gs.BumpRateLimitUsageBy(ctx, rateLimitID, 7, 1))
 
 	// Another write raises the limit. Saving a budget row validates the whole row, so the test
 	// writes the one column directly.
@@ -334,6 +338,9 @@ func TestReloadModelConfigKeepsLiveUsage(t *testing.T) {
 	require.Equal(t, 20.0, reloaded.Budgets[0].MaxLimit, "the response carries the new setting")
 	require.Equal(t, 4.0, reloaded.Budgets[0].CurrentUsage, "and the usage governance counted")
 	require.Equal(t, resetAt.UnixNano(), reloaded.Budgets[0].UsageResetEpoch, "and the reset evidence")
+	require.NotNil(t, reloaded.RateLimit)
+	require.Equal(t, int64(7), reloaded.RateLimit.TokenCurrentUsage, "and the rate limit's usage")
+	require.Equal(t, int64(1), reloaded.RateLimit.RequestCurrentUsage)
 
 	live := gs.LoadBudget(ctx, "budget-mc")
 	require.NotNil(t, live)
@@ -342,6 +349,10 @@ func TestReloadModelConfigKeepsLiveUsage(t *testing.T) {
 	row, err := store.GetBudget(ctx, "budget-mc")
 	require.NoError(t, err)
 	require.Zero(t, row.CurrentUsage, "a reload writes nothing back; usage reaches the database through the tracker")
+	rateRow, err := store.GetRateLimit(ctx, rateLimitID)
+	require.NoError(t, err)
+	require.Zero(t, rateRow.TokenCurrentUsage, "nor the rate limit's usage")
+	require.Zero(t, rateRow.RequestCurrentUsage)
 
 	require.NoError(t, store.DeleteModelConfig(ctx, mcID))
 	require.NoError(t, server.RemoveModelConfig(ctx, mcID))
@@ -360,11 +371,10 @@ func TestVirtualMCPAssignmentsFollowTheKey(t *testing.T) {
 	require.NoError(t, err)
 	def := &configstoreTables.TableVirtualMCP{Name: "research", Enabled: true}
 	require.NoError(t, store.CreateVirtualMCP(ctx, def))
-	reloaded, err := server.ReloadVirtualMCP(ctx, def.ID)
-	require.NoError(t, err)
-	require.Equal(t, "research", reloaded.Name)
-	_, held := server.Config.LiveStore.Collections.VirtualMCPs.Get(registry.VirtualMCPKey(def.ID))
+	require.NoError(t, server.ReloadVirtualMCP(ctx, def.ID))
+	rec, held := server.Config.LiveStore.Collections.VirtualMCPs.Get(registry.VirtualMCPKey(def.ID))
 	require.True(t, held, "the definition is in memory")
+	require.Equal(t, "research", rec.Name)
 
 	require.NoError(t, store.AttachVirtualMCPToVirtualKey(ctx, def.ID, "vk-1"))
 	require.NoError(t, server.ReloadVirtualMCPAssignment(ctx, "vk-1", def.ID, true))
@@ -547,18 +557,26 @@ func TestAgentGatewayRoutesRegisteredAfterStartupInitialization(t *testing.T) {
 	SetLogger(agentGatewayRouteLogger{})
 	t.Cleanup(func() { SetLogger(nil) })
 	requireNoError(s.InitializeAgentGateway(context.Background(), nil))
-	firstHandler := s.AgentGatewayHandler
-	if firstHandler == nil {
-		t.Fatal("expected Agent Gateway handler to be initialized")
+	firstManager := s.agentGatewayManager
+	if firstManager == nil {
+		t.Fatal("expected Agent Gateway manager to be initialized")
 	}
 	defer s.CloseAgentGateway()
+	// The handler is built with the manager, so a change applied before the routes are registered
+	// reaches the agents through it; the routes wait for RegisterAgentGatewayRoutes.
+	firstHandler := s.AgentGatewayHandler
+	if firstHandler == nil {
+		t.Fatal("expected Agent Gateway handler to be built with its manager")
+	}
+	if status := routeStatus(s.Router, fasthttp.MethodGet, "/api/agents"); status != fasthttp.StatusTeapot {
+		t.Fatalf("/api/agents returned %d before its routes were registered, want the router's not-found", status)
+	}
 	requireNoError(s.InitializeAgentGateway(context.Background(), nil))
-	if s.AgentGatewayHandler != firstHandler {
-		t.Fatal("expected Agent Gateway handler to be constructed only once")
+	if s.agentGatewayManager != firstManager || s.AgentGatewayHandler != firstHandler {
+		t.Fatal("expected Agent Gateway manager and handler to be constructed only once")
 	}
 
-	s.AgentGatewayHandler.RegisterManagementRoutes(s.Router)
-	s.AgentGatewayHandler.RegisterProtocolRoutes(s.Router)
+	requireNoError(s.RegisterAgentGatewayRoutes(nil, nil))
 	s.Router.NotFound = func(ctx *fasthttp.RequestCtx) { ctx.SetStatusCode(fasthttp.StatusTeapot) }
 
 	for _, route := range []struct {
@@ -1288,17 +1306,6 @@ func TestOnKeyUpdated_DisabledKeySkipsFetchButInvalidatesCache(t *testing.T) {
 	}
 }
 
-// reloadProviderConfigStore is the minimum ConfigStore ReloadProvider needs:
-// it only ever calls GetProvider before touching the model catalog.
-type reloadProviderConfigStore struct {
-	configstore.ConfigStore
-	provider *configstoreTables.TableProvider
-}
-
-func (s *reloadProviderConfigStore) GetProvider(context.Context, schemas.ModelProvider) (*configstoreTables.TableProvider, error) {
-	return s.provider, nil
-}
-
 // newReloadProviderServer builds a BifrostHTTPServer wired for ReloadProvider
 // with model discovery guaranteed to write nothing.
 //
@@ -1317,19 +1324,14 @@ func (s *reloadProviderConfigStore) GetProvider(context.Context, schemas.ModelPr
 // server never has.
 func newReloadProviderServer(t testing.TB, catalog *modelcatalog.ModelCatalog, provider schemas.ModelProvider, keys []schemas.Key, keyless bool) *BifrostHTTPServer {
 	customProviderConfig := &schemas.CustomProviderConfig{
-		IsKeyLess:       keyless,
-		AllowedRequests: &schemas.AllowedRequests{ListModels: false},
+		BaseProviderType: schemas.OpenAI,
+		IsKeyLess:        keyless,
+		AllowedRequests:  &schemas.AllowedRequests{ListModels: false},
 	}
 	return &BifrostHTTPServer{
 		Ctx:    schemas.NewBifrostContext(context.Background(), schemas.NoDeadline),
 		Client: &bifrost.Bifrost{},
-		Config: libtest.FileOnly(t, &lib.Config{
-			ConfigStore: &reloadProviderConfigStore{provider: &configstoreTables.TableProvider{
-				Name:                 string(provider),
-				CustomProviderConfig: customProviderConfig,
-			}},
-			ModelCatalog: catalog,
-		}, map[schemas.ModelProvider]configstore.ProviderConfig{
+		Config: libtest.WithProviders(t, &lib.Config{ModelCatalog: catalog}, map[schemas.ModelProvider]configstore.ProviderConfig{
 			provider: {
 				CustomProviderConfig: customProviderConfig,
 			},
@@ -1428,8 +1430,12 @@ func newProviderRegistrationFixture(t *testing.T) *providerRegistrationFixture {
 	cfg.BasePlugins.Store(&[]schemas.BasePlugin{gov, routingPlugin})
 	s := &BifrostHTTPServer{Config: cfg, Client: client, Ctx: schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)}
 	r := router.New()
-	handlers.NewProviderHandler(s, cfg, client).RegisterRoutes(r)
-	handlers.NewInferenceHandler(s, client, cfg).RegisterRoutes(r)
+	providerHandler, err := handlers.NewProviderHandler(s, cfg, client)
+	require.NoError(t, err)
+	providerHandler.RegisterRoutes(r)
+	inferenceHandler, err := handlers.NewInferenceHandler(s, client, cfg)
+	require.NoError(t, err)
+	inferenceHandler.RegisterRoutes(r)
 	integrations.NewOpenAIRouter(client, cfg, s, noopTestLogger{}).RegisterRoutes(r)
 	createBody := fmt.Sprintf(`{"provider":%q,"network_config":{"base_url":%q,"allow_private_network":true,"max_retries":0},"concurrency_and_buffer_size":{"concurrency":1,"buffer_size":2},"custom_provider_config":{"base_provider_type":"openai","is_key_less":true,"allowed_requests":{"chat_completion":true,"chat_completion_stream":true,"responses":true,"responses_stream":true}}}`, target, upstream.URL)
 	return &providerRegistrationFixture{router: r, server: s, provider: target, createBody: createBody, targetCalls: &targetCalls, otherCalls: &otherCalls}
@@ -1528,7 +1534,7 @@ type reloadWithRequest struct {
 	body           string
 }
 
-func (r *reloadWithRequest) ReloadProvider(ctx context.Context, provider schemas.ModelProvider, isNew bool) (*configstoreTables.TableProvider, error) {
+func (r *reloadWithRequest) ReloadProvider(ctx context.Context, provider schemas.ModelProvider, isNew bool, opts ...livestore.RefreshOption) (*configstoreTables.TableProvider, error) {
 	table, err := r.BifrostHTTPServer.ReloadProvider(ctx, provider, isNew)
 	if err != nil || r.calls.Add(1) > 1 {
 		return table, err
@@ -1547,8 +1553,12 @@ func startReloadWithRequest(t *testing.T, fixture *providerRegistrationFixture, 
 	t.Helper()
 	manager := &reloadWithRequest{BifrostHTTPServer: fixture.server, t: t, model: string(fixture.provider) + "/registration-model", fail: fail}
 	r := router.New()
-	handlers.NewProviderHandler(manager, fixture.server.Config, fixture.server.Client).RegisterRoutes(r)
-	handlers.NewInferenceHandler(fixture.server, fixture.server.Client, fixture.server.Config).RegisterRoutes(r)
+	providerHandler, err := handlers.NewProviderHandler(manager, fixture.server.Config, fixture.server.Client)
+	require.NoError(t, err)
+	providerHandler.RegisterRoutes(r)
+	inferenceHandler, err := handlers.NewInferenceHandler(fixture.server, fixture.server.Client, fixture.server.Config)
+	require.NoError(t, err)
+	inferenceHandler.RegisterRoutes(r)
 	fixture.router = r
 	baseURL, httpClient := fixture.startGateway(t)
 	manager.baseURL, manager.client = baseURL, httpClient
@@ -2478,7 +2488,7 @@ func TestIssue8212RetentionChange(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				cfg := &lib.Config{ConfigStore: cs, LogsStore: ls, ClientConfig: initial}
+				cfg := &lib.Config{ConfigStore: cs, LogsStore: ls, ClientConfig: initial, LiveStore: liveStoreForTest(t)}
 				s := &BifrostHTTPServer{Config: cfg}
 				manager, ok := ls.(logstore.LogRetentionManager)
 				if !ok {
@@ -2521,7 +2531,9 @@ func TestIssue8212RetentionChange(t *testing.T) {
 
 				// Exercise the production route and the actual server reload callback.
 				r := router.New()
-				handlers.NewConfigHandler(s, cfg).RegisterRoutes(r)
+				configHandler, err := handlers.NewConfigHandler(s, s, cfg)
+				require.NoError(t, err)
+				configHandler.RegisterRoutes(r)
 				var req fasthttp.Request
 				req.Header.SetMethod("PUT")
 				req.Header.SetContentType("application/json")
@@ -3985,65 +3997,4 @@ func TestRemoveProviderStoreErrors(t *testing.T) {
 			require.False(t, lib.IsSavedNotApplied(err))
 		})
 	}
-}
-
-// usageWriteConfigStore serves one persisted model config and records every
-// unguarded usage write a reload makes.
-type usageWriteConfigStore struct {
-	configstore.ConfigStore
-	mc          *configstoreTables.TableModelConfig
-	usageWrites atomic.Int32
-}
-
-// GetModelConfigByID returns a copy of the persisted model config.
-func (s *usageWriteConfigStore) GetModelConfigByID(context.Context, string) (*configstoreTables.TableModelConfig, error) {
-	mc := *s.mc
-	mc.Budgets = slices.Clone(s.mc.Budgets)
-	rateLimit := *s.mc.RateLimit
-	mc.RateLimit = &rateLimit
-	return &mc, nil
-}
-
-// UpdateBudgetUsage records an unguarded budget usage write.
-func (s *usageWriteConfigStore) UpdateBudgetUsage(context.Context, string, float64, ...*gorm.DB) error {
-	s.usageWrites.Add(1)
-	return nil
-}
-
-// UpdateRateLimitUsage records an unguarded rate-limit usage write.
-func (s *usageWriteConfigStore) UpdateRateLimitUsage(context.Context, string, int64, int64, ...*gorm.DB) error {
-	s.usageWrites.Add(1)
-	return nil
-}
-
-// TestReloadModelConfigLeavesUsagePersistenceToAccounting checks that a model
-// config reload never writes in-memory usage to the database. Those writes had
-// no last_reset guard, so a reload racing a reset could put the old window's
-// usage into the new window's row.
-func TestReloadModelConfigLeavesUsagePersistenceToAccounting(t *testing.T) {
-	ctx := context.Background()
-	store, err := governance.NewLocalGovernanceStore(ctx, governance.NewMockLogger(), nil, livestoretest.New(t), nil)
-	require.NoError(t, err)
-	hour := "1h"
-	persisted := &configstoreTables.TableModelConfig{
-		ID:        "mc-id",
-		ModelName: "gpt-4o",
-		Budgets:   []configstoreTables.TableBudget{{ID: "budget", MaxLimit: 100, ResetDuration: "1M", LastReset: time.Now()}},
-		RateLimit: &configstoreTables.TableRateLimit{ID: "rate", TokenResetDuration: &hour, RequestResetDuration: &hour, TokenLastReset: time.Now(), RequestLastReset: time.Now()},
-	}
-	store.UpdateModelConfigInMemory(ctx, persisted)
-	require.NoError(t, store.BumpBudgetUsageBy(ctx, "budget", 5))
-	require.NoError(t, store.BumpRateLimitUsageBy(ctx, "rate", 7, 1))
-
-	db := &usageWriteConfigStore{mc: persisted}
-	config := &lib.Config{ConfigStore: db, ClientConfig: &configstore.ClientConfig{}}
-	plugins := []schemas.BasePlugin{&reloadVirtualKeyPlugin{store: store}}
-	config.BasePlugins.Store(&plugins)
-	server := &BifrostHTTPServer{Ctx: schemas.NewBifrostContext(ctx, schemas.NoDeadline), Config: config}
-
-	updated, err := server.ReloadModelConfig(ctx, persisted.ID)
-	require.NoError(t, err)
-	require.Equal(t, 5.0, updated.Budgets[0].CurrentUsage, "the reload keeps live usage in memory")
-	require.Equal(t, int64(7), updated.RateLimit.TokenCurrentUsage)
-	require.Zero(t, db.usageWrites.Load(), "the reload must not write usage to the database")
 }

@@ -14,41 +14,42 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/valyala/fasthttp"
 )
 
-// PromptCacheReloader keeps memory in step with prompt repository writes.
-type PromptCacheReloader interface {
+// PromptManager keeps memory in step with prompt repository writes.
+type PromptManager interface {
 	// RefreshPrompts brings the named prompts, with their versions, into memory after a write, or
 	// drops them when removed is set, and tells listeners the repository changed. With no IDs it
 	// refreshes nothing: a session write changes nothing memory holds.
-	RefreshPrompts(ctx context.Context, promptIDs []string, removed bool) error
+	RefreshPrompts(ctx context.Context, promptIDs []string, removed bool, opts ...livestore.RefreshOption) error
 }
 
 // PromptsHandler handles prompt repository endpoints
 type PromptsHandler struct {
-	store    configstore.ConfigStore
-	reloader PromptCacheReloader // optional; nil when the prompts plugin is not loaded
+	store   configstore.ConfigStore
+	manager PromptManager // refreshes the in-memory prompts after a write
 }
 
 // NewPromptsHandler creates a new PromptsHandler. store is nil when the config store is
-// disabled; the routes then answer 503 from RequireConfigStoreMiddleware.
-// reloader may be nil; when set, the in-memory prompt cache is refreshed after mutations.
-func NewPromptsHandler(store configstore.ConfigStore, reloader PromptCacheReloader) *PromptsHandler {
-	return &PromptsHandler{store: store, reloader: reloader}
+// disabled; the routes then answer 503 from RequireConfigStoreMiddleware. manager is required: it
+// refreshes the in-memory prompt cache after mutations.
+func NewPromptsHandler(store configstore.ConfigStore, manager PromptManager) (*PromptsHandler, error) {
+	if manager == nil {
+		return nil, MissingDependency("prompts", "manager")
+	}
+	return &PromptsHandler{store: store, manager: manager}, nil
 }
 
 // refreshPrompts brings the prompts a write changed into memory, or drops them when removed is set.
 // A failure is logged and answered 500, naming what was written, and false is returned so the
 // caller stops there: the write stands, but memory still holds the previous prompts.
 func (h *PromptsHandler) refreshPrompts(ctx *fasthttp.RequestCtx, subject, action string, promptIDs []string, removed bool) bool {
-	if h.reloader == nil {
-		return true
-	}
-	if err := h.reloader.RefreshPrompts(ctx, promptIDs, removed); err != nil {
+	if err := h.manager.RefreshPrompts(ctx, promptIDs, removed); err != nil {
 		logger.Error("failed to reload %s after it was %s: %v", strings.ToLower(subject), action, err)
-		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("%s %s in database but failed to reload in-memory state", subject, action))
+		SendReloadFailure(ctx, subject+" "+action)
 		return false
 	}
 	return true
@@ -322,16 +323,14 @@ func (h *PromptsHandler) deleteFolder(ctx *fasthttp.RequestCtx) {
 	existing, _ := h.store.GetFolderByID(ctx, id)
 	// The delete takes the folder's prompts with it, so they are listed first to be dropped after.
 	var promptIDs []string
-	if h.reloader != nil {
-		prompts, err := h.store.GetPrompts(ctx, &id)
-		if err != nil {
-			logger.Error("failed to list the prompts of folder %s: %v", id, err)
-			SendError(ctx, fasthttp.StatusInternalServerError, "failed to list the folder's prompts")
-			return
-		}
-		for i := range prompts {
-			promptIDs = append(promptIDs, prompts[i].ID)
-		}
+	prompts, err := h.store.GetPrompts(ctx, &id)
+	if err != nil {
+		logger.Error("failed to list the prompts of folder %s: %v", id, err)
+		SendError(ctx, fasthttp.StatusInternalServerError, "failed to list the folder's prompts")
+		return
+	}
+	for i := range prompts {
+		promptIDs = append(promptIDs, prompts[i].ID)
 	}
 	if err := h.store.DeleteFolder(ctx, id); err != nil {
 		if errors.Is(err, configstore.ErrNotFound) {
