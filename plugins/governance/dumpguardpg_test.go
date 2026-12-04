@@ -36,7 +36,7 @@ func openDumpGuardPostgres(t *testing.T) *gorm.DB {
 		SSLMode:  schemas.NewSecretVar("disable"),
 	}
 	schema := fmt.Sprintf("dumpguard_%d", time.Now().UnixNano())
-	admin, err := postgresconn.Open(postgresconn.BuildDSN(cfg)+" connect_timeout=2", cfg, gormlogger.Discard)
+	admin, err := postgresconn.Open(t.Context(), postgresconn.BuildDSN(cfg)+" connect_timeout=2", cfg, gormlogger.Discard)
 	if err == nil {
 		err = admin.Exec("SELECT 1").Error
 	}
@@ -48,7 +48,7 @@ func openDumpGuardPostgres(t *testing.T) *gorm.DB {
 		_ = admin.Exec("DROP SCHEMA " + schema + " CASCADE").Error
 		postgresconn.Close(admin, nil)
 	})
-	db, err := postgresconn.Open(postgresconn.BuildDSN(cfg)+" search_path="+schema, cfg, gormlogger.Discard)
+	db, err := postgresconn.Open(t.Context(), postgresconn.BuildDSN(cfg)+" search_path="+schema, cfg, gormlogger.Discard)
 	require.NoError(t, err)
 	t.Cleanup(func() { postgresconn.Close(db, nil) })
 	require.NoError(t, db.AutoMigrate(&configstoreTables.TableRateLimit{}, &configstoreTables.TableBudget{}))

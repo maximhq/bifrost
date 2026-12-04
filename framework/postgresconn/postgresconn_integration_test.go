@@ -62,7 +62,7 @@ func TestPasswordCommandOpensRealPostgresConnections(t *testing.T) {
 		cfg, counterPath := newPasswordCommandTestConfig(t, "")
 
 		require.NoError(t, Validate(cfg, true))
-		db, err := Open(BuildDSN(cfg), cfg, gormlogger.Default)
+		db, err := Open(t.Context(), BuildDSN(cfg), cfg, gormlogger.Default)
 		require.NoError(t, err)
 		sqlDB, err := db.DB()
 		require.NoError(t, err)
@@ -87,7 +87,7 @@ func TestPasswordCommandOpensRealPostgresConnections(t *testing.T) {
 		cfg, counterPath := newPasswordCommandTestConfig(t, "50ms")
 
 		require.NoError(t, Validate(cfg, true))
-		db, err := Open(BuildDSN(cfg), cfg, gormlogger.Default)
+		db, err := Open(t.Context(), BuildDSN(cfg), cfg, gormlogger.Default)
 		require.NoError(t, err)
 		sqlDB, err := db.DB()
 		require.NoError(t, err)
