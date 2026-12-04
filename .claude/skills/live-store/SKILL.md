@@ -51,7 +51,7 @@ Copy the Prompts and PromptVersions registration in `registerCollections`: it sh
 ## 4. Write paths
 
 ### Who does what
-- **The handler** does the database work: the write, the transaction (holders included, for a delete) and any row read. Then it makes one call to its manager (`h.manager`, a `<Domain>Manager`) with the IDs it wrote or deleted.
+- **The handler** does the database work: the write, its transaction and any row read. Then it makes one call to its manager (`h.manager`, a `<Domain>Manager`) with the IDs it wrote or deleted.
 - **The manager** (the server's implementation of that interface) makes memory follow: the live-store refresh or removal, the runtime start or stop, node state.
 - A handler may read the live store; it never calls `LiveStore.Refresh` or `RefreshKind` itself. A manager never writes the config store.
 - Every manager method, callback and hook a write triggers returns its error. A request answers it (`handlers.SendReloadFailure` after a create or update); a background caller logs it.
@@ -59,12 +59,12 @@ Copy the Prompts and PromptVersions registration in `registerCollections`: it sh
 - The exceptions and the lint are in AGENTS.md ("Handlers do the database work, managers make memory follow"): `cd tests/managersplit && GOWORK=off go test -count=1 ./...`.
 
 ### Delete
-1. Read the holders (records that refer to the entity) **inside the delete's transaction**, and refuse the delete if that read fails.
-2. After the commit, remove the record with a `Remove` ref (`livestore.Ref{Kind, ID, Remove: true}`), which reads nothing for the record itself; its `Cascade` children go in the same publish. Its `SetNull` children are re-read after the removal publishes, so the `Refresh` can still return that read's error, with the removal already published.
-3. Evict the caches bound to it.
-4. Re-read the holders with `lib.AdminRetry()`; if that still fails, answer 500: "<thing> deleted in database but failed to reload in-memory state".
+1. Delete the row. A missing row is `configstore.ErrNotFound`: the route answers 404 and changes nothing (no manager call, no audit event, memory left as it is).
+2. Record the audit event, then make one manager call with the deleted ID. The manager removes the record with a `Remove` ref (`livestore.Ref{Kind, ID, Remove: true}`), which reads nothing for the record itself. The live store follows the record's links in the same refresh: its `Cascade` children and the records naming it through a `Cascade` reference go in the same publish, and the records naming it through a `SetNull` link are re-read (`lib.AdminRetry()`; a peer passes `lib.DBLookupRetry()`) after the removal publishes, so the `Refresh` can still return that read's error, with the removal already published. Deleting a prompt version updates its prompt, whose latest version can change, so it follows the create or update steps.
+3. Evict the caches bound to it, deferred so they go on every exit, a failed re-read included.
+4. If the re-read fails, answer `handlers.SendReloadFailure(ctx, "<Thing> deleted")`. The delete stays.
 
-The read-free removal is `Config.RemoveProviderKey` (`lib/config.go`); the retried holder re-read is `refreshRows` (`server/server.go`), reached through `reloadGrantingVirtualKeys` (`handlers/utils.go`). Record the audit event right after the commit, before the holder re-read that can still answer 500.
+Nothing lists what a delete affects: a record that names another kind's record declares a link (section 2, item 5), and the removal finds the records naming it in memory. A route never re-reads them through a second call (`reloadGrantingVirtualKeys` is for creates and updates). The read-free removal is `removeRecord` (`server/server.go`) and `Config.RemoveProviderKey` (`lib/config.go`), which rebuilds the provider either way. A route test goes in `TestDeleteRoutesFollowTheDeleteRule` (`handlers/deletecontract_test.go`): a delete (record gone, no record in memory still naming it), a re-read failing after the commit (500, record gone, row deleted, event recorded) and a row already gone (404, no manager call, memory unchanged).
 
 ### Create or update
 Write, then re-read the written rows with `lib.AdminRetry()` (bounded by the request deadline, or a fixed budget when there is none). On failure memory keeps the previous record and the handler answers 500 ("saved but not reloaded").
@@ -188,8 +188,8 @@ Memory: the shared value once, one pointer per record, and one pool entry per di
 ## 8. Tests every change needs
 
 - **Failed re-read** on each write path that re-reads, showing its outcome (retry then success; exhausted retry keeps the previous record and answers 500). Inject with `failingReads` (a gorm `Before("gorm:query")` callback) or `writeThenFailReads` (fails reads right after the write commits), both in `lib/livestore_test.go`: `TestProviderKeyWritesRetryAFailedReread`.
-- **Delete without a read:** `TestRemoveProviderKeyDropsTheKeyWithoutReadingTheDatabase`.
-- **Holder read fails, nothing is deleted**, and **holder re-read fails, 500:** `TestDeleteVirtualMCPRefusesWhenAssignedKeysCannotBeListed`, `TestDeleteVirtualMCPAnswers500WhenAssignedKeysCannotReload`.
+- **Delete without a read:** `TestRemoveProviderKeyDropsTheKeyWithoutReadingTheDatabase`; the removal stands when the re-read of a record naming it fails: `TestDeleteRemovalsStandWhenTheRereadOfARecordNamingThemFails` (`server/refreshretry_test.go`).
+- **Delete route:** three rows in `TestDeleteRoutesFollowTheDeleteRule` (`handlers/deletecontract_test.go`): a delete, a re-read failing after the commit, and a row already gone.
 - **Another process's change:** `TestDBLookupRetryRereadsAFailedRead`.
 - **Boot:** extend `TestConfigJSONContentPerMode` for a new config.json kind.
 - **Raw-map lint:** `cd tests/rawmaps && GOWORK=off go test -count=1 ./...` (without `-count=1` Go reports a cached pass). When a map genuinely cannot move, add it to `tests/rawmaps/allowlist.txt` with its group and reason.
