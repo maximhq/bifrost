@@ -8347,12 +8347,17 @@ func applyRawCaptureSignals(ctx *schemas.BifrostContext, config *schemas.Provide
 	ctx.SetValue(schemas.BifrostContextKeyShouldStoreRawInLogs, effectiveStore)
 }
 
-// applyProviderAttemptSignals configures payload capture and proxy settings after the provider
-// and model are resolved. Native OpenRouter Messages replies contain fields that are only
-// available on the wire. A Bifrost-managed tool turn still needs the converted response.
+// applyProviderAttemptSignals configures payload capture, the OpenRouter Messages reply
+// and proxy settings after the provider and model are resolved. OpenRouter's native
+// Messages reply carries fields that exist only on the wire (the serving provider and the
+// applied context edits), so the client receives its raw body. An attempt with injected
+// tools assembles its reply across turns and is converted instead. The marker is written
+// on every attempt so a fallback never inherits it.
 func applyProviderAttemptSignals(req *ChannelMessage, config *schemas.ProviderConfig, base schemas.ModelProvider, injectedTools bool) {
 	applyRawCaptureSignals(req.Context, config)
-	if !injectedTools && base == schemas.OpenRouter && openrouter.UsesNativeMessages(req.Context, req.ResponsesRequest) {
+	nativeReply := !injectedTools && base == schemas.OpenRouter && openrouter.UsesNativeMessages(req.Context, req.ResponsesRequest)
+	req.Context.SetValue(schemas.BifrostContextKeyOpenRouterMessagesReply, nativeReply)
+	if nativeReply {
 		req.Context.SetValue(schemas.BifrostContextKeyCaptureRawResponse, true)
 		req.Context.SetValue(schemas.BifrostContextKeyDropRawResponseFromClient, false)
 	}

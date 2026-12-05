@@ -76,6 +76,7 @@ func TestOpenRouter(t *testing.T) {
 		llmtests.RunAllComprehensiveTests(t, client, ctx, testConfig)
 	})
 }
+
 func TestOpenRouterAnthropicMessagesContextManagement(t *testing.T) {
 	for _, integration := range []string{"anthropic", "openai"} {
 		t.Run(integration, func(t *testing.T) {
@@ -131,6 +132,33 @@ func TestOpenRouterAnthropicMessagesContextManagement(t *testing.T) {
 			}
 			if integration == "anthropic" && (resp.Usage == nil || resp.Usage.Cost == nil || resp.Usage.Cost.TotalCost != .000172) {
 				t.Fatalf("response lost upstream cost: %+v", resp.Usage)
+			}
+		})
+	}
+}
+
+// BenchmarkOpenRouterUsesNativeMessages measures the route check every OpenRouter Responses
+// attempt now runs: once in core's attempt setup and once in the provider.
+func BenchmarkOpenRouterUsesNativeMessages(b *testing.B) {
+	request := &schemas.BifrostResponsesRequest{Model: "anthropic/claude-opus-5-5", Params: &schemas.ResponsesParameters{}}
+	native := &schemas.BifrostResponsesRequest{Model: "anthropic/claude-opus-5-5", Params: &schemas.ResponsesParameters{
+		ExtraParams: map[string]interface{}{"context_management": map[string]interface{}{}},
+	}}
+	for _, tc := range []struct {
+		name        string
+		integration string
+		request     *schemas.BifrostResponsesRequest
+	}{
+		{"openai integration", "openai", request},
+		{"anthropic integration without Messages parameters", "anthropic", request},
+		{"anthropic integration with context edits", "anthropic", native},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			ctx.SetValue(schemas.BifrostContextKeyIntegrationType, tc.integration)
+			b.ReportAllocs()
+			for b.Loop() {
+				openrouter.UsesNativeMessages(ctx, tc.request)
 			}
 		})
 	}
