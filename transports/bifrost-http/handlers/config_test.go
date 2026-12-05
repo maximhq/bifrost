@@ -72,7 +72,7 @@ func TestUpdateConfig_InferenceAuthBlocksUpstream(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := newRealOAuth2Store(t)
 	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
-	h := &ConfigHandler{store: cfg, configManager: setupConfigManager{store: store, validToken: true}}
+	h := &ConfigHandler{store: cfg, manager: setupConfigManager{store: store, validToken: true}, pluginManager: noopPluginManager{}}
 	setup := putConfigCtx(`{"client_config":{"log_retention_days":7},"auth_config":{"is_enabled":true,"admin_username":"admin","admin_password":"StrongPassword1!"}}`)
 	h.updateConfig(setup)
 	require.Equal(t, 200, setup.Response.StatusCode(), string(setup.Response.Body()))
@@ -168,7 +168,7 @@ func TestUpdateConfig_InferenceAuthStoreFailures(t *testing.T) {
 			store := newRealOAuth2Store(t)
 			cfg := newTestOAuth2Config(t, inferenceSetupFailureStore{store, failure}, configtables.MCPServerAuthModeHeaders, false)
 			require.NoError(t, store.UpdateClientConfig(bgCtx(), cfg.ClientConfig))
-			h := &ConfigHandler{store: cfg, configManager: setupConfigManager{store: store, validToken: true}}
+			h := &ConfigHandler{store: cfg, manager: setupConfigManager{store: store, validToken: true}, pluginManager: noopPluginManager{}}
 			ctx := putConfigCtx(`{"client_config":{"log_retention_days":7},"auth_config":{"is_enabled":true,"admin_username":"admin","admin_password":"StrongPassword1!"}}`)
 			h.updateConfig(ctx)
 			require.Equal(t, 500, ctx.Response.StatusCode())
@@ -214,7 +214,7 @@ func TestUpdateConfig_InferenceAuthSetup(t *testing.T) {
 					AdminUserName: schemas.NewSecretVar("admin"), AdminPassword: schemas.NewSecretVar("stored"), IsEnabled: true,
 				}))
 			}
-			h := &ConfigHandler{store: cfg, configManager: setupConfigManager{store: store, validToken: tt.validToken}}
+			h := &ConfigHandler{store: cfg, manager: setupConfigManager{store: store, validToken: tt.validToken}, pluginManager: noopPluginManager{}}
 			ctx := putConfigCtx(fmt.Sprintf(`{"client_config":{"log_retention_days":7%s},"auth_config":{"is_enabled":true,"admin_username":"admin","admin_password":%q}}`, tt.field, tt.password))
 			h.updateConfig(ctx)
 			require.Equal(t, tt.status, ctx.Response.StatusCode(), string(ctx.Response.Body()))
@@ -265,7 +265,7 @@ func TestUpdateConfig_FirstAdminAcceptsSetupTokenHeader(t *testing.T) {
 			store := newRealOAuth2Store(t)
 			cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
 			require.NoError(t, store.UpdateClientConfig(bgCtx(), cfg.ClientConfig))
-			h := &ConfigHandler{store: cfg, configManager: setupConfigManager{store: store, validToken: false}}
+			h := &ConfigHandler{store: cfg, manager: setupConfigManager{store: store, validToken: false}, pluginManager: noopPluginManager{}}
 			ctx := putConfigCtx(`{"client_config":{"log_retention_days":7},"auth_config":{"is_enabled":true,"admin_username":"admin","admin_password":"StrongPassword1!"}}`)
 			if tt.setupAuthed {
 				ctx.SetUserValue(schemas.BifrostContextKeySetupTokenAuthenticated, true)
@@ -421,7 +421,7 @@ func TestUpdateConfig_SetupTokenFirstAdminCanLogIn(t *testing.T) {
 	store := newRealOAuth2Store(t)
 	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
 	require.NoError(t, store.UpdateClientConfig(bgCtx(), cfg.ClientConfig))
-	h := &ConfigHandler{store: cfg, configManager: setupConfigManager{store: store, validToken: false}}
+	h := &ConfigHandler{store: cfg, manager: setupConfigManager{store: store, validToken: false}, pluginManager: noopPluginManager{}}
 	ctx := putConfigCtx(`{"client_config":{"log_retention_days":7},"auth_config":{"is_enabled":true,"admin_username":{"value":"admin","ref":""},"admin_password":{"value":"StrongPassword1!","ref":""}}}`)
 	ctx.SetUserValue(schemas.BifrostContextKeySetupTokenAuthenticated, true)
 	h.updateConfig(ctx)
@@ -489,7 +489,7 @@ func TestUpdateConfig_A2AExternalClientURLPresence(t *testing.T) {
 	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
 	cfg.ClientConfig.A2AExternalClientURL = schemas.NewSecretVar("https://bifrost.example.com")
 	require.NoError(t, store.UpdateClientConfig(bgCtx(), cfg.ClientConfig))
-	h := &ConfigHandler{store: cfg, configManager: stubConfigManager{}}
+	h := &ConfigHandler{store: cfg, manager: stubConfigManager{}, pluginManager: noopPluginManager{}}
 
 	omitted := putConfigCtx(`{"client_config":{"log_retention_days":8}}`)
 	h.updateConfig(omitted)
@@ -519,7 +519,7 @@ func TestUpdateConfig_EnforceVKObjectOwnershipPresence(t *testing.T) {
 	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
 	cfg.ClientConfig.EnforceVKObjectOwnership = false
 	require.NoError(t, store.UpdateClientConfig(bgCtx(), cfg.ClientConfig))
-	h := &ConfigHandler{store: cfg, configManager: stubConfigManager{}}
+	h := &ConfigHandler{store: cfg, manager: stubConfigManager{}, pluginManager: noopPluginManager{}}
 	stored := func() bool {
 		t.Helper()
 		persisted, err := store.GetClientConfig(bgCtx())
@@ -568,7 +568,7 @@ func TestUpdateConfig_SkipAccessProfileUserVirtualKeyLifecyclePresence(t *testin
 	cfg.ClientConfig.SkipAccessProfileUserVirtualKeyCreation = true
 	cfg.ClientConfig.SkipAccessProfileUserVirtualKeyDeletion = true
 	require.NoError(t, store.UpdateClientConfig(bgCtx(), cfg.ClientConfig))
-	h := &ConfigHandler{store: cfg, configManager: stubConfigManager{}}
+	h := &ConfigHandler{store: cfg, manager: stubConfigManager{}, pluginManager: noopPluginManager{}}
 	stored := func() (creation, deletion bool) {
 		t.Helper()
 		persisted, err := store.GetClientConfig(bgCtx())
@@ -627,7 +627,7 @@ func TestUpdateConfig_MCPOpenAPIMaxSpecMB(t *testing.T) {
 	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
 	cfg.ClientConfig.MCPOpenAPIMaxSpecMB = 64
 	require.NoError(t, store.UpdateClientConfig(bgCtx(), cfg.ClientConfig))
-	h := &ConfigHandler{store: cfg, configManager: stubConfigManager{}}
+	h := &ConfigHandler{store: cfg, manager: stubConfigManager{}, pluginManager: noopPluginManager{}}
 	stored := func() int {
 		t.Helper()
 		persisted, err := store.GetClientConfig(bgCtx())
@@ -675,7 +675,7 @@ func TestUpdateConfig_BifrostURLAndBifrostMCPSettings(t *testing.T) {
 	store := newRealOAuth2Store(t)
 	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
 	require.NoError(t, store.UpdateClientConfig(bgCtx(), cfg.ClientConfig))
-	h := &ConfigHandler{store: cfg, configManager: stubConfigManager{}}
+	h := &ConfigHandler{store: cfg, manager: stubConfigManager{}, pluginManager: noopPluginManager{}}
 	stored := func() *configstore.ClientConfig {
 		t.Helper()
 		persisted, err := store.GetClientConfig(bgCtx())
@@ -726,7 +726,7 @@ func TestUpdateConfig_FrameworkOpenAPIURL(t *testing.T) {
 	store := newRealOAuth2Store(t)
 	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
 	require.NoError(t, store.UpdateClientConfig(bgCtx(), cfg.ClientConfig))
-	h := &ConfigHandler{store: cfg, configManager: stubConfigManager{}}
+	h := &ConfigHandler{store: cfg, manager: stubConfigManager{}, pluginManager: noopPluginManager{}}
 	stored := func() *string {
 		t.Helper()
 		fc, err := store.GetFrameworkConfig(bgCtx())
@@ -776,7 +776,7 @@ func TestUpdateConfig_ExtraFieldsPlacement(t *testing.T) {
 	store := newRealOAuth2Store(t)
 	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
 	require.NoError(t, store.UpdateClientConfig(bgCtx(), cfg.ClientConfig))
-	h := &ConfigHandler{store: cfg, configManager: stubConfigManager{}}
+	h := &ConfigHandler{store: cfg, manager: stubConfigManager{}, pluginManager: noopPluginManager{}}
 	stored := func() configtables.ExtraFieldsPlacement {
 		t.Helper()
 		persisted, err := store.GetClientConfig(bgCtx())
@@ -826,7 +826,7 @@ func TestUpdateConfig_ClientGatewayTelemetryPlainHeaders(t *testing.T) {
 	store := newRealOAuth2Store(t)
 	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
 	require.NoError(t, store.UpdateClientConfig(bgCtx(), cfg.ClientConfig))
-	h := &ConfigHandler{store: cfg, configManager: stubConfigManager{}}
+	h := &ConfigHandler{store: cfg, manager: stubConfigManager{}, pluginManager: noopPluginManager{}}
 	dest := func(endpoint, header string) string {
 		return `{"endpoint":"` + endpoint + `","headers":{"authorization":"` + header + `"}}`
 	}
@@ -904,7 +904,7 @@ func TestUpdateConfig_ClientGatewayTelemetryDestinations(t *testing.T) {
 	store := newRealOAuth2Store(t)
 	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
 	require.NoError(t, store.UpdateClientConfig(bgCtx(), cfg.ClientConfig))
-	h := &ConfigHandler{store: cfg, configManager: stubConfigManager{}}
+	h := &ConfigHandler{store: cfg, manager: stubConfigManager{}, pluginManager: noopPluginManager{}}
 	body := func(endpoint, header string, enabled bool) string {
 		return `{"client_config":{"log_retention_days":8,"oauth2_server_config":{"issuer_url":"https://bifrost.example.com","gateways":{"claude_code":{"enabled":true,"managed_settings":null,"telemetry":{"enabled":` +
 			strconv.FormatBool(enabled) + `,"destinations":[{"endpoint":"` + endpoint + `","headers":{"authorization":"` + header + `"}}]}}}}}}`
@@ -965,7 +965,7 @@ func TestUpdateConfig_ClientGatewayNeedsAdminWhileBypassed(t *testing.T) {
 	store := newRealOAuth2Store(t)
 	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
 	require.NoError(t, store.UpdateClientConfig(bgCtx(), cfg.ClientConfig))
-	h := &ConfigHandler{store: cfg, configManager: stubConfigManager{}}
+	h := &ConfigHandler{store: cfg, manager: stubConfigManager{}, pluginManager: noopPluginManager{}}
 	body := func(enabled bool, managed, drop string) string {
 		return `{"client_config":{"log_retention_days":8,"oauth2_server_config":{"issuer_url":"https://bifrost.example.com","gateways":{"claude_code":{"enabled":` +
 			strconv.FormatBool(enabled) + `,"managed_settings":` + managed + `,"telemetry":{"enabled":false,"drop_attributes":` + drop + `}}}}}}`
@@ -1003,7 +1003,7 @@ func TestUpdateConfig_EntityAccessProfileMode(t *testing.T) {
 	store := newRealOAuth2Store(t)
 	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
 	require.NoError(t, store.UpdateClientConfig(bgCtx(), cfg.ClientConfig))
-	h := &ConfigHandler{store: cfg, configManager: stubConfigManager{}}
+	h := &ConfigHandler{store: cfg, manager: stubConfigManager{}, pluginManager: noopPluginManager{}}
 	stored := func() configtables.EntityAccessProfileMode {
 		t.Helper()
 		persisted, err := store.GetClientConfig(bgCtx())
@@ -1053,7 +1053,7 @@ func TestUpdateConfig_MCPOAuthPrivateAllowlist(t *testing.T) {
 	store := newRealOAuth2Store(t)
 	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
 	require.NoError(t, store.UpdateClientConfig(bgCtx(), cfg.ClientConfig))
-	h := &ConfigHandler{store: cfg, configManager: stubConfigManager{}}
+	h := &ConfigHandler{store: cfg, manager: stubConfigManager{}, pluginManager: noopPluginManager{}}
 	persistedAllowlist := func() []string {
 		t.Helper()
 		persisted, err := store.GetClientConfig(bgCtx())
@@ -1130,7 +1130,7 @@ func TestUpdateConfig_MCPOAuthPrivateAllowlistRemovalSurvivesFailedReload(t *tes
 	require.NoError(t, store.UpdateClientConfig(bgCtx(), cfg.ClientConfig))
 	require.NoError(t, lib.ApplyMCPOAuthPrivateAllowlist(cfg.ClientConfig.MCPOAuthPrivateAllowlist))
 
-	h := &ConfigHandler{store: cfg, configManager: failingReloadConfigManager{}}
+	h := &ConfigHandler{store: cfg, manager: failingReloadConfigManager{}, pluginManager: noopPluginManager{}}
 	removal := putConfigCtx(`{"client_config":{"log_retention_days":8,"mcp_oauth_private_allowlist":[]}}`)
 	h.updateConfig(removal)
 	require.Equal(t, fasthttp.StatusInternalServerError, removal.Response.StatusCode(), string(removal.Response.Body()))
@@ -1141,7 +1141,7 @@ func TestUpdateConfig_MCPOAuthPrivateAllowlistRemovalSurvivesFailedReload(t *tes
 	server := newLoopbackOAuthMCPServer(t)
 	provider := newTestOAuthProvider(t, store, bifrost.NewDefaultLogger(schemas.LogLevelError))
 	mcpCfg := &lib.Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}, OAuthProvider: provider}
-	mh := &MCPHandler{store: mcpCfg, mcpManager: failingMCPManager{}, oauthHandler: NewOAuthHandler(provider, nil, mcpCfg, nil)}
+	mh := &MCPHandler{store: mcpCfg, manager: failingMCPManager{}, oauthHandler: newMCPOAuthHandler(t, provider, mcpCfg), governanceManager: pricingOverrideTestGovernanceManager{}}
 	var req fasthttp.Request
 	req.Header.SetMethod(fasthttp.MethodPost)
 	req.Header.SetContentType("application/json")
@@ -1168,7 +1168,7 @@ func TestUpdateConfig_EmptyDatasheetURLsResetToDefaults(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := newRealOAuth2Store(t)
 	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
-	h := &ConfigHandler{store: cfg, configManager: stubConfigManager{}}
+	h := &ConfigHandler{store: cfg, manager: stubConfigManager{}, pluginManager: noopPluginManager{}}
 
 	// A loopback datasheet server passes the accessibility check; file:// URLs
 	// are refused over the API (TestUpdateConfig_RejectsFileURLsOverAPI).
@@ -1208,7 +1208,7 @@ func TestUpdateConfig_MCPLibrarySyncInterval(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := newRealOAuth2Store(t)
 	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
-	h := &ConfigHandler{store: cfg, configManager: stubConfigManager{}}
+	h := &ConfigHandler{store: cfg, manager: stubConfigManager{}, pluginManager: noopPluginManager{}}
 	put := func(seconds int64) *fasthttp.RequestCtx {
 		ctx := putConfigCtx(fmt.Sprintf(`{"client_config":{"log_retention_days":7},"framework_config":{"mcp_library_sync_interval":%d}}`, seconds))
 		h.updateConfig(ctx)
@@ -1252,7 +1252,7 @@ func TestUpdateConfig_FrameworkConfigStoreFailureLeavesRuntimeUnchanged(t *testi
 	store := newRealOAuth2Store(t)
 	cfg := newTestOAuth2Config(t, failingFrameworkConfigStore{store}, configtables.MCPServerAuthModeHeaders, false)
 	before := cfg.FrameworkConfig
-	h := &ConfigHandler{store: cfg, configManager: stubConfigManager{}}
+	h := &ConfigHandler{store: cfg, manager: stubConfigManager{}, pluginManager: noopPluginManager{}}
 
 	ctx := putConfigCtx(`{"client_config":{"log_retention_days":7},"framework_config":{"pricing_url":"` + newDatasheetServer(t).URL + `"}}`)
 	h.updateConfig(ctx)
@@ -1309,7 +1309,7 @@ func TestUpdateProxyConfig_InterceptionGuardWhenAuthBypassed(t *testing.T) {
 			}
 			require.NoError(t, store.UpdateProxyConfig(context.Background(), seed))
 			cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
-			h := &ConfigHandler{store: cfg, configManager: stubConfigManager{}}
+			h := &ConfigHandler{store: cfg, manager: stubConfigManager{}, pluginManager: noopPluginManager{}}
 
 			ctx := newTestRequestCtx(tc.body)
 			ctx.Request.Header.SetMethod(fasthttp.MethodPut)
@@ -1487,7 +1487,7 @@ func TestUpdateConfig_RejectsOAuthModeWithoutIssuerURL(t *testing.T) {
 	// The shared fixture pins an issuer so the issuance tests clear this rule; this test is
 	// about the rule itself, so start from a headers-mode config with no issuer stored.
 	cfg.ClientConfig.OAuth2ServerConfig = nil
-	h := &ConfigHandler{store: cfg, configManager: stubConfigManager{}}
+	h := &ConfigHandler{store: cfg, manager: stubConfigManager{}, pluginManager: noopPluginManager{}}
 
 	for _, mode := range []string{"both", "oauth"} {
 		t.Run(mode, func(t *testing.T) {
@@ -1499,13 +1499,83 @@ func TestUpdateConfig_RejectsOAuthModeWithoutIssuerURL(t *testing.T) {
 	}
 }
 
+// TestUpdateConfig_RejectsInvalidBrowserBaseURL pins that PUT /api/config refuses a
+// browser_base_url that is not an absolute http(s) base URL, or a reference that
+// resolves to nothing, as config load does.
+func TestUpdateConfig_RejectsInvalidBrowserBaseURL(t *testing.T) {
+	SetLogger(&mockLogger{})
+	cfg := newTestOAuth2Config(t, newRealOAuth2Store(t), configtables.MCPServerAuthModeOAuth, false)
+	h := &ConfigHandler{store: cfg, manager: stubConfigManager{}, pluginManager: noopPluginManager{}}
+
+	for _, browser := range []string{"bifrost.corp.test", "env.BIFROST_TEST_BROWSER_URL"} {
+		t.Setenv("BIFROST_TEST_BROWSER_URL", "")
+		ctx := putConfigCtx(`{"client_config":{"log_retention_days":7,"mcp_server_auth_mode":"oauth","oauth2_server_config":{"issuer_url":"` + testIssuer + `","browser_base_url":"` + browser + `"}}}`)
+		h.updateConfig(ctx)
+		require.Equal(t, fasthttp.StatusBadRequest, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+		assert.Contains(t, string(ctx.Response.Body()), "browser_base_url", browser)
+	}
+}
+
+// TestUpdateConfig_BrowserBaseURLChangeNeedsAdminSession pins that, with dashboard
+// auth off, browser_base_url can't be changed, since it decides where every
+// browser is sent with the consent link; resending the stored value is allowed.
+func TestUpdateConfig_BrowserBaseURLChangeNeedsAdminSession(t *testing.T) {
+	SetLogger(&mockLogger{})
+	cfg := newTestOAuth2Config(t, newRealOAuth2Store(t), configtables.MCPServerAuthModeOAuth, false)
+	cfg.ClientConfig.OAuth2ServerConfig.BrowserBaseURL = schemas.NewSecretVar(testBrowserBase)
+	h := &ConfigHandler{store: cfg, manager: stubConfigManager{}, pluginManager: noopPluginManager{}}
+	put := func(browser string) *fasthttp.RequestCtx {
+		ctx := putConfigCtx(`{"client_config":{"log_retention_days":7,"mcp_server_auth_mode":"oauth","oauth2_server_config":{"issuer_url":"` + testIssuer + `","browser_base_url":"` + browser + `"}}}`)
+		ctx.SetUserValue(schemas.BifrostContextKeyAuthBypassed, true)
+		h.updateConfig(ctx)
+		return ctx
+	}
+
+	changed := put("https://attacker.example")
+	require.Equal(t, fasthttp.StatusForbidden, changed.Response.StatusCode(), string(changed.Response.Body()))
+	assert.Contains(t, string(changed.Response.Body()), "browser_base_url")
+	assert.Equal(t, testBrowserBase, cfg.ClientConfig.OAuth2ServerConfig.BrowserBaseURL.GetValue())
+
+	same := put(testBrowserBase)
+	assert.Equal(t, fasthttp.StatusOK, same.Response.StatusCode(), string(same.Response.Body()))
+}
+
+// TestUpdateConfig_AdditionalIssuers pins the save side: a hostname clash is
+// refused with 400, and with dashboard auth off the list cannot change, since
+// every MCP client trusts each issuer on it; resending it unchanged is allowed.
+func TestUpdateConfig_AdditionalIssuers(t *testing.T) {
+	SetLogger(&mockLogger{})
+	cfg := withTunnelIssuer(newTestOAuth2Config(t, newRealOAuth2Store(t), configtables.MCPServerAuthModeOAuth, false))
+	h := &ConfigHandler{store: cfg, manager: stubConfigManager{}, pluginManager: noopPluginManager{}}
+	put := func(issuers string, bypassed bool) *fasthttp.RequestCtx {
+		ctx := putConfigCtx(`{"client_config":{"log_retention_days":7,"mcp_server_auth_mode":"oauth","oauth2_server_config":{"issuer_url":"` + testIssuer + `","additional_issuer_urls":` + issuers + `}}}`)
+		if bypassed {
+			ctx.SetUserValue(schemas.BifrostContextKeyAuthBypassed, true)
+		}
+		h.updateConfig(ctx)
+		return ctx
+	}
+
+	clash := put(`["https://BIFROST.test/other"]`, false)
+	require.Equal(t, fasthttp.StatusBadRequest, clash.Response.StatusCode(), string(clash.Response.Body()))
+	assert.Contains(t, string(clash.Response.Body()), "repeats the hostname")
+
+	changed := put(`["https://attacker.example"]`, true)
+	require.Equal(t, fasthttp.StatusForbidden, changed.Response.StatusCode(), string(changed.Response.Body()))
+	assert.Contains(t, string(changed.Response.Body()), "additional_issuer_urls")
+	assert.Equal(t, testTunnelIssuer, cfg.ClientConfig.OAuth2ServerConfig.AdditionalIssuerURLs[0].GetValue())
+
+	same := put(`["`+testTunnelIssuer+`"]`, true)
+	assert.Equal(t, fasthttp.StatusOK, same.Response.StatusCode(), string(same.Response.Body()))
+}
+
 // TestUpdateConfig_RejectsFileURLsOverAPI pins the API-side rule for all three
 // catalog URLs: PUT /api/config answers 400 and persists nothing.
 func TestUpdateConfig_RejectsFileURLsOverAPI(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := newRealOAuth2Store(t)
 	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
-	h := &ConfigHandler{store: cfg, configManager: stubConfigManager{}}
+	h := &ConfigHandler{store: cfg, manager: stubConfigManager{}, pluginManager: noopPluginManager{}}
 
 	for _, field := range []string{"pricing_url", "model_parameters_url", "mcp_library_url"} {
 		t.Run(field, func(t *testing.T) {
@@ -1540,7 +1610,7 @@ func TestUpdateConfig_UnchangedFileURLsPassOverAPI(t *testing.T) {
 		MCPLibraryURL:      bifrost.Ptr(stored),
 	}))
 	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
-	h := &ConfigHandler{store: cfg, configManager: stubConfigManager{}}
+	h := &ConfigHandler{store: cfg, manager: stubConfigManager{}, pluginManager: noopPluginManager{}}
 
 	for _, field := range []string{"pricing_url", "model_parameters_url", "mcp_library_url"} {
 		t.Run(field, func(t *testing.T) {
@@ -1578,7 +1648,7 @@ func TestUpdateProxyConfig_RejectsLinkLocalURL(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			store := newRealOAuth2Store(t)
 			cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
-			h := &ConfigHandler{store: cfg, configManager: stubConfigManager{}}
+			h := &ConfigHandler{store: cfg, manager: stubConfigManager{}, pluginManager: noopPluginManager{}}
 
 			ctx := newTestRequestCtx(`{"enabled":true,"type":"http","url":"` + tc.url + `","timeout":0}`)
 			ctx.Request.Header.SetMethod(fasthttp.MethodPut)
@@ -1671,7 +1741,7 @@ func TestUpdateConfig_StoredCredentialsRequireProofWhenAuthBypassed(t *testing.T
 				IsEnabled:     false,
 			}))
 			cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
-			h := &ConfigHandler{store: cfg, configManager: authConfigTestManager{store: store, setupToken: setupToken}}
+			h := &ConfigHandler{store: cfg, manager: authConfigTestManager{store: store, setupToken: setupToken}, pluginManager: noopPluginManager{}}
 
 			ctx := putConfigCtx(tc.body)
 			if tc.bypassed {
@@ -1714,7 +1784,7 @@ func TestUpdateConfig_FirstAdminStillRequiresSetupToken(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			store := newRealOAuth2Store(t)
 			cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
-			h := &ConfigHandler{store: cfg, configManager: authConfigTestManager{store: store, setupToken: setupToken}}
+			h := &ConfigHandler{store: cfg, manager: authConfigTestManager{store: store, setupToken: setupToken}, pluginManager: noopPluginManager{}}
 
 			ctx := putConfigCtx(tc.body)
 			ctx.SetUserValue(schemas.BifrostContextKeyAuthBypassed, true)
@@ -1756,7 +1826,7 @@ func TestUpdateConfig_MCPCodeModeLimits(t *testing.T) {
 	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
 	cfg.MCPConfig = &schemas.MCPConfig{}
 	recorder := &recordingToolManagerConfig{}
-	h := &ConfigHandler{store: cfg, configManager: recorder}
+	h := &ConfigHandler{store: cfg, manager: recorder, pluginManager: noopPluginManager{}}
 
 	save := func(t *testing.T, limitsJSON string) *fasthttp.RequestCtx {
 		t.Helper()
@@ -1811,15 +1881,16 @@ func TestUpdateConfig_MCPCodeModeLimits(t *testing.T) {
 	assert.Equal(t, &schemas.MCPCodeModeLimits{}, recorder.limits, "the reset must be hot-reloaded")
 }
 
-// recordingCompatConfigManager records compat plugin reloads and removals.
-type recordingCompatConfigManager struct {
-	stubConfigManager
+// recordingCompatPluginManager records compat plugin reloads and removals. The embedded
+// PluginManager is nil, so any other plugin call panics.
+type recordingCompatPluginManager struct {
+	PluginManager
 	reloaded   []*compat.Config
 	removed    []string
 	failReload bool
 }
 
-func (m *recordingCompatConfigManager) ReloadPlugin(_ context.Context, name string, _ *string, cfg any, _ *schemas.PluginPlacement, _ *int) error {
+func (m *recordingCompatPluginManager) ReloadPlugin(_ context.Context, name string, _ *string, cfg any, _ *schemas.PluginPlacement, _ *int) error {
 	if name == compat.PluginName {
 		m.reloaded = append(m.reloaded, cfg.(*compat.Config))
 		if m.failReload {
@@ -1829,7 +1900,7 @@ func (m *recordingCompatConfigManager) ReloadPlugin(_ context.Context, name stri
 	return nil
 }
 
-func (m *recordingCompatConfigManager) RemovePlugin(_ context.Context, name string) error {
+func (m *recordingCompatPluginManager) RemovePlugin(_ context.Context, name string) error {
 	m.removed = append(m.removed, name)
 	return nil
 }
@@ -1842,8 +1913,8 @@ func TestUpdateConfig_CompatAllFlagsOffKeepsPluginLoaded(t *testing.T) {
 	store := newRealOAuth2Store(t)
 	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
 	cfg.ClientConfig.Compat = configstore.CompatConfig{ConvertTextToChat: true}
-	cm := &recordingCompatConfigManager{}
-	h := &ConfigHandler{store: cfg, configManager: cm}
+	cm := &recordingCompatPluginManager{}
+	h := &ConfigHandler{store: cfg, manager: stubConfigManager{}, pluginManager: cm}
 
 	ctx := putConfigCtx(`{"client_config":{"log_retention_days":7,"compat":{"convert_text_to_chat":false,"convert_chat_to_responses":false,"should_drop_params":false,"should_convert_params":false,"azure_deepseek":false,"force_reasoning_only_models_to_responses":false}}}`)
 	h.updateConfig(ctx)
@@ -1863,8 +1934,8 @@ func TestUpdateConfig_CompatReloadWaitsForPersistence(t *testing.T) {
 	store := newRealOAuth2Store(t)
 	cfg := newTestOAuth2Config(t, inferenceSetupFailureStore{store, "write"}, configtables.MCPServerAuthModeHeaders, false)
 	cfg.ClientConfig.Compat = configstore.CompatConfig{ConvertTextToChat: true}
-	cm := &recordingCompatConfigManager{}
-	h := &ConfigHandler{store: cfg, configManager: cm}
+	cm := &recordingCompatPluginManager{}
+	h := &ConfigHandler{store: cfg, manager: stubConfigManager{}, pluginManager: cm}
 
 	ctx := putConfigCtx(compatAllOffPayload)
 	h.updateConfig(ctx)
@@ -1882,8 +1953,8 @@ func TestUpdateConfig_CompatReloadFailureRestoresPersistedConfig(t *testing.T) {
 	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
 	cfg.ClientConfig.Compat = configstore.CompatConfig{ConvertTextToChat: true}
 	require.NoError(t, store.UpdateClientConfig(bgCtx(), cfg.ClientConfig))
-	cm := &recordingCompatConfigManager{failReload: true}
-	h := &ConfigHandler{store: cfg, configManager: cm}
+	cm := &recordingCompatPluginManager{failReload: true}
+	h := &ConfigHandler{store: cfg, manager: stubConfigManager{}, pluginManager: cm}
 
 	ctx := putConfigCtx(compatAllOffPayload)
 	h.updateConfig(ctx)
@@ -1919,8 +1990,8 @@ func TestUpdateConfig_CompatReloadFailureReportsFailedRestore(t *testing.T) {
 	cfg := newTestOAuth2Config(t, failingRestoreStore{store, &writes}, configtables.MCPServerAuthModeHeaders, false)
 	cfg.ClientConfig.Compat = configstore.CompatConfig{ConvertTextToChat: true}
 	require.NoError(t, store.UpdateClientConfig(bgCtx(), cfg.ClientConfig))
-	cm := &recordingCompatConfigManager{failReload: true}
-	h := &ConfigHandler{store: cfg, configManager: cm}
+	cm := &recordingCompatPluginManager{failReload: true}
+	h := &ConfigHandler{store: cfg, manager: stubConfigManager{}, pluginManager: cm}
 
 	ctx := putConfigCtx(compatAllOffPayload)
 	h.updateConfig(ctx)
@@ -1957,7 +2028,7 @@ func TestUpdateConfig_SkillsExternalClientURLPresence(t *testing.T) {
 	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
 	cfg.ClientConfig.SkillsExternalClientURL = schemas.NewSecretVar("https://bifrost.example.com")
 	require.NoError(t, store.UpdateClientConfig(bgCtx(), cfg.ClientConfig))
-	h := &ConfigHandler{store: cfg, configManager: stubConfigManager{}}
+	h := &ConfigHandler{store: cfg, manager: stubConfigManager{}, pluginManager: noopPluginManager{}}
 
 	omitted := putConfigCtx(`{"client_config":{"log_retention_days":8}}`)
 	h.updateConfig(omitted)
@@ -1986,7 +2057,7 @@ func TestUpdateConfig_MCPClientMetadataURL(t *testing.T) {
 	const hosted = "https://public.example.com/bifrost/client.json"
 	store := newRealOAuth2Store(t)
 	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
-	h := &ConfigHandler{store: cfg, configManager: stubConfigManager{}}
+	h := &ConfigHandler{store: cfg, manager: stubConfigManager{}, pluginManager: noopPluginManager{}}
 
 	set := putConfigCtx(fmt.Sprintf(`{"client_config":{"log_retention_days":8,"mcp_client_metadata_url":%q}}`, hosted))
 	h.updateConfig(set)
@@ -2023,13 +2094,57 @@ func TestUpdateConfig_MCPClientMetadataURL(t *testing.T) {
 	assert.Empty(t, cfg.GetMCPClientMetadataURL())
 }
 
+// TestUpdateConfig_MCPOAuthClientIdentity pins persistence, partial-update semantics, and validation of
+// the client_name, client_uri and logo_uri Bifrost presents to upstream MCP authorization servers.
+func TestUpdateConfig_MCPOAuthClientIdentity(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := newRealOAuth2Store(t)
+	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
+	h := &ConfigHandler{store: cfg, manager: stubConfigManager{}, pluginManager: noopPluginManager{}}
+	branded := oauth2.ClientIdentity{Name: "Acme AI Gateway", URI: "https://acme.example.com", LogoURI: "https://acme.example.com/logo.png"}
+
+	set := putConfigCtx(`{"client_config":{"log_retention_days":8,"mcp_oauth_client_name":"  Acme AI Gateway ","mcp_oauth_client_uri":"https://acme.example.com","mcp_oauth_logo_uri":"https://acme.example.com/logo.png"}}`)
+	h.updateConfig(set)
+	require.Equal(t, fasthttp.StatusOK, set.Response.StatusCode(), string(set.Response.Body()))
+	assert.Equal(t, branded, cfg.GetMCPOAuthClientIdentity())
+	persisted, err := store.GetClientConfig(bgCtx())
+	require.NoError(t, err)
+	assert.Equal(t, "Acme AI Gateway", persisted.MCPOAuthClientName, "surrounding whitespace is trimmed")
+	assert.Equal(t, "https://acme.example.com", persisted.MCPOAuthClientURI)
+	assert.Equal(t, "https://acme.example.com/logo.png", persisted.MCPOAuthLogoURI)
+
+	omitted := putConfigCtx(`{"client_config":{"log_retention_days":8}}`)
+	h.updateConfig(omitted)
+	require.Equal(t, fasthttp.StatusOK, omitted.Response.StatusCode(), string(omitted.Response.Body()))
+	assert.Equal(t, branded, cfg.GetMCPOAuthClientIdentity(), "omitted fields keep the stored values")
+
+	// The accepted shapes are tabled in lib's TestMCPOAuthClientIdentityPolicy; here, a refusal is a 400
+	// that names the setting and leaves the stored values.
+	for field, value := range map[string]string{
+		"mcp_oauth_client_name": strings.Repeat("a", 256),
+		"mcp_oauth_client_uri":  "http://acme.example.com",
+		"mcp_oauth_logo_uri":    "acme.example.com/logo.png",
+	} {
+		rejected := putConfigCtx(fmt.Sprintf(`{"client_config":{"log_retention_days":8,%q:%q}}`, field, value))
+		h.updateConfig(rejected)
+		require.Equal(t, fasthttp.StatusBadRequest, rejected.Response.StatusCode(), field)
+		require.Contains(t, string(rejected.Response.Body()), field)
+		assert.Equal(t, branded, cfg.GetMCPOAuthClientIdentity(), "a rejected %s leaves the stored values", field)
+	}
+
+	cleared := putConfigCtx(`{"client_config":{"log_retention_days":8,"mcp_oauth_client_name":"","mcp_oauth_client_uri":null,"mcp_oauth_logo_uri":""}}`)
+	h.updateConfig(cleared)
+	require.Equal(t, fasthttp.StatusOK, cleared.Response.StatusCode(), string(cleared.Response.Body()))
+	assert.Equal(t, oauth2.ClientIdentity{}, cfg.GetMCPOAuthClientIdentity())
+}
+
 // TestUpdateConfigRejectsPrivateSkillsURLComponents prevents public catalogs from exposing URL credentials.
 func TestUpdateConfigRejectsPrivateSkillsURLComponents(t *testing.T) {
 	SetLogger(&mockLogger{})
 	for _, value := range []string{"https://user:password@example.com", "https://example.com?token=private", "https://example.com?"} {
 		store := newRealOAuth2Store(t)
 		cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
-		h := &ConfigHandler{store: cfg, configManager: stubConfigManager{}}
+		h := &ConfigHandler{store: cfg, manager: stubConfigManager{}, pluginManager: noopPluginManager{}}
 		ctx := putConfigCtx(fmt.Sprintf(`{"client_config":{"log_retention_days":8,"skills_external_client_url":%q}}`, value))
 		h.updateConfig(ctx)
 		require.Equal(t, fasthttp.StatusBadRequest, ctx.Response.StatusCode())
@@ -2048,7 +2163,7 @@ func TestUpdateConfig_A2APrivateAllowlist(t *testing.T) {
 	store := newRealOAuth2Store(t)
 	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
 	require.NoError(t, store.UpdateClientConfig(bgCtx(), cfg.ClientConfig))
-	h := &ConfigHandler{store: cfg, configManager: stubConfigManager{}}
+	h := &ConfigHandler{store: cfg, manager: stubConfigManager{}, pluginManager: noopPluginManager{}}
 	persistedAllowlist := func() []string {
 		t.Helper()
 		persisted, err := store.GetClientConfig(bgCtx())
@@ -2156,7 +2271,7 @@ func TestUpdateProxyConfig_ProxyTypes(t *testing.T) {
 			store := newRealOAuth2Store(t)
 			cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
 			manager := &proxyReloadRecorder{}
-			h := &ConfigHandler{store: cfg, configManager: manager}
+			h := &ConfigHandler{store: cfg, manager: manager, pluginManager: noopPluginManager{}}
 
 			ctx := putConfigCtx(tc.body)
 			h.updateProxyConfig(ctx)
@@ -2199,7 +2314,7 @@ func TestProxyConfig_URLPasswordRedacted(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			store := newRealOAuth2Store(t)
 			cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
-			h := &ConfigHandler{store: cfg, configManager: &proxyReloadRecorder{}}
+			h := &ConfigHandler{store: cfg, manager: &proxyReloadRecorder{}, pluginManager: noopPluginManager{}}
 			require.NoError(t, store.UpdateProxyConfig(bgCtx(), &configtables.GlobalProxyConfig{
 				Enabled: true, Type: network.GlobalProxyType(tc.proxy), URL: tc.stored, EnableForInference: true,
 			}))
@@ -2235,7 +2350,7 @@ func TestProxyConfig_URLPasswordRedacted(t *testing.T) {
 	t.Run("no stored password", func(t *testing.T) {
 		store := newRealOAuth2Store(t)
 		cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
-		h := &ConfigHandler{store: cfg, configManager: &proxyReloadRecorder{}}
+		h := &ConfigHandler{store: cfg, manager: &proxyReloadRecorder{}, pluginManager: noopPluginManager{}}
 		put := putConfigCtx(`{"enabled":true,"type":"socks5","url":"socks5://svc:<redacted>@10.0.0.5:1080"}`)
 		h.updateProxyConfig(put)
 		require.Equal(t, fasthttp.StatusOK, put.Response.StatusCode(), string(put.Response.Body()))
@@ -2261,7 +2376,7 @@ func TestUpdateProxyConfig_ErrorsDoNotEchoURLPassword(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			store := newRealOAuth2Store(t)
 			cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
-			h := &ConfigHandler{store: cfg, configManager: &proxyReloadRecorder{}}
+			h := &ConfigHandler{store: cfg, manager: &proxyReloadRecorder{}, pluginManager: noopPluginManager{}}
 			require.NoError(t, store.UpdateProxyConfig(bgCtx(), &configtables.GlobalProxyConfig{
 				Enabled: true, Type: network.GlobalProxyTypeSOCKS5, URL: "socks5://svc:s3cret@10.0.0.5:1080",
 			}))

@@ -7,7 +7,6 @@ import (
 	"math/rand/v2"
 	"net/url"
 	"regexp"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1051,14 +1050,7 @@ func DeepCopyChatTool(original ChatTool) ChatTool {
 	}
 
 	if original.MCP != nil {
-		copyTool.MCP = &MCPToolMetadata{
-			Title:         original.MCP.Title,
-			Icons:         slices.Clone(original.MCP.Icons),
-			OutputSchema:  slices.Clone(original.MCP.OutputSchema),
-			Meta:          slices.Clone(original.MCP.Meta),
-			UIResourceURI: original.MCP.UIResourceURI,
-			Visibility:    slices.Clone(original.MCP.Visibility),
-		}
+		copyTool.MCP = original.MCP.Clone()
 	}
 
 	// Deep copy Custom if present
@@ -2356,12 +2348,23 @@ func IsDeepSeekModel(model string) bool {
 // "kimina-prover", and this predicate gates a lossy schema rewrite, so a false
 // positive quietly degrades a model that was fine.
 func IsMoonshotModel(model string) bool {
-	for _, segment := range strings.FieldsFunc(strings.ToLower(model), func(r rune) bool {
-		return r == '/' || r == '.' || r == ':'
-	}) {
-		if segment == "moonshotai" || strings.HasPrefix(segment, "kimi-") {
+	for start := 0; start < len(model); {
+		for start < len(model) && (model[start] == '/' || model[start] == '.' || model[start] == ':') {
+			start++
+		}
+		if start >= len(model) {
+			break
+		}
+		end := start
+		for end < len(model) && model[end] != '/' && model[end] != '.' && model[end] != ':' {
+			end++
+		}
+		segment := model[start:end]
+		if (len(segment) == len("moonshotai") && strings.EqualFold(segment, "moonshotai")) ||
+			(len(segment) >= len("kimi-") && strings.EqualFold(segment[:len("kimi-")], "kimi-")) {
 			return true
 		}
+		start = end
 	}
 	return false
 }
@@ -2400,6 +2403,29 @@ func IsGPT56Model(model string) bool {
 // ModelCaps.SupportsPromptCacheBreakpoint: the gpt-5.6 and gpt-6 families.
 func ModelSupportsPromptCacheBreakpoint(model string) bool {
 	return IsGPT56Model(model) || strings.Contains(strings.ToLower(model), "gpt-6")
+}
+
+// ModelSupportsRootSchemaComposition is the name-based fallback for
+// ModelCaps.SupportsRootSchemaComposition: OpenAI gpt-5 and later accept a root
+// oneOf/anyOf/allOf in function parameters; gpt-4.x, gpt-4o, gpt-3.5 and the o-series
+// reject it with a 400. Any other model reports false, so its root composition is
+// flattened. The major version is one digit, so Azure's "gpt-35-turbo" (gpt-3.5) is not
+// read as 35.
+func ModelSupportsRootSchemaComposition(model string) bool {
+	lower := strings.ToLower(model)
+	for start := 0; start < len(lower); {
+		idx := strings.Index(lower[start:], "gpt-")
+		if idx < 0 {
+			return false
+		}
+		i := start + idx + len("gpt-")
+		start = i
+		if i < len(lower) && lower[i] >= '5' && lower[i] <= '9' &&
+			(i+1 == len(lower) || lower[i+1] < '0' || lower[i+1] > '9') {
+			return true
+		}
+	}
+	return false
 }
 
 // IsAnthropicModel checks if the model is an Anthropic model.
@@ -2719,6 +2745,36 @@ func IsLlamaModel(model string) bool {
 
 func IsGeminiModel(model string) bool {
 	return strings.Contains(model, "gemini")
+}
+
+// IsGemini3PlusModel reports whether model names Gemini 3 or later.
+func IsGemini3PlusModel(model string) bool {
+	model = strings.ToLower(model)
+	idx := strings.Index(model, "gemini-")
+	if idx == -1 {
+		return false
+	}
+	afterPrefix := model[idx+7:] // len("gemini-") = 7
+	if len(afterPrefix) == 0 {
+		return false
+	}
+	firstChar := afterPrefix[0]
+	if firstChar < '0' || firstChar > '9' {
+		return false
+	}
+	return firstChar >= '3'
+}
+
+// GeminiSearchUnits is how many search units queries Google Search queries bill as: Gemini 3 and
+// later bill each query, an older model bills one unit however many ran.
+func GeminiSearchUnits(queries int, model string) int {
+	if queries <= 0 {
+		return 0
+	}
+	if !IsGemini3PlusModel(model) {
+		return 1
+	}
+	return queries
 }
 
 func IsVeoModel(model string) bool {

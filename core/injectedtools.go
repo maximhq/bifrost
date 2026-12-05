@@ -892,7 +892,7 @@ func withGatewayToolSearch(set *injectedToolSet, req *schemas.BifrostRequest, ba
 			}
 		}
 		if searchOutputs {
-			if merged, bifrostErr := mergeClientToolSearchOutputTools(r); bifrostErr == nil {
+			if merged, bifrostErr := mergeClientToolSearchOutputTools(nil, r, false); bifrostErr == nil {
 				r = merged
 			}
 		}

@@ -23,7 +23,8 @@ type VirtualKeyQueryParams struct {
 	TeamID                             string
 	BusinessUnitID                     string // Enterprise-only owner kind; a key names at most one owner, so it ORs with the other two
 	UserID                             string // Enterprise-only: filters to VKs assigned to this user; matches nothing in OSS
-	SortBy                             string // name, budget_spent, created_at, status (default: created_at)
+	SortBy                             string // name, created_at, status (default: created_at); the budget_* and rate_limit_* usage sorts are ordered by the HTTP handler, the store treats them as the default
+
 	Order                              string // asc, desc (default: asc)
 	Export                             bool   // When true, skip default pagination limits (caller controls limit)
 	ExcludeAccessProfileManagedVirtual bool   // When true, exclude VKs managed through enterprise access profiles
@@ -32,6 +33,10 @@ type VirtualKeyQueryParams struct {
 	// MetadataFilters narrows to keys whose metadata has every listed key set to exactly the given
 	// value (AND). Keys failing tables.IsValidVirtualKeyMetadataKey match nothing.
 	MetadataFilters map[string]string
+	// IDs narrows to these keys when non-empty.
+	IDs []string
+	// SkipRelations loads only the key rows, without budgets, provider configs or other relations.
+	SkipRelations bool
 }
 
 // ModelConfigsQueryParams holds pagination, filtering, and search parameters for model configs queries.
@@ -866,6 +871,11 @@ type ConfigStore interface {
 	// still active, has no refresh token and its access token has expired, so a reauthorize that
 	// landed in between is not overwritten. Reports whether the row was flipped.
 	MarkOauthTokenNeedsReauthIfUnrenewable(ctx context.Context, tokenID string, reason string) (bool, error)
+	// MarkOauthTokenNeedsReauthIfRefreshTokenUnchanged flips one token row to 'needs_reauth' only
+	// while it is still active and still holds redeemedRefreshToken, so a rejected refresh never
+	// overwrites credentials another writer has already moved the row on to. Reports whether the
+	// row was flipped.
+	MarkOauthTokenNeedsReauthIfRefreshTokenUnchanged(ctx context.Context, tokenID, redeemedRefreshToken, reason string) (bool, error)
 	// MarkTokensNeedsReauthByConfigID flips status to 'needs_reauth' on every
 	// token row bound to an OAuth config in one bulk UPDATE, with no
 	// auth_mode filter — rotating an oauth_configs row's client_id/client_secret
@@ -1150,6 +1160,9 @@ type ConfigStore interface {
 	GetProviderJobsByIDs(ctx context.Context, jobIDs []string) ([]*tables.TableProviderJob, error)
 	ListDueProviderJobs(ctx context.Context, kind, provider string, now time.Time, limit int) ([]*tables.TableProviderJob, error)
 	ClaimProviderJob(ctx context.Context, jobID, runnerID string, staleBefore time.Time, allowUnpriceable bool) (bool, error)
+	// IncrementProviderJobPollAttempts counts one sent poll on a job, touching nothing else. It is on the
+	// interface so a store that wraps this one (the enterprise store embeds it) passes it through.
+	IncrementProviderJobPollAttempts(ctx context.Context, jobID string) error
 	MarkProviderJobAggregateLogWritten(ctx context.Context, jobID, runnerID string) error
 	MarkProviderJobGovernanceReported(ctx context.Context, jobID, runnerID string) error
 	CompleteProviderJob(ctx context.Context, jobID, runnerID string) error

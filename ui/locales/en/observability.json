@@ -143,6 +143,10 @@
 			"noData": "No {{dimension}} usage data available for this time period.",
 			"attributedTooltipShort": "Attributed - a request counts toward each {{dimension}} it belongs to, so this can exceed the actual request count.",
 			"attributedTooltipLong": "A request counts toward each {{dimension}} it belongs to, so this can exceed the total request count.",
+			"groupBy": "Group by",
+			"groupByModel": "Model",
+			"groupByModelProvider": "Model + provider",
+			"servedBy": "Served by {{providers}}",
 			"newBadge": "new",
 			"requestsCount_one": "{{formattedCount}} request",
 			"requestsCount_other": "{{formattedCount}} requests"
@@ -794,6 +798,7 @@
 			"toastExported_other": "Exported {{count}} logs",
 			"toastFailed": "Export failed: {{error}}",
 			"summary": {
+				"jobId": "Job ID: {{value}}",
 				"search": "search \"{{value}}\"",
 				"request": "request \"{{value}}\"",
 				"providers": "providers ({{total}})",
@@ -820,6 +825,21 @@
 		"batchMixedModel": "mixed"
 	},
 	"relayLogs": {
+		"jobReasons": {
+			"relay_job_row_missing": "The settlement row was deleted before it was charged",
+			"relay_job_relay_deleted": "The relay was deleted or could not be loaded before the job finished",
+			"relay_job_no_usage": "The final reply had no usage to price",
+			"relay_job_rejected": "The upstream refused the job id",
+			"relay_job_access_denied": "The upstream denied access to the job",
+			"relay_job_gone": "The upstream no longer knows the job",
+			"relay_job_timeout": "Did not finish before its timeout",
+			"relay_job_params": "Job settings could not be read"
+		},
+		"jobOutcome": {
+			"unpriced": "Unpriced",
+			"failed": "Failed",
+			"succeeded": "Succeeded"
+		},
 		"fields": {
 			"relay": "Relay",
 			"kind": "Kind",
@@ -838,7 +858,11 @@
 			"no": "No"
 		},
 		"columns": {
-			"jobBadge": "JOB",
+			"startsJob": "Starts job {{id}}",
+			"jobUntracked": "Job not tracked",
+			"jobUnpriced": "Unpriced: {{reason}}",
+			"jobFailed": "Failed: {{status}}",
+			"jobBadge": "Job",
 			"noRoute": "No route",
 			"route": "Route {{route}}",
 			"settled": "Settled: {{status}}",
@@ -878,6 +902,14 @@
 			"perRequest": "{{value}}/req"
 		},
 		"detail": {
+			"jobStatusStat": "Job status",
+			"jobNotSettled": "Not settled yet",
+			"jobSettlementFailed": "Could not check the settlement.",
+			"jobSettlement": "Job settlement",
+			"jobUntracked": "Job not tracked",
+			"costUnpriced": "unpriced",
+			"unpricedBody": "Bifrost could not price this job, so its cost is unknown and the job itself was not charged. The start call kept its own charge.",
+			"unpricedTitle": "Unpriced job",
 			"loadingDetails": "Loading relay log details",
 			"notFound": "Relay log not found",
 			"loadFailed": "This relay log could not be loaded.",
@@ -908,6 +940,11 @@
 			"tokensNotPricedValue": "{{input}} in / {{output}} out",
 			"matchedRoute": "Matched route",
 			"parentLog": "Parent log",
+			"jobLastStatus": "Last job status",
+			"jobLastHttpStatus": "Last poll HTTP status",
+			"jobSettledAt": "Settled at",
+			"jobSettledBy": "Settled by status check",
+			"jobLastError": "Why it ended unpriced",
 			"responseBodyPreview": "Response Body (Preview)",
 			"filterByValue": "Show relay calls with this value",
 			"queryParameters": "Query Parameters",
@@ -917,6 +954,7 @@
 			"contentHidden": "Content logging has been disabled for this request."
 		},
 		"filters": {
+			"unpriced": "Unpriced jobs",
 			"reset": "Reset",
 			"searchRelays": "Search relays",
 			"searchMethods": "Search methods",

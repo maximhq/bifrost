@@ -5,8 +5,6 @@ package logging
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"fmt"
 	"net/url"
 	"regexp"
@@ -611,21 +609,6 @@ func (p *LoggerPlugin) sleepCtx(d time.Duration) bool {
 // out is not lost: the job stays due and the sweeper re-drives it.
 const jobAccountingTimeout = 30 * time.Second
 
-// batchRunnerProcessID distinguishes this process when no cluster node id is set.
-// Deliberately random rather than PID-based: two replicas on different hosts can
-// share a PID, and this identity is what keeps their batch claims apart.
-var batchRunnerProcessID = newBatchRunnerProcessID()
-
-func newBatchRunnerProcessID() string {
-	var b [8]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		// crypto/rand is effectively infallible here; a time-based value still
-		// separates processes far better than a shared constant would.
-		return strconv.FormatInt(time.Now().UnixNano(), 36)
-	}
-	return hex.EncodeToString(b[:])
-}
-
 // batchRunnerID builds the ownership-fence identity for a batch accounting worker.
 //
 // Batch claims are fenced on this value, so it must differ between workers that
@@ -637,10 +620,13 @@ func newBatchRunnerProcessID() string {
 // live workers, and a restarted process should not inherit its predecessor's
 // claims — those are recovered through the staleness path instead.
 func (p *LoggerPlugin) batchRunnerID(prefix string) string {
-	if nodeID, _ := p.clusterNodeID.Load().(string); nodeID != "" {
-		return prefix + ":" + nodeID
-	}
-	return prefix + ":" + batchRunnerProcessID
+	return jobaccounting.RunnerID(prefix, p.ClusterNodeID())
+}
+
+// ClusterNodeID is the node id SetClusterNodeID set, "" in OSS.
+func (p *LoggerPlugin) ClusterNodeID() string {
+	nodeID, _ := p.clusterNodeID.Load().(string)
+	return nodeID
 }
 
 func (p *LoggerPlugin) accountBatchResults(entry *logstore.Log, result *schemas.BifrostResponse, pricingScopes *modelcatalog.PricingLookupScopes) {
@@ -1407,6 +1393,10 @@ type LoggerPlugin struct {
 	logDeleteSubscribers         map[uint64]LogDeleteCallback
 	nextLogDeleteSubscriberID    uint64
 	batchUsageReporter           jobaccounting.UsageReporter
+	relayJobPoller               jobaccounting.RelayJobPoller // polls a relay job a caller's status check found finished
+	relaySettling                sync.Map                     // relay+job id -> struct{}: a settle from a status check is running
+	relaySettleSlotsOnce         sync.Once
+	relaySettleSlots             chan struct{}      // bounds concurrent settles from status checks
 	settlementTracer             schemas.Tracer     // tracer for settled batch/video cost spans; nil disables the bridge
 	mcpToolLogCallback           MCPToolLogCallback // Callback for MCP tool log entries
 	droppedRequests              atomic.Int64
@@ -1443,7 +1433,7 @@ type LoggerPlugin struct {
 	batchWriterDone              chan struct{}                  // Closed by batchWriter on exit; receiving from it transfers writeQueue ownership to Cleanup
 	recoveredBatch               []*writeQueueEntry             // batchWriter parks its in-memory batch here before exiting; safe to read after batchWriterDone closes (happens-before)
 	userAgentMappings            atomic.Value                   // []compiledUserAgentMapping, read from request hot paths
-	userAgentMappingMu           sync.Mutex                     // serializes user-agent mapping write+reload sequences to keep the cache consistent
+	userAgentMappingMu           sync.Mutex                     // serializes user-agent mapping reloads so the newest read stores last
 }
 
 // Init creates new logger plugin with given log store. batchStore is the
@@ -1533,6 +1523,9 @@ func Init(ctx context.Context, config *Config, logger schemas.Logger, logsStore 
 
 // ReloadUserAgentMappings refreshes the in-memory custom User-Agent mapping cache.
 func (p *LoggerPlugin) ReloadUserAgentMappings(ctx context.Context) error {
+	// Serialized so a reload that started after a later write always stores last.
+	p.userAgentMappingMu.Lock()
+	defer p.userAgentMappingMu.Unlock()
 	mappings, err := p.store.ListUserAgentMappings(ctx, true)
 	if err != nil {
 		return err
@@ -1546,7 +1539,7 @@ func (p *LoggerPlugin) ReloadUserAgentMappings(ctx context.Context) error {
 			App:       mapping.App,
 		}
 		if matchType == schemas.UserAgentMappingMatchTypeRegex {
-			re, err := regexp.Compile(mapping.Pattern)
+			re, err := regexp.Compile("(?i)" + mapping.Pattern)
 			if err != nil {
 				p.logger.Warn("skipping invalid user agent mapping regex %q: %v", mapping.Pattern, err)
 				continue
@@ -1753,6 +1746,14 @@ func (p *LoggerPlugin) notifyLogCallbacks(ctx context.Context, entry *logstore.L
 			callback(ctx, entry)
 		}()
 	}
+}
+
+// SetRelayJobPoller sets how a caller's finished status check is confirmed: Bifrost polls the job
+// itself with its stored template and prices that reply. nil leaves such jobs to the sweeper.
+func (p *LoggerPlugin) SetRelayJobPoller(poller jobaccounting.RelayJobPoller) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.relayJobPoller = poller
 }
 
 func (p *LoggerPlugin) SetBatchUsageReporter(reporter jobaccounting.UsageReporter) {
@@ -2085,6 +2086,9 @@ func (p *LoggerPlugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.Bifr
 		if sessionID := liveSessionID(ctx); sessionID != "" {
 			requestID = sessionID
 		}
+	}
+	if p.batchStore != nil && req.ResponsesRequest != nil {
+		ctx.SetValue(schemas.BifrostContextKeyJobAccounting, true)
 	}
 	createdTimestamp := logRequestTimestamp(ctx, schemas.BifrostContextKeyRequestStartTime)
 
@@ -2633,6 +2637,7 @@ func (p *LoggerPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.
 		// logs DB reflects what we were actually billed, mirroring the governance
 		// budget.
 		p.applyErrorBillingFromBilledUsage(ctx, entry, bifrostErr.ExtraFields.BilledUsage, requestType)
+		p.recordInterruptedJob(entry, bifrostErr)
 		p.applyInternalCallCosts(ctx, entry, guardrailMetadata)
 		applyLargePayloadPreviewsToEntry(ctx, entry, contentLoggingEnabled)
 		p.persistCompletedEntry(ctx, entry, pending.EvictedPartial)
@@ -2691,6 +2696,7 @@ func (p *LoggerPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.
 			// A stream error can arrive with a response chunk, bypassing Path A.
 			// Preserve provider-billed usage and the sidecar calls in that case.
 			p.applyErrorBillingFromBilledUsage(ctx, entry, bifrostErr.ExtraFields.BilledUsage, requestType)
+			p.recordInterruptedJob(entry, bifrostErr)
 			p.applyInternalCallCosts(ctx, entry, guardrailMetadata)
 		} else if streamResponse == nil {
 			// tracer or traceID not available, or accumulator returned nil - still write what we have
@@ -2736,6 +2742,10 @@ func (p *LoggerPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.
 			if bifrostErr == nil && result.PassthroughResponse.ProviderJob != nil {
 				p.handleInteractionJob(ctx, entry, result)
 			}
+		}
+		if bifrostErr == nil && result != nil && result.ResponsesStreamResponse != nil &&
+			result.ResponsesStreamResponse.Response != nil && result.ResponsesStreamResponse.Response.ProviderJob != nil {
+			p.handleInteractionJob(ctx, entry, result)
 		}
 		applyLargePayloadPreviewsToEntry(ctx, entry, contentLoggingEnabled)
 		if tracer != nil && traceID != "" {
@@ -2828,7 +2838,9 @@ func (p *LoggerPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.
 			p.accountVideoResults(entry, result, pricingScopes)
 		}
 	}
-	if bifrostErr == nil && result != nil && result.PassthroughResponse != nil && result.PassthroughResponse.ProviderJob != nil {
+	if bifrostErr == nil && result != nil &&
+		(result.PassthroughResponse != nil && result.PassthroughResponse.ProviderJob != nil ||
+			result.ResponsesResponse != nil && result.ResponsesResponse.ProviderJob != nil) {
 		p.handleInteractionJob(ctx, entry, result)
 	}
 

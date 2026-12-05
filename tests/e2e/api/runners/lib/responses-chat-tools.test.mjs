@@ -4,7 +4,7 @@ import test from 'node:test';
 import vm from 'node:vm';
 
 const collection = JSON.parse(fs.readFileSync(new URL('../../collections/provider-harness.json', import.meta.url), 'utf8'));
-const folder = collection.item.find(item => item.name.startsWith('393. Responses-to-Chat streamed tool calls'));
+const folder = collection.item.find(item => item.name.startsWith('435. Responses-to-Chat streamed tool calls'));
 const parallel = folder.item.find(item => item.name.includes('parallel streamed tools'));
 const single = folder.item.find(item => item.name.includes('single streamed tools'));
 const mixed = folder.item.find(item => item.name.includes('mixed streamed tools'));

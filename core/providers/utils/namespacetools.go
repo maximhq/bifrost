@@ -1,13 +1,18 @@
 package utils
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
+	"maps"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
 	"github.com/cespare/xxhash/v2"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/tidwall/gjson"
 )
 
 // namespaceToolSeparator joins a namespace and a nested function name into one flat
@@ -184,7 +189,7 @@ func FlattenResponsesNamespaceTools(ctx *schemas.BifrostContext, req *schemas.Bi
 				schemas.AppendToContextList(ctx, schemas.BifrostContextKeyDroppedUnsupportedTools, namespace+namespaceToolSeparator+string(nested.Type))
 				continue
 			}
-			alias := namespaceToolAlias(namespace, *nested.Name, limit)
+			alias := NamespaceToolAlias(namespace, *nested.Name, limit)
 			hoisted := nested
 			hoisted.Name = new(alias)
 			hoisted.Description = joinNamespaceDescription(tool.Description, nested.Description)
@@ -381,7 +386,7 @@ const minToolNameLimit = namespaceAliasHashLength + 2
 // namespaceAliasHashLength is the width of the "t%08x" prefix in a hashed alias.
 const namespaceAliasHashLength = 9
 
-// namespaceToolAlias returns the flat tool name for one nested function under the
+// NamespaceToolAlias returns the flat tool name for one nested function under the
 // wire's limit. It is a pure function of (namespace, function, limit): history items
 // and tool_choice names are re-aliased by recomputing it within the same attempt, so
 // the same inputs must always yield the same string.
@@ -394,7 +399,7 @@ const namespaceAliasHashLength = 9
 // Bedrock answers any digit-leading tool name with HTTP 200 and an empty stream. The
 // response-side alias map is keyed on whichever string was produced, so restore never
 // needs to invert this.
-func namespaceToolAlias(namespace, function string, limit ToolNameLimit) string {
+func NamespaceToolAlias(namespace, function string, limit ToolNameLimit) string {
 	full := namespace + namespaceToolSeparator + function
 	sanitized := limit.Sanitize(full)
 	if len(sanitized) <= limit.MaxLength {
@@ -466,7 +471,7 @@ func realiasNamespacedFunctionCalls(input []schemas.ResponsesMessage, aliases ma
 		if call.Namespace == nil || *call.Namespace == "" || call.Name == nil {
 			continue
 		}
-		alias := namespaceToolAlias(*call.Namespace, *call.Name, limit)
+		alias := NamespaceToolAlias(*call.Namespace, *call.Name, limit)
 		// Sanitization is many-to-one, so alias existence alone does not prove this
 		// call's namespace owns it; only the exact (namespace, function) is rewritten.
 		owner := schemas.NamespaceToolAlias{Namespace: *call.Namespace, Name: *call.Name}
@@ -486,6 +491,161 @@ func realiasNamespacedFunctionCalls(input []schemas.ResponsesMessage, aliases ma
 		return input
 	}
 	return out
+}
+
+// FlattenLoadedNamespaceTools flattens the namespaces a client tool search loaded, for a wire that takes the loaded
+// tools from the search's output and knows no namespace. Each output lists its members as functions under the names
+// FlattenResponsesNamespaceTools gives declared ones, function_call history and tool_choice use the same names, and the aliases are
+// added to the request's, so the response is restored. A flat name that stands for another tool already is a 400, as
+// it is for declared namespaces. Copy-on-write; a request no search loaded a namespace for is returned as it is.
+func FlattenLoadedNamespaceTools(ctx *schemas.BifrostContext, req *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesRequest, *schemas.BifrostError) {
+	if req == nil {
+		return req, nil
+	}
+	var input []schemas.ResponsesMessage
+	var aliases map[string]schemas.NamespaceToolAlias
+	var limit ToolNameLimit
+	for i := range req.Input {
+		msg := &req.Input[i]
+		if msg.Type == nil || *msg.Type != schemas.ResponsesMessageTypeToolSearchOutput || !msg.IsClientToolSearchItem() ||
+			!bytes.Contains(msg.ToolSearchOutputTools, []byte(`"namespace"`)) {
+			continue
+		}
+		if input == nil {
+			input = slices.Clone(req.Input)
+			aliases = make(map[string]schemas.NamespaceToolAlias)
+			limit = ResolveToolNameLimit(ctx, schemas.ResolveBaseProvider(ctx, req.Provider), req.Model)
+		}
+		flat := msg.WithoutPreservedBytes()
+		var clash string
+		if flat.ToolSearchOutputTools, clash = flattenLoadedTools(msg.ToolSearchOutputTools, aliases, limit); clash != "" {
+			return nil, loadedNameClash(clash)
+		}
+		input[i] = flat
+	}
+	if len(aliases) == 0 && input == nil {
+		return req, nil
+	}
+	if clash := loadedAliasClash(req, aliases); clash != "" {
+		return nil, loadedNameClash(clash)
+	}
+	cp := *req
+	cp.Input = realiasNamespacedFunctionCalls(input, aliases, limit)
+	if len(aliases) > 0 {
+		merged := maps.Clone(req.NamespaceToolAliases)
+		if merged == nil {
+			merged = make(map[string]schemas.NamespaceToolAlias, len(aliases))
+		}
+		maps.Copy(merged, aliases)
+		cp.NamespaceToolAliases = merged
+		if req.Params != nil && req.Params.ToolChoice != nil {
+			choice, bifrostErr := realiasLoadedToolChoice(req.Params, cp.Input, aliases)
+			if bifrostErr != nil {
+				return nil, bifrostErr
+			}
+			params := *req.Params
+			params.ToolChoice = choice
+			cp.Params = &params
+		}
+	}
+	return &cp, nil
+}
+
+// realiasLoadedToolChoice resolves a tool choice against the functions a search loaded under aliases, by the rules
+// for declared ones. input is the flattened one: a function it lists under a name of its own keeps that name.
+func realiasLoadedToolChoice(params *schemas.ResponsesParameters, input []schemas.ResponsesMessage, aliases map[string]schemas.NamespaceToolAlias) (*schemas.ResponsesToolChoice, *schemas.BifrostError) {
+	byFunction := make(map[string][]string, len(aliases))
+	for alias, target := range aliases {
+		byFunction[target.Name] = append(byFunction[target.Name], alias)
+	}
+	tools := slices.Clone(params.Tools)
+	for i := range input {
+		msg := &input[i]
+		if msg.Type == nil || *msg.Type != schemas.ResponsesMessageTypeToolSearchOutput || !msg.IsClientToolSearchItem() {
+			continue
+		}
+		for _, name := range msg.ToolSearchOutputToolNames() {
+			tools = append(tools, schemas.ResponsesTool{Type: schemas.ResponsesToolTypeFunction, Name: &name})
+		}
+	}
+	return realiasToolChoice(params.ToolChoice, tools, byFunction, aliases)
+}
+
+func loadedNameClash(name string) *schemas.BifrostError {
+	return NewBifrostBadRequestError(fmt.Sprintf("tool name %q is not unique after flattening the namespaces a tool search loaded", name))
+}
+
+// loadedAliasClash is the first of aliases that another tool of req holds already, "" when none does: a declared
+// function, unless it is the same namespace's member, or a function a search loaded outside a namespace.
+func loadedAliasClash(req *schemas.BifrostResponsesRequest, aliases map[string]schemas.NamespaceToolAlias) string {
+	if req.Params != nil {
+		for _, tool := range req.Params.Tools {
+			if tool.Name == nil || (tool.Type != schemas.ResponsesToolTypeFunction && tool.Type != schemas.ResponsesToolTypeCustom) {
+				continue
+			}
+			if target, ok := aliases[*tool.Name]; ok && req.NamespaceToolAliases[*tool.Name] != target {
+				return *tool.Name
+			}
+		}
+	}
+	for i := range req.Input {
+		msg := &req.Input[i]
+		if msg.Type == nil || *msg.Type != schemas.ResponsesMessageTypeToolSearchOutput || !msg.IsClientToolSearchItem() {
+			continue
+		}
+		for _, tool := range gjson.ParseBytes(msg.ToolSearchOutputTools).Array() {
+			name := tool.Get("name").String()
+			if _, ok := aliases[name]; ok && tool.Get("type").String() != string(schemas.ResponsesToolTypeNamespace) {
+				return name
+			}
+		}
+	}
+	return ""
+}
+
+// flattenLoadedTools is a tool_search_output's tools with each namespace replaced by its members. Members keep
+// their bytes but for the name, description and type, so a schema's key order is kept. clash is a flat name two
+// members of different namespaces share, "" when there is none.
+func flattenLoadedTools(tools json.RawMessage, aliases map[string]schemas.NamespaceToolAlias, limit ToolNameLimit) (flat json.RawMessage, clash string) {
+	var out [][]byte
+	for _, tool := range gjson.ParseBytes(tools).Array() {
+		if tool.Get("type").String() != string(schemas.ResponsesToolTypeNamespace) {
+			out = append(out, []byte(tool.Raw))
+			continue
+		}
+		namespace := tool.Get("name").String()
+		for _, member := range tool.Get("tools").Array() {
+			name := member.Get("name").String()
+			if name == "" {
+				continue
+			}
+			raw := []byte(member.Raw)
+			if namespace != "" && namespace != DefaultToolNamespace {
+				alias := NamespaceToolAlias(namespace, name, limit)
+				target := schemas.NamespaceToolAlias{Namespace: namespace, Name: name}
+				if held, ok := aliases[alias]; ok && held != target {
+					return nil, alias
+				}
+				aliases[alias] = target
+				name = alias
+			}
+			set := func(field, value string) {
+				if updated, err := SetJSONField(raw, field, value); err == nil {
+					raw = updated
+				}
+			}
+			set("name", name)
+			if !member.Get("type").Exists() {
+				set("type", string(schemas.ResponsesToolTypeFunction))
+			}
+			outer, inner := tool.Get("description").String(), member.Get("description").String()
+			if description := joinNamespaceDescription(&outer, &inner); outer != "" {
+				set("description", *description)
+			}
+			out = append(out, raw)
+		}
+	}
+	return json.RawMessage("[" + string(bytes.Join(out, []byte(","))) + "]"), ""
 }
 
 // realiasToolChoice resolves a forced or allowed tool name against the flattened

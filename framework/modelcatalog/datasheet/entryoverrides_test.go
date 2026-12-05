@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"sync"
@@ -569,8 +570,10 @@ func TestEntryOverride_ConcurrentUpsertsKeepEveryOverride(t *testing.T) {
 func TestEntryOverride_ModeWideBaselineDoesNotFlagOtherModes(t *testing.T) {
 	ctx := context.Background()
 	s := newTestStore(t)
-	s.pricingData.Put(makeKey("m", "openai", "chat"), configstoreTables.TableModelPricing{Model: "m", Provider: "openai", Mode: "chat", InputCostPerToken: bifrost.Ptr(1.0)})
-	s.pricingData.Put(makeKey("m", "openai", "responses"), configstoreTables.TableModelPricing{Model: "m", Provider: "openai", Mode: "responses", InputCostPerToken: bifrost.Ptr(2.0)})
+	s.SetPricingRowsForTest([]configstoreTables.TableModelPricing{
+		{Model: "m", Provider: "openai", Mode: "chat", InputCostPerToken: bifrost.Ptr(1.0)},
+		{Model: "m", Provider: "openai", Mode: "responses", InputCostPerToken: bifrost.Ptr(2.0)},
+	})
 	row := configstoreTables.TableDatasheetOverride{ID: "all", Provider: "openai", Model: "m", PricingPatch: json.RawMessage(`{"input_cost_per_token": 5}`)}
 	parsed, err := ParseEntryOverride(&row)
 	require.NoError(t, err)
@@ -968,5 +971,154 @@ func BenchmarkCalculateCostWithEntryOverrides(b *testing.B) {
 				_ = s.CalculateCost(resp, nil)
 			}
 		})
+	}
+}
+
+// modeWideOverrides returns n mode-wide overrides on openai models model-0 … model-(n-1), each
+// lowering the input price, with a pricing baseline so the listing reports their drift.
+func modeWideOverrides(model string, n int) []configstoreTables.TableDatasheetOverride {
+	rows := make([]configstoreTables.TableDatasheetOverride, 0, n)
+	for i := range n {
+		rows = append(rows, configstoreTables.TableDatasheetOverride{
+			ID:           fmt.Sprintf("wide-%d", i),
+			Provider:     "openai",
+			Model:        fmt.Sprintf("%s-%d", model, i),
+			PricingPatch: json.RawMessage(`{"input_cost_per_token": 9e-06}`),
+			Baseline:     json.RawMessage(`{"pricing": {"input_cost_per_token": 1e-06}}`),
+		})
+	}
+	return rows
+}
+
+// targetRows returns a chat and an embedding row for each of n openai models model-0 … model-(n-1).
+func targetRows(model string, n int) []configstoreTables.TableModelPricing {
+	rows := make([]configstoreTables.TableModelPricing, 0, 2*n)
+	for i := range n {
+		name := fmt.Sprintf("%s-%d", model, i)
+		rows = append(rows,
+			configstoreTables.TableModelPricing{Model: name, Provider: "openai", Mode: "chat", InputCostPerToken: bifrost.Ptr(1e-06)},
+			configstoreTables.TableModelPricing{Model: name, Provider: "openai", Mode: "embedding", InputCostPerToken: bifrost.Ptr(2e-06)},
+		)
+	}
+	return rows
+}
+
+// bytesPerCall returns the heap bytes one call of f allocates, averaged over runs calls.
+func bytesPerCall(runs int, f func()) uint64 {
+	f()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	for range runs {
+		f()
+	}
+	runtime.ReadMemStats(&after)
+	return (after.TotalAlloc - before.TotalAlloc) / uint64(runs)
+}
+
+// Mode-wide overrides find the rows they patch in one pass over the pricing table, however many
+// there are: applying them runs under the write lock every cost calculation waits on.
+func TestEntryOverride_ModeWideOverridesShareOnePricingWalk(t *testing.T) {
+	ctx := context.Background()
+	s := testStore(t, nil)
+	s.SetPricingRowsForTest(capabilityRows(2000))
+	applyAllocs := func(n int) float64 {
+		// The overrides name models the sheet does not list, so applying them patches nothing and
+		// what is measured is finding the rows.
+		s.SetEntryOverrides(ctx, modeWideOverrides("absent", n))
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return testing.AllocsPerRun(5, s.applyPricingEntryOverridesUnsafe)
+	}
+	one, twenty := applyAllocs(1), applyAllocs(20)
+	if twenty > 2*one {
+		t.Fatalf("applying 20 mode-wide overrides allocates %.0f times against %.0f for one: each override walks the pricing table", twenty, one)
+	}
+}
+
+// A mode-wide override patches every mode of its own model on its own provider, and no row of a
+// model whose name it prefixes or of another provider.
+func TestEntryOverride_ModeWidePatchStaysOnItsModel(t *testing.T) {
+	ctx := context.Background()
+	s := testStore(t, nil)
+	s.SetPricingRowsForTest(append(targetRows("target", 1),
+		configstoreTables.TableModelPricing{Model: "target-0-mini", Provider: "openai", Mode: "chat", InputCostPerToken: bifrost.Ptr(1e-06)},
+		configstoreTables.TableModelPricing{Model: "target-0", Provider: "azure", Mode: "chat", InputCostPerToken: bifrost.Ptr(1e-06)},
+	))
+	s.SetEntryOverrides(ctx, modeWideOverrides("target", 1))
+
+	for _, tc := range []struct {
+		model    string
+		provider schemas.ModelProvider
+		mode     schemas.RequestType
+		want     float64
+	}{
+		{"target-0", schemas.OpenAI, schemas.ChatCompletionRequest, 9e-06},
+		{"target-0", schemas.OpenAI, schemas.EmbeddingRequest, 9e-06},
+		{"target-0-mini", schemas.OpenAI, schemas.ChatCompletionRequest, 1e-06},
+		{"target-0", schemas.Azure, schemas.ChatCompletionRequest, 1e-06},
+	} {
+		row := s.Get(tc.model, tc.provider, tc.mode)
+		require.NotNil(t, row, "%s/%s %s", tc.provider, tc.model, tc.mode)
+		assert.Equal(t, tc.want, *row.InputCostPerToken, "%s/%s %s", tc.provider, tc.model, tc.mode)
+	}
+}
+
+// A filtered listing reads only the rows that match: it walks an index of the pricing keys rather
+// than copying every pricing row, and a mode-wide override's drift baseline is found the same way.
+func TestListDatasheetEntries_DoesNotCopyThePricingTable(t *testing.T) {
+	ctx := context.Background()
+	s := testStore(t, nil)
+	s.SetPricingRowsForTest(capabilityRows(2000, targetRows("target", 5)...))
+	s.SetEntryOverrides(ctx, modeWideOverrides("target", 5))
+
+	entries, total := s.ListDatasheetEntries(DatasheetEntryQuery{Search: "target"})
+	require.Equal(t, 10, total)
+	for _, e := range entries {
+		require.Len(t, e.Overrides, 1, "%s/%s %s", e.Provider, e.Model, e.Mode)
+		assert.Equal(t, 9e-06, *e.Effective.InputCostPerToken, "%s/%s %s", e.Provider, e.Model, e.Mode)
+		// The baseline was taken from the chat row, the first mode in sort order, so nothing drifted.
+		assert.Empty(t, e.DriftedFields, "%s/%s %s", e.Provider, e.Model, e.Mode)
+	}
+
+	perCall := bytesPerCall(10, func() { s.ListDatasheetEntries(DatasheetEntryQuery{Search: "target"}) })
+	// One copy of the 2,010 rows alone would be about 2.6 MB.
+	if perCall > 1<<20 {
+		t.Fatalf("a listing of 10 rows out of 2,010 allocates %d KB per call, want at most 1 MB", perCall>>10)
+	}
+}
+
+// BenchmarkListDatasheetEntries measures the datasheet editor's listing over a catalog the size of
+// a synced datasheet, with five mode-wide overrides whose drift it reports.
+func BenchmarkListDatasheetEntries(b *testing.B) {
+	s := testStore(b, nil)
+	s.SetPricingRowsForTest(capabilityRows(5000, targetRows("target", 5)...))
+	s.SetEntryOverrides(context.Background(), modeWideOverrides("target", 5))
+	for _, bc := range []struct {
+		name  string
+		query DatasheetEntryQuery
+	}{
+		{"first_page", DatasheetEntryQuery{Limit: 50}},
+		{"search", DatasheetEntryQuery{Search: "target", Limit: 50}},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				s.ListDatasheetEntries(bc.query)
+			}
+		})
+	}
+}
+
+// BenchmarkApplyPricingEntryOverrides measures re-applying twenty mode-wide overrides, the work a
+// sync or an override save does under the pricing write lock.
+func BenchmarkApplyPricingEntryOverrides(b *testing.B) {
+	s := testStore(b, nil)
+	s.SetPricingRowsForTest(capabilityRows(5000, targetRows("target", 20)...))
+	s.SetEntryOverrides(context.Background(), modeWideOverrides("target", 20))
+	b.ReportAllocs()
+	for b.Loop() {
+		s.mu.Lock()
+		s.applyPricingEntryOverridesUnsafe()
+		s.mu.Unlock()
 	}
 }

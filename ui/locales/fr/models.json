@@ -225,6 +225,7 @@
 			"descriptionHint": "Note pour les utilisateurs. Non utilisée par Bifrost.",
 			"descriptionPlaceholder": "À quoi sert ce déploiement ?",
 			"useKeySetting": "Utiliser le paramètre de clé",
+			"serviceTierHint": "Remplace le niveau de service de la clé pour ce déploiement.",
 			"on": "Activé",
 			"off": "Désactivé",
 			"deploymentName": "Nom du déploiement",
@@ -572,6 +573,9 @@
 		"keys": {
 			"useForBatch": "Utiliser pour les API Batch",
 			"useForBatchHelp": "Activez cette clé pour les opérations d’API Batch. Seules les clés pour lesquelles cette option est activée seront utilisées pour les requêtes batch.",
+			"serviceTier": "Niveau de service",
+			"serviceTierHelp": "Envoyé avec les requêtes chat et responses à la place de tout niveau de service indiqué par la requête. Chaque fournisseur ne transmet que les niveaux pris en charge par son modèle.",
+			"serviceTierNotSet": "Non défini",
 			"vpcEndpointsOptional": "Points de terminaison VPC (facultatif)",
 			"vpcEndpointsHelp": "Acheminez le trafic via des points de terminaison VPC d’interface au lieu des points de terminaison régionaux publics. Utilisez le nom DNS de chaque point de terminaison depuis la console VPC, et non son ID. La région reste requise — elle définit le périmètre de signature de la requête.",
 			"vpc": {
@@ -1331,8 +1335,8 @@
 		"rotateGraceNote": "Les anciennes clés restent valides jusqu’au {{date}}.",
 		"rotatedBulkPartial": "{{count}} clés virtuelles renouvelées. {{failed}} échec(s).{{graceNote}}",
 		"rotatedBulk": "{{count}} clés virtuelles renouvelées.{{graceNote}}",
-		"rotatedBulkNotLoaded": "Clés enregistrées mais peut-être non chargées : {{notLoaded}}. Les anciennes valeurs peuvent encore fonctionner jusqu’à ce que vous enregistriez à nouveau chaque clé ou redémarriez Bifrost.",
-		"rotatedNotLoaded": "Clé virtuelle renouvelée, mais la nouvelle valeur n’est peut-être pas chargée. L’ancienne valeur peut encore fonctionner jusqu’à ce que vous enregistriez à nouveau la clé ou redémarriez Bifrost.",
+		"rotatedBulkNotLoaded": "Clés enregistrées mais peut-être non chargées : {{notLoaded}}. Les anciennes valeurs peuvent encore fonctionner jusqu’à ce que chaque clé soit enregistrée avec une modification ou que Bifrost redémarre.",
+		"rotatedNotLoaded": "Clé virtuelle renouvelée, mais la nouvelle valeur n’est peut-être pas chargée. L’ancienne valeur peut encore fonctionner jusqu’à ce que la clé soit enregistrée avec une modification ou que Bifrost redémarre.",
 		"filtersApplied": "Filtres appliqués :",
 		"filterSearch": "recherche « {{query}} »",
 		"filterCustomer": "filtre client",
@@ -1377,7 +1381,22 @@
 		"relayAccess": "Accès aux relais",
 		"noRelaysGranted": "Aucun relais autorisé",
 		"managedByProfileToggleHint": "Cette clé virtuelle est gérée par un profil d'accès. Activez-la ou désactivez-la depuis le profil.",
-		"noUpdatePermission": "Vous n'avez pas l'autorisation de modifier les clés virtuelles."
+		"noUpdatePermission": "Vous n'avez pas l'autorisation de modifier les clés virtuelles.",
+		"copyNameAria": "Copier le nom de {{name}}",
+		"nameCopied": "Nom de la clé copié",
+		"secretKey": {
+			"title": "Ceci est une clé secrète",
+			"warning": "Toute personne disposant de cette clé peut envoyer des requêtes imputées à son budget.",
+			"shareName": "Pour désigner cette clé, partagez son nom :",
+			"confirmCopy": "Copier la clé",
+			"confirmReveal": "Afficher la clé",
+			"cancel": "Annuler",
+			"copyAria": "Copier la clé secrète",
+			"revealAria": "Afficher la clé secrète",
+			"hideAria": "Masquer la clé secrète",
+			"auditFailedReveal": "Impossible d'afficher la clé. Réessayez.",
+			"auditFailedCopy": "Impossible de copier la clé. Réessayez."
+		}
 	},
 	"modelLimits": {
 		"title": "Budgets et limites",
@@ -2161,8 +2180,8 @@
 				"estimateBackfill_one": "{{count}} requête antérieure à l'activation des suggestions est d'abord intégrée depuis son journal.",
 				"estimateBackfill_other": "{{count}} requêtes antérieures à l'activation des suggestions sont d'abord intégrées depuis leurs journaux.",
 				"estimateBackfillUnknown": "Les requêtes antérieures, d'avant l'activation des suggestions, peuvent d'abord être intégrées depuis leurs journaux ; leur nombre n'a pas pu être déterminé.",
-				"captureUnavailableEmbedded": "Les suggestions nécessitent un stockage vectoriel partagé comme Weaviate, Qdrant, Redis ou Pinecone. Le stockage vectoriel de cette passerelle est Chromem, qui conserve les vecteurs dans la mémoire de chaque passerelle : aucune requête n'est donc capturée pour les suggestions.",
-				"captureUnavailableNone": "Les suggestions nécessitent un stockage vectoriel partagé comme Weaviate, Qdrant, Redis ou Pinecone pour conserver les requêtes capturées. Aucun n'est configuré : aucune requête n'est donc capturée pour les suggestions.",
+				"captureUnavailableEmbedded": "Les suggestions nécessitent un stockage vectoriel partagé comme Weaviate, Qdrant, Redis, Pinecone ou pgvector. Le stockage vectoriel de cette passerelle est Chromem, qui conserve les vecteurs dans la mémoire de chaque passerelle : aucune requête n'est donc capturée pour les suggestions.",
+				"captureUnavailableNone": "Les suggestions nécessitent un stockage vectoriel partagé comme Weaviate, Qdrant, Redis, Pinecone ou pgvector pour conserver les requêtes capturées. Aucun n'est configuré : aucune requête n'est donc capturée pour les suggestions.",
 				"runInBackground": "S’exécute en arrière-plan dans votre gateway, hors du chemin des requêtes.",
 				"runStart": "Lancer l’exécution",
 				"stale": "Phrases modifiées depuis",
