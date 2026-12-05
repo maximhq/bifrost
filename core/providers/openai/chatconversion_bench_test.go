@@ -131,6 +131,45 @@ func BenchmarkOpenAIChatRequestToBifrost(b *testing.B) {
 	}
 }
 
+// BenchmarkConvertOpenAIMessagesReasoning measures the inbound message conversion on the
+// shape a client sends back after reading a Bifrost response: an assistant turn carrying
+// replayed reasoning. "no_reasoning" is the common case and pays only the fold's two
+// pointer checks per assistant turn; the details rows also pay for the scan of the array,
+// and "details_opaque" is its expensive end, since rejecting on Type means reading every
+// entry rather than returning at the first plaintext one.
+func BenchmarkConvertOpenAIMessagesReasoning(b *testing.B) {
+	assistant := func(reasoning string) string {
+		return `{"role":"assistant","content":"Let me check."` + reasoning + `}`
+	}
+	for name, reasoning := range map[string]string{
+		"no_reasoning": "",
+		"details_text": `,"reasoning_details":[{"index":0,"type":"reasoning.text","text":"Working through the escape counts night by night."}]`,
+		"details_opaque": `,"reasoning_details":[{"index":0,"type":"reasoning.encrypted","data":"gAAAAExampleOpaqueBlob"},` +
+			`{"index":1,"type":"reasoning.summary","summary":"a derived digest of the turn"}]`,
+	} {
+		raw := `{"model":"openai/gpt-4o","messages":[` +
+			`{"role":"user","content":"What's the weather in San Francisco?"},` + assistant(reasoning) + `]}`
+		messages := benchOpenAIReasoningMessages(b, raw)
+		b.Run(name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if out := ConvertOpenAIMessagesToBifrostMessages(messages); len(out) != 2 {
+					b.Fatalf("converted %d messages, want 2", len(out))
+				}
+			}
+		})
+	}
+}
+
+func benchOpenAIReasoningMessages(b *testing.B, raw string) []OpenAIMessage {
+	b.Helper()
+	var req OpenAIChatRequest
+	if err := schemas.Unmarshal([]byte(raw), &req); err != nil {
+		b.Fatalf("unmarshal reasoning benchmark payload: %v", err)
+	}
+	return req.Messages
+}
+
 // BenchmarkToOpenAIChatRequest measures raising the neutral schema back into
 // the OpenAI wire shape, capability gating and tool normalization included.
 func BenchmarkToOpenAIChatRequest(b *testing.B) {
