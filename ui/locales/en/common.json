@@ -668,6 +668,7 @@
 	},
 	"apiErrors": {
 		"networkUnreachable": "Network error: Unable to connect to the server",
+		"savedNotApplied": "Your change was saved, but this server has not loaded it yet. It takes effect once the server loads it, or when the server restarts.",
 		"unexpected": "An unexpected error occurred",
 		"requestTimeout": "Request timeout",
 		"network": "Network error"
