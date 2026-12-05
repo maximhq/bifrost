@@ -926,6 +926,12 @@ func accumulateAnthropicResponsesUsage(usage *schemas.ResponsesResponseUsage, bi
 	if usage == nil || usageToProcess == nil {
 		return
 	}
+	if usageToProcess.Cost != nil {
+		usage.Cost = usageToProcess.Cost
+		if billedUsage != nil {
+			billedUsage.Cost = usageToProcess.Cost
+		}
+	}
 	// Keep the per-pass breakdown like the non-streaming converter; billable folding drops it.
 	if len(usageToProcess.Iterations) > 0 {
 		usage.Iterations = make([]schemas.ResponsesResponseUsage, len(usageToProcess.Iterations))
