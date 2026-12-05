@@ -243,6 +243,60 @@ func TestElevenlabsScribeTranscriptionVirtualKey(t *testing.T) {
 	require.Equal(t, before, calls.Load())
 }
 
+func TestVLLMConfiguredServedNameListing(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" {
+			t.Errorf("unexpected upstream path %q", r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"data":[{"id":"alias-a"},{"id":"alias-b"}]}`)
+	}))
+	defer upstream.Close()
+	catalog := catalogForTest(t, nil)
+	key := schemas.Key{
+		ID: "vllm-key", Models: schemas.WhiteList{"*"}, Weight: 1,
+		VLLMKeyConfig: &schemas.VLLMKeyConfig{URL: *schemas.NewSecretVar(upstream.URL), ModelName: "alias-a"},
+	}
+	catalog.SetKeyConfigForProvider(schemas.VLLM, []schemas.Key{key})
+	log := bifrost.NewNoOpLogger()
+	SetLogger(log)
+	config := libtest.FileOnlyGovernance(t, &lib.Config{
+		ClientConfig: &configstore.ClientConfig{}, ModelCatalog: catalog,
+	}, map[schemas.ModelProvider]configstore.ProviderConfig{
+		schemas.VLLM: {
+			NetworkConfig:            &schemas.NetworkConfig{AllowPrivateNetwork: true},
+			ConcurrencyAndBufferSize: &schemas.ConcurrencyAndBufferSize{Concurrency: 1, BufferSize: 10},
+		},
+	}, map[schemas.ModelProvider][]schemas.Key{schemas.VLLM: {key}}, nil)
+	client, err := bifrost.Init(t.Context(), schemas.BifrostConfig{
+		Account: lib.NewBaseAccount(config), Logger: log, ModelCatalog: catalog,
+	})
+	require.NoError(t, err)
+	t.Cleanup(client.Shutdown)
+	handler, err := NewInferenceHandler(nil, client, config)
+	require.NoError(t, err)
+	openaiRouter := router.New()
+	integrations.NewOpenAIRouter(client, config, nil, log).RegisterRoutes(openaiRouter)
+	for _, path := range []string{"/v1/models?provider=vllm", "/v1/models", "/openai/v1/models?provider=vllm"} {
+		t.Run(path, func(t *testing.T) {
+			ctx := &fasthttp.RequestCtx{}
+			ctx.Request.SetRequestURI(path)
+			if strings.HasPrefix(path, "/openai/") {
+				openaiRouter.Handler(ctx)
+			} else {
+				handler.listModels(ctx)
+			}
+			require.Equal(t, 200, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+			var response schemas.BifrostListModelsResponse
+			require.NoError(t, schemas.Unmarshal(ctx.Response.Body(), &response))
+			require.Len(t, response.Data, 1)
+			require.Equal(t, "vllm/alias-a", response.Data[0].ID)
+		})
+	}
+}
+
 // A catalog-known Scribe model is authorized separately from upstream inventory.
 // Provider ListModels must not synthesize catalog entries, even with a catalog wired.
 func TestElevenlabsProviderListingDoesNotSynthesizeCatalog(t *testing.T) {
@@ -585,6 +639,7 @@ func catalogWithDatasheetForTest(t testing.TB, ds *datasheet.Store) *modelcatalo
 
 // datasheetForTest returns a datasheet over a new live store closed when the test ends.
 var datasheetForTest = datasheettest.New
+
 // TestResponsesRetrieveForwardsLastEventID pins that GET /v1/responses/{id}?stream=true resumes a
 // Gemini Interactions stream at the caller's last_event_id rather than replaying it from the start.
 func TestResponsesRetrieveForwardsLastEventID(t *testing.T) {
