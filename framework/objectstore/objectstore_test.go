@@ -21,6 +21,7 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob"
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/bytedance/sonic"
 	"github.com/maximhq/bifrost/core/schemas"
 )
@@ -1068,6 +1069,337 @@ func BenchmarkAzurePut(b *testing.B) {
 				if err := store.Put(ctx, "benchmark/log.json", data, tags); err != nil {
 					b.Fatal(err)
 				}
+			}
+		})
+	}
+}
+
+func TestR2DeleteBatchObjectErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		response string
+		want     string
+	}{
+		{
+			name:     "failure details",
+			response: `<Error><Key>logs/failed.json</Key><Code>AccessDenied</Code><Message>Access denied</Message></Error><Error><Key>logs/other.json</Key><Code>InternalError</Code></Error>`,
+			want:     "objectstore: r2 2 objects failed to delete in batch starting at index 1000 (first: key=logs/failed.json code=AccessDenied message=Access denied)",
+		},
+		{
+			name:     "missing optional details",
+			response: `<Error><Key>logs/failed.json</Key></Error>`,
+			want:     "objectstore: r2 1 objects failed to delete in batch starting at index 1000 (first: key=logs/failed.json code= message=)",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				calls++
+				if req.Method != http.MethodPost || !req.URL.Query().Has("delete") {
+					t.Errorf("unexpected request: %s %s", req.Method, req.URL)
+				}
+				w.Header().Set("Content-Type", "application/xml")
+				failures := ""
+				if calls == 2 {
+					failures = tc.response
+				}
+				fmt.Fprintf(w, `<DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">%s</DeleteResult>`, failures)
+			}))
+			defer server.Close()
+			store := &R2ObjectStore{
+				client: s3.New(s3.Options{
+					Region:                     "auto",
+					BaseEndpoint:               aws.String(server.URL),
+					Credentials:                aws.AnonymousCredentials{},
+					UsePathStyle:               true,
+					RequestChecksumCalculation: aws.RequestChecksumCalculationWhenRequired,
+				}),
+				bucket: "test-bucket",
+			}
+			keys := make([]string, 1002)
+			for i := range keys {
+				keys[i] = fmt.Sprintf("logs/%d.json", i)
+			}
+			keys[1000], keys[1001] = "logs/failed.json", "logs/other.json"
+			err := store.DeleteBatch(context.Background(), keys)
+			if err == nil || err.Error() != tc.want {
+				t.Fatalf("DeleteBatch error: got %v, want %s", err, tc.want)
+			}
+			if calls != 2 {
+				t.Fatalf("got %d requests, want 2", calls)
+			}
+		})
+	}
+}
+
+// TestObjectStoreEndpointSecurity ensures R2 requires HTTPS while S3 retains
+// HTTP support for local and internal S3-compatible services.
+func TestObjectStoreEndpointSecurity(t *testing.T) {
+	t.Setenv("AWS_CONFIG_FILE", t.TempDir()+"/config")
+	t.Setenv("BIFROST_TEST_R2_ENDPOINT", "http://account.r2.cloudflarestorage.com")
+	for _, tc := range []struct {
+		name     string
+		backend  StoreType
+		endpoint string
+		valid    bool
+		wantErr  string
+	}{
+		{"r2 https", StoreTypeR2, "https://account.r2.cloudflarestorage.com", true, ""},
+		{"r2 jurisdiction https", StoreTypeR2, "https://account.eu.r2.cloudflarestorage.com", true, ""},
+		{"r2 trailing slash", StoreTypeR2, "https://account.r2.cloudflarestorage.com/", true, ""},
+		{"r2 bucket in path", StoreTypeR2, "https://account.r2.cloudflarestorage.com/test-bucket", false, "remove the bucket name"},
+		{"r2 http", StoreTypeR2, "http://account.r2.cloudflarestorage.com", false, "HTTPS"},
+		{"r2 local http", StoreTypeR2, "http://localhost:9000", false, "HTTPS"},
+		{"r2 http from environment", StoreTypeR2, "env.BIFROST_TEST_R2_ENDPOINT", false, "HTTPS"},
+		{"s3 local http", StoreTypeS3, "http://localhost:9000", true, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &Config{
+				Type:            tc.backend,
+				Bucket:          *schemas.NewSecretVar("test-bucket"),
+				Region:          schemas.NewSecretVar("auto"),
+				Endpoint:        schemas.NewSecretVar(tc.endpoint),
+				AccessKeyID:     schemas.NewSecretVar("test-key"),
+				SecretAccessKey: schemas.NewSecretVar("test-secret"),
+			}
+			store, err := NewObjectStore(context.Background(), cfg, nil)
+			if tc.valid {
+				if err != nil {
+					t.Fatalf("valid endpoint rejected: %v", err)
+				}
+				if err := store.Close(); err != nil {
+					t.Fatal(err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
+			}
+		})
+	}
+}
+
+// TestR2StorageContract covers the shared write options and error contract used
+// by HybridLogStore after the format/compression migration.
+func TestR2StorageContract(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		compress    bool
+		compression string
+		opts        PutOptions
+		wantGzip    bool
+	}{
+		{name: "default JSON"},
+		{name: "legacy gzip", compress: true, wantGzip: true},
+		{name: "explicit gzip", compression: CompressionGzip, wantGzip: true},
+		{name: "explicit none", compress: true, compression: CompressionNone},
+		{name: "parquet skips outer gzip", compress: true, opts: PutOptions{ContentType: ContentTypeParquet, SkipCompression: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := []byte(`{"message":"hello"}`)
+			if tc.opts.ContentType == ContentTypeParquet {
+				var err error
+				data, err = EncodeJSONObjectToParquet(data, CompressionSnappy)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if req.Method == http.MethodPut {
+					body, err := io.ReadAll(req.Body)
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					if got := req.Header.Get("Content-Encoding"); (got == "gzip") != tc.wantGzip {
+						t.Errorf("Content-Encoding = %q, want gzip %v", got, tc.wantGzip)
+					}
+					if tc.wantGzip {
+						body, err = gzipDecompress(body)
+						if err != nil {
+							t.Error(err)
+							return
+						}
+					}
+					if !bytes.Equal(body, data) {
+						t.Error("stored bytes differ")
+					}
+					wantType := tc.opts.ContentType
+					if wantType == "" {
+						wantType = ContentTypeJSON
+					}
+					if got := req.Header.Get("Content-Type"); got != wantType {
+						t.Errorf("Content-Type = %q, want %q", got, wantType)
+					}
+					if req.Header.Get("X-Amz-Tagging") != "" {
+						t.Error("R2 request contains unsupported tags")
+					}
+					return
+				}
+				w.Header().Set("Content-Type", "application/xml")
+				if strings.HasSuffix(req.URL.Path, "/denied") {
+					w.WriteHeader(http.StatusForbidden)
+					fmt.Fprint(w, `<Error><Code>AccessDenied</Code><Message>Denied</Message></Error>`)
+				} else {
+					w.WriteHeader(http.StatusNotFound)
+					fmt.Fprint(w, `<Error><Code>NoSuchKey</Code><Message>Missing</Message></Error>`)
+				}
+			}))
+			defer server.Close()
+			store, err := NewR2ObjectStore(context.Background(), &Config{
+				Type: StoreTypeR2, Bucket: *schemas.NewSecretVar("bucket"), Endpoint: schemas.NewSecretVar(server.URL),
+				AccessKeyID: schemas.NewSecretVar("test-key"), SecretAccessKey: schemas.NewSecretVar("test-secret"),
+				Compress: tc.compress, Compression: tc.compression,
+			}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			opts := store.client.Options()
+			opts.HTTPClient = server.Client()
+			opts.UsePathStyle = true
+			store.client = s3.New(opts)
+			if err := PutWith(context.Background(), store, "object", data, map[string]string{"test": "tag"}, tc.opts); err != nil {
+				t.Fatal(err)
+			}
+			for _, key := range []string{"missing", "denied"} {
+				_, err := store.Get(context.Background(), key)
+				if err == nil || errors.Is(err, ErrNotFound) != (key == "missing") {
+					t.Errorf("Get(%q): unexpected error classification: %v", key, err)
+				}
+			}
+		})
+	}
+}
+
+// TestR2GetReadLimits ensures Get bounds the stored body and the decompressed
+// payload separately, so a small gzip body cannot expand without limit.
+func TestR2GetReadLimits(t *testing.T) {
+	const limit = 64
+	small := []byte(`{"message":"hello"}`)
+	large := bytes.Repeat([]byte("a"), limit+1)
+	gzipSmall, err := gzipCompress(small)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gzipLarge, err := gzipCompress(bytes.Repeat([]byte("a"), 100*limit))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gzipLarge) > limit {
+		t.Fatalf("compressed fixture is %d bytes, want at most %d", len(gzipLarge), limit)
+	}
+	for _, tc := range []struct {
+		name     string
+		body     []byte
+		gzip     bool
+		chunked  bool
+		want     []byte
+		tooLarge bool
+	}{
+		{name: "body at limit", body: large[:limit], want: large[:limit]},
+		{name: "body over limit", body: large, tooLarge: true},
+		{name: "body over limit without content length", body: large, chunked: true, tooLarge: true},
+		{name: "gzip within limit", body: gzipSmall, gzip: true, want: small},
+		{name: "gzip expands over limit", body: gzipLarge, gzip: true, tooLarge: true},
+		{name: "invalid gzip returns raw bytes", body: small, gzip: true, want: small},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if tc.gzip {
+					w.Header().Set("Content-Encoding", "gzip")
+				}
+				if tc.chunked {
+					w.WriteHeader(http.StatusOK)
+					w.(http.Flusher).Flush()
+				}
+				_, _ = w.Write(tc.body)
+			}))
+			defer server.Close()
+			store := &R2ObjectStore{
+				client: s3.New(s3.Options{
+					Region:                     "auto",
+					BaseEndpoint:               aws.String(server.URL),
+					Credentials:                aws.AnonymousCredentials{},
+					UsePathStyle:               true,
+					RequestChecksumCalculation: aws.RequestChecksumCalculationWhenRequired,
+				}),
+				bucket:         "test-bucket",
+				maxObjectBytes: limit,
+			}
+			got, err := store.Get(context.Background(), "object")
+			if tc.tooLarge {
+				if !errors.Is(err, errR2ObjectTooLarge) {
+					t.Fatalf("Get error: got %v, want %v", err, errR2ObjectTooLarge)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(got, tc.want) {
+				t.Fatalf("Get returned %d bytes, want %d", len(got), len(tc.want))
+			}
+		})
+	}
+}
+
+// TestR2PutSizeLimits ensures Put rejects anything Get would refuse to read,
+// without sending a request that would replace the stored object.
+func TestR2PutSizeLimits(t *testing.T) {
+	const limit = 64
+	incompressible := make([]byte, limit)
+	for i := range incompressible {
+		incompressible[i] = byte(i*131 + 7)
+	}
+	for _, tc := range []struct {
+		name     string
+		compress bool
+		data     []byte
+		tooLarge bool
+	}{
+		{name: "payload at limit", data: bytes.Repeat([]byte("a"), limit)},
+		{name: "payload over limit", data: bytes.Repeat([]byte("a"), limit+1), tooLarge: true},
+		{name: "gzip payload over limit", compress: true, data: bytes.Repeat([]byte("a"), limit+1), tooLarge: true},
+		{name: "gzip body over limit", compress: true, data: incompressible, tooLarge: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var stored []byte
+			requests := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				requests++
+				if req.Method == http.MethodPut {
+					stored, _ = io.ReadAll(req.Body)
+					return
+				}
+				_, _ = w.Write(stored)
+			}))
+			defer server.Close()
+			store := &R2ObjectStore{
+				client: s3.New(s3.Options{
+					Region:                     "auto",
+					BaseEndpoint:               aws.String(server.URL),
+					Credentials:                aws.AnonymousCredentials{},
+					UsePathStyle:               true,
+					RequestChecksumCalculation: aws.RequestChecksumCalculationWhenRequired,
+				}),
+				bucket:         "test-bucket",
+				compress:       tc.compress,
+				maxObjectBytes: limit,
+			}
+			err := store.Put(context.Background(), "object", tc.data, nil)
+			if tc.tooLarge {
+				if !errors.Is(err, errR2ObjectTooLarge) {
+					t.Fatalf("Put error: got %v, want %v", err, errR2ObjectTooLarge)
+				}
+				if requests != 0 {
+					t.Fatalf("Put sent %d requests, want 0", requests)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := store.Get(context.Background(), "object")
+			if err != nil || !bytes.Equal(got, tc.data) {
+				t.Fatalf("Get after Put at the limit: %d bytes, err %v", len(got), err)
 			}
 		})
 	}

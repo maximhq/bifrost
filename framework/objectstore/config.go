@@ -13,6 +13,7 @@ type StoreType string
 const (
 	StoreTypeS3    StoreType = "s3"
 	StoreTypeGCS   StoreType = "gcs"
+	StoreTypeR2    StoreType = "r2"
 	StoreTypeAzure StoreType = "azure"
 )
 
@@ -38,7 +39,7 @@ const (
 
 // Config holds the configuration for an object store.
 type Config struct {
-	Type   StoreType         `json:"type"`   // "s3", "gcs", or "azure"
+	Type   StoreType         `json:"type"`   // "s3", "gcs", "r2", or "azure"
 	Bucket schemas.SecretVar `json:"bucket"` // Bucket name, or Azure container name.
 
 	// Common fields (apply to all store types)
@@ -55,7 +56,7 @@ type Config struct {
 	// DefaultAzureCredential with Endpoint instead.
 	ConnectionString *schemas.SecretVar `json:"connection_string,omitempty"`
 
-	// S3 fields (used when Type == "s3")
+	// S3 API fields (used by S3 and R2; RoleARN is S3-only).
 	Region          *schemas.SecretVar `json:"region,omitempty"`
 	AccessKeyID     *schemas.SecretVar `json:"access_key_id,omitempty"`
 	SecretAccessKey *schemas.SecretVar `json:"secret_access_key,omitempty"`
@@ -152,6 +153,8 @@ func NewObjectStore(ctx context.Context, cfg *Config, logger schemas.Logger) (Ob
 		return NewS3ObjectStore(ctx, cfg, logger)
 	case StoreTypeGCS:
 		return NewGCSObjectStore(ctx, cfg, logger)
+	case StoreTypeR2:
+		return NewR2ObjectStore(ctx, cfg, logger)
 	case StoreTypeAzure:
 		return NewAzureObjectStore(ctx, cfg, logger)
 	default:
