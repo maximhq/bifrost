@@ -3662,6 +3662,95 @@ func TestAnthropicIngress_DisableParallelToolUseMapsToParallelToolCalls(t *testi
 	}
 }
 
+// forcedToolChoiceAnthropicReq builds an /anthropic/v1/messages request that declares a
+// client function, a web search server tool and a web fetch server tool, and forces name.
+func forcedToolChoiceAnthropicReq(model, name string) *AnthropicMessageRequest {
+	webSearch := AnthropicToolType("web_search_20250305")
+	webFetch := AnthropicToolType("web_fetch_20250910")
+	return &AnthropicMessageRequest{
+		Model:     model,
+		MaxTokens: 256,
+		Messages:  []AnthropicMessage{{Role: AnthropicMessageRoleUser, Content: AnthropicContent{ContentStr: schemas.Ptr("Find today's top headline.")}}},
+		Tools: []AnthropicTool{
+			{Name: "get_weather", InputSchema: &schemas.ToolFunctionParameters{Type: "object"}},
+			{Type: &webSearch, Name: "web_search"},
+			{Type: &webFetch, Name: "web_fetch"},
+		},
+		ToolChoice: &AnthropicToolChoice{Type: "tool", Name: name},
+	}
+}
+
+// A forced Anthropic tool_choice reaches an OpenAI Responses target as a choice that names a
+// tool actually sent there, and still comes back to Anthropic as the same forced tool with
+// every declaration kept.
+func TestAnthropicIngress_ForcedToolChoice(t *testing.T) {
+	cases := []struct {
+		name           string
+		force          string
+		wantOpenAIWire string // "" skips the OpenAI wire check
+	}{
+		{name: "web search server tool", force: "web_search",
+			wantOpenAIWire: `{"type":"allowed_tools","mode":"required","tools":[{"type":"web_search"}]}`},
+		{name: "client function", force: "get_weather",
+			wantOpenAIWire: `{"type":"function","name":"get_weather"}`},
+		{name: "web fetch server tool keeps the named choice", force: "web_fetch"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.wantOpenAIWire != "" {
+				ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+				bifrostReq := forcedToolChoiceAnthropicReq("openai/gpt-5", tc.force).ToBifrostResponsesRequest(ctx)
+				wire, err := openai.ToOpenAIResponsesRequest(ctx, bifrostReq).MarshalJSON()
+				if err != nil {
+					t.Fatalf("marshal: %v", err)
+				}
+				node, err := sonic.Get(wire, "tool_choice")
+				if err != nil {
+					t.Fatalf("tool_choice missing from %s", wire)
+				}
+				got, _ := node.Raw()
+				if got != tc.wantOpenAIWire {
+					t.Fatalf("OpenAI tool_choice = %s, want %s", got, tc.wantOpenAIWire)
+				}
+			}
+
+			ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+			bifrostReq := forcedToolChoiceAnthropicReq("claude-sonnet-4-6", tc.force).ToBifrostResponsesRequest(ctx)
+			out, err := ToAnthropicResponsesRequest(ctx, bifrostReq)
+			if err != nil {
+				t.Fatalf("egress error: %v", err)
+			}
+			if out.ToolChoice == nil || out.ToolChoice.Type != "tool" || out.ToolChoice.Name != tc.force {
+				t.Fatalf("Anthropic tool_choice = %+v, want tool %q", out.ToolChoice, tc.force)
+			}
+			got := make([]string, 0, len(out.Tools))
+			for _, tool := range out.Tools {
+				got = append(got, tool.Name)
+			}
+			if want := []string{"get_weather", "web_search", "web_fetch"}; !slices.Equal(got, want) {
+				t.Fatalf("Anthropic tools = %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+// BenchmarkAnthropicIngressForcedToolChoice measures the /anthropic/v1/messages conversion
+// with a forced client function (the common case) and a forced web search server tool.
+func BenchmarkAnthropicIngressForcedToolChoice(b *testing.B) {
+	for _, force := range []string{"get_weather", "web_search"} {
+		b.Run(force, func(b *testing.B) {
+			ctx := schemas.NewBifrostContext(nil, time.Time{})
+			req := forcedToolChoiceAnthropicReq("openai/gpt-5", force)
+			b.ReportAllocs()
+			for b.Loop() {
+				if req.ToBifrostResponsesRequest(ctx) == nil {
+					b.Fatal("nil request")
+				}
+			}
+		})
+	}
+}
+
 func boolPtrString(b *bool) string {
 	if b == nil {
 		return "<nil>"
@@ -4588,6 +4677,8 @@ func TestToAnthropicResponsesRequest_AllowedTools(t *testing.T) {
 		model      string
 		text       *schemas.ResponsesTextConfig
 		withMCP    bool
+		webSearch  bool
+		clientWS   bool // a client function named web_search
 		toolChoice *schemas.ResponsesToolChoice
 		wantType   string // "" means no tool_choice is sent
 		wantTools  []string
@@ -4607,6 +4698,18 @@ func TestToAnthropicResponsesRequest_AllowedTools(t *testing.T) {
 		{name: "the synthetic structured-output tool survives the narrowing", provider: schemas.Vertex, model: "claude-sonnet-4-6",
 			text: makeResponsesTextFormat("pick"), toolChoice: allowed("required", function("tool_a")), wantType: "any",
 			wantTools: []string{"bf_so_pick", "tool_a"}},
+		{name: "a required set of only web search forces it and keeps every tool", webSearch: true,
+			toolChoice: allowed("required", schemas.ResponsesToolChoiceAllowedToolDef{Type: "web_search"}), wantType: "tool",
+			wantTools: []string{"tool_a", "tool_b", "code_exec", "web_search"}},
+		{name: "a model rejecting forced choices narrows a web search set to the server tools", model: "claude-fable-5-1", webSearch: true,
+			toolChoice: allowed("required", schemas.ResponsesToolChoiceAllowedToolDef{Type: "web_search"}), wantType: "",
+			wantTools: []string{"web_search"}},
+		{name: "a web search set without the hosted tool does not keep a client function of that name", clientWS: true,
+			toolChoice: allowed("required", schemas.ResponsesToolChoiceAllowedToolDef{Type: "web_search"}), wantType: "tool",
+			wantTools: []string{}},
+		{name: "a forced web search drops a client function of the same name", webSearch: true, clientWS: true,
+			toolChoice: allowed("required", schemas.ResponsesToolChoiceAllowedToolDef{Type: "web_search"}), wantType: "tool",
+			wantTools: []string{"tool_a", "tool_b", "code_exec", "web_search"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -4624,6 +4727,12 @@ func TestToAnthropicResponsesRequest_AllowedTools(t *testing.T) {
 			}
 			if tc.withMCP {
 				tools = append(tools, mcpTool)
+			}
+			if tc.webSearch {
+				tools = append(tools, schemas.ResponsesTool{Type: schemas.ResponsesToolTypeWebSearch})
+			}
+			if tc.clientWS {
+				tools = append(tools, schemas.ResponsesTool{Type: schemas.ResponsesToolTypeFunction, Name: schemas.Ptr("web_search")})
 			}
 			req := &schemas.BifrostResponsesRequest{
 				Provider: provider,

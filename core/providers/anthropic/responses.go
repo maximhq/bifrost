@@ -4990,7 +4990,7 @@ func (req *AnthropicMessageRequest) ToBifrostResponsesRequest(ctx *schemas.Bifro
 
 	// Convert tool choice if present
 	if req.ToolChoice != nil {
-		bifrostToolChoice := convertAnthropicToolChoiceToBifrost(req.ToolChoice)
+		bifrostToolChoice := convertAnthropicToolChoiceToBifrost(req.ToolChoice, req.Tools)
 		if bifrostToolChoice != nil {
 			bifrostReq.Params.ToolChoice = bifrostToolChoice
 		}
@@ -5479,8 +5479,19 @@ func ToAnthropicResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schema
 		// forced choice; only a forced choice itself is then dropped.
 		if bifrostReq.Params.ToolChoice != nil {
 			anthropicToolChoice := convertResponsesToolChoiceToAnthropic(bifrostReq.Params.ToolChoice)
+			// A set that forces a declared web search server tool keeps every declaration, as the forced choice
+			// already limits the call. When the model rejects that forced choice it is dropped, and without the
+			// hosted tool the name could match a client function, so in both cases the set narrows as usual.
+			keepsDeclarations := anthropicToolChoice != nil && anthropicToolChoice.Type == "tool" && !forcedToolChoiceRejected &&
+				declaresAnthropicWebSearchTool(anthropicReq.Tools, anthropicToolChoice.Name)
+			if keepsDeclarations {
+				// A client function sharing the server tool's name would make the forced name ambiguous.
+				anthropicReq.Tools = slices.DeleteFunc(anthropicReq.Tools, func(tool AnthropicTool) bool {
+					return tool.Name == anthropicToolChoice.Name && isAnthropicCustomTool(&tool)
+				})
+			}
 			if choice := bifrostReq.Params.ToolChoice.ResponsesToolChoiceStruct; anthropicToolChoice != nil && choice != nil &&
-				choice.Type == schemas.ResponsesToolChoiceTypeAllowedTools {
+				choice.Type == schemas.ResponsesToolChoiceTypeAllowedTools && !keepsDeclarations {
 				// Function/custom selectors narrow by name; any other selector (mcp, image_generation)
 				// permits a server tool, which is never filtered, so it rules out "none".
 				named := make([]schemas.ChatToolChoiceAllowedToolsTool, 0, len(choice.Tools))
@@ -10408,8 +10419,9 @@ func convertAnthropicToolToBifrost(tool *AnthropicTool) *schemas.ResponsesTool {
 	return bifrostTool
 }
 
-// convertAnthropicToolChoiceToBifrost converts AnthropicToolChoice to schemas.ToolChoice
-func convertAnthropicToolChoiceToBifrost(toolChoice *AnthropicToolChoice) *schemas.ResponsesToolChoice {
+// convertAnthropicToolChoiceToBifrost converts AnthropicToolChoice to schemas.ToolChoice.
+// tools are the request's declarations, which tell a forced server tool from a client function.
+func convertAnthropicToolChoiceToBifrost(toolChoice *AnthropicToolChoice, tools []AnthropicTool) *schemas.ResponsesToolChoice {
 	if toolChoice == nil {
 		return nil
 	}
@@ -10426,6 +10438,16 @@ func convertAnthropicToolChoiceToBifrost(toolChoice *AnthropicToolChoice) *schem
 		case "none":
 			bifrostToolChoice.ResponsesToolChoiceStr = schemas.Ptr(string(schemas.ResponsesToolChoiceTypeNone))
 		case "tool":
+			// A forced web search server tool has no function to name: it is pinned as the
+			// only hosted tool of a required allowed_tools set.
+			if declaresAnthropicWebSearchTool(tools, toolChoice.Name) {
+				bifrostToolChoice.ResponsesToolChoiceStruct = &schemas.ResponsesToolChoiceStruct{
+					Type:  schemas.ResponsesToolChoiceTypeAllowedTools,
+					Mode:  schemas.Ptr(string(schemas.ResponsesToolChoiceTypeRequired)),
+					Tools: []schemas.ResponsesToolChoiceAllowedToolDef{{Type: string(schemas.ResponsesToolTypeWebSearch)}},
+				}
+				return bifrostToolChoice
+			}
 			// Handle forced tool choice with specific function name
 			bifrostToolChoice.ResponsesToolChoiceStruct = &schemas.ResponsesToolChoiceStruct{
 				Type: schemas.ResponsesToolChoiceTypeFunction,
@@ -10438,6 +10460,16 @@ func convertAnthropicToolChoiceToBifrost(toolChoice *AnthropicToolChoice) *schem
 	}
 
 	return bifrostToolChoice
+}
+
+// declaresAnthropicWebSearchTool reports whether name is a web search server tool in tools.
+func declaresAnthropicWebSearchTool(tools []AnthropicTool, name string) bool {
+	for i := range tools {
+		if tools[i].Name == name && tools[i].Type != nil && strings.HasPrefix(string(*tools[i].Type), "web_search_") {
+			return true
+		}
+	}
+	return false
 }
 
 // flushPendingContentBlocks is a helper that flushes accumulated content blocks into an assistant message
@@ -11007,6 +11039,11 @@ func convertResponsesToolChoiceToAnthropic(toolChoice *schemas.ResponsesToolChoi
 		anthropicChoice.Type = "auto"
 		if toolChoice.ResponsesToolChoiceStruct.Mode != nil && *toolChoice.ResponsesToolChoiceStruct.Mode == "required" {
 			anthropicChoice.Type = "any"
+			// A required set holding only the hosted web search tool forces Anthropic's web search server tool.
+			if allowed := toolChoice.ResponsesToolChoiceStruct.Tools; len(allowed) == 1 && allowed[0].Type == string(schemas.ResponsesToolTypeWebSearch) {
+				anthropicChoice.Type = "tool"
+				anthropicChoice.Name = string(AnthropicToolNameWebSearch)
+			}
 		}
 		return anthropicChoice
 	case "function":
