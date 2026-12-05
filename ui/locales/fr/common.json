@@ -668,6 +668,7 @@
 	},
 	"apiErrors": {
 		"networkUnreachable": "Erreur réseau : impossible de se connecter au serveur",
+		"savedNotApplied": "Votre modification a été enregistrée, mais ce serveur ne l’a pas encore chargée. Elle prendra effet dès que le serveur la chargera, ou au redémarrage du serveur.",
 		"unexpected": "Une erreur inattendue s’est produite",
 		"requestTimeout": "Délai de la requête dépassé",
 		"network": "Erreur réseau"

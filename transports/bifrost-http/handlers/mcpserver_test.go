@@ -145,11 +145,11 @@ func (f *fakeResultToolManager) ExecuteChatMCPTool(context.Context, *schemas.Cha
 
 // callToolResult drives a real tools/call for alpha-echo through a server built with that one
 // tool and returns the decoded result.
-func callToolResult(t *testing.T, tm MCPToolManager) map[string]any {
+func callToolResult(t *testing.T, tm MCPToolExecutor) map[string]any {
 	t.Helper()
 	h := &MCPServerHandler{
-		toolManager: tm,
-		config:      &lib.Config{LiveStore: liveStoreForTest(t), ClientConfig: &configstore.ClientConfig{}},
+		toolExecutor: tm,
+		config:       &lib.Config{LiveStore: liveStoreForTest(t), ClientConfig: &configstore.ClientConfig{}},
 	}
 	h.mcpServer = h.buildServer()
 	tools, _ := h.serverTools([]schemas.ChatTool{{Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{Name: "alpha-echo"}}})
@@ -230,9 +230,9 @@ func TestSyncMCPServer_ReadsToolsWithoutTheTriggersIdentity(t *testing.T) {
 	tm := &syncCtxToolManager{}
 	served := &syncCtxServed{}
 	h := &MCPServerHandler{
-		toolManager: tm,
-		served:      served,
-		config:      &lib.Config{LiveStore: liveStoreForTest(t), ClientConfig: &configstore.ClientConfig{}},
+		toolExecutor: tm,
+		served:       served,
+		config:       &lib.Config{LiveStore: liveStoreForTest(t), ClientConfig: &configstore.ClientConfig{}},
 	}
 	h.mcpServer = h.buildServer()
 	admin := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
@@ -250,11 +250,11 @@ func TestSyncMCPServer_ReadsToolsWithoutTheTriggersIdentity(t *testing.T) {
 
 // initializeResult drives a real initialize through the built server and returns the decoded
 // result, which is what a connecting MCP client would actually receive.
-func initializeResult(t *testing.T, tm MCPToolManager, ctx context.Context) map[string]any {
+func initializeResult(t *testing.T, tm MCPToolExecutor, ctx context.Context) map[string]any {
 	t.Helper()
 	h := &MCPServerHandler{
-		toolManager: tm,
-		config:      &lib.Config{LiveStore: liveStoreForTest(t), ClientConfig: &configstore.ClientConfig{}},
+		toolExecutor: tm,
+		config:       &lib.Config{LiveStore: liveStoreForTest(t), ClientConfig: &configstore.ClientConfig{}},
 	}
 	h.mcpServer = h.buildServer()
 

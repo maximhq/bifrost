@@ -25,11 +25,17 @@ type AccessResolver interface {
 	NarrowListModelsProviders(bifrostCtx *schemas.BifrostContext)
 }
 
-// NewIntegrationHandler creates a new integration handler instance.
-// WebSocket handlers may be nil if WebSocket support is not configured.
+// NewIntegrationHandler creates a new integration handler instance. client and handlerStore are
+// required. WebSocket handlers may be nil if WebSocket support is not configured.
 // accessResolver answers what a request may reach, the same way the inference handler's models
 // manager does; nil leaves every listing with the fan-out it already had.
-func NewIntegrationHandler(client *bifrost.Bifrost, handlerStore lib.HandlerStore, accessResolver AccessResolver, wsResponses *WSResponsesHandler, wsRealtime *WSRealtimeHandler, webrtcRealtime *WebRTCRealtimeHandler, realtimeClientSecrets *RealtimeClientSecretsHandler) *IntegrationHandler {
+func NewIntegrationHandler(client *bifrost.Bifrost, handlerStore lib.HandlerStore, accessResolver AccessResolver, wsResponses *WSResponsesHandler, wsRealtime *WSRealtimeHandler, webrtcRealtime *WebRTCRealtimeHandler, realtimeClientSecrets *RealtimeClientSecretsHandler) (*IntegrationHandler, error) {
+	if client == nil {
+		return nil, MissingDependency("integration", "client")
+	}
+	if handlerStore == nil {
+		return nil, MissingDependency("integration", "handlerStore")
+	}
 	// Initialize all available integration routers
 	extensions := []integrations.ExtensionRouter{
 		integrations.NewOpenAIRouter(client, handlerStore, accessResolver, logger),
@@ -69,7 +75,7 @@ func NewIntegrationHandler(client *bifrost.Bifrost, handlerStore lib.HandlerStor
 		wsRealtime:            wsRealtime,
 		webrtcRealtime:        webrtcRealtime,
 		realtimeClientSecrets: realtimeClientSecrets,
-	}
+	}, nil
 }
 
 // RegisterRoutes registers all integration routes for AI provider compatibility endpoints
