@@ -4862,8 +4862,7 @@
                         "cloudflare",
                         "byteplus",
                         "baseten",
-                        "kimchi",
-                        "iteracompute"
+                        "kimchi"
                       ]
                     },
                     "embedding_model": {
