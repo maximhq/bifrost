@@ -9143,11 +9143,14 @@ func promptCacheResponsesRequest(ctx *schemas.BifrostContext, config *schemas.Pr
 		return r
 	}
 	promptCache := providerUtils.ResolvePromptCacheConfig(ctx, config.PromptCache)
-	if !providerUtils.PromptCacheInjectionEnabled(promptCache, schemas.ResolveBaseProvider(ctx, provider), schemas.ResolveCanonicalModel(ctx, r.Model)) {
+	baseProvider := schemas.ResolveBaseProvider(ctx, provider)
+	model := schemas.ResolveCanonicalModel(ctx, r.Model)
+	if !providerUtils.PromptCacheInjectionEnabled(promptCache, baseProvider, model) {
 		return r
 	}
 	cp := *r
-	cp.Input = providerUtils.InjectResponsesCacheBreakpointsSkipping(promptCache, r.Input, injectedMCPInstructionsResponsesIndex(ctx, r.Input))
+	cp.Input = providerUtils.InjectResponsesCacheBreakpointsLimited(promptCache, r.Input, injectedMCPInstructionsResponsesIndex(ctx, r.Input),
+		providerUtils.MaxInjectedCacheBreakpointsFor(baseProvider, model))
 	return &cp
 }
 
@@ -9548,11 +9551,13 @@ func promptCacheChatRequest(ctx *schemas.BifrostContext, config *schemas.Provide
 		return r
 	}
 	promptCache := providerUtils.ResolvePromptCacheConfig(ctx, config.PromptCache)
-	if !providerUtils.PromptCacheInjectionEnabled(promptCache, baseProvider, schemas.ResolveCanonicalModel(ctx, r.Model)) {
+	model := schemas.ResolveCanonicalModel(ctx, r.Model)
+	if !providerUtils.PromptCacheInjectionEnabled(promptCache, baseProvider, model) {
 		return r
 	}
 	cp := *r
-	cp.Input = providerUtils.InjectChatCacheBreakpointsSkipping(promptCache, r.Input, injectedMCPInstructionsChatIndex(ctx, r.Input))
+	cp.Input = providerUtils.InjectChatCacheBreakpointsLimited(promptCache, r.Input, injectedMCPInstructionsChatIndex(ctx, r.Input),
+		providerUtils.MaxInjectedCacheBreakpointsFor(baseProvider, model))
 	return &cp
 }
 
