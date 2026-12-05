@@ -343,6 +343,29 @@ const itemMatchesProvider = (item, ancestorNames, provider = PROVIDER) => {
   if (routed && !routed.includes(provider)) return false;
   const keywords = PROVIDER_KEYWORDS[provider] || [provider];
   const haystack = buildHaystack(item, ancestorNames);
+  const bodyRaw = item.request?.body?.raw || "";
+  // Extract an explicit "<provider>/..." prefix from the top-level "model" field when present.
+  // Explicit "model": "uncensoredlabs/..." ownership must beat keyword-only folder/haystack
+  // shortcuts (e.g. an UncensoredLabs request under an "OpenRouter compatibility" folder), while
+  // keeping actual openrouter/... rows in openrouter and preventing non-UncensoredLabs primary
+  // requests (e.g. an openai/... call with an uncensoredlabs fallback) from being claimed.
+  const explicitModelProvider = (() => {
+    if (!bodyRaw) return "";
+    try {
+      const parsed = JSON.parse(bodyRaw);
+      if (parsed && typeof parsed === "object" && typeof parsed.model === "string") {
+        const slash = parsed.model.indexOf("/");
+        if (slash > 0) return parsed.model.slice(0, slash).toLowerCase();
+      }
+      return "";
+    } catch {
+      const m = bodyRaw.match(/"model"\s*:\s*"([^"]+)"/i);
+      if (!m) return "";
+      const slash = m[1].indexOf("/");
+      return slash > 0 ? m[1].slice(0, slash).toLowerCase() : "";
+    }
+  })();
+  if (explicitModelProvider === "uncensoredlabs") return provider === "uncensoredlabs";
   // OpenRouter rows (model "openrouter/<vendor>/<model>") embed vendor substrings like
   // gpt-/claude-/gemini, so they'd otherwise be claimed by the openai/anthropic/gemini
   // partitions too. Route them exclusively to the openrouter partition.
@@ -399,10 +422,12 @@ const itemMatchesProvider = (item, ancestorNames, provider = PROVIDER) => {
   if (provider === "soniox") return isSoniox;
   if (isSoniox) return false;
   // UncensoredLabs model ids carry upstream family names ("uncensoredlabs/deepseek-v4.1-flash-fast"),
-  // so the deepseek/minimax partitions would claim them too. Route them exclusively to uncensoredlabs.
-  // An UncensoredLabs row is known by its model prefix, name, URL or folder; prose in a request body is not identity.
+  // so the deepseek/minimax partitions would claim them too. Explicit model prefixes are already routed
+  // above; here, non-body metadata (name, URL, folder) routes model-less UncensoredLabs rows (such as
+  // GET /v1/models) exclusively to uncensoredlabs without letting body prose or fallback names claim
+  // another provider's explicitly prefixed request.
   const isUncensoredLabs =
-    /"model"\s*:\s*"uncensoredlabs\//.test(item.request?.body?.raw || "") ||
+    !explicitModelProvider &&
     buildHaystack({ ...item, request: { ...item.request, body: undefined } }, ancestorNames).includes("uncensoredlabs");
   if (provider === "uncensoredlabs") return isUncensoredLabs;
   if (isUncensoredLabs) return false;
@@ -412,7 +437,6 @@ const itemMatchesProvider = (item, ancestorNames, provider = PROVIDER) => {
   // calls or is named: its model prefix, or its name, URL, description or folder. Prose in a
   // request body is not identity, so a Baseten prompt that mentions Hugging Face stays a Baseten
   // row, and the huggingface partition does not claim it either.
-  const bodyRaw = item.request?.body?.raw || "";
   const isHuggingFace =
     /"model"\s*:\s*"huggingface\//.test(bodyRaw) ||
     buildHaystack({ ...item, request: { ...item.request, body: undefined } }, ancestorNames).includes("huggingface");
