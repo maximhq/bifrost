@@ -76,5 +76,6 @@
   <Warning>
   Behaviour change for Go SDK users passing a `nil` `*schemas.BifrostContext`: nil-context requests no longer inherit values from `bifrost.ctx` or the `Init` parent context (`BifrostContextKeyVirtualKey`, `BifrostContextKeyAPIKeyName`, `BifrostContextKeyAPIKeyID`, `BifrostContextKeyAvailableProviders`, or custom plugin keys). Pass an explicit `*schemas.BifrostContext` when sharing key selection, governance, or custom values across calls.
   </Warning>
+- fix: streaming chat-to-responses conversion closes each tool call before the next one starts, so /anthropic streams emit content_block_stop for a tool_use block before the next block's content_block_start, including for no-arg tools
 - chore: brotli 1.2.8 and dependency updates
 - chore: upgraded Go to 1.27.4
