@@ -373408,6 +373408,66 @@
           "response": []
         }
       ]
+    },
+    {
+      "name": "418. Compat keeps OpenAI chat seed (PR #9382)",
+      "description": "The plain OpenAI gpt-4.1 chat row accepts seed. A narrower qualified image-generation row must not remove it from the outgoing chat payload.",
+      "item": [
+        {
+          "name": "openai/gpt-4.1 compat preserves chat seed - #9382",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('OpenAI chat succeeds', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "});",
+                  "pm.test('Compat preserves the seed in the upstream request', function () {",
+                  "  var raw = (pm.response.json().extra_fields || {}).raw_request;",
+                  "  var outgoing = typeof raw === 'string' ? JSON.parse(raw) : raw;",
+                  "  pm.expect(outgoing, 'upstream request payload missing').to.be.an('object');",
+                  "  pm.expect(outgoing.seed).to.equal(42);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-compat",
+                "value": "[\"should_drop_params\"]"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\": \"openai/gpt-4.1\", \"messages\": [{\"role\": \"user\", \"content\": \"Reply OK.\"}], \"seed\": 42, \"max_completion_tokens\": 16}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }
