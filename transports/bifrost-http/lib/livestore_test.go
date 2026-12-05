@@ -593,7 +593,7 @@ func TestDisableMCPClientRollbackKeepsADisabledClientDisabled(t *testing.T) {
 		ConnectionString: schemas.NewSecretVar("http://127.0.0.1:1"), AuthType: schemas.MCPAuthTypeNone,
 		ToolsToExecute: schemas.WhiteList{"*"}, Disabled: true,
 	}
-	require.NoError(t, c.ConfigStore.CreateMCPClientConfig(ctx, client))
+	require.NoError(t, c.ConfigStore.CreateMCPClientConfig(ctx, client, nil))
 
 	require.Error(t, c.DisableMCPClient(ctx, client.ID), "the runtime has no MCP manager to disable the client in")
 	stored, err := c.ConfigStore.GetMCPClientByID(ctx, client.ID)
@@ -632,7 +632,7 @@ func TestAddMCPClientAgainKeepsTheHeldClient(t *testing.T) {
 		ID: "docs-id", Name: "docs", ConnectionType: schemas.MCPConnectionTypeHTTP,
 		ConnectionString: schemas.NewSecretVar(ts.URL), AuthType: schemas.MCPAuthTypeNone, ToolsToExecute: schemas.WhiteList{"*"},
 	}
-	require.NoError(t, c.ConfigStore.CreateMCPClientConfig(ctx, client))
+	require.NoError(t, c.ConfigStore.CreateMCPClientConfig(ctx, client, nil))
 	require.NoError(t, c.AddMCPClient(ctx, client.ID))
 
 	require.Error(t, c.AddMCPClient(ctx, client.ID), "the runtime already holds the client")
@@ -712,8 +712,7 @@ func TestAddMCPClientServesTheDiscoveryItsRowHolds(t *testing.T) {
 	ctx := context.Background()
 	c, client := newDiscoveryRestoreConfig(t)
 	stored := tokenExchangeClient()
-	stored.DiscoveredTools = tokenExchangeTools()
-	require.NoError(t, c.ConfigStore.CreateMCPClientConfig(ctx, stored))
+	require.NoError(t, c.ConfigStore.CreateMCPClientConfig(ctx, stored, &schemas.MCPDiscovery{Tools: tokenExchangeTools()}))
 
 	require.NoError(t, c.AddMCPClient(ctx, stored.ID))
 	requireServesTheRowsTools(t, client, stored.ID)
@@ -727,7 +726,7 @@ func TestUpdateMCPClientCredentialsServesTheDiscoveryItsRowHolds(t *testing.T) {
 	c, client := newDiscoveryRestoreConfig(t)
 	stored := tokenExchangeClient()
 	stored.PendingVerification = true
-	require.NoError(t, c.ConfigStore.CreateMCPClientConfig(ctx, stored))
+	require.NoError(t, c.ConfigStore.CreateMCPClientConfig(ctx, stored, nil))
 	require.NoError(t, c.AddMCPClient(ctx, stored.ID))
 	clients, err := client.GetMCPClients()
 	require.NoError(t, err)
@@ -758,7 +757,7 @@ func TestMCPClientWritesReachMemoryThroughTheDatabase(t *testing.T) {
 		ID: "docs-id", Name: "docs", ConnectionType: schemas.MCPConnectionTypeHTTP,
 		ConnectionString: schemas.NewSecretVar(ts.URL), AuthType: schemas.MCPAuthTypeNone, ToolsToExecute: schemas.WhiteList{"*"},
 	}
-	require.NoError(t, c.ConfigStore.CreateMCPClientConfig(ctx, client))
+	require.NoError(t, c.ConfigStore.CreateMCPClientConfig(ctx, client, nil))
 	_, ok := c.liveMCPClient(client.ID)
 	require.False(t, ok, "a written row is not in memory until the runtime has taken the client")
 
@@ -817,7 +816,7 @@ func TestRemoveMCPClientDropsItsRecordWhenTheRuntimeCannotStopIt(t *testing.T) {
 		ID: "docs-id", Name: "docs", ConnectionType: schemas.MCPConnectionTypeHTTP,
 		ConnectionString: schemas.NewSecretVar(ts.URL), AuthType: schemas.MCPAuthTypeNone, ToolsToExecute: schemas.WhiteList{"*"},
 	}
-	require.NoError(t, c.ConfigStore.CreateMCPClientConfig(ctx, client))
+	require.NoError(t, c.ConfigStore.CreateMCPClientConfig(ctx, client, nil))
 	require.NoError(t, c.AddMCPClient(ctx, client.ID))
 	require.NoError(t, c.ConfigStore.CreateVirtualKey(ctx, &configstoreTables.TableVirtualKey{
 		ID: "vk-1", Name: "vk-1", Value: *schemas.NewSecretVar("sk-bf-vk-1"), IsActive: schemas.Ptr(true),
@@ -858,8 +857,8 @@ func TestMCPHeaderAllowlistFollowsTheClients(t *testing.T) {
 	}
 	require.Empty(t, c.GetMCPHeaderCombinedAllowlist(), "no clients, no headers")
 
-	require.NoError(t, c.ConfigStore.CreateMCPClientConfig(ctx, client("docs", "x-docs")))
-	require.NoError(t, c.ConfigStore.CreateMCPClientConfig(ctx, client("search", "x-search")))
+	require.NoError(t, c.ConfigStore.CreateMCPClientConfig(ctx, client("docs", "x-docs"), nil))
+	require.NoError(t, c.ConfigStore.CreateMCPClientConfig(ctx, client("search", "x-search"), nil))
 	require.NoError(t, c.refreshMCPClient(ctx, "docs"))
 	require.NoError(t, c.refreshMCPClient(ctx, "search"))
 	require.ElementsMatch(t, schemas.WhiteList{"x-docs", "x-search"}, c.GetMCPHeaderCombinedAllowlist())

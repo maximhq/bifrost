@@ -7259,7 +7259,7 @@ func TestMCPClientPendingVerification_OnlyItsSetterClearsIt(t *testing.T) {
 		PendingOAuthConfig:  &schemas.OAuth2Config{},
 		PendingVerification: true,
 		PerUserDiscovery:    schemas.Ptr(true),
-	}))
+	}, nil))
 	loaded := func() *schemas.MCPClientConfig {
 		config, err := store.GetMCPClientConfigByID(ctx, "pending-client")
 		require.NoError(t, err)
@@ -7318,7 +7318,7 @@ func TestMCPClientPendingVerification_ReadFromTheOldSignalsWithoutTheFlag(t *tes
 		case schemas.MCPAuthTypePerUserHeaders:
 			config.PerUserHeaderKeys = []string{"x-api-key"}
 		}
-		require.NoError(t, store.CreateMCPClientConfig(ctx, config))
+		require.NoError(t, store.CreateMCPClientConfig(ctx, config, nil))
 	}
 	pending := func(id string) bool {
 		config, err := store.GetMCPClientConfigByID(ctx, id)
@@ -7429,7 +7429,7 @@ func TestUpdateMCPClientConfig_TurningPerUserDiscoveryOnOrOff(t *testing.T) {
 				if client.AuthType == schemas.MCPAuthTypePerUserHeaders {
 					client.PerUserHeaderKeys = []string{"x-api-key"}
 				}
-				require.NoError(t, store.CreateMCPClientConfig(ctx, client))
+				require.NoError(t, store.CreateMCPClientConfig(ctx, client, nil))
 			}
 			if tc.tools {
 				tools := map[string]schemas.ChatTool{"notes-search": {
@@ -7481,13 +7481,15 @@ func TestUpdateMCPClientConfig_TurningPerUserDiscoveryOnOrOff(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, schemas.Ptr(tc.to), config.PerUserDiscovery)
 			assert.Equal(t, tc.wantPending, config.PendingVerification, "record of the admin step")
-			assert.Equal(t, tc.wantTools, config.DiscoveredTools != nil, "stored tools")
+			stored, err := store.GetMCPClientByID(ctx, "notes")
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantTools, stored.DiscoveredTools != nil, "stored tools")
 			// The resources, templates and prompts came from the same discovery and go with it.
-			assert.Equal(t, tc.wantTools, config.DiscoveredResources != nil, "stored resources")
-			assert.Equal(t, tc.wantTools, config.DiscoveredResourceTemplates != nil, "stored resource templates")
-			assert.Equal(t, tc.wantTools, config.DiscoveredPrompts != nil, "stored prompts")
+			assert.Equal(t, tc.wantTools, stored.DiscoveredResources != nil, "stored resources")
+			assert.Equal(t, tc.wantTools, stored.DiscoveredResourceTemplates != nil, "stored resource templates")
+			assert.Equal(t, tc.wantTools, stored.DiscoveredPrompts != nil, "stored prompts")
 			if !tc.wantTools {
-				assert.Empty(t, config.DiscoveredInstructions)
+				assert.Empty(t, stored.DiscoveredInstructions)
 				var details string
 				require.NoError(t, store.DB().Model(&tables.TableMCPClient{}).Where("client_id = ?", "notes").Pluck("discovered_tool_details_json", &details).Error)
 				assert.Empty(t, details, "stored tool details")
@@ -7511,7 +7513,7 @@ func TestUpdateMCPClientConfig_KeepsPerUserDiscoveryWhenUnset(t *testing.T) {
 		AuthType:          schemas.MCPAuthTypePerUserHeaders,
 		PerUserHeaderKeys: []string{"x-api-key"},
 		PerUserDiscovery:  schemas.Ptr(true),
-	}))
+	}, nil))
 	stored := func() *bool {
 		row, err := store.GetMCPClientByID(ctx, "pud-client")
 		require.NoError(t, err)
@@ -7543,7 +7545,7 @@ func TestCreateMCPClientConfigStoresToolPricing(t *testing.T) {
 		AuthType:         schemas.MCPAuthTypeHeaders,
 		ToolsToExecute:   []string{"*"},
 		ToolPricing:      map[string]float64{"search": 0.25},
-	}))
+	}, nil))
 	row, err := store.GetMCPClientByID(ctx, "priced-client")
 	require.NoError(t, err)
 	assert.Equal(t, map[string]float64{"search": 0.25}, row.ToolPricing)
@@ -7562,7 +7564,7 @@ func TestUpdateMCPClientConfigHash(t *testing.T) {
 		AuthType:         schemas.MCPAuthTypeHeaders,
 		ToolsToExecute:   []string{"*"},
 		ConfigHash:       "legacy",
-	}))
+	}, nil))
 	// Another node edits the client after this node read it.
 	edited, err := store.GetMCPClientByID(ctx, "hash-client")
 	require.NoError(t, err)
@@ -7595,7 +7597,7 @@ func TestMCPClientServerTypeOnSlugRoundTrip(t *testing.T) {
 		AuthType:         schemas.MCPAuthTypeHeaders,
 		IsCodeModeClient: true,
 		ServerTypeOnSlug: schemas.MCPServerTypeOnSlugDisabled,
-	}))
+	}, nil))
 	stored := func() schemas.MCPServerTypeOnSlug {
 		row, err := store.GetMCPClientByID(ctx, "scm-client")
 		require.NoError(t, err)

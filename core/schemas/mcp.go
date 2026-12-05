@@ -326,7 +326,7 @@ type MCPDiscovery struct {
 	// DiscoveredAt is when this discovery's tools were produced by an
 	// upstream tools/list. The manager compares it against a client's tool
 	// sync interval to decide when a refresh is due. Zero means unknown (e.g.
-	// restored from persisted config), which reads as "not due".
+	// restored from a store), which reads as "not due".
 	DiscoveredAt time.Time
 }
 
@@ -347,6 +347,15 @@ func (d *MCPDiscovery) GetInstructions() string {
 		return ""
 	}
 	return d.Instructions
+}
+
+// IsEmpty reports whether the discovery holds no tools, instructions,
+// resources, resource templates or prompts; nil-safe like GetTools. An empty
+// tool map counts as no tools, so a discovery that found nothing at all is
+// empty.
+func (d *MCPDiscovery) IsEmpty() bool {
+	return d == nil || (len(d.Tools) == 0 && d.Instructions == "" && len(d.Resources) == 0 &&
+		len(d.ResourceTemplates) == 0 && len(d.Prompts) == 0)
 }
 
 // MCPDiscoveryStore holds the discovery results of MCP clients. It is a plain
@@ -1360,16 +1369,6 @@ type MCPClientConfig struct {
 	PerUserDiscovery *bool `json:"per_user_discovery,omitempty"`
 
 	PendingVerification bool `json:"-"` // Server-set: the client still needs its one-time admin sign-in or verification
-
-	// Discovered tools for per-user OAuth clients (persisted so they survive restart)
-	DiscoveredTools map[string]ChatTool `json:"-"` // Discovered tool schemas keyed by prefixed name
-	// DiscoveredInstructions is the upstream's initialize `instructions`, persisted for the
-	// same reason DiscoveredTools is: per-call clients hold no connection to re-read it from.
-	DiscoveredInstructions string `json:"-"`
-	// The upstream's resources, resource templates and prompts, persisted for the same reason.
-	DiscoveredResources         []mcp.Resource         `json:"-"`
-	DiscoveredResourceTemplates []mcp.ResourceTemplate `json:"-"`
-	DiscoveredPrompts           []mcp.Prompt           `json:"-"` // names prefixed like tools
 
 	// PendingOAuthConfig holds the inline `oauth_config` block declared in
 	// config.json for shared-OAuth MCP clients (auth_type == "oauth").

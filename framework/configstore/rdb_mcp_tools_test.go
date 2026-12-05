@@ -27,7 +27,7 @@ func TestUpdateMCPClientDiscovery_TargetedColumnUpdate(t *testing.T) {
 		Name:             "original_name",
 		ConnectionType:   schemas.MCPConnectionTypeHTTP,
 		ConnectionString: schemas.NewSecretVar("https://example.invalid/mcp"),
-	}))
+	}, nil))
 
 	tools := map[string]schemas.ChatTool{
 		"echo": {Type: "function"},
@@ -54,7 +54,7 @@ func TestMCPClientWrites_LeaveStoredToolNameMappingInPlace(t *testing.T) {
 		Name:             "mapping_client",
 		ConnectionType:   schemas.MCPConnectionTypeHTTP,
 		ConnectionString: schemas.NewSecretVar("https://example.invalid/mcp"),
-	}))
+	}, nil))
 	stored := `{"a_b":"a-b"}`
 	require.NoError(t, s.DB().Model(&tables.TableMCPClient{}).Where("client_id = ?", "mcp-mapping-client").Update("tool_name_mapping_json", stored).Error)
 	column := func() string {
@@ -86,8 +86,7 @@ func TestUpdateMCPClientDiscovery_EmptyMapPersistsAsLegitimateZeroTools(t *testi
 		Name:             "empty_tools_client",
 		ConnectionType:   schemas.MCPConnectionTypeHTTP,
 		ConnectionString: schemas.NewSecretVar("https://example.invalid/mcp"),
-		DiscoveredTools:  map[string]schemas.ChatTool{"stale": {Type: "function"}},
-	}))
+	}, &schemas.MCPDiscovery{Tools: map[string]schemas.ChatTool{"stale": {Type: "function"}}}))
 
 	require.NoError(t, s.UpdateMCPClientDiscovery(ctx, "mcp-empty-tools-client", &schemas.MCPDiscovery{Tools: map[string]schemas.ChatTool{}}))
 
@@ -146,7 +145,7 @@ func TestMCPClientConfig_OpenAPIConfigRoundTripsThroughStore(t *testing.T) {
 			SpecTitle:           "Petstore",
 			OperationCount:      3,
 		},
-	}))
+	}, nil))
 
 	byID, err := s.GetMCPClientByID(ctx, "openapi-store-1")
 	require.NoError(t, err)
@@ -210,7 +209,7 @@ func TestMCPClientConfig_ClientCredentialsRoundTripsThroughStore(t *testing.T) {
 		ConnectionString:  schemas.NewSecretVar("https://mcp.example.com/mcp"),
 		AuthType:          schemas.MCPAuthTypeClientCredentials,
 		ClientCredentials: cc,
-	}))
+	}, nil))
 
 	byID, err := s.GetMCPClientConfigByID(ctx, "cc-store-1")
 	require.NoError(t, err)
@@ -259,7 +258,7 @@ func TestMCPClientConfig_AWSSigV4RoundTripsThroughStore(t *testing.T) {
 		ConnectionString: schemas.NewSecretVar("https://gw.gateway.bedrock-agentcore.us-gov-west-1.amazonaws.com/mcp"),
 		AuthType:         schemas.MCPAuthTypeAWSSigV4,
 		AWSSigV4:         cfg,
-	}))
+	}, nil))
 
 	byID, err := s.GetMCPClientConfigByID(ctx, "sigv4-store-1")
 	require.NoError(t, err)
@@ -312,7 +311,7 @@ func TestMaxProtocolVersion_RoundTripsThroughStore(t *testing.T) {
 		ConnectionType:     schemas.MCPConnectionTypeHTTP,
 		ConnectionString:   schemas.NewSecretVar("https://example.invalid/mcp"),
 		MaxProtocolVersion: schemas.MCPProtocolVersion20251125,
-	}))
+	}, nil))
 	byID, err := s.GetMCPClientByID(ctx, "capped")
 	require.NoError(t, err)
 	assert.Equal(t, schemas.MCPProtocolVersion20251125, byID.MaxProtocolVersion)
@@ -332,14 +331,14 @@ func TestMaxProtocolVersion_RoundTripsThroughStore(t *testing.T) {
 }
 
 // A client's discovered catalog round-trips through the targeted update, GetMCPClientByID and
-// GetMCPConfig; resource templates come back as templates.
+// GetMCPClients read through MCPDiscoveryFromTable; resource templates come back as templates.
 func TestUpdateMCPClientDiscovery_ResourcesAndPromptsRoundTrip(t *testing.T) {
 	s := setupRDBTestStore(t)
 	ctx := context.Background()
 	require.NoError(t, s.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{
 		ID: "listing-client", Name: "docs", ConnectionType: schemas.MCPConnectionTypeHTTP,
 		ConnectionString: schemas.NewSecretVar("https://example.invalid/mcp"),
-	}))
+	}, nil))
 	discovery := &schemas.MCPDiscovery{
 		Tools:             map[string]schemas.ChatTool{},
 		Resources:         []mcp.Resource{mcp.NewResource("file:///handbook.md", "handbook")},
@@ -357,12 +356,15 @@ func TestUpdateMCPClientDiscovery_ResourcesAndPromptsRoundTrip(t *testing.T) {
 	require.Len(t, row.DiscoveredPrompts, 1)
 	assert.Equal(t, "docs-review", row.DiscoveredPrompts[0].Name)
 
-	clients, err := s.GetMCPClientConfigs(ctx)
+	rows, err := s.GetMCPClients(ctx)
 	require.NoError(t, err)
-	require.Len(t, clients, 1)
-	assert.Len(t, clients[0].DiscoveredResources, 1)
-	assert.Len(t, clients[0].DiscoveredResourceTemplates, 1)
-	assert.Len(t, clients[0].DiscoveredPrompts, 1)
+	require.Len(t, rows, 1)
+	listed := MCPDiscoveryFromTable(&rows[0])
+	assert.Empty(t, listed.Tools)
+	assert.NotNil(t, listed.Tools, "a discovery that found no tools reads back as an empty tool list")
+	assert.Len(t, listed.Resources, 1)
+	assert.Len(t, listed.ResourceTemplates, 1)
+	assert.Len(t, listed.Prompts, 1)
 
 	// A server that stopped offering prompts clears the stored list.
 	discovery.Prompts = nil
@@ -383,7 +385,7 @@ func TestUpdateMCPClientConfig_KeepsSavedSnapshot(t *testing.T) {
 	require.NoError(t, s.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{
 		ID: "verified-client", Name: "docs", ConnectionType: schemas.MCPConnectionTypeHTTP,
 		ConnectionString: schemas.NewSecretVar("https://example.invalid/mcp"),
-	}))
+	}, nil))
 	require.NoError(t, s.UpdateMCPClientDiscovery(ctx, "verified-client", &schemas.MCPDiscovery{
 		Tools:             map[string]schemas.ChatTool{"docs-search": {Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{Name: "docs-search"}}},
 		Instructions:      "Use the handbook first.",
@@ -418,7 +420,7 @@ func TestUpdateMCPClientDiscovery_ToolDetailsRoundTrip(t *testing.T) {
 	require.NoError(t, s.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{
 		ID: "details-client", Name: "weather", ConnectionType: schemas.MCPConnectionTypeHTTP,
 		ConnectionString: schemas.NewSecretVar("https://example.invalid/mcp"),
-	}))
+	}, nil))
 	tool := schemas.ChatTool{
 		Type:        schemas.ChatToolTypeFunction,
 		Function:    &schemas.ChatToolFunction{Name: "weather-forecast"},
@@ -456,7 +458,7 @@ func TestUpdateMCPClientConfig_StoresToolDetails(t *testing.T) {
 	require.NoError(t, s.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{
 		ID: "edited-client", Name: "weather", ConnectionType: schemas.MCPConnectionTypeHTTP,
 		ConnectionString: schemas.NewSecretVar("https://example.invalid/mcp"),
-	}))
+	}, nil))
 	tool := func(title string) map[string]schemas.ChatTool {
 		return map[string]schemas.ChatTool{"weather-forecast": {
 			Type:     schemas.ChatToolTypeFunction,
@@ -485,7 +487,7 @@ func TestMCPClientExposeLists_RoundTrip(t *testing.T) {
 	require.NoError(t, s.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{
 		ID: "expose-client", Name: "docs", ConnectionType: schemas.MCPConnectionTypeHTTP,
 		ConnectionString: schemas.NewSecretVar("https://example.invalid/mcp"),
-	}))
+	}, nil))
 	config, err := s.GetMCPClientConfigByID(ctx, "expose-client")
 	require.NoError(t, err)
 	assert.Nil(t, config.PromptsToExpose, "unset exposes every prompt")
