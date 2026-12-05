@@ -611,7 +611,7 @@ function folderD() {
     miss("D27 n changed misses", "openai", sdkChat("D27: reply with one word: ready.", { n: 2 }), [H.key("d27")], { distinct: ["d27"] }),
     write("D27 OpenAI SDK route stream write", "openai", sdkChat("D27 stream: reply with one word: ready.", { stream: true, n: 1 }), [H.key("d27s")], { save: "d27s", stream: { finalOnly: true } }),
     hit("D27 the same stream hits", "openai", sdkChat("D27 stream: reply with one word: ready.", { stream: true, n: 1 }), [H.key("d27s")], { same: "d27s", stream: { finalOnly: true } }),
-    miss("D27 the stream with n changed misses", "openai", sdkChat("D27 stream: reply with one word: ready.", { stream: true, n: 2 }), [H.key("d27s")], { distinct: ["d27s"] }),
+    miss("D27 the stream with n changed misses", "openai", sdkChat("D27 stream: reply with one word: ready.", { stream: true, n: 2 }), [H.key("d27s")], { distinct: ["d27s"], stream: { finalOnly: true } }),
     putPlugin("D cleanup: direct baseline", DIRECT()),
   ]);
 }
@@ -702,7 +702,8 @@ function folderX() {
       same: "x13t",
       stream: { finalOnly: true, compare: "x13t" },
     }),
-    miss("X13 the stream with another schema name misses", "responses", responses("X13 stream: reply with one word: ready.", { stream: true, text: wordFormat("scw_other") }), [H.key("x13t")], { distinct: ["x13t"] }),
+    miss("X13 the stream with another schema name misses", "responses", responses("X13 stream: reply with one word: ready.", { stream: true, text: wordFormat("scw_other") }), [H.key("x13t")], { distinct: ["x13t"], stream: { finalOnly: true } }),
+    miss("X13 the stream with strict false misses", "responses", responses("X13 stream: reply with one word: ready.", { stream: true, text: wordFormat("scw_word", false) }), [H.key("x13t")], { distinct: ["x13t"], stream: { finalOnly: true } }),
     putPlugin("X cleanup: direct baseline", DIRECT()),
   ]);
 }
@@ -1257,6 +1258,7 @@ function folderS() {
     hit("S32 the paraphrase with the same format is a semantic hit", "responses", responses(p1.paraphrase, { text: wordFormat("scw_word") }), [H.key("s32")], semanticHit("s32")),
     miss("S32 the paraphrase with another format misses", "responses", responses(p1.paraphrase, { text: wordFormat("scw_other") }), [H.key("s32")], { distinct: ["s32"], ...embedded }),
     miss("S32 the paraphrase with another schema body misses", "responses", responses(p1.paraphrase, { text: wordFormat("scw_word", true, "answer") }), [H.key("s32")], { distinct: ["s32"], ...embedded }),
+    miss("S32 the paraphrase with strict false misses", "responses", responses(p1.paraphrase, { text: wordFormat("scw_word", false) }), [H.key("s32")], { distinct: ["s32"], ...embedded }),
     // S33: the same on a Responses stream.
     write("S33 responses stream write with a json_schema format", "responses", responses(p2.canonical, { stream: true, text: wordFormat("scw_word") }), [H.key("s33")], {
       save: "s33",
@@ -1271,7 +1273,16 @@ function folderS() {
       ...semanticHit("s33"),
       stream: { finalOnly: true, sameCount: "s33" },
     }),
-    miss("S33 the paraphrase stream with another schema body misses", "responses", responses(p2.paraphrase, { stream: true, text: wordFormat("scw_word", true, "answer") }), [H.key("s33")], { distinct: ["s33"], ...embedded }),
+    miss("S33 the paraphrase stream with another schema body misses", "responses", responses(p2.paraphrase, { stream: true, text: wordFormat("scw_word", true, "answer") }), [H.key("s33")], {
+      distinct: ["s33"],
+      ...embedded,
+      stream: { finalOnly: true },
+    }),
+    miss("S33 the paraphrase stream with strict false misses", "responses", responses(p2.paraphrase, { stream: true, text: wordFormat("scw_word", false) }), [H.key("s33")], {
+      distinct: ["s33"],
+      ...embedded,
+      stream: { finalOnly: true },
+    }),
     // S34: n in semantic mode, on the OpenAI SDK route where n is only the typed field (D27),
     // streamed and not. The exact repeat is a direct hit, the paraphrase with the same n is a semantic
     // hit, and with n changed it misses.
@@ -1292,7 +1303,11 @@ function folderS() {
       ...semanticHit("s34s"),
       stream: { finalOnly: true, sameCount: "s34s" },
     }),
-    miss("S34 the paraphrase stream with n changed misses", "openai", sdkChat(p5.paraphrase, { stream: true, n: 2 }), [H.key("s34s")], { distinct: ["s34s"], ...embedded }),
+    miss("S34 the paraphrase stream with n changed misses", "openai", sdkChat(p5.paraphrase, { stream: true, n: 2 }), [H.key("s34s")], {
+      distinct: ["s34s"],
+      ...embedded,
+      stream: { finalOnly: true },
+    }),
     putPlugin("S cleanup: semantic baseline", SEMANTIC()),
   ]);
 }
