@@ -652,9 +652,156 @@ func TestOmlxDecision_PassesOmlxErrorsThrough(t *testing.T) {
 	}
 }
 
+// --- rerank ----------------------------------------------------------------
+
+const omlxRerankResponseBody = `{"id":"rerank-test","model":"mixedbread-ai/mxbai-rerank-xsmall-v1","results":[{"index":2,"relevance_score":0.9},{"index":0,"relevance_score":0.4,"document":{"content":"doc zero"}},{"index":1,"relevance_score":0.1}],"usage":{"total_tokens":128}}`
+
+func newOmlxRerankRequest() *schemas.BifrostRerankRequest {
+	return &schemas.BifrostRerankRequest{
+		Provider:  schemas.Omlx,
+		Model:     "mixedbread-ai/mxbai-rerank-xsmall-v1",
+		Query:     "what is omlx?",
+		Documents: []schemas.RerankDocument{{Text: "doc zero"}, {Text: "doc one"}, {Text: "doc two"}},
+		Params: &schemas.RerankParameters{
+			TopN:            schemas.Ptr(3),
+			MaxTokensPerDoc: schemas.Ptr(512),
+			ReturnDocuments: schemas.Ptr(true),
+		},
+	}
+}
+
+// A rerank posts oMLX's native /v1/rerank body — documents flattened to plain
+// strings, max_tokens_per_doc translated to oMLX's max_length, top_n and
+// return_documents as modeled params — to the key's URL, sends Bearer auth
+// only when the key has a value, and maps oMLX's Cohere/Jina-shaped reply
+// (including total_tokens-only usage) back to Bifrost, with documents attached
+// in request order when return_documents is on.
+func TestOmlxRerank_PostsNativeBody(t *testing.T) {
+	t.Parallel()
+	var mu sync.Mutex
+	var gotPath, gotAuth string
+	var gotBody []byte
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		gotPath, gotAuth, gotBody = r.URL.Path, r.Header.Get("Authorization"), body
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, omlxRerankResponseBody)
+	}))
+	defer server.Close()
+
+	provider := newTestOmlxProvider(t, server.URL)
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+
+	resp, bifrostErr := provider.Rerank(ctx, schemas.Key{}, newOmlxRerankRequest())
+	require.Nil(t, bifrostErr)
+
+	mu.Lock()
+	path, auth, body := gotPath, gotAuth, gotBody
+	mu.Unlock()
+	require.Equal(t, "/v1/rerank", path)
+	require.Empty(t, auth, "a keyless oMLX must not get an Authorization header")
+	require.JSONEq(t, `{"model":"mixedbread-ai/mxbai-rerank-xsmall-v1","query":"what is omlx?","documents":["doc zero","doc one","doc two"],"top_n":3,"max_length":512,"return_documents":true}`, string(body))
+
+	require.Equal(t, "rerank-test", resp.ID)
+	require.Equal(t, "mixedbread-ai/mxbai-rerank-xsmall-v1", resp.Model)
+	require.NotNil(t, resp.Usage)
+	require.Equal(t, 128, resp.Usage.TotalTokens)
+	// Results come back ordered by relevance, documents resolved from the
+	// request by index.
+	require.Len(t, resp.Results, 3)
+	require.Equal(t, 2, resp.Results[0].Index)
+	require.Equal(t, 0.9, resp.Results[0].RelevanceScore)
+	require.NotNil(t, resp.Results[0].Document)
+	require.Equal(t, "doc two", resp.Results[0].Document.Text)
+	require.Equal(t, 0, resp.Results[1].Index)
+	require.NotNil(t, resp.Results[1].Document)
+	require.Equal(t, "doc zero", resp.Results[1].Document.Text)
+
+	keyWithValue := schemas.Key{Value: *schemas.NewSecretVar("omlx-token")}
+	_, bifrostErr = provider.Rerank(ctx, keyWithValue, newOmlxRerankRequest())
+	require.Nil(t, bifrostErr)
+	mu.Lock()
+	auth = gotAuth
+	mu.Unlock()
+	require.Equal(t, "Bearer omlx-token", auth)
+}
+
+// oMLX-only rerank fields (instruction, max_chunks_per_doc) have no Bifrost
+// model counterpart and reach the wire through extra_params only when the
+// caller opts into passthrough — same posture as decisions, unlike chat.
+func TestOmlxRerank_ExtraParamsRequirePassthrough(t *testing.T) {
+	t.Parallel()
+	var mu sync.Mutex
+	var bodies []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		bodies = append(bodies, string(body))
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, omlxRerankResponseBody)
+	}))
+	defer server.Close()
+
+	provider := newTestOmlxProvider(t, server.URL)
+	extra := map[string]interface{}{"instruction": "Rank by relevance.", "max_chunks_per_doc": 2}
+
+	plain := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	request := newOmlxRerankRequest()
+	request.Params.ExtraParams = extra
+	_, bifrostErr := provider.Rerank(plain, schemas.Key{}, request)
+	require.Nil(t, bifrostErr)
+
+	opted := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	opted.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, true)
+	request = newOmlxRerankRequest()
+	request.Params.ExtraParams = extra
+	_, bifrostErr = provider.Rerank(opted, schemas.Key{}, request)
+	require.Nil(t, bifrostErr)
+
+	mu.Lock()
+	got := bodies
+	mu.Unlock()
+	require.Len(t, got, 2)
+	require.NotContains(t, got[0], "instruction")
+	require.NotContains(t, got[0], "max_chunks_per_doc")
+	require.Contains(t, got[1], `"instruction":"Rank by relevance."`)
+	require.Contains(t, got[1], `"max_chunks_per_doc":2`)
+}
+
+// oMLX's own rerank errors reach the caller with their status and message, in
+// both its native {"error":"..."} string shape and the OpenAI-shaped one.
+func TestOmlxRerank_PassesOmlxErrorsThrough(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		status int
+		body   string
+		want   string
+	}{
+		"native not served": {status: http.StatusBadRequest, body: `{"error":"model 'Qwen/Qwen3-4B' is not a reranker"}`, want: "model 'Qwen/Qwen3-4B' is not a reranker"},
+		"openai shaped":     {status: http.StatusNotFound, body: `{"error":{"message":"model not loaded","type":"invalid_request_error"}}`, want: "model not loaded"},
+	} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(tc.status)
+			_, _ = fmt.Fprint(w, tc.body)
+		}))
+		provider := newTestOmlxProvider(t, server.URL)
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		_, bifrostErr := provider.Rerank(ctx, schemas.Key{}, newOmlxRerankRequest())
+		server.Close()
+		require.NotNil(t, bifrostErr, name)
+		require.Equal(t, schemas.Ptr(tc.status), bifrostErr.StatusCode, name)
+		require.NotNil(t, bifrostErr.Error, name)
+		require.Equal(t, tc.want, bifrostErr.Error.Message, name)
+	}
+}
+
 // --- unsupported surface ----------------------------------------------------
 
-// Everything oMLX does not offer — rerank, OCR, image, video, batch, files,
+// Everything oMLX does not offer — OCR, image, video, batch, files,
 // token counting, containers, cached contents (Google-only; delegating to
 // openai would dial api.openai.com), and passthrough — fails fast with the
 // standard unsupported-operation error instead of hitting the network.
@@ -670,10 +817,6 @@ func TestOmlxUnsupportedOperations(t *testing.T) {
 		name string
 		call func() *schemas.BifrostError
 	}{
-		{"Rerank", func() *schemas.BifrostError {
-			_, e := provider.Rerank(ctx, key, &schemas.BifrostRerankRequest{})
-			return e
-		}},
 		{"OCR", func() *schemas.BifrostError { _, e := provider.OCR(ctx, key, &schemas.BifrostOCRRequest{}); return e }},
 		{"SpeechStream", func() *schemas.BifrostError {
 			_, e := provider.SpeechStream(ctx, noopPostHookRunner, finalizer, key, &schemas.BifrostSpeechRequest{})

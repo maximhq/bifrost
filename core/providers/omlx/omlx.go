@@ -431,10 +431,7 @@ func (provider *OmlxProvider) Decision(ctx *schemas.BifrostContext, key schemas.
 	return bifrostResp, nil
 }
 
-// Rerank is not supported by the oMLX provider.
-func (provider *OmlxProvider) Rerank(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostRerankRequest) (*schemas.BifrostRerankResponse, *schemas.BifrostError) {
-	return nil, providerUtils.NewUnsupportedOperationError(schemas.RerankRequest, provider.GetProviderKey())
-}
+// Rerank is implemented natively in rerank.go against oMLX's /v1/rerank.
 
 // OCR is not supported by the oMLX provider.
 func (provider *OmlxProvider) OCR(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostOCRRequest) (*schemas.BifrostOCRResponse, *schemas.BifrostError) {
