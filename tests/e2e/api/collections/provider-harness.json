@@ -384669,6 +384669,496 @@
           "response": []
         }
       ]
+    },
+    {
+      "name": "430. A request refused with no caller accepted is logged without its content (unauthenticated-refusal-logs) [SERIAL]",
+      "description": "With enforce_auth_on_inference on, governance refuses a request it accepts no caller for: 401 virtual_key_required when nothing was presented, 401 access_not_found when a virtual key that matches nothing was. Governance refuses in its PreLLMHook, which runs after logging's, so logging had already captured the messages and wrote them to the log store with the refusal: anyone who could reach the gateway could store text of their choosing. The row is still written, as the record of the refusal, and now carries none of the request's content. [SERIAL]: the folder turns enforce_auth_on_inference on, which every other row depends on, so the harness runs it in its own pass, alone against the gateway. It reads the stored client config, sends it back with the setting on, sends the two refused chat requests under one fresh session id and one refused relay call (harness-relay-pricing, from the shared profile) under a fresh request id, restores and verifies the original setting, then reads the log rows: two error rows for the session and one Relay Logs row, none carrying the text the requests sent. No request reaches a provider or the relay upstream, and neither config PUT is sent unless this run read the stored config first. Run with FEATURE=\"unauthenticated-refusal-logs\".",
+      "item": [
+        {
+          "name": "[EXPECT-200] openai unauthenticated-refusal-logs read current config",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Collection variables outlive a run in Postman: a snapshot left by an earlier run is not this gateway's config.",
+                  "pm.collectionVariables.unset('unauthRefusalClientConfig');",
+                  "pm.collectionVariables.unset('unauthRefusalOriginal');"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('unauthenticated-refusal-logs: read the stored client config', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var cc = pm.response.json().client_config;",
+                  "  pm.expect(cc, pm.response.text()).to.be.an('object');",
+                  "  pm.collectionVariables.set('unauthRefusalClientConfig', JSON.stringify(cc));",
+                  "  pm.collectionVariables.set('unauthRefusalOriginal', JSON.stringify(cc.enforce_auth_on_inference === true));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/config?from_db=true",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ],
+              "query": [
+                {
+                  "key": "from_db",
+                  "value": "true"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-200] openai unauthenticated-refusal-logs turn inference auth on",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Without the snapshot this run read, a PUT would write a near-empty client config.",
+                  "var snapshot = pm.collectionVariables.get('unauthRefusalClientConfig');",
+                  "if (!snapshot) { pm.execution.skipRequest(); return; }",
+                  "var cc = JSON.parse(snapshot);",
+                  "cc.enforce_auth_on_inference = true;",
+                  "pm.variables.set('unauthRefusalBody', JSON.stringify({ client_config: cc }));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('unauthenticated-refusal-logs: inference auth turned on', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/config",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{unauthRefusalBody}}"
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-401] openai gpt-4o-mini with inference auth on, a chat request with no credential is refused - unauthenticated-refusal-logs",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// A fresh session per run: collection variables outlive a run in Postman, and a read that",
+                  "// picked up an earlier run's rows would see 4, not 2.",
+                  "pm.collectionVariables.set('unauthRefusalSession', 'harness-unauthenticated-refusal-logs-' + pm.variables.replaceIn('{{$guid}}'));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var text = pm.response.text();",
+                  "var json = {}; try { json = pm.response.json() || {}; } catch (e) { json = {}; }",
+                  "pm.test('no credential: refused as virtual_key_required', function () {",
+                  "  pm.expect(pm.response.code, text).to.eql(401);",
+                  "  pm.expect(json.type, text).to.equal('virtual_key_required');",
+                  "  pm.expect((json.extra_fields || {}).error_type, text).to.equal('policy_access_denied');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-session-id",
+                "value": "{{unauthRefusalSession}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-4o-mini\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"harness-unauthenticated-refusal-text\"\n    }\n  ],\n  \"max_tokens\": 3\n}"
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-401] openai gpt-4o-mini with inference auth on, a chat request with a virtual key that matches nothing is refused - unauthenticated-refusal-logs",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var text = pm.response.text();",
+                  "var json = {}; try { json = pm.response.json() || {}; } catch (e) { json = {}; }",
+                  "pm.test('unknown virtual key: refused as access_not_found', function () {",
+                  "  pm.expect(pm.response.code, text).to.eql(401);",
+                  "  pm.expect(json.type, text).to.equal('access_not_found');",
+                  "  pm.expect((json.extra_fields || {}).error_type, text).to.equal('policy_access_denied');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-session-id",
+                "value": "{{unauthRefusalSession}}"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer sk-bf-harness-unauthenticated-refusal-logs-no-such-key"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-4o-mini\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"harness-unauthenticated-refusal-text\"\n    }\n  ],\n  \"max_tokens\": 3\n}"
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-401] relay harness-relay-pricing with inference auth on, a call with no credential is refused - unauthenticated-refusal-logs",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.set('unauthRefusalRelayId', 'harness-unauthenticated-refusal-logs-relay-' + pm.variables.replaceIn('{{$guid}}'));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var text = pm.response.text();",
+                  "var json = {}; try { json = pm.response.json() || {}; } catch (e) { json = {}; }",
+                  "pm.test('relay, no credential: refused as virtual_key_required', function () {",
+                  "  pm.expect(pm.response.code, text).to.eql(401);",
+                  "  pm.expect(json.type, text).to.equal('virtual_key_required');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-request-id",
+                "value": "{{unauthRefusalRelayId}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/relay/harness-relay-pricing/v1/search?note=harness-unauthenticated-refusal-text",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "relay",
+                "harness-relay-pricing",
+                "v1",
+                "search"
+              ],
+              "query": [
+                {
+                  "key": "note",
+                  "value": "harness-unauthenticated-refusal-text"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"query\": \"harness-unauthenticated-refusal-text\"\n}"
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-200] openai unauthenticated-refusal-logs restore original config",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Without the snapshot this run read, a PUT would write a near-empty client config.",
+                  "var snapshot = pm.collectionVariables.get('unauthRefusalClientConfig');",
+                  "if (!snapshot) { pm.execution.skipRequest(); return; }",
+                  "var cc = JSON.parse(snapshot);",
+                  "cc.enforce_auth_on_inference = JSON.parse(pm.collectionVariables.get('unauthRefusalOriginal') || 'false');",
+                  "pm.variables.set('unauthRefusalBody', JSON.stringify({ client_config: cc }));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('unauthenticated-refusal-logs: original setting sent back', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/config",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{unauthRefusalBody}}"
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-200] openai unauthenticated-refusal-logs original config restored",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('unauthenticated-refusal-logs: enforce_auth_on_inference is back to what it was', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var cc = pm.response.json().client_config || {};",
+                  "  pm.expect(cc.enforce_auth_on_inference === true, pm.response.text()).to.eql(JSON.parse(pm.collectionVariables.get('unauthRefusalOriginal') || 'false'));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/config?from_db=true",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ],
+              "query": [
+                {
+                  "key": "from_db",
+                  "value": "true"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "openai unauthenticated-refusal-logs: both refusals are logged, neither with the text it sent",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('unauthenticated-refusal-logs log list responds', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { pm.collectionVariables.unset('unauthRefusalTries'); return; }",
+                  "var logs = (pm.response.json().logs || []);",
+                  "var tries = Number(pm.collectionVariables.get('unauthRefusalTries') || 0);",
+                  "if (logs.length < 2 && tries < 10) {",
+                  "  // Both rows are written by the async log writer (1s batches).",
+                  "  pm.collectionVariables.set('unauthRefusalTries', tries + 1);",
+                  "  setTimeout(function () {}, 1500);",
+                  "  postman.setNextRequest(pm.info.requestName);",
+                  "  return;",
+                  "}",
+                  "pm.collectionVariables.unset('unauthRefusalTries');",
+                  "pm.test('each refusal has its row, logged as an error', function () {",
+                  "  pm.expect(logs.length, 'rows in session: ' + pm.response.text()).to.equal(2);",
+                  "  logs.forEach(function (l) { pm.expect(l.status, JSON.stringify(l)).to.equal('error'); });",
+                  "});",
+                  "pm.test('neither row carries the text the request sent', function () {",
+                  "  logs.forEach(function (l) {",
+                  "    pm.expect(l.input_history == null || l.input_history.length === 0, 'input_history: ' + JSON.stringify(l.input_history)).to.equal(true);",
+                  "    pm.expect(JSON.stringify(l), 'row ' + l.id).to.not.include('harness-unauthenticated-refusal-text');",
+                  "  });",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/logs?session_id={{unauthRefusalSession}}&limit=10"
+          }
+        },
+        {
+          "name": "relay unauthenticated-refusal-logs: the refused relay call is logged without its body or query",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('unauthenticated-refusal-logs relay log list responds', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { pm.collectionVariables.unset('unauthRefusalRelayTries'); return; }",
+                  "var logs = (pm.response.json().logs || []);",
+                  "var tries = Number(pm.collectionVariables.get('unauthRefusalRelayTries') || 0);",
+                  "if (logs.length < 1 && tries < 10) {",
+                  "  // The row is written by the async log writer (1s batches).",
+                  "  pm.collectionVariables.set('unauthRefusalRelayTries', tries + 1);",
+                  "  setTimeout(function () {}, 1500);",
+                  "  postman.setNextRequest(pm.info.requestName);",
+                  "  return;",
+                  "}",
+                  "pm.collectionVariables.unset('unauthRefusalRelayTries');",
+                  "pm.test('the refused relay call has its row, logged as an error', function () {",
+                  "  pm.expect(logs.length, 'rows for the request id: ' + pm.response.text()).to.equal(1);",
+                  "  pm.expect(logs[0].status, JSON.stringify(logs[0])).to.equal('error');",
+                  "  pm.expect(logs[0].status_code, JSON.stringify(logs[0])).to.equal(401);",
+                  "});",
+                  "pm.test('the row carries neither the body nor the query the call sent', function () {",
+                  "  logs.forEach(function (l) {",
+                  "    pm.expect(JSON.stringify(l), 'row ' + l.id).to.not.include('harness-unauthenticated-refusal-text');",
+                  "  });",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/relay-logs?request_id={{unauthRefusalRelayId}}&limit=5"
+          }
+        }
+      ]
     }
   ]
 }
