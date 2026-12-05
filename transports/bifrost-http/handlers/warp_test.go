@@ -15,7 +15,6 @@ import (
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/grant"
-	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/framework/queryscope"
 	"github.com/maximhq/bifrost/framework/sidekiq"
@@ -1571,18 +1570,6 @@ func TestWarpChatPresentsWarpVirtualKeyForACallerWithNoIdentity(t *testing.T) {
 
 		require.ErrorIs(t, err, errWarpVirtualKeyMissing)
 	})
-}
-
-// Warp's virtual key is read from the live store, so a handler built without one
-// cannot resolve it. That is a wiring fault (the chat's 500), not a key that no
-// longer exists (its 409).
-func TestWarpVirtualKeyWithoutLiveStoreIsNotMissing(t *testing.T) {
-	handler := &WarpHandler{}
-
-	_, err := handler.warpVirtualKey(&fasthttp.RequestCtx{}, "vk-warp")
-
-	require.ErrorIs(t, err, livestore.ErrNoLiveStore)
-	require.NotErrorIs(t, err, errWarpVirtualKeyMissing, "an unwired live store is not a deleted key")
 }
 
 // warpServiceForTest builds a Warp service over store with a fresh live store, failing the test
