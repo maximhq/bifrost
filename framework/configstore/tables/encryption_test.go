@@ -2415,6 +2415,68 @@ func TestTableKey_CloudflareUnresolvedSecretVar_RoundTrip(t *testing.T) {
 	assert.True(t, found.CloudflareKeyConfig.AccountID.IsFromSecret())
 }
 
+// TestTableKey_OmlxURLEncryptDecrypt verifies omlx_url is encrypted at rest like the sibling
+// URL columns (ollama_url, sgl_url, vllm_url) and rebuilt as plaintext on read.
+func TestTableKey_OmlxURLEncryptDecrypt(t *testing.T) {
+	db := setupTestDB(t)
+
+	const omlxURL = "http://omlx.local:8080"
+
+	key := &TableKey{
+		Name:       "omlx-url-key",
+		ProviderID: 1,
+		Provider:   "omlx",
+		KeyID:      "omlx-url-uuid",
+		Value:      *schemas.NewSecretVar("omlx-value"),
+		OmlxKeyConfig: &schemas.OmlxKeyConfig{
+			URL: *schemas.NewSecretVar(omlxURL),
+		},
+	}
+
+	require.NoError(t, db.Create(key).Error)
+
+	raw := rawRow(t, db, "config_keys", key.ID)
+	assert.Equal(t, "encrypted", raw["encryption_status"])
+	assert.NotEqual(t, omlxURL, raw["omlx_url"], "omlx_url must not be stored as plaintext")
+	assert.NotEmpty(t, raw["omlx_url"])
+
+	var found TableKey
+	require.NoError(t, db.First(&found, key.ID).Error)
+	require.NotNil(t, found.OmlxKeyConfig, "OmlxKeyConfig was wiped on reload")
+	assert.Equal(t, omlxURL, found.OmlxKeyConfig.URL.GetValue())
+}
+
+// TestTableKey_OmlxUnresolvedSecretVar_RoundTrip checks an env-backed omlx URL is stored as the
+// reference, not encrypted, and still resolves to the reference on read.
+func TestTableKey_OmlxUnresolvedSecretVar_RoundTrip(t *testing.T) {
+	require.NoError(t, os.Unsetenv("FAKE_OMLX_URL_FOR_TEST"))
+
+	db := setupTestDB(t)
+
+	key := &TableKey{
+		Name:       "omlx-unresolved-env",
+		ProviderID: 1,
+		Provider:   "omlx",
+		KeyID:      "omlx-env-uuid-1",
+		Value:      *schemas.NewSecretVar(""),
+		OmlxKeyConfig: &schemas.OmlxKeyConfig{
+			URL: *schemas.NewSecretVar("env.FAKE_OMLX_URL_FOR_TEST"),
+		},
+	}
+
+	require.NoError(t, db.Create(key).Error)
+
+	raw := rawRow(t, db, "config_keys", key.ID)
+	assert.Equal(t, "env.FAKE_OMLX_URL_FOR_TEST", raw["omlx_url"], "a secret reference is stored as-is")
+
+	var found TableKey
+	require.NoError(t, db.First(&found, key.ID).Error)
+
+	require.NotNil(t, found.OmlxKeyConfig, "OmlxKeyConfig was wiped on reload")
+	assert.Equal(t, "env.FAKE_OMLX_URL_FOR_TEST", found.OmlxKeyConfig.URL.GetRawRef())
+	assert.True(t, found.OmlxKeyConfig.URL.IsFromSecret())
+}
+
 // TestTableKey_VertexPlainValue_RoundTrip is a sanity check ensuring that plain
 // (non-env-backed) values still round-trip cleanly through the persistence layer
 // after the IsSet() change. Both branches of the BeforeSave check matter.
