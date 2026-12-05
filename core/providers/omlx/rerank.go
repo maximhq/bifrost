@@ -141,6 +141,20 @@ func (provider *OmlxProvider) Rerank(ctx *schemas.BifrostContext, key schemas.Ke
 		return nil, providerUtils.EnrichError(ctx, providerUtils.NewBifrostOperationError("error converting rerank response", convertErr), jsonData, respBody, sendBackRawRequest, sendBackRawResponse, latency)
 	}
 
+	// The shared converter maps each result back to its document by position and
+	// carries no IDs, so the caller's identifiers are restored from the request.
+	// ID is identity rather than content: it is set whether or not documents were
+	// returned.
+	for i := range bifrostResponse.Results {
+		result := &bifrostResponse.Results[i]
+		if result.Index < 0 || result.Index >= len(request.Documents) {
+			continue
+		}
+		if id := request.Documents[result.Index].ID; id != nil && *id != "" {
+			result.ID = id
+		}
+	}
+
 	// Keep requested model as the canonical model in Bifrost response.
 	bifrostResponse.Model = request.Model
 	bifrostResponse.ExtraFields.Latency = latency.Milliseconds()
