@@ -1003,6 +1003,7 @@ func redactedKeys(keysByProvider map[schemas.ModelProvider][]schemas.Key) []tabl
 				VLLMKeyConfig:          redacted.VLLMKeyConfig,
 				ReplicateKeyConfig:     redacted.ReplicateKeyConfig,
 				OllamaKeyConfig:        redacted.OllamaKeyConfig,
+				OmlxKeyConfig:          redacted.OmlxKeyConfig,
 				SGLKeyConfig:           redacted.SGLKeyConfig,
 				DatabricksKeyConfig:    redacted.DatabricksKeyConfig,
 				CloudflareKeyConfig:    redacted.CloudflareKeyConfig,
@@ -1353,7 +1354,7 @@ func toPricingOverrideSummary(o modelcatalog.PricingOverride) ModelPricingOverri
 // a model the datasheet marks supports_decisions, or without a row the
 // provider's name-based fallback (the gpt-6-luna family on OpenAI, a TypeSafe
 // System One model on OpenRouter, a Clef model on Cloudflare, a decider model on
-// Perplexity, a System One model on Ollama, a decision-models/ slug on Baseten,
+// Perplexity, a System One model on Ollama or oMLX, a decision-models/ slug on Baseten,
 // a Gemini Decision model on Gemini, a Microsoft decision model or the
 // gpt-6-luna family on Azure, which serves it on /openai/v1/decisions). vLLM
 // and SGLang serve decisions for every model they load, so every listed model qualifies.
@@ -1395,6 +1396,10 @@ func (h *ProviderHandler) supportsDecisions(provider schemas.ModelProvider, mode
 		fallback = schemas.IsBasetenDecisionModel(model)
 	case provider == schemas.Gemini:
 		fallback = schemas.IsGeminiDecisionModel(model)
+	case provider == schemas.Omlx:
+		// oMLX serves the same System One families as Ollama (nimble, tev1,
+		// clef, laya) on its /v1/systemone, so the name rule is shared.
+		fallback = schemas.IsOllamaDecisionModel(model)
 	}
 	return schemas.ResolveModelCaps(provider, model).SupportsDecisions(fallback)
 }

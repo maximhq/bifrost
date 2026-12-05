@@ -64,12 +64,13 @@ export function decisionProviderIconKey(provider: ModelProvider): ProviderIconTy
 }
 
 // isDecisionProvider reports a provider that answers /v1/decisions natively:
-// Typesafe, OpenRouter, Cloudflare (Clef), Perplexity, Ollama, Azure
+// Typesafe, OpenRouter, Cloudflare (Clef), Perplexity, Ollama, oMLX, Azure
 // (Microsoft-Decision-1), Databricks (ai_decide, System One), Baseten (its
 // decision-models/ deployments), vLLM and SGLang (every model they load), OpenAI or
 // a custom provider built on it (their decision models, such as gpt-6-luna), Gemini
 // or a custom provider built on it (gemini-decision-1), or a custom provider built
-// on the Typesafe base (Laya, Nimble, Clef). Other providers would only emulate
+// on the Typesafe base (Laya, Nimble, Clef) or on the oMLX base. Other providers
+// would only emulate
 // decisions through chat, so decision-model pickers never offer them. A custom
 // provider whose allowed_requests turns decisions off is left out too, since the
 // gateway rejects its decision calls; no allowed_requests block at all allows them.
@@ -82,11 +83,13 @@ export function isDecisionProvider(provider: ModelProvider): boolean {
 		provider.name === "cloudflare" ||
 		provider.name === "perplexity" ||
 		provider.name === "ollama" ||
+		provider.name === "omlx" ||
 		provider.name === "azure" ||
 		provider.name === "databricks" ||
 		provider.name === "baseten" ||
 		provider.name === "vllm" ||
 		provider.name === "sgl" ||
+		provider.custom_provider_config?.base_provider_type === "omlx" ||
 		isOpenAIDecisionProvider(provider) ||
 		isGeminiDecisionProvider(provider) ||
 		provider.custom_provider_config?.base_provider_type === "typesafe"
@@ -127,7 +130,7 @@ export function defaultDecisionModel(provider: ModelProvider | undefined): strin
 	if (provider?.name === "openrouter") return OPENROUTER_DECISION_MODEL;
 	if (provider?.name === "cloudflare") return CLOUDFLARE_DECISION_MODEL;
 	if (provider?.name === "perplexity") return PERPLEXITY_DECISION_MODEL;
-	if (provider?.name === "ollama") return "";
+	if (provider?.name === "ollama" || provider?.name === "omlx") return "";
 	if (provider?.name === "vllm" || provider?.name === "sgl") return "";
 	if (provider?.name === "azure") return AZURE_DECISION_MODEL;
 	if (provider?.name === "databricks") return DATABRICKS_DECISION_MODEL;

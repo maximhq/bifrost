@@ -42,6 +42,15 @@ func RunStreamErrorStatusCodeTest(t *testing.T, client *bifrost.Bifrost, ctx con
 		return
 	}
 
+	// oMLX does not reject unknown model names on these routes at all: chat
+	// serves them on the loaded engine and Responses completes with a regular
+	// `status: incomplete` terminal event, so there is no provider 4xx before
+	// or during the stream to propagate.
+	if testConfig.Provider == schemas.Omlx {
+		t.Logf("Skipping StreamErrorStatusCode for %s (unknown models are served or end incomplete, never a pre-stream 4xx)", testConfig.Provider)
+		return
+	}
+
 	t.Run("StreamErrorStatusCode", func(t *testing.T) {
 		if os.Getenv("SKIP_PARALLEL_TESTS") != "true" {
 			t.Parallel()

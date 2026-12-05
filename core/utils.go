@@ -80,9 +80,9 @@ func providerRequiresKey(customConfig *schemas.CustomProviderConfig) bool {
 
 // CanProviderKeyValueBeEmpty returns true if the given provider allows the API key to be empty.
 // Some providers like Vertex and Bedrock have their credentials in additional key configs.
-// Ollama and SGL are keyless (API Key is optional) but use per-key server URLs.
+// Ollama, SGL and oMLX are keyless (API Key is optional) but use per-key server URLs.
 func CanProviderKeyValueBeEmpty(providerKey schemas.ModelProvider) bool {
-	return providerKey == schemas.Vertex || providerKey == schemas.Bedrock || providerKey == schemas.BedrockMantle || providerKey == schemas.SageMaker || providerKey == schemas.VLLM || providerKey == schemas.Azure || providerKey == schemas.Ollama || providerKey == schemas.SGL || providerKey == schemas.Databricks
+	return providerKey == schemas.Vertex || providerKey == schemas.Bedrock || providerKey == schemas.BedrockMantle || providerKey == schemas.SageMaker || providerKey == schemas.VLLM || providerKey == schemas.Azure || providerKey == schemas.Ollama || providerKey == schemas.Omlx || providerKey == schemas.SGL || providerKey == schemas.Databricks
 }
 
 // isKeySkippingAllowed gates SkipKeySelection on the provider this attempt resolved to. The flag
@@ -179,6 +179,22 @@ func validateKey(providerKey schemas.ModelProvider, key *schemas.Key) error {
 		}
 		if key.OllamaKeyConfig.URL.GetValue() == "" {
 			return fmt.Errorf("ollama_key_config.url is required")
+		}
+	case schemas.Omlx:
+		if key.OmlxKeyConfig == nil {
+			return fmt.Errorf("omlx_key_config is required")
+		}
+		if key.OmlxKeyConfig.URL.GetValue() == "" {
+			return fmt.Errorf("omlx_key_config.url is required")
+		}
+		// The URL is shown in plain text wherever the key is read back, so it may not be a
+		// place to hide a credential. An oMLX server needs neither; auth goes in the key value.
+		parsedOmlxURL, err := url.Parse(strings.TrimSpace(key.OmlxKeyConfig.URL.GetValue()))
+		if err != nil {
+			return fmt.Errorf("omlx_key_config.url must be a valid URL: %w", err)
+		}
+		if parsedOmlxURL.User != nil {
+			return fmt.Errorf("omlx_key_config.url must not contain userinfo")
 		}
 	case schemas.SGL:
 		if key.SGLKeyConfig == nil {
