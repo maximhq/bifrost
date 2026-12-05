@@ -1748,15 +1748,8 @@ func (h *MCPHandler) forceSyncMCPLibrary(ctx *fasthttp.RequestCtx) {
 	} else {
 		// Resolve the effective MCP library URL from framework config (DB → file → default).
 		mcpLibraryURL := modelcatalog.DefaultMCPLibraryURL
-		// Snapshot under the read lock; updateConfig swaps this pointer from
-		// another request goroutine.
-		h.store.Mu.RLock()
-		storedFrameworkConfig := h.store.FrameworkConfig
-		h.store.Mu.RUnlock()
-		if storedFrameworkConfig != nil && storedFrameworkConfig.Pricing != nil && storedFrameworkConfig.Pricing.MCPLibraryURL != nil {
-			if u := *storedFrameworkConfig.Pricing.MCPLibraryURL; u != "" {
-				mcpLibraryURL = u
-			}
+		if u := h.store.FrameworkSettings().Pricing.MCPLibraryURL; u != nil && *u != "" {
+			mcpLibraryURL = *u
 		}
 		count, err = modelcatalog.SyncMCPLibrary(ctx, mcpLibraryURL, h.store.ConfigStore)
 	}
@@ -3103,17 +3096,9 @@ func (h *MCPHandler) addMCPClient(ctx *fasthttp.RequestCtx) {
 		// identity token and a virtual key; the 'error' conflict behavior
 		// would reject exactly those requests, so the two settings are
 		// mutually exclusive (enforced in both directions — see the
-		// client-config update path).
-		clientConfig, cfgErr := h.store.ConfigStore.GetClientConfig(ctx)
-		if cfgErr != nil {
-			// Fail closed: silently skipping this check on a read error
-			// would let a token_exchange client be created while
-			// dual_credential_conflict_behavior is still 'error', the exact
-			// pairing this validation exists to prevent.
-			SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to load client config to validate dual_credential_conflict_behavior: %v", cfgErr))
-			return
-		}
-		if clientConfig != nil && clientConfig.DualCredentialConflictBehavior == configstoreTables.DualCredentialConflictBehaviorError {
+		// client-config update path). The setting is read from the client
+		// settings record.
+		if h.store.ClientSettings().DualCredentialConflictBehavior == configstoreTables.DualCredentialConflictBehaviorError {
 			SendError(ctx, fasthttp.StatusBadRequest, "auth_type 'token_exchange' cannot be used while dual_credential_conflict_behavior is 'error': change it to 'prefer_idp' or 'prefer_vk' first")
 			return
 		}

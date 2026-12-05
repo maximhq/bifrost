@@ -311,10 +311,7 @@ func TestAuditChange_MCPClientUpdateRecordedWhenVKAssignmentFails(t *testing.T) 
 		ConnectionType: schemas.MCPConnectionTypeHTTP,
 		AuthType:       schemas.MCPAuthTypeNone,
 	}
-	store := &lib.Config{
-		MCPConfig:    &schemas.MCPConfig{},
-		ClientConfig: &configstore.ClientConfig{},
-	}
+	store := libtest.WithSettings(t, &lib.Config{MCPConfig: &schemas.MCPConfig{}}, libtest.Settings{Client: &configstore.ClientConfig{}})
 	libtest.MCPClients(t, store, existing)
 	cfgStore := &auditVKUpdateStore{mockUpdateConfigStore{stored: mcpClientRow(existing)}}
 	store.ConfigStore = cfgStore
@@ -367,7 +364,7 @@ func TestAuditChange_MCPClientDeleteRecordedWhenRuntimeRemovalFails(t *testing.T
 	}); err != nil {
 		t.Fatalf("create client: %v", err)
 	}
-	h := &MCPHandler{store: &lib.Config{LiveStore: liveStoreForTest(t), ConfigStore: cfgStore, ClientConfig: &configstore.ClientConfig{}}, manager: failingRemoveMCPManager{}, governanceManager: pricingOverrideTestGovernanceManager{}}
+	h := &MCPHandler{store: libtest.WithSettings(t, &lib.Config{LiveStore: liveStoreForTest(t), ConfigStore: cfgStore}, libtest.Settings{Client: &configstore.ClientConfig{}}), manager: failingRemoveMCPManager{}, governanceManager: pricingOverrideTestGovernanceManager{}}
 
 	var req fasthttp.Request
 	req.Header.SetMethod(fasthttp.MethodDelete)
@@ -1245,10 +1242,7 @@ func TestCommitPoint_MCPClientUpdateRuntimeFailure(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			SetLogger(&mockLogger{})
 			existing := &schemas.MCPClientConfig{ID: "client-rb", Name: "rb_mcp", EndpointSlug: "rb-slug", ConnectionType: schemas.MCPConnectionTypeHTTP, AuthType: schemas.MCPAuthTypeNone}
-			store := libtest.MCPClients(t, &lib.Config{
-				MCPConfig:    &schemas.MCPConfig{},
-				ClientConfig: &configstore.ClientConfig{},
-			}, existing)
+			store := libtest.MCPClients(t, libtest.WithSettings(t, &lib.Config{MCPConfig: &schemas.MCPConfig{}}, libtest.Settings{Client: &configstore.ClientConfig{}}), existing)
 			cfgStore := &rollbackStore{mockUpdateConfigStore: mockUpdateConfigStore{stored: mcpClientRow(existing)}, failRollback: tc.failRollback}
 			store.ConfigStore = cfgStore
 			h := &MCPHandler{store: store, manager: &failingRuntimeUpdateMCPManager{}, governanceManager: pricingOverrideTestGovernanceManager{}}
@@ -1290,10 +1284,7 @@ func (*notLoadedUpdateMCPManager) UpdateMCPClient(context.Context, string, *sche
 func TestCommitPoint_MCPClientUpdateKeepsTheEditWhenOnlyTheReloadFails(t *testing.T) {
 	SetLogger(&mockLogger{})
 	existing := &schemas.MCPClientConfig{ID: "client-nl", Name: "nl_mcp", EndpointSlug: "nl-slug", ConnectionType: schemas.MCPConnectionTypeHTTP, AuthType: schemas.MCPAuthTypeNone, ConnectionString: schemas.NewSecretVar("http://upstream.invalid/mcp")}
-	store := libtest.MCPClients(t, &lib.Config{
-		MCPConfig:    &schemas.MCPConfig{},
-		ClientConfig: &configstore.ClientConfig{},
-	}, existing)
+	store := libtest.MCPClients(t, libtest.WithSettings(t, &lib.Config{MCPConfig: &schemas.MCPConfig{}}, libtest.Settings{Client: &configstore.ClientConfig{}}), existing)
 	cfgStore := &rollbackStore{mockUpdateConfigStore: mockUpdateConfigStore{stored: mcpClientRow(existing)}}
 	store.ConfigStore = cfgStore
 	h := &MCPHandler{store: store, manager: &notLoadedUpdateMCPManager{}, governanceManager: pricingOverrideTestGovernanceManager{}}
@@ -1349,10 +1340,7 @@ func TestCommitPoint_MCPClientUpdateRuntimeFailureKeepsStoredDiscovery(t *testin
 	SetLogger(&mockLogger{})
 	off := false
 	existing := &schemas.MCPClientConfig{ID: "client-pud", Name: "pud_mcp", EndpointSlug: "pud-slug", ConnectionType: schemas.MCPConnectionTypeHTTP, AuthType: schemas.MCPAuthTypePerUserHeaders, PerUserHeaderKeys: []string{"X-Api-Key"}, PerUserDiscovery: &off}
-	store := libtest.MCPClients(t, &lib.Config{
-		MCPConfig:    &schemas.MCPConfig{},
-		ClientConfig: &configstore.ClientConfig{},
-	}, existing)
+	store := libtest.MCPClients(t, libtest.WithSettings(t, &lib.Config{MCPConfig: &schemas.MCPConfig{}}, libtest.Settings{Client: &configstore.ClientConfig{}}), existing)
 	store.ConfigStore = &storedDiscoveryRollbackStore{rollbackStore{mockUpdateConfigStore: mockUpdateConfigStore{stored: mcpClientRow(existing)}, failRollback: true}}
 	h := &MCPHandler{store: store, manager: withEvictions(&failingRuntimeUpdateMCPManager{}, &evictionLog{}), governanceManager: pricingOverrideTestGovernanceManager{}}
 
@@ -1500,7 +1488,7 @@ func TestCommitPoint_ProviderCreateRollback(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			SetLogger(&mockLogger{})
 			lib.SetLogger(&mockLogger{})
-			cfg := libtest.WithProviders(t, &lib.Config{ClientConfig: &configstore.ClientConfig{}}, nil, nil)
+			cfg := libtest.WithProviders(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), nil, nil)
 			store := &providerDeleteFailStore{ConfigStore: cfg.ConfigStore, failDelete: tc.failDelete, deleteErr: tc.deleteErr}
 			cfg.ConfigStore = store
 			h := &ProviderHandler{
@@ -1535,7 +1523,7 @@ func TestCommitPoint_ProviderCreateRollback(t *testing.T) {
 func TestCommitPoint_ProviderCreateKeepsTheRowWhenOnlyTheReloadFails(t *testing.T) {
 	SetLogger(&mockLogger{})
 	lib.SetLogger(&mockLogger{})
-	cfg := libtest.WithProviders(t, &lib.Config{ClientConfig: &configstore.ClientConfig{}}, nil, nil)
+	cfg := libtest.WithProviders(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), nil, nil)
 	h := &ProviderHandler{
 		config:  cfg,
 		manager: &mockProviderManager{reloadErr: &lib.SavedNotAppliedError{Err: errCommitPointInjected}},
@@ -1554,7 +1542,7 @@ func newProviderRefreshFailingConfig(t *testing.T) *lib.Config {
 	SetLogger(&mockLogger{})
 	lib.SetLogger(&mockLogger{})
 	store := libtest.WithProviders(t, &lib.Config{}, nil, nil).ConfigStore
-	cfg := libtest.FileOnly(t, &lib.Config{ClientConfig: &configstore.ClientConfig{}}, nil, nil)
+	cfg := libtest.FileOnly(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), nil, nil)
 	cfg.ConfigStore = store
 	return cfg
 }
@@ -1599,7 +1587,7 @@ func TestCommitPoint_ProviderUpsertRefreshFailure(t *testing.T) {
 func TestCommitPoint_ProviderUpsertUpdateRejectedAfterAdd(t *testing.T) {
 	SetLogger(&mockLogger{})
 	lib.SetLogger(&mockLogger{})
-	cfg := libtest.WithProviders(t, &lib.Config{ClientConfig: &configstore.ClientConfig{}}, nil, nil)
+	cfg := libtest.WithProviders(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), nil, nil)
 	cfg.ConfigStore = providerUpdateRejectingStore{ConfigStore: cfg.ConfigStore}
 	h := &ProviderHandler{config: cfg, manager: &mockProviderManager{}}
 	body := strings.Replace(string(commitPointProviderBody(t)), "{", `{"concurrency_and_buffer_size":{"concurrency":1,"buffer_size":10},`, 1)
@@ -1622,7 +1610,7 @@ func (providerUpdateRejectingStore) UpdateProvider(context.Context, schemas.Mode
 func TestCommitPoint_ProviderUpdateRejectedWriteRecordsNothing(t *testing.T) {
 	SetLogger(&mockLogger{})
 	lib.SetLogger(&mockLogger{})
-	cfg := libtest.WithProviders(t, &lib.Config{ClientConfig: &configstore.ClientConfig{}}, nil, nil)
+	cfg := libtest.WithProviders(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), nil, nil)
 	store := cfg.ConfigStore
 	h := &ProviderHandler{
 		config:  cfg,
@@ -1657,7 +1645,7 @@ func TestCommitPoint_ProviderUpdateRejectedWriteRecordsNothing(t *testing.T) {
 func TestCommitPoint_ProviderUpdateRecordedWhenRuntimeRebuildFails(t *testing.T) {
 	SetLogger(&mockLogger{})
 	lib.SetLogger(&mockLogger{})
-	cfg := libtest.WithProviders(t, &lib.Config{ClientConfig: &configstore.ClientConfig{}}, nil, nil)
+	cfg := libtest.WithProviders(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), nil, nil)
 	store := cfg.ConfigStore
 	h := &ProviderHandler{
 		config:  cfg,
@@ -2308,12 +2296,10 @@ func TestCommitPoint_ConfigCompatReloadFailure(t *testing.T) {
 			if tc.failRestore {
 				cfgStore = failingRestoreStore{store, &writes}
 			}
-			cfg := newTestOAuth2Config(t, cfgStore, configstoreTables.MCPServerAuthModeHeaders, false)
-			cfg.ClientConfig.Compat = configstore.CompatConfig{ConvertTextToChat: true}
-			if err := store.UpdateClientConfig(context.Background(), cfg.ClientConfig); err != nil {
-				t.Fatalf("seed config: %v", err)
-			}
-			h := &ConfigHandler{store: cfg, manager: stubConfigManager{}, pluginManager: &recordingCompatPluginManager{failReload: true}}
+			cfg := newTestOAuth2Config(t, store, configstoreTables.MCPServerAuthModeHeaders, false)
+			libtest.SaveClientSettings(t, cfg, func(s *configstore.ClientConfig) { s.Compat = configstore.CompatConfig{ConvertTextToChat: true} })
+			cfg.ConfigStore = cfgStore
+			h := &ConfigHandler{store: cfg, manager: stubConfigManager{config: cfg}, pluginManager: &recordingCompatPluginManager{failReload: true}}
 
 			ctx := putConfigCtx(compatAllOffPayload)
 			h.updateConfig(ctx)

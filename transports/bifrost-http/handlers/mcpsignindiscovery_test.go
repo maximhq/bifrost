@@ -16,6 +16,7 @@ import (
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -97,13 +98,7 @@ func newSignInConfig(t *testing.T) (*lib.Config, configstore.ConfigStore) {
 	SetLogger(&mockLogger{})
 	store := newRealOAuth2Store(t)
 	logger := bifrost.NewDefaultLogger(schemas.LogLevelError)
-	return &lib.Config{
-		ConfigStore:              store,
-		ClientConfig:             &configstore.ClientConfig{},
-		OAuthProvider:            newTestOAuthProvider(t, store, logger),
-		MCPHeadersProvider:       newTestHeadersProvider(t, store, logger),
-		MCPPerUserDiscoveryStore: newTestPerUserDiscovery(t, store, logger),
-	}, store
+	return libtest.WithSettings(t, &lib.Config{ConfigStore: store, OAuthProvider: newTestOAuthProvider(t, store, logger), MCPHeadersProvider: newTestHeadersProvider(t, store, logger), MCPPerUserDiscoveryStore: newTestPerUserDiscovery(t, store, logger)}, libtest.Settings{Client: &configstore.ClientConfig{}}), store
 }
 
 // failingDiscoveryWrites is a config store whose per-user discovery writes fail.

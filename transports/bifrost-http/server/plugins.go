@@ -123,7 +123,7 @@ func loadBuiltinPlugin(ctx context.Context, name string, pluginConfig any, bifro
 				pluginCustomLabels = extraConfig.CustomLabels
 			}
 		}
-		telConfig.CustomLabels = mergeCustomLabels(bifrostConfig.ClientConfig.PrometheusLabels, pluginCustomLabels)
+		telConfig.CustomLabels = mergeCustomLabels(bifrostConfig.ClientSettings().PrometheusLabels, pluginCustomLabels)
 		return telemetry.Init(telConfig, bifrostConfig.ModelCatalog, logger)
 
 	case prompts.PluginName:
@@ -135,7 +135,7 @@ func loadBuiltinPlugin(ctx context.Context, name string, pluginConfig any, bifro
 			return nil, fmt.Errorf("failed to marshal logging plugin config: %w", err)
 		}
 		return logging.Init(ctx, loggingConfig, logger, bifrostConfig.LogsStore,
-			bifrostConfig.ConfigStore, bifrostConfig.ModelCatalog, bifrostConfig.MCPCatalog)
+			bifrostConfig.ConfigStore, bifrostConfig.LiveStore, bifrostConfig.ModelCatalog, bifrostConfig.MCPCatalog)
 
 	case governance.PluginName:
 		governanceConfig, err := MarshalPluginConfig[governance.Config](pluginConfig)
@@ -282,12 +282,8 @@ func (s *BifrostHTTPServer) loadBuiltinPlugins(ctx context.Context) error {
 	s.Config.SetPluginOrderInfo(prompts.PluginName, builtinPlacement, schemas.Ptr(2))
 
 	// 3. Logging (if enabled)
-	if (s.Config.ClientConfig.EnableLogging == nil || *s.Config.ClientConfig.EnableLogging) && s.Config.LogsStore != nil {
-		config := &logging.Config{
-			DisableContentLogging:        &s.Config.ClientConfig.DisableContentLogging,
-			RetainContentInObjectStorage: &s.Config.ClientConfig.RetainContentInObjectStorage,
-			LoggingHeaders:               &s.Config.ClientConfig.LoggingHeaders,
-		}
+	if enableLogging := s.Config.ClientSettings().EnableLogging; (enableLogging == nil || *enableLogging) && s.Config.LogsStore != nil {
+		config := &logging.Config{}
 		if s.Config.LogsStoreConfig != nil {
 			config.Writer = s.Config.LogsStoreConfig.Writer
 			config.CaptureClientIP = s.Config.LogsStoreConfig.CaptureClientIP
@@ -300,14 +296,7 @@ func (s *BifrostHTTPServer) loadBuiltinPlugins(ctx context.Context) error {
 
 	// 4. Governance (if enabled and not enterprise)
 	if ctx.Value(schemas.BifrostContextKeyIsEnterprise) == nil {
-		config := &governance.Config{
-			IsVkMandatory:         &s.Config.ClientConfig.EnforceAuthOnInference,
-			RequiredHeaders:       &s.Config.ClientConfig.RequiredHeaders,
-			DisableAutoToolInject: &s.Config.ClientConfig.MCPDisableAutoToolInject,
-
-			ObjectOwnershipEnforced: s.Config.ShouldEnforceVKObjectOwnership,
-		}
-		s.registerPluginWithStatus(ctx, governance.PluginName, nil, config, false)
+		s.registerPluginWithStatus(ctx, governance.PluginName, nil, &governance.Config{}, false)
 	} else {
 		s.markPluginDisabled(governance.PluginName)
 	}
@@ -317,10 +306,7 @@ func (s *BifrostHTTPServer) loadBuiltinPlugins(ctx context.Context) error {
 	// context, and drives the rest of the routing pipeline itself: it publishes the virtual
 	// key's provider allowlist and load balances its providers once a rule has decided.
 	if s.Config.IsPluginLoaded(s.getGovernancePluginName()) {
-		config := &routing.Config{
-			ChainMaxDepth: &s.Config.ClientConfig.RoutingChainMaxDepth,
-		}
-		s.registerPluginWithStatus(ctx, routing.PluginName, nil, config, false)
+		s.registerPluginWithStatus(ctx, routing.PluginName, nil, &routing.Config{}, false)
 	} else {
 		s.markPluginDisabled(routing.PluginName)
 	}
@@ -345,7 +331,7 @@ func (s *BifrostHTTPServer) loadBuiltinPlugins(ctx context.Context) error {
 	s.Config.SetPluginOrderInfo(semanticcache.PluginName, builtinPlacement, schemas.Ptr(7))
 
 	// 8. Compat (if any compat feature is enabled in ClientConfig)
-	cc := s.Config.ClientConfig.Compat
+	cc := s.Config.ClientSettings().Compat
 	compatCfg := &compat.Config{
 		ConvertTextToChat:                   cc.ConvertTextToChat,
 		ConvertChatToResponses:              cc.ConvertChatToResponses,
