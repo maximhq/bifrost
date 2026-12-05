@@ -1,0 +1,61 @@
+---
+name: Release Docker
+
+on:
+  push:
+    branches:
+      - mine
+
+  workflow_dispatch:
+
+env:
+  IMAGE_NAME: ghcr.io/${{ github.repository }}
+
+jobs:
+  publish-container:
+    name: Publish container image
+    runs-on: ["ubuntu-latest"]
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Report release ref
+        run: echo "Publishing container from ${{ github.ref_name }} (${{ github.sha }})"
+
+      # Emulate arm64 on the amd64 runner so buildx can build both platforms in
+      # this one job, without separate runners or a manifest job.
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # The single `latest` tag is the only one published; metadata-action still
+      # adds the standard org.opencontainers.image.* labels to the image.
+      - name: Extract Docker metadata
+        id: docker-meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.IMAGE_NAME }}
+          tags: |
+            type=raw,value=latest
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ./transports/Dockerfile.local
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.docker-meta.outputs.tags }}
+          labels: ${{ steps.docker-meta.outputs.labels }}
