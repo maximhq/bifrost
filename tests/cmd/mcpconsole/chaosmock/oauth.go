@@ -128,6 +128,9 @@ type OAuthClient struct {
 	AuthMethod string `json:"token_endpoint_auth_method,omitempty"`
 	Scope      string `json:"scope,omitempty"`
 	Dynamic    bool   `json:"dynamic,omitempty"`
+	ClientName string `json:"client_name,omitempty"`
+	ClientURI  string `json:"client_uri,omitempty"`
+	LogoURI    string `json:"logo_uri,omitempty"`
 	// PublicKeyPEM verifies the client's private_key_jwt assertions (PKIX "PUBLIC KEY", EC P-256 or RSA).
 	PublicKeyPEM string `json:"public_key_pem,omitempty"`
 }
@@ -727,6 +730,8 @@ func (s *Server) serveRegister(w http.ResponseWriter, r *http.Request) {
 		ResponseTypes           []string `json:"response_types"`
 		TokenEndpointAuthMethod string   `json:"token_endpoint_auth_method"`
 		Scope                   string   `json:"scope"`
+		ClientURI               string   `json:"client_uri"`
+		LogoURI                 string   `json:"logo_uri"`
 	}
 	// Unknown metadata is accepted, as RFC 7591 asks of a server.
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -750,6 +755,9 @@ func (s *Server) serveRegister(w http.ResponseWriter, r *http.Request) {
 		AuthMethod:   method,
 		Scope:        req.Scope,
 		Dynamic:      true,
+		ClientName:   req.ClientName,
+		ClientURI:    req.ClientURI,
+		LogoURI:      req.LogoURI,
 	}
 	if method != "none" {
 		client.ClientSecret = "cs_" + randomID()

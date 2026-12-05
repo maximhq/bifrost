@@ -4873,20 +4873,31 @@ func ReleaseStreamingResponse(ctx *schemas.BifrostContext, resp *fasthttp.Respon
 		fasthttp.ReleaseResponse(resp)
 		return
 	}
-	// Keep response release, cancellation and the read timer mutually exclusive.
-	// A prior owner is responsible for closing the body and releasing its transport resources.
+	// Atomically claim the close. If a cancel/timeout owner already closed the
+	// stream, skip drain + ReleaseResponse: fasthttp.ReleaseResponse would
+	// re-Close and double-release the pooled requestStream/conn (poisoning
+	// another request, or nil-derefing the TCP conn). Leaking to GC is the
+	// intentional trade-off, so keep the defer below this check. GetAndSetValue
+	// is a single locked compare-and-swap, closing the race the previous
+	// Value-only check left open against a concurrent timer/cancellation close.
 	if prev, _ := ctx.GetAndSetValue(schemas.BifrostContextKeyConnectionClosed, true).(bool); prev {
 		return
 	}
 	defer func() {
 		if r := recover(); r != nil {
-			getLogger().Debug("recovered panic releasing streaming response: %v", r)
+			getLogger().Debug("stream already closed before drain in ReleaseStreamingResponse: %v\n", r)
 		}
 	}()
-	// A canceled request no longer needs the remaining bytes. Close with an
-	// error so the transport discards the connection.
-	if err := ctx.Err(); err != nil {
-		closeBodyStream(bodyStream, err)
+	// Cancelled or timed out: abandon the connection instead of draining it.
+	// Draining here would read the rest of an upstream response nobody wants,
+	// holding the connection for the remainder of the stream. Closing with a
+	// non-nil error makes fasthttp's callback take CloseConn rather than
+	// ReleaseConn (client.go:3176), so a half-read connection is never returned
+	// to the idle pool. The response itself is left to GC for the same reason as
+	// the early return above: fasthttp.ReleaseResponse would Reset and fire the
+	// close callback a second time.
+	if ctx.Err() != nil {
+		closeBodyStream(bodyStream, ctx.Err())
 		return
 	}
 	// Drain any remaining data from the body stream before releasing.
@@ -4910,48 +4921,42 @@ func ReleaseStreamingResponse(ctx *schemas.BifrostContext, resp *fasthttp.Respon
 			closeBodyStream(bodyStream, errStreamParkedAfterFinish)
 			return
 		}
-		closed, err := drainStreamingResponse(ctx, bodyStream)
-		if closed {
-			return // The drain watchdog has already discarded the connection.
+		// Synchronous before CloseStream by design: on well-behaved upstreams 0\r\n\r\n
+		// drains immediately so the socket is back in HostClient's pool before the
+		// caller starts its next sequential stream, and before the caller's deferred
+		// ctx cancel runs on EOS. An upstream that sends [DONE]/message_stop without
+		// closing its chunked body pays at most min(250ms, stream_idle_timeout) here
+		// before the socket is closed and discarded.
+		drainTimeout := defaultStreamDrainTimeout
+		if idleTimeout := GetStreamIdleTimeout(ctx); idleTimeout > 0 && idleTimeout < drainTimeout {
+			drainTimeout = idleTimeout
 		}
+		var stdCtx context.Context = context.Background()
+		if ctx != nil {
+			stdCtx = ctx
+		}
+		abandoned, err := drainStreamingBody(stdCtx, drainTimeout, bodyStream)
 		if err != nil {
-			getLogger().Warn("failed to drain streaming response body before release: %v", err)
-			closeBodyStream(bodyStream, err)
+			getLogger().Debug("failed to drain streaming response body before release (discarding connection): %v", err)
+		}
+		if abandoned {
 			return
 		}
 	}
-	// Detach the body so returning the response to its pool does not close it again.
+	// Close the body-stream wrapper exactly once HERE and detach it from resp
+	// (CloseBodyStream sets resp.bodyStream = nil). fasthttp's streaming close
+	// callback releases the pooled *bufio.Reader and *requestStream with NO
+	// idempotency guard (client.go: hc.ReleaseReader(br) + releaseRequestStream
+	// are bare sync.Pool.Put). Without detaching, the fasthttp.ReleaseResponse
+	// below runs Reset -> closeBodyStream and fires that callback a SECOND time,
+	// double-Putting the reader; two later requests then acquire and Reset the
+	// same *bufio.Reader and race on it, producing the
+	// "slice bounds out of range [:N] with capacity 4096" panic in
+	// mustPeekBuffered. Detaching makes ReleaseResponse's Reset a no-op
+	// (closeBodyStream short-circuits on nil). The CAS above already serializes
+	// this against the cancellation / idle-timeout closers.
 	resp.CloseBodyStream()
 	fasthttp.ReleaseResponse(resp)
-}
-
-// drainStreamingResponse bounds the entire cleanup read, including upstreams
-// that keep writing after a terminal event. The release caller already owns
-// the body, so the callback closes it directly rather than claiming it again.
-func drainStreamingResponse(ctx *schemas.BifrostContext, body io.Reader) (closed bool, err error) {
-	drainCtx, cancel := context.WithTimeout(ctx, GetStreamIdleTimeout(ctx))
-	defer cancel()
-
-	closeDone := make(chan struct{})
-	stopClose := context.AfterFunc(drainCtx, func() {
-		defer close(closeDone)
-		defer func() {
-			if rec := recover(); rec != nil {
-				getLogger().Debug("recovered panic closing stream during drain: %v", rec)
-			}
-		}()
-		closeBodyStream(body, drainCtx.Err())
-	})
-	defer func() {
-		if !stopClose() {
-			// A Close can unblock Copy before it finishes releasing transport
-			// resources. Wait before the caller returns or reuses the response.
-			<-closeDone
-			closed = true
-		}
-	}()
-	_, err = io.Copy(io.Discard, body)
-	return closed, err
 }
 
 // GetBifrostResponseForStreamResponse converts the provided responses to a bifrost response.

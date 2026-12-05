@@ -1239,7 +1239,7 @@ func TestReleaseStreamingResponseBoundsDrain(t *testing.T) {
 		cancel bool
 		want   error
 	}{
-		{name: "timeout", want: context.DeadlineExceeded},
+		{name: "timeout", want: errStreamDrainIncomplete},
 		{name: "cancellation", cancel: true, want: context.Canceled},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
