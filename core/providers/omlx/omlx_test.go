@@ -2,6 +2,7 @@ package omlx_test
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -837,6 +838,110 @@ func TestOmlxDecision_PostsSystemOneBody(t *testing.T) {
 	auth = gotAuth
 	mu.Unlock()
 	require.Equal(t, "Bearer omlx-token", auth)
+}
+
+// An inline image part (sent without an ID) is oMLX visual evidence: it leaves
+// the state and travels in the top-level images field, oMLX's extension to the
+// systemone shape. Text that stays in the input keeps the state it renders to.
+func TestOmlxDecision_InlineImagesBecomeImagesField(t *testing.T) {
+	t.Parallel()
+	var mu sync.Mutex
+	var bodies [][]byte
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		bodies = append(bodies, body)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, omlxDecisionResponseBody)
+	}))
+	defer server.Close()
+
+	provider := newTestOmlxProvider(t, server.URL)
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+
+	textAndImage := newOmlxDecisionRequest(schemas.DecisionInput{Messages: []schemas.DecisionInputMessage{{
+		Role: "user",
+		Content: schemas.DecisionInputContent{Parts: []schemas.DecisionInputPart{
+			{Type: schemas.DecisionInputPartTypeText, Text: schemas.NewDecisionText("what color?")},
+			{Type: schemas.DecisionInputPartTypeImage, ImageURL: schemas.Ptr("data:image/png;base64,AAAA")},
+		}},
+	}}})
+	_, bifrostErr := provider.Decision(ctx, omlxTestKey(server.URL), textAndImage)
+	require.Nil(t, bifrostErr)
+	require.Len(t, textAndImage.Input.Messages[0].Content.Parts, 2, "the conversion must not mutate the caller's input")
+
+	imagesOnly := newOmlxDecisionRequest(schemas.DecisionInput{Messages: []schemas.DecisionInputMessage{{
+		Role: "user",
+		Content: schemas.DecisionInputContent{Parts: []schemas.DecisionInputPart{
+			{Type: schemas.DecisionInputPartTypeImage, ImageURL: schemas.Ptr("data:image/png;base64,BBBB")},
+		}},
+	}}})
+	_, bifrostErr = provider.Decision(ctx, omlxTestKey(server.URL), imagesOnly)
+	require.Nil(t, bifrostErr)
+
+	mu.Lock()
+	got := bodies
+	mu.Unlock()
+	require.Len(t, got, 2)
+
+	var withText map[string]interface{}
+	require.NoError(t, json.Unmarshal(got[0], &withText))
+	require.Equal(t, []interface{}{"data:image/png;base64,AAAA"}, withText["images"], "the inline image URL goes to the images field")
+	stateJSON, err := json.Marshal(withText["state"])
+	require.NoError(t, err)
+	require.Contains(t, string(stateJSON), "what color?", "the text part stays in the state")
+	require.NotContains(t, string(stateJSON), "input_image", "the image part leaves the state")
+
+	var withoutText map[string]interface{}
+	require.NoError(t, json.Unmarshal(got[1], &withoutText))
+	require.Equal(t, "(see image)", withoutText["state"], "an images-only input gets oMLX's image placeholder state")
+	require.Equal(t, []interface{}{"data:image/png;base64,BBBB"}, withoutText["images"])
+}
+
+// An image part sent under an ID is a Typesafe asset, not an inline image: it
+// keeps the assets shape through this provider and adds no images field.
+func TestOmlxDecision_AssetPartsKeepTypesafeShape(t *testing.T) {
+	t.Parallel()
+	var mu sync.Mutex
+	var bodies [][]byte
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		bodies = append(bodies, body)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, omlxDecisionResponseBody)
+	}))
+	defer server.Close()
+
+	provider := newTestOmlxProvider(t, server.URL)
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	png := []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a}
+	request := newOmlxDecisionRequest(schemas.DecisionInput{Messages: []schemas.DecisionInputMessage{{
+		Role: "user",
+		Content: schemas.DecisionInputContent{Parts: []schemas.DecisionInputPart{
+			{Type: schemas.DecisionInputPartTypeText, Text: schemas.NewDecisionText("what color?")},
+			{Type: schemas.DecisionInputPartTypeImage, ID: schemas.Ptr("img1"), Data: schemas.DecisionData{File: png}},
+		}},
+	}}})
+	_, bifrostErr := provider.Decision(ctx, omlxTestKey(server.URL), request)
+	require.Nil(t, bifrostErr)
+
+	mu.Lock()
+	body := bodies[0]
+	mu.Unlock()
+	var decoded map[string]interface{}
+	require.NoError(t, json.Unmarshal(body, &decoded))
+	require.NotContains(t, decoded, "images", "an asset part is not an inline image")
+	require.Equal(t, "what color?", decoded["state"], "the asset's message flattens to its text state")
+	assets, ok := decoded["assets"].(map[string]interface{})
+	require.True(t, ok, "the asset part lands in the assets map")
+	asset, ok := assets["img1"].(map[string]interface{})
+	require.True(t, ok)
+	require.Equal(t, "image", asset["type"])
+	require.Equal(t, "png", asset["format"])
+	require.Equal(t, base64.StdEncoding.EncodeToString(png), asset["data_base64"])
 }
 
 // Unlike chat, decisions do not force passthrough on: oMLX-native extra params

@@ -396,9 +396,10 @@ func (provider *OmlxProvider) Transcription(ctx *schemas.BifrostContext, key sch
 // Decision answers a decision request on a local System One model (nimble,
 // tev1, clef, clef-flash, laya) through oMLX's /v1/systemone. The body is
 // Typesafe's systemone shape, the same one Ollama serves; unlike Ollama, oMLX
-// takes image parts inline in the OpenAI-style content and has no keep_alive.
-// Every model is sent, and one that cannot score decisions, or is not loaded,
-// comes back as oMLX's own error.
+// reads inline image parts through its own images extension field (see
+// toOmlxDecisionRequest), keeps asset parts in Typesafe's assets shape, and has
+// no keep_alive. Every model is sent, and one that cannot score decisions, or is
+// not loaded, comes back as oMLX's own error.
 func (provider *OmlxProvider) Decision(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError) {
 	baseURL, bifrostErr := provider.baseURLOrError(key)
 	if bifrostErr != nil {
@@ -408,7 +409,7 @@ func (provider *OmlxProvider) Decision(ctx *schemas.BifrostContext, key schemas.
 		ctx,
 		request,
 		func() (providerUtils.RequestBodyWithExtraParams, error) {
-			return typesafe.ToTypesafeDecisionRequest(request)
+			return toOmlxDecisionRequest(request)
 		})
 	if bifrostErr != nil {
 		return nil, bifrostErr
