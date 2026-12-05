@@ -19,6 +19,7 @@ import (
 	"github.com/maximhq/bifrost/core/providers/openai"
 	"github.com/maximhq/bifrost/core/providers/typesafe"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
+	"github.com/maximhq/bifrost/core/providers/vllm"
 
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/require"
@@ -1395,5 +1396,144 @@ func TestOmlxUnsupportedOperations(t *testing.T) {
 		require.Equal(t, schemas.Ptr("unsupported_operation"), bifrostErr.Error.Code, tc.name)
 		require.Contains(t, bifrostErr.Error.Message, "is not supported by omlx provider", tc.name)
 		require.Equal(t, schemas.Omlx, bifrostErr.ExtraFields.Provider, tc.name)
+	}
+}
+
+// --- request-path benchmarks ------------------------------------------------
+//
+// The omlx handlers (ChatCompletion, Responses, Rerank) spend their per-request
+// cost in two places: converting the Bifrost request to the provider body and
+// encoding it, and decoding the provider reply back into Bifrost types. The
+// handlers themselves wrap those in an HTTP round trip, so a full-handler
+// benchmark would measure the mock server rather than the provider. These
+// benchmarks pin the offline half of each path with fixed fixtures: the same
+// converters and the same marshal/merge the handler runs, minus the socket.
+
+// BenchmarkOmlxChatCompletionRequestPath measures omlx's chat request conversion
+// and encoding: the openai-compatible body the handler builds, its JSON encode,
+// and the extra-param merge omlx forces on every request.
+func BenchmarkOmlxChatCompletionRequestPath(b *testing.B) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, true)
+	request := omlxUserChatRequest(schemas.Omlx, map[string]interface{}{
+		"chat_template_kwargs": map[string]interface{}{"enable_thinking": false},
+	})
+	b.ReportAllocs()
+	for b.Loop() {
+		body, bifrostErr := providerUtils.CheckContextAndGetRequestBodyFromInterface(ctx, request,
+			func() (providerUtils.RequestBodyWithExtraParams, error) {
+				return openai.ToOpenAIChatRequest(ctx, request), nil
+			})
+		if bifrostErr != nil {
+			b.Fatal(bifrostErr.Error.Message)
+		}
+		if len(body) == 0 {
+			b.Fatal("empty request body")
+		}
+	}
+}
+
+// BenchmarkOmlxChatCompletionResponsePath measures decoding an oMLX chat reply
+// into the Bifrost response type, which is what the handler does with the body it
+// reads back.
+func BenchmarkOmlxChatCompletionResponsePath(b *testing.B) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	body := []byte(omlxChatResponseBody)
+	b.ReportAllocs()
+	for b.Loop() {
+		response := &schemas.BifrostChatResponse{}
+		_, _, bifrostErr := providerUtils.HandleProviderResponseCtx(ctx, body, response, nil, false, false)
+		if bifrostErr != nil {
+			b.Fatal(bifrostErr.Error.Message)
+		}
+		if response.ID == "" {
+			b.Fatal("response not decoded")
+		}
+	}
+}
+
+// BenchmarkOmlxResponsesRequestPath measures omlx's native responses request
+// conversion and encoding, including the extra-param merge.
+func BenchmarkOmlxResponsesRequestPath(b *testing.B) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, true)
+	request := omlxResponsesRequest(map[string]interface{}{
+		"chat_template_kwargs": map[string]interface{}{"enable_thinking": false},
+	})
+	b.ReportAllocs()
+	for b.Loop() {
+		body, bifrostErr := providerUtils.CheckContextAndGetRequestBodyFromInterface(ctx, request,
+			func() (providerUtils.RequestBodyWithExtraParams, error) {
+				return openai.ToOpenAIResponsesRequest(ctx, request), nil
+			})
+		if bifrostErr != nil {
+			b.Fatal(bifrostErr.Error.Message)
+		}
+		if len(body) == 0 {
+			b.Fatal("empty request body")
+		}
+	}
+}
+
+// BenchmarkOmlxResponsesResponsePath measures decoding an oMLX native response
+// object — reasoning summary item and assistant message included — into the
+// Bifrost responses type.
+func BenchmarkOmlxResponsesResponsePath(b *testing.B) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	body := []byte(omlxResponsesResponseBody)
+	b.ReportAllocs()
+	for b.Loop() {
+		response := &schemas.BifrostResponsesResponse{}
+		_, _, bifrostErr := providerUtils.HandleProviderResponseCtx(ctx, body, response, nil, false, false)
+		if bifrostErr != nil {
+			b.Fatal(bifrostErr.Error.Message)
+		}
+		if response.ID == nil || *response.ID == "" {
+			b.Fatal("response not decoded")
+		}
+	}
+}
+
+// BenchmarkOmlxRerankRequestPath measures omlx's native /v1/rerank body: the
+// provider's own converter (vLLM's is not reusable — different wire names), its
+// encode, and the extra-param merge.
+func BenchmarkOmlxRerankRequestPath(b *testing.B) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, true)
+	request := newOmlxRerankRequest()
+	b.ReportAllocs()
+	for b.Loop() {
+		body, bifrostErr := providerUtils.CheckContextAndGetRequestBodyFromInterface(ctx, request,
+			func() (providerUtils.RequestBodyWithExtraParams, error) {
+				return omlx.ToOmlxRerankRequest(request), nil
+			})
+		if bifrostErr != nil {
+			b.Fatal(bifrostErr.Error.Message)
+		}
+		if len(body) == 0 {
+			b.Fatal("empty request body")
+		}
+	}
+}
+
+// BenchmarkOmlxRerankResponsePath measures the rerank reply path: decoding the
+// Cohere/Jina-shaped payload into the map the handler hands over, then converting
+// it back to Bifrost with the request's documents attached.
+func BenchmarkOmlxRerankResponsePath(b *testing.B) {
+	body := []byte(omlxRerankResponseBody)
+	request := newOmlxRerankRequest()
+	b.ReportAllocs()
+	for b.Loop() {
+		payload := map[string]interface{}{}
+		if err := json.Unmarshal(body, &payload); err != nil {
+			b.Fatal(err)
+		}
+		response, err := vllm.ToBifrostRerankResponse(payload, request.Documents, true)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if response == nil || len(response.Results) == 0 {
+			b.Fatal("response not decoded")
+		}
 	}
 }
