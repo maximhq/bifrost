@@ -145,6 +145,9 @@ describe("decision model provider helpers", () => {
 		const customOmlx = (name: string) =>
 			provider({ name, custom_provider_config: { base_provider_type: "omlx" } } as Partial<ModelProvider>);
 		expect(isDecisionProvider(customOmlx("my-omlx"))).toBe(true);
+		// Only the oMLX server's listing says what it serves, whatever it is named.
+		expect(defaultDecisionModel(customOmlx("my-omlx"))).toBe("");
+		expect(defaultDecisionModel(customOmlx("nimble-mac"))).toBe("");
 		// Turning decisions off in allowed_requests excludes it, as for other custom bases.
 		expect(
 			isDecisionProvider(

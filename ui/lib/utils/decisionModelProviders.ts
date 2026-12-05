@@ -121,8 +121,9 @@ export function selfHostedModelGroups(providerName: string): SelfHostedModelGrou
 // latest alias (named per provider), Clef Flash on Cloudflare, Azure's and
 // Databricks' decision models, OpenAI's and Gemini's decision
 // models (a custom provider built on either starts empty, as only its listing says
-// what it serves), the Clef model a custom provider's Cloudflare URL serves, or
-// the first checkpoint of the model a self-hosted provider is named after (Laya
+// what it serves), a custom provider on the oMLX base (its server listing is the
+// only source of truth), the Clef model a custom provider's Cloudflare URL serves,
+// or the first checkpoint of the model a self-hosted provider is named after (Laya
 // starts on english). A provider whose name says nothing starts empty, since only
 // the operator knows which model it runs.
 export function defaultDecisionModel(provider: ModelProvider | undefined): string {
@@ -137,6 +138,7 @@ export function defaultDecisionModel(provider: ModelProvider | undefined): strin
 	if (provider?.name === "openai") return OPENAI_DECISION_MODEL;
 	if (provider?.name === "gemini") return GEMINI_DECISION_MODEL;
 	if (isOpenAIDecisionProvider(provider) || isGeminiDecisionProvider(provider)) return "";
+	if (provider?.custom_provider_config?.base_provider_type === "omlx") return "";
 	return clefModelFromProvider(provider) ?? namedSelfHostedGroup(provider?.name ?? "")?.models[0] ?? "";
 }
 
