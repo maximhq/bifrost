@@ -1,0 +1,1 @@
+- feat: Claude Code subagent requests are logged with their agent ID as `agent_correlation_id`
