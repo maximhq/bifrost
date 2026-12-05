@@ -5,8 +5,6 @@ package logging
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"fmt"
 	"net/url"
 	"regexp"
@@ -23,6 +21,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/jobaccounting"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/framework/mcpcatalog"
 	"github.com/maximhq/bifrost/framework/modelcatalog"
@@ -185,14 +184,17 @@ type contentPolicy struct {
 func (c contentPolicy) visible() bool { return c.storeContent && !c.hidden }
 
 // resolveContentPolicy resolves content handling for this request. Three
-// layers decide whether content logging is disabled, each overriding the one
+// sources decide whether content logging is disabled, each overriding the one
 // before it in both directions:
 //  1. the static disable_content_logging client config;
-//  2. governance's decision for the request, stamped as
-//     BifrostContextKeyGovernanceDisableContentLogging: the resolved virtual
-//     key's own disable_content_logging, or that of a project the request is
-//     scoped to, which overrides the key's (absent when both inherit). Admin
-//     configuration, so it needs no gate;
+//  2. the admin-configured content-logging layers stamped on the context
+//     (business unit, team, user, then the credential tier of provider key,
+//     virtual key and access profile), resolved top down by
+//     schemas.ResolveAdminContentLogging. The virtual key's layer carries a
+//     project's decision when the request is scoped to one, which overrides
+//     the key's. A layer that inherits is absent, and when every layer
+//     inherits the client config stands. Admin configuration, so it needs no
+//     gate;
 //  3. the x-bf-disable-content-logging header, honored only when
 //     BifrostContextKeyAllowPerRequestStorageOverride is true in context (set
 //     by ConvertToBifrostContext from allow_per_request_content_storage_override
@@ -207,8 +209,8 @@ func (c contentPolicy) visible() bool { return c.storeContent && !c.hidden }
 func (p *LoggerPlugin) resolveContentPolicy(ctx *schemas.BifrostContext) contentPolicy {
 	disabled := p.disableContentLogging != nil && *p.disableContentLogging
 	if ctx != nil {
-		if virtualKeyDecision, ok := ctx.Value(schemas.BifrostContextKeyGovernanceDisableContentLogging).(bool); ok {
-			disabled = virtualKeyDecision
+		if adminDisabled, decided := schemas.ResolveAdminContentLogging(ctx); decided {
+			disabled = adminDisabled
 		}
 		if perRequestAllowed, _ := ctx.Value(schemas.BifrostContextKeyAllowPerRequestStorageOverride).(bool); perRequestAllowed {
 			if override, ok := ctx.Value(schemas.BifrostContextKeyDisableContentLogging).(bool); ok {
@@ -260,37 +262,74 @@ func dropCapturedInput(entry *logstore.Log) {
 	entry.PassthroughRequestBody = ""
 }
 
-// governanceDecisionPending reports whether governance may still stamp a content-logging decision
-// for this request after our hook has run, so the policy on the context is not final yet. Two
-// things carry such a decision: a presented virtual key governance has not resolved onto the context
-// yet, and a project the request named that governance has not admitted yet (a project's decision
-// overrides the key's).
+// contentDecisionScope says which layers can still be stamped after a pre-hook runs.
+type contentDecisionScope int
+
+const (
+	// contentScopeMCP: only the caller's layers, which governance stamps in its own pre-hook. MCP
+	// calls and relays use it, since neither picks a provider key.
+	contentScopeMCP contentDecisionScope = iota
+	// contentScopeLLM: the caller's layers, plus the provider key, which core picks after every
+	// PreLLMHook.
+	contentScopeLLM
+)
+
+// contentDecisionPending reports whether a layer stamped after our pre-hook could still change this
+// request's content decision, so whatever the pre-hook captures is provisional and the post-hook's
+// final policy keeps or drops it.
 //
-// A named project is read off the request headers the way the governance funnel reads it, so a
-// header that arrived empty still counts as having named one, and it is admitted once the request's
-// identity carries it. The presented key is read the way governance reads it: off the settled
-// identity first, then off the transport's context key.
-func governanceDecisionPending(ctx *schemas.BifrostContext) bool {
+//   - An allowed x-bf-disable-content-logging header outranks every layer, so nothing stamped later
+//     can change the decision.
+//   - The caller's layers (business unit, team, user, virtual key, access profile) are pending while
+//     the request presented a caller, or named a project, that governance has not marked resolved
+//     yet. A project governance admits overrides the virtual key's decision, and governance admits it
+//     while it resolves the caller, so the same marker ends both waits.
+//   - On the LLM path the provider key is pending unless a layer already stamped leaves it nothing to
+//     change (a higher tier decided, or a peer in its tier already turned content off).
+func contentDecisionPending(ctx *schemas.BifrostContext, scope contentDecisionScope) bool {
 	if ctx == nil {
 		return false
 	}
-	var identity schemas.Identity
-	if grant := ctx.Grant(); grant != nil {
-		identity = grant.Identity()
-	}
-	if identity == nil || identity.Project() == nil {
-		headers, _ := ctx.Value(schemas.BifrostContextKeyRequestHeaders).(map[string]string)
-		for _, header := range []string{schemas.HeaderGovernanceProjectID, schemas.HeaderGovernanceProjectName} {
-			if _, named := headers[header]; named {
-				return true
-			}
+	if perRequestAllowed, _ := ctx.Value(schemas.BifrostContextKeyAllowPerRequestStorageOverride).(bool); perRequestAllowed {
+		if _, ok := ctx.Value(schemas.BifrostContextKeyDisableContentLogging).(bool); ok {
+			return false
 		}
 	}
-	if stamped, _ := ctx.Value(schemas.BifrostContextKeyGovernanceVirtualKeyID).(string); stamped != "" {
-		return false
-	}
-	if identity != nil && identity.Credential().Kind == string(schemas.EntityVirtualKey) {
+	if !schemas.CallerContentLoggingResolved(ctx) && (callerPresented(ctx) || projectNamed(ctx)) {
 		return true
+	}
+	if scope == contentScopeLLM {
+		return schemas.ContentLoggingLayerCanChange(ctx, schemas.BifrostContextKeyProviderKeyDisableContentLogging)
+	}
+	return false
+}
+
+// projectNamed reports whether the request named a project that its settled identity does not carry
+// yet. The project is read off the request headers the way the governance funnel reads it, so a header
+// that arrived empty still counts as having named one.
+func projectNamed(ctx *schemas.BifrostContext) bool {
+	if grant := ctx.Grant(); grant != nil {
+		if identity := grant.Identity(); identity != nil && identity.Project() != nil {
+			return false
+		}
+	}
+	headers, _ := ctx.Value(schemas.BifrostContextKeyRequestHeaders).(map[string]string)
+	for _, header := range []string{schemas.HeaderGovernanceProjectID, schemas.HeaderGovernanceProjectName} {
+		if _, named := headers[header]; named {
+			return true
+		}
+	}
+	return false
+}
+
+// callerPresented reports whether the request presented a caller governance will resolve: any
+// credential or user the transport settled on the identity, or, for a context nothing settled an
+// identity on, a virtual key stamped on the context directly.
+func callerPresented(ctx *schemas.BifrostContext) bool {
+	if grant := ctx.Grant(); grant != nil {
+		if identity := grant.Identity(); identity != nil {
+			return identity.Credential().Kind != "" || identity.User() != nil
+		}
 	}
 	presented, _ := ctx.Value(schemas.BifrostContextKeyVirtualKey).(string)
 	return presented != ""
@@ -570,21 +609,6 @@ func (p *LoggerPlugin) sleepCtx(d time.Duration) bool {
 // out is not lost: the job stays due and the sweeper re-drives it.
 const jobAccountingTimeout = 30 * time.Second
 
-// batchRunnerProcessID distinguishes this process when no cluster node id is set.
-// Deliberately random rather than PID-based: two replicas on different hosts can
-// share a PID, and this identity is what keeps their batch claims apart.
-var batchRunnerProcessID = newBatchRunnerProcessID()
-
-func newBatchRunnerProcessID() string {
-	var b [8]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		// crypto/rand is effectively infallible here; a time-based value still
-		// separates processes far better than a shared constant would.
-		return strconv.FormatInt(time.Now().UnixNano(), 36)
-	}
-	return hex.EncodeToString(b[:])
-}
-
 // batchRunnerID builds the ownership-fence identity for a batch accounting worker.
 //
 // Batch claims are fenced on this value, so it must differ between workers that
@@ -596,10 +620,13 @@ func newBatchRunnerProcessID() string {
 // live workers, and a restarted process should not inherit its predecessor's
 // claims — those are recovered through the staleness path instead.
 func (p *LoggerPlugin) batchRunnerID(prefix string) string {
-	if nodeID, _ := p.clusterNodeID.Load().(string); nodeID != "" {
-		return prefix + ":" + nodeID
-	}
-	return prefix + ":" + batchRunnerProcessID
+	return jobaccounting.RunnerID(prefix, p.ClusterNodeID())
+}
+
+// ClusterNodeID is the node id SetClusterNodeID set, "" in OSS.
+func (p *LoggerPlugin) ClusterNodeID() string {
+	nodeID, _ := p.clusterNodeID.Load().(string)
+	return nodeID
 }
 
 func (p *LoggerPlugin) accountBatchResults(entry *logstore.Log, result *schemas.BifrostResponse, pricingScopes *modelcatalog.PricingLookupScopes) {
@@ -1366,6 +1393,10 @@ type LoggerPlugin struct {
 	logDeleteSubscribers         map[uint64]LogDeleteCallback
 	nextLogDeleteSubscriberID    uint64
 	batchUsageReporter           jobaccounting.UsageReporter
+	relayJobPoller               jobaccounting.RelayJobPoller // polls a relay job a caller's status check found finished
+	relaySettling                sync.Map                     // relay+job id -> struct{}: a settle from a status check is running
+	relaySettleSlotsOnce         sync.Once
+	relaySettleSlots             chan struct{}      // bounds concurrent settles from status checks
 	settlementTracer             schemas.Tracer     // tracer for settled batch/video cost spans; nil disables the bridge
 	mcpToolLogCallback           MCPToolLogCallback // Callback for MCP tool log entries
 	droppedRequests              atomic.Int64
@@ -1714,6 +1745,14 @@ func (p *LoggerPlugin) notifyLogCallbacks(ctx context.Context, entry *logstore.L
 	}
 }
 
+// SetRelayJobPoller sets how a caller's finished status check is confirmed: Bifrost polls the job
+// itself with its stored template and prices that reply. nil leaves such jobs to the sweeper.
+func (p *LoggerPlugin) SetRelayJobPoller(poller jobaccounting.RelayJobPoller) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.relayJobPoller = poller
+}
+
 func (p *LoggerPlugin) SetBatchUsageReporter(reporter jobaccounting.UsageReporter) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -1728,15 +1767,17 @@ func (p *LoggerPlugin) SetSettlementTracer(tracer schemas.Tracer) {
 	p.settlementTracer = tracer
 }
 
-func (p *LoggerPlugin) StartBatchAccountingSweeper(fetcher jobaccounting.BatchResultFetcher, interval time.Duration, kvStore schemas.KVStore) context.CancelFunc {
+// StartBatchAccountingSweeper starts the sweep that settles finished batch jobs every interval,
+// claiming each job through leases so one process settles it, and returns the function that stops it.
+func (p *LoggerPlugin) StartBatchAccountingSweeper(fetcher jobaccounting.BatchResultFetcher, interval time.Duration, leases *livestore.Table[string, jobaccounting.PollLease]) context.CancelFunc {
 	if fetcher == nil || p.store == nil || p.batchStore == nil || p.pricingManager == nil {
 		if p.logger != nil {
 			p.logger.Warn("batch accounting sweeper not started: missing fetcher, store, batch store, or pricing manager")
 		}
 		return func() {}
 	}
-	if kvStore == nil && p.logger != nil {
-		p.logger.Debug("batch accounting sweeper starting without KV store")
+	if leases == nil && p.logger != nil {
+		p.logger.Debug("batch accounting sweeper starting without poll leases")
 	}
 	ctx, cancel := context.WithCancel(p.ctx)
 	p.mu.Lock()
@@ -1763,7 +1804,7 @@ func (p *LoggerPlugin) StartBatchAccountingSweeper(fetcher jobaccounting.BatchRe
 	sweeper := jobaccounting.NewBatchSweeper(p.batchStore, p.store, p.pricingManager, fetcher, p, usageReporter, jobaccounting.SweeperConfig{
 		Interval:  interval,
 		ClaimedBy: claimedBy,
-		KVStore:   kvStore,
+		Leases:    leases,
 		Logger:    p.logger,
 	})
 	p.wg.Add(1)
@@ -1778,7 +1819,7 @@ func (p *LoggerPlugin) StartBatchAccountingSweeper(fetcher jobaccounting.BatchRe
 // rather than a second kind on the batch one: each kind polls its provider through
 // its own client, and the two run on very different clocks — a batch is checked
 // every few minutes for hours, a video every thirty seconds for a few minutes.
-func (p *LoggerPlugin) StartVideoAccountingSweeper(retriever jobaccounting.VideoRetriever, interval time.Duration, kvStore schemas.KVStore) context.CancelFunc {
+func (p *LoggerPlugin) StartVideoAccountingSweeper(retriever jobaccounting.VideoRetriever, interval time.Duration, leases *livestore.Table[string, jobaccounting.PollLease]) context.CancelFunc {
 	if retriever == nil || p.store == nil || p.batchStore == nil || p.pricingManager == nil {
 		if p.logger != nil {
 			p.logger.Warn("video accounting sweeper not started: missing retriever, store, job store, or pricing manager")
@@ -1806,7 +1847,7 @@ func (p *LoggerPlugin) StartVideoAccountingSweeper(retriever jobaccounting.Video
 	sweeper := jobaccounting.NewVideoSweeper(p.batchStore, p.store, p.pricingManager, retriever, p, usageReporter, jobaccounting.SweeperConfig{
 		Interval:  interval,
 		ClaimedBy: p.batchRunnerID("video-sweeper"),
-		KVStore:   kvStore,
+		Leases:    leases,
 		Logger:    p.logger,
 	})
 	p.wg.Add(1)
@@ -1820,7 +1861,7 @@ func (p *LoggerPlugin) StartVideoAccountingSweeper(retriever jobaccounting.Video
 // StartInteractionAccountingSweeper runs the interaction sweeper, which settles stored runs no
 // client read to the end. It is its own sweeper for the same reason video is: it polls through its
 // own client, and a Deep Research run is checked every minute or so for up to an hour.
-func (p *LoggerPlugin) StartInteractionAccountingSweeper(poller jobaccounting.InteractionPoller, interval time.Duration, kvStore schemas.KVStore) context.CancelFunc {
+func (p *LoggerPlugin) StartInteractionAccountingSweeper(poller jobaccounting.InteractionPoller, interval time.Duration, leases *livestore.Table[string, jobaccounting.PollLease]) context.CancelFunc {
 	if poller == nil || p.store == nil || p.batchStore == nil || p.pricingManager == nil {
 		if p.logger != nil {
 			p.logger.Warn("interaction accounting sweeper not started: missing poller, store, job store, or pricing manager")
@@ -1848,7 +1889,7 @@ func (p *LoggerPlugin) StartInteractionAccountingSweeper(poller jobaccounting.In
 	sweeper := jobaccounting.NewInteractionSweeper(p.batchStore, p.store, p.pricingManager, poller, p, usageReporter, jobaccounting.SweeperConfig{
 		Interval:  interval,
 		ClaimedBy: p.batchRunnerID("interaction-sweeper"),
-		KVStore:   kvStore,
+		Leases:    leases,
 		Logger:    p.logger,
 	})
 	p.wg.Add(1)
@@ -2000,6 +2041,15 @@ func (p *LoggerPlugin) PreRequestHook(_ *schemas.BifrostContext, _ *schemas.Bifr
 	return nil
 }
 
+// logRequestTimestamp uses the same request start as governance accounting.
+func logRequestTimestamp(ctx *schemas.BifrostContext, key schemas.BifrostContextKey) time.Time {
+	startedAt, _ := ctx.Value(key).(time.Time)
+	if startedAt.IsZero() {
+		startedAt = time.Now()
+	}
+	return startedAt.UTC()
+}
+
 // PreLLMHook is called before a request is processed - FULLY ASYNC, NO DATABASE I/O
 // Parameters:
 //   - ctx: The Bifrost context
@@ -2034,7 +2084,10 @@ func (p *LoggerPlugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.Bifr
 			requestID = sessionID
 		}
 	}
-	createdTimestamp := time.Now().UTC()
+	if p.batchStore != nil && req.ResponsesRequest != nil {
+		ctx.SetValue(schemas.BifrostContextKeyJobAccounting, true)
+	}
+	createdTimestamp := logRequestTimestamp(ctx, schemas.BifrostContextKeyRequestStartTime)
 
 	p.logger.Debug("PreLLMHook: request %s type=%q", requestID, req.RequestType)
 
@@ -2059,6 +2112,11 @@ func (p *LoggerPlugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.Bifr
 	if liveUnit != "" {
 		initialData.Object = liveSessionObject
 	}
+	if req.RequestType == schemas.SpeechStreamRequest {
+		if speechSession, _ := ctx.Value(schemas.BifrostContextKeySpeechSession).(bool); speechSession {
+			initialData.Object = speechSessionObject
+		}
+	}
 
 	// Capture the raw User-Agent of the calling client (stored verbatim; the UI
 	// maps it to a client app such as Claude Code, Codex, or Cursor).
@@ -2070,16 +2128,16 @@ func (p *LoggerPlugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.Bifr
 		ctx.SetValue(schemas.BifrostContextKeyApp, appKey)
 	}
 
-	// Capture while content is on, and also while governance has yet to resolve the presented virtual
-	// key or the named project: it may stamp a decision that turns content on after ours runs (the
-	// passthrough path, and any request that names a project).
-	// PostLLMHook applies the final policy and drops whatever it does not allow, and the processing
-	// notification below never carries input captured this way.
+	// Capture while content is on, and also while a layer stamped after ours could still turn it on:
+	// governance resolves some callers and admits a named project after this hook (the passthrough
+	// path, and any request that names a project), and core stamps the provider key only once it picks
+	// one. PostLLMHook applies the final policy and drops whatever it does not allow, and the
+	// processing notification below never carries input captured this way.
 	if req.PassthroughRequest != nil {
 		initialData.PassthroughMethod = req.PassthroughRequest.Method
 		initialData.PassthroughPath = req.PassthroughRequest.Path
 	}
-	captureProvisional := governanceDecisionPending(ctx)
+	captureProvisional := contentDecisionPending(ctx, contentScopeLLM)
 	requestContentPolicy := p.resolveContentPolicy(ctx)
 	if requestContentPolicy.storeContent || captureProvisional {
 		p.captureRequestInput(ctx, req, initialData)
@@ -2289,7 +2347,7 @@ func (p *LoggerPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.
 				Status:    logStatusForError(bifrostErr),
 				Object:    string(requestType),
 				Stream:    bifrost.IsStreamRequestType(requestType),
-				Timestamp: time.Now().UTC(),
+				Timestamp: logRequestTimestamp(ctx, schemas.BifrostContextKeyRequestStartTime),
 				CreatedAt: time.Now().UTC(),
 			}
 			if agentCorrelationID := requestHeaderFromContext(ctx, "x-bf-agent-correlation-id"); agentCorrelationID != "" {
@@ -2341,6 +2399,7 @@ func (p *LoggerPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.
 			if hasComplexityScore {
 				entry.ComplexityScore = &complexityScore
 			}
+			applyModelRoutingFields(ctx, entry)
 			entry.ErrorDetailsParsed = sanitizeErrorForLogging(bifrostErr, contentLoggingEnabled, shouldStoreRaw)
 			entry.GuardrailDebugParsed = guardrailMetadata
 			entry.RoutingMetadataParsed = routingMetadata
@@ -2489,6 +2548,7 @@ func (p *LoggerPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.
 	if hasComplexityScore {
 		entry.ComplexityScore = &complexityScore
 	}
+	applyModelRoutingFields(ctx, entry)
 	applyResolvedAliasInfo(entry, resolvedKeyAlias)
 	// Attach cluster governance metadata for disconnected node usage recovery
 	if nodeID, _ := p.clusterNodeID.Load().(string); nodeID != "" {
@@ -2574,6 +2634,7 @@ func (p *LoggerPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.
 		// logs DB reflects what we were actually billed, mirroring the governance
 		// budget.
 		p.applyErrorBillingFromBilledUsage(ctx, entry, bifrostErr.ExtraFields.BilledUsage, requestType)
+		p.recordInterruptedJob(entry, bifrostErr)
 		p.applyInternalCallCosts(ctx, entry, guardrailMetadata)
 		applyLargePayloadPreviewsToEntry(ctx, entry, contentLoggingEnabled)
 		p.persistCompletedEntry(ctx, entry, pending.EvictedPartial)
@@ -2632,6 +2693,7 @@ func (p *LoggerPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.
 			// A stream error can arrive with a response chunk, bypassing Path A.
 			// Preserve provider-billed usage and the sidecar calls in that case.
 			p.applyErrorBillingFromBilledUsage(ctx, entry, bifrostErr.ExtraFields.BilledUsage, requestType)
+			p.recordInterruptedJob(entry, bifrostErr)
 			p.applyInternalCallCosts(ctx, entry, guardrailMetadata)
 		} else if streamResponse == nil {
 			// tracer or traceID not available, or accumulator returned nil - still write what we have
@@ -2654,6 +2716,7 @@ func (p *LoggerPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.
 		if entry.ErrorDetailsParsed != nil {
 			entry.Status = logStatusForError(entry.ErrorDetailsParsed)
 		}
+		applySpeechSessionInput(entry, result, contentLoggingEnabled)
 		// Backfill passthrough status_code from response (streaming path)
 		if result != nil && result.PassthroughResponse != nil {
 			if params, ok := entry.ParamsParsed.(*schemas.PassthroughLogParams); ok {
@@ -2676,6 +2739,10 @@ func (p *LoggerPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.
 			if bifrostErr == nil && result.PassthroughResponse.ProviderJob != nil {
 				p.handleInteractionJob(ctx, entry, result)
 			}
+		}
+		if bifrostErr == nil && result != nil && result.ResponsesStreamResponse != nil &&
+			result.ResponsesStreamResponse.Response != nil && result.ResponsesStreamResponse.Response.ProviderJob != nil {
+			p.handleInteractionJob(ctx, entry, result)
 		}
 		applyLargePayloadPreviewsToEntry(ctx, entry, contentLoggingEnabled)
 		if tracer != nil && traceID != "" {
@@ -2768,7 +2835,9 @@ func (p *LoggerPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.
 			p.accountVideoResults(entry, result, pricingScopes)
 		}
 	}
-	if bifrostErr == nil && result != nil && result.PassthroughResponse != nil && result.PassthroughResponse.ProviderJob != nil {
+	if bifrostErr == nil && result != nil &&
+		(result.PassthroughResponse != nil && result.PassthroughResponse.ProviderJob != nil ||
+			result.ResponsesResponse != nil && result.ResponsesResponse.ProviderJob != nil) {
 		p.handleInteractionJob(ctx, entry, result)
 	}
 
@@ -3337,6 +3406,15 @@ func applyA2ATransports(entry *logstore.AgentLog, ctx *schemas.BifrostContext) {
 	}
 }
 
+// applyA2ACallerCorrelation records the delegating agent's x-bf-agent-correlation-id (its A2A task) on the
+// operation, so a subagent's work nests under its caller. A value captured earlier in the operation is kept.
+func applyA2ACallerCorrelation(entry *logstore.AgentLog, ctx *schemas.BifrostContext) {
+	if entry == nil || ctx == nil || entry.CallerCorrelationID != nil {
+		return
+	}
+	entry.CallerCorrelationID = optionalBoundedA2AValue(requestHeaderFromContext(ctx, "x-bf-agent-correlation-id"), maxPersistedAgentCorrelationIDLen)
+}
+
 func applyA2AContentPolicy(entry *logstore.AgentLog, policy contentPolicy) {
 	if entry == nil {
 		return
@@ -3374,6 +3452,7 @@ func (p *LoggerPlugin) PreA2AHook(ctx *schemas.BifrostContext, req *schemas.Bifr
 	}
 	entry.ApplyGovernanceContext(ctx)
 	applyA2ATransports(entry, ctx)
+	applyA2ACallerCorrelation(entry, ctx)
 	entry.TraceID = optionalBoundedA2AValue(bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyTraceID), 255)
 	entry.RequestBody = req.RequestBody
 	applyA2ARequestCorrelation(entry, req)
@@ -3417,6 +3496,7 @@ func (p *LoggerPlugin) PostA2AHook(ctx *schemas.BifrostContext, resp *schemas.Bi
 	// attribution captured earlier in the operation.
 	entry.ApplyGovernanceContext(ctx)
 	applyA2ATransports(entry, ctx)
+	applyA2ACallerCorrelation(entry, ctx)
 	if resp != nil {
 		latency := float64(resp.ExtraFields.Latency)
 		entry.Latency = &latency
@@ -3665,7 +3745,7 @@ func (p *LoggerPlugin) PreMCPHook(ctx *schemas.BifrostContext, req *schemas.Bifr
 	// Get parent request ID if this MCP call is part of a larger LLM request (using the MCP agent original request ID)
 	parentRequestID, _ := ctx.Value(schemas.BifrostMCPAgentOriginalRequestID).(string)
 
-	createdTimestamp := time.Now().UTC()
+	createdTimestamp := logRequestTimestamp(ctx, schemas.BifrostContextKeyMCPRequestStartTime)
 
 	// Extract tool name and arguments from the request
 	var toolName string
@@ -3752,13 +3832,13 @@ func (p *LoggerPlugin) PreMCPHook(ctx *schemas.BifrostContext, req *schemas.Bifr
 	entry.ClientIP = optionalString(p.clientIPFromContext(ctx))
 
 	// Set arguments if content logging is enabled. Governance's PreMCPHook runs after ours, so a
-	// request that presents a virtual key or names a project governance has not stamped yet has no
-	// final content decision: hold the arguments aside instead of putting them on the pending entry,
-	// where the pre-hook callback and the stale-entry reaper would expose them. PostMCPHook attaches
-	// them once the policy is final; a stale entry never gets them.
-	// The hold does not depend on the current policy: a key or project that turns content on over a
-	// disabled client flag is entitled to its arguments once PostMCPHook sees the final decision.
-	if governanceDecisionPending(ctx) {
+	// request whose caller (a virtual key, or a user who authenticated without one) or named project
+	// governance has not resolved yet has no final content decision: hold the arguments aside instead of putting
+	// them on the pending entry, where the pre-hook callback and the stale-entry reaper would expose
+	// them. PostMCPHook attaches them once the policy is final; a stale entry never gets them.
+	// The hold does not depend on the current policy: a caller or project that turns content on over a disabled
+	// client flag is entitled to its arguments once PostMCPHook sees the final decision.
+	if contentDecisionPending(ctx, contentScopeMCP) {
 		p.provisionalMCPArguments.Store(mcpLogID, arguments)
 	} else if p.contentLoggingEnabled(ctx) {
 		entry.ArgumentsParsed = arguments
@@ -3860,7 +3940,7 @@ func (p *LoggerPlugin) PostMCPHook(ctx *schemas.BifrostContext, resp *schemas.Bi
 		entry = &logstore.MCPToolLog{
 			ID:        mcpLogID,
 			RequestID: requestID,
-			Timestamp: time.Now().UTC(),
+			Timestamp: logRequestTimestamp(ctx, schemas.BifrostContextKeyMCPRequestStartTime),
 			Status:    "processing",
 			CreatedAt: time.Now().UTC(),
 		}
@@ -4102,7 +4182,13 @@ func (p *LoggerPlugin) captureRequestInput(ctx *schemas.BifrostContext, req *sch
 			Model:    req.PassthroughRequest.Model,
 		}
 		initialData.Params = passthroughParams
-		if len(req.PassthroughRequest.Body) > 0 {
+		if len(req.PassthroughRequest.Body) == 0 && req.PassthroughRequest.Form != nil {
+			// A streamed multipart upload: summarize its parsed form, never the file contents.
+			if summary, ok := passthroughparse.SummarizeMultipartForm(req.PassthroughRequest.Form, req.PassthroughRequest.FormTypes); ok {
+				initialData.PassthroughRequestBody = string(summary)
+				passthroughParams.MultipartSummary = true
+			}
+		} else if len(req.PassthroughRequest.Body) > 0 {
 			rawCT := req.PassthroughRequest.SafeHeaders["content-type"]
 			ct := strings.ToLower(rawCT)
 			if strings.Contains(ct, "application/json") {

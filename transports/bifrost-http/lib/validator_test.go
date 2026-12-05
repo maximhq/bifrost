@@ -13,8 +13,10 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode"
 
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/vectorstore"
 	"github.com/maximhq/bifrost/framework/warp"
 	"github.com/santhosh-tekuri/jsonschema/v6"
@@ -171,6 +173,38 @@ func TestValidateConfigSchema_GlobalProxyTypes(t *testing.T) {
 	}
 }
 
+// TestValidateConfigSchema_RelayBodyOverrides pins that body_overrides is accepted on a relay and a
+// route with any JSON value, and that a key the relay would refuse (path syntax, an array index) is
+// refused when config.json loads.
+func TestValidateConfigSchema_RelayBodyOverrides(t *testing.T) {
+	relay := func(endpoint, route string) string {
+		return `{"relays": [{"name": "tavily", "base_url": "https://api.tavily.com", "auth": {"type": "bearer"}, "credential": {"value": "tvly-x"},
+			"body_overrides": ` + endpoint + `, "routes": [{"method": "POST", "path": "/search", "body_overrides": ` + route + `}]}]}`
+	}
+	for _, tc := range []struct {
+		name     string
+		endpoint string
+		route    string
+		valid    bool
+	}{
+		{"any JSON values", `{"include_usage": true}`, `{"options.depth": "advanced", "limits": {"max": 3}, "tags": [1], "x": null, "max_results": 5}`, true},
+		{"hyphen and digits inside a key", `{"x-trace-2": "a"}`, `{"v2.flag": true}`, true},
+		{"array index", `{}`, `{"items.0": 1}`, false},
+		{"path syntax", `{"items.#.id": 1}`, `{}`, false},
+		{"empty segment", `{"a..b": 1}`, `{}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateConfigSchema([]byte(relay(tc.endpoint, tc.route)), loadLocalSchema(t))
+			if tc.valid && err != nil {
+				t.Fatalf("expected body_overrides to pass validation: %v", err)
+			}
+			if !tc.valid && err == nil {
+				t.Fatal("expected body_overrides to fail validation")
+			}
+		})
+	}
+}
+
 // TestValidateConfigSchema_NoWorkloadIdentityMappings pins that config.json holds no
 // workload identity mappings: workloads are mapped to service accounts in the dashboard or
 // through the API, and only the trusted issuers live in the file, on the SSO provider.
@@ -260,11 +294,14 @@ func TestValidateConfigSchema_WarpSectionCoversEverySetting(t *testing.T) {
 		t.Fatalf("failed to parse config.schema.json: %v", err)
 	}
 	declared := schema.Defs["warp_config"].Properties
+	// Warp's configuration tools need the Bifrost MCP, which is not released yet, so
+	// the schema does not advertise their setting.
+	unadvertised := map[string]bool{"management_writes": true}
 	inputType := reflect.TypeOf(warp.ConfigInput{})
 	fields := map[string]bool{}
 	for i := range inputType.NumField() {
 		name, _, _ := strings.Cut(inputType.Field(i).Tag.Get("json"), ",")
-		if name == "" || name == "-" {
+		if name == "" || name == "-" || unadvertised[name] {
 			continue
 		}
 		fields[name] = true
@@ -483,6 +520,42 @@ func TestValidateConfigSchema_ValidClientConfig(t *testing.T) {
 	err := ValidateConfigSchema([]byte(validConfig), loadLocalSchema(t))
 	if err != nil {
 		t.Errorf("expected valid client config to pass validation, got error: %v", err)
+	}
+}
+
+// TestValidateConfigSchema_ClaudeCodeGatewayManagedSettings pins that managed_settings accepts
+// null (no policy, what Go writes for an unset value), {} (empty policy) and a policy object.
+func TestValidateConfigSchema_ClaudeCodeGatewayManagedSettings(t *testing.T) {
+	cfg := func(managed string) []byte {
+		return []byte(`{"client": {"oauth2_server_config": {"issuer_url": "https://bifrost.example.com",
+			"gateways": {"claude_code": {"enabled": true, "managed_settings": ` + managed + `}}}}}`)
+	}
+	for _, valid := range []string{`null`, `{}`, `{"permissions": {"deny": ["Bash(rm:*)"]}}`} {
+		if err := ValidateConfigSchema(cfg(valid), loadLocalSchema(t)); err != nil {
+			t.Errorf("managed_settings %s must be valid, got: %v", valid, err)
+		}
+	}
+	if err := ValidateConfigSchema(cfg(`"not an object"`), loadLocalSchema(t)); err == nil {
+		t.Error("a string managed_settings must be rejected")
+	}
+}
+
+// TestValidateConfigSchema_ClaudeCodeGatewayTelemetryDestinations pins that enabled telemetry
+// needs at least one destination, as the config validator does; disabled telemetry needs none.
+func TestValidateConfigSchema_ClaudeCodeGatewayTelemetryDestinations(t *testing.T) {
+	cfg := func(telemetry string) []byte {
+		return []byte(`{"client": {"oauth2_server_config": {"issuer_url": "https://bifrost.example.com",
+			"gateways": {"claude_code": {"enabled": true, "telemetry": ` + telemetry + `}}}}}`)
+	}
+	for _, invalid := range []string{`{"enabled": true}`, `{"enabled": true, "destinations": []}`} {
+		if err := ValidateConfigSchema(cfg(invalid), loadLocalSchema(t)); err == nil {
+			t.Errorf("telemetry %s must be rejected", invalid)
+		}
+	}
+	for _, valid := range []string{`{"enabled": false}`, `{"enabled": true, "destinations": [{"endpoint": "https://otel.example.com"}]}`} {
+		if err := ValidateConfigSchema(cfg(valid), loadLocalSchema(t)); err != nil {
+			t.Errorf("telemetry %s must be valid, got: %v", valid, err)
+		}
 	}
 }
 
@@ -1026,6 +1099,106 @@ func TestValidateConfigSchema_MCPClientConfig_Valid_Sse(t *testing.T) {
 	err := ValidateConfigSchema([]byte(validConfig), loadLocalSchema(t))
 	if err != nil {
 		t.Errorf("expected valid MCP client config (sse) to pass validation, got error: %v", err)
+	}
+}
+
+// TestValidateConfigSchema_MCPClientConfig_ClientCredentialsTransports: client_credentials is a
+// shared credential, so SSE takes it like HTTP; a STDIO subprocess has nothing to send it to.
+func TestValidateConfigSchema_MCPClientConfig_ClientCredentialsTransports(t *testing.T) {
+	client := func(transport string) string {
+		target := `"connection_string": "https://mcp.example.com/mcp"`
+		if transport == "stdio" {
+			target = `"stdio_config": {"command": "npx", "args": []}`
+		}
+		return `{"mcp": {"client_configs": [{"name": "cc", "connection_type": "` + transport + `", ` + target +
+			`, "auth_type": "client_credentials", "client_credentials": {"client_id": "svc", "client_secret": "env.CC_SECRET"}}]}}`
+	}
+	for _, transport := range []string{"http", "sse"} {
+		if err := ValidateConfigSchema([]byte(client(transport)), loadLocalSchema(t)); err != nil {
+			t.Errorf("expected client_credentials on %s to pass validation, got error: %v", transport, err)
+		}
+	}
+	if err := ValidateConfigSchema([]byte(client("stdio")), loadLocalSchema(t)); err == nil {
+		t.Error("expected client_credentials on stdio to fail validation")
+	}
+}
+
+// TestValidateConfigSchema_MCPClientConfig_ClientCredentialsBlock: the schema refuses what
+// MCPClientCredentialsConfig.Validate refuses: no credential or both, auth_method without a
+// secret, and key_id, signing_algorithm or assertion_audience without a private key. Empty
+// optional settings stay valid.
+func TestValidateConfigSchema_MCPClientConfig_ClientCredentialsBlock(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		block string
+		valid bool
+	}{
+		{"secret only", `"client_id": "svc", "client_secret": "s"`, true},
+		{"key only", `"client_id": "svc", "private_key": "pem"`, true},
+		{"no credential", `"client_id": "svc"`, false},
+		{"both credentials", `"client_id": "svc", "client_secret": "s", "private_key": "pem"`, false},
+		{"secret with auth_method", `"client_id": "svc", "client_secret": "s", "auth_method": "client_secret_post"`, true},
+		{"key with signing_algorithm and key_id", `"client_id": "svc", "private_key": "pem", "signing_algorithm": "ES256", "key_id": "k1"`, true},
+		{"secret with an empty signing_algorithm", `"client_id": "svc", "client_secret": "s", "signing_algorithm": ""`, true},
+		{"key with an empty auth_method", `"client_id": "svc", "private_key": "pem", "auth_method": ""`, true},
+		{"secret with signing_algorithm", `"client_id": "svc", "client_secret": "s", "signing_algorithm": "RS256"`, false},
+		{"secret with key_id", `"client_id": "svc", "client_secret": "s", "key_id": "k1"`, false},
+		{"secret with assertion_audience", `"client_id": "svc", "client_secret": "s", "assertion_audience": "https://as.example.com"`, false},
+		{"key with auth_method", `"client_id": "svc", "private_key": "pem", "auth_method": "client_secret_post"`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config := `{"mcp": {"client_configs": [{"name": "cc", "connection_type": "http", "connection_string": "https://mcp.example.com/mcp", ` +
+				`"auth_type": "client_credentials", "client_credentials": {` + tc.block + `}}]}}`
+			err := ValidateConfigSchema([]byte(config), loadLocalSchema(t))
+			if tc.valid && err != nil {
+				t.Errorf("expected valid, got error: %v", err)
+			}
+			if !tc.valid && err == nil {
+				t.Error("expected a validation error")
+			}
+		})
+	}
+}
+
+// TestValidateConfigSchema_MCPClientConfig_AWSSigV4: the aws_sigv4 block is required
+// for its auth type and forbidden on others, its fields are checked, and the auth
+// type is accepted on http, sse and openapi but not stdio.
+func TestValidateConfigSchema_MCPClientConfig_AWSSigV4(t *testing.T) {
+	client := func(fields string) string {
+		return `{"mcp": {"client_configs": [{"name": "gateway", ` + fields + `}]}}`
+	}
+	const http = `"connection_type": "http", "connection_string": "https://gw.gateway.bedrock-agentcore.us-east-1.amazonaws.com/mcp", `
+	valid := map[string]string{
+		"region only":        http + `"auth_type": "aws_sigv4", "aws_sigv4": {"region": "us-gov-west-1"}`,
+		"assumed role":       http + `"auth_type": "aws_sigv4", "aws_sigv4": {"region": "us-east-1", "service": "bedrock-agentcore", "role_arn": "env.GATEWAY_ROLE_ARN", "external_id": "ext", "session_name": "bifrost"}`,
+		"references":         http + `"auth_type": "aws_sigv4", "aws_sigv4": {"region": "env.AWS_REGION", "role_arn": "vault.aws/gateway-role", "session_name": "env.GATEWAY_SESSION"}`,
+		"sse":                `"connection_type": "sse", "connection_string": "https://mcp.example.com/sse", "auth_type": "aws_sigv4", "aws_sigv4": {"region": "us-east-1", "service": "lambda"}`,
+		"openapi":            `"connection_type": "openapi", "openapi_config": {"spec_url": "https://api.example.com/openapi.json"}, "auth_type": "aws_sigv4", "aws_sigv4": {"region": "us-east-1", "service": "execute-api"}`,
+		"empty session name": http + `"auth_type": "aws_sigv4", "aws_sigv4": {"region": "us-east-1", "role_arn": "arn:aws:iam::123456789012:role/r", "session_name": ""}`,
+	}
+	for name, fields := range valid {
+		if err := ValidateConfigSchema([]byte(client(fields)), loadLocalSchema(t)); err != nil {
+			t.Errorf("%s: expected valid, got %v", name, err)
+		}
+	}
+	invalid := map[string]string{
+		"missing block":             http + `"auth_type": "aws_sigv4"`,
+		"block on another type":     http + `"auth_type": "headers", "aws_sigv4": {"region": "us-east-1"}`,
+		"missing region":            http + `"auth_type": "aws_sigv4", "aws_sigv4": {"service": "lambda"}`,
+		"malformed region":          http + `"auth_type": "aws_sigv4", "aws_sigv4": {"region": "US East"}`,
+		"service outside allowlist": http + `"auth_type": "aws_sigv4", "aws_sigv4": {"region": "us-east-1", "service": "s3"}`,
+		"external id without role":  http + `"auth_type": "aws_sigv4", "aws_sigv4": {"region": "us-east-1", "external_id": "ext"}`,
+		"role ARN not a role":       http + `"auth_type": "aws_sigv4", "aws_sigv4": {"region": "us-east-1", "role_arn": "arn:aws:iam::123456789012:user/u"}`,
+		"role ARN short account":    http + `"auth_type": "aws_sigv4", "aws_sigv4": {"region": "us-east-1", "role_arn": "arn:aws:iam::1234:role/r"}`,
+		"session name too short":    http + `"auth_type": "aws_sigv4", "aws_sigv4": {"region": "us-east-1", "role_arn": "arn:aws:iam::123456789012:role/r", "session_name": "a"}`,
+		"session name too long":     http + `"auth_type": "aws_sigv4", "aws_sigv4": {"region": "us-east-1", "role_arn": "arn:aws:iam::123456789012:role/r", "session_name": "` + strings.Repeat("s", 65) + `"}`,
+		"unknown field":             http + `"auth_type": "aws_sigv4", "aws_sigv4": {"region": "us-east-1", "access_key": "AKIA"}`,
+		"stdio":                     `"connection_type": "stdio", "stdio_config": {"command": "npx", "args": []}, "auth_type": "aws_sigv4", "aws_sigv4": {"region": "us-east-1"}`,
+	}
+	for name, fields := range invalid {
+		if err := ValidateConfigSchema([]byte(client(fields)), loadLocalSchema(t)); err == nil {
+			t.Errorf("%s: expected a validation error", name)
+		}
 	}
 }
 
@@ -2556,6 +2729,214 @@ func TestSchemaComplexityAnalyzerDependencies(t *testing.T) {
 			analyzer: complexityAnalyzerSchemaConfig(`,"session":{"enabled":true}`, `,"semantic":{"provider":"openai","embedding_model":"text-embedding-3-small"}`),
 		},
 		{
+			name:     "enabled suggestions accept their own model without an llm block",
+			analyzer: complexityAnalyzerSchemaConfig(semanticSchemaBlock, `,"suggestions":{"enabled":true,"provider":"openai","model":"gpt-5"}`),
+		},
+		{
+			name:      "enabled suggestions require a model",
+			analyzer:  complexityAnalyzerSchemaConfig(semanticSchemaBlock, `,"suggestions":{"enabled":true}`),
+			wantError: true,
+		},
+		{
+			name:      "enabled suggestions are not satisfied by a model without its provider",
+			analyzer:  complexityAnalyzerSchemaConfig(semanticSchemaBlock, `,"suggestions":{"enabled":true,"model":"gpt-5"}`),
+			wantError: true,
+		},
+		{
+			name:      "enabled suggestions require a semantic block",
+			analyzer:  complexityAnalyzerSchemaConfig(`,"suggestions":{"enabled":true,"provider":"openai","model":"gpt-5"}`),
+			wantError: true,
+		},
+		{
+			name:      "enabled suggestions reject a decision primary classifier",
+			analyzer:  complexityAnalyzerSchemaConfig(semanticSchemaBlock, `,"classifier":"decision","suggestions":{"enabled":true,"provider":"openai","model":"gpt-5"}`),
+			wantError: true,
+		},
+		{
+			name:     "disabled suggestions need neither semantic nor a model",
+			analyzer: complexityAnalyzerSchemaConfig(`,"suggestions":{"enabled":false}`),
+		},
+		{
+			name:     "suggestions accept sample rate and lookback",
+			analyzer: complexityAnalyzerSchemaConfig(suggestionsSchemaPrereqs, `,"suggestions":{"enabled":true,"sample_rate":0.25,"lookback_days":14}`),
+		},
+		{
+			name:      "suggestions require enabled",
+			analyzer:  complexityAnalyzerSchemaConfig(suggestionsSchemaPrereqs, `,"suggestions":{"sample_rate":0.25}`),
+			wantError: true,
+		},
+		{
+			name:      "suggestions reject a zero sample rate",
+			analyzer:  complexityAnalyzerSchemaConfig(suggestionsSchemaPrereqs, `,"suggestions":{"enabled":true,"sample_rate":0}`),
+			wantError: true,
+		},
+		{
+			name:      "suggestions reject a lookback past 90 days",
+			analyzer:  complexityAnalyzerSchemaConfig(suggestionsSchemaPrereqs, `,"suggestions":{"enabled":true,"lookback_days":91}`),
+			wantError: true,
+		},
+		{
+			name:      "suggestions reject unknown fields",
+			analyzer:  complexityAnalyzerSchemaConfig(suggestionsSchemaPrereqs, `,"suggestions":{"enabled":true,"samplerate":0.5}`),
+			wantError: true,
+		},
+		{
+			name: "suggestions accept run settings",
+			analyzer: complexityAnalyzerSchemaConfig(suggestionsSchemaPrereqs, `,"suggestions":{"enabled":true,"schedule":{"every":"1w","start_at":"2026-11-06T04:30:00Z"},`+
+				`"max_clustered_requests":5000,"min_cluster_requests":10,"provider":"openai","model":"gpt-5","instructions":"be brief"}`),
+		},
+		{
+			name: "suggestions accept a decision tier step",
+			analyzer: complexityAnalyzerSchemaConfig(suggestionsSchemaPrereqs, `,"suggestions":{"enabled":true,"provider":"openai","model":"gpt-5",`+
+				`"tier":{"classifier":"decision","provider":"typesafe","model":"jev-latest","instructions":"judge the work"}}`),
+		},
+		{
+			name:     "suggestions accept an llm tier step without a model",
+			analyzer: complexityAnalyzerSchemaConfig(suggestionsSchemaPrereqs, `,"suggestions":{"enabled":true,"tier":{"classifier":"llm"}}`),
+		},
+		{
+			name: "suggestions accept an edited tier prompt and per-tier criteria",
+			analyzer: complexityAnalyzerSchemaConfig(suggestionsSchemaPrereqs, `,"suggestions":{"enabled":true,"tier":{"classifier":"decision","prompt":"Refunds are SIMPLE.",`+
+				`"instructions":"Which tier?","criteria":{"SIMPLE":{"definition":"One short answer.","signals":[],"examples":["where is my refund"]}}}}`),
+		},
+		{
+			name:     "suggestions accept a tier prompt without a classifier, which defaults to llm",
+			analyzer: complexityAnalyzerSchemaConfig(suggestionsSchemaPrereqs, `,"suggestions":{"enabled":true,"tier":{"prompt":"Refunds are SIMPLE."}}`),
+		},
+		{
+			name:      "suggestions reject tier criteria for an unknown tier",
+			analyzer:  complexityAnalyzerSchemaConfig(suggestionsSchemaPrereqs, `,"suggestions":{"enabled":true,"tier":{"classifier":"decision","criteria":{"HARD":{"definition":"x"}}}}`),
+			wantError: true,
+		},
+		{
+			name:      "suggestions reject tier criteria without a definition",
+			analyzer:  complexityAnalyzerSchemaConfig(suggestionsSchemaPrereqs, `,"suggestions":{"enabled":true,"tier":{"classifier":"decision","criteria":{"SIMPLE":{"examples":["hi"]}}}}`),
+			wantError: true,
+		},
+		{
+			name:      "suggestions reject an unknown tier classifier",
+			analyzer:  complexityAnalyzerSchemaConfig(suggestionsSchemaPrereqs, `,"suggestions":{"enabled":true,"tier":{"classifier":"lexical"}}`),
+			wantError: true,
+		},
+		{
+			name:      "suggestions reject a tier provider without a model",
+			analyzer:  complexityAnalyzerSchemaConfig(suggestionsSchemaPrereqs, `,"suggestions":{"enabled":true,"tier":{"classifier":"llm","provider":"openai"}}`),
+			wantError: true,
+		},
+		{
+			name:      "suggestions reject a blank tier provider",
+			analyzer:  complexityAnalyzerSchemaConfig(suggestionsSchemaPrereqs, `,"suggestions":{"enabled":true,"tier":{"classifier":"llm","provider":"  ","model":"gpt-4o-mini"}}`),
+			wantError: true,
+		},
+		{
+			name:      "suggestions reject a blank tier model",
+			analyzer:  complexityAnalyzerSchemaConfig(suggestionsSchemaPrereqs, `,"suggestions":{"enabled":true,"tier":{"classifier":"llm","provider":"openai","model":"\t"}}`),
+			wantError: true,
+		},
+		{
+			name:      "suggestions reject a blank tier provider and model",
+			analyzer:  complexityAnalyzerSchemaConfig(suggestionsSchemaPrereqs, `,"suggestions":{"enabled":true,"tier":{"classifier":"llm","provider":" ","model":" "}}`),
+			wantError: true,
+		},
+		{
+			// As for the phrase model: Go's regexp \S is ASCII-only, so a
+			// non-breaking space passed it, then strings.TrimSpace emptied the
+			// tier provider and the config failed to load.
+			name:      "suggestions reject a Unicode-whitespace-only tier provider",
+			analyzer:  complexityAnalyzerSchemaConfig(suggestionsSchemaPrereqs, `,"suggestions":{"enabled":true,"tier":{"classifier":"llm","provider":" ","model":"gpt-4o-mini"}}`),
+			wantError: true,
+		},
+		{
+			name:      "suggestions reject a Unicode-whitespace-only tier model",
+			analyzer:  complexityAnalyzerSchemaConfig(suggestionsSchemaPrereqs, `,"suggestions":{"enabled":true,"tier":{"classifier":"llm","provider":"openai","model":"\u0085"}}`),
+			wantError: true,
+		},
+		{
+			name:     "suggestions accept a tier provider and model",
+			analyzer: complexityAnalyzerSchemaConfig(suggestionsSchemaPrereqs, `,"suggestions":{"enabled":true,"tier":{"classifier":"llm","provider":"openai","model":"gpt-4o-mini"}}`),
+		},
+		{
+			name:      "suggestions reject unknown tier fields",
+			analyzer:  complexityAnalyzerSchemaConfig(suggestionsSchemaPrereqs, `,"suggestions":{"enabled":true,"tier":{"mode":"llm"}}`),
+			wantError: true,
+		},
+		{
+			name:     "suggestions accept an hourly schedule",
+			analyzer: complexityAnalyzerSchemaConfig(suggestionsSchemaPrereqs, `,"suggestions":{"enabled":true,"schedule":{"every":"6h"}}`),
+		},
+		{
+			name:      "suggestions reject hours of a day or more",
+			analyzer:  complexityAnalyzerSchemaConfig(suggestionsSchemaPrereqs, `,"suggestions":{"enabled":true,"schedule":{"every":"24h"}}`),
+			wantError: true,
+		},
+		{
+			name:      "suggestions reject a malformed first run",
+			analyzer:  complexityAnalyzerSchemaConfig(suggestionsSchemaPrereqs, `,"suggestions":{"enabled":true,"schedule":{"every":"1d","start_at":"tomorrow at 3"}}`),
+			wantError: true,
+		},
+		{
+			name:      "suggestions reject the old wall-clock fields",
+			analyzer:  complexityAnalyzerSchemaConfig(suggestionsSchemaPrereqs, `,"suggestions":{"enabled":true,"schedule":{"every":"1d","at":"03:00","timezone":"UTC"}}`),
+			wantError: true,
+		},
+		{
+			name:      "suggestions reject unknown schedule fields",
+			analyzer:  complexityAnalyzerSchemaConfig(suggestionsSchemaPrereqs, `,"suggestions":{"enabled":true,"schedule":{"cron":"0 3 * * *"}}`),
+			wantError: true,
+		},
+		{
+			name:      "suggestions reject a provider without a model",
+			analyzer:  complexityAnalyzerSchemaConfig(suggestionsSchemaPrereqs, `,"suggestions":{"enabled":true,"provider":"openai"}`),
+			wantError: true,
+		},
+		{
+			name:      "suggestions reject a whitespace-only provider and model",
+			analyzer:  complexityAnalyzerSchemaConfig(suggestionsSchemaPrereqs, `,"suggestions":{"enabled":true,"provider":"  ","model":"\t"}`),
+			wantError: true,
+		},
+		{
+			name:      "suggestions reject a whitespace-only provider",
+			analyzer:  complexityAnalyzerSchemaConfig(suggestionsSchemaPrereqs, `,"suggestions":{"enabled":true,"provider":" ","model":"gpt-5"}`),
+			wantError: true,
+		},
+		{
+			name:      "suggestions reject a whitespace-only model",
+			analyzer:  complexityAnalyzerSchemaConfig(suggestionsSchemaPrereqs, `,"suggestions":{"enabled":true,"provider":"openai","model":"  "}`),
+			wantError: true,
+		},
+		{
+			// Go's regexp \S is ASCII-only, so a non-breaking space passed it,
+			// then strings.TrimSpace emptied the model and the config failed
+			// to load.
+			name:      "suggestions reject a Unicode-whitespace-only model",
+			analyzer:  complexityAnalyzerSchemaConfig(suggestionsSchemaPrereqs, `,"suggestions":{"enabled":true,"provider":"openai","model":"\u00a0"}`),
+			wantError: true,
+		},
+		{
+			name:     "suggestions accept a first run with fractional seconds and an offset",
+			analyzer: complexityAnalyzerSchemaConfig(suggestionsSchemaPrereqs, `,"suggestions":{"enabled":true,"schedule":{"start_at":"2028-02-29T23:59:59.5+05:30"}}`),
+		},
+		{
+			name:      "suggestions reject a first run on an impossible date",
+			analyzer:  complexityAnalyzerSchemaConfig(suggestionsSchemaPrereqs, `,"suggestions":{"enabled":true,"schedule":{"start_at":"2026-99-99T03:00:00Z"}}`),
+			wantError: true,
+		},
+		{
+			name:      "suggestions reject a first run past the end of its month",
+			analyzer:  complexityAnalyzerSchemaConfig(suggestionsSchemaPrereqs, `,"suggestions":{"enabled":true,"schedule":{"start_at":"2026-04-31T03:00:00Z"}}`),
+			wantError: true,
+		},
+		{
+			name:      "suggestions reject a first run at an impossible time",
+			analyzer:  complexityAnalyzerSchemaConfig(suggestionsSchemaPrereqs, `,"suggestions":{"enabled":true,"schedule":{"start_at":"2026-11-06T24:00:00Z"}}`),
+			wantError: true,
+		},
+		{
+			name:      "suggestions reject a cluster budget below 1000",
+			analyzer:  complexityAnalyzerSchemaConfig(suggestionsSchemaPrereqs, `,"suggestions":{"enabled":true,"max_clustered_requests":10}`),
+			wantError: true,
+		},
+		{
 			name:     "semantic fallback none does not require llm config",
 			analyzer: complexityAnalyzerSchemaConfig(`,"semantic":{"provider":"openai","embedding_model":"text-embedding-3-small","fallback":"none"}`),
 		},
@@ -2576,6 +2957,10 @@ func TestSchemaComplexityAnalyzerDependencies(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			config := fmt.Sprintf(`{"governance":{"complexity_analyzer_config":%s}}`, tt.analyzer)
+			// Suggestions are a model router's; their rules are checked there.
+			if strings.Contains(tt.analyzer, `"suggestions"`) {
+				config = fmt.Sprintf(`{"model_routers":[%s]}`, modelRouterSchemaConfig(tt.analyzer))
+			}
 			err := validateConfig(t, compiled, config)
 			if tt.wantError && err == nil {
 				t.Fatal("expected schema validation to fail")
@@ -2587,8 +2972,67 @@ func TestSchemaComplexityAnalyzerDependencies(t *testing.T) {
 	}
 }
 
+// TestSchemaSuggestionsModelMatchesGoTrimming pins the suggestions provider
+// and model patterns to strings.TrimSpace: every rune Go trims away is
+// rejected on its own, so a value the schema accepts is never emptied by
+// normalization, while real content padded with those runes still passes.
+func TestSchemaSuggestionsModelMatchesGoTrimming(t *testing.T) {
+	compiled := compileSchema(t)
+	validate := func(provider, model string) error {
+		block, err := json.Marshal(map[string]any{"enabled": true, "provider": provider, "model": model})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return validateConfig(t, compiled, fmt.Sprintf(`{"model_routers":[%s]}`,
+			modelRouterSchemaConfig(complexityAnalyzerSchemaConfig(suggestionsSchemaPrereqs, `,"suggestions":`+string(block)))))
+	}
+	for r := rune(0); r <= unicode.MaxRune; r++ {
+		if !unicode.IsSpace(r) {
+			continue
+		}
+		if validate("openai", string(r)) == nil {
+			t.Errorf("model %U alone is trimmed to nothing, yet the schema accepted it", r)
+		}
+		if validate(string(r), "gpt-5") == nil {
+			t.Errorf("provider %U alone is trimmed to nothing, yet the schema accepted it", r)
+		}
+		if err := validate("openai", string(r)+"gpt-5"+string(r)); err != nil {
+			t.Errorf("model with %U around it keeps its content, yet the schema refused it: %v", r, err)
+		}
+	}
+}
+
+// semanticSchemaBlock and suggestionsSchemaPrereqs satisfy what enabled
+// suggestions require, so a suggestions case fails only on what it tests.
+const (
+	semanticSchemaBlock      = `,"semantic":{"provider":"openai","embedding_model":"text-embedding-3-small"}`
+	suggestionsSchemaPrereqs = semanticSchemaBlock + `,"llm":{"provider":"openai","model":"gpt-4.1-mini"}`
+)
+
 func complexityAnalyzerSchemaConfig(fields ...string) string {
 	return `{"keywords":{"simple_keywords":["simple"],"medium_keywords":["medium"],"complex_keywords":["complex"]}` + strings.Join(fields, "") + `}`
+}
+
+// modelRouterSchemaConfig turns a complexityAnalyzerSchemaConfig into a
+// model_routers entry with the same settings.
+func modelRouterSchemaConfig(analyzer string) string {
+	return `{"id":"suggestions-router","name":"Suggestions router",` + strings.TrimPrefix(analyzer, "{")
+}
+
+// The complexity analyzer config makes no phrase suggestions: only model
+// routers do, so config.json refuses a suggestions block on it, enabled or
+// not, and takes the same block on a router.
+func TestSchemaComplexityAnalyzerConfigRefusesSuggestions(t *testing.T) {
+	compiled := compileSchema(t)
+	for _, block := range []string{`{"enabled":true,"provider":"openai","model":"gpt-5"}`, `{"enabled":false}`} {
+		analyzer := complexityAnalyzerSchemaConfig(suggestionsSchemaPrereqs, `,"suggestions":`+block)
+		if err := validateConfig(t, compiled, fmt.Sprintf(`{"governance":{"complexity_analyzer_config":%s}}`, analyzer)); err == nil {
+			t.Fatalf("the complexity config must refuse suggestions %s", block)
+		}
+		if err := validateConfig(t, compiled, fmt.Sprintf(`{"model_routers":[%s]}`, modelRouterSchemaConfig(analyzer))); err != nil {
+			t.Fatalf("a model router must take suggestions %s: %v", block, err)
+		}
+	}
 }
 
 // TestSchemaGuardrailRuleTarget verifies explicit MCP targets without breaking legacy LLM rules.
@@ -4120,6 +4564,37 @@ func TestSchemaGovernanceProjectsValidation(t *testing.T) {
 	}
 }
 
+// TestSchemaContentLoggingLayersAcceptNull pins that every content-logging layer config.json can
+// carry (team, virtual key, provider key) takes null as inherit, the way the API and the Go *bool
+// fields do, alongside both explicit decisions, and still refuses anything else.
+func TestSchemaContentLoggingLayersAcceptNull(t *testing.T) {
+	compiled := compileSchema(t)
+	layers := map[string]func(value string) string{
+		"team": func(value string) string {
+			return fmt.Sprintf(`{"governance": {"teams": [{"id": "t1", "name": "t1", "disable_content_logging": %s}]}}`, value)
+		},
+		"virtual key": func(value string) string {
+			return fmt.Sprintf(`{"governance": {"virtual_keys": [{"id": "vk1", "name": "vk1", "disable_content_logging": %s}]}}`, value)
+		},
+		"provider key": func(value string) string {
+			return fmt.Sprintf(`{"providers": {"openai": {"keys": [{"name": "k1", "value": "sk-test", "weight": 1, "disable_content_logging": %s}]}}}`, value)
+		},
+	}
+	for layer, config := range layers {
+		for value, wantError := range map[string]bool{"null": false, "true": false, "false": false, `"off"`: true} {
+			t.Run(layer+" "+value, func(t *testing.T) {
+				err := validateConfig(t, compiled, config(value))
+				if wantError && err == nil {
+					t.Fatal("config should be invalid")
+				}
+				if !wantError && err != nil {
+					t.Fatalf("config should be valid, got: %v", err)
+				}
+			})
+		}
+	}
+}
+
 // copilotKeyConfig builds a github-copilot provider config with the given key body.
 func copilotKeyConfig(keyBody string) string {
 	return fmt.Sprintf(`{
@@ -4428,6 +4903,10 @@ func TestValidateConfigSchema_IssuerURLRequiredForDiscovery(t *testing.T) {
 		{"both without issuer_url", `{"client":{"mcp_server_auth_mode":"both","oauth2_server_config":{}}}`, true},
 		{"oauth with issuer_url", `{"client":{"mcp_server_auth_mode":"oauth","oauth2_server_config":{"issuer_url":"https://issuer.example.com"}}}`, false},
 		{"headers without issuer_url", `{"client":{"mcp_server_auth_mode":"headers"}}`, false},
+		{"oauth with additional_issuer_urls", `{"client":{"mcp_server_auth_mode":"oauth","oauth2_server_config":{"issuer_url":"https://corp.example.com","additional_issuer_urls":["https://tunnel.example.com",{"value":"env.BIFROST_TUNNEL_ISSUER","env_var":"BIFROST_TUNNEL_ISSUER","from_env":true}]}}}`, false},
+		{"additional_issuer_urls as a string", `{"client":{"mcp_server_auth_mode":"oauth","oauth2_server_config":{"issuer_url":"https://corp.example.com","additional_issuer_urls":"https://tunnel.example.com"}}}`, true},
+		{"oauth with browser_base_url", `{"client":{"mcp_server_auth_mode":"oauth","oauth2_server_config":{"issuer_url":"https://tunnel.example.com","browser_base_url":"https://bifrost.corp.example.com"}}}`, false},
+		{"browser_base_url as an env reference", `{"client":{"mcp_server_auth_mode":"oauth","oauth2_server_config":{"issuer_url":"https://tunnel.example.com","browser_base_url":{"value":"env.BIFROST_BROWSER_URL","env_var":"BIFROST_BROWSER_URL","from_env":true}}}}`, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			err := ValidateConfigSchema([]byte(tc.config))
@@ -4802,5 +5281,91 @@ func TestValidateConfigSchema_DatasheetOverrideConstraints(t *testing.T) {
 				t.Errorf("validation error = %v, want error = %v", err, tc.wantErr)
 			}
 		})
+	}
+}
+
+// The schema's schedule patterns must accept exactly what the Go schedule
+// parser accepts, or config.json passes schema validation and then fails to
+// load (or the reverse).
+func TestConfigSchemaSuggestionsScheduleMatchesParser(t *testing.T) {
+	doc, err := jsonschema.UnmarshalJSON(bytes.NewReader(loadLocalSchema(t)))
+	if err != nil {
+		t.Fatalf("parse schema: %v", err)
+	}
+	c := jsonschema.NewCompiler()
+	if err := c.AddResource("config.schema.json", doc); err != nil {
+		t.Fatalf("add schema: %v", err)
+	}
+	schedule, err := c.Compile("config.schema.json#/$defs/complexity_suggestions_schedule")
+	if err != nil {
+		t.Fatalf("compile schedule schema: %v", err)
+	}
+	for _, unit := range []string{"h", "d", "w"} {
+		for n := 1; n <= 40; n++ {
+			every := fmt.Sprintf("%d%s", n, unit)
+			goErr := (&configstore.ComplexitySuggestionsSchedule{Every: every}).Validate()
+			schemaErr := schedule.Validate(map[string]any{"every": every})
+			if (goErr == nil) != (schemaErr == nil) {
+				t.Errorf("%s: parser error %v, schema error %v", every, goErr, schemaErr)
+			}
+		}
+	}
+	// start_at: the schema's pattern accepts exactly the RFC 3339 times the Go
+	// decoder does.
+	for _, start := range []string{"2026-11-12T03:00:00Z", "2026-11-12T08:30:00+05:30", "2026-11-12T03:00:00.5Z",
+		"2026-11-12T03:00Z", "2026-11-12 03:00:00Z", "2026-11-12", "tomorrow"} {
+		var decoded configstore.ComplexitySuggestionsSchedule
+		goErr := json.Unmarshal([]byte(`{"start_at":"`+start+`"}`), &decoded)
+		schemaErr := schedule.Validate(map[string]any{"start_at": start})
+		if (goErr == nil) != (schemaErr == nil) {
+			t.Errorf("start_at %s: decoder error %v, schema error %v", start, goErr, schemaErr)
+		}
+	}
+}
+
+// TestValidateConfigSchema_RelayJob pins that a route's job block loads from config.json, and that
+// a malformed one is refused when the file loads.
+func TestValidateConfigSchema_RelayJob(t *testing.T) {
+	relay := func(job string) string {
+		return `{"relays": [{"name": "textract", "base_url": "https://textract.us-east-1.amazonaws.com", "auth": {"type": "aws_sigv4", "aws": {"service": "textract"}},
+			"credential": {"aws": {"region": "us-east-1"}}, "routes": [{"method": "POST", "path": "/", "headers": {"X-Amz-Target": "Textract.Start*"}, "job": ` + job + `}]}]}`
+	}
+	textract := `{"id_path": "JobId", "poll": {"method": "POST", "path": "/", "headers": {"X-Amz-Target": "Textract.GetDocumentAnalysis"}, "body": "{\"JobId\":\"{{job.id}}\"}", "content_type": "application/x-amz-json-1.1"},
+		"status_path": "JobStatus", "succeeded": ["SUCCEEDED", "PARTIAL_SUCCESS"], "failed": ["FAILED"], "interval_seconds": 15, "timeout_seconds": 21600,
+		"usage": {"units_path": "DocumentMetadata.Pages", "cost_per_unit": 0.0015}}`
+	for _, tc := range []struct {
+		name  string
+		job   string
+		valid bool
+	}{
+		{"textract job", textract, true},
+		{"no succeeded status", `{"id_path": "JobId", "poll": {"path": "/"}, "status_path": "s", "succeeded": []}`, false},
+		{"unknown poll field", `{"id_path": "JobId", "poll": {"path": "/", "url": "https://x"}, "status_path": "s", "succeeded": ["x"]}`, false},
+		{"timeout over 7 days", `{"id_path": "JobId", "poll": {"path": "/"}, "status_path": "s", "succeeded": ["x"], "timeout_seconds": 604801}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateConfigSchema([]byte(relay(tc.job)), loadLocalSchema(t))
+			if tc.valid && err != nil {
+				t.Fatalf("expected the job to pass validation: %v", err)
+			}
+			if !tc.valid && err == nil {
+				t.Fatal("expected the job to fail validation")
+			}
+		})
+	}
+}
+
+// TestValidateConfigSchema_RelayInheritBodyOverrides pins the route switch that turns the relay's
+// body_overrides off.
+func TestValidateConfigSchema_RelayInheritBodyOverrides(t *testing.T) {
+	cfg := func(v string) []byte {
+		return []byte(`{"relays": [{"name": "tavily", "base_url": "https://api.tavily.com", "auth": {"type": "bearer"}, "credential": {"value": "tvly-x"},
+			"body_overrides": {"include_usage": true}, "routes": [{"method": "POST", "path": "/usage", "inherit_body_overrides": ` + v + `}]}]}`)
+	}
+	if err := ValidateConfigSchema(cfg("false"), loadLocalSchema(t)); err != nil {
+		t.Fatalf("expected inherit_body_overrides: false to pass validation: %v", err)
+	}
+	if err := ValidateConfigSchema(cfg(`"no"`), loadLocalSchema(t)); err == nil {
+		t.Fatal("expected a non-boolean inherit_body_overrides to fail validation")
 	}
 }

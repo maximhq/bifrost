@@ -58,8 +58,16 @@ func convertFunctionToolToAnthropic(tool schemas.ChatTool) (AnthropicTool, error
 		anthropicTool.Description = tool.Function.Description
 	}
 
-	// Convert function parameters to input_schema
-	if tool.Function.Parameters != nil && (tool.Function.Parameters.Type != "" || tool.Function.Parameters.Properties != nil) {
+	// Convert function parameters to input_schema. Anthropic rejects a custom
+	// tool without input_schema, and requires `"type":"object"` at its root.
+	// Every schema is carried with every key it has, including a root without
+	// `type`: a root oneOf/anyOf/allOf is rewritten into an object schema by
+	// normalizeAnthropicToolInputSchema, and any other typeless root (a bare
+	// `properties`, `description` or `$ref` object, a raw `{}`) gets
+	// `"type":"object"` from withAnthropicObjectRootType. Neither step, nor
+	// Normalized, writes through its input, so the deep copy here is not what
+	// keeps the caller's parameters unmutated.
+	if tool.Function.Parameters != nil {
 		anthropicTool.InputSchema = schemas.DeepCopyToolFunctionParameters(tool.Function.Parameters)
 	}
 
@@ -69,7 +77,7 @@ func convertFunctionToolToAnthropic(tool schemas.ChatTool) (AnthropicTool, error
 		if err != nil {
 			return AnthropicTool{}, err
 		}
-		anthropicTool.InputSchema = anthropicTool.InputSchema.Normalized()
+		anthropicTool.InputSchema = withAnthropicObjectRootType(anthropicTool.InputSchema).Normalized()
 	}
 
 	if tool.CacheControl != nil {
@@ -293,29 +301,9 @@ func convertMCPToolsetConfigMap(m map[string]*schemas.ChatMCPToolsetConfig) map[
 //
 // Returns (nil, nil) for anything unrecognised, leaving existing behaviour intact.
 func promoteThinkingFromExtraParams(value interface{}) (*schemas.ChatReasoning, *AnthropicThinking) {
-	if value == nil {
+	thinking, ok := decodeThinkingExtraParam(value)
+	if !ok {
 		return nil, nil
-	}
-
-	// Accept the typed form as well as the decoded-JSON map, mirroring the
-	// context_management/diagnostics promotions above them.
-	var thinking AnthropicThinking
-	switch v := value.(type) {
-	case *AnthropicThinking:
-		if v == nil {
-			return nil, nil
-		}
-		thinking = *v
-	case AnthropicThinking:
-		thinking = v
-	default:
-		data, err := providerUtils.MarshalSorted(value)
-		if err != nil {
-			return nil, nil
-		}
-		if err := sonic.Unmarshal(data, &thinking); err != nil {
-			return nil, nil
-		}
 	}
 
 	switch thinking.Type {
@@ -340,6 +328,33 @@ func promoteThinkingFromExtraParams(value interface{}) (*schemas.ChatReasoning, 
 	default:
 		return nil, nil
 	}
+}
+
+// decodeThinkingExtraParam decodes an ExtraParams "thinking" value, accepting the
+// typed form as well as the decoded-JSON map, mirroring the
+// context_management/diagnostics promotions.
+func decodeThinkingExtraParam(value interface{}) (AnthropicThinking, bool) {
+	var thinking AnthropicThinking
+	switch v := value.(type) {
+	case nil:
+		return thinking, false
+	case *AnthropicThinking:
+		if v == nil {
+			return thinking, false
+		}
+		thinking = *v
+	case AnthropicThinking:
+		thinking = v
+	default:
+		data, err := providerUtils.MarshalSorted(value)
+		if err != nil {
+			return thinking, false
+		}
+		if err := sonic.Unmarshal(data, &thinking); err != nil {
+			return thinking, false
+		}
+	}
+	return thinking, true
 }
 
 // ToAnthropicChatRequest converts a Bifrost request to Anthropic format
@@ -414,9 +429,16 @@ func ToAnthropicChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bif
 		// it would send two conflicting thinking objects).
 		reasoningParams := bifrostReq.Params.Reasoning
 		var promotedThinking *AnthropicThinking
-		if reasoningParams == nil {
-			if passthrough, ok := ctx.Value(schemas.BifrostContextKeyPassthroughExtraParams).(bool); !ok || !passthrough {
+		// thinking.block_binding has no neutral spelling either, and unlike the
+		// thinking mode it is taken even when an explicit Reasoning wins: it only
+		// says what to do with stale signed blocks, so it composes with any mode.
+		var promotedBlockBinding *AnthropicThinkingBlockBinding
+		if passthrough, ok := ctx.Value(schemas.BifrostContextKeyPassthroughExtraParams).(bool); !ok || !passthrough {
+			if reasoningParams == nil {
 				reasoningParams, promotedThinking = promoteThinkingFromExtraParams(bifrostReq.Params.ExtraParams["thinking"])
+			}
+			if thinking, ok := decodeThinkingExtraParam(bifrostReq.Params.ExtraParams["thinking"]); ok {
+				promotedBlockBinding = copyThinkingBlockBinding(thinking.BlockBinding)
 			}
 		}
 
@@ -880,6 +902,12 @@ func ToAnthropicChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bif
 			anthropicReq.Thinking = &AnthropicThinking{Type: "disabled"}
 		}
 
+		// Attached once the thinking mode is final; stripUnsupportedAnthropicFields
+		// below drops it again on a host without the beta.
+		if promotedBlockBinding != nil && anthropicReq.Thinking != nil && thinkingTypeTakesBlockBinding(anthropicReq.Thinking.Type) {
+			anthropicReq.Thinking.BlockBinding = promotedBlockBinding
+		}
+
 		// Convert service tier
 		if bifrostReq.Params.ServiceTier != nil {
 			mapped := MapBifrostServiceTierToAnthropicRequest(*bifrostReq.Params.ServiceTier)
@@ -895,8 +923,7 @@ func ToAnthropicChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bif
 	// system message and is emitted as role:"system" in the messages array
 	// (Anthropic API + Opus 4.8+ only).
 	seenConversation := false
-	midConvSystemSupported := caps.SupportsMidConversationSystem(
-		DefaultSupportsMidConversationSystem(caps.Provider(), caps.Model()))
+	midConvSystemSupported := midConversationSystemSupported(caps)
 	// See the same gate in ConvertBifrostMessagesToAnthropicMessages: when the native
 	// role:"system" form isn't available, inline as a user turn instead of hoisting into the
 	// top-level system block, which would invalidate the cached prefix behind it. Every family:
@@ -905,6 +932,7 @@ func ToAnthropicChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bif
 	// cached prefix unit, api-docs.deepseek.com/guides/kv_cache), so hoisting collapses it the
 	// same way. The <system-reminder> envelope is plain text those models read fine.
 	inlineMidConvSystem := true
+	trimInlineJoin := caps.StripsUserTurnTrailingWhitespace(DefaultStripsUserTurnTrailingWhitespace(caps.Model()))
 
 	i := 0
 	for i < len(messages) {
@@ -979,6 +1007,9 @@ func ToAnthropicChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bif
 					inlined = inlineMidConversationSystem(&newContent)
 				}
 				if inlined != nil {
+					if trimInlineJoin {
+						trimUserTurnTail(anthropicMessages)
+					}
 					anthropicMessages = append(anthropicMessages, *inlined)
 					i++
 					continue
@@ -1089,10 +1120,16 @@ func ToAnthropicChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bif
 						})
 						continue
 					}
+					thinking := reasoningDetail.Text
+					// Omitted thinking streams as a signature delta with no text; send it back as Anthropic emitted it.
+					if thinking == nil && reasoningDetail.Type == schemas.BifrostReasoningDetailsTypeText &&
+						reasoningDetail.Signature != nil && *reasoningDetail.Signature != "" {
+						thinking = new("")
+					}
 					content = append(content, AnthropicContentBlock{
 						Type:      AnthropicContentBlockTypeThinking,
 						Signature: reasoningDetail.Signature,
-						Thinking:  reasoningDetail.Text,
+						Thinking:  thinking,
 					})
 				}
 			}
@@ -1452,9 +1489,10 @@ func (response *AnthropicMessageResponse) ToBifrostChatResponse(ctx *schemas.Bif
 	// Convert usage information
 	if response.Usage != nil {
 		billable := billableAnthropicUsage(response.Usage)
+		cacheCreation := anthropicCacheCreationTotal(billable)
 		promptTokensDetails := &schemas.ChatPromptTokensDetails{
 			CachedReadTokens:  billable.CacheReadInputTokens,
-			CachedWriteTokens: billable.CacheCreationInputTokens,
+			CachedWriteTokens: cacheCreation,
 		}
 		if billable.CacheCreation.Ephemeral5mInputTokens > 0 || billable.CacheCreation.Ephemeral1hInputTokens > 0 {
 			promptTokensDetails.CachedWriteTokenDetails = &schemas.ChatCachedWriteTokenDetails{
@@ -1463,7 +1501,7 @@ func (response *AnthropicMessageResponse) ToBifrostChatResponse(ctx *schemas.Bif
 			}
 		}
 		bifrostResponse.Usage = &schemas.BifrostLLMUsage{
-			PromptTokens:        billable.InputTokens + billable.CacheReadInputTokens + billable.CacheCreationInputTokens,
+			PromptTokens:        billable.InputTokens + billable.CacheReadInputTokens + cacheCreation,
 			PromptTokensDetails: promptTokensDetails,
 			CompletionTokens:    billable.OutputTokens,
 		}

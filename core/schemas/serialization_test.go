@@ -9,6 +9,7 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 // These tests use schemas.Marshal/Unmarshal (sonic) to verify round-trip
@@ -866,8 +867,7 @@ func TestChatTool_MarshalJSON_EnforcesUnion(t *testing.T) {
 	t.Run("custom_type_clears_function_and_server_tool_fields", func(t *testing.T) {
 		tool := ChatTool{
 			Type:   ChatToolTypeCustom,
-			Custom: &ChatToolCustom{Format: &ChatToolCustomFormat{Type: "text"}},
-			Name:   "my_custom",
+			Custom: &ChatToolCustom{Name: "my_custom", Format: &ChatToolCustomFormat{Type: "text"}},
 			// Leaks
 			Function: &ChatToolFunction{Name: "should_be_stripped"},
 			MaxUses:  Ptr(5),
@@ -877,7 +877,7 @@ func TestChatTool_MarshalJSON_EnforcesUnion(t *testing.T) {
 		raw := string(data)
 
 		assert.Contains(t, raw, `"type":"custom"`)
-		assert.Contains(t, raw, `"my_custom"`) // custom tool retains top-level Name
+		assert.Contains(t, raw, `"my_custom"`) // custom tool keeps custom.name
 		assert.Contains(t, raw, `"format"`)    // custom's format field
 		assert.NotContains(t, raw, `"function"`)
 		assert.NotContains(t, raw, `"should_be_stripped"`)
@@ -1022,6 +1022,46 @@ func TestToolFunctionParameters_ExplicitObjectSchemaPreserved(t *testing.T) {
 	normalized, err := Marshal(params.Normalized())
 	require.NoError(t, err)
 	assert.JSONEq(t, `{"type":"object","properties":{}}`, string(normalized))
+}
+
+// An empty properties beside a root oneOf/anyOf/allOf constrains nothing, and Gemini 3
+// reads it as "no parameters" and calls the tool with {}, so it is left out. A union
+// that also declares root properties keeps them.
+func TestToolFunctionParameters_RootCompositionOmitsEmptyProperties(t *testing.T) {
+	const branches = `[{"type":"object","properties":{"kind":{"const":"sales"}}},{"type":"object","properties":{"kind":{"const":"inventory"}}}]`
+	for _, keyword := range []string{"oneOf", "anyOf", "allOf"} {
+		for name, input := range map[string]string{
+			"absent": `{"type":"object","` + keyword + `":` + branches + `}`,
+			"empty":  `{"type":"object","properties":{},"` + keyword + `":` + branches + `}`,
+		} {
+			t.Run(keyword+"/"+name, func(t *testing.T) {
+				var params ToolFunctionParameters
+				require.NoError(t, Unmarshal([]byte(input), &params))
+				for _, p := range []*ToolFunctionParameters{&params, params.Normalized()} {
+					out, err := Marshal(p)
+					require.NoError(t, err)
+					assert.JSONEq(t, `{"type":"object","`+keyword+`":`+branches+`}`, string(out))
+				}
+			})
+		}
+	}
+
+	t.Run("MCP discovery shape with an empty map", func(t *testing.T) {
+		var branch OrderedMap
+		require.NoError(t, Unmarshal([]byte(`{"type":"object","properties":{"kind":{"const":"sales"}}}`), &branch))
+		out, err := Marshal(ToolFunctionParameters{Type: "object", Properties: NewOrderedMap(), OneOf: []OrderedMap{branch}})
+		require.NoError(t, err)
+		assert.NotContains(t, string(out), `"properties":{}`)
+	})
+
+	t.Run("root properties beside a union are kept", func(t *testing.T) {
+		input := `{"type":"object","properties":{"kind":{"type":"string"}},"oneOf":` + branches + `}`
+		var params ToolFunctionParameters
+		require.NoError(t, Unmarshal([]byte(input), &params))
+		out, err := Marshal(params)
+		require.NoError(t, err)
+		assert.JSONEq(t, input, string(out))
+	})
 }
 
 // TestResponsesToolFileSearchFilter_MarshalJSON_Deterministic verifies deterministic
@@ -1733,6 +1773,29 @@ func TestSonic_ChatPromptTokensDetails_OpenAICacheWriteTokensAlias(t *testing.T)
 }
 
 // --- prompt_cache_options / prompt_cache_breakpoint (OpenAI gpt-5.6+) ---
+
+// prewarm, comparison_response_id and background_options survive a decode/encode on
+// every type a request or response passes through.
+func TestSonic_PrewarmAndBackgroundOptions_RoundTrip(t *testing.T) {
+	const opts = `{"prewarm":true,"comparison_response_id":"resp_1","ttl":"12h"}`
+	for name, v := range map[string]any{
+		"responses params": &ResponsesParameters{},
+		"chat params":      &ChatParameters{},
+		"response echo":    &BifrostResponsesResponse{},
+	} {
+		require.NoError(t, Unmarshal([]byte(`{"prompt_cache_options":`+opts+`}`), v), name)
+		out, err := Marshal(v)
+		require.NoError(t, err, name)
+		assert.JSONEq(t, opts, gjson.GetBytes(out, "prompt_cache_options").Raw, name)
+	}
+
+	const bg = `{"completion_window":"8h","continuation_id":"run-1"}`
+	var params ResponsesParameters
+	require.NoError(t, Unmarshal([]byte(`{"background_options":`+bg+`}`), &params))
+	out, err := Marshal(params)
+	require.NoError(t, err)
+	assert.JSONEq(t, bg, gjson.GetBytes(out, "background_options").Raw)
+}
 
 func TestSonic_PromptCacheOptions_RoundTrip(t *testing.T) {
 	mode := "explicit"

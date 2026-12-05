@@ -9,7 +9,7 @@ import (
 // The separate context key preserves any enterprise access-control query scope.
 func (h *LoggingHandler) withHiddenRequestTypes(next fasthttp.RequestHandler) fasthttp.RequestHandler {
 	return func(ctx *fasthttp.RequestCtx) {
-		if h.config == nil || h.config.ClientConfig == nil || len(h.config.ClientConfig.HiddenRequestTypes) == 0 {
+		if len(h.config.ClientConfig.HiddenRequestTypes) == 0 {
 			next(ctx)
 			return
 		}
