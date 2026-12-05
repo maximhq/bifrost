@@ -572,7 +572,7 @@ func TestToolSync_SkippedToolWarningsAreBoundedAndFollowRename(t *testing.T) {
 }
 
 // A listing that never prunes (a caller's discovery) must not grow a client's record without
-// limit when the server keeps returning new invalid names; names still in the record stay quiet.
+// limit when the server keeps returning new invalid names; names already in the record stay quiet.
 func TestToolSync_SkippedToolWarningsCappedPerClient(t *testing.T) {
 	var warned skippedToolWarnings
 	for i := 0; i < 3*maxSkippedToolWarningsPerClient; i++ {
@@ -582,12 +582,28 @@ func TestToolSync_SkippedToolWarningsCappedPerClient(t *testing.T) {
 	require.True(t, ok)
 	record := v.(*skippedToolRecord)
 	require.Len(t, record.names, maxSkippedToolWarningsPerClient, "the record keeps at most the cap")
-	require.Len(t, record.order, maxSkippedToolWarningsPerClient)
 
+	require.False(t, warned.firstTime("partial", "revision/0"), "a recorded name is still suppressed")
 	last := fmt.Sprintf("revision/%d", 3*maxSkippedToolWarningsPerClient-1)
-	require.False(t, warned.firstTime("partial", last), "a retained name is still suppressed")
-	require.True(t, warned.firstTime("partial", "revision/0"), "the oldest names were forgotten")
+	require.True(t, warned.firstTime("partial", last), "names past the cap are not recorded")
 	require.Len(t, record.names, maxSkippedToolWarningsPerClient)
+}
+
+// A server that lists more invalid tools than the cap must not warn about all of them again on
+// every sync: the first cap names stay recorded and quiet, only the overflow repeats.
+func TestToolSync_SkippedToolWarningsOverCapKeepFirstQuiet(t *testing.T) {
+	var warned skippedToolWarnings
+	total := maxSkippedToolWarningsPerClient + 76
+	sync := func() (warnings int) {
+		for i := 0; i < total; i++ {
+			if warned.firstTime("big", fmt.Sprintf("tool/%d", i)) {
+				warnings++
+			}
+		}
+		return warnings
+	}
+	require.Equal(t, total, sync(), "the first sync warns about every invalid tool")
+	require.Equal(t, total-maxSkippedToolWarningsPerClient, sync(), "a repeat sync warns only past the cap")
 }
 
 // A caller's discovery sees only that caller's tools, and a pre-save verification may never
