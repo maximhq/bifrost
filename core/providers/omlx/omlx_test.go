@@ -100,6 +100,13 @@ func newTestOmlxProvider(t *testing.T, baseURL string) *omlx.OmlxProvider {
 	return provider
 }
 
+// omlxTestKey builds a key aimed at the given server. The omlx provider takes
+// each request's server URL from the key's omlx_key_config.url (there is no
+// provider-level fallback), so mock-server tests must set it.
+func omlxTestKey(url string) schemas.Key {
+	return schemas.Key{OmlxKeyConfig: &schemas.OmlxKeyConfig{URL: *schemas.NewSecretVar(url)}}
+}
+
 func omlxUserChatRequest(provider schemas.ModelProvider, extra map[string]interface{}) *schemas.BifrostChatRequest {
 	hello := "Hello"
 	req := &schemas.BifrostChatRequest{
@@ -127,9 +134,9 @@ func TestOmlxGetProviderKey(t *testing.T) {
 	require.Equal(t, schemas.Omlx, provider.GetProviderKey())
 }
 
-// The constructor trims a trailing slash off the provider-level base URL, so
-// request paths are joined once: a chat request lands on /v1/chat/completions,
-// not //v1/chat/completions.
+// The resolved key URL has its trailing slash trimmed, so request paths are
+// joined once: a chat request lands on /v1/chat/completions, not
+// //v1/chat/completions.
 func TestNewOmlxProvider_TrimsTrailingSlash(t *testing.T) {
 	t.Parallel()
 	var mu sync.Mutex
@@ -145,7 +152,7 @@ func TestNewOmlxProvider_TrimsTrailingSlash(t *testing.T) {
 
 	provider := newTestOmlxProvider(t, server.URL+"/")
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	resp, bifrostErr := provider.ChatCompletion(ctx, schemas.Key{}, omlxUserChatRequest(schemas.Omlx, nil))
+	resp, bifrostErr := provider.ChatCompletion(ctx, omlxTestKey(server.URL+"/"), omlxUserChatRequest(schemas.Omlx, nil))
 	require.Nil(t, bifrostErr)
 
 	mu.Lock()
@@ -155,7 +162,7 @@ func TestNewOmlxProvider_TrimsTrailingSlash(t *testing.T) {
 	require.Len(t, resp.Choices, 1)
 }
 
-// With no key URL and no provider base URL, requests fail locally with a
+// With no key URL there is nothing to resolve, so requests fail locally with a
 // configuration error instead of dialing an empty host.
 func TestOmlxMissingBaseURLFailsBeforeNetwork(t *testing.T) {
 	t.Parallel()
@@ -164,11 +171,11 @@ func TestOmlxMissingBaseURLFailsBeforeNetwork(t *testing.T) {
 
 	_, bifrostErr := provider.ChatCompletion(ctx, schemas.Key{}, omlxUserChatRequest(schemas.Omlx, nil))
 	require.NotNil(t, bifrostErr)
-	require.Contains(t, bifrostErr.Error.Message, "no base URL configured")
+	require.Contains(t, bifrostErr.Error.Message, "no server URL configured")
 
 	_, bifrostErr = provider.Decision(ctx, schemas.Key{}, newOmlxDecisionRequest(schemas.DecisionInput{Text: schemas.Ptr("hi")}))
 	require.NotNil(t, bifrostErr)
-	require.Contains(t, bifrostErr.Error.Message, "no base URL configured")
+	require.Contains(t, bifrostErr.Error.Message, "no server URL configured")
 
 	_, bifrostErr = provider.ListModels(ctx, []schemas.Key{{}}, &schemas.BifrostListModelsRequest{})
 	require.NotNil(t, bifrostErr)
@@ -248,9 +255,9 @@ func TestOmlxChatAuthentication(t *testing.T) {
 	provider := newTestOmlxProvider(t, server.URL)
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 
-	_, err := provider.ChatCompletion(ctx, schemas.Key{}, omlxUserChatRequest(schemas.Omlx, nil))
+	_, err := provider.ChatCompletion(ctx, omlxTestKey(server.URL), omlxUserChatRequest(schemas.Omlx, nil))
 	require.Nil(t, err)
-	_, err = provider.ChatCompletion(ctx, schemas.Key{Value: *schemas.NewSecretVar("omlx-token")}, omlxUserChatRequest(schemas.Omlx, nil))
+	_, err = provider.ChatCompletion(ctx, schemas.Key{Value: *schemas.NewSecretVar("omlx-token"), OmlxKeyConfig: &schemas.OmlxKeyConfig{URL: *schemas.NewSecretVar(server.URL)}}, omlxUserChatRequest(schemas.Omlx, nil))
 	require.Nil(t, err)
 
 	mu.Lock()
@@ -318,7 +325,7 @@ func TestOmlxChatCompletionStream_PassesExtraParamsAndParsesSSE(t *testing.T) {
 		"chat_template_kwargs": map[string]interface{}{"enable_thinking": false},
 	})
 
-	stream, bifrostErr := provider.ChatCompletionStream(ctx, noopPostHookRunner, nil, schemas.Key{}, req)
+	stream, bifrostErr := provider.ChatCompletionStream(ctx, noopPostHookRunner, nil, omlxTestKey(server.URL), req)
 	require.Nil(t, bifrostErr)
 	require.NotNil(t, stream)
 
@@ -513,10 +520,10 @@ func TestOmlxResponses_PassesExtraParamsThrough(t *testing.T) {
 		"repetition_penalty":   1.05,
 	}
 
-	_, bifrostErr := provider.Responses(ctx, schemas.Key{}, omlxResponsesRequest(extra))
+	_, bifrostErr := provider.Responses(ctx, omlxTestKey(server.URL), omlxResponsesRequest(extra))
 	require.Nil(t, bifrostErr)
 
-	stream, bifrostErr := provider.ResponsesStream(ctx, noopPostHookRunner, nil, schemas.Key{}, omlxResponsesRequest(extra))
+	stream, bifrostErr := provider.ResponsesStream(ctx, noopPostHookRunner, nil, omlxTestKey(server.URL), omlxResponsesRequest(extra))
 	require.Nil(t, bifrostErr)
 	for chunk := range stream {
 		if chunk != nil && chunk.BifrostError != nil {
@@ -556,7 +563,7 @@ func TestOmlxResponsesStream_ParsesResponsesSSE(t *testing.T) {
 	ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
 	defer cancel()
 
-	stream, bifrostErr := provider.ResponsesStream(ctx, noopPostHookRunner, nil, schemas.Key{}, omlxResponsesRequest(nil))
+	stream, bifrostErr := provider.ResponsesStream(ctx, noopPostHookRunner, nil, omlxTestKey(server.URL), omlxResponsesRequest(nil))
 	require.Nil(t, bifrostErr)
 	require.NotNil(t, stream)
 
@@ -603,7 +610,7 @@ recvLoop:
 // oMLX answers /v1/responses errors in the OpenAI shape, so status and message
 // reach the caller unchanged — on the unary path and on the streaming path, where
 // a non-200 before the first byte is returned as an error rather than a chunk.
-// With no base URL configured both fail locally, without dialing.
+// With no key URL configured both fail locally, without dialing.
 func TestOmlxResponses_PassesOmlxErrorsThrough(t *testing.T) {
 	t.Parallel()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -616,13 +623,13 @@ func TestOmlxResponses_PassesOmlxErrorsThrough(t *testing.T) {
 	provider := newTestOmlxProvider(t, server.URL)
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 
-	_, bifrostErr := provider.Responses(ctx, schemas.Key{}, omlxResponsesRequest(nil))
+	_, bifrostErr := provider.Responses(ctx, omlxTestKey(server.URL), omlxResponsesRequest(nil))
 	require.NotNil(t, bifrostErr)
 	require.Equal(t, schemas.Ptr(http.StatusUnprocessableEntity), bifrostErr.StatusCode)
 	require.NotNil(t, bifrostErr.Error)
 	require.Equal(t, "body -> input: Field required", bifrostErr.Error.Message)
 
-	_, bifrostErr = provider.ResponsesStream(ctx, noopPostHookRunner, nil, schemas.Key{}, omlxResponsesRequest(nil))
+	_, bifrostErr = provider.ResponsesStream(ctx, noopPostHookRunner, nil, omlxTestKey(server.URL), omlxResponsesRequest(nil))
 	require.NotNil(t, bifrostErr)
 	require.Equal(t, schemas.Ptr(http.StatusUnprocessableEntity), bifrostErr.StatusCode)
 	require.Equal(t, "body -> input: Field required", bifrostErr.Error.Message)
@@ -630,11 +637,11 @@ func TestOmlxResponses_PassesOmlxErrorsThrough(t *testing.T) {
 	noURL := newTestOmlxProvider(t, "")
 	_, bifrostErr = noURL.Responses(ctx, schemas.Key{}, omlxResponsesRequest(nil))
 	require.NotNil(t, bifrostErr)
-	require.Contains(t, bifrostErr.Error.Message, "no base URL configured")
+	require.Contains(t, bifrostErr.Error.Message, "no server URL configured")
 
 	_, bifrostErr = noURL.ResponsesStream(ctx, noopPostHookRunner, nil, schemas.Key{}, omlxResponsesRequest(nil))
 	require.NotNil(t, bifrostErr)
-	require.Contains(t, bifrostErr.Error.Message, "no base URL configured")
+	require.Contains(t, bifrostErr.Error.Message, "no server URL configured")
 }
 
 // Embedding reaches oMLX's OpenAI-compatible /v1/embeddings.
@@ -654,7 +661,7 @@ func TestOmlxEmbedding(t *testing.T) {
 	provider := newTestOmlxProvider(t, server.URL)
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	text := "hello"
-	resp, bifrostErr := provider.Embedding(ctx, schemas.Key{}, &schemas.BifrostEmbeddingRequest{
+	resp, bifrostErr := provider.Embedding(ctx, omlxTestKey(server.URL), &schemas.BifrostEmbeddingRequest{
 		Provider: schemas.Omlx,
 		Model:    "qwen3-embedding",
 		Input:    []schemas.EmbeddingInputItem{{Content: schemas.EmbeddingContent{{Type: schemas.EmbeddingContentPartTypeText, Text: &text}}}},
@@ -802,7 +809,7 @@ func TestOmlxDecision_PostsSystemOneBody(t *testing.T) {
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	request := newOmlxDecisionRequest(schemas.DecisionInput{Text: schemas.Ptr("hi")})
 
-	resp, bifrostErr := provider.Decision(ctx, schemas.Key{}, request)
+	resp, bifrostErr := provider.Decision(ctx, omlxTestKey(server.URL), request)
 	require.Nil(t, bifrostErr)
 
 	mu.Lock()
@@ -823,7 +830,7 @@ func TestOmlxDecision_PostsSystemOneBody(t *testing.T) {
 	require.NotNil(t, resp.Usage)
 	require.Equal(t, 42, resp.Usage.PromptTokens)
 
-	keyWithValue := schemas.Key{Value: *schemas.NewSecretVar("omlx-token")}
+	keyWithValue := schemas.Key{Value: *schemas.NewSecretVar("omlx-token"), OmlxKeyConfig: &schemas.OmlxKeyConfig{URL: *schemas.NewSecretVar(server.URL)}}
 	_, bifrostErr = provider.Decision(ctx, keyWithValue, newOmlxDecisionRequest(schemas.DecisionInput{Text: schemas.Ptr("hi")}))
 	require.Nil(t, bifrostErr)
 	mu.Lock()
@@ -855,14 +862,14 @@ func TestOmlxDecision_ExtraParamsRequirePassthrough(t *testing.T) {
 	plain := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	request := newOmlxDecisionRequest(schemas.DecisionInput{Text: schemas.Ptr("hi")})
 	request.ExtraParams = extra
-	_, bifrostErr := provider.Decision(plain, schemas.Key{}, request)
+	_, bifrostErr := provider.Decision(plain, omlxTestKey(server.URL), request)
 	require.Nil(t, bifrostErr)
 
 	opted := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	opted.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, true)
 	request = newOmlxDecisionRequest(schemas.DecisionInput{Text: schemas.Ptr("hi")})
 	request.ExtraParams = extra
-	_, bifrostErr = provider.Decision(opted, schemas.Key{}, request)
+	_, bifrostErr = provider.Decision(opted, omlxTestKey(server.URL), request)
 	require.Nil(t, bifrostErr)
 
 	mu.Lock()
@@ -894,7 +901,7 @@ func TestOmlxDecision_PassesOmlxErrorsThrough(t *testing.T) {
 		}))
 		provider := newTestOmlxProvider(t, server.URL)
 		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-		_, bifrostErr := provider.Decision(ctx, schemas.Key{}, newOmlxDecisionRequest(schemas.DecisionInput{Text: schemas.Ptr("hi")}))
+		_, bifrostErr := provider.Decision(ctx, omlxTestKey(server.URL), newOmlxDecisionRequest(schemas.DecisionInput{Text: schemas.Ptr("hi")}))
 		server.Close()
 		require.NotNil(t, bifrostErr, name)
 		require.Equal(t, schemas.Ptr(tc.status), bifrostErr.StatusCode, name)
@@ -945,7 +952,7 @@ func TestOmlxRerank_PostsNativeBody(t *testing.T) {
 	provider := newTestOmlxProvider(t, server.URL)
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 
-	resp, bifrostErr := provider.Rerank(ctx, schemas.Key{}, newOmlxRerankRequest())
+	resp, bifrostErr := provider.Rerank(ctx, omlxTestKey(server.URL), newOmlxRerankRequest())
 	require.Nil(t, bifrostErr)
 
 	mu.Lock()
@@ -970,7 +977,7 @@ func TestOmlxRerank_PostsNativeBody(t *testing.T) {
 	require.NotNil(t, resp.Results[1].Document)
 	require.Equal(t, "doc zero", resp.Results[1].Document.Text)
 
-	keyWithValue := schemas.Key{Value: *schemas.NewSecretVar("omlx-token")}
+	keyWithValue := schemas.Key{Value: *schemas.NewSecretVar("omlx-token"), OmlxKeyConfig: &schemas.OmlxKeyConfig{URL: *schemas.NewSecretVar(server.URL)}}
 	_, bifrostErr = provider.Rerank(ctx, keyWithValue, newOmlxRerankRequest())
 	require.Nil(t, bifrostErr)
 	mu.Lock()
@@ -1002,14 +1009,14 @@ func TestOmlxRerank_ExtraParamsRequirePassthrough(t *testing.T) {
 	plain := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	request := newOmlxRerankRequest()
 	request.Params.ExtraParams = extra
-	_, bifrostErr := provider.Rerank(plain, schemas.Key{}, request)
+	_, bifrostErr := provider.Rerank(plain, omlxTestKey(server.URL), request)
 	require.Nil(t, bifrostErr)
 
 	opted := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	opted.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, true)
 	request = newOmlxRerankRequest()
 	request.Params.ExtraParams = extra
-	_, bifrostErr = provider.Rerank(opted, schemas.Key{}, request)
+	_, bifrostErr = provider.Rerank(opted, omlxTestKey(server.URL), request)
 	require.Nil(t, bifrostErr)
 
 	mu.Lock()
@@ -1041,7 +1048,7 @@ func TestOmlxRerank_PassesOmlxErrorsThrough(t *testing.T) {
 		}))
 		provider := newTestOmlxProvider(t, server.URL)
 		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-		_, bifrostErr := provider.Rerank(ctx, schemas.Key{}, newOmlxRerankRequest())
+		_, bifrostErr := provider.Rerank(ctx, omlxTestKey(server.URL), newOmlxRerankRequest())
 		server.Close()
 		require.NotNil(t, bifrostErr, name)
 		require.Equal(t, schemas.Ptr(tc.status), bifrostErr.StatusCode, name)
@@ -1104,7 +1111,7 @@ func TestOmlxCountTokens_PostsAnthropicBodyToCountTokensRoute(t *testing.T) {
 
 	provider := newTestOmlxProvider(t, server.URL)
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	resp, bifrostErr := provider.CountTokens(ctx, schemas.Key{}, newOmlxCountTokensRequest())
+	resp, bifrostErr := provider.CountTokens(ctx, omlxTestKey(server.URL), newOmlxCountTokensRequest())
 	require.Nil(t, bifrostErr)
 
 	mu.Lock()
@@ -1148,9 +1155,9 @@ func TestOmlxCountTokensAuthentication(t *testing.T) {
 	provider := newTestOmlxProvider(t, server.URL)
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 
-	_, bifrostErr := provider.CountTokens(ctx, schemas.Key{}, newOmlxCountTokensRequest())
+	_, bifrostErr := provider.CountTokens(ctx, omlxTestKey(server.URL), newOmlxCountTokensRequest())
 	require.Nil(t, bifrostErr)
-	_, bifrostErr = provider.CountTokens(ctx, schemas.Key{Value: *schemas.NewSecretVar("omlx-token")}, newOmlxCountTokensRequest())
+	_, bifrostErr = provider.CountTokens(ctx, schemas.Key{Value: *schemas.NewSecretVar("omlx-token"), OmlxKeyConfig: &schemas.OmlxKeyConfig{URL: *schemas.NewSecretVar(server.URL)}}, newOmlxCountTokensRequest())
 	require.Nil(t, bifrostErr)
 
 	mu.Lock()
@@ -1181,7 +1188,7 @@ func TestOmlxCountTokens_SurfacesErrors(t *testing.T) {
 		}))
 		provider := newTestOmlxProvider(t, server.URL)
 		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-		_, bifrostErr := provider.CountTokens(ctx, schemas.Key{}, newOmlxCountTokensRequest())
+		_, bifrostErr := provider.CountTokens(ctx, omlxTestKey(server.URL), newOmlxCountTokensRequest())
 		server.Close()
 		require.NotNil(t, bifrostErr, name)
 		require.Equal(t, schemas.Ptr(tc.status), bifrostErr.StatusCode, name)
@@ -1198,7 +1205,7 @@ func TestOmlxCountTokensMissingBaseURLFailsBeforeNetwork(t *testing.T) {
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	_, bifrostErr := provider.CountTokens(ctx, schemas.Key{}, newOmlxCountTokensRequest())
 	require.NotNil(t, bifrostErr)
-	require.Contains(t, bifrostErr.Error.Message, "no base URL configured")
+	require.Contains(t, bifrostErr.Error.Message, "no server URL configured")
 }
 
 // --- unsupported surface ----------------------------------------------------
