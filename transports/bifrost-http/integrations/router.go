@@ -570,12 +570,13 @@ type PassthroughConfig struct {
 	UpstreamURL      string                                                             // optional upstream base URL override
 	// AllowedRoutes, when non-empty, restricts the passthrough catch-all to exactly
 	// these method+path pairs instead of forwarding every request under StripPrefix.
-	AllowedRoutes []PassthroughRoute
-	StreamingPath func(method, path string) bool   // optional: decides which requests stream, replacing the generic markers
-	ModelFreePath func(method, path string) bool   // optional: requests that run no model, so model allowlists are skipped
-	PathModel     func(path string) string         // optional: the model a provider-shaped path addresses, used for key selection and governance
-	BodyModelKey  func(method, path string) string // optional: a body key that names what the request runs in place of "model" (an agent id)
-	NoPathModel   func(method, path string) bool   // optional: paths that never name a model, so the model comes from the body alone
+	AllowedRoutes   []PassthroughRoute
+	StreamingPath   func(method, path string) bool   // optional: decides which requests stream, replacing the generic markers
+	ModelFreePath   func(method, path string) bool   // optional: requests that run no model, so model allowlists are skipped
+	PathModel       func(path string) string         // optional: the model a provider-shaped path addresses, used for key selection and governance
+	BodyModelKey    func(method, path string) string // optional: a body key that names what the request runs in place of "model" (an agent id)
+	NoPathModel     func(method, path string) bool   // optional: paths that never name a model, so the model comes from the body alone
+	RunsUnseenModel func(method, path string) bool   // optional: requests that can run a model they do not name, so only an access allowing every model passes
 
 	BodyModelKeyOnly bool // the BodyModelKey is the only body field that names the model, for an upstream that ignores "model"
 	// ModelList, when it returns a filter, is a model-list request whose response governance trims to the caller's access.
@@ -3837,6 +3838,8 @@ func PassthroughSafeHeaders(ctx *fasthttp.RequestCtx) (map[string]string, string
 
 func (g *GenericRouter) handlePassthrough(ctx *fasthttp.RequestCtx) {
 	cfg := g.passthroughCfg
+	// Converted once: the route predicates are func values, so each conversion would escape and allocate.
+	method := string(ctx.Method())
 
 	safeHeaders, callerAuth := PassthroughSafeHeaders(ctx)
 
@@ -3885,7 +3888,7 @@ func (g *GenericRouter) handlePassthrough(ctx *fasthttp.RequestCtx) {
 		}
 	}
 	if cfg.BodyModelKey != nil {
-		if key := cfg.BodyModelKey(string(ctx.Method()), path); key != "" {
+		if key := cfg.BodyModelKey(method, path); key != "" {
 			keyModel, err := passthroughBodyKeyModel(body, key)
 			if err != nil {
 				g.sendError(ctx, nil, passthroughErr, newBifrostErrorWithCode(err, err.Error(), fasthttp.StatusBadRequest))
@@ -3897,7 +3900,7 @@ func (g *GenericRouter) handlePassthrough(ctx *fasthttp.RequestCtx) {
 		}
 	}
 	var resolvedModel string
-	if cfg.NoPathModel != nil && cfg.NoPathModel(string(ctx.Method()), path) {
+	if cfg.NoPathModel != nil && cfg.NoPathModel(method, path) {
 		// A segment such as a Vertex project id may read as "models/{x}" here, so the path is not parsed.
 		resolvedModel = normalizeResourceModel(bodyModel)
 	} else {
@@ -3925,20 +3928,22 @@ func (g *GenericRouter) handlePassthrough(ctx *fasthttp.RequestCtx) {
 
 	bifrostCtx, cancel := lib.ConvertToBifrostContext(ctx, g.handlerStore)
 	applyPassthroughCallerAuth(bifrostCtx, safeHeaders, provider, callerAuth, cfg.UpstreamURL)
-	if cfg.ModelFreePath != nil && cfg.ModelFreePath(string(ctx.Method()), path) {
+	if cfg.ModelFreePath != nil && cfg.ModelFreePath(method, path) {
 		bifrostCtx.SetValue(schemas.BifrostContextKeySkipModelCheck, true)
+	} else if cfg.RunsUnseenModel != nil && cfg.RunsUnseenModel(method, path) {
+		bifrostCtx.SetValue(schemas.BifrostContextKeyPassthroughRunsUnseenModel, true)
 	}
 	if cfg.ModelList != nil {
-		if filter := cfg.ModelList(string(ctx.Method()), path); filter != nil {
+		if filter := cfg.ModelList(method, path); filter != nil {
 			bifrostCtx.SetValue(schemas.BifrostContextKeyPassthroughModelListFilter, filter)
 			// A 304 would leave the client on a list filtered under an older access.
 			delete(safeHeaders, "if-none-match")
 		}
 	}
-	isStreaming := cfg.streams(string(ctx.Method()), path, bodyStream || passthroughQueryStreams(string(ctx.Method()), string(ctx.URI().QueryString())))
+	isStreaming := cfg.streams(method, path, bodyStream || passthroughQueryStreams(method, string(ctx.URI().QueryString())))
 
 	passthroughReq := &schemas.BifrostPassthroughRequest{
-		Method:       string(ctx.Method()),
+		Method:       method,
 		Path:         path,
 		APIVersion:   apiVersion,
 		RawQuery:     string(ctx.URI().QueryString()),
