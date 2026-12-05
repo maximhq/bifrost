@@ -720,9 +720,10 @@ func (account *ComprehensiveTestAccount) GetKeysForProvider(ctx context.Context,
 		// Keyless local oMLX; bearer token is picked up from OMLX_API_KEY when set.
 		return []schemas.Key{
 			{
-				Value:  *schemas.NewSecretVar("env.OMLX_API_KEY"), // empty when the local instance has no auth
-				Models: []string{"*"},
-				Weight: 1.0,
+				Value:          *schemas.NewSecretVar("env.OMLX_API_KEY"), // empty when the local instance has no auth
+				Models:         []string{"*"},
+				Weight:         1.0,
+				UseForBatchAPI: bifrost.Ptr(true),
 				OmlxKeyConfig: &schemas.OmlxKeyConfig{
 					URL: *schemas.NewSecretVar("env.OMLX_BASE_URL"),
 				},

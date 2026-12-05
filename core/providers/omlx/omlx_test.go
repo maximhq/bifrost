@@ -38,12 +38,16 @@ func TestOmlx(t *testing.T) {
 	defer client.Shutdown()
 
 	// Live suite wiring lives in internal/llmtests/account.go (omlx case with
-	// OmlxKeyConfig.URL from env.OMLX_BASE_URL). Point OMLX_BASE_URL at a
-	// running oMLX instance serving the chat model below to enable this block;
-	// the unit tests further down do not need a live server.
+	// OmlxKeyConfig.URL from env.OMLX_BASE_URL). The chat model must be served
+	// by the target instance; override the Qwen/Qwen3-4B default with
+	// OMLX_CHAT_MODEL. The unit tests further down need no live server.
+	chatModel := "Qwen/Qwen3-4B"
+	if m := strings.TrimSpace(os.Getenv("OMLX_CHAT_MODEL")); m != "" {
+		chatModel = m
+	}
 	testConfig := llmtests.ComprehensiveTestConfig{
 		Provider:       schemas.Omlx,
-		ChatModel:      "Qwen/Qwen3-4B",
+		ChatModel:      chatModel,
 		TextModel:      "", // server-dependent; enable per deployment
 		EmbeddingModel: "", // server-dependent; enable per deployment
 		Scenarios: llmtests.TestScenarios{
