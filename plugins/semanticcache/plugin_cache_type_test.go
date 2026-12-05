@@ -1318,6 +1318,52 @@ func TestCacheIdentityKeepsExtraParamsApartFromDerivedKeys(t *testing.T) {
 	}
 }
 
+func TestCacheIdentitySeparatesExtraParamEqualToDerivedValue(t *testing.T) {
+	plugin := &Plugin{config: getDefaultTestConfig(), logger: bifrost.NewDefaultLogger(schemas.LogLevelError)}
+	derivedValue := func(req *schemas.BifrostRequest, key string) any {
+		t.Helper()
+		metadata, err := plugin.buildRequestMetadataForCaching(plugin.createCacheState("req"), req)
+		if err != nil {
+			t.Fatalf("buildRequestMetadataForCaching failed: %v", err)
+		}
+		return metadata[key]
+	}
+	tools := []schemas.ChatTool{{Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{Name: "lookup_invoice"}}}
+	servers := []schemas.ChatMCPServer{{Type: "url", Name: "docs", URL: "https://docs.example.com/mcp"}}
+	format := &schemas.ResponsesTextConfigFormat{
+		Type:       "json_schema",
+		Name:       schemas.Ptr("invoice"),
+		JSONSchema: &schemas.ResponsesTextConfigFormatJSONSchema{Type: schemas.Ptr("object"), Required: []string{"vendor", "total"}},
+	}
+
+	tests := []struct {
+		name  string
+		key   string
+		build func(extra map[string]any) *schemas.BifrostRequest
+	}{
+		{"tools_hash", "tools_hash", func(extra map[string]any) *schemas.BifrostRequest {
+			return chatIdentityRequest(&schemas.ChatParameters{Tools: tools, ExtraParams: extra})
+		}},
+		{"mcp_servers_hash", "mcp_servers_hash", func(extra map[string]any) *schemas.BifrostRequest {
+			return chatIdentityRequest(&schemas.ChatParameters{MCPServers: servers, ExtraParams: extra})
+		}},
+		{"text_format_hash", "text_format_hash", func(extra map[string]any) *schemas.BifrostRequest {
+			return responsesIdentityRequest(&schemas.ResponsesParameters{Text: &schemas.ResponsesTextConfig{Format: format}, ExtraParams: extra})
+		}},
+	}
+	for _, tt := range tests {
+		derived := derivedValue(tt.build(nil), tt.key)
+		if derived == nil {
+			t.Fatalf("%s is not derived for the baseline request", tt.name)
+		}
+		baseline := cacheIdentityForTest(t, plugin, tt.build(nil))
+		withEqualExtra := cacheIdentityForTest(t, plugin, tt.build(map[string]any{tt.key: derived}))
+		if baseline.params == withEqualExtra.params || baseline.request == withEqualExtra.request {
+			t.Errorf("an extra param named %s equal to the derived value must still change the cache identity", tt.key)
+		}
+	}
+}
+
 // BenchmarkCacheIdentity measures the params hash and request hash a cached request pays for,
 // including Responses requests that carry a large text.format JSON schema.
 func BenchmarkCacheIdentity(b *testing.B) {
