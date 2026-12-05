@@ -1,3 +1,4 @@
+- [fix]: passthrough streams that fail mid-body (upstream closed or reset before the stream completed) now end the client response without its terminating chunk, so the cut is visible instead of looking complete [@rachit367](https://github.com/rachit367)
 [fix]: preserve repeated passthrough request headers [@Zzzisey](https://github.com/Zzzisey)
 
 ## 🔒 Security
