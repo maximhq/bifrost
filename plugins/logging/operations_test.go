@@ -2726,62 +2726,95 @@ func TestPostLLMHookDropsCapturedInputOfAnUnauthenticatedRefusal(t *testing.T) {
 }
 
 // TestPostMCPHookDropsArgumentsOfAnUnauthenticatedRefusal is the same rule on the MCP hooks: the
-// arguments of a tool call governance accepts no caller for were captured before it refused.
+// arguments of a tool call governance accepts no caller for were captured before it refused. With
+// nothing presented they sit on the pending entry; with a key presented they are held aside until
+// the caller's content decision is known, and must not be put back. A refusal of a caller
+// governance did accept keeps them on both branches.
 func TestPostMCPHookDropsArgumentsOfAnUnauthenticatedRefusal(t *testing.T) {
-	store := newTestStore(t)
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
-	if err != nil {
-		t.Fatalf("Init() error = %v", err)
+	tests := []struct {
+		name       string
+		virtualKey string // presented on the request, so the arguments are held provisionally
+		errType    string
+		statusCode int
+		errorType  schemas.ErrorType
+		wantArgs   bool
+	}{
+		{name: "no credential where one is mandatory", errType: "virtual_key_required", statusCode: 401, errorType: schemas.ErrorTypePolicyAccessDenied},
+		{name: "a credential that resolved to nothing", virtualKey: "sk-bf-unknown", errType: "access_not_found", statusCode: 401, errorType: schemas.ErrorTypePolicyAccessDenied},
+		{name: "an accepted caller refused a tool", errType: "mcp_tool_blocked", statusCode: 403, errorType: schemas.ErrorTypePolicyToolBlocked, wantArgs: true},
+		{name: "an accepted key refused a tool", virtualKey: "sk-bf-known", errType: "mcp_tool_blocked", statusCode: 403, errorType: schemas.ErrorTypePolicyToolBlocked, wantArgs: true},
 	}
+	for i, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newTestStore(t)
+			plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+			if err != nil {
+				t.Fatalf("Init() error = %v", err)
+			}
+			logID := fmt.Sprintf("mcp-unauthenticated-%d", i)
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			ctx.SetValue(schemas.BifrostContextKeyRequestID, "req-"+logID)
+			ctx.SetValue(schemas.BifrostContextKeyMCPLogID, logID)
+			if tc.virtualKey != "" {
+				ctx.SetValue(schemas.BifrostContextKeyVirtualKey, tc.virtualKey)
+			}
 
-	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	ctx.SetValue(schemas.BifrostContextKeyRequestID, "req-mcp-unauthenticated")
-	ctx.SetValue(schemas.BifrostContextKeyMCPLogID, "mcp-unauthenticated")
+			toolName := "docs-search"
+			_, _, err = plugin.PreMCPHook(ctx, &schemas.BifrostMCPRequest{
+				RequestType: schemas.MCPRequestTypeChatToolCall,
+				ChatAssistantMessageToolCall: &schemas.ChatAssistantMessageToolCall{
+					Function: schemas.ChatAssistantMessageToolCallFunction{Name: &toolName, Arguments: `{"query":"text an unauthenticated caller chose"}`},
+				},
+			})
+			if err != nil {
+				t.Fatalf("PreMCPHook() error = %v", err)
+			}
+			pendingValue, ok := plugin.pendingMCPLogsToInject.Load(logID)
+			if !ok {
+				t.Fatal("expected pending MCP log entry")
+			}
+			_, held := plugin.provisionalMCPArguments.Load(logID)
+			if held != (tc.virtualKey != "") {
+				t.Fatalf("arguments held aside = %v, want %v", held, tc.virtualKey != "")
+			}
+			if !held && pendingValue.(*logstore.MCPToolLog).ArgumentsParsed == nil {
+				t.Fatal("arguments are captured in PreMCPHook, before governance has refused anything")
+			}
+			if tc.wantArgs && tc.virtualKey != "" {
+				// Governance resolved the key and stamped its decision before refusing the tool.
+				ctx.SetValue(schemas.BifrostContextKeyGovernanceVirtualKeyID, "vk-1")
+			}
 
-	toolName := "docs-search"
-	_, _, err = plugin.PreMCPHook(ctx, &schemas.BifrostMCPRequest{
-		RequestType: schemas.MCPRequestTypeChatToolCall,
-		ChatAssistantMessageToolCall: &schemas.ChatAssistantMessageToolCall{
-			Function: schemas.ChatAssistantMessageToolCallFunction{Name: &toolName, Arguments: `{"query":"text an unauthenticated caller chose"}`},
-		},
-	})
-	if err != nil {
-		t.Fatalf("PreMCPHook() error = %v", err)
-	}
-	pendingValue, ok := plugin.pendingMCPLogsToInject.Load("mcp-unauthenticated")
-	if !ok {
-		t.Fatal("expected pending MCP log entry")
-	}
-	if pendingValue.(*logstore.MCPToolLog).ArgumentsParsed == nil {
-		t.Fatal("arguments are captured in PreMCPHook, before governance has refused anything")
-	}
+			_, _, err = plugin.PostMCPHook(ctx, nil, &schemas.BifrostError{
+				Type:       &tc.errType,
+				StatusCode: &tc.statusCode,
+				Error:      &schemas.ErrorField{Message: "refused"},
+				ExtraFields: schemas.BifrostErrorExtraFields{
+					ErrorType:      tc.errorType,
+					MCPRequestType: schemas.MCPRequestTypeChatToolCall,
+				},
+			})
+			if err != nil {
+				t.Fatalf("PostMCPHook() error = %v", err)
+			}
+			if err := plugin.Cleanup(); err != nil {
+				t.Fatalf("Cleanup() error = %v", err)
+			}
 
-	errType, statusCode := "virtual_key_required", 401
-	_, _, err = plugin.PostMCPHook(ctx, nil, &schemas.BifrostError{
-		Type:       &errType,
-		StatusCode: &statusCode,
-		Error:      &schemas.ErrorField{Message: "refused"},
-		ExtraFields: schemas.BifrostErrorExtraFields{
-			ErrorType:      schemas.ErrorTypePolicyAccessDenied,
-			MCPRequestType: schemas.MCPRequestTypeChatToolCall,
-		},
-	})
-	if err != nil {
-		t.Fatalf("PostMCPHook() error = %v", err)
-	}
-	if err := plugin.Cleanup(); err != nil {
-		t.Fatalf("Cleanup() error = %v", err)
-	}
-
-	logEntry, err := store.FindMCPToolLog(context.Background(), "mcp-unauthenticated")
-	if err != nil {
-		t.Fatalf("the refusal is still logged: FindMCPToolLog() error = %v", err)
-	}
-	if logEntry.Status != "error" {
-		t.Fatalf("expected status error, got %q", logEntry.Status)
-	}
-	if logEntry.ArgumentsParsed != nil {
-		t.Fatalf("expected the arguments to be dropped, got %#v", logEntry.ArgumentsParsed)
+			logEntry, err := store.FindMCPToolLog(context.Background(), logID)
+			if err != nil {
+				t.Fatalf("the refusal is still logged: FindMCPToolLog() error = %v", err)
+			}
+			if logEntry.Status != "error" {
+				t.Fatalf("expected status error, got %q", logEntry.Status)
+			}
+			if got := logEntry.ArgumentsParsed != nil; got != tc.wantArgs {
+				t.Fatalf("arguments stored = %v, want %v (arguments %#v)", got, tc.wantArgs, logEntry.ArgumentsParsed)
+			}
+			if _, left := plugin.provisionalMCPArguments.Load(logID); left {
+				t.Fatal("the held arguments must not outlive the call")
+			}
+		})
 	}
 }
 
@@ -7029,17 +7062,22 @@ func TestRelayLogDropsContentOfAnUnauthenticatedRefusal(t *testing.T) {
 			entry := run(t, policyTestPlugin(nil, nil, false), tc.virtualKey, refusal(tc.errType, 401))
 			require.Equal(t, logstore.RelayLogStatusError, entry.Status, "the refusal is still logged")
 			require.Equal(t, 401, entry.StatusCode)
-			require.True(t, entry.ContentHidden, "the row says it carries no content")
 			require.Nil(t, entry.RequestBody)
 			require.Equal(t, "/search", entry.Path, "query values are caller content")
+			// Not hidden: a hybrid store offloads a hidden row's error details and never reads them
+			// back, which would leave the refusal with no type or message in the logs API.
+			require.False(t, entry.ContentHidden, "content logging is on, so the row stays readable")
+			require.NotNil(t, entry.ErrorDetailsParsed, "the refusal's details stay on the row")
+			require.Equal(t, tc.errType, *entry.ErrorDetailsParsed.Type)
+			require.False(t, logstore.RelayLogHasPayload(entry), "nothing is left for a hybrid store to offload")
 		})
 	}
-	t.Run("retention in object storage keeps nothing either", func(t *testing.T) {
+	t.Run("retention in object storage keeps neither the body nor the query", func(t *testing.T) {
 		entry := run(t, policyTestPlugin(boolPtr(true), boolPtr(true), true), "", refusal("virtual_key_required", 401))
 		require.Nil(t, entry.RequestBody)
 		require.Nil(t, entry.RetainedPath)
-		require.Nil(t, entry.RetainedErrorDetails)
 		require.Equal(t, "/search", entry.Path)
+		require.True(t, entry.ContentHidden, "hidden by the operator's settings, as any row under them is")
 	})
 	t.Run("an accepted caller refused the relay keeps its content", func(t *testing.T) {
 		entry := run(t, policyTestPlugin(nil, nil, false), "", refusal("relay_blocked", 403))

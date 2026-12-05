@@ -160,11 +160,10 @@ func (p *LoggerPlugin) PostRelayHook(ctx *schemas.BifrostContext, resp *schemas.
 		marker, evicted = p.probeEvictedRelayPartial(requestID)
 	}
 	policy := p.resolveContentPolicy(ctx)
-	if refusedUnauthenticated(bifrostErr) {
-		// A call refused with no caller accepted keeps its row and none of what it sent: the bodies
-		// and the query string go, kept nowhere, as when content logging is off without retention.
-		policy = contentPolicy{}
-	}
+	// A call refused with no caller accepted keeps its row and none of what it sent: the body and the
+	// query string go, kept nowhere. The policy itself stands, so the row is hidden only when the
+	// operator's settings hide it, and the refusal's own details stay readable on the row.
+	refused := refusedUnauthenticated(bifrostErr)
 	var entry *logstore.RelayLog
 	switch {
 	case pending != nil:
@@ -255,12 +254,12 @@ func (p *LoggerPlugin) PostRelayHook(ctx *schemas.BifrostContext, resp *schemas.
 	entry.ContentHidden = !policy.visible()
 	// Metadata and the matched headers stay when content logging is off, as on LLM and MCP rows:
 	// the operator chose them; only the bodies and the query string are content.
-	if !policy.storeContent {
+	if !policy.storeContent || refused {
 		entry.RequestBody, entry.ResponseBody = nil, nil
 	}
-	if !policy.visible() {
+	if !policy.visible() || refused {
 		// The query string is content: hidden, it is kept in the object only, as the bodies are.
-		if policy.storeContent && strings.Contains(entry.Path, "?") {
+		if policy.storeContent && !refused && strings.Contains(entry.Path, "?") {
 			entry.RetainedPath = schemas.Ptr(entry.Path)
 		}
 		entry.Path = stripQuery(entry.Path)
@@ -276,7 +275,7 @@ func (p *LoggerPlugin) PostRelayHook(ctx *schemas.BifrostContext, resp *schemas.
 	if resp != nil && resp.JobStatusCheck != nil && pending != nil {
 		p.accountRelayStatusCheck(entry, resp)
 	}
-	p.storeOrEnqueueRelayEntry(ctx, relayInjectEntry{entry: entry, reconcile: evicted, dropRequestBody: !policy.storeContent})
+	p.storeOrEnqueueRelayEntry(ctx, relayInjectEntry{entry: entry, reconcile: evicted, dropRequestBody: !policy.storeContent || refused})
 	return resp, bifrostErr, nil
 }
 
