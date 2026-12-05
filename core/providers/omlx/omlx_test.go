@@ -899,6 +899,86 @@ func TestOmlxDecision_InlineImagesBecomeImagesField(t *testing.T) {
 	require.Equal(t, []interface{}{"data:image/png;base64,BBBB"}, withoutText["images"])
 }
 
+// A tool-output message carries its evidence in the tool fields and can arrive
+// with a non-nil but empty content-parts list. Once another message contributes
+// inline images, such a message — and its nil-parts sibling — must stay in the
+// state with its output, not be dropped as an emptied message.
+func TestOmlxDecision_InlineImageLiftingKeepsToolOutputEvidence(t *testing.T) {
+	t.Parallel()
+	var mu sync.Mutex
+	var bodies [][]byte
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		bodies = append(bodies, body)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, omlxDecisionResponseBody)
+	}))
+	defer server.Close()
+
+	provider := newTestOmlxProvider(t, server.URL)
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+
+	toolOutput := func(parts []schemas.DecisionInputPart) schemas.DecisionInputMessage {
+		return schemas.DecisionInputMessage{
+			Type:    schemas.Ptr("function_call_output"),
+			CallID:  schemas.Ptr("call_1"),
+			Output:  &schemas.DecisionInputContent{Text: schemas.Ptr("the sky is blue")},
+			Content: schemas.DecisionInputContent{Parts: parts},
+		}
+	}
+	textAndImage := []schemas.DecisionInputMessage{
+		{Role: "user", Content: schemas.DecisionInputContent{Parts: []schemas.DecisionInputPart{
+			{Type: schemas.DecisionInputPartTypeText, Text: schemas.NewDecisionText("what color?")},
+			{Type: schemas.DecisionInputPartTypeImage, ImageURL: schemas.Ptr("data:image/png;base64,CCCC")},
+		}}},
+		toolOutput([]schemas.DecisionInputPart{}),
+	}
+	imagesOnly := []schemas.DecisionInputMessage{
+		{Role: "user", Content: schemas.DecisionInputContent{Parts: []schemas.DecisionInputPart{
+			{Type: schemas.DecisionInputPartTypeImage, ImageURL: schemas.Ptr("data:image/png;base64,DDDD")},
+		}}},
+		toolOutput([]schemas.DecisionInputPart{}),
+	}
+	emptyParts := []schemas.DecisionInputMessage{
+		{Role: "user", Content: schemas.DecisionInputContent{Parts: []schemas.DecisionInputPart{
+			{Type: schemas.DecisionInputPartTypeImage, ImageURL: schemas.Ptr("data:image/png;base64,EEEE")},
+		}}},
+		toolOutput(nil),
+	}
+
+	requests := []*schemas.BifrostDecisionRequest{}
+	for _, messages := range [][]schemas.DecisionInputMessage{textAndImage, imagesOnly, emptyParts} {
+		requests = append(requests, newOmlxDecisionRequest(schemas.DecisionInput{Messages: messages}))
+	}
+	for _, request := range requests {
+		_, bifrostErr := provider.Decision(ctx, omlxTestKey(server.URL), request)
+		require.Nil(t, bifrostErr)
+		require.Len(t, request.Input.Messages[1].Content.Parts, len(textAndImage[1].Content.Parts), "the conversion must not mutate the caller's tool message")
+	}
+
+	mu.Lock()
+	got := bodies
+	mu.Unlock()
+	require.Len(t, got, 3)
+	for i, body := range got {
+		var decoded map[string]interface{}
+		require.NoError(t, json.Unmarshal(body, &decoded))
+		require.NotEmpty(t, decoded["images"], "case %d: the inline image is lifted to the images field", i)
+		stateJSON, err := json.Marshal(decoded["state"])
+		require.NoError(t, err)
+		require.Contains(t, string(stateJSON), "call_1", "case %d: the tool-output message stays in the state", i)
+		require.Contains(t, string(stateJSON), "the sky is blue", "case %d: the tool output reaches the model", i)
+		require.NotContains(t, string(stateJSON), "input_image", "case %d: inline image parts leave the state", i)
+	}
+	require.Equal(t, []interface{}{"data:image/png;base64,CCCC"}, func() []interface{} {
+		var d map[string]interface{}
+		_ = json.Unmarshal(got[0], &d)
+		return d["images"].([]interface{})
+	}())
+}
+
 // An image part sent under an ID is a Typesafe asset, not an inline image: it
 // keeps the assets shape through this provider and adds no images field.
 func TestOmlxDecision_AssetPartsKeepTypesafeShape(t *testing.T) {

@@ -67,8 +67,10 @@ func toOmlxDecisionRequest(request *schemas.BifrostDecisionRequest) (*omlxDecisi
 }
 
 // splitOmlxInlineImages returns the input with its inline image parts removed
-// and the removed parts' image URLs, in input order. A message left with no
-// part is dropped, as are the messages themselves once none remain, so an
+// and the removed parts' image URLs, in input order. A message whose parts were
+// all inline images is dropped unless it carries tool-call or tool-output
+// evidence, which lives outside the content parts; a message whose content
+// parts were nil or empty is kept as it is. Once no message remains, an
 // images-only input reads as the empty input. An image part with neither an ID
 // nor an image URL is not an inline image and stays, to be rejected by the
 // converter's non-text part check. The original input's slices are not mutated.
@@ -86,7 +88,7 @@ func splitOmlxInlineImages(input schemas.DecisionInput) (schemas.DecisionInput, 
 	}
 	messages := make([]schemas.DecisionInputMessage, 0, len(input.Messages))
 	for _, message := range input.Messages {
-		if message.Content.Parts == nil {
+		if message.Content.Parts == nil || len(message.Content.Parts) == 0 {
 			messages = append(messages, message)
 			continue
 		}
@@ -97,15 +99,25 @@ func splitOmlxInlineImages(input schemas.DecisionInput) (schemas.DecisionInput, 
 			}
 			parts = append(parts, part)
 		}
-		if len(parts) > 0 {
-			message.Content.Parts = parts
-			messages = append(messages, message)
+		if len(parts) == 0 && !hasOmlxToolEvidence(message) {
+			continue
 		}
+		message.Content.Parts = parts
+		messages = append(messages, message)
 	}
 	if len(messages) == 0 {
 		return schemas.DecisionInput{}, images
 	}
 	return schemas.DecisionInput{Messages: messages}, images
+}
+
+// hasOmlxToolEvidence reports whether the message is a tool call or tool output
+// item: its payload lives in these fields rather than in the content parts, so
+// an image lift that empties its parts does not make it evidence-free.
+func hasOmlxToolEvidence(message schemas.DecisionInputMessage) bool {
+	return message.Type != nil || message.ID != nil || message.CallID != nil ||
+		message.Output != nil || message.Name != nil || message.Arguments != nil ||
+		message.Input != nil || message.Status != nil
 }
 
 // isOmlxInlineImage reports whether the part is an image sent as evidence
