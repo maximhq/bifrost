@@ -88046,6 +88046,125 @@
               ]
             }
           ]
+        },
+        {
+          "name": "47.11 YouTube video file input (no declared type) x endpoint shape x provider",
+          "description": "Companion to 47.10 with a public YouTube watch URL as the file source and no declared file_type. Vertex's Gemini path must forward the reference as fileData.fileUri -- Gemini reads YouTube references itself, and the gateway defaults the MIME type to video/mp4 when the caller leaves it off (core/providers/vertex/vertex.go, classifyURLSource). The positive Gemini-native case lives in folder 6 ('Gemini: YouTube URL input'); these two rows pin the neutral OpenAI-shaped surfaces, where the client cannot name the provider and the URL classification happens gateway-side. Red before the disposition refactor (the gateway fetches the watch page and fails the request), green after.",
+          "item": [
+            {
+              "name": "47.11.A native /v1/chat/completions",
+              "item": [
+                {
+                  "name": "47.11.A native /v1/chat/completions -> vertex/gemini-2.5-flash",
+                  "request": {
+                    "method": "POST",
+                    "header": [
+                      {
+                        "key": "Content-Type",
+                        "value": "application/json"
+                      }
+                    ],
+                    "body": {
+                      "mode": "raw",
+                      "raw": "{\n  \"model\": \"vertex/gemini-2.5-flash\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"file\",\n          \"file\": {\n            \"file_url\": \"https://www.youtube.com/watch?v=jNQXAC9IVRw\"\n          }\n        },\n        {\n          \"type\": \"text\",\n          \"text\": \"Summarize this video in one sentence.\"\n        }\n      ]\n    }\n  ],\n  \"max_tokens\": 512\n}"
+                    },
+                    "url": {
+                      "raw": "{{baseUrl}}/v1/chat/completions",
+                      "host": [
+                        "{{baseUrl}}"
+                      ],
+                      "path": [
+                        "v1",
+                        "chat",
+                        "completions"
+                      ]
+                    }
+                  },
+                  "event": [
+                    {
+                      "listen": "test",
+                      "script": {
+                        "type": "text/javascript",
+                        "exec": [
+                          "// A file block carrying a YouTube watch URL with no declared file_type must reach",
+                          "// Vertex as a forwarded fileData.fileUri (the gateway defaults video/mp4 itself); on",
+                          "// dev the gateway downloads the watch page instead and the request dies with a fetch",
+                          "// error, so this row is red there by construction. No status code is skipped.",
+                          "pm.test('200 with a reply body', function () {",
+                          "  pm.response.to.have.status(200);",
+                          "  pm.expect(pm.response.text() || '', 'empty response body').to.not.be.empty;",
+                          "});",
+                          "var j; try { j = pm.response.json(); } catch (e) {",
+                          "  pm.expect.fail('response was not JSON: ' + (pm.response.text() || '').slice(0, 300)); return; }",
+                          "var txt = (((j.choices || [])[0] || {}).message || {}).content || '';",
+                          "pm.test('video reached the model', function () {",
+                          "  pm.expect(String(txt).length, 'empty reply').to.be.above(15);",
+                          "});"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "name": "47.11.B native /v1/responses",
+              "item": [
+                {
+                  "name": "47.11.B native /v1/responses -> vertex/gemini-2.5-flash",
+                  "request": {
+                    "method": "POST",
+                    "header": [
+                      {
+                        "key": "Content-Type",
+                        "value": "application/json"
+                      }
+                    ],
+                    "body": {
+                      "mode": "raw",
+                      "raw": "{\n  \"model\": \"vertex/gemini-2.5-flash\",\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_file\",\n          \"file_url\": \"https://www.youtube.com/watch?v=jNQXAC9IVRw\"\n        },\n        {\n          \"type\": \"input_text\",\n          \"text\": \"Summarize this video in one sentence.\"\n        }\n      ]\n    }\n  ],\n  \"max_output_tokens\": 512\n}"
+                    },
+                    "url": {
+                      "raw": "{{baseUrl}}/v1/responses",
+                      "host": [
+                        "{{baseUrl}}"
+                      ],
+                      "path": [
+                        "v1",
+                        "responses"
+                      ]
+                    }
+                  },
+                  "event": [
+                    {
+                      "listen": "test",
+                      "script": {
+                        "type": "text/javascript",
+                        "exec": [
+                          "// A file block carrying a YouTube watch URL with no declared file_type must reach",
+                          "// Vertex as a forwarded fileData.fileUri (the gateway defaults video/mp4 itself); on",
+                          "// dev the gateway downloads the watch page instead and the request dies with a fetch",
+                          "// error, so this row is red there by construction. No status code is skipped.",
+                          "pm.test('200 with a reply body', function () {",
+                          "  pm.response.to.have.status(200);",
+                          "  pm.expect(pm.response.text() || '', 'empty response body').to.not.be.empty;",
+                          "});",
+                          "var j; try { j = pm.response.json(); } catch (e) {",
+                          "  pm.expect.fail('response was not JSON: ' + (pm.response.text() || '').slice(0, 300)); return; }",
+                          "var txt = j.output_text || '';",
+                          "if (!txt) { (j.output || []).forEach(function (o) {",
+                          "  if (!o || o.type !== 'message') { return; } (o.content || []).forEach(function (c) { if (c && c.type === 'output_text' && c.text) { txt += c.text; } }); }); }",
+                          "pm.test('video reached the model', function () {",
+                          "  pm.expect(String(txt).length, 'empty reply').to.be.above(15);",
+                          "});"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
         }
       ]
     },
