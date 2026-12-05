@@ -389,6 +389,7 @@ jobs:
             ark.ap-southeast.bytepluses.com:443
             inference.baseten.co:443
             llm.kimchi.dev:443
+            inference.runanywhere.ai:443
             api.cloudflare.com:443
             api.cohere.ai:443
             api.deepseek.com:443
@@ -519,6 +520,7 @@ jobs:
           BYTEPLUS_API_KEY: ${{ secrets.BYTEPLUS_API_KEY }}
           BASETEN_API_KEY: ${{ secrets.BASETEN_API_KEY }}
           KIMCHI_API_KEY: ${{ secrets.KIMCHI_API_KEY }}
+          WALLY_API_KEY: ${{ secrets.WALLY_API_KEY }}
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
           SARVAM_API_KEY: ${{ secrets.SARVAM_API_KEY }}
           TYPESAFE_API_KEY: ${{ secrets.TYPESAFE_API_KEY }}
@@ -684,6 +686,7 @@ jobs:
             getbifrost.ai:443
             github.com:443
             huggingface.co:443
+            inference.runanywhere.ai:443
             iojs.org:443
             login.microsoftonline.com:443
             maxim-o1.openai.azure.com:443
@@ -884,6 +887,7 @@ jobs:
             ark.ap-southeast.bytepluses.com:443
             inference.baseten.co:443
             llm.kimchi.dev:443
+            inference.runanywhere.ai:443
             api.cloudflare.com:443
             api.cohere.ai:443
             api.deepseek.com:443
@@ -1019,6 +1023,7 @@ jobs:
           BYTEPLUS_API_KEY: ${{ secrets.BYTEPLUS_API_KEY }}
           BASETEN_API_KEY: ${{ secrets.BASETEN_API_KEY }}
           KIMCHI_API_KEY: ${{ secrets.KIMCHI_API_KEY }}
+          WALLY_API_KEY: ${{ secrets.WALLY_API_KEY }}
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
           SARVAM_API_KEY: ${{ secrets.SARVAM_API_KEY }}
           TYPESAFE_API_KEY: ${{ secrets.TYPESAFE_API_KEY }}
@@ -1381,6 +1386,7 @@ jobs:
             ark.ap-southeast.bytepluses.com:443
             inference.baseten.co:443
             llm.kimchi.dev:443
+            inference.runanywhere.ai:443
             api.cohere.ai:443
             api.deepseek.com:443
             api.elevenlabs.io:443
@@ -1481,6 +1487,7 @@ jobs:
           SONIOX_API_KEY: ${{ secrets.SONIOX_API_KEY }}
           BYTEPLUS_API_KEY: ${{ secrets.BYTEPLUS_API_KEY }}
           BASETEN_API_KEY: ${{ secrets.BASETEN_API_KEY }}
+          WALLY_API_KEY: ${{ secrets.WALLY_API_KEY }}
           COHERE_API_KEY: ${{ secrets.COHERE_API_KEY }}
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
           ELEVENLABS_API_KEY: ${{ secrets.ELEVENLABS_API_KEY }}
@@ -1625,6 +1632,7 @@ jobs:
             ark.ap-southeast.bytepluses.com:443
             inference.baseten.co:443
             llm.kimchi.dev:443
+            inference.runanywhere.ai:443
             api.cohere.ai:443
             api.deepseek.com:443
             api.elevenlabs.io:443
@@ -1707,6 +1715,7 @@ jobs:
           BYTEPLUS_API_KEY: ${{ secrets.BYTEPLUS_API_KEY }}
           BASETEN_API_KEY: ${{ secrets.BASETEN_API_KEY }}
           KIMCHI_API_KEY: ${{ secrets.KIMCHI_API_KEY }}
+          WALLY_API_KEY: ${{ secrets.WALLY_API_KEY }}
           SARVAM_API_KEY: ${{ secrets.SARVAM_API_KEY }}
           TYPESAFE_API_KEY: ${{ secrets.TYPESAFE_API_KEY }}
           DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
@@ -1757,6 +1766,7 @@ jobs:
             ark.ap-southeast.bytepluses.com:443
             inference.baseten.co:443
             llm.kimchi.dev:443
+            inference.runanywhere.ai:443
             api.cohere.ai:443
             api.deepseek.com:443
             api.elevenlabs.io:443
@@ -1849,6 +1859,7 @@ jobs:
           BYTEPLUS_API_KEY: ${{ secrets.BYTEPLUS_API_KEY }}
           BASETEN_API_KEY: ${{ secrets.BASETEN_API_KEY }}
           KIMCHI_API_KEY: ${{ secrets.KIMCHI_API_KEY }}
+          WALLY_API_KEY: ${{ secrets.WALLY_API_KEY }}
           SARVAM_API_KEY: ${{ secrets.SARVAM_API_KEY }}
           TYPESAFE_API_KEY: ${{ secrets.TYPESAFE_API_KEY }}
           DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
@@ -1893,6 +1904,7 @@ jobs:
             ark.ap-southeast.bytepluses.com:443
             inference.baseten.co:443
             llm.kimchi.dev:443
+            inference.runanywhere.ai:443
             api.cohere.ai:443
             api.deepseek.com:443
             api.elevenlabs.io:443
@@ -2045,6 +2057,7 @@ jobs:
             ark.ap-southeast.bytepluses.com:443
             inference.baseten.co:443
             llm.kimchi.dev:443
+            inference.runanywhere.ai:443
             api.cohere.ai:443
             api.deepseek.com:443
             api.elevenlabs.io:443
@@ -2228,6 +2241,7 @@ jobs:
             ark.ap-southeast.bytepluses.com:443
             inference.baseten.co:443
             llm.kimchi.dev:443
+            inference.runanywhere.ai:443
             api.cohere.ai:443
             api.deepseek.com:443
             api.elevenlabs.io:443
@@ -2357,6 +2371,7 @@ jobs:
           BYTEPLUS_API_KEY: ${{ secrets.BYTEPLUS_API_KEY }}
           BASETEN_API_KEY: ${{ secrets.BASETEN_API_KEY }}
           KIMCHI_API_KEY: ${{ secrets.KIMCHI_API_KEY }}
+          WALLY_API_KEY: ${{ secrets.WALLY_API_KEY }}
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
           SARVAM_API_KEY: ${{ secrets.SARVAM_API_KEY }}
           TYPESAFE_API_KEY: ${{ secrets.TYPESAFE_API_KEY }}
@@ -2528,6 +2543,7 @@ jobs:
             ark.ap-southeast.bytepluses.com:443
             inference.baseten.co:443
             llm.kimchi.dev:443
+            inference.runanywhere.ai:443
             api.cohere.ai:443
             api.deepseek.com:443
             api.elevenlabs.io:443
@@ -2631,6 +2647,7 @@ jobs:
             ark.ap-southeast.bytepluses.com:443
             inference.baseten.co:443
             llm.kimchi.dev:443
+            inference.runanywhere.ai:443
             api.cohere.ai:443
             api.deepseek.com:443
             api.elevenlabs.io:443
@@ -2739,6 +2756,7 @@ jobs:
             ark.ap-southeast.bytepluses.com:443
             inference.baseten.co:443
             llm.kimchi.dev:443
+            inference.runanywhere.ai:443
             api.cohere.ai:443
             api.deepseek.com:443
             api.elevenlabs.io:443
@@ -2833,6 +2851,7 @@ jobs:
           BYTEPLUS_API_KEY: ${{ secrets.BYTEPLUS_API_KEY }}
           BASETEN_API_KEY: ${{ secrets.BASETEN_API_KEY }}
           KIMCHI_API_KEY: ${{ secrets.KIMCHI_API_KEY }}
+          WALLY_API_KEY: ${{ secrets.WALLY_API_KEY }}
           SARVAM_API_KEY: ${{ secrets.SARVAM_API_KEY }}
           TYPESAFE_API_KEY: ${{ secrets.TYPESAFE_API_KEY }}
           DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
@@ -2901,6 +2920,7 @@ jobs:
             ark.ap-southeast.bytepluses.com:443
             inference.baseten.co:443
             llm.kimchi.dev:443
+            inference.runanywhere.ai:443
             api.cohere.ai:443
             api.deepseek.com:443
             api.elevenlabs.io:443
@@ -3005,6 +3025,7 @@ jobs:
           BYTEPLUS_API_KEY: ${{ secrets.BYTEPLUS_API_KEY }}
           BASETEN_API_KEY: ${{ secrets.BASETEN_API_KEY }}
           KIMCHI_API_KEY: ${{ secrets.KIMCHI_API_KEY }}
+          WALLY_API_KEY: ${{ secrets.WALLY_API_KEY }}
           SARVAM_API_KEY: ${{ secrets.SARVAM_API_KEY }}
           TYPESAFE_API_KEY: ${{ secrets.TYPESAFE_API_KEY }}
           DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
@@ -3142,6 +3163,7 @@ jobs:
           BYTEPLUS_API_KEY: ${{ secrets.BYTEPLUS_API_KEY }}
           BASETEN_API_KEY: ${{ secrets.BASETEN_API_KEY }}
           KIMCHI_API_KEY: ${{ secrets.KIMCHI_API_KEY }}
+          WALLY_API_KEY: ${{ secrets.WALLY_API_KEY }}
           SARVAM_API_KEY: ${{ secrets.SARVAM_API_KEY }}
           TYPESAFE_API_KEY: ${{ secrets.TYPESAFE_API_KEY }}
           DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
@@ -3274,6 +3296,7 @@ jobs:
           BYTEPLUS_API_KEY: ${{ secrets.BYTEPLUS_API_KEY }}
           BASETEN_API_KEY: ${{ secrets.BASETEN_API_KEY }}
           KIMCHI_API_KEY: ${{ secrets.KIMCHI_API_KEY }}
+          WALLY_API_KEY: ${{ secrets.WALLY_API_KEY }}
           SARVAM_API_KEY: ${{ secrets.SARVAM_API_KEY }}
           TYPESAFE_API_KEY: ${{ secrets.TYPESAFE_API_KEY }}
           DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
@@ -3423,6 +3446,7 @@ jobs:
           BYTEPLUS_API_KEY: ${{ secrets.BYTEPLUS_API_KEY }}
           BASETEN_API_KEY: ${{ secrets.BASETEN_API_KEY }}
           KIMCHI_API_KEY: ${{ secrets.KIMCHI_API_KEY }}
+          WALLY_API_KEY: ${{ secrets.WALLY_API_KEY }}
           SARVAM_API_KEY: ${{ secrets.SARVAM_API_KEY }}
           TYPESAFE_API_KEY: ${{ secrets.TYPESAFE_API_KEY }}
           DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
