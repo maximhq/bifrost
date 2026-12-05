@@ -664,6 +664,9 @@ func (r *GeminiGenerationRequest) convertGenerationConfigToResponsesParameters(p
 		if strings.Contains(r.Model, "openai") {
 			params.Reasoning.Summary = schemas.Ptr("auto")
 		}
+		if config.ThinkingConfig.includeThoughtsSet && !config.ThinkingConfig.IncludeThoughts {
+			params.Reasoning.Summary = schemas.Ptr("none")
+		}
 
 		// Determine max tokens for conversions
 		maxTokens := providerUtils.GetMaxOutputTokensOrDefault(provider, capModel, DefaultCompletionMaxTokens)
@@ -1625,8 +1628,9 @@ func convertParamsToGenerationConfig(params *schemas.ChatParameters, responseMod
 	// Only set ThinkingConfig if the model actually supports thinking
 	caps := schemas.ResolveModelCaps(provider, model)
 	if params.Reasoning != nil && caps.SupportsReasoning(defaultSupportsReasoning(model)) {
+		includeThoughts := params.Reasoning.Summary == nil || *params.Reasoning.Summary != "none"
 		config.ThinkingConfig = &GenerationConfigThinkingConfig{
-			IncludeThoughts: true,
+			IncludeThoughts: includeThoughts,
 		}
 
 		hasMaxTokens := params.Reasoning.MaxTokens != nil

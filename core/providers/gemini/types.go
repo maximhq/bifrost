@@ -1707,6 +1707,10 @@ type GenerationConfigThinkingConfig struct {
 
 	// Optional. Indicates the thinking level.
 	ThinkingLevel *string `json:"thinkingLevel,omitempty"`
+
+	// Tracks whether includeThoughts / include_thoughts was explicitly present in JSON
+	// so an explicit false can be distinguished from an omitted field.
+	includeThoughtsSet bool
 }
 
 // Gemini API supports Camel case but genai sdk sends thinking fields as snake_case
@@ -1730,8 +1734,10 @@ func (tc *GenerationConfigThinkingConfig) UnmarshalJSON(data []byte) error {
 	// Prefer camelCase, fall back to snake_case
 	if aux.IncludeThoughts != nil {
 		tc.IncludeThoughts = *aux.IncludeThoughts
+		tc.includeThoughtsSet = true
 	} else if aux.IncludeThoughtsSnake != nil {
 		tc.IncludeThoughts = *aux.IncludeThoughtsSnake
+		tc.includeThoughtsSet = true
 	}
 
 	if aux.ThinkingBudget != nil {
