@@ -186,6 +186,7 @@ export interface VirtualKeyMCPConfig {
 	mcp_client_id?: number;
 	mcp_client?: {
 		id: number;
+		client_id?: string;
 		name: string;
 		connection_type: string;
 		connection_string?: string;
@@ -300,7 +301,7 @@ export interface BulkRotateVirtualKeysResponse {
 	message: string;
 	virtual_keys: VirtualKey[];
 	errors?: Record<string, string>;
-	warnings?: Record<string, string>; // saved, but not loaded into memory
+	loaded?: Record<string, boolean>; // per rotated key: false when saved but not loaded into memory
 }
 
 export interface CreateTeamRequest {

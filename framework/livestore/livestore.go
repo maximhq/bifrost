@@ -26,12 +26,14 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sync/errgroup"
 	"gorm.io/gorm"
@@ -74,9 +76,11 @@ type UniqueConflictError struct {
 	IDs   []string // the records that would share the key, in ID order
 }
 
-// Error names the records and the key they would share.
+// Error names the records and the index they would share a key in, never the key: a unique key
+// can be a credential, such as a virtual key's value, and callers log this error. A caller that
+// needs the key reads Key through errors.As.
 func (e *UniqueConflictError) Error() string {
-	return fmt.Sprintf("livestore: %s %s would share %s %q in a unique index", e.Kind, strings.Join(e.IDs, ", "), e.Index, e.Key)
+	return fmt.Sprintf("livestore: %s %s would share a key in unique index %s", e.Kind, strings.Join(e.IDs, ", "), e.Index)
 }
 
 // Is makes errors.Is(err, ErrUniqueConflict) match.
@@ -92,25 +96,24 @@ const (
 	recordLockStripes = 1024
 	// sweepInterval is how often expired table entries and unused interned values are removed.
 	sweepInterval = 30 * time.Second
-	// internedGrace is how long an interned value nothing uses is kept. A loader can intern a
-	// value, or find one already there, before the refresh that uses it publishes, so a value
-	// is dropped only after it has been unused for this long. A read can last longer than this
-	// before it publishes anything, so no interned value is dropped before LoadAll or LoadRecords
-	// has published every record, nor while a Refresh or RefreshKind that may have interned it
-	// still runs.
+	// internedGrace is how long an interned value no record uses is kept, so a record that gives
+	// its value up and takes it back soon after, as a reload or a reverted edit does, finds the
+	// copy still there.
 	internedGrace = 5 * time.Minute
 )
 
 // internalPrefix starts the name of every table the store creates for itself, such as the misses
-// a collection's Load remembers. NewTable, RegisterState and DropTable refuse such names, so no
-// component can create one ahead of the store or drop one from under it.
+// a collection's Load remembers. NewTable and DropTable refuse such names, so no component can
+// create one ahead of the store or drop one from under it.
 const internalPrefix = "internal:"
 
 // now is the clock every expiry and grace period reads. Tests replace it.
 var now = time.Now
 
 // Ref names one database row and the record built from it. Refresh re-reads the row; a Remove
-// ref drops the record without a read.
+// ref drops the record without a read, and is for an explicit delete only. A caller that lists
+// rows itself passes a held record its list leaves out as a plain ref, so the record is removed
+// only when its own read finds the row gone: the list may be older than the record.
 type Ref struct {
 	Kind   Kind
 	ID     string
@@ -196,6 +199,16 @@ func RetryErrorsWithin(budget, wait time.Duration) RefreshOption {
 	}
 }
 
+// DefaultWriteRetryBudget and DefaultWriteRetryWait are the RetryErrorsWithin bounds a writer uses
+// to re-read the rows it just made: a failed read is retried DefaultWriteRetryWait apart until the
+// context's deadline or, when it has none, for DefaultWriteRetryBudget, the first read and up to
+// two retries. That rides out a dropped connection, a failover or a lock timeout while the caller
+// still gets an answer within seconds.
+const (
+	DefaultWriteRetryBudget = 5 * time.Second
+	DefaultWriteRetryWait   = 2 * time.Second
+)
+
 // retryError reports whether a read that failed on attempt (0 for the first read) is read again:
 // while RetryErrors' count lasts or, with RetryErrorsWithin, when a read after the wait would
 // start before the limit.
@@ -233,9 +246,7 @@ func Rec[T any](c *Collection[T], v *T) Record {
 // from those collections for every component.
 //
 // tablesMu is separate from mu, which a publish holds while subscribers run, so a table call made
-// from a subscriber can never wait on its own publish. reads holds when each Refresh and
-// RefreshKind still running started, so the sweep keeps every value their loaders have interned
-// for the records they have yet to publish.
+// from a subscriber can never wait on its own publish.
 type Store struct {
 	Collections *Collections
 	Views       *Views
@@ -249,14 +260,12 @@ type Store struct {
 	order    []Kind // collections in dependency order, referenced kinds first
 	children map[Kind][]childHandle
 
-	tablesMu sync.RWMutex // guards tables and states; see Store
+	tablesMu sync.RWMutex // guards tables, states and caches; see Store
 	tables   map[string]tableHandle
 	states   map[Kind][]tableHandle
+	caches   []string // the names of the caches, whose two tables Snapshot reports as one
 
 	recordLocks [recordLockStripes]sync.Mutex
-
-	readsMu sync.Mutex // guards reads
-	reads   []int64    // start times of the running refreshes; see Store
 
 	sweepOnce sync.Once
 	closeOnce sync.Once
@@ -368,7 +377,7 @@ func (s *Store) freeze() error {
 		slices.Sort(deps)
 		for _, d := range deps {
 			if _, ok := s.interned[d]; ok {
-				continue // interned values are visible as soon as they are interned
+				continue // interned values are shared as the records holding them publish
 			}
 			if _, ok := s.kinds[d]; !ok {
 				return fmt.Errorf("livestore: %q depends on unknown kind %q", k, d)
@@ -428,20 +437,19 @@ func (s *Store) LoadAll(ctx context.Context, db *gorm.DB) error {
 			// Every kind these records name is published by now, so their IDs share its copies.
 			h.sharePage(recs)
 			page := make(map[string]any, len(recs))
+			ids := make([]string, 0, len(recs))
 			for _, v := range recs {
-				page[h.idOf(v)] = v
+				id := h.idOf(v)
+				page[id] = v
+				ids = append(ids, id)
 			}
 			s.mu.Lock()
 			if conflicts := h.uniqueConflicts(page, nil); len(conflicts) > 0 {
 				s.mu.Unlock()
 				return conflicts[0]
 			}
-			for _, v := range recs {
-				id := h.idOf(v)
-				old, changed := h.put(id, v)
-				if collect && changed {
-					changes = append(changes, anyChange{id: id, old: old, new: v})
-				}
+			if changed := h.putAll(ids, page); collect {
+				changes = append(changes, changed...)
 			}
 			s.mu.Unlock()
 		}
@@ -586,7 +594,6 @@ func (s *Store) Refresh(ctx context.Context, refs []Ref, opts ...RefreshOption) 
 	if len(reads) == 0 && len(holders) == 0 {
 		return nil
 	}
-	defer s.startRead()()
 	// Each pass that conflicts adds the records memory holds under the contested keys and runs
 	// again, so a chain of renames is followed to its end. Holders only grow, so this ends: once a
 	// pass finds no new holder, the database itself gives a key to two records.
@@ -829,11 +836,12 @@ func conflictHolders(conflicts []*UniqueConflictError, refs []Ref) []Ref {
 	return out
 }
 
-// RefreshKind re-reads every row of kind and publishes the difference: new and changed rows
-// replace their records, and records whose rows are gone are removed. It is meant for small
-// kinds whose change messages name no row. Children are not followed. If the rows would put two
-// records under one key of a unique index, nothing is published and it returns a
-// UniqueConflictError.
+// RefreshKind re-reads every row of kind and publishes the difference: new and changed rows replace
+// their records, and records whose rows are gone are removed. It lists and publishes under every
+// record lock, so its listing is never older than a record memory holds and a record it leaves out
+// is removed without a re-read; every other refresh waits meanwhile. It is meant for small kinds
+// whose change messages name no row. Children are not followed. If the rows would put two records
+// under one key of a unique index, nothing is published and it returns a UniqueConflictError.
 func (s *Store) RefreshKind(ctx context.Context, kind Kind) error {
 	if err := inSubscriber(ctx); err != nil {
 		return err
@@ -848,7 +856,6 @@ func (s *Store) RefreshKind(ctx context.Context, kind Kind) error {
 	if !ok {
 		return fmt.Errorf("livestore: refresh of unknown kind %q", kind)
 	}
-	defer s.startRead()()
 	unlock := s.lockAllRecords()
 	defer unlock()
 
@@ -1036,7 +1043,8 @@ func (s *Store) publish(ctx context.Context, p *plan) []*UniqueConflictError {
 }
 
 // applyUpserts writes kind's upserts in p into its collection, in ID order, and returns what
-// changed. The caller holds s.mu.
+// changed. Every record's new index keys are added before any old key is dropped (putAll). The
+// caller holds s.mu.
 func (s *Store) applyUpserts(p *plan, kind Kind) []anyChange {
 	ups := p.upserts[kind]
 	if len(ups) == 0 {
@@ -1050,14 +1058,7 @@ func (s *Store) applyUpserts(p *plan, kind Kind) []anyChange {
 		ids = append(ids, id)
 	}
 	slices.Sort(ids)
-	var changes []anyChange
-	for _, id := range ids {
-		v := ups[id]
-		if old, changed := h.put(id, v); changed {
-			changes = append(changes, anyChange{id: id, old: old, new: v})
-		}
-	}
-	return changes
+	return h.putAll(ids, ups)
 }
 
 // applyRemovals drops kind's removals in p from its collection, in ID order, clearing each
@@ -1176,7 +1177,7 @@ func (s *Store) addTable(name string, t tableHandle, of Kind) error {
 		return errors.New("livestore: empty table name")
 	}
 	if of != "" && !s.kindKnown(of) {
-		return fmt.Errorf("livestore: state %q of unknown kind %q", name, of)
+		return fmt.Errorf("livestore: table %q is keyed by unknown kind %q", name, of)
 	}
 	s.tablesMu.Lock()
 	defer s.tablesMu.Unlock()
@@ -1216,38 +1217,9 @@ func (s *Store) sweepLoop() {
 	}
 }
 
-// startRead records that a read whose loaders may intern values starts now, and returns the
-// function that ends it, which its caller defers so that it runs whether the read publishes, fails
-// or is abandoned. Until then the sweep keeps every value interned since the read started.
-func (s *Store) startRead() (end func()) {
-	at := now().UnixNano()
-	s.readsMu.Lock()
-	s.reads = append(s.reads, at)
-	s.readsMu.Unlock()
-	return func() {
-		s.readsMu.Lock()
-		defer s.readsMu.Unlock()
-		if i := slices.Index(s.reads, at); i >= 0 {
-			s.reads = slices.Delete(s.reads, i, i+1)
-		}
-	}
-}
-
-// oldestRead returns when the oldest read still running started, and false when none is.
-func (s *Store) oldestRead() (int64, bool) {
-	s.readsMu.Lock()
-	defer s.readsMu.Unlock()
-	if len(s.reads) == 0 {
-		return 0, false
-	}
-	return slices.Min(s.reads), true
-}
-
 // sweep removes expired table entries and interned values no record has used for the grace
-// period. It runs in the background so no publish pays for a scan. Interned values are left alone
-// until the store has loaded: until the boot publishes, the values its loaders interned have no
-// user yet, however long the reads take. After that, a value interned since the oldest read still
-// running started is kept for the same reason: that read has yet to publish the records using it.
+// period. It runs in the background so no publish pays for a scan. Interned values are shared and
+// counted as records publish, so a value no record uses was used before and has been released.
 func (s *Store) sweep() {
 	s.tablesMu.RLock()
 	tables := make([]tableHandle, 0, len(s.tables))
@@ -1259,9 +1231,6 @@ func (s *Store) sweep() {
 	for _, t := range tables {
 		t.sweep(at.UnixNano())
 	}
-	if !s.loaded.Load() {
-		return
-	}
 	s.mu.Lock()
 	interned := make([]internedHandle, 0, len(s.interned))
 	for _, in := range s.interned {
@@ -1269,9 +1238,6 @@ func (s *Store) sweep() {
 	}
 	s.mu.Unlock()
 	cutoff := at.Add(-internedGrace).UnixNano()
-	if oldest, ok := s.oldestRead(); ok && oldest < cutoff {
-		cutoff = oldest
-	}
 	for _, in := range interned {
 		in.sweep(cutoff)
 	}
@@ -1370,12 +1336,13 @@ type kindHandle interface {
 	loadByID(ctx context.Context, db *gorm.DB, ids []string) (map[string]any, error)
 	idOf(v any) string
 	heldID(id string) (string, bool)
-	put(id string, v any) (old any, changed bool)
+	putAll(ids []string, ups map[string]any) []anyChange
 	remove(id string) (old any)
 	uniqueConflicts(ups map[string]any, removes map[string]struct{}) []*UniqueConflictError
 	ids() []string
 	hasSubscribers() bool
 	notify(ctx context.Context, changes []anyChange)
+	stats(z *sizer, sample int) StructureStats
 }
 
 // childHandle is one ChildOf link, seen from its parent kind.
@@ -1392,6 +1359,9 @@ type childHandle struct {
 // internedHandle is what the store needs from an interned set.
 type internedHandle interface {
 	sweep(cutoff int64)
+	stats(z *sizer, sample int) StructureStats
+	valueType() reflect.Type
+	holds(p unsafe.Pointer) bool
 }
 
 // tableHandle is what the store needs from a table without knowing its key and value types.
@@ -1399,6 +1369,7 @@ type tableHandle interface {
 	sweep(at int64)
 	clear()
 	deleteKey(id string)
+	stats(z *sizer, sample int) StructureStats
 }
 
 // sharedID returns the copy of id that the record of kind with that ID holds, or id when the store

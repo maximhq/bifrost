@@ -4474,7 +4474,7 @@ func toAnthropicResponsesStreamEvents(ctx *schemas.BifrostContext, bifrostResp *
 		// Other code interpreter lifecycle events have no Anthropic equivalent.
 		return nil
 
-	case schemas.ResponsesStreamResponseTypeProviderRawEvent:
+	case schemas.ResponsesStreamResponseTypeProviderRawEvent, schemas.ResponsesStreamResponseTypeInteractionEvent:
 		// Raw-only carrier for an unmodeled provider event; it has no typed
 		// rendering. The integration's passthrough branch forwards the raw frame
 		// before this converter runs, so reaching here means the surface cannot
@@ -5766,7 +5766,10 @@ func (response *AnthropicMessageResponse) ToBifrostResponsesResponse(ctx *schema
 				ContentBlocks: response.Content,
 			},
 		}
-		outputMessages := ConvertAnthropicMessagesToBifrostMessages(ctx, []AnthropicMessage{tempMsg}, nil, true, false)
+		// A Claude turn keeps each thinking run at its position, so the output replayed as
+		// the next request's input (or returned on /anthropic/v1/messages) keeps every
+		// signed thinking block after the content it was produced after.
+		outputMessages := convertAnthropicMessagesToBifrostMessages(ctx, []AnthropicMessage{tempMsg}, nil, true, false, schemas.IsAnthropicModel(response.Model))
 		if len(outputMessages) > 0 {
 			// Lift the response-level code-execution container onto every
 			// code_interpreter_call so it round-trips (id is neutral; expiry is carried).
@@ -6277,6 +6280,19 @@ func convertBifrostMessagesToAnthropicMessages(ctx *schemas.BifrostContext, bifr
 		}
 	}
 
+	// queuePendingReasoning moves buffered reasoning into the assistant turn being built,
+	// after any tool block already queued. Reasoning is still buffered only if it arrived
+	// after those blocks, and a thinking block's signature binds to the content before it,
+	// so moving it ahead of an earlier call makes Anthropic reject the replayed turn
+	// ("thinking blocks ... cannot be modified"). With nothing queued it opens the turn,
+	// which satisfies the rule that a thinking turn starts with thinking, not tool_use.
+	queuePendingReasoning := func() {
+		if len(pendingReasoningContentBlocks) > 0 {
+			pendingToolCalls = append(pendingToolCalls, pendingReasoningContentBlocks...)
+			pendingReasoningContentBlocks = nil
+		}
+	}
+
 	trimIndex := len(bifrostMessages)
 	if isRequestMessage && ctx.Value(schemas.BifrostContextKeySupportsAssistantPrefill) == false {
 		for trimIndex > 0 {
@@ -6462,16 +6478,7 @@ func convertBifrostMessagesToAnthropicMessages(ctx *schemas.BifrostContext, bifr
 				}
 			}
 
-			// Place pending reasoning blocks BEFORE the tool_use that follows them. Reasoning is
-			// still buffered here only if it arrived after any tool call already in
-			// pendingToolCalls, so it goes after those calls: prepending it ahead of them would
-			// relocate a signed thinking block of an interleaved turn (issue #7768). With no
-			// tool call pending this is the front of the turn, which the Anthropic/Bedrock rule
-			// (the first block must be thinking or redacted_thinking, NOT tool_use) needs.
-			if len(pendingReasoningContentBlocks) > 0 {
-				pendingToolCalls = append(pendingToolCalls, pendingReasoningContentBlocks...)
-				pendingReasoningContentBlocks = nil
-			}
+			queuePendingReasoning()
 
 			toolUseBlock := convertBifrostFunctionCallToAnthropicToolUse(ctx, &msg)
 			if toolUseBlock != nil {
@@ -6565,13 +6572,7 @@ func convertBifrostMessagesToAnthropicMessages(ctx *schemas.BifrostContext, bifr
 				}
 			}
 
-			// Prepend any pending reasoning blocks to ensure they come BEFORE tool_use blocks
-			if len(pendingReasoningContentBlocks) > 0 {
-				copied := make([]AnthropicContentBlock, len(pendingReasoningContentBlocks))
-				copy(copied, pendingReasoningContentBlocks)
-				pendingToolCalls = append(copied, pendingToolCalls...)
-				pendingReasoningContentBlocks = nil
-			}
+			queuePendingReasoning()
 
 			computerToolUseBlocks := convertBifrostComputerCallToAnthropicToolUse(&msg)
 			for i, computerToolUseBlock := range computerToolUseBlocks {
@@ -6603,13 +6604,7 @@ func convertBifrostMessagesToAnthropicMessages(ctx *schemas.BifrostContext, bifr
 						}
 					}
 
-					// Prepend any pending reasoning blocks to ensure they come BEFORE tool_use blocks
-					if len(pendingReasoningContentBlocks) > 0 {
-						copied := make([]AnthropicContentBlock, len(pendingReasoningContentBlocks))
-						copy(copied, pendingReasoningContentBlocks)
-						pendingToolCalls = append(copied, pendingToolCalls...)
-						pendingReasoningContentBlocks = nil
-					}
+					queuePendingReasoning()
 
 					mcpToolUseBlock := convertBifrostMCPCallToAnthropicToolUse(&msg)
 					if mcpToolUseBlock != nil {
@@ -6645,13 +6640,7 @@ func convertBifrostMessagesToAnthropicMessages(ctx *schemas.BifrostContext, bifr
 				}
 			}
 
-			// Prepend any pending reasoning blocks to ensure they come BEFORE tool_use blocks
-			if len(pendingReasoningContentBlocks) > 0 {
-				copied := make([]AnthropicContentBlock, len(pendingReasoningContentBlocks))
-				copy(copied, pendingReasoningContentBlocks)
-				pendingToolCalls = append(copied, pendingToolCalls...)
-				pendingReasoningContentBlocks = nil
-			}
+			queuePendingReasoning()
 
 			mcpApprovalBlock := convertBifrostMCPApprovalToAnthropicToolUse(&msg)
 			if mcpApprovalBlock != nil {
@@ -6681,13 +6670,7 @@ func convertBifrostMessagesToAnthropicMessages(ctx *schemas.BifrostContext, bifr
 					}
 				}
 
-				// Prepend any pending reasoning blocks to ensure they come BEFORE tool blocks
-				if len(pendingReasoningContentBlocks) > 0 {
-					copied := make([]AnthropicContentBlock, len(pendingReasoningContentBlocks))
-					copy(copied, pendingReasoningContentBlocks)
-					pendingToolCalls = append(copied, pendingToolCalls...)
-					pendingReasoningContentBlocks = nil
-				}
+				queuePendingReasoning()
 
 				// Add the web search blocks (server_tool_use + web_search_tool_result)
 				pendingToolCalls = append(pendingToolCalls, webSearchBlocks...)
@@ -6712,12 +6695,7 @@ func convertBifrostMessagesToAnthropicMessages(ctx *schemas.BifrostContext, bifr
 						Role: AnthropicMessageRoleAssistant,
 					}
 				}
-				if len(pendingReasoningContentBlocks) > 0 {
-					copied := make([]AnthropicContentBlock, len(pendingReasoningContentBlocks))
-					copy(copied, pendingReasoningContentBlocks)
-					pendingToolCalls = append(copied, pendingToolCalls...)
-					pendingReasoningContentBlocks = nil
-				}
+				queuePendingReasoning()
 				pendingToolCalls = append(pendingToolCalls, advisorBlocks...)
 				if advisorBlocks[0].ID != nil {
 					if currentToolCallIDs == nil {
@@ -6739,12 +6717,7 @@ func convertBifrostMessagesToAnthropicMessages(ctx *schemas.BifrostContext, bifr
 						Role: AnthropicMessageRoleAssistant,
 					}
 				}
-				if len(pendingReasoningContentBlocks) > 0 {
-					copied := make([]AnthropicContentBlock, len(pendingReasoningContentBlocks))
-					copy(copied, pendingReasoningContentBlocks)
-					pendingToolCalls = append(copied, pendingToolCalls...)
-					pendingReasoningContentBlocks = nil
-				}
+				queuePendingReasoning()
 				pendingToolCalls = append(pendingToolCalls, toolSearchBlocks...)
 				if toolSearchBlocks[0].ID != nil {
 					if currentToolCallIDs == nil {
@@ -6765,12 +6738,7 @@ func convertBifrostMessagesToAnthropicMessages(ctx *schemas.BifrostContext, bifr
 						Role: AnthropicMessageRoleAssistant,
 					}
 				}
-				if len(pendingReasoningContentBlocks) > 0 {
-					copied := make([]AnthropicContentBlock, len(pendingReasoningContentBlocks))
-					copy(copied, pendingReasoningContentBlocks)
-					pendingToolCalls = append(copied, pendingToolCalls...)
-					pendingReasoningContentBlocks = nil
-				}
+				queuePendingReasoning()
 				pendingToolCalls = append(pendingToolCalls, codeExecBlocks...)
 				if codeExecBlocks[0].ID != nil {
 					if currentToolCallIDs == nil {
@@ -6789,12 +6757,7 @@ func convertBifrostMessagesToAnthropicMessages(ctx *schemas.BifrostContext, bifr
 						Role: AnthropicMessageRoleAssistant,
 					}
 				}
-				if len(pendingReasoningContentBlocks) > 0 {
-					copied := make([]AnthropicContentBlock, len(pendingReasoningContentBlocks))
-					copy(copied, pendingReasoningContentBlocks)
-					pendingToolCalls = append(copied, pendingToolCalls...)
-					pendingReasoningContentBlocks = nil
-				}
+				queuePendingReasoning()
 				pendingToolCalls = append(pendingToolCalls, webFetchBlocks...)
 				if webFetchBlocks[0].ID != nil {
 					if currentToolCallIDs == nil {
@@ -6868,6 +6831,18 @@ func convertBifrostMessagesToAnthropicMessages(ctx *schemas.BifrostContext, bifr
 
 	// Flush any remaining pending tool calls (with tracking)
 	flushPendingToolCallsWithTracking()
+
+	// A response can end in thinking (a max_tokens stop after the model thought), and that
+	// reasoning has no later item to join. It goes out last, after every committed block, so
+	// the response keeps what the model produced in order. A request leaves it out: a
+	// replayed turn may not end in thinking.
+	if !isRequestMessage && len(pendingReasoningContentBlocks) > 0 {
+		anthropicMessages = append(anthropicMessages, AnthropicMessage{
+			Role:    AnthropicMessageRoleAssistant,
+			Content: AnthropicContent{ContentBlocks: pendingReasoningContentBlocks},
+		})
+		pendingReasoningContentBlocks = nil
+	}
 
 	if midConvSystemSupported {
 		anthropicMessages = enforceMidConversationSystemPlacement(anthropicMessages, trimInlineJoin)
