@@ -679,7 +679,7 @@ func TestConvertResponsesToolsToGemini_FunctionWithoutSchema(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			tools, err := convertResponsesToolsToGemini([]schemas.ResponsesTool{tt.tool}, false, schemas.Gemini, "gemini-2.5-pro")
+			tools, err := convertResponsesToolsToGemini([]schemas.ResponsesTool{tt.tool}, false, schemas.Gemini, "gemini-2.5-pro", false)
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
@@ -798,7 +798,7 @@ func TestConvertResponsesToolsToGeminiCodeExecution(t *testing.T) {
 				Type:                         schemas.ResponsesToolTypeCodeInterpreter,
 				ResponsesToolCodeInterpreter: &schemas.ResponsesToolCodeInterpreter{},
 			},
-		}, false, schemas.Gemini, "gemini-2.5-flash")
+		}, false, schemas.Gemini, "gemini-2.5-flash", false)
 		if err != nil {
 			t.Fatalf("convertResponsesToolsToGemini error: %v", err)
 		}
@@ -820,7 +820,7 @@ func TestConvertResponsesToolsToGeminiCodeExecution(t *testing.T) {
 				Name:                  schemas.Ptr("get_weather"),
 				ResponsesToolFunction: &schemas.ResponsesToolFunction{},
 			},
-		}, false, schemas.Gemini, "gemini-2.5-flash")
+		}, false, schemas.Gemini, "gemini-2.5-flash", false)
 		if err != nil {
 			t.Fatalf("convertResponsesToolsToGemini error: %v", err)
 		}
@@ -2746,5 +2746,134 @@ func BenchmarkConvertGeminiContentsToResponsesMessages_FunctionCalls(b *testing.
 				_ = convertGeminiContentsToResponsesMessages(contents)
 			}
 		})
+	}
+}
+
+func TestMalformedOutputFailsResponsesStream(t *testing.T) {
+	t.Run("BeforeAnyOutputReturnsError", func(t *testing.T) {
+		var response GenerateContentResponse
+		require.NoError(t, json.Unmarshal([]byte(malformedResponseBody), &response))
+
+		state := AcquireGeminiResponsesStreamState()
+		t.Cleanup(func() { ReleaseGeminiResponsesStreamState(state) })
+
+		events, err := response.ToBifrostResponsesStream(0, state)
+		require.NotNil(t, err)
+		assert.Empty(t, events)
+		assert.Equal(t, 502, *err.StatusCode)
+	})
+
+	// The retry loop commits a stream on its first successful chunk. A first chunk
+	// carrying only metadata must not emit response.created / response.in_progress on
+	// its own, or the malformed chunk after it could not be retried.
+	t.Run("AfterLifecycleOnlyChunkReturnsError", func(t *testing.T) {
+		state := AcquireGeminiResponsesStreamState()
+		t.Cleanup(func() { ReleaseGeminiResponsesStreamState(state) })
+
+		var first GenerateContentResponse
+		require.NoError(t, json.Unmarshal([]byte(
+			`{"candidates":[{"content":{"role":"model"}}],"modelVersion":"gemini-3.1-pro-preview","responseId":"HzkEa9eBCNyRvfIPuK6LKA"}`,
+		), &first))
+		events, err := first.ToBifrostResponsesStream(0, state)
+		require.Nil(t, err)
+		assert.Empty(t, events, "lifecycle events alone must not commit the stream")
+
+		var last GenerateContentResponse
+		require.NoError(t, json.Unmarshal([]byte(malformedResponseBody), &last))
+		events, err = last.ToBifrostResponsesStream(0, state)
+		require.NotNil(t, err)
+		assert.Empty(t, events)
+		assert.Equal(t, 502, *err.StatusCode)
+	})
+
+	t.Run("LifecycleEventsLeadFirstOutputChunk", func(t *testing.T) {
+		state := AcquireGeminiResponsesStreamState()
+		t.Cleanup(func() { ReleaseGeminiResponsesStreamState(state) })
+
+		var first GenerateContentResponse
+		require.NoError(t, json.Unmarshal([]byte(
+			`{"candidates":[{"content":{"role":"model"}}],"modelVersion":"gemini-3.1-pro-preview"}`,
+		), &first))
+		events, err := first.ToBifrostResponsesStream(0, state)
+		require.Nil(t, err)
+		require.Empty(t, events)
+
+		var second GenerateContentResponse
+		require.NoError(t, json.Unmarshal([]byte(
+			`{"candidates":[{"content":{"role":"model","parts":[{"text":"Checking the weather"}]}}],"modelVersion":"gemini-3.1-pro-preview"}`,
+		), &second))
+		events, err = second.ToBifrostResponsesStream(0, state)
+		require.Nil(t, err)
+		require.GreaterOrEqual(t, len(events), 3)
+		assert.Equal(t, schemas.ResponsesStreamResponseTypeCreated, events[0].Type)
+		assert.Equal(t, 0, events[0].SequenceNumber)
+		assert.Equal(t, schemas.ResponsesStreamResponseTypeInProgress, events[1].Type)
+		assert.Equal(t, 1, events[1].SequenceNumber)
+	})
+
+	t.Run("AfterOutputClosesNormally", func(t *testing.T) {
+		state := AcquireGeminiResponsesStreamState()
+		t.Cleanup(func() { ReleaseGeminiResponsesStreamState(state) })
+
+		var first GenerateContentResponse
+		require.NoError(t, json.Unmarshal([]byte(
+			`{"candidates":[{"content":{"role":"model","parts":[{"text":"Checking the weather"}]}}],"modelVersion":"gemini-3.1-pro-preview"}`,
+		), &first))
+		events, err := first.ToBifrostResponsesStream(0, state)
+		require.Nil(t, err)
+		require.NotEmpty(t, events)
+
+		var last GenerateContentResponse
+		require.NoError(t, json.Unmarshal([]byte(malformedResponseBody), &last))
+		events, err = last.ToBifrostResponsesStream(len(events), state)
+		assert.Nil(t, err, "text already reached the client, so the stream must close rather than fail")
+		assert.NotEmpty(t, events)
+	})
+}
+
+func TestConvertResponsesMessagesToGeminiContents_RolelessItemsGetRole(t *testing.T) {
+	messages := []schemas.ResponsesMessage{
+		{
+			Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+			Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("spawn a subagent")},
+		},
+		{
+			Type: schemas.Ptr(schemas.ResponsesMessageTypeFunctionCall),
+			ResponsesToolMessage: &schemas.ResponsesToolMessage{
+				CallID:    schemas.Ptr("call_1"),
+				Name:      schemas.Ptr("spawn_agent"),
+				Arguments: schemas.Ptr(`{}`),
+			},
+		},
+		{
+			Type: schemas.Ptr(schemas.ResponsesMessageTypeFunctionCallOutput),
+			ResponsesToolMessage: &schemas.ResponsesToolMessage{
+				CallID: schemas.Ptr("call_1"),
+				Output: &schemas.ResponsesToolMessageOutputStruct{ResponsesToolCallOutputStr: schemas.Ptr("agent started")},
+			},
+		},
+		{
+			Type: schemas.Ptr(schemas.ResponsesMessageType("agent_message")),
+			Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{
+				{Type: schemas.ResponsesInputMessageContentBlockTypeText, Text: schemas.Ptr("found 3 TODOs")},
+			}},
+		},
+	}
+
+	contents, _, err := convertResponsesMessagesToGeminiContents(messages, "gemini-2.5-pro", schemas.Vertex)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	wantRoles := []string{"user", "model", "user", "user"}
+	if len(contents) != len(wantRoles) {
+		t.Fatalf("got %d contents, want %d", len(contents), len(wantRoles))
+	}
+	for i, c := range contents {
+		if c.Role != wantRoles[i] {
+			t.Errorf("contents[%d].Role = %q, want %q", i, c.Role, wantRoles[i])
+		}
+	}
+	if got := contents[3].Parts[0].Text; got != "found 3 TODOs" {
+		t.Errorf("agent_message text = %q, want %q", got, "found 3 TODOs")
 	}
 }

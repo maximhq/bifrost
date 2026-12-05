@@ -144,6 +144,7 @@ const (
 	FieldPromptCacheKey       = "prompt_cache_key"
 	FieldPromptCacheRetention = "prompt_cache_retention"
 	FieldPromptCacheOptions   = "prompt_cache_options"
+	FieldBackgroundOptions    = "background_options"
 	FieldVerbosity            = "verbosity"
 	FieldStore                = "store"
 	FieldWebSearchOptions     = "web_search_options"
@@ -316,6 +317,16 @@ func (c ModelCaps) SupportsCustomTools(fallback bool) bool {
 	return fallback
 }
 
+// SupportsRootSchemaComposition reports whether the model accepts a root-level
+// oneOf/anyOf/allOf in function parameters in every tool-choice mode. Models that do
+// not get it flattened.
+func (c ModelCaps) SupportsRootSchemaComposition(fallback bool) bool {
+	if c.record != nil && c.record.SupportsRootSchemaComposition != nil {
+		return *c.record.SupportsRootSchemaComposition
+	}
+	return fallback
+}
+
 // SupportsPromptCaching reports whether the model supports explicit prompt caching
 // at all. It is the base feature that SupportsPromptCachingScope and
 // SupportsExtendedCacheTTL refine, and it is what gates breakpoint injection: a
@@ -459,6 +470,16 @@ func (c ModelCaps) SupportsMultimodalToolOutput(fallback bool) bool {
 func (c ModelCaps) SupportsNativeStructuredOutput(fallback bool) bool {
 	if c.record != nil && c.record.SupportsNativeStructuredOutput != nil {
 		return *c.record.SupportsNativeStructuredOutput
+	}
+	return fallback
+}
+
+// SupportsVision reports whether the model accepts image inputs in user
+// content. Prefers the datasheet's supports_vision boolean, falling back to the
+// caller's default when no record is registered.
+func (c ModelCaps) SupportsVision(fallback bool) bool {
+	if c.record != nil && c.record.SupportsVision != nil {
+		return *c.record.SupportsVision
 	}
 	return fallback
 }
