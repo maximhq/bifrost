@@ -1769,9 +1769,8 @@ func (cm *ChatAssistantMessage) UnmarshalJSON(data []byte) error {
 		cm.Context = bytes.Clone(cm.Context)
 	}
 
-	// Normalize the three spellings a caller may replay assistant reasoning under onto
-	// Reasoning; see FirstNonEmptyReplayedReasoning for the precedence and for why tier 3
-	// is what makes the native surface round-trip reasoning at all.
+	// Fold every replayed spelling onto Reasoning, which is the field downstream
+	// provider logic gates on.
 	cm.Reasoning = FirstNonEmptyReplayedReasoning(aux.ReasoningContent, cm.Reasoning, cm.ReasoningDetails)
 
 	// DeepSeek-shaped upstreams (ModelScope) keep sending empty reasoning fields
@@ -1800,55 +1799,22 @@ func (cm *ChatAssistantMessage) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// FirstNonEmptyReplayedReasoning returns the first spelling of replayed assistant
-// reasoning that actually carries text, in the precedence both OpenAI-compatible ingress
-// surfaces agree on:
+// FirstNonEmptyReplayedReasoning returns the first replayed assistant reasoning
+// spelling that carries text: reasoning_content, then reasoning, then the first
+// reasoning.text detail with non-empty Text. Both OpenAI-compatible ingress surfaces call
+// it, so one client body means one thing whichever path it arrived on.
 //
-//  1. reasoning_content  (xAI/DeepSeek native — and the only spelling Bifrost itself
-//     emits outbound, so a faithful client replays this one)
-//  2. reasoning          (OpenAI/OpenRouter native field)
-//  3. the first reasoning.text detail carrying non-empty Text
+// An empty string is absent, never a value: upstreams keep sending reasoning_content:""
+// on content-phase frames, and a bare non-nil check would let that overwrite a real
+// reasoning text.
 //
-// Keeping the precedence identical to openai.ConvertOpenAIMessagesToBifrostMessages (the
-// normalizer for the /openai/* surface, where the Go field Reasoning is bound to
-// `reasoning_content` and ReasoningAlias to `reasoning`) is the point: if the two entry
-// surfaces disagreed on which spelling wins, the same client body would mean different
-// things depending on the path it arrived on.
-//
-// Tier 3 is what makes the NATIVE /v1/chat/completions surface round-trip reasoning at
-// all. That surface parses the body straight into ChatMessage, so the OpenAI-wire
-// normalizer never runs there; reasoning_details[].text is OpenRouter's documented
-// spelling and exactly what a client that captured Bifrost's own response sends back on
-// the next turn. Without the fold Reasoning stayed nil, and
-// ConvertBifrostMessagesToOpenAIMessages carries reasoning to an OpenAI-compatible
-// upstream only as reasoning_content — ReasoningDetails is inbound-only there by design
-// — so the replayed chain of thought was dropped before the model ever saw it, and
-// multi-turn tool loops ran with no prior thinking block at all.
-//
-// An empty string is absent, never a value. DeepSeek-shaped upstreams keep sending
-// reasoning_content:"" on content-phase frames once thinking has ended, so a bare
-// non-nil check would let that overwrite a real reasoning text and then re-emit it as a
-// fresh thinking block per chunk (#7294).
-//
-// Only a reasoning.text detail qualifies, and it qualifies on its Type rather than merely
-// on having a text field. A summary is a derived digest, and reasoning.encrypted and
-// reasoning.content_blocks carry opaque bytes instead of a readable chain of thought, so
-// plaintext stuffed into one of those must not be forwarded upstream as reasoning_content.
-// An entry with no type is not accepted either: Bifrost always stamps type when it
-// synthesizes a detail, so a client replaying our own response always sends a typed entry
-// and the strict rule costs nothing on the path that matters.
+// A detail qualifies on its Type, not merely on having a text field.
+// reasoning.encrypted, reasoning.summary and reasoning.content_blocks carry opaque bytes
+// or a derived digest, so plaintext in one must not be forwarded upstream as
+// reasoning_content; an untyped detail is not accepted either.
 //
 // The details slice is read, never consumed, pruned or reordered — Anthropic, Gemini and
-// Bedrock replay read ReasoningDetails directly (Text/Signature/Data) and must keep
-// seeing exactly what the client sent. Returns nil when no spelling carries text.
-//
-// Exported because openai.ConvertOpenAIMessagesToBifrostMessages — the ingress for the
-// /openai/* surface — has to apply this same rule set rather than a parallel implementation
-// of it. Both surfaces take the same client body, so any divergence means a replayed chain
-// of thought resolves differently depending on which path it arrived on; that is the bug
-// class this function exists to close. On that wire shape the Go field Reasoning is bound to
-// `reasoning_content` and ReasoningAlias to `reasoning`, so the arguments line up in the
-// order declared here.
+// Bedrock replay read ReasoningDetails directly. Returns nil when nothing carries text.
 func FirstNonEmptyReplayedReasoning(reasoningContent, reasoning *string, details []ChatReasoningDetails) *string {
 	for _, candidate := range []*string{reasoningContent, reasoning} {
 		if candidate != nil && *candidate != "" {
@@ -2135,10 +2101,8 @@ func (d *ChatStreamResponseChoiceDelta) UnmarshalJSON(data []byte) error {
 		d.Context = bytes.Clone(d.Context)
 	}
 
-	// Same normalization as ChatAssistantMessage.UnmarshalJSON above: a stream whose
-	// upstream replays reasoning as reasoning_details must still expose a plain
-	// Reasoning, because every downstream consumer that gates on reasoning reads that
-	// field.
+	// Same fold as ChatAssistantMessage.UnmarshalJSON above, so a stream frame carries
+	// Reasoning whichever spelling the upstream used.
 	d.Reasoning = FirstNonEmptyReplayedReasoning(aux.ReasoningContent, d.Reasoning, d.ReasoningDetails)
 
 	// Same normalization as ChatAssistantMessage.UnmarshalJSON above: an empty
