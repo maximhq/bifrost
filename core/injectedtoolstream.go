@@ -616,6 +616,7 @@ type injectedResponsesStream struct {
 	live        bool                                      // held text passed heldTextLimit: the rest of the turn streams unheld
 	sentCall    bool                                      // a client call reached the client mid-turn: this turn ends the loop
 	held        []*schemas.BifrostResponsesStreamResponse // events waiting for the turn to show whether it calls an injected tool
+	stops       []*schemas.BifrostResponsesStreamResponse // the turn's message_delta events, sent after its items when the turn ends the stream
 	replay      []schemas.ResponsesMessage                // completed items to send back as next turn's input
 	injected    []schemas.ChatAssistantMessageToolCall
 	hasInjected bool
@@ -652,6 +653,17 @@ func (s *injectedResponsesStream) onEvent(ev *schemas.BifrostResponsesStreamResp
 			failed.Response = &response
 		}
 		return []responsesEmit{{event: failed, terminal: true}}
+	case "message_delta":
+		// Anthropic-shaped upstreams carry the turn's stop reason and usage here, before
+		// response.completed. Every message_delta of the turn waits for the turn end, in order,
+		// so they follow every item the turn releases, and a turn that is re-asked sends none.
+		// One that ends the upstream stream has no turn end to wait for, so it goes out at
+		// once, after any held before it.
+		if !final {
+			s.stops = append(s.stops, ev)
+			return nil
+		}
+		return append(s.appendStops(nil), responsesEmit{event: s.renumber(ev, nil), terminal: true})
 	}
 
 	var emits []responsesEmit
@@ -814,7 +826,7 @@ func (s *injectedResponsesStream) onTurnEnd(ev *schemas.BifrostResponsesStreamRe
 	}
 	s.more = false
 
-	emits := s.releaseHeld()
+	emits := s.appendStops(s.releaseHeld())
 	terminal := s.renumber(ev, nil)
 	response := schemas.BifrostResponsesResponse{}
 	if ev.Response != nil {
@@ -845,6 +857,15 @@ func (s *injectedResponsesStream) renumber(ev *schemas.BifrostResponsesStreamRes
 	return &out
 }
 
+// appendStops appends the turn's held message_delta events to emits, in arrival order.
+func (s *injectedResponsesStream) appendStops(emits []responsesEmit) []responsesEmit {
+	for _, ev := range s.stops {
+		emits = append(emits, responsesEmit{event: s.renumber(ev, nil)})
+	}
+	s.stops = nil
+	return emits
+}
+
 // continues reports whether the turn that just ended left injected calls to execute.
 func (s *injectedResponsesStream) continues() bool {
 	return s.more
@@ -856,7 +877,7 @@ func (s *injectedResponsesStream) endTurn() ([]schemas.ResponsesMessage, []schem
 	replay, injected := s.replay, s.injected
 	s.depth++
 	s.routes, s.indexes, s.itemRoutes = nil, nil, nil
-	s.held, s.replay, s.injected = nil, nil, nil
+	s.held, s.replay, s.injected, s.stops = nil, nil, nil, nil
 	s.holding, s.live, s.sentCall, s.hasInjected, s.more = false, false, false, false, false
 	s.heldText = 0
 	return replay, injected

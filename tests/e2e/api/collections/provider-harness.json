@@ -274290,6 +274290,85 @@
               }
             }
           ]
+        },
+        {
+          "name": "deepseek/deepseek-v4-flash-anthropic messages route stream: client tool_use closes before message_delta through the gateway tool search - #10370",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"deepseek/deepseek-v4-flash-anthropic\",\n  \"max_tokens\": 256,\n  \"stream\": true,\n  \"tool_choice\": {\n    \"type\": \"tool\",\n    \"name\": \"lookup_city_code\"\n  },\n  \"tools\": [\n    {\n      \"name\": \"lookup_city_code\",\n      \"description\": \"Look up the IATA code for a city.\",\n      \"input_schema\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"city\": {\n            \"type\": \"string\"\n          }\n        },\n        \"required\": [\n          \"city\"\n        ]\n      }\n    },\n    {\n      \"name\": \"get_weather\",\n      \"description\": \"Get the current weather for a city.\",\n      \"defer_loading\": true,\n      \"input_schema\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"city\": {\n            \"type\": \"string\"\n          }\n        },\n        \"required\": [\n          \"city\"\n        ]\n      }\n    }\n  ],\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Look up the IATA code for Paris.\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('gateway tool search stop order: 200', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "var events = txt.split('\\n').filter(function (l) { return l.indexOf('data: ') === 0; }).map(function (l) {",
+                  "  try { return JSON.parse(l.slice(6)); } catch (e) { return null; }",
+                  "}).filter(function (e) { return e; });",
+                  "var types = events.map(function (e) { return e.type; });",
+                  "pm.test('gateway tool search stop order: one message, one message_delta, one message_stop, no error', function () {",
+                  "  pm.expect(txt, 'stream must not carry an error event: ' + txt.slice(0, 600)).to.not.include('event: error');",
+                  "  pm.expect(types.filter(function (t) { return t === 'message_start'; }).length, 'want one message_start: ' + types.join(',')).to.eql(1);",
+                  "  pm.expect(types.filter(function (t) { return t === 'message_delta'; }).length, 'want one message_delta: ' + types.join(',')).to.eql(1);",
+                  "  pm.expect(types.filter(function (t) { return t === 'message_stop'; }).length, 'want one message_stop: ' + types.join(',')).to.eql(1);",
+                  "});",
+                  "pm.test('gateway tool search stop order: the forced lookup_city_code tool_use reaches the caller', function () {",
+                  "  var uses = events.filter(function (e) { return e.type === 'content_block_start' && e.content_block && e.content_block.type === 'tool_use'; });",
+                  "  pm.expect(uses.map(function (e) { return e.content_block.name; }), 'want a lookup_city_code tool_use: ' + types.join(',')).to.include('lookup_city_code');",
+                  "  uses.forEach(function (e) {",
+                  "    pm.expect(e.content_block.name, 'bifrost_tool_search leaked into the stream').to.not.eql('bifrost_tool_search');",
+                  "  });",
+                  "});",
+                  "pm.test('gateway tool search stop order: every content block closes before message_delta', function () {",
+                  "  var deltaAt = types.indexOf('message_delta');",
+                  "  pm.expect(deltaAt, 'no message_delta: ' + types.join(',')).to.be.above(-1);",
+                  "  var open = {};",
+                  "  events.forEach(function (e, i) {",
+                  "    if (e.type === 'content_block_start' || e.type === 'content_block_delta' || e.type === 'content_block_stop') {",
+                  "      pm.expect(i, e.type + ' index ' + e.index + ' arrived after message_delta: ' + types.join(',')).to.be.below(deltaAt);",
+                  "    }",
+                  "    if (e.type === 'content_block_start') { open[e.index] = true; }",
+                  "    if (e.type === 'content_block_stop') { delete open[e.index]; }",
+                  "  });",
+                  "  pm.expect(Object.keys(open), 'blocks left open: ' + types.join(',')).to.eql([]);",
+                  "});",
+                  "pm.test('gateway tool search stop order: message_delta reports tool_use', function () {",
+                  "  var delta = events.filter(function (e) { return e.type === 'message_delta'; })[0] || {};",
+                  "  pm.expect(delta.delta && delta.delta.stop_reason, 'want stop_reason tool_use: ' + JSON.stringify(delta)).to.eql('tool_use');",
+                  "});"
+                ]
+              }
+            }
+          ]
         }
       ]
     },
