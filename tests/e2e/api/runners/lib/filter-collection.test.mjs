@@ -247,6 +247,41 @@ const uncensoredLabsFixture = {
         },
       ],
     },
+    {
+      name: "Interactions SDK fallback ordering",
+      item: [
+        {
+          name: "interactions openai responses with fallback listed before model",
+          request: {
+            method: "POST",
+            url: { raw: "{{baseUrl}}/openai/v1/responses" },
+            body: {
+              mode: "raw",
+              raw: JSON.stringify({
+                fallbacks: [{ provider: "uncensoredlabs", model: "uncensoredlabs/glm-5.3-abliterated" }],
+                model: "openai/gpt-4o-mini",
+                input: "hi",
+              }),
+            },
+          },
+        },
+        {
+          name: "interactions uncensoredlabs responses on openai sdk route",
+          request: {
+            method: "POST",
+            url: { raw: "{{baseUrl}}/openai/v1/responses" },
+            body: {
+              mode: "raw",
+              raw: JSON.stringify({
+                fallbacks: [{ provider: "openai", model: "openai/gpt-4o-mini" }],
+                model: "uncensoredlabs/glm-5.3-abliterated",
+                input: "hi",
+              }),
+            },
+          },
+        },
+      ],
+    },
   ],
 };
 
@@ -277,8 +312,11 @@ try {
 test("explicit uncensoredlabs/ model beats conflicting OpenRouter folder while openrouter/... stays in openrouter", () => {
   assert.deepEqual(
     ulPartitions.uncensoredlabs,
-    ["uncensoredlabs chat in conflicting OpenRouter folder"],
-    "only the explicit uncensoredlabs/ row belongs in the uncensoredlabs partition",
+    [
+      "uncensoredlabs chat in conflicting OpenRouter folder",
+      "interactions uncensoredlabs responses on openai sdk route",
+    ],
+    "only rows whose top-level model targets uncensoredlabs/ belong in the uncensoredlabs partition",
   );
   assert.deepEqual(
     ulPartitions.openrouter,
@@ -288,8 +326,11 @@ test("explicit uncensoredlabs/ model beats conflicting OpenRouter folder while o
   assert.deepEqual(ulPartitions.deepseek, [], "uncensoredlabs/deepseek-... and openrouter/deepseek/... must not leak into deepseek");
   assert.deepEqual(
     ulPartitions.openai,
-    ["openai primary with uncensoredlabs fallback"],
-    "an openai primary row with an uncensoredlabs fallback must remain in openai",
+    [
+      "openai primary with uncensoredlabs fallback",
+      "interactions openai responses with fallback listed before model",
+    ],
+    "openai primary rows with uncensoredlabs fallbacks (including fallback-first Interactions SDK routes) must remain in openai",
   );
 });
 
