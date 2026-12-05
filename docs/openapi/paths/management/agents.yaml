@@ -231,7 +231,8 @@ inspect-agent:
     summary: Inspect agent card
     description: Fetch and validate an upstream A2A v1 card without registering the agent. Returns interfaces,
       capabilities, skills, security requirements, and warnings. Discovery credentials are used only for
-      this fetch.
+      this fetch and are sent as submitted, so masked placeholders are never replaced with stored values.
+      To refetch the card of a saved agent, use POST /api/agents/{name}/inspect.
     tags:
     - Agent Gateway
     security:
@@ -267,6 +268,61 @@ inspect-agent:
         | --- | --- |
 
         | `AgentGateway:Create` | RBAC role or API key scope |
+
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+
+        '
+inspect-saved-agent:
+  post:
+    operationId: inspect_saved_agent_post
+    summary: Inspect saved agent card
+    description: Refetch and validate the upstream A2A v1 card of a saved agent without changing its registration.
+      Takes the same body as POST /api/agents/inspect. A masked credential placeholder in discovery_auth,
+      as returned by GET /api/agents/{name}, is replaced with the stored value before the fetch.
+    tags:
+    - Agent Gateway
+    security:
+    - ManagementBearerAuth: []
+    - BasicAuth: []
+    responses:
+      '200':
+        description: Success
+        content:
+          application/json:
+            schema:
+              $ref: ../../schemas/management/agents.yaml#/AgentInspectResponse
+      '400':
+        $ref: ../../openapi.yaml#/components/responses/BadRequest
+      '401':
+        $ref: ../../openapi.yaml#/components/responses/Unauthorized
+      '403':
+        $ref: ../../openapi.yaml#/components/responses/Forbidden
+      '404':
+        $ref: ../../openapi.yaml#/components/responses/NotFound
+      '500':
+        $ref: ../../openapi.yaml#/components/responses/InternalError
+    parameters:
+    - name: name
+      in: path
+      required: true
+      schema:
+        type: string
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: ../../schemas/management/agents.yaml#/AgentInspectRequest
+    x-mint:
+      content: '**Required Permissions**
+
+
+        | Permission | Granted via |
+
+        | --- | --- |
+
+        | `AgentGateway:Update` | RBAC role or API key scope |
 
 
         [How permissions work](/api/procuring-api-keys#required-permissions)
