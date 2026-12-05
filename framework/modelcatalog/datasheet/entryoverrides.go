@@ -318,6 +318,9 @@ func (s *Store) installEntryOverrides(overrides []EntryOverride) {
 	s.entryOverridesMu.Lock()
 	s.entryOverrides.store(overrides)
 	s.paramsPatches.store(patches)
+	providers := patchCapabilityProvidersOf(patches)
+	s.patchCapabilityProviders.store(providers)
+	s.patchCapabilities.Store(len(providers) > 0)
 	s.entryOverridesMu.Unlock()
 }
 

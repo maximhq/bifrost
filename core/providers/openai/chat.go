@@ -318,8 +318,17 @@ func ToOpenAIChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bifros
 	default:
 		// Check if provider is a custom provider
 		if isCustomProvider, ok := ctx.Value(schemas.BifrostContextKeyIsCustomProvider).(bool); ok && isCustomProvider {
-			// This branch returns before the generic filter, so renames must run here too.
-			openaiReq.normalizeReasoningEffort(caps)
+			// This branch returns before the generic filter, so renames must run here
+			// too. Only when a row (the provider's own or its base family's) answers
+			// for the model: with no row at all there is nothing to normalize
+			// against, and the name-based fallback ladder would clamp a value the
+			// upstream takes verbatim (minimal -> low, max -> xhigh).
+			if caps.Record() != nil {
+				droppedDisabled := openaiReq.normalizeReasoningEffort(caps)
+				openaiReq.applyBaseFamilyReasoningCompatibility(ctx, bifrostReq.Provider, capModel, droppedDisabled)
+			} else {
+				openaiReq.estimateReasoningEffortFromBudget(caps)
+			}
 			// A custom provider reports its own name, so a DeepSeek-based one lands here
 			// and still needs the json_schema downgrade DeepSeek's endpoint requires.
 			if schemas.ResolveBaseProvider(ctx, bifrostReq.Provider) == schemas.DeepSeek {
@@ -327,7 +336,16 @@ func ToOpenAIChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bifros
 			}
 			return openaiReq
 		}
-		openaiReq.filterOpenAISpecificParameters(caps)
+		// A custom provider hosted on a standard base family is not marked custom
+		// by bifrost, so the branch above skips it. With no row anywhere, keep the
+		// caller's effort verbatim instead of clamping it onto the name ladder.
+		if rowlessCustomProvider(ctx, bifrostReq.Provider, caps) {
+			openaiReq.estimateReasoningEffortFromBudget(caps)
+			openaiReq.stripOpenAIOnlyFields(caps)
+			return openaiReq
+		}
+		droppedDisabled := openaiReq.filterOpenAISpecificParameters(caps)
+		openaiReq.applyBaseFamilyReasoningCompatibility(ctx, bifrostReq.Provider, capModel, droppedDisabled)
 		return openaiReq
 	}
 }
@@ -361,7 +379,13 @@ func (req *OpenAIChatRequest) filterOpenAISpecificParameters(caps schemas.ModelC
 	// Handle reasoning parameter: OpenAI uses effort-based reasoning
 	// Priority: effort (native) > max_tokens (estimated)
 	droppedDisabled = req.normalizeReasoningEffort(caps)
+	req.stripOpenAIOnlyFields(caps)
+	return droppedDisabled
+}
 
+// stripOpenAIOnlyFields drops the OpenAI-native passthrough params without
+// touching reasoning effort.
+func (req *OpenAIChatRequest) stripOpenAIOnlyFields(caps schemas.ModelCaps) {
 	// OpenAI-native passthrough params. Compat providers reject them, so the
 	// fallback strips; a datasheet row can opt an individual model back in.
 	if caps.FieldUnsupported(schemas.FieldPrediction, true) {
@@ -382,7 +406,32 @@ func (req *OpenAIChatRequest) filterOpenAISpecificParameters(caps schemas.ModelC
 	if caps.FieldUnsupported(schemas.FieldWebSearchOptions, true) {
 		req.ChatParameters.WebSearchOptions = nil
 	}
-	return droppedDisabled
+}
+
+// estimateReasoningEffortFromBudget fills Reasoning.Effort from a token budget
+// without normalizing it against a row's ladder. Rowless custom providers have
+// no row, but the chat encoder only carries effort, so a budget-only request
+// would otherwise lose its reasoning control.
+func (req *OpenAIChatRequest) estimateReasoningEffortFromBudget(caps schemas.ModelCaps) {
+	if req.ChatParameters.Reasoning == nil || req.ChatParameters.Reasoning.Effort != nil ||
+		req.ChatParameters.Reasoning.MaxTokens == nil {
+		return
+	}
+	maxCompletionTokens := caps.MaxOutputTokens(0)
+	if req.ChatParameters.MaxCompletionTokens != nil {
+		maxCompletionTokens = *req.ChatParameters.MaxCompletionTokens
+	} else if maxCompletionTokens == 0 {
+		maxCompletionTokens = utils.GetMaxOutputTokensOrDefault(req.Provider, req.Model, DefaultCompletionMaxTokens)
+	}
+	reasoningCopy := *req.ChatParameters.Reasoning
+	effort := utils.GetReasoningEffortFromBudgetTokens(*req.ChatParameters.Reasoning.MaxTokens, MinReasoningMaxTokens, maxCompletionTokens)
+	// An inferred "none" still obeys an always-reasoning model; only the caller's own effort stays verbatim.
+	if canDisable := caps.CanDisableReasoning(defaultCanDisableReasoning(caps.Model())); effort == schemas.ReasoningEffortNone && !canDisable {
+		effort = caps.LowestActiveReasoningEffort(defaultEffortControlFor(req.Provider, caps.Provider(), caps.Model()), canDisable)
+	}
+	reasoningCopy.Effort = schemas.Ptr(effort)
+	reasoningCopy.MaxTokens = nil
+	req.ChatParameters.Reasoning = &reasoningCopy
 }
 
 // normalizeReasoningEffort renames an effort onto the row's ladder and estimates
@@ -392,36 +441,66 @@ func (req *OpenAIChatRequest) filterOpenAISpecificParameters(caps schemas.ModelC
 // than stored on the request: OpenAIChatRequest sits at the top of a size class,
 // and one more field would add 64 B to every chat request.
 func (req *OpenAIChatRequest) normalizeReasoningEffort(caps schemas.ModelCaps) (droppedDisabled bool) {
+	// A row that rejects reasoning_effort keeps the field out of the caller's
+	// passthrough params even when the typed reasoning object is absent.
+	rejectsEffort := reasoningEffortUnsupported(caps)
+	if rejectsEffort {
+		req.ExtraParams = withoutReasoningEffort(req.ExtraParams)
+	}
 	if req.ChatParameters.Reasoning != nil {
 		reasoningCopy := *req.ChatParameters.Reasoning
 		req.ChatParameters.Reasoning = &reasoningCopy
+		// Whether this request asks for reasoning to be off, read before
+		// normalization renames the effort. The always-reasoning correction below
+		// answers that request, and only it: after normalization a disabled spelling
+		// and an active level the row also renames none onto are indistinguishable.
+		// A token budget the gateway scales to the disabled effort asks for it too.
+		disableRequested := false
 		// A row that rejects reasoning_effort still gets a budget-and-effort
 		// request normalized, but never gains an estimate from a token budget.
-		rejectsEffort := reasoningEffortUnsupported(caps)
 		if req.ChatParameters.Reasoning.Effort != nil {
 			// Native field is provided, use it (and clear max_tokens)
 			effort := *req.ChatParameters.Reasoning.Effort
+			disableRequested = effort == schemas.ReasoningEffortNone
 			req.ChatParameters.Reasoning.Effort = schemas.Ptr(normalizeReasoningEffort(req.Provider, caps, effort))
 			// Clear max_tokens since OpenAI doesn't use it
 			req.ChatParameters.Reasoning.MaxTokens = nil
-		} else if req.ChatParameters.Reasoning.MaxTokens != nil && !rejectsEffort {
+		} else if req.ChatParameters.Reasoning.MaxTokens != nil {
 			// Estimate effort from max_tokens
 			maxTokens := *req.ChatParameters.Reasoning.MaxTokens
 			// The resolved row already answers for this request, including a row
 			// inherited from the base provider; re-resolving here would miss it.
-			maxCompletionTokens := caps.MaxOutputTokens(utils.GetMaxOutputTokensOrDefault(req.Provider, req.Model, DefaultCompletionMaxTokens))
+			// The catalog fallback is lazy: a resolved or caller limit skips it.
+			maxCompletionTokens := caps.MaxOutputTokens(0)
 			if req.ChatParameters.MaxCompletionTokens != nil {
 				maxCompletionTokens = *req.ChatParameters.MaxCompletionTokens
+			} else if maxCompletionTokens == 0 {
+				maxCompletionTokens = utils.GetMaxOutputTokensOrDefault(req.Provider, req.Model, DefaultCompletionMaxTokens)
 			}
 			effort := utils.GetReasoningEffortFromBudgetTokens(maxTokens, MinReasoningMaxTokens, maxCompletionTokens)
-			req.ChatParameters.Reasoning.Effort = schemas.Ptr(normalizeReasoningEffort(req.Provider, caps, effort))
+			disableRequested = effort == schemas.ReasoningEffortNone
+			// A row that rejects reasoning_effort never gains an estimate from a token
+			// budget. A zero budget is still reported, because it asks for no reasoning
+			// and the compatibility switch below is the only channel left for that; a
+			// non-zero one is left exactly as the caller sent it, field and all.
+			if rejectsEffort {
+				if !disableRequested {
+					return droppedDisabled
+				}
+			} else {
+				req.ChatParameters.Reasoning.Effort = schemas.Ptr(normalizeReasoningEffort(req.Provider, caps, effort))
+			}
 			// Clear max_tokens since OpenAI doesn't use it
 			req.ChatParameters.Reasoning.MaxTokens = nil
 		}
-		// A model that always reasons rejects "none"; "minimal" normalizes to its lowest level.
-		if e := req.ChatParameters.Reasoning.Effort; e != nil && *e == schemas.ReasoningEffortNone &&
-			!caps.CanDisableReasoning(defaultCanDisableReasoning(caps.Model())) {
-			req.ChatParameters.Reasoning.Effort = schemas.Ptr(caps.NormalizeReasoningEffort(schemas.ReasoningEffortMinimal, defaultEffortControl(req.Provider, caps.Model())))
+		// A model that always reasons cannot turn it off, so a request asking to
+		// disable it gets the lowest active level instead. Only a request that asked
+		// counts: an explicit active level the row also renames none onto (none ->
+		// medium with medium published) is reasoning the caller asked for.
+		canDisable := caps.CanDisableReasoning(defaultCanDisableReasoning(caps.Model()))
+		if disableRequested && !canDisable &&
+			req.ChatParameters.Reasoning.Effort != nil && caps.IsDisabledEffortLabel(*req.ChatParameters.Reasoning.Effort) {
+			req.ChatParameters.Reasoning.Effort = schemas.Ptr(caps.LowestActiveReasoningEffort(defaultEffortControlFor(req.Provider, caps.Provider(), caps.Model()), canDisable))
 		}
 		// A row that rejects reasoning_effort must not carry one. Report the
 		// disabled state first: the MiniMax/BytePlus pass still translates it
@@ -436,6 +515,14 @@ func (req *OpenAIChatRequest) normalizeReasoningEffort(caps schemas.ModelCaps) (
 					}
 				}
 				req.ChatParameters.Reasoning.Effort = nil
+			} else if disableRequested && canDisable {
+				// The budget already asked for no reasoning, but a row that rejects
+				// reasoning_effort gets no estimate to report that through. The
+				// compatibility switch is the only channel left; without it the
+				// request would carry neither an effort nor a disabled state and the
+				// model would keep reasoning. A row that cannot disable reasoning is
+				// not asked to: telling the upstream it is off would contradict it.
+				droppedDisabled = true
 			}
 		}
 	}
@@ -494,7 +581,8 @@ func (req *OpenAIChatRequest) applyMistralCompatibility(caps schemas.ModelCaps) 
 	}
 
 	if req.Reasoning != nil && req.Reasoning.Effort != nil {
-		req.Reasoning.Effort = schemas.Ptr(caps.NormalizeReasoningEffort(*req.Reasoning.Effort, mistralLegacyEffortControl))
+		// Clamp only: filterOpenAISpecificParameters already applied the rename table.
+		req.Reasoning.Effort = schemas.Ptr(caps.ClampReasoningEffort(*req.Reasoning.Effort, mistralLegacyEffortControl))
 	}
 
 	// Mistral rejects unknown assistant fields with 422 extra_forbidden, reasoning_content included
@@ -525,28 +613,73 @@ func (req *OpenAIChatRequest) applyMiniMaxCompatibility(model string, droppedDis
 	}
 }
 
+// applyBaseFamilyReasoningCompatibility runs the BytePlus/MiniMax effort
+// translation for a custom provider, whose own key never matches the switch.
+func (req *OpenAIChatRequest) applyBaseFamilyReasoningCompatibility(ctx *schemas.BifrostContext, provider schemas.ModelProvider, model string, droppedDisabled bool) {
+	switch schemas.ResolveBaseProvider(ctx, provider) {
+	case schemas.BytePlus:
+		req.applyBytePlusCompatibility(droppedDisabled)
+	case schemas.MiniMax:
+		req.applyMiniMaxCompatibility(model, droppedDisabled)
+	}
+}
+
+// thinkingType reads the caller-supplied thinking switch from either map shape
+// ExtraParams accepts.
+func thinkingType(v interface{}) string {
+	switch t := v.(type) {
+	case map[string]string:
+		return t["type"]
+	case map[string]interface{}:
+		if s, ok := t["type"].(string); ok {
+			return s
+		}
+	}
+	if v == nil {
+		return ""
+	}
+	// Any other value, including a raw/encoded type, reaches the wire through its own marshal.
+	encoded, err := utils.MarshalSorted(v)
+	if err != nil {
+		return ""
+	}
+	return utils.GetJSONField(encoded, "type").String()
+}
+
 // applyBytePlusCompatibility maps reasoning effort onto Ark's thinking switch. Ark rejects effort
 // "none" and returns 400 when reasoning_effort is sent alongside thinking:disabled, so "none"
 // becomes thinking:disabled, any effort is dropped once thinking is disabled, and "none" is dropped
-// without touching a thinking type the caller already set. The params map
-// is copied only when thinking is added, so requests without reasoning pay nothing.
+// without touching a thinking type the caller already set. The effort is dropped from the typed
+// field and from passthrough once the thinking switch is disabled; a caller switch left
+// enabled keeps the passthrough effort. The params map is copied only when thinking is
+// added, so requests without reasoning pay nothing.
 func (req *OpenAIChatRequest) applyBytePlusCompatibility(droppedDisabled bool) {
 	// isReasoningDisabled also covers a "none" that a row rejecting
 	// reasoning_effort already dropped from the effort field.
 	disabled := req.isReasoningDisabled(droppedDisabled)
-	if req.Reasoning == nil || (req.Reasoning.Effort == nil && !disabled) {
-		return
-	}
-	if thinking, ok := req.ExtraParams["thinking"].(map[string]interface{}); ok {
-		if thinking["type"] == "disabled" || disabled {
+	// A caller can send the disabled switch with no typed reasoning object at all,
+	// carrying its effort only in the passthrough params. Ark still rejects that
+	// pair, so the switch alone must drop the effort it is paired with.
+	if thinking, ok := req.ExtraParams["thinking"]; ok {
+		if thinkingType(thinking) == "disabled" {
+			req.Reasoning = nil
+			req.ExtraParams = withoutReasoningEffort(req.ExtraParams)
+			return
+		}
+		// An enabled switch reaches the wire, so it keeps the passthrough effort.
+		if disabled {
 			req.Reasoning = nil
 		}
+		return
+	}
+	if req.Reasoning == nil || (req.Reasoning.Effort == nil && !disabled) {
 		return
 	}
 	if !disabled {
 		return
 	}
 	req.Reasoning = nil
+	req.ExtraParams = withoutReasoningEffort(req.ExtraParams)
 	extraParams := make(map[string]interface{}, len(req.ExtraParams)+1)
 	maps.Copy(extraParams, req.ExtraParams)
 	extraParams["thinking"] = map[string]interface{}{"type": "disabled"}
