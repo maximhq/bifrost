@@ -157,6 +157,92 @@ func TestVirtualKeyMetricRemovalDuringObservation(t *testing.T) {
 	}
 }
 
+// TestVirtualKeyMetricSeriesTrackActiveKeys churns virtual keys through the request hook and checks
+// that the registry's series count depends on the keys alive now, not on how many keys were ever
+// used: every round leaves the same number of series behind, whatever the round number.
+func TestVirtualKeyMetricSeriesTrackActiveKeys(t *testing.T) {
+	const rounds = 200
+	ctx := context.Background()
+	store, err := livestore.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(store.Close)
+	records := make([]livestore.Record, 0, rounds)
+	for i := range rounds {
+		n := strconv.Itoa(i)
+		records = append(records, livestore.Rec(store.Collections.VirtualKeys, &registry.VirtualKey{ID: "vk-" + n, Name: "key-" + n}))
+	}
+	if err := store.LoadRecords(ctx, records); err != nil {
+		t.Fatal(err)
+	}
+	p, err := Init(&Config{VirtualKeys: store.Collections.VirtualKeys}, nil, bifrost.NewDefaultLogger(schemas.LogLevelError))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = p.Cleanup() })
+
+	seriesAndKeys := func() (series int, keys map[string]struct{}) {
+		families, err := p.registry.Gather()
+		if err != nil {
+			t.Fatal(err)
+		}
+		keys = map[string]struct{}{}
+		for _, family := range families {
+			series += len(family.GetMetric())
+			for _, metric := range family.GetMetric() {
+				for _, label := range metric.GetLabel() {
+					if label.GetName() == "virtual_key_id" && label.GetValue() != "" {
+						keys[label.GetValue()] = struct{}{}
+					}
+				}
+			}
+		}
+		return series, keys
+	}
+
+	liveSeries, idleSeries := -1, -1
+	for i := range rounds {
+		n := strconv.Itoa(i)
+		requestCtx := newHookContext(schemas.ChatCompletionRequest)
+		requestCtx.SetValue(schemas.BifrostContextKeyGovernanceVirtualKeyID, "vk-"+n)
+		requestCtx.SetValue(schemas.BifrostContextKeyGovernanceVirtualKeyName, "key-"+n)
+		response := &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{
+			Usage: &schemas.BifrostLLMUsage{PromptTokens: 5, CompletionTokens: 7, TotalTokens: 12},
+		}}
+		response.PopulateExtraFields(schemas.ChatCompletionRequest, schemas.OpenAI, "mock", "mock")
+		if _, _, err := p.PostLLMHook(requestCtx, response, nil); err != nil {
+			t.Fatal(err)
+		}
+		// The output token counter is the last series the hook's metrics goroutine writes for a
+		// chat response without cache usage, so once it reads 7 the round's series are all in.
+		waitForCounter(t, p.registry, "bifrost_output_tokens_total", 7)
+
+		series, keys := seriesAndKeys()
+		if len(keys) != 1 {
+			t.Fatalf("round %d: %d virtual keys carry series while one is alive", i, len(keys))
+		}
+		if liveSeries == -1 {
+			liveSeries = series
+		} else if series != liveSeries {
+			t.Fatalf("round %d: %d series with one key alive, round 0 had %d", i, series, liveSeries)
+		}
+
+		if err := store.Refresh(ctx, []livestore.Ref{{Kind: livestore.KindVirtualKey, ID: "vk-" + n, Remove: true}}); err != nil {
+			t.Fatal(err)
+		}
+		series, keys = seriesAndKeys()
+		if len(keys) != 0 {
+			t.Fatalf("round %d: deleted keys still carry series: %v", i, keys)
+		}
+		if idleSeries == -1 {
+			idleSeries = series
+		} else if series != idleSeries {
+			t.Fatalf("round %d: %d series with no key alive, round 0 had %d", i, series, idleSeries)
+		}
+	}
+}
+
 func BenchmarkVirtualKeyMetricGuard(b *testing.B) {
 	store, err := livestore.New()
 	if err != nil {
