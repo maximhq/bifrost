@@ -384669,6 +384669,192 @@
           "response": []
         }
       ]
+    },
+    {
+      "name": "429. Anthropic Messages thinking budget maps to effort against the request max_tokens (budget effort ceiling) (#9536)",
+      "description": "An /anthropic/v1/messages request with thinking {type: enabled, budget_tokens} and no output_config.effort has its budget converted to a reasoning effort on ingress. That effort is what an adaptive-only model (Claude Sonnet 5, Opus 4.7+, Haiku 5, Fable) receives as output_config.effort, because those models reject budget_tokens and Bifrost rewrites the request to adaptive thinking. The ingress measured the budget against the model's output ceiling (128000 on Sonnet 5) instead of the request's max_tokens, so every budget up to 32768 became effort low; the /bedrock/model/{id}/invoke ingress already measured it against the request's max_tokens. Each case sends max_tokens 16000 and reads the provider body back through x-bf-send-back-raw-request (the Bedrock body may be InvokeModel or Converse; both are accepted). Red before the fix: budget 12000 and budget 6000 reach the provider as effort low. Green after: (12000-1024)/(16000-1024) = 0.73 is high and (6000-1024)/(16000-1024) = 0.33 is medium. Go pins: TestAnthropicIngress_BudgetTokensEffortUsesRequestMaxTokens.",
+      "item": [
+        {
+          "name": "Bedrock /anthropic/v1/messages - enabled budget_tokens 12000 under max_tokens 16000 reaches Bedrock as effort high (bedrock/global.anthropic.claude-sonnet-5) - budget effort ceiling - #9536",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('request succeeded', function () {",
+                  "  pm.expect(pm.response.code, 'unexpected status: ' + pm.response.text()).to.eql(200);",
+                  "});",
+                  "var body = pm.response.json();",
+                  "var raw = (body.extra_fields || {}).raw_request;",
+                  "if (typeof raw === 'string') { raw = JSON.parse(raw); }",
+                  "pm.test('Bedrock body carries adaptive thinking with effort high', function () {",
+                  "  pm.expect(raw, 'raw request capture missing: ' + pm.response.text()).to.be.an('object');",
+                  "  var f = raw.additionalModelRequestFields || raw;",
+                  "  pm.expect(f.thinking, 'thinking dropped: ' + JSON.stringify(raw)).to.be.an('object');",
+                  "  pm.expect(f.thinking.type, 'adaptive-only model takes adaptive thinking: ' + JSON.stringify(raw)).to.eql('adaptive');",
+                  "  pm.expect(f.output_config, 'output_config missing: ' + JSON.stringify(raw)).to.be.an('object');",
+                  "  pm.expect(f.output_config.effort, 'budget_tokens / max_tokens maps to this effort: ' + JSON.stringify(raw)).to.eql('high');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.anthropic.claude-sonnet-5\",\n  \"max_tokens\": 16000,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: ok\"\n    }\n  ],\n  \"thinking\": {\n    \"type\": \"enabled\",\n    \"budget_tokens\": 12000\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Bedrock /anthropic/v1/messages - enabled budget_tokens 6000 under max_tokens 16000 reaches Bedrock as effort medium (bedrock/global.anthropic.claude-sonnet-5) - budget effort ceiling - #9536",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('request succeeded', function () {",
+                  "  pm.expect(pm.response.code, 'unexpected status: ' + pm.response.text()).to.eql(200);",
+                  "});",
+                  "var body = pm.response.json();",
+                  "var raw = (body.extra_fields || {}).raw_request;",
+                  "if (typeof raw === 'string') { raw = JSON.parse(raw); }",
+                  "pm.test('Bedrock body carries adaptive thinking with effort medium', function () {",
+                  "  pm.expect(raw, 'raw request capture missing: ' + pm.response.text()).to.be.an('object');",
+                  "  var f = raw.additionalModelRequestFields || raw;",
+                  "  pm.expect(f.thinking, 'thinking dropped: ' + JSON.stringify(raw)).to.be.an('object');",
+                  "  pm.expect(f.thinking.type, 'adaptive-only model takes adaptive thinking: ' + JSON.stringify(raw)).to.eql('adaptive');",
+                  "  pm.expect(f.output_config, 'output_config missing: ' + JSON.stringify(raw)).to.be.an('object');",
+                  "  pm.expect(f.output_config.effort, 'budget_tokens / max_tokens maps to this effort: ' + JSON.stringify(raw)).to.eql('medium');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.anthropic.claude-sonnet-5\",\n  \"max_tokens\": 16000,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: ok\"\n    }\n  ],\n  \"thinking\": {\n    \"type\": \"enabled\",\n    \"budget_tokens\": 6000\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Anthropic /anthropic/v1/messages - enabled budget_tokens 12000 under max_tokens 16000 reaches Anthropic as effort high (anthropic/claude-sonnet-5) - budget effort ceiling - #9536",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('request succeeded', function () {",
+                  "  pm.expect(pm.response.code, 'unexpected status: ' + pm.response.text()).to.eql(200);",
+                  "});",
+                  "var body = pm.response.json();",
+                  "var raw = (body.extra_fields || {}).raw_request;",
+                  "if (typeof raw === 'string') { raw = JSON.parse(raw); }",
+                  "pm.test('Anthropic body carries adaptive thinking with effort high', function () {",
+                  "  pm.expect(raw, 'raw request capture missing: ' + pm.response.text()).to.be.an('object');",
+                  "  var f = raw.additionalModelRequestFields || raw;",
+                  "  pm.expect(f.thinking, 'thinking dropped: ' + JSON.stringify(raw)).to.be.an('object');",
+                  "  pm.expect(f.thinking.type, 'adaptive-only model takes adaptive thinking: ' + JSON.stringify(raw)).to.eql('adaptive');",
+                  "  pm.expect(f.output_config, 'output_config missing: ' + JSON.stringify(raw)).to.be.an('object');",
+                  "  pm.expect(f.output_config.effort, 'budget_tokens / max_tokens maps to this effort: ' + JSON.stringify(raw)).to.eql('high');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"anthropic/claude-sonnet-5\",\n  \"max_tokens\": 16000,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: ok\"\n    }\n  ],\n  \"thinking\": {\n    \"type\": \"enabled\",\n    \"budget_tokens\": 12000\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          },
+          "response": []
+        }
+      ]
     }
   ]
 }

@@ -1184,6 +1184,93 @@ func derefStatus(s *string) string {
 	return *s
 }
 
+// TestAnthropicIngress_BudgetTokensEffortUsesRequestMaxTokens: a thinking budget sent
+// without output_config.effort maps to an effort measured against the request's own
+// max_tokens, not the model's output ceiling, and the model ceiling is used only when
+// the request carries no max_tokens. On adaptive-only models every Anthropic-shaped
+// host forwards that effort as output_config.effort, so it is checked on the wire too.
+func TestAnthropicIngress_BudgetTokensEffortUsesRequestMaxTokens(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name      string
+		model     string
+		maxTokens int
+		budget    int
+		want      string
+	}{
+		{"bedrock_adaptive_only_high", "bedrock/us.anthropic.claude-sonnet-5", 16000, 12000, "high"},
+		{"bedrock_adaptive_only_medium", "bedrock/us.anthropic.claude-sonnet-5", 16000, 6000, "medium"},
+		{"bedrock_adaptive_only_low", "bedrock/us.anthropic.claude-sonnet-5", 16000, 1024, "low"},
+		{"anthropic_adaptive_only_high", "anthropic/claude-sonnet-5", 16000, 12000, "high"},
+		{"vertex_adaptive_only_high", "vertex/claude-sonnet-5", 16000, 12000, "high"},
+		{"azure_adaptive_only_high", "azure/claude-sonnet-5", 16000, 12000, "high"},
+		{"anthropic_budget_model_high", "anthropic/claude-sonnet-4-5", 16000, 12000, "high"},
+		{"no_max_tokens_uses_model_ceiling", "bedrock/us.anthropic.claude-sonnet-5", 0, 40000, "medium"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := effortTestCtx(t)
+			req := &AnthropicMessageRequest{
+				Model:     tc.model,
+				MaxTokens: tc.maxTokens,
+				Thinking:  &AnthropicThinking{Type: "enabled", BudgetTokens: schemas.Ptr(tc.budget)},
+				Messages:  []AnthropicMessage{{Role: AnthropicMessageRoleUser, Content: AnthropicContent{ContentStr: schemas.Ptr("hi")}}},
+			}
+			bifrostReq := req.ToBifrostResponsesRequest(ctx)
+			reasoning := bifrostReq.Params.Reasoning
+			if reasoning == nil || reasoning.Effort == nil {
+				t.Fatalf("neutral reasoning has no effort: %+v", reasoning)
+			}
+			if *reasoning.Effort != tc.want {
+				t.Errorf("neutral reasoning.effort = %q, want %q (max_tokens=%d budget_tokens=%d)", *reasoning.Effort, tc.want, tc.maxTokens, tc.budget)
+			}
+			if reasoning.MaxTokens == nil || *reasoning.MaxTokens != tc.budget {
+				t.Errorf("neutral reasoning.max_tokens = %v, want %d", reasoning.MaxTokens, tc.budget)
+			}
+			if !DefaultAdaptiveOnlyThinking(bifrostReq.Model) || tc.maxTokens == 0 {
+				return
+			}
+
+			body, bErr := BuildAnthropicResponsesRequestBody(ctx, bifrostReq, AnthropicRequestBuildConfig{Provider: bifrostReq.Provider, Model: bifrostReq.Model})
+			if bErr != nil {
+				t.Fatalf("build %s body: %v", bifrostReq.Provider, bErr.Error)
+			}
+			var wire struct {
+				Thinking     *struct{ Type string }   `json:"thinking"`
+				OutputConfig *struct{ Effort string } `json:"output_config"`
+			}
+			if err := json.Unmarshal(body, &wire); err != nil {
+				t.Fatalf("decode body: %v: %s", err, body)
+			}
+			if wire.Thinking == nil || wire.Thinking.Type != "adaptive" {
+				t.Errorf("thinking = %+v, want adaptive: %s", wire.Thinking, body)
+			}
+			if wire.OutputConfig == nil || wire.OutputConfig.Effort != tc.want {
+				t.Errorf("output_config.effort = %+v, want %q: %s", wire.OutputConfig, tc.want, body)
+			}
+		})
+	}
+}
+
+// BenchmarkAnthropicIngress_BudgetTokensToEffort measures the Messages ingress
+// conversion of a request whose thinking budget is mapped to an effort.
+func BenchmarkAnthropicIngress_BudgetTokensToEffort(b *testing.B) {
+	ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+	req := &AnthropicMessageRequest{
+		Model:     "bedrock/us.anthropic.claude-sonnet-5",
+		MaxTokens: 16000,
+		Thinking:  &AnthropicThinking{Type: "enabled", BudgetTokens: schemas.Ptr(12000)},
+		Messages:  []AnthropicMessage{{Role: AnthropicMessageRoleUser, Content: AnthropicContent{ContentStr: schemas.Ptr("hi")}}},
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		_ = req.ToBifrostResponsesRequest(ctx)
+	}
+}
+
 // perMessageEffortPiBody is the exact body Pi 0.87.1 sends when supportsMidConvoEffort is
 // on: a top-level output_config.effort for the conversation plus an effort-only
 // role:"system" message (empty content, output_config.effort) that overrides it for the

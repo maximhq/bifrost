@@ -2559,7 +2559,6 @@ const (
 	wAbsent    = `thinking=- effort=- temperature=- top_p=- top_k=-`
 	wEnabled   = `thinking={"type":"enabled","budget_tokens":4096} effort=- temperature=- top_p=- top_k=-`
 	wAdaptBare = `thinking={"type":"adaptive"} effort=- temperature=- top_p=- top_k=-`
-	wAdaptLow  = `thinking={"type":"adaptive","display":"summarized"} effort="low" temperature=- top_p=- top_k=-`
 	wAdaptHigh = `thinking={"type":"adaptive","display":"summarized"} effort="high" temperature=- top_p=- top_k=-`
 	wSampleAll = `thinking=- effort=- temperature=0.7 top_p=0.9 top_k=40`
 	wSampleTyp = `thinking=- effort=- temperature=0.7 top_p=- top_k=40`
@@ -2573,7 +2572,7 @@ func TestOtherModelsAreByteUnchanged(t *testing.T) {
 		{
 			model:         "claude-sonnet-5",
 			betweenTools:  [2]string{wDisabled, wDisabled},
-			enabledBudget: [2]string{wAdaptLow, wAdaptBare},
+			enabledBudget: [2]string{wAdaptHigh, wAdaptBare},
 			sampling:      [2]string{wAbsent, wSampleAll},
 			adaptive:      [2]string{wAdaptHigh, wAdaptBare},
 			disabled:      [2]string{wDisabled, wDisabled},
@@ -2600,7 +2599,7 @@ func TestOtherModelsAreByteUnchanged(t *testing.T) {
 		{
 			model:         "claude-opus-5",
 			betweenTools:  [2]string{wDisabled, wDisabled},
-			enabledBudget: [2]string{wAdaptLow, wAdaptBare},
+			enabledBudget: [2]string{wAdaptHigh, wAdaptBare},
 			sampling:      [2]string{wAbsent, wSampleAll},
 			adaptive:      [2]string{wAdaptHigh, wAdaptBare},
 			disabled:      [2]string{wDisabled, wDisabled},
@@ -2611,7 +2610,7 @@ func TestOtherModelsAreByteUnchanged(t *testing.T) {
 			// effort leaves thinking ABSENT rather than disabled.
 			model:         "claude-fable-5",
 			betweenTools:  [2]string{wAbsent, wAdaptBare},
-			enabledBudget: [2]string{wAdaptLow, wAdaptBare},
+			enabledBudget: [2]string{wAdaptHigh, wAdaptBare},
 			sampling:      [2]string{wAbsent, wSampleAll},
 			adaptive:      [2]string{wAdaptHigh, wAdaptBare},
 			disabled:      [2]string{wAbsent, wAdaptBare},
@@ -2622,7 +2621,7 @@ func TestOtherModelsAreByteUnchanged(t *testing.T) {
 			// on the raw path, so it proves the raw-path guard did not widen.
 			model:         "claude-mythos-preview",
 			betweenTools:  [2]string{wAbsent, wAdaptBare},
-			enabledBudget: [2]string{wAdaptLow, wEnabled},
+			enabledBudget: [2]string{wAdaptHigh, wEnabled},
 			sampling:      [2]string{wAbsent, wSampleAll},
 			adaptive:      [2]string{wAdaptHigh, wAdaptBare},
 			disabled:      [2]string{wAbsent, wAdaptBare},
@@ -3054,8 +3053,8 @@ func TestSonnet55StockVersusPatchedSurface(t *testing.T) {
 		{
 			"neighbour model enabled+budget typed",
 			surfaceProbe{model: "claude-sonnet-5", thinking: enabledWithBudget()},
-			`thinking={"type":"adaptive","display":"summarized"} effort="low" temperature=- top_p=- top_k=-` + noBeta,
-			`thinking={"type":"adaptive","display":"summarized"} effort="low" temperature=- top_p=- top_k=-` + noBeta, false,
+			`thinking={"type":"adaptive","display":"summarized"} effort="high" temperature=- top_p=- top_k=-` + noBeta,
+			`thinking={"type":"adaptive","display":"summarized"} effort="high" temperature=- top_p=- top_k=-` + noBeta, false,
 		},
 		{
 			"neighbour model between_tools typed",
