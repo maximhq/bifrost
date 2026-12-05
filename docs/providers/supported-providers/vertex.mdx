@@ -1061,11 +1061,11 @@ For Anthropic models, conversion follows Anthropic's message format:
 Vertex AI serves OpenAI models such as `gpt-6.2-sol` only on the OpenAI publisher's Responses endpoint. Bifrost sends Responses requests for these models, unary and streaming, to that endpoint without converting them:
 
 - Endpoint: `/v1/projects/{projectID}/locations/{region}/publishers/openai/v1/responses`
-- The request body stays in OpenAI Responses format, and Bifrost strips an `openai/` prefix so Vertex receives the bare model name.
+- The request body stays in OpenAI Responses format, and Bifrost sends the model name unchanged, including any `openai/` prefix.
 - When the key sets no region, Bifrost uses `global`.
 - Bifrost authenticates with an OAuth access token from the key's credentials, so configure a service account, Application Default Credentials or workload identity rather than an API key.
 - Sampling parameters the model does not support, such as `temperature` on reasoning models, are dropped, as on the OpenAI provider.
-- Hosted tools that Vertex does not run (for example `web_search` or `code_interpreter`) are dropped from the request and listed in `extra_fields.dropped_unsupported_tools` on the response.
+- Hosted tools that Vertex does not run (for example `web_search` or `code_interpreter`) are dropped from the request. Non-streaming responses list them in `extra_fields.dropped_unsupported_tools`. Streaming responses do not include this list.
 
 `gpt-oss` models are not served by this endpoint. Bifrost converts their Responses requests to chat completions on Vertex's OpenAI-compatible endpoint, as before.
 
