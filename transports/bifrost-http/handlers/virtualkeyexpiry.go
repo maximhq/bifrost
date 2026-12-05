@@ -183,7 +183,7 @@ func (h *GovernanceHandler) runVKExpiryCleanupJob(ctx context.Context, job confi
 		}
 		// The row is gone, so the key counts as deleted even if the in-memory eviction
 		// fails; the next reload from the store converges anyway.
-		if err := h.governanceManager.RemoveVirtualKey(ctx, vk.ID); err != nil {
+		if err := h.manager.RemoveVirtualKey(ctx, vk.ID); err != nil {
 			logger.Error("vk expiry cleanup: failed to remove virtual key %s from memory: %v", vk.ID, err)
 		}
 		logger.Info("vk expiry cleanup: deleted expired virtual key %q (%s)", vk.Name, vk.ID)
