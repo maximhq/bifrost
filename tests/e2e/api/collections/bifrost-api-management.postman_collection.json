@@ -2325,7 +2325,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\"provider\":\"custom-123\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":true},\"network_config\":{\"base_url\":\"https://api.openai.com/\",\"default_request_timeout_in_seconds\":30,\"max_retries\":0,\"retry_backoff_initial\":500,\"retry_backoff_max\":5000},\"keys\":[]}"
+              "raw": "{\"provider\":\"custom-123\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":true},\"network_config\":{\"base_url\":\"https://api.openai.com/\",\"default_request_timeout_in_seconds\":30,\"max_retries\":0,\"retry_backoff_initial\":500,\"retry_backoff_max\":5000},\"concurrency_and_buffer_size\":{\"concurrency\":7,\"buffer_size\":2},\"keys\":[]}"
             },
             "url": {
               "raw": "{{base_url}}/api/providers",
@@ -2358,6 +2358,7 @@
                   "} else {",
                   "  pm.test('Authenticated provider create succeeds (2xx)', function () {",
                   "    pm.expect(pm.response.code, 'body: ' + pm.response.text()).to.be.within(200, 299);",
+                  "    pm.expect(pm.response.json().concurrency_and_buffer_size).to.deep.equal({ concurrency: 7, buffer_size: 2 });",
                   "  });",
                   "}",
                   "if (pm.response.code >= 200 && pm.response.code < 300) {",
@@ -2413,7 +2414,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\"name\":\"custom-123\",\"keys\":[],\"network_config\":{\"base_url\":\"https://api.openai.com/\",\"default_request_timeout_in_seconds\":30,\"max_retries\":0,\"retry_backoff_initial\":500,\"retry_backoff_max\":5000},\"concurrency_and_buffer_size\":{\"concurrency\":1000,\"buffer_size\":5000},\"proxy_config\":null,\"send_back_raw_request\":false,\"send_back_raw_response\":false,\"custom_provider_config\":{\"is_key_less\":true,\"base_provider_type\":\"openai\"},\"provider_status\":\"active\"}"
+              "raw": "{\"name\":\"custom-123\",\"keys\":[],\"network_config\":{\"base_url\":\"https://api.openai.com/\",\"default_request_timeout_in_seconds\":30,\"max_retries\":0,\"retry_backoff_initial\":500,\"retry_backoff_max\":5000},\"concurrency_and_buffer_size\":{\"concurrency\":7,\"buffer_size\":1},\"proxy_config\":null,\"send_back_raw_request\":false,\"send_back_raw_response\":false,\"custom_provider_config\":{\"is_key_less\":true,\"base_provider_type\":\"openai\"},\"provider_status\":\"active\"}"
             },
             "url": {
               "raw": "{{base_url}}/api/providers/custom-123",
@@ -2438,6 +2439,18 @@
                   "if (!pm.collectionVariables.get('provider_created') && typeof pm.execution !== 'undefined' && pm.execution.skipRequest) {",
                   "  pm.execution.skipRequest();",
                   "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Provider update accepts queue depth below concurrency', function () {",
+                  "  pm.expect(pm.response.code, 'body: ' + pm.response.text()).to.equal(200);",
+                  "  pm.expect(pm.response.json().concurrency_and_buffer_size).to.deep.equal({ concurrency: 7, buffer_size: 1 });",
+                  "});"
                 ]
               }
             }
