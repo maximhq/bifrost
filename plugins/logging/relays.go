@@ -160,6 +160,11 @@ func (p *LoggerPlugin) PostRelayHook(ctx *schemas.BifrostContext, resp *schemas.
 		marker, evicted = p.probeEvictedRelayPartial(requestID)
 	}
 	policy := p.resolveContentPolicy(ctx)
+	if refusedUnauthenticated(bifrostErr) {
+		// A call refused with no caller accepted keeps its row and none of what it sent: the bodies
+		// and the query string go, kept nowhere, as when content logging is off without retention.
+		policy = contentPolicy{}
+	}
 	var entry *logstore.RelayLog
 	switch {
 	case pending != nil:

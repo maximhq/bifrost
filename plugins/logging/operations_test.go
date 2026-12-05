@@ -6993,6 +6993,62 @@ func TestRelayLogContentPolicy(t *testing.T) {
 	})
 }
 
+// TestRelayLogDropsContentOfAnUnauthenticatedRefusal: governance's PreRelayHook runs after ours, so
+// the body and query of a call it accepts no caller for are already captured when it refuses. The
+// row is still written and carries neither, with or without retention in object storage. A refusal
+// of a caller governance did accept keeps them.
+func TestRelayLogDropsContentOfAnUnauthenticatedRefusal(t *testing.T) {
+	run := func(t *testing.T, plugin *LoggerPlugin, virtualKey string, refused *schemas.BifrostError) *logstore.RelayLog {
+		t.Helper()
+		plugin.writeQueue = make(chan *writeQueueEntry, 1)
+		ctx := policyCtx(false, nil)
+		ctx.SetValue(schemas.BifrostContextKeyRequestID, "req-unauthenticated-relay")
+		if virtualKey != "" {
+			ctx.SetValue(schemas.BifrostContextKeyVirtualKey, virtualKey)
+		}
+		_, _, err := plugin.PreRelayHook(ctx, &schemas.BifrostRelayRequest{
+			RelayName: "tavily", Method: "POST", Path: "/search", RawQuery: "q=private", Headers: map[string]string{"content-type": "application/json"}, Body: []byte(`{"query":"x"}`),
+		})
+		require.NoError(t, err)
+		_, _, err = plugin.PostRelayHook(ctx, nil, refused)
+		require.NoError(t, err)
+		return (<-plugin.writeQueue).endpointLog
+	}
+	refusal := func(errType string, statusCode int) *schemas.BifrostError {
+		return &schemas.BifrostError{
+			Type: &errType, StatusCode: &statusCode, Error: &schemas.ErrorField{Message: "refused"},
+			ExtraFields: schemas.BifrostErrorExtraFields{ErrorType: schemas.ErrorTypePolicyAccessDenied, RequestType: schemas.RelayRequest},
+		}
+	}
+
+	for _, tc := range []struct{ name, virtualKey, errType string }{
+		{name: "no credential where one is mandatory", errType: "virtual_key_required"},
+		{name: "a credential that resolved to nothing", virtualKey: "sk-bf-unknown", errType: "access_not_found"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			entry := run(t, policyTestPlugin(nil, nil, false), tc.virtualKey, refusal(tc.errType, 401))
+			require.Equal(t, logstore.RelayLogStatusError, entry.Status, "the refusal is still logged")
+			require.Equal(t, 401, entry.StatusCode)
+			require.True(t, entry.ContentHidden, "the row says it carries no content")
+			require.Nil(t, entry.RequestBody)
+			require.Equal(t, "/search", entry.Path, "query values are caller content")
+		})
+	}
+	t.Run("retention in object storage keeps nothing either", func(t *testing.T) {
+		entry := run(t, policyTestPlugin(boolPtr(true), boolPtr(true), true), "", refusal("virtual_key_required", 401))
+		require.Nil(t, entry.RequestBody)
+		require.Nil(t, entry.RetainedPath)
+		require.Nil(t, entry.RetainedErrorDetails)
+		require.Equal(t, "/search", entry.Path)
+	})
+	t.Run("an accepted caller refused the relay keeps its content", func(t *testing.T) {
+		entry := run(t, policyTestPlugin(nil, nil, false), "", refusal("relay_blocked", 403))
+		require.False(t, entry.ContentHidden)
+		require.Equal(t, `{"query":"x"}`, *entry.RequestBody)
+		require.Equal(t, "/search?q=private", entry.Path)
+	})
+}
+
 // TestTextBodyKeepsTextCutMidRune pins that a text body whose capture ended inside a multi-byte
 // character (a stream cut at the capture bound, or a caller that disconnected) keeps the text before
 // that character, while a binary body is still dropped.
