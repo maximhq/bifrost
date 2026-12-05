@@ -61,6 +61,7 @@ func TestCodeMode_Agent_MultiTurn_CodeChaining(t *testing.T) {
 
 	manager := setupMCPManager(t, codeModeClient, temperatureClient, goTestClient)
 	ctx := createTestContext()
+	injectToolsAsGatewayDoes(t, ctx, manager)
 
 	mocker := NewDynamicLLMMocker()
 
@@ -194,6 +195,7 @@ func TestCodeMode_Agent_MultiTurn_MixedToolsAndCode(t *testing.T) {
 
 	manager := setupMCPManager(t, codeModeClient, temperatureClient, goTestClient)
 	ctx := createTestContext()
+	injectToolsAsGatewayDoes(t, ctx, manager)
 
 	mocker := NewDynamicLLMMocker()
 
@@ -304,6 +306,7 @@ func TestCodeMode_Agent_MultiTurn_FilteredToolInCode(t *testing.T) {
 
 	manager := setupMCPManager(t, codeModeClient, temperatureClient)
 	ctx := createTestContext()
+	injectToolsAsGatewayDoes(t, ctx, manager)
 
 	mocker := NewDynamicLLMMocker()
 
@@ -381,9 +384,9 @@ else:
 // tool filtering can override client configuration during agent execution.
 //
 // Flow:
-// 1. Setup: ToolsToExecute blocks echo, but context allows it
-// 2. LLM → executeToolCode calling echo (allowed by context)
-// 3. Code succeeds (context override works)
+// 1. Setup: ToolsToExecute blocks echo; the request filter also names it, which cannot add it
+// 2. LLM → executeToolCode calling echo
+// 3. The call is judged against ToolsToExecute and the filter together; the agent evaluates the result
 // 4. Agent → LLM with result
 // 5. LLM → final text
 func TestCodeMode_Agent_MultiTurn_ContextFilterOverride(t *testing.T) {
@@ -410,8 +413,11 @@ func TestCodeMode_Agent_MultiTurn_ContextFilterOverride(t *testing.T) {
 
 	manager := setupMCPManager(t, codeModeClient, temperatureClient)
 
-	// Context override to allow echo
-	ctx := CreateTestContextWithMCPFilter(nil, []string{"echo", "get_temperature"})
+	// The request filter names echo as well, but it can only narrow what ToolsToExecute allows, never
+	// add to it, so echo stays blocked. Names are "<client>-<tool>"; bare names would match nothing,
+	// which removes every tool and with it the code mode tools Bifrost injects.
+	ctx := CreateTestContextWithMCPFilter(nil, []string{"TemperatureMCPServer-echo", "TemperatureMCPServer-get_temperature"})
+	injectToolsAsGatewayDoes(t, ctx, manager)
 
 	mocker := NewDynamicLLMMocker()
 
@@ -514,6 +520,7 @@ func TestCodeMode_Agent_MultiTurn_MaxDepth(t *testing.T) {
 	})
 
 	ctx := createTestContext()
+	injectToolsAsGatewayDoes(t, ctx, manager)
 
 	mocker := NewDynamicLLMMocker()
 
@@ -619,6 +626,7 @@ func TestCodeMode_Agent_MultiTurn_ErrorRecovery(t *testing.T) {
 
 	manager := setupMCPManager(t, codeModeClient, errorTestClient, temperatureClient)
 	ctx := createTestContext()
+	injectToolsAsGatewayDoes(t, ctx, manager)
 
 	mocker := NewDynamicLLMMocker()
 

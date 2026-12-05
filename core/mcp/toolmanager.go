@@ -562,9 +562,23 @@ func (m *ToolsManager) ParseAndAddToolsToRequest(ctx *schemas.BifrostContext, re
 	dropStaleConnectTools(ctx, req, connectNames)
 	// A connect tool counts as added only once it is in the request, so a
 	// caller's own tool of the same name is never taken back.
+	//
+	// A code-mode meta-tool is recorded on BifrostContextKeyMCPAddedTools on the same
+	// terms. When the caller declared a tool of the same name, the merge loops below
+	// skip Bifrost's copy and keep the caller's, so recording the name anyway would
+	// let that caller-declared tool pass the check that agent-mode auto-execution
+	// makes against this list. Every other tool Bifrost adds carries its client's
+	// prefix, so a bare code-mode name here is Bifrost's own. The names are collected
+	// and written to ctx once, after the merge: a write per name copies the list and
+	// boxes it again each time.
+	var insertedCodeModeBuf [4]string // the four meta-tools; stays on the stack
+	insertedCodeModeTools := insertedCodeModeBuf[:0]
 	recordAdded := func(toolName string) {
 		if _, ok := connectNames[toolName]; ok {
 			schemas.AppendToContextList(ctx, addedConnectToolsKey, toolName)
+		}
+		if IsCodeModeTool(toolName) {
+			insertedCodeModeTools = append(insertedCodeModeTools, toolName)
 		}
 	}
 
@@ -660,8 +674,29 @@ func (m *ToolsManager) ParseAndAddToolsToRequest(ctx *schemas.BifrostContext, re
 		}
 	}
 
+	appendAddedMCPTools(ctx, insertedCodeModeTools)
 	m.addServerInstructionsToRequest(ctx, req, callerDiscovery.Instructions)
 	return req
+}
+
+// appendAddedMCPTools records names on BifrostContextKeyMCPAddedTools with one copy of
+// the list and one write to ctx, where schemas.AppendToContextList does both per name.
+// A name already on the list is not added again.
+func appendAddedMCPTools(ctx *schemas.BifrostContext, names []string) {
+	if len(names) == 0 {
+		return
+	}
+	existing, _ := ctx.Value(schemas.BifrostContextKeyMCPAddedTools).([]string)
+	merged := make([]string, len(existing), len(existing)+len(names))
+	copy(merged, existing)
+	for _, name := range names {
+		if !slices.Contains(merged, name) {
+			merged = append(merged, name)
+		}
+	}
+	if len(merged) > len(existing) {
+		ctx.SetValue(schemas.BifrostContextKeyMCPAddedTools, merged)
+	}
 }
 
 // dropStaleConnectTools takes out of req the connect tools Bifrost added on an
