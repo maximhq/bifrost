@@ -351,39 +351,273 @@ func noopPostHookRunner(_ *schemas.BifrostContext, result *schemas.BifrostRespon
 	return result, err
 }
 
-// Responses is not offered by oMLX; the provider converts the request to chat,
-// posts to /v1/chat/completions, and returns a Responses-shaped answer.
-func TestOmlxResponses_FallsBackToChatCompletions(t *testing.T) {
-	t.Parallel()
-	var mu sync.Mutex
-	var gotPath string
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		gotPath = r.URL.Path
-		mu.Unlock()
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = fmt.Fprint(w, omlxChatResponseBody)
-	}))
-	defer server.Close()
+// --- responses --------------------------------------------------------------
 
-	provider := newTestOmlxProvider(t, server.URL)
-	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	resp, bifrostErr := provider.Responses(ctx, schemas.Key{}, &schemas.BifrostResponsesRequest{
+// omlxResponsesResponseBody is oMLX's real reply on /v1/responses: a native
+// response object carrying a reasoning summary item and an assistant message.
+const omlxResponsesResponseBody = `{
+	"id": "resp_test",
+	"object": "response",
+	"created_at": 1796446820,
+	"model": "Qwen/Qwen3-4B",
+	"status": "completed",
+	"output": [
+		{"type": "reasoning", "id": "rs_test", "status": "completed", "summary": [{"type": "summary_text", "text": "greet"}]},
+		{"type": "message", "id": "msg_test", "status": "completed", "role": "assistant", "content": [{"type": "output_text", "text": "Hello!", "annotations": []}]}
+	],
+	"usage": {"input_tokens": 5, "output_tokens": 3, "total_tokens": 8, "input_tokens_details": {"cached_tokens": 0}, "output_tokens_details": {"reasoning_tokens": 0}}
+}`
+
+func omlxResponsesRequest(extra map[string]interface{}) *schemas.BifrostResponsesRequest {
+	params := &schemas.ResponsesParameters{}
+	if extra != nil {
+		params.ExtraParams = extra
+	}
+	return &schemas.BifrostResponsesRequest{
 		Provider: schemas.Omlx,
 		Model:    "Qwen/Qwen3-4B",
 		Input: []schemas.ResponsesMessage{{
 			Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
 			Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("Hello")},
 		}},
-		Params: &schemas.ResponsesParameters{},
-	})
+		Params: params,
+	}
+}
+
+// omlxResponsesStream is the SSE body oMLX emits for a streaming responses call:
+// event/data frames ending on response.completed, with no [DONE] marker after it.
+const omlxResponsesStream = "event: response.created\n" +
+	`data: {"type":"response.created","sequence_number":1,"response":{"id":"resp_stream","object":"response","created_at":1,"model":"Qwen/Qwen3-4B","status":"in_progress"}}` + "\n\n" +
+	"event: response.output_text.delta\n" +
+	`data: {"type":"response.output_text.delta","sequence_number":2,"item_id":"msg_stream","output_index":0,"content_index":0,"delta":"Hello"}` + "\n\n" +
+	"event: response.output_text.delta\n" +
+	`data: {"type":"response.output_text.delta","sequence_number":3,"item_id":"msg_stream","output_index":0,"content_index":0,"delta":"!"}` + "\n\n" +
+	"event: response.completed\n" +
+	`data: {"type":"response.completed","sequence_number":4,"response":{"id":"resp_stream","object":"response","created_at":1,"model":"Qwen/Qwen3-4B","status":"completed","output":[],"usage":{"input_tokens":5,"output_tokens":3,"total_tokens":8}}}` + "\n\n"
+
+// oMLX serves the OpenAI Responses API natively, so a responses request goes to
+// /v1/responses (not through chat) carrying the Responses-only fields —
+// instructions, max_output_tokens, previous_response_id, store — that the chat
+// conversion used to drop, and the reply is read as a real response object. The
+// key's own omlx_key_config.url wins over the provider-level base URL.
+func TestOmlxResponses_HitsNativeResponsesEndpoint(t *testing.T) {
+	t.Parallel()
+	var mu sync.Mutex
+	var gotPath string
+	var gotBody []byte
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		gotPath, gotBody = r.URL.Path, body
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, omlxResponsesResponseBody)
+	}))
+	defer server.Close()
+
+	decoy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("request reached the provider-level base URL instead of the key's: %s", r.URL.Path)
+	}))
+	defer decoy.Close()
+
+	provider := newTestOmlxProvider(t, decoy.URL+"/")
+	key := schemas.Key{
+		Models:        []string{"*"},
+		OmlxKeyConfig: &schemas.OmlxKeyConfig{URL: *schemas.NewSecretVar(server.URL + "/")},
+	}
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+
+	req := omlxResponsesRequest(nil)
+	req.Params.Instructions = schemas.Ptr("be terse")
+	req.Params.MaxOutputTokens = schemas.Ptr(20)
+	req.Params.PreviousResponseID = schemas.Ptr("resp_prev")
+	req.Params.Store = schemas.Ptr(true)
+
+	resp, bifrostErr := provider.Responses(ctx, key, req)
 	require.Nil(t, bifrostErr)
 
 	mu.Lock()
-	path := gotPath
+	path, body := gotPath, string(gotBody)
 	mu.Unlock()
-	require.Equal(t, "/v1/chat/completions", path)
+	require.Equal(t, "/v1/responses", path)
+	require.Contains(t, body, `"model":"Qwen/Qwen3-4B"`)
+	require.Contains(t, body, `"instructions":"be terse"`)
+	require.Contains(t, body, `"max_output_tokens":20`)
+	require.Contains(t, body, `"previous_response_id":"resp_prev"`)
+	require.Contains(t, body, `"store":true`)
+	require.Contains(t, body, "Hello")
+	require.NotContains(t, body, `"messages"`, "the Responses wire shape must be sent, not a chat body")
+
 	require.NotNil(t, resp)
+	require.Equal(t, "resp_test", *resp.ID)
+	require.Equal(t, "response", resp.Object)
+	require.Equal(t, "completed", *resp.Status)
+	require.Len(t, resp.Output, 2)
+	var text string
+	for _, item := range resp.Output {
+		if item.Content == nil {
+			continue
+		}
+		for _, block := range item.Content.ContentBlocks {
+			if block.Type == schemas.ResponsesOutputMessageContentTypeText && block.Text != nil {
+				text = *block.Text
+			}
+		}
+	}
+	require.Equal(t, "Hello!", text)
+	require.NotNil(t, resp.Usage)
+	require.Equal(t, 5, resp.Usage.InputTokens)
+	require.Equal(t, 3, resp.Usage.OutputTokens)
+	require.Equal(t, 8, resp.Usage.TotalTokens)
+}
+
+// Responses gets the same forced passthrough as chat and text: an oMLX-native
+// extension (oMLX models chat_template_kwargs on its own ResponsesRequest)
+// reaches the wire although the caller did not set
+// BifrostContextKeyPassthroughExtraParams.
+func TestOmlxResponses_PassesExtraParamsThrough(t *testing.T) {
+	t.Parallel()
+	var mu sync.Mutex
+	var bodies []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		bodies = append(bodies, string(body))
+		mu.Unlock()
+		require.Equal(t, "/v1/responses", r.URL.Path)
+		if r.Header.Get("Accept") == "text/event-stream" {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, omlxResponsesStream)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, omlxResponsesResponseBody)
+	}))
+	defer server.Close()
+
+	provider := newTestOmlxProvider(t, server.URL)
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	extra := map[string]interface{}{
+		"chat_template_kwargs": map[string]interface{}{"enable_thinking": false},
+		"repetition_penalty":   1.05,
+	}
+
+	_, bifrostErr := provider.Responses(ctx, schemas.Key{}, omlxResponsesRequest(extra))
+	require.Nil(t, bifrostErr)
+
+	stream, bifrostErr := provider.ResponsesStream(ctx, noopPostHookRunner, nil, schemas.Key{}, omlxResponsesRequest(extra))
+	require.Nil(t, bifrostErr)
+	for chunk := range stream {
+		if chunk != nil && chunk.BifrostError != nil {
+			t.Fatalf("stream error: %v", chunk.BifrostError.Error.Message)
+		}
+	}
+
+	mu.Lock()
+	got := bodies
+	mu.Unlock()
+	require.Len(t, got, 2)
+	for _, body := range got {
+		require.Contains(t, body, `"chat_template_kwargs":{"enable_thinking":false}`)
+		require.Contains(t, body, `"repetition_penalty":1.05`)
+	}
+	require.Contains(t, got[1], `"stream":true`)
+	require.NotContains(t, got[0], `"stream"`)
+}
+
+// The streaming path reads oMLX's Responses SSE events as they are: deltas come
+// through in order and response.completed closes the stream — oMLX does not send
+// a [DONE] marker afterwards.
+func TestOmlxResponsesStream_ParsesResponsesSSE(t *testing.T) {
+	t.Parallel()
+	var mu sync.Mutex
+	var gotPath, gotAccept string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		gotPath, gotAccept = r.URL.Path, r.Header.Get("Accept")
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, omlxResponsesStream)
+	}))
+	defer server.Close()
+
+	provider := newTestOmlxProvider(t, server.URL)
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+
+	stream, bifrostErr := provider.ResponsesStream(ctx, noopPostHookRunner, nil, schemas.Key{}, omlxResponsesRequest(nil))
+	require.Nil(t, bifrostErr)
+	require.NotNil(t, stream)
+
+	var deltas, types []string
+	timeout := time.After(10 * time.Second)
+	for chunk := range stream {
+		select {
+		case <-timeout:
+			t.Fatal("stream did not finish")
+		default:
+		}
+		if chunk == nil {
+			continue
+		}
+		if chunk.BifrostError != nil {
+			t.Fatalf("stream error: %v", chunk.BifrostError.Error.Message)
+		}
+		event := chunk.BifrostResponsesStreamResponse
+		if event == nil {
+			continue
+		}
+		types = append(types, string(event.Type))
+		if event.Delta != nil {
+			deltas = append(deltas, *event.Delta)
+		}
+	}
+
+	mu.Lock()
+	path, accept := gotPath, gotAccept
+	mu.Unlock()
+	require.Equal(t, "/v1/responses", path)
+	require.Equal(t, "text/event-stream", accept)
+	require.Equal(t, "Hello!", strings.Join(deltas, ""))
+	require.Equal(t, "response.created", types[0])
+	require.Equal(t, "response.completed", types[len(types)-1],
+		"the terminal event must close the stream without a [DONE] marker")
+}
+
+// oMLX answers /v1/responses errors in the OpenAI shape, so status and message
+// reach the caller unchanged — on the unary path and on the streaming path, where
+// a non-200 before the first byte is returned as an error rather than a chunk.
+// With no base URL configured both fail locally, without dialing.
+func TestOmlxResponses_PassesOmlxErrorsThrough(t *testing.T) {
+	t.Parallel()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		_, _ = fmt.Fprint(w, `{"error":{"message":"body -> input: Field required","type":"invalid_request_error","param":"input","code":null}}`)
+	}))
+	defer server.Close()
+
+	provider := newTestOmlxProvider(t, server.URL)
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+
+	_, bifrostErr := provider.Responses(ctx, schemas.Key{}, omlxResponsesRequest(nil))
+	require.NotNil(t, bifrostErr)
+	require.Equal(t, schemas.Ptr(http.StatusUnprocessableEntity), bifrostErr.StatusCode)
+	require.NotNil(t, bifrostErr.Error)
+	require.Equal(t, "body -> input: Field required", bifrostErr.Error.Message)
+
+	_, bifrostErr = provider.ResponsesStream(ctx, noopPostHookRunner, nil, schemas.Key{}, omlxResponsesRequest(nil))
+	require.NotNil(t, bifrostErr)
+	require.Equal(t, schemas.Ptr(http.StatusUnprocessableEntity), bifrostErr.StatusCode)
+	require.Equal(t, "body -> input: Field required", bifrostErr.Error.Message)
+
+	noURL := newTestOmlxProvider(t, "")
+	_, bifrostErr = noURL.Responses(ctx, schemas.Key{}, omlxResponsesRequest(nil))
+	require.NotNil(t, bifrostErr)
+	require.Contains(t, bifrostErr.Error.Message, "no base URL configured")
+
+	_, bifrostErr = noURL.ResponsesStream(ctx, noopPostHookRunner, nil, schemas.Key{}, omlxResponsesRequest(nil))
+	require.NotNil(t, bifrostErr)
+	require.Contains(t, bifrostErr.Error.Message, "no base URL configured")
 }
 
 // Embedding reaches oMLX's OpenAI-compatible /v1/embeddings.

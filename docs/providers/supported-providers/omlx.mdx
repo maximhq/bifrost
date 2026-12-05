@@ -20,7 +20,7 @@ oMLX is an **OpenAI-compatible inference server for Apple Silicon** ([jundot/oml
 | Operation | Non-Streaming | Streaming | Endpoint |
 |-----------|---------------|-----------|----------|
 | Chat Completions | ✅ | ✅ | `/v1/chat/completions` |
-| Responses API | ✅ | ✅ | `/v1/chat/completions` |
+| Responses API | ✅ | ✅ | `/v1/responses` |
 | Text Completions | ✅ | ✅ | `/v1/completions` |
 | Embeddings | ✅ | - | `/v1/embeddings` |
 | List Models | ✅ | - | `/v1/models` |
@@ -92,13 +92,20 @@ Ollama-compatible message types, tools, responses, and streaming formats apply. 
 
 # 2. Responses API
 
-Converted internally to Chat Completions:
+oMLX implements the OpenAI Responses API natively, so Bifrost sends Responses requests to `/v1/responses` for both non-streaming and streaming — they are not flattened into Chat Completions the way they are on Ollama:
 
 ```
-ResponsesRequest → ChatRequest → ChatCompletion → ResponsesResponse
+BifrostResponsesRequest
+  → OpenAI Responses request
+  → POST /v1/responses
+  → BifrostResponsesResponse
 ```
 
-Same parameter support as Chat Completions, including native extra-param passthrough. Responses-only fields with no chat equivalent (`background`, `store`) are dropped in conversion, same as on Ollama.
+The Responses-only fields therefore survive on the wire: `instructions`, `max_output_tokens`, `reasoning`, `store`, and `previous_response_id` (oMLX stores responses and serves `GET`/`DELETE /v1/responses/{response_id}`), along with reasoning summary items and function calls in the reply. Extra params pass through here exactly as on chat — oMLX models `chat_template_kwargs` on its own `ResponsesRequest`, so `{"enable_thinking": false}` switches thinking off on this route too. Streaming uses the standard Responses SSE events and ends on `response.completed` / `response.incomplete`; oMLX sends no `[DONE]` marker afterwards.
+
+<Warning>
+There is no automatic fallback to `/v1/chat/completions`: an oMLX build without `/v1/responses` must be upgraded. The response lifecycle verbs (retrieve / delete a stored response by id) are served by oMLX but not exposed through the Bifrost omlx provider.
+</Warning>
 
 ---
 
