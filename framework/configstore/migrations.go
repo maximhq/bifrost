@@ -7069,6 +7069,9 @@ func migrationAddOmlxKeyConfigColumn(ctx context.Context, db *gorm.DB, logger sc
 		ID: migrationName,
 		Migrate: func(tx *gorm.DB) error {
 			tx = tx.WithContext(ctx)
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
 			if err := addColumnIfNotExists(tx, logger, &tables.TableKey{}, "omlx_url"); err != nil {
 				return err
 			}
