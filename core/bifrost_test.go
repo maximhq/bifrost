@@ -5089,40 +5089,6 @@ func TestApplyProviderProxySignal_RewritesPerAttempt(t *testing.T) {
 	}
 }
 
-// TestApplyProviderAttemptSignals_OpenRouterMessagesReply pins which attempts return OpenRouter's
-// raw Messages body to the client. An attempt with injected tools assembles its reply across
-// turns: a buffered reply would be only the last upstream turn, and a stream would run in
-// passthrough mode after the injected-tool stream dropped the raw frames, emitting a client
-// computer call without its arguments. Each attempt rewrites the marker, so neither the
-// injected-tool attempt nor a fallback to another provider inherits it.
-func TestApplyProviderAttemptSignals_OpenRouterMessagesReply(t *testing.T) {
-	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	ctx.SetValue(schemas.BifrostContextKeyIntegrationType, "anthropic")
-	req := &ChannelMessage{Context: ctx, BifrostRequest: schemas.BifrostRequest{ResponsesRequest: &schemas.BifrostResponsesRequest{
-		Model:  "anthropic/claude-opus-5-5",
-		Params: &schemas.ResponsesParameters{ExtraParams: map[string]interface{}{"context_management": map[string]interface{}{}}},
-	}}}
-	for _, attempt := range []struct {
-		name          string
-		base          schemas.ModelProvider
-		injectedTools bool
-		want          bool
-	}{
-		{"native Messages attempt", schemas.OpenRouter, false, true},
-		{"attempt with injected tools", schemas.OpenRouter, true, false},
-		{"retry without injected tools", schemas.OpenRouter, false, true},
-		{"fallback to Anthropic", schemas.Anthropic, false, false},
-	} {
-		applyProviderAttemptSignals(req, &schemas.ProviderConfig{}, attempt.base, attempt.injectedTools)
-		if got, _ := ctx.Value(schemas.BifrostContextKeyOpenRouterMessagesReply).(bool); got != attempt.want {
-			t.Errorf("%s: OpenRouterMessagesReply = %v, want %v", attempt.name, got, attempt.want)
-		}
-		if got, _ := ctx.Value(schemas.BifrostContextKeyCaptureRawResponse).(bool); got != attempt.want {
-			t.Errorf("%s: CaptureRawResponse = %v, want %v", attempt.name, got, attempt.want)
-		}
-	}
-}
-
 // https://github.com/maximhq/bifrost/issues/6966: prepareFallbackRequest enumerates sub-request
 // types by hand, and the shallow copy shares any pointer it does not re-target with the
 // original request. A type it forgets therefore keeps the primary provider and model, so the

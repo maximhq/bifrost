@@ -150,9 +150,6 @@ func createAnthropicMessagesRouteConfig(pathPrefix string, logger schemas.Logger
 			},
 			ResponsesResponseConverter: func(ctx *schemas.BifrostContext, resp *schemas.BifrostResponsesResponse) (interface{}, error) {
 				soToolName, _ := ctx.Value(schemas.BifrostContextKeyStructuredOutputToolName).(string)
-				if nativeReply, _ := ctx.Value(schemas.BifrostContextKeyOpenRouterMessagesReply).(bool); soToolName == "" && nativeReply && resp.ExtraFields.RawResponse != nil {
-					return resp.ExtraFields.RawResponse, nil
-				}
 				if soToolName == "" && isClaudeModel(ctx, resp.ExtraFields.OriginalModelRequested, resp.ExtraFields.ResolvedModelUsed, string(resp.ExtraFields.Provider)) {
 					if resp.ExtraFields.RawResponse != nil {
 						passthrough, _ := ctx.Value(schemas.BifrostContextKeyPassthroughOverridesPresent).(bool)
@@ -613,9 +610,6 @@ func shouldUsePassthrough(ctx *schemas.BifrostContext, provider schemas.ModelPro
 // the client turns it never asked for, and passthrough mode skips events the typed
 // stream relies on.
 func responsePassthroughActive(ctx *schemas.BifrostContext, provider schemas.ModelProvider, model string, alias string) bool {
-	if nativeReply, _ := ctx.Value(schemas.BifrostContextKeyOpenRouterMessagesReply).(bool); nativeReply {
-		return true
-	}
 	if useRaw, ok := ctx.Value(schemas.BifrostContextKeyUseRawRequestBody).(bool); ok && !useRaw {
 		return false
 	}

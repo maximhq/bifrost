@@ -441,12 +441,13 @@ func (provider *OpenRouterProvider) ChatCompletionStream(ctx *schemas.BifrostCon
 	)
 }
 
-// UsesNativeMessages reports whether the request carries Anthropic-only or OpenRouter routing parameters.
-func UsesNativeMessages(ctx *schemas.BifrostContext, request *schemas.BifrostResponsesRequest) bool {
+// usesNativeMessages reports whether an Anthropic integration request carries Messages-only
+// parameters (context edits) or OpenRouter provider preferences, which OpenRouter accepts
+// only on its native Messages endpoint.
+func usesNativeMessages(ctx *schemas.BifrostContext, request *schemas.BifrostResponsesRequest) bool {
 	if request == nil || ctx.Value(schemas.BifrostContextKeyIntegrationType) != "anthropic" || !strings.HasPrefix(request.Model, "anthropic/") || request.Params == nil {
 		return false
 	}
-	// Messages-only parameters retain their native shape on this endpoint.
 	return request.Params.ExtraParams["context_management"] != nil || request.Params.ExtraParams["provider"] != nil
 }
 
@@ -458,7 +459,7 @@ func messagesHeaders(key schemas.Key) map[string]string {
 
 // Responses performs a responses request to the OpenRouter API.
 func (provider *OpenRouterProvider) Responses(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
-	if UsesNativeMessages(ctx, request) {
+	if usesNativeMessages(ctx, request) {
 		return anthropic.HandleAnthropicResponsesRequest(
 			ctx, provider.client, provider.networkConfig.BaseURL+providerUtils.GetPathFromContext(ctx, "/v1/messages"), request,
 			anthropic.AnthropicRequestBuildConfig{
@@ -486,7 +487,7 @@ func (provider *OpenRouterProvider) Responses(ctx *schemas.BifrostContext, key s
 
 // ResponsesStream performs a streaming responses request to the OpenRouter API.
 func (provider *OpenRouterProvider) ResponsesStream(ctx *schemas.BifrostContext, postHookRunner schemas.PostHookRunner, postHookSpanFinalizer func(context.Context), key schemas.Key, request *schemas.BifrostResponsesRequest) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
-	if UsesNativeMessages(ctx, request) {
+	if usesNativeMessages(ctx, request) {
 		body, err := anthropic.BuildAnthropicResponsesRequestBody(ctx, request, anthropic.AnthropicRequestBuildConfig{
 			Provider: schemas.Anthropic, IsStreaming: true, ShouldSendBackRawRequest: provider.sendBackRawRequest, ShouldSendBackRawResponse: provider.sendBackRawResponse,
 		})

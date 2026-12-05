@@ -373289,7 +373289,7 @@
     },
     {
       "name": "409. OpenRouter native Messages context edits (#10785)",
-      "description": "The Anthropic Messages route keeps context_management and OpenRouter provider preferences on the native wire. Buffered and streaming replies expose the selected provider, applied edits and cost.",
+      "description": "The Anthropic Messages route sends context_management and OpenRouter provider preferences to OpenRouter on its native Messages endpoint. Before the fix Bifrost translated the request to Responses and OpenRouter answered 400 (context_management: expected array, received object).",
       "item": [
         {
           "name": "openrouter/anthropic/claude-opus-5-5 /anthropic/v1/messages keeps native Messages context edits (buffered) - #10785",
@@ -373299,14 +373299,13 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.test('OpenRouter accepted the native Messages request', function () {",
-                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "pm.test(\"OpenRouter accepted the native Messages request: \" + pm.response.text().slice(0, 300), function () {",
+                  "  pm.expect(pm.response.code).to.equal(200);",
                   "});",
-                  "pm.test('OpenRouter returned the selected provider, context edits and billed cost', function () {",
+                  "pm.test(\"the reply is a message with text\", function () {",
                   "  var message = pm.response.json();",
-                  "  pm.expect(message.provider).to.equal('Anthropic');",
-                  "  pm.expect(message.context_management.applied_edits).to.be.an('array');",
-                  "  pm.expect(message.usage.cost).to.be.a('number').and.above(0);",
+                  "  pm.expect(message.type).to.equal(\"message\");",
+                  "  pm.expect(message.content.some(function (block) { return block.type === \"text\" && block.text; })).to.equal(true);",
                   "});"
                 ]
               }
@@ -373357,16 +373356,15 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.test('OpenRouter accepted the native Messages request', function () {",
-                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "pm.test(\"OpenRouter accepted the native Messages request: \" + pm.response.text().slice(0, 300), function () {",
+                  "  pm.expect(pm.response.code).to.equal(200);",
                   "});",
-                  "pm.test('OpenRouter streamed the provider, context edits and billed cost', function () {",
-                  "  var events = pm.response.text().split('\\n').filter(function (line) { return line.startsWith('data: {'); }).map(function (line) { return JSON.parse(line.slice(6)); });",
-                  "  var start = events.find(function (item) { return item.type === 'message_start'; });",
-                  "  var delta = events.find(function (item) { return item.type === 'message_delta'; });",
-                  "  pm.expect(start.message.provider).to.equal('Anthropic');",
-                  "  pm.expect(delta.context_management.applied_edits).to.be.an('array');",
-                  "  pm.expect(delta.usage.cost).to.be.a('number').and.above(0);",
+                  "pm.test(\"the stream carries a message from start to stop\", function () {",
+                  "  var events = pm.response.text().split(\"\\n\").filter(function (line) { return line.startsWith(\"data: {\"); }).map(function (line) { return JSON.parse(line.slice(6)); });",
+                  "  var types = events.map(function (event) { return event.type; });",
+                  "  pm.expect(types).to.include(\"message_start\");",
+                  "  pm.expect(types).to.include(\"content_block_delta\");",
+                  "  pm.expect(types).to.include(\"message_stop\");",
                   "});"
                 ]
               }
