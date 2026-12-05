@@ -1,0 +1,1 @@
+- fix: a request refused for a missing or unknown credential is logged without its content

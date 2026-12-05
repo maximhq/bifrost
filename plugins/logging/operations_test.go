@@ -2637,6 +2637,173 @@ func TestPostLLMHookDropsCapturedInputWhenContentIsDisabledLate(t *testing.T) {
 	}
 }
 
+// TestPostLLMHookDropsCapturedInputOfAnUnauthenticatedRefusal: governance refuses in its PreLLMHook,
+// which runs after ours, so the input of a request it accepts no caller for is already captured.
+// The row is still written, as the record of the refusal, without that input. A refusal of a caller
+// governance did accept, and a provider's own 401, keep theirs.
+func TestPostLLMHookDropsCapturedInputOfAnUnauthenticatedRefusal(t *testing.T) {
+	tests := []struct {
+		name       string
+		virtualKey string // presented on the request, so the input is captured provisionally
+		errType    string
+		statusCode int
+		errorType  schemas.ErrorType
+		wantInput  bool
+	}{
+		{name: "no credential where one is mandatory", errType: "virtual_key_required", statusCode: 401, errorType: schemas.ErrorTypePolicyAccessDenied},
+		{name: "a credential that resolved to nothing", virtualKey: "sk-bf-unknown", errType: "access_not_found", statusCode: 401, errorType: schemas.ErrorTypePolicyAccessDenied},
+		{name: "an accepted caller refused a model", errType: "model_blocked", statusCode: 403, errorType: schemas.ErrorTypePolicyModelBlocked, wantInput: true},
+		{name: "an accepted caller refused access", errType: "access_blocked", statusCode: 403, errorType: schemas.ErrorTypePolicyAccessDenied, wantInput: true},
+		{name: "the provider rejecting its own key", errType: "authentication_error", statusCode: 401, errorType: schemas.ErrorTypeProviderAuthFailed, wantInput: true},
+	}
+	for i, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newTestStore(t)
+			plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+			if err != nil {
+				t.Fatalf("Init() error = %v", err)
+			}
+			requestID := fmt.Sprintf("req-unauthenticated-refusal-%d", i)
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			ctx.SetValue(schemas.BifrostContextKeyRequestID, requestID)
+			if tc.virtualKey != "" {
+				ctx.SetValue(schemas.BifrostContextKeyVirtualKey, tc.virtualKey)
+			}
+			prompt := "text an unauthenticated caller chose"
+			_, _, err = plugin.PreLLMHook(ctx, &schemas.BifrostRequest{
+				RequestType: schemas.ChatCompletionRequest,
+				ChatRequest: &schemas.BifrostChatRequest{
+					Provider: schemas.OpenAI,
+					Model:    "gpt-4o-mini",
+					Input:    []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: &prompt}}},
+					Params:   &schemas.ChatParameters{},
+				},
+			})
+			if err != nil {
+				t.Fatalf("PreLLMHook() error = %v", err)
+			}
+			pendingValue, ok := plugin.pendingLogsEntries.Load(requestID)
+			if !ok {
+				t.Fatal("expected pending log entry")
+			}
+			if len(pendingValue.(*PendingLogData).InitialData.InputHistory) != 1 {
+				t.Fatal("the input is captured in PreLLMHook, before governance has refused anything")
+			}
+
+			_, _, err = plugin.PostLLMHook(ctx, nil, &schemas.BifrostError{
+				Type:       &tc.errType,
+				StatusCode: &tc.statusCode,
+				Error:      &schemas.ErrorField{Message: "refused"},
+				ExtraFields: schemas.BifrostErrorExtraFields{
+					ErrorType:              tc.errorType,
+					RequestType:            schemas.ChatCompletionRequest,
+					Provider:               schemas.OpenAI,
+					OriginalModelRequested: "gpt-4o-mini",
+				},
+			})
+			if err != nil {
+				t.Fatalf("PostLLMHook() error = %v", err)
+			}
+			if err := plugin.Cleanup(); err != nil {
+				t.Fatalf("Cleanup() error = %v", err)
+			}
+
+			logEntry, err := store.FindByID(context.Background(), requestID)
+			if err != nil {
+				t.Fatalf("the refusal is still logged: FindByID() error = %v", err)
+			}
+			if logEntry.Status != "error" || logEntry.ErrorDetailsParsed == nil || logEntry.ErrorDetailsParsed.Type == nil || *logEntry.ErrorDetailsParsed.Type != tc.errType {
+				t.Fatalf("expected an error row carrying the refusal %q, got status %q and error %#v", tc.errType, logEntry.Status, logEntry.ErrorDetailsParsed)
+			}
+			if logEntry.Model != "gpt-4o-mini" || logEntry.Provider != string(schemas.OpenAI) {
+				t.Fatalf("the row keeps what was asked for, got %s/%s", logEntry.Provider, logEntry.Model)
+			}
+			if got := len(logEntry.InputHistoryParsed) == 1; got != tc.wantInput {
+				t.Fatalf("input stored = %v, want %v (input %#v)", got, tc.wantInput, logEntry.InputHistoryParsed)
+			}
+		})
+	}
+}
+
+// TestPostMCPHookDropsArgumentsOfAnUnauthenticatedRefusal is the same rule on the MCP hooks: the
+// arguments of a tool call governance accepts no caller for were captured before it refused.
+func TestPostMCPHookDropsArgumentsOfAnUnauthenticatedRefusal(t *testing.T) {
+	store := newTestStore(t)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("Init() error = %v", err)
+	}
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyRequestID, "req-mcp-unauthenticated")
+	ctx.SetValue(schemas.BifrostContextKeyMCPLogID, "mcp-unauthenticated")
+
+	toolName := "docs-search"
+	_, _, err = plugin.PreMCPHook(ctx, &schemas.BifrostMCPRequest{
+		RequestType: schemas.MCPRequestTypeChatToolCall,
+		ChatAssistantMessageToolCall: &schemas.ChatAssistantMessageToolCall{
+			Function: schemas.ChatAssistantMessageToolCallFunction{Name: &toolName, Arguments: `{"query":"text an unauthenticated caller chose"}`},
+		},
+	})
+	if err != nil {
+		t.Fatalf("PreMCPHook() error = %v", err)
+	}
+	pendingValue, ok := plugin.pendingMCPLogsToInject.Load("mcp-unauthenticated")
+	if !ok {
+		t.Fatal("expected pending MCP log entry")
+	}
+	if pendingValue.(*logstore.MCPToolLog).ArgumentsParsed == nil {
+		t.Fatal("arguments are captured in PreMCPHook, before governance has refused anything")
+	}
+
+	errType, statusCode := "virtual_key_required", 401
+	_, _, err = plugin.PostMCPHook(ctx, nil, &schemas.BifrostError{
+		Type:       &errType,
+		StatusCode: &statusCode,
+		Error:      &schemas.ErrorField{Message: "refused"},
+		ExtraFields: schemas.BifrostErrorExtraFields{
+			ErrorType:      schemas.ErrorTypePolicyAccessDenied,
+			MCPRequestType: schemas.MCPRequestTypeChatToolCall,
+		},
+	})
+	if err != nil {
+		t.Fatalf("PostMCPHook() error = %v", err)
+	}
+	if err := plugin.Cleanup(); err != nil {
+		t.Fatalf("Cleanup() error = %v", err)
+	}
+
+	logEntry, err := store.FindMCPToolLog(context.Background(), "mcp-unauthenticated")
+	if err != nil {
+		t.Fatalf("the refusal is still logged: FindMCPToolLog() error = %v", err)
+	}
+	if logEntry.Status != "error" {
+		t.Fatalf("expected status error, got %q", logEntry.Status)
+	}
+	if logEntry.ArgumentsParsed != nil {
+		t.Fatalf("expected the arguments to be dropped, got %#v", logEntry.ArgumentsParsed)
+	}
+}
+
+// BenchmarkRefusedUnauthenticated is all the check adds to PostLLMHook and PostMCPHook: one nil
+// compare for a request that did not fail, and two field compares for one that did.
+func BenchmarkRefusedUnauthenticated(b *testing.B) {
+	statusCode := 401
+	cases := map[string]*schemas.BifrostError{
+		"no_error":                nil,
+		"provider_error":          {StatusCode: &statusCode, ExtraFields: schemas.BifrostErrorExtraFields{ErrorType: schemas.ErrorTypeProviderAuthFailed}},
+		"unauthenticated_refusal": {StatusCode: &statusCode, ExtraFields: schemas.BifrostErrorExtraFields{ErrorType: schemas.ErrorTypePolicyAccessDenied}},
+	}
+	for name, bifrostErr := range cases {
+		b.Run(name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = refusedUnauthenticated(bifrostErr)
+			}
+		})
+	}
+}
+
 // TestPostMCPHookSkipsRedactionMappingsWhenContentIsHidden pins that reveal mappings are attached
 // only when the MCP log's content is visible. With object-storage retention on, a key that turned
 // content off yields storeContent=true but visible=false: the arguments and result are removed, so
