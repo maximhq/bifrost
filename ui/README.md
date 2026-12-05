@@ -20,7 +20,7 @@ Bifrost UI is a React + Vite + TanStack Router web dashboard that serves as the 
 
 ### Prerequisites
 
-The UI is designed to work with the Bifrost HTTP transport backend. Get started with the complete setup:
+Install [Bun](https://bun.sh) (version pinned in `package.json`), then get started with the complete setup:
 
 **[Gateway Setup Guide →](https://docs.getbifrost.ai/quickstart/gateway/setting-up)**
 
@@ -28,10 +28,10 @@ The UI is designed to work with the Bifrost HTTP transport backend. Get started 
 
 ```bash
 # Install dependencies
-npm install
+bun install --frozen-lockfile
 
 # Start development server
-npm run dev
+bun run dev
 ```
 
 The development server runs on `http://localhost:3000` and connects to your Bifrost HTTP transport backend (default: `http://localhost:8080`).
@@ -87,7 +87,7 @@ return <button>{t("save")}</button>;
 const { t: tShell } = useTranslation("shell");
 ```
 
-Run `npm run i18n:check` before opening a pull request. It flags hardcoded user-facing strings and zod messages, and compares every catalog with English (missing keys, placeholders, `<Trans>` tags, plural forms, empty values, duplicate keys). The `ui-i18n` workflow runs it on every pull request that touches `ui/`. See the "UI i18n" section of the repo `AGENTS.md` for the full conventions.
+Run `bun run i18n:check` before opening a pull request. It flags hardcoded user-facing strings and zod messages, and compares every catalog with English (missing keys, placeholders, `<Trans>` tags, plural forms, empty values, duplicate keys). The `ui-i18n` workflow runs it on every pull request that touches `ui/`. See the "UI i18n" section of the repo `AGENTS.md` for the full conventions.
 
 Default namespace is `common`. `I18nextProvider` is mounted in `app/clientLayout.tsx`, so any Router child can use `useTranslation`.
 

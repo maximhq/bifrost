@@ -10,7 +10,8 @@ This guide walks you through setting up the Bifrost repository for local develop
 
 Before setting up the repository, ensure you have the following tools installed:
 - [Go](https://go.dev/doc/install) (1.27.4, the version `go.work` requires)
-- [Node.js](https://nodejs.org/en/download) (26, pinned in the repository's `.nvmrc`; with [nvm](https://github.com/nvm-sh/nvm) installed, run `nvm use` from the repository root to select it) and npm
+- [Node.js](https://nodejs.org/en/download) (26, pinned in the repository's `.nvmrc`; with [nvm](https://github.com/nvm-sh/nvm) installed, run `nvm use` from the repository root to select it) for the JS test tooling
+- [Bun](https://bun.sh) (1.4.5, pinned in `ui/package.json`) for UI dependencies and builds
 - [Make](/deployment-guides/how-to/install-make)
 - [Docker](https://www.docker.com) (optional, for containerized development)
 - [Air](https://github.com/air-verse/air?tab=readme-ov-file#installation) (for hot reloading, auto-installed by the Makefile when needed)

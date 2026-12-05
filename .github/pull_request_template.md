@@ -35,9 +35,9 @@ go test ./...
 
 # UI
 cd ui
-pnpm i || npm i
-pnpm test || npm test
-pnpm build || npm run build
+bun install --frozen-lockfile
+bun run typecheck
+bun run build
 ```
 
 If adding new configs or environment variables, document them here.

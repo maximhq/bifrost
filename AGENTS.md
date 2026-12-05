@@ -909,7 +909,7 @@ Systematically address unresolved PR review comments. Uses GraphQL to get unreso
 1. Find workspace page: `ui/app/workspace/<feature>/`
 2. Check existing `data-testid` attributes — E2E tests depend on them
 3. Add `data-testid` to new interactive elements
-4. Put every user-visible string through i18n (see [UI i18n](#ui-i18n)) and run `cd ui && npm run i18n:check`
+4. Put every user-visible string through i18n (see [UI i18n](#ui-i18n)) and run `cd ui && bun run i18n:check`
 5. Run `make run-e2e FLOW=<feature>` to verify
 6. If E2E tests break, use `/e2e-test sync` to update them
 
@@ -1267,7 +1267,7 @@ We use:
 Every user-visible string in `ui/` goes through i18next. That covers JSX text, text props (`label`, `placeholder`, `title`, `description`, `tooltip`, `aria-label`, `alt`), toasts, zod validation messages, and `label`/`title`/`description` fields in option, tab and column arrays.
 
 - In components: `const { t } = useTranslation("<ns>")`. Outside React: `i18n.t("key", { ns: "<ns>" })` from `@/lib/i18n`. Never write `"ns:key"`; `nsSeparator` is off.
-- Keys are typed against `ui/locales/en`, so an unknown key fails `npm run typecheck`. Do not cast `t` to get around it.
+- Keys are typed against `ui/locales/en`, so an unknown key fails `bun run typecheck`. Do not cast `t` to get around it.
 - Namespaces: `common` (shared verbs, entity names, `validation.*`, `apiErrors.*`), `shell` (nav and layout), `login`, `observability` (logs, metrics, traces), `models` (providers, routing, pricing), `mcp`, `governance` (virtual keys, budgets, teams), `config` (settings). Reuse an existing `common` key before adding a new one.
 - Adding a key: add it to `locales/en/<ns>.json` and to every other locale directory (de, es, fr, it, ja, ko, pt, ru, zh-CN, zh-TW) with a real translation, not the English text. Keep the same `{{placeholders}}`, the same `<Trans>` tags (`<b0>`, `<code1>`) and the same array lengths. Edit catalogs surgically; never re-serialize a whole file by hand.
 - One whole sentence per key. Interpolate values (`t("deleted", { name })`); never concatenate translated fragments or build sentences with `+`.
@@ -1283,9 +1283,9 @@ Every user-visible string in `ui/` goes through i18next. That covers JSX text, t
 Before finishing UI work, run from `ui/`:
 
 ```bash
-npm run i18n:check                 # hardcoded strings, validation messages, catalog parity; CI runs this
-npm run i18n:check -- app/workspace/logs   # limit the literal scan to the paths you touched
-npm run i18n:check -- --unused     # optional: English keys nothing references
+bun run i18n:check                 # hardcoded strings, validation messages, catalog parity; CI runs this
+bun run i18n:check -- app/workspace/logs   # limit the literal scan to the paths you touched
+bun run i18n:check -- --unused     # optional: English keys nothing references
 ```
 
 It must exit 0. The `ui-i18n` workflow fails a pull request otherwise.
@@ -1305,17 +1305,17 @@ It must exit 0. The `ui-i18n` workflow fails a pull request otherwise.
 After writing code, format only the files you changed:
 
 ```bash
-cd ui && npm run format:changed          # oxfmt on files changed against HEAD, plus untracked ones
-cd ui && npm run format:changed:check    # same set, check only
+cd ui && bun run format:changed          # oxfmt on files changed against HEAD, plus untracked ones
+cd ui && bun run format:changed:check    # same set, check only
 ```
 
-Do not run `npm run format` or `npm run format:check` across the tree. The committed files were not all formatted with the same oxfmt version, so a repo-wide run rewrites unrelated files that then have to be reverted. If a formatter run touched files outside your change, restore them with `git checkout -- <file>` before committing.
+Do not run `bun run format` or `bun run format:check` across the tree. The committed files were not all formatted with the same oxfmt version, so a repo-wide run rewrites unrelated files that then have to be reverted. If a formatter run touched files outside your change, restore them with `git checkout -- <file>` before committing.
 
 Then verify the build and the i18n check:
 
 ```bash
-cd ui && npm run build
-cd ui && npm run i18n:check
+cd ui && bun run build
+cd ui && bun run i18n:check
 ```
 
 * Code must pass formatting, build and i18n checks

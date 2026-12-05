@@ -204,6 +204,11 @@ jobs:
         with:
           node-version-file: ".nvmrc"
 
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.5"
+
       # Required by the test-integration step below: test-integrations.sh installs the
       # Python suite with `uv sync --frozen`, and its pip fallback cannot build
       # tests/integrations/python (a dependency manifest, not a package). Kept in step

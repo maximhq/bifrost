@@ -99,18 +99,18 @@ Use this for Alpine-based deployments or when you want minimal image size.
 
 ```dockerfile
 # --- UI Build Stage: Build the React + Vite frontend ---
-FROM node:25-alpine3.23 AS ui-builder
+FROM oven/bun:1.4.5-alpine AS ui-builder
 WORKDIR /app
 
 # Copy UI package files and install dependencies
-COPY ui/package*.json ./
-RUN npm ci
+COPY ui/package.json ui/bun.lock ./
+RUN bun install --frozen-lockfile
 
 # Copy UI source code
 COPY ui/ ./
 
 # Build UI (skip the copy-build step)
-RUN npm run build-enterprise
+RUN bun run build-enterprise
 
 # --- Go Build Stage: Compile the Go binary ---
 FROM golang:1.27.4-alpine3.24 AS builder
@@ -216,18 +216,18 @@ Use this for Debian/Ubuntu-based deployments or when deploying to glibc-based sy
 
 ```dockerfile
 # --- UI Build Stage: Build the React + Vite frontend ---
-FROM node:25-bookworm AS ui-builder
+FROM oven/bun:1.4.5 AS ui-builder
 WORKDIR /app
 
 # Copy UI package files and install dependencies
-COPY ui/package*.json ./
-RUN npm ci
+COPY ui/package.json ui/bun.lock ./
+RUN bun install --frozen-lockfile
 
 # Copy UI source code
 COPY ui/ ./
 
 # Build UI
-RUN npm run build-enterprise
+RUN bun run build-enterprise
 
 # --- Go Build Stage: Compile the Go binary ---
 FROM golang:1.27.4-bookworm AS builder

@@ -259,7 +259,7 @@ updates:
       interval: daily
     open-pull-requests-limit: 0
 
-  - package-ecosystem: npm
+  - package-ecosystem: bun
     directory: /ui
     schedule:
       interval: daily

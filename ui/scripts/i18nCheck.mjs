@@ -1,15 +1,15 @@
 #!/usr/bin/env node
 // i18n coverage check for the UI.
 //
-//   npm run i18n:check                 # both checks, exits 1 on any finding
-//   npm run i18n:check -- --literals   # only hardcoded user-facing strings
-//   npm run i18n:check -- --locales    # only locale catalogs vs English
-//   npm run i18n:check -- --strict     # also fail on "review" findings (object fields)
-//   npm run i18n:check -- --untranslated   # also flag multi-word values identical to English
-//   npm run i18n:check -- --unused     # also list English keys no source file references
-//   npm run i18n:check -- --summary    # counts per file / locale, no line listing
-//   npm run i18n:check -- --json       # machine-readable output
-//   npm run i18n:check -- app/workspace/logs   # limit the literal scan to paths
+//   bun run i18n:check                 # both checks, exits 1 on any finding
+//   bun run i18n:check -- --literals   # only hardcoded user-facing strings
+//   bun run i18n:check -- --locales    # only locale catalogs vs English
+//   bun run i18n:check -- --strict     # also fail on "review" findings (object fields)
+//   bun run i18n:check -- --untranslated   # also flag multi-word values identical to English
+//   bun run i18n:check -- --unused     # also list English keys no source file references
+//   bun run i18n:check -- --summary    # counts per file / locale, no line listing
+//   bun run i18n:check -- --json       # machine-readable output
+//   bun run i18n:check -- app/workspace/logs   # limit the literal scan to paths
 //
 // Literal findings come in two tiers:
 //   untranslated  JSX text, {"..."} children, text props, toast messages, zod validation messages.

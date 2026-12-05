@@ -2,11 +2,12 @@
 	"name": "@maximhq/bifrost-ui",
 	"version": "0.1.0",
 	"private": true,
+	"packageManager": "bun@1.4.5",
 	"scripts": {
 		"dev": "vite",
-		"build-enterprise": "vite build && npm run typecheck",
+		"build-enterprise": "vite build && bun run typecheck",
 		"typecheck": "tsc --noEmit",
-		"build": "vite build && npm run typecheck && npm run copy-build",
+		"build": "vite build && bun run typecheck && bun run copy-build",
 		"copy-build": "rm -rf ../transports/bifrost-http/ui && cp -r out ../transports/bifrost-http/ui",
 		"start": "vite preview",
 		"lint": "oxlint",
@@ -116,8 +117,8 @@
 		"tinypool": "2.1.2",
 		"zod": "$zod"
 	},
-	"allowScripts": {
-		"core-js@3.49.0": true,
-		"esbuild@0.28.1": true
-	}
+	"trustedDependencies": [
+		"core-js",
+		"esbuild"
+	]
 }
