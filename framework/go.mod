@@ -78,7 +78,7 @@ require (
 	github.com/aws/smithy-go v1.27.1 // indirect
 	github.com/bytedance/gopkg v0.1.3 // indirect
 	github.com/bytedance/sonic/loader v0.5.2 // indirect
-	github.com/canonical/starlark v0.0.0-20260428155828-9a81051fac39 // indirect
+	github.com/canonical/starlark v0.0.0-20260428155828-9a81051fac39
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
 	github.com/cloudwego/base64x v0.1.6 // indirect
 	github.com/cncf/xds/go v0.0.0-20260202195803-dba9d589def2 // indirect

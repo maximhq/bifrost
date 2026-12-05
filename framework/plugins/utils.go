@@ -59,45 +59,55 @@ func NewProxiedPluginDownloadClient(allow *network.Allowlist, factory *network.H
 	}
 }
 
-// DownloadPlugin downloads a plugin from a URL using client and returns the local file path
-func DownloadPlugin(pluginURL string, extension string, client *http.Client) (string, error) {
+// fetchPlugin downloads a plugin from an allowlisted http(s) URL into memory, refusing a body
+// over maxBytes. Every redirect target is checked against the allowlist too.
+func fetchPlugin(pluginURL string, client *http.Client, maxBytes int64) ([]byte, error) {
 	parsed, err := url.Parse(pluginURL)
 	if err != nil {
-		return "", fmt.Errorf("invalid plugin URL %q: %w", pluginURL, err)
+		return nil, fmt.Errorf("invalid plugin URL %q: %w", pluginURL, err)
 	}
 	if parsed.Scheme != "http" && parsed.Scheme != "https" {
-		return "", fmt.Errorf("unsupported plugin URL scheme %q (only http/https allowed)", parsed.Scheme)
+		return nil, fmt.Errorf("unsupported plugin URL scheme %q (only http/https allowed)", parsed.Scheme)
 	}
 	if err := CheckPluginURLAllowed(pluginURL); err != nil {
-		return "", err
+		return nil, err
 	}
 	client = withAllowlistedRedirects(client)
 
 	req, err := http.NewRequest(http.MethodGet, pluginURL, nil)
 	if err != nil {
-		return "", fmt.Errorf("invalid plugin URL %q: %w", pluginURL, err)
+		return nil, fmt.Errorf("invalid plugin URL %q: %w", pluginURL, err)
 	}
 	req.Header.Set("Accept", "application/octet-stream")
 	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("failed to download plugin: %w", err)
+		return nil, fmt.Errorf("failed to download plugin: %w", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("failed to download plugin: HTTP %d", resp.StatusCode)
+		return nil, fmt.Errorf("failed to download plugin: HTTP %d", resp.StatusCode)
 	}
 
 	// net/http's Transport negotiates and transparently decompresses gzip on our behalf
 	// here (no Accept-Encoding was set above), so body is already decompressed.
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxPluginDownloadBytes+1))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
 	if err != nil {
-		return "", fmt.Errorf("failed to read plugin body: %w", err)
+		return nil, fmt.Errorf("failed to read plugin body: %w", err)
 	}
-	if int64(len(body)) > maxPluginDownloadBytes {
-		return "", fmt.Errorf("plugin at %q exceeds %d-byte limit", pluginURL, maxPluginDownloadBytes)
+	if int64(len(body)) > maxBytes {
+		return nil, fmt.Errorf("plugin at %q exceeds %d-byte limit", pluginURL, maxBytes)
+	}
+	return body, nil
+}
+
+// DownloadPlugin downloads a plugin from a URL using client and returns the local file path
+func DownloadPlugin(pluginURL string, extension string, client *http.Client) (string, error) {
+	body, err := fetchPlugin(pluginURL, client, maxPluginDownloadBytes)
+	if err != nil {
+		return "", err
 	}
 
 	// Create a unique temporary file for the plugin
