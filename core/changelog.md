@@ -77,3 +77,4 @@
   </Warning>
 - chore: brotli 1.2.8 and dependency updates
 - chore: upgraded Go to 1.27.4
+- fix: Bedrock batch jobs send the full inference profile ARN as modelId [@jeremym-tanium](https://github.com/jeremym-tanium)
