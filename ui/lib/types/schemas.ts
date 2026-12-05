@@ -864,7 +864,7 @@ export const omlxKeyConfigSchema = z
 		url: secretVarSchema.optional(),
 	})
 	.refine((data) => isSecretVarSet(data.url), {
-		message: "Server URL is required",
+		error: () => i18n.t("validation.serverUrlIsRequired"),
 		path: ["url"],
 	});
 
