@@ -2297,11 +2297,13 @@ func convertMessage(ctx context.Context, model string, msg schemas.ChatMessage, 
 				// reasoning. Its wire shape follows the model, not the detail: a
 				// redacted-shape model takes it as reasoningContent.redactedContent,
 				// while a text-shape model that redacted part of its thinking
-				// (Claude on Converse does) gets it the way the Responses converter
-				// carries the same item -- an empty-text reasoningText with the blob
-				// in signature (convertBifrostReasoningToBedrockReasoning). Sending
-				// top-level redactedContent there instead is the wrong variant, which
-				// Anthropic answers with a 400 (see converseReasoningShape).
+				// (Claude on Converse does) currently gets it the way the Responses
+				// converter carries the same item -- an empty-text reasoningText with
+				// the blob in signature (convertBifrostReasoningToBedrockReasoning).
+				// Expecting Anthropic to return a 400 for reasoningContent.redactedContent
+				// on Claude is an assumption not yet confirmed by a live run: the 400
+				// documented on converseReasoningShape is about sending a model the
+				// other family's variant, not a redacted block Claude minted itself.
 				if detail.Data == nil || !isConverseBlob(*detail.Data) {
 					// Not a Converse blob: it cannot even deserialize, and Bedrock
 					// fails the whole turn with an empty SerializationException that

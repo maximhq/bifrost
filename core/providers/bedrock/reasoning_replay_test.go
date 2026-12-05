@@ -590,12 +590,14 @@ func TestChatReplayDropsForeignRedactedToken(t *testing.T) {
 // redacted-thinking block as an encrypted reasoning detail the same way it does for
 // Grok, and replay has to carry that detail back for a text-shape model too.
 //
-// The blob cannot go back as reasoningContent.redactedContent: converseReasoningShape
-// documents that Anthropic answers that variant with a 400. The Responses converter
-// already carries the identical item (empty summary plus encrypted content) for a
-// text-shape model as an empty-text reasoningText with the blob in signature
-// (TestConvertBifrostReasoningToBedrockReasoningEncryptedContent), so the Chat path
-// replays it the same way.
+// This currently assumes Bedrock/Anthropic returns a 400 for
+// reasoningContent.redactedContent on Claude, which is not yet confirmed by a live
+// run: the 400 documented on converseReasoningShape is about sending a model the
+// other family's variant rather than a block Claude minted itself. Because the
+// Responses converter already carries the identical item (empty summary plus
+// encrypted content) for a text-shape model as an empty-text reasoningText with
+// the blob in signature (TestConvertBifrostReasoningToBedrockReasoningEncryptedContent),
+// the Chat path currently replays it the same way.
 func TestClaudeRedactedReasoningSurvivesTheReplayLoop(t *testing.T) {
 	blob := "Y2xhdWRlLXJlZGFjdGVkLWJsb2I="
 	const model = "global.anthropic.claude-sonnet-4-6"
