@@ -799,10 +799,161 @@ func TestOmlxRerank_PassesOmlxErrorsThrough(t *testing.T) {
 	}
 }
 
+// --- count tokens ----------------------------------------------------------
+
+const omlxCountTokensResponseBody = `{"input_tokens":42}`
+
+// A Responses-shaped count-tokens request carrying a system prompt, a user turn,
+// sampling params, and one function tool.
+func newOmlxCountTokensRequest() *schemas.BifrostResponsesRequest {
+	return &schemas.BifrostResponsesRequest{
+		Provider: schemas.Omlx,
+		Model:    "Qwen/Qwen3-4B",
+		Input: []schemas.ResponsesMessage{
+			{Role: schemas.Ptr(schemas.ResponsesInputMessageRoleSystem), Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("You are terse.")}},
+			{Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("Hello")}},
+		},
+		Params: &schemas.ResponsesParameters{
+			MaxOutputTokens: schemas.Ptr(512),
+			Temperature:     schemas.Ptr(0.7),
+			Tools: []schemas.ResponsesTool{{
+				Type:        schemas.ResponsesToolTypeFunction,
+				Name:        schemas.Ptr("get_weather"),
+				Description: schemas.Ptr("Get the weather for a city."),
+				ResponsesToolFunction: &schemas.ResponsesToolFunction{
+					Parameters: &schemas.ToolFunctionParameters{
+						Type:       "object",
+						Properties: schemas.NewOrderedMapFromPairs(schemas.KV("city", map[string]interface{}{"type": "string"})),
+						Required:   []string{"city"},
+					},
+				},
+			}},
+		},
+	}
+}
+
+// oMLX's only token counter is its Anthropic-compatible route: the request lands
+// on /v1/messages/count_tokens with an Anthropic Messages body (system hoisted to
+// the top level, tools kept) minus max_tokens/temperature, which that endpoint
+// rejects, and {"input_tokens": N} maps onto Bifrost's count-tokens response.
+func TestOmlxCountTokens_PostsAnthropicBodyToCountTokensRoute(t *testing.T) {
+	t.Parallel()
+	var mu sync.Mutex
+	var gotPath, gotMethod string
+	var gotBody []byte
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		gotPath, gotMethod, gotBody = r.URL.Path, r.Method, body
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, omlxCountTokensResponseBody)
+	}))
+	defer server.Close()
+
+	provider := newTestOmlxProvider(t, server.URL)
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	resp, bifrostErr := provider.CountTokens(ctx, schemas.Key{}, newOmlxCountTokensRequest())
+	require.Nil(t, bifrostErr)
+
+	mu.Lock()
+	path, method, body := gotPath, gotMethod, string(gotBody)
+	mu.Unlock()
+	require.Equal(t, "/v1/messages/count_tokens", path)
+	require.Equal(t, http.MethodPost, method)
+
+	var wire map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal([]byte(body), &wire))
+	require.Contains(t, wire, "model")
+	require.Contains(t, wire, "messages")
+	require.Contains(t, wire, "system", "the leading system message must be Anthropic's top-level system field")
+	require.Contains(t, wire, "tools")
+	require.Contains(t, string(wire["tools"]), "get_weather")
+	require.NotContains(t, wire, "max_tokens", "count_tokens rejects max_tokens")
+	require.NotContains(t, wire, "temperature", "count_tokens rejects temperature")
+
+	require.NotNil(t, resp)
+	require.Equal(t, 42, resp.InputTokens)
+	require.NotNil(t, resp.TotalTokens)
+	require.Equal(t, 42, *resp.TotalTokens)
+	require.Equal(t, "Qwen/Qwen3-4B", resp.Model)
+}
+
+// Count tokens follows the provider's keyless posture: a local server with no key
+// value gets no Authorization header, a key value is sent as a bearer token.
+func TestOmlxCountTokensAuthentication(t *testing.T) {
+	t.Parallel()
+	var mu sync.Mutex
+	var gotAuth []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		gotAuth = append(gotAuth, r.Header.Get("Authorization"))
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, omlxCountTokensResponseBody)
+	}))
+	defer server.Close()
+
+	provider := newTestOmlxProvider(t, server.URL)
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+
+	_, bifrostErr := provider.CountTokens(ctx, schemas.Key{}, newOmlxCountTokensRequest())
+	require.Nil(t, bifrostErr)
+	_, bifrostErr = provider.CountTokens(ctx, schemas.Key{Value: *schemas.NewSecretVar("omlx-token")}, newOmlxCountTokensRequest())
+	require.Nil(t, bifrostErr)
+
+	mu.Lock()
+	auths := gotAuth
+	mu.Unlock()
+	require.Len(t, auths, 2)
+	require.Empty(t, auths[0], "a keyless oMLX must not get an Authorization header")
+	require.Equal(t, "Bearer omlx-token", auths[1])
+}
+
+// oMLX's own failures on the count-tokens route reach the caller with their status
+// and message — both the Anthropic error envelope the route answers with and
+// FastAPI's plain {"detail": "..."}.
+func TestOmlxCountTokens_SurfacesErrors(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		status int
+		body   string
+		want   string
+	}{
+		"anthropic envelope": {status: http.StatusBadRequest, body: `{"type":"error","error":{"type":"invalid_request_error","message":"model not found"}}`, want: "model not found"},
+		"fastapi detail":     {status: http.StatusNotFound, body: `{"detail":"model 'Qwen/Qwen3-4B' is not loaded"}`, want: "model 'Qwen/Qwen3-4B' is not loaded"},
+	} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(tc.status)
+			_, _ = fmt.Fprint(w, tc.body)
+		}))
+		provider := newTestOmlxProvider(t, server.URL)
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		_, bifrostErr := provider.CountTokens(ctx, schemas.Key{}, newOmlxCountTokensRequest())
+		server.Close()
+		require.NotNil(t, bifrostErr, name)
+		require.Equal(t, schemas.Ptr(tc.status), bifrostErr.StatusCode, name)
+		require.NotNil(t, bifrostErr.Error, name)
+		require.Contains(t, bifrostErr.Error.Message, tc.want, name)
+	}
+}
+
+// With no key URL and no provider base URL, count tokens fails locally with the
+// provider's configuration error instead of dialing an empty host.
+func TestOmlxCountTokensMissingBaseURLFailsBeforeNetwork(t *testing.T) {
+	t.Parallel()
+	provider := newTestOmlxProvider(t, "")
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	_, bifrostErr := provider.CountTokens(ctx, schemas.Key{}, newOmlxCountTokensRequest())
+	require.NotNil(t, bifrostErr)
+	require.Contains(t, bifrostErr.Error.Message, "no base URL configured")
+}
+
 // --- unsupported surface ----------------------------------------------------
 
 // Everything oMLX does not offer — OCR, image, video, batch, files,
-// token counting, containers, cached contents (Google-only; delegating to
+// containers, cached contents (Google-only; delegating to
 // openai would dial api.openai.com), and passthrough — fails fast with the
 // standard unsupported-operation error instead of hitting the network.
 func TestOmlxUnsupportedOperations(t *testing.T) {
@@ -916,10 +1067,6 @@ func TestOmlxUnsupportedOperations(t *testing.T) {
 		}},
 		{"FileContent", func() *schemas.BifrostError {
 			_, e := provider.FileContent(ctx, keys, &schemas.BifrostFileContentRequest{})
-			return e
-		}},
-		{"CountTokens", func() *schemas.BifrostError {
-			_, e := provider.CountTokens(ctx, key, &schemas.BifrostResponsesRequest{})
 			return e
 		}},
 		{"Compaction", func() *schemas.BifrostError {

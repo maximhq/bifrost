@@ -29,6 +29,7 @@ oMLX is an **OpenAI-compatible inference server for Apple Silicon** ([jundot/oml
 | Speech (TTS) | ✅ | - | `/v1/audio/speech` |
 | Transcriptions (STT) | ✅ | - | `/v1/audio/transcriptions` |
 | Rerank | ✅ | - | `/v1/rerank` |
+| Count Tokens | ✅ | - | `/v1/messages/count_tokens` |
 | Image Generation | ❌ | ❌ | - |
 | Files | ❌ | ❌ | - |
 | Batch | ❌ | ❌ | - |
@@ -174,6 +175,26 @@ Standard OpenAI audio endpoints (`/v1/audio/speech`, `/v1/audio/transcriptions`)
 
 ---
 
+# 8. Count Tokens
+
+Count Tokens uses oMLX's Anthropic-compatible `/v1/messages/count_tokens` route, which counts with the loaded model's tokenizer over the system prompt, messages, and tools. It is the only counting route oMLX exposes: there is no OpenAI-style endpoint, and `responses`-shaped input is converted to the Anthropic Messages body (oMLX's `TokenCountRequest`), with `max_tokens` and `temperature` stripped because that route does not accept them. The route is independent of chat and text traffic, which stay on the OpenAI-compatible endpoints.
+
+```bash
+curl http://localhost:8080/v1/responses/input_tokens \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "omlx/Qwen/Qwen3-4B",
+    "input": [
+      { "role": "system", "content": "You are a helpful assistant." },
+      { "role": "user", "content": "What is the weather in Paris?" }
+    ]
+  }'
+```
+
+Requires the model to be loaded in oMLX; a model the server cannot tokenize for returns oMLX's own error with its original status.
+
+---
+
 ## Unsupported Features
 
 | Feature | Reason |
@@ -183,7 +204,7 @@ Standard OpenAI audio endpoints (`/v1/audio/speech`, `/v1/audio/transcriptions`)
 | Batch Operations | Not offered by the oMLX API |
 | File Management | Not offered by the oMLX API |
 | Cached Contents | Google-only lifecycle; delegating to openai would dial api.openai.com (ollama/sgl parity) |
-| CountTokens / Compaction / Containers / Passthrough | Not offered by the oMLX API |
+| Compaction / Containers / Passthrough | Not offered by the oMLX API |
 
 <Note>
 oMLX follows the OpenAI API specification for request format and error handling. Authentication is optional and depends on deployment (no authentication required for local access, optional Bearer token for protected instances).
