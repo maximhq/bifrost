@@ -324,7 +324,8 @@ func stripQuery(path string) string {
 // every column PostRelayHook sets after the pending entry is taken, keyed by its database name,
 // so the row ends up as a row written in one shot would. Metadata is left as the partial stored
 // it, as the LLM reconcile leaves it. The bodies are named explicitly so a body the partial
-// stored and the final policy forbids is cleared.
+// stored and the final policy forbids is cleared. dropRequestBody also covers a call refused with no
+// caller accepted, whose row stays visible: its stored query goes with its body.
 func relayLogUpdateColumns(entry *logstore.RelayLog, dropRequestBody bool) map[string]any {
 	if err := entry.SerializeFields(); err != nil {
 		return nil
@@ -385,7 +386,7 @@ func relayLogUpdateColumns(entry *logstore.RelayLog, dropRequestBody bool) map[s
 	if dropRequestBody {
 		updates["request_body"] = nil
 	}
-	if entry.ContentHidden && entry.Path != "" {
+	if (entry.ContentHidden || dropRequestBody) && entry.Path != "" {
 		// The partial stored the full path; the final policy hides the query with the bodies.
 		updates["path"] = stripQuery(entry.Path)
 	}

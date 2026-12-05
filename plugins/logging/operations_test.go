@@ -7079,6 +7079,19 @@ func TestRelayLogDropsContentOfAnUnauthenticatedRefusal(t *testing.T) {
 		require.Equal(t, "/search", entry.Path)
 		require.True(t, entry.ContentHidden, "hidden by the operator's settings, as any row under them is")
 	})
+	t.Run("reconciling onto an evicted partial clears the query it stored", func(t *testing.T) {
+		// The partial row was written with the full path while the call was pending. The refusal row
+		// stays visible, so the update must name the path itself rather than rely on content_hidden.
+		entry := run(t, policyTestPlugin(nil, nil, false), "", refusal("virtual_key_required", 401))
+		entry.Path = "/search?q=private"
+		updates := relayLogUpdateColumns(entry, true)
+		require.Equal(t, "/search", updates["path"])
+		require.Contains(t, updates, "request_body")
+		require.Nil(t, updates["request_body"])
+		require.Equal(t, false, updates["content_hidden"])
+		_, named := relayLogUpdateColumns(&logstore.RelayLog{ID: "row", Path: "/search?q=1"}, false)["path"]
+		require.False(t, named, "an accepted caller's visible row keeps the path the partial stored")
+	})
 	t.Run("an accepted caller refused the relay keeps its content", func(t *testing.T) {
 		entry := run(t, policyTestPlugin(nil, nil, false), "", refusal("relay_blocked", 403))
 		require.False(t, entry.ContentHidden)
