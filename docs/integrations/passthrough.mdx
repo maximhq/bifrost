@@ -26,6 +26,8 @@ When you use passthrough endpoints, the request still flows through Bifrost core
   Default provider: `bedrock` (restricted to three operations, see [Bedrock Passthrough](#bedrock-passthrough))
 - `/sagemaker_passthrough`
   Default provider: `sagemaker` (restricted to endpoint invocations, see [SageMaker Passthrough](#sagemaker-passthrough))
+- `POST /v1/alpha/search` and `POST /openai/v1/alpha/search`
+  Default provider: `openai` (a single route, see [OpenAI Web Search](#openai-web-search))
 
 ---
 
@@ -56,6 +58,39 @@ Claude Code OAuth sign-in (`Authorization: Bearer sk-ant-oat…`) is handled sep
 ### OpenAI Passthrough
 
 - Uses `openai` as the default provider.
+
+### OpenAI Web Search
+
+Codex calls `POST {base_url}/alpha/search` for its standalone web search when a custom model provider enables it. With `base_url` pointing at Bifrost's `/v1`, that is `POST /v1/alpha/search`, which Bifrost serves as an OpenAI passthrough with the same rules as `/openai_passthrough`: the body goes upstream unchanged, `x-model-provider` may name a custom provider based on `openai`, and the request runs through virtual-key checks, rate limits and logging. Search responses carry no usage, so a search counts as one request and costs nothing. Bifrost does not forward `x-openai-actor-authorization`, a ChatGPT credential Codex may attach to the search; the provider gets its own key. A provider that lacks the route answers with its own status, typically `404`, and Bifrost passes it on.
+
+The provider must allow the route in its passthrough policy, otherwise the request is refused with `403`:
+
+```json
+{
+  "providers": {
+    "codex-upstream": {
+      "custom_provider_config": {
+        "base_provider_type": "openai",
+        "allowed_requests": { "responses": true, "responses_stream": true, "passthrough": true }
+      },
+      "passthrough": {
+        "allowed_routes": [{ "methods": ["POST"], "path": "/v1/alpha/search" }]
+      }
+    }
+  }
+}
+```
+
+In the Codex provider entry, send the provider name with every request:
+
+```toml
+[model_providers.bifrost]
+base_url = "https://gateway.example.com/v1"
+http_headers = { "x-model-provider" = "codex-upstream" }
+supports_standalone_web_search = true
+```
+
+`/v1/responses` still picks its provider from the model and the virtual key and does not read this header.
 
 ### Anthropic Passthrough
 

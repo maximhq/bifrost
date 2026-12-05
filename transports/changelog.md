@@ -1,3 +1,4 @@
+[feat]: forward `POST /v1/alpha/search` (Codex standalone web search) to OpenAI-based custom providers that allow the route in their passthrough policy
 [fix]: preserve repeated passthrough request headers [@Zzzisey](https://github.com/Zzzisey)
 
 ## 🔒 Security
