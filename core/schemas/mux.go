@@ -1993,6 +1993,7 @@ type ChatToResponsesStreamState struct {
 	CurrentOutputIndex    int                 // Current output index counter
 	ToolCallOutputIndices map[string]int      // Maps tool call ID to output index
 	OpenToolCallID        string              // Tool call whose output item is open (closed before the next one is added)
+	PendingToolCallIDs    []string            // Tool calls seen but not added yet, held until their first argument delta
 	ToolCallsDone         map[string]struct{} // Tool call IDs whose done events have been emitted
 	SequenceNumber        int                 // Monotonic sequence number across all chunks
 	ServiceTier           *BifrostServiceTier // Served tier from the latest chunk that carried one
@@ -2075,6 +2076,7 @@ func AcquireChatToResponsesStreamState() *ChatToResponsesStreamState {
 	state.ReasoningOutputIndex = 0
 	state.ReasoningBuffer = strings.Builder{}
 	state.OpenToolCallID = ""
+	state.PendingToolCallIDs = state.PendingToolCallIDs[:0]
 	state.SequenceNumber = 0
 	state.ServiceTier = nil
 	state.Speed = nil
@@ -2121,6 +2123,7 @@ func ReleaseChatToResponsesStreamState(state *ChatToResponsesStreamState) {
 		state.ReasoningOutputIndex = 0
 		state.ReasoningBuffer = strings.Builder{}
 		state.OpenToolCallID = ""
+		state.PendingToolCallIDs = state.PendingToolCallIDs[:0]
 		state.SequenceNumber = 0
 		state.ServiceTier = nil
 		state.Speed = nil
@@ -2324,6 +2327,60 @@ func (cr *BifrostChatResponse) ToBifrostResponsesStreamResponse(state *ChatToRes
 		}
 	}
 
+	// openToolCall closes the open tool call (with prevStatus), then assigns the next output index to a
+	// held tool call and emits its output_item.added. Opening a call only when its own
+	// arguments start (or at finish) keeps argument deltas for the previous call inside
+	// that call's item when an upstream sends a call's arguments after the next call's
+	// id and name.
+	openToolCall := func(toolCallID string, prevStatus string) {
+		pendingAt := -1
+		for i, id := range state.PendingToolCallIDs {
+			if id == toolCallID {
+				pendingAt = i
+				break
+			}
+		}
+		if pendingAt < 0 {
+			return
+		}
+		state.PendingToolCallIDs = append(state.PendingToolCallIDs[:pendingAt], state.PendingToolCallIDs[pendingAt+1:]...)
+		closeOpenToolCall(prevStatus)
+
+		outputIndex := state.CurrentOutputIndex
+		if outputIndex == 0 {
+			outputIndex = 1 // Skip 0 if text is using it
+		}
+		state.CurrentOutputIndex = outputIndex + 1
+		state.ToolCallOutputIndices[toolCallID] = outputIndex
+		state.OpenToolCallID = toolCallID
+
+		var namePtr *string
+		if name, ok := state.ToolCallNames[toolCallID]; ok {
+			namePtr = &name
+		}
+		callID := toolCallID
+		statusInProgress := "in_progress"
+		item := &ResponsesMessage{
+			ID:     &callID,
+			Type:   Ptr(ResponsesMessageTypeFunctionCall),
+			Status: &statusInProgress,
+			ResponsesToolMessage: &ResponsesToolMessage{
+				CallID:    &callID,
+				Name:      namePtr,
+				Arguments: Ptr(""), // Arguments will be filled by deltas
+			},
+		}
+		responses = append(responses, &BifrostResponsesStreamResponse{
+			Type:           ResponsesStreamResponseTypeOutputItemAdded,
+			SequenceNumber: state.SequenceNumber,
+			OutputIndex:    Ptr(outputIndex),
+			ContentIndex:   Ptr(1), // Tool calls use content_index:1
+			Item:           item,
+			ExtraFields:    cr.ExtraFields,
+		})
+		state.SequenceNumber++
+	}
+
 	// Reasoning streams before any text. Open a dedicated reasoning item so a proper
 	// content_block_start (type=thinking) precedes every thinking delta; a bare delta
 	// at an index no start opened makes strict clients (Claude Code) drop the stream.
@@ -2485,11 +2542,9 @@ func (cr *BifrostChatResponse) ToBifrostResponsesStreamResponse(state *ChatToRes
 
 		// Check if this is a new tool call (only when ID is present)
 		if toolCall.ID != nil && *toolCall.ID != "" {
-			if _, exists := state.ToolCallOutputIndices[toolCallID]; !exists {
+			if _, exists := state.ToolArgumentBuffers[toolCallID]; !exists {
 				// Close reasoning item so its thinking block is bracketed before the tool block.
 				closeReasoningItem()
-				// Close the previous tool call so tool blocks are sequential, not nested.
-				closeOpenToolCall("completed")
 				// Close text item if still open and has content
 				if state.TextItemAdded && !state.TextItemClosed && state.TextItemHasContent {
 					outputIndex := state.TextOutputIndex
@@ -2565,14 +2620,6 @@ func (cr *BifrostChatResponse) ToBifrostResponsesStreamResponse(state *ChatToRes
 					state.TextItemClosed = true
 				}
 
-				// Assign new output index for tool call
-				outputIndex := state.CurrentOutputIndex
-				if outputIndex == 0 {
-					outputIndex = 1 // Skip 0 if text is using it
-				}
-				state.CurrentOutputIndex = outputIndex + 1
-				state.ToolCallOutputIndices[toolCallID] = outputIndex
-
 				// Store tool call info and index mapping
 				state.ItemIDs[toolCallID] = toolCallID
 				state.ToolCallIndexToID[toolCall.Index] = toolCallID
@@ -2580,55 +2627,43 @@ func (cr *BifrostChatResponse) ToBifrostResponsesStreamResponse(state *ChatToRes
 					state.ToolCallNames[toolCallID] = *toolCall.Function.Name
 				}
 
-				// Initialize argument buffer
+				// Initialize argument buffer and hold the call. The first call opens right
+				// away; a later one opens when its own arguments start (or at finish), and
+				// the previous call is closed at that point.
 				state.ToolArgumentBuffers[toolCallID] = ""
-				state.OpenToolCallID = toolCallID
-
-				// Emit output_item.added for function call
-				statusInProgress := "in_progress"
-				item := &ResponsesMessage{
-					ID:     &toolCallID,
-					Type:   Ptr(ResponsesMessageTypeFunctionCall),
-					Status: &statusInProgress,
-					ResponsesToolMessage: &ResponsesToolMessage{
-						CallID:    &toolCallID,
-						Name:      toolCall.Function.Name,
-						Arguments: Ptr(""), // Arguments will be filled by deltas
-					},
+				state.PendingToolCallIDs = append(state.PendingToolCallIDs, toolCallID)
+				if state.OpenToolCallID == "" {
+					openToolCall(toolCallID, "completed")
 				}
-
-				responses = append(responses, &BifrostResponsesStreamResponse{
-					Type:           ResponsesStreamResponseTypeOutputItemAdded,
-					SequenceNumber: state.SequenceNumber,
-					OutputIndex:    Ptr(outputIndex),
-					ContentIndex:   Ptr(contentIndex),
-					Item:           item,
-					ExtraFields:    cr.ExtraFields,
-				})
-				state.SequenceNumber++
 			}
 		}
 
 		// Accumulate and emit function call arguments delta
 		// This works for both chunks with ID and chunks without ID (using looked-up ID)
 		if toolCall.Function.Arguments != "" {
-			outputIndex := state.ToolCallOutputIndices[toolCallID]
+			openToolCall(toolCallID, "completed")
 			state.ToolArgumentBuffers[toolCallID] += toolCall.Function.Arguments
+			// If the call's done events are already out (its arguments resumed after the
+			// next call's started), keep the text for response.completed but send no
+			// delta for a closed item.
+			if _, done := state.ToolCallsDone[toolCallID]; !done {
+				outputIndex := state.ToolCallOutputIndices[toolCallID]
 
-			itemID := state.ItemIDs[toolCallID]
-			response := &BifrostResponsesStreamResponse{
-				Type:           ResponsesStreamResponseTypeFunctionCallArgumentsDelta,
-				SequenceNumber: state.SequenceNumber,
-				OutputIndex:    Ptr(outputIndex),
-				ContentIndex:   Ptr(contentIndex),
-				Delta:          &toolCall.Function.Arguments,
-				ExtraFields:    cr.ExtraFields,
+				itemID := state.ItemIDs[toolCallID]
+				response := &BifrostResponsesStreamResponse{
+					Type:           ResponsesStreamResponseTypeFunctionCallArgumentsDelta,
+					SequenceNumber: state.SequenceNumber,
+					OutputIndex:    Ptr(outputIndex),
+					ContentIndex:   Ptr(contentIndex),
+					Delta:          &toolCall.Function.Arguments,
+					ExtraFields:    cr.ExtraFields,
+				}
+				if itemID != "" {
+					response.ItemID = &itemID
+				}
+				responses = append(responses, response)
+				state.SequenceNumber++
 			}
-			if itemID != "" {
-				response.ItemID = &itemID
-			}
-			responses = append(responses, response)
-			state.SequenceNumber++
 		}
 	}
 
@@ -2726,6 +2761,12 @@ func (cr *BifrostChatResponse) ToBifrostResponsesStreamResponse(state *ChatToRes
 			})
 			state.SequenceNumber++
 			state.TextItemClosed = true
+		}
+
+		// Open and close any tool call still held (e.g. a no-arg call after another call),
+		// in the order the calls arrived.
+		for len(state.PendingToolCallIDs) > 0 {
+			openToolCall(state.PendingToolCallIDs[0], terminalStatus)
 		}
 
 		// Collect tool call IDs sorted by outputIndex for deterministic order

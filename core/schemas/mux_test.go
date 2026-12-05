@@ -3249,12 +3249,27 @@ func checkToolCallItemsClosed(t *testing.T, events []*BifrostResponsesStreamResp
 	lastDone := -1
 	added := map[int]bool{}
 	done := map[int]*ResponsesMessage{}
+	streamed := map[int]string{} // argument deltas per output index
 	for _, evt := range events {
 		if evt == nil || evt.OutputIndex == nil {
 			continue
 		}
 		idx := *evt.OutputIndex
 		switch evt.Type {
+		case ResponsesStreamResponseTypeFunctionCallArgumentsDelta:
+			if idx != open {
+				t.Fatalf("function_call_arguments.delta for index %d while index %d is open", idx, open)
+			}
+			if evt.Delta != nil {
+				streamed[idx] += *evt.Delta
+			}
+		case ResponsesStreamResponseTypeFunctionCallArgumentsDone:
+			if idx != open {
+				t.Fatalf("function_call_arguments.done for index %d while index %d is open", idx, open)
+			}
+			if evt.Arguments == nil || *evt.Arguments != streamed[idx] {
+				t.Fatalf("function_call_arguments.done for index %d: arguments %v, streamed %q", idx, evt.Arguments, streamed[idx])
+			}
 		case ResponsesStreamResponseTypeOutputItemAdded:
 			if open != -1 {
 				t.Fatalf("output_item.added for index %d while index %d is still open", idx, open)
@@ -3273,6 +3288,9 @@ func checkToolCallItemsClosed(t *testing.T, events []*BifrostResponsesStreamResp
 			}
 			lastDone = idx
 			done[idx] = evt.Item
+			if evt.Item != nil && evt.Item.ResponsesToolMessage != nil && evt.Item.Arguments != nil && *evt.Item.Arguments != streamed[idx] {
+				t.Fatalf("output_item.done for index %d: arguments %q, streamed %q", idx, *evt.Item.Arguments, streamed[idx])
+			}
 			if idx == open {
 				open = -1
 			}
@@ -3339,6 +3357,44 @@ func TestToBifrostResponsesStreamResponse_InterleavedToolCallDeltas(t *testing.T
 	}
 	if deltas[1] != `{"command":"ls"}` || deltas[2] != `{"command":"pwd"}` {
 		t.Fatalf("argument deltas = %v", deltas)
+	}
+	if *done[1].Arguments != `{"command":"ls"}` || *done[2].Arguments != `{"command":"pwd"}` {
+		t.Fatalf("output_item.done arguments = %q, %q", *done[1].Arguments, *done[2].Arguments)
+	}
+	args := completedFunctionCallArgs(t, all)
+	if args["call_0"] != `{"command":"ls"}` || args["call_1"] != `{"command":"pwd"}` {
+		t.Fatalf("response.completed function call arguments = %v", args)
+	}
+}
+
+// If the first call's arguments resume after the second call's arguments have
+// started, the first call is already done. Its late fragment is not streamed (no
+// delta may follow a call's done events), but response.completed still carries the
+// full arguments.
+func TestToBifrostResponsesStreamResponse_FirstCallArgumentsResumeAfterSecondCall(t *testing.T) {
+	state := AcquireChatToResponsesStreamState()
+	defer ReleaseChatToResponsesStreamState(state)
+
+	toolCallsFinish := string(BifrostFinishReasonToolCalls)
+	chunks := []*BifrostChatResponse{
+		toolStreamChunk(toolCallDelta(0, "call_0", "bash", ""), nil),
+		toolStreamChunk(toolCallDelta(1, "call_1", "bash", ""), nil),
+		toolStreamChunk(toolCallDelta(0, "", "", `{"command":`), nil),
+		toolStreamChunk(toolCallDelta(1, "", "", `{"command":"pwd"}`), nil),
+		toolStreamChunk(toolCallDelta(0, "", "", `"ls"}`), nil),
+		toolStreamChunk(&ChatStreamResponseChoiceDelta{}, &toolCallsFinish),
+	}
+	var all []*BifrostResponsesStreamResponse
+	for _, c := range chunks {
+		all = append(all, c.ToBifrostResponsesStreamResponse(state)...)
+	}
+
+	done := checkToolCallItemsClosed(t, all)
+	if len(done) != 2 {
+		t.Fatalf("expected 2 output_item.done events, got %d", len(done))
+	}
+	if *done[1].Arguments != `{"command":` || *done[2].Arguments != `{"command":"pwd"}` {
+		t.Fatalf("output_item.done arguments = %q, %q", *done[1].Arguments, *done[2].Arguments)
 	}
 	args := completedFunctionCallArgs(t, all)
 	if args["call_0"] != `{"command":"ls"}` || args["call_1"] != `{"command":"pwd"}` {

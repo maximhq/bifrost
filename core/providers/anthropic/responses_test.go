@@ -4878,6 +4878,7 @@ func TestParallelToolCallStream_BlocksAreSequential(t *testing.T) {
 		name      string
 		chunks    []*schemas.BifrostChatResponse
 		wantTools []string
+		wantInput []string // input_json_delta text per tool_use block
 	}{
 		{
 			name: "sequential",
@@ -4890,6 +4891,7 @@ func TestParallelToolCallStream_BlocksAreSequential(t *testing.T) {
 				finish,
 			},
 			wantTools: []string{"call_0", "call_1", "call_2"},
+			wantInput: []string{`{"command":"ls"}`, `{"command":"pwd"}`, `{"command":"cat a.txt"}`},
 		},
 		{
 			name: "interleaved deltas",
@@ -4901,6 +4903,7 @@ func TestParallelToolCallStream_BlocksAreSequential(t *testing.T) {
 				finish,
 			},
 			wantTools: []string{"call_0", "call_1"},
+			wantInput: []string{`{"command":"ls"}`, `{"command":"pwd"}`},
 		},
 		{
 			name: "no-arg tool",
@@ -4910,6 +4913,7 @@ func TestParallelToolCallStream_BlocksAreSequential(t *testing.T) {
 				finish,
 			},
 			wantTools: []string{"call_0", "call_1"},
+			wantInput: []string{"", `{"command":"ls"}`},
 		},
 	}
 
@@ -4923,6 +4927,8 @@ func TestParallelToolCallStream_BlocksAreSequential(t *testing.T) {
 			open := -1
 			stopped := map[int]bool{}
 			var toolIDs []string
+			input := map[int]string{}
+			toolBlock := map[int]bool{}
 			var sawMessageStop bool
 			for _, c := range tc.chunks {
 				for _, r := range c.ToBifrostResponsesStreamResponse(state) {
@@ -4938,6 +4944,17 @@ func TestParallelToolCallStream_BlocksAreSequential(t *testing.T) {
 							open = *e.Index
 							if e.ContentBlock != nil && e.ContentBlock.Type == AnthropicContentBlockTypeToolUse && e.ContentBlock.ID != nil {
 								toolIDs = append(toolIDs, *e.ContentBlock.ID)
+								toolBlock[open] = true
+							}
+						case AnthropicStreamEventTypeContentBlockDelta:
+							if e.Index == nil {
+								t.Fatal("content_block_delta with nil index")
+							}
+							if *e.Index != open {
+								t.Fatalf("content_block_delta[%d] while block %d is open", *e.Index, open)
+							}
+							if e.Delta != nil && e.Delta.Type == AnthropicStreamDeltaTypeInputJSON && e.Delta.PartialJSON != nil {
+								input[*e.Index] += *e.Delta.PartialJSON
 							}
 						case AnthropicStreamEventTypeContentBlockStop:
 							if e.Index == nil {
@@ -4970,6 +4987,15 @@ func TestParallelToolCallStream_BlocksAreSequential(t *testing.T) {
 				if toolIDs[i] != id {
 					t.Fatalf("tool_use blocks = %v, want %v", toolIDs, tc.wantTools)
 				}
+			}
+			var gotInput []string
+			for idx := 0; idx < len(stopped)+1; idx++ {
+				if toolBlock[idx] {
+					gotInput = append(gotInput, input[idx])
+				}
+			}
+			if strings.Join(gotInput, "|") != strings.Join(tc.wantInput, "|") {
+				t.Fatalf("tool_use input = %q, want %q", gotInput, tc.wantInput)
 			}
 		})
 	}
