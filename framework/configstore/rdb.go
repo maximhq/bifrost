@@ -4149,7 +4149,7 @@ func (s *RDBConfigStore) getVirtualKeysWindow(ctx context.Context, db *gorm.DB, 
 		case "created_at":
 			orderClause = fmt.Sprintf("governance_virtual_keys.created_at %s, governance_virtual_keys.id ASC", dir)
 		case "status":
-			orderClause = fmt.Sprintf("governance_virtual_keys.is_active %s, governance_virtual_keys.id ASC", dir)
+			orderClause = fmt.Sprintf("COALESCE(governance_virtual_keys.is_active, TRUE) %s, governance_virtual_keys.id ASC", dir)
 		}
 	}
 

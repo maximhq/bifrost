@@ -4792,11 +4792,13 @@ func TestNormalizeVirtualKeyIsActiveResumesAfterFailure(t *testing.T) {
 	var rows []struct {
 		ID         string
 		ConfigHash string
+		IsActive   bool
 	}
-	require.NoError(t, db.Table("governance_virtual_keys").Select("id, config_hash").Find(&rows).Error)
+	require.NoError(t, db.Table("governance_virtual_keys").Select("id, config_hash, is_active").Find(&rows).Error)
 	actualHashes := make(map[string]string, len(rows))
 	for _, row := range rows {
 		actualHashes[row.ID] = row.ConfigHash
+		require.Equal(t, row.ID != "disabled", row.IsActive, "unexpected active state for key %q", row.ID)
 	}
 	require.Equal(t, expectedHashes, actualHashes, "every row must retain its exact original hash, including disabled keys")
 }

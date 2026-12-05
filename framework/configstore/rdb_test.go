@@ -1587,6 +1587,36 @@ func TestGetVirtualKeysPaginated_AssignmentFilters(t *testing.T) {
 	}
 }
 
+func TestGetVirtualKeysPaginated_StatusSortAcrossRepair(t *testing.T) {
+	for name, store := range virtualKeyStoreBackends(t) {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			for _, id := range []string{"a-legacy", "b-active", "c-legacy", "d-disabled"} {
+				require.NoError(t, store.CreateVirtualKey(ctx, &tables.TableVirtualKey{
+					ID: id, Name: id, Value: *schemas.NewSecretVar("vk-" + id),
+					IsActive: schemas.Ptr(id != "d-disabled"),
+				}))
+			}
+			require.NoError(t, store.DB().Exec("UPDATE governance_virtual_keys SET is_active = NULL WHERE id IN ('a-legacy', 'c-legacy')").Error)
+
+			pageIDs := func(order string, offset int) []string {
+				t.Helper()
+				keys, _, err := store.GetVirtualKeysPaginated(ctx, VirtualKeyQueryParams{
+					SortBy: "status", Order: order, Offset: offset, Limit: 2,
+				})
+				require.NoError(t, err)
+				require.Len(t, keys, 2)
+				return []string{keys[0].ID, keys[1].ID}
+			}
+			asc := pageIDs("asc", 0)
+			desc := pageIDs("desc", 0)
+			require.NoError(t, migrationNormalizeVirtualKeyIsActive(ctx, store.DB(), testMigrationLogger))
+			assert.Equal(t, []string{"d-disabled", "a-legacy", "b-active", "c-legacy"}, append(asc, pageIDs("asc", 2)...))
+			assert.Equal(t, []string{"a-legacy", "b-active", "c-legacy", "d-disabled"}, append(desc, pageIDs("desc", 2)...))
+		})
+	}
+}
+
 // TestGetVirtualKeysPaginated_Search covers the fields a search term matches. The
 // search box is the only free-text affordance on the virtual keys page, so it
 // matches everything the "Assigned To" column can display - the key's own name,
@@ -6752,10 +6782,9 @@ func TestValidatePublicBaseURLLengthMatchesColumns(t *testing.T) {
 // schema can be dropped afterwards.
 const vkMetadataPGSchema = "configstore_vk_metadata_test"
 
-// vkMetadataStoreBackends returns the SQLite store and, when the local test Postgres is reachable,
-// a Postgres store with the virtual key tables. The metadata filter is dialect-specific SQL, so
-// both must agree.
-func vkMetadataStoreBackends(t *testing.T) map[string]*RDBConfigStore {
+// virtualKeyStoreBackends returns the SQLite store and, when the local test Postgres is reachable,
+// a Postgres store with the virtual key tables.
+func virtualKeyStoreBackends(t *testing.T) map[string]*RDBConfigStore {
 	t.Helper()
 	backends := map[string]*RDBConfigStore{"sqlite": setupRDBTestStore(t)}
 	if pg := trySetupPostgresVKMetadataStore(t); pg != nil {
@@ -6828,7 +6857,7 @@ func trySetupPostgresSchemaStore(t *testing.T, schema string, models ...interfac
 }
 
 func TestGetVirtualKeysPaginated_MetadataFiltersAndSearch(t *testing.T) {
-	for name, store := range vkMetadataStoreBackends(t) {
+	for name, store := range virtualKeyStoreBackends(t) {
 		t.Run(name, func(t *testing.T) {
 			ctx := context.Background()
 			seed := []*tables.TableVirtualKey{
