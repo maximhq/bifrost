@@ -803,7 +803,7 @@ const redactionMask = "synt" + "*".repeat(24) + "6789";
 // Key server URLs are validated as http(s) URLs once resolved, so they use a URL canary.
 const redactionUrlRef = "env.BIFROST_SECRET_REDACTION_URL_CANARY";
 const redactionUrlMask = "http" + "*".repeat(24) + "6789";
-const redactionUrlFields = new Set(["OllamaKeyConfig.url", "SGLKeyConfig.url", "VLLMKeyConfig.url"]);
+const redactionUrlFields = new Set(["OllamaKeyConfig.url", "OmlxKeyConfig.url", "SGLKeyConfig.url", "VLLMKeyConfig.url"]);
 
 test("redaction folder authenticates the initial request as well as callback requests", () => {
   let header;
@@ -1156,6 +1156,110 @@ test("routing-wiring: a trail check resolves run variables in the lines it expec
     variables: { replaceIn: (v) => v.split("{{run_id}}").join("run7") },
   };
   assert.throws(() => new Function("pm", probe)(pm), /should not contain/, "an absent line naming {{run_id}} was not resolved before the check");
+});
+
+// ── Routing wiring: the passthrough-scoping upstream-body checks ──────────────
+// Those cases read the served attempt's upstream body from extra_fields.raw_request, which on a
+// stream rides the SSE frame that carries it. The scans must find it whether it arrives as an
+// object or as a JSON string, fail loudly when no frame carries it, and never pass vacuously.
+function assertNowBody(src) {
+  return src.slice(src.indexOf("function assertNow() {") + "function assertNow() {".length, src.indexOf("\n}\nvar ok = true"));
+}
+
+const passthroughStreamCheck = routingWiringRequests().find((item) => listenScript(item, "test").includes("the stream never terminated"));
+assert.ok(passthroughStreamCheck, "no routing-wiring stream check that scans SSE frames for raw_request");
+const passthroughStreamSrc = assertNowBody(listenScript(passthroughStreamCheck, "test"));
+
+function passthroughSse(rawRequest) {
+  const frames = [
+    'data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"ok"}}]}',
+    "",
+    'data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}',
+    "",
+  ];
+  if (rawRequest !== undefined) {
+    frames.push('data: ' + JSON.stringify({ id: "c1", object: "chat.completion.chunk", choices: [], extra_fields: { raw_request: rawRequest } }), "");
+  }
+  frames.push("data: [DONE]", "");
+  return frames.join("\n");
+}
+
+function runPassthroughStream(rawRequest) {
+  const pm = { response: { code: 200, text: () => passthroughSse(rawRequest) } };
+  new Function("pm", passthroughStreamSrc)(pm);
+}
+
+test("routing-wiring: the stream passthrough check reads raw_request from the frame carrying it", () => {
+  runPassthroughStream({ model: "gpt-4o-mini" });
+  runPassthroughStream(JSON.stringify({ model: "gpt-4o-mini" }));
+});
+
+test("routing-wiring: the stream passthrough check fails on a leaked param and on a missing capture", () => {
+  assert.throws(() => runPassthroughStream({ model: "gpt-4o-mini", harness_top_k: 40 }), /leaked into the fallback body/);
+  assert.throws(() => runPassthroughStream(undefined), /x-bf-send-back-raw-request was not honored/);
+});
+
+test("routing-wiring: the stream passthrough check fails when the stream never terminates", () => {
+  const src = passthroughStreamSrc;
+  const pm = { response: { code: 200, text: () => 'data: {"choices":[{"index":0,"delta":{"content":"x"}}],"extra_fields":{"raw_request":{"model":"m"}}}' } };
+  assert.throws(() => new Function("pm", src)(pm), /never terminated/);
+});
+
+const passthroughUnaryCheck = routingWiringRequests().find((item) => listenScript(item, "test").includes("a provider-raised passthrough flag leaked"));
+assert.ok(passthroughUnaryCheck, "no routing-wiring unary check that reads extra_fields.raw_request");
+const passthroughUnarySrc = assertNowBody(listenScript(passthroughUnaryCheck, "test"));
+
+function passthroughUnaryBody(rawRequest) {
+  return {
+    choices: [{ index: 0, message: { role: "assistant", content: "ok" } }],
+    extra_fields: {
+      routing_info: {
+        provider: "catwiring-rt-passthrough-scoping-unary-fallbacks-c-run7",
+        is_fallback: true,
+        primary_provider: "catwiring-rt-passthrough-scoping-unary-fallbacks-run7",
+        primary_model: "gpt-4o-mini",
+      },
+      raw_request: rawRequest,
+    },
+  };
+}
+
+function runPassthroughUnary(rawRequest) {
+  const body = passthroughUnaryBody(rawRequest);
+  const pm = {
+    response: { code: 200, json: () => body, text: () => JSON.stringify(body) },
+    variables: { get: () => "run7", replaceIn: (v) => v.split("{{run_id}}").join("run7") },
+  };
+  new Function("pm", passthroughUnarySrc)(pm);
+}
+
+test("routing-wiring: the unary passthrough check reads the body's extra_fields.raw_request", () => {
+  runPassthroughUnary({ model: "gpt-4o-mini", max_tokens: 5 });
+  runPassthroughUnary(JSON.stringify({ model: "gpt-4o-mini" }));
+  assert.throws(() => runPassthroughUnary({ model: "gpt-4o-mini", harness_top_k: 40 }), /leaked into the fallback body/);
+  assert.throws(() => runPassthroughUnary(undefined), /x-bf-send-back-raw-request was not honored/);
+});
+
+// The opt-in side of the same pair: the caller's true must reach the fallback, so the check
+// demands the merged key with its exact value — a missing or rewritten one fails.
+const passthroughPresentCheck = routingWiringRequests().find((item) => listenScript(item, "test").includes("the fallback body does not carry"));
+assert.ok(passthroughPresentCheck, "no routing-wiring check that requires the merged upstream param");
+const passthroughPresentSrc = assertNowBody(listenScript(passthroughPresentCheck, "test"));
+
+function runPassthroughPresent(rawRequest) {
+  const body = passthroughUnaryBody(rawRequest);
+  const pm = {
+    response: { code: 200, json: () => body, text: () => JSON.stringify(body) },
+    variables: { get: () => "run7", replaceIn: (v) => v.split("{{run_id}}").join("run7") },
+  };
+  new Function("pm", passthroughPresentSrc)(pm);
+}
+
+test("routing-wiring: the merged-param check passes only when the value reached the upstream body", () => {
+  runPassthroughPresent({ model: "gpt-4o-mini", harness_top_k: 40 });
+  assert.throws(() => runPassthroughPresent({ model: "gpt-4o-mini" }), /does not carry harness_top_k/);
+  assert.throws(() => runPassthroughPresent({ model: "gpt-4o-mini", harness_top_k: 41 }), /does not carry harness_top_k/);
+  assert.throws(() => runPassthroughPresent(undefined), /x-bf-send-back-raw-request was not honored/);
 });
 
 // Execute the collection's own folder scripts, not a copied implementation.

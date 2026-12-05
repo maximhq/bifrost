@@ -436,6 +436,37 @@ func TestClearCtxForFallback(t *testing.T) {
 	}
 }
 
+// TestRestorePassthroughForFallback pins that a fallback attempt encodes against the caller's
+// extra-param passthrough value, not the one a previous attempt's provider raised for itself.
+func TestRestorePassthroughForFallback(t *testing.T) {
+	passthrough := func(ctx *schemas.BifrostContext) bool {
+		v, _ := ctx.Value(schemas.BifrostContextKeyPassthroughExtraParams).(bool)
+		return v
+	}
+
+	t.Run("drops a flag the provider raised for its own attempt", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ctx.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, true)
+		restorePassthroughForFallback(ctx, false)
+		if passthrough(ctx) {
+			t.Fatal("provider's passthrough override survived into the fallback")
+		}
+		if v := ctx.Value(schemas.BifrostContextKeyPassthroughExtraParams); v != nil {
+			t.Fatalf("expected the key to be cleared, got %v", v)
+		}
+	})
+
+	t.Run("keeps the caller's true through a provider reset", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ctx.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, true)
+		ctx.ClearValue(schemas.BifrostContextKeyPassthroughExtraParams)
+		restorePassthroughForFallback(ctx, true)
+		if !passthrough(ctx) {
+			t.Fatal("caller's passthrough value was not restored for the fallback")
+		}
+	})
+}
+
 // TestCanProviderKeyValueBeEmptyGithubCopilot pins that a GitHub Copilot key needs a value:
 // every way to authenticate, including Sign in with GitHub, ends with a token in it.
 func TestCanProviderKeyValueBeEmptyGithubCopilot(t *testing.T) {
@@ -490,6 +521,37 @@ func TestStampRequestedRoute(t *testing.T) {
 func TestValidateKeyGithubCopilot(t *testing.T) {
 	assert.NoError(t, validateKey(schemas.GithubCopilot, &schemas.Key{Value: *schemas.NewSecretVar("github_pat_abc")}))
 	assert.False(t, keyValueMayBeEmpty(schemas.GithubCopilot, &schemas.Key{}), "a key with no token is not a credential")
+}
+
+// TestValidateKeyOmlxUserinfo pins that an oMLX key's server URL cannot smuggle a credential:
+// the URL is echoed in plain text wherever the key is read back, so userinfo must be refused.
+func TestValidateKeyOmlxUserinfo(t *testing.T) {
+	tests := []struct {
+		name      string
+		config    *schemas.OmlxKeyConfig
+		wantError string
+	}{
+		{name: "http url is accepted", config: &schemas.OmlxKeyConfig{URL: *schemas.NewSecretVar("http://localhost:8080")}},
+		{name: "https url is accepted", config: &schemas.OmlxKeyConfig{URL: *schemas.NewSecretVar("https://omlx.example.com")}},
+		{name: "url with user and password", config: &schemas.OmlxKeyConfig{URL: *schemas.NewSecretVar("https://user:***@omlx.example.com")}, wantError: "omlx_key_config.url must not contain userinfo"},
+		{name: "url with a user only", config: &schemas.OmlxKeyConfig{URL: *schemas.NewSecretVar("https://user@omlx.example.com")}, wantError: "omlx_key_config.url must not contain userinfo"},
+		{name: "userinfo after the host is accepted", config: &schemas.OmlxKeyConfig{URL: *schemas.NewSecretVar("https://omlx.example.com/user:***")}},
+		{name: "unparseable url", config: &schemas.OmlxKeyConfig{URL: *schemas.NewSecretVar("http://[::1")}, wantError: "omlx_key_config.url must be a valid URL"},
+		{name: "empty url", config: &schemas.OmlxKeyConfig{URL: *schemas.NewSecretVar("")}, wantError: "omlx_key_config.url is required"},
+		{name: "missing config", config: nil, wantError: "omlx_key_config is required"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := validateKey(schemas.Omlx, &schemas.Key{OmlxKeyConfig: tt.config})
+			if tt.wantError == "" {
+				assert.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.wantError)
+		})
+	}
 }
 
 func TestValidateKeyOAuthKeyConfig(t *testing.T) {

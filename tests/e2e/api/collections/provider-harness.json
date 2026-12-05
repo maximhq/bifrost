@@ -384669,6 +384669,301 @@
           "response": []
         }
       ]
+    },
+    {
+      "name": "418. Omlx decision image shapes (PR #9752) (omlx-decision-images)",
+      "description": "OmlxProvider.Decision converts decision inputs to oMLX /v1/systemone: inline image parts (sent without an ID) are lifted into the top-level images field as base64 data URIs, an input left without text sends the state \"(see image)\", and ID-addressed asset parts keep Typesafe assets shape. Each case also pins the oMLX wire body through extra_fields.raw_request when the gateway echoes it (send_back_raw_request on the omlx provider). Rows are [PREVIEW]: oMLX is a local server, not part of the standard sweep fleet.",
+      "item": [
+        {
+          "name": "[PREVIEW] /v1/decisions - text part plus inline image part answered - omlx/nimble",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('decision succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "});",
+                  "var body = pm.response.json();",
+                  "pm.test('the question produced a typed choice answer', function () {",
+                  "  pm.expect(body.answers, 'answers: ' + pm.response.text()).to.be.an('array').with.lengthOf(1);",
+                  "  pm.expect(body.answers[0].type, 'answer: ' + pm.response.text()).to.eql('choice');",
+                  "  pm.expect(body.answers[0].name).to.eql('square_colour');",
+                  "  pm.expect(['red', 'blue'], 'answer: ' + pm.response.text()).to.include(body.answers[0].choice);",
+                  "});",
+                  "pm.test('served by omlx', function () {",
+                  "  var routing = (body.extra_fields || {}).routing_info || {};",
+                  "  pm.expect(routing.provider, 'routing: ' + JSON.stringify(body.extra_fields)).to.eql('omlx');",
+                  "});",
+                  "var rf = (body.extra_fields || {}).raw_request;",
+                  "if (rf) {",
+                  "  if (typeof rf === 'string') { rf = JSON.parse(rf); }",
+                  "  pm.test('the inline image part became the top-level images field and the text part stayed the state', function () {",
+                  "    pm.expect(rf.images, 'images: ' + pm.response.text()).to.be.an('array').with.lengthOf(1);",
+                  "    pm.expect(String(rf.images[0]).slice(0, 22), 'images[0]: ' + pm.response.text()).to.eql('data:image/png;base64');",
+                  "    pm.expect(rf.state, 'state: ' + pm.response.text()).to.be.a('string');",
+                  "    pm.expect(rf.assets, 'assets must stay unset: ' + pm.response.text()).to.be.undefined;",
+                  "  });",
+                  "}"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/decisions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"omlx/nimble\",\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"Screenshot from the field: one solid-colour square.\"\n        },\n        {\n          \"type\": \"input_image\",\n          \"image_url\": \"data:image/png;base64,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\"\n        }\n      ]\n    }\n  ],\n  \"questions\": [\n    {\n      \"type\": \"choice\",\n      \"name\": \"square_colour\",\n      \"instructions\": \"What colour is the square in the image?\",\n      \"choices\": [\n        {\n          \"value\": \"red\",\n          \"description\": \"a red square\"\n        },\n        {\n          \"value\": \"blue\",\n          \"description\": \"a blue square\"\n        }\n      ]\n    }\n  ]\n}"
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "[PREVIEW] /v1/decisions - image-only input answered with no text state - omlx/nimble",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('decision succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "});",
+                  "var body = pm.response.json();",
+                  "pm.test('the question produced a typed predicate answer', function () {",
+                  "  pm.expect(body.answers, 'answers: ' + pm.response.text()).to.be.an('array').with.lengthOf(1);",
+                  "  pm.expect(body.answers[0].type, 'answer: ' + pm.response.text()).to.eql('predicate');",
+                  "  pm.expect(body.answers[0].name).to.eql('is_mostly_red');",
+                  "  pm.expect(body.answers[0].probability, 'probability: ' + pm.response.text()).to.be.within(0, 1);",
+                  "});",
+                  "pm.test('served by omlx', function () {",
+                  "  var routing = (body.extra_fields || {}).routing_info || {};",
+                  "  pm.expect(routing.provider, 'routing: ' + JSON.stringify(body.extra_fields)).to.eql('omlx');",
+                  "});",
+                  "var rf = (body.extra_fields || {}).raw_request;",
+                  "if (rf) {",
+                  "  if (typeof rf === 'string') { rf = JSON.parse(rf); }",
+                  "  pm.test('the images-only input sends the images field and the pointer state', function () {",
+                  "    pm.expect(rf.images, 'images: ' + pm.response.text()).to.be.an('array').with.lengthOf(1);",
+                  "    pm.expect(rf.state, 'state: ' + pm.response.text()).to.eql('(see image)');",
+                  "    pm.expect(rf.assets, 'assets must stay unset: ' + pm.response.text()).to.be.undefined;",
+                  "  });",
+                  "}"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/decisions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"omlx/nimble\",\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_image\",\n          \"image_url\": \"data:image/png;base64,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\"\n        }\n      ]\n    }\n  ],\n  \"questions\": [\n    {\n      \"type\": \"predicate\",\n      \"name\": \"is_mostly_red\",\n      \"instructions\": \"Is the picture mostly red?\"\n    }\n  ]\n}"
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "[PREVIEW] /v1/decisions - image part with an id keeps the assets shape - omlx/nimble",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('decision succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "});",
+                  "var body = pm.response.json();",
+                  "pm.test('the question produced a typed choice answer', function () {",
+                  "  pm.expect(body.answers, 'answers: ' + pm.response.text()).to.be.an('array').with.lengthOf(1);",
+                  "  pm.expect(body.answers[0].type, 'answer: ' + pm.response.text()).to.eql('choice');",
+                  "  pm.expect(['red', 'blue'], 'answer: ' + pm.response.text()).to.include(body.answers[0].choice);",
+                  "});",
+                  "pm.test('served by omlx', function () {",
+                  "  var routing = (body.extra_fields || {}).routing_info || {};",
+                  "  pm.expect(routing.provider, 'routing: ' + JSON.stringify(body.extra_fields)).to.eql('omlx');",
+                  "});",
+                  "var rf = (body.extra_fields || {}).raw_request;",
+                  "if (rf) {",
+                  "  if (typeof rf === 'string') { rf = JSON.parse(rf); }",
+                  "  pm.test('the id-addressed part stays an asset, not the images extension', function () {",
+                  "    pm.expect(rf.state, 'state: ' + pm.response.text()).to.eql({ photo: 'r-red-0001' });",
+                  "    pm.expect(Object.keys(rf.assets || {}), 'assets: ' + pm.response.text()).to.eql(['r-red-0001']);",
+                  "    pm.expect(rf.assets['r-red-0001'].format).to.eql('png');",
+                  "    pm.expect(rf.images, 'images must stay unset for assets: ' + pm.response.text()).to.be.undefined;",
+                  "  });",
+                  "}"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/decisions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"omlx/nimble\",\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": {\n            \"photo\": \"r-red-0001\"\n          }\n        },\n        {\n          \"type\": \"input_image\",\n          \"id\": \"r-red-0001\",\n          \"data\": \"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\"\n        }\n      ]\n    }\n  ],\n  \"questions\": [\n    {\n      \"type\": \"choice\",\n      \"name\": \"square_colour\",\n      \"instructions\": \"What colour is the square in `photo`?\",\n      \"choices\": [\n        {\n          \"value\": \"red\",\n          \"description\": \"a red square\"\n        },\n        {\n          \"value\": \"blue\",\n          \"description\": \"a blue square\"\n        }\n      ]\n    }\n  ]\n}"
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "[PREVIEW] /v1/decisions - function_call_output with empty content parts keeps its evidence beside a lifted image - omlx/nimble",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('decision succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "});",
+                  "var body = pm.response.json();",
+                  "pm.test('the question produced a typed choice answer', function () {",
+                  "  pm.expect(body.answers, 'answers: ' + pm.response.text()).to.be.an('array').with.lengthOf(1);",
+                  "  pm.expect(body.answers[0].type, 'answer: ' + pm.response.text()).to.eql('choice');",
+                  "  pm.expect(body.answers[0].name).to.eql('square_colour');",
+                  "  pm.expect(['red', 'blue'], 'answer: ' + pm.response.text()).to.include(body.answers[0].choice);",
+                  "});",
+                  "pm.test('served by omlx', function () {",
+                  "  var routing = (body.extra_fields || {}).routing_info || {};",
+                  "  pm.expect(routing.provider, 'routing: ' + JSON.stringify(body.extra_fields)).to.eql('omlx');",
+                  "});",
+                  "var rf = (body.extra_fields || {}).raw_request;",
+                  "if (rf) {",
+                  "  if (typeof rf === 'string') { rf = JSON.parse(rf); }",
+                  "  pm.test('the tool-output message stays in the state while the inline image is lifted', function () {",
+                  "    pm.expect(rf.images, 'images: ' + pm.response.text()).to.be.an('array').with.lengthOf(1);",
+                  "    pm.expect(String(rf.images[0]).slice(0, 22), 'images[0]: ' + pm.response.text()).to.eql('data:image/png;base64');",
+                  "    pm.expect(rf.state, 'state: ' + pm.response.text()).to.be.an('array').with.lengthOf(2);",
+                  "    pm.expect(String(rf.state[1].type), 'state[1]: ' + pm.response.text()).to.eql('function_call_output');",
+                  "    pm.expect(String(rf.state[1].call_id), 'state[1]: ' + pm.response.text()).to.eql('call_colour_1');",
+                  "    pm.expect(String(rf.state[1].output), 'the tool output must stay in the state: ' + pm.response.text()).to.include('Colour inspector returned');",
+                  "    pm.expect(JSON.stringify(rf.state), 'inline image parts leave the state: ' + pm.response.text()).to.not.include('input_image');",
+                  "    pm.expect(rf.assets, 'assets must stay unset: ' + pm.response.text()).to.be.undefined;",
+                  "  });",
+                  "}"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/decisions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"omlx/nimble\",\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"Screenshot from the field: one solid-colour square.\"\n        },\n        {\n          \"type\": \"input_image\",\n          \"image_url\": \"data:image/png;base64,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\"\n        }\n      ]\n    },\n    {\n      \"type\": \"function_call_output\",\n      \"call_id\": \"call_colour_1\",\n      \"output\": \"Colour inspector returned: red\",\n      \"content\": []\n    }\n  ],\n  \"questions\": [\n    {\n      \"type\": \"choice\",\n      \"name\": \"square_colour\",\n      \"instructions\": \"What colour is the square in the image?\",\n      \"choices\": [\n        {\n          \"value\": \"red\",\n          \"description\": \"a red square\"\n        },\n        {\n          \"value\": \"blue\",\n          \"description\": \"a blue square\"\n        }\n      ]\n    }\n  ]\n}"
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "[PREVIEW] [EXPECT-400] /v1/decisions - image part with neither id nor image url is rejected locally - omlx/nimble",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('an unlifted image part is a local 400, not oMLX\\'s', function () {",
+                  "  pm.expect(pm.response.code, 'expected a local 400: ' + pm.response.text()).to.eql(400);",
+                  "  var body = pm.response.json();",
+                  "  pm.expect(body.is_bifrost_error, 'the 400 must come from Bifrost, not oMLX: ' + pm.response.text()).to.eql(true);",
+                  "  pm.expect(body.error.message, 'error: ' + pm.response.text()).to.include('cannot read');",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/decisions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"omlx/nimble\",\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"A picture with no evidence attached.\"\n        },\n        {\n          \"type\": \"input_image\"\n        }\n      ]\n    }\n  ],\n  \"questions\": [\n    {\n      \"type\": \"predicate\",\n      \"name\": \"is_test\",\n      \"instructions\": \"Is this a test?\"\n    }\n  ]\n}"
+            }
+          },
+          "response": []
+        }
+      ]
     }
   ]
 }
