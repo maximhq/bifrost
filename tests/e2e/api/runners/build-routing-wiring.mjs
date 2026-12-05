@@ -59,6 +59,11 @@ const PROVIDERS = {
   openai: { base: "openai", env: "OPENAI_API_KEY", model: "gpt-4o-mini", altModel: "gpt-4o" },
   anthropic: { base: "anthropic", env: "ANTHROPIC_API_KEY", model: "claude-haiku-4-5", altModel: "claude-sonnet-4-5" },
   gemini: { base: "gemini", env: "GEMINI_API_KEY", model: "gemini-2.5-flash", altModel: "gemini-2.5-flash-lite" },
+  // Baseten raises the extra-params passthrough flag for its own chat attempt (unary and
+  // stream), which makes it the passthrough-forcing primary of the fallback-scoping
+  // scenarios. Those use it only behind a bad key, so its default base URL answers 401 and
+  // no BASETEN_API_KEY is ever read.
+  baseten: { base: "baseten", env: "BASETEN_API_KEY", model: "gpt-4o-mini" },
   // Vertex is config-heavy and standard-only (no custom_provider_config). Its key
   // carries a vertex_key_config (project/region/credentials via env.) instead of a
   // value. region "global" serves the cross-region Claude models.
@@ -170,7 +175,71 @@ function routeHeaderLines(step, jsNameOf) {
   return lines;
 }
 
+// Lines that pin the upstream request body of the attempt that served, read from
+// extra_fields.raw_request (sent with x-bf-send-back-raw-request). The caller must already
+// have bound `rr` to the captured body (object or JSON string, parsed by the caller lines).
+// expectUpstreamParam is { name, equals }: a top-level key the fallback's body must carry —
+// the passthrough merge reaching a provider the caller opted into. expectUpstreamAbsent is a
+// list of names the body must not carry — a flag a previous attempt's provider raised for
+// itself must not merge the caller's extra params into a fallback's body. Both require the
+// capture itself, so a missing raw_request fails loudly instead of passing vacuously.
+function upstreamBodyLines(step) {
+  if (step.expectUpstreamParam == null && !step.expectUpstreamAbsent) return [];
+  const lines = [
+    "if (!rr || typeof rr !== 'object') { throw new Error('extra_fields.raw_request missing: x-bf-send-back-raw-request was not honored'); }",
+  ];
+  if (step.expectUpstreamParam) {
+    const p = step.expectUpstreamParam;
+    lines.push(`if (rr[${JSON.stringify(p.name)}] !== ${JSON.stringify(p.equals)}) { throw new Error('the fallback body does not carry ' + ${JSON.stringify(p.name)} + ' (wanted ' + ${JSON.stringify(String(p.equals))} + ', got ' + JSON.stringify(rr[${JSON.stringify(p.name)}]) + '); body ' + JSON.stringify(rr).slice(0, 400)); }`);
+  }
+  for (const name of step.expectUpstreamAbsent || []) {
+    lines.push(`if (rr[${JSON.stringify(name)}] !== undefined) { throw new Error('a provider-raised passthrough flag leaked into the fallback body: ' + ${JSON.stringify(name)} + ' = ' + JSON.stringify(rr[${JSON.stringify(name)}]) + '; body ' + JSON.stringify(rr).slice(0, 400)); }`);
+  }
+  return lines;
+}
+
+// The unary caller: extra_fields.raw_request rides the serving response, and may arrive as
+// an object or as a JSON string.
+function unaryRawRequestLines() {
+  return [
+    "var rr = (body.extra_fields || {}).raw_request;",
+    "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+  ];
+}
+
+// The stream caller: the served stream attaches extra_fields.raw_request to its final SSE
+// frame; scan every data: frame and keep the last one that carries it.
+function streamRawRequestLines() {
+  return [
+    "var txt = pm.response.text() || '';",
+    "if (txt.indexOf('[DONE]') < 0) { throw new Error('the stream never terminated: ' + txt.slice(-400)); }",
+    "var rr = null;",
+    "txt.split(/\\r?\\n/).forEach(function (line) {",
+    "  if (line.indexOf('data:') !== 0) { return; }",
+    "  var payload = line.slice(5).trim();",
+    "  if (!payload || payload === '[DONE]') { return; }",
+    "  var frame;",
+    "  try { frame = JSON.parse(payload); } catch (e) { return; }",
+    "  var ef = frame.extra_fields || (frame.response || {}).extra_fields || {};",
+    "  if (ef.raw_request) { rr = ef.raw_request; }",
+    "});",
+    "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+  ];
+}
+
 function routeAssertLines(sid, step, jsNameOf) {
+  if (step.expectStatus === 200 && step.stream) {
+    // A streamed route answers as SSE text, so there is no single JSON body: the stream must
+    // terminate, and anything the change puts on the upstream wire is read from the SSE frame
+    // carrying extra_fields.raw_request. Route identity rides the routing-info headers, which
+    // the stream writes from the routing snapshot before its first chunk.
+    return [
+      "if (pm.response.code !== 200) { throw new Error('stream route status ' + pm.response.code + ' body ' + pm.response.text()); }",
+      ...streamRawRequestLines(),
+      ...upstreamBodyLines(step),
+      ...routeHeaderLines(step, jsNameOf),
+    ];
+  }
   if (step.expectStatus === 200 && step.endpoint === "anthropic") {
     // The /anthropic route answers in the Messages shape; routing info rides on the headers.
     const lines = [
@@ -218,6 +287,9 @@ function routeAssertLines(sid, step, jsNameOf) {
     }
     if (step.expectPrimaryModel != null) {
       lines.push(`if (ri.primary_model !== ${JSON.stringify(step.expectPrimaryModel)}) { throw new Error('primary_model=' + ri.primary_model); }`);
+    }
+    if (step.expectUpstreamParam != null || step.expectUpstreamAbsent) {
+      lines.push(...unaryRawRequestLines(), ...upstreamBodyLines(step));
     }
     return lines;
   }
@@ -507,6 +579,15 @@ function expandScenario(sc) {
         if (step.pinKey) {
           headers.push({ key: "x-bf-api-key-id", value: keyId(step.pinKey) });
         }
+        // passthrough opts the caller into extra-params passthrough on the request itself;
+        // rawRequest asks the gateway to echo the served attempt's upstream body back in
+        // extra_fields.raw_request, which is how a case reads what actually went to the wire.
+        if (step.passthrough) {
+          headers.push({ key: "x-bf-passthrough-extra-params", value: "true" });
+        }
+        if (step.rawRequest) {
+          headers.push({ key: "x-bf-send-back-raw-request", value: "true" });
+        }
         const body = {
           // bareModel routes without a provider prefix so an upstream routing
           // layer (governance LB) resolves the provider. routeRef targets a
@@ -515,6 +596,15 @@ function expandScenario(sc) {
           messages: [{ role: "user", content: "Reply with the single word: ok." }],
           max_tokens: 5,
         };
+        if (step.stream) {
+          body.stream = true;
+        }
+        // rawFields are top-level fields no neutral schema models — the caller's provider-native
+        // extra params. The passthrough flag decides whether they reach the upstream body.
+        // Assigned in literal order, so the payload's field order stays fixed.
+        for (const [field, value] of Object.entries(step.rawFields || {})) {
+          body[field] = value;
+        }
         // Request-level fallbacks. The /v1 OpenAI-compatible endpoint takes the
         // string "provider/model" form (not the {provider,model} object form).
         if (step.fallbacks) {
@@ -1377,6 +1467,88 @@ const SCENARIOS = [
       { type: "route", model: MODEL_B, expectStatus: 200, label: "initial request routes with no tier set" },
       { type: "updateKey", key: key({ id: "k1", models: ["*"], serviceTier: "auto" }), label: "update key to add service_tier=auto" },
       { type: "route", model: MODEL_B, expectStatus: 200, label: "next request routes after tier is set" },
+      { type: "cleanup" },
+    ],
+  },
+  {
+    id: "passthrough-scoping-unary-fallbacks",
+    title: "A provider-raised passthrough flag stops at its own attempt; the caller's survives the chain (unary)",
+    description:
+      "Two Baseten-backed providers raise the extra-params passthrough flag for their own chat attempt and both fail on their bad keys; the ordered fallback chain ends at an OpenAI-backed provider whose upstream body is read from extra_fields.raw_request (x-bf-send-back-raw-request). " +
+      "The caller sends a provider-native field no neutral schema models (harness_top_k). With no x-bf-passthrough-extra-params header, what the fallback encodes against is the caller's value (false): harness_top_k must NOT be merged into the body the serving fallback receives, even though two earlier attempts raised the flag. " +
+      "With the header, the caller's true must survive every attempt: harness_top_k=40 is merged into the same body. On the /openai drop-in route an unknown top-level field is itself the caller's opt-in, so the merged body is expected there too. routing_info marks the served attempt as a fallback of the first raiser, and the chain's own log rows pin the order. " +
+      "Red before the fix: the no-header step sees harness_top_k merged, because a fallback ran with whatever flag the last provider raised for itself.",
+    steps: [
+      { type: "addProvider", ref: "self", providerType: "baseten", keys: [key({ id: "kbad1", models: [MODEL_B], badKey: true })] },
+      { type: "addProvider", ref: "b", providerType: "baseten", keys: [key({ id: "kbad2", models: [MODEL_B], badKey: true })] },
+      { type: "addProvider", ref: "c", providerType: "openai", keys: [key({ id: "kgood", models: ["*"] })] },
+      {
+        type: "route", model: MODEL_B, routeRef: "self", useVk: false, requestId: true,
+        rawFields: { harness_top_k: 40 }, rawRequest: true,
+        fallbacks: [{ providerRef: "b", model: MODEL_B }, { providerRef: "c", model: MODEL_B }],
+        expectStatus: 200, expectProviderOneOf: ["c"], expectIsFallback: true,
+        expectPrimaryProviderRef: "self", expectPrimaryModel: MODEL_B,
+        expectUpstreamAbsent: ["harness_top_k"],
+        label: "/v1: the raisers fail; the serving fallback's body carries no harness_top_k (no caller opt-in)",
+      },
+      { type: "assertFallbackRow", providerRef: "b", fallbackIndex: 1, expectStatus: "error", model: MODEL_B, waitSeconds: 2, label: "/v1: the second raiser was tried and failed (fallback_index 1)" },
+      { type: "assertFallbackRow", providerRef: "c", fallbackIndex: 2, expectStatus: "success", model: MODEL_B, waitSeconds: 0, label: "/v1: the OpenAI-backed fallback served (fallback_index 2)" },
+      {
+        type: "route", model: MODEL_B, routeRef: "self", useVk: false,
+        rawFields: { harness_top_k: 40 }, rawRequest: true, passthrough: true,
+        fallbacks: [{ providerRef: "b", model: MODEL_B }, { providerRef: "c", model: MODEL_B }],
+        expectStatus: 200, expectProviderOneOf: ["c"], expectIsFallback: true,
+        expectPrimaryProviderRef: "self", expectPrimaryModel: MODEL_B,
+        expectUpstreamParam: { name: "harness_top_k", equals: 40 },
+        label: "/v1: with the caller's header, harness_top_k=40 is merged into the serving fallback's body",
+      },
+      {
+        type: "route", endpoint: "openai", model: MODEL_B, routeRef: "self", useVk: false,
+        rawFields: { harness_top_k: 40 }, rawRequest: true,
+        fallbacks: [{ providerRef: "b", model: MODEL_B }, { providerRef: "c", model: MODEL_B }],
+        expectStatus: 200, expectProviderOneOf: ["c"], expectIsFallback: true,
+        expectPrimaryProviderRef: "self", expectPrimaryModel: MODEL_B,
+        expectUpstreamParam: { name: "harness_top_k", equals: 40 },
+        label: "/openai: the drop-in route's own unknown-field opt-in survives to the serving fallback",
+      },
+      { type: "cleanup" },
+    ],
+  },
+  {
+    id: "passthrough-scoping-stream-fallbacks",
+    title: "A provider-raised passthrough flag stops at its own attempt; the caller's survives the chain (stream)",
+    description:
+      "The same raiser → raiser → OpenAI-backed chain as the unary case, on the streaming dispatch: the served stream attaches extra_fields.raw_request to its final SSE frame, and the serving provider is pinned by the fallback's own log row. " +
+      "With no caller header, harness_top_k must not be merged into the body the serving fallback receives; with the header (and, on /openai, via the drop-in route's unknown-field opt-in) it must. " +
+      "Red before the fix: the no-header step sees harness_top_k merged — handleStreamRequest's fallback loop ran on with the flag the last provider raised.",
+    steps: [
+      { type: "addProvider", ref: "self", providerType: "baseten", keys: [key({ id: "kbad1", models: [MODEL_B], badKey: true })] },
+      { type: "addProvider", ref: "b", providerType: "baseten", keys: [key({ id: "kbad2", models: [MODEL_B], badKey: true })] },
+      { type: "addProvider", ref: "c", providerType: "openai", keys: [key({ id: "kgood", models: ["*"] })] },
+      {
+        type: "route", model: MODEL_B, routeRef: "self", useVk: false, requestId: true, stream: true,
+        rawFields: { harness_top_k: 40 }, rawRequest: true,
+        fallbacks: [{ providerRef: "b", model: MODEL_B }, { providerRef: "c", model: MODEL_B }],
+        expectStatus: 200, expectUpstreamAbsent: ["harness_top_k"],
+        label: "/v1 stream: the raisers fail; the serving fallback's body carries no harness_top_k (no caller opt-in)",
+      },
+      { type: "assertFallbackRow", providerRef: "c", fallbackIndex: 2, expectStatus: "success", model: MODEL_B, waitSeconds: 2, label: "/v1 stream: the OpenAI-backed fallback served (fallback_index 2)" },
+      {
+        type: "route", model: MODEL_B, routeRef: "self", useVk: false, stream: true,
+        rawFields: { harness_top_k: 40 }, rawRequest: true, passthrough: true,
+        fallbacks: [{ providerRef: "b", model: MODEL_B }, { providerRef: "c", model: MODEL_B }],
+        expectStatus: 200,
+        expectUpstreamParam: { name: "harness_top_k", equals: 40 },
+        label: "/v1 stream: with the caller's header, harness_top_k=40 is merged into the serving fallback's body",
+      },
+      {
+        type: "route", endpoint: "openai", model: MODEL_B, routeRef: "self", useVk: false, stream: true,
+        rawFields: { harness_top_k: 40 }, rawRequest: true,
+        fallbacks: [{ providerRef: "b", model: MODEL_B }, { providerRef: "c", model: MODEL_B }],
+        expectStatus: 200,
+        expectUpstreamParam: { name: "harness_top_k", equals: 40 },
+        label: "/openai stream: the drop-in route's own unknown-field opt-in survives to the serving fallback",
+      },
       { type: "cleanup" },
     ],
   },
