@@ -1675,33 +1675,93 @@ func (r *BifrostResponse) GetExtraFields() *BifrostResponseExtraFields {
 	return &BifrostResponseExtraFields{}
 }
 
+func ptrEqual[T comparable](a, b *T) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return *a == *b
+}
+
+func resolvedKeyAliasEqual(a, b *ResolvedKeyAlias) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return a.ModelID == b.ModelID && ptrEqual(a.ModelName, b.ModelName) && ptrEqual(a.ModelFamily, b.ModelFamily)
+}
+
+func routingInfoEqual(a, b RoutingInfo) bool {
+	return a.Provider == b.Provider &&
+		a.Model == b.Model &&
+		a.Key == b.Key &&
+		a.IsFallback == b.IsFallback &&
+		a.RequestedProvider == b.RequestedProvider &&
+		a.RequestedModel == b.RequestedModel &&
+		resolvedKeyAliasEqual(a.ResolvedKeyAlias, b.ResolvedKeyAlias) &&
+		ptrEqual(a.PrimaryProvider, b.PrimaryProvider) &&
+		ptrEqual(a.PrimaryModel, b.PrimaryModel) &&
+		ptrEqual(a.ServerSideFallbackModel, b.ServerSideFallbackModel)
+}
+
+func deriveDeprecatedFromRoutingInfo(info RoutingInfo) (provider ModelProvider, originalModelRequested, resolvedModelUsed string) {
+	provider = info.Provider
+	// OriginalModelRequested: collapses to the caller-sent model. On a fallback
+	// attempt that's the primary's model (the user never asked for the fallback's);
+	// otherwise it's this attempt's model.
+	if info.IsFallback && info.PrimaryModel != nil && *info.PrimaryModel != "" {
+		originalModelRequested = *info.PrimaryModel
+	} else {
+		originalModelRequested = info.Model
+	}
+	// ResolvedModelUsed: the wire model. Alias's ModelID when an alias matched,
+	// otherwise the attempt's Model.
+	if info.ResolvedKeyAlias != nil && info.ResolvedKeyAlias.ModelID != "" {
+		resolvedModelUsed = info.ResolvedKeyAlias.ModelID
+	} else {
+		resolvedModelUsed = info.Model
+	}
+	return provider, originalModelRequested, resolvedModelUsed
+}
+
+func applyRoutingFallbackToExtraFields(info RoutingInfo, provider ModelProvider, originalModelRequested, resolvedModelUsed string) (ModelProvider, string, string) {
+	if resolvedModelUsed == "" {
+		resolvedModelUsed = originalModelRequested
+	}
+	dp, dOrig, dResolved := deriveDeprecatedFromRoutingInfo(info)
+	if dp != "" {
+		provider = dp
+	}
+	if dOrig != "" {
+		originalModelRequested = dOrig
+	}
+	if dResolved != "" {
+		resolvedModelUsed = dResolved
+	}
+	return provider, originalModelRequested, resolvedModelUsed
+}
+
 // syncDeprecatedFromRoutingInfo backfills the deprecated Provider /
 // OriginalModelRequested / ResolvedModelUsed triplet on an ExtraFields-like
 // target from a finalized RoutingInfo, applying the rules documented on each
 // deprecated field. Centralized so PopulateRoutingInfo and
-// SetFallbackRoutingInfo cannot drift apart.
+// SetFallbackRoutingInfo cannot drift apart. Skips writes when the target
+// already holds the derived value so core's post-hook repopulation stays
+// race-free with concurrent plugin readers.
 func syncDeprecatedFromRoutingInfo(info RoutingInfo, provider *ModelProvider, originalModelRequested, resolvedModelUsed *string) {
-	if provider != nil && info.Provider != "" {
-		*provider = info.Provider
+	dp, dOrig, dResolved := deriveDeprecatedFromRoutingInfo(info)
+	if provider != nil && dp != "" && *provider != dp {
+		*provider = dp
 	}
-	// OriginalModelRequested: collapses to the caller-sent model. On a fallback
-	// attempt that's the primary's model (the user never asked for the fallback's);
-	// otherwise it's this attempt's model.
-	if originalModelRequested != nil {
-		if info.IsFallback && info.PrimaryModel != nil && *info.PrimaryModel != "" {
-			*originalModelRequested = *info.PrimaryModel
-		} else if info.Model != "" {
-			*originalModelRequested = info.Model
-		}
+	if originalModelRequested != nil && dOrig != "" && *originalModelRequested != dOrig {
+		*originalModelRequested = dOrig
 	}
-	// ResolvedModelUsed: the wire model. Alias's ModelID when an alias matched,
-	// otherwise the attempt's Model.
-	if resolvedModelUsed != nil {
-		if info.ResolvedKeyAlias != nil && info.ResolvedKeyAlias.ModelID != "" {
-			*resolvedModelUsed = info.ResolvedKeyAlias.ModelID
-		} else if info.Model != "" {
-			*resolvedModelUsed = info.Model
-		}
+	if resolvedModelUsed != nil && dResolved != "" && *resolvedModelUsed != dResolved {
+		*resolvedModelUsed = dResolved
 	}
 }
 
@@ -1724,9 +1784,23 @@ func (r *BifrostResponse) PopulateRoutingInfo(info RoutingInfo) {
 		if info.ServerSideFallbackModel == nil {
 			info.ServerSideFallbackModel = ef.RoutingInfo.ServerSideFallbackModel
 		}
-		ef.RoutingInfo = info
+		if !routingInfoEqual(ef.RoutingInfo, info) {
+			ef.RoutingInfo = info
+		}
 		syncDeprecatedFromRoutingInfo(info, &ef.Provider, &ef.OriginalModelRequested, &ef.ResolvedModelUsed)
 	}
+}
+
+// PopulateExtraFieldsWithRouting populates both the core ExtraFields and
+// RoutingInfo together in one pass so fallback/alias overrides do not ping-pong
+// deprecated fields during core's post-hook repopulation.
+func (r *BifrostResponse) PopulateExtraFieldsWithRouting(requestType RequestType, provider ModelProvider, originalModelRequested, resolvedModelUsed string, info RoutingInfo) {
+	if r == nil {
+		return
+	}
+	effProvider, effOrig, effResolved := applyRoutingFallbackToExtraFields(info, provider, originalModelRequested, resolvedModelUsed)
+	r.PopulateExtraFields(requestType, effProvider, effOrig, effResolved)
+	r.PopulateRoutingInfo(info)
 }
 
 // PopulateRoutingInfo sets ExtraFields.RoutingInfo on the error and syncs the
@@ -1736,8 +1810,21 @@ func (e *BifrostError) PopulateRoutingInfo(info RoutingInfo) {
 	if e == nil {
 		return
 	}
-	e.ExtraFields.RoutingInfo = info
+	if !routingInfoEqual(e.ExtraFields.RoutingInfo, info) {
+		e.ExtraFields.RoutingInfo = info
+	}
 	syncDeprecatedFromRoutingInfo(info, &e.ExtraFields.Provider, &e.ExtraFields.OriginalModelRequested, &e.ExtraFields.ResolvedModelUsed)
+}
+
+// PopulateExtraFieldsWithRouting mirrors BifrostResponse.PopulateExtraFieldsWithRouting
+// for BifrostError.
+func (e *BifrostError) PopulateExtraFieldsWithRouting(requestType RequestType, provider ModelProvider, originalModelRequested, resolvedModelUsed string, info RoutingInfo) {
+	if e == nil {
+		return
+	}
+	effProvider, effOrig, effResolved := applyRoutingFallbackToExtraFields(info, provider, originalModelRequested, resolvedModelUsed)
+	e.PopulateExtraFields(requestType, effProvider, effOrig, effResolved)
+	e.PopulateRoutingInfo(info)
 }
 
 // ToExtraFields builds a response-shaped ExtraFields snapshot from a finalized
@@ -2330,13 +2417,21 @@ func (e *BifrostError) PopulateExtraFields(requestType RequestType, provider Mod
 	if e == nil {
 		return
 	}
-	e.ExtraFields.RequestType = requestType
-	e.ExtraFields.Provider = provider
-	e.ExtraFields.OriginalModelRequested = originalModelRequested
-	if resolvedModelUsed != "" {
-		e.ExtraFields.ResolvedModelUsed = resolvedModelUsed
-	} else {
-		e.ExtraFields.ResolvedModelUsed = originalModelRequested
+	resolvedModel := resolvedModelUsed
+	if resolvedModel == "" {
+		resolvedModel = originalModelRequested
+	}
+	if e.ExtraFields.RequestType != requestType {
+		e.ExtraFields.RequestType = requestType
+	}
+	if e.ExtraFields.Provider != provider {
+		e.ExtraFields.Provider = provider
+	}
+	if e.ExtraFields.OriginalModelRequested != originalModelRequested {
+		e.ExtraFields.OriginalModelRequested = originalModelRequested
+	}
+	if e.ExtraFields.ResolvedModelUsed != resolvedModel {
+		e.ExtraFields.ResolvedModelUsed = resolvedModel
 	}
 }
 
