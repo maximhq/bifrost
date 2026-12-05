@@ -50,9 +50,11 @@ func NewOmlxProvider(config *schemas.ProviderConfig, logger schemas.Logger) (*Om
 	client = providerUtils.ConfigureDialer(client, config.NetworkConfig.AllowPrivateNetwork)
 	client = providerUtils.ConfigureTLS(client, config.NetworkConfig, logger)
 	streamingClient := providerUtils.BuildStreamingClient(client)
+	// The server URL a request goes to comes from the key's omlx_key_config.url
+	// (see getBaseURL). A provider-level base_url is still normalized here, since
+	// the stored network config is shared, but it is not a fallback for resolution.
 	config.NetworkConfig.BaseURL = strings.TrimRight(config.NetworkConfig.BaseURL, "/")
 
-	// BaseURL is optional when keys have omlx_key_config with per-key URLs
 	return &OmlxProvider{
 		logger:               logger,
 		client:               client,
@@ -70,15 +72,12 @@ func (provider *OmlxProvider) GetProviderKey() schemas.ModelProvider {
 	return providerUtils.GetProviderName(schemas.Omlx, provider.customProviderConfig)
 }
 
-// getBaseURL resolves the base URL for a request from the per-key omlx_key_config.
-// Each oMLX key should have its own URL configured and falls back to provider-level
-// base_url if not configured.
+// getBaseURL resolves the base URL for a request from the per-key
+// omlx_key_config: every oMLX key carries the URL of the server it points at, so
+// there is no provider-level fallback.
 func (provider *OmlxProvider) getBaseURL(key schemas.Key) string {
 	if key.OmlxKeyConfig != nil && key.OmlxKeyConfig.URL.GetValue() != "" {
 		return strings.TrimRight(key.OmlxKeyConfig.URL.GetValue(), "/")
-	}
-	if provider.networkConfig.BaseURL != "" {
-		return strings.TrimRight(provider.networkConfig.BaseURL, "/")
 	}
 	return ""
 }
@@ -88,7 +87,7 @@ func (provider *OmlxProvider) baseURLOrError(key schemas.Key) (string, *schemas.
 	u := provider.getBaseURL(key)
 	if u == "" {
 		return "", providerUtils.NewBifrostOperationError(
-			"no base URL configured: either set omlx_key_config.url on the key or set network_config.base_url",
+			"no server URL configured: set omlx_key_config.url on the key",
 			nil)
 	}
 	return u, nil
