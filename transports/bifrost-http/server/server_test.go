@@ -222,20 +222,19 @@ func TestVirtualKeyReloadAndRemoveFollowTheDatabase(t *testing.T) {
 	require.Nil(t, gs.LoadBudget(ctx, "budget-1"), "and its budget went with it")
 }
 
-// TestGetVirtualKeyAnswersAsyncJobKeyLookups checks the async job executor's key lookup: a key's
-// value resolves to a row carrying only its ID and name, a rotated key's previous value still
-// resolves during its grace period, an unknown value does not, and nothing resolves once the
-// governance plugin is not loaded.
-func TestGetVirtualKeyAnswersAsyncJobKeyLookups(t *testing.T) {
+// TestVirtualKeyIDAnswersAsyncJobKeyLookups checks the async job executor's key lookup: a key's
+// value resolves to the key's ID, a rotated key's previous value still resolves during its grace
+// period, an unknown value does not, and nothing resolves once the governance plugin is not loaded.
+func TestVirtualKeyIDAnswersAsyncJobKeyLookups(t *testing.T) {
 	server, _ := governedServer(t)
 	ctx := context.Background()
 
 	storeTestVirtualKey(t, server, "vk-1", "app", "sk-bf-app")
 	_, err := server.ReloadVirtualKey(ctx, "vk-1")
 	require.NoError(t, err)
-	row, ok := server.GetVirtualKey(ctx, "sk-bf-app")
+	id, ok := server.VirtualKeyID(ctx, "sk-bf-app")
 	require.True(t, ok, "a loaded key resolves by its value")
-	require.Equal(t, &configstoreTables.TableVirtualKey{ID: "vk-1", Name: "app"}, row, "the row carries only the key's ID and name")
+	require.Equal(t, "vk-1", id)
 
 	now := time.Now().UTC()
 	graceEnds := now.Add(5 * time.Minute)
@@ -245,18 +244,18 @@ func TestGetVirtualKeyAnswersAsyncJobKeyLookups(t *testing.T) {
 	}))
 	_, err = server.ReloadVirtualKey(ctx, "vk-2")
 	require.NoError(t, err)
-	row, ok = server.GetVirtualKey(ctx, "sk-bf-old")
+	id, ok = server.VirtualKeyID(ctx, "sk-bf-old")
 	require.True(t, ok, "a rotated key's previous value resolves during its grace period")
-	require.Equal(t, &configstoreTables.TableVirtualKey{ID: "vk-2", Name: "rotated"}, row)
+	require.Equal(t, "vk-2", id)
 
-	row, ok = server.GetVirtualKey(ctx, "sk-bf-unknown")
+	id, ok = server.VirtualKeyID(ctx, "sk-bf-unknown")
 	require.False(t, ok, "an unknown value does not resolve")
-	require.Nil(t, row)
+	require.Empty(t, id)
 
 	server.Config.BasePlugins.Store(&[]schemas.BasePlugin{})
-	row, ok = server.GetVirtualKey(ctx, "sk-bf-app")
+	id, ok = server.VirtualKeyID(ctx, "sk-bf-app")
 	require.False(t, ok, "nothing resolves once the governance plugin is not loaded")
-	require.Nil(t, row)
+	require.Empty(t, id)
 }
 
 // errGovernanceRead is the error a failingGovernanceReadStore read returns.
