@@ -582,6 +582,9 @@ type PassthroughConfig struct {
 	BodyModelKeyOnly bool // the BodyModelKey is the only body field that names the model, for an upstream that ignores "model"
 	// ModelList, when it returns a filter, is a model-list request whose response governance trims to the caller's access.
 	ModelList func(method, path string) schemas.PassthroughModelListFilter
+	// DropHeaders lists client headers (lowercase) this router never forwards upstream, on top of
+	// the ones PassthroughSafeHeaders always drops.
+	DropHeaders []string
 }
 
 // streams reports whether a passthrough request is served by the streaming handler. When the provider
@@ -3955,6 +3958,9 @@ func (g *GenericRouter) handlePassthrough(ctx *fasthttp.RequestCtx) {
 	cfg := g.passthroughCfg
 
 	safeHeaders, callerAuth := PassthroughSafeHeaders(ctx)
+	for _, h := range cfg.DropHeaders {
+		delete(safeHeaders, h)
+	}
 
 	passthroughErr := func(_ *schemas.BifrostContext, err *schemas.BifrostError) interface{} {
 		return err
