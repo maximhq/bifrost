@@ -373949,6 +373949,233 @@
               "raw": "{\"model\": \"azure/claude-opus-5\", \"max_tokens\": 2048, \"tools\": [{\"type\": \"web_search_20260209\", \"name\": \"web_search\", \"max_uses\": 2}, {\"name\": \"get_weather\", \"description\": \"Get the weather for a city\", \"input_schema\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"]}}], \"messages\": [{\"role\": \"user\", \"content\": \"What's the weather in Berlin, and any news? Do both in this single reply: call get_weather and search the web, issuing both calls before reading either result.\"}, {\"role\": \"assistant\", \"content\": []}, {\"role\": \"user\", \"content\": [{\"type\": \"tool_result\", \"tool_use_id\": \"\", \"content\": \"12 C, cloudy\"}]}]}"
             }
           }
+        },
+        {
+          "name": "anthropic/claude-opus-5-5 /v1/responses deferred code execution streaming: two pending calls are both closed",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('anthropic/claude-opus-5-5 /v1/responses deferred code execution streaming: two pending calls are both closed: 200', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 600)).to.eql(200);",
+                  "});",
+                  "var events = txt.split('\\n').filter(function (l) { return l.indexOf('data: {') === 0; }).map(function (l) { return JSON.parse(l.slice(6)); });",
+                  "var items = function (type) { return events.filter(function (e) { return e.type === type && e.item && e.item.type === 'code_interpreter_call'; }).map(function (e) { return e.item; }); };",
+                  "var ids = function (list) { return list.map(function (i) { return i.id; }).sort(); };",
+                  "var added = items('response.output_item.added');",
+                  "var done = items('response.output_item.done');",
+                  "var completed = events.filter(function (e) { return e.type === 'response.completed'; })[0];",
+                  "var output = (completed && completed.response && completed.response.output) || [];",
+                  "var kept = output.filter(function (o) { return o.type === 'code_interpreter_call'; });",
+                  "pm.test('anthropic/claude-opus-5-5 /v1/responses deferred code execution streaming: two pending calls are both closed: get_weather beside two unfinished code executions (model-dependent)', function () {",
+                  "  pm.expect(output.filter(function (o) { return o.type === 'function_call' && o.name === 'get_weather'; }), txt.slice(-1500)).to.have.lengthOf.at.least(1);",
+                  "  pm.expect(kept.filter(function (o) { return o.status === 'in_progress'; }), JSON.stringify(output)).to.have.lengthOf.at.least(2);",
+                  "});",
+                  "pm.test('anthropic/claude-opus-5-5 /v1/responses deferred code execution streaming: two pending calls are both closed: every started call is done and in response.completed', function () {",
+                  "  pm.expect(added, 'no code_interpreter_call: ' + txt.slice(-1500)).to.have.lengthOf.at.least(1);",
+                  "  pm.expect(ids(done), 'output_item.done').to.eql(ids(added));",
+                  "  pm.expect(ids(kept), 'response.completed output').to.eql(ids(added));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"anthropic/claude-opus-5-5\",\"max_output_tokens\":2048,\"stream\":true,\"input\":\"Run two separate code executions, one printing 6*7 and one printing 8*9, and call get_weather for Berlin. Do all of it in this single reply: issue all three calls in parallel before reading any result.\",\"tools\":[{\"type\":\"code_interpreter\",\"container\":{\"type\":\"auto\"}},{\"type\":\"function\",\"name\":\"get_weather\",\"description\":\"Get the weather for a city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}]}"
+            }
+          }
+        },
+        {
+          "name": "anthropic/claude-opus-5-5 /openai/v1/responses deferred code execution streaming: two pending calls are both closed",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('anthropic/claude-opus-5-5 /openai/v1/responses deferred code execution streaming: two pending calls are both closed: 200', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 600)).to.eql(200);",
+                  "});",
+                  "var events = txt.split('\\n').filter(function (l) { return l.indexOf('data: {') === 0; }).map(function (l) { return JSON.parse(l.slice(6)); });",
+                  "var items = function (type) { return events.filter(function (e) { return e.type === type && e.item && e.item.type === 'code_interpreter_call'; }).map(function (e) { return e.item; }); };",
+                  "var ids = function (list) { return list.map(function (i) { return i.id; }).sort(); };",
+                  "var added = items('response.output_item.added');",
+                  "var done = items('response.output_item.done');",
+                  "var completed = events.filter(function (e) { return e.type === 'response.completed'; })[0];",
+                  "var output = (completed && completed.response && completed.response.output) || [];",
+                  "var kept = output.filter(function (o) { return o.type === 'code_interpreter_call'; });",
+                  "pm.test('anthropic/claude-opus-5-5 /openai/v1/responses deferred code execution streaming: two pending calls are both closed: get_weather beside two unfinished code executions (model-dependent)', function () {",
+                  "  pm.expect(output.filter(function (o) { return o.type === 'function_call' && o.name === 'get_weather'; }), txt.slice(-1500)).to.have.lengthOf.at.least(1);",
+                  "  pm.expect(kept.filter(function (o) { return o.status === 'in_progress'; }), JSON.stringify(output)).to.have.lengthOf.at.least(2);",
+                  "});",
+                  "pm.test('anthropic/claude-opus-5-5 /openai/v1/responses deferred code execution streaming: two pending calls are both closed: every started call is done and in response.completed', function () {",
+                  "  pm.expect(added, 'no code_interpreter_call: ' + txt.slice(-1500)).to.have.lengthOf.at.least(1);",
+                  "  pm.expect(ids(done), 'output_item.done').to.eql(ids(added));",
+                  "  pm.expect(ids(kept), 'response.completed output').to.eql(ids(added));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "responses"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"anthropic/claude-opus-5-5\",\"max_output_tokens\":2048,\"stream\":true,\"input\":\"Run two separate code executions, one printing 6*7 and one printing 8*9, and call get_weather for Berlin. Do all of it in this single reply: issue all three calls in parallel before reading any result.\",\"tools\":[{\"type\":\"code_interpreter\",\"container\":{\"type\":\"auto\"}},{\"type\":\"function\",\"name\":\"get_weather\",\"description\":\"Get the weather for a city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}]}"
+            }
+          }
+        },
+        {
+          "name": "azure/claude-opus-5 /v1/responses deferred code execution streaming: two pending calls are both closed",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('azure/claude-opus-5 /v1/responses deferred code execution streaming: two pending calls are both closed: 200', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 600)).to.eql(200);",
+                  "});",
+                  "var events = txt.split('\\n').filter(function (l) { return l.indexOf('data: {') === 0; }).map(function (l) { return JSON.parse(l.slice(6)); });",
+                  "var items = function (type) { return events.filter(function (e) { return e.type === type && e.item && e.item.type === 'code_interpreter_call'; }).map(function (e) { return e.item; }); };",
+                  "var ids = function (list) { return list.map(function (i) { return i.id; }).sort(); };",
+                  "var added = items('response.output_item.added');",
+                  "var done = items('response.output_item.done');",
+                  "var completed = events.filter(function (e) { return e.type === 'response.completed'; })[0];",
+                  "var output = (completed && completed.response && completed.response.output) || [];",
+                  "var kept = output.filter(function (o) { return o.type === 'code_interpreter_call'; });",
+                  "pm.test('azure/claude-opus-5 /v1/responses deferred code execution streaming: two pending calls are both closed: get_weather beside two unfinished code executions (model-dependent)', function () {",
+                  "  pm.expect(output.filter(function (o) { return o.type === 'function_call' && o.name === 'get_weather'; }), txt.slice(-1500)).to.have.lengthOf.at.least(1);",
+                  "  pm.expect(kept.filter(function (o) { return o.status === 'in_progress'; }), JSON.stringify(output)).to.have.lengthOf.at.least(2);",
+                  "});",
+                  "pm.test('azure/claude-opus-5 /v1/responses deferred code execution streaming: two pending calls are both closed: every started call is done and in response.completed', function () {",
+                  "  pm.expect(added, 'no code_interpreter_call: ' + txt.slice(-1500)).to.have.lengthOf.at.least(1);",
+                  "  pm.expect(ids(done), 'output_item.done').to.eql(ids(added));",
+                  "  pm.expect(ids(kept), 'response.completed output').to.eql(ids(added));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"azure/claude-opus-5\",\"max_output_tokens\":2048,\"stream\":true,\"input\":\"Run two separate code executions, one printing 6*7 and one printing 8*9, and call get_weather for Berlin. Do all of it in this single reply: issue all three calls in parallel before reading any result.\",\"tools\":[{\"type\":\"code_interpreter\",\"container\":{\"type\":\"auto\"}},{\"type\":\"function\",\"name\":\"get_weather\",\"description\":\"Get the weather for a city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}]}"
+            }
+          }
+        },
+        {
+          "name": "anthropic/claude-opus-5-5 /anthropic/v1/messages deferred code execution streaming: two pending calls close without results",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('anthropic/claude-opus-5-5 /anthropic/v1/messages deferred code execution streaming: two pending calls close without results: 200', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 600)).to.eql(200);",
+                  "});",
+                  "var events = txt.split('\\n').filter(function (l) { return l.indexOf('data: {') === 0; }).map(function (l) { return JSON.parse(l.slice(6)); });",
+                  "var starts = events.filter(function (e) { return e.type === 'content_block_start'; });",
+                  "var calls = starts.filter(function (e) { return e.content_block.type === 'server_tool_use' && /code_execution$/.test(e.content_block.name); });",
+                  "var results = starts.filter(function (e) { return /code_execution_tool_result$/.test(e.content_block.type); });",
+                  "pm.test('anthropic/claude-opus-5-5 /anthropic/v1/messages deferred code execution streaming: two pending calls close without results: two code executions and no result (model-dependent)', function () {",
+                  "  pm.expect(calls, txt.slice(-1500)).to.have.lengthOf.at.least(2);",
+                  "  pm.expect(results, JSON.stringify(results)).to.have.lengthOf(0);",
+                  "});",
+                  "pm.test('anthropic/claude-opus-5-5 /anthropic/v1/messages deferred code execution streaming: two pending calls close without results: every call block is closed and the message stops', function () {",
+                  "  calls.forEach(function (c) {",
+                  "    pm.expect(events.filter(function (e) { return e.type === 'content_block_stop' && e.index === c.index; }), 'block ' + c.index).to.have.lengthOf(1);",
+                  "  });",
+                  "  pm.expect(events.filter(function (e) { return e.type === 'message_stop'; }), txt.slice(-600)).to.have.lengthOf(1);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"anthropic/claude-opus-5-5\",\"max_tokens\":2048,\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"Run two separate code executions, one printing 6*7 and one printing 8*9, and call get_weather for Berlin. Do all of it in this single reply: issue all three calls in parallel before reading any result.\"}],\"tools\":[{\"type\":\"code_execution_20250825\",\"name\":\"code_execution\"},{\"name\":\"get_weather\",\"description\":\"Get the weather for a city\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}]}"
+            }
+          }
         }
       ]
     }

@@ -55,12 +55,9 @@ type AnthropicResponsesStreamState struct {
 	ToolSearchInput       *string                // buffered server_tool_use.input (the query/pattern the model searched with)
 
 	// Code execution tool accumulation (bash / text_editor / python sub-tools)
-	CodeExecToolID      *string                     // server_tool_use id of the active code-execution call
-	CodeExecToolName    *string                     // sub-tool name (bash_code_execution, etc.)
-	CodeExecOutputIndex *int                        // Output index for this code-execution call
-	CodeExecResult      *AnthropicContentBlock      // *_code_execution_tool_result block when it arrives
-	CodeExecInput       string                      // verbatim server_tool_use input JSON, kept across nested PTC blocks
-	Container           *AnthropicResponseContainer // sandbox container from the final message_delta
+	codeExecCalls  []anthropicCodeExecCall     // calls not closed yet, in output order; several can be unfinished at once
+	CodeExecResult *AnthropicContentBlock      // *_code_execution_tool_result block when it arrives
+	Container      *AnthropicResponseContainer // sandbox container from the final message_delta
 
 	// OpenAI Responses API mapping state
 	ContentIndexToOutputIndex map[int]int                       // Maps Anthropic content_index to OpenAI output_index
@@ -93,6 +90,18 @@ type AnthropicResponsesStreamState struct {
 	StructuredOutputIndex    *int                          // Output index of the structured output tool call
 	UsedStructuredOutputTool bool                          // True when the SO tool block was actually consumed into text content
 	SeenRealToolCall         bool                          // True when any non-SO tool_use/server_tool_use/mcp_tool_use content block was started
+}
+
+// anthropicCodeExecCall is a streamed code-execution call that has no output_item.done yet.
+type anthropicCodeExecCall struct {
+	ToolID      *string // server_tool_use id
+	ToolName    *string // sub-tool name (bash_code_execution, etc.); nil for a late result
+	OutputIndex *int    // Output index for this call
+	Input       string  // verbatim server_tool_use input JSON, kept across nested PTC blocks
+}
+
+func (state *AnthropicResponsesStreamState) codeExecCallIndex(toolID string) int {
+	return slices.IndexFunc(state.codeExecCalls, func(call anthropicCodeExecCall) bool { return *call.ToolID == toolID })
 }
 
 type anthropicInputJSONBufferKind string
@@ -1162,11 +1171,8 @@ func AcquireAnthropicResponsesStreamState() *AnthropicResponsesStreamState {
 	state.ToolSearchOutputIndex = nil
 	state.ToolSearchResult = nil
 	state.ToolSearchInput = nil
-	state.CodeExecToolID = nil
-	state.CodeExecToolName = nil
-	state.CodeExecOutputIndex = nil
+	state.codeExecCalls = nil
 	state.CodeExecResult = nil
-	state.CodeExecInput = ""
 	state.Container = nil
 	state.CurrentOutputIndex = 0
 	state.MessageID = nil
@@ -1276,14 +1282,11 @@ func (state *AnthropicResponsesStreamState) closeDeferredWebSearch(sequenceNumbe
 }
 
 // startLateCodeExecResult opens a result-only code_interpreter_call for a *_tool_result
-// whose server_tool_use was in the previous assistant message. CodeExecToolName stays
+// whose server_tool_use was in the previous assistant message. The call's ToolName stays
 // nil, which tells the block-stop path to build the item from the result alone.
 func (state *AnthropicResponsesStreamState) startLateCodeExecResult(chunk *AnthropicStreamEvent, outputIndex int, sequenceNumber int) []*schemas.BifrostResponsesStreamResponse {
-	state.CodeExecToolID = chunk.ContentBlock.ToolUseID
-	state.CodeExecToolName = nil
-	state.CodeExecOutputIndex = schemas.Ptr(outputIndex)
+	state.codeExecCalls = append(state.codeExecCalls, anthropicCodeExecCall{ToolID: chunk.ContentBlock.ToolUseID, OutputIndex: schemas.Ptr(outputIndex)})
 	state.CodeExecResult = chunk.ContentBlock
-	state.CodeExecInput = ""
 	state.ItemIDs[outputIndex] = *chunk.ContentBlock.ToolUseID
 
 	item := newCodeExecResultOnlyCall(*chunk.ContentBlock.ToolUseID, *chunk.ContentBlock)
@@ -1296,32 +1299,34 @@ func (state *AnthropicResponsesStreamState) startLateCodeExecResult(chunk *Anthr
 	}}
 }
 
-// closeDeferredCodeExec is closeDeferredWebSearch for a code-execution call: it emits an
-// in_progress output_item.done when the message ends before the result arrives.
+// closeDeferredCodeExec is closeDeferredWebSearch for code-execution calls: it emits an
+// in_progress output_item.done for the first call whose result has not arrived when the
+// message ends. Returns nil when none is left, so callers repeat until then.
 func (state *AnthropicResponsesStreamState) closeDeferredCodeExec(sequenceNumber int) *schemas.BifrostResponsesStreamResponse {
-	if state.CodeExecToolID == nil || state.CodeExecResult != nil {
+	i := slices.IndexFunc(state.codeExecCalls, func(call anthropicCodeExecCall) bool {
+		return state.CodeExecResult == nil || *call.ToolID != *state.CodeExecResult.ToolUseID
+	})
+	if i < 0 {
 		return nil
 	}
+	call := state.codeExecCalls[i]
 	serverBlock := AnthropicContentBlock{
 		Type: AnthropicContentBlockTypeServerToolUse,
-		ID:   state.CodeExecToolID,
-		Name: state.CodeExecToolName,
+		ID:   call.ToolID,
+		Name: call.ToolName,
 	}
-	if state.CodeExecInput != "" {
-		serverBlock.Input = json.RawMessage(state.CodeExecInput)
+	if call.Input != "" {
+		serverBlock.Input = json.RawMessage(call.Input)
 	}
 	item := buildBifrostCodeExecutionCall(serverBlock)
 	done := &schemas.BifrostResponsesStreamResponse{
 		Type:           schemas.ResponsesStreamResponseTypeOutputItemDone,
 		SequenceNumber: sequenceNumber,
-		OutputIndex:    state.CodeExecOutputIndex,
+		OutputIndex:    call.OutputIndex,
 		Item:           &item,
 	}
-	state.storeCodeExecOutputItem(state.CodeExecOutputIndex, &item)
-	state.CodeExecToolID = nil
-	state.CodeExecToolName = nil
-	state.CodeExecOutputIndex = nil
-	state.CodeExecInput = ""
+	state.storeCodeExecOutputItem(call.OutputIndex, &item)
+	state.codeExecCalls = slices.Delete(state.codeExecCalls, i, i+1)
 	return done
 }
 
@@ -1384,11 +1389,8 @@ func (state *AnthropicResponsesStreamState) flush() {
 	state.ToolSearchOutputIndex = nil
 	state.ToolSearchResult = nil
 	state.ToolSearchInput = nil
-	state.CodeExecToolID = nil
-	state.CodeExecToolName = nil
-	state.CodeExecOutputIndex = nil
+	state.codeExecCalls = nil
 	state.CodeExecResult = nil
-	state.CodeExecInput = ""
 	state.Container = nil
 	state.ContentIndexToOutputIndex = nil
 	state.ContentIndexToBlockType = nil
@@ -1927,9 +1929,11 @@ func (chunk *AnthropicStreamEvent) ToBifrostResponsesStream(ctx context.Context,
 
 				state.SeenRealToolCall = true
 				state.beginInputJSONBuffer(chunk.Index, anthropicInputJSONBufferCodeExec)
-				state.CodeExecToolID = chunk.ContentBlock.ID
-				state.CodeExecToolName = chunk.ContentBlock.Name
-				state.CodeExecOutputIndex = schemas.Ptr(outputIndex)
+				state.codeExecCalls = append(state.codeExecCalls, anthropicCodeExecCall{
+					ToolID:      chunk.ContentBlock.ID,
+					ToolName:    chunk.ContentBlock.Name,
+					OutputIndex: schemas.Ptr(outputIndex),
+				})
 				state.ItemIDs[outputIndex] = *chunk.ContentBlock.ID
 
 				item := &schemas.ResponsesMessage{
@@ -1972,12 +1976,11 @@ func (chunk *AnthropicStreamEvent) ToBifrostResponsesStream(ctx context.Context,
 				if chunk.Index != nil {
 					state.ContentIndexToBlockType[*chunk.Index] = chunk.ContentBlock.Type
 				}
-				if state.CodeExecToolID != nil && *state.CodeExecToolID == *chunk.ContentBlock.ToolUseID {
-					state.CodeExecResult = chunk.ContentBlock
-				} else if state.CodeExecToolID == nil {
+				if state.codeExecCallIndex(*chunk.ContentBlock.ToolUseID) < 0 {
 					// The result of a call Anthropic deferred in the previous message.
 					return state.startLateCodeExecResult(chunk, outputIndex, sequenceNumber), nil, false
 				}
+				state.CodeExecResult = chunk.ContentBlock
 				return nil, nil, false
 			}
 
@@ -2624,26 +2627,28 @@ func (chunk *AnthropicStreamEvent) ToBifrostResponsesStream(ctx context.Context,
 					return nil, nil, false
 
 				case anthropicInputJSONBufferCodeExec:
-					if state.CodeExecToolID == nil {
+					i := slices.IndexFunc(state.codeExecCalls, func(call anthropicCodeExecCall) bool { return *call.OutputIndex == outputIndex })
+					if i < 0 {
 						return nil, nil, false
 					}
+					call := &state.codeExecCalls[i]
 					// Code-execution server_tool_use block ended — decode the code from
 					// the accumulated input JSON and emit code.delta + code.done +
 					// interpreting; the result block is folded in later.
-					state.CodeExecInput = inputJSON
+					call.Input = inputJSON
 					code := ""
 					if inputJSON != "" {
 						key := "code"
-						if state.CodeExecToolName != nil &&
-							AnthropicToolName(*state.CodeExecToolName) == AnthropicToolNameBashCodeExecution {
+						if call.ToolName != nil &&
+							AnthropicToolName(*call.ToolName) == AnthropicToolNameBashCodeExecution {
 							key = "command"
 						}
 						if c := providerUtils.GetJSONField([]byte(inputJSON), key); c.Exists() && c.Type == gjson.String {
 							code = c.Str
 						}
 					}
-					outIdx := state.CodeExecOutputIndex
-					itemID := state.CodeExecToolID
+					outIdx := call.OutputIndex
+					itemID := call.ToolID
 
 					var responses []*schemas.BifrostResponsesStreamResponse
 					if code != "" {
@@ -2918,39 +2923,39 @@ func (chunk *AnthropicStreamEvent) ToBifrostResponsesStream(ctx context.Context,
 			}
 
 			// End of a code-execution result block — emit the code_interpreter_call done.
-			if state.CodeExecResult != nil && state.CodeExecToolID != nil {
+			if state.CodeExecResult != nil {
+				// CodeExecResult is only set for a call that is in the list.
+				i := state.codeExecCallIndex(*state.CodeExecResult.ToolUseID)
+				call := state.codeExecCalls[i]
 				// Rebuild the server_tool_use block from accumulated state so the
 				// streamed item is identical to the non-streaming converter output.
 				serverBlock := AnthropicContentBlock{
 					Type: AnthropicContentBlockTypeServerToolUse,
-					ID:   state.CodeExecToolID,
-					Name: state.CodeExecToolName,
+					ID:   call.ToolID,
+					Name: call.ToolName,
 				}
 				// Use the input captured when the server_tool_use block closed.
-				if state.CodeExecInput != "" {
-					serverBlock.Input = json.RawMessage(state.CodeExecInput)
+				if call.Input != "" {
+					serverBlock.Input = json.RawMessage(call.Input)
 				}
 				var msgs []schemas.ResponsesMessage
-				if state.CodeExecToolName == nil {
+				if call.ToolName == nil {
 					// A late result (startLateCodeExecResult): no call in this message.
-					msgs = []schemas.ResponsesMessage{newCodeExecResultOnlyCall(*state.CodeExecToolID, *state.CodeExecResult)}
+					msgs = []schemas.ResponsesMessage{newCodeExecResultOnlyCall(*call.ToolID, *state.CodeExecResult)}
 				} else {
 					msgs = []schemas.ResponsesMessage{buildBifrostCodeExecutionCall(serverBlock)}
-					attachAnthropicCodeExecutionResult(msgs, *state.CodeExecToolID, *state.CodeExecResult)
+					attachAnthropicCodeExecutionResult(msgs, *call.ToolID, *state.CodeExecResult)
 				}
 				item := &msgs[0]
 
-				outputIdx := state.CodeExecOutputIndex
-				itemID := state.CodeExecToolID
+				outputIdx := call.OutputIndex
+				itemID := call.ToolID
 				// Persist into OutputItems so response.completed includes the call;
 				// the sandbox container is folded in at message_stop.
 				state.storeCodeExecOutputItem(outputIdx, item)
 
-				state.CodeExecToolID = nil
-				state.CodeExecToolName = nil
-				state.CodeExecOutputIndex = nil
+				state.codeExecCalls = slices.Delete(state.codeExecCalls, i, i+1)
 				state.CodeExecResult = nil
-				state.CodeExecInput = ""
 				if chunk.Index != nil {
 					delete(state.ContentIndexToBlockType, *chunk.Index)
 				}

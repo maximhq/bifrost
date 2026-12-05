@@ -2,6 +2,8 @@ package anthropic
 
 import (
 	"context"
+	"fmt"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -1054,6 +1056,107 @@ func TestCodeExecutionStream_DeferredCallAndLateResult(t *testing.T) {
 	}
 }
 
+// Anthropic can leave several code executions unfinished at once (parallel calls beside a
+// client tool). Each one must be closed and kept, and each result must reach its own call.
+func TestCodeExecutionStream_SeveralUnfinishedCalls(t *testing.T) {
+	start := `{"type":"message_start","message":{"id":"msg_01","type":"message","role":"assistant","model":"claude-opus-5-5","content":[],"usage":{"input_tokens":5,"output_tokens":1}}}`
+	end := []string{`{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":20}}`, `{"type":"message_stop"}`}
+	call := func(index int, id, code string) []string {
+		return []string{
+			fmt.Sprintf(`{"type":"content_block_start","index":%d,"content_block":{"type":"server_tool_use","id":%q,"name":"code_execution","input":{}}}`, index, id),
+			fmt.Sprintf(`{"type":"content_block_delta","index":%d,"delta":{"type":"input_json_delta","partial_json":"{\"code\":\"%s\"}"}}`, index, code),
+			fmt.Sprintf(`{"type":"content_block_stop","index":%d}`, index),
+		}
+	}
+	result := func(index int, id, stdout string) []string {
+		return []string{
+			fmt.Sprintf(`{"type":"content_block_start","index":%d,"content_block":{"type":"code_execution_tool_result","tool_use_id":%q,"content":{"type":"code_execution_result","stdout":%q,"stderr":"","return_code":0,"content":[]}}}`, index, id, stdout),
+			fmt.Sprintf(`{"type":"content_block_stop","index":%d}`, index),
+		}
+	}
+	const useA, useB = `server_tool_use{"code":"a()"}`, `server_tool_use{"code":"b()"}`
+	const resA, resB = "code_execution_tool_result:srvtoolu_01A", "code_execution_tool_result:srvtoolu_01B"
+	calls := slices.Concat([]string{start}, call(0, "srvtoolu_01A", "a()"), call(1, "srvtoolu_01B", "b()"))
+
+	for name, tc := range map[string]struct {
+		events []string
+		blocks []string
+		// One entry per call, in output order: id, status and the result's stdout.
+		items []string
+	}{
+		"both deferred": {
+			events: slices.Concat(calls, end),
+			blocks: []string{useA, useB},
+			items:  []string{"srvtoolu_01A:in_progress:", "srvtoolu_01B:in_progress:"},
+		},
+		"both deferred, no message_delta": {
+			events: slices.Concat(calls, end[1:]),
+			blocks: []string{useA, useB},
+			items:  []string{"srvtoolu_01A:in_progress:", "srvtoolu_01B:in_progress:"},
+		},
+		"results in call order": {
+			events: slices.Concat(calls, result(2, "srvtoolu_01A", "outA"), result(3, "srvtoolu_01B", "outB"), end),
+			blocks: []string{useA, useB, resA, resB},
+			items:  []string{"srvtoolu_01A:completed:outA", "srvtoolu_01B:completed:outB"},
+		},
+		"only the first finishes": {
+			events: slices.Concat(calls, result(2, "srvtoolu_01A", "outA"), end),
+			blocks: []string{useA, useB, resA},
+			items:  []string{"srvtoolu_01A:completed:outA", "srvtoolu_01B:in_progress:"},
+		},
+		"late result beside a new unfinished call": {
+			events: slices.Concat([]string{start}, call(0, "srvtoolu_01B", "b()"), result(1, "srvtoolu_01A", "outA"), end),
+			blocks: []string{useB, resA},
+			items:  []string{"srvtoolu_01B:in_progress:", "srvtoolu_01A::outA"},
+		},
+		"two late results": {
+			events: slices.Concat([]string{start}, result(0, "srvtoolu_01A", "outA"), result(1, "srvtoolu_01B", "outB"), end),
+			blocks: []string{resA, resB},
+			items:  []string{"srvtoolu_01A::outA", "srvtoolu_01B::outB"},
+		},
+	} {
+		for _, integration := range []string{"", "anthropic"} {
+			for _, passthrough := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/%s/passthrough=%t", name, integration, passthrough), func(t *testing.T) {
+					done, events, completed := deferredSearchStream(t, integration, passthrough, tc.events)
+					describe := func(item *schemas.ResponsesMessage) string {
+						status, stdout := "", ""
+						if !isCodeExecResultOnlyCall(item) && item.Status != nil {
+							status = *item.Status
+						}
+						if ci := item.ResponsesToolMessage.ResponsesCodeInterpreterToolCall; ci != nil {
+							for _, o := range ci.Outputs {
+								if o.ResponsesCodeInterpreterOutputLogs != nil {
+									stdout += o.ResponsesCodeInterpreterOutputLogs.Logs
+								}
+							}
+						}
+						return *item.ID + ":" + status + ":" + stdout
+					}
+					var closed, kept []string
+					for _, item := range done {
+						closed = append(closed, describe(item))
+					}
+					for i := range completed {
+						kept = append(kept, describe(&completed[i]))
+					}
+					if got, want := strings.Join(kept, " | "), strings.Join(tc.items, " | "); got != want {
+						t.Errorf("response.completed = %s\nwant                 %s", got, want)
+					}
+					// output_item.done follows completion order, not output order.
+					slices.Sort(closed)
+					if got, want := strings.Join(closed, " | "), strings.Join(slices.Sorted(slices.Values(tc.items)), " | "); got != want {
+						t.Errorf("output_item.done = %s\nwant               %s", got, want)
+					}
+					if got, want := strings.Join(webSearchStreamBlocks(t, events), " | "), strings.Join(tc.blocks, " | "); got != want {
+						t.Errorf("blocks = %s\nwant     %s", got, want)
+					}
+				})
+			}
+		}
+	}
+}
+
 // A client that sends the gateway's own output items back must get the same Anthropic
 // turns on every route: the neutral items of /v1/responses and the Go SDK, on both hosts
 // that run code execution, and the /openai/v1/responses shape, which has no Anthropic carry.
@@ -1157,7 +1260,7 @@ func BenchmarkCodeExecutionRequestRoundTrip(b *testing.B) {
 }
 
 // BenchmarkCodeExecutionStream measures a streamed turn through the provider converter and
-// back to Anthropic SSE: text only, a finished call, a pending call, and a late result.
+// back to Anthropic SSE: text only, a finished call, one or two pending calls, and a late result.
 func BenchmarkCodeExecutionStream(b *testing.B) {
 	start := deferredSearchTurnNEvents[0]
 	delta := `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":20}}`
@@ -1174,8 +1277,11 @@ func BenchmarkCodeExecutionStream(b *testing.B) {
 		"finished":    {start, call, input, end0, result("1"), `{"type":"content_block_stop","index":1}`, delta, stop},
 		"pending":     {start, call, input, end0, delta, stop},
 		"late result": {start, result("0"), end0, delta, stop},
+		"two pending": {start, call, input, end0,
+			strings.NewReplacer(`"index":0`, `"index":1`, "srvtoolu_01Ce", "srvtoolu_01Cf").Replace(call),
+			strings.Replace(input, `"index":0`, `"index":1`, 1), `{"type":"content_block_stop","index":1}`, delta, stop},
 	}
-	for _, name := range []string{"no code execution", "finished", "pending", "late result"} {
+	for _, name := range []string{"no code execution", "finished", "pending", "late result", "two pending"} {
 		b.Run(name, func(b *testing.B) {
 			chunks := make([]AnthropicStreamEvent, len(streams[name]))
 			for i, raw := range streams[name] {
