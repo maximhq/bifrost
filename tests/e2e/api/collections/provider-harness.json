@@ -373408,6 +373408,118 @@
           "response": []
         }
       ]
+    },
+    {
+      "name": "418. Gemini chat sends {} for tool calls without args (PR #8778) (empty tool args)",
+      "description": "Gemini omits `args` for a function call to a tool that takes no parameters. The chat completion converters (final response and stream) left the tool call arguments as an empty string, which OpenAI-shaped clients cannot json-parse; the Responses path already defaulted them to {}. Both rows force a call to a tool declared without parameters and assert that the arguments the client receives parse as an empty JSON object.",
+      "item": [
+        {
+          "name": "gemini/gemini-3.6-flash /v1/chat/completions tool without parameters returns {} arguments - #8778",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('no-parameter tool call: arguments equal an empty JSON object', function () {",
+                  "  pm.expect(pm.response.code, 'request failed: ' + pm.response.text()).to.be.below(400);",
+                  "  var calls = (pm.response.json().choices[0].message.tool_calls) || [];",
+                  "  pm.expect(calls, 'no tool_calls came back: ' + pm.response.text()).to.be.an('array').that.is.not.empty;",
+                  "  pm.expect(calls[0].function.name, 'unexpected tool name: ' + pm.response.text()).to.equal('get_time');",
+                  "  var args = calls[0].function.arguments;",
+                  "  var parsed; try { parsed = JSON.parse(args); } catch (e) { parsed = undefined; }",
+                  "  pm.expect(parsed, 'expected empty JSON arguments, got: ' + JSON.stringify(args)).to.deep.equal({});",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"gemini/gemini-3.6-flash\",\"messages\":[{\"role\":\"user\",\"content\":\"What time is it? Use the get_time tool.\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_time\",\"description\":\"Get the current time\"}}],\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"get_time\"}},\"max_tokens\":2048}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "gemini/gemini-3.6-flash /v1/chat/completions stream tool without parameters returns {} arguments - #8778",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var calls = {}; var errors = []; var done = false;",
+                  "(pm.response.text() || '').split('\\n').forEach(function (l) {",
+                  "  l = l.trim(); if (l.indexOf('event:') === 0 && l.slice(6).trim() === 'error') { errors.push(l); return; }",
+                  "  if (l.indexOf('data:') !== 0) { return; }",
+                  "  var s = l.slice(5).trim(); if (s === '[DONE]') { done = true; return; } if (!s) { return; }",
+                  "  var o; try { o = JSON.parse(s); } catch (e) { return; }",
+                  "  if (o.error) { errors.push(s); return; }",
+                  "  ((o.choices || [])[0] && o.choices[0].delta && o.choices[0].delta.tool_calls || []).forEach(function (t) {",
+                  "    var i = t.index || 0; calls[i] = calls[i] || { name: '', args: '' };",
+                  "    if (t.function && t.function.name) { calls[i].name = t.function.name; }",
+                  "    if (t.function && t.function.arguments) { calls[i].args += t.function.arguments; }",
+                  "  });",
+                  "});",
+                  "pm.test('streamed no-parameter tool call: arguments equal an empty JSON object', function () {",
+                  "  pm.expect(pm.response.code, 'request failed: ' + pm.response.text()).to.be.below(400);",
+                  "  pm.expect(errors, 'stream returned an error: ' + errors.join(' | ')).to.be.empty;",
+                  "  pm.expect(done, 'stream did not end with [DONE]: ' + pm.response.text().slice(-600)).to.equal(true);",
+                  "  var keys = Object.keys(calls);",
+                  "  pm.expect(keys.length, 'no streamed tool call: ' + pm.response.text().slice(0, 600)).to.be.above(0);",
+                  "  pm.expect(calls[keys[0]].name, 'unexpected streamed tool name: ' + JSON.stringify(calls[keys[0]])).to.equal('get_time');",
+                  "  var parsed; try { parsed = JSON.parse(calls[keys[0]].args); } catch (e) { parsed = undefined; }",
+                  "  pm.expect(parsed, 'streamed expected empty JSON arguments, got: ' + JSON.stringify(calls[keys[0]].args)).to.deep.equal({});",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"gemini/gemini-3.6-flash\",\"messages\":[{\"role\":\"user\",\"content\":\"What time is it? Use the get_time tool.\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_time\",\"description\":\"Get the current time\"}}],\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"get_time\"}},\"max_tokens\":2048,\"stream\":true}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }

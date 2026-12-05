@@ -601,6 +601,72 @@ func TestToGeminiChatCompletionRequest_ToolResultRefKeyStaysOpaque(t *testing.T)
 	})
 }
 
+func functionCallResponse(args json.RawMessage) *gemini.GenerateContentResponse {
+	return &gemini.GenerateContentResponse{
+		ResponseID: "tool-args-test",
+		Candidates: []*gemini.Candidate{{
+			Content: &gemini.Content{
+				Role:  "model",
+				Parts: []*gemini.Part{{FunctionCall: &gemini.FunctionCall{Name: "now", Args: args}}},
+			},
+			FinishReason: gemini.FinishReasonStop,
+		}},
+	}
+}
+
+func TestFunctionCallChatArguments(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args json.RawMessage
+		want string
+	}{
+		{name: "omitted", want: "{}"},
+		{name: "empty object", args: json.RawMessage(`{}`), want: "{}"},
+		{name: "non-empty object", args: json.RawMessage(`{"city":"NYC"}`), want: `{"city":"NYC"}`},
+	} {
+		t.Run("non-stream/"+tc.name, func(t *testing.T) {
+			resp := functionCallResponse(tc.args).ToBifrostChatResponse()
+			require.NotNil(t, resp)
+			require.Len(t, resp.Choices, 1)
+			calls := resp.Choices[0].ChatNonStreamResponseChoice.Message.ChatAssistantMessage.ToolCalls
+			require.Len(t, calls, 1)
+			assert.Equal(t, tc.want, calls[0].Function.Arguments)
+		})
+		t.Run("stream/"+tc.name, func(t *testing.T) {
+			chunks, bifrostErr, _ := functionCallResponse(tc.args).ToBifrostChatCompletionStream(gemini.NewGeminiStreamState())
+			require.Nil(t, bifrostErr)
+			var arguments string
+			for _, chunk := range chunks {
+				for _, choice := range chunk.Choices {
+					if choice.ChatStreamResponseChoice == nil || choice.ChatStreamResponseChoice.Delta == nil {
+						continue
+					}
+					for _, call := range choice.ChatStreamResponseChoice.Delta.ToolCalls {
+						arguments += call.Function.Arguments
+					}
+				}
+			}
+			assert.Equal(t, tc.want, arguments)
+		})
+	}
+}
+
+func BenchmarkFunctionCallChatConversion(b *testing.B) {
+	response := functionCallResponse(json.RawMessage(`{"city":"NYC"}`))
+	b.Run("non-stream", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			_ = response.ToBifrostChatResponse()
+		}
+	})
+	b.Run("stream", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			_, _, _ = response.ToBifrostChatCompletionStream(gemini.NewGeminiStreamState())
+		}
+	})
+}
+
 // Gemini's function response is text: media a tool returned is named, not silently dropped.
 func TestToGeminiChatCompletionRequest_ToolResultNamesMedia(t *testing.T) {
 	out, err := gemini.ToGeminiChatCompletionRequest(nil, &schemas.BifrostChatRequest{
