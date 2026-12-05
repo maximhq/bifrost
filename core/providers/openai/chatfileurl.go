@@ -119,6 +119,15 @@ func extensionMatchesMediaType(ext, mediaType string) bool {
 // NewBifrostOperationError(ErrRequestBodyConversion, err). Building the structured error here would
 // duplicate that and then be discarded.
 func ResolveChatFileURLs(ctx *schemas.BifrostContext, provider schemas.ModelProvider, req *OpenAIChatRequest) error {
+	return resolveChatFileURLs(ctx, provider, req, providerUtils.FetchAndEncodeURL)
+}
+
+func resolveChatFileURLs(
+	ctx *schemas.BifrostContext,
+	provider schemas.ModelProvider,
+	req *OpenAIChatRequest,
+	fetchURL func(context.Context, string) (string, string, error),
+) error {
 	if req == nil || (provider != schemas.OpenAI && provider != schemas.Azure) {
 		return nil
 	}
@@ -134,6 +143,7 @@ func ResolveChatFileURLs(ctx *schemas.BifrostContext, provider schemas.ModelProv
 		if msg.Content == nil || msg.Content.ContentBlocks == nil {
 			continue
 		}
+		contentCloned := false
 		for j := range msg.Content.ContentBlocks {
 			file := msg.Content.ContentBlocks[j].File
 			if file == nil || file.FileURL == nil || *file.FileURL == "" {
@@ -155,13 +165,21 @@ func ResolveChatFileURLs(ctx *schemas.BifrostContext, provider schemas.ModelProv
 				continue
 			}
 
-			mediaType, encoded, err := providerUtils.FetchAndEncodeURL(fetchCtx, *file.FileURL)
+			mediaType, encoded, err := fetchURL(fetchCtx, *file.FileURL)
 			if err != nil {
 				return fmt.Errorf("failed to fetch document at %s for messages[%d].content[%d]: %w",
 					*file.FileURL, i, j, err)
 			}
 
 			fileData, filename := buildChatFileFromFetch(mediaType, encoded, *file.FileURL)
+			// The converted content shares pointers with the caller's input. Copy only
+			// when a fetched file will be rewritten, so ordinary messages allocate nothing.
+			if !contentCloned {
+				contentCopy := *msg.Content
+				contentCopy.ContentBlocks = slices.Clone(msg.Content.ContentBlocks)
+				msg.Content = &contentCopy
+				contentCloned = true
+			}
 			fileCopy := *file
 			fileCopy.FileData = schemas.Ptr(fileData)
 			if fileCopy.Filename == nil || *fileCopy.Filename == "" {
