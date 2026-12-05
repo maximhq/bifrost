@@ -384669,6 +384669,49 @@
           "response": []
         }
       ]
+    },
+    {
+      "name": "418. /metrics is streamed to the scraper, not buffered whole (metrics scrape streaming)",
+      "description": "The gateway served /metrics as promhttp behind fasthttpadaptor. promhttp never flushes, so the adaptor collected the whole exposition in one buffer and the response copied it again before a byte was sent: memory per scrape grew with twice the text size, on top of the gathered families. The telemetry plugin now serves the scrape itself and writes each metric family straight to the connection. The case scrapes /metrics and asserts the body arrives chunked with no Content-Length, with the Prometheus text content type and real content. Red before the fix: the buffered response carried a Content-Length. The request reaches no provider; openai is in the name only so a PROVIDER=openai run keeps the case. The Go-level pin is TestServeMetricsMatchesPromhttp.",
+      "item": [
+        {
+          "name": "418.1 GET /metrics openai gateway scrape is sent chunked with no Content-Length (metrics scrape streaming)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('metrics scrape streaming: scrape succeeded', function () {",
+                  "  pm.expect(pm.response.code, 'GET /metrics failed: ' + pm.response.text().slice(0, 500)).to.eql(200);",
+                  "});",
+                  "pm.test('metrics scrape streaming: Prometheus text exposition', function () {",
+                  "  pm.expect(String(pm.response.headers.get('Content-Type')), 'unexpected content type').to.match(/^text\\/plain; version=0\\.0\\.4/);",
+                  "  pm.expect(pm.response.text(), 'no metric families in the body: ' + pm.response.text().slice(0, 300)).to.include('# TYPE go_goroutines gauge');",
+                  "});",
+                  "pm.test('metrics scrape streaming: body is chunked, not buffered', function () {",
+                  "  pm.expect(pm.response.headers.has('Content-Length'), 'Content-Length ' + pm.response.headers.get('Content-Length') + ' means the whole scrape was buffered before sending').to.eql(false);",
+                  "  pm.expect(String(pm.response.headers.get('Transfer-Encoding')).toLowerCase(), 'Transfer-Encoding header').to.include('chunked');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/metrics",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "metrics"
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }

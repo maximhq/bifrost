@@ -53,11 +53,7 @@ import (
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/handlers"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	bfws "github.com/maximhq/bifrost/transports/v2/bifrost-http/websocket"
-	"github.com/prometheus/client_golang/prometheus"
-	"github.com/prometheus/client_golang/prometheus/promhttp"
-	dto "github.com/prometheus/client_model/go"
 	"github.com/valyala/fasthttp"
-	"github.com/valyala/fasthttp/fasthttpadaptor"
 	"gorm.io/gorm"
 )
 
@@ -3376,25 +3372,17 @@ func (s *BifrostHTTPServer) RegisterAPIRoutes(ctx context.Context, managers Mana
 		}
 	}
 
-	metricsGatherer := prometheus.GathererFunc(func() ([]*dto.MetricFamily, error) {
-		plugin, err := lib.FindPluginAs[*telemetry.PrometheusPlugin](s.Config, telemetry.PluginName)
-		if err != nil || plugin == nil {
-			return nil, nil
-		}
-		gatherers := prometheus.Gatherers{plugin.GetMetricsGatherer()}
-		if s.ClientGatewayHandler != nil {
-			gatherers = append(gatherers, s.ClientGatewayHandler.MetricsGatherer())
-		}
-		return gatherers.Gather()
-	})
-	metricsAdapter := fasthttpadaptor.NewFastHTTPHandler(promhttp.HandlerFor(metricsGatherer, promhttp.HandlerOpts{}))
 	metricsHandler := func(ctx *fasthttp.RequestCtx) {
 		plugin, err := lib.FindPluginAs[*telemetry.PrometheusPlugin](s.Config, telemetry.PluginName)
 		if err != nil || plugin == nil || !plugin.IsMetricsEnabled() {
 			handlers.SendError(ctx, fasthttp.StatusNotFound, "Route not found: "+string(ctx.Path()))
 			return
 		}
-		metricsAdapter(ctx)
+		if s.ClientGatewayHandler != nil {
+			plugin.ServeMetrics(ctx, s.ClientGatewayHandler.MetricsGatherer())
+			return
+		}
+		plugin.ServeMetrics(ctx)
 	}
 	s.Router.GET("/metrics", lib.ChainMiddlewares(metricsHandler, middlewares...))
 	// 404 handler
