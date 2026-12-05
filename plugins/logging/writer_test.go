@@ -2725,3 +2725,452 @@ func TestRelayEvictionRetryLeavesPendingEntryIntact(t *testing.T) {
 		t.Fatal("CreatedAt must not be reset on the kept entry")
 	}
 }
+
+func TestApplyProviderResponseID(t *testing.T) {
+	id := "msg_011ChQDewfwJ3BMDLzXNoVjS"
+	oversized := strings.Repeat("a", maxPersistedProviderResponseIDLen+1)
+	cases := []struct {
+		name   string
+		result *schemas.BifrostResponse
+		want   string
+	}{
+		{
+			name:   "chat completion",
+			result: &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{ID: id}},
+			want:   id,
+		},
+		{
+			name:   "responses",
+			result: &schemas.BifrostResponse{ResponsesResponse: &schemas.BifrostResponsesResponse{ID: &id}},
+			want:   id,
+		},
+		{
+			name: "responses stream final chunk",
+			result: &schemas.BifrostResponse{ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{
+				Response: &schemas.BifrostResponsesResponse{ID: &id},
+			}},
+			want: id,
+		},
+		{
+			name:   "responses stream chunk without a response",
+			result: &schemas.BifrostResponse{ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{}},
+		},
+		{
+			name:   "text completion",
+			result: &schemas.BifrostResponse{TextCompletionResponse: &schemas.BifrostTextCompletionResponse{ID: id}},
+			want:   id,
+		},
+		{
+			name:   "passthrough",
+			result: &schemas.BifrostResponse{PassthroughResponse: &schemas.BifrostPassthroughResponse{ResponseID: id}},
+			want:   id,
+		},
+		{
+			name:   "passthrough without an id",
+			result: &schemas.BifrostResponse{PassthroughResponse: &schemas.BifrostPassthroughResponse{}},
+		},
+		{
+			name:   "empty id",
+			result: &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{}},
+		},
+		{
+			name:   "oversized id",
+			result: &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{ID: oversized}},
+		},
+		{name: "nil result"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			entry := &logstore.Log{}
+			applyProviderResponseID(entry, tc.result)
+			got := ""
+			if entry.ProviderResponseID != nil {
+				got = *entry.ProviderResponseID
+			}
+			if got != tc.want {
+				t.Fatalf("provider_response_id = %q, want %q", got, tc.want)
+			}
+		})
+	}
+	// A nil entry must not panic.
+	applyProviderResponseID(nil, &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{ID: id}})
+}
+
+// TestPostLLMHookStreamRecordsProviderResponseIDWithoutTracer drives a streaming final
+// chunk through the hooks with no tracer on the context, so the accumulator never runs and
+// the row is written by the fallback branch. The final chunk still carries the completed
+// response, so its ID must reach the row. Content logging is off: the ID is not content.
+func TestPostLLMHookStreamRecordsProviderResponseIDWithoutTracer(t *testing.T) {
+	store := newTestStore(t)
+	disabled := true
+	plugin, err := Init(context.Background(), &Config{DisableContentLogging: &disabled}, testLogger{}, store, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("Init() error = %v", err)
+	}
+	const requestID = "req-untraced-stream-response-id"
+	responseID := "msg_011ChQENCy5gjziK91snE7MY"
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyRequestID, requestID)
+	req := &schemas.BifrostRequest{
+		RequestType: schemas.ResponsesStreamRequest,
+		ResponsesRequest: &schemas.BifrostResponsesRequest{
+			Provider: schemas.Anthropic,
+			Model:    "claude-haiku-4-5",
+			Params:   &schemas.ResponsesParameters{},
+		},
+	}
+	if _, _, err = plugin.PreLLMHook(ctx, req); err != nil {
+		t.Fatalf("PreLLMHook() error = %v", err)
+	}
+
+	ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+	finalChunk := &schemas.BifrostResponse{
+		ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{
+			Response: &schemas.BifrostResponsesResponse{ID: &responseID, Model: "claude-haiku-4-5"},
+			ExtraFields: schemas.BifrostResponseExtraFields{
+				RequestType: schemas.ResponsesStreamRequest,
+				Provider:    schemas.Anthropic,
+			},
+		},
+	}
+	if _, _, err = plugin.PostLLMHook(ctx, finalChunk, nil); err != nil {
+		t.Fatalf("PostLLMHook() error = %v", err)
+	}
+	if err := plugin.Cleanup(); err != nil {
+		t.Fatalf("Cleanup() error = %v", err)
+	}
+
+	logEntry, err := store.FindByID(context.Background(), requestID)
+	if err != nil {
+		t.Fatalf("FindByID() error = %v", err)
+	}
+	if logEntry.Status != "success" {
+		t.Fatalf("expected success status, got %q", logEntry.Status)
+	}
+	if !logEntry.ContentHidden {
+		t.Fatal("expected content_hidden with content logging disabled")
+	}
+	if logEntry.ProviderResponseID == nil || *logEntry.ProviderResponseID != responseID {
+		t.Fatalf("provider_response_id = %v, want %q", logEntry.ProviderResponseID, responseID)
+	}
+}
+
+// TestPostLLMHookInterruptedStreamKeepsProviderResponseID drives a stream whose early chunk names
+// the response and which then fails or is cancelled. The terminal hook call carries no response,
+// so the row must take the ID from the earlier chunk. Content logging is off, which leaves the
+// column as the only place the ID is recorded.
+func TestPostLLMHookInterruptedStreamKeepsProviderResponseID(t *testing.T) {
+	responseID := "resp_0a1b2c3d4e5f"
+	for _, tc := range []struct {
+		name      string
+		requestID string
+		terminal  func() *schemas.BifrostResponse
+	}{
+		{name: "terminal call without a response", requestID: "req-interrupted-stream-nil", terminal: func() *schemas.BifrostResponse { return nil }},
+		{name: "terminal error chunk without an ID", requestID: "req-interrupted-stream-chunk", terminal: func() *schemas.BifrostResponse {
+			return &schemas.BifrostResponse{ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{
+				ExtraFields: schemas.BifrostResponseExtraFields{RequestType: schemas.ResponsesStreamRequest, Provider: schemas.OpenAI},
+			}}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newTestStore(t)
+			disabled := true
+			plugin, err := Init(context.Background(), &Config{DisableContentLogging: &disabled}, testLogger{}, store, nil, nil, nil)
+			if err != nil {
+				t.Fatalf("Init() error = %v", err)
+			}
+
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			ctx.SetValue(schemas.BifrostContextKeyRequestID, tc.requestID)
+			req := &schemas.BifrostRequest{
+				RequestType: schemas.ResponsesStreamRequest,
+				ResponsesRequest: &schemas.BifrostResponsesRequest{
+					Provider: schemas.OpenAI,
+					Model:    "gpt-5",
+					Params:   &schemas.ResponsesParameters{},
+				},
+			}
+			if _, _, err = plugin.PreLLMHook(ctx, req); err != nil {
+				t.Fatalf("PreLLMHook() error = %v", err)
+			}
+
+			created := &schemas.BifrostResponse{ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{
+				Response:    &schemas.BifrostResponsesResponse{ID: &responseID, Model: "gpt-5"},
+				ExtraFields: schemas.BifrostResponseExtraFields{RequestType: schemas.ResponsesStreamRequest, Provider: schemas.OpenAI},
+			}}
+			if _, _, err = plugin.PostLLMHook(ctx, created, nil); err != nil {
+				t.Fatalf("PostLLMHook(first chunk) error = %v", err)
+			}
+
+			ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+			cancelled := &schemas.BifrostError{Error: &schemas.ErrorField{Message: "context canceled"}}
+			if _, _, err = plugin.PostLLMHook(ctx, tc.terminal(), cancelled); err != nil {
+				t.Fatalf("PostLLMHook(terminal) error = %v", err)
+			}
+			if err := plugin.Cleanup(); err != nil {
+				t.Fatalf("Cleanup() error = %v", err)
+			}
+
+			logEntry, err := store.FindByID(context.Background(), tc.requestID)
+			if err != nil {
+				t.Fatalf("FindByID() error = %v", err)
+			}
+			if logEntry.Status == "success" {
+				t.Fatalf("expected a non-success status for an interrupted stream, got %q", logEntry.Status)
+			}
+			if !logEntry.ContentHidden {
+				t.Fatal("expected content_hidden with content logging disabled")
+			}
+			if logEntry.ProviderResponseID == nil || *logEntry.ProviderResponseID != responseID {
+				t.Fatalf("provider_response_id = %v, want %q", logEntry.ProviderResponseID, responseID)
+			}
+		})
+	}
+}
+
+// TestPostLLMHookInterruptedPassthroughStreamKeepsProviderResponseID is the passthrough form: a
+// forwarded chunk carries the ID the provider's stream observer has read so far, and the stream
+// is then cancelled, so no final response is ever built.
+func TestPostLLMHookInterruptedPassthroughStreamKeepsProviderResponseID(t *testing.T) {
+	store := newTestStore(t)
+	disabled := true
+	plugin, err := Init(context.Background(), &Config{DisableContentLogging: &disabled}, testLogger{}, store, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("Init() error = %v", err)
+	}
+	const requestID = "req-interrupted-passthrough-stream"
+	const responseID = "resp_9f8e7d6c5b4a"
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyRequestID, requestID)
+	if _, _, err = plugin.PreLLMHook(ctx, &schemas.BifrostRequest{
+		RequestType: schemas.PassthroughStreamRequest,
+		PassthroughRequest: &schemas.BifrostPassthroughRequest{
+			Provider: schemas.OpenAI,
+			Model:    "gpt-5",
+			Method:   "POST",
+			Path:     "/v1/responses",
+		},
+	}); err != nil {
+		t.Fatalf("PreLLMHook() error = %v", err)
+	}
+
+	extra := schemas.BifrostResponseExtraFields{RequestType: schemas.PassthroughStreamRequest, Provider: schemas.OpenAI, PassthroughPath: "/v1/responses"}
+	for _, chunk := range []*schemas.BifrostPassthroughResponse{
+		{StatusCode: 200, Body: []byte("data: {\"type\":\"response.created\"}\n\n"), ExtraFields: extra},
+		{StatusCode: 200, Body: []byte("data: {\"type\":\"response.output_text.delta\"}\n\n"), ResponseID: responseID, ExtraFields: extra},
+	} {
+		if _, _, err = plugin.PostLLMHook(ctx, &schemas.BifrostResponse{PassthroughResponse: chunk}, nil); err != nil {
+			t.Fatalf("PostLLMHook(chunk) error = %v", err)
+		}
+	}
+
+	ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+	cancelled := &schemas.BifrostError{
+		Error:       &schemas.ErrorField{Message: "context canceled"},
+		ExtraFields: schemas.BifrostErrorExtraFields{RequestType: schemas.PassthroughStreamRequest, Provider: schemas.OpenAI},
+	}
+	if _, _, err = plugin.PostLLMHook(ctx, nil, cancelled); err != nil {
+		t.Fatalf("PostLLMHook(terminal) error = %v", err)
+	}
+	if err := plugin.Cleanup(); err != nil {
+		t.Fatalf("Cleanup() error = %v", err)
+	}
+
+	row, err := store.FindByID(context.Background(), requestID)
+	if err != nil {
+		t.Fatalf("FindByID() error = %v", err)
+	}
+	if row.Status == "success" {
+		t.Fatalf("expected a non-success status for an interrupted stream, got %q", row.Status)
+	}
+	if row.ProviderResponseID == nil || *row.ProviderResponseID != responseID {
+		t.Fatalf("provider_response_id = %v, want %q", row.ProviderResponseID, responseID)
+	}
+}
+
+// TestEvictedStreamKeepsProviderResponseIDThroughCancellation covers a stream that idles past
+// pendingLogTTL after the provider named its response and is cancelled afterwards. The evicted
+// partial row must carry the ID, and the reconciling update from the terminal call, which runs
+// on a fresh pending entry with no ID, must leave it in place.
+func TestEvictedStreamKeepsProviderResponseIDThroughCancellation(t *testing.T) {
+	store := newTestStore(t)
+	disabled := true
+	plugin, err := Init(context.Background(), &Config{DisableContentLogging: &disabled}, testLogger{}, store, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("Init() error = %v", err)
+	}
+	const requestID = "req-evicted-stream-response-id"
+	responseID := "resp_5f4e3d2c1b0a"
+
+	ctx := evictionRequestCtx(requestID)
+	if _, _, err := plugin.PreLLMHook(ctx, &schemas.BifrostRequest{
+		RequestType: schemas.ResponsesStreamRequest,
+		ResponsesRequest: &schemas.BifrostResponsesRequest{
+			Provider: schemas.OpenAI,
+			Model:    "gpt-5",
+			Params:   &schemas.ResponsesParameters{},
+		},
+	}); err != nil {
+		t.Fatalf("PreLLMHook() error = %v", err)
+	}
+	created := &schemas.BifrostResponse{ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{
+		Response:    &schemas.BifrostResponsesResponse{ID: &responseID, Model: "gpt-5"},
+		ExtraFields: schemas.BifrostResponseExtraFields{RequestType: schemas.ResponsesStreamRequest, Provider: schemas.OpenAI},
+	}}
+	if _, _, err := plugin.PostLLMHook(ctx, created, nil); err != nil {
+		t.Fatalf("PostLLMHook(first chunk) error = %v", err)
+	}
+
+	pendingVal, ok := plugin.pendingLogsEntries.Load(requestID)
+	if !ok {
+		t.Fatal("expected pending entry after the first chunk")
+	}
+	pending := pendingVal.(*PendingLogData)
+	stale := time.Now().Add(-pendingLogTTL - time.Minute)
+	pending.CreatedAt = stale
+	pending.LastActivity.Store(stale.UnixNano())
+	plugin.cleanupStalePendingLogs()
+	if _, still := plugin.pendingLogsEntries.Load(requestID); still {
+		t.Fatal("expected the idle pending entry evicted")
+	}
+
+	ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+	cancelled := &schemas.BifrostError{
+		Error:       &schemas.ErrorField{Message: "context canceled"},
+		ExtraFields: schemas.BifrostErrorExtraFields{RequestType: schemas.ResponsesStreamRequest, Provider: schemas.OpenAI},
+	}
+	if _, _, err := plugin.PostLLMHook(ctx, nil, cancelled); err != nil {
+		t.Fatalf("PostLLMHook(terminal) error = %v", err)
+	}
+	if err := plugin.Cleanup(); err != nil {
+		t.Fatalf("Cleanup() error = %v", err)
+	}
+
+	row, err := store.FindByID(context.Background(), requestID)
+	if err != nil {
+		t.Fatalf("FindByID() error = %v", err)
+	}
+	if row.Status == "success" || row.Status == "processing" {
+		t.Fatalf("expected the cancellation reconciled onto the row, got status %q", row.Status)
+	}
+	if row.ProviderResponseID == nil || *row.ProviderResponseID != responseID {
+		t.Fatalf("provider_response_id = %v, want %q", row.ProviderResponseID, responseID)
+	}
+}
+
+// TestConcurrentEvictionAndStreamChunkShareProviderResponseID runs the stale sweep while stream
+// chunks that name the response arrive for the same entries. The sweep reads the kept ID to build
+// each partial row as the hook stores it, so under -race this pins the synchronization; without
+// it, every row that was written holds either no ID or the exact one its stream named.
+func TestConcurrentEvictionAndStreamChunkShareProviderResponseID(t *testing.T) {
+	store := newTestStore(t)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("Init() error = %v", err)
+	}
+
+	const n = 300
+	for i := 0; i < n; i++ {
+		id := fmt.Sprintf("stream-race-%d", i)
+		plugin.pendingLogsEntries.Store(id, evictablePending(id, "input-"+id))
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		plugin.cleanupStalePendingLogs()
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < n; i++ {
+			id := fmt.Sprintf("stream-race-%d", i)
+			chunk := &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{
+				ID:          "chatcmpl-" + id,
+				ExtraFields: schemas.BifrostResponseExtraFields{RequestType: schemas.ChatCompletionStreamRequest, Provider: schemas.OpenAI},
+			}}
+			if _, _, err := plugin.PostLLMHook(evictionRequestCtx(id), chunk, nil); err != nil {
+				t.Errorf("PostLLMHook(%s) error = %v", id, err)
+			}
+		}
+	}()
+	wg.Wait()
+	if err := plugin.Cleanup(); err != nil {
+		t.Fatalf("Cleanup() error = %v", err)
+	}
+
+	for i := 0; i < n; i++ {
+		id := fmt.Sprintf("stream-race-%d", i)
+		row, err := store.FindByID(context.Background(), id)
+		if err != nil {
+			continue // not evicted: the chunk refreshed the entry before the sweep reached it
+		}
+		if row.ProviderResponseID != nil && *row.ProviderResponseID != "chatcmpl-"+id {
+			t.Fatalf("%s: provider_response_id = %q, want empty or %q", id, *row.ProviderResponseID, "chatcmpl-"+id)
+		}
+	}
+}
+
+// BenchmarkRememberStreamProviderResponseID records what a non-final stream chunk pays to keep
+// the first response ID: one atomic load once an ID is held, and one allocation when it is first stored.
+func BenchmarkRememberStreamProviderResponseID(b *testing.B) {
+	id := "resp_0a1b2c3d4e5f"
+	withID := &schemas.BifrostResponse{ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{
+		Response: &schemas.BifrostResponsesResponse{ID: &id},
+	}}
+	withoutID := &schemas.BifrostResponse{ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{}}
+	b.Run("id_already_held", func(b *testing.B) {
+		pending := &PendingLogData{}
+		pending.ProviderResponseID.Store(&id)
+		b.ReportAllocs()
+		for b.Loop() {
+			rememberStreamProviderResponseID(pending, withID)
+		}
+	})
+	b.Run("chunk_without_id", func(b *testing.B) {
+		pending := &PendingLogData{}
+		b.ReportAllocs()
+		for b.Loop() {
+			rememberStreamProviderResponseID(pending, withoutID)
+		}
+	})
+	b.Run("first_chunk_with_id", func(b *testing.B) {
+		pending := &PendingLogData{}
+		b.ReportAllocs()
+		for b.Loop() {
+			pending.ProviderResponseID.Store(nil)
+			rememberStreamProviderResponseID(pending, withID)
+		}
+	})
+}
+
+// BenchmarkApplyProviderResponseID records the per-request cost of capturing the provider's
+// response ID: one small allocation for a response that carries an ID, none otherwise.
+func BenchmarkApplyProviderResponseID(b *testing.B) {
+	id := "msg_011ChQDewfwJ3BMDLzXNoVjS"
+	cases := []struct {
+		name   string
+		result *schemas.BifrostResponse
+	}{
+		{"chat_with_id", &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{ID: id}}},
+		{"responses_stream_with_id", &schemas.BifrostResponse{ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{
+			Response: &schemas.BifrostResponsesResponse{ID: &id},
+		}}},
+		{"passthrough_with_id", &schemas.BifrostResponse{PassthroughResponse: &schemas.BifrostPassthroughResponse{ResponseID: id}}},
+		{"chat_without_id", &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{}}},
+		{"other_request_type", &schemas.BifrostResponse{}},
+	}
+	for _, c := range cases {
+		b.Run(c.name, func(b *testing.B) {
+			entry := &logstore.Log{}
+			b.ReportAllocs()
+			for b.Loop() {
+				entry.ProviderResponseID = nil
+				applyProviderResponseID(entry, c.result)
+			}
+		})
+	}
+}

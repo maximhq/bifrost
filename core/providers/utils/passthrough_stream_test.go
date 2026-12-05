@@ -154,6 +154,122 @@ func TestStreamPassthrough_ClientHangupSkipsFinalize(t *testing.T) {
 	}
 }
 
+// A stream cut off mid-way never builds a final response, so the ID its early events named has to
+// travel on the forwarded chunks. Each chunk is observed before it is forwarded, so even a stream
+// cut off right after the one chunk that named the response hands the ID to the post hooks, and
+// the cancellation still reaches them.
+func TestStreamPassthrough_ForwardedChunksCarryResponseIDBeforeHangup(t *testing.T) {
+	const first = "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_abc123\"}}\n\n"
+	const second = "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n"
+	for _, tc := range []struct {
+		name        string
+		hangUpAfter string // the client hangs up once it has received this whole event
+	}{
+		{name: "cut off after the event that named the response", hangUpAfter: first},
+		{name: "cut off after a later event", hangUpAfter: second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sendSecond := make(chan struct{})
+			hold := make(chan struct{})
+			t.Cleanup(func() { close(hold) })
+			srv := newScriptedServer(t, func(conn net.Conn, br *bufio.Reader) {
+				if !readRequest(br) {
+					return
+				}
+				writeAll(t, conn, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n")
+				writeAll(t, conn, fmt.Sprintf("%x\r\n%s\r\n", len(first), first))
+				select {
+				case <-sendSecond:
+				case <-hold:
+					return
+				}
+				writeAll(t, conn, fmt.Sprintf("%x\r\n%s\r\n", len(second), second))
+				<-hold
+			})
+
+			goCtx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			ctx := schemas.NewBifrostContext(goCtx, time.Time{})
+			req, resp := streamGet(t, BuildStreamingClient(srv.client(5*time.Second)), "POST")
+			defer fasthttp.ReleaseRequest(req)
+
+			// A read may return part of a frame, so chunks are not assumed to line up with events.
+			// What must hold: once the bytes forwarded so far include the whole response.created
+			// event, the chunk that completed it, and every chunk after, carries the ID.
+			var forwarded strings.Builder
+			var idsAfterEvent []string
+			var finals, errs int
+			runner := func(_ *schemas.BifrostContext, r *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+				switch {
+				case err != nil:
+					errs++
+				case r != nil && r.PassthroughResponse != nil && r.PassthroughResponse.Body == nil:
+					finals++
+				case r != nil && r.PassthroughResponse != nil:
+					forwarded.Write(r.PassthroughResponse.Body)
+					if strings.Contains(forwarded.String(), first) {
+						idsAfterEvent = append(idsAfterEvent, r.PassthroughResponse.ResponseID)
+					}
+				}
+				return r, err
+			}
+
+			seenID := ""
+			ch := StreamPassthrough(ctx, runner, nil, resp, &hangupBody{Reader: resp.BodyStream()}, PassthroughStreamParams{
+				StatusCode: 200,
+				Observe: func(event []byte) *schemas.BifrostPassthroughUsage {
+					if strings.Contains(string(event), "resp_abc123") {
+						seenID = "resp_abc123"
+					}
+					return nil
+				},
+				ResponseID: func() string { return seenID },
+			})
+
+			done := make(chan struct{})
+			go func() {
+				var received strings.Builder
+				sentSecond := false
+				for chunk := range ch {
+					if chunk.BifrostPassthroughResponse == nil {
+						continue
+					}
+					received.Write(chunk.BifrostPassthroughResponse.Body)
+					got := received.String()
+					switch {
+					case strings.Contains(got, tc.hangUpAfter):
+						cancel()
+					case strings.Contains(got, first) && !sentSecond:
+						sentSecond = true
+						close(sendSecond)
+					}
+				}
+				close(done)
+			}()
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				t.Fatal("stream channel did not close")
+			}
+
+			if finals != 0 {
+				t.Fatalf("expected no final response on a cut-off stream, got %d", finals)
+			}
+			if errs == 0 {
+				t.Fatal("expected the cancellation error to reach the post hooks")
+			}
+			if len(idsAfterEvent) == 0 {
+				t.Fatal("no forwarded chunk completed the response.created event")
+			}
+			for i, id := range idsAfterEvent {
+				if id != "resp_abc123" {
+					t.Fatalf("chunk %d after the response was named carries ID %q, want %q", i, id, "resp_abc123")
+				}
+			}
+		})
+	}
+}
+
 // Finalize completes the final response once the stream ends: it sees the observed usage and can
 // move it onto a provider job and name the model the stream reported, all carried on the final chunk.
 func TestStreamPassthrough_FinalizeCompletesFinalResponse(t *testing.T) {

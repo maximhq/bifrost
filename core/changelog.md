@@ -78,3 +78,4 @@
   </Warning>
 - chore: brotli 1.2.8 and dependency updates
 - chore: upgraded Go to 1.27.4
+- feat: `BifrostResponse.ProviderResponseID()` returns the provider's response ID, and OpenAI passthrough responses name theirs (`BifrostPassthroughResponse.ResponseID`) for chat and Responses bodies and streams

@@ -1069,6 +1069,10 @@ func (t *codexTurn) feed(kind string, data []byte, headers map[string]string) {
 		StatusCode: fasthttp.StatusOK,
 		Headers:    headers,
 		Body:       chunk,
+		// The ID the turn's response has named so far. A turn that is interrupted or loses its
+		// connection ends in an error with no final chunk, so the chunks are the only place the
+		// pipeline can read it from. observe sets it before feeding the event that names it.
+		ResponseID: t.responseID,
 		ExtraFields: schemas.BifrostResponseExtraFields{
 			ChunkIndex:              t.chunks,
 			Latency:                 now.Sub(t.last).Milliseconds(),
@@ -1100,6 +1104,8 @@ func (r *codexRelay) finishTurn(turn *codexTurn, status int) {
 			PassthroughPath:         turn.path,
 		},
 		PassthroughUsage: turn.usage,
+		// The relay already tracks each turn's response ID to match events to turns.
+		ResponseID: turn.responseID,
 	}
 	if _, err := turn.hooks.PostHookRunner(turn.ctx, &schemas.BifrostResponse{PassthroughResponse: final}, nil); err != nil {
 		logger.Debug("codex websocket relay final post-hook returned an error: %v", err)

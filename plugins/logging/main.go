@@ -2453,6 +2453,7 @@ func (p *LoggerPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.
 		if tracer != nil && traceID != "" {
 			tracer.ProcessStreamingChunk(ctx, traceID, false, result, bifrostErr)
 		}
+		rememberStreamProviderResponseID(pending, result)
 		return result, bifrostErr, nil
 	}
 
@@ -2615,6 +2616,8 @@ func (p *LoggerPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.
 			}
 			tracer.CleanupStreamAccumulator(traceID)
 		}
+		// A stream that failed or was cancelled ends here with no response. The entry already
+		// carries the ID its earlier chunks named: buildCompleteLogEntryFromPending copied it.
 
 		entry.ErrorDetailsParsed = sanitizeErrorForLogging(bifrostErr, contentLoggingEnabled, shouldStoreRaw)
 		if shouldStoreRaw && contentLoggingEnabled {
@@ -2719,6 +2722,13 @@ func (p *LoggerPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.
 		if entry.ErrorDetailsParsed != nil {
 			entry.Status = logStatusForError(entry.ErrorDetailsParsed)
 		}
+		// The final chunk carries the completed response whether or not the accumulator ran,
+		// so its ID is read here once for every branch above. A stream that ends in an error
+		// chunk, or whose final chunk names no ID, keeps the one buildCompleteLogEntryFromPending
+		// copied from its earlier chunks.
+		if isFinalChunk {
+			applyProviderResponseID(entry, result)
+		}
 		applySpeechSessionInput(entry, result, contentLoggingEnabled)
 		// Backfill passthrough status_code from response (streaming path)
 		if result != nil && result.PassthroughResponse != nil {
@@ -2786,6 +2796,7 @@ func (p *LoggerPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.
 			p.applyNonStreamingOutputToEntry(entry, result, shouldStoreRaw, contentLoggingEnabled)
 		}
 		applyServedModel(entry, result)
+		applyProviderResponseID(entry, result)
 		// Flip status for passthrough error responses (4xx/5xx from provider)
 		if isPassthroughErrorResponse(result) {
 			entry.Status = logStatusError

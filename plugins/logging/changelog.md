@@ -1,0 +1,1 @@
+- feat: logs record the provider's response ID as `provider_response_id`, including for a stream that fails or is cancelled after the provider named the response
