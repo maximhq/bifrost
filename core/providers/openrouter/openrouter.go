@@ -463,7 +463,7 @@ func (provider *OpenRouterProvider) Responses(ctx *schemas.BifrostContext, key s
 		return anthropic.HandleAnthropicResponsesRequest(
 			ctx, provider.client, provider.networkConfig.BaseURL+providerUtils.GetPathFromContext(ctx, "/v1/messages"), request,
 			anthropic.AnthropicRequestBuildConfig{
-				Provider: schemas.Anthropic, ShouldSendBackRawRequest: provider.sendBackRawRequest, ShouldSendBackRawResponse: provider.sendBackRawResponse,
+				Provider: schemas.OpenRouter, ShouldSendBackRawRequest: provider.sendBackRawRequest, ShouldSendBackRawResponse: provider.sendBackRawResponse,
 			},
 			messagesHeaders(key), provider.networkConfig.ExtraHeaders, nil, provider.logger,
 		)
@@ -489,7 +489,7 @@ func (provider *OpenRouterProvider) Responses(ctx *schemas.BifrostContext, key s
 func (provider *OpenRouterProvider) ResponsesStream(ctx *schemas.BifrostContext, postHookRunner schemas.PostHookRunner, postHookSpanFinalizer func(context.Context), key schemas.Key, request *schemas.BifrostResponsesRequest) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
 	if usesNativeMessages(ctx, request) {
 		body, err := anthropic.BuildAnthropicResponsesRequestBody(ctx, request, anthropic.AnthropicRequestBuildConfig{
-			Provider: schemas.Anthropic, IsStreaming: true, ShouldSendBackRawRequest: provider.sendBackRawRequest, ShouldSendBackRawResponse: provider.sendBackRawResponse,
+			Provider: schemas.OpenRouter, IsStreaming: true, ShouldSendBackRawRequest: provider.sendBackRawRequest, ShouldSendBackRawResponse: provider.sendBackRawResponse,
 		})
 		if err != nil {
 			return nil, err

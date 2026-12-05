@@ -93,6 +93,9 @@ func TestOpenRouterAnthropicMessagesContextManagement(t *testing.T) {
 				if got := r.Header.Get("Authorization"); got != "Bearer openrouter-key" {
 					t.Error("missing the selected provider key")
 				}
+				if got := r.Header.Get("X-Claude-Code-Session-Id"); got != "" {
+					t.Errorf("caller header reached OpenRouter: %q", got)
+				}
 				w.Header().Set("Content-Type", "application/json")
 				if integration != "anthropic" {
 					io.WriteString(w, `{"id":"resp_test","object":"response","model":"anthropic/claude-opus-5-5","output":[],"status":"completed"}`)
@@ -121,6 +124,8 @@ func TestOpenRouterAnthropicMessagesContextManagement(t *testing.T) {
 			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 			ctx.SetValue(schemas.BifrostContextKeyIntegrationType, integration)
 			ctx.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, true)
+			// Anthropic OAuth ingress records the caller's headers for Anthropic only.
+			ctx.SetValue(schemas.BifrostContextKeyPassthroughHeaders, map[string][]string{"x-claude-code-session-id": {"session"}})
 			var messages anthropic.AnthropicMessageRequest
 			if err := schemas.Unmarshal([]byte(`{"model":"openrouter/anthropic/claude-opus-5-5","max_tokens":32,"messages":[{"role":"user","content":"Reply ready."}],"context_management":{"edits":[{"type":"clear_thinking_20251015","keep":"all"}]}}`), &messages); err != nil {
 				t.Fatal(err)
