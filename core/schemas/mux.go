@@ -1972,6 +1972,7 @@ func (responsesResp *BifrostResponsesResponse) ToBifrostChatResponse() *BifrostC
 
 // ChatToResponsesStreamState tracks state during Chat-to-Responses streaming conversion
 type ChatToResponsesStreamState struct {
+	completedToolCalls    map[string]bool
 	ToolArgumentBuffers   map[string]string   // Maps tool call ID to accumulated argument JSON
 	ItemIDs               map[string]string   // Maps tool call ID to item ID
 	ToolCallNames         map[string]string   // Maps tool call ID to tool name
@@ -2051,6 +2052,7 @@ func AcquireChatToResponsesStreamState() *ChatToResponsesStreamState {
 		clear(state.ToolCallOutputIndices)
 	}
 	// Reset other fields
+	clear(state.completedToolCalls)
 	state.CurrentOutputIndex = 0
 	state.MessageID = nil
 	state.Model = nil
@@ -2559,7 +2561,7 @@ func (cr *BifrostChatResponse) ToBifrostResponsesStreamResponse(state *ChatToRes
 	}
 
 	// Check if this is a completion chunk with finish_reason
-	if choice.FinishReason != nil {
+	if choice.FinishReason != nil && *choice.FinishReason != "" {
 		terminalEventType, terminalStatus, terminalIncompleteDetails := responsesTerminalFromChatFinishReason(choice.FinishReason)
 
 		// Close reasoning item if the stream ends while it is still open (reasoning-only
@@ -2643,7 +2645,11 @@ func (cr *BifrostChatResponse) ToBifrostResponsesStreamResponse(state *ChatToRes
 
 		// Close any open tool call items and emit function_call_arguments.done
 		for toolCallID, args := range state.ToolArgumentBuffers {
-			if args != "" {
+			if args != "" && !state.completedToolCalls[toolCallID] {
+				if state.completedToolCalls == nil {
+					state.completedToolCalls = make(map[string]bool)
+				}
+				state.completedToolCalls[toolCallID] = true
 				outputIndex := state.ToolCallOutputIndices[toolCallID]
 				itemID := state.ItemIDs[toolCallID]
 				contentIndex := 1 // Tool calls use content_index:1
