@@ -30657,6 +30657,63 @@
         },
         {
           "id": "scw-587",
+          "name": "S32 the exact prompt with another format misses",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "eval(pm.collectionVariables.get('scw_lib'));",
+                  "scw.run({",
+                  "  \"name\": \"S32 the exact prompt with another format misses\",",
+                  "  \"status\": 200,",
+                  "  \"outcome\": \"miss\",",
+                  "  \"distinct\": [",
+                  "    \"s32\"",
+                  "  ],",
+                  "  \"embedding\": true,",
+                  "  \"providerUsed\": \"scw-embed-{{run_id}}\",",
+                  "  \"modelUsed\": \"text-embedding-3-small\"",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-cache-key",
+                "value": "s32-{{run_id}}"
+              },
+              {
+                "key": "x-bf-cache-no-store",
+                "value": "true"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/responses",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"openai/gpt-4o-mini\",\"input\":\"What is the capital city of France in modern times?\",\"max_output_tokens\":16,\"temperature\":0,\"text\":{\"format\":{\"type\":\"json_schema\",\"name\":\"scw_other\",\"strict\":true,\"schema\":{\"type\":\"object\",\"properties\":{\"word\":{\"type\":\"string\"}},\"required\":[\"word\"],\"additionalProperties\":false}}}}"
+            }
+          }
+        },
+        {
+          "id": "scw-588",
           "name": "S32 the paraphrase with another format misses",
           "event": [
             {
@@ -30713,7 +30770,64 @@
           }
         },
         {
-          "id": "scw-588",
+          "id": "scw-589",
+          "name": "S32 the exact prompt with another schema body misses",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "eval(pm.collectionVariables.get('scw_lib'));",
+                  "scw.run({",
+                  "  \"name\": \"S32 the exact prompt with another schema body misses\",",
+                  "  \"status\": 200,",
+                  "  \"outcome\": \"miss\",",
+                  "  \"distinct\": [",
+                  "    \"s32\"",
+                  "  ],",
+                  "  \"embedding\": true,",
+                  "  \"providerUsed\": \"scw-embed-{{run_id}}\",",
+                  "  \"modelUsed\": \"text-embedding-3-small\"",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-cache-key",
+                "value": "s32-{{run_id}}"
+              },
+              {
+                "key": "x-bf-cache-no-store",
+                "value": "true"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/responses",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"openai/gpt-4o-mini\",\"input\":\"What is the capital city of France in modern times?\",\"max_output_tokens\":16,\"temperature\":0,\"text\":{\"format\":{\"type\":\"json_schema\",\"name\":\"scw_word\",\"strict\":true,\"schema\":{\"type\":\"object\",\"properties\":{\"answer\":{\"type\":\"string\"}},\"required\":[\"answer\"],\"additionalProperties\":false}}}}"
+            }
+          }
+        },
+        {
+          "id": "scw-590",
           "name": "S32 the paraphrase with another schema body misses",
           "event": [
             {
@@ -30770,7 +30884,64 @@
           }
         },
         {
-          "id": "scw-589",
+          "id": "scw-591",
+          "name": "S32 the exact prompt with strict false misses",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "eval(pm.collectionVariables.get('scw_lib'));",
+                  "scw.run({",
+                  "  \"name\": \"S32 the exact prompt with strict false misses\",",
+                  "  \"status\": 200,",
+                  "  \"outcome\": \"miss\",",
+                  "  \"distinct\": [",
+                  "    \"s32\"",
+                  "  ],",
+                  "  \"embedding\": true,",
+                  "  \"providerUsed\": \"scw-embed-{{run_id}}\",",
+                  "  \"modelUsed\": \"text-embedding-3-small\"",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-cache-key",
+                "value": "s32-{{run_id}}"
+              },
+              {
+                "key": "x-bf-cache-no-store",
+                "value": "true"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/responses",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"openai/gpt-4o-mini\",\"input\":\"What is the capital city of France in modern times?\",\"max_output_tokens\":16,\"temperature\":0,\"text\":{\"format\":{\"type\":\"json_schema\",\"name\":\"scw_word\",\"strict\":false,\"schema\":{\"type\":\"object\",\"properties\":{\"word\":{\"type\":\"string\"}},\"required\":[\"word\"],\"additionalProperties\":false}}}}"
+            }
+          }
+        },
+        {
+          "id": "scw-592",
           "name": "S32 the paraphrase with strict false misses",
           "event": [
             {
@@ -30827,7 +30998,7 @@
           }
         },
         {
-          "id": "scw-590",
+          "id": "scw-593",
           "name": "S33 responses stream write with a json_schema format",
           "event": [
             {
@@ -30882,7 +31053,7 @@
           }
         },
         {
-          "id": "scw-591",
+          "id": "scw-594",
           "name": "S33 the exact repeat stream is a direct hit",
           "event": [
             {
@@ -30939,7 +31110,7 @@
           }
         },
         {
-          "id": "scw-592",
+          "id": "scw-595",
           "name": "S33 the paraphrase stream with the same format is a semantic hit",
           "event": [
             {
@@ -30999,7 +31170,67 @@
           }
         },
         {
-          "id": "scw-593",
+          "id": "scw-596",
+          "name": "S33 the exact prompt stream with another schema body misses",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "eval(pm.collectionVariables.get('scw_lib'));",
+                  "scw.run({",
+                  "  \"name\": \"S33 the exact prompt stream with another schema body misses\",",
+                  "  \"status\": 200,",
+                  "  \"outcome\": \"miss\",",
+                  "  \"distinct\": [",
+                  "    \"s33\"",
+                  "  ],",
+                  "  \"embedding\": true,",
+                  "  \"providerUsed\": \"scw-embed-{{run_id}}\",",
+                  "  \"modelUsed\": \"text-embedding-3-small\",",
+                  "  \"stream\": {",
+                  "    \"finalOnly\": true",
+                  "  }",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-cache-key",
+                "value": "s33-{{run_id}}"
+              },
+              {
+                "key": "x-bf-cache-no-store",
+                "value": "true"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/responses",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"openai/gpt-4o-mini\",\"input\":\"At what temperature does pure water boil at sea level?\",\"max_output_tokens\":16,\"temperature\":0,\"stream\":true,\"text\":{\"format\":{\"type\":\"json_schema\",\"name\":\"scw_word\",\"strict\":true,\"schema\":{\"type\":\"object\",\"properties\":{\"answer\":{\"type\":\"string\"}},\"required\":[\"answer\"],\"additionalProperties\":false}}}}"
+            }
+          }
+        },
+        {
+          "id": "scw-597",
           "name": "S33 the paraphrase stream with another schema body misses",
           "event": [
             {
@@ -31059,7 +31290,67 @@
           }
         },
         {
-          "id": "scw-594",
+          "id": "scw-598",
+          "name": "S33 the exact prompt stream with strict false misses",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "eval(pm.collectionVariables.get('scw_lib'));",
+                  "scw.run({",
+                  "  \"name\": \"S33 the exact prompt stream with strict false misses\",",
+                  "  \"status\": 200,",
+                  "  \"outcome\": \"miss\",",
+                  "  \"distinct\": [",
+                  "    \"s33\"",
+                  "  ],",
+                  "  \"embedding\": true,",
+                  "  \"providerUsed\": \"scw-embed-{{run_id}}\",",
+                  "  \"modelUsed\": \"text-embedding-3-small\",",
+                  "  \"stream\": {",
+                  "    \"finalOnly\": true",
+                  "  }",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-cache-key",
+                "value": "s33-{{run_id}}"
+              },
+              {
+                "key": "x-bf-cache-no-store",
+                "value": "true"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/responses",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"openai/gpt-4o-mini\",\"input\":\"At what temperature does pure water boil at sea level?\",\"max_output_tokens\":16,\"temperature\":0,\"stream\":true,\"text\":{\"format\":{\"type\":\"json_schema\",\"name\":\"scw_word\",\"strict\":false,\"schema\":{\"type\":\"object\",\"properties\":{\"word\":{\"type\":\"string\"}},\"required\":[\"word\"],\"additionalProperties\":false}}}}"
+            }
+          }
+        },
+        {
+          "id": "scw-599",
           "name": "S33 the paraphrase stream with strict false misses",
           "event": [
             {
@@ -31119,7 +31410,7 @@
           }
         },
         {
-          "id": "scw-595",
+          "id": "scw-600",
           "name": "S34 OpenAI SDK route write",
           "event": [
             {
@@ -31172,7 +31463,7 @@
           }
         },
         {
-          "id": "scw-596",
+          "id": "scw-601",
           "name": "S34 the exact repeat is a direct hit",
           "event": [
             {
@@ -31227,7 +31518,7 @@
           }
         },
         {
-          "id": "scw-597",
+          "id": "scw-602",
           "name": "S34 the paraphrase with the same n is a semantic hit",
           "event": [
             {
@@ -31285,7 +31576,66 @@
           }
         },
         {
-          "id": "scw-598",
+          "id": "scw-603",
+          "name": "S34 the exact prompt with n changed misses",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "eval(pm.collectionVariables.get('scw_lib'));",
+                  "scw.run({",
+                  "  \"name\": \"S34 the exact prompt with n changed misses\",",
+                  "  \"status\": 200,",
+                  "  \"outcome\": \"miss\",",
+                  "  \"distinct\": [",
+                  "    \"s34\"",
+                  "  ],",
+                  "  \"embedding\": true,",
+                  "  \"providerUsed\": \"scw-embed-{{run_id}}\",",
+                  "  \"modelUsed\": \"text-embedding-3-small\"",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-cache-key",
+                "value": "s34-{{run_id}}"
+              },
+              {
+                "key": "x-bf-cache-no-store",
+                "value": "true"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/openai/v1/chat/completions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Briefly explain how photosynthesis works in green plants.\"}],\"max_tokens\":8,\"temperature\":0,\"n\":2}"
+            }
+          }
+        },
+        {
+          "id": "scw-604",
           "name": "S34 the paraphrase with n changed misses",
           "event": [
             {
@@ -31344,7 +31694,7 @@
           }
         },
         {
-          "id": "scw-599",
+          "id": "scw-605",
           "name": "S34 OpenAI SDK route stream write",
           "event": [
             {
@@ -31401,7 +31751,7 @@
           }
         },
         {
-          "id": "scw-600",
+          "id": "scw-606",
           "name": "S34 the exact repeat stream is a direct hit",
           "event": [
             {
@@ -31460,7 +31810,7 @@
           }
         },
         {
-          "id": "scw-601",
+          "id": "scw-607",
           "name": "S34 the paraphrase stream with the same n is a semantic hit",
           "event": [
             {
@@ -31522,7 +31872,69 @@
           }
         },
         {
-          "id": "scw-602",
+          "id": "scw-608",
+          "name": "S34 the exact prompt stream with n changed misses",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "eval(pm.collectionVariables.get('scw_lib'));",
+                  "scw.run({",
+                  "  \"name\": \"S34 the exact prompt stream with n changed misses\",",
+                  "  \"status\": 200,",
+                  "  \"outcome\": \"miss\",",
+                  "  \"distinct\": [",
+                  "    \"s34s\"",
+                  "  ],",
+                  "  \"embedding\": true,",
+                  "  \"providerUsed\": \"scw-embed-{{run_id}}\",",
+                  "  \"modelUsed\": \"text-embedding-3-small\",",
+                  "  \"stream\": {",
+                  "    \"finalOnly\": true",
+                  "  }",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-cache-key",
+                "value": "s34s-{{run_id}}"
+              },
+              {
+                "key": "x-bf-cache-no-store",
+                "value": "true"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/openai/v1/chat/completions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Briefly explain how photosynthesis works in green plants.\"}],\"max_tokens\":12,\"temperature\":0,\"stream\":true,\"n\":2}"
+            }
+          }
+        },
+        {
+          "id": "scw-609",
           "name": "S34 the paraphrase stream with n changed misses",
           "event": [
             {
@@ -31584,7 +31996,7 @@
           }
         },
         {
-          "id": "scw-603",
+          "id": "scw-610",
           "name": "S cleanup: semantic baseline",
           "event": [
             {
@@ -31638,7 +32050,7 @@
       "name": "O: logs",
       "item": [
         {
-          "id": "scw-604",
+          "id": "scw-611",
           "name": "O1 a direct miss's log row equals the response",
           "event": [
             {
@@ -31676,7 +32088,7 @@
           }
         },
         {
-          "id": "scw-605",
+          "id": "scw-612",
           "name": "O1 a direct hit's log row equals the response",
           "event": [
             {
@@ -31714,7 +32126,7 @@
           }
         },
         {
-          "id": "scw-606",
+          "id": "scw-613",
           "name": "O1 a semantic miss's log row equals the response",
           "event": [
             {
@@ -31752,7 +32164,7 @@
           }
         },
         {
-          "id": "scw-607",
+          "id": "scw-614",
           "name": "O1 a semantic hit's log row equals the response",
           "event": [
             {
@@ -31790,7 +32202,7 @@
           }
         },
         {
-          "id": "scw-608",
+          "id": "scw-615",
           "name": "O2 the direct filter lists the hit and not the miss",
           "event": [
             {
@@ -31842,7 +32254,7 @@
           }
         },
         {
-          "id": "scw-609",
+          "id": "scw-616",
           "name": "O2 the semantic filter lists the hit and not the miss",
           "event": [
             {
@@ -31894,7 +32306,7 @@
           }
         },
         {
-          "id": "scw-610",
+          "id": "scw-617",
           "name": "O3 stats before",
           "event": [
             {
@@ -31938,7 +32350,7 @@
           }
         },
         {
-          "id": "scw-611",
+          "id": "scw-618",
           "name": "O3 semantic baseline",
           "event": [
             {
@@ -31987,7 +32399,7 @@
           }
         },
         {
-          "id": "scw-612",
+          "id": "scw-619",
           "name": "O3 write",
           "event": [
             {
@@ -32037,7 +32449,7 @@
           }
         },
         {
-          "id": "scw-613",
+          "id": "scw-620",
           "name": "O3 a direct hit",
           "event": [
             {
@@ -32091,7 +32503,7 @@
           }
         },
         {
-          "id": "scw-614",
+          "id": "scw-621",
           "name": "O3 a semantic hit",
           "event": [
             {
@@ -32145,7 +32557,7 @@
           }
         },
         {
-          "id": "scw-615",
+          "id": "scw-622",
           "name": "O3 stats count both hits",
           "event": [
             {
@@ -32196,7 +32608,7 @@
           }
         },
         {
-          "id": "scw-616",
+          "id": "scw-623",
           "name": "O4 the speech hit's log row",
           "event": [
             {
@@ -32239,7 +32651,7 @@
       "name": "Teardown",
       "item": [
         {
-          "id": "scw-617",
+          "id": "scw-624",
           "name": "Teardown: delete the plugin",
           "event": [
             {
@@ -32277,7 +32689,7 @@
           }
         },
         {
-          "id": "scw-618",
+          "id": "scw-625",
           "name": "Teardown: delete virtual key A",
           "event": [
             {
@@ -32316,7 +32728,7 @@
           }
         },
         {
-          "id": "scw-619",
+          "id": "scw-626",
           "name": "Teardown: delete virtual key B",
           "event": [
             {
@@ -32355,7 +32767,7 @@
           }
         },
         {
-          "id": "scw-620",
+          "id": "scw-627",
           "name": "Teardown: delete provider openai",
           "event": [
             {
@@ -32393,7 +32805,7 @@
           }
         },
         {
-          "id": "scw-621",
+          "id": "scw-628",
           "name": "Teardown: delete provider anthropic",
           "event": [
             {
@@ -32431,7 +32843,7 @@
           }
         },
         {
-          "id": "scw-622",
+          "id": "scw-629",
           "name": "Teardown: delete provider gemini",
           "event": [
             {
@@ -32469,7 +32881,7 @@
           }
         },
         {
-          "id": "scw-623",
+          "id": "scw-630",
           "name": "Teardown: delete provider cohere",
           "event": [
             {
@@ -32507,7 +32919,7 @@
           }
         },
         {
-          "id": "scw-624",
+          "id": "scw-631",
           "name": "Teardown: delete provider openrouter",
           "event": [
             {
@@ -32545,7 +32957,7 @@
           }
         },
         {
-          "id": "scw-625",
+          "id": "scw-632",
           "name": "Teardown: delete provider bedrock",
           "event": [
             {
@@ -32583,7 +32995,7 @@
           }
         },
         {
-          "id": "scw-626",
+          "id": "scw-633",
           "name": "Teardown: delete provider scw-embed-{{run_id}}",
           "event": [
             {
@@ -32621,7 +33033,7 @@
           }
         },
         {
-          "id": "scw-627",
+          "id": "scw-634",
           "name": "Teardown: delete provider scw-alt-{{run_id}}",
           "event": [
             {
@@ -32659,7 +33071,7 @@
           }
         },
         {
-          "id": "scw-628",
+          "id": "scw-635",
           "name": "Teardown: delete provider scw-badembed-{{run_id}}",
           "event": [
             {

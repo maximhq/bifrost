@@ -1251,13 +1251,16 @@ function folderS() {
       ...semanticHit("k7"),
     }),
     // S32: in semantic mode the exact repeat is a direct hit, a paraphrase with the same text.format is
-    // a semantic hit, and the same paraphrase with another format misses, since the format is part of
-    // the exact key.
+    // a semantic hit, and the exact prompt or the paraphrase with another format misses, since the
+    // format is part of the exact key.
     write("S32 responses write with a json_schema format", "responses", responses(p1.canonical, { text: wordFormat("scw_word") }), [H.key("s32")], { save: "s32", ...embedded }),
     hit("S32 the exact repeat is a direct hit", "responses", responses(p1.canonical, { text: wordFormat("scw_word") }), [H.key("s32")], { same: "s32" }),
     hit("S32 the paraphrase with the same format is a semantic hit", "responses", responses(p1.paraphrase, { text: wordFormat("scw_word") }), [H.key("s32")], semanticHit("s32")),
+    miss("S32 the exact prompt with another format misses", "responses", responses(p1.canonical, { text: wordFormat("scw_other") }), [H.key("s32")], { distinct: ["s32"], ...embedded }),
     miss("S32 the paraphrase with another format misses", "responses", responses(p1.paraphrase, { text: wordFormat("scw_other") }), [H.key("s32")], { distinct: ["s32"], ...embedded }),
+    miss("S32 the exact prompt with another schema body misses", "responses", responses(p1.canonical, { text: wordFormat("scw_word", true, "answer") }), [H.key("s32")], { distinct: ["s32"], ...embedded }),
     miss("S32 the paraphrase with another schema body misses", "responses", responses(p1.paraphrase, { text: wordFormat("scw_word", true, "answer") }), [H.key("s32")], { distinct: ["s32"], ...embedded }),
+    miss("S32 the exact prompt with strict false misses", "responses", responses(p1.canonical, { text: wordFormat("scw_word", false) }), [H.key("s32")], { distinct: ["s32"], ...embedded }),
     miss("S32 the paraphrase with strict false misses", "responses", responses(p1.paraphrase, { text: wordFormat("scw_word", false) }), [H.key("s32")], { distinct: ["s32"], ...embedded }),
     // S33: the same on a Responses stream.
     write("S33 responses stream write with a json_schema format", "responses", responses(p2.canonical, { stream: true, text: wordFormat("scw_word") }), [H.key("s33")], {
@@ -1273,7 +1276,17 @@ function folderS() {
       ...semanticHit("s33"),
       stream: { finalOnly: true, sameCount: "s33" },
     }),
+    miss("S33 the exact prompt stream with another schema body misses", "responses", responses(p2.canonical, { stream: true, text: wordFormat("scw_word", true, "answer") }), [H.key("s33")], {
+      distinct: ["s33"],
+      ...embedded,
+      stream: { finalOnly: true },
+    }),
     miss("S33 the paraphrase stream with another schema body misses", "responses", responses(p2.paraphrase, { stream: true, text: wordFormat("scw_word", true, "answer") }), [H.key("s33")], {
+      distinct: ["s33"],
+      ...embedded,
+      stream: { finalOnly: true },
+    }),
+    miss("S33 the exact prompt stream with strict false misses", "responses", responses(p2.canonical, { stream: true, text: wordFormat("scw_word", false) }), [H.key("s33")], {
       distinct: ["s33"],
       ...embedded,
       stream: { finalOnly: true },
@@ -1285,10 +1298,11 @@ function folderS() {
     }),
     // S34: n in semantic mode, on the OpenAI SDK route where n is only the typed field (D27),
     // streamed and not. The exact repeat is a direct hit, the paraphrase with the same n is a semantic
-    // hit, and with n changed it misses.
+    // hit, and the exact prompt or the paraphrase with n changed misses.
     write("S34 OpenAI SDK route write", "openai", sdkChat(p5.canonical, { n: 1 }), [H.key("s34")], { save: "s34", ...embedded }),
     hit("S34 the exact repeat is a direct hit", "openai", sdkChat(p5.canonical, { n: 1 }), [H.key("s34")], { same: "s34" }),
     hit("S34 the paraphrase with the same n is a semantic hit", "openai", sdkChat(p5.paraphrase, { n: 1 }), [H.key("s34")], semanticHit("s34")),
+    miss("S34 the exact prompt with n changed misses", "openai", sdkChat(p5.canonical, { n: 2 }), [H.key("s34")], { distinct: ["s34"], ...embedded }),
     miss("S34 the paraphrase with n changed misses", "openai", sdkChat(p5.paraphrase, { n: 2 }), [H.key("s34")], { distinct: ["s34"], ...embedded }),
     write("S34 OpenAI SDK route stream write", "openai", sdkChat(p5.canonical, { stream: true, n: 1 }), [H.key("s34s")], {
       save: "s34s",
@@ -1302,6 +1316,11 @@ function folderS() {
     hit("S34 the paraphrase stream with the same n is a semantic hit", "openai", sdkChat(p5.paraphrase, { stream: true, n: 1 }), [H.key("s34s")], {
       ...semanticHit("s34s"),
       stream: { finalOnly: true, sameCount: "s34s" },
+    }),
+    miss("S34 the exact prompt stream with n changed misses", "openai", sdkChat(p5.canonical, { stream: true, n: 2 }), [H.key("s34s")], {
+      distinct: ["s34s"],
+      ...embedded,
+      stream: { finalOnly: true },
     }),
     miss("S34 the paraphrase stream with n changed misses", "openai", sdkChat(p5.paraphrase, { stream: true, n: 2 }), [H.key("s34s")], {
       distinct: ["s34s"],
