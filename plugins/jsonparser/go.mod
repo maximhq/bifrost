@@ -2,7 +2,7 @@ module github.com/maximhq/bifrost/plugins/jsonparser
 
 go 1.27.4
 
-require github.com/maximhq/bifrost/core v1.17.0
+require github.com/maximhq/bifrost/core v1.18.0
 
 require (
 	cloud.google.com/go v0.123.0 // indirect
@@ -71,4 +71,4 @@ require (
 	golang.org/x/text v0.43.0 // indirect
 )
 
-replace github.com/mark3labs/mcp-go => github.com/maximhq/mcp-go v0.0.0-20261102181017-b7da3bc145a1
+replace github.com/mark3labs/mcp-go => github.com/maximhq/mcp-go v0.0.0-20261201222051-03f9d89f8289

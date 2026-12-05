@@ -916,3 +916,117 @@ DeleteProjectResponse:
     message:
       type: string
       example: project deleted
+
+IdentityProviderProjectRule:
+  type: object
+  description: >-
+    One attribute-to-project rule. A user whose claim or SCIM attribute
+    `attribute` matches `value` is added to the project. Every matching rule
+    applies, so a user can land in several projects.
+  required:
+    - attribute
+    - value
+  properties:
+    attribute:
+      type: string
+      description: The claim or SCIM attribute the rule reads, such as `groups` or `department`.
+    value:
+      type: string
+      description: >-
+        What the attribute must hold: an exact value, `*` for any non-empty
+        value, or a pattern using `${*}`, such as `eng-${*}`.
+    projectId:
+      type: string
+      description: >-
+        The project's id, the reference matching uses. In a request, send this,
+        `project`, or both; when both are sent, the id wins. Always set in a
+        response.
+    project:
+      type: string
+      description: >-
+        The project's name. In a request it is matched against project names,
+        ignoring case. In a response it is the project's current name, for
+        display only, and is empty when the project no longer exists.
+
+IdentityProviderProjectRuleResponse:
+  type: object
+  description: >-
+    One attribute-to-project rule as stored. A user whose claim or SCIM
+    attribute `attribute` matches `value` is added to the project.
+  required:
+    - attribute
+    - value
+    - projectId
+  properties:
+    attribute:
+      type: string
+      description: The claim or SCIM attribute the rule reads, such as `groups` or `department`.
+    value:
+      type: string
+      description: >-
+        What the attribute must hold: an exact value, `*` for any non-empty
+        value, or a pattern using `${*}`, such as `eng-${*}`.
+    projectId:
+      type: string
+      description: The project's id, the reference matching uses.
+    project:
+      type: string
+      description: >-
+        The project's current name, for display only. Empty when the project
+        no longer exists.
+
+IdentityProviderProjectRuleSkipped:
+  type: object
+  description: A rule that was not saved because the project it names does not exist.
+  properties:
+    list:
+      type: string
+      description: The rule list the rule was sent in, `attributeProjectMappings`.
+    attribute:
+      type: string
+    value:
+      type: string
+    target:
+      type: string
+      description: The project id or name the rule named, empty when it named none.
+    reason:
+      type: string
+      description: Why the rule was not saved.
+
+IdentityProviderProjectRulesResponse:
+  type: object
+  required:
+    - rules
+  properties:
+    rules:
+      type: array
+      description: The provider's project rules, `[]` when there are none.
+      items:
+        $ref: '#/IdentityProviderProjectRuleResponse'
+
+ReplaceIdentityProviderProjectRulesRequest:
+  type: object
+  required:
+    - rules
+  properties:
+    rules:
+      type: array
+      description: The full list of project rules to store. `[]` removes every project rule.
+      items:
+        $ref: '#/IdentityProviderProjectRule'
+
+ReplaceIdentityProviderProjectRulesResponse:
+  type: object
+  required:
+    - rules
+  properties:
+    rules:
+      type: array
+      description: The rules as saved, each with its project id and current name.
+      items:
+        $ref: '#/IdentityProviderProjectRuleResponse'
+    skipped_mappings:
+      type: array
+      description: Rules that were not saved because their project does not exist. Omitted when none were skipped.
+      items:
+        $ref: '#/IdentityProviderProjectRuleSkipped'

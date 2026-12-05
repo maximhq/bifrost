@@ -28,13 +28,24 @@ type WebRTCRealtimeHandler struct {
 	legacyRoutes map[string]schemas.ModelProvider // path → default provider (legacy raw-SDP routes)
 }
 
-func NewWebRTCRealtimeHandler(client *bifrost.Bifrost, config *lib.Config) *WebRTCRealtimeHandler {
+// NewWebRTCRealtimeHandler creates the realtime WebRTC handler. client and config, with its client
+// config, are required.
+func NewWebRTCRealtimeHandler(client *bifrost.Bifrost, config *lib.Config) (*WebRTCRealtimeHandler, error) {
+	if client == nil {
+		return nil, MissingDependency("webrtc realtime", "client")
+	}
+	if config == nil {
+		return nil, MissingDependency("webrtc realtime", "config")
+	}
+	if config.ClientConfig == nil {
+		return nil, MissingDependency("webrtc realtime", "config.ClientConfig")
+	}
 	return &WebRTCRealtimeHandler{
 		client:       client,
 		config:       config,
 		handlerStore: config,
 		legacyRoutes: make(map[string]schemas.ModelProvider),
-	}
+	}, nil
 }
 
 func (h *WebRTCRealtimeHandler) RegisterRoutes(r *router.Router, middlewares ...schemas.BifrostHTTPMiddleware) {

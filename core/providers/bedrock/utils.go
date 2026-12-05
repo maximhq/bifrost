@@ -736,13 +736,19 @@ func convertChatParameters(ctx *schemas.BifrostContext, bifrostReq *schemas.Bifr
 		}
 	}
 
+	// Anthropic rejects the fine-grained-tool-streaming beta beside a tunneled computer or browser toolset.
 	var eagerFlags []*bool
+	besideToolset := false
 	for _, tool := range filteredTools {
 		if tool.Function != nil {
 			eagerFlags = append(eagerFlags, tool.EagerInputStreaming)
 		}
+		besideToolset = besideToolset || string(tool.Type) == string(anthropic.AnthropicToolTypeComputerToolset20260801) ||
+			string(tool.Type) == string(anthropic.AnthropicToolTypeBrowserToolset20260801)
 	}
-	applyBedrockFineGrainedToolStreaming(ctx, bedrockReq, bifrostReq.Model, caps, eagerFlags)
+	if !besideToolset {
+		applyBedrockFineGrainedToolStreaming(ctx, bedrockReq, bifrostReq.Model, caps, eagerFlags)
+	}
 
 	// Convert reasoning config
 	if bifrostReq.Params.Reasoning != nil {
@@ -979,7 +985,7 @@ func convertChatParameters(ctx *schemas.BifrostContext, bifrostReq *schemas.Bifr
 	bedrockReq.ServiceTier = bedrockServiceTierForModel(caps, bifrostReq.Params.ServiceTier)
 	// Add extra parameters
 	if len(bifrostReq.Params.ExtraParams) > 0 {
-		bedrockReq.ExtraParams = withoutTopLevelCacheControl(bifrostReq.Params.ExtraParams)
+		bedrockReq.ExtraParams = withoutConverseOnlyParams(bifrostReq.Params.ExtraParams)
 		if err := applyBedrockExtraParams(bedrockReq.ExtraParams, bedrockReq); err != nil {
 			return err
 		}
@@ -1687,6 +1693,53 @@ func applyBedrockThinkingDisplayUpdates(bedrockReq *BedrockConverseRequest, caps
 	thinkingConfig["display"] = "omitted"
 }
 
+// applyBedrockThinkingBlockBinding attaches the caller's thinking.block_binding to a Converse
+// thinking config that can carry it (adaptive or enabled), with its beta in
+// additionalModelRequestFields.anthropic_beta, where Bedrock's edge leaves it for the model.
+// Converse honors the setting but returns no input_transformations.
+func applyBedrockThinkingBlockBinding(fields *schemas.OrderedMap, binding *anthropic.AnthropicThinkingBlockBinding) {
+	if fields == nil || binding == nil || binding.PrefixMismatchBehavior == nil || !anthropic.ProviderFeatures[schemas.Bedrock].ThinkingBinding {
+		return
+	}
+	raw, ok := fields.Get("thinking")
+	if !ok {
+		return
+	}
+	thinking, ok := raw.(map[string]any)
+	if !ok || (thinking["type"] != "adaptive" && thinking["type"] != "enabled") {
+		return
+	}
+	thinking = maps.Clone(thinking) // the merge copies only the top level; never write into the caller's map
+	thinking["block_binding"] = map[string]any{"prefix_mismatch_behavior": *binding.PrefixMismatchBehavior}
+	fields.Set("thinking", thinking)
+	appendAnthropicBetaToFields(fields, anthropic.AnthropicThinkingBindingControlsBetaHeader)
+}
+
+// applyBedrockDropBlockRetry gives a Converse request, on the retry after a "bound to a
+// different conversation" 400, the "drop_block" binding so the host drops only the bad block.
+// A model that thinks with no thinking config (Fable, Mythos) gets the adaptive default it
+// already ran, since Converse refuses the binding without thinking.type. A caller's own
+// binding is never replaced.
+func applyBedrockDropBlockRetry(ctx *schemas.BifrostContext, req *BedrockConverseRequest, model string) {
+	if req == nil || !anthropic.ThinkingDropBlockRetry(ctx) || !schemas.IsAnthropicModelFamily(ctx, model) {
+		return
+	}
+	if req.AdditionalModelRequestFields == nil {
+		req.AdditionalModelRequestFields = schemas.NewOrderedMap()
+	}
+	raw, ok := req.AdditionalModelRequestFields.Get("thinking")
+	if !ok {
+		req.AdditionalModelRequestFields.Set("thinking", map[string]any{"type": "adaptive"})
+	} else if thinking, isMap := raw.(map[string]any); isMap {
+		if _, set := thinking["block_binding"]; set {
+			return
+		}
+	}
+	applyBedrockThinkingBlockBinding(req.AdditionalModelRequestFields, dropBlockThinkingBinding)
+}
+
+var dropBlockThinkingBinding = &anthropic.AnthropicThinkingBlockBinding{PrefixMismatchBehavior: new(anthropic.AnthropicPrefixMismatchDropBlock)}
+
 // applyBedrockFineGrainedToolStreaming opts a Claude Converse request into
 // fine-grained tool streaming. Without it Claude emits tool input one complete
 // JSON value at a time, so a long argument arrives as one burst after a long
@@ -2021,14 +2074,20 @@ func bedrockTopLevelCacheControl(extraParams map[string]interface{}) *schemas.Ca
 	return cc
 }
 
-// withoutTopLevelCacheControl returns extraParams minus "cache_control", cloning only when the key
-// is present. The map belongs to the Bifrost request, which fallbacks reuse, so it is never written.
-func withoutTopLevelCacheControl(extraParams map[string]interface{}) map[string]interface{} {
-	if _, ok := extraParams["cache_control"]; !ok {
+// withoutConverseOnlyParams returns extraParams minus the keys Converse has no slot for:
+// "cache_control" (turned into a cachePoint by the caller) and "safeguards" (a request that
+// reaches Converse was gated off InvokeModel, and Bedrock rejects the field there). It clones
+// only when one of them is present: the map belongs to the Bifrost request, which fallbacks
+// reuse, so it is never written.
+func withoutConverseOnlyParams(extraParams map[string]interface{}) map[string]interface{} {
+	_, hasCacheControl := extraParams["cache_control"]
+	_, hasSafeguards := extraParams["safeguards"]
+	if !hasCacheControl && !hasSafeguards {
 		return extraParams
 	}
 	out := maps.Clone(extraParams)
 	delete(out, "cache_control")
+	delete(out, "safeguards")
 	return out
 }
 
@@ -2887,7 +2946,7 @@ func nativeOutputConfig(ctx *schemas.BifrostContext, model string, schema json.R
 	} else if gjson.GetBytes(schema, "type").String() != "object" {
 		// Non-Claude models answer a non-object schema with unconstrained text.
 		return nil
-	} else if bytes.Contains(schema, []byte(`"$ref"`)) && !localRefsResolve(gjson.ParseBytes(schema)) {
+	} else if !localRefsResolve(gjson.ParseBytes(schema)) {
 		return nil
 	} else if schemas.IsOpenAIModelFamily(ctx, model) && !gptStrictSchemaAccepted(gjson.ParseBytes(schema)) {
 		return nil
@@ -3021,7 +3080,7 @@ func prepareClaudeNativeSchema(schema []byte, load claudeSchemaLoad) ([]byte, bo
 	}
 	walk := claudeSchemaWalk{schema: schema}
 	if !walk.node(root, root.Get("properties").Exists()) || walk.optional+load.optional > claudeSchemaMaxOptionalProperties ||
-		walk.unions+load.unions > claudeSchemaMaxUnionProperties || (bytes.Contains(schema, []byte(`"$ref"`)) && schemaRefsRejected(root)) {
+		walk.unions+load.unions > claudeSchemaMaxUnionProperties || schemaRefsRejected(root) {
 		return nil, false
 	}
 	if len(walk.closeAt) == 0 {
@@ -3253,6 +3312,9 @@ func isObjectSchema(typ, properties gjson.Result) bool {
 // schemaRefsRejected reports whether a $ref is one Claude rejects: anything but a literal
 // #/$defs/<name> or #/definitions/<name> entry (verified live), or a recursive one.
 func schemaRefsRejected(root gjson.Result) bool {
+	if !strings.Contains(root.Raw, `"$ref"`) {
+		return false
+	}
 	defs := map[string]gjson.Result{}
 	for _, container := range []string{"$defs", "definitions"} {
 		root.Get(gjson.Escape(container)).ForEach(func(name, def gjson.Result) bool {
@@ -3263,54 +3325,24 @@ func schemaRefsRejected(root gjson.Result) bool {
 			return true
 		})
 	}
-	var rootRefs []string
-	collectSchemaRefs(root, &rootRefs)
-	for _, ref := range rootRefs {
+	for _, ref := range schemas.CollectToolSchemaReferences(root) {
 		if _, known := defs[ref]; !known {
 			return true
 		}
 	}
 	edges := make(map[string][]string, len(defs))
 	for ref, def := range defs {
-		var refs []string
-		collectSchemaRefs(def, &refs)
-		edges[ref] = refs
+		edges[ref] = schemas.CollectToolSchemaReferences(def)
 	}
-	const (
-		visiting = 1
-		done     = 2
-	)
-	state := map[string]int{}
-	var cyclic func(string) bool
-	cyclic = func(ref string) bool {
-		switch state[ref] {
-		case visiting:
-			return true
-		case done:
-			return false
-		}
-		state[ref] = visiting
-		for _, next := range edges[ref] {
-			if _, known := defs[next]; known && cyclic(next) {
-				return true
-			}
-		}
-		state[ref] = done
-		return false
-	}
-	for ref := range defs {
-		if cyclic(ref) {
-			return true
-		}
-	}
-	return false
+	return schemas.ToolSchemaReferenceGraphHasCycle(edges)
 }
 
 // localRefsResolve reports whether every $ref is a local JSON Pointer that resolves within root.
 func localRefsResolve(root gjson.Result) bool {
-	var refs []string
-	collectSchemaRefs(root, &refs)
-	for _, ref := range refs {
+	if !strings.Contains(root.Raw, `"$ref"`) {
+		return true
+	}
+	for _, ref := range schemas.CollectToolSchemaReferences(root) {
 		if ref == "#" {
 			continue
 		}
@@ -3326,18 +3358,6 @@ func localRefsResolve(root gjson.Result) bool {
 		}
 	}
 	return true
-}
-
-// collectSchemaRefs appends every $ref string found under n.
-func collectSchemaRefs(n gjson.Result, refs *[]string) {
-	n.ForEach(func(k, v gjson.Result) bool {
-		if k.String() == "$ref" && v.Type == gjson.String {
-			*refs = append(*refs, v.String())
-		} else if v.IsObject() || v.IsArray() {
-			collectSchemaRefs(v, refs)
-		}
-		return true
-	})
 }
 
 // convertResponseFormatToTool converts a response_format parameter to a Bedrock tool
