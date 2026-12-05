@@ -357144,11 +357144,11 @@
       ]
     },
     {
-      "name": "390. Gemini chat completions seed reaches generationConfig (gemini seed) (PR #9275)",
+      "name": "439. Gemini chat completions seed reaches generationConfig (gemini seed) (PR #9275)",
       "description": "A seed on a /v1/chat/completions request to Gemini was dropped by the converter, so output was never reproducible. The first two cases read the outgoing request through x-bf-send-back-raw-request and pin generationConfig.seed, including seed 0 (a falsy value that must not be omitted). The third pins that a seed outside the int32 range Gemini accepts is a 400 from the gateway, not a 5xx. The last one pins the same 400 for an extra_params seed on /v1/responses, which used to wrap around.",
       "item": [
         {
-          "name": "390.1 [COMPAT-SKIP] gemini/gemini-2.5-flash chat seed reaches generationConfig.seed (gemini seed)",
+          "name": "439.1 [COMPAT-SKIP] gemini/gemini-2.5-flash chat seed reaches generationConfig.seed (gemini seed)",
           "request": {
             "method": "POST",
             "header": [
@@ -357199,7 +357199,7 @@
           ]
         },
         {
-          "name": "390.2 [COMPAT-SKIP] gemini/gemini-2.5-flash chat seed 0 is kept in generationConfig.seed (gemini seed)",
+          "name": "439.2 [COMPAT-SKIP] gemini/gemini-2.5-flash chat seed 0 is kept in generationConfig.seed (gemini seed)",
           "request": {
             "method": "POST",
             "header": [
@@ -357250,7 +357250,7 @@
           ]
         },
         {
-          "name": "390.3 [COMPAT-SKIP] [EXPECT-400] gemini/gemini-2.5-flash chat seed above int32 is a client error (gemini seed)",
+          "name": "439.3 [COMPAT-SKIP] [EXPECT-400] gemini/gemini-2.5-flash chat seed above int32 is a client error (gemini seed)",
           "request": {
             "method": "POST",
             "header": [
@@ -357295,7 +357295,7 @@
           ]
         },
         {
-          "name": "390.4 [COMPAT-SKIP] vertex/gemini-2.5-flash chat seed reaches generationConfig.seed on the Vertex path (gemini seed)",
+          "name": "439.4 [COMPAT-SKIP] vertex/gemini-2.5-flash chat seed reaches generationConfig.seed on the Vertex path (gemini seed)",
           "request": {
             "method": "POST",
             "header": [
@@ -357346,7 +357346,7 @@
           ]
         },
         {
-          "name": "390.5 [EXPECT-400] gemini/gemini-2.5-flash responses seed above int32 is a client error (gemini seed)",
+          "name": "439.5 [EXPECT-400] gemini/gemini-2.5-flash responses seed above int32 is a client error (gemini seed)",
           "request": {
             "method": "POST",
             "header": [
