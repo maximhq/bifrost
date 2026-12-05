@@ -311,7 +311,8 @@ func TestOmlxChatCompletionStream_PassesExtraParamsAndParsesSSE(t *testing.T) {
 	defer server.Close()
 
 	provider := newTestOmlxProvider(t, server.URL)
-	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+	defer cancel()
 	req := omlxUserChatRequest(schemas.Omlx, map[string]interface{}{
 		"chat_template_kwargs": map[string]interface{}{"enable_thinking": false},
 	})
@@ -322,22 +323,27 @@ func TestOmlxChatCompletionStream_PassesExtraParamsAndParsesSSE(t *testing.T) {
 
 	var texts []string
 	timeout := time.After(10 * time.Second)
-	for chunk := range stream {
+recvLoop:
+	for {
 		select {
 		case <-timeout:
 			t.Fatal("stream did not finish")
-		default:
-		}
-		if chunk == nil {
-			continue
-		}
-		if chunk.BifrostError != nil {
-			t.Fatalf("stream error: %v", chunk.BifrostError.Error.Message)
-		}
-		if chunk.BifrostChatResponse != nil {
-			for _, choice := range chunk.BifrostChatResponse.Choices {
-				if choice.ChatStreamResponseChoice != nil && choice.Delta != nil && choice.Delta.Content != nil {
-					texts = append(texts, *choice.Delta.Content)
+			break recvLoop
+		case chunk, ok := <-stream:
+			if !ok {
+				break recvLoop
+			}
+			if chunk == nil {
+				continue
+			}
+			if chunk.BifrostError != nil {
+				t.Fatalf("stream error: %v", chunk.BifrostError.Error.Message)
+			}
+			if chunk.BifrostChatResponse != nil {
+				for _, choice := range chunk.BifrostChatResponse.Choices {
+					if choice.ChatStreamResponseChoice != nil && choice.Delta != nil && choice.Delta.Content != nil {
+						texts = append(texts, *choice.Delta.Content)
+					}
 				}
 			}
 		}
@@ -546,7 +552,8 @@ func TestOmlxResponsesStream_ParsesResponsesSSE(t *testing.T) {
 	defer server.Close()
 
 	provider := newTestOmlxProvider(t, server.URL)
-	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+	defer cancel()
 
 	stream, bifrostErr := provider.ResponsesStream(ctx, noopPostHookRunner, nil, schemas.Key{}, omlxResponsesRequest(nil))
 	require.Nil(t, bifrostErr)
@@ -554,25 +561,30 @@ func TestOmlxResponsesStream_ParsesResponsesSSE(t *testing.T) {
 
 	var deltas, types []string
 	timeout := time.After(10 * time.Second)
-	for chunk := range stream {
+recvLoop:
+	for {
 		select {
 		case <-timeout:
 			t.Fatal("stream did not finish")
-		default:
-		}
-		if chunk == nil {
-			continue
-		}
-		if chunk.BifrostError != nil {
-			t.Fatalf("stream error: %v", chunk.BifrostError.Error.Message)
-		}
-		event := chunk.BifrostResponsesStreamResponse
-		if event == nil {
-			continue
-		}
-		types = append(types, string(event.Type))
-		if event.Delta != nil {
-			deltas = append(deltas, *event.Delta)
+			break recvLoop
+		case chunk, ok := <-stream:
+			if !ok {
+				break recvLoop
+			}
+			if chunk == nil {
+				continue
+			}
+			if chunk.BifrostError != nil {
+				t.Fatalf("stream error: %v", chunk.BifrostError.Error.Message)
+			}
+			event := chunk.BifrostResponsesStreamResponse
+			if event == nil {
+				continue
+			}
+			types = append(types, string(event.Type))
+			if event.Delta != nil {
+				deltas = append(deltas, *event.Delta)
+			}
 		}
 	}
 
