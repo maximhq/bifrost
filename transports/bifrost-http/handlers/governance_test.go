@@ -780,7 +780,7 @@ func TestCreateVirtualKeyWithNullContentLoggingInherits(t *testing.T) {
 func TestVirtualKeyRefusesRemovedSingularBudget(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
-	handler := &GovernanceHandler{configStore: store, governanceManager: &budgetOverrideTestGovernanceManager{store: store}}
+	handler := &GovernanceHandler{configStore: store, manager: &budgetOverrideTestGovernanceManager{store: store}}
 
 	singular := newTestRequestCtx(`{"name":"vk-singular","budget":{"max_limit":0.0005,"reset_duration":"1M"}}`)
 	handler.createVirtualKey(singular)
@@ -823,7 +823,7 @@ func TestVirtualKeyRefusesRemovedSingularBudget(t *testing.T) {
 func TestRemovedSingularBudgetRefusedOnEveryRequestShape(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
-	handler := &GovernanceHandler{configStore: store, governanceManager: &budgetOverrideTestGovernanceManager{store: store}}
+	handler := &GovernanceHandler{configStore: store, manager: &budgetOverrideTestGovernanceManager{store: store}}
 
 	createVK := newTestRequestCtx(`{"name":"vk-seed"}`)
 	handler.createVirtualKey(createVK)
