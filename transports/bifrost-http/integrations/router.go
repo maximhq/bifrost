@@ -599,6 +599,9 @@ type PassthroughConfig struct {
 	// credential as paid outside the gateway: governance neither checks nor charges budgets and rate
 	// limits for it, and its log row records the cost anyway. A request the stored key serves is charged.
 	UsageNotCharged func(store lib.HandlerStore) bool
+	// DropHeaders lists client headers (lowercase) this router never forwards upstream, on top of
+	// the ones PassthroughSafeHeaders always drops.
+	DropHeaders []string
 }
 
 // streams reports whether a passthrough request is served by the streaming handler. When the provider
@@ -4043,6 +4046,9 @@ func (g *GenericRouter) handlePassthrough(ctx *fasthttp.RequestCtx) {
 	cfg := g.passthroughCfg
 
 	safeHeaders, callerAuth := PassthroughSafeHeaders(ctx)
+	for _, h := range cfg.DropHeaders {
+		delete(safeHeaders, h)
+	}
 
 	passthroughErr := func(_ *schemas.BifrostContext, err *schemas.BifrostError) interface{} {
 		return err
