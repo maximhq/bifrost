@@ -46,8 +46,11 @@ type UIHandler struct {
 // which case index.html is always served exactly as embedded. basePath is the
 // normalized server.base_path ("" at the domain root); when set, every
 // embedded HTML document is rewritten for it once, here, and served from
-// memory afterwards.
-func NewUIHandler(uiContent fs.FS, shellRewriter ShellRewriter, basePath string) *UIHandler {
+// memory afterwards. uiContent is required.
+func NewUIHandler(uiContent fs.FS, shellRewriter ShellRewriter, basePath string) (*UIHandler, error) {
+	if uiContent == nil {
+		return nil, MissingDependency("ui", "uiContent")
+	}
 	h := &UIHandler{
 		uiContent:      uiContent,
 		shellRewriter:  shellRewriter,
@@ -63,7 +66,7 @@ func NewUIHandler(uiContent fs.FS, shellRewriter ShellRewriter, basePath string)
 			WriteTimeout: 5 * time.Second,
 		}
 	}
-	return h
+	return h, nil
 }
 
 // RegisterRoutes registers the UI routes with the provided router.
