@@ -187,4 +187,141 @@ test("Gemini-first refusals with an openai fallback stay in the gemini partition
   }
 });
 
+// Explicit "model": "uncensoredlabs/..." ownership must beat keyword-only folder shortcuts such as
+// "OpenRouter compatibility", while actual openrouter/... rows stay in the openrouter partition
+// and non-UncensoredLabs requests with UncensoredLabs fallbacks stay in their primary provider's partition.
+const uncensoredLabsFixture = {
+  info: { name: "uncensoredlabs partition fixture", schema: "https://schema.getpostman.com/json/collection/v2.1.0/collection.json" },
+  item: [
+    {
+      name: "OpenRouter compatibility",
+      item: [
+        {
+          name: "uncensoredlabs chat in conflicting OpenRouter folder",
+          request: {
+            method: "POST",
+            url: { raw: "{{baseUrl}}/v1/chat/completions" },
+            body: { mode: "raw", raw: JSON.stringify({ model: "uncensoredlabs/deepseek-v4.1-flash-fast", messages: [{ role: "user", content: "hi" }] }) },
+          },
+        },
+        {
+          name: "openrouter chat in OpenRouter folder",
+          request: {
+            method: "POST",
+            url: { raw: "{{baseUrl}}/v1/chat/completions" },
+            body: { mode: "raw", raw: JSON.stringify({ model: "openrouter/deepseek/deepseek-chat", messages: [{ role: "user", content: "hi" }] }) },
+          },
+        },
+      ],
+    },
+    {
+      name: "UncensoredLabs compatibility",
+      item: [
+        {
+          name: "openrouter chat in UncensoredLabs folder",
+          request: {
+            method: "POST",
+            url: { raw: "{{baseUrl}}/v1/chat/completions" },
+            body: { mode: "raw", raw: JSON.stringify({ model: "openrouter/openai/gpt-4o", messages: [{ role: "user", content: "hi" }] }) },
+          },
+        },
+      ],
+    },
+    {
+      name: "OpenAI fallback",
+      item: [
+        {
+          name: "openai primary with uncensoredlabs fallback",
+          request: {
+            method: "POST",
+            url: { raw: "{{baseUrl}}/v1/chat/completions" },
+            body: {
+              mode: "raw",
+              raw: JSON.stringify({
+                model: "openai/gpt-4o-mini",
+                fallbacks: [{ provider: "uncensoredlabs", model: "uncensoredlabs/glm-5.3-abliterated" }],
+                messages: [{ role: "user", content: "hi" }],
+              }),
+            },
+          },
+        },
+      ],
+    },
+  ],
+};
+
+const ulPartitions = {};
+const ulHarnessPartitions = {};
+let ulHarnessRows;
+const ulScratch = mkdtempSync(join(tmpdir(), "filter-collection-uncensoredlabs-"));
+try {
+  const fixturePath = join(ulScratch, "fixture.json");
+  writeFileSync(fixturePath, JSON.stringify(uncensoredLabsFixture));
+  for (const provider of ["uncensoredlabs", "openrouter", "deepseek", "openai"]) {
+    const out = join(ulScratch, `fixture-${provider}.json`);
+    execFileSync("node", [FILTER, "--source", fixturePath, "--out", out, "--provider", provider], { stdio: "pipe" });
+    ulPartitions[provider] = rowNames(JSON.parse(readFileSync(out, "utf8"))).map((n) => n.split(" / ")[1]);
+  }
+  const augmented = join(ulScratch, "augmented.json");
+  execFileSync("node", [AUGMENT, "--source", SOURCE, "--out", augmented], { stdio: "pipe" });
+  ulHarnessRows = rowNames(JSON.parse(readFileSync(augmented, "utf8"))).filter((n) => /uncensoredlabs/i.test(n));
+  for (const provider of ["uncensoredlabs", "deepseek", "openrouter", "openai", "anthropic"]) {
+    const out = join(ulScratch, `harness-${provider}.json`);
+    execFileSync("node", [FILTER, "--source", augmented, "--out", out, "--provider", provider], { stdio: "pipe" });
+    ulHarnessPartitions[provider] = rowNames(JSON.parse(readFileSync(out, "utf8")));
+  }
+} finally {
+  rmSync(ulScratch, { recursive: true, force: true });
+}
+
+test("explicit uncensoredlabs/ model beats conflicting OpenRouter folder while openrouter/... stays in openrouter", () => {
+  assert.deepEqual(
+    ulPartitions.uncensoredlabs,
+    ["uncensoredlabs chat in conflicting OpenRouter folder"],
+    "only the explicit uncensoredlabs/ row belongs in the uncensoredlabs partition",
+  );
+  assert.deepEqual(
+    ulPartitions.openrouter,
+    ["openrouter chat in OpenRouter folder", "openrouter chat in UncensoredLabs folder"],
+    "openrouter/... rows must remain in the openrouter partition",
+  );
+  assert.deepEqual(ulPartitions.deepseek, [], "uncensoredlabs/deepseek-... and openrouter/deepseek/... must not leak into deepseek");
+  assert.deepEqual(
+    ulPartitions.openai,
+    ["openai primary with uncensoredlabs fallback"],
+    "an openai primary row with an uncensoredlabs fallback must remain in openai",
+  );
+});
+
+test("real harness UncensoredLabs rows route exclusively to uncensoredlabs", () => {
+  assert.ok(ulHarnessRows.length >= 5, `expected at least 5 UncensoredLabs harness rows, got ${ulHarnessRows.length}`);
+  const missing = ulHarnessRows.filter((n) => !ulHarnessPartitions.uncensoredlabs.includes(n));
+  assert.deepEqual(missing, [], "UncensoredLabs harness rows dropped from uncensoredlabs partition");
+  for (const provider of ["deepseek", "openrouter", "openai", "anthropic"]) {
+    const leaked = ulHarnessRows.filter((n) => ulHarnessPartitions[provider].includes(n));
+    assert.deepEqual(leaked, [], `UncensoredLabs harness rows leaked into ${provider}`);
+  }
+});
+
+test("Makefile STREAM_CANCEL_PROVIDERS matches run-stream-cancellation.mjs and skips unsupported providers", () => {
+  const makefileText = readFileSync(join(REPO, "Makefile"), "utf8");
+  const cancelRunnerText = readFileSync(join(REPO, "tests/e2e/api/runners/run-stream-cancellation.mjs"), "utf8");
+  const makefileProvidersMatch = makefileText.match(/^STREAM_CANCEL_PROVIDERS\s*:=\s*(.+)$/m);
+  assert.ok(makefileProvidersMatch, "STREAM_CANCEL_PROVIDERS is not defined in Makefile");
+  const makefileProviders = makefileProvidersMatch[1].trim().split(/\s+/);
+  const casesBlock = cancelRunnerText.match(/const streamCases = \[([\s\S]*?)\n\];/);
+  assert.ok(casesBlock, "streamCases block not found in run-stream-cancellation.mjs");
+  const runnerProviders = [...new Set([...casesBlock[1].matchAll(/provider:\s*"([^"]+)"/g)].map((m) => m[1]))];
+  assert.deepEqual(
+    makefileProviders,
+    runnerProviders,
+    "Makefile STREAM_CANCEL_PROVIDERS must stay in sync with streamCases in run-stream-cancellation.mjs",
+  );
+  assert.ok(!makefileProviders.includes("uncensoredlabs"), "uncensoredlabs has no stream cancellation case and should be skipped");
+  assert.ok(
+    makefileText.includes('elif [ "$$PROVIDER_HAS_STREAM_CANCEL" != "1" ]; then'),
+    "Makefile must skip stream cancellation probes for providers outside STREAM_CANCEL_PROVIDERS",
+  );
+});
+
 console.log(`${passed} passed`);
