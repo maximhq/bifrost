@@ -1,9 +1,12 @@
 package gemini
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -42,6 +45,9 @@ func ToGeminiBatchGenerateContentRequest(body map[string]interface{}) (GeminiBat
 		}
 		contents, systemInstruction, err := convertBifrostMessagesToGemini(chatMessages)
 		if err != nil {
+			if errors.Is(err, errUnresolvedAudioURL) {
+				return geminiReq, fmt.Errorf("failed to resolve audio URLs: %w", err)
+			}
 			return geminiReq, fmt.Errorf("failed to convert messages: %w", err)
 		}
 		geminiReq.Contents = contents
@@ -49,6 +55,122 @@ func ToGeminiBatchGenerateContentRequest(body map[string]interface{}) (GeminiBat
 	}
 
 	return geminiReq, nil
+}
+
+// ResolveBatchAudioURLs fetches any URL-backed audio in an OpenAI-style batch body
+// and returns a copy whose messages carry inline data. This is the network-bound
+// half of batch conversion, kept separate so the conversion itself stays pure.
+// Every item of one batch shares budget, so the batch as a whole is bounded. A body
+// with no URL-only audio comes back as the same map, unchanged.
+func ResolveBatchAudioURLs(ctx context.Context, body map[string]interface{}, budget *AudioURLBudget) (map[string]interface{}, error) {
+	rawMessages, ok := body["messages"]
+	if !ok || !BatchMessagesMayCarryInputAudio(rawMessages) {
+		return body, nil
+	}
+
+	messagesBytes, err := providerUtils.MarshalSorted(rawMessages)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal messages: %w", err)
+	}
+	// Most batch items carry no audio at all; skip the decode for them.
+	if !bytes.Contains(messagesBytes, []byte(`"input_audio"`)) {
+		return body, nil
+	}
+	var chatMessages []schemas.ChatMessage
+	if err := sonic.Unmarshal(messagesBytes, &chatMessages); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal messages: %w", err)
+	}
+	if !slices.ContainsFunc(chatMessages, chatMessageHasAudioURL) {
+		return body, nil
+	}
+	resolvedMessages, err := resolveAudioURLs(ctx, chatMessages, budget)
+	if err != nil {
+		return nil, err
+	}
+
+	resolvedBody := make(map[string]interface{}, len(body))
+	for key, value := range body {
+		resolvedBody[key] = value
+	}
+	resolvedBody["messages"] = resolvedMessages
+	return resolvedBody, nil
+}
+
+// BatchMessagesMayCarryInputAudio reports whether the raw "messages" value of an inline
+// batch body could hold an input_audio block, without serializing it, so text-only items
+// skip the marshal in ResolveBatchAudioURLs and the Vertex gs:// pass at no allocation.
+// Decoded JSON ([]interface{} of map[string]interface{}) and typed []schemas.ChatMessage
+// are walked in place; any other shape returns true and callers fall back to the
+// serialized check.
+func BatchMessagesMayCarryInputAudio(rawMessages interface{}) bool {
+	switch messages := rawMessages.(type) {
+	case nil:
+		return false
+	case []schemas.ChatMessage:
+		for i := range messages {
+			if content := messages[i].Content; content != nil {
+				for bi := range content.ContentBlocks {
+					if content.ContentBlocks[bi].InputAudio != nil {
+						return true
+					}
+				}
+			}
+		}
+		return false
+	case []interface{}:
+		return rawJSONHasInputAudio(messages)
+	default:
+		return true
+	}
+}
+
+// rawJSONHasInputAudio walks decoded JSON for an "input_audio" key or type value.
+// Strings are only compared, never copied, so the walk does not allocate. A nested value
+// that is not a decoded JSON shape (a typed schemas.ChatMessage inside []interface{}, a
+// pointer, a struct) returns true, so callers fall back to the serialized check rather than
+// skip audio they cannot see.
+func rawJSONHasInputAudio(value interface{}) bool {
+	switch v := value.(type) {
+	case nil, string, bool, float64, float32, int, int64, int32, uint, uint64, uint32:
+		return false
+	case []interface{}:
+		for _, item := range v {
+			if rawJSONHasInputAudio(item) {
+				return true
+			}
+		}
+	case map[string]interface{}:
+		if _, ok := v["input_audio"]; ok {
+			return true
+		}
+		if blockType, ok := v["type"].(string); ok && blockType == string(schemas.ChatContentBlockTypeInputAudio) {
+			return true
+		}
+		for _, item := range v {
+			if rawJSONHasInputAudio(item) {
+				return true
+			}
+		}
+	default:
+		return true
+	}
+	return false
+}
+
+// BatchAudioURLError reports a ResolveBatchAudioURLs failure for one batch item. A caller
+// fault (unreachable or refused URL, budget exceeded) becomes a 400 naming the item; anything
+// else stays an operation error.
+func BatchAudioURLError(index int, customID string, err error) *schemas.BifrostError {
+	if badRequest, ok := providerUtils.AsBifrostBadRequestError(err); ok {
+		badRequest.Error.Message = fmt.Sprintf("batch request item %d (custom_id %q): %s", index, customID, badRequest.Error.Message)
+		return badRequest
+	}
+	// A deadline or cancellation while downloading audio gets the converter path's 504 or
+	// RequestCancelled, so the same deadline reads the same on both paths.
+	if contextErr, ok := providerUtils.AsBifrostContextError(err); ok {
+		return contextErr
+	}
+	return providerUtils.NewBifrostOperationError(fmt.Sprintf("failed to resolve audio URLs for batch request item %d (custom_id %q)", index, customID), err)
 }
 
 // ToBifrostBatchStatus converts Gemini batch job state to Bifrost status.

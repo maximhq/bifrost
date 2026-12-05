@@ -1173,6 +1173,347 @@ func TestVertexGeminiGCSFileURLSurvivesInlining(t *testing.T) {
 	}
 }
 
+// TestVertexGeminiGCSAudioURLForwardedAsFileURI pins that a gs:// input_audio URL reaches
+// Gemini-on-Vertex as fileData.fileUri, the same way a gs:// file does, instead of going to
+// the audio resolver, which only downloads over http(s). http(s) audio and Claude requests
+// are left for their existing paths.
+func TestVertexGeminiGCSAudioURLForwardedAsFileURI(t *testing.T) {
+	t.Parallel()
+
+	const gcsURI = "gs://bucket/audio/clip.wav"
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	provider := &VertexProvider{}
+
+	chatRequest := func(model, audioURL string, format *string) *schemas.BifrostChatRequest {
+		return &schemas.BifrostChatRequest{
+			Model: model,
+			Input: []schemas.ChatMessage{{
+				Role: schemas.ChatMessageRoleUser,
+				Content: &schemas.ChatMessageContent{ContentBlocks: []schemas.ChatContentBlock{{
+					Type:       schemas.ChatContentBlockTypeInputAudio,
+					InputAudio: &schemas.ChatInputAudio{URL: audioURL, Format: format},
+				}}},
+			}},
+		}
+	}
+
+	t.Run("chat", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			format   *string
+			wantMIME string
+		}{
+			{"format", schemas.Ptr("mp3"), "audio/mp3"},
+			{"no format uses extension", nil, "audio/wav"},
+		} {
+			original := chatRequest("gemini-2.5-flash", gcsURI, tc.format)
+			if err := provider.inlineRemoteURLSources(ctx, schemas.Key{}, original); err != nil {
+				t.Fatalf("%s: inlineRemoteURLSources: %v", tc.name, err)
+			}
+			request, err := forwardGCSAudioChat(ctx, original)
+			if err != nil {
+				t.Fatalf("%s: forwardGCSAudioChat: %v", tc.name, err)
+			}
+			origBlock := original.Input[0].Content.ContentBlocks[0]
+			if origBlock.Type != schemas.ChatContentBlockTypeInputAudio || origBlock.InputAudio == nil || origBlock.File != nil {
+				t.Fatalf("%s: original block changed: %#v", tc.name, origBlock)
+			}
+			// No download may happen: the resolver must see nothing to fetch.
+			resolved, err := gemini.ResolveChatAudioURLs(ctx, request)
+			if err != nil {
+				t.Fatalf("%s: ResolveChatAudioURLs: %v", tc.name, err)
+			}
+			result, err := gemini.ToGeminiChatCompletionRequestWithImageURLSchemes(ctx, resolved, geminiImageURLSchemes...)
+			if err != nil {
+				t.Fatalf("%s: convert: %v", tc.name, err)
+			}
+			part := result.Contents[0].Parts[0]
+			if part.FileData == nil || part.FileData.FileURI != gcsURI || part.FileData.MIMEType != tc.wantMIME {
+				t.Fatalf("%s: part = %#v, want fileData %q %q", tc.name, part.FileData, gcsURI, tc.wantMIME)
+			}
+		}
+	})
+
+	t.Run("responses", func(t *testing.T) {
+		request := &schemas.BifrostResponsesRequest{
+			Model: "gemini-2.5-flash",
+			Input: []schemas.ResponsesMessage{{
+				Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+				Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{{
+					Type:  schemas.ResponsesInputMessageContentBlockTypeAudio,
+					Audio: &schemas.ResponsesInputMessageContentBlockAudio{URL: gcsURI, Format: "wav"},
+				}}},
+			}},
+		}
+		if err := provider.inlineDocumentURLsResponses(ctx, schemas.Key{}, request); err != nil {
+			t.Fatalf("inlineDocumentURLsResponses: %v", err)
+		}
+		original := request
+		request, err := forwardGCSAudioResponses(ctx, request)
+		if err != nil {
+			t.Fatalf("forwardGCSAudioResponses: %v", err)
+		}
+		origBlock := original.Input[0].Content.ContentBlocks[0]
+		if origBlock.Type != schemas.ResponsesInputMessageContentBlockTypeAudio || origBlock.Audio == nil || origBlock.ResponsesInputMessageContentBlockFile != nil {
+			t.Fatalf("original block changed: %#v", origBlock)
+		}
+		resolved, err := gemini.ResolveResponsesAudioURLs(ctx, request)
+		if err != nil {
+			t.Fatalf("ResolveResponsesAudioURLs: %v", err)
+		}
+		result, err := gemini.ToGeminiResponsesRequestWithImageURLSchemes(ctx, resolved, geminiImageURLSchemes...)
+		if err != nil {
+			t.Fatalf("convert: %v", err)
+		}
+		part := result.Contents[0].Parts[0]
+		if part.FileData == nil || part.FileData.FileURI != gcsURI || part.FileData.MIMEType != "audio/wav" {
+			t.Fatalf("part = %#v, want fileData %q audio/wav", part.FileData, gcsURI)
+		}
+	})
+
+	// Function tool output carries audio in its own blocks, not in Content. Gemini takes
+	// no audio in functionResponse.parts, so the gs:// block is left for the converter,
+	// which sends a text placeholder on every model, with no fileData part.
+	t.Run("responses tool output", func(t *testing.T) {
+		toolOutputRequest := func(model string) *schemas.BifrostResponsesRequest {
+			callID := "call_1"
+			name := "fetch_audio"
+			callType := schemas.ResponsesMessageTypeFunctionCall
+			outputType := schemas.ResponsesMessageTypeFunctionCallOutput
+			return &schemas.BifrostResponsesRequest{
+				Provider: schemas.Vertex,
+				Model:    model,
+				Input: []schemas.ResponsesMessage{
+					{
+						Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+						Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("transcribe it")},
+					},
+					{
+						Type:                 &callType,
+						ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: &callID, Name: &name},
+					},
+					{
+						Type: &outputType,
+						ResponsesToolMessage: &schemas.ResponsesToolMessage{
+							CallID: &callID,
+							Output: &schemas.ResponsesToolMessageOutputStruct{
+								ResponsesFunctionToolCallOutputBlocks: []schemas.ResponsesMessageContentBlock{{
+									Type:  schemas.ResponsesInputMessageContentBlockTypeAudio,
+									Audio: &schemas.ResponsesInputMessageContentBlockAudio{URL: gcsURI, Format: "wav"},
+								}},
+							},
+						},
+					},
+				},
+			}
+		}
+
+		for _, model := range []string{"gemini-3-pro-preview", "gemini-2.5-flash"} {
+			original := toolOutputRequest(model)
+			request, err := forwardGCSAudioResponses(ctx, original)
+			if err != nil {
+				t.Fatalf("%s: forwardGCSAudioResponses: %v", model, err)
+			}
+			if request != original {
+				t.Fatalf("%s: got a copy, want the same request with tool output audio left alone", model)
+			}
+			// No download may happen: the resolver must leave tool output audio alone.
+			resolved, err := gemini.ResolveResponsesAudioURLs(ctx, request)
+			if err != nil {
+				t.Fatalf("%s: ResolveResponsesAudioURLs: %v", model, err)
+			}
+			result, err := gemini.ToGeminiResponsesRequestWithImageURLSchemes(ctx, resolved, geminiImageURLSchemes...)
+			if err != nil {
+				t.Fatalf("%s: convert: %v", model, err)
+			}
+			var response *gemini.FunctionResponse
+			for _, content := range result.Contents {
+				for _, part := range content.Parts {
+					if part.FunctionResponse != nil {
+						response = part.FunctionResponse
+					}
+				}
+			}
+			if response == nil || len(response.Parts) != 0 {
+				t.Fatalf("%s: function response = %#v, want no media parts", model, response)
+			}
+			if got := string(response.Response); !strings.Contains(got, "audio/wav returned by the tool, not shown") {
+				t.Fatalf("%s: function response = %s, want the audio placeholder", model, got)
+			}
+		}
+	})
+
+	t.Run("no format uses the m4a extension", func(t *testing.T) {
+		const m4aURI = "gs://bucket/audio/clip.m4a"
+		request, err := forwardGCSAudioChat(ctx, chatRequest("gemini-2.5-flash", m4aURI, nil))
+		if err != nil {
+			t.Fatalf("forwardGCSAudioChat: %v", err)
+		}
+		result, err := gemini.ToGeminiChatCompletionRequestWithImageURLSchemes(ctx, request, geminiImageURLSchemes...)
+		if err != nil {
+			t.Fatalf("convert: %v", err)
+		}
+		part := result.Contents[0].Parts[0]
+		if part.FileData == nil || part.FileData.FileURI != m4aURI || part.FileData.MIMEType != "audio/m4a" {
+			t.Fatalf("part = %#v, want fileData %q audio/m4a", part.FileData, m4aURI)
+		}
+	})
+
+	// Vertex rejects fileData with an empty mimeType, so gs:// audio with no format must take its
+	// type from an audio extension or come back as a 400 naming the block, never reach Vertex.
+	t.Run("no format and no audio extension is a bad request", func(t *testing.T) {
+		for _, objectURL := range []string{"gs://bucket/audio/clip", "gs://bucket/audio/report.pdf"} {
+			_, err := forwardGCSAudioChat(ctx, chatRequest("gemini-2.5-flash", objectURL, nil))
+			if err == nil || !providerUtils.IsInvalidRequestError(err) || !strings.Contains(err.Error(), "messages[0].content[0]") {
+				t.Fatalf("chat %s: err = %v, want a 400 naming messages[0].content[0]", objectURL, err)
+			}
+			if bifrostErr := gcsAudioForwardError(err); bifrostErr.StatusCode == nil || *bifrostErr.StatusCode != 400 {
+				t.Fatalf("chat %s: forward error = %#v, want status 400", objectURL, bifrostErr)
+			}
+
+			responses := &schemas.BifrostResponsesRequest{
+				Model: "gemini-2.5-flash",
+				Input: []schemas.ResponsesMessage{{
+					Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+					Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{{
+						Type:  schemas.ResponsesInputMessageContentBlockTypeAudio,
+						Audio: &schemas.ResponsesInputMessageContentBlockAudio{URL: objectURL},
+					}}},
+				}},
+			}
+			_, err = forwardGCSAudioResponses(ctx, responses)
+			if err == nil || !providerUtils.IsInvalidRequestError(err) || !strings.Contains(err.Error(), "input[0].content[0]") {
+				t.Fatalf("responses %s: err = %v, want a 400 naming input[0].content[0]", objectURL, err)
+			}
+		}
+	})
+
+	// A tool result keeps its media on the converter's text-placeholder path, so gs:// audio
+	// there is never forwarded or typed, and an untypeable URL cannot fail the tool turn.
+	t.Run("tool result audio is not forwarded", func(t *testing.T) {
+		request := chatRequest("gemini-2.5-flash", "gs://bucket/generated/result", nil)
+		request.Input[0].Role = schemas.ChatMessageRoleTool
+		got, err := forwardGCSAudioChat(ctx, request)
+		if err != nil || got != request {
+			t.Fatalf("got %#v, err = %v, want the same request and no error", got, err)
+		}
+		block := request.Input[0].Content.ContentBlocks[0]
+		if block.InputAudio == nil || block.File != nil {
+			t.Fatalf("tool audio block rewritten: %#v", block)
+		}
+	})
+
+	// System and developer messages keep only their text in the Gemini converter, so their audio
+	// is dropped like a tool result's. It must not be forwarded or typed either: an extensionless
+	// gs:// object in one of these messages cannot fail the request the way the same block in a
+	// user message does.
+	t.Run("system and developer audio is not forwarded", func(t *testing.T) {
+		const objectURL = "gs://bucket/audio/clip"
+		for _, role := range []schemas.ChatMessageRole{schemas.ChatMessageRoleSystem, schemas.ChatMessageRoleDeveloper} {
+			request := chatRequest("gemini-2.5-flash", objectURL, nil)
+			request.Input[0].Role = role
+			request.Input[0].Content.ContentBlocks = append([]schemas.ChatContentBlock{{
+				Type: schemas.ChatContentBlockTypeText,
+				Text: schemas.Ptr("You narrate clips."),
+			}}, request.Input[0].Content.ContentBlocks...)
+			request.Input = append(request.Input, schemas.ChatMessage{
+				Role: schemas.ChatMessageRoleUser,
+				Content: &schemas.ChatMessageContent{ContentBlocks: []schemas.ChatContentBlock{{
+					Type: schemas.ChatContentBlockTypeText,
+					Text: schemas.Ptr("Describe the clip."),
+				}}},
+			})
+
+			got, err := forwardGCSAudioChat(ctx, request)
+			if err != nil || got != request {
+				t.Fatalf("%s: got %#v, err = %v, want the same request and no error", role, got, err)
+			}
+			block := request.Input[0].Content.ContentBlocks[1]
+			if block.InputAudio == nil || block.File != nil {
+				t.Fatalf("%s: audio block rewritten: %#v", role, block)
+			}
+
+			// The converter keeps only the text, so the request still converts.
+			result, err := gemini.ToGeminiChatCompletionRequestWithImageURLSchemes(ctx, request, geminiImageURLSchemes...)
+			if err != nil {
+				t.Fatalf("%s: convert: %v", role, err)
+			}
+			if result.SystemInstruction == nil || len(result.SystemInstruction.Parts) != 1 ||
+				result.SystemInstruction.Parts[0].Text != "You narrate clips." {
+				t.Fatalf("%s: systemInstruction = %#v, want the text with the audio dropped", role, result.SystemInstruction)
+			}
+
+			// The inline batch pass takes the same message shape and must leave it alone too.
+			batchBody := map[string]interface{}{
+				"messages": []interface{}{
+					map[string]interface{}{
+						"role": string(role),
+						"content": []interface{}{
+							map[string]interface{}{"type": "text", "text": "You narrate clips."},
+							map[string]interface{}{
+								"type":        "input_audio",
+								"input_audio": map[string]interface{}{"url": objectURL},
+							},
+						},
+					},
+				},
+			}
+			forwarded, err := forwardGCSAudioBatchBody(batchBody, false)
+			if err != nil || !reflect.DeepEqual(forwarded, batchBody) {
+				t.Fatalf("%s batch: got %#v, err = %v, want the same body and no error", role, forwarded, err)
+			}
+		}
+
+		// The same block in a user message is the caller's input and still fails.
+		_, err := forwardGCSAudioChat(ctx, chatRequest("gemini-2.5-flash", objectURL, nil))
+		if err == nil || !providerUtils.IsInvalidRequestError(err) {
+			t.Fatalf("user: err = %v, want a 400", err)
+		}
+	})
+
+	t.Run("untouched", func(t *testing.T) {
+		for _, tc := range []struct{ model, url string }{
+			{"gemini-2.5-flash", "https://example.com/clip.wav"},
+			{"claude-sonnet-4-5", gcsURI},
+			// Mistral takes the OpenAI-shaped body, which has no gs:// file reference.
+			{"mistral-small-2503", gcsURI},
+		} {
+			request := chatRequest(tc.model, tc.url, nil)
+			if err := provider.inlineRemoteURLSources(ctx, schemas.Key{}, request); err != nil {
+				t.Fatalf("%s %s: %v", tc.model, tc.url, err)
+			}
+			if got, err := forwardGCSAudioChat(ctx, request); err != nil || got != request {
+				t.Fatalf("%s %s: got a copy, want the same request", tc.model, tc.url)
+			}
+			block := request.Input[0].Content.ContentBlocks[0]
+			if block.InputAudio == nil || block.File != nil || block.Type != schemas.ChatContentBlockTypeInputAudio {
+				t.Fatalf("%s %s: audio block rewritten: %#v", tc.model, tc.url, block)
+			}
+
+			responses := &schemas.BifrostResponsesRequest{
+				Model: tc.model,
+				Input: []schemas.ResponsesMessage{{
+					Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+					Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{{
+						Type:  schemas.ResponsesInputMessageContentBlockTypeAudio,
+						Audio: &schemas.ResponsesInputMessageContentBlockAudio{URL: tc.url, Format: "wav"},
+					}}},
+				}},
+			}
+			if err := provider.inlineDocumentURLsResponses(ctx, schemas.Key{}, responses); err != nil {
+				t.Fatalf("responses %s %s: %v", tc.model, tc.url, err)
+			}
+			if got, err := forwardGCSAudioResponses(ctx, responses); err != nil || got != responses {
+				t.Fatalf("responses %s %s: got a copy, want the same request", tc.model, tc.url)
+			}
+			rblock := responses.Input[0].Content.ContentBlocks[0]
+			if rblock.Audio == nil || rblock.ResponsesInputMessageContentBlockFile != nil || rblock.Type != schemas.ResponsesInputMessageContentBlockTypeAudio {
+				t.Fatalf("responses %s %s: audio block rewritten: %#v", tc.model, tc.url, rblock)
+			}
+		}
+	})
+}
+
 // TestVertexServiceTierReadsDatasheet covers the datasheet side of the tier gate.
 // The published-prefix fallback is covered by the test above; these pin that a
 // service_tiers list overrides it in both directions, and that the list is

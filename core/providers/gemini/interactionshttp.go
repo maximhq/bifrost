@@ -116,7 +116,14 @@ func buildGeminiInteractionsBody(ctx *schemas.BifrostContext, request *schemas.B
 		ctx,
 		request,
 		func() (*GeminiInteractionsRequest, error) {
-			native, err := toGeminiInteractionsRequest(request, agent)
+			// Interactions takes audio as inline data only, so URL-only audio is downloaded
+			// here, the same as on the generateContent path. Gemini and Vertex both build
+			// their Interactions body through this function.
+			resolvedRequest, err := ResolveResponsesAudioURLs(ctx, request)
+			if err != nil {
+				return nil, err
+			}
+			native, err := toGeminiInteractionsRequest(resolvedRequest, agent)
 			if err != nil {
 				return nil, err
 			}
@@ -339,11 +346,14 @@ func nameFunctionResults(ctx *schemas.BifrostContext, t *GeminiInteractionsTarge
 	if providerUtils.IsLargePayloadPassthroughEnabled(ctx) {
 		return nil, errGeminiInteractionsLargePayload()
 	}
+	// URL-only audio is downloaded before the conversion check, which needs inline data, and the
+	// resolved request is the one returned, so the body build does not fetch it again.
+	request, err := ResolveResponsesAudioURLs(ctx, request)
+	if err != nil {
+		return nil, interactionsConversionError(err)
+	}
 	if _, err := toGeminiInteractionsRequest(request, geminiInteractionsAgent(ctx, request)); err != nil {
-		if invalid, ok := providerUtils.AsBifrostBadRequestError(err); ok {
-			return nil, invalid
-		}
-		return nil, providerUtils.NewBifrostOperationError(schemas.ErrRequestBodyConversion, err)
+		return nil, interactionsConversionError(err)
 	}
 	suffix, bifrostErr := t.resourceSuffix(*request.Params.PreviousResponseID)
 	if bifrostErr != nil {
@@ -372,6 +382,18 @@ func nameFunctionResults(ctx *schemas.BifrostContext, t *GeminiInteractionsTarge
 		named.Input[i].ResponsesToolMessage = &tool
 	}
 	return &named, nil
+}
+
+// interactionsConversionError maps an error from converting a request into the error the body
+// build returns for it.
+func interactionsConversionError(err error) *schemas.BifrostError {
+	if invalid, ok := providerUtils.AsBifrostBadRequestError(err); ok {
+		return invalid
+	}
+	if contextErr, ok := providerUtils.AsBifrostContextError(err); ok {
+		return contextErr
+	}
+	return providerUtils.NewBifrostOperationError(schemas.ErrRequestBodyConversion, err)
 }
 
 // InteractionsResponses runs a Responses request on POST /interactions.
