@@ -22,9 +22,9 @@ import (
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/encrypt"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/livestore/registry"
 	"github.com/maximhq/bifrost/framework/modelcatalog"
-	"github.com/maximhq/bifrost/plugins/compat"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/valyala/fasthttp"
 )
@@ -86,22 +86,28 @@ func getPasswordPolicyFailures(password string) []string {
 	return failures
 }
 
-// ConfigManager applies saved settings changes to the running server.
+// ConfigManager makes memory follow saved settings. The handler writes the rows; each reload
+// re-reads the settings record through lib.RefreshLiveStore (AdminRetry unless opts are given),
+// keeps the previous record and returns a *lib.SavedNotAppliedError when that read still fails,
+// and applies the record, never the request, to the running server.
 type ConfigManager interface {
-	UpdateAuthConfig(ctx context.Context, authConfig *configstore.AuthConfig) error
+	// ReloadAuthConfig re-reads the auth settings record and hands it to the auth middleware.
+	ReloadAuthConfig(ctx context.Context, opts ...livestore.RefreshOption) error
 	// ValidateSetupToken checks the one-time bootstrap token required to create the
 	// first admin account. Returns true once an admin account already exists.
 	ValidateSetupToken(token string) bool
 	// ValidateConfiguredSetupToken checks a token against the operator-configured setup
 	// token regardless of whether an admin account exists; false when none is configured.
 	ValidateConfiguredSetupToken(token string) bool
-	ReloadClientConfigFromConfigStore(ctx context.Context) error
-	UpdateSyncConfig(ctx context.Context) error
+	// ReloadClientConfigFromConfigStore re-reads the client settings record, the MCP settings and
+	// the header filter among its columns, and applies it to the running server.
+	ReloadClientConfigFromConfigStore(ctx context.Context, opts ...livestore.RefreshOption) error
+	// UpdateSyncConfig re-reads the framework settings record and restarts the refreshers from it.
+	UpdateSyncConfig(ctx context.Context, opts ...livestore.RefreshOption) error
 	ForceReloadPricing(ctx context.Context) error
-	UpdateDropExcessRequests(ctx context.Context, value bool)
-	UpdateMCPToolManagerConfig(ctx context.Context, maxAgentDepth int, toolExecutionTimeoutInSeconds int, codeModeBindingLevel string, disableAutoToolInject bool, maxInstructionsPerClient int, maxInstructionsTotal int, codeModeLimits *schemas.MCPCodeModeLimits) error
-	ReloadProxyConfig(ctx context.Context, config *configstoreTables.GlobalProxyConfig) error
-	ReloadHeaderFilterConfig(ctx context.Context, config *configstoreTables.GlobalHeaderFilterConfig) error
+	// ReloadProxyConfig re-reads the global proxy settings record and rebuilds the outbound
+	// clients, providers and relays from it.
+	ReloadProxyConfig(ctx context.Context, opts ...livestore.RefreshOption) error
 }
 
 // ConfigHandler manages runtime configuration updates for Bifrost.
@@ -109,19 +115,14 @@ type ConfigManager interface {
 type ConfigHandler struct {
 	store   *lib.Config
 	manager ConfigManager
-	// pluginManager reloads the compat plugin when a save changes its settings.
-	pluginManager PluginManager
-	saveMu        sync.Mutex // Serializes updateConfig from snapshot through publication
+	saveMu  sync.Mutex // Serializes updateConfig from snapshot through publication
 }
 
-// NewConfigHandler creates a new handler for configuration management. manager, pluginManager
-// and store (with its live store) are required.
-func NewConfigHandler(manager ConfigManager, pluginManager PluginManager, store *lib.Config) (*ConfigHandler, error) {
+// NewConfigHandler creates a new handler for configuration management. manager and store (with its
+// live store) are required.
+func NewConfigHandler(manager ConfigManager, store *lib.Config) (*ConfigHandler, error) {
 	if manager == nil {
 		return nil, MissingDependency("config", "manager")
-	}
-	if pluginManager == nil {
-		return nil, MissingDependency("config", "pluginManager")
 	}
 	if store == nil {
 		return nil, MissingDependency("config", "store")
@@ -130,9 +131,8 @@ func NewConfigHandler(manager ConfigManager, pluginManager PluginManager, store 
 		return nil, MissingDependency("config", "store.LiveStore")
 	}
 	return &ConfigHandler{
-		manager:       manager,
-		pluginManager: pluginManager,
-		store:         store,
+		manager: manager,
+		store:   store,
 	}, nil
 }
 
@@ -363,10 +363,7 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 	}
 	clientConfigFields := requestFields.ClientConfig
 
-	// Validate MCP external URL overrides up front — the rest of this handler
-	// applies live mutations (drop-excess flag, MCP tool-manager reload, compat
-	// plugin reload, in-memory MCP config) before persisting, so a late
-	// rejection would leave the process in a partially-updated state.
+	// Validate MCP external URL overrides up front, before anything is saved.
 	if err := configstore.ValidatePublicBaseURL(payload.ClientConfig.MCPExternalClientURL.GetValue()); err != nil {
 		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("mcp_external_client_url %v", err))
 		return
@@ -519,9 +516,6 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 		defaults := lib.DefaultClientConfig
 		currentConfig = &defaults
 	}
-	// What the compat plugin and the header matcher run decides whether a save reloads them, not
-	// the stored config, which can be ahead of them.
-	running := h.store.ClientSettings()
 	// Build the update on an independent copy: the live config must not
 	// change until persistence succeeds, or a failed store write would leave
 	// memory ahead of the database. A shallow copy is enough because every
@@ -531,7 +525,7 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 	updatedConfig := &copied
 	before := lib.AuditSnapshot(currentConfig.Redacted())
 
-	// Validate first-admin setup before any live mutation or persistence below.
+	// Validate first-admin setup before anything is saved below.
 	var existingAuthConfig *configstore.AuthConfig
 	var initialPasswordHash string
 	if payload.AuthConfig != nil {
@@ -563,11 +557,7 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 		}
 	}
 
-	// Validate MCP auth-mode / OAuth2 server settings before any live mutation
-	// below (drop-excess flag, MCP tool-manager reload, compat plugin reload,
-	// in-memory MCP config). A late rejection would return 400 while runtime
-	// state had already changed but DB persistence was skipped, diverging
-	// in-memory, core, and DB state.
+	// Validate MCP auth-mode / OAuth2 server settings before anything is saved below.
 
 	// Validate the inbound MCP auth mode against the allowed enum
 	// (config.schema.json is the source of truth: headers | both | oauth).
@@ -828,10 +818,8 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 
 	var restartReasons []string
 
-	if payload.ClientConfig.DropExcessRequests != currentConfig.DropExcessRequests {
-		h.manager.UpdateDropExcessRequests(ctx, payload.ClientConfig.DropExcessRequests)
-		updatedConfig.DropExcessRequests = payload.ClientConfig.DropExcessRequests
-	}
+	// Applied by the reload after a successful save, from the stored row.
+	updatedConfig.DropExcessRequests = payload.ClientConfig.DropExcessRequests
 
 	// No restart needed, and nothing is applied here: the reload after a successful
 	// save hands the stored list to the client, so a rejected or failed request
@@ -848,28 +836,25 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 		}
 	}
 
-	shouldReloadMCPToolManagerConfig := false
-
+	// The MCP settings below reach the running tool manager through the reload after a successful
+	// save, read from the stored row, so a rejected or failed save never leaves them ahead of the
+	// database.
 	// Only process MCPAgentDepth if explicitly provided (> 0) and different from current
 	if payload.ClientConfig.MCPAgentDepth > 0 && payload.ClientConfig.MCPAgentDepth != currentConfig.MCPAgentDepth {
 		updatedConfig.MCPAgentDepth = payload.ClientConfig.MCPAgentDepth
-		shouldReloadMCPToolManagerConfig = true
 	}
 
 	// Only process MCPToolExecutionTimeout if explicitly provided (> 0) and different from current
 	if payload.ClientConfig.MCPToolExecutionTimeout > 0 && payload.ClientConfig.MCPToolExecutionTimeout != currentConfig.MCPToolExecutionTimeout {
 		updatedConfig.MCPToolExecutionTimeout = payload.ClientConfig.MCPToolExecutionTimeout
-		shouldReloadMCPToolManagerConfig = true
 	}
 
 	if payload.ClientConfig.MCPCodeModeBindingLevel != "" && payload.ClientConfig.MCPCodeModeBindingLevel != currentConfig.MCPCodeModeBindingLevel {
 		updatedConfig.MCPCodeModeBindingLevel = payload.ClientConfig.MCPCodeModeBindingLevel
-		shouldReloadMCPToolManagerConfig = true
 	}
 
 	if payload.ClientConfig.MCPDisableAutoToolInject != currentConfig.MCPDisableAutoToolInject {
 		updatedConfig.MCPDisableAutoToolInject = payload.ClientConfig.MCPDisableAutoToolInject
-		shouldReloadMCPToolManagerConfig = true
 	}
 
 	// Empty means "not supplied" rather than "off", so an update that omits the field
@@ -878,16 +863,13 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 	// current value instead of using the > 0 guard the other numeric fields use.
 	if payload.ClientConfig.MCPMaxInstructionsPerClient != currentConfig.MCPMaxInstructionsPerClient {
 		updatedConfig.MCPMaxInstructionsPerClient = payload.ClientConfig.MCPMaxInstructionsPerClient
-		shouldReloadMCPToolManagerConfig = true
 	}
 	if payload.ClientConfig.MCPMaxInstructionsTotal != currentConfig.MCPMaxInstructionsTotal {
 		updatedConfig.MCPMaxInstructionsTotal = payload.ClientConfig.MCPMaxInstructionsTotal
-		shouldReloadMCPToolManagerConfig = true
 	}
 	// Omitted limits keep the current ones; {} resets every limit to its default.
 	if limits := payload.ClientConfig.MCPCodeModeLimits; limits != nil && (currentConfig.MCPCodeModeLimits == nil || *limits != *currentConfig.MCPCodeModeLimits) {
 		updatedConfig.MCPCodeModeLimits = limits
-		shouldReloadMCPToolManagerConfig = true
 	}
 	if err := validateGlobalToolSyncIntervalMinutes(payload.ClientConfig.MCPToolSyncInterval); err != nil {
 		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
@@ -938,10 +920,8 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 		updatedConfig.EnableLogging = payload.ClientConfig.EnableLogging
 	}
 
-	// No restart needed - logging plugin holds a live pointer to ClientConfig.DisableContentLogging,
-	// and ReloadClientConfigFromConfigStore mutates the struct in place so the next request picks up the new value.
+	// No restart needed: the logging plugin reads the client settings record on every request.
 	updatedConfig.DisableContentLogging = payload.ClientConfig.DisableContentLogging
-	// No restart needed - logging plugin holds a live pointer to ClientConfig.RetainContentInObjectStorage.
 	updatedConfig.RetainContentInObjectStorage = payload.ClientConfig.RetainContentInObjectStorage
 	updatedConfig.DisableDBPingsInHealth = payload.ClientConfig.DisableDBPingsInHealth
 	// No restart needed - ReloadClientConfigFromConfigStore calls CorsMiddleware.UpdateConfig,
@@ -960,8 +940,7 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 	updatedConfig.EnforceSCIMAuth = enforceAuthOnInference
 
 	// Only update when explicitly provided to avoid clearing the stored default (prefer_idp).
-	// The conflict-vs-token_exchange validation already ran up front, before
-	// any live mutation.
+	// The conflict-vs-token_exchange validation already ran up front.
 	if payload.ClientConfig.DualCredentialConflictBehavior != "" {
 		updatedConfig.DualCredentialConflictBehavior = payload.ClientConfig.DualCredentialConflictBehavior
 	}
@@ -979,10 +958,7 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 		updatedConfig.MaxRequestBodySizeMB = payload.ClientConfig.MaxRequestBodySizeMB
 	}
 
-	// Compat plugin reload is applied after the save below
-	newCompat := payload.ClientConfig.Compat
-	shouldReloadCompat := newCompat != running.Compat
-	updatedConfig.Compat = newCompat
+	updatedConfig.Compat = payload.ClientConfig.Compat
 	// Only update MCP fields if explicitly provided (non-zero) to avoid clearing stored values
 	if payload.ClientConfig.MCPAgentDepth > 0 {
 		updatedConfig.MCPAgentDepth = payload.ClientConfig.MCPAgentDepth
@@ -1004,10 +980,10 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 		updatedConfig.AsyncJobResultTTL = payload.ClientConfig.AsyncJobResultTTL
 	}
 
-	// Handle RequiredHeaders changes (no restart needed - governance plugin reads via pointer)
+	// Handle RequiredHeaders changes (no restart needed: the governance plugin reads the client settings record)
 	updatedConfig.RequiredHeaders = payload.ClientConfig.RequiredHeaders
 
-	// Handle LoggingHeaders changes (no restart needed - logging plugin reads via pointer)
+	// Handle LoggingHeaders changes (no restart needed: the logging plugin reads the client settings record)
 	updatedConfig.LoggingHeaders = payload.ClientConfig.LoggingHeaders
 
 	// Handle WhitelistedRoutes changes (updated dynamically via AuthMiddleware)
@@ -1056,7 +1032,7 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 	// so 0 clears a previously stored cooldown.
 	updatedConfig.VKRotationCooldown = payload.ClientConfig.VKRotationCooldown
 
-	// No restart needed - routing engine reads via pointer, change is effective immediately.
+	// No restart needed: the routing engine reads the client settings record.
 	if payload.ClientConfig.RoutingChainMaxDepth > 0 {
 		updatedConfig.RoutingChainMaxDepth = payload.ClientConfig.RoutingChainMaxDepth
 	}
@@ -1091,8 +1067,7 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 	// Only update each field when explicitly provided so partial /api/config
 	// payloads do not clear stored values (matches the MCP field handling above).
 	// The enum, disable_vk_identity, and auth_code_ttl validations for these
-	// fields run up front (before any live mutation) so a rejection can't leave
-	// runtime and DB state diverged.
+	// fields run up front.
 	if payload.ClientConfig.MCPServerAuthMode != "" {
 		updatedConfig.MCPServerAuthMode = payload.ClientConfig.MCPServerAuthMode
 	}
@@ -1101,20 +1076,15 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 	}
 
 	// Handle HeaderFilterConfig changes
-	if !headerFilterConfigEqual(payload.ClientConfig.HeaderFilterConfig, currentConfig.HeaderFilterConfig) ||
-		!headerFilterConfigEqual(payload.ClientConfig.HeaderFilterConfig, running.HeaderFilterConfig) {
+	if !headerFilterConfigEqual(payload.ClientConfig.HeaderFilterConfig, currentConfig.HeaderFilterConfig) {
 		// Validate that no security headers are in the allowlist or denylist
 		if err := validateHeaderFilterConfig(payload.ClientConfig.HeaderFilterConfig); err != nil {
 			logger.Warn("invalid header filter config: %v", err)
 			SendError(ctx, fasthttp.StatusBadRequest, err.Error())
 			return
 		}
+		// The header matcher follows the stored filter once the reload re-reads it.
 		updatedConfig.HeaderFilterConfig = payload.ClientConfig.HeaderFilterConfig
-		if err := h.manager.ReloadHeaderFilterConfig(ctx, payload.ClientConfig.HeaderFilterConfig); err != nil {
-			logger.Warn("failed to reload header filter config: %v", err)
-			SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to reload header filter config: %v", err))
-			return
-		}
 	}
 
 	updatedConfig.LogRetentionDays = payload.ClientConfig.LogRetentionDays
@@ -1125,70 +1095,35 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	if shouldReloadCompat {
-		compatCfg := &compat.Config{
-			ConvertTextToChat:                   newCompat.ConvertTextToChat,
-			ConvertChatToResponses:              newCompat.ConvertChatToResponses,
-			ShouldDropParams:                    newCompat.ShouldDropParams,
-			ShouldConvertParams:                 newCompat.ShouldConvertParams,
-			AzureDeepseek:                       newCompat.AzureDeepseek,
-			ForceReasoningOnlyModelsToResponses: newCompat.ForceReasoningOnlyModelsToResponses,
-			ConvertDecisionToResponses:          newCompat.ConvertDecisionToResponses,
-		}
-		if err := h.pluginManager.ReloadPlugin(ctx, compat.PluginName, nil, compatCfg, nil, nil); err != nil {
-			logger.Warn("failed to load compat plugin: %v", err)
-			if rollbackErr := h.store.ConfigStore.UpdateClientConfig(ctx, currentConfig); rollbackErr != nil {
-				lib.RecordAuditChange(ctx, "config.updated", "config", "client_config", "client_config", before, updatedConfig.Redacted())
-				logger.Error("failed to restore configuration after compat plugin reload failure, stored config now differs from the running gateway: %v", rollbackErr)
-				SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to load compat plugin (%v) and the previous configuration could not be restored (%v); stored settings now differ from the running gateway, retry the save or restart", err, rollbackErr))
-				return
-			}
-			SendError(ctx, 400, "Failed to load compat plugin")
-			return
-		}
-	}
-
-	// Memory follows the saved row through ReloadClientConfigFromConfigStore below,
-	// which re-reads the client settings record and applies it.
 	// Recorded at the commit point: the reload, framework and auth steps below
 	// can fail without undoing this write.
 	lib.RecordAuditChange(ctx, "config.updated", "config", "client_config", "client_config", before, updatedConfig.Redacted())
-	// Publish a saved allowlist change here rather than relying on the reload
-	// below: if its store read fails, a removed host would stay reachable.
-	if allowlistChanged {
-		if err := lib.ApplyMCPOAuthPrivateAllowlist(updatedConfig.MCPOAuthPrivateAllowlist); err != nil {
-			logger.Warn("failed to apply mcp_oauth_private_allowlist: %v", err)
+	// Set before the reload, which can fail: the same save sent again finds the new values stored
+	// and no longer sees a change that needs a restart.
+	var noticeErr error
+	if len(restartReasons) > 0 {
+		reason := fmt.Sprintf("%s settings have been updated. A restart is required for changes to take full effect.", strings.Join(restartReasons, ", "))
+		if noticeErr = h.store.ConfigStore.SetRestartRequiredConfig(ctx, &configstoreTables.RestartRequiredConfig{
+			Required: true,
+			Reason:   reason,
+		}); noticeErr != nil {
+			logger.Warn("failed to set restart required config: %v", noticeErr)
 		}
 	}
-	// Reloading client config from config store
+	// Re-reads the client settings record and applies it: the MCP tool manager, drop
+	// excess requests and the header matcher follow the stored row, never the request.
+	// A step after a section's commit that fails (a re-read, the restart notice, the session flush)
+	// does not stop the request: every section it sends is still written, and the answer names each
+	// failure. A write or a check that fails later still answers alone; what was saved before it is
+	// recorded.
+	var failures []string
+	notLoaded := false
 	if err := h.manager.ReloadClientConfigFromConfigStore(ctx); err != nil {
 		logger.Warn("failed to reload client config from config store: %v", err)
-		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to reload client config from config store: %v", err))
-		return
+		failures, notLoaded = append(failures, reloadFailure("Client config updated")), true
 	}
-	// MCP settings reach the runtime only once the save has persisted, so a
-	// rejected or failed save never leaves them ahead of the database.
-	// Reload MCP tool manager config with all current values in one call
-	if shouldReloadMCPToolManagerConfig && h.store.MCPConfig != nil {
-		if err := h.manager.UpdateMCPToolManagerConfig(ctx, updatedConfig.MCPAgentDepth, updatedConfig.MCPToolExecutionTimeout, updatedConfig.MCPCodeModeBindingLevel, updatedConfig.MCPDisableAutoToolInject, updatedConfig.MCPMaxInstructionsPerClient, updatedConfig.MCPMaxInstructionsTotal, updatedConfig.MCPCodeModeLimits); err != nil {
-			logger.Warn(fmt.Sprintf("failed to update mcp tool manager config: %v", err))
-			SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to update mcp tool manager config: %v", err))
-			return
-		}
-	}
-	// Keep in-memory MCP config aligned with client-config-backed MCP settings.
-	if h.store.MCPConfig != nil {
-		if h.store.MCPConfig.ToolManagerConfig == nil {
-			h.store.MCPConfig.ToolManagerConfig = &schemas.MCPToolManagerConfig{}
-		}
-		h.store.MCPConfig.ToolManagerConfig.MaxAgentDepth = updatedConfig.MCPAgentDepth
-		h.store.MCPConfig.ToolManagerConfig.ToolExecutionTimeout = schemas.Duration(time.Duration(updatedConfig.MCPToolExecutionTimeout) * time.Second)
-		h.store.MCPConfig.ToolManagerConfig.CodeModeBindingLevel = schemas.CodeModeBindingLevel(updatedConfig.MCPCodeModeBindingLevel)
-		h.store.MCPConfig.ToolManagerConfig.DisableAutoToolInject = updatedConfig.MCPDisableAutoToolInject
-		h.store.MCPConfig.ToolManagerConfig.MaxInstructionsPerClient = updatedConfig.MCPMaxInstructionsPerClient
-		h.store.MCPConfig.ToolManagerConfig.MaxInstructionsTotal = updatedConfig.MCPMaxInstructionsTotal
-		h.store.MCPConfig.ToolManagerConfig.CodeModeLimits = updatedConfig.MCPCodeModeLimits
-		h.store.MCPConfig.ToolManagerConfig.OAuthPrivateAllowlist = updatedConfig.MCPOAuthPrivateAllowlist
+	if noticeErr != nil {
+		failures = append(failures, restartNoticeFailure("Client config updated"))
 	}
 
 	// if framework config is nil, we will use the default pricing config
@@ -1290,14 +1225,19 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 			return
 		}
 		lib.RecordAuditChange(ctx, "framework_config.updated", "framework_config", "framework_config", "Framework config", frameworkBefore, auditFrameworkConfig(frameworkConfig))
-		// Re-reads the framework settings record, then restarts the refreshers from it.
+	}
+	// Re-reads the framework settings record, then restarts the refreshers from it. What this process
+	// runs decides it, not only the stored row, which a save whose re-read failed left ahead of it.
+	if shouldReloadFrameworkConfig || !h.store.RunsFrameworkSettings(frameworkConfig) {
 		if err := h.manager.UpdateSyncConfig(ctx); err != nil {
 			logger.Warn("failed to apply framework configuration: %v", err)
+			failures, notLoaded = append(failures, reloadFailure("Framework config updated")), true
 		}
 	}
 	// Checking auth config and trying to update if required
 	if payload.AuthConfig != nil {
 		authConfig := existingAuthConfig
+		authWritten := false
 
 		// Check if auth config has changed
 		authChanged := false
@@ -1384,13 +1324,13 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 				}
 			}
 			// Save auth config - this handles both first-time creation and updates
-			err = h.manager.UpdateAuthConfig(ctx, &payload.AuthConfig.AuthConfig)
-			if err != nil {
+			if err := h.writeAuthConfig(ctx, &payload.AuthConfig.AuthConfig); err != nil {
 				logger.Warn("failed to update auth config: %v", err)
 				SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to update auth config: %v", err))
 				return
 			}
 			recordAuthConfigChange(ctx, authConfig, &payload.AuthConfig.AuthConfig)
+			authWritten = true
 		} else if authConfig != nil {
 			// Auth is being disabled (or kept disabled) over an existing config - preserve the
 			// credentials that were not resubmitted and update the disabled state.
@@ -1414,35 +1354,41 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 				}
 				payload.AuthConfig.AdminPassword = hashed
 			}
-			err = h.manager.UpdateAuthConfig(ctx, &payload.AuthConfig.AuthConfig)
-			if err != nil {
+			if err := h.writeAuthConfig(ctx, &payload.AuthConfig.AuthConfig); err != nil {
 				logger.Warn("failed to update auth config: %v", err)
 				SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to update auth config: %v", err))
 				return
 			}
 			recordAuthConfigChange(ctx, authConfig, &payload.AuthConfig.AuthConfig)
+			authWritten = true
 		}
 
-		// Flush all existing sessions if auth details have been changed
-		if authChanged {
-			if err := h.store.ConfigStore.FlushSessions(ctx); err != nil {
-				logger.Warn("updated auth config but failed to flush existing sessions, please restart the server: %v", err)
-				SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("updated auth config but failed to flush existing sessions, please restart the server: %v", err))
-				return
+		// The auth middleware follows the stored rows. The session flush runs whatever the reload
+		// returned: sessions opened under replaced credentials end with the save. A flush that fails
+		// leaves the saved settings in force.
+		var reloadErr error
+		if authWritten {
+			if reloadErr = h.manager.ReloadAuthConfig(ctx); reloadErr != nil {
+				logger.Warn("failed to reload auth config: %v", reloadErr)
 			}
 		}
-		// Note: AuthMiddleware is updated via ConfigManager.UpdateAuthConfig (handled by BifrostHTTPServer)
-	}
-
-	// Set restart required flag if any restart-requiring configs changed
-	if len(restartReasons) > 0 {
-		reason := fmt.Sprintf("%s settings have been updated. A restart is required for changes to take full effect.", strings.Join(restartReasons, ", "))
-		if err := h.store.ConfigStore.SetRestartRequiredConfig(ctx, &configstoreTables.RestartRequiredConfig{
-			Required: true,
-			Reason:   reason,
-		}); err != nil {
-			logger.Warn("failed to set restart required config: %v", err)
+		// Flush all existing sessions if auth details have been changed
+		var flushErr error
+		if authChanged {
+			if flushErr = h.store.ConfigStore.FlushSessions(ctx); flushErr != nil {
+				logger.Warn("updated auth config but failed to flush existing sessions, please restart the server: %v", flushErr)
+			}
 		}
+		if reloadErr != nil {
+			failures, notLoaded = append(failures, reloadFailure("Auth config updated")), true
+		}
+		if flushErr != nil {
+			failures = append(failures, "updated auth config but failed to flush existing sessions, please restart the server")
+		}
+	}
+	if len(failures) > 0 {
+		sendSaveFailures(ctx, failures, notLoaded)
+		return
 	}
 
 	ctx.SetStatusCode(fasthttp.StatusOK)
@@ -1608,41 +1554,30 @@ func (h *ConfigHandler) updateProxyConfig(ctx *fasthttp.RequestCtx) {
 	// Recorded once saved: the reload below can fail without undoing the write.
 	lib.RecordAuditChange(ctx, "proxy_config.updated", "proxy_config", "proxy_config", "proxy_config", before, auditProxyConfig(&payload))
 
-	// Pulling the proxy config from the config store, retried as a reload's re-read is.
-	newProxyConfig, err := lib.ReadDBRowWithRetries(ctx, func(readCtx context.Context) (*configstoreTables.GlobalProxyConfig, error) {
-		return h.store.ConfigStore.GetProxyConfig(readCtx)
-	})
-	if err != nil {
-		logger.Warn("failed to get proxy config from store: %v", err)
-		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to get proxy config from store: %v", err))
-		return
-	}
-	if newProxyConfig == nil {
-		newProxyConfig = &configstoreTables.GlobalProxyConfig{
-			Enabled:       false,
-			Type:          network.GlobalProxyTypeHTTP,
-			URL:           "",
-			Username:      "",
-			Password:      "",
-			NoProxy:       "",
-			Timeout:       0,
-			SkipTLSVerify: false,
-		}
-	}
-
-	// Reload proxy config in the server
-	if err := h.manager.ReloadProxyConfig(ctx, newProxyConfig); err != nil {
-		logger.Warn("failed to reload proxy config: %v", err)
-		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to reload proxy config: %v", err))
-		return
-	}
-
-	// Set restart required flag for proxy config changes
-	if err := h.store.ConfigStore.SetRestartRequiredConfig(ctx, &configstoreTables.RestartRequiredConfig{
+	// Set before the reload, which can fail without undoing the write.
+	noticeErr := h.store.ConfigStore.SetRestartRequiredConfig(ctx, &configstoreTables.RestartRequiredConfig{
 		Required: true,
 		Reason:   "Proxy configuration has been updated. A restart is required for all changes to take full effect.",
-	}); err != nil {
-		logger.Warn("failed to set restart required config: %v", err)
+	})
+	if noticeErr != nil {
+		logger.Warn("failed to set restart required config: %v", noticeErr)
+	}
+
+	// Re-reads the proxy settings record and rebuilds the outbound clients, providers and relays
+	// from it.
+	reloadErr := h.manager.ReloadProxyConfig(ctx)
+	if reloadErr != nil {
+		logger.Warn("failed to reload proxy config: %v", reloadErr)
+	}
+	// Answered in place of a failed reload, which the restart it asks for makes good too; the answer
+	// still says when memory did not follow.
+	if noticeErr != nil {
+		SendRestartNoticeFailure(ctx, "Proxy config updated", reloadErr == nil)
+		return
+	}
+	if reloadErr != nil {
+		SendReloadFailure(ctx, "Proxy config updated")
+		return
 	}
 
 	ctx.SetStatusCode(fasthttp.StatusOK)
@@ -1863,6 +1798,15 @@ func validateMCPInstructionCaps(perClient, total int) error {
 		return fmt.Errorf("mcp_max_instructions_per_client (%d) must not exceed mcp_max_instructions_total (%d)", perClient, total)
 	}
 	return nil
+}
+
+// writeAuthConfig saves the auth settings rows. Credentials are required while auth is enabled;
+// disabling auth needs none.
+func (h *ConfigHandler) writeAuthConfig(ctx context.Context, authConfig *configstore.AuthConfig) error {
+	if authConfig.IsEnabled && (authConfig.AdminUserName == nil || authConfig.AdminUserName.GetValue() == "" || authConfig.AdminPassword == nil || authConfig.AdminPassword.GetValue() == "") {
+		return fmt.Errorf("username and password are required when auth is enabled")
+	}
+	return h.store.ConfigStore.UpdateAuthConfig(ctx, authConfig)
 }
 
 // hashAdminPassword applies the password policy to a newly submitted admin password and

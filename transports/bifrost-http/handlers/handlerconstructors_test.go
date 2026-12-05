@@ -58,7 +58,6 @@ func TestHandlerConstructorsRefuseMissingDependencies(t *testing.T) {
 	ctx := context.Background()
 	var noContext context.Context
 	configManager := struct{ ConfigManager }{}
-	pluginManager := struct{ PluginManager }{}
 	mcpManager := struct{ MCPManager }{}
 	providerManager := struct{ ProviderManager }{}
 	governanceManager := struct{ GovernanceManager }{}
@@ -81,10 +80,9 @@ func TestHandlerConstructorsRefuseMissingDependencies(t *testing.T) {
 		{"cache", "resolve", constructorErr(NewCacheHandler(nil))},
 		{"client gateway", "store", constructorErr(NewClientGatewayHandler(nil, nil, nil))},
 		{"client gateway", "store.LiveStore", constructorErr(NewClientGatewayHandler(config, nil, nil))},
-		{"config", "manager", constructorErr(NewConfigHandler(nil, pluginManager, config))},
-		{"config", "pluginManager", constructorErr(NewConfigHandler(configManager, nil, config))},
-		{"config", "store", constructorErr(NewConfigHandler(configManager, pluginManager, nil))},
-		{"config", "store.LiveStore", constructorErr(NewConfigHandler(configManager, pluginManager, config))},
+		{"config", "manager", constructorErr(NewConfigHandler(nil, config))},
+		{"config", "store", constructorErr(NewConfigHandler(configManager, nil))},
+		{"config", "store.LiveStore", constructorErr(NewConfigHandler(configManager, config))},
 		{"feature flags", "store", constructorErr(NewFeatureFlagsHandler(nil, nil))},
 		{"governance", "manager", constructorErr(NewGovernanceHandler(nil, nil, nil, nil, nil, nil, nil))},
 		{"governance", "live", constructorErr(NewGovernanceHandler(governanceManager, nil, nil, nil, nil, nil, nil))},
