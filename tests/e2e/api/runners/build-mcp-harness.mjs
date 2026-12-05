@@ -12291,6 +12291,42 @@ const AUTH66 = folder("AUTH-66 OAuth client credentials", `Setup: ${ALLOWLIST_TE
   mockGet("AUTH-66", "auth66", "a fresh token was minted for the boot-loaded client after expiry", [A.custom("token_client_credentials grew past the boot-loaded-create count", [
     "pm.expect(pm.response.json().oauth.counters.token_client_credentials, 'body: ' + pm.response.text()).to.be.above(Number(pm.collectionVariables.get('auth66b_a_cc')));",
   ])]),
+  // 201 Created token endpoint responses (connection, refresh, rejected credentials, missing access_token)
+  ...freshServer("AUTH-66", "auth66c", ["echo_tool"]),
+  mockAuth("AUTH-66", "auth66c", "setup: auth66c requires bearer tokens T201a/T201b", { bearer: { "cc-201-tok-a": "C201", "cc-201-tok-b": "C201" }, require: true }),
+  mockPost("AUTH-66", "auth66c", "routes/set", "setup: auth66c REST surface serves 201 token endpoints", { routes: [
+    { method: "POST", path: "/token-ok", status: 201, json: { access_token: "cc-201-tok-a", token_type: "Bearer", expires_in: 3600 } },
+    { method: "POST", path: "/token-bad-creds", status: 201, json: { error: "invalid_client", error_description: "bad secret on 201" } },
+    { method: "POST", path: "/token-no-access", status: 201, json: { token_type: "Bearer", expires_in: 3600 } },
+  ] }),
+  request("AUTH-66", "201 token response with invalid_client fails client_credentials create cleanly", "POST", "/api/mcp/client", {
+    body: ccBody("auth66-201bad", "auth66_201bad", "auth66c", { token_url: `${CHAOS}/s/auth66c/rest/token-bad-creds`, client_id: "C201", client_secret: "wrong" }),
+    asserts: [A.status(400), A.msgContains("the token endpoint refused the client credentials: invalid_client")],
+  }),
+  request("AUTH-66", "201 token response missing access_token fails client_credentials create without echoing body", "POST", "/api/mcp/client", {
+    body: ccBody("auth66-201miss", "auth66_201miss", "auth66c", { token_url: `${CHAOS}/s/auth66c/rest/token-no-access`, client_id: "C201", client_secret: "S1" }),
+    asserts: [A.status(400), A.msgContains("the token response has no access_token")],
+  }),
+  createExpect("AUTH-66", "create client_credentials when token endpoint answers 201 Created with access_token",
+    ccBody("auth66-201", "auth66_201", "auth66c", { token_url: `${CHAOS}/s/auth66c/rest/token-ok`, client_id: "C201", client_secret: "S1" }), [A.status(200)]),
+  execTool("AUTH-66", "execute auth66_201-echo_tool with token issued on 201", "auth66_201-echo_tool", [A.status(200)]),
+  mockGet("AUTH-66", "auth66c", "201-minted token authenticated call as C201", [identityCalls("C201", 1)]),
+  mockPost("AUTH-66", "auth66c", "routes/set", "setup: rotate 201 token endpoint to issue cc-201-tok-b", { routes: [
+    { method: "POST", path: "/token-ok", status: 201, json: { access_token: "cc-201-tok-b", token_type: "Bearer", expires_in: 3600 } },
+  ] }),
+  mockPost("AUTH-66", "auth66c", "auth/revoke", "setup: revoke cc-201-tok-a so Bifrost refreshes via 201 endpoint", { token: "cc-201-tok-a" }),
+  execTool("AUTH-66", "execute auth66_201-echo_tool after expiry refreshes against 201 endpoint", "auth66_201-echo_tool", [A.status(200)]),
+  mockGet("AUTH-66", "auth66c", "refreshed 201 token ran second call as C201", [identityCalls("C201", 2)]),
+  // 201 invalid_grant on refresh refuses the call cleanly
+  mockPost("AUTH-66", "auth66c", "routes/set", "setup: rotate 201 token endpoint to return 201 invalid_grant", { routes: [
+    { method: "POST", path: "/token-ok", status: 201, json: { error: "invalid_grant", error_description: "revoked on 201" } },
+  ] }),
+  mockPost("AUTH-66", "auth66c", "auth/revoke", "setup: revoke cc-201-tok-b so Bifrost refreshes and receives 201 invalid_grant", { token: "cc-201-tok-b" }),
+  execTool("AUTH-66", "execute when refresh answers 201 invalid_grant refuses the call", "auth66_201-echo_tool", [
+    A.status(400),
+    A.msgContains("the token endpoint refused the client credentials of MCP client auth66_201: invalid_grant"),
+  ]),
+  deleteClient("AUTH-66", "auth66-201"),
   deleteClient("AUTH-66", "auth66-s"), deleteClient("AUTH-66", "auth66-p"), deleteClient("AUTH-66", "auth66-k"),
   restoreConfig("AUTH-66"),
 ]);

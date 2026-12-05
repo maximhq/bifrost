@@ -76,6 +76,35 @@ func TestRefresh_ClientSecretOnlySentWhenConfigured(t *testing.T) {
 	}
 }
 
+// TestRefresh_Accepts201WithToken pins that a refresh answered with a 2xx other
+// than 200 (some servers send 201 Created) is accepted when it carries an
+// access token, on the first attempt and without a re-auth.
+func TestRefresh_Accepts201WithToken(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		json.NewEncoder(w).Encode(map[string]any{
+			"access_token":  "refreshed-access-token",
+			"refresh_token": "rotated-refresh-token",
+			"token_type":    "bearer",
+			"expires_in":    3600,
+		})
+	}))
+	defer server.Close()
+
+	store, oauthConfigID := newAccessTokenTestStore(server.URL + "/token")
+	seedAccessToken(store, oauthConfigID, "shared", "tok-1", "old-access-token", "refresh-token", bifrost.Ptr(time.Now().Add(-time.Minute)))
+
+	provider := newCachingProvider(t, store, bifrost.NewDefaultLogger(schemas.LogLevelError))
+	token, err := provider.GetAccessToken(context.Background(), oauthConfigID)
+	require.NoError(t, err)
+	assert.Equal(t, "refreshed-access-token", token)
+	assert.Equal(t, int32(1), calls.Load(), "token endpoint calls")
+	assert.Equal(t, "active", store.oauthTokens["tok-1"].Status)
+}
+
 // TestRefresh_ProviderRejectionShapes pins how a refresh rejection is
 // classified across the shapes real authorization servers send. Slack
 // answers HTTP 200 with {"ok":false,"error":...}; Atlassian's v2 server
@@ -96,6 +125,7 @@ func TestRefresh_ProviderRejectionShapes(t *testing.T) {
 		{name: "slack 200 ok:false ratelimited is retried", status: http.StatusOK, body: `{"ok":false,"error":"ratelimited"}`, wantCalls: maxTokenRetries},
 		{name: "slack 200 ok:false invalid_arguments fails fast", status: http.StatusOK, body: `{"ok":false,"error":"invalid_arguments"}`, wantCalls: 1},
 		{name: "atlassian v2 403 unauthorized_client", status: http.StatusForbidden, body: `{"error":"unauthorized_client","error_description":"refresh_token is invalid"}`, wantPermanent: true, wantCalls: 1, wantReason: "unauthorized_client"},
+		{name: "201 invalid_grant", status: http.StatusCreated, body: `{"error":"invalid_grant","error_description":"refresh token revoked"}`, wantPermanent: true, wantCalls: 1, wantReason: "invalid_grant"},
 		{name: "400 invalid_client", status: http.StatusBadRequest, body: `{"error":"invalid_client"}`, wantPermanent: true, wantCalls: 1, wantReason: "invalid_client"},
 		{name: "401 without an oauth body", status: http.StatusUnauthorized, body: `unauthorized`, wantPermanent: true, wantCalls: 1},
 		{name: "400 invalid_request fails fast", status: http.StatusBadRequest, body: `{"error":"invalid_request"}`, wantCalls: 1},
@@ -136,5 +166,75 @@ func TestRefresh_ProviderRejectionShapes(t *testing.T) {
 				assert.Equal(t, "active", row.Status)
 			}
 		})
+	}
+}
+
+// TestTokenEndpointError2xxHidesBody pins that a 2xx answer without a usable
+// access_token never echoes the upstream body: it can carry the token itself
+// (for example when only expires_in is malformed) and CompleteOAuthFlow logs
+// the error. The phrase stays exact because tokencache matches on it.
+func TestTokenEndpointError2xxHidesBody(t *testing.T) {
+	for _, status := range []int{http.StatusOK, http.StatusCreated, http.StatusAccepted} {
+		err := &TokenEndpointError{StatusCode: status, Body: `{"access_token":"SECRET-TOKEN-VALUE","expires_in":"100% bad"}`}
+		assert.Equal(t, "token response missing access_token", err.Error(), "status %d", status)
+		assert.NotContains(t, err.Error(), "SECRET-TOKEN-VALUE")
+	}
+}
+
+// TestRefresh_2xxWithUndecodableTokenBodyDoesNotLeakIt drives the same shape
+// through the provider: the token is in the body, expires_in is not a number,
+// and neither decoder accepts the body.
+func TestRefresh_2xxWithUndecodableTokenBodyDoesNotLeakIt(t *testing.T) {
+	for _, status := range []int{http.StatusOK, http.StatusCreated} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(status)
+				_, _ = w.Write([]byte(`{"access_token":"SECRET-TOKEN-VALUE","expires_in":"100% bad"}`))
+			}))
+			defer server.Close()
+
+			store, oauthConfigID := newAccessTokenTestStore(server.URL + "/token")
+			seedAccessToken(store, oauthConfigID, "shared", "tok-1", "old-access-token", "refresh-token", bifrost.Ptr(time.Now().Add(-time.Minute)))
+
+			provider := newCachingProvider(t, store, bifrost.NewDefaultLogger(schemas.LogLevelError))
+			provider.retryBaseDelay = time.Millisecond
+			_, err := provider.GetAccessToken(context.Background(), oauthConfigID)
+			require.Error(t, err)
+			assert.NotContains(t, err.Error(), "SECRET-TOKEN-VALUE")
+		})
+	}
+}
+
+// TestPermanentOAuthError2xxHidesBody pins that a 2xx rejection whose body
+// carries both an OAuth error code (so classifyTokenRejection returns
+// rejectionGrant or rejectionClient) and an undecodable access_token never
+// prints the raw body through PermanentOAuthError.Error().
+func TestPermanentOAuthError2xxHidesBody(t *testing.T) {
+	// Form-encoded body carries both error=invalid_grant (decoded by url.ParseQuery
+	// inside parseOAuthErrorBody when JSON fails) and access_token=SECRET-TOKEN-VALUE,
+	// or a form body where expires_in is non-numeric or access_token is empty while
+	// refresh_token/other secret fields are present:
+	for _, raw := range []string{
+		"error=invalid_grant&error_description=revoked&other_secret=SECRET-TOKEN-VALUE",
+		`{"error":"invalid_grant","access_token":"SECRET-TOKEN-VALUE","expires_in":"100% bad"}`,
+	} {
+		for _, status := range []int{http.StatusOK, http.StatusCreated} {
+			err := &PermanentOAuthError{StatusCode: status, Body: raw}
+			assert.NotContains(t, err.Error(), "SECRET-TOKEN-VALUE", "status %d", status)
+			assert.Contains(t, err.Error(), "permanent oauth error", "status %d", status)
+
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(status)
+				_, _ = w.Write([]byte(raw))
+			}))
+			provider := newCachingProvider(t, newTestConfigStore(), bifrost.NewDefaultLogger(schemas.LogLevelError))
+			provider.retryBaseDelay = time.Millisecond
+			_, cErr := provider.exchangeCodeForTokensWithPKCE(context.Background(), server.URL+"/token", "code-1", "cid", "csec", "http://localhost/cb", "verifier", "")
+			server.Close()
+			require.Error(t, cErr)
+			assert.NotContains(t, cErr.Error(), "SECRET-TOKEN-VALUE", "exchangeCodeForTokensWithPKCE error for status %d", status)
+		}
 	}
 }
