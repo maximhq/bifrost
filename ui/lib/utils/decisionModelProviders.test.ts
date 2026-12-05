@@ -141,6 +141,21 @@ describe("decision model provider helpers", () => {
 		expect(defaultDecisionModel(customGemini("laya-gateway"))).toBe("");
 	});
 
+	test("counts a custom oMLX-based provider as a decision provider", () => {
+		const customOmlx = (name: string) =>
+			provider({ name, custom_provider_config: { base_provider_type: "omlx" } } as Partial<ModelProvider>);
+		expect(isDecisionProvider(customOmlx("my-omlx"))).toBe(true);
+		// Turning decisions off in allowed_requests excludes it, as for other custom bases.
+		expect(
+			isDecisionProvider(
+				provider({
+					name: "my-omlx",
+					custom_provider_config: { base_provider_type: "omlx", allowed_requests: { chat_completion: true } },
+				} as Partial<ModelProvider>),
+			),
+		).toBe(false);
+	});
+
 	test("reads the Clef model from the provider's Cloudflare URL", () => {
 		expect(clefModelFromProvider(clef)).toBe("clef");
 		expect(clefModelFromProvider(clefFlash)).toBe("clef-flash");

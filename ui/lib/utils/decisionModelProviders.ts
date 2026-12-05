@@ -69,7 +69,8 @@ export function decisionProviderIconKey(provider: ModelProvider): ProviderIconTy
 // decision-models/ deployments), vLLM and SGLang (every model they load), OpenAI or
 // a custom provider built on it (their decision models, such as gpt-6-luna), Gemini
 // or a custom provider built on it (gemini-decision-1), or a custom provider built
-// on the Typesafe base (Laya, Nimble, Clef). Other providers would only emulate
+// on the Typesafe base (Laya, Nimble, Clef) or on the oMLX base. Other providers
+// would only emulate
 // decisions through chat, so decision-model pickers never offer them. A custom
 // provider whose allowed_requests turns decisions off is left out too, since the
 // gateway rejects its decision calls; no allowed_requests block at all allows them.
@@ -88,6 +89,7 @@ export function isDecisionProvider(provider: ModelProvider): boolean {
 		provider.name === "baseten" ||
 		provider.name === "vllm" ||
 		provider.name === "sgl" ||
+		provider.custom_provider_config?.base_provider_type === "omlx" ||
 		isOpenAIDecisionProvider(provider) ||
 		isGeminiDecisionProvider(provider) ||
 		provider.custom_provider_config?.base_provider_type === "typesafe"
