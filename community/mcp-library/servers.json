@@ -2481,6 +2481,24 @@
         "developer-tools"
       ],
       "icon_url": "https://spala.ai/brand/spala-logo-512.png"
+    },
+    {
+      "name": "Desearch",
+      "description": "Search the public web with Desearch. The web-search tool accepts a text query and returns a list of result links.",
+      "category": "Search",
+      "connection_type": "http",
+      "connection_url": "https://mcp.desearch.ai/mcp",
+      "auth_type": "headers",
+      "required_header_keys": [
+        "x-api-key"
+      ],
+      "docs_url": "https://www.desearch.ai/docs/guide/sdk/mcp",
+      "publisher": "Desearch",
+      "tags": [
+        "search",
+        "web-search"
+      ],
+      "icon_url": "https://mcp.desearch.ai/icon-64.png"
     }
   ]
 }
