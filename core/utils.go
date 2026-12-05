@@ -495,6 +495,18 @@ func clearCtxForFallback(ctx *schemas.BifrostContext) {
 	ctx.ClearValue(schemas.BifrostContextKeySSEReaderFactory)
 }
 
+// restorePassthroughForFallback puts callerValue, the extra-param passthrough flag the request
+// arrived with, back on ctx before a fallback attempt. A provider may raise the flag for its own
+// attempt; what a fallback must encode against is the caller's original value, so provider-native
+// extra params do not leak into a body the fallback endpoint may reject.
+func restorePassthroughForFallback(ctx *schemas.BifrostContext, callerValue bool) {
+	if callerValue {
+		ctx.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, true)
+		return
+	}
+	ctx.ClearValue(schemas.BifrostContextKeyPassthroughExtraParams)
+}
+
 // restoreProviderResponseHeaders puts headers, the primary attempt's provider response headers,
 // back on ctx before the primary's error is returned once every fallback failed. Each fallback
 // attempt replaces them with its own provider's, so without this the transport forwards the last

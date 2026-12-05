@@ -434,6 +434,37 @@ func TestClearCtxForFallback(t *testing.T) {
 	}
 }
 
+// TestRestorePassthroughForFallback pins that a fallback attempt encodes against the caller's
+// extra-param passthrough value, not the one a previous attempt's provider raised for itself.
+func TestRestorePassthroughForFallback(t *testing.T) {
+	passthrough := func(ctx *schemas.BifrostContext) bool {
+		v, _ := ctx.Value(schemas.BifrostContextKeyPassthroughExtraParams).(bool)
+		return v
+	}
+
+	t.Run("drops a flag the provider raised for its own attempt", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ctx.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, true)
+		restorePassthroughForFallback(ctx, false)
+		if passthrough(ctx) {
+			t.Fatal("provider's passthrough override survived into the fallback")
+		}
+		if v := ctx.Value(schemas.BifrostContextKeyPassthroughExtraParams); v != nil {
+			t.Fatalf("expected the key to be cleared, got %v", v)
+		}
+	})
+
+	t.Run("keeps the caller's true through a provider reset", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ctx.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, true)
+		ctx.ClearValue(schemas.BifrostContextKeyPassthroughExtraParams)
+		restorePassthroughForFallback(ctx, true)
+		if !passthrough(ctx) {
+			t.Fatal("caller's passthrough value was not restored for the fallback")
+		}
+	})
+}
+
 // TestCanProviderKeyValueBeEmptyGithubCopilot pins that a GitHub Copilot key needs a value:
 // every way to authenticate, including Sign in with GitHub, ends with a token in it.
 func TestCanProviderKeyValueBeEmptyGithubCopilot(t *testing.T) {
