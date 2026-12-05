@@ -387588,6 +387588,106 @@
           "response": []
         }
       ]
+    },
+    {
+      "name": "448. Prometheus series follow virtual key deletion (virtual key metric lifecycle) (#10710)",
+      "description": "Send a Chat request under a temporary virtual key, wait for that key's metric series to appear, delete the key and assert that /metrics no longer contains the key ID.",
+      "item": [
+        {
+          "name": "448.1 OpenAI gpt-4o-mini virtual key metric lifecycle - #10710",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var base = pm.variables.get('baseUrl');",
+                  "var model = 'gpt-4o-mini';",
+                  "var keyPath = '/api/governance/virtual-keys';",
+                  "",
+                  "function call(method, path, body, header, done) {",
+                  "  var req = {url: base + path, method: method, header: header || {}};",
+                  "  if (body) {",
+                  "    req.header['Content-Type'] = 'application/json';",
+                  "    req.body = {mode: 'raw', raw: JSON.stringify(body)};",
+                  "  }",
+                  "  pm.sendRequest(req, function (err, res) {",
+                  "    pm.test(method + ' ' + path + ' succeeds', function () {",
+                  "      pm.expect(err ? String(err) : null).to.equal(null);",
+                  "      pm.expect(res.code, res.code === 200 ? '' : res.text()).to.equal(200);",
+                  "    });",
+                  "    done(!err && res.code === 200 ? res : null);",
+                  "  });",
+                  "}",
+                  "",
+                  "pm.test('gateway is healthy', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "",
+                  "call('POST', keyPath, {",
+                  "  name: 'harness-metric-lifecycle-' + pm.variables.replaceIn('{{$guid}}'),",
+                  "  provider_configs: [{provider: 'openai', weight: 1, allowed_models: [model], key_ids: ['*']}]",
+                  "}, null, function (res) {",
+                  "  if (!res) { return; }",
+                  "  var key = res.json().virtual_key || {};",
+                  "  var value = typeof key.value === 'string' ? key.value : (key.value || {}).value;",
+                  "  pm.test('temporary key has an ID and a credential', function () {",
+                  "    pm.expect(key.id).to.be.a('string').and.not.empty;",
+                  "    pm.expect(Boolean(value)).to.equal(true);",
+                  "  });",
+                  "  if (!key.id) { return; }",
+                  "",
+                  "  var keyLabel = 'virtual_key_id=\"' + key.id + '\"';",
+                  "  function hasKey(text) {",
+                  "    return text.split('\\n').some(function (line) {",
+                  "      return line.indexOf('bifrost_') === 0 && line.indexOf(keyLabel) !== -1;",
+                  "    });",
+                  "  }",
+                  "  function removeAndCheck() {",
+                  "    call('DELETE', keyPath + '/' + key.id, null, null, function (deleted) {",
+                  "      if (!deleted) { return; }",
+                  "      call('GET', '/metrics', null, null, function (metrics) {",
+                  "        if (!metrics) { return; }",
+                  "        pm.test('deleted key has no Prometheus series', function () {",
+                  "          pm.expect(hasKey(metrics.text()), 'scrape still contains ' + keyLabel).to.equal(false);",
+                  "        });",
+                  "      });",
+                  "    });",
+                  "  }",
+                  "  function poll(attempt) {",
+                  "    call('GET', '/metrics', null, null, function (metrics) {",
+                  "      if (!metrics) { removeAndCheck(); return; }",
+                  "      var observed = hasKey(metrics.text());",
+                  "      if (!observed && attempt < 10) { setTimeout(function () { poll(attempt + 1); }, 100); return; }",
+                  "      pm.test('completed request produced a series for this key', function () {",
+                  "        pm.expect(observed).to.equal(true);",
+                  "      });",
+                  "      removeAndCheck();",
+                  "    });",
+                  "  }",
+                  "  if (!value) { removeAndCheck(); return; }",
+                  "  call('POST', '/v1/chat/completions', {",
+                  "    model: 'openai/' + model,",
+                  "    messages: [{role: 'user', content: 'Say ok.'}],",
+                  "    max_tokens: 5",
+                  "  }, {'x-bf-vk': value}, function (completion) {",
+                  "    if (!completion) { removeAndCheck(); return; }",
+                  "    poll(1);",
+                  "  });",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/health"
+          },
+          "response": []
+        }
+      ]
     }
   ]
 }

@@ -16,6 +16,8 @@ import (
 	bifrost "github.com/maximhq/bifrost/core"
 	schemas "github.com/maximhq/bifrost/core/schemas"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore"
+	"github.com/maximhq/bifrost/framework/livestore/registry"
 	"github.com/maximhq/bifrost/framework/modelcatalog"
 	"github.com/maximhq/bifrost/framework/modelcatalog/datasheet"
 	"github.com/prometheus/client_golang/prometheus"
@@ -31,6 +33,166 @@ func newTestPlugin(t *testing.T) *PrometheusPlugin {
 		t.Fatalf("Init: %v", err)
 	}
 	return p
+}
+
+func TestVirtualKeyMetricLifecycle(t *testing.T) {
+	ctx := context.Background()
+	store, err := livestore.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(store.Close)
+	if err := store.LoadRecords(ctx, []livestore.Record{
+		livestore.Rec(store.Collections.VirtualKeys, &registry.VirtualKey{ID: "vk-1", Name: "old-name"}),
+		livestore.Rec(store.Collections.VirtualKeys, &registry.VirtualKey{ID: "vk-2", Name: "other-name"}),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	p, err := Init(&Config{VirtualKeys: store.Collections.VirtualKeys}, nil, bifrost.NewDefaultLogger(schemas.LogLevelError))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = p.Cleanup() })
+	mainLabels := func(id, name string) []string {
+		return getPrometheusLabelValues(p.defaultBifrostLabels, map[string]string{"virtual_key_id": id, "virtual_key_name": name})
+	}
+	p.UpstreamRequestsTotal.WithLabelValues(mainLabels("vk-1", "old-name")...).Inc()
+	p.UpstreamRequestsTotal.WithLabelValues(mainLabels("vk-2", "other-name")...).Inc()
+	// A renamed and older series is still removed by the immutable ID.
+	p.InputTokensTotal.WithLabelValues(mainLabels("vk-1", "previous-name")...).Inc()
+	requestCtx := newHookContext(schemas.ChatCompletionRequest)
+	requestCtx.SetValue(schemas.BifrostContextKeyGovernanceVirtualKeyID, "vk-1")
+	requestCtx.SetValue(schemas.BifrostContextKeyGovernanceVirtualKeyName, "old-name")
+	if err := store.Refresh(ctx, []livestore.Ref{{Kind: livestore.KindVirtualKey, ID: "vk-1", Remove: true}}); err != nil {
+		t.Fatal(err)
+	}
+	if got := testutil.CollectAndCount(p.UpstreamRequestsTotal); got != 1 {
+		t.Fatalf("upstream series after delete = %d, want surviving sibling only", got)
+	}
+	if got := testutil.CollectAndCount(p.InputTokensTotal); got != 0 {
+		t.Fatalf("token series after delete = %d, want 0", got)
+	}
+
+	response := &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{}}
+	response.PopulateExtraFields(schemas.ChatCompletionRequest, schemas.OpenAI, "mock", "mock")
+	if _, _, err := p.PostLLMHook(requestCtx, response, nil); err != nil {
+		t.Fatal(err)
+	}
+	waitForCounter(t, p.registry, "bifrost_upstream_requests_total", 2)
+	families, err := p.registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, family := range families {
+		for _, metric := range family.GetMetric() {
+			for _, label := range metric.GetLabel() {
+				if (label.GetName() == "virtual_key_id" && label.GetValue() == "vk-1") ||
+					(label.GetName() == "virtual_key_name" && label.GetValue() == "old-name") {
+					t.Fatalf("late observation restored a deleted key label in %s", family.GetName())
+				}
+			}
+		}
+	}
+	if got := testutil.CollectAndCount(p.UpstreamRequestsTotal); got != 2 {
+		t.Fatalf("late no-key emission series count = %d, want sibling plus no-key", got)
+	}
+
+	if err := p.Cleanup(); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Refresh(ctx, []livestore.Ref{{Kind: livestore.KindVirtualKey, ID: "vk-2", Remove: true}}); err != nil {
+		t.Fatal(err)
+	}
+	if got := testutil.CollectAndCount(p.UpstreamRequestsTotal); got != 2 {
+		t.Fatalf("cleanup left the old collector subscribed: series count = %d, want 2", got)
+	}
+}
+
+func TestVirtualKeyMetricRemovalDuringObservation(t *testing.T) {
+	ctx := context.Background()
+	store, err := livestore.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(store.Close)
+	if err := store.LoadRecords(ctx, []livestore.Record{
+		livestore.Rec(store.Collections.VirtualKeys, &registry.VirtualKey{ID: "vk-race", Name: "race-name"}),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	p, err := Init(&Config{VirtualKeys: store.Collections.VirtualKeys}, nil, bifrost.NewDefaultLogger(schemas.LogLevelError))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = p.Cleanup() })
+	labels := getPrometheusLabelValues(p.defaultBifrostLabels, map[string]string{"virtual_key_id": "vk-race", "virtual_key_name": "race-name"})
+
+	// The pre-check sees the key, then the removal and its subscriber delete finish before the
+	// observation is recorded, so the write recreates a series for the deleted key.
+	labels, pending := p.virtualKeyMetricLabels(labels, bifrostVirtualKeyLabels)
+	if pending.id != "vk-race" {
+		t.Fatalf("pending = %q, want the live key id", pending.id)
+	}
+	if err := store.Refresh(ctx, []livestore.Ref{{Kind: livestore.KindVirtualKey, ID: "vk-race", Remove: true}}); err != nil {
+		t.Fatal(err)
+	}
+	p.UpstreamRequestsTotal.WithLabelValues(labels...).Inc()
+	if got := testutil.CollectAndCount(p.UpstreamRequestsTotal); got != 1 {
+		t.Fatalf("series before the post-check = %d, want the recreated one", got)
+	}
+	p.settleVirtualKeyMetrics(pending)
+
+	families, err := p.registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, family := range families {
+		for _, metric := range family.GetMetric() {
+			for _, label := range metric.GetLabel() {
+				if label.GetName() == "virtual_key_id" && label.GetValue() == "vk-race" {
+					t.Fatalf("series for a deleted key survived in %s", family.GetName())
+				}
+			}
+		}
+	}
+}
+
+func BenchmarkVirtualKeyMetricGuard(b *testing.B) {
+	store, err := livestore.New()
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(store.Close)
+	if err := store.LoadRecords(context.Background(), []livestore.Record{
+		livestore.Rec(store.Collections.VirtualKeys, &registry.VirtualKey{ID: "key"}),
+	}); err != nil {
+		b.Fatal(err)
+	}
+	p, err := Init(&Config{VirtualKeys: store.Collections.VirtualKeys}, nil, bifrost.NewDefaultLogger(schemas.LogLevelError))
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { _ = p.Cleanup() })
+	for caseName, id := range map[string]string{"unkeyed": "", "active": "key"} {
+		b.Run(caseName, func(b *testing.B) {
+			labels := getPrometheusLabelValues(p.defaultBifrostLabels, map[string]string{"virtual_key_id": id})
+			b.ReportAllocs()
+			for b.Loop() {
+				_, pending := p.virtualKeyMetricLabels(labels, bifrostVirtualKeyLabels)
+				p.settleVirtualKeyMetrics(pending)
+			}
+		})
+	}
+	b.Run("active-parallel", func(b *testing.B) {
+		labels := getPrometheusLabelValues(p.defaultBifrostLabels, map[string]string{"virtual_key_id": "key"})
+		b.ReportAllocs()
+		b.RunParallel(func(pb *testing.PB) {
+			for pb.Next() {
+				_, pending := p.virtualKeyMetricLabels(labels, bifrostVirtualKeyLabels)
+				p.settleVirtualKeyMetrics(pending)
+			}
+		})
+	})
 }
 
 // newHookContext returns a BifrostContext primed the way the plugin pipeline primes it before

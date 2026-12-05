@@ -17,6 +17,8 @@ import (
 	"github.com/bytedance/sonic"
 	bifrost "github.com/maximhq/bifrost/core"
 	schemas "github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/livestore"
+	liveregistry "github.com/maximhq/bifrost/framework/livestore/registry"
 	"github.com/maximhq/bifrost/framework/modelcatalog"
 	"github.com/maximhq/bifrost/framework/overhead"
 	"github.com/prometheus/client_golang/prometheus"
@@ -179,7 +181,10 @@ type PrometheusPlugin struct {
 	registry       *prometheus.Registry // Bifrost metrics only — used for push gateway
 	systemRegistry *prometheus.Registry // Go/process collectors — /metrics scraping only
 
-	logger schemas.Logger
+	logger                schemas.Logger
+	virtualKeys           *livestore.Collection[liveregistry.VirtualKey]
+	virtualKeyDeletions   atomic.Uint64 // bumped by the subscriber before it deletes a key's series
+	virtualKeyUnsubscribe func()
 
 	// Built-in collectors registered by this plugin
 	GoCollector      prometheus.Collector
@@ -249,7 +254,7 @@ type PrometheusPlugin struct {
 	overheadSweepTicker   *time.Ticker
 	overheadSweepStop     chan struct{}
 	overheadSweepWG       sync.WaitGroup
-	overheadSweepOnce     sync.Once // Cleanup runs once; the plugin is registered under multiple types
+	cleanupOnce           sync.Once // The plugin is registered under multiple types.
 }
 
 type pendingOverheadEntry struct {
@@ -261,6 +266,8 @@ type Config struct {
 	CustomLabels []string `json:"custom_labels"`
 	Registry     *prometheus.Registry
 	PushGateway  *PushGatewayConfig `json:"push_gateway"`
+	// VirtualKeys is runtime-only and makes collected metrics follow key deletion.
+	VirtualKeys *livestore.Collection[liveregistry.VirtualKey] `json:"-"`
 	// MetricsEnabled controls whether the /metrics scrape endpoint is served.
 	MetricsEnabled *bool `json:"metrics_enabled,omitempty"`
 	// Exports bifrost_overhead_component_microseconds. Off by default. Needs tracing on
@@ -372,6 +379,24 @@ var defaultMCPLabelNames = []string{
 	"project_id",
 	"project_name",
 }
+
+type virtualKeyLabelIndexes struct {
+	id, name int
+}
+
+func findVirtualKeyLabelIndexes(names []string) virtualKeyLabelIndexes {
+	return virtualKeyLabelIndexes{
+		id:   slices.Index(names, "virtual_key_id"),
+		name: slices.Index(names, "virtual_key_name"),
+	}
+}
+
+var (
+	bifrostVirtualKeyLabels = findVirtualKeyLabelIndexes(defaultBifrostLabelNames)
+	mcpVirtualKeyLabels     = findVirtualKeyLabelIndexes(defaultMCPLabelNames)
+	a2aVirtualKeyLabels     = findVirtualKeyLabelIndexes(a2aMetricLabelNames)
+	relayVirtualKeyLabels   = findVirtualKeyLabelIndexes(relayMetricLabelNames)
+)
 
 // mcpOperationDurationBuckets: the OTel MCP semconv boundaries, matching plugins/otel
 // so both exporters report the same quantiles for the same operation.
@@ -780,6 +805,7 @@ func Init(config *Config, pricingManager *modelcatalog.ModelCatalog, logger sche
 
 	plugin := &PrometheusPlugin{
 		logger:                         logger,
+		virtualKeys:                    config.VirtualKeys,
 		pricingManager:                 pricingManager,
 		registry:                       registry,
 		systemRegistry:                 systemRegistry,
@@ -856,6 +882,10 @@ func Init(config *Config, pricingManager *modelcatalog.ModelCatalog, logger sche
 		}
 	}
 
+	if plugin.virtualKeys != nil {
+		plugin.virtualKeyUnsubscribe = plugin.virtualKeys.Subscribe(plugin.clearDeletedVirtualKeyMetrics)
+	}
+
 	return plugin, nil
 }
 
@@ -884,6 +914,82 @@ func (p *PrometheusPlugin) GetRegistry() *prometheus.Registry {
 // including both Bifrost metrics and Go/process runtime collectors.
 func (p *PrometheusPlugin) GetMetricsGatherer() prometheus.Gatherer {
 	return prometheus.Gatherers{p.registry, p.systemRegistry}
+}
+
+// virtualKeyMetricCheck is what virtualKeyMetricLabels hands to settleVirtualKeyMetrics: the key
+// the observation was labelled with (empty when there is nothing to check) and the deletion count
+// read before the key was looked up.
+type virtualKeyMetricCheck struct {
+	id          string
+	deletionGen uint64
+}
+
+// virtualKeyMetricLabels is the pre-check for an observation labelled with a virtual key. When the
+// key is gone from the live store the labels are cloned with the key id and name blanked, so the
+// observation lands in the no-key series. When the key is present the returned check carries its
+// id, and the caller passes it to settleVirtualKeyMetrics after its last observation.
+//
+// Neither step takes a lock. The collection applies a removal before it notifies subscribers, and
+// the subscriber bumps virtualKeyDeletions before it deletes any series. The deletion count is read
+// before the key is looked up, so the two checks bracket the writes:
+//   - if no deletion was counted by the time settleVirtualKeyMetrics runs, the writes happened
+//     before any later subscriber call, whose delete clears them if their key is the one removed;
+//   - if one was counted, the key is looked up again and, when it is gone, the series the writes
+//     created are deleted.
+//
+// An observation inside the delete window is dropped, not moved to the no-key series. In steady
+// state, with no deletions, an observation costs one lookup and two atomic loads.
+func (p *PrometheusPlugin) virtualKeyMetricLabels(labels []string, indexes virtualKeyLabelIndexes) ([]string, virtualKeyMetricCheck) {
+	if p.virtualKeys == nil || indexes.id < 0 || indexes.id >= len(labels) || labels[indexes.id] == "" {
+		return labels, virtualKeyMetricCheck{}
+	}
+	id := labels[indexes.id]
+	deletionGen := p.virtualKeyDeletions.Load()
+	if _, exists := p.virtualKeys.Get(id); exists {
+		return labels, virtualKeyMetricCheck{id: id, deletionGen: deletionGen}
+	}
+	labels = slices.Clone(labels)
+	labels[indexes.id] = ""
+	if indexes.name >= 0 && indexes.name < len(labels) {
+		labels[indexes.name] = ""
+	}
+	return labels, virtualKeyMetricCheck{}
+}
+
+// settleVirtualKeyMetrics is the post-check for virtualKeyMetricLabels. It looks the key up again
+// only when a deletion was counted since the pre-check.
+func (p *PrometheusPlugin) settleVirtualKeyMetrics(check virtualKeyMetricCheck) {
+	if check.id == "" || p.virtualKeyDeletions.Load() == check.deletionGen {
+		return
+	}
+	if _, exists := p.virtualKeys.Get(check.id); !exists {
+		p.deleteVirtualKeyMetrics(check.id)
+	}
+}
+
+func (p *PrometheusPlugin) clearDeletedVirtualKeyMetrics(_ context.Context, changes []livestore.Change[liveregistry.VirtualKey]) {
+	for _, change := range changes {
+		if change.New == nil {
+			p.virtualKeyDeletions.Add(1)
+			p.deleteVirtualKeyMetrics(change.ID)
+		}
+	}
+}
+
+func (p *PrometheusPlugin) deleteVirtualKeyMetrics(id string) {
+	match := prometheus.Labels{"virtual_key_id": id}
+	for _, vec := range []interface{ DeletePartialMatch(prometheus.Labels) int }{
+		p.UpstreamRequestsTotal, p.UpstreamLatencySeconds, p.QueueWaitSeconds,
+		p.OverheadLatencyMicros, p.OverheadComponentMicros, p.SuccessRequestsTotal,
+		p.ErrorRequestsTotal, p.InputTokensTotal, p.OutputTokensTotal, p.CacheHitsTotal,
+		p.CacheReadInputTokensTotal, p.CacheWriteInputTokensTotal, p.CacheWriteInputTokens5mTotal,
+		p.CacheWriteInputTokens1hTotal, p.CostTotal, p.StreamInterTokenLatencySeconds,
+		p.StreamFirstTokenLatencySeconds, p.RequestRetries, p.MCPToolDuration,
+		p.A2AOperationDuration, p.RelayOperationDuration, p.RelayUpstreamDuration,
+		p.RelayOverheadLatency, p.RelayCostTotal,
+	} {
+		vec.DeletePartialMatch(match)
+	}
 }
 
 // GetName returns the name of the plugin.
@@ -981,6 +1087,8 @@ func (p *PrometheusPlugin) HTTPTransportPostHook(ctx *schemas.BifrostContext, re
 
 // observeOverhead records one overhead sample, clamped at zero like schemas.CalculateOverhead.
 func (p *PrometheusPlugin) observeOverhead(labels []string, overhead time.Duration) {
+	labels, pending := p.virtualKeyMetricLabels(labels, bifrostVirtualKeyLabels)
+	defer p.settleVirtualKeyMetrics(pending)
 	if overhead < 0 {
 		overhead = 0
 	}
@@ -1010,11 +1118,12 @@ func (p *PrometheusPlugin) Inject(_ context.Context, trace *schemas.Trace) error
 	if !ok || len(entry.labels) == 0 {
 		return nil
 	}
-	baseLabels := entry.labels
 	components := overhead.ComputeForMetrics(trace)
 	if len(components) == 0 {
 		return nil
 	}
+	baseLabels, pending := p.virtualKeyMetricLabels(entry.labels, bifrostVirtualKeyLabels)
+	defer p.settleVirtualKeyMetrics(pending)
 	for component, micros := range components {
 		labels := make([]string, 0, len(baseLabels)+1)
 		labels = append(labels, baseLabels...)
@@ -1233,6 +1342,8 @@ func (p *PrometheusPlugin) PostMCPHook(ctx *schemas.BifrostContext, resp *schema
 	p.applyCustomLabels(ctx, labelValues)
 
 	promLabelValues := getPrometheusLabelValues(append(p.defaultMCPLabels, p.customLabels...), labelValues)
+	promLabelValues, pending := p.virtualKeyMetricLabels(promLabelValues, mcpVirtualKeyLabels)
+	defer p.settleVirtualKeyMetrics(pending)
 	p.MCPToolDuration.WithLabelValues(promLabelValues...).Observe(durationSeconds)
 
 	return resp, bifrostErr, nil
@@ -1464,11 +1575,13 @@ func (p *PrometheusPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *sche
 				// Record metrics for the first token
 				if result != nil {
 					extraFields := result.GetExtraFields()
+					promLabelValues, pending := p.virtualKeyMetricLabels(promLabelValues, bifrostVirtualKeyLabels)
 					if extraFields.ChunkIndex == 0 {
 						p.StreamFirstTokenLatencySeconds.WithLabelValues(promLabelValues...).Observe(float64(extraFields.Latency) / 1000.0)
 					} else {
 						p.StreamInterTokenLatencySeconds.WithLabelValues(promLabelValues...).Observe(float64(extraFields.Latency) / 1000.0)
 					}
+					p.settleVirtualKeyMetrics(pending)
 				}
 				return // Exit goroutine for intermediate chunks
 			}
@@ -1493,6 +1606,8 @@ func (p *PrometheusPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *sche
 				cost = p.pricingManager.CalculateCostForUsage(billedUsage, provider, pricingModel, requestType, pricingScopes)
 			}
 		}
+		promLabelValues, pending := p.virtualKeyMetricLabels(promLabelValues, bifrostVirtualKeyLabels)
+		defer p.settleVirtualKeyMetrics(pending)
 
 		// Emit one rotation counter increment per attempt that actually caused a key swap on the
 		// next try (a per-key failure with a key left to move to). Mark the key unhealthy on any
@@ -1877,12 +1992,15 @@ func (p *PrometheusPlugin) doPush() {
 
 func (p *PrometheusPlugin) Cleanup() error {
 	p.DisablePushGateway()
-	if p.overheadSweepTicker != nil {
-		p.overheadSweepOnce.Do(func() {
+	p.cleanupOnce.Do(func() {
+		if p.virtualKeyUnsubscribe != nil {
+			p.virtualKeyUnsubscribe()
+		}
+		if p.overheadSweepTicker != nil {
 			p.overheadSweepTicker.Stop()
 			close(p.overheadSweepStop)
 			p.overheadSweepWG.Wait()
-		})
-	}
+		}
+	})
 	return nil
 }

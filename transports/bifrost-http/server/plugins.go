@@ -100,6 +100,9 @@ func loadBuiltinPlugin(ctx context.Context, name string, pluginConfig any, bifro
 	switch name {
 	case telemetry.PluginName:
 		telConfig := &telemetry.Config{}
+		if bifrostConfig.LiveStore != nil {
+			telConfig.VirtualKeys = bifrostConfig.LiveStore.Collections.VirtualKeys
+		}
 		var pluginCustomLabels []string
 		// Merge persisted config if provided.
 		if pluginConfig != nil {
