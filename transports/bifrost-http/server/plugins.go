@@ -7,6 +7,7 @@ import (
 	"slices"
 
 	"github.com/maximhq/bifrost/core/schemas"
+	dynamicPlugins "github.com/maximhq/bifrost/framework/plugins"
 	"github.com/maximhq/bifrost/plugins/compat"
 	"github.com/maximhq/bifrost/plugins/governance"
 	"github.com/maximhq/bifrost/plugins/logging"
@@ -47,12 +48,19 @@ func InferPluginTypes(plugin schemas.BasePlugin) []schemas.PluginType {
 // InstantiatePlugin creates a plugin instance but does NOT register it
 // Registration is done separately via Config.RegisterPlugin()
 func InstantiatePlugin(ctx context.Context, name string, path *string, pluginConfig any, bifrostConfig *lib.Config) (schemas.BasePlugin, error) {
-	// Custom plugin (has path)
+	var source *schemas.PluginSource
 	if path != nil {
-		return loadCustomPlugin(ctx, path, pluginConfig, bifrostConfig)
+		source = &schemas.PluginSource{Path: path}
 	}
+	return InstantiatePluginFromSource(ctx, name, source, pluginConfig, bifrostConfig)
+}
 
-	// Built-in plugin (by name)
+// InstantiatePluginFromSource is InstantiatePlugin for any custom plugin source: a Go .so or a
+// Starlark script. A nil source is a built-in plugin, found by name.
+func InstantiatePluginFromSource(ctx context.Context, name string, source *schemas.PluginSource, pluginConfig any, bifrostConfig *lib.Config) (schemas.BasePlugin, error) {
+	if source != nil {
+		return loadCustomPlugin(ctx, name, source, pluginConfig, bifrostConfig)
+	}
 	return loadBuiltinPlugin(ctx, name, pluginConfig, bifrostConfig)
 }
 
@@ -212,11 +220,36 @@ func loadBuiltinPlugin(ctx context.Context, name string, pluginConfig any, bifro
 	}
 }
 
-// loadCustomPlugin loads a plugin from a shared object file
-func loadCustomPlugin(ctx context.Context, path *string, pluginConfig any, bifrostConfig *lib.Config) (schemas.BasePlugin, error) {
-	logger.Info("loading custom plugin from path %s", *path)
+// loadCustomPlugin loads a custom plugin: a Go plugin from a shared object, or a Starlark script.
+func loadCustomPlugin(ctx context.Context, name string, source *schemas.PluginSource, pluginConfig any, bifrostConfig *lib.Config) (schemas.BasePlugin, error) {
+	if err := source.Validate(); err != nil {
+		return nil, fmt.Errorf("%w: %w", lib.ErrInvalidPluginConfig, err)
+	}
+	if source.Kind() == schemas.CustomPluginTypeStarlark {
+		if bifrostConfig.StarlarkLoader == nil {
+			return nil, fmt.Errorf("starlark plugins are not available")
+		}
+		if source.Path != nil {
+			logger.Info("loading starlark plugin %s from %s", name, *source.Path)
+		} else {
+			logger.Info("loading starlark plugin %s from its inline source", name)
+		}
+		plugin, err := bifrostConfig.StarlarkLoader.Load(dynamicPlugins.StarlarkPluginConfig{
+			Name:   name,
+			Source: source.Source,
+			Path:   source.Path,
+			SHA256: source.SHA256,
+			Config: pluginConfig,
+			Limits: source.StarlarkLimits,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("failed to load starlark plugin: %w", err)
+		}
+		return plugin, nil
+	}
+	logger.Info("loading custom plugin from path %s", *source.Path)
 
-	plugin, err := bifrostConfig.PluginLoader.LoadPlugin(*path, pluginConfig)
+	plugin, err := bifrostConfig.PluginLoader.LoadPlugin(*source.Path, pluginConfig)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load custom plugin: %w", err)
 	}
@@ -392,9 +425,12 @@ func (s *BifrostHTTPServer) loadCustomPlugins(ctx context.Context) error {
 			continue
 		}
 		// Handle disabled plugins
+		source := cfg.CustomSource()
 		if !cfg.Enabled {
-			// For custom plugins with a path, verify to get the real plugin name
-			if cfg.Path != nil {
+			// For Go plugins with a path, verify to get the real plugin name. A Starlark
+			// plugin's name is its configured one, and a disabled script is neither fetched
+			// nor run.
+			if source != nil && source.Kind() == schemas.CustomPluginTypeGo && cfg.Path != nil {
 				pluginName, err := s.Config.PluginLoader.VerifyBasePlugin(*cfg.Path)
 				if err != nil {
 					logger.Error("failed to verify disabled plugin %s: %v", cfg.Name, err)
@@ -413,7 +449,7 @@ func (s *BifrostHTTPServer) loadCustomPlugins(ctx context.Context) error {
 		}
 
 		// Plugin is enabled - instantiate it
-		plugin, err := InstantiatePlugin(ctx, cfg.Name, cfg.Path, cfg.Config, s.Config)
+		plugin, err := InstantiatePluginFromSource(ctx, cfg.Name, source, cfg.Config, s.Config)
 		if err != nil {
 			// Skip enterprise plugins silently
 			if slices.Contains(enterprisePlugins, cfg.Name) {

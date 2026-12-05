@@ -122019,6 +122019,56 @@
           "path": {
             "type": "string"
           },
+          "type": {
+            "type": "string",
+            "enum": [
+              "go",
+              "starlark"
+            ],
+            "description": "Kind of custom plugin. go (the default for a path) loads a .so; starlark runs a Starlark script from source or path."
+          },
+          "source": {
+            "type": "string",
+            "maxLength": 262144,
+            "description": "A Starlark plugin's script, inline. Exclusive with path. At most 262144 UTF-8 bytes, which the server enforces; maxLength counts characters."
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-fA-F]{64}$",
+            "description": "Hex SHA-256 digest a Starlark script loaded from path must match."
+          },
+          "starlark_limits": {
+            "type": "object",
+            "description": "Limits on one hook call of a Starlark plugin. An unset or zero limit takes code mode's default.",
+            "additionalProperties": false,
+            "properties": {
+              "max_steps": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "max_memory_bytes": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "max_value_bytes": {
+                "type": "integer",
+                "oneOf": [
+                  {
+                    "const": 0
+                  },
+                  {
+                    "minimum": 1024
+                  }
+                ],
+                "description": "0 takes the default; otherwise at least 1024."
+              },
+              "max_nesting_depth": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 1000
+              }
+            }
+          },
           "placement": {
             "type": "string",
             "enum": [
@@ -122149,7 +122199,58 @@
             "additionalProperties": true
           },
           "path": {
-            "type": "string"
+            "type": "string",
+            "description": "For a go plugin, a .so file or http(s) URL; for a starlark plugin, an absolute .star file or an http(s) URL on the plugin URL allowlist."
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "go",
+              "starlark"
+            ],
+            "description": "Kind of custom plugin. go (the default for a path) loads a .so; starlark runs a Starlark script from source or path."
+          },
+          "source": {
+            "type": "string",
+            "maxLength": 262144,
+            "description": "A Starlark plugin's script, inline. Exclusive with path. At most 262144 UTF-8 bytes, which the server enforces; maxLength counts characters."
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-fA-F]{64}$",
+            "description": "Hex SHA-256 digest a Starlark script loaded from path must match."
+          },
+          "starlark_limits": {
+            "type": "object",
+            "description": "Limits on one hook call of a Starlark plugin. An unset or zero limit takes code mode's default.",
+            "additionalProperties": false,
+            "properties": {
+              "max_steps": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "max_memory_bytes": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "max_value_bytes": {
+                "type": "integer",
+                "oneOf": [
+                  {
+                    "const": 0
+                  },
+                  {
+                    "minimum": 1024
+                  }
+                ],
+                "description": "0 takes the default; otherwise at least 1024."
+              },
+              "max_nesting_depth": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 1000
+              }
+            }
           },
           "placement": {
             "type": "string",
@@ -122178,7 +122279,58 @@
             "additionalProperties": true
           },
           "path": {
-            "type": "string"
+            "type": "string",
+            "description": "For a go plugin, a .so file or http(s) URL; for a starlark plugin, an absolute .star file or an http(s) URL on the plugin URL allowlist."
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "go",
+              "starlark"
+            ],
+            "description": "Kind of custom plugin. go (the default for a path) loads a .so; starlark runs a Starlark script from source or path."
+          },
+          "source": {
+            "type": "string",
+            "maxLength": 262144,
+            "description": "A Starlark plugin's script, inline. Exclusive with path. At most 262144 UTF-8 bytes, which the server enforces; maxLength counts characters."
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-fA-F]{64}$",
+            "description": "Hex SHA-256 digest a Starlark script loaded from path must match."
+          },
+          "starlark_limits": {
+            "type": "object",
+            "description": "Limits on one hook call of a Starlark plugin. An unset or zero limit takes code mode's default.",
+            "additionalProperties": false,
+            "properties": {
+              "max_steps": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "max_memory_bytes": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "max_value_bytes": {
+                "type": "integer",
+                "oneOf": [
+                  {
+                    "const": 0
+                  },
+                  {
+                    "minimum": 1024
+                  }
+                ],
+                "description": "0 takes the default; otherwise at least 1024."
+              },
+              "max_nesting_depth": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 1000
+              }
+            }
           },
           "placement": {
             "type": "string",

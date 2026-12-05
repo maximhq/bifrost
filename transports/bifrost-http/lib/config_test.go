@@ -29165,3 +29165,41 @@ func TestRebuildInterfaceCachesLeavesOutDeclinedKinds(t *testing.T) {
 	require.Empty(t, llmNames(), "the replaced instance's LLM hooks must leave the cache")
 	require.Equal(t, []string{"scripted"}, httpNames())
 }
+
+// TestStarlarkPluginFromConfigJSONRoundTrips pins that a Starlark plugin declared in config.json
+// reaches both the stored row and, after a restart, the in-memory plugin config with its type,
+// script, pin and limits, and that its hash matches the stored one so the restart reads no edit.
+func TestStarlarkPluginFromConfigJSONRoundTrips(t *testing.T) {
+	initTestLogger()
+	store := NewMockConfigStore()
+	config := &Config{ConfigStore: store}
+	starlarkType := schemas.CustomPluginTypeStarlark
+	script := "def pre_llm_hook(ctx, req):\n    req.model = 'x'\n"
+	limits := &schemas.StarlarkPluginLimits{MaxSteps: 2000}
+	configData := &ConfigData{
+		SourceOfTruth: SourceOfTruthConfigJSON,
+		Plugins: []*schemas.PluginConfig{{
+			Name: "scripted", Enabled: true, Type: &starlarkType, Source: &script, StarlarkLimits: limits,
+		}},
+	}
+	loadPlugins(context.Background(), config, configData)
+
+	require.Len(t, store.plugins, 1)
+	row := store.plugins[0]
+	require.NotNil(t, row.Source)
+	require.Equal(t, script, *row.Source)
+	require.Equal(t, schemas.CustomPluginTypeStarlark, *row.Type)
+	require.Equal(t, 2000, row.StarlarkLimits.MaxSteps)
+	wantHash, err := generatePluginConfigHash(configData.Plugins[0])
+	require.NoError(t, err)
+	require.Equal(t, wantHash, row.ConfigHash)
+
+	restarted := &Config{ConfigStore: store}
+	loadPlugins(context.Background(), restarted, &ConfigData{})
+	require.Len(t, restarted.PluginConfigs, 1)
+	got := restarted.PluginConfigs[0]
+	require.NotNil(t, got.CustomSource())
+	require.Equal(t, schemas.CustomPluginTypeStarlark, got.CustomSource().Kind())
+	require.Equal(t, script, *got.Source)
+	require.Equal(t, 2000, got.StarlarkLimits.MaxSteps)
+}

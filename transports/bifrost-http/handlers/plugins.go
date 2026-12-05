@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/fasthttp/router"
 	"github.com/maximhq/bifrost/core/schemas"
@@ -26,7 +27,9 @@ import (
 type PluginManager interface {
 	GetPluginStatus(ctx context.Context) map[string]schemas.PluginStatus
 	GetLoadedPluginNames() []string
-	ReloadPlugin(ctx context.Context, name string, path *string, pluginConfig any, placement *schemas.PluginPlacement, order *int) error
+	// ReloadPlugin loads the plugin from source (nil for a built-in plugin) and swaps it in for
+	// the running instance, if any.
+	ReloadPlugin(ctx context.Context, name string, source *schemas.PluginSource, pluginConfig any, placement *schemas.PluginPlacement, order *int) error
 	RemovePlugin(ctx context.Context, name string) error
 	// NormalizePluginConfig converts a raw config map to DB-storage format using
 	// the loaded plugin instance if it implements ConfigMarshallerPlugin.
@@ -43,9 +46,10 @@ type PluginManager interface {
 
 // PluginsHandler is the handler for the plugins API
 type PluginsHandler struct {
-	configStore configstore.ConfigStore
-	manager     PluginManager
-	pluginLocks sync.Map // plugin name -> *sync.Mutex, see lockPlugin
+	configStore   configstore.ConfigStore
+	manager       PluginManager
+	pluginLocks   sync.Map      // plugin name -> *sync.Mutex, see lockPlugin
+	readBackDelay time.Duration // wait between read-back retries; zero means 2*lib.DBLookupDelay
 }
 
 // lockPlugin serializes the saves of one plugin and returns the unlock. A save writes the row,
@@ -79,6 +83,7 @@ type CreatePluginRequest struct {
 	Path      *string                  `json:"path"`
 	Placement *schemas.PluginPlacement `json:"placement,omitempty"`
 	Order     *int                     `json:"order,omitempty"`
+	pluginSourceFields
 }
 
 // UpdatePluginRequest is the request body for updating a plugin
@@ -88,6 +93,100 @@ type UpdatePluginRequest struct {
 	Config    map[string]any           `json:"config"`
 	Placement *schemas.PluginPlacement `json:"placement,omitempty"`
 	Order     *int                     `json:"order,omitempty"`
+	pluginSourceFields
+}
+
+// pluginSourceFields are the request fields that, with path, say where a custom plugin's code
+// comes from.
+type pluginSourceFields struct {
+	Type           *schemas.CustomPluginType     `json:"type,omitempty"`
+	Source         *string                       `json:"source,omitempty"`
+	SHA256         *string                       `json:"sha256,omitempty"`
+	StarlarkLimits *schemas.StarlarkPluginLimits `json:"starlark_limits,omitempty"`
+}
+
+func (f *pluginSourceFields) empty() bool {
+	return f.Type == nil && f.Source == nil && f.SHA256 == nil && f.StarlarkLimits == nil
+}
+
+// pluginSource validates where a custom plugin's code comes from and returns it, or nil for a
+// built-in plugin. An inline Starlark script must compile. A built-in plugin never takes a
+// source: its fields are cleared, as path always was.
+func pluginSource(name string, isBuiltin bool, path **string, fields *pluginSourceFields) (*schemas.PluginSource, error) {
+	if *path != nil && **path == "" {
+		*path = nil
+	}
+	if fields.SHA256 != nil && *fields.SHA256 == "" {
+		fields.SHA256 = nil
+	}
+	if isBuiltin {
+		*path = nil
+		*fields = pluginSourceFields{}
+		return nil, nil
+	}
+	if *path == nil && fields.empty() {
+		return nil, nil
+	}
+	source := &schemas.PluginSource{Type: fields.Type, Path: *path, Source: fields.Source, SHA256: fields.SHA256, StarlarkLimits: fields.StarlarkLimits}
+	if err := source.Validate(); err != nil {
+		return nil, err
+	}
+	if source.Kind() == schemas.CustomPluginTypeStarlark && source.Source != nil {
+		if err := plugins.CompileStarlarkPluginSource(name, *source.Source); err != nil {
+			return nil, err
+		}
+	}
+	// Store the kind an inline script implies, so the row says what it is without the source.
+	if fields.Type == nil && source.Kind() == schemas.CustomPluginTypeStarlark {
+		starlarkType := schemas.CustomPluginTypeStarlark
+		fields.Type, source.Type = &starlarkType, &starlarkType
+	}
+	return source, nil
+}
+
+// fillStarlarkSourceFromRow completes an update of a stored Starlark plugin with what the request
+// leaves out, so an edit that only toggles it or changes its config keeps the plugin as it is:
+// the kind; the script or path when the request names neither; the limits; and the sha256 pin
+// while the path stays the same. A request that names another kind takes nothing from the row.
+func fillStarlarkSourceFromRow(path **string, fields *pluginSourceFields, row *configstoreTables.TablePlugin) {
+	if row == nil {
+		return
+	}
+	// A row's kind is read as PluginSource.Kind reads it: an inline script with no type is one.
+	rowSource := schemas.PluginSource{Type: row.Type, Path: row.Path, Source: row.Source}
+	if (row.Type == nil && row.Source == nil) || rowSource.Kind() != schemas.CustomPluginTypeStarlark {
+		return
+	}
+	if fields.Type == nil {
+		starlarkType := schemas.CustomPluginTypeStarlark
+		fields.Type = &starlarkType
+	}
+	if *fields.Type != schemas.CustomPluginTypeStarlark {
+		return
+	}
+	if (*path == nil || **path == "") && fields.Source == nil {
+		*path, fields.Source = row.Path, row.Source
+	}
+	if fields.SHA256 == nil && *path != nil && row.Path != nil && **path == *row.Path {
+		fields.SHA256 = row.SHA256
+	}
+	if fields.StarlarkLimits == nil {
+		fields.StarlarkLimits = row.StarlarkLimits
+	}
+}
+
+// refuseUnauthenticatedCustomCode answers 403 when a request that sets custom plugin code (a .so
+// path, a Starlark script or where one is loaded from) was admitted only because dashboard auth is
+// off. That code runs in-process on every request, so it needs a caller who authenticated.
+func refuseUnauthenticatedCustomCode(ctx *fasthttp.RequestCtx, source *schemas.PluginSource, message string) bool {
+	if source == nil {
+		return false
+	}
+	if bypassed, _ := ctx.UserValue(schemas.BifrostContextKeyAuthBypassed).(bool); bypassed {
+		SendError(ctx, fasthttp.StatusForbidden, message)
+		return true
+	}
+	return false
 }
 
 // normalizePluginConfig calls the loaded plugin's MarshalConfigForStorage if it
@@ -139,6 +238,11 @@ type PluginResponse struct {
 	Placement  *schemas.PluginPlacement `json:"placement,omitempty"`
 	Order      *int                     `json:"order,omitempty"`
 	Status     schemas.PluginStatus     `json:"status"`
+
+	Type           *schemas.CustomPluginType     `json:"type,omitempty"`
+	Source         *string                       `json:"source,omitempty"`
+	SHA256         *string                       `json:"sha256,omitempty"`
+	StarlarkLimits *schemas.StarlarkPluginLimits `json:"starlark_limits,omitempty"`
 }
 
 // buildPluginResponse constructs a PluginResponse, fetching plugin statuses once.
@@ -188,6 +292,11 @@ func (h *PluginsHandler) buildPluginResponseWithStatuses(plugin *configstoreTabl
 		Placement:  plugin.Placement,
 		Order:      plugin.Order,
 		Status:     pluginStatus,
+
+		Type:           plugin.Type,
+		Source:         plugin.Source,
+		SHA256:         plugin.SHA256,
+		StarlarkLimits: plugin.StarlarkLimits,
 	}
 }
 
@@ -301,10 +410,6 @@ func (h *PluginsHandler) createPlugin(ctx *fasthttp.RequestCtx) {
 	if request.Placement != nil && *request.Placement == "" {
 		request.Placement = nil
 	}
-	// Normalize empty path to nil (treat empty string as built-in plugin)
-	if request.Path != nil && *request.Path == "" {
-		request.Path = nil
-	}
 	defer h.lockPlugin(request.Name)()
 	// Check if plugin already exists
 	existingPlugin, err := h.configStore.GetPlugin(ctx, request.Name)
@@ -314,20 +419,18 @@ func (h *PluginsHandler) createPlugin(ctx *fasthttp.RequestCtx) {
 	}
 	// Determine if this is a built-in or custom plugin
 	isBuiltin := lib.IsBuiltinPlugin(request.Name)
-	// Built-in plugins should not have a path
-	if isBuiltin && request.Path != nil {
-		request.Path = nil
+	source, err := pluginSource(request.Name, isBuiltin, &request.Path, &request.pluginSourceFields)
+	if err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("Invalid plugin: %v", err))
+		return
 	}
-	// A custom plugin path is native code (.so) that gets dlopen()'d, running its init()
-	// in-process - that's intentional admin functionality, but only for a caller who
-	// actually authenticated, never for a request let through because dashboard auth is
+	// Custom plugin code (a .so that gets dlopen()'d, or a Starlark script) runs in-process -
+	// that's intentional admin functionality, but only for a caller who actually
+	// authenticated, never for a request let through because dashboard auth is
 	// unconfigured/disabled. Refuse before any DB write so an unauthenticated caller can't
-	// even persist an attacker-controlled path for a later authenticated action to load.
-	if !isBuiltin && request.Path != nil {
-		if bypassed, _ := ctx.UserValue(schemas.BifrostContextKeyAuthBypassed).(bool); bypassed {
-			SendError(ctx, fasthttp.StatusForbidden, "Creating a custom plugin with a path requires genuine admin authentication; dashboard auth is currently disabled or unconfigured. Enable dashboard authentication first.")
-			return
-		}
+	// even persist attacker-controlled code for a later authenticated action to load.
+	if refuseUnauthenticatedCustomCode(ctx, source, "Creating a custom plugin requires genuine admin authentication; dashboard auth is currently disabled or unconfigured. Enable dashboard authentication first.") {
+		return
 	}
 	// Normalize before DB write so SecretVar fields are stored as plain strings.
 	normalizedConfig, err := h.normalizePluginConfig(request.Name, request.Config)
@@ -340,13 +443,17 @@ func (h *PluginsHandler) createPlugin(ctx *fasthttp.RequestCtx) {
 	}
 	// Create DB entry first to avoid orphaned in-memory state if DB write fails
 	written := &configstoreTables.TablePlugin{
-		Name:      request.Name,
-		Enabled:   request.Enabled,
-		Config:    normalizedConfig,
-		Path:      request.Path,
-		IsCustom:  !isBuiltin,
-		Placement: request.Placement,
-		Order:     request.Order,
+		Name:           request.Name,
+		Enabled:        request.Enabled,
+		Config:         normalizedConfig,
+		Path:           request.Path,
+		IsCustom:       !isBuiltin,
+		Placement:      request.Placement,
+		Order:          request.Order,
+		Type:           request.Type,
+		Source:         request.Source,
+		SHA256:         request.SHA256,
+		StarlarkLimits: request.StarlarkLimits,
 	}
 	if err := h.configStore.CreatePlugin(ctx, written); err != nil {
 		logger.Error("failed to create plugin: %v", err)
@@ -354,28 +461,26 @@ func (h *PluginsHandler) createPlugin(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	// Reload the plugin into memory if it's enabled
-	if request.Enabled {
-		if err := h.manager.ReloadPlugin(ctx, request.Name, request.Path, normalizedConfig, request.Placement, request.Order); err != nil {
+	// The row is saved: record it before any step that can still fail.
+	rec := lib.RecordAuditChange(ctx, "plugin.created", "plugin", request.Name, request.Name, nil, h.auditPlugin(written))
+	plugin, err := h.readBackPlugin(ctx, request.Name)
+	if err != nil {
+		logger.Error("failed to read back plugin %s: %v", request.Name, err)
+		SendError(ctx, fasthttp.StatusInternalServerError, "Plugin was saved but could not be read back, so it was not loaded")
+		return
+	}
+	// Load the plugin if it's enabled, from the row as the store holds it.
+	if plugin.Enabled {
+		if err := h.loadPluginRow(ctx, plugin); err != nil {
 			logger.Error("failed to load plugin: %v", err)
 			if rbErr := h.configStore.DeletePlugin(ctx, request.Name); rbErr != nil {
 				logger.Error("failed to rollback plugin creation: %v", rbErr)
-				lib.RecordAuditChange(ctx, "plugin.created", "plugin", request.Name, request.Name, nil, h.auditPlugin(written))
+			} else {
+				rec.Discard()
 			}
 			SendError(ctx, pluginLoadFailureStatus(err), fmt.Sprintf("Plugin was not created, it failed to load: %v", err))
 			return
 		}
-	}
-
-	rec := lib.RecordAuditChange(ctx, "plugin.created", "plugin", request.Name, request.Name, nil, h.auditPlugin(written))
-	// The read-back is retried as a reload's re-read is, so one failed read does not fail the answer.
-	plugin, err := lib.ReadDBRowWithRetries(ctx, func(readCtx context.Context) (*configstoreTables.TablePlugin, error) {
-		return h.configStore.GetPlugin(readCtx, request.Name)
-	})
-	if err != nil {
-		logger.Error("failed to get plugin: %v", err)
-		SendError(ctx, 500, "Failed to retrieve plugin")
-		return
 	}
 
 	rec.SetAfter(h.auditPlugin(plugin))
@@ -447,24 +552,21 @@ func (h *PluginsHandler) updatePlugin(ctx *fasthttp.RequestCtx) {
 	if request.Placement != nil && *request.Placement == "" {
 		request.Placement = nil
 	}
-	// Normalize empty path to nil (treat empty string as built-in plugin)
-	if request.Path != nil && *request.Path == "" {
-		request.Path = nil
-	}
 	// Determine if this is a built-in plugin
 	isBuiltin := lib.IsBuiltinPlugin(name)
-	// Built-in plugins should not have a path
-	if isBuiltin && request.Path != nil {
-		request.Path = nil
+	// See the matching check in createPlugin: setting or changing custom plugin code requires
+	// genuine authentication even while the rest of the management API stays open.
+	changesCode := !isBuiltin && ((request.Path != nil && *request.Path != "") || !request.pluginSourceFields.empty())
+	if !isBuiltin {
+		fillStarlarkSourceFromRow(&request.Path, &request.pluginSourceFields, existingPlugin)
 	}
-	// See the matching check in createPlugin: a custom plugin path is native code that
-	// gets dlopen()'d in-process, so setting or changing one requires genuine
-	// authentication even while the rest of the management API stays open.
-	if !isBuiltin && request.Path != nil {
-		if bypassed, _ := ctx.UserValue(schemas.BifrostContextKeyAuthBypassed).(bool); bypassed {
-			SendError(ctx, fasthttp.StatusForbidden, "Setting a custom plugin path requires genuine admin authentication; dashboard auth is currently disabled or unconfigured. Enable dashboard authentication first.")
-			return
-		}
+	source, err := pluginSource(name, isBuiltin, &request.Path, &request.pluginSourceFields)
+	if err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("Invalid plugin: %v", err))
+		return
+	}
+	if changesCode && refuseUnauthenticatedCustomCode(ctx, source, "Setting custom plugin code requires genuine admin authentication; dashboard auth is currently disabled or unconfigured. Enable dashboard authentication first.") {
+		return
 	}
 	// Merge incoming config over the existing DB config so fields unknown to the
 	// calling form (e.g. plugin_span_filter set by a separate UI sheet) are not wiped.
@@ -518,13 +620,17 @@ func (h *PluginsHandler) updatePlugin(ctx *fasthttp.RequestCtx) {
 	}
 	// Updating the plugin
 	written := &configstoreTables.TablePlugin{
-		Name:      name,
-		Enabled:   request.Enabled,
-		Config:    mergedConfig,
-		Path:      request.Path,
-		IsCustom:  !isBuiltin,
-		Placement: request.Placement,
-		Order:     request.Order,
+		Name:           name,
+		Enabled:        request.Enabled,
+		Config:         mergedConfig,
+		Path:           request.Path,
+		IsCustom:       !isBuiltin,
+		Placement:      request.Placement,
+		Order:          request.Order,
+		Type:           request.Type,
+		Source:         request.Source,
+		SHA256:         request.SHA256,
+		StarlarkLimits: request.StarlarkLimits,
 	}
 	if err := h.configStore.UpdatePlugin(ctx, written); err != nil {
 		logger.Error("failed to update plugin: %v", err)
@@ -540,22 +646,20 @@ func (h *PluginsHandler) updatePlugin(ctx *fasthttp.RequestCtx) {
 		auditEvent = "plugin.created"
 	}
 	rec := lib.RecordAuditChange(ctx, auditEvent, "plugin", name, name, before, h.auditPlugin(written))
-	plugin, err = lib.ReadDBRowWithRetries(ctx, func(readCtx context.Context) (*configstoreTables.TablePlugin, error) {
-		return h.configStore.GetPlugin(readCtx, name)
-	})
+	plugin, err = h.readBackPlugin(ctx, name)
 	if err != nil {
 		if errors.Is(err, configstore.ErrNotFound) {
 			SendError(ctx, fasthttp.StatusNotFound, "Plugin not found")
 			return
 		}
-		logger.Error("failed to get plugin: %v", err)
-		SendError(ctx, 500, "Failed to retrieve plugin")
+		logger.Error("failed to read back plugin %s: %v", name, err)
+		SendError(ctx, fasthttp.StatusInternalServerError, "Plugin was saved but could not be read back, so the running plugin was kept as it was")
 		return
 	}
 	rec.SetAfter(h.auditPlugin(plugin))
-	// We reload the plugin if its enabled, otherwise we stop it
-	if request.Enabled {
-		if err := h.manager.ReloadPlugin(ctx, name, request.Path, mergedConfig, request.Placement, request.Order); err != nil {
+	// We reload the plugin if its enabled, from the row as the store holds it, otherwise we stop it
+	if plugin.Enabled {
+		if err := h.loadPluginRow(ctx, plugin); err != nil {
 			logger.Error("failed to load plugin: %v", err)
 			if restoreErr := h.restorePluginRow(ctx, name, existingPlugin, err); restoreErr == nil {
 				rec.Discard()
@@ -589,6 +693,43 @@ func pluginLoadFailureStatus(err error) int {
 		return fasthttp.StatusBadRequest
 	}
 	return fasthttp.StatusInternalServerError
+}
+
+// pluginReadBackRetries is how many times readBackPlugin retries a failed read when the request
+// has no deadline: lib.AdminRetry's budget at its wait, the first read and two retries.
+const pluginReadBackRetries = int(lib.DBLookupMaxRetries * lib.DBLookupDelay / (2 * lib.DBLookupDelay))
+
+// readBackPlugin re-reads the row a write just saved, so the plugin is loaded from what the store
+// holds rather than from the request. Like lib.AdminRetry, a read that fails with an error is
+// retried 2*lib.DBLookupDelay apart (h.readBackDelay when set) for pluginReadBackRetries retries,
+// and never past the request's deadline, so a write waits a few seconds at most. A missing row is
+// not retried: this node just wrote it, so a row it cannot find was deleted since.
+func (h *PluginsHandler) readBackPlugin(ctx context.Context, name string) (*configstoreTables.TablePlugin, error) {
+	delay := h.readBackDelay
+	if delay == 0 {
+		delay = 2 * lib.DBLookupDelay
+	}
+	deadline, hasDeadline := ctx.Deadline()
+	for retry := 0; ; retry++ {
+		row, err := h.configStore.GetPlugin(ctx, name)
+		if err == nil || errors.Is(err, configstore.ErrNotFound) || retry >= pluginReadBackRetries ||
+			(hasDeadline && time.Now().Add(delay).After(deadline)) {
+			return row, err
+		}
+		time.Sleep(delay)
+	}
+}
+
+// loadPluginRow loads the plugin a row read back from the store describes, from that row's
+// source, config, placement and order.
+func (h *PluginsHandler) loadPluginRow(ctx context.Context, row *configstoreTables.TablePlugin) error {
+	path := row.Path
+	fields := pluginSourceFields{Type: row.Type, Source: row.Source, SHA256: row.SHA256, StarlarkLimits: row.StarlarkLimits}
+	source, err := pluginSource(row.Name, lib.IsBuiltinPlugin(row.Name), &path, &fields)
+	if err != nil {
+		return err
+	}
+	return h.manager.ReloadPlugin(ctx, row.Name, source, row.Config, row.Placement, row.Order)
 }
 
 // restorePluginRow puts the plugin's saved row back the way it was before an update that then

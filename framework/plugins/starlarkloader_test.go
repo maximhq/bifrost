@@ -231,3 +231,13 @@ func TestStarlarkLoaderRejectsACyclicConfig(t *testing.T) {
 	_, err := NewStarlarkPluginLoader(nil).Load(StarlarkPluginConfig{Name: "cycle", Source: &src, Config: cyclic})
 	require.ErrorContains(t, err, "config: plugin value exceeds nesting limit")
 }
+
+func TestStarlarkLoaderTreatsAnEmptyPathAsAbsent(t *testing.T) {
+	src, empty := loaderTestScript, ""
+	p, err := NewStarlarkPluginLoader(nil).Load(StarlarkPluginConfig{Name: "inline", Source: &src, Path: &empty})
+	require.NoError(t, err, "validation treats an empty path as absent, so loading must too")
+	req := newChatRequest("hi")
+	_, _, err = p.PreLLMHook(newTestContext(), req)
+	require.NoError(t, err)
+	assert.Equal(t, "from-file", req.ChatRequest.Model)
+}

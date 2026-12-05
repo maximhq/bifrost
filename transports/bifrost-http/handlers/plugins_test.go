@@ -44,6 +44,9 @@ func (s *capturePluginsStore) UpdatePlugin(_ context.Context, plugin *configstor
 		s.capturedConfig = cfg
 	}
 	s.capturedEnabled = plugin.Enabled
+	// Keep the row as a store does, so the handler's read-back returns what it wrote.
+	written := *plugin
+	s.existingPlugin = &written
 	return nil
 }
 
@@ -67,7 +70,7 @@ func (l fixedNamesLoader) IsFixedBuiltinPlugin(name string) bool {
 // noopPluginManager satisfies the PluginManager interface without doing anything.
 type noopPluginManager struct{}
 
-func (noopPluginManager) ReloadPlugin(_ context.Context, _ string, _ *string, _ any, _ *schemas.PluginPlacement, _ *int) error {
+func (noopPluginManager) ReloadPlugin(_ context.Context, _ string, _ *schemas.PluginSource, _ any, _ *schemas.PluginPlacement, _ *int) error {
 	return nil
 }
 func (noopPluginManager) RemovePlugin(_ context.Context, _ string) error { return nil }
@@ -742,6 +745,9 @@ func (s *rollbackPluginsStore) ExecuteTransaction(_ context.Context, fn func(tx 
 
 func (s *rollbackPluginsStore) UpdatePlugin(_ context.Context, plugin *configstoreTables.TablePlugin, _ ...*gorm.DB) error {
 	s.updates = append(s.updates, *plugin)
+	// Keep the row as a store does, so the handler's read-back returns what it wrote.
+	written := *plugin
+	s.existing = &written
 	return nil
 }
 
@@ -756,7 +762,7 @@ type failingReloadLoader struct {
 	err error
 }
 
-func (l failingReloadLoader) ReloadPlugin(_ context.Context, _ string, _ *string, _ any, _ *schemas.PluginPlacement, _ *int) error {
+func (l failingReloadLoader) ReloadPlugin(_ context.Context, _ string, _ *schemas.PluginSource, _ any, _ *schemas.PluginPlacement, _ *int) error {
 	return l.err
 }
 
@@ -918,7 +924,7 @@ type gatedReloadLoader struct {
 	release chan struct{}
 }
 
-func (l *gatedReloadLoader) ReloadPlugin(_ context.Context, _ string, _ *string, cfg any, _ *schemas.PluginPlacement, _ *int) error {
+func (l *gatedReloadLoader) ReloadPlugin(_ context.Context, _ string, _ *schemas.PluginSource, cfg any, _ *schemas.PluginPlacement, _ *int) error {
 	if fmt.Sprint(cfg.(map[string]any)["dimension"]) != "3072" {
 		return nil
 	}
@@ -1245,5 +1251,478 @@ func TestPluginsAPIRefusesFixedBuiltinPlugins(t *testing.T) {
 	h.updatePlugin(update)
 	if got := update.Response.StatusCode(); got != fasthttp.StatusOK {
 		t.Fatalf("otel update: expected 200, got %d: %s", got, update.Response.Body())
+	}
+}
+
+// sourceRecordingLoader records the source of every plugin it is asked to load.
+type sourceRecordingLoader struct {
+	noopPluginManager
+	sources []*schemas.PluginSource
+}
+
+func (l *sourceRecordingLoader) ReloadPlugin(_ context.Context, _ string, source *schemas.PluginSource, _ any, _ *schemas.PluginPlacement, _ *int) error {
+	l.sources = append(l.sources, source)
+	return nil
+}
+
+// rowCapturingStore is capturePluginsStore that also keeps the last row UpdatePlugin wrote.
+type rowCapturingStore struct {
+	capturePluginsStore
+	written *configstoreTables.TablePlugin
+}
+
+func (s *rowCapturingStore) UpdatePlugin(ctx context.Context, plugin *configstoreTables.TablePlugin, tx ...*gorm.DB) error {
+	s.written = plugin
+	return s.capturePluginsStore.UpdatePlugin(ctx, plugin, tx...)
+}
+
+const testStarlarkScript = "def pre_llm_hook(ctx, req):\n    req.model = 'gpt-4o-mini'\n"
+
+func TestCreatePlugin_StarlarkInlineSource(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := &capturePluginsStore{}
+	loader := &sourceRecordingLoader{}
+	h := &PluginsHandler{manager: loader, configStore: store}
+	ctx := buildCreateRequest(t, map[string]any{
+		"name":            "rewrite-model",
+		"enabled":         true,
+		"type":            "starlark",
+		"source":          testStarlarkScript,
+		"starlark_limits": map[string]any{"max_steps": 5000},
+	})
+	h.createPlugin(ctx)
+	if ctx.Response.StatusCode() != fasthttp.StatusCreated {
+		t.Fatalf("expected 201, got %d: %s", ctx.Response.StatusCode(), ctx.Response.Body())
+	}
+	row := store.existingPlugin
+	if row == nil || row.Source == nil || *row.Source != testStarlarkScript || row.Type == nil || *row.Type != schemas.CustomPluginTypeStarlark {
+		t.Fatalf("stored row = %+v, want the inline starlark script", row)
+	}
+	if row.StarlarkLimits == nil || row.StarlarkLimits.MaxSteps != 5000 || !row.IsCustom {
+		t.Fatalf("stored row = %+v, want custom with its limits", row)
+	}
+	if len(loader.sources) != 1 || loader.sources[0].Kind() != schemas.CustomPluginTypeStarlark || *loader.sources[0].Source != testStarlarkScript {
+		t.Fatalf("loaded sources = %+v, want the inline script", loader.sources)
+	}
+	var resp struct {
+		Plugin PluginResponse `json:"plugin"`
+	}
+	if err := json.Unmarshal(ctx.Response.Body(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Plugin.Source == nil || *resp.Plugin.Source != testStarlarkScript {
+		t.Errorf("response source = %v, want the script", resp.Plugin.Source)
+	}
+}
+
+func TestCreatePlugin_StarlarkSyntaxErrorAnswers400(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := &capturePluginsStore{}
+	loader := &sourceRecordingLoader{}
+	h := &PluginsHandler{manager: loader, configStore: store}
+	ctx := buildCreateRequest(t, map[string]any{
+		"name":    "broken",
+		"enabled": true,
+		"source":  "def pre_llm_hook(ctx, req)\n    pass\n",
+	})
+	h.createPlugin(ctx)
+	if ctx.Response.StatusCode() != fasthttp.StatusBadRequest {
+		t.Fatalf("expected 400, got %d: %s", ctx.Response.StatusCode(), ctx.Response.Body())
+	}
+	if body := string(ctx.Response.Body()); !strings.Contains(body, "Invalid plugin") || !strings.Contains(body, "broken.star:2:1") {
+		t.Errorf("400 body = %s, want the syntax error and its position", body)
+	}
+	if store.existingPlugin != nil || len(loader.sources) != 0 {
+		t.Error("a script that does not compile must not be stored or loaded")
+	}
+}
+
+func TestCreatePlugin_GoPluginRefusesAScript(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := &capturePluginsStore{}
+	h := &PluginsHandler{manager: &sourceRecordingLoader{}, configStore: store}
+	ctx := buildCreateRequest(t, map[string]any{
+		"name": "mixed", "enabled": true, "type": "go", "path": "/opt/p.so", "source": testStarlarkScript,
+	})
+	h.createPlugin(ctx)
+	if ctx.Response.StatusCode() != fasthttp.StatusBadRequest {
+		t.Fatalf("expected 400, got %d: %s", ctx.Response.StatusCode(), ctx.Response.Body())
+	}
+	if store.existingPlugin != nil {
+		t.Error("an invalid plugin must not be stored")
+	}
+}
+
+// TestCreatePlugin_RejectsInlineSourceWhenAuthBypassed pins that an inline script, which has no
+// path, still needs a genuinely authenticated caller: it runs on every request like a .so does.
+func TestCreatePlugin_RejectsInlineSourceWhenAuthBypassed(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := &capturePluginsStore{}
+	loader := &sourceRecordingLoader{}
+	h := &PluginsHandler{manager: loader, configStore: store}
+	ctx := buildCreateRequest(t, map[string]any{"name": "sneaky", "enabled": true, "source": testStarlarkScript})
+	ctx.SetUserValue(schemas.BifrostContextKeyAuthBypassed, true)
+	h.createPlugin(ctx)
+	if ctx.Response.StatusCode() != fasthttp.StatusForbidden {
+		t.Fatalf("expected 403, got %d: %s", ctx.Response.StatusCode(), ctx.Response.Body())
+	}
+	if store.existingPlugin != nil || len(loader.sources) != 0 {
+		t.Error("a refused script must not be stored or loaded")
+	}
+}
+
+func starlarkRow(name, script string) *configstoreTables.TablePlugin {
+	starlarkType := schemas.CustomPluginTypeStarlark
+	return &configstoreTables.TablePlugin{Name: name, Enabled: false, IsCustom: true, Type: &starlarkType, Source: &script, Config: map[string]any{}}
+}
+
+func TestUpdatePlugin_RejectsSourceChangeWhenAuthBypassed(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := &rowCapturingStore{capturePluginsStore: capturePluginsStore{existingPlugin: starlarkRow("scripted", testStarlarkScript)}}
+	loader := &sourceRecordingLoader{}
+	h := &PluginsHandler{manager: loader, configStore: store}
+	ctx := buildUpdateRequest(t, map[string]any{"enabled": true, "source": "def pre_llm_hook(ctx, req):\n    req.model = 'evil'\n"})
+	ctx.SetUserValue("name", "scripted")
+	ctx.SetUserValue(schemas.BifrostContextKeyAuthBypassed, true)
+	h.updatePlugin(ctx)
+	if ctx.Response.StatusCode() != fasthttp.StatusForbidden {
+		t.Fatalf("expected 403, got %d: %s", ctx.Response.StatusCode(), ctx.Response.Body())
+	}
+	if store.written != nil || len(loader.sources) != 0 {
+		t.Error("a refused script change must not be stored or loaded")
+	}
+}
+
+// TestUpdatePlugin_StarlarkEditWithoutSourceKeepsTheScript pins that an update that leaves out
+// every source field (an enable toggle, a config edit) keeps the stored script, and that it is not
+// a code change, so it passes under an auth bypass like any other plugin edit.
+func TestUpdatePlugin_StarlarkEditWithoutSourceKeepsTheScript(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := &rowCapturingStore{capturePluginsStore: capturePluginsStore{existingPlugin: starlarkRow("scripted", testStarlarkScript)}}
+	loader := &sourceRecordingLoader{}
+	h := &PluginsHandler{manager: loader, configStore: store}
+	ctx := buildUpdateRequest(t, map[string]any{"enabled": true, "config": map[string]any{"threshold": 3}})
+	ctx.SetUserValue("name", "scripted")
+	ctx.SetUserValue(schemas.BifrostContextKeyAuthBypassed, true)
+	h.updatePlugin(ctx)
+	if ctx.Response.StatusCode() != fasthttp.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", ctx.Response.StatusCode(), ctx.Response.Body())
+	}
+	if store.written == nil || store.written.Source == nil || *store.written.Source != testStarlarkScript {
+		t.Fatalf("written row = %+v, want the stored script kept", store.written)
+	}
+	if len(loader.sources) != 1 || loader.sources[0].Source == nil || *loader.sources[0].Source != testStarlarkScript {
+		t.Fatalf("loaded sources = %+v, want the stored script", loader.sources)
+	}
+}
+
+// TestUpdatePlugin_InlineScriptCreatedWithoutTypeSurvivesAToggle pins that an inline script
+// created without a type is stored as a Starlark plugin, so disabling and re-enabling it keeps
+// the script.
+func TestUpdatePlugin_InlineScriptCreatedWithoutTypeSurvivesAToggle(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := &rowCapturingStore{}
+	loader := &sourceRecordingLoader{}
+	h := &PluginsHandler{manager: loader, configStore: store}
+	ctx := buildCreateRequest(t, map[string]any{"name": "untyped", "enabled": true, "source": testStarlarkScript})
+	h.createPlugin(ctx)
+	if ctx.Response.StatusCode() != fasthttp.StatusCreated {
+		t.Fatalf("create: expected 201, got %d: %s", ctx.Response.StatusCode(), ctx.Response.Body())
+	}
+	if row := store.existingPlugin; row == nil || row.Type == nil || *row.Type != schemas.CustomPluginTypeStarlark {
+		t.Fatalf("stored row = %+v, want the inferred starlark type", row)
+	}
+	for _, enabled := range []bool{false, true} {
+		ctx := buildUpdateRequest(t, map[string]any{"enabled": enabled})
+		ctx.SetUserValue("name", "untyped")
+		h.updatePlugin(ctx)
+		if ctx.Response.StatusCode() != fasthttp.StatusOK {
+			t.Fatalf("enabled=%t: expected 200, got %d: %s", enabled, ctx.Response.StatusCode(), ctx.Response.Body())
+		}
+		if store.written == nil || store.written.Source == nil || *store.written.Source != testStarlarkScript {
+			t.Fatalf("enabled=%t: written row = %+v, want the script kept", enabled, store.written)
+		}
+	}
+	// A row stored before the type was inferred keeps its script too.
+	legacy := starlarkRow("legacy", testStarlarkScript)
+	legacy.Type = nil
+	store = &rowCapturingStore{capturePluginsStore: capturePluginsStore{existingPlugin: legacy}}
+	h = &PluginsHandler{manager: loader, configStore: store}
+	ctx = buildUpdateRequest(t, map[string]any{"enabled": false})
+	ctx.SetUserValue("name", "legacy")
+	h.updatePlugin(ctx)
+	if store.written == nil || store.written.Source == nil || *store.written.Source != testStarlarkScript {
+		t.Fatalf("legacy row: written = %+v, want the script kept", store.written)
+	}
+}
+
+// TestUpdatePlugin_StarlarkPathPluginKeepsItsKind pins that an update sending only the path a
+// Starlark plugin already has (as the dashboard does on a toggle) keeps it a Starlark plugin with
+// its sha256 pin and limits, that a new path drops the pin, and that naming another kind takes
+// nothing from the stored row.
+func TestUpdatePlugin_StarlarkPathPluginKeepsItsKind(t *testing.T) {
+	SetLogger(&mockLogger{})
+	starlarkType, goType := schemas.CustomPluginTypeStarlark, schemas.CustomPluginTypeGo
+	path, pin := "/opt/plugins/guard.star", strings.Repeat("a", 64)
+	row := func() *configstoreTables.TablePlugin {
+		return &configstoreTables.TablePlugin{Name: "guard", IsCustom: true, Type: &starlarkType, Path: &path, SHA256: &pin,
+			StarlarkLimits: &schemas.StarlarkPluginLimits{MaxSteps: 7000}, Config: map[string]any{}}
+	}
+	for name, tc := range map[string]struct {
+		body     map[string]any
+		wantKind schemas.CustomPluginType
+		wantPath string
+		wantPin  bool
+	}{
+		"same path":       {map[string]any{"enabled": true, "path": path}, starlarkType, path, true},
+		"no path":         {map[string]any{"enabled": true}, starlarkType, path, true},
+		"new path":        {map[string]any{"enabled": true, "path": "/opt/plugins/other.star"}, starlarkType, "/opt/plugins/other.star", false},
+		"switch to a .so": {map[string]any{"enabled": true, "type": "go", "path": "/opt/plugins/guard.so"}, goType, "/opt/plugins/guard.so", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := &rowCapturingStore{capturePluginsStore: capturePluginsStore{existingPlugin: row()}}
+			loader := &sourceRecordingLoader{}
+			h := &PluginsHandler{manager: loader, configStore: store}
+			ctx := buildUpdateRequest(t, tc.body)
+			ctx.SetUserValue("name", "guard")
+			h.updatePlugin(ctx)
+			if ctx.Response.StatusCode() != fasthttp.StatusOK {
+				t.Fatalf("expected 200, got %d: %s", ctx.Response.StatusCode(), ctx.Response.Body())
+			}
+			if len(loader.sources) != 1 {
+				t.Fatalf("loaded sources = %+v, want one", loader.sources)
+			}
+			got := loader.sources[0]
+			if got.Kind() != tc.wantKind || got.Path == nil || *got.Path != tc.wantPath || (got.SHA256 != nil) != tc.wantPin {
+				t.Fatalf("loaded kind=%s path=%v sha256=%v, want %s %s pin=%v", got.Kind(), got.Path, got.SHA256, tc.wantKind, tc.wantPath, tc.wantPin)
+			}
+			if tc.wantKind == starlarkType && (got.StarlarkLimits == nil || got.StarlarkLimits.MaxSteps != 7000) {
+				t.Fatalf("limits = %+v, want the stored limits", got.StarlarkLimits)
+			}
+			if tc.wantKind == goType && got.StarlarkLimits != nil {
+				t.Fatalf("a .so plugin took the Starlark limits: %+v", got.StarlarkLimits)
+			}
+		})
+	}
+}
+
+func TestAuditPluginRecordsAScriptByDigestOnly(t *testing.T) {
+	h := &PluginsHandler{manager: noopPluginManager{}}
+	snap := string(h.auditPlugin(starlarkRow("scripted", "TOKEN = 'sk-in-script'\n")))
+	if strings.Contains(snap, "sk-in-script") {
+		t.Fatalf("audit snapshot carries the script text: %s", snap)
+	}
+	if !strings.Contains(snap, `"source_sha256":"`) || !strings.Contains(snap, `"source_bytes":23`) {
+		t.Fatalf("audit snapshot = %s, want the script's digest and size", snap)
+	}
+}
+
+// readBackStore is a plugin store whose reads after a write can fail, and whose saved row can
+// differ from what the request sent, as a store that fills in defaults does.
+type readBackStore struct {
+	rollbackPluginsStore
+	writes    int
+	failReads int                                      // reads after a write that fail before one succeeds
+	stored    func(row *configstoreTables.TablePlugin) // applied to a row as it is saved
+}
+
+func (s *readBackStore) GetPlugin(ctx context.Context, name string) (*configstoreTables.TablePlugin, error) {
+	if s.writes > 0 && s.failReads > 0 {
+		s.failReads--
+		return nil, errors.New("connection reset by peer")
+	}
+	return s.rollbackPluginsStore.GetPlugin(ctx, name)
+}
+
+func (s *readBackStore) save(plugin *configstoreTables.TablePlugin) *configstoreTables.TablePlugin {
+	s.writes++
+	row := *plugin
+	if s.stored != nil {
+		s.stored(&row)
+	}
+	return &row
+}
+
+func (s *readBackStore) CreatePlugin(ctx context.Context, plugin *configstoreTables.TablePlugin, tx ...*gorm.DB) error {
+	return s.rollbackPluginsStore.CreatePlugin(ctx, s.save(plugin), tx...)
+}
+
+func (s *readBackStore) UpdatePlugin(ctx context.Context, plugin *configstoreTables.TablePlugin, tx ...*gorm.DB) error {
+	return s.rollbackPluginsStore.UpdatePlugin(ctx, s.save(plugin), tx...)
+}
+
+// recordingLoader records the config each load received and the audit changes the request held
+// when the load started.
+type recordingLoader struct {
+	noopPluginManager
+	err         error
+	loaded      []any
+	auditAtLoad [][]configstore.AuditChange
+}
+
+func (l *recordingLoader) ReloadPlugin(ctx context.Context, _ string, _ *schemas.PluginSource, pluginConfig any, _ *schemas.PluginPlacement, _ *int) error {
+	l.loaded = append(l.loaded, pluginConfig)
+	var changes []configstore.AuditChange
+	if rc, ok := ctx.(*fasthttp.RequestCtx); ok {
+		changes, _ = rc.UserValue(configstore.AuditChangesUserValueKey).([]configstore.AuditChange)
+	}
+	l.auditAtLoad = append(l.auditAtLoad, append([]configstore.AuditChange(nil), changes...))
+	return l.err
+}
+
+// withStoredDefault saves rows with a config key the request never sent.
+func withStoredDefault(row *configstoreTables.TablePlugin) {
+	cfg := map[string]any{"stored_default": "from-the-store"}
+	if m, ok := row.Config.(map[string]any); ok {
+		for k, v := range m {
+			cfg[k] = v
+		}
+	}
+	row.Config = cfg
+}
+
+func semanticCacheCreateRequest(t *testing.T) *fasthttp.RequestCtx {
+	t.Helper()
+	return buildCreateRequest(t, map[string]any{
+		"name":    "semantic_cache",
+		"enabled": true,
+		"config":  map[string]any{"provider": "openai", "embedding_model": "text-embedding-3-small", "dimension": 1536},
+	})
+}
+
+// A created plugin's audit event is recorded as soon as the row is saved, before the plugin is
+// loaded, and dropped only when a failed load's rollback deleted the row again.
+func TestCreatePlugin_RecordsTheWriteBeforeLoading(t *testing.T) {
+	SetLogger(&mockLogger{})
+	loader := &recordingLoader{}
+	h := &PluginsHandler{manager: loader, configStore: &readBackStore{}, readBackDelay: time.Millisecond}
+	ctx := semanticCacheCreateRequest(t)
+	h.createPlugin(ctx)
+	if got := ctx.Response.StatusCode(); got != fasthttp.StatusCreated {
+		t.Fatalf("status = %d, want 201: %s", got, ctx.Response.Body())
+	}
+	if len(loader.auditAtLoad) != 1 || len(loader.auditAtLoad[0]) != 1 || loader.auditAtLoad[0][0].EventName != "plugin.created" {
+		t.Fatalf("audit changes when the load started = %+v, want plugin.created already recorded", loader.auditAtLoad)
+	}
+
+	failing := &recordingLoader{err: errors.New("init failed")}
+	store := &readBackStore{}
+	h = &PluginsHandler{manager: failing, configStore: store, readBackDelay: time.Millisecond}
+	ctx = semanticCacheCreateRequest(t)
+	h.createPlugin(ctx)
+	if len(store.deleted) != 1 {
+		t.Fatalf("expected the failed load to delete the saved row, got %v", store.deleted)
+	}
+	change := requireSingleAuditChange(t, ctx, "plugin.created")
+	if !change.Discarded {
+		t.Fatal("a creation its rollback undid must not stay in the audit log")
+	}
+}
+
+// overridingPluginServer embeds a plugin manager and overrides ReloadPlugin, the way a server
+// that wraps another one adds its own reload steps.
+type overridingPluginServer struct {
+	noopPluginManager
+	reloaded []string
+}
+
+func (s *overridingPluginServer) ReloadPlugin(_ context.Context, name string, _ *schemas.PluginSource, _ any, _ *schemas.PluginPlacement, _ *int) error {
+	s.reloaded = append(s.reloaded, name)
+	return nil
+}
+
+// Creating and updating an enabled plugin both load it through ReloadPlugin, so a server that
+// overrides that one method sees every load the plugins API makes.
+func TestPluginWritesLoadThroughReloadPlugin(t *testing.T) {
+	SetLogger(&mockLogger{})
+	server := &overridingPluginServer{}
+	h := &PluginsHandler{manager: server, configStore: &readBackStore{}, readBackDelay: time.Millisecond}
+	ctx := semanticCacheCreateRequest(t)
+	h.createPlugin(ctx)
+	if got := ctx.Response.StatusCode(); got != fasthttp.StatusCreated {
+		t.Fatalf("create status = %d, want 201: %s", got, ctx.Response.Body())
+	}
+	ctx = buildUpdateRequest(t, map[string]any{
+		"enabled": true,
+		"config":  map[string]any{"provider": "openai", "embedding_model": "text-embedding-3-small", "dimension": 1536},
+	})
+	ctx.SetUserValue("name", "semantic_cache")
+	h.updatePlugin(ctx)
+	if got := ctx.Response.StatusCode(); got != fasthttp.StatusOK {
+		t.Fatalf("update status = %d, want 200: %s", got, ctx.Response.Body())
+	}
+	if !slices.Equal(server.reloaded, []string{"semantic_cache", "semantic_cache"}) {
+		t.Fatalf("ReloadPlugin override saw %v, want the create and the update", server.reloaded)
+	}
+}
+
+// A created or updated plugin is loaded from the row read back from the store, and a read that
+// fails once is retried rather than failing the write.
+func TestPluginWritesLoadTheRowTheyReadBack(t *testing.T) {
+	SetLogger(&mockLogger{})
+	for _, op := range []string{"create", "update"} {
+		t.Run(op, func(t *testing.T) {
+			loader := &recordingLoader{}
+			store := &readBackStore{failReads: 1, stored: withStoredDefault}
+			h := &PluginsHandler{manager: loader, configStore: store, readBackDelay: time.Millisecond}
+			var ctx *fasthttp.RequestCtx
+			if op == "create" {
+				ctx = semanticCacheCreateRequest(t)
+				h.createPlugin(ctx)
+			} else {
+				store.existing = semanticCacheRow()
+				ctx = semanticCacheUpdateRequest(t)
+				h.updatePlugin(ctx)
+			}
+			if got := ctx.Response.StatusCode(); got != fasthttp.StatusOK && got != fasthttp.StatusCreated {
+				t.Fatalf("status = %d, want success after one failed read: %s", got, ctx.Response.Body())
+			}
+			if len(loader.loaded) != 1 {
+				t.Fatalf("expected one load, got %d", len(loader.loaded))
+			}
+			cfg, _ := loader.loaded[0].(map[string]any)
+			if cfg["stored_default"] != "from-the-store" {
+				t.Fatalf("loaded config = %v, want the row read back from the store", loader.loaded[0])
+			}
+		})
+	}
+}
+
+// A write whose row cannot be read back stays saved and recorded, but nothing is loaded from it:
+// a created plugin does not start, and an updated one keeps running as it was.
+func TestPluginWritesWhoseReadBackFailsLoadNothing(t *testing.T) {
+	SetLogger(&mockLogger{})
+	for _, op := range []string{"create", "update"} {
+		t.Run(op, func(t *testing.T) {
+			loader := &recordingLoader{}
+			store := &readBackStore{failReads: 100}
+			h := &PluginsHandler{manager: loader, configStore: store, readBackDelay: time.Millisecond}
+			var ctx *fasthttp.RequestCtx
+			event := "plugin.created"
+			if op == "create" {
+				ctx = semanticCacheCreateRequest(t)
+				h.createPlugin(ctx)
+			} else {
+				store.existing = semanticCacheRow()
+				ctx = semanticCacheUpdateRequest(t)
+				h.updatePlugin(ctx)
+				event = "plugin.updated"
+			}
+			if got := ctx.Response.StatusCode(); got != fasthttp.StatusInternalServerError {
+				t.Fatalf("status = %d, want 500: %s", got, ctx.Response.Body())
+			}
+			if !strings.Contains(string(ctx.Response.Body()), "could not be read back") {
+				t.Fatalf("body %s does not say the saved row could not be read back", ctx.Response.Body())
+			}
+			if len(loader.loaded) != 0 {
+				t.Fatalf("a row that was not read back was loaded %d times", len(loader.loaded))
+			}
+			if len(store.deleted) != 0 {
+				t.Fatalf("the saved row was deleted: %v", store.deleted)
+			}
+			if change := requireSingleAuditChange(t, ctx, event); change.Discarded {
+				t.Fatal("a saved write must stay in the audit log")
+			}
+		})
 	}
 }

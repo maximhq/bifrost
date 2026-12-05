@@ -565,6 +565,77 @@ type PluginConfig struct {
 	// Generic for the same reason as SemaphoreSize. Zero/unset falls back to the
 	// tracer's default (5s). Ignored by plugins that don't implement ObservabilityPlugin.
 	InjectTimeout *string `json:"inject_timeout,omitempty"`
+
+	Type           *CustomPluginType     `json:"type,omitempty"`            // "go" (the default for a path) or "starlark"
+	Source         *string               `json:"source,omitempty"`          // a Starlark plugin's script, inline
+	SHA256         *string               `json:"sha256,omitempty"`          // hex digest a Starlark script loaded from path must match
+	StarlarkLimits *StarlarkPluginLimits `json:"starlark_limits,omitempty"` // per-hook-call limits of a Starlark plugin
+}
+
+// CustomSource returns where the plugin's code comes from, or nil for a built-in plugin.
+func (c *PluginConfig) CustomSource() *PluginSource {
+	if c == nil || (c.Path == nil && c.Source == nil && c.Type == nil) {
+		return nil
+	}
+	return &PluginSource{Type: c.Type, Path: c.Path, Source: c.Source, SHA256: c.SHA256, StarlarkLimits: c.StarlarkLimits}
+}
+
+// CustomPluginType is the kind of code a custom plugin is written in.
+type CustomPluginType string
+
+const (
+	CustomPluginTypeGo       CustomPluginType = "go"       // a Go plugin built as a .so, loaded from path
+	CustomPluginTypeStarlark CustomPluginType = "starlark" // a Starlark script, inline or loaded from path
+)
+
+// PluginSource is where a custom plugin's code comes from.
+type PluginSource struct {
+	Type           *CustomPluginType
+	Path           *string // a .so or .star file, or an http(s) URL
+	Source         *string // a Starlark script, inline
+	SHA256         *string
+	StarlarkLimits *StarlarkPluginLimits
+}
+
+// Kind returns the source's plugin type: the one set, else starlark for inline source and go for
+// a path.
+func (s *PluginSource) Kind() CustomPluginType {
+	switch {
+	case s.Type != nil:
+		return *s.Type
+	case s.Source != nil:
+		return CustomPluginTypeStarlark
+	}
+	return CustomPluginTypeGo
+}
+
+// Validate checks that the source's fields fit its type.
+func (s *PluginSource) Validate() error {
+	switch s.Kind() {
+	case CustomPluginTypeGo:
+		if s.Path == nil || *s.Path == "" {
+			return fmt.Errorf("a go plugin needs a path")
+		}
+		if s.Source != nil || s.SHA256 != nil || s.StarlarkLimits != nil {
+			return fmt.Errorf("source, sha256 and starlark_limits apply to starlark plugins only")
+		}
+	case CustomPluginTypeStarlark:
+		hasPath := s.Path != nil && *s.Path != ""
+		if hasPath == (s.Source != nil) {
+			return fmt.Errorf("a starlark plugin needs exactly one of source or path")
+		}
+		if s.SHA256 != nil && !hasPath {
+			return fmt.Errorf("sha256 applies to a starlark script loaded from path")
+		}
+		if s.StarlarkLimits != nil {
+			if err := s.StarlarkLimits.Validate(); err != nil {
+				return err
+			}
+		}
+	default:
+		return fmt.Errorf("unknown plugin type %q: use go or starlark", s.Kind())
+	}
+	return nil
 }
 
 // ConfigMarshallerPlugin is optionally implemented by plugins that need custom

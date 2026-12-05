@@ -2,7 +2,9 @@ package server
 
 import (
 	"context"
+	"errors"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -249,5 +251,79 @@ func TestObservabilityPluginLeavesTheTracerBeforeCleanup(t *testing.T) {
 		require.NoError(t, server.RemovePlugin(ctx, "observer"))
 		require.EqualValues(t, 1, second.cleanups.Load(), "kinds %v", kinds)
 		require.False(t, second.atCleanupHas.Load(), "kinds %v: the removed observer was still in the tracer when it was cleaned up", kinds)
+	}
+}
+
+const serverTestStarlarkScript = "def pre_llm_hook(ctx, req):\n    req.model = 'gpt-4o-mini'\n"
+
+func TestInstantiatePluginFromSourceLoadsStarlark(t *testing.T) {
+	prev := logger
+	logger = noopTestLogger{}
+	defer func() { logger = prev }()
+	cfg := &lib.Config{StarlarkLoader: dynamicPlugins.NewStarlarkPluginLoader(nil)}
+	src := serverTestStarlarkScript
+	plugin, err := InstantiatePluginFromSource(context.Background(), "rewrite", &schemas.PluginSource{Source: &src}, map[string]any{"n": 1}, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := plugin.(*dynamicPlugins.StarlarkPlugin); !ok {
+		t.Fatalf("plugin = %T, want a Starlark plugin", plugin)
+	}
+	if plugin.GetName() != "rewrite" {
+		t.Errorf("name = %q, want the configured one", plugin.GetName())
+	}
+	if got := InferPluginTypes(plugin); !slices.Equal(got, []schemas.PluginType{schemas.PluginTypeLLM}) {
+		t.Errorf("types = %v, want only llm", got)
+	}
+}
+
+func TestInstantiatePluginFromSourceRefusesAnInvalidSource(t *testing.T) {
+	prev := logger
+	logger = noopTestLogger{}
+	defer func() { logger = prev }()
+	cfg := &lib.Config{StarlarkLoader: dynamicPlugins.NewStarlarkPluginLoader(nil)}
+	goType := schemas.CustomPluginTypeGo
+	_, err := InstantiatePluginFromSource(context.Background(), "bad", &schemas.PluginSource{Type: &goType}, nil, cfg)
+	if !errors.Is(err, lib.ErrInvalidPluginConfig) {
+		t.Fatalf("err = %v, want an invalid plugin config error", err)
+	}
+	src := serverTestStarlarkScript
+	_, err = InstantiatePluginFromSource(context.Background(), "nostar", &schemas.PluginSource{Source: &src}, nil, &lib.Config{})
+	if err == nil || !strings.Contains(err.Error(), "starlark plugins are not available") {
+		t.Fatalf("err = %v, want starlark unavailable", err)
+	}
+}
+
+// TestLoadCustomPluginsStarlark pins boot loading: an enabled script is loaded under its
+// configured name, and a disabled one is reported disabled without being fetched or run.
+func TestLoadCustomPluginsStarlark(t *testing.T) {
+	prev := logger
+	logger = noopTestLogger{}
+	defer func() { logger = prev }()
+	enabled, disabled := serverTestStarlarkScript, "fail('must not run')\n"
+	cfg := libtest.FileOnly(t, &lib.Config{StarlarkLoader: dynamicPlugins.NewStarlarkPluginLoader(nil)}, nil, nil)
+	cfg.PluginConfigs = []*schemas.PluginConfig{
+		{Name: "script-on", Enabled: true, Source: &enabled},
+		{Name: "script-off", Enabled: false, Source: &disabled},
+	}
+	s := &BifrostHTTPServer{Config: cfg}
+	if err := s.loadCustomPlugins(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cfg.FindPluginByName("script-on"); err != nil {
+		t.Errorf("enabled script not loaded: %v", err)
+	}
+	if _, err := cfg.FindPluginByName("script-off"); err == nil {
+		t.Error("a disabled script must not be loaded")
+	}
+	statuses := map[string]schemas.PluginStatus{}
+	for _, st := range cfg.GetPluginStatus() {
+		statuses[st.Name] = st
+	}
+	if statuses["script-on"].Status != schemas.PluginStatusActive {
+		t.Errorf("script-on status = %+v, want active", statuses["script-on"])
+	}
+	if statuses["script-off"].Status != schemas.PluginStatusDisabled {
+		t.Errorf("script-off status = %+v, want disabled", statuses["script-off"])
 	}
 }

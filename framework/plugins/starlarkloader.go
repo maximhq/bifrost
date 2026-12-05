@@ -167,6 +167,9 @@ func truncateError(msg string) string {
 
 // source returns the plugin's script from wherever its configuration points.
 func (l *StarlarkPluginLoader) source(cfg StarlarkPluginConfig) ([]byte, error) {
+	if cfg.Path != nil && *cfg.Path == "" {
+		cfg.Path = nil // an empty path is absent, as PluginSource.Validate reads it
+	}
 	switch {
 	case cfg.Source != nil && cfg.Path != nil:
 		return nil, fmt.Errorf("starlark plugin %s: set source or path, not both", cfg.Name)
