@@ -69,6 +69,7 @@ describe("decision model provider helpers", () => {
 	const vllm = provider({ name: "vllm" } as Partial<ModelProvider>);
 	const sgl = provider({ name: "sgl" } as Partial<ModelProvider>);
 	const gemini = provider({ name: "gemini" } as Partial<ModelProvider>);
+	const nadir = provider({ name: "nadir" } as Partial<ModelProvider>);
 	const laya = custom("Laya");
 	const clef = custom("cloudflare clev", "https://api.cloudflare.com/client/v4/accounts/acct/ai/run/@cf/cloudflare/clef");
 	const clefFlash = custom("clef-flash", "https://api.cloudflare.com/client/v4/accounts/acct/ai/run/@cf/cloudflare/clef-flash/");
@@ -83,6 +84,7 @@ describe("decision model provider helpers", () => {
 			perplexity,
 			ollama,
 			azure,
+			nadir,
 			databricks,
 			baseten,
 			vllm,
@@ -171,6 +173,8 @@ describe("decision model provider helpers", () => {
 		expect(defaultDecisionModel(azure)).toBe("Microsoft-Decision-1");
 		// The ai_decide AI Function; the picker also lists the System One models.
 		expect(defaultDecisionModel(databricks)).toBe("ai_decide");
+		// Nadir answers with its classifier whatever the model is named.
+		expect(defaultDecisionModel(nadir)).toBe("auto");
 		expect(defaultDecisionModel(clefFlash)).toBe("clef-flash");
 		expect(defaultDecisionModel(laya)).toBe("english");
 		expect(defaultDecisionModel(custom("nimble-gpu"))).toBe("nimble-latest");
@@ -188,7 +192,7 @@ describe("decision model provider helpers", () => {
 		).toBe(true);
 		expect(listsDecisionModels(undefined, "openai")).toBe(true);
 		expect(listsDecisionModels(undefined, "gemini")).toBe(true);
-		for (const candidate of [typesafe, laya, clef]) expect(listsDecisionModels(candidate, candidate.name)).toBe(false);
+		for (const candidate of [typesafe, nadir, laya, clef]) expect(listsDecisionModels(candidate, candidate.name)).toBe(false);
 	});
 
 	test("starts a self-hosted provider whose name says nothing on none", () => {

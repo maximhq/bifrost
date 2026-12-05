@@ -391,6 +391,9 @@ export const DATABRICKS_DECISION_MODEL = "ai_decide";
 // GEMINI_DECISION_MODEL is the model a newly selected Gemini provider starts on.
 // The picker lists the Gemini Decision models.
 export const GEMINI_DECISION_MODEL = "gemini-decision-1";
+// NADIR_DECISION_MODEL is the model a Nadir provider runs: "auto", Nadir's router. Nadir
+// answers with its complexity classifier whatever the model is named, so there is nothing to pick.
+export const NADIR_DECISION_MODEL = "auto";
 
 // CLOUDFLARE_DECISION_MODEL is the model a newly selected Cloudflare provider starts on.
 // The picker lists the Clef models Cloudflare Workers AI serves.

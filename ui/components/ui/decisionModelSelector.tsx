@@ -94,7 +94,7 @@ export function DecisionModelSelector({
 	const { t } = useTranslation("models");
 	const listsDecisions = listsDecisionModels(provider, providerName);
 	const servesJev = providerName === "typesafe";
-	const fixedModel = clefModelFromProvider(provider) !== undefined;
+	const fixedModel = providerName === "nadir" || clefModelFromProvider(provider) !== undefined;
 	const selfHosted = provider !== undefined && !servesJev && !listsDecisions && !fixedModel;
 
 	// currentData, not data: data keeps the previous provider's list while the new one loads.
@@ -146,8 +146,6 @@ export function DecisionModelSelector({
 		);
 	}
 	if (fixedModel) {
-		// Cloudflare binds the model to the provider's URL and rejects any other in the
-		// body, so it is shown, not chosen: selecting the provider fills it in.
 		return <Input id={inputId} data-testid={fixedModelTestId} value={value} readOnly disabled className="font-mono" />;
 	}
 	if (listedModels.length > 0) {
