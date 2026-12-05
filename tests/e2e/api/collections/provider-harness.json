@@ -373329,18 +373329,25 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
+                  "// The create response carries virtual_key.value, so failure messages report only non-secret fields.",
+                  "function vkQuotaNextSeedInfo() {",
+                  "  var body;",
+                  "  try { body = pm.response.json() || {}; } catch (e) { return 'HTTP ' + pm.response.code + ', non-JSON body of ' + pm.response.text().length + ' bytes'; }",
+                  "  var k = body.virtual_key || {};",
+                  "  return 'HTTP ' + pm.response.code + ' ' + JSON.stringify({ id: k.id, budgets: k.budgets, rate_limit: k.rate_limit, error: body.error });",
+                  "}",
                   "pm.test('vk-quota-next-reset seed: create succeeds', function () {",
-                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "  pm.expect(pm.response.code, 'failed: ' + vkQuotaNextSeedInfo()).to.equal(200);",
                   "});",
                   "var vk = (pm.response.json() || {}).virtual_key || {};",
                   "// The id goes first so the cleanup row deletes the key even when the other fields are missing.",
                   "if (vk.id) { pm.collectionVariables.set('vkQuotaNextVkId', vk.id); } else { pm.collectionVariables.unset('vkQuotaNextVkId'); }",
                   "if (vk.value) { pm.collectionVariables.set('vkQuotaNextVkValue', vk.value); } else { pm.collectionVariables.unset('vkQuotaNextVkValue'); }",
                   "pm.test('vk-quota-next-reset seed: the key has a value, a 1d budget and a token-only rate limit', function () {",
-                  "  pm.expect(vk.value, 'virtual_key: ' + pm.response.text()).to.be.a('string').and.not.be.empty;",
-                  "  pm.expect(((vk.budgets || [])[0] || {}).reset_duration, 'virtual_key: ' + pm.response.text()).to.equal('1d');",
-                  "  pm.expect((vk.rate_limit || {}).token_reset_duration, 'virtual_key: ' + pm.response.text()).to.equal('1h');",
-                  "  pm.expect(vk.rate_limit || {}, 'virtual_key: ' + pm.response.text()).to.not.have.property('request_reset_duration');",
+                  "  pm.expect(vk.value, 'virtual_key: ' + vkQuotaNextSeedInfo()).to.be.a('string').and.not.be.empty;",
+                  "  pm.expect(((vk.budgets || [])[0] || {}).reset_duration, 'virtual_key: ' + vkQuotaNextSeedInfo()).to.equal('1d');",
+                  "  pm.expect((vk.rate_limit || {}).token_reset_duration, 'virtual_key: ' + vkQuotaNextSeedInfo()).to.equal('1h');",
+                  "  pm.expect(vk.rate_limit || {}, 'virtual_key: ' + vkQuotaNextSeedInfo()).to.not.have.property('request_reset_duration');",
                   "});"
                 ]
               }
