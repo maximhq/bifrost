@@ -2,6 +2,7 @@ package anthropic
 
 import (
 	"fmt"
+	"strings"
 
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	schemas "github.com/maximhq/bifrost/core/schemas"
@@ -220,6 +221,11 @@ func ToAnthropicResponsesStreamError(bifrostErr *schemas.BifrostError) string {
 // because providers that front the Anthropic wire format without being Anthropic (for example
 // the Bedrock Mantle native-Anthropic surface, whose errors use this envelope rather than the
 // AWS JSON error shape bedrock-runtime returns) need the same parsing.
+//
+// A body without the envelope (bedrock-runtime InvokeModel answers with a bare
+// {"message":...}) takes its type from the X-Amzn-Errortype header, with any ":<url>" or
+// "#<shape>" qualifier removed, so the exception type survives as it does on the Bedrock
+// Converse path.
 func ParseAnthropicError(resp *fasthttp.Response) *schemas.BifrostError {
 	var errorResp AnthropicError
 	bifrostErr := providerUtils.HandleProviderAPIError(resp, &errorResp)
@@ -230,6 +236,22 @@ func ParseAnthropicError(resp *fasthttp.Response) *schemas.BifrostError {
 		bifrostErr.Error.Type = &errorResp.Error.Type
 		bifrostErr.Error.Message = errorResp.Error.Message
 		bifrostErr.Error.Code = upstreamErrorCode(bifrostErr.ExtraFields.RawResponse)
+	} else if header := resp.Header.Peek("X-Amzn-Errortype"); len(header) > 0 {
+		exceptionType := string(header)
+		if i := strings.IndexAny(exceptionType, ":#"); i >= 0 {
+			exceptionType = exceptionType[:i]
+		}
+		if exceptionType = strings.TrimSpace(exceptionType); exceptionType != "" {
+			if bifrostErr.Error == nil {
+				bifrostErr.Error = &schemas.ErrorField{}
+			}
+			if bifrostErr.Type == nil {
+				bifrostErr.Type = schemas.Ptr(exceptionType)
+			}
+			if bifrostErr.Error.Type == nil {
+				bifrostErr.Error.Type = schemas.Ptr(exceptionType)
+			}
+		}
 	}
 	return bifrostErr
 }
