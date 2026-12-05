@@ -195,6 +195,18 @@ reviews:
           delegate, a broadcast) made before the database write commits, so a failed write would leave memory or a peer
           ahead of the database. Node-owned state (usage, reset times and epochs, discovery status) is exempt. A new partial
           update adds a row to TestEveryPartialUpdateMergesOntoTheDatabase.
+        - Limit owners behave alike (AGENTS.md "Limit owners behave alike"): every owner of budgets and rate limits (a
+          virtual key and each of its tiers, team, customer, model config, provider governance, a holder a build adds)
+          takes one adoption step and one overlay. A write that switches calendar alignment on moves the open windows of
+          the owner's limits before the refresh (adoptCalendarBeforeRefresh, a key's tiers included), and the governance
+          store adopts the rest for any holder registry.SameBudgetHolder / SameRateLimitHolder calls unchanged. A switch
+          writes the flag on every tier the owner holds, both directions, as one column in the write's transaction, never
+          through the budget reconcile, so the write itself resets no usage. Reload* return the row as stored;
+          a write's response that shows a limit overlays it with governance.OverlayLiveUsage (usage plus the store's baselines,
+          last resets, reset epochs) after the reload and its usage reset and calendar adoption. Flag an owner or tier a
+          switch does not reach, a flag written through a path that can reset usage, a response computing a limit's usage
+          another way, showing the stored figure or overlaid before a usage reset the same write makes, and a new
+          owner or write route with no row or stated skip in limitownercontract_test.go.
         - Only an explicit delete removes a record without reading it. A reload or reconcile that lists rows itself and
           finds a held record missing from that list must re-read that record (a plain ref), not remove it. RefreshKind
           lists and publishes under every record lock, so its listing is never older than a held record and its
