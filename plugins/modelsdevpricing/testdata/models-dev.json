@@ -1,0 +1,70 @@
+{
+  "openai": {
+    "id": "openai",
+    "name": "OpenAI",
+    "models": {
+      "gpt-4o": {
+        "id": "gpt-4o",
+        "name": "GPT-4o",
+        "limit": { "context": 128000, "output": 16384 },
+        "cost": {
+          "input": 2.5,
+          "output": 10,
+          "cache_read": 1.25,
+          "cache_write": 5,
+          "context_over_200k": { "input": 5, "output": 20, "cache_read": 2.5 }
+        },
+        "modalities": { "input": ["text", "image"], "output": ["text"] },
+        "tool_call": true,
+        "reasoning": false
+      },
+      "dall-e-3": {
+        "id": "dall-e-3",
+        "name": "DALL-E 3",
+        "limit": { "context": 0, "output": 0 },
+        "cost": { "input": 40, "output": 0 },
+        "modalities": { "input": ["text"], "output": ["image"] }
+      }
+    }
+  },
+  "opencode": {
+    "id": "opencode",
+    "name": "OpenCode",
+    "models": {
+      "claude-3-5-haiku": {
+        "id": "claude-3-5-haiku",
+        "name": "Claude 3.5 Haiku",
+        "limit": { "context": 200000, "output": 8192 },
+        "cost": { "input": 0.8, "output": 4, "cache_read": 0.08, "cache_write": 1 },
+        "modalities": { "input": ["text"], "output": ["text"] }
+      }
+    }
+  },
+  "opencode-go": {
+    "id": "opencode-go",
+    "name": "OpenCode Go",
+    "models": {
+      "glm-5.3": {
+        "id": "glm-5.3",
+        "name": "GLM 5.3",
+        "limit": { "context": 202752, "output": 131072 },
+        "cost": { "input": 0.87, "output": 2.64 },
+        "modalities": { "input": ["text"], "output": ["text"] }
+      }
+    }
+  },
+  "anthropic": {
+    "id": "anthropic",
+    "name": "Anthropic",
+    "models": {
+      "claude-3-5-sonnet": {
+        "id": "claude-3-5-sonnet",
+        "name": "Claude 3.5 Sonnet",
+        "canonical_model_id": "anthropic/claude-3-5-sonnet",
+        "limit": { "context": 200000, "output": 8192 },
+        "cost": { "input": 3, "output": 15, "cache_read": 0.3, "cache_write": 3.75 },
+        "modalities": { "input": ["text", "image"], "output": ["text"] }
+      }
+    }
+  }
+}

@@ -277,6 +277,7 @@
             "icon": "puzzle-piece",
             "pages": [
               "plugins/getting-started",
+              "plugins/models-dev-pricing",
               "plugins/building-dynamic-binary",
               "plugins/sequencing",
               {

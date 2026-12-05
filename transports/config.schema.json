@@ -5759,6 +5759,53 @@
                 }
               }
             }
+          },
+          {
+            "if": {
+              "properties": {
+                "name": {
+                  "const": "models-dev-pricing"
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "config"
+              ],
+              "properties": {
+                "config": {
+                  "type": "object",
+                  "description": "Configuration for the models.dev pricing plugin. Enabled by default; set enabled=false on the plugin entry to disable it.",
+                  "properties": {
+                    "url": {
+                      "type": "string",
+                      "format": "uri",
+                      "description": "URL of the models.dev catalog. Defaults to https://models.dev/api.json. config.json also accepts file:// for air-gapped deployments; the API accepts http(s) only."
+                    },
+                    "interval_seconds": {
+                      "type": "integer",
+                      "minimum": 60,
+                      "default": 86400,
+                      "description": "Background refresh interval in seconds."
+                    },
+                    "initial_delay_seconds": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "default": 30,
+                      "description": "How long to wait for live models to be seeded before the first sync. The wait ends early once any configured provider has models."
+                    },
+                    "modes": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      },
+                      "description": "Pricing modes to write an override for. Defaults to [\"chat\"]. Only modes Bifrost prices are accepted."
+                    }
+                  },
+                  "additionalProperties": false
+                }
+              }
+            }
           }
         ],
         "additionalProperties": false

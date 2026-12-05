@@ -12,6 +12,7 @@ import (
 	"github.com/maximhq/bifrost/plugins/logging"
 	"github.com/maximhq/bifrost/plugins/maxim"
 	"github.com/maximhq/bifrost/plugins/modelcatalogresolver"
+	"github.com/maximhq/bifrost/plugins/modelsdevpricing"
 	"github.com/maximhq/bifrost/plugins/otel"
 	"github.com/maximhq/bifrost/plugins/prompts"
 	"github.com/maximhq/bifrost/plugins/routing"
@@ -212,6 +213,19 @@ func loadBuiltinPlugin(ctx context.Context, name string, pluginConfig any, bifro
 	case modelcatalogresolver.PluginName:
 		return modelcatalogresolver.Init(bifrostConfig.ModelCatalog, logger)
 
+	case modelsdevpricing.PluginName:
+		// A nil config means the plugin was enabled by default with no
+		// plugins[] entry; Init fills in its defaults.
+		var pricingConfig *modelsdevpricing.Config
+		if pluginConfig != nil {
+			var err error
+			pricingConfig, err = MarshalPluginConfig[modelsdevpricing.Config](pluginConfig)
+			if err != nil {
+				return nil, fmt.Errorf("failed to marshal models-dev-pricing plugin config: %w", err)
+			}
+		}
+		return modelsdevpricing.Init(ctx, pricingConfig, logger, bifrostConfig.ModelCatalog, bifrostConfig.ConfigStore)
+
 	default:
 		return nil, fmt.Errorf("unknown built-in plugin: %s", name)
 	}
@@ -361,6 +375,21 @@ func (s *BifrostHTTPServer) loadBuiltinPlugins(ctx context.Context) error {
 	// including post_builtin ones like the enterprise load balancer (which would otherwise run
 	// after this builtin and never get a chance to pick the provider first).
 	s.Config.SetPluginOrderInfo(modelcatalogresolver.PluginName, schemas.Ptr(schemas.PluginPlacementPostBuiltin), schemas.Ptr(math.MaxInt))
+
+	// 11. Models.dev pricing. Default-on like telemetry: an absent PluginConfig
+	// entry enables it; only an explicit Enabled=false disables it. Init waits
+	// for the live model catalog to be seeded before its first sync.
+	modelsDevConfig := s.getPluginConfig(modelsdevpricing.PluginName)
+	var modelsDevPluginConfig any
+	if modelsDevConfig != nil {
+		modelsDevPluginConfig = modelsDevConfig.Config
+	}
+	if (modelsDevConfig == nil || modelsDevConfig.Enabled) && s.Config.ConfigStore != nil {
+		s.registerPluginWithStatus(ctx, modelsdevpricing.PluginName, nil, modelsDevPluginConfig, false)
+	} else {
+		s.markPluginDisabled(modelsdevpricing.PluginName)
+	}
+	s.Config.SetPluginOrderInfo(modelsdevpricing.PluginName, builtinPlacement, schemas.Ptr(10))
 
 	return nil
 }

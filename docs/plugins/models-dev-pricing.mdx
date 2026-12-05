@@ -1,0 +1,62 @@
+---
+title: "Models.dev Pricing"
+description: "Create datasheet pricing overrides from the models.dev catalog for the models your configured providers can serve."
+icon: "circle-dollar-to-slot"
+---
+
+## Overview
+
+The `models-dev-pricing` built-in plugin fetches [models.dev](https://models.dev)'s public model catalog and writes **datasheet entry overrides** for every enabled model it can match. An override replaces the upstream base price for a `(provider, model, mode)` entry; because overrides are re-applied after every datasheet sync, your models.dev prices stay in effect.
+
+The plugin only considers:
+
+- providers with configured keys (`ModelCatalog.ConfiguredProviders`), and
+- models that provider can actually serve (`ModelCatalog.GetModelsForProvider`, after key allow/block/alias filtering).
+
+Both OpenCode providers are supported: Bifrost's `opencode-zen` matches models.dev's `opencode` catalog, and Bifrost's `opencode-go` matches models.dev's `opencode-go`. Other OpenCode-specific aggregator IDs that have no Bifrost provider are skipped. Image-, audio- and video-only models are skipped because a chat token rate would misprice them.
+
+The plugin is **enabled by default** in every build. To turn it off, add a plugin entry with `"enabled": false`; no entry at all means it runs with the defaults below. It performs no request-path work: its hooks are no-ops and all fetching and writing happens in a background goroutine.
+
+## Configuration
+
+```json
+{
+  "plugins": [
+    {
+      "name": "models-dev-pricing",
+      "enabled": true,
+      "config": {
+        "url": "https://models.dev/api.json",
+        "interval_seconds": 86400,
+        "initial_delay_seconds": 30,
+        "modes": ["chat"]
+      }
+    }
+  ]
+}
+```
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `url` | string (URI) | `https://models.dev/api.json` | Catalog URL. In `config.json` this also accepts `file://` for air-gapped deployments; the management API accepts `http(s)` only. |
+| `interval_seconds` | integer | `86400` | Background refresh interval. Minimum `60`. |
+| `initial_delay_seconds` | integer | `30` | How long to wait at boot for live models to be seeded. The wait ends early once any configured provider has models. |
+| `modes` | string[] | `["chat"]` | Pricing modes to write. Unknown modes are ignored. |
+
+models.dev quotes per **million** tokens (`"input": 2.5` means $2.50 / 1M). Bifrost stores and bills per **single** token, so the plugin divides every rate by 1,000,000 exactly once before writing a patch: `2.5 → 0.0000025`. It maps `cache_read` and `cache_write` to the matching datasheet fields, converts the 200k-tier rates the same way, and copies `context`/`output` limits unchanged.
+
+## Ownership and conflicts
+
+Overrides written by the plugin have deterministic IDs prefixed with `modelsdev|`. On each successful sync:
+
+- an unchanged override is left alone, so the upstream baseline (and drift reporting) is preserved;
+- a user-owned override on the same target is replaced — the plugin's prices win;
+- plugin-owned overrides whose target disappeared are removed;
+- a target already claimed by a different datasheet entry is skipped with a warning, because the catalog allows only one pricing patch per folded row.
+
+In a cluster a distributed lock keeps one node doing the fetch and write; the catalog's normal gossip hook publishes the result to peers.
+
+## Related
+
+- [Datasheet Editor](/providers/datasheet-editor) — view and edit the resulting entries.
+- [Custom Pricing](/providers/custom-pricing) — scoped overrides layered on top of the base price.
