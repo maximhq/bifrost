@@ -68,6 +68,11 @@ type urlSourceDisposition int
 const (
 	// urlSourceForward hands the reference to the converter untouched.
 	urlSourceForward urlSourceDisposition = iota
+	// urlSourceForwardYouTube forwards an HTTPS YouTube video URL as
+	// fileData.fileUri, defaulting an undeclared file type to video/mp4. Only
+	// file blocks on a model that routes the Gemini request builder can receive
+	// it -- see classifyURLSource.
+	urlSourceForwardYouTube
 	// urlSourceFetchHTTP downloads over http(s) via providerUtils.FetchAndEncodeURL.
 	urlSourceFetchHTTP
 	// urlSourceFetchGCS downloads from Cloud Storage with the request key's Google
@@ -81,13 +86,18 @@ const (
 // different source types, so the same URL is forwarded for one and downloaded for the
 // other.
 //
-// http(s) -- always fetched, for both families. Vertex's FileData is documented as Cloud
+// http(s) -- normally fetched, for both families. Vertex's FileData is documented as Cloud
 // Storage only ("fileUri: Required. The URI of the file in Google Cloud Storage" -- the v1
-// aiplatform discovery document), so an https URI has no supported form here. Forwarding
-// one was measured against harness 47.10 and Vertex rejected all six endpoint shapes with
-// "Cannot fetch content from the provided URL ... Status:
-// URL_REJECTED-REJECTED_FC_TOO_MANY_PENDING" after ~59s each: the server-side crawler is
-// undocumented best-effort and saturates. Inlining costs a download but is deterministic.
+// aiplatform discovery document), so arbitrary https URIs have no supported form here.
+// Forwarding them was measured against harness 47.10 and Vertex rejected all six endpoint
+// shapes with "Cannot fetch content from the provided URL ... Status:
+// URL_REJECTED-REJECTED_FC_TOO_MANY_PENDING" after ~59s each. The one documented exception
+// is a public YouTube video URL on a model that routes the Gemini request builder
+// (isVertexGeminiRequestModel -- Gemini and Gemma, not merely non-Anthropic): Gemini reads
+// YouTube references itself, so forwarding avoids downloading the HTML watch page.
+// allowYouTubeForward is that exception's gate, and callers pass it only for file blocks --
+// the image branches pass false, because the Gemini image converter would label a forwarded
+// reference image/jpeg. Claude-on-Vertex and every non-Gemini model stay on the fetch path.
 //
 // gs:// -- forwarded for Gemini/Gemma as fileData.fileUri. This is the documented form, it
 // resolves under the caller's own project IAM with no crawler involved, and it sidesteps
@@ -107,13 +117,18 @@ const (
 // Vertex cannot resolve it and Bifrost has no credentials to fetch it: AWS credentials
 // live only on BedrockKeyConfig, and core cannot reach framework/objectstore without a
 // module cycle. Callers should presign to https instead.
-func classifyURLSource(rawURL string, isAnthropicFamily bool) urlSourceDisposition {
+func classifyURLSource(rawURL string, isAnthropicFamily, allowYouTubeForward bool) urlSourceDisposition {
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
 		return urlSourceForward
 	}
 	switch parsed.Scheme {
-	case "http", "https":
+	case "http":
+		return urlSourceFetchHTTP
+	case "https":
+		if allowYouTubeForward && isYouTubeVideoURL(parsed) {
+			return urlSourceForwardYouTube
+		}
 		return urlSourceFetchHTTP
 	case "data":
 		return urlSourceForward
@@ -125,6 +140,37 @@ func classifyURLSource(rawURL string, isAnthropicFamily bool) urlSourceDispositi
 	default:
 		return urlSourceForward
 	}
+}
+
+// isYouTubeVideoURL reports whether parsed uses a supported HTTPS YouTube video URL form.
+func isYouTubeVideoURL(parsed *url.URL) bool {
+	if parsed == nil || parsed.Scheme != "https" {
+		return false
+	}
+	host := strings.TrimSuffix(strings.ToLower(parsed.Hostname()), ".")
+	switch {
+	case host == "youtube.com" || strings.HasSuffix(host, ".youtube.com"):
+		return parsed.Path == "/watch" && parsed.Query().Get("v") != ""
+	case host == "youtu.be":
+		videoID := strings.TrimPrefix(parsed.Path, "/")
+		return videoID != "" && !strings.Contains(videoID, "/")
+	default:
+		return false
+	}
+}
+
+// youtubeVideoMIMEType is the type set on a forwarded YouTube file block the caller
+// left untyped; Vertex requires an explicit MIME type on a forwarded fileUri.
+const youtubeVideoMIMEType = "video/mp4"
+
+// isVertexGeminiRequestModel reports whether the model routes through the Gemini
+// request builder -- the same predicate ChatCompletion and Responses use to pick
+// gemini.ToGemini*Request (the Gemini/Gemma families plus the all-digits legacy
+// model IDs Vertex serves on the publishers/google path). classifyURLSource's
+// YouTube forward exception is gated on this so MaaS models (Llama, Mistral, ...)
+// keep the fetch path, matching the builder they actually go through.
+func isVertexGeminiRequestModel(ctx *schemas.BifrostContext, model string) bool {
+	return schemas.IsGeminiModelFamily(ctx, model) || schemas.IsAllDigitsASCII(model) || schemas.IsGemmaModelFamily(ctx, model)
 }
 
 // vertexCredentialIdentity returns the string that identifies which credentials a key authenticates
@@ -530,23 +576,24 @@ func (provider *VertexProvider) TextCompletionStream(ctx *schemas.BifrostContext
 	return nil, providerUtils.NewUnsupportedOperationError(schemas.TextCompletionStreamRequest, provider.GetProviderKey())
 }
 
-// resolveURLSource turns one URL source into inline bytes, or reports that the reference
-// should be forwarded to the converter untouched.
+// resolveURLSource turns one URL source into inline bytes, or reports the
+// disposition that sends the reference to the converter untouched.
 //
-// forward=true means "leave this block exactly as it is" - the reference travels to the
-// provider untouched. Otherwise the returned base64 payload replaces it; mediaType is
-// best-effort and may be empty (the GCS path never reports one), so callers must keep
-// their fallbacks to the declared file type or a sniffed value.
-func (provider *VertexProvider) resolveURLSource(ctx *schemas.BifrostContext, key schemas.Key, rawURL string, isAnthropicFamily bool) (mediaType string, encoded string, forward bool, err error) {
-	switch classifyURLSource(rawURL, isAnthropicFamily) {
+// allowYouTubeForward gates classifyURLSource's YouTube exception: the file branches
+// pass isVertexGeminiRequestModel(ctx, request.Model), the image branches pass false
+// so a YouTube image_url keeps the fetch path. A forward disposition means "leave
+// this block exactly as it is" - the reference travels to the provider untouched.
+// Otherwise the returned base64 payload replaces it; mediaType is best-effort and
+// may be empty (the GCS path never reports one), so callers must keep their
+// fallbacks to the declared file type or a sniffed value.
+func (provider *VertexProvider) resolveURLSource(ctx *schemas.BifrostContext, key schemas.Key, rawURL string, isAnthropicFamily, allowYouTubeForward bool) (mediaType string, encoded string, disposition urlSourceDisposition, err error) {
+	switch disposition = classifyURLSource(rawURL, isAnthropicFamily, allowYouTubeForward); disposition {
 	case urlSourceFetchHTTP:
 		mediaType, encoded, err = providerUtils.FetchAndEncodeURL(ctx, rawURL)
 	case urlSourceFetchGCS:
 		encoded, err = provider.fetchGCSObjectEncoded(ctx, key, rawURL)
-	default:
-		forward = true
 	}
-	return mediaType, encoded, forward, err
+	return mediaType, encoded, disposition, err
 }
 
 // fetchGCSObjectEncoded reads a gs:// object with the request key's Google
@@ -580,9 +627,9 @@ func (provider *VertexProvider) fetchGCSObjectEncoded(ctx *schemas.BifrostContex
 // cancellation/deadlines abort in-flight downloads.
 //
 // classifyURLSource holds the per-scheme, per-family rules and cites the provider docs
-// behind each one; the short version is that http(s) is always fetched, gs:// is forwarded
-// to Gemini and fetched for Claude, and object-store URIs other than gs:// are resolvable
-// by neither side.
+// behind each one; the short version is that arbitrary http(s) is fetched, YouTube HTTPS
+// URLs on a Gemini-builder model's file blocks and gs:// are forwarded to Gemini, gs:// is
+// fetched for Claude, and object-store URIs other than gs:// are resolvable by neither side.
 func (provider *VertexProvider) inlineRemoteURLSources(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostChatRequest) error {
 	if request == nil || request.Input == nil {
 		return nil
@@ -593,6 +640,7 @@ func (provider *VertexProvider) inlineRemoteURLSources(ctx *schemas.BifrostConte
 		return nil
 	}
 	isAnthropicFamily := schemas.IsAnthropicModelFamily(ctx, request.Model)
+	isGeminiRequestModel := isVertexGeminiRequestModel(ctx, request.Model)
 	for mi := range request.Input {
 		msg := &request.Input[mi]
 		if msg.Content == nil || msg.Content.ContentBlocks == nil {
@@ -603,11 +651,23 @@ func (provider *VertexProvider) inlineRemoteURLSources(ctx *schemas.BifrostConte
 
 			// Inline url-source documents.
 			if block.File != nil && block.File.FileURL != nil && *block.File.FileURL != "" {
-				mediaType, encoded, forward, err := provider.resolveURLSource(ctx, key, *block.File.FileURL, isAnthropicFamily)
+				mediaType, encoded, disposition, err := provider.resolveURLSource(ctx, key, *block.File.FileURL, isAnthropicFamily, isGeminiRequestModel)
 				if err != nil {
 					return err
 				}
-				if !forward {
+				switch disposition {
+				case urlSourceForwardYouTube:
+					// The disposition already settled the YouTube question from the
+					// single classify parse, so the URL is not re-parsed here. Vertex
+					// needs an explicit type on a forwarded fileUri; default one in
+					// rather than overriding what the caller declared.
+					if block.File.FileType == nil {
+						mimeType := youtubeVideoMIMEType
+						block.File.FileType = &mimeType
+					}
+				case urlSourceForward:
+					// gs://, data: and other forwardable references ride untouched.
+				default:
 					block.File.FileData = &encoded
 					if mediaType != "" && block.File.FileType == nil {
 						block.File.FileType = &mediaType
@@ -617,13 +677,16 @@ func (provider *VertexProvider) inlineRemoteURLSources(ctx *schemas.BifrostConte
 			}
 
 			// Inline url-source images to a base64 data URI; Anthropic-on-Vertex
-			// accepts base64 image sources only.
+			// accepts base64 image sources only. The image branch never forwards
+			// YouTube: the exception is file-block-only (the Gemini image converter
+			// would label the forwarded reference image/jpeg), so a YouTube image_url
+			// keeps the fetch path.
 			if img := block.ImageURLStruct; img != nil && img.URL != "" {
-				mediaType, encoded, forward, err := provider.resolveURLSource(ctx, key, img.URL, isAnthropicFamily)
+				mediaType, encoded, disposition, err := provider.resolveURLSource(ctx, key, img.URL, isAnthropicFamily, false)
 				if err != nil {
 					return err
 				}
-				if !forward {
+				if disposition == urlSourceFetchHTTP || disposition == urlSourceFetchGCS {
 					if mediaType != "" {
 						img.URL = "data:" + mediaType + ";base64," + encoded
 					} else {
@@ -656,6 +719,7 @@ func (provider *VertexProvider) inlineDocumentURLsResponses(ctx *schemas.Bifrost
 		return nil
 	}
 	isAnthropicFamily := schemas.IsAnthropicModelFamily(ctx, request.Model)
+	isGeminiRequestModel := isVertexGeminiRequestModel(ctx, request.Model)
 	for mi := range request.Input {
 		msg := &request.Input[mi]
 		if msg.Content == nil || msg.Content.ContentBlocks == nil {
@@ -666,11 +730,23 @@ func (provider *VertexProvider) inlineDocumentURLsResponses(ctx *schemas.Bifrost
 
 			// Inline url-source files.
 			if f := block.ResponsesInputMessageContentBlockFile; f != nil && f.FileURL != nil && *f.FileURL != "" {
-				mediaType, encoded, forward, err := provider.resolveURLSource(ctx, key, *f.FileURL, isAnthropicFamily)
+				mediaType, encoded, disposition, err := provider.resolveURLSource(ctx, key, *f.FileURL, isAnthropicFamily, isGeminiRequestModel)
 				if err != nil {
 					return err
 				}
-				if !forward {
+				switch disposition {
+				case urlSourceForwardYouTube:
+					// The disposition already settled the YouTube question from the
+					// single classify parse, so the URL is not re-parsed here. Vertex
+					// needs an explicit type on a forwarded fileUri; default one in
+					// rather than overriding what the caller declared.
+					if f.FileType == nil {
+						mimeType := youtubeVideoMIMEType
+						f.FileType = &mimeType
+					}
+				case urlSourceForward:
+					// gs://, data: and other forwardable references ride untouched.
+				default:
 					f.FileData = &encoded
 					if mediaType != "" && f.FileType == nil {
 						f.FileType = &mediaType
@@ -680,13 +756,16 @@ func (provider *VertexProvider) inlineDocumentURLsResponses(ctx *schemas.Bifrost
 			}
 
 			// Inline url-source images to a base64 data URI; Anthropic-on-Vertex
-			// accepts base64 image sources only.
+			// accepts base64 image sources only. The image branch never forwards
+			// YouTube: the exception is file-block-only (the Gemini image converter
+			// would label the forwarded reference image/jpeg), so a YouTube image_url
+			// keeps the fetch path.
 			if img := block.ResponsesInputMessageContentBlockImage; img != nil && img.ImageURL != nil && *img.ImageURL != "" {
-				mediaType, encoded, forward, err := provider.resolveURLSource(ctx, key, *img.ImageURL, isAnthropicFamily)
+				mediaType, encoded, disposition, err := provider.resolveURLSource(ctx, key, *img.ImageURL, isAnthropicFamily, false)
 				if err != nil {
 					return err
 				}
-				if !forward {
+				if disposition == urlSourceFetchHTTP || disposition == urlSourceFetchGCS {
 					if mediaType != "" {
 						dataURI := "data:" + mediaType + ";base64," + encoded
 						img.ImageURL = &dataURI
