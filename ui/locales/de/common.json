@@ -668,6 +668,7 @@
 	},
 	"apiErrors": {
 		"networkUnreachable": "Netzwerkfehler: Verbindung zum Server nicht möglich",
+		"savedNotApplied": "Ihre Änderung wurde gespeichert, aber dieser Server hat sie noch nicht geladen. Sie wird wirksam, sobald der Server sie lädt oder neu startet.",
 		"unexpected": "Ein unerwarteter Fehler ist aufgetreten",
 		"requestTimeout": "Zeitüberschreitung der Anfrage",
 		"network": "Netzwerkfehler"
