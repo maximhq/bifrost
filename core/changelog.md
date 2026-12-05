@@ -78,3 +78,4 @@
   </Warning>
 - chore: brotli 1.2.8 and dependency updates
 - chore: upgraded Go to 1.27.4
+- feat: custom providers - `custom_provider_config.auth_scheme: "bearer"` sends an Anthropic-type custom provider's key as `Authorization: Bearer`, for Anthropic-compatible hosts that do not accept `x-api-key`
