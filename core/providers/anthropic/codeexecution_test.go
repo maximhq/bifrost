@@ -1124,10 +1124,10 @@ func TestCodeExecutionStream_SeveralUnfinishedCalls(t *testing.T) {
 						if !isCodeExecResultOnlyCall(item) && item.Status != nil {
 							status = *item.Status
 						}
-						if ci := item.ResponsesToolMessage.ResponsesCodeInterpreterToolCall; ci != nil {
+						if ci := item.ResponsesCodeInterpreterToolCall; ci != nil {
 							for _, o := range ci.Outputs {
 								if o.ResponsesCodeInterpreterOutputLogs != nil {
-									stdout += o.ResponsesCodeInterpreterOutputLogs.Logs
+									stdout += o.Logs
 								}
 							}
 						}
