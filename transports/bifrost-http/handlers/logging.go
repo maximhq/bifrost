@@ -228,6 +228,24 @@ func shouldUseFilterDataCache(ctx context.Context, query string) bool {
 	return strings.TrimSpace(query) == "" && queryscope.FromContext(ctx) == nil
 }
 
+// filterDataOwners indexes a cached filter-data response under the user it was
+// built for and that user's role, read back from the "who=<user>/<role>|" start
+// of its key (see filterDataCacheIdentity), so removing the user, changing their
+// access or changing the role's permissions clears it with one
+// Store.DeleteOwner. The shared "anon" partition belongs to no caller.
+func filterDataOwners(key string, _ map[string]interface{}) []string {
+	who, _, _ := strings.Cut(strings.TrimPrefix(key, "who="), "|")
+	slash := strings.LastIndexByte(who, '/')
+	if slash <= 0 {
+		return nil
+	}
+	owners := []string{lib.CallerOwner(schemas.MCPAuthModeUser, who[:slash])}
+	if roleID, err := strconv.ParseUint(who[slash+1:], 10, 0); err == nil && roleID != 0 {
+		owners = append(owners, lib.RoleOwner(uint(roleID)))
+	}
+	return owners
+}
+
 // filterDataCacheIdentity returns the cache-key fragment that partitions
 // filterdata responses per caller.
 //
@@ -372,9 +390,11 @@ type filterDataCacheEntry struct {
 }
 
 // newFilterDataCache creates a filter-data cache whose responses live in the
-// live-store table named name.
+// live-store table named name, indexed by the user and role each was built for
+// (see filterDataOwners).
 func newFilterDataCache(live *livestore.Store, name string) (*filterDataCache, error) {
-	payloads, err := live.NewTable[string, map[string]interface{}](context.Background(), name, livestore.WithTTL(filterDataCacheTTL))
+	// caller-keyed: logs filter data
+	payloads, err := live.NewTable[string, map[string]interface{}](context.Background(), name, livestore.WithTTL(filterDataCacheTTL), livestore.OwnedBy(filterDataOwners))
 	if err != nil {
 		return nil, err
 	}

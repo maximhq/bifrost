@@ -61,6 +61,7 @@ func splitHeaderCredentialCacheKey(key string) (mode, identity, clientID string,
 func newHeaderCredentialCache(live *livestore.Store) (*headerCredentialCache, error) {
 	// Concurrent lookups of one credential share one load and its result or error, as the
 	// singleflight this cache replaced did.
+	// caller-keyed: header credentials
 	cache, err := live.NewCache[cachedHeaderCredential](context.Background(), credentialCache, livestore.WithSharedFills[cachedHeaderCredential]())
 	if err != nil {
 		return nil, err
@@ -138,11 +139,6 @@ func (c *headerCredentialCache) EvictByUser(userID string) {
 		mode, identity, _, ok := splitHeaderCredentialCacheKey(key)
 		return ok && mode == string(schemas.MCPAuthModeUser) && identity == userID
 	})
-}
-
-// Flush drops every cached entry.
-func (c *headerCredentialCache) Flush() {
-	c.cache.Flush()
 }
 
 // Len reports the number of cached entries.

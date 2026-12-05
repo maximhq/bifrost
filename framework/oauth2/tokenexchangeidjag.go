@@ -71,6 +71,7 @@ type idjagGrantCache struct {
 func newIDJAGGrantCache(live *livestore.Store) (*idjagGrantCache, error) {
 	// Concurrent requests for one grant share one exchange and its result or error, as the cache
 	// this replaced did.
+	// caller-keyed: Cross App Access grants
 	cache, err := live.NewCache[*idjagGrant](context.Background(), idjagGrantsCache,
 		livestore.WithSharedFills[*idjagGrant](),
 		livestore.WithValidator(func(g *idjagGrant) bool { return g != nil && time.Now().Before(g.expiresAt) }),

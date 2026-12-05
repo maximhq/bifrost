@@ -2400,14 +2400,3 @@ func (p *OAuth2Provider) EvictUserTokensByUser(userID string) {
 	p.userTokens.EvictByUser(userID)
 	p.evictIDJAGGrants(func(k idjagGrantKey) bool { return k.userID == userID })
 }
-
-// FlushUserTokenCache drops every cached per-user access token. The coarse
-// fallback for mutations whose blast radius cannot be scoped to one client
-// or virtual key. Side-effect only.
-func (p *OAuth2Provider) FlushUserTokenCache() {
-	if p == nil {
-		return
-	}
-	p.userTokens.Flush()
-	p.evictIDJAGGrants(func(idjagGrantKey) bool { return true })
-}

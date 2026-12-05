@@ -13,7 +13,7 @@ import (
 const tableShards = 64
 
 // TableOption configures a table at creation: WithTTL, WithGeneration, HoldsHandles,
-// WithWriteTimes, KeyedBy and Interns make one.
+// WithWriteTimes, KeyedBy, Interns and OwnedBy make one.
 type TableOption interface{ applyTable(*tableOptions) }
 
 // tableOptionFunc is a TableOption that sets fields of a table's options.
@@ -31,6 +31,7 @@ type tableOptions struct {
 	keyed      bool          // KeyedBy was given
 	keyedBy    Kind          // the kind whose IDs key the table, when keyed
 	interns    []tableBinder // the Interns declarations, bound to the value type at creation
+	owners     any           // the OwnedBy function, bound to the key and value types at creation
 }
 
 // WithTTL gives every entry Put stores an expiry of ttl. Expired entries read as missing and
@@ -82,16 +83,19 @@ type Table[K comparable, V any] struct {
 	onSet    atomic.Pointer[func(k K, v V, writtenAt, expiresAt int64)] // the observer OnSet installs
 	onDelete atomic.Pointer[func(k K, deletedAt int64)]                 // the observer OnDelete installs
 	interns  []tableIntern[V]                                           // the Interns declarations, fixed before the table is shared
+	owners   func(K, V) []string                                        // the OwnedBy function; nil when the table indexes no owners
 }
 
 // tableShard is one lock and its part of the table. An entry that neither expires nor carries a
 // stamp is kept in plain as its value alone, so a table whose entries never expire pays nothing
 // per entry for either; every other entry is in m. A key is in at most one of the two, and
-// each map is made by the first write that needs it.
+// each map is made by the first write that needs it. In a table created OwnedBy, owned lists the
+// shard's keys under each owner of their entries.
 type tableShard[K comparable, V any] struct {
 	mu    sync.RWMutex
 	plain map[K]V
 	m     map[K]tableEntry[V]
+	owned map[string]map[K]struct{}
 }
 
 // get returns the entry under k from whichever map holds it. The caller holds mu.
@@ -167,8 +171,13 @@ func (s *Store) NewTable[K comparable, V any](ctx context.Context, name string, 
 	if err != nil {
 		return nil, err
 	}
+	owners, err := bindOwners[K, V](name, o.owners)
+	if err != nil {
+		return nil, err
+	}
 	t := newTable[K, V](name, o)
 	t.interns = interns
+	t.owners = owners
 	if err := s.addTable(name, t, o.keyedBy); err != nil {
 		return nil, err
 	}
@@ -334,9 +343,14 @@ func (t *Table[K, V]) putEntry(k K, e tableEntry[V]) tableEntry[V] {
 
 // sharedLocked returns e with the shared copies of its interned parts, counting their uses, and
 // gives back the uses of the entry under k it replaces, live or expired; a table without Interns
-// gets e back as it is. Every write calls it right before sh.set, so no write skips the count, and
-// it inlines, so a table without Interns pays one branch. The caller holds sh.mu.
+// gets e back as it is. In a table created OwnedBy it also moves k in the owner index from the
+// owners of the entry it replaces to those of e. Every write calls it right before sh.set, so no
+// write skips the count or the index, and it inlines, so a table with neither pays two branches.
+// The caller holds sh.mu.
 func (t *Table[K, V]) sharedLocked(sh *tableShard[K, V], k K, e tableEntry[V]) tableEntry[V] {
+	if t.owners != nil {
+		t.reindexLocked(sh, k, e.v)
+	}
 	if len(t.interns) == 0 {
 		return e
 	}
@@ -355,9 +369,13 @@ func (t *Table[K, V]) shareLocked(sh *tableShard[K, V], k K, e tableEntry[V]) ta
 	return e
 }
 
-// releaseLocked gives back the uses of the entry under k, live or expired. Every delete calls it
-// right before sh.del, and it inlines as sharedLocked does. The caller holds sh.mu.
+// releaseLocked gives back the uses of the entry under k, live or expired, and takes k out of the
+// owner index. Every delete calls it right before sh.del, and it inlines as sharedLocked does. The
+// caller holds sh.mu.
 func (t *Table[K, V]) releaseLocked(sh *tableShard[K, V], k K) {
+	if t.owners != nil {
+		t.unindexLocked(sh, k)
+	}
 	if len(t.interns) > 0 {
 		t.releaseKey(sh, k)
 	}
@@ -577,7 +595,7 @@ func (t *Table[K, V]) Range(fn func(k K, v V) bool) {
 }
 
 // sweep removes entries that are expired at the given time or from an older generation, giving
-// back their uses.
+// back their uses and taking them out of the owner index.
 func (t *Table[K, V]) sweep(at int64) {
 	for i := range t.shards {
 		sh := &t.shards[i]
@@ -587,6 +605,7 @@ func (t *Table[K, V]) sweep(at int64) {
 			for k, v := range sh.plain {
 				if !t.live(tableEntry[V]{v: v}, at) {
 					t.release(v)
+					t.unindexValueLocked(sh, k, v)
 					delete(sh.plain, k)
 				}
 			}
@@ -594,6 +613,7 @@ func (t *Table[K, V]) sweep(at int64) {
 		for k, e := range sh.m {
 			if !t.live(e, at) {
 				t.release(e.v)
+				t.unindexValueLocked(sh, k, e.v)
 				delete(sh.m, k)
 			}
 		}
@@ -601,7 +621,8 @@ func (t *Table[K, V]) sweep(at int64) {
 	}
 }
 
-// clear removes every entry, giving back their uses. A table without Interns drops its maps whole.
+// clear removes every entry, giving back their uses, and empties the owner index. A table without
+// Interns drops its maps whole.
 func (t *Table[K, V]) clear() {
 	for i := range t.shards {
 		sh := &t.shards[i]
@@ -614,7 +635,7 @@ func (t *Table[K, V]) clear() {
 				t.release(e.v)
 			}
 		}
-		sh.plain, sh.m = nil, nil
+		sh.plain, sh.m, sh.owned = nil, nil, nil
 		sh.mu.Unlock()
 	}
 }

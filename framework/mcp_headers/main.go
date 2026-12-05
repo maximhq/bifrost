@@ -362,16 +362,6 @@ func (p *Provider) EvictCredentialsByUser(userID string) {
 	p.credentials.EvictByUser(userID)
 }
 
-// FlushCredentialCache drops every cached per-user header credential. The
-// coarse fallback for mutations whose blast radius cannot be scoped to one
-// client or virtual key. Side-effect only.
-func (p *Provider) FlushCredentialCache() {
-	if p == nil {
-		return
-	}
-	p.credentials.Flush()
-}
-
 // InitiateUserSubmissionFlow creates a pending mcp_per_user_header_flows
 // row keyed by (mode, identity, mcp_client_id), mints a
 // mcp_headers_auth temp-token bound to the new row's ID, and returns the
