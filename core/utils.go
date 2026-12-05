@@ -187,6 +187,15 @@ func validateKey(providerKey schemas.ModelProvider, key *schemas.Key) error {
 		if key.OmlxKeyConfig.URL.GetValue() == "" {
 			return fmt.Errorf("omlx_key_config.url is required")
 		}
+		// The URL is shown in plain text wherever the key is read back, so it may not be a
+		// place to hide a credential. An oMLX server needs neither; auth goes in the key value.
+		parsedOmlxURL, err := url.Parse(strings.TrimSpace(key.OmlxKeyConfig.URL.GetValue()))
+		if err != nil {
+			return fmt.Errorf("omlx_key_config.url must be a valid URL: %w", err)
+		}
+		if parsedOmlxURL.User != nil {
+			return fmt.Errorf("omlx_key_config.url must not contain userinfo")
+		}
 	case schemas.SGL:
 		if key.SGLKeyConfig == nil {
 			return fmt.Errorf("sgl_key_config is required")
