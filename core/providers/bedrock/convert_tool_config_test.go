@@ -1553,6 +1553,136 @@ func TestConvertToolConfigFromFiltered_TypoPinWithNamelessWebSearchRejected(t *t
 	}
 }
 
+// TestToBedrockResponsesRequest_TypoPinWithNamelessFileSearchRejected covers the
+// /v1/responses shape where {"type":"file_search"} has a nil Name and
+// tool_choice has a typo in a sibling function tool name.
+func TestToBedrockResponsesRequest_TypoPinWithNamelessFileSearchRejected(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	req := &schemas.BifrostResponsesRequest{
+		Provider: schemas.Bedrock,
+		Model:    "global.anthropic.claude-sonnet-4-6",
+		Input:    []schemas.ResponsesMessage{glmUserMessage("What is the weather?")},
+		Params: &schemas.ResponsesParameters{
+			Tools: []schemas.ResponsesTool{
+				{
+					Type: schemas.ResponsesToolTypeFunction,
+					Name: schemas.Ptr("get_weather"),
+					ResponsesToolFunction: &schemas.ResponsesToolFunction{
+						Parameters: &schemas.ToolFunctionParameters{Type: "object"},
+					},
+				},
+				{Type: schemas.ResponsesToolTypeFileSearch},
+			},
+			ToolChoice: &schemas.ResponsesToolChoice{
+				ResponsesToolChoiceStruct: &schemas.ResponsesToolChoiceStruct{
+					Type: schemas.ResponsesToolChoiceTypeFunction,
+					Name: schemas.Ptr("get_weatherr"),
+				},
+			},
+		},
+	}
+	_, err := ToBedrockResponsesRequest(ctx, req)
+	if err == nil {
+		t.Fatalf("expected error for typo tool_choice pin alongside nameless file_search, got nil")
+	}
+	if _, ok := providerUtils.AsBifrostBadRequestError(err); !ok {
+		t.Errorf("expected a 400 invalid-request error, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "get_weatherr") || !strings.Contains(err.Error(), "is not defined in tools") {
+		t.Errorf("expected error to name the unknown tool, got %v", err)
+	}
+}
+
+// TestConvertToolConfigFromFiltered_TypoPinWithNamelessFileSearchRejected covers
+// the ChatCompletions path where a nameless file_search tool sits alongside a
+// function tool and tool_choice has a typo.
+func TestConvertToolConfigFromFiltered_TypoPinWithNamelessFileSearchRejected(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	model := "global.anthropic.claude-sonnet-4-6"
+	params := &schemas.ChatParameters{
+		Tools: []schemas.ChatTool{
+			{
+				Type:     schemas.ChatToolTypeFunction,
+				Function: &schemas.ChatToolFunction{Name: "get_weather", Parameters: &schemas.ToolFunctionParameters{Type: "object"}},
+			},
+			{Type: schemas.ChatToolType("file_search")},
+		},
+		ToolChoice: &schemas.ChatToolChoice{
+			ChatToolChoiceStruct: &schemas.ChatToolChoiceStruct{
+				Type:     schemas.ChatToolChoiceTypeFunction,
+				Function: &schemas.ChatToolChoiceFunction{Name: "get_weatherr"},
+			},
+		},
+	}
+	filtered := []schemas.ChatTool{params.Tools[0]}
+	caps := schemas.ResolveModelCaps(schemas.Bedrock, model)
+	_, _, err := convertToolConfigFromFiltered(ctx, model, caps, params, filtered)
+	if err == nil {
+		t.Fatalf("expected error for typo tool_choice pin alongside nameless file_search, got nil")
+	}
+	if _, ok := providerUtils.AsBifrostBadRequestError(err); !ok {
+		t.Errorf("expected a 400 invalid-request error, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "get_weatherr") || !strings.Contains(err.Error(), "is not defined in tools") {
+		t.Errorf("expected error to name the unknown tool, got %v", err)
+	}
+}
+
+// TestToBedrockResponsesRequest_TypoPinWithNamelessServerToolsRejected covers
+// the remaining known nameless built-in server tool types so none of them
+// disable unknown-pin validation on a sibling tool.
+func TestToBedrockResponsesRequest_TypoPinWithNamelessServerToolsRejected(t *testing.T) {
+	toolTypes := []schemas.ResponsesToolType{
+		schemas.ResponsesToolTypeFileSearch,
+		schemas.ResponsesToolType("file_search_20250101"),
+		schemas.ResponsesToolTypeImageGeneration,
+		schemas.ResponsesToolTypeAdvisor,
+		schemas.ResponsesToolType("advisor_20260301"),
+		schemas.ResponsesToolTypeMemory,
+		schemas.ResponsesToolTypeShell,
+		schemas.ResponsesToolTypeApplyPatch,
+		schemas.ResponsesToolTypeXSearch,
+	}
+	for _, tt := range toolTypes {
+		t.Run(string(tt), func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			req := &schemas.BifrostResponsesRequest{
+				Provider: schemas.Bedrock,
+				Model:    "global.anthropic.claude-sonnet-4-6",
+				Input:    []schemas.ResponsesMessage{glmUserMessage("What is the weather?")},
+				Params: &schemas.ResponsesParameters{
+					Tools: []schemas.ResponsesTool{
+						{
+							Type: schemas.ResponsesToolTypeFunction,
+							Name: schemas.Ptr("get_weather"),
+							ResponsesToolFunction: &schemas.ResponsesToolFunction{
+								Parameters: &schemas.ToolFunctionParameters{Type: "object"},
+							},
+						},
+						{Type: tt},
+					},
+					ToolChoice: &schemas.ResponsesToolChoice{
+						ResponsesToolChoiceStruct: &schemas.ResponsesToolChoiceStruct{
+							Type: schemas.ResponsesToolChoiceTypeFunction,
+							Name: schemas.Ptr("get_weatherr"),
+						},
+					},
+				},
+			}
+			_, err := ToBedrockResponsesRequest(ctx, req)
+			if err == nil {
+				t.Fatalf("expected error for typo tool_choice pin alongside nameless %s, got nil", tt)
+			}
+			if _, ok := providerUtils.AsBifrostBadRequestError(err); !ok {
+				t.Errorf("expected a 400 invalid-request error, got %v", err)
+			}
+			if !strings.Contains(err.Error(), "get_weatherr") || !strings.Contains(err.Error(), "is not defined in tools") {
+				t.Errorf("expected error to name the unknown tool, got %v", err)
+			}
+		})
+	}
+}
+
 // codexRootOneOfSchema is the Codex automation_update shape: a tool whose
 // input_schema is a root-level oneOf, which Claude rejects on Converse.
 const codexRootOneOfSchema = `{"type":"object","oneOf":[{"type":"object","properties":{"mode":{"const":"create"},"name":{"type":"string"}},"required":["mode","name"],"additionalProperties":false},{"type":"object","properties":{"mode":{"const":"update"},"id":{"type":"string"}},"required":["mode","id"],"additionalProperties":false}]}`

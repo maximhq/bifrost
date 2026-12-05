@@ -644,10 +644,28 @@ func bedrockServerToolNameForType(toolType string) string {
 	case toolType == string(schemas.ResponsesToolTypeWebFetch),
 		strings.HasPrefix(toolType, "web_fetch_"):
 		return "web_fetch"
+	case toolType == string(schemas.ResponsesToolTypeFileSearch),
+		strings.HasPrefix(toolType, "file_search_"):
+		return "file_search"
+	case toolType == string(schemas.ResponsesToolTypeImageGeneration),
+		strings.HasPrefix(toolType, "image_generation_"):
+		return "image_generation"
+	case toolType == string(schemas.ResponsesToolTypeAdvisor),
+		strings.HasPrefix(toolType, "advisor_"):
+		return "advisor"
+	case toolType == string(schemas.ResponsesToolTypeMemory),
+		strings.HasPrefix(toolType, "memory_"):
+		return "memory"
 	case toolType == string(schemas.ResponsesToolTypeLocalShell),
 		toolType == "bash",
 		strings.HasPrefix(toolType, "bash_"):
 		return "bash"
+	case toolType == string(schemas.ResponsesToolTypeShell):
+		return "shell"
+	case toolType == string(schemas.ResponsesToolTypeApplyPatch):
+		return "apply_patch"
+	case toolType == string(schemas.ResponsesToolTypeXSearch):
+		return "x_search"
 	case toolType == string(schemas.ResponsesToolTypeCodeInterpreter),
 		toolType == "code_execution",
 		strings.HasPrefix(toolType, "code_execution_"):

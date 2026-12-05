@@ -373411,7 +373411,7 @@
     },
     {
       "name": "430. Bedrock unknown tool_choice pin (#9797 / PR #9811)",
-      "description": "Regression cases for #9797 / PR #9811: Bedrock tool_choice pins naming a tool not present in tools must be rejected with HTTP 400 naming the raw client-sent pin across Chat Completions, Responses, Anthropic Messages, Bedrock Converse, and Bedrock Converse Stream.",
+      "description": "Regression cases for #9797 / PR #9811: Bedrock tool_choice pins naming a tool not present in tools must be rejected with HTTP 400 naming the raw client-sent pin across Chat Completions, Responses, Anthropic Messages, Anthropic Messages Stream, Bedrock Converse, and Bedrock Converse Stream.",
       "item": [
         {
           "name": "[EXPECT-400] Bedrock Chat Completions unknown tool_choice pin - pin names tool never sent - #9797",
@@ -373541,6 +373541,57 @@
             "body": {
               "mode": "raw",
               "raw": "{\n  \"model\": \"bedrock/global.anthropic.claude-sonnet-4-6\",\n  \"max_tokens\": 500,\n  \"messages\": [{\"role\":\"user\",\"content\":\"What's the weather?\"}],\n  \"tools\": [{\"name\":\"get_weather\",\"description\":\"Get weather\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}],\n  \"tool_choice\": {\"type\":\"tool\",\"name\":\"nonexistent_tool\"}\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-400] Bedrock Anthropic messages stream unknown tool_choice pin - pin names tool never sent - #9797",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Regression for #9797/#9811: a tool_choice pin naming a tool the client never",
+                  "// sent must be rejected with 400 before any provider dispatch. The error must",
+                  "// name the raw pin (not an aliased name) so the caller can match it to their",
+                  "// request. The route is in the case name; the body shape and headers match a",
+                  "// real client on that route.",
+                  "pm.test('unknown tool_choice pin rejected with 400', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(400);",
+                  "  pm.expect(pm.response.text(), 'failed: ' + pm.response.text()).to.include('nonexistent_tool');",
+                  "  pm.expect(pm.response.text(), 'failed: ' + pm.response.text()).to.include('is not defined in tools');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.anthropic.claude-sonnet-4-6\",\n  \"max_tokens\": 500,\n  \"stream\": true,\n  \"messages\": [{\"role\":\"user\",\"content\":\"What's the weather?\"}],\n  \"tools\": [{\"name\":\"get_weather\",\"description\":\"Get weather\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}],\n  \"tool_choice\": {\"type\":\"tool\",\"name\":\"nonexistent_tool\"}\n}"
             },
             "url": {
               "raw": "{{baseUrl}}/anthropic/v1/messages",
