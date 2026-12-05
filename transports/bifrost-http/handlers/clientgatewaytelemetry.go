@@ -101,9 +101,6 @@ func (ep *clientGatewayEndpoint) telemetryIdentity(ctx *fasthttp.RequestCtx) *cl
 func (ep *clientGatewayEndpoint) telemetryConfig() *configtables.ClientGatewayTelemetryConfig {
 	ep.store.Mu.RLock()
 	defer ep.store.Mu.RUnlock()
-	if ep.store.ClientConfig == nil {
-		return nil
-	}
 	return ep.profile.Telemetry(ep.store.ClientConfig.OAuth2ServerConfig)
 }
 

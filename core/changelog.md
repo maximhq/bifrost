@@ -1,3 +1,7 @@
+- fix: anthropic - a non-streaming Claude response with thinking between server-tool calls keeps each thinking run where the model produced it, as its own reasoning item in /v1/responses output and in place on /anthropic/v1/messages when the raw response is not sent back, so sending that output back as the next input is no longer rejected with "thinking blocks ... cannot be modified"; a response that ends in thinking (a max_tokens stop) keeps that last thinking block (#10451) [@sangram-neubird](https://github.com/sangram-neubird)
+- fix: a retry or fallback stream that panics now ends with an error chunk and an error post-hook, even after an earlier attempt failed on its first chunk (#10202) (thanks [@ahmedabdou14](https://github.com/ahmedabdou14)!)
+- [fix]: Anthropic requests that carry `computer_toolset_20260801` or `browser_toolset_20260801` no longer get the `fine-grained-tool-streaming` beta that Bifrost derives from `eager_input_streaming`, on the Messages route and on Bedrock Converse. Anthropic rejects that beta beside a toolset with a 400 and accepts the flag without it.
+- [fix]: Haiku 5.5 keeps the computer toolset, and a dated computer tool or a Responses `computer_use_preview` tool reaches it as the toolset on the Claude API and Vertex and as `computer_20251124` on Bedrock.
 - fix: stop stripping thinking on prefix binding 400s and forward block_binding to Azure
 - [fix]: Anthropic requests send every custom tool `input_schema` with a `"type":"object"` root, which Anthropic requires. A chat function tool whose `parameters` root has no `type` was sent without `input_schema`, and the Responses converter sent such a root without `type`; both were rejected with a 400. A root `anyOf` / `oneOf` / `allOf` is now rewritten into an object schema, as for a typed root, and any other typeless root (`{}`, a bare `properties`, `description` or `$ref` object) gets `"type":"object"` with its other keys kept [@KamilDziemba](https://github.com/KamilDziemba)
 - [fix]: Anthropic-compatible responses report stop_reason "stop_sequence" with the matched stop_sequence instead of end_turn/null when Claude (Anthropic or Vertex) stops on a requested stop sequence, in both streaming and non-streaming responses. The matched sequence now survives the Bifrost Responses round trip via an optional stop_sequence field; OpenAI-style "stop" finishes still map to end_turn [@jimseiwert](https://github.com/jimseiwert)
@@ -15,6 +19,7 @@
 - fix: a zero provider usage.cost returns as total_cost 0 instead of an empty cost object (#9000) [@kunalgoesbyken](https://github.com/kunalgoesbyken)
 - fix: bedrock - the InvokeModel streaming message_start now carries stop_reason and stop_sequence as null, as Anthropic and Bedrock send them
 [fix]: preserve cache-write TTL usage on Bedrock Invoke responses [@gauravch-code](https://github.com/gauravch-code)
+- [fix]: anthropic - preserve optional upstream error codes in shared HTTP error parsing [@lmvdz](https://github.com/lmvdz)
 - feat: baseten - new provider for Model APIs and dedicated deployments: chat, Responses, embeddings, transcription, decisions through System One, image generation on dedicated deployments (including `/predict` URLs) and rerank on BEI deployments
 - feat: kimchi - new provider for chat, Responses, embeddings and list models (thanks [@arnasnn](https://github.com/arnasnn)!)
 - feat: machgen - new provider for image generation, image edit and async video generation (submit, retrieve, download), with model listing (thanks [@nishkarsh-machgen](https://github.com/nishkarsh-machgen)!)
@@ -68,5 +73,9 @@
 - fix: gemini - audio `fileData` parts are no longer treated as transcription
 - fix: vertex - model listing on `us` and `eu` keys uses the regional endpoint host, and token errors show the underlying cause
 - fix: streams cancelled before the upstream's first byte run their terminal post-hooks
+- fix: core - isolate per-request identity and cancellation for nil-context Go SDK calls
+  <Warning>
+  Behaviour change for Go SDK users passing a `nil` `*schemas.BifrostContext`: nil-context requests no longer inherit values from `bifrost.ctx` or the `Init` parent context (`BifrostContextKeyVirtualKey`, `BifrostContextKeyAPIKeyName`, `BifrostContextKeyAPIKeyID`, `BifrostContextKeyAvailableProviders`, or custom plugin keys). Pass an explicit `*schemas.BifrostContext` when sharing key selection, governance, or custom values across calls.
+  </Warning>
 - chore: brotli 1.2.8 and dependency updates
 - chore: upgraded Go to 1.27.4
