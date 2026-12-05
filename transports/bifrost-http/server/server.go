@@ -155,6 +155,7 @@ type BifrostHTTPServer struct {
 	NotificationService  *handlers.NotificationService
 	RSSFeedsHandler      *handlers.RSSFeedsHandler
 	WarpHandler          *handlers.WarpHandler
+	evals                *evalsRuntime // evaluation queue and runner; nil until RegisterAPIRoutes builds them
 	MCPServerHandler     *handlers.MCPServerHandler
 	BifrostMCP           *handlers.BifrostMCP          // the gateway's API as MCP tools on /v1/mcp; its server loads after boot
 	BifrostMCPToolAccess handlers.BifrostMCPToolAccess // set before StartBifrostMCP to shape tools/list per caller
@@ -3309,6 +3310,9 @@ func (s *BifrostHTTPServer) RegisterAPIRoutes(ctx context.Context, managers Mana
 	if h, ok := CreateHandler(handlers.NewPromptsHandler(s.Config.ConfigStore, managers)); ok {
 		h.RegisterRoutes(s.Router, configRoutes...)
 	}
+	if evalsHandler := s.setupEvals(s.Ctx); evalsHandler != nil {
+		evalsHandler.RegisterRoutes(s.Router, configRoutes...)
+	}
 	if h, ok := CreateHandler(handlers.NewFeatureFlagsHandler(s.Config.FeatureFlags, s.Config.ConfigStore)); ok {
 		h.RegisterRoutes(s.Router, configRoutes...)
 	}
@@ -4273,6 +4277,9 @@ func (s *BifrostHTTPServer) Start() error {
 				s.WarpHandler.Shutdown()
 				logger.Info("warp shutdown completed")
 			}
+			// Evals next, for the same reason as Warp: its jobs call the client.
+			logger.Info("shutting down evals...")
+			s.shutdownEvals()
 			logger.Info("closing agent gateway...")
 			s.CloseAgentGateway()
 			logger.Info("shutting down bifrost client...")

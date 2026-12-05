@@ -577,6 +577,10 @@
 			"serviceTier": "Livello di servizio",
 			"serviceTierHelp": "Inviato con le richieste chat e responses al posto di qualsiasi livello di servizio indicato dalla richiesta. Ogni provider inoltra solo i livelli supportati dal suo modello.",
 			"serviceTierNotSet": "Non impostato",
+			"useForEvals": "Usa per le valutazioni",
+			"useForEvalsHelp": "Consente ai valutatori di chiamare i modelli con questa chiave. Le valutazioni usano solo le chiavi con questa opzione attiva. Così non competono mai con il traffico di produzione sulle altre chiavi.",
+			"evalConcurrency": "Concorrenza delle valutazioni",
+			"evalConcurrencyHelp": "Il numero massimo di valutazioni eseguite insieme su questa chiave, contando tutte le istanze di Bifrost. Le altre attendono in coda. Lascia vuoto per il valore predefinito di 4.",
 			"vpcEndpointsOptional": "Endpoint VPC (opzionale)",
 			"vpcEndpointsHelp": "Instrada il traffico tramite interface VPC endpoint invece degli endpoint regionali pubblici. Usa il nome DNS di ciascun endpoint dalla console VPC, non l'ID. La region è comunque obbligatoria: imposta lo scope di firma della richiesta.",
 			"vpc": {
