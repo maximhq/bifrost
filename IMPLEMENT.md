@@ -9,11 +9,23 @@ every private feature in **one injected folder** instead of scattering edits thr
 provides** — plugin interfaces and hook variables in Go, alias paths, runtime registries, the store
 and the locale catalogs in the frontend.
 
-The injected folder is optional. Without it, the OSS build behaves exactly as it does today and needs
-no changes; with it, no OSS file has to know the feature exists. That is what makes this approach
-easy to review, rebase on upstream and maintain: your features are grouped in one place, upstream
-files stay untouched, and registration goes through the same contracts the built-in features use.
-`twsl/` is the concrete name used throughout this document; any edition name works.
+The injected folder is in the tree today. `ui/app/twsl/` is a real, committed directory wired into
+`ui/tsconfig.json` ahead of `ui/app/_fallbacks/enterprise/`, so anything implemented under
+`ui/app/twsl/` overrides the fallback OSS implementation. There is no build flag: the frontend is
+built from the twsl tree as long as that directory is present, and the fallback tree stays as the OSS
+baseline and the contract every injected module must match.
+
+The plan is to move this code into a separate repository later and use the upstream
+`ui/app/enterprise` symlink path directly instead of an in-tree directory. The same aliases then
+point at the symlink when it exists and at the fallbacks when it does not — that is when a checkout
+produces an OSS-only frontend build (§1.1). Until then, an OSS-only frontend build from this checkout
+is not available; deleting the folder is not a supported workflow.
+
+The Go side is independent: no OSS module imports `twsl/`, so an OSS `GOWORK=off` build cannot pull
+the edition in. The point of the split is reviewability and rebases: your features are grouped in one
+place, upstream files stay untouched except for narrow seams, and registration goes through the same
+contracts the built-in features use. `twsl/` is the concrete name used throughout this document;
+any edition name works.
 
 It has two parts:
 
@@ -40,6 +52,31 @@ It has two parts:
 6. **Cost rule still applies.** A hook added to the request path ships with a `Benchmark*` run with
    `-benchmem` and must add only a nil/empty check to requests that do not use the feature.
 
+### 1.1 Edition lifecycle — in-tree now, separate repository later
+
+| Phase | Frontend source | How it is selected | Fallback tree |
+|---|---|---|---|
+| Now | `ui/app/twsl/` is a real, committed directory | injected in `ui/tsconfig.json` ahead of `_fallbacks/enterprise`; Vite/Vitest aliases point at the same root | always present as the baseline; anything implemented in `twsl/` overrides it |
+| Later | twsl code lives in another repository, symlinked into `ui/app/enterprise` (upstream layout) | the same aliases resolve to the symlink when present, to `_fallbacks/enterprise` when absent | a checkout without the symlink builds the OSS UI |
+
+Rules that follow from this:
+
+- There is no build flag and no opt-out while `ui/app/twsl/` is committed. The frontend built from
+  this checkout is the twsl edition; the fallback tree is the OSS implementation that twsl layers
+  over, not a second build mode.
+- `ui/tsconfig.json` lists `app/twsl/*` first and `_fallbacks/enterprise/*` second. TypeScript takes
+  the first existing path, so any module present under `app/twsl/` overrides the fallback with the
+  same relative path. Keep the fallback exports and props in sync — they are the contract each
+  injected module must satisfy.
+- Vite and Vitest resolve the aliases to the injected root so the runtime matches typecheck.
+  `BIFROST_IS_ENTERPRISE` is the resulting compile-time define; with `app/twsl/` in the tree it is
+  true (§B2).
+- Moving to a separate repository changes only where the injected source lives — on-disk directory
+  today, `app/enterprise` symlink tomorrow. No consumer import changes, and a checkout without the
+  symlink falls back to the OSS UI automatically (§B2).
+- The Go side is unaffected: no OSS module imports `twsl/`, and `go.work` only includes it when
+  `setup-workspace` finds `twsl/go.mod` (§4.3). `GOWORK=off` builds never see it.
+
 ---
 
 ## 2. What the code shows today
@@ -49,12 +86,13 @@ It has two parts:
 The frontend combines three mechanisms:
 
 - **Injected folder / alias.** Upstream, `ui/app/enterprise` is a symlink to the external
-  `bifrost-enterprise` checkout; in this blueprint the injected folder is a **real directory**,
-  `ui/app/twsl/`, kept directly in the tree. Build mode is decided by folder existence
-  (`ui/vite.config.mts:11`). `@enterprise/*` resolves to `app/twsl/*` first, then
-  `app/_fallbacks/enterprise/*` (`ui/tsconfig.json:18-20`, `ui/vite.config.mts:37-45`,
-  `ui/vitest.config.ts:6,13`). Vite keeps `preserveSymlinks: true` for compatibility with the
-  upstream layout; it has no effect on a real directory.
+  `bifrost-enterprise` checkout; here the injected folder is a **real directory**, `ui/app/twsl/`,
+  kept directly in the tree and injected in `ui/tsconfig.json`. `@enterprise/*` resolves to
+  `app/twsl/*` first, then `app/_fallbacks/enterprise/*` (`ui/tsconfig.json:18-20`,
+  `ui/vite.config.mts:37-45`, `ui/vitest.config.ts:6,13`), so anything implemented in `twsl/`
+  overrides the OSS fallback. Vite keeps `preserveSymlinks: true` for compatibility with the
+  upstream layout; it has no effect on a real directory. The later plan is to move the code into
+  another repository and use the `app/enterprise` symlink path directly.
 - **No-op fallbacks.** `ui/app/_fallbacks/enterprise/lib/registrations/*.ts` are empty side-effect
   modules (`export {}`), and the component fallbacks are placeholder views/reducers/RBAC stubs.
 - **Runtime registries.** `ui/lib/registries/*.tsx` own a typed contract plus `registerX`/`getX`
@@ -62,7 +100,8 @@ The frontend combines three mechanisms:
   `logs.tsx:23`, `dashboard.tsx:33`, `liveNotices.tsx:39`, `mcpClientAccessGrants.tsx:44`.
   OSS consumers side-effect-import `@enterprise/lib/registrations/<name>` and read through the
   getter. Enterprise replaces the registration module, which calls `register*` at module load.
-- `process.env.BIFROST_IS_ENTERPRISE` (`ui/vite.config.mts:49`) is the compile-time edition flag.
+- `process.env.BIFROST_IS_ENTERPRISE` (`ui/vite.config.mts:49`) is the compile-time edition flag;
+  with `app/twsl/` in the tree the Vite/Vitest aliases point there and the define is `"true"`.
 
 The three portable ideas are: **narrow typed seam with safe default**, **registration at boot before
 first use**, and **all implementations in one injected folder**.
@@ -120,9 +159,11 @@ safety.
     └── auth/                                      # SCIM, RBAC, SSO, OAuth2Extensions
 ```
 
-The frontend counterpart is **not** a subfolder of `twsl/` for now: `ui/app/twsl/` is a real
-directory in the OSS tree (see Part B). The two halves are independent, so either can be added
-without the other.
+The frontend counterpart is **not** a subfolder of `twsl/` for now: `ui/app/twsl/` is a real,
+committed directory in the tree, injected in `ui/tsconfig.json` ahead of the fallbacks (§1.1, Part
+B). The two halves are independent: the Go half is opt-in through `go.work`, while the frontend half
+is active as long as the directory is present. The later move to a separate repository and the
+`app/enterprise` symlink changes only the frontend source location.
 
 Naming: `twsl/` is the folder; module path is a placeholder — use something like
 `github.com/twsl/bifrost/twsl` or `github.com/maximhq/bifrost/twsl` and keep it consistent in
@@ -260,8 +301,10 @@ fi
 ```
 
 Do **not** add `twsl/` to `cleanup-enterprise` — that target only removes the legacy UI link, and
-`twsl/` holds real source. Keep `GOWORK=off` builds working:
-they must not reference `twsl`.
+`twsl/` holds real source. Deleting the folder is not a build mode: it just removes the code from
+this checkout. When the code later moves to a separate repository, use the `app/enterprise` symlink
+and keep `cleanup-enterprise` scoped to that link (§B2). Keep `GOWORK=off` builds working: they must
+not reference `twsl`.
 
 ### 4.4 Keep the existing no-op defaults
 
@@ -446,8 +489,9 @@ Plugins cannot register routes. For twsl-only endpoints:
 
 ### 5.8 UI
 
-Use the frontend model described in Part B: `ui/app/twsl/` is a real directory in the tree and
-`@enterprise/*`/`@twsl/*` both resolve there; `ui/lib/registries/*` stay in OSS;
+Use the frontend model described in Part B: `ui/app/twsl/` is a real directory in the tree, injected
+in `ui/tsconfig.json`, so `@enterprise/*`/`@twsl/*` resolve there and override the fallbacks (§1.1).
+`ui/lib/registries/*` stay in OSS;
 `ui/app/twsl/lib/registrations/*` call `register*`;
 `ui/app/_fallbacks/enterprise/lib/registrations/*` stay as no-ops. Do not import enterprise
 components directly from OSS pages except through the alias. Run `npm run i18n:check` and
@@ -486,7 +530,8 @@ components directly from OSS pages except through the alias. Run `npm run i18n:c
 7. [ ] Move enterprise-only handlers/routes into `twsl/handlers/`; replace forked OSS handler code with `GovernanceRouteOverrides` wherever possible.
 8. [ ] Move tables/migrations into `twsl/tables/`/`twsl/migrations/`.
 9. [ ] Move auth/identity wiring into `twsl/auth/`.
-10. [ ] Verify the `ui/app/twsl/` folder and registries still work; run `npm run i18n:check` and `npm run format:changed`.
+10. [ ] Verify the UI resolves `@enterprise/*` to `ui/app/twsl/` and overrides the fallbacks; run
+    `npm run i18n:check` and `npm run format:changed` in `ui/`.
 11. [ ] Run the Go test targets that touch changed code (`make test-core`, `make test-plugins`, relevant transport tests) and add the wire-visible cases each change needs (provider harness / MCP harness / routing harness / semantic cache suite as appropriate).
 
 ---
@@ -560,19 +605,26 @@ components directly from OSS pages except through the alias. Run `npm run i18n:c
 
 ## B1. Goal and invariants
 
-1. All twsl UI code lives in **one real directory**, `ui/app/twsl/`, kept directly in the tree for
-   now — no symlink and no external checkout are required. OSS source keeps importing
-   `@enterprise/...` unchanged.
-2. Add a named **`@twsl/*` route in `tsconfig.json`** for the enterprise implementation, with the
-   existing `_fallbacks/enterprise` tree as the second candidate so OSS typecheck still passes.
-3. **Replace components by path**, following the fallback structure: for every stub under
+1. All twsl UI code lives in **one real directory**, `ui/app/twsl/`, committed directly in the tree
+   for now — no symlink and no external checkout are required. OSS source keeps importing
+   `@enterprise/...` unchanged. The later move to a separate repository and the `app/enterprise`
+   symlink needs no consumer changes (§1.1).
+2. **Injection is by path, not by build flag.** `ui/tsconfig.json` lists `app/twsl/*` before
+   `_fallbacks/enterprise/*`, and Vite/Vitest point the aliases at the same root. Anything
+   implemented in `ui/app/twsl/` therefore overrides the fallback OSS implementation. There is no
+   flag or opt-out while the directory is in the tree.
+3. Add a named **`@twsl/*` route in `tsconfig.json`** for the injected implementation, with the
+   existing `_fallbacks/enterprise` tree as the second candidate so typecheck passes. `tsc` takes
+   the first existing path, so it typechecks the injected code; CI covers twsl automatically.
+4. **Replace components by path**, following the fallback structure: for every stub under
    `ui/app/_fallbacks/enterprise/...`, put a real implementation at the same relative path under
    `ui/app/twsl/...`, with identical exports and prop shapes.
-4. Fill the **runtime registries** from one side-effect registration module loaded before first
+5. Fill the **runtime registries** from one side-effect registration module loaded before first
    render. The injected path also supplies the **Redux store additions, RTK Query API endpoints,
    and locale catalogs** through the existing seams.
-5. OSS builds (no injected folder) keep the current no-op behaviour and keep passing
-   `typecheck`, `i18n:check` and `build`.
+6. Keep the fallback tree as the OSS baseline and contract: `typecheck`, `i18n:check` and `build`
+   must pass with the injected tree present. After the code moves out to another repository, a
+   checkout without the `app/enterprise` symlink builds the OSS UI from those fallbacks (§1.1).
 
 ---
 
@@ -591,13 +643,17 @@ Add the `@twsl` route and point `@enterprise`/`@schemas` at the injected folder 
 }
 ```
 
-TypeScript takes the first path that exists. OSS code keeps its `@enterprise/...` imports and sees
-the fallbacks when `app/twsl` is absent. `@twsl/*` is a named route for **twsl-authored code** and
-for tests; OSS code must not import it (that would create a dependency on the edition).
+TypeScript takes the first path that exists. `app/twsl/` is committed, so every module implemented
+there overrides the fallback at the same relative path; a path with no twsl implementation still
+resolves to `_fallbacks/enterprise`, and OSS code keeps importing `@enterprise/...` unchanged.
+`tsc --noEmit` therefore typechecks the injected code as part of CI. `@twsl/*` is a named route for
+**twsl-authored code** and for tests; OSS code must not import it (that would create a dependency on
+the edition).
 
 ### `ui/vite.config.mts:10-11,32-49`
 
-Vite uses a hard two-way choice, not a two-entry fallback:
+Vite uses a hard two-way choice, not a two-entry fallback; with `app/twsl/` in the tree the injected
+root wins:
 
 ```ts
 const twslRoot = path.join(__dirname, "app", "twsl");
@@ -620,11 +676,15 @@ define: {
 ```
 
 `IS_ENTERPRISE` is read from that define at `ui/lib/constants/config.ts:327` and gates pages, nav
-items and queries throughout the OSS UI; injecting the folder turns it on automatically.
+items and queries throughout the UI. Currently `app/twsl/` is present, so it is `"true"`. When the
+code later moves to another repository and is symlinked into `app/enterprise/`, `isEnterpriseBuild`
+is true only when that symlink exists; without it the build resolves the fallbacks and produces the
+OSS UI.
 
 ### `ui/vitest.config.ts:6,10-15`
 
-Mirror the same root choice. Tests mock `@enterprise/lib/i18n/resources`
+Mirror the same root choice: include `app/twsl` in the existence check so the alias matches Vite.
+Tests mock `@enterprise/lib/i18n/resources`
 (`ui/lib/i18n/resources.test.ts:20-28`) and `@enterprise/lib/store/...`, so the alias must be
 identical in Vite and Vitest.
 
@@ -640,9 +700,9 @@ const LOCALE_ROOTS = [
 ].filter((dir) => fs.existsSync(dir));
 ```
 
-`walk()` at `ui/scripts/i18nCheck.mjs:265-284` also follows symlinked directories, but a real
-`app/twsl/` folder is walked normally — so twsl `.tsx` files are scanned for hardcoded strings
-without any extra handling.
+`walk()` at `ui/scripts/i18nCheck.mjs:265-284` also follows symlinked directories, so the same root
+list works after the later move to `app/enterprise/`; a real `app/twsl/` folder is walked normally,
+so twsl `.tsx` files are scanned for hardcoded strings without any extra handling.
 
 ### `ui/app/globals.css:5-12`
 
@@ -659,15 +719,16 @@ correct if the folder is later moved back to a symlink:
 `cleanup-enterprise` deletes `ui/app/enterprise` and runs as a prerequisite of `install-ui`,
 `make dev` and `make build-ui`. It must **not** touch `ui/app/twsl/` — that is real source, not a
 link. The only required change is to leave it alone; no recreation step is needed because the folder
-is already in the tree:
+is in the tree:
 
 ```make
 # cleanup-enterprise keeps removing only the legacy ui/app/enterprise link.
 # ui/app/twsl is a directory and must survive install-ui / build-ui.
 ```
 
-If a future checkout moves the code back to an external folder, add a `setup-twsl` step at that
-point; until then, never add `ui/app/twsl` to a `rm -rf` target.
+When the code later moves to a separate repository and the alias switches to `app/enterprise/`, add
+a `setup-twsl` step that recreates the symlink after `cleanup-enterprise` runs; until then, never add
+`ui/app/twsl` to a `rm -rf` target.
 
 ---
 
@@ -900,8 +961,8 @@ ui/app/twsl/locales/en/<ns>.json
 ui/app/twsl/locales/{de,es,fr,it,ja,ko,pt,ru,zh-CN,zh-TW}/<ns>.json
 ```
 
-`ui/scripts/i18nCheck.mjs:446-509` requires every `SUPPORTED_LANG` file when the enterprise root
-exists; it checks flattened key parity with `en`, value types and array lengths, blank strings,
+`ui/scripts/i18nCheck.mjs:446-509` requires every `SUPPORTED_LANG` file when a locale root is
+present; it checks flattened key parity with `en`, value types and array lengths, blank strings,
 identical `{{placeholders}}` and `<Trans>` tags, plural forms per `Intl.PluralRules` (e.g. `ru` needs
 `one/few/many/other`), and duplicate JSON keys. English-identical translations are not flagged by
 default, but each file must exist. If you add a language, add it to `SUPPORTED_LOCALES`
@@ -919,33 +980,36 @@ check.
 
 ## B8. Verification
 
-With the injected folder present:
+With `ui/app/twsl/` in the tree, the aliases resolve there and the build is the injected edition:
 
 ```bash
 cd ui
-npm run typecheck          # tsconfig paths + typed locale/store contracts
+npm run typecheck          # tsconfig paths prefer app/twsl/*; validates injected code too
 npm run i18n:check         # includes app/twsl/locales via LOCALE_ROOTS
 npm run build-enterprise   # vite build + typecheck, no copy into transports
 npm run build              # vite build + typecheck + copy-build into transports/bifrost-http/ui
 npm run format:changed     # formats changed/untracked files, including ui/app/twsl/
-cd ui && npx vitest run lib/i18n/resources.test.ts lib/registries/*.test.ts
+npx vitest run lib/i18n/resources.test.ts lib/registries/*.test.ts
 ```
 
 The `format:enterprise` script in `ui/package.json:19` currently targets `app/enterprise/`; either
-point it at `app/twsl/` or use `format:changed` as above. In an OSS-only checkout with `app/twsl/`
-absent, the same `typecheck`, `i18n:check` and `build` must pass unchanged — that is the proof that
-the fallback tree is complete.
+point it at `app/twsl/` or use `format:changed` as above. The fallback tree is the OSS baseline: after
+the code moves to a separate repository, a checkout without the `app/enterprise` symlink builds the
+OSS UI from the fallbacks with these same commands. While `ui/app/twsl/` is committed, there is no
+OSS-only frontend build from this checkout; removing the folder is not a build mode.
 
 ---
 
 ## B9. Frontend gotchas / checklist
 
-- [ ] `ui/app/twsl/` is a real directory. Dependencies resolve from `ui/node_modules` as usual; no
-      `preserveSymlinks` workaround is needed (the Vite setting stays for upstream compatibility).
+- [ ] `ui/app/twsl/` is a real, committed directory injected in `ui/tsconfig.json`. Anything
+      implemented there overrides the fallback OSS implementation at the same relative path. No
+      build flag or opt-out exists while it is in the tree.
 - [ ] `make dev` / `make build-ui` run `cleanup-enterprise` (`Makefile:102-107`) — that target must
       not delete `ui/app/twsl/`, or your source disappears on every build.
-- [ ] Vite decides the build from folder existence (`vite.config.mts:10-11`); with the directory
-      present `IS_ENTERPRISE` is true. Check it at runtime to confirm which build you have.
+- [ ] Vite/Vitest decide the build from folder existence (`vite.config.mts:10-11`,
+      `vitest.config.ts:6`); with `app/twsl/` present the injected root wins and `IS_ENTERPRISE` is
+      true. Check it at runtime to confirm which build you have.
 - [ ] Vitest has its own alias (`vitest.config.ts:6,10-15`); keep it in sync with Vite or mocked
       `@enterprise/*` tests break.
 - [ ] `import.meta.glob("@enterprise/locales/*/*.json")` must resolve through the alias — verify
@@ -962,3 +1026,6 @@ the fallback tree is complete.
       the real files under `ui/app/twsl/`. (`format:enterprise` still targets `app/enterprise/`.)
 - [ ] CI (`.github/workflows/ui-i18n.yml:29-44`) checks out OSS only. Because `ui/app/twsl/` is now
       part of the tree, its locale catalogs are checked automatically once committed.
+- [ ] Later phase: move the twsl code into a separate repository and use the `app/enterprise`
+      symlink path directly. Keep the aliases unchanged; add a `setup-twsl` prerequisite to recreate
+      the link after `cleanup-enterprise`, and a checkout without the symlink builds from fallbacks.
