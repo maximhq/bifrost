@@ -137087,7 +137087,8 @@
           "machgen",
           "baseten",
           "kimchi",
-          "soniox"
+          "soniox",
+          "iteracompute"
         ]
       },
       "Fallback": {

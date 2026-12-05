@@ -67,6 +67,7 @@ const (
 	OpencodeZen   ModelProvider = "opencode-zen"
 	Groq          ModelProvider = "groq"
 	SGL           ModelProvider = "sgl"
+	IteraCompute  ModelProvider = "iteracompute"
 	Parasail      ModelProvider = "parasail"
 	Perplexity    ModelProvider = "perplexity"
 	Cerebras      ModelProvider = "cerebras"
@@ -125,6 +126,7 @@ var StandardProviders = []ModelProvider{
 	OpencodeGo,
 	OpencodeZen,
 	OpenAI,
+	IteraCompute,
 	Parasail,
 	Perplexity,
 	SGL,
