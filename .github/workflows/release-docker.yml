@@ -2,10 +2,9 @@
 name: Release Docker
 
 on:
-  push:
-    branches:
-      - mine
-
+  #push:
+    #branches:
+      #- mine
   workflow_dispatch:
 
 env:
