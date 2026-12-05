@@ -5,8 +5,8 @@ import { CodeEditor } from "@/components/ui/codeEditor";
 import { Form, FormControl, FormDescription, FormField, FormItem, FormLabel, FormMessage } from "@/components/ui/form";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
-import { setPluginFormDirtyState, useAppDispatch, useAppSelector, useUpdatePluginMutation } from "@/lib/store";
-import { PluginType } from "@/lib/types/plugins";
+import { getErrorMessage, setPluginFormDirtyState, useAppDispatch, useAppSelector, useUpdatePluginMutation } from "@/lib/store";
+import type { Plugin, PluginType, StarlarkPluginLimits } from "@/lib/types/plugins";
 import { cn } from "@/lib/utils";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
 import { zodResolver } from "@hookform/resolvers/zod";
@@ -16,19 +16,42 @@ import { useTranslation } from "react-i18next";
 import { useForm } from "react-hook-form";
 import { toast } from "sonner";
 import * as z from "zod";
+import { StarlarkSourceFragment, type StarlarkSourceFormFields } from "../fragments/starlarkSourceFragment";
+import {
+	buildStarlarkUpdateFields,
+	isScriptRejection,
+	MAX_STARLARK_SOURCE_BYTES,
+	pluginKind,
+	validatePluginSource,
+	validateStarlarkLimits,
+} from "../fragments/starlarkSourceFragment.utils";
 
 interface Props {
 	onDelete: () => void;
 	onCreate: (pluginName: string) => void;
 }
 
-type PluginFormValues = {
+interface PluginFormValues extends StarlarkSourceFormFields {
 	name: string;
 	enabled: boolean;
-	path?: string;
 	config?: string;
 	hasConfig: boolean;
-};
+}
+
+function formValuesFor(plugin: Plugin | null | undefined): PluginFormValues {
+	const hasConfig = Boolean(plugin?.config && Object.keys(plugin.config).length > 0);
+	return {
+		name: plugin?.name || "",
+		enabled: plugin?.enabled || false,
+		sourceMode: plugin?.source !== undefined && plugin?.source !== null ? "inline" : "path",
+		path: plugin?.path || "",
+		source: plugin?.source ?? "",
+		sha256: plugin?.sha256 ?? "",
+		starlarkLimits: plugin?.starlark_limits,
+		config: hasConfig ? JSON.stringify(plugin?.config, null, 2) : undefined,
+		hasConfig,
+	};
+}
 
 const getPluginTypeColor = (type: PluginType) => {
 	switch (type) {
@@ -53,42 +76,50 @@ export default function PluginsView(props: Props) {
 	const selectedPlugin = useAppSelector((state) => state.plugin.selectedPlugin);
 	const [showConfig, setShowConfig] = useState(false);
 	const [showDeleteDialog, setShowDeleteDialog] = useState(false);
+	const kind = selectedPlugin ? pluginKind(selectedPlugin) : "go";
 
 	const pluginFormSchema = useMemo(
 		() =>
-			z.object({
-				name: z.string().min(1, t("plugins.nameRequired")),
-				enabled: z.boolean(),
-				path: z.string().optional(),
-				config: z.string().optional(),
-				hasConfig: z.boolean(),
-			}),
-		[t],
+			z
+				.object({
+					name: z.string().min(1, t("plugins.nameRequired")),
+					enabled: z.boolean(),
+					sourceMode: z.enum(["inline", "path"]),
+					path: z.string(),
+					source: z.string(),
+					sha256: z.string(),
+					starlarkLimits: z.custom<StarlarkPluginLimits>().optional(),
+					sourceUploading: z.boolean().optional(),
+					config: z.string().optional(),
+					hasConfig: z.boolean(),
+				})
+				.superRefine((values, ctx) => {
+					if (kind !== "starlark") return;
+					const problem = validatePluginSource({ ...values, type: "starlark" });
+					if (problem) {
+						ctx.addIssue({
+							code: "custom",
+							path: [problem.field],
+							message: t(`plugins.${problem.error}`, { max: MAX_STARLARK_SOURCE_BYTES / 1024 }),
+						});
+					}
+					const limitsError = validateStarlarkLimits(values.starlarkLimits);
+					if (limitsError) ctx.addIssue({ code: "custom", path: ["starlarkLimits"], message: limitsError });
+				}),
+		[t, kind],
 	);
 
 	const form = useForm<PluginFormValues>({
 		resolver: zodResolver(pluginFormSchema),
-		defaultValues: {
-			name: selectedPlugin?.name || "",
-			enabled: selectedPlugin?.enabled || false,
-			path: selectedPlugin?.path || undefined,
-			config: selectedPlugin?.config ? JSON.stringify(selectedPlugin.config, null, 2) : undefined,
-			hasConfig: Boolean(selectedPlugin?.config && Object.keys(selectedPlugin.config).length > 0),
-		},
+		defaultValues: formValuesFor(selectedPlugin),
 	});
 
 	// Update form when selectedPlugin changes
 	useEffect(() => {
 		if (selectedPlugin) {
-			const hasConfig = Boolean(selectedPlugin.config && Object.keys(selectedPlugin.config).length > 0);
-			setShowConfig(hasConfig);
-			form.reset({
-				name: selectedPlugin.name,
-				enabled: selectedPlugin.enabled,
-				path: selectedPlugin.path,
-				config: hasConfig ? JSON.stringify(selectedPlugin.config, null, 2) : undefined,
-				hasConfig,
-			});
+			const values = formValuesFor(selectedPlugin);
+			setShowConfig(values.hasConfig);
+			form.reset(values);
 		}
 	}, [selectedPlugin]);
 
@@ -112,17 +143,27 @@ export default function PluginsView(props: Props) {
 				}
 			}
 
+			// A Go plugin sends its path as before; a Starlark plugin sends only the code fields that were
+			// edited, and the gateway keeps the rest.
+			const sourceFields =
+				kind === "starlark"
+					? buildStarlarkUpdateFields({ ...values, type: "starlark" }, form.formState.dirtyFields)
+					: { path: values.path || undefined };
 			await updatePlugin({
 				name: selectedPlugin.name,
 				data: {
 					enabled: values.enabled,
-					path: values.path ?? undefined,
+					...sourceFields,
 					...(config !== undefined && { config }),
 				},
 			}).unwrap();
 			toast.success(t("plugins.updated"));
 			form.reset(values);
-		} catch {
+		} catch (error) {
+			if (kind === "starlark" && values.sourceMode === "inline" && isScriptRejection(error, getErrorMessage(error))) {
+				form.setError("source", { message: getErrorMessage(error) });
+				return;
+			}
 			toast.error(t("plugins.updateFailed"));
 		}
 	};
@@ -180,6 +221,17 @@ export default function PluginsView(props: Props) {
 								)}
 							/>
 
+							<FormItem>
+								<FormLabel>{t("plugins.type")}</FormLabel>
+								<FormControl>
+									<div>
+										<Badge variant="outline" className="h-5 px-2 text-xs font-medium" data-testid="plugin-kind-badge">
+											{kind === "starlark" ? t("plugins.typeStarlark") : t("plugins.typeGo")}
+										</Badge>
+									</div>
+								</FormControl>
+							</FormItem>
+
 							{selectedPlugin.status?.types && selectedPlugin.status.types.length > 0 && (
 								<FormItem>
 									<FormLabel>{t("plugins.types")}</FormLabel>
@@ -215,20 +267,24 @@ export default function PluginsView(props: Props) {
 								)}
 							/>
 
-							<FormField
-								control={form.control}
-								name="path"
-								render={({ field }) => (
-									<FormItem>
-										<FormLabel>{t("plugins.path")}</FormLabel>
-										<FormControl>
-											<Input placeholder={t("plugins.pathLabel")} {...field} value={field.value || ""} />
-										</FormControl>
-										<FormDescription>{t("plugins.pathHelp")}</FormDescription>
-										<FormMessage />
-									</FormItem>
-								)}
-							/>
+							{kind === "starlark" ? (
+								<StarlarkSourceFragment key={selectedPlugin?.name} disabled={!hasUpdatePluginAccess || isLoading} />
+							) : (
+								<FormField
+									control={form.control}
+									name="path"
+									render={({ field }) => (
+										<FormItem>
+											<FormLabel>{t("plugins.path")}</FormLabel>
+											<FormControl>
+												<Input placeholder={t("plugins.pathLabel")} {...field} value={field.value || ""} />
+											</FormControl>
+											<FormDescription>{t("plugins.pathHelp")}</FormDescription>
+											<FormMessage />
+										</FormItem>
+									)}
+								/>
+							)}
 
 							{!showConfig ? (
 								<Button
@@ -337,7 +393,10 @@ export default function PluginsView(props: Props) {
 						>
 							{t("plugins.reset")}
 						</Button>
-						<Button type="submit" disabled={isLoading || !form.formState.isDirty || !hasUpdatePluginAccess}>
+						<Button
+							type="submit"
+							disabled={isLoading || !form.formState.isDirty || !hasUpdatePluginAccess || form.watch("sourceUploading") === true}
+						>
 							<SaveIcon className="h-4 w-4" />
 							{isLoading ? t("plugins.saving") : t("plugins.saveChanges")}
 						</Button>

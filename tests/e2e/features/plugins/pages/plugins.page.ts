@@ -369,6 +369,105 @@ export class PluginsPage extends BasePage {
   }
 
   /**
+   * Open the install sheet and pick the Starlark plugin type
+   */
+  async openStarlarkInstallSheet(name: string): Promise<void> {
+    await this.dismissToasts();
+    await this.ensureSheetClosed();
+    await this.createBtn.click();
+    await expect(this.sheet).toBeVisible({ timeout: 5000 });
+    await this.waitForSheetAnimation();
+    await this.sheet.getByRole("textbox", { name: /Plugin Name/i }).fill(name);
+    await this.sheet.getByTestId("plugin-type-select").click();
+    await this.page.getByTestId("plugin-type-option-starlark").click();
+    await expect(this.sheet.getByTestId("plugin-starlark-source")).toBeVisible();
+  }
+
+  /** The Starlark script editor (Monaco) under `root` */
+  starlarkEditor(root: Locator = this.sheet): Locator {
+    return root.getByTestId("plugin-source-editor");
+  }
+
+  /** Replace the Starlark script editor's document under `root` */
+  async setStarlarkScript(text: string, root: Locator = this.sheet): Promise<void> {
+    const editor = this.starlarkEditor(root);
+    await expect(editor).toBeVisible({ timeout: 10000 });
+    await editor.locator("textarea.inputarea").waitFor({ state: "attached", timeout: 10000 });
+    // Typing goes through Monaco's auto-indent, which rewrites Python-style indentation, so the model is set directly.
+    await editor.evaluate(async (el, value) => {
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const monaco = (window as any).monaco;
+      const target = monaco.editor.getEditors().find((e: any) => el.contains(e.getContainerDomNode()));
+      target.setValue(value);
+    }, text);
+  }
+
+  /** Read the Starlark script editor's document under `root` */
+  async getStarlarkScript(root: Locator = this.sheet): Promise<string> {
+    const editor = this.starlarkEditor(root);
+    await editor.locator("textarea.inputarea").waitFor({ state: "attached", timeout: 10000 });
+    return editor.evaluate((el) => {
+      const monaco = (window as any).monaco;
+      const target = monaco.editor.getEditors().find((e: any) => el.contains(e.getContainerDomNode()));
+      return target.getValue() as string;
+    });
+  }
+
+  /** Whether the Starlark script editor under `root` refuses edits */
+  async isStarlarkEditorReadOnly(root: Locator = this.sheet): Promise<boolean> {
+    const editor = this.starlarkEditor(root);
+    await editor.locator("textarea.inputarea").waitFor({ state: "attached", timeout: 10000 });
+    return editor.evaluate((el) => {
+      const monaco = (window as any).monaco;
+      const target = monaco.editor.getEditors().find((e: any) => el.contains(e.getContainerDomNode()));
+      return target.getOption(monaco.editor.EditorOption.readOnly) as boolean;
+    });
+  }
+
+  /** Pick a .star file with the upload button's file input under `root` */
+  async uploadStarlarkFile(name: string, content: string, root: Locator = this.sheet): Promise<void> {
+    await root.getByTestId("plugin-source-upload-input").setInputFiles({
+      name,
+      mimeType: "text/plain",
+      buffer: Buffer.from(content),
+    });
+  }
+
+  /** Hold every File.text() read in the page until releaseFileReads, so a test can act while an upload is pending */
+  async holdFileReads(): Promise<void> {
+    await this.page.evaluate(() => {
+      const w = window as any;
+      const original = File.prototype.text;
+      w.__heldFileReads = [];
+      w.__restoreFileReads = () => {
+        File.prototype.text = original;
+      };
+      File.prototype.text = function (this: File) {
+        return new Promise<string>((resolve) => w.__heldFileReads.push(() => resolve(original.call(this))));
+      };
+    });
+  }
+
+  /** Let every held File.text() read finish, and stop holding new ones */
+  async releaseFileReads(): Promise<void> {
+    await this.page.evaluate(() => {
+      const w = window as any;
+      w.__restoreFileReads();
+      for (const release of w.__heldFileReads.splice(0)) release();
+    });
+  }
+
+  /** Select a plugin in the sidebar and wait for its detail form */
+  async selectPlugin(name: string): Promise<void> {
+    await this.ensureSheetClosed();
+    const pluginBtn = this.getPluginButton(name);
+    await pluginBtn.waitFor({ state: "visible" });
+    await pluginBtn.click();
+    await waitForNetworkIdle(this.page);
+    await this.page.locator("form").waitFor({ state: "visible", timeout: 5000 });
+  }
+
+  /**
    * Cancel plugin creation/edit
    */
   async cancelPlugin(): Promise<void> {
