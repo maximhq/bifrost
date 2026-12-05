@@ -248,7 +248,7 @@ func (s *BifrostHTTPServer) getPluginConfig(name string) *schemas.PluginConfig {
 	return nil
 }
 
-// IsFixedBuiltinPlugin implements handlers.PluginsLoader: the built-in plugins Bifrost configures
+// IsFixedBuiltinPlugin implements handlers.PluginManager: the built-in plugins Bifrost configures
 // itself, which the plugins API may not create, change or delete.
 func (s *BifrostHTTPServer) IsFixedBuiltinPlugin(name string) bool {
 	return lib.IsFixedBuiltinPlugin(name)
