@@ -3,6 +3,7 @@ package bedrock
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -6133,8 +6134,13 @@ func bedrockDocumentToFileBlock(doc *BedrockDocumentSource) schemas.ResponsesMes
 			// An Anthropic url source from the invoke ingress; the Converse egress fetches it.
 			fileBlock.ResponsesInputMessageContentBlockFile.FileURL = doc.Source.URL
 		} else if doc.Source.Text != nil {
-			// Plain text content
-			fileBlock.ResponsesInputMessageContentBlockFile.FileData = doc.Source.Text
+			// Encode literal text so a leading "data:" is not parsed as a data URL.
+			textMediaType := "text/plain"
+			if doc.Format != "" {
+				textMediaType = fileType
+			}
+			textDataURL := fmt.Sprintf("data:%s;base64,%s", textMediaType, base64.StdEncoding.EncodeToString([]byte(*doc.Source.Text)))
+			fileBlock.ResponsesInputMessageContentBlockFile.FileData = &textDataURL
 		} else if doc.Source.Bytes != nil {
 			// Base64 encoded bytes (PDF)
 			fileDataURL := *doc.Source.Bytes
@@ -6142,7 +6148,14 @@ func bedrockDocumentToFileBlock(doc *BedrockDocumentSource) schemas.ResponsesMes
 				fileDataURL = fmt.Sprintf("data:%s;base64,%s", fileType, fileDataURL)
 			}
 			fileBlock.ResponsesInputMessageContentBlockFile.FileData = &fileDataURL
+		} else if doc.Source.S3Location != nil {
+			fileBlock.ResponsesInputMessageContentBlockFile.FileURL = &doc.Source.S3Location.URI
+		} else if doc.Source.Content != nil {
+			fileBlock.ResponsesInputMessageContentBlockFile.FileContent = bedrockDocumentContentJSON(doc.Source.Content)
 		}
+	}
+	if doc.Citations != nil {
+		fileBlock.Citations = &schemas.Citations{Enabled: schemas.Ptr(doc.Citations.Enabled)}
 	}
 	return fileBlock
 }
