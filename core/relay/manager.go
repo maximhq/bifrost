@@ -58,8 +58,11 @@ type Manager struct {
 	releasePipeline func(PluginPipeline)
 
 	// globalProxy returns the proxy an endpoint without its own inherits, nil for none.
-	globalProxy func() *schemas.ProxyConfig
+	globalProxy func() (*schemas.ProxyConfig, error)
 	logger      schemas.Logger
+	// knownJob reports whether a relay started a job with this id on this job route; nil (no job
+	// store) relays no call as a status check.
+	knownJob atomic.Pointer[JobLookup]
 }
 
 // NewManager returns an empty manager. store may be nil, in which case endpoints can only be made
@@ -79,12 +82,33 @@ func (m *Manager) SetPluginPipeline(acquire func() PluginPipeline, release func(
 	m.acquirePipeline, m.releasePipeline = acquire, release
 }
 
-// SetGlobalProxy sets the source of the proxy inherited by endpoints with no proxy_config. It takes
-// effect on the next Upsert of each endpoint.
-func (m *Manager) SetGlobalProxy(fn func() *schemas.ProxyConfig) {
+// SetGlobalProxy sets the source of the proxy inherited by endpoints with no proxy of their own (see
+// effectiveProxy). It takes effect on the next Upsert of each endpoint. An error from it refuses
+// those endpoints rather than letting them go direct around a proxy that is on but cannot be read.
+func (m *Manager) SetGlobalProxy(fn func() (*schemas.ProxyConfig, error)) {
 	m.writeMu.Lock()
 	defer m.writeMu.Unlock()
 	m.globalProxy = fn
+}
+
+// effectiveProxy is the proxy an endpoint dials through, by the rule providers follow: a
+// proxy_config that is absent, of type "none" or of no type names no proxy of its own (the UI saves
+// "none" for an untouched proxy form), so the endpoint inherits the global proxy when one is on for
+// inference, and otherwise connects directly. A global proxy that is on but cannot be read is an
+// error, never a silent direct connection. Callers hold writeMu.
+func (m *Manager) effectiveProxy(own *schemas.ProxyConfig) (*schemas.ProxyConfig, error) {
+	if hasOwnProxy(own) {
+		return own, nil
+	}
+	if m.globalProxy != nil {
+		return m.globalProxy()
+	}
+	return nil, nil
+}
+
+// hasOwnProxy reports whether a proxy_config names a proxy of its own, as for providers.
+func hasOwnProxy(proxy *schemas.ProxyConfig) bool {
+	return proxy != nil && proxy.Type != "" && proxy.Type != schemas.NoProxy
 }
 
 // Upsert validates and compiles cfg and makes it live, replacing an endpoint of the same name.
@@ -94,9 +118,9 @@ func (m *Manager) Upsert(cfg *schemas.RelayConfig) error {
 	if cfg == nil {
 		return fmt.Errorf("relay config is required")
 	}
-	proxy := cfg.ProxyConfig
-	if proxy == nil && m.globalProxy != nil {
-		proxy = m.globalProxy()
+	proxy, err := m.effectiveProxy(cfg.ProxyConfig)
+	if err != nil {
+		return fmt.Errorf("%w: global proxy: %w", ErrInvalidConfig, err)
 	}
 	e, err := newEndpoint(cfg, proxy)
 	if err != nil {
@@ -141,9 +165,10 @@ func (m *Manager) Replace(cfgs []*schemas.RelayConfig) error {
 		if cfg == nil {
 			continue
 		}
-		proxy := cfg.ProxyConfig
-		if proxy == nil && m.globalProxy != nil {
-			proxy = m.globalProxy()
+		proxy, err := m.effectiveProxy(cfg.ProxyConfig)
+		if err != nil {
+			errs = append(errs, fmt.Sprintf("%s: global proxy: %v", cfg.Name, err))
+			continue
 		}
 		e, err := newEndpoint(cfg, proxy)
 		if err != nil {
@@ -187,6 +212,9 @@ func (m *Manager) Create(ctx context.Context, cfg *schemas.RelayConfig) (*schema
 	}
 	cfg.Name = strings.TrimSpace(cfg.Name)
 	if err := cfg.ValidateEndpoint(); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
+	}
+	if err := cfg.RepeatedRoute(); err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
 	}
 	m.mutations.Lock()
@@ -242,6 +270,9 @@ func (m *Manager) Update(ctx context.Context, name string, cfg *schemas.RelayCon
 	cfg.Name = name
 	cfg.MergeRedacted(previous)
 	if err := cfg.ValidateEndpoint(); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
+	}
+	if err := cfg.RepeatedRoute(); err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
 	}
 	if err := m.Upsert(cfg); err != nil {
@@ -327,6 +358,64 @@ func (m *Manager) Names() []string {
 	return names
 }
 
+// JobLookup reports whether relayName started a job, open or settled, read by the status check
+// routeKey names, with this upstream id.
+// A lookup that could not answer (the store failed) returns its error, never a plain false, so a
+// real status check is not charged or refused over a blip.
+type JobLookup func(ctx context.Context, relayName, routeKey, jobID string) (bool, error)
+
+// errJobLookupFailed is a status check whose job could not be confirmed because the lookup failed.
+var errJobLookupFailed = errors.New("could not confirm the job this status check names; try again")
+
+// HasJobLookup reports whether status checks can be confirmed, and so relayed free.
+func (m *Manager) HasJobLookup() bool {
+	return m.knownJob.Load() != nil
+}
+
+// SetJobLookup sets how the gateway confirms a status check names a job it started, so only such a
+// call is relayed free and can settle it.
+func (m *Manager) SetJobLookup(lookup JobLookup) {
+	if lookup == nil {
+		m.knownJob.Store(nil)
+		return
+	}
+	m.knownJob.Store(&lookup)
+}
+
+// knownStatusCheck confirms a status check against the jobs the relay started: the candidates are
+// tried most specific first, the first whose id names a started job wins, and every candidate
+// reading that same id that also names a started job is kept for settlement. A made-up id (or a
+// deeper path read as one) is never a status check. It costs one job lookup per candidate, and only
+// for a call that fits a poll template. key names the candidate set, so a rewrite can be told apart.
+func (m *Manager) knownStatusCheck(ctx context.Context, e *endpoint, req *schemas.BifrostRelayRequest) (id string, matches []schemas.RelayJobMatch, key string, err error) {
+	candidates := e.statusCheckCandidates(ctx, req)
+	key = statusCandidatesKey(candidates)
+	lookup := m.knownJob.Load()
+	if len(candidates) == 0 || lookup == nil {
+		return "", nil, key, nil
+	}
+	failed := false
+	for _, c := range candidates {
+		if id != "" && c.id != id {
+			continue
+		}
+		known, lookupErr := (*lookup)(ctx, e.cfg.Name, c.match.RouteKey, c.id)
+		if lookupErr != nil {
+			failed = true
+			continue
+		}
+		if known {
+			id = c.id
+			matches = append(matches, c.match)
+		}
+	}
+	// No candidate confirmed while one could not be checked: neither free nor priced, retry later.
+	if id == "" && failed {
+		return "", nil, key, errJobLookupFailed
+	}
+	return id, matches, key, nil
+}
+
 func (m *Manager) get(name string) *endpoint {
 	return (*m.endpoints.Load())[name]
 }
@@ -369,25 +458,65 @@ func (m *Manager) Serve(ctx *schemas.BifrostContext, in Request) (*Result, *sche
 	if name, dup := ambiguousHeader(in.Headers); dup {
 		return nil, statusError(http.StatusBadRequest, fmt.Sprintf("header %s is set under two spellings; send it once", name))
 	}
-	// The model is read under the content type the upstream receives: an operator's Content-Type
-	// replaces the caller's on the wire.
-	contentType := in.Headers["content-type"]
-	if ct, ok := e.operatorHeaders["content-type"]; ok {
-		contentType = ct
+	// Routes match, and the model is read, on the headers the upstream receives: the caller's, its
+	// x-bf-eh-* headers beneath them, then the operator's (see buildRequest).
+	headers := e.routeHeaders(in.Headers, callerExtraHeaders(ctx))
+	contentType, _ := headerValue("content-type", headers, e.operatorHeaders)
+	p := e.plan(in.Method, in.Path, headers)
+	noRoute := func() *schemas.BifrostError {
+		return statusError(http.StatusNotFound, fmt.Sprintf("no route for %s %s on relay %q", in.Method, in.Path, in.Endpoint))
 	}
-	p := e.plan(in.Method, in.Path, in.Headers)
-	if !p.allowed {
-		if p.route != nil {
-			return nil, statusError(http.StatusNotFound, fmt.Sprintf("route %s %s on relay %q is disabled", in.Method, in.Path, in.Endpoint))
+	if !p.allowed && p.route != nil {
+		return nil, statusError(http.StatusNotFound, fmt.Sprintf("route %s %s on relay %q is disabled", in.Method, in.Path, in.Endpoint))
+	}
+	// Only a relay with async jobs can let an unrouted call through, as a caller's status check.
+	if !p.allowed && !e.hasJobs {
+		return nil, noRoute()
+	}
+	// Forced fields go in first, so pricing, logs, status check matching and the upstream all see the sent body.
+	body, created, err := applyBodyOverrides(p.body, in.Method, contentType, in.Body)
+	if err != nil {
+		if !p.allowed {
+			return nil, noRoute()
 		}
-		return nil, statusError(http.StatusNotFound, fmt.Sprintf("no route for %s %s on relay %q", in.Method, in.Path, in.Endpoint))
+		return nil, statusError(http.StatusBadRequest, err.Error())
 	}
-	model, err := ReadRequestModel(p.usage.modelSource, in.Body, contentType, in.RawQuery, p.usage.effectiveModelPath())
+	// A created body keeps a JSON content type the caller or operator already set (application/x-amz-json-1.1).
+	// Set before the status check test, so it sees the content type that is sent with the body.
+	if created && !isJSONBodyType(contentType) {
+		// The relay's own Content-Type wins on the wire, so a JSON body created under a non-JSON one
+		// would reach the API mislabelled; it is refused rather than sent.
+		if relayType, set := e.operatorHeaders["content-type"]; set {
+			if !p.allowed {
+				return nil, noRoute()
+			}
+			return nil, statusError(http.StatusBadRequest, fmt.Sprintf("this route creates a JSON body for its forced fields, but the relay's extra headers set Content-Type to %q", relayType))
+		}
+		in.Headers = withJSONContentType(in.Headers)
+		contentType = "application/json"
+	}
+	// A caller's status check for one of the relay's jobs is relayed free, whatever route it reaches
+	// (a disabled one was refused above): the job is charged once, when it settles.
+	if e.hasJobs && !hasDotSegment(in.Path) {
+		probe := &schemas.BifrostRelayRequest{Method: strings.ToUpper(in.Method), Path: in.Path, RawQuery: in.RawQuery, Headers: in.Headers, Body: body}
+		id, matches, key, lookupErr := m.knownStatusCheck(ctx, e, probe)
+		if lookupErr != nil {
+			return nil, statusError(http.StatusServiceUnavailable, lookupErr.Error())
+		}
+		p.statusKey = key
+		if id != "" {
+			p.statusJobID, p.statusMatches, p.allowed, p.billing = id, matches, true, false
+		}
+	}
+	if !p.allowed {
+		return nil, noRoute()
+	}
+	model, err := ReadRequestModel(p.usage.modelSource, body, contentType, in.RawQuery, p.usage.effectiveModelPath())
 	if err != nil {
 		return nil, statusError(http.StatusBadRequest, err.Error())
 	}
 	if p.billing {
-		if err := p.usage.requestBodyError(in.Body); err != nil {
+		if err := p.usage.requestBodyError(body); err != nil {
 			return nil, statusError(http.StatusBadRequest, err.Error())
 		}
 	}
@@ -397,7 +526,7 @@ func (m *Manager) Serve(ctx *schemas.BifrostContext, in Request) (*Result, *sche
 		Path:       in.Path,
 		RawQuery:   in.RawQuery,
 		Headers:    in.Headers,
-		Body:       in.Body,
+		Body:       body,
 		Model:      model,
 		RouteIndex: p.index,
 		Billable:   p.billing,
@@ -405,7 +534,7 @@ func (m *Manager) Serve(ctx *schemas.BifrostContext, in Request) (*Result, *sche
 	}
 	if p.route != nil {
 		req.RoutePath = e.cfg.Routes[p.index].Path
-		req.RouteHeaders = p.route.matchedHeaders(in.Headers, e.operatorLogHeaders)
+		req.RouteHeaders = p.route.matchedHeaders(headers, e.operatorLogHeaders)
 	}
 	if requestID, _ := ctx.Value(schemas.BifrostContextKeyRequestID).(string); requestID == "" {
 		ctx.SetValue(schemas.BifrostContextKeyRequestID, uuid.New().String())
@@ -421,6 +550,7 @@ func (m *Manager) run(ctx *schemas.BifrostContext, e *endpoint, p plan, req *sch
 	// (DoHTTPRequest adds to it), so the row and the trace can split the two. A call the pre-hooks
 	// answer (an access denial) never reaches the upstream and still records the time it took.
 	start := time.Now()
+	ctx.SetValue(schemas.BifrostContextKeyRequestStartTime, start)
 	ctx.ResetUpstreamLatency()
 	entrySpanID := ctx.Value(schemas.BifrostContextKeySpanID)
 	var span *relaySpan
@@ -452,13 +582,27 @@ func (m *Manager) run(ctx *schemas.BifrostContext, e *endpoint, p plan, req *sch
 				resp.UpstreamLatency = upstream.Milliseconds()
 			}
 		}
+		if bErr != nil {
+			// An error carries the whole call's time, as a reply does, not only the upstream
+			// attempt the transport timed; and it names its request type for the error headers,
+			// the span and the error classification.
+			bErr.ExtraFields.Latency = time.Since(start).Milliseconds()
+			if bErr.ExtraFields.RequestType == "" {
+				bErr.ExtraFields.RequestType = schemas.RelayRequest
+			}
+		}
 		// The call is timed and its span ended whether or not hooks run: a manager with no plugin
 		// pipeline still traces. The operation span ends before the post-hooks, as for MCP tools,
 		// so its duration is the call and the hooks nest after it under the same parent.
 		span.end(ctx, resp, bErr)
+		if entrySpanID != nil {
+			// The post-hooks' spans are siblings of the ended relay span, not its children.
+			ctx.SetValue(schemas.BifrostContextKeySpanID, entrySpanID)
+		}
 		// The root span takes the upstream figure so the tracer can stamp Bifrost's overhead and
 		// the logging plugin can backfill the row from the trace, as it does for LLM rows.
 		ctx.StampUpstreamLatency()
+		ctx.StampStreamOverhead()
 		if pipeline == nil {
 			return resp, bErr
 		}
@@ -487,6 +631,7 @@ func (m *Manager) run(ctx *schemas.BifrostContext, e *endpoint, p plan, req *sch
 	if pipeline != nil {
 		var shortCircuit *schemas.RelayPluginShortCircuit
 		var preReq *schemas.BifrostRelayRequest
+		sentMethod, sentPath := req.Method, req.Path
 		preReq, shortCircuit, preCount = pipeline.RunRelayPreHooks(ctx, req, func(entered int) { preCount = entered })
 		if shortCircuit != nil {
 			if shortCircuit.Response != nil {
@@ -498,7 +643,7 @@ func (m *Manager) run(ctx *schemas.BifrostContext, e *endpoint, p plan, req *sch
 			// A refused call still gets its operation span, so the relay metrics derived from it
 			// count denied grants, exhausted budgets and rate limits in the request and error
 			// totals, as the MCP post-hook counts a refused tool call.
-			span = startRelaySpan(ctx, entrySpanID, req)
+			span = startRelaySpan(ctx, entrySpanID, req, start)
 			resp, bErr := runPost(shortCircuit.Response, shortCircuit.Error)
 			if bErr != nil {
 				return nil, bErr
@@ -511,34 +656,113 @@ func (m *Manager) run(ctx *schemas.BifrostContext, e *endpoint, p plan, req *sch
 		if preReq != nil {
 			req = preReq
 		}
+		// The call as sent is checked against the routes again: a disabled route answers 404 whatever the
+		// call was admitted as, a status check included. Adding or removing a header can change which
+		// route matches, so any relay with a disabled route looks again; one with none skips it when
+		// method and path are unchanged.
+		if req.Method != sentMethod || req.Path != sentPath || e.hasDisabled {
+			// The headers as the first check saw them, the caller's x-bf-eh-* ones included, so an
+			// unchanged call always lands on the same route.
+			if route := e.selectRoute(req.Method, req.Path, e.routeHeaders(req.Headers, callerExtraHeaders(ctx))); route != nil && route.disabled {
+				// The span starts first, so the refusal counts in relay metrics as a short-circuit does.
+				span = startRelaySpan(ctx, entrySpanID, req, start)
+				return recovered(runPost(nil, statusError(http.StatusNotFound, fmt.Sprintf("no route for %s %s on relay %q", req.Method, req.Path, req.RelayName))))
+			}
+		}
+		// A pre-hook may rewrite the call, in place or with a new request, so the call that is sent
+		// is matched again for settlement; its price was already decided on the call as received.
+		if e.hasJobs {
+			// An unchanged call keeps its lookup; a rewrite that changes which templates fit (or how they
+			// read the id) is confirmed again, so a newly matched route reaches settlement too.
+			if statusCandidatesKey(e.statusCheckCandidates(ctx, req)) != p.statusKey {
+				wasStatusCheck := p.statusJobID != ""
+				var lookupErr error
+				p.statusJobID, p.statusMatches, p.statusKey, lookupErr = m.knownStatusCheck(ctx, e, req)
+				if lookupErr != nil {
+					span = startRelaySpan(ctx, entrySpanID, req, start)
+					return recovered(runPost(nil, statusError(http.StatusServiceUnavailable, lookupErr.Error())))
+				}
+				// Rewritten into something that is no longer a status check: refused. It was admitted, logged
+				// and checked as a free status check, so it is never sent as another, priced call.
+				if wasStatusCheck && p.statusJobID == "" {
+					span = startRelaySpan(ctx, entrySpanID, req, start)
+					return recovered(runPost(nil, statusError(http.StatusNotFound, fmt.Sprintf("no route for %s %s on relay %q", req.Method, req.Path, req.RelayName))))
+				}
+			}
+		}
 	}
 
-	span = startRelaySpan(ctx, entrySpanID, req)
+	span = startRelaySpan(ctx, entrySpanID, req, start)
 	upstream := upstreamRequest{method: req.Method, path: req.Path, rawQuery: req.RawQuery, headers: req.Headers, body: req.Body}
 	requestUnits := p.usage.requestUnits(req.Body)
 
 	var reply *bufferedResult
 	var bErr *schemas.BifrostError
-	if p.stream == streamOff {
+	// With large-payload optimization on, a reply the relay would buffer is opened on the streaming
+	// client so one past the response threshold can be forwarded as a stream instead of held, as an
+	// LLM reply is, unless the route reads its usage or job from the body (readsReplyBody).
+	threshold := largeResponseThreshold(ctx)
+	// A caller's status check is read the way any reply is, as batch and video settle from what the
+	// normal path read: one read whole can settle its job at once, one handed off as a stream (past
+	// the threshold, or an event stream) is settled by the sweeper, at the same price.
+	statusJobID := p.statusJobID
+	if p.readsReplyBody() {
+		threshold = 0
+	}
+	if p.stream == streamOff && threshold <= 0 {
 		reply, bErr = e.doBuffered(ctx, upstream)
 	} else {
 		resp, start, releaseOpen, openErr := e.openStream(ctx, upstream)
 		if openErr != nil {
 			return recovered(runPost(nil, openErr))
 		}
-		if p.stream == streamOn || isEventStream(resp.Header.Get("Content-Type")) {
-			streaming = true
-			stream := newStream(ctx, e, resp, start, p.usage, p.billing, requestUnits, func(final *schemas.BifrostRelayResponse, bErr *schemas.BifrostError) {
-				final.RelayName = req.RelayName
-				runPost(final, bErr)
+		// Until a stream owns the reply, it is released here, whatever happens below (a panic
+		// included): the header bound and the upstream connection are never left open.
+		handedOff := false
+		defer func() {
+			if !handedOff {
 				releaseOpen()
-				releaseOnce()
-			})
+				_ = resp.Body.Close()
+			}
+		}()
+		finish := func(final *schemas.BifrostRelayResponse, bErr *schemas.BifrostError) {
+			// Released whatever the post-hooks do, a panic included, so the pooled pipeline and
+			// the open reply are never lost.
+			defer releaseOnce()
+			defer releaseOpen()
+			final.RelayName = req.RelayName
+			runPost(final, bErr)
+		}
+		// Any status is streamed as the upstream sent it, an error reply included, as a passthrough
+		// stream is; the stream reports the status and its post-hooks log it as an error.
+		if p.stream != streamOff && (p.stream == streamOn || isEventStream(resp.Header.Get("Content-Type"))) {
+			streaming = true
+			// A streamed reply is accounted the way an LLM stream is: event parsing and the time spent
+			// blocked writing to the caller are measured, so the overhead is Bifrost's own work rather
+			// than the whole wall clock minus the upstream. Only a stream pays for the accumulator, as
+			// only handleStreamRequest resets it on the LLM path.
+			ctx.ResetStreamOverhead()
+			stream := newStream(ctx, e, resp, start, p.usage, p.billing, requestUnits, finish)
+			handedOff = true
 			return &Result{Stream: stream}, nil
 		}
-		// Not an event stream: read and price it as a buffered reply, whatever the caller asked for.
-		reply, bErr = e.readBuffered(resp, start, true)
-		releaseOpen()
+		// Not an event stream: read and price it as a buffered reply, whatever the caller asked for,
+		// unless it is past the large-payload response threshold.
+		if threshold > 0 {
+			var ahead []byte
+			var large bool
+			reply, ahead, large, bErr = e.readOrHandOff(resp, start, threshold)
+			if large {
+				streaming = true
+				ctx.ResetStreamOverhead()
+				stream := newStream(ctx, e, resp, start, p.usage, p.billing, requestUnits, finish)
+				stream.handOffLarge(ahead)
+				handedOff = true
+				return &Result{Stream: stream}, nil
+			}
+		} else {
+			reply, bErr = e.readBuffered(resp, start, true)
+		}
 	}
 	if bErr != nil {
 		return recovered(runPost(nil, bErr))
@@ -555,7 +779,20 @@ func (m *Manager) run(ctx *schemas.BifrostContext, e *endpoint, p plan, req *sch
 		resp.Usage = extractUsage(p.usage, reply.contentType, reply.body, requestUnits)
 		// A route that starts a job hands the job id and its settlement snapshot to the logging
 		// plugin, which records it for the sweeper. The start call is still counted here.
-		resp.Usage.Job = p.route.jobHandle(reply.contentType, reply.body)
+		// A status check never starts a job, even when its reply carries an id at the job's id path.
+		if statusJobID == "" {
+			job, err := p.route.jobHandle(reply.contentType, reply.body)
+			if err != nil {
+				resp.Usage.JobUntracked = err.Error()
+				if m.logger != nil {
+					m.logger.Warn("relay %s: %v; the call is billed without settling a job", req.RelayName, err)
+				}
+			}
+			resp.Usage.Job = job
+		}
+	}
+	if statusJobID != "" && reply.status >= 200 && reply.status < 300 {
+		resp.JobStatusCheck = &schemas.RelayJobStatusCheck{JobID: statusJobID, ContentType: reply.contentType, Matches: p.statusMatches}
 	}
 	// A post-hook that clears the response without an error is refused like an empty recovery.
 	return recovered(runPost(resp, nil))
@@ -573,6 +810,16 @@ func recovered(resp *schemas.BifrostRelayResponse, bErr *schemas.BifrostError) (
 	return &Result{Response: resp}, nil
 }
 
+// ErrRelayNotFound marks a poll for a relay that is not loaded, as opposed to an upstream 404.
+var ErrRelayNotFound = errors.New("relay not found")
+
+// RelayNotFoundError is the error PollJob returns for a relay that is not loaded.
+func RelayNotFoundError(name string) *schemas.BifrostError {
+	bErr := statusError(http.StatusNotFound, fmt.Sprintf("relay %q not found", name))
+	bErr.Error.Error = ErrRelayNotFound
+	return bErr
+}
+
 // JobPollResponse is the upstream reply to a job poll.
 type JobPollResponse struct {
 	StatusCode  int
@@ -586,7 +833,7 @@ type JobPollResponse struct {
 func (m *Manager) PollJob(ctx *schemas.BifrostContext, endpointName string, poll JobPollRequest) (*JobPollResponse, *schemas.BifrostError) {
 	e := m.get(endpointName)
 	if e == nil {
-		return nil, statusError(http.StatusNotFound, fmt.Sprintf("relay %q not found", endpointName))
+		return nil, RelayNotFoundError(endpointName)
 	}
 	headers := make(map[string]string, len(poll.Headers))
 	for k, v := range poll.Headers {

@@ -6,13 +6,15 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/component
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Switch } from "@/components/ui/switch";
 import { RelayRouteMethods, type RelayUsageConfig } from "@/lib/types/relays";
-import { relayRouteFormSchema, relayUsageUnitsPathError } from "@/lib/types/schemas";
+import { relayRouteFormSchemaFor, relayUsageUnitsPathError } from "@/lib/types/schemas";
+import i18n from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { cleanUsage, routeBillableByDefault, withoutPricing } from "@/lib/utils/relayForm";
 import { zodResolver } from "@hookform/resolvers/zod";
-import { ChevronDown, Waypoints } from "lucide-react";
-import { useEffect, useState } from "react";
+import { ChevronDown } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
 import { useForm, type Control, type FieldValues } from "react-hook-form";
+import { useTranslation } from "react-i18next";
 import { HeaderPairsTable } from "../fragments/headerPairsTable";
 import { UsageFields } from "../fragments/usageFields";
 import type { RouteForm } from "../routes.utils";
@@ -25,6 +27,8 @@ interface RouteSheetProps {
 	route: RouteForm | null;
 	isNew: boolean;
 	endpointUsage: RelayUsageConfig | undefined;
+	/** The relay's forced body paths, which this route inherits unless it sets the same path. */
+	endpointBodyOverridePaths?: string[];
 	ignoreUpstreamCost?: boolean;
 	saving: boolean;
 	disabled?: boolean;
@@ -33,16 +37,33 @@ interface RouteSheetProps {
 }
 
 /** Adds or edits one route, in the same sheet shape as adding a provider key. */
-export function RouteSheet({ show, route, isNew, endpointUsage, ignoreUpstreamCost, saving, disabled, onCancel, onSave }: RouteSheetProps) {
+export function RouteSheet({
+	show,
+	route,
+	isNew,
+	endpointUsage,
+	endpointBodyOverridePaths,
+	ignoreUpstreamCost,
+	saving,
+	disabled,
+	onCancel,
+	onSave,
+}: RouteSheetProps) {
+	const { t } = useTranslation("config");
+
+	const schema = useMemo(() => relayRouteFormSchemaFor(endpointBodyOverridePaths), [endpointBodyOverridePaths]);
+	// Checked as the user types, as the relay sheets are, so a malformed pattern shows under its field.
 	const form = useForm<RouteForm>({
-		resolver: zodResolver(relayRouteFormSchema),
-		defaultValues: route ?? { method: "POST", path: "/", headers: [] },
+		mode: "onChange",
+		resolver: zodResolver(schema),
+		defaultValues: route ?? { method: "POST", path: "/", headers: [], body_overrides: [] },
 	});
 	useEffect(() => {
-		form.reset(route ?? { method: "POST", path: "/", headers: [] });
+		form.reset(route ?? { method: "POST", path: "/", headers: [], body_overrides: [] });
 	}, [route, form]);
 	const method = form.watch("method");
 	const job = form.watch("job");
+	const inheritBodyOverrides = form.watch("inherit_body_overrides") !== false;
 	const usage = form.watch("usage");
 	// A route that is not billed has nothing to price, so its override is hidden.
 	const billableNow = form.watch("billable") ?? routeBillableByDefault(method);
@@ -72,12 +93,11 @@ export function RouteSheet({ show, route, isNew, endpointUsage, ignoreUpstreamCo
 
 	return (
 		<Sheet open={show} onOpenChange={(open) => !open && onCancel()}>
-			<SheetContent className="p-0 pt-4" data-testid="relay-route-sheet" onInteractOutside={(e) => e.preventDefault()}>
+			<SheetContent resizeKey="relay-route" className="p-0 pt-4" data-testid="relay-route-sheet" onInteractOutside={(e) => e.preventDefault()}>
 				<SheetHeader className="flex flex-col items-start py-4" headerClassName="mb-0 sticky -top-4 bg-card z-10 px-4 md:px-8">
 					<SheetTitle>
 						<div className="font-lg flex items-center gap-2">
-							<Waypoints className="h-5 w-5" />
-							{isNew ? "Add route" : "Edit route"}
+							{isNew ? t("relays.routeSheet.titleAdd") : t("relays.routeSheet.titleEdit")}
 						</div>
 					</SheetTitle>
 				</SheetHeader>
@@ -93,7 +113,7 @@ export function RouteSheet({ show, route, isNew, endpointUsage, ignoreUpstreamCo
 									name="method"
 									render={({ field }) => (
 										<FormItem className="w-32">
-											<FormLabel>Method</FormLabel>
+											<FormLabel>{t("relays.fields.method")}</FormLabel>
 											<Select onValueChange={field.onChange} value={field.value} disabled={disabled}>
 												<FormControl>
 													<SelectTrigger className="w-full" data-testid="relay-route-method">
@@ -117,7 +137,7 @@ export function RouteSheet({ show, route, isNew, endpointUsage, ignoreUpstreamCo
 									name="path"
 									render={({ field }) => (
 										<FormItem className="flex-1">
-											<InfoLabel label="Path (Required)" info="* matches within one segment; a trailing /** matches everything below." />
+											<InfoLabel label={t("relays.routeSheet.pathLabel")} info={t("relays.routeSheet.pathInfo")} />
 											<FormControl>
 												<Input placeholder="/v1/search" disabled={disabled} data-testid="relay-route-path" {...field} />
 											</FormControl>
@@ -132,10 +152,7 @@ export function RouteSheet({ show, route, isNew, endpointUsage, ignoreUpstreamCo
 								name="headers"
 								render={({ field }) => (
 									<FormItem>
-										<InfoLabel
-											label="Header Matchers (Optional)"
-											info="Request headers that must also match, such as X-Amz-Target for AWS JSON APIs. Values are globs."
-										/>
+										<InfoLabel label={t("relays.routeSheet.headersLabel")} info={t("relays.routeSheet.headersInfo")} />
 										<HeaderPairsTable
 											value={field.value}
 											onChange={field.onChange}
@@ -151,10 +168,59 @@ export function RouteSheet({ show, route, isNew, endpointUsage, ignoreUpstreamCo
 
 							<FormField
 								control={form.control}
+								name="body_overrides"
+								render={({ field }) => (
+									<FormItem>
+										<InfoLabel label={t("relays.routeSheet.bodyOverridesLabel")} info={t("relays.routeSheet.bodyOverridesInfo")} />
+										<HeaderPairsTable
+											value={field.value ?? []}
+											onChange={field.onChange}
+											errors={form.formState.errors.body_overrides}
+											keyPlaceholder="options.depth"
+											valuePlaceholder='"advanced"'
+											disabled={disabled}
+											testIdPrefix="relay-route-body-override"
+										/>
+										{!!endpointBodyOverridePaths?.length && inheritBodyOverrides && (
+											<p className="text-muted-foreground text-sm" data-testid="relay-route-body-override-inherited">
+												{t("relays.routeSheet.bodyOverridesInherited", { paths: endpointBodyOverridePaths.join(", ") })}
+											</p>
+										)}
+									</FormItem>
+								)}
+							/>
+
+							{!!endpointBodyOverridePaths?.length && (
+								<FormField
+									control={form.control}
+									name="inherit_body_overrides"
+									render={({ field }) => (
+										<FormItem className="flex flex-row items-center justify-between">
+											<div className="space-y-0.5">
+												<InfoLabel
+													label={t("relays.routeSheet.inheritBodyOverridesLabel")}
+													info={t("relays.routeSheet.inheritBodyOverridesInfo", { paths: endpointBodyOverridePaths.join(", ") })}
+												/>
+											</div>
+											<FormControl>
+												<Switch
+													checked={field.value ?? true}
+													onCheckedChange={(on) => field.onChange(on)}
+													disabled={disabled}
+													data-testid="relay-route-inherit-body-overrides"
+												/>
+											</FormControl>
+										</FormItem>
+									)}
+								/>
+							)}
+
+							<FormField
+								control={form.control}
 								name="stream"
 								render={({ field }) => (
 									<FormItem>
-										<InfoLabel label="Streaming" info={<>Auto follows the relay&apos;s streaming settings.</>} />
+										<InfoLabel label={t("relays.routeSheet.streamingLabel")} info={t("relays.routeSheet.streamingInfo")} />
 										<Select
 											value={field.value === undefined ? STREAM_AUTO : field.value ? "on" : "off"}
 											onValueChange={(v) => field.onChange(v === STREAM_AUTO ? undefined : v === "on")}
@@ -166,9 +232,9 @@ export function RouteSheet({ show, route, isNew, endpointUsage, ignoreUpstreamCo
 												</SelectTrigger>
 											</FormControl>
 											<SelectContent>
-												<SelectItem value={STREAM_AUTO}>Auto</SelectItem>
-												<SelectItem value="on">Always stream</SelectItem>
-												<SelectItem value="off">Never stream</SelectItem>
+												<SelectItem value={STREAM_AUTO}>{t("relays.routeSheet.streamAuto")}</SelectItem>
+												<SelectItem value="on">{t("relays.routeSheet.streamOn")}</SelectItem>
+												<SelectItem value="off">{t("relays.routeSheet.streamOff")}</SelectItem>
 											</SelectContent>
 										</Select>
 										<FormMessage />
@@ -182,13 +248,11 @@ export function RouteSheet({ show, route, isNew, endpointUsage, ignoreUpstreamCo
 									<FormItem className="flex flex-row items-center justify-between">
 										<div className="space-y-0.5">
 											<InfoLabel
-												label="Billable"
-												info={
-													<>
-														Counted against rate limits and charged to budgets. Default for {method}:{" "}
-														{routeBillableByDefault(method) ? "yes" : "no"}.
-													</>
-												}
+												label={t("relays.routeSheet.billableLabel")}
+												info={t("relays.routeSheet.billableInfo", {
+													method,
+													default: routeBillableByDefault(method) ? t("yes", { ns: "common" }) : t("no", { ns: "common" }),
+												})}
 											/>
 										</div>
 										<FormControl>
@@ -211,18 +275,16 @@ export function RouteSheet({ show, route, isNew, endpointUsage, ignoreUpstreamCo
 											data-testid="relay-route-pricing-toggle"
 										>
 											<div className="space-y-0.5">
-												<div className="text-sm font-medium">Pricing Override</div>
+												<div className="text-sm font-medium">{t("relays.routeSheet.pricingOverride")}</div>
 												<p className="text-muted-foreground text-sm">
-													{hasOverride ? "This route overrides the relay pricing." : "Uses the relay pricing."}
+													{hasOverride ? t("relays.routeSheet.overridesRelay") : t("relays.routeSheet.usesRelay")}
 												</p>
 											</div>
 											<ChevronDown className={cn("h-4 w-4 transition-transform", pricingOpen && "rotate-180")} />
 										</button>
 									</CollapsibleTrigger>
 									<CollapsibleContent className="space-y-4 border-t px-4 py-4">
-										<p className="text-muted-foreground text-sm">
-											Empty fields inherit the relay&apos;s pricing; set a field to 0 to waive it on this route.
-										</p>
+										<p className="text-muted-foreground text-sm">{t("relays.routeSheet.pricingHint")}</p>
 										<UsageFields
 											control={form.control as unknown as Control<FieldValues>}
 											name="usage"
@@ -239,10 +301,10 @@ export function RouteSheet({ show, route, isNew, endpointUsage, ignoreUpstreamCo
 
 						<div className="bg-card sticky bottom-0 z-10 flex justify-end gap-2 border-t px-4 py-4 md:px-8">
 							<Button type="button" variant="outline" onClick={onCancel}>
-								Cancel
+								{t("cancel", { ns: "common" })}
 							</Button>
 							<Button type="submit" disabled={disabled} isLoading={saving} data-testid="relay-route-save">
-								{isNew ? "Add Route" : "Save Route"}
+								{isNew ? t("relays.routes.addRoute") : t("relays.routeSheet.saveRoute")}
 							</Button>
 						</div>
 					</form>

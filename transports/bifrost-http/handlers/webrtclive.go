@@ -29,9 +29,19 @@ type WebRTCLiveHandler struct {
 	gateway *liveGateway
 }
 
-// NewWebRTCLiveHandler creates a new GPT Live WebRTC handler.
-func NewWebRTCLiveHandler(client *bifrost.Bifrost, config *lib.Config) *WebRTCLiveHandler {
-	return &WebRTCLiveHandler{gateway: &liveGateway{client: client, config: config, handlerStore: config}}
+// NewWebRTCLiveHandler creates a new GPT Live WebRTC handler. client and config, with its client
+// config, are required.
+func NewWebRTCLiveHandler(client *bifrost.Bifrost, config *lib.Config) (*WebRTCLiveHandler, error) {
+	if client == nil {
+		return nil, MissingDependency("webrtc live", "client")
+	}
+	if config == nil {
+		return nil, MissingDependency("webrtc live", "config")
+	}
+	if config.ClientConfig == nil {
+		return nil, MissingDependency("webrtc live", "config.ClientConfig")
+	}
+	return &WebRTCLiveHandler{gateway: &liveGateway{client: client, config: config, handlerStore: config}}, nil
 }
 
 // RegisterRoutes registers session create at the base path and the OpenAI integration paths. The
@@ -80,8 +90,8 @@ func (h *WebRTCLiveHandler) handleCreate(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	auth := captureAuthHeaders(ctx)
-	preReqCtx, preReqCancel := createBifrostContextFromAuth(h.gateway.handlerStore, auth)
+	setupHeaders := captureSessionHeaders(ctx)
+	preReqCtx, preReqCancel := createBifrostContextFromHeaders(h.gateway.handlerStore, setupHeaders)
 	defer preReqCancel()
 	preReqCtx.SetValue(schemas.BifrostContextKeyHTTPRequestType, schemas.LiveRequest)
 	if strings.HasPrefix(path, "/openai") {
@@ -103,7 +113,7 @@ func (h *WebRTCLiveHandler) handleCreate(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	sessionID := uuid.NewString()
-	admission, bifrostErr := h.gateway.admit(auth, preReqCtx, middlewareValues, path, target, sessionID)
+	admission, bifrostErr := h.gateway.admit(setupHeaders, preReqCtx, middlewareValues, path, target, sessionID)
 	if bifrostErr != nil {
 		SendBifrostError(ctx, bifrostErr)
 		return

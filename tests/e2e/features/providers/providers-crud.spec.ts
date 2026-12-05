@@ -365,6 +365,137 @@ test.describe("Providers", () => {
       expect((await savedAlias()).vertex_endpoint).toBeUndefined();
     });
 
+    test("should route a Baseten alias to a dedicated deployment URL and back to Model APIs", async ({ providersPage, page }) => {
+      if (!(await providersPage.providerExists("baseten"))) {
+        await providersPage.addKnownProviderFromDropdown("baseten");
+        createdProviders.push("baseten");
+      }
+      const keyName = `Baseten-Deployment-${Date.now()}`;
+      createdKeys.push({ provider: "baseten", keyName });
+      const created = await page.request.post("/api/providers/baseten/keys", {
+        data: {
+          name: keyName,
+          value: "e2e-baseten-key",
+          models: ["*"],
+          weight: 1,
+          aliases: { "dedicated-glm": { model_id: "not-required", model_name: "zai-org/GLM-5.3" } },
+        },
+      });
+      expect(created.ok(), await created.text()).toBe(true);
+      await page.reload();
+      await providersPage.selectProvider("baseten");
+      const deploymentUrl = page.getByTestId("deployment-baseten-deployment-url");
+      const edit = async () => {
+        await providersPage.dismissToasts();
+        await providersPage.getKeyRow(keyName).getByTestId("key-actions-trigger").click();
+        await page.getByRole("menuitem", { name: /Edit/i }).click();
+        await expect(providersPage.keyForm).toBeVisible();
+        await page.getByTestId("deployment-expand-dedicated-glm").click();
+      };
+      const save = async () => {
+        await providersPage.keySaveBtn.click();
+        await providersPage.waitForSuccessToast();
+        await expect(providersPage.keyForm).not.toBeVisible();
+      };
+      const savedAlias = async () => {
+        const response = await page.request.get("/api/providers/baseten/keys");
+        expect(response.ok()).toBe(true);
+        const body = await response.json();
+        const key = body.keys.find((entry: { name: string }) => entry.name === keyName);
+        expect(key).toBeTruthy();
+        return key.aliases["dedicated-glm"];
+      };
+
+      await edit();
+      await deploymentUrl.fill("http://model-e2e.api.baseten.co/environments/production/sync/v1");
+      await expect(page.getByTestId("deployment-baseten-deployment-url-error")).toBeVisible();
+      await providersPage.keySaveBtn.click();
+      await expect(providersPage.keyForm).toBeVisible();
+      expect((await savedAlias()).deployment_url, "the http:// deployment URL must not be saved").toBeUndefined();
+
+      await deploymentUrl.fill("https://model-e2e.api.baseten.co/environments/production/sync/v1");
+      await expect(page.getByTestId("deployment-baseten-deployment-url-error")).toHaveCount(0);
+      await save();
+      let alias = await savedAlias();
+      expect(alias.model_id).toBe("not-required");
+      expect(alias.deployment_url.value).toBe("https://model-e2e.api.baseten.co/environments/production/sync/v1");
+
+      await edit();
+      await expect(deploymentUrl).toHaveValue("https://model-e2e.api.baseten.co/environments/production/sync/v1");
+      await deploymentUrl.fill("");
+      await save();
+      alias = await savedAlias();
+      expect(alias.deployment_url).toBeUndefined();
+    });
+
+    test("should flag a pattern deployment whose model ID names a missing capture group", async ({ providersPage, page }) => {
+      if (!(await providersPage.providerExists("baseten"))) {
+        await providersPage.addKnownProviderFromDropdown("baseten");
+        createdProviders.push("baseten");
+      }
+      const keyName = `Baseten-Pattern-${Date.now()}`;
+      createdKeys.push({ provider: "baseten", keyName });
+      const pattern = "regex:(claude-.*)";
+      const created = await page.request.post("/api/providers/baseten/keys", {
+        data: {
+          name: keyName,
+          value: "e2e-baseten-key",
+          models: ["regex:claude-.*"],
+          weight: 1,
+          aliases: { [pattern]: { model_id: "global.anthropic.$1" } },
+        },
+      });
+      expect(created.ok(), await created.text()).toBe(true);
+      const rejected = await page.request.post("/api/providers/baseten/keys", {
+        data: {
+          name: `${keyName}-bad`,
+          value: "e2e-baseten-key",
+          models: ["*"],
+          weight: 1,
+          aliases: { [pattern]: { model_id: "global.anthropic.$2" } },
+        },
+      });
+      expect(rejected.status(), await rejected.text()).toBe(400);
+      const savedAliases = async () => {
+        const response = await page.request.get("/api/providers/baseten/keys");
+        expect(response.ok()).toBe(true);
+        const body = await response.json();
+        const key = body.keys.find((entry: { name: string }) => entry.name === keyName);
+        expect(key).toBeTruthy();
+        return key.aliases;
+      };
+
+      await page.reload();
+      await providersPage.selectProvider("baseten");
+      await providersPage.dismissToasts();
+      await providersPage.getKeyRow(keyName).getByTestId("key-actions-trigger").click();
+      await page.getByRole("menuitem", { name: /Edit/i }).click();
+      await expect(providersPage.keyForm).toBeVisible();
+      await expect(page.getByTestId(`deployment-pattern-${pattern}`)).toBeVisible();
+      await expect(page.getByTestId(`deployment-pattern-error-${pattern}`)).toHaveCount(0);
+
+      // Without a capture group the saved model ID's $1 points at nothing.
+      const groupless = "regex:claude-.*";
+      await page.getByTestId(`deployment-name-${pattern}`).fill(groupless);
+      await expect(page.getByTestId(`deployment-pattern-error-${groupless}`)).toBeVisible();
+      await providersPage.keySaveBtn.click();
+      await expect(providersPage.keyForm).toBeVisible();
+      expect(await savedAliases(), "the groupless pattern must not be saved").toHaveProperty([pattern]);
+
+      // A different valid pattern keeps the form dirty; restoring the saved one would disable Save.
+      const corrected = "regex:(claude-opus-.*)";
+      await page.getByTestId(`deployment-name-${groupless}`).fill(corrected);
+      await expect(page.getByTestId(`deployment-pattern-error-${corrected}`)).toHaveCount(0);
+      await providersPage.keySaveBtn.click();
+      await providersPage.waitForSuccessToast();
+      await expect(providersPage.keyForm).not.toBeVisible();
+      const saved = await savedAliases();
+      expect(saved, "the replaced pattern must be gone").not.toHaveProperty([pattern]);
+      // An alias with only model_id comes back in the legacy string shape.
+      const correctedAlias: string | { model_id: string } = saved[corrected];
+      expect(typeof correctedAlias === "string" ? correctedAlias : correctedAlias.model_id).toBe("global.anthropic.$1");
+    });
+
     test("should save the Azure Speech endpoints switch and its deployment override", async ({ providersPage, page }) => {
       if (!(await providersPage.providerExists("azure"))) {
         await providersPage.addKnownProviderFromDropdown("azure");
@@ -445,6 +576,145 @@ test.describe("Providers", () => {
       expect(key.aliases["speech-tts"].use_speech_endpoints).toBeUndefined();
     });
 
+    test("should save a key service tier, its deployment override, and clear both", async ({ providersPage, page }) => {
+      if (!(await providersPage.providerExists("openai"))) {
+        await providersPage.addKnownProviderFromDropdown("openai");
+        createdProviders.push("openai");
+      }
+      const keyName = `OpenAI-Tier-${Date.now()}`;
+      createdKeys.push({ provider: "openai", keyName });
+      const created = await page.request.post("/api/providers/openai/keys", {
+        data: {
+          name: keyName,
+          value: "sk-e2e-service-tier",
+          models: ["*"],
+          weight: 0,
+          aliases: { "tier-model": { model_id: "gpt-4o-mini", description: "service tier e2e" } },
+        },
+      });
+      expect(created.ok(), await created.text()).toBe(true);
+      await page.reload();
+      await providersPage.selectProvider("openai");
+      const keyTier = page.getByTestId("apikey-service-tier-select");
+      const override = page.getByTestId("deployment-service-tier-select");
+      const edit = async () => {
+        await providersPage.dismissToasts();
+        await providersPage.getKeyRow(keyName).getByTestId("key-actions-trigger").click();
+        await page.getByRole("menuitem", { name: /Edit/i }).click();
+        await expect(providersPage.keyForm).toBeVisible();
+        await page.getByTestId("deployment-expand-tier-model").click();
+      };
+      const choose = async (select: typeof keyTier, label: string) => {
+        await select.click();
+        await page.getByRole("option", { name: label, exact: true }).click();
+      };
+      const save = async () => {
+        await providersPage.keySaveBtn.click();
+        await providersPage.waitForSuccessToast();
+        await expect(providersPage.keyForm).not.toBeVisible();
+      };
+      const savedKey = async () => {
+        const response = await page.request.get("/api/providers/openai/keys");
+        expect(response.ok()).toBe(true);
+        const body = await response.json();
+        const key = body.keys.find((entry: { name: string }) => entry.name === keyName);
+        expect(key).toBeTruthy();
+        return key;
+      };
+
+      await edit();
+      await expect(keyTier).toContainText("Not set");
+      await expect(override).toContainText("Use key setting");
+      await choose(keyTier, "priority");
+      await choose(override, "flex");
+      await save();
+      let key = await savedKey();
+      expect(key.service_tier).toBe("priority");
+      expect(key.weight).toBe(0);
+      expect(key.aliases["tier-model"].service_tier).toBe("flex");
+
+      await edit();
+      await expect(keyTier).toContainText("priority");
+      await expect(override).toContainText("flex");
+      await choose(keyTier, "Not set");
+      await choose(override, "Use key setting");
+      await save();
+      key = await savedKey();
+      expect(key.service_tier).toBeUndefined();
+      expect(key.aliases["tier-model"].service_tier).toBeUndefined();
+    });
+
+    test("should offer only the service tiers a provider takes, and none where it takes no tier", async ({ providersPage, page }) => {
+      const openKeyForm = async (provider: string, keyName: string, alias: string) => {
+        await page.reload();
+        await providersPage.selectProvider(provider);
+        await providersPage.dismissToasts();
+        await providersPage.getKeyRow(keyName).getByTestId("key-actions-trigger").click();
+        await page.getByRole("menuitem", { name: /Edit/i }).click();
+        await expect(providersPage.keyForm).toBeVisible();
+        await page.getByTestId(`deployment-expand-${alias}`).click();
+      };
+      const closeKeyForm = async () => {
+        await providersPage.keyCancelBtn.click();
+        await expect(providersPage.keyForm).not.toBeVisible();
+      };
+
+      for (const provider of ["anthropic", "groq"]) {
+        if (!(await providersPage.providerExists(provider))) {
+          await providersPage.addKnownProviderFromDropdown(provider);
+          createdProviders.push(provider);
+        }
+      }
+
+      const anthropicKey = `Anthropic-Tier-${Date.now()}`;
+      createdKeys.push({ provider: "anthropic", keyName: anthropicKey });
+      const rejected = await page.request.post("/api/providers/anthropic/keys", {
+        data: { name: anthropicKey, value: "sk-e2e-service-tier", models: ["*"], weight: 1, service_tier: "flex" },
+      });
+      expect(rejected.status(), await rejected.text()).toBe(400);
+      expect(await rejected.text()).toContain("service_tier");
+      const anthropicCreated = await page.request.post("/api/providers/anthropic/keys", {
+        data: {
+          name: anthropicKey,
+          value: "sk-e2e-service-tier",
+          models: ["*"],
+          weight: 1,
+          aliases: { "tier-model": { model_id: "claude-sonnet-4-6", description: "service tier e2e" } },
+        },
+      });
+      expect(anthropicCreated.ok(), await anthropicCreated.text()).toBe(true);
+      await openKeyForm("anthropic", anthropicKey, "tier-model");
+      for (const select of [page.getByTestId("apikey-service-tier-select"), page.getByTestId("deployment-service-tier-select")]) {
+        await select.click();
+        const options = (await page.getByRole("option").allTextContents()).map((text) => text.trim());
+        expect(options.filter((text) => !["Not set", "Use key setting"].includes(text))).toEqual(["auto", "default"]);
+        await page.keyboard.press("Escape");
+      }
+      await closeKeyForm();
+
+      const groqKey = `Groq-Tier-${Date.now()}`;
+      createdKeys.push({ provider: "groq", keyName: groqKey });
+      const groqRejected = await page.request.post("/api/providers/groq/keys", {
+        data: { name: groqKey, value: "gsk-e2e-service-tier", models: ["*"], weight: 1, service_tier: "priority" },
+      });
+      expect(groqRejected.status(), await groqRejected.text()).toBe(400);
+      const groqCreated = await page.request.post("/api/providers/groq/keys", {
+        data: {
+          name: groqKey,
+          value: "gsk-e2e-service-tier",
+          models: ["*"],
+          weight: 1,
+          aliases: { "tier-model": { model_id: "llama-3.3-70b-versatile", description: "service tier e2e" } },
+        },
+      });
+      expect(groqCreated.ok(), await groqCreated.text()).toBe(true);
+      await openKeyForm("groq", groqKey, "tier-model");
+      await expect(page.getByTestId("deployment-expand-tier-model")).toBeVisible();
+      await expect(page.getByTestId("apikey-service-tier-select")).toHaveCount(0);
+      await expect(page.getByTestId("deployment-service-tier-select")).toHaveCount(0);
+      await closeKeyForm();
+    });
+
     test("should save a Cloudflare key with its account ID", async ({
       providersPage,
       page,
@@ -486,6 +756,40 @@ test.describe("Providers", () => {
       const saved = provider.keys.find((k) => k.name === keyName);
       expect(saved, "saved key must be listed").toBeTruthy();
       expect(saved?.cloudflare_key_config?.account_id?.value).toBe(accountId);
+    });
+
+    test("should add MachGen from the provider list and save a key", async ({
+      providersPage,
+      page,
+    }) => {
+      if (!(await providersPage.providerExists("machgen"))) {
+        await providersPage.addKnownProviderFromDropdown("machgen");
+        createdProviders.push("machgen");
+      }
+      await expect(providersPage.getProviderItem("machgen")).toBeVisible({
+        timeout: 15000,
+      });
+      await providersPage.selectProvider("machgen");
+
+      const keyData = createProviderKeyData({
+        name: `MachGen-Key-${Date.now()}`,
+        value: "MGA_e2e-machgen-key",
+        weight: 1.0,
+      });
+      createdKeys.push({ provider: "machgen", keyName: keyData.name });
+
+      // Model discovery runs on save and fails against a fake key; the key must still save.
+      await providersPage.addKey(keyData);
+      expect(await providersPage.keyExists(keyData.name)).toBe(true);
+
+      const keysResponse = await page.request.get("/api/providers/machgen/keys");
+      expect(keysResponse.ok()).toBe(true);
+      const provider = (await keysResponse.json()) as {
+        keys: { name: string; models?: string[] }[];
+      };
+      const saved = provider.keys.find((k) => k.name === keyData.name);
+      expect(saved, "saved key must be listed").toBeTruthy();
+      expect(saved?.models).toEqual(["*"]);
     });
   });
 
@@ -605,6 +909,27 @@ test.describe("Providers", () => {
       await expect(hint).toContainText(`x-model-provider: ${providerData.name}`);
       // A custom provider stays off until it is given a policy.
       await expect(providerSettingsPage.getPassthroughModeSelect()).toContainText("Off");
+    });
+
+    test("should show the elevenlabs passthrough route on the built-in ElevenLabs provider", async ({
+      providersPage,
+      providerSettingsPage,
+    }) => {
+      if (!(await providersPage.providerExists("elevenlabs"))) {
+        await providersPage.addKnownProviderFromDropdown("elevenlabs");
+        createdProviders.push("elevenlabs");
+      }
+      await expect(providersPage.getProviderItem("elevenlabs")).toBeVisible({ timeout: 15000 });
+
+      // Reload so the sheet opens on the saved provider, not on the list that was refreshing after the add.
+      await providersPage.goto();
+      await providersPage.selectProvider("elevenlabs");
+      await providerSettingsPage.selectConfigTab("passthrough");
+      const hint = providerSettingsPage.page.getByTestId("provider-passthrough-endpoint-hint");
+      await expect(hint).toContainText("/elevenlabs_passthrough/");
+      await expect(hint).not.toContainText("x-model-provider");
+      // A built-in provider forwards every route until it is given a policy.
+      await expect(providerSettingsPage.getPassthroughModeSelect()).toContainText("All routes");
     });
 
     test("should add an OAuth client-credentials key to a custom OpenAI-compatible provider", async ({
@@ -802,6 +1127,192 @@ test.describe("Providers", () => {
       expect(after?.oauth_key_config ?? null).toBeNull();
       expect(after?.value?.value ?? "").not.toBe("");
       expect(after?.value?.value).not.toBe("sk-e2e-static-key");
+    });
+
+    test("should add a workload identity key to a custom Anthropic-compatible provider and restore it on edit", async ({
+      providersPage,
+      page,
+      request,
+    }) => {
+      const providerData = createCustomProviderData({
+        name: `test-anthropic-wif-${Date.now()}`,
+        baseProviderType: "anthropic",
+        baseUrl: "https://api.anthropic.com",
+      });
+      createdProviders.push(providerData.name);
+
+      await providersPage.createProvider(providerData);
+      await expect(providersPage.getProviderItem(providerData.name)).toBeVisible({ timeout: 15000 });
+      await providersPage.selectProvider(providerData.name);
+
+      const keyName = `anthropic-wif-key-${Date.now()}`;
+      const federationRuleId = "fdrl_e2e01";
+      const organizationId = "00000000-0000-4000-8000-0000000000e2";
+      const serviceAccountId = "svac_e2e01";
+      const identityTokenFile = "/var/run/secrets/anthropic/token";
+      await providersPage.addAnthropicWorkloadIdentityKey({
+        name: keyName,
+        federationRuleId,
+        organizationId,
+        serviceAccountId,
+        identityTokenFile,
+      });
+      await expect(providersPage.getKeyRow(keyName)).toBeVisible();
+
+      // The API stores the federation block with only the token-file source and no static value.
+      const response = await request.get(`/api/providers/${encodeURIComponent(providerData.name)}/keys`);
+      expect(response.ok(), await response.text()).toBe(true);
+      const body = (await response.json()) as {
+        keys: {
+          name: string;
+          value?: { value?: string; ref?: string };
+          anthropic_key_config?: {
+            workload_identity?: {
+              federation_rule_id?: { value?: string };
+              organization_id?: { value?: string };
+              service_account_id?: { value?: string };
+              workspace_id?: { value?: string } | null;
+              identity_source?: { type?: string; path?: { value?: string }; token?: { value?: string } | null };
+            };
+          };
+        }[];
+      };
+      const saved = body.keys.find((k) => k.name === keyName);
+      expect(saved, "saved key must be listed").toBeTruthy();
+      expect(saved?.value?.value ?? "").toBe("");
+      expect(saved?.value?.ref ?? "").toBe("");
+      const wif = saved?.anthropic_key_config?.workload_identity;
+      expect(wif?.federation_rule_id?.value).toBe(federationRuleId);
+      expect(wif?.organization_id?.value).toBe(organizationId);
+      expect(wif?.service_account_id?.value).toBe(serviceAccountId);
+      expect(wif?.identity_source?.type).toBe("file");
+      expect(wif?.identity_source?.path?.value).toBe(identityTokenFile);
+      expect(wif?.identity_source?.token ?? null).toBeNull();
+      expect(wif?.workspace_id ?? null).toBeNull();
+      // The UI-only discriminator never reaches the API.
+      expect(JSON.stringify(saved)).not.toContain("_auth_type");
+
+      // Reopen: the editor re-detects workload identity and the token-file source from the stored block.
+      await providersPage.openKeyEditor(keyName);
+      await expect(page.getByTestId("apikey-anthropic-workload-identity-tab")).toHaveAttribute("data-state", "active");
+      await expect(page.getByTestId("key-input-anthropic-api-key")).toHaveCount(0);
+      await expect(page.getByTestId("key-select-anthropic-wif-token-source")).toContainText("Token File");
+      await expect(page.getByTestId("key-input-anthropic-wif-federation-rule-id")).toHaveValue(federationRuleId);
+      await expect(page.getByTestId("key-input-anthropic-wif-organization-id")).toHaveValue(organizationId);
+      await expect(page.getByTestId("key-input-anthropic-wif-service-account-id")).toHaveValue(serviceAccountId);
+      await expect(page.getByTestId("key-input-anthropic-wif-identity-token-file")).toHaveValue(identityTokenFile);
+      await expect(page.getByTestId("key-input-anthropic-wif-identity-token")).toHaveCount(0);
+      await providersPage.keyCancelBtn.click();
+      await expect(providersPage.keyForm).not.toBeVisible({ timeout: 5000 });
+    });
+
+    // Switching a federated key back to the API key method must remove the federation block, or the
+    // server would keep it beside the new value.
+    test("should drop workload identity when an Anthropic key is switched back to an API key", async ({
+      providersPage,
+      page,
+      request,
+    }) => {
+      const providerData = createCustomProviderData({
+        name: `test-anthropic-wif-switch-${Date.now()}`,
+        baseProviderType: "anthropic",
+        baseUrl: "https://api.anthropic.com",
+      });
+      createdProviders.push(providerData.name);
+
+      await providersPage.createProvider(providerData);
+      await expect(providersPage.getProviderItem(providerData.name)).toBeVisible({ timeout: 15000 });
+      await providersPage.selectProvider(providerData.name);
+
+      const keyName = `anthropic-wif-switch-key-${Date.now()}`;
+      await providersPage.addAnthropicWorkloadIdentityKey({
+        name: keyName,
+        federationRuleId: "fdrl_e2e01",
+        organizationId: "00000000-0000-4000-8000-0000000000e2",
+        serviceAccountId: "svac_e2e01",
+        identityTokenFile: "/var/run/secrets/anthropic/token",
+      });
+      await expect(providersPage.getKeyRow(keyName)).toBeVisible();
+
+      await providersPage.openKeyEditor(keyName);
+      await page.getByTestId("apikey-anthropic-api-key-tab").click();
+      await page.getByTestId("key-input-anthropic-api-key").fill("sk-ant-e2e-switched-key");
+      await providersPage.keySaveBtn.click();
+      await providersPage.waitForSuccessToast();
+      await expect(providersPage.keyForm).not.toBeVisible({ timeout: 5000 });
+
+      const response = await request.get(`/api/providers/${encodeURIComponent(providerData.name)}/keys`);
+      expect(response.ok(), await response.text()).toBe(true);
+      const body = (await response.json()) as {
+        keys: { name: string; value?: { value?: string; ref?: string }; anthropic_key_config?: unknown }[];
+      };
+      const saved = body.keys.find((k) => k.name === keyName);
+      expect(saved, "saved key must be listed").toBeTruthy();
+      expect(saved?.value?.value ?? "", "the new API key must be stored").not.toBe("");
+      expect(saved?.anthropic_key_config ?? null, "the federation block must be gone").toBeNull();
+
+      // Reopen: the editor now shows the API key method.
+      await providersPage.openKeyEditor(keyName);
+      await expect(page.getByTestId("apikey-anthropic-api-key-tab")).toHaveAttribute("data-state", "active");
+      await expect(page.getByTestId("key-input-anthropic-wif-federation-rule-id")).toHaveCount(0);
+      await providersPage.keyCancelBtn.click();
+      await expect(providersPage.keyForm).not.toBeVisible({ timeout: 5000 });
+    });
+
+    // A key can carry both a static value and a workload identity block when it comes from the API or
+    // config.json, and the server keeps using the value. Editing it without switching the auth method
+    // must not delete that value and silently move the key onto federation.
+    test("should keep the static key of an Anthropic key that also carries workload identity on edit", async ({
+      providersPage,
+      page,
+    }) => {
+      const providerData = createCustomProviderData({
+        name: `test-anthropic-wif-both-${Date.now()}`,
+        baseProviderType: "anthropic",
+        baseUrl: "https://api.anthropic.com",
+      });
+      createdProviders.push(providerData.name);
+
+      await providersPage.createProvider(providerData);
+      await expect(providersPage.getProviderItem(providerData.name)).toBeVisible({ timeout: 15000 });
+
+      const keyName = `anthropic-wif-both-key-${Date.now()}`;
+      const keysPath = `/api/providers/${encodeURIComponent(providerData.name)}/keys`;
+      const created = await page.request.post(keysPath, {
+        data: {
+          name: keyName,
+          value: "sk-ant-e2e-static-key",
+          models: ["*"],
+          weight: 1,
+          anthropic_key_config: {
+            workload_identity: {
+              federation_rule_id: "fdrl_e2e01",
+              organization_id: "00000000-0000-4000-8000-0000000000e2",
+              service_account_id: "svac_e2e01",
+              identity_source: { type: "file", path: "/var/run/secrets/anthropic/token" },
+            },
+          },
+        },
+      });
+      expect(created.ok(), await created.text()).toBe(true);
+      await page.reload();
+      await providersPage.selectProvider(providerData.name);
+      await expect(providersPage.getKeyRow(keyName)).toBeVisible();
+
+      // Change only the weight, then save without touching the auth method.
+      await providersPage.openKeyEditor(keyName);
+      await page.getByLabel("Weight").fill("0.5");
+      await providersPage.keySaveBtn.click();
+      await providersPage.waitForSuccessToast();
+      await expect(providersPage.keyForm).not.toBeVisible({ timeout: 5000 });
+
+      const response = await page.request.get(keysPath);
+      expect(response.ok(), await response.text()).toBe(true);
+      const body = (await response.json()) as { keys: { name: string; weight?: number; value?: { value?: string; ref?: string } }[] };
+      const saved = body.keys.find((k) => k.name === keyName);
+      expect(saved, "saved key must be listed").toBeTruthy();
+      expect(saved?.weight).toBe(0.5);
+      expect(saved?.value?.value ?? "", "the static key the server uses must survive the edit").not.toBe("");
     });
 
     test("should cancel custom provider creation", async ({

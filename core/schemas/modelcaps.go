@@ -89,12 +89,14 @@ func (c ModelCaps) Model() string { return c.model }
 // Record returns the underlying datasheet record, or nil when none was found.
 func (c ModelCaps) Record() *ModelCapabilities { return c.record }
 
-// SupportsFastMode returns true if the model supports speed:"fast" (research
-// preview). Supported on Opus 4.6, Opus 4.7, Opus 4.8, and Opus 5; requests
-// carrying speed:"fast" to any other model are rejected with 400.
-// Beta header: fast-mode-2026-02-01.
+// SupportsFastMode returns true if the model supports speed:"fast". On the
+// Claude API that is Opus 4.6, 4.7, 4.8 and 5 (beta header fast-mode-2026-02-01);
+// on Vertex it is Claude Fable 5.2 with no beta header. Requests carrying
+// speed:"fast" to any other model are rejected with 400.
 //
-// Source: https://platform.claude.com/docs/en/build-with-claude/fast-mode
+// Sources:
+//   - https://platform.claude.com/docs/en/build-with-claude/fast-mode
+//   - https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/partner-models/claude/fast-mode
 //
 // Prefers the datasheet's supports_speed boolean when set, falling back to
 // name detection when no record is registered.
@@ -142,6 +144,7 @@ const (
 	FieldPromptCacheKey       = "prompt_cache_key"
 	FieldPromptCacheRetention = "prompt_cache_retention"
 	FieldPromptCacheOptions   = "prompt_cache_options"
+	FieldBackgroundOptions    = "background_options"
 	FieldVerbosity            = "verbosity"
 	FieldStore                = "store"
 	FieldWebSearchOptions     = "web_search_options"
@@ -314,6 +317,16 @@ func (c ModelCaps) SupportsCustomTools(fallback bool) bool {
 	return fallback
 }
 
+// SupportsRootSchemaComposition reports whether the model accepts a root-level
+// oneOf/anyOf/allOf in function parameters in every tool-choice mode. Models that do
+// not get it flattened.
+func (c ModelCaps) SupportsRootSchemaComposition(fallback bool) bool {
+	if c.record != nil && c.record.SupportsRootSchemaComposition != nil {
+		return *c.record.SupportsRootSchemaComposition
+	}
+	return fallback
+}
+
 // SupportsPromptCaching reports whether the model supports explicit prompt caching
 // at all. It is the base feature that SupportsPromptCachingScope and
 // SupportsExtendedCacheTTL refine, and it is what gates breakpoint injection: a
@@ -451,6 +464,26 @@ func (c ModelCaps) SupportsMultimodalToolOutput(fallback bool) bool {
 	return fallback
 }
 
+// SupportsNativeStructuredOutput reports whether the model takes a JSON schema
+// natively (Bedrock Converse outputConfig.textFormat) rather than through the
+// synthetic bf_so_* tool.
+func (c ModelCaps) SupportsNativeStructuredOutput(fallback bool) bool {
+	if c.record != nil && c.record.SupportsNativeStructuredOutput != nil {
+		return *c.record.SupportsNativeStructuredOutput
+	}
+	return fallback
+}
+
+// SupportsVision reports whether the model accepts image inputs in user
+// content. Prefers the datasheet's supports_vision boolean, falling back to the
+// caller's default when no record is registered.
+func (c ModelCaps) SupportsVision(fallback bool) bool {
+	if c.record != nil && c.record.SupportsVision != nil {
+		return *c.record.SupportsVision
+	}
+	return fallback
+}
+
 // SupportsResponseSchemaWithTools reports whether the model accepts a JSON
 // response format alongside function declarations. Models without it reject the
 // pairing, so the response-format hint is dropped to keep tool calling working.
@@ -487,6 +520,15 @@ func (c ModelCaps) SupportsNativeEffort(fallback bool) bool {
 func (c ModelCaps) SupportsMidConversationSystem(fallback bool) bool {
 	if c.record != nil && c.record.SupportsMidConversationSystem != nil {
 		return *c.record.SupportsMidConversationSystem
+	}
+	return fallback
+}
+
+// SupportsNativeMidConversationSystem is the datasheet's supports_native_mid_conversation_system,
+// the gate the Anthropic converter reads in place of SupportsMidConversationSystem.
+func (c ModelCaps) SupportsNativeMidConversationSystem(fallback bool) bool {
+	if c.record != nil && c.record.SupportsNativeMidConversationSystem != nil {
+		return *c.record.SupportsNativeMidConversationSystem
 	}
 	return fallback
 }
@@ -555,6 +597,48 @@ func (c ModelCaps) SupportsBashTool(fallback bool) bool {
 func (c ModelCaps) SupportsMemoryTool(fallback bool) bool {
 	if c.record != nil && c.record.SupportsMemoryTool != nil {
 		return *c.record.SupportsMemoryTool
+	}
+	return fallback
+}
+
+// SupportsComputerUse reports whether the model accepts OpenAI's hosted computer
+// (or computer_use_preview) tool.
+func (c ModelCaps) SupportsComputerUse(fallback bool) bool {
+	if c.record != nil && c.record.SupportsComputerUse != nil {
+		return *c.record.SupportsComputerUse
+	}
+	return fallback
+}
+
+// SupportsFileSearch reports whether the model accepts OpenAI's hosted file_search tool.
+func (c ModelCaps) SupportsFileSearch(fallback bool) bool {
+	if c.record != nil && c.record.SupportsFileSearch != nil {
+		return *c.record.SupportsFileSearch
+	}
+	return fallback
+}
+
+// SupportsImageGenTool reports whether the model accepts OpenAI's hosted image_generation tool.
+func (c ModelCaps) SupportsImageGenTool(fallback bool) bool {
+	if c.record != nil && c.record.SupportsImageGenTool != nil {
+		return *c.record.SupportsImageGenTool
+	}
+	return fallback
+}
+
+// SupportsApplyPatch reports whether the model accepts OpenAI's apply_patch tool.
+func (c ModelCaps) SupportsApplyPatch(fallback bool) bool {
+	if c.record != nil && c.record.SupportsApplyPatch != nil {
+		return *c.record.SupportsApplyPatch
+	}
+	return fallback
+}
+
+// SupportsProgrammaticToolCalling reports whether the model accepts OpenAI's
+// programmatic_tool_calling tool.
+func (c ModelCaps) SupportsProgrammaticToolCalling(fallback bool) bool {
+	if c.record != nil && c.record.SupportsProgrammaticToolCalling != nil {
+		return *c.record.SupportsProgrammaticToolCalling
 	}
 	return fallback
 }
@@ -832,6 +916,16 @@ func (c ModelCaps) BedrockRequiresSignedReasoning(fallback bool) bool {
 func (c ModelCaps) SupportsConverseToolResultImages(fallback bool) bool {
 	if c.record != nil && c.record.SupportsConverseToolResultImages != nil {
 		return *c.record.SupportsConverseToolResultImages
+	}
+	return fallback
+}
+
+// StripsUserTurnTrailingWhitespace reports whether the model drops trailing whitespace from the
+// text that ends a user turn while keeping it mid-turn, which decides whether a block an inlined
+// reminder joins is trimmed. Falls back to the caller's name-based answer when the row says nothing.
+func (c ModelCaps) StripsUserTurnTrailingWhitespace(fallback bool) bool {
+	if c.record != nil && c.record.StripsUserTurnTrailingWhitespace != nil {
+		return *c.record.StripsUserTurnTrailingWhitespace
 	}
 	return fallback
 }

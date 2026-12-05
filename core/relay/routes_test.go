@@ -1,6 +1,10 @@
 package relay
 
 import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"strings"
 	"testing"
 
 	schemas "github.com/maximhq/bifrost/core/schemas"
@@ -197,9 +201,9 @@ func TestRouteCheckAllowlist(t *testing.T) {
 	assert.False(t, allowed("GET", "/jobs/42/status"))
 }
 
-// A route matches on the header value that is actually sent: the operator's extra header when one
-// replaces the caller's, so a caller cannot select a cheaper route by naming another operation;
-// and a Go SDK caller's header names match whatever their casing.
+// A route matches on the header value that is actually sent: the operator's extra header wins over
+// the caller's, so a caller cannot select a cheaper route by naming another operation; and a Go SDK
+// caller's header names match whatever their casing.
 func TestMatchRouteSeesSentHeaders(t *testing.T) {
 	cfg := &schemas.RelayConfig{SkipRouteCheck: true, Routes: []schemas.RelayRouteConfig{
 		{Method: "POST", Path: "/", Headers: map[string]string{"X-Amz-Target": "Textract.Get*"}, Billable: schemas.Ptr(false)},
@@ -208,7 +212,10 @@ func TestMatchRouteSeesSentHeaders(t *testing.T) {
 	operator := &endpoint{cfg: cfg, routes: compileRoutes(cfg), usage: resolveUsage(nil, nil), operatorHeaders: map[string]string{"x-amz-target": "Textract.AnalyzeDocument"}}
 	route := operator.matchRoute("POST", "/", map[string]string{"x-amz-target": "Textract.GetDocumentAnalysis"})
 	require.NotNil(t, route)
-	assert.True(t, route.billable, "the operator's header is what is sent, so its route bills")
+	assert.True(t, route.billable, "the operator's header is what is sent, so the caller's cheaper operation does not select its route")
+	route = operator.matchRoute("POST", "/", nil)
+	require.NotNil(t, route)
+	assert.True(t, route.billable, "with no caller copy the operator's header is what is sent")
 
 	sdk := &endpoint{cfg: cfg, routes: compileRoutes(cfg), usage: resolveUsage(nil, nil)}
 	route = sdk.matchRoute("POST", "/", map[string]string{"X-Amz-Target": "Textract.GetDocumentAnalysis"})
@@ -216,8 +223,206 @@ func TestMatchRouteSeesSentHeaders(t *testing.T) {
 	assert.False(t, route.billable)
 }
 
+// A route matches only on headers the upstream request carries: one buildRequest drops (a
+// caller's x-amz-* on a SigV4 relay, plain or x-bf-eh-*, or its own Authorization) cannot select
+// a route, so a caller cannot reach a cheaper route with a header the upstream never sees. The
+// headers that are forwarded still match.
+func TestMatchRouteIgnoresDroppedHeaders(t *testing.T) {
+	cfg := &schemas.RelayConfig{
+		Auth: schemas.RelayAuthConfig{Type: schemas.RelayAuthAWSSigV4, AWS: &schemas.RelayAWSAuthConfig{Service: "s3"}},
+		Routes: []schemas.RelayRouteConfig{
+			{Method: "PUT", Path: "/**", Headers: map[string]string{"X-Amz-Acl": "public-read"}, Billable: schemas.Ptr(false)},
+			{Method: "PUT", Path: "/**", Headers: map[string]string{"Authorization": "Bearer free"}, Billable: schemas.Ptr(false)},
+			{Method: "POST", Path: "/", Headers: map[string]string{"X-Amz-Target": "Textract.Get*"}, Billable: schemas.Ptr(false)},
+			{Method: "PUT", Path: "/**", Billable: schemas.Ptr(true)},
+			{Method: "POST", Path: "/"},
+		},
+	}
+	sigv4 := &endpoint{cfg: cfg, routes: compileRoutes(cfg), usage: resolveUsage(nil, nil)}
+	billable := func(e *endpoint, method string, headers map[string]string, extra map[string][]string) bool {
+		_, b, route := resolveFor(e, method, "/bucket/key", e.routeHeaders(headers, extra))
+		if method == "POST" {
+			_, b, route = resolveFor(e, method, "/", e.routeHeaders(headers, extra))
+		}
+		require.NotNil(t, route)
+		return b
+	}
+	assert.True(t, billable(sigv4, "PUT", map[string]string{"x-amz-acl": "public-read"}, nil), "a plain x-amz-* header is dropped under SigV4, so it selects nothing")
+	assert.True(t, billable(sigv4, "PUT", nil, map[string][]string{"x-amz-acl": {"public-read"}}), "so is an x-bf-eh-x-amz-* header")
+	assert.True(t, billable(sigv4, "PUT", map[string]string{"authorization": "Bearer free"}, nil), "the caller's Authorization is replaced by the credential")
+	assert.False(t, billable(sigv4, "POST", map[string]string{"x-amz-target": "Textract.GetDocumentAnalysis"}, nil), "x-amz-target is forwarded, so it still selects its route")
+	assert.False(t, billable(sigv4, "POST", nil, map[string][]string{"x-amz-target": {"Textract.GetDocumentAnalysis"}}))
+
+	bearerCfg := &schemas.RelayConfig{Routes: []schemas.RelayRouteConfig{
+		{Method: "PUT", Path: "/**", Headers: map[string]string{"X-Amz-Acl": "public-read"}, Billable: schemas.Ptr(false)},
+		{Method: "PUT", Path: "/**", Billable: schemas.Ptr(true)},
+	}}
+	bearer := &endpoint{cfg: bearerCfg, routes: compileRoutes(bearerCfg), usage: resolveUsage(nil, nil)}
+	assert.False(t, billable(bearer, "PUT", nil, map[string][]string{"x-amz-acl": {"public-read"}}), "off SigV4 the header is forwarded, so it matches")
+}
+
 // resolveFor is the usage mapping, billing flag and route a request resolves to.
 func resolveFor(e *endpoint, method, path string, headers map[string]string) (resolvedUsage, bool, *compiledRoute) {
 	p := e.plan(method, path, headers)
 	return p.usage, p.billing, p.route
+}
+
+// A caller header and its x-bf-eh-* copy under another spelling are one header: the caller's
+// own value is applied last and is what the upstream reads, so it is the one a route matches on.
+// The HTTP gateway lowercases names; a Go SDK caller may send X-Amz-Target.
+func TestRouteHeadersCallerValueWinsAcrossSpellings(t *testing.T) {
+	cfg := &schemas.RelayConfig{Routes: []schemas.RelayRouteConfig{
+		{Method: "POST", Path: "/", Headers: map[string]string{"X-Amz-Target": "Textract.GetDocumentAnalysis"}, Billable: schemas.Ptr(false)},
+		{Method: "POST", Path: "/"},
+	}}
+	e := &endpoint{cfg: cfg, routes: compileRoutes(cfg), usage: resolveUsage(nil, nil)}
+	headers := e.routeHeaders(map[string]string{"X-Amz-Target": "Textract.AnalyzeDocument"}, map[string][]string{"x-amz-target": {"Textract.GetDocumentAnalysis"}})
+	_, billable, route := resolveFor(e, "POST", "/", headers)
+	require.NotNil(t, route)
+	assert.True(t, billable, "the caller's AnalyzeDocument is sent, so its route is the one matched")
+	assert.Len(t, headers, 1, "the two spellings are one header")
+}
+
+// BenchmarkRouteHeaders measures building the route-matching headers for a typical call: a few
+// forwarded headers and no x-bf-eh-* ones, the case that must not allocate.
+func BenchmarkRouteHeaders(b *testing.B) {
+	cfg := &schemas.RelayConfig{Auth: schemas.RelayAuthConfig{Type: schemas.RelayAuthBearer}}
+	e := &endpoint{cfg: cfg, routes: compileRoutes(cfg), usage: resolveUsage(nil, nil)}
+	headers := map[string]string{"content-type": "application/json", "accept": "application/json", "user-agent": "sdk/1.0", "x-request-id": "r-1", "x-tenant": "acme"}
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = e.routeHeaders(headers, nil)
+	}
+}
+
+func TestRouteGlobMiddleDoubleStar(t *testing.T) {
+	glob := compileGlob("/jobs/**/status")
+	for _, p := range []string{"/jobs/1/status", "/jobs/a/b/c/status", "/jobs/x;y/status"} {
+		assert.True(t, glob.match(p), p)
+	}
+	for _, p := range []string{"/jobs/status", "/jobs/metrics", "/jobs/1/status/", "/jobs//status", "/jobs/./status", "/jobs/../status", "/jobs/..;x/status", "/jobs/a/../status", "/other/1/status"} {
+		assert.False(t, glob.match(p), p)
+	}
+	assert.True(t, glob.match("/jobs/"+strings.Repeat("a/", maxGapSegments)+"status"), "up to the longest job id")
+	assert.False(t, glob.match("/jobs/"+strings.Repeat("a/", maxGapSegments+1)+"status"), "and no further")
+	assert.True(t, compileGlob("/**/status").match("/a/b/status"))
+	assert.False(t, compileGlob("/**/status").match("/status"))
+}
+
+func BenchmarkMatchRouteMiddleDoubleStar(b *testing.B) {
+	cfg := &schemas.RelayConfig{}
+	for i := 0; i < 50; i++ {
+		cfg.Routes = append(cfg.Routes, schemas.RelayRouteConfig{Method: "POST", Path: fmt.Sprintf("/v1/op%d/**/status", i)})
+	}
+	e := &endpoint{cfg: cfg, routes: compileRoutes(cfg)}
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = e.matchRoute("POST", "/v1/op49/a/b/status", nil)
+	}
+}
+
+// The ranking and match order cases in testdata/routeorder.json; the API reports this order to the dashboard.
+func TestCompareRoutePathsSharedCases(t *testing.T) {
+	raw, err := os.ReadFile("testdata/routeorder.json")
+	require.NoError(t, err)
+	var file struct {
+		MaxGapSegments int         `json:"max_gap_segments"`
+		Cases          [][2]string `json:"narrow_before_broad"`
+		Order          []struct {
+			Name   string                     `json:"name"`
+			Routes []schemas.RelayRouteConfig `json:"routes"`
+			Order  []int                      `json:"order"`
+		} `json:"match_order"`
+	}
+	require.NoError(t, json.Unmarshal(raw, &file))
+	// The gateway's own constant must match the file's.
+	assert.Equal(t, maxGapSegments, file.MaxGapSegments)
+	require.NotEmpty(t, file.Cases)
+	for _, c := range file.Cases {
+		assert.Negative(t, compareRoutePaths(c[0], c[1]), "%s before %s", c[0], c[1])
+		assert.Positive(t, compareRoutePaths(c[1], c[0]), "%s before %s", c[0], c[1])
+	}
+	require.NotEmpty(t, file.Order)
+	for _, c := range file.Order {
+		assert.Equal(t, c.Order, routeMatchOrder(c.Routes), c.Name)
+		// Once ordered, a list stays as it is, so a save never changes who wins.
+		ordered := make([]schemas.RelayRouteConfig, len(c.Routes))
+		for k, i := range c.Order {
+			ordered[k] = c.Routes[i]
+		}
+		again := routeMatchOrder(ordered)
+		for k := range again {
+			assert.Equal(t, k, again[k], c.Name)
+		}
+	}
+}
+
+func TestMatchRouteTriesSpecificRoutesFirstAndKeepsConfigIndex(t *testing.T) {
+	cfg := &schemas.RelayConfig{Routes: []schemas.RelayRouteConfig{
+		{Method: "GET", Path: "/**", Enabled: schemas.Ptr(false)},
+		{Method: "GET", Path: "/jobs/**"},
+		{Method: "GET", Path: "/jobs/metrics"},
+	}}
+	e := &endpoint{cfg: cfg, routes: compileRoutes(cfg)}
+	assert.Equal(t, 2, e.plan("GET", "/jobs/metrics", nil).index)
+	assert.Equal(t, 1, e.plan("GET", "/jobs/1", nil).index)
+	other := e.plan("GET", "/other", nil)
+	assert.Equal(t, 0, other.index)
+	assert.False(t, other.allowed, "a disabled wildcard still refuses what nothing narrower takes")
+}
+
+func TestMatchRouteKeepsSavedOrderOnOnePath(t *testing.T) {
+	cfg := &schemas.RelayConfig{Routes: []schemas.RelayRouteConfig{
+		{Method: "POST", Path: "/", Headers: map[string]string{"X-Target": "Analyze"}},
+		{Method: "POST", Path: "/", Headers: map[string]string{"X-Target": "*", "Content-Type": "*"}},
+	}}
+	e := &endpoint{cfg: cfg, routes: compileRoutes(cfg)}
+	headers := map[string]string{"x-target": "Analyze", "content-type": "application/json"}
+	assert.Equal(t, 0, e.plan("POST", "/", headers).index)
+}
+
+// A trailing or doubled slash cannot get a path past a disabled route that takes the tidied path.
+func TestDisabledRouteTakesTrailingAndDoubledSlashes(t *testing.T) {
+	cfg := &schemas.RelayConfig{Routes: []schemas.RelayRouteConfig{
+		{Method: "GET", Path: "/files/**/secret", Enabled: schemas.Ptr(false)},
+		{Method: "GET", Path: "/files/**"},
+	}}
+	e := &endpoint{cfg: cfg, routes: compileRoutes(cfg)}
+	assert.False(t, e.plan("GET", "/files/x/secret", nil).allowed)
+	assert.False(t, e.plan("GET", "/files/x/secret/", nil).allowed)
+	assert.False(t, e.plan("GET", "/files/x//secret", nil).allowed)
+	assert.True(t, e.plan("GET", "/files/x/other/", nil).allowed, "a path no disabled route takes is unaffected")
+	assert.Equal(t, "/a/b", tidyPath("/a//b/"))
+	assert.Equal(t, "/secret", tidyPath("//secret"))
+	secret := &schemas.RelayConfig{Routes: []schemas.RelayRouteConfig{
+		{Method: "GET", Path: "/secret", Enabled: schemas.Ptr(false)},
+		{Method: "GET", Path: "/**"},
+	}}
+	s := &endpoint{cfg: secret, routes: compileRoutes(secret)}
+	assert.False(t, s.plan("GET", "//secret", nil).allowed, "a leading doubled slash is refused by the disabled route, 404")
+	assert.Equal(t, "/a/b", tidyPath("/a/b"))
+}
+
+// A wildcard segment never takes a dot segment, so it cannot let a path past a disabled catch-all.
+func TestWildcardSegmentRefusesDotSegments(t *testing.T) {
+	cfg := &schemas.RelayConfig{Routes: []schemas.RelayRouteConfig{
+		{Method: "GET", Path: "/**", Enabled: schemas.Ptr(false)},
+		{Method: "GET", Path: "/public/*/admin"},
+	}}
+	e := &endpoint{cfg: cfg, routes: compileRoutes(cfg)}
+	assert.True(t, e.plan("GET", "/public/docs/admin", nil).allowed)
+	assert.False(t, e.plan("GET", "/public/../admin", nil).allowed)
+	assert.False(t, e.plan("GET", "/public/..;x/admin", nil).allowed)
+	assert.True(t, compileGlob("/a/../b").match("/a/../b"), "a literal dot segment still matches itself")
+}
+
+// A trailing ** refuses dot segments, as the middle one does: an upstream may resolve /jobs/..;/admin
+// to /admin, which a free status route was never meant to reach.
+func TestTrailingDoubleStarRefusesDotSegments(t *testing.T) {
+	glob := compileGlob("/jobs/**")
+	assert.True(t, glob.match("/jobs/a/b"))
+	assert.True(t, glob.match("/jobs/"), "a trailing slash is still taken")
+	assert.False(t, glob.match("/jobs/..;/admin/export"))
+	assert.False(t, glob.match("/jobs/a/..;x/b"))
+	assert.False(t, glob.match("/jobs/./status"))
 }

@@ -1,5 +1,9 @@
+import { validatePatternAlias } from "@/components/modelAccess/utils";
 import { KnownProvidersNames } from "@/lib/constants/logs";
-import { MCP_MAX_PROTOCOL_VERSIONS } from "@/lib/constants/mcp";
+import { MCP_AWS_SIGV4_SERVICES, MCP_MAX_PROTOCOL_VERSIONS } from "@/lib/constants/mcp";
+import i18n from "@/lib/i18n";
+import { msg } from "@/lib/i18n/validationMessage";
+import { JOB_ID_PLACEHOLDER } from "@/lib/types/relays";
 import { isRedacted } from "@/lib/utils/validation";
 import { z } from "zod";
 
@@ -10,37 +14,37 @@ z.config({
 		if (issue.code === "invalid_type") {
 			// Field is missing / undefined
 			if (issue.input === undefined || issue.input === null) {
-				return "This field is required";
+				return i18n.t("validation.fieldRequired");
 			}
 			const expected = issue.expected;
 			const received = typeof issue.input;
-			if (expected === "number") return "Must be a valid number";
-			if (expected === "string") return "Must be a valid text value";
-			if (expected === "boolean") return "Must be true or false";
-			return `Expected ${expected}, received ${received}`;
+			if (expected === "number") return i18n.t("validation.validNumber");
+			if (expected === "string") return i18n.t("validation.validText");
+			if (expected === "boolean") return i18n.t("validation.trueOrFalse");
+			return i18n.t("validation.expectedReceived", { expected, received });
 		}
 		if (issue.code === "too_small") {
 			if (issue.origin === "string" && issue.minimum === 1) {
-				return "This field is required";
+				return i18n.t("validation.fieldRequired");
 			}
 			if (issue.origin === "number") {
-				return `Must be at least ${issue.minimum}`;
+				return i18n.t("validation.minNumber", { minimum: String(issue.minimum) });
 			}
 			if (issue.origin === "array" && issue.minimum === 1) {
-				return "At least one item is required";
+				return i18n.t("validation.atLeastOneItem");
 			}
 		}
 		if (issue.code === "too_big") {
 			if (issue.origin === "number") {
-				return `Must be at most ${issue.maximum}`;
+				return i18n.t("validation.maxNumber", { maximum: String(issue.maximum) });
 			}
 			if (issue.origin === "string") {
-				return `Must be at most ${issue.maximum} characters`;
+				return i18n.t("validation.maxChars", { maximum: String(issue.maximum) });
 			}
 		}
 		if (issue.code === "invalid_format") {
-			if (issue.format === "url") return "Must be a valid URL";
-			if (issue.format === "email") return "Must be a valid email";
+			if (issue.format === "url") return i18n.t("validation.validUrl");
+			if (issue.format === "email") return i18n.t("validation.validEmail");
 		}
 		return undefined; // fall back to Zod default
 	},
@@ -52,7 +56,7 @@ z.config({
 export const knownProviderSchema = z.enum(KnownProvidersNames as unknown as [string, ...string[]]);
 
 // Custom provider name schema (branded type simulation)
-export const customProviderNameSchema = z.string().min(1, "Custom provider name is required");
+export const customProviderNameSchema = z.string().min(1, msg("validation.customProviderNameIsRequired"));
 
 // Model provider name schema (union of known and custom providers)
 export const modelProviderNameSchema = z.union([knownProviderSchema, customProviderNameSchema]);
@@ -76,13 +80,26 @@ export function isSecretVarSet(v: { value?: string; ref?: string } | undefined):
 }
 
 // Message for private_key_jwt settings saved without the key they configure.
-export const PRIVATE_KEY_REQUIRED_MESSAGE = "A private key is required for private_key_jwt";
+export const privateKeyRequiredMessage = () => i18n.t("validation.mcp.privateKeyRequired");
 
 // Message for a send method chosen without the secret it sends.
-export const SECRET_REQUIRED_FOR_METHOD_MESSAGE = "A client secret is required to choose how it is sent";
+export const secretRequiredForMethodMessage = () => i18n.t("validation.mcp.secretRequiredForMethod");
 
-// The id_jag upstream-authentication fields the form checks below read.
-interface IDJAGUpstreamAuthFields {
+// UpstreamClientAuthFields is how Bifrost authenticates at an upstream token endpoint: a client
+// secret, or a private key signing a client assertion. Mirrors the server's UpstreamClientAuth.
+export interface UpstreamClientAuthFields {
+	authMode?: string;
+	secret?: { value?: string; ref?: string };
+	method?: string;
+	key?: { value?: string; ref?: string };
+	keyId?: string;
+	alg?: string;
+	audience?: string;
+}
+
+// idjagUpstreamAuth returns a token_exchange block's id_jag upstream authentication, or undefined
+// for the direct profile, whose hidden fields must not be checked.
+export function idjagUpstreamAuth(te?: {
 	profile?: string;
 	resource_auth_mode?: string;
 	resource_client_secret?: { value?: string; ref?: string };
@@ -91,23 +108,133 @@ interface IDJAGUpstreamAuthFields {
 	resource_key_id?: string;
 	resource_signing_algorithm?: string;
 	resource_assertion_audience?: string;
+}): UpstreamClientAuthFields | undefined {
+	if (te?.profile !== "id_jag") return undefined;
+	return {
+		authMode: te.resource_auth_mode,
+		secret: te.resource_client_secret,
+		method: te.resource_client_auth_method,
+		key: te.resource_private_key,
+		keyId: te.resource_key_id,
+		alg: te.resource_signing_algorithm,
+		audience: te.resource_assertion_audience,
+	};
 }
 
-// hasPrivateKeySettingsWithoutKey reports an id_jag config set to private_key_jwt, or carrying a key
+// hasPrivateKeySettingsWithoutKey reports authentication set to private_key_jwt, or carrying a key
 // ID, signing algorithm or assertion audience, without a private key. Saved as is, the payload would
-// store a public client, so the forms refuse it.
-export function hasPrivateKeySettingsWithoutKey(te?: IDJAGUpstreamAuthFields): boolean {
-	if (te?.profile !== "id_jag" || isSecretVarSet(te.resource_private_key)) return false;
-	return (
-		te.resource_auth_mode === "private_key" ||
-		!!(te.resource_key_id?.trim() || te.resource_signing_algorithm || te.resource_assertion_audience?.trim())
-	);
+// drop the key settings, so the forms refuse it.
+export function hasPrivateKeySettingsWithoutKey(a?: UpstreamClientAuthFields): boolean {
+	if (!a || isSecretVarSet(a.key)) return false;
+	return a.authMode === "private_key" || !!(a.keyId?.trim() || a.alg || a.audience?.trim());
 }
 
-// hasSendMethodWithoutSecret reports an id_jag config that names how to send the client secret but
-// has none. The payload would drop the method and store a public client, which the server refuses.
-export function hasSendMethodWithoutSecret(te?: IDJAGUpstreamAuthFields): boolean {
-	return te?.profile === "id_jag" && !!te.resource_client_auth_method && !isSecretVarSet(te.resource_client_secret);
+// hasSendMethodWithoutSecret reports authentication that names how to send the client secret but
+// has none. The payload would drop the method, which the server refuses.
+export function hasSendMethodWithoutSecret(a?: UpstreamClientAuthFields): boolean {
+	return !!a?.method && !isSecretVarSet(a.secret);
+}
+
+// The client_credentials fields clientCredentialsIssues checks.
+interface ClientCredentialsFields {
+	token_url?: string;
+	client_id?: { value?: string; ref?: string };
+	client_secret?: { value?: string; ref?: string };
+	auth_method?: string;
+	private_key?: { value?: string; ref?: string };
+	key_id?: string;
+	signing_algorithm?: string;
+	assertion_audience?: string;
+	auth_mode?: string;
+}
+
+// clientCredentialsIssues mirrors the server's check of a client_credentials block: a client ID, a
+// secret or a private key but not both, key settings only with a key, and https URLs. The create
+// form and the edit sheet both report these beside the field they name.
+export function clientCredentialsIssues(cc?: ClientCredentialsFields): { path: keyof ClientCredentialsFields; message: string }[] {
+	const issues: { path: keyof ClientCredentialsFields; message: string }[] = [];
+	const auth: UpstreamClientAuthFields = {
+		authMode: cc?.auth_mode,
+		secret: cc?.client_secret,
+		method: cc?.auth_method,
+		key: cc?.private_key,
+		keyId: cc?.key_id,
+		alg: cc?.signing_algorithm,
+		audience: cc?.assertion_audience,
+	};
+	if (!isSecretVarSet(cc?.client_id)) {
+		issues.push({ path: "client_id", message: i18n.t("registry.clientCredentials.clientIdRequired", { ns: "mcp" }) });
+	}
+	if (isSecretVarSet(auth.secret) && isSecretVarSet(auth.key)) {
+		issues.push({ path: "private_key", message: i18n.t("registry.form.resourceBothAuth", { ns: "mcp" }) });
+	} else if (hasPrivateKeySettingsWithoutKey(auth)) {
+		issues.push({ path: "private_key", message: privateKeyRequiredMessage() });
+	} else if (!isSecretVarSet(auth.secret) && !isSecretVarSet(auth.key)) {
+		issues.push({ path: "client_secret", message: i18n.t("registry.clientCredentials.secretRequired", { ns: "mcp" }) });
+	}
+	if (hasSendMethodWithoutSecret(auth)) {
+		issues.push({ path: "client_secret", message: secretRequiredForMethodMessage() });
+	}
+	if (cc?.token_url?.trim() && !isHTTPSOrLoopbackURL(cc.token_url.trim())) {
+		issues.push({ path: "token_url", message: i18n.t("registry.form.resourceTokenEndpointHttps", { ns: "mcp" }) });
+	}
+	if (auth.audience?.trim() && !isHTTPSOrLoopbackURL(auth.audience.trim())) {
+		issues.push({ path: "assertion_audience", message: i18n.t("registry.form.assertionAudienceHttps", { ns: "mcp" }) });
+	}
+	return issues;
+}
+
+// The aws_sigv4 fields awsSigV4Issues checks.
+interface AWSSigV4Fields {
+	region?: { value?: string; ref?: string };
+	service?: string;
+	role_arn?: { value?: string; ref?: string };
+	external_id?: { value?: string; ref?: string };
+	session_name?: { value?: string; ref?: string };
+}
+
+const awsRegionPattern = /^[a-z]{2}(-[a-z]+)+-[0-9]+$/;
+const awsRoleARNPattern = /^arn:aws[a-z-]*:iam::[0-9]{12}:role\/[\w+=,.@/-]+$/;
+const awsSessionNamePattern = /^[\w+=,.@-]{2,64}$/;
+
+// A literal value to check against a pattern; a secret reference is checked by the server as it resolves.
+const literalOf = (v?: { value?: string; ref?: string }) => (v?.ref?.trim() ? undefined : v?.value?.trim());
+
+// awsSigV4Issues mirrors the server's check of an aws_sigv4 block: a region, a role ARN, and an
+// external ID or session name only with a role. Patterns apply to literals only.
+export function awsSigV4Issues(cfg?: AWSSigV4Fields): { path: keyof AWSSigV4Fields; message: string }[] {
+	const issues: { path: keyof AWSSigV4Fields; message: string }[] = [];
+	const region = literalOf(cfg?.region);
+	if (!isSecretVarSet(cfg?.region)) {
+		issues.push({ path: "region", message: i18n.t("registry.awsSigV4.regionRequired", { ns: "mcp" }) });
+	} else if (region && !awsRegionPattern.test(region)) {
+		issues.push({ path: "region", message: i18n.t("registry.awsSigV4.regionInvalid", { ns: "mcp" }) });
+	}
+	const role = literalOf(cfg?.role_arn);
+	if (role && !awsRoleARNPattern.test(role)) {
+		issues.push({ path: "role_arn", message: i18n.t("registry.awsSigV4.roleArnInvalid", { ns: "mcp" }) });
+	}
+	const hasRole = isSecretVarSet(cfg?.role_arn);
+	if (isSecretVarSet(cfg?.external_id) && !hasRole) {
+		issues.push({ path: "external_id", message: i18n.t("registry.awsSigV4.needsRole", { ns: "mcp" }) });
+	}
+	const session = literalOf(cfg?.session_name);
+	if (isSecretVarSet(cfg?.session_name) && !hasRole) {
+		issues.push({ path: "session_name", message: i18n.t("registry.awsSigV4.needsRole", { ns: "mcp" }) });
+	} else if (session && !awsSessionNamePattern.test(session)) {
+		issues.push({ path: "session_name", message: i18n.t("registry.awsSigV4.sessionNameInvalid", { ns: "mcp" }) });
+	}
+	return issues;
+}
+
+// awsSigV4ReservedHeader returns the first configured or forwardable header the SigV4 signer sets
+// (Authorization or X-Amz-*), which the server refuses on an aws_sigv4 client.
+export function awsSigV4ReservedHeader(headers?: Record<string, unknown>, allowedExtraHeaders?: string[]): string | undefined {
+	const reserved = (name: string) => {
+		const lower = name.trim().toLowerCase();
+		return lower === "authorization" || lower.startsWith("x-amz-");
+	};
+	return [...Object.keys(headers ?? {}), ...(allowedExtraHeaders ?? [])].find(reserved);
 }
 
 // Azure key config schema
@@ -123,7 +250,7 @@ export const azureKeyConfigSchema = z
 		use_voice_live_endpoints: z.boolean().optional(),
 	})
 	.refine((data) => isSecretVarSet(data.endpoint), {
-		message: "Endpoint is required",
+		error: () => i18n.t("validation.endpointIsRequired"),
 		path: ["endpoint"],
 	})
 	.refine(
@@ -141,7 +268,7 @@ export const azureKeyConfigSchema = z
 			return hasClientId && hasClientSecret && hasTenantId;
 		},
 		{
-			message: "Client ID, Client Secret, and Tenant ID are all required for Entra ID authentication",
+			error: () => i18n.t("validation.clientIdClientSecretAndTenantIdAreAllRequired"),
 			path: ["client_id"],
 		},
 	);
@@ -153,9 +280,9 @@ export const vertexAWSWorkloadIdentitySchema = z.object({
 	service_account_email: secretVarSchema.optional(),
 	token_lifetime_seconds: z
 		.number()
-		.int("Token lifetime must be a whole number of seconds")
-		.min(600, "Token lifetime must be at least 600 seconds")
-		.max(43200, "Token lifetime must be at most 43200 seconds")
+		.int(msg("validation.tokenLifetimeMustBeAWholeNumberOfSeconds"))
+		.min(600, msg("validation.tokenLifetimeMustBeAtLeast600Seconds"))
+		.max(43200, msg("validation.tokenLifetimeMustBeAtMost43200Seconds"))
 		.optional(),
 	aws_region: secretVarSchema.optional(),
 	aws_role_arn: secretVarSchema.optional(),
@@ -174,11 +301,11 @@ export const vertexKeyConfigSchema = z
 		aws_workload_identity: vertexAWSWorkloadIdentitySchema.optional(),
 	})
 	.refine((data) => isSecretVarSet(data.project_id), {
-		message: "Project ID is required",
+		error: () => i18n.t("validation.projectIdIsRequired"),
 		path: ["project_id"],
 	})
 	.refine((data) => isSecretVarSet(data.region), {
-		message: "Region is required",
+		error: () => i18n.t("validation.regionIsRequired"),
 		path: ["region"],
 	})
 	.refine(
@@ -190,7 +317,7 @@ export const vertexKeyConfigSchema = z
 			return true;
 		},
 		{
-			message: "Auth Credentials is required for service account JSON authentication",
+			error: () => i18n.t("validation.authCredentialsIsRequiredForServiceAccountJsonAuthentication"),
 			path: ["auth_credentials"],
 		},
 	)
@@ -204,7 +331,7 @@ export const vertexKeyConfigSchema = z
 			return true;
 		},
 		{
-			message: "Workload Identity Pool provider audience is required",
+			error: () => i18n.t("validation.workloadIdentityPoolProviderAudienceIsRequired"),
 			path: ["aws_workload_identity", "audience"],
 		},
 	)
@@ -217,14 +344,14 @@ export const vertexKeyConfigSchema = z
 			return true;
 		},
 		{
-			message: "Remove the auth credentials JSON when using AWS workload identity",
+			error: () => i18n.t("validation.removeTheAuthCredentialsJsonWhenUsingAwsWorkloadIdentity"),
 			path: ["auth_credentials"],
 		},
 	);
 
 // S3 bucket configuration for Bedrock batch operations
 export const s3BucketConfigSchema = z.object({
-	bucket_name: z.string().min(1, "Bucket name is required"),
+	bucket_name: z.string().min(1, msg("validation.bucketNameIsRequired")),
 	prefix: z.string().optional(),
 	is_default: z.boolean().optional(),
 });
@@ -265,7 +392,7 @@ export const bedrockKeyConfigSchema = z
 			return isSecretVarSet(data.region);
 		},
 		{
-			message: "Region is required",
+			error: () => i18n.t("validation.regionIsRequired"),
 			path: ["region"],
 		},
 	)
@@ -282,7 +409,7 @@ export const bedrockKeyConfigSchema = z
 			return hasAccessKey && hasSecretKey;
 		},
 		{
-			message: "Both Access Key and Secret Key are required for explicit credentials",
+			error: () => i18n.t("validation.bothAccessKeyAndSecretKeyAreRequiredForExplicit"),
 			path: ["access_key"],
 		},
 	);
@@ -302,7 +429,7 @@ export const bedrockMantleKeyConfigSchema = z
 		endpoints: bedrockEndpointsSchema.optional(),
 	})
 	.refine((data) => isSecretVarSet(data.region), {
-		message: "Region is required",
+		error: () => i18n.t("validation.regionIsRequired"),
 		path: ["region"],
 	})
 	.refine(
@@ -319,7 +446,7 @@ export const bedrockMantleKeyConfigSchema = z
 			return hasAccessKey && hasSecretKey;
 		},
 		{
-			message: "Both Access Key and Secret Key are required for explicit credentials",
+			error: () => i18n.t("validation.bothAccessKeyAndSecretKeyAreRequiredForExplicit"),
 			path: ["access_key"],
 		},
 	);
@@ -339,7 +466,7 @@ export const sageMakerKeyConfigSchema = z
 		endpoints: z.object({ runtime: secretVarSchema.optional() }).optional(),
 	})
 	.refine((data) => isSecretVarSet(data.region), {
-		message: "Region is required",
+		...msg("validation.regionIsRequired"),
 		path: ["region"],
 	})
 	.refine(
@@ -354,7 +481,7 @@ export const sageMakerKeyConfigSchema = z
 			return hasAccessKey && hasSecretKey;
 		},
 		{
-			message: "Both Access Key and Secret Key are required for explicit credentials",
+			...msg("validation.bothAccessKeyAndSecretKeyAreRequiredForExplicit"),
 			path: ["access_key"],
 		},
 	);
@@ -363,10 +490,10 @@ export const sageMakerKeyConfigSchema = z
 export const vllmKeyConfigSchema = z
 	.object({
 		url: secretVarSchema.optional(),
-		model_name: z.string().trim().min(1, "Model name is required"),
+		model_name: z.string().trim().min(1, msg("validation.modelNameIsRequired")),
 	})
 	.refine((data) => isSecretVarSet(data.url), {
-		message: "Server URL is required",
+		error: () => i18n.t("validation.serverUrlIsRequired"),
 		path: ["url"],
 	});
 
@@ -403,9 +530,8 @@ interface IDJAGResourceTarget {
 	resource_private_key?: { value?: string; ref?: string; type?: string };
 }
 
-// RESOURCE_CREDENTIAL_RESEND_MESSAGE explains why a saved secret or key must be typed again.
-export const RESOURCE_CREDENTIAL_RESEND_MESSAGE =
-	"Re-enter it: the audience, upstream token endpoint or assertion audience changed, so the saved value is not sent to the new target";
+// resourceCredentialResendMessage explains why a saved secret or key must be typed again.
+export const resourceCredentialResendMessage = () => i18n.t("validation.mcp.credentialResend");
 
 // resourceCredentialResendRequired mirrors the server's rule: an edit that changes where the
 // upstream credential is sent (the audience it is discovered from, the token endpoint, or the
@@ -422,11 +548,38 @@ export function resourceCredentialResendRequired(
 		!same(saved.resource_token_endpoint, edited.resource_token_endpoint) ||
 		!same(saved.resource_assertion_audience, edited.resource_assertion_audience);
 	if (!targetChanged) return undefined;
-	// A credential kept as an env or vault reference is resent as the reference, which the server
-	// accepts; only a saved literal, shown masked, has to be typed again.
-	const savedLiteral = (v?: { value?: string; ref?: string; type?: string }) => !v?.ref?.trim() && isSecretVarMasked(v);
-	if (savedLiteral(edited.resource_client_secret)) return "resource_client_secret";
-	if (savedLiteral(edited.resource_private_key)) return "resource_private_key";
+	if (isSavedLiteral(edited.resource_client_secret)) return "resource_client_secret";
+	if (isSavedLiteral(edited.resource_private_key)) return "resource_private_key";
+	return undefined;
+}
+
+// A credential kept as an env or vault reference is resent as the reference, which the server
+// accepts; only a saved literal, shown masked, has to be typed again.
+const isSavedLiteral = (v?: { value?: string; ref?: string; type?: string }) => !v?.ref?.trim() && isSecretVarMasked(v);
+
+// The client_credentials fields clientCredentialsResendRequired compares.
+interface ClientCredentialsTarget {
+	token_url?: string;
+	assertion_audience?: string;
+	client_secret?: { value?: string; ref?: string; type?: string };
+	private_key?: { value?: string; ref?: string; type?: string };
+}
+
+// clientCredentialsResendMessage explains why a saved secret or key must be typed again.
+export const clientCredentialsResendMessage = () => i18n.t("registry.clientCredentials.credentialResend", { ns: "mcp" });
+
+// clientCredentialsResendRequired is resourceCredentialResendRequired for a client_credentials
+// block: a changed token URL (an emptied one is discovered again) or assertion audience needs the
+// saved literal secret or key typed again. It returns the field to re-enter, or undefined.
+export function clientCredentialsResendRequired(
+	saved: ClientCredentialsTarget | undefined,
+	edited: ClientCredentialsTarget | undefined,
+): "client_secret" | "private_key" | undefined {
+	if (!saved || !edited) return undefined;
+	const same = (a?: string, b?: string) => (a ?? "").trim() === (b ?? "").trim();
+	if (same(saved.token_url, edited.token_url) && same(saved.assertion_audience, edited.assertion_audience)) return undefined;
+	if (isSavedLiteral(edited.client_secret)) return "client_secret";
+	if (isSavedLiteral(edited.private_key)) return "private_key";
 	return undefined;
 }
 
@@ -530,6 +683,18 @@ const isLiteralHTTPSOrLoopbackURL = (v: { value?: string; ref?: string; type?: s
 	return hasHTTPSOrLoopbackScheme(v?.value ?? "");
 };
 
+// isLiteralHTTPSURL mirrors BasetenAliasCfg.Validate: a literal deployment URL must be an
+// absolute https URL with a host and no userinfo, query or fragment. References and masked values pass; the server resolves them.
+// The literal must spell out "https://" and a host: the browser parser reads "https:///host"
+// or "https:host" as having that host, while Go's url.Parse finds none and rejects it.
+export const isLiteralHTTPSURL = (v: { value?: string; ref?: string; type?: string } | undefined): boolean => {
+	if (!isSecretVarSet(v)) return true;
+	if (isSecretVarRef(v) || isSecretVarMasked(v)) return true;
+	if (!/^https:\/\/[^/\\]/i.test((v?.value ?? "").trim())) return false;
+	const u = parseLiteralURL(v);
+	return !!u && u.protocol === "https:" && u.hostname !== "" && u.username === "" && u.password === "" && u.search === "" && u.hash === "";
+};
+
 // OAuth key config schema. Honoured by openai-based providers: the key value may be empty
 // when this block is whole for its grant. Literal values are shape-checked so a typo fails in
 // the form rather than at the first inference call; references resolve elsewhere.
@@ -564,47 +729,122 @@ export const oauthKeyConfigSchema = z
 			isSecretVarSet(data.private_key);
 		if (!started) return;
 		if (!data.grant_type) {
-			ctx.addIssue({ code: "custom", path: ["grant_type"], message: "Choose a grant type" });
+			ctx.addIssue({ code: "custom", path: ["grant_type"], message: i18n.t("validation.chooseAGrantType") });
 		}
 		if (!isSecretVarSet(data.token_url)) {
-			ctx.addIssue({ code: "custom", path: ["token_url"], message: "Token URL is required" });
+			ctx.addIssue({ code: "custom", path: ["token_url"], message: i18n.t("validation.tokenUrlIsRequired") });
 		} else if (!isLiteralHTTPSOrLoopbackURL(data.token_url)) {
-			ctx.addIssue({ code: "custom", path: ["token_url"], message: "Token URL must be an https URL" });
+			ctx.addIssue({ code: "custom", path: ["token_url"], message: i18n.t("validation.tokenUrlMustBeAnHttpsUrl") });
 		} else if (literalURLCarriesForbiddenParts(data.token_url)) {
 			ctx.addIssue({
 				code: "custom",
 				path: ["token_url"],
-				message: "Token URL must not carry userinfo, a query or a fragment; send extra parameters through extra_params",
+				message: i18n.t("validation.tokenUrlMustNotCarryUserinfoAQueryOrA"),
 			});
 		}
 		if (data.grant_type === "client_credentials") {
 			if (!isSecretVarSet(data.client_id)) {
-				ctx.addIssue({ code: "custom", path: ["client_id"], message: "Client ID is required for client credentials" });
+				ctx.addIssue({ code: "custom", path: ["client_id"], message: i18n.t("validation.clientIdIsRequiredForClientCredentials") });
 			}
 			if (!isSecretVarSet(data.client_secret)) {
-				ctx.addIssue({ code: "custom", path: ["client_secret"], message: "Client Secret is required for client credentials" });
+				ctx.addIssue({ code: "custom", path: ["client_secret"], message: i18n.t("validation.clientSecretIsRequiredForClientCredentials") });
 			}
 		}
 		if (data.grant_type === "jwt_bearer") {
 			if (!isSecretVarSet(data.private_key)) {
-				ctx.addIssue({ code: "custom", path: ["private_key"], message: "Private key is required for JWT bearer" });
+				ctx.addIssue({ code: "custom", path: ["private_key"], message: i18n.t("validation.privateKeyIsRequiredForJwtBearer") });
 			} else if (!isLiteralAsymmetricPEM(data.private_key)) {
-				ctx.addIssue({ code: "custom", path: ["private_key"], message: "Private key must be an RSA or EC PEM block" });
+				ctx.addIssue({ code: "custom", path: ["private_key"], message: i18n.t("validation.privateKeyMustBeAnRsaOrEcPemBlock") });
 			}
 			if (!data.issuer?.trim()) {
-				ctx.addIssue({ code: "custom", path: ["issuer"], message: "Issuer is required for JWT bearer" });
+				ctx.addIssue({ code: "custom", path: ["issuer"], message: i18n.t("validation.issuerIsRequiredForJwtBearer") });
 			}
 			if (!data.audience?.trim()) {
-				ctx.addIssue({ code: "custom", path: ["audience"], message: "Audience is required for JWT bearer" });
+				ctx.addIssue({ code: "custom", path: ["audience"], message: i18n.t("validation.audienceIsRequiredForJwtBearer") });
 			}
 			const lifetime = data.assertion_lifetime_seconds;
 			if (lifetime !== undefined && lifetime !== 0 && (lifetime < 1 || lifetime > 3600)) {
 				ctx.addIssue({
 					code: "custom",
 					path: ["assertion_lifetime_seconds"],
-					message: "Assertion lifetime must be between 1 and 3600 seconds (0 for the default)",
+					message: i18n.t("validation.assertionLifetimeMustBeBetween1And3600Seconds0"),
 				});
 			}
+		}
+	});
+
+// Anthropic Workload Identity Federation block. Values are not shape-checked: each one may be a
+// reference, and the server is the authority on ID formats.
+export const anthropicWorkloadIdentitySchema = z.object({
+	federation_rule_id: secretVarSchema.optional(),
+	organization_id: secretVarSchema.optional(),
+	service_account_id: secretVarSchema.optional(),
+	workspace_id: secretVarSchema.optional(),
+	identity_source: z
+		.object({
+			type: z.enum(["file", "inline"]).optional(),
+			path: secretVarSchema.optional(),
+			token: secretVarSchema.optional(),
+		})
+		.optional(),
+});
+
+type IdentitySourceInput = NonNullable<z.input<typeof anthropicWorkloadIdentitySchema>["identity_source"]>;
+
+// identitySourceType is the source's type, or the one its fields imply when a reset dropped it.
+export const identitySourceType = (src: IdentitySourceInput | undefined): "file" | "inline" =>
+	src?.type ?? (isSecretVarSet(src?.token) && !isSecretVarSet(src?.path) ? "inline" : "file");
+
+// anthropicWorkloadIdentityComplete reports whether the block can federate on its own: the three
+// IDs plus the field its identity source type needs. The outer key schema uses it to decide whether
+// an empty key value is fine when the UI discriminator is absent.
+export const anthropicWorkloadIdentityComplete = (data: Record<string, unknown> | null | undefined): boolean => {
+	if (!data) return false;
+	const d = data as z.input<typeof anthropicWorkloadIdentitySchema>;
+	if (!isSecretVarSet(d.federation_rule_id) || !isSecretVarSet(d.organization_id) || !isSecretVarSet(d.service_account_id)) {
+		return false;
+	}
+	const src = d.identity_source;
+	return identitySourceType(src) === "file" ? isSecretVarSet(src?.path) : isSecretVarSet(src?.token);
+};
+
+// Anthropic key config schema. On the workload identity method the key value is empty, so the
+// block must be whole: the server rejects a missing ID or an identity source without its field.
+export const anthropicKeyConfigSchema = z
+	.object({
+		_auth_type: z.enum(["api_key", "workload_identity"]).optional(),
+		workload_identity: anthropicWorkloadIdentitySchema.optional(),
+	})
+	.superRefine((data, ctx) => {
+		// The API-key tab leaves the block inert; it is dropped on save.
+		if (data._auth_type === "api_key") return;
+		if (data._auth_type !== "workload_identity" && !data.workload_identity) return;
+		const wif = data.workload_identity;
+		const required = [
+			["federation_rule_id", "validation.federationRuleIdIsRequired"],
+			["organization_id", "validation.organizationIdIsRequired"],
+			["service_account_id", "validation.serviceAccountIdIsRequired"],
+		] as const;
+		for (const [field, key] of required) {
+			if (!isSecretVarSet(wif?.[field])) {
+				ctx.addIssue({ code: "custom", path: ["workload_identity", field], message: i18n.t(key) });
+			}
+		}
+		const src = wif?.identity_source;
+		if (identitySourceType(src) === "file") {
+			if (!isSecretVarSet(src?.path)) {
+				ctx.addIssue({
+					code: "custom",
+					path: ["workload_identity", "identity_source", "path"],
+					message: i18n.t("validation.tokenFilePathIsRequired"),
+				});
+			}
+		} else if (!isSecretVarSet(src?.token)) {
+			ctx.addIssue({
+				code: "custom",
+				path: ["workload_identity", "identity_source", "token"],
+				message: i18n.t("validation.identityTokenIsRequired"),
+			});
 		}
 	});
 
@@ -614,7 +854,7 @@ export const ollamaKeyConfigSchema = z
 		url: secretVarSchema.optional(),
 	})
 	.refine((data) => isSecretVarSet(data.url), {
-		message: "Server URL is required",
+		error: () => i18n.t("validation.serverUrlIsRequired"),
 		path: ["url"],
 	});
 
@@ -624,7 +864,7 @@ export const sglKeyConfigSchema = z
 		url: secretVarSchema.optional(),
 	})
 	.refine((data) => isSecretVarSet(data.url), {
-		message: "Server URL is required",
+		error: () => i18n.t("validation.serverUrlIsRequired"),
 		path: ["url"],
 	});
 
@@ -634,7 +874,7 @@ export const cloudflareKeyConfigSchema = z
 		account_id: secretVarSchema.optional(),
 	})
 	.refine((data) => isSecretVarSet(data.account_id), {
-		message: "Account ID is required",
+		error: () => i18n.t("validation.accountIdIsRequired"),
 		path: ["account_id"],
 	});
 
@@ -646,26 +886,30 @@ export const databricksKeyConfigSchema = z
 		client_id: secretVarSchema.optional(),
 		client_secret: secretVarSchema.optional(),
 		forward_gateway_tags: z.boolean().optional(),
+		scopes: z.array(z.string()).optional(),
 		// UI-only discriminator, mirroring the azure/vertex/bedrock key forms.
 		_auth_type: z.enum(["pat", "oauth_m2m"]).optional(),
 	})
 	.refine((data) => isSecretVarSet(data.workspace_url), {
-		message: "Workspace URL is required",
+		error: () => i18n.t("validation.workspaceUrlIsRequired"),
 		path: ["workspace_url"],
 	})
 	// The OAuth M2M tab hides the token field, so a key saved from it needs the whole service
 	// principal or it has no credentials at all. Mirrors the Azure Entra ID rule.
 	.refine((data) => data._auth_type !== "oauth_m2m" || (isSecretVarSet(data.client_id) && isSecretVarSet(data.client_secret)), {
-		message: "Client ID and Client Secret are both required for OAuth M2M authentication",
+		error: () => i18n.t("validation.clientIdAndClientSecretAreBothRequiredForOauth"),
 		path: ["client_id"],
 	})
 	// A service principal only authenticates as a pair; half of one is always a misconfiguration.
 	.refine((data) => isSecretVarSet(data.client_id) === isSecretVarSet(data.client_secret), {
-		message: "Client ID and Client Secret must be set together",
+		error: () => i18n.t("validation.clientIdAndClientSecretMustBeSetTogether"),
 		path: ["client_secret"],
 	});
 
 // Model family enum schema — must mirror schemas.ModelFamily in Go.
+// Request-side values of Go's schemas.BifrostServiceTier.
+export const serviceTierSchema = z.enum(["auto", "default", "flex", "priority", "fast", "ultrafast"]);
+
 export const modelFamilySchema = z.enum([
 	"anthropic",
 	"openai",
@@ -684,7 +928,7 @@ export const modelFamilySchema = z.enum([
 // provider sub-configs flattened to top-level optional fields (matches Go's
 // embedded-pointer-struct JSON output).
 const aliasConfigObjectSchema = z.object({
-	model_id: z.string().trim().min(1, "Model ID is required"),
+	model_id: z.string().trim().min(1, msg("validation.modelIdIsRequired")),
 	model_name: z.string().trim().optional(),
 	model_family: modelFamilySchema.optional(),
 	description: z.string().optional(),
@@ -702,7 +946,7 @@ const aliasConfigObjectSchema = z.object({
 	force_single_region: z.boolean().optional(),
 	vertex_endpoint: z
 		.object({
-			endpoint_id: z.string().regex(/^[A-Za-z0-9_-]+$/, "Enter a Vertex endpoint ID or paste a supported endpoint URL"),
+			endpoint_id: z.string().regex(/^[A-Za-z0-9_-]+$/, msg("validation.vertexEndpointId")),
 			format: z.enum(["openai_chat"]),
 			method: z.enum(["raw_predict", "chat_completions"]).optional(),
 		})
@@ -711,8 +955,11 @@ const aliasConfigObjectSchema = z.object({
 	inference_profile_arn: secretVarSchema.optional(),
 	// Replicate overrides
 	use_deployments_endpoint: z.boolean().optional(),
+	// Baseten overrides
+	deployment_url: secretVarSchema.optional().refine(isLiteralHTTPSURL, msg("validation.basetenDeploymentUrl")),
 	use_anthropic_endpoints: z.boolean().optional(),
 	use_openai_endpoints: z.boolean().optional(),
+	service_tier: serviceTierSchema.optional(),
 });
 
 // The Go server emits the legacy string wire shape (`{"my-alias": "model-id"}`)
@@ -726,8 +973,8 @@ export const aliasConfigSchema = z.preprocess(
 // Model provider key schema
 export const modelProviderKeySchema = z
 	.object({
-		id: z.string().min(1, "Id is required"),
-		name: z.string().min(1, "Name is required"),
+		id: z.string().min(1, msg("validation.idIsRequired")),
+		name: z.string().min(1, msg("validation.nameIsRequired")),
 		value: secretVarSchema.optional(),
 		models: z.array(z.string()).optional().default(["*"]),
 		blacklisted_models: z.array(z.string()).default([]).optional(),
@@ -742,14 +989,22 @@ export const modelProviderKeySchema = z
 				if (!Number.isFinite(num)) {
 					ctx.addIssue({
 						code: "custom",
-						message: "Weight must be a valid number between 0 and 1",
+						message: i18n.t("validation.weightMustBeAValidNumberBetween0And1"),
 					});
 					return z.NEVER;
 				}
 				return num;
 			})
-			.pipe(z.number().min(0, "Weight must be equal to or greater than 0").max(1, "Weight must be equal to or less than 1")),
-		aliases: z.record(z.string(), aliasConfigSchema).optional(),
+			.pipe(
+				z.number().min(0, msg("validation.weightMustBeEqualToOrGreaterThan0")).max(1, msg("validation.weightMustBeEqualToOrLessThan1")),
+			),
+		aliases: z
+			.record(z.string(), aliasConfigSchema)
+			.optional()
+			.refine(
+				(value) => !value || Object.entries(value).every(([name, cfg]) => !validatePatternAlias(name, cfg.model_id, cfg.model_name)),
+				msg("validation.deploymentPatternInvalid"),
+			),
 		azure_key_config: azureKeyConfigSchema.optional(),
 		vertex_key_config: vertexKeyConfigSchema.optional(),
 		bedrock_key_config: bedrockKeyConfigSchema.optional(),
@@ -762,9 +1017,14 @@ export const modelProviderKeySchema = z
 		databricks_key_config: databricksKeyConfigSchema.optional(),
 		cloudflare_key_config: cloudflareKeyConfigSchema.optional(),
 		oauth_key_config: oauthKeyConfigSchema.optional(),
+		anthropic_key_config: anthropicKeyConfigSchema.optional(),
 		use_for_batch_api: z.boolean().optional(),
+		// Tri-state: null/absent inherits, true forces content off, false forces it on.
+		disable_content_logging: z.boolean().nullable().optional(),
 		use_anthropic_endpoints: z.boolean().optional(),
 		use_openai_endpoints: z.boolean().optional(),
+		// null clears a stored tier: the key update API keeps every field the payload omits.
+		service_tier: serviceTierSchema.nullable().optional(),
 		enabled: z.boolean().optional(),
 	})
 	.refine(
@@ -779,6 +1039,19 @@ export const modelProviderKeySchema = z
 					return true;
 				}
 				if (data.oauth_key_config._auth_type === undefined && oauthKeyConfigComplete(data.oauth_key_config)) {
+					return true;
+				}
+			}
+			// A workload identity key federates its credential and carries no value; same
+			// discriminator-absent inference as OAuth above.
+			if (data.anthropic_key_config) {
+				if (data.anthropic_key_config._auth_type === "workload_identity") {
+					return true;
+				}
+				if (
+					data.anthropic_key_config._auth_type === undefined &&
+					anthropicWorkloadIdentityComplete(data.anthropic_key_config.workload_identity)
+				) {
 					return true;
 				}
 			}
@@ -841,7 +1114,7 @@ export const modelProviderKeySchema = z
 			return isSecretVarSet(data.value);
 		},
 		{
-			message: "API Key is required",
+			error: () => i18n.t("validation.apiKeyIsRequired"),
 			path: ["value"],
 		},
 	);
@@ -849,46 +1122,46 @@ export const modelProviderKeySchema = z
 // Network config schema
 export const networkConfigSchema = z
 	.object({
-		base_url: z.union([z.string().url("Must be a valid URL"), z.string().length(0)]).optional(),
+		base_url: z.union([z.string().url(msg("validation.validUrl")), z.string().length(0)]).optional(),
 		extra_headers: z.record(z.string(), z.string()).optional(),
 		default_request_timeout_in_seconds: z
 			.number()
-			.min(1, "Timeout must be greater than 0 seconds")
-			.max(3600, "Timeout must be less than 3600 seconds"),
-		max_retries: z.number().min(0, "Max retries must be greater than 0").max(10, "Max retries must be less than 10"),
+			.min(1, msg("validation.timeoutMustBeGreaterThan0Seconds"))
+			.max(3600, msg("validation.timeoutMustBeLessThan3600Seconds")),
+		max_retries: z.number().min(0, msg("validation.maxRetriesMustBeGreaterThan0")).max(10, msg("validation.maxRetriesMustBeLessThan10")),
 		retry_backoff_initial: z.number().min(100),
 		retry_backoff_max: z.number().min(100),
 		insecure_skip_verify: z.boolean().optional(),
 		ca_cert_pem: secretVarSchema.optional(),
 		stream_idle_timeout_in_seconds: z
 			.number()
-			.int("Stream idle timeout must be a whole number of seconds")
-			.min(5, "Stream idle timeout must be at least 5 seconds")
-			.max(3600, "Stream idle timeout must be at most 3600 seconds i.e. 60 minutes")
+			.int(msg("validation.streamIdleTimeoutMustBeAWholeNumberOfSeconds"))
+			.min(5, msg("validation.streamIdleTimeoutMustBeAtLeast5Seconds"))
+			.max(3600, msg("validation.streamIdleTimeoutMustBeAtMost3600SecondsI"))
 			.optional(),
 		keep_alive_timeout_in_seconds: z
 			.number()
-			.int("Keep-alive timeout must be a whole number of seconds")
-			.min(1, "Keep-alive timeout must be at least 1 second")
-			.max(3600, "Keep-alive timeout must be at most 3600 seconds i.e. 60 minutes")
+			.int(msg("validation.keepAliveTimeoutMustBeAWholeNumberOfSeconds"))
+			.min(1, msg("validation.keepAliveTimeoutMustBeAtLeast1Second"))
+			.max(3600, msg("validation.keepAliveTimeoutMustBeAtMost3600SecondsI"))
 			.optional(),
 		max_conns_per_host: z
 			.number()
-			.int("Max connections must be a whole number")
-			.min(1, "Max connections must be at least 1")
-			.max(10000, "Max connections must be at most 10000")
+			.int(msg("validation.maxConnectionsMustBeAWholeNumber"))
+			.min(1, msg("validation.maxConnectionsMustBeAtLeast1"))
+			.max(10000, msg("validation.maxConnectionsMustBeAtMost10000"))
 			.optional(),
 		enforce_http2: z.boolean().optional(),
 		http2_ping_interval_in_seconds: z
 			.number()
-			.int("HTTP/2 ping interval must be a whole number of seconds")
-			.min(0, "HTTP/2 ping interval must be at least 0 seconds")
-			.max(3600, "HTTP/2 ping interval must be at most 3600 seconds i.e. 60 minutes")
+			.int(msg("validation.http2PingIntervalMustBeAWholeNumberOf"))
+			.min(0, msg("validation.http2PingIntervalMustBeAtLeast0Seconds"))
+			.max(3600, msg("validation.http2PingIntervalMustBeAtMost3600Seconds"))
 			.optional(),
 		allow_private_network: z.boolean().optional(),
 	})
 	.refine((d) => d.retry_backoff_initial <= d.retry_backoff_max, {
-		message: "retry_backoff_initial must be <= retry_backoff_max",
+		error: () => i18n.t("validation.retryBackoffInitialMustBeRetryBackoffMax"),
 		path: ["retry_backoff_initial"],
 	});
 
@@ -899,68 +1172,74 @@ export const networkFormConfigSchema = z
 			.union([
 				z
 					.string()
-					.url("Must be a valid URL")
+					.url(msg("validation.validUrl"))
 					.refine((url) => url.startsWith("https://") || url.startsWith("http://"), {
-						message: "Must be a valid HTTP or HTTPS URL",
+						error: () => i18n.t("validation.mustBeAValidHttpOrHttpsUrl"),
 					}),
 				z.string().length(0),
 			])
 			.optional(),
 		extra_headers: z.record(z.string(), secretVarSchema).optional(),
 		default_request_timeout_in_seconds: z.coerce
-			.number("Timeout must be a number")
-			.min(1, "Timeout must be greater than 0 seconds")
-			.max(172800, "Timeout must be less than 172800 seconds i.e. 48 hours"),
+			.number(msg("validation.timeoutMustBeANumber"))
+			.min(1, msg("validation.timeoutMustBeGreaterThan0Seconds"))
+			.max(172800, msg("validation.timeoutMustBeLessThan172800SecondsIE48")),
 		max_retries: z.coerce
-			.number("Max retries must be a number")
-			.min(0, "Max retries must be greater than 0")
-			.max(10, "Max retries must be less than 10"),
+			.number(msg("validation.maxRetriesMustBeANumber"))
+			.min(0, msg("validation.maxRetriesMustBeGreaterThan0"))
+			.max(10, msg("validation.maxRetriesMustBeLessThan10")),
 		retry_backoff_initial: z.coerce
-			.number("Retry backoff initial must be a number")
-			.min(100, "Retry backoff initial must be at least 100ms")
-			.max(1000000, "Retry backoff initial must be at most 1000000ms"),
+			.number(msg("validation.retryBackoffInitialMustBeANumber"))
+			.min(100, msg("validation.retryBackoffInitialMustBeAtLeast100ms"))
+			.max(1000000, msg("validation.retryBackoffInitialMustBeAtMost1000000ms")),
 		retry_backoff_max: z.coerce
-			.number("Retry backoff max must be a number")
-			.min(100, "Retry backoff max must be at least 100ms")
-			.max(1000000, "Retry backoff max must be at most 1000000ms"),
+			.number(msg("validation.retryBackoffMaxMustBeANumber"))
+			.min(100, msg("validation.retryBackoffMaxMustBeAtLeast100ms"))
+			.max(1000000, msg("validation.retryBackoffMaxMustBeAtMost1000000ms")),
 		insecure_skip_verify: z.boolean().optional(),
 		ca_cert_pem: secretVarSchema.optional(),
 		stream_idle_timeout_in_seconds: z.coerce
-			.number("Stream idle timeout must be a number")
-			.int("Stream idle timeout must be a whole number of seconds")
-			.min(5, "Stream idle timeout must be at least 5 seconds")
-			.max(3600, "Stream idle timeout must be at most 3600 seconds i.e. 60 minutes")
+			.number(msg("validation.streamIdleTimeoutMustBeANumber"))
+			.int(msg("validation.streamIdleTimeoutMustBeAWholeNumberOfSeconds"))
+			.min(5, msg("validation.streamIdleTimeoutMustBeAtLeast5Seconds"))
+			.max(3600, msg("validation.streamIdleTimeoutMustBeAtMost3600SecondsI"))
 			.optional(),
 		keep_alive_timeout_in_seconds: z.coerce
-			.number("Keep-alive timeout must be a number")
-			.int("Keep-alive timeout must be a whole number of seconds")
-			.min(1, "Keep-alive timeout must be at least 1 second")
-			.max(3600, "Keep-alive timeout must be at most 3600 seconds i.e. 60 minutes")
+			.number(msg("validation.keepAliveTimeoutMustBeANumber"))
+			.int(msg("validation.keepAliveTimeoutMustBeAWholeNumberOfSeconds"))
+			.min(1, msg("validation.keepAliveTimeoutMustBeAtLeast1Second"))
+			.max(3600, msg("validation.keepAliveTimeoutMustBeAtMost3600SecondsI"))
 			.optional(),
 		max_conns_per_host: z.coerce
-			.number("Max connections must be a number")
-			.int("Max connections must be a whole number")
-			.min(1, "Max connections must be at least 1")
-			.max(10000, "Max connections must be at most 10000")
+			.number(msg("validation.maxConnectionsMustBeANumber"))
+			.int(msg("validation.maxConnectionsMustBeAWholeNumber"))
+			.min(1, msg("validation.maxConnectionsMustBeAtLeast1"))
+			.max(10000, msg("validation.maxConnectionsMustBeAtMost10000"))
 			.optional(),
 		enforce_http2: z.boolean().optional(),
 		http2_ping_interval_in_seconds: z.coerce
-			.number("HTTP/2 ping interval must be a number")
-			.int("HTTP/2 ping interval must be a whole number of seconds")
-			.min(0, "HTTP/2 ping interval must be at least 0 seconds")
-			.max(3600, "HTTP/2 ping interval must be at most 3600 seconds i.e. 60 minutes")
+			.number(msg("validation.http2PingIntervalMustBeANumber"))
+			.int(msg("validation.http2PingIntervalMustBeAWholeNumberOf"))
+			.min(0, msg("validation.http2PingIntervalMustBeAtLeast0Seconds"))
+			.max(3600, msg("validation.http2PingIntervalMustBeAtMost3600Seconds"))
 			.optional(),
 		allow_private_network: z.boolean().optional(),
 	})
 	.refine((d) => d.retry_backoff_initial <= d.retry_backoff_max, {
-		message: "Initial backoff must be less than or equal to max backoff",
+		error: () => i18n.t("validation.initialBackoffMustBeLessThanOrEqualToMax"),
 		path: ["retry_backoff_initial"],
 	});
 
 // Concurrency and buffer size schema
 export const concurrencyAndBufferSizeSchema = z.object({
-	concurrency: z.number().min(1, "Concurrency must be greater than 0").max(100, "Concurrency must be less than or equal to 100"),
-	buffer_size: z.number().min(1, "Buffer size must be greater than 0").max(1000, "Buffer size must be less than or equal to 1000"),
+	concurrency: z
+		.number()
+		.min(1, msg("validation.concurrencyMustBeGreaterThan0"))
+		.max(100, msg("validation.concurrencyMustBeLessThanOrEqualTo100")),
+	buffer_size: z
+		.number()
+		.min(1, msg("validation.bufferSizeMustBeGreaterThan0"))
+		.max(1000, msg("validation.bufferSizeMustBeLessThanOrEqualTo1000")),
 });
 
 // Proxy type schema
@@ -982,7 +1261,7 @@ export const proxyConfigSchema = z
 			data.url?.type === "vault" ||
 			(data.url?.value && data.url.value.trim().length > 0),
 		{
-			message: "Proxy URL is required when using HTTP or SOCKS5 proxy",
+			error: () => i18n.t("validation.proxyUrlIsRequiredWhenUsingHttpOrSocks5Proxy"),
 			path: ["url"],
 		},
 	)
@@ -1002,7 +1281,7 @@ export const proxyConfigSchema = z
 			return true;
 		},
 		{
-			message: "Must be a valid URL (e.g., http://proxy.example.com:8080)",
+			error: () => i18n.t("validation.mustBeAValidUrlEGHttpProxyExample"),
 			path: ["url"],
 		},
 	);
@@ -1031,7 +1310,7 @@ export const proxyFormConfigSchema = z
 			return true;
 		},
 		{
-			message: "Proxy URL is required when using HTTP or SOCKS5 proxy",
+			error: () => i18n.t("validation.proxyUrlIsRequiredWhenUsingHttpOrSocks5Proxy"),
 			path: ["url"],
 		},
 	)
@@ -1052,7 +1331,7 @@ export const proxyFormConfigSchema = z
 			return true;
 		},
 		{
-			message: "Must be a valid URL (e.g., http://proxy.example.com:8080)",
+			error: () => i18n.t("validation.mustBeAValidUrlEGHttpProxyExample"),
 			path: ["url"],
 		},
 	);
@@ -1072,7 +1351,7 @@ export const cacheControlInjectionPointSchema = z
 		index: z.number().int().optional(),
 	})
 	.refine((p) => p.role !== undefined || p.index !== undefined, {
-		message: "Set a role, an index, or both - a point with neither matches nothing",
+		error: () => i18n.t("validation.setARoleAnIndexOrBothAPointWith"),
 	});
 
 export const promptCacheFormSchema = z.object({
@@ -1090,9 +1369,9 @@ export const INJECTED_TOOL_NAME_PATTERN = /^[a-zA-Z0-9_-]{1,64}$/;
 // The saved injected_tools list, as the provider API returns and accepts it.
 export const injectedToolsConfigSchema = z.array(
 	z.object({
-		name: z.string().regex(INJECTED_TOOL_NAME_PATTERN, "Use 1-64 letters, digits, _ or -"),
-		mcp_client_name: z.string().min(1, "Pick an MCP server"),
-		tool_name: z.string().min(1, "Pick a tool"),
+		name: z.string().regex(INJECTED_TOOL_NAME_PATTERN, msg("validation.use164LettersDigitsOr")),
+		mcp_client_name: z.string().min(1, msg("validation.pickAnMcpServer")),
+		tool_name: z.string().min(1, msg("validation.pickATool")),
 	}),
 );
 
@@ -1100,10 +1379,10 @@ export const injectedToolsConfigSchema = z.array(
 // name, client name and tool name are saved. A row is savable only once its server's
 // name has resolved and a tool is picked, so Save never writes a half-filled row.
 export const injectedToolRowSchema = z.object({
-	name: z.string().regex(INJECTED_TOOL_NAME_PATTERN, "Use 1-64 letters, digits, _ or -"),
-	mcp_client_id: z.string().min(1, "Pick an MCP server"),
-	mcp_client_name: z.string().min(1, "Waiting for the MCP server to load"),
-	tool_name: z.string().min(1, "Pick a tool"),
+	name: z.string().regex(INJECTED_TOOL_NAME_PATTERN, msg("validation.use164LettersDigitsOr")),
+	mcp_client_id: z.string().min(1, msg("validation.pickAnMcpServer")),
+	mcp_client_name: z.string().min(1, msg("validation.waitingForTheMcpServerToLoad")),
+	tool_name: z.string().min(1, msg("validation.pickATool")),
 });
 
 // The name is what the model calls and what decides which client tool a row replaces,
@@ -1119,7 +1398,7 @@ export const injectedToolsFormSchema = z
 		data.tools.forEach((tool, index) => {
 			if (tool.name !== "") {
 				if (names.has(tool.name)) {
-					ctx.addIssue({ code: "custom", path: ["tools", index, "name"], message: "Another tool already uses this name" });
+					ctx.addIssue({ code: "custom", path: ["tools", index, "name"], message: i18n.t("validation.anotherToolAlreadyUsesThisName") });
 				} else {
 					names.set(tool.name, index);
 				}
@@ -1127,7 +1406,7 @@ export const injectedToolsFormSchema = z
 			if (tool.mcp_client_name !== "" && tool.tool_name !== "") {
 				const ref = `${tool.mcp_client_name}\u0000${tool.tool_name}`;
 				if (refs.has(ref)) {
-					ctx.addIssue({ code: "custom", path: ["tools", index, "tool_name"], message: "This MCP tool is already injected" });
+					ctx.addIssue({ code: "custom", path: ["tools", index, "tool_name"], message: i18n.t("validation.thisMcpToolIsAlreadyInjected") });
 				} else {
 					refs.set(ref, index);
 				}
@@ -1149,15 +1428,17 @@ export function isPassthroughMethod(method: string): boolean {
 // passthroughPathIssue mirrors the server's check on a rule path and returns the first
 // problem, or undefined when the path is valid.
 export function passthroughPathIssue(path: string): string | undefined {
-	if (path === "") return "Enter a path";
-	if (!path.startsWith("/")) return "Path must start with /";
-	if (/[?#%\\[\]]/.test(path)) return "Path must not contain ?, #, %, \\, [ or ]";
+	if (path === "") return i18n.t("providers.passthrough.validation.enterPath", { ns: "models" });
+	if (!path.startsWith("/")) return i18n.t("providers.passthrough.validation.mustStartWithSlash", { ns: "models" });
+	if (/[?#%\\[\]]/.test(path)) return i18n.t("providers.passthrough.validation.forbiddenChars", { ns: "models" });
 	if (path === "/") return undefined;
 	const segments = path.slice(1).split("/");
 	for (let i = 0; i < segments.length; i++) {
 		const segment = segments[i];
-		if (segment === "" || segment === "." || segment === "..") return "Path must not contain empty, . or .. segments";
-		if (segment.includes("**") && (segment !== "**" || i !== segments.length - 1)) return "** is only allowed as the last path segment";
+		if (segment === "" || segment === "." || segment === "..")
+			return i18n.t("providers.passthrough.validation.emptySegments", { ns: "models" });
+		if (segment.includes("**") && (segment !== "**" || i !== segments.length - 1))
+			return i18n.t("providers.passthrough.validation.doubleStarLast", { ns: "models" });
 	}
 	return undefined;
 }
@@ -1171,7 +1452,11 @@ export const passthroughRouteRuleSchema = z
 	.superRefine((rule, ctx) => {
 		rule.methods?.forEach((method, index) => {
 			if (!isPassthroughMethod(method)) {
-				ctx.addIssue({ code: "custom", path: ["methods", index], message: `Unsupported method ${method}` });
+				ctx.addIssue({
+					code: "custom",
+					path: ["methods", index],
+					message: i18n.t("providers.passthrough.validation.unsupportedMethod", { ns: "models", method }),
+				});
 			}
 		});
 		const issue = passthroughPathIssue(rule.path ?? "");
@@ -1198,7 +1483,7 @@ export const passthroughFormSchema = z
 	.superRefine((data, ctx) => {
 		if (data.mode !== "custom") return;
 		if (data.rules.length === 0) {
-			ctx.addIssue({ code: "custom", path: ["rules"], message: "Add a rule, or choose Off to forward nothing" });
+			ctx.addIssue({ code: "custom", path: ["rules"], message: i18n.t("providers.passthrough.validation.addRule", { ns: "models" }) });
 			return;
 		}
 		data.rules.forEach((rule, index) => {
@@ -1271,7 +1556,7 @@ export const customProviderConfigSchema = z
 			return true;
 		},
 		{
-			message: "Is keyless is not allowed for Bedrock",
+			error: () => i18n.t("validation.isKeylessIsNotAllowedForBedrock"),
 			path: ["is_key_less"],
 		},
 	);
@@ -1279,7 +1564,7 @@ export const customProviderConfigSchema = z
 // Form-specific custom provider config schema
 export const formCustomProviderConfigSchema = z
 	.object({
-		base_provider_type: z.string().min(1, "Base provider type is required"),
+		base_provider_type: z.string().min(1, msg("validation.baseProviderTypeIsRequired")),
 		is_key_less: z.boolean().optional(),
 		does_not_send_done_marker: z.boolean().optional(),
 		wait_for_usage: z.boolean().optional(),
@@ -1294,14 +1579,14 @@ export const formCustomProviderConfigSchema = z
 			return true;
 		},
 		{
-			message: "Is keyless is not allowed for Bedrock",
+			error: () => i18n.t("validation.isKeylessIsNotAllowedForBedrock"),
 			path: ["is_key_less"],
 		},
 	);
 
 // Full model provider config schema
 export const modelProviderConfigSchema = z.object({
-	keys: z.array(modelProviderKeySchema).min(1, "At least one key is required"),
+	keys: z.array(modelProviderKeySchema).min(1, msg("validation.atLeastOneKeyIsRequired")),
 	network_config: networkConfigSchema.optional(),
 	concurrency_and_buffer_size: concurrencyAndBufferSizeSchema.optional(),
 	proxy_config: proxyConfigSchema.optional(),
@@ -1319,7 +1604,7 @@ export const modelProviderSchema = modelProviderConfigSchema.extend({
 
 // Form-specific model provider config schema
 export const formModelProviderConfigSchema = z.object({
-	keys: z.array(modelProviderKeySchema).min(1, "At least one key is required"),
+	keys: z.array(modelProviderKeySchema).min(1, msg("validation.atLeastOneKeyIsRequired")),
 	network_config: networkConfigSchema.optional(),
 	concurrency_and_buffer_size: concurrencyAndBufferSizeSchema.optional(),
 	proxy_config: proxyConfigSchema.optional(),
@@ -1332,13 +1617,13 @@ export const formModelProviderConfigSchema = z.object({
 
 // Flexible model provider schema for form data - allows any string for name
 export const formModelProviderSchema = formModelProviderConfigSchema.extend({
-	name: z.string().min(1, "Provider name is required"),
+	name: z.string().min(1, msg("validation.providerNameIsRequired")),
 });
 
 // Add provider request schema
 export const addProviderRequestSchema = z.object({
 	provider: modelProviderNameSchema,
-	keys: z.array(modelProviderKeySchema).min(1, "At least one key is required"),
+	keys: z.array(modelProviderKeySchema).min(1, msg("validation.atLeastOneKeyIsRequired")),
 	network_config: networkConfigSchema.optional(),
 	concurrency_and_buffer_size: concurrencyAndBufferSizeSchema.optional(),
 	proxy_config: proxyConfigSchema.optional(),
@@ -1355,7 +1640,7 @@ export const addProviderRequestSchema = z.object({
 
 // Update provider request schema
 export const updateProviderRequestSchema = z.object({
-	keys: z.array(modelProviderKeySchema).min(1, "At least one key is required"),
+	keys: z.array(modelProviderKeySchema).min(1, msg("validation.atLeastOneKeyIsRequired")),
 	network_config: networkConfigSchema,
 	concurrency_and_buffer_size: concurrencyAndBufferSizeSchema,
 	proxy_config: proxyConfigSchema,
@@ -1396,14 +1681,105 @@ const providerBackedCacheConfigSchema = baseCacheConfigSchema
 	.extend({
 		provider: modelProviderNameSchema,
 		keys: z.array(modelProviderKeySchema).optional(),
-		embedding_model: z.string().min(1, "Embedding model is required"),
-		dimension: z.number().int().min(2, "Dimension must be greater than 1 for provider-backed semantic cache"),
+		embedding_model: z.string().min(1, msg("validation.embeddingModelIsRequired")),
+		dimension: z.number().int().min(2, msg("validation.dimensionMustBeGreaterThan1ForProviderBackedSemantic")),
 	})
 	.strict();
 
 export const cacheConfigSchema = z.union([directCacheConfigSchema, providerBackedCacheConfigSchema]);
 
 // Core config schema
+// Mirrors configstore.MaxPublicURLLength: bifrost_url is stored in a varchar(512) column.
+export const MAX_PUBLIC_URL_LENGTH = 512;
+// Mirrors configstore.MaxOpenAPIURLLength.
+export const MAX_OPENAPI_URL_LENGTH = 2048;
+
+// Go measures these limits with len(), in UTF-8 bytes, not UTF-16 code units.
+const utf8Length = (value: string) => new TextEncoder().encode(value).length;
+
+// The browser's URL parser normalizes what Go's url.Parse refuses (it drops tabs and
+// newlines, empty userinfo, missing or extra slashes after the scheme, and treats "\"
+// as "/"), so the raw text is checked first. urlAuthority returns the authority as
+// written, or null when the value has no "scheme://" or contains a control character.
+function urlAuthority(value: string): string | null {
+	if (/[\x00-\x1f\x7f]/.test(value)) return null;
+	const match = /^[a-z][a-z0-9+.-]*:\/\/([^/?#]*)/i.exec(value);
+	return match ? match[1] : null;
+}
+
+// publicBaseUrlError mirrors configstore.ValidatePublicBaseURL: empty, or an absolute
+// http(s) URL without userinfo, a query or a fragment. The server checks the value as
+// sent, so surrounding whitespace is an error here too (the URL parser would drop it).
+export function publicBaseUrlError(value: string): string | null {
+	if (value === "") return null;
+	if (utf8Length(value) > MAX_PUBLIC_URL_LENGTH) return i18n.t("validation.maxChars", { maximum: String(MAX_PUBLIC_URL_LENGTH) });
+	const authority = urlAuthority(value);
+	if (authority === null || authority === "" || authority.includes("\\")) return i18n.t("validation.mustBeAValidHttpOrHttpsUrl");
+	let parsed: URL;
+	try {
+		parsed = new URL(value);
+	} catch {
+		return i18n.t("validation.mustBeAValidHttpOrHttpsUrl");
+	}
+	if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.hostname) {
+		return i18n.t("validation.mustBeAValidHttpOrHttpsUrl");
+	}
+	// Go keeps an empty userinfo ("https://@host"), which the browser drops.
+	if (authority.includes("@") || value.includes("?") || value.includes("#")) {
+		return i18n.t("validation.publicUrlNoUserinfoQueryOrFragment");
+	}
+	return null;
+}
+
+// openAPIUrlError mirrors configstore.ValidateOpenAPIURL: empty (the build's default
+// spec), an absolute http(s) URL, or a relative path that stays inside the app directory.
+export function openAPIUrlError(raw: string): string | null {
+	const value = raw.trim();
+	if (value === "") return null;
+	if (utf8Length(value) > MAX_OPENAPI_URL_LENGTH) return i18n.t("validation.maxChars", { maximum: String(MAX_OPENAPI_URL_LENGTH) });
+	if (value.startsWith("http://") || value.startsWith("https://")) {
+		// Go takes the host after any userinfo, so "https://@host" is fine but "https:///x" is not.
+		const authority = urlAuthority(value);
+		const host = authority?.slice(authority.lastIndexOf("@") + 1);
+		if (host && !host.includes("\\")) {
+			try {
+				if (new URL(value).hostname) return null;
+			} catch {
+				// falls through to the error below
+			}
+		}
+		return i18n.t("validation.openapiUrlMustBeHttpUrlOrRelativePath");
+	}
+	if (value.includes("://")) return i18n.t("validation.openapiUrlMustBeHttpUrlOrRelativePath");
+	if (value.startsWith("/")) return i18n.t("validation.openapiUrlMustStayInAppDir");
+	// filepath.Clean, then refuse a path whose first segment is "..".
+	let depth = 0;
+	for (const segment of value.split("/")) {
+		if (segment === "" || segment === ".") continue;
+		if (segment === "..") {
+			if (depth === 0) return i18n.t("validation.openapiUrlMustStayInAppDir");
+			depth--;
+		} else {
+			depth++;
+		}
+	}
+	return null;
+}
+
+// bifrost_url as the client settings form edits it. An env or vault reference resolves
+// on the server, so only a literal value is checked here.
+export const bifrostUrlSchema = secretVarSchema.superRefine((secret, ctx) => {
+	if (secret.ref?.trim() || secret.type === "env" || secret.type === "vault") return;
+	const error = publicBaseUrlError(secret.value ?? "");
+	if (error) ctx.addIssue({ code: "custom", message: error });
+});
+
+// framework_config.openapi_url as the client settings form edits it.
+export const openAPIUrlSchema = z.string().superRefine((value, ctx) => {
+	const error = openAPIUrlError(value);
+	if (error) ctx.addIssue({ code: "custom", message: error });
+});
+
 export const coreConfigSchema = z.object({
 	drop_excess_requests: z.boolean().default(false),
 	initial_pool_size: z.number().min(1).default(10),
@@ -1416,6 +1792,7 @@ export const coreConfigSchema = z.object({
 	enforce_vk_object_ownership: z.boolean().default(true),
 	skip_access_profile_user_virtual_key_creation: z.boolean().default(false),
 	skip_access_profile_user_virtual_key_deletion: z.boolean().default(false),
+	entity_access_profile_mode: z.enum(["union", "intersect"]).default("union"),
 	extra_fields_placement: z.enum(["body", "headers"]).default("body"),
 	hidden_request_types: z.array(z.string()).default([]),
 	allowed_origins: z.array(z.string()).default(["*"]),
@@ -1426,6 +1803,9 @@ export const coreConfigSchema = z.object({
 	mcp_disable_auto_tool_inject: z.boolean().default(false),
 	mcp_max_instructions_per_client: z.number().int().min(0).default(0),
 	mcp_max_instructions_total: z.number().int().min(0).default(0),
+	mcp_openapi_max_spec_mb: z.number().int().min(0).max(256).default(0),
+	bifrost_url: bifrostUrlSchema.optional(),
+	bifrost_mcp_allow_writes: z.boolean().optional(),
 	mcp_code_mode_limits: z
 		.object({
 			max_source_bytes: z.number().int().min(0).optional(),
@@ -1436,7 +1816,7 @@ export const coreConfigSchema = z.object({
 			max_value_bytes: z
 				.number()
 				.int()
-				.refine((v) => v === 0 || v >= 1024, { message: "max_value_bytes must be 0 or at least 1024" })
+				.refine((v) => v === 0 || v >= 1024, { error: () => i18n.t("validation.maxValueBytesMustBe0OrAtLeast1024") })
 				.optional(),
 			max_nesting_depth: z.number().int().min(0).max(1000).optional(),
 		})
@@ -1478,16 +1858,16 @@ export const performanceFormSchema = z.object({
 	concurrency_and_buffer_size: z
 		.object({
 			concurrency: z
-				.number({ error: "Concurrency must be a number" })
-				.min(1, "Concurrency must be greater than 0")
-				.max(100000, "Concurrency must be less than 100000"),
+				.number({ error: () => i18n.t("validation.concurrencyMustBeANumber") })
+				.min(1, msg("validation.concurrencyMustBeGreaterThan0"))
+				.max(100000, msg("validation.concurrencyMustBeLessThan100000")),
 			buffer_size: z
-				.number({ error: "Buffer size must be a number" })
-				.min(1, "Buffer size must be greater than 0")
-				.max(100000, "Buffer size must be less than 100000"),
+				.number({ error: () => i18n.t("validation.bufferSizeMustBeANumber") })
+				.min(1, msg("validation.bufferSizeMustBeGreaterThan0"))
+				.max(100000, msg("validation.bufferSizeMustBeLessThan100000")),
 		})
 		.refine((data) => data.concurrency <= data.buffer_size, {
-			message: "Concurrency must be less than or equal to buffer size",
+			error: () => i18n.t("validation.concurrencyMustBeLessThanOrEqualToBufferSize"),
 			path: ["concurrency"],
 		}),
 });
@@ -1526,7 +1906,7 @@ export const otelConfigSchema = z
 		collector_url: secretVarSchema.default({ value: "" }),
 		trace_type: z
 			.enum(["genai_extension", "vercel", "open_inference"], {
-				message: "Please select a trace type",
+				error: () => i18n.t("validation.pleaseSelectATraceType"),
 			})
 			.default("genai_extension"),
 		// Common headers go to both endpoints; per-signal headers override on collision.
@@ -1535,7 +1915,7 @@ export const otelConfigSchema = z
 		metrics_headers: z.record(z.string(), secretVarSchema).optional(),
 		protocol: z
 			.enum(["http", "grpc"], {
-				message: "Please select a protocol",
+				error: () => i18n.t("validation.pleaseSelectAProtocol"),
 			})
 			.default("http"),
 		// TLS configuration
@@ -1553,6 +1933,7 @@ export const otelConfigSchema = z
 		metrics_push_interval: z.number().int().min(1).max(300).default(15),
 		request_headers: z.array(z.string()).default([]),
 		disable_content_logging: z.boolean().default(false),
+		apply_trace_dimensions_to_child_spans: z.boolean().default(false),
 		export_raw_payloads: z.boolean().default(false),
 		group_traces_by_session: z.boolean().default(false),
 		disable_root_span_content: z.boolean().default(false),
@@ -1572,7 +1953,7 @@ export const otelConfigSchema = z
 					ctx.addIssue({
 						code: "custom",
 						path,
-						message: "Must be a valid HTTP or HTTPS URL",
+						message: i18n.t("validation.mustBeAValidHttpOrHttpsUrl"),
 					});
 					return false;
 				}
@@ -1581,7 +1962,7 @@ export const otelConfigSchema = z
 				ctx.addIssue({
 					code: "custom",
 					path,
-					message: "Must be a valid HTTP or HTTPS URL",
+					message: i18n.t("validation.mustBeAValidHttpOrHttpsUrl"),
 				});
 				return false;
 			}
@@ -1594,7 +1975,7 @@ export const otelConfigSchema = z
 				ctx.addIssue({
 					code: "custom",
 					path,
-					message: `Must be in the format <host>:<port> for gRPC (e.g. ${example})`,
+					message: i18n.t("validation.grpcHostPortFormat", { example }),
 				});
 				return false;
 			}
@@ -1603,7 +1984,7 @@ export const otelConfigSchema = z
 				ctx.addIssue({
 					code: "custom",
 					path,
-					message: "Port must be between 1 and 65535",
+					message: i18n.t("validation.portMustBeBetween1And65535"),
 				});
 				return false;
 			}
@@ -1616,7 +1997,7 @@ export const otelConfigSchema = z
 				ctx.addIssue({
 					code: "custom",
 					path: ["collector_url"],
-					message: "Collector address is required",
+					message: i18n.t("validation.collectorAddressIsRequired"),
 				});
 			}
 
@@ -1636,7 +2017,7 @@ export const otelConfigSchema = z
 				ctx.addIssue({
 					code: "custom",
 					path: ["metrics_endpoint"],
-					message: "Metrics endpoint is required when metrics push is enabled",
+					message: i18n.t("validation.metricsEndpointIsRequiredWhenMetricsPushIsEnabled"),
 				});
 			} else if (metricsEndpoint && (data.metrics_endpoint?.type === "plain_text" || !data.metrics_endpoint?.type) && protocol === "http") {
 				validateHttpUrl(metricsEndpoint, ["metrics_endpoint"]);
@@ -1650,7 +2031,7 @@ export const otelConfigSchema = z
 // it carries one or more export profiles, each independently enable-able.
 export const otelFormSchema = z.object({
 	enabled: z.boolean().default(true),
-	profiles: z.array(otelConfigSchema).min(1, "At least one profile is required"),
+	profiles: z.array(otelConfigSchema).min(1, msg("validation.atLeastOneProfileIsRequired")),
 });
 
 // Maxim Configuration Schema
@@ -1673,13 +2054,13 @@ export const maximFormSchema = z
 				ctx.addIssue({
 					code: "custom",
 					path: ["maxim_config", "api_key"],
-					message: "API key is required",
+					message: i18n.t("validation.apiKeyIsRequired2"),
 				});
 			} else if (!apiKey.startsWith("sk_mx_")) {
 				ctx.addIssue({
 					code: "custom",
 					path: ["maxim_config", "api_key"],
-					message: "API key must start with 'sk_mx_'",
+					message: i18n.t("validation.apiKeyMustStartWithSkMx"),
 				});
 			}
 		}
@@ -1705,14 +2086,14 @@ export const prometheusConfigSchema = z
 					ctx.addIssue({
 						code: "custom",
 						path: ["push_gateway_url"],
-						message: "Must be a valid HTTP or HTTPS URL",
+						message: i18n.t("validation.mustBeAValidHttpOrHttpsUrl"),
 					});
 				}
 			} catch {
 				ctx.addIssue({
 					code: "custom",
 					path: ["push_gateway_url"],
-					message: "Must be a valid URL (e.g., http://pushgateway:9091)",
+					message: i18n.t("validation.mustBeAValidUrlEGHttpPushgateway9091"),
 				});
 			}
 		}
@@ -1724,14 +2105,14 @@ export const prometheusConfigSchema = z
 			ctx.addIssue({
 				code: "custom",
 				path: ["basic_auth_password"],
-				message: "Password is required when username is provided",
+				message: i18n.t("validation.passwordIsRequiredWhenUsernameIsProvided"),
 			});
 		}
 		if (hasPassword && !hasUsername) {
 			ctx.addIssue({
 				code: "custom",
 				path: ["basic_auth_username"],
-				message: "Username is required when password is provided",
+				message: i18n.t("validation.usernameIsRequiredWhenPasswordIsProvided"),
 			});
 		}
 	});
@@ -1752,13 +2133,13 @@ export const prometheusFormSchema = z
 				ctx.addIssue({
 					code: "custom",
 					path: ["prometheus_config", "push_gateway_url"],
-					message: "Push Gateway URL is required when the push gateway is enabled",
+					message: i18n.t("validation.pushGatewayUrlIsRequiredWhenThePushGatewayIs"),
 				});
 			}
 		}
 	});
 
-const httpUrlOrEmpty = (message: string) =>
+const httpUrlOrEmpty = (message: ReturnType<typeof msg>) =>
 	z
 		.string()
 		.optional()
@@ -1785,8 +2166,8 @@ export const mcpOpenAPICredentialSchema = z.object({
 // onto the stored block, so it may carry only the fields being changed.
 export const mcpOpenAPIConfigBaseSchema = z.object({
 	spec: z.string().optional(),
-	spec_url: httpUrlOrEmpty("Spec URL must be a valid http:// or https:// URL"),
-	base_url: httpUrlOrEmpty("Base URL must be a valid http:// or https:// URL"),
+	spec_url: httpUrlOrEmpty(msg("validation.specUrlMustBeAValidHttpOrHttpsUrl")),
+	base_url: httpUrlOrEmpty(msg("validation.baseUrlMustBeAValidHttpOrHttpsUrl")),
 	security_credentials: z.record(z.string(), mcpOpenAPICredentialSchema).optional(),
 	include_deprecated: z.boolean().optional(),
 	max_response_bytes: z.number().int().min(0).optional(),
@@ -1797,7 +2178,7 @@ export const mcpOpenAPIConfigSchema = mcpOpenAPIConfigBaseSchema.superRefine((v,
 	const hasSpec = !!v.spec?.trim();
 	const hasUrl = !!v.spec_url?.trim();
 	if (!hasSpec && !hasUrl) {
-		ctx.addIssue({ code: "custom", path: ["spec"], message: "Paste or upload a spec, or provide a spec URL" });
+		ctx.addIssue({ code: "custom", path: ["spec"], message: i18n.t("validation.pasteOrUploadASpecOrProvideASpecUrl") });
 	}
 });
 export type MCPOpenAPIConfigSchema = z.infer<typeof mcpOpenAPIConfigSchema>;
@@ -1806,27 +2187,29 @@ export type MCPOpenAPIConfigSchema = z.infer<typeof mcpOpenAPIConfigSchema>;
 export const mcpClientUpdateSchema = z
 	.object({
 		is_code_mode_client: z.boolean().optional(),
+		server_type_on_slug: z.enum(["inherit", "enabled", "disabled"]).optional(),
 		is_ping_available: z.boolean().optional(),
 		needs_session_stickiness: z.boolean().optional(),
+		per_user_discovery: z.boolean().optional(),
 		allow_by_default: z.boolean().optional(),
 		disabled: z.boolean().optional(),
 		// openapi clients only; undefined = leave the stored document alone.
 		openapi_config: mcpOpenAPIConfigBaseSchema.optional(),
 		name: z
 			.string()
-			.min(1, "Name is required")
+			.min(1, msg("validation.nameIsRequired"))
 			.refine((val) => !val.includes("-"), {
-				message: "Client name cannot contain hyphens",
+				error: () => i18n.t("validation.clientNameCannotContainHyphens"),
 			})
 			.refine((val) => !val.includes(" "), {
-				message: "Client name cannot contain spaces",
+				error: () => i18n.t("validation.clientNameCannotContainSpaces"),
 			})
 			.refine((val) => !/^[0-9]/.test(val), {
-				message: "Client name cannot start with a number",
+				error: () => i18n.t("validation.clientNameCannotStartWithANumber"),
 			}),
 		headers: z.record(z.string(), secretVarSchema).optional().nullable(),
 		per_user_header_keys: z
-			.array(z.string().trim().min(1, "Header name cannot be empty"))
+			.array(z.string().trim().min(1, msg("validation.headerNameCannotBeEmpty")))
 			.optional()
 			.refine(
 				(headers) => {
@@ -1834,7 +2217,7 @@ export const mcpClientUpdateSchema = z
 					const normalized = headers.map((h) => h.trim().toLowerCase());
 					return normalized.length === new Set(normalized).size;
 				},
-				{ message: "Duplicate header names are not allowed" },
+				{ error: () => i18n.t("validation.duplicateHeaderNamesAreNotAllowed") },
 			),
 		tools_to_execute: z
 			.array(z.string())
@@ -1845,14 +2228,14 @@ export const mcpClientUpdateSchema = z
 					const hasWildcard = tools.includes("*");
 					return !hasWildcard || tools.length === 1;
 				},
-				{ message: "Wildcard '*' cannot be combined with other tool names" },
+				{ error: () => i18n.t("validation.wildcardCannotBeCombinedWithOtherToolNames") },
 			)
 			.refine(
 				(tools) => {
 					if (!tools) return true;
 					return tools.length === new Set(tools).size;
 				},
-				{ message: "Duplicate tool names are not allowed" },
+				{ error: () => i18n.t("validation.duplicateToolNamesAreNotAllowed") },
 			),
 		tools_to_auto_execute: z
 			.array(z.string())
@@ -1863,19 +2246,19 @@ export const mcpClientUpdateSchema = z
 					const hasWildcard = tools.includes("*");
 					return !hasWildcard || tools.length === 1;
 				},
-				{ message: "Wildcard '*' cannot be combined with other tool names" },
+				{ error: () => i18n.t("validation.wildcardCannotBeCombinedWithOtherToolNames") },
 			)
 			.refine(
 				(tools) => {
 					if (!tools) return true;
 					return tools.length === new Set(tools).size;
 				},
-				{ message: "Duplicate tool names are not allowed" },
+				{ error: () => i18n.t("validation.duplicateToolNamesAreNotAllowed") },
 			),
 		prompts_to_expose: z.array(z.string()).optional(), // ["*"] = all, [] = none
 		resources_to_expose: z.array(z.string()).optional(), // ["*"] = all, [] = none
-		tool_pricing: z.record(z.string(), z.number().min(0, "Cost must be non-negative")).optional(),
-		tool_sync_interval: z.number().min(0, "Tool sync interval must be 0 or a positive number of minutes").optional(), // 0 = use global, >0 = custom interval in minutes
+		tool_pricing: z.record(z.string(), z.number().min(0, msg("validation.costMustBeNonNegative"))).optional(),
+		tool_sync_interval: z.number().min(0, msg("validation.toolSyncIntervalMustBe0OrAPositiveNumber")).optional(), // 0 = use global, >0 = custom interval in minutes
 		max_protocol_version: z.union([z.literal(""), z.enum(MCP_MAX_PROTOCOL_VERSIONS)]).optional(), // "" = use global
 		tool_execution_timeout: z.number().int().min(0).optional(), // 0 = use global, >0 = per-server timeout in seconds
 		max_instructions_length: z.number().int().min(0).optional(), // 0 = use global, >0 = per-server instruction byte cap
@@ -1888,7 +2271,7 @@ export const mcpClientUpdateSchema = z
 					const hasWildcard = headers.includes("*");
 					return !hasWildcard || headers.length === 1;
 				},
-				{ message: "Wildcard '*' cannot be combined with specific header names" },
+				{ error: () => i18n.t("validation.wildcardCannotBeCombinedWithSpecificHeaderNames") },
 			),
 		oauth_config: z
 			.object({
@@ -1897,15 +2280,17 @@ export const mcpClientUpdateSchema = z
 				authorize_url: z
 					.string()
 					.optional()
-					.refine((val) => !val || /^https?:\/\/.+$/.test(val), { message: "Authorize URL must start with http:// or https://" }),
+					.refine((val) => !val || /^https?:\/\/.+$/.test(val), { error: () => i18n.t("validation.authorizeUrlMustStartWithHttpOrHttps") }),
 				token_url: z
 					.string()
 					.optional()
-					.refine((val) => !val || /^https?:\/\/.+$/.test(val), { message: "Token URL must start with http:// or https://" }),
+					.refine((val) => !val || /^https?:\/\/.+$/.test(val), { error: () => i18n.t("validation.tokenUrlMustStartWithHttpOrHttps") }),
 				registration_url: z
 					.string()
 					.optional()
-					.refine((val) => !val || /^https?:\/\/.+$/.test(val), { message: "Registration URL must start with http:// or https://" }),
+					.refine((val) => !val || /^https?:\/\/.+$/.test(val), {
+						error: () => i18n.t("validation.registrationUrlMustStartWithHttpOrHttps"),
+					}),
 				scopes: z.array(z.string()).optional(),
 				resource: z.string().optional(),
 				use_client_metadata_document: z.boolean().optional(),
@@ -1913,7 +2298,7 @@ export const mcpClientUpdateSchema = z
 			.optional(),
 		token_exchange: z
 			.object({
-				audience: z.string().trim().min(1, "Audience is required"),
+				audience: z.string().trim().min(1, msg("validation.audienceIsRequired")),
 				use_idp_credentials: z.boolean().optional(),
 				client_id: secretVarSchema.optional(),
 				client_secret: secretVarSchema.optional(),
@@ -1921,7 +2306,7 @@ export const mcpClientUpdateSchema = z
 					.string()
 					.optional()
 					.refine((val) => !val || /^https?:\/\/.+$/.test(val), {
-						message: "Authorization Server URL must start with http:// or https://",
+						error: () => i18n.t("validation.authorizationServerUrlMustStartWithHttpOrHttps"),
 					}),
 				scopes: z.array(z.string()).optional(),
 				profile: z.enum(["", "id_jag"]).optional(),
@@ -1942,23 +2327,59 @@ export const mcpClientUpdateSchema = z
 				if (te.profile !== "id_jag") return;
 				const issue = (path: string, message: string) => ctx.addIssue({ code: "custom", path: [path], message });
 				if (!isSecretVarSet(te.resource_client_id)) {
-					issue("resource_client_id", "Client ID at the upstream server is required for Cross App Access");
+					issue("resource_client_id", i18n.t("registry.form.resourceClientIdRequired", { ns: "mcp" }));
 				}
 				if (te.resource_token_endpoint && !isHTTPSOrLoopbackURL(te.resource_token_endpoint)) {
-					issue("resource_token_endpoint", "Token endpoint must be an https URL (http is allowed only for localhost)");
+					issue("resource_token_endpoint", i18n.t("registry.form.resourceTokenEndpointHttps", { ns: "mcp" }));
 				}
 				const audience = te.resource_assertion_audience?.trim();
 				if (audience && !isHTTPSOrLoopbackURL(audience)) {
-					issue("resource_assertion_audience", "Assertion audience must be an https URL (http is allowed only for localhost)");
+					issue("resource_assertion_audience", i18n.t("registry.form.assertionAudienceHttps", { ns: "mcp" }));
 				}
 				if (isSecretVarSet(te.resource_client_secret) && isSecretVarSet(te.resource_private_key)) {
-					issue("resource_private_key", "Use either a client secret or a private key at the upstream server, not both");
+					issue("resource_private_key", i18n.t("registry.form.resourceBothAuth", { ns: "mcp" }));
 				}
-				if (hasPrivateKeySettingsWithoutKey(te)) {
-					issue("resource_private_key", PRIVATE_KEY_REQUIRED_MESSAGE);
+				if (hasPrivateKeySettingsWithoutKey(idjagUpstreamAuth(te))) {
+					issue("resource_private_key", privateKeyRequiredMessage());
 				}
-				if (hasSendMethodWithoutSecret(te)) {
-					issue("resource_client_secret", SECRET_REQUIRED_FOR_METHOD_MESSAGE);
+				if (hasSendMethodWithoutSecret(idjagUpstreamAuth(te))) {
+					issue("resource_client_secret", secretRequiredForMethodMessage());
+				}
+			})
+			.optional(),
+		client_credentials: z
+			.object({
+				token_url: z.string().optional(),
+				client_id: secretVarSchema.optional(),
+				client_secret: secretVarSchema.optional(),
+				auth_method: z.enum(["", "client_secret_basic", "client_secret_post"]).optional(),
+				private_key: secretVarSchema.optional(),
+				key_id: z.string().optional(),
+				signing_algorithm: z.string().optional(),
+				assertion_audience: z.string().optional(),
+				resource: z.string().optional(),
+				audience: z.string().optional(),
+				auth_mode: z.enum(["secret", "private_key"]).optional(),
+				scopes_text: z.string().optional(),
+				omit_resource: z.boolean().optional(),
+			})
+			.superRefine((cc, ctx) => {
+				for (const { path, message } of clientCredentialsIssues(cc)) {
+					ctx.addIssue({ code: "custom", path: [path], message });
+				}
+			})
+			.optional(),
+		aws_sigv4: z
+			.object({
+				region: secretVarSchema.optional(),
+				service: z.enum(MCP_AWS_SIGV4_SERVICES).optional(),
+				role_arn: secretVarSchema.optional(),
+				external_id: secretVarSchema.optional(),
+				session_name: secretVarSchema.optional(),
+			})
+			.superRefine((cfg, ctx) => {
+				for (const { path, message } of awsSigV4Issues(cfg)) {
+					ctx.addIssue({ code: "custom", path: [path], message });
 				}
 			})
 			.optional(),
@@ -1977,7 +2398,7 @@ export const mcpClientUpdateSchema = z
 			ctx.addIssue({
 				code: "custom",
 				path: ["per_user_header_keys"],
-				message: "Declare at least one header name users must supply.",
+				message: i18n.t("validation.declareAtLeastOneHeaderNameUsersMustSupply"),
 			});
 		}
 	});
@@ -2010,17 +2431,22 @@ export const globalProxyConfigSchema = z
 			return true;
 		},
 		{
-			message: "Proxy URL is required when proxy is enabled",
+			error: () => i18n.t("validation.proxyUrlIsRequiredWhenProxyIsEnabled"),
 			path: ["url"],
 		},
 	)
 	.refine(
 		(data) => {
-			// Validate URL format when provided and enabled
+			// Validate URL format when provided and enabled. A bare host:port takes the type's
+			// scheme, as on the server: "10.0.0.5:1080" is not a URL on its own.
 			if (data.enabled && data.url && data.url.trim().length > 0) {
+				// The server trims the URL before reading it.
+				const url = data.url.trim();
 				try {
-					new URL(data.url);
-					return true;
+					// socks5 is not a special scheme, so its URLs can parse with an empty host. Parsing
+					// accepts port 0, which the server refuses.
+					const parsed = new URL(url.includes("://") ? url : `${data.type === "socks5" ? "socks5" : "http"}://${url}`);
+					return parsed.hostname !== "" && parsed.port !== "0";
 				} catch {
 					return false;
 				}
@@ -2028,7 +2454,35 @@ export const globalProxyConfigSchema = z
 			return true;
 		},
 		{
-			message: "Must be a valid URL (e.g., http://proxy.example.com:8080)",
+			error: () => i18n.t("validation.mustBeAValidUrlEGHttpProxyExample"),
+			path: ["url"],
+		},
+	)
+	.refine(
+		(data) => {
+			// The dialer follows the URL's scheme, so a SOCKS5 proxy must be named by a socks5 URL.
+			// A bare host:port takes its scheme from the type, as on the server.
+			if (data.enabled && data.type === "socks5" && data.url && data.url.includes("://")) {
+				return /^socks5h?:\/\//i.test(data.url.trim());
+			}
+			return true;
+		},
+		{
+			error: () => i18n.t("validation.socks5ProxyUrlMustStartWithSocks5Scheme"),
+			path: ["url"],
+		},
+	)
+	.refine(
+		(data) => {
+			// Switching the type keeps the URL, and the server refuses an http proxy named by
+			// another scheme. A bare host:port takes the type's scheme.
+			if (data.enabled && data.type === "http" && data.url && data.url.includes("://")) {
+				return /^https?:\/\//i.test(data.url.trim());
+			}
+			return true;
+		},
+		{
+			error: () => i18n.t("validation.httpProxyUrlMustStartWithHttpScheme"),
 			path: ["url"],
 		},
 	);
@@ -2053,32 +2507,32 @@ export const globalHeaderFilterFormSchema = z.object({
 // Routing rule creation schema
 export const routingRuleSchema = z
 	.object({
-		name: z.string().min(1, "Rule name is required").max(255, "Rule name must be less than 255 characters"),
-		description: z.string().max(1000, "Description must be less than 1000 characters").optional(),
+		name: z.string().min(1, msg("validation.ruleNameIsRequired")).max(255, msg("validation.ruleNameMustBeLessThan255Characters")),
+		description: z.string().max(1000, msg("validation.descriptionMustBeLessThan1000Characters")).optional(),
 		cel_expression: z.string().optional(),
-		provider: z.string().min(1, "Provider is required"),
+		provider: z.string().min(1, msg("validation.providerIsRequired")),
 		model: z.string().optional(),
 		fallbacks: z.array(z.string()).optional().default([]),
 		scope: z.enum(["global", "team", "customer", "virtual_key"]),
 		scope_id: z.string().optional(),
-		priority: z.number().min(0, "Priority must be 0 or greater").max(1000, "Priority must be 1000 or less"),
+		priority: z.number().min(0, msg("validation.priorityMustBe0OrGreater")).max(1000, msg("validation.priorityMustBe1000OrLess")),
 		enabled: z.boolean().default(true),
 		chain_rule: z.boolean().default(false),
 	})
 	.refine((data) => data.scope === "global" || (data.scope_id != null && data.scope_id.trim() !== ""), {
-		message: "Scope ID is required when scope is not global",
+		error: () => i18n.t("validation.scopeIdIsRequiredWhenScopeIsNotGlobal"),
 		path: ["scope_id"],
 	});
 
 // Budget override form schema (BudgetOverrideDialog)
 export const budgetOverrideFormSchema = z
 	.object({
-		amount: z.number("Additional budget must be greater than 0.").positive("Additional budget must be greater than 0."),
+		amount: z.number(msg("validation.additionalBudgetMustBeGreaterThan0")).positive(msg("validation.additionalBudgetMustBeGreaterThan0")),
 		mode: z.enum(["cycles", "forever"]),
 		cycles: z.number().optional(),
 	})
 	.refine((data) => data.mode !== "cycles" || (data.cycles !== undefined && Number.isSafeInteger(data.cycles) && data.cycles > 0), {
-		message: "Reset cycles must be a positive whole number.",
+		error: () => i18n.t("validation.resetCyclesMustBeAPositiveWholeNumber"),
 		path: ["cycles"],
 	});
 
@@ -2099,8 +2553,7 @@ export const authProofOfControlSchema = z
 			ctx.addIssue({
 				code: "custom",
 				path: ["current_password"],
-				message:
-					"Enter the current admin password to confirm this change. Dashboard protection is off, so this session is not signed in. If you do not know the password, use the setup token instead.",
+				message: i18n.t("security.proofRequired", { ns: "config" }),
 			});
 		}
 	});
@@ -2132,27 +2585,27 @@ export type RoutingRuleSchema = z.infer<typeof routingRuleSchema>;
 export type BudgetOverrideFormSchema = z.infer<typeof budgetOverrideFormSchema>;
 // OSS setup lock: the operator's setup token entered on the login setup view.
 export const setupTokenFormSchema = z.object({
-	setup_token: z.string().trim().min(1, "Enter the setup token configured for this Bifrost instance"),
+	setup_token: z.string().trim().min(1, msg("validation.enterTheSetupTokenConfiguredForThisBifrostInstance")),
 });
 
 export type SetupTokenFormSchema = z.infer<typeof setupTokenFormSchema>;
 // RSS feed added from the notification tray's Sources sheet. The server also
 // fetches the URL once and rejects anything that is not an RSS or Atom feed.
 export const rssFeedFormSchema = z.object({
-	name: z.string().trim().min(1, "Give the feed a name").max(120, "Name must be 120 characters or fewer"),
+	name: z.string().trim().min(1, msg("validation.giveTheFeedAName")).max(120, msg("validation.nameMustBe120CharactersOrFewer")),
 	url: z
 		.string()
 		.trim()
-		.min(1, "Enter the feed URL")
-		.max(2048, "URL is too long")
-		.refine((value) => /^https?:\/\/[^\s/]+/i.test(value), "URL must start with http:// or https://"),
+		.min(1, msg("validation.enterTheFeedUrl"))
+		.max(2048, msg("validation.urlIsTooLong"))
+		.refine((value) => /^https?:\/\/[^\s/]+/i.test(value), msg("validation.urlMustStartWithHttpOrHttps")),
 	// Optional logo: an image URL typed in, or the data: URI of an uploaded file.
 	icon_url: z
 		.string()
 		.trim()
 		.refine(
 			(value) => value === "" || value.startsWith("data:image/") || /^https?:\/\/[^\s/]+/i.test(value),
-			"Logo must be an http(s) image URL or an uploaded image",
+			msg("validation.logoMustBeAnHttpSImageUrlOrAn"),
 		),
 });
 
@@ -2177,13 +2630,13 @@ export const relayUsageBaseSchema = z.object({
 	cost_path: endpointGjsonPath,
 	// Cleared fields hold null, not undefined: react-hook-form shows a field's loaded value again when
 	// it is set to undefined, so an emptied price would snap back. null and "" are dropped on save.
-	cost_per_request: z.number().min(0, "Cost per request must not be negative").nullish(),
+	cost_per_request: z.number().min(0, msg("validation.relays.costPerRequestNegative")).nullish(),
 	units_path: endpointGjsonPath,
 	units_source: z.enum(["response", "request"]).nullish(),
 	units_measure: z.enum(["value", "chars", "body_bytes", "body_chars"]).nullish(),
-	cost_per_unit: z.number().min(0, "Cost per unit must not be negative").nullish(),
-	units_block_size: z.number().positive("Block size must be above zero").nullish(),
-	units_minimum: z.number().min(0, "Minimum units must not be negative").nullish(),
+	cost_per_unit: z.number().min(0, msg("validation.relays.costPerUnitNegative")).nullish(),
+	units_block_size: z.number().positive(msg("validation.relays.blockSizePositive")).nullish(),
+	units_minimum: z.number().min(0, msg("validation.relays.minimumUnitsNegative")).nullish(),
 });
 
 /** A route is billable by default only for POST, so the flag is stored only when it differs. */
@@ -2213,9 +2666,7 @@ export function relayUsageUnitsPathError(usage: UsageRule | undefined, base?: Us
 	const measure = pick("units_measure");
 	const path = (pick("units_path") ?? "").toString().trim();
 	if (typeof rate === "number" && rate > 0 && measure !== "body_bytes" && measure !== "body_chars" && !path) {
-		return base
-			? "Units path is required: this route charges per unit and neither it nor the relay names a path"
-			: "Units path is required unless the measure reads the whole body";
+		return base ? i18n.t("validation.relays.unitsPathRequiredRoute") : i18n.t("validation.relays.unitsPathRequired");
 	}
 	return undefined;
 }
@@ -2227,15 +2678,69 @@ export const relayUsageSchema = relayUsageBaseSchema.superRefine((usage, ctx) =>
 
 // The relay route import's URL source. The gateway fetches it, so only an absolute http(s) URL is sent;
 // anything else is refused on the field rather than as a fetch error.
-export const relayOpenAPISpecUrlSchema = z.string().trim().refine(isHttpUrl, "Enter an absolute http(s) URL");
+export const relayOpenAPISpecUrlSchema = z.string().trim().refine(isHttpUrl, msg("validation.relays.absoluteUrl"));
 
-// Mirrors the gateway's rule for a route or streaming path: rooted, and ** only as the last segment.
+/**
+ * Whether one path segment is a pattern the gateway accepts, as Go's path.Match parses it: a \ must
+ * escape something, and a [...] class must close and hold at least one character or range, with no
+ * bare - or ] where a character is expected.
+ */
+export function isValidRelayGlobSegment(segment: string): boolean {
+	let i = 0;
+	const char = (): boolean => {
+		if (i >= segment.length || segment[i] === "-" || segment[i] === "]") return false;
+		if (segment[i] === "\\" && ++i >= segment.length) return false;
+		i++;
+		return true;
+	};
+	while (i < segment.length) {
+		if (segment[i] === "\\") {
+			if (++i >= segment.length) return false;
+			i++;
+		} else if (segment[i] === "[") {
+			i++;
+			if (segment[i] === "^") i++;
+			for (let ranges = 0; ; ranges++) {
+				if (segment[i] === "]" && ranges > 0) {
+					i++;
+					break;
+				}
+				if (!char()) return false;
+				if (segment[i] === "-") {
+					i++;
+					if (!char()) return false;
+				}
+			}
+		} else {
+			i++;
+		}
+	}
+	return true;
+}
+
+// Mirrors the gateway's rule for a route or streaming path: rooted, at most one **, and every
+// other segment a pattern it can parse.
 const relayGlob = z
 	.string()
 	.trim()
-	.min(1, "Path is required")
-	.refine((p) => p.startsWith("/"), "Path must start with /")
-	.refine((p) => !p.slice(1).split("/").slice(0, -1).includes("**"), "** is only allowed as the last segment");
+	.min(1, msg("validation.relays.pathRequired"))
+	.refine((p) => p.startsWith("/"), msg("validation.relays.pathMustStartWithSlash"))
+	.refine(
+		(p) =>
+			p
+				.slice(1)
+				.split("/")
+				.filter((s) => s === "**").length <= 1,
+		msg("validation.relays.doubleStarOnce"),
+	)
+	.refine(
+		(p) =>
+			p
+				.slice(1)
+				.split("/")
+				.every((s) => s === "**" || isValidRelayGlobSegment(s)),
+		msg("validation.relays.malformedPattern"),
+	);
 
 export const relayAuthSchema = z
 	.object({
@@ -2247,16 +2752,16 @@ export const relayAuthSchema = z
 	})
 	.superRefine((auth, ctx) => {
 		if (auth.type === "header" && !auth.header_name) {
-			ctx.addIssue({ code: "custom", message: "Header name is required for header auth", path: ["header_name"] });
+			ctx.addIssue({ code: "custom", message: i18n.t("validation.relays.headerNameRequired"), path: ["header_name"] });
 		}
 		if (auth.type === "query" && !auth.query_param) {
-			ctx.addIssue({ code: "custom", message: "Query parameter is required for query auth", path: ["query_param"] });
+			ctx.addIssue({ code: "custom", message: i18n.t("validation.relays.queryParamRequired"), path: ["query_param"] });
 		}
 		if (auth.type === "aws_sigv4") {
 			const service = auth.aws?.service ?? "";
-			if (!service) ctx.addIssue({ code: "custom", message: "AWS service is required for SigV4 auth", path: ["aws", "service"] });
+			if (!service) ctx.addIssue({ code: "custom", message: i18n.t("validation.relays.awsServiceRequired"), path: ["aws", "service"] });
 			else if (!/^[a-z0-9-]+$/.test(service))
-				ctx.addIssue({ code: "custom", message: "AWS service must match [a-z0-9-]+", path: ["aws", "service"] });
+				ctx.addIssue({ code: "custom", message: i18n.t("validation.relays.awsServiceFormat"), path: ["aws", "service"] });
 		}
 	});
 
@@ -2267,35 +2772,261 @@ export const relayHeaderPairSchema = z
 		name: z
 			.string()
 			.trim()
-			.refine((n) => !/[\s:/]/.test(n), "Header name must not contain spaces, colons or slashes"),
+			.refine((n) => !/[\s:/]/.test(n), msg("validation.relays.headerNameNoSpecial")),
 		value: z.string().trim(),
 	})
 	.superRefine((pair, ctx) => {
-		if (pair.name && !pair.value) ctx.addIssue({ code: "custom", message: "A header matcher needs a value glob", path: ["value"] });
-		if (!pair.name && pair.value) ctx.addIssue({ code: "custom", message: "A header matcher needs a header name", path: ["name"] });
+		if (pair.name && !pair.value) ctx.addIssue({ code: "custom", message: i18n.t("validation.relays.matcherNeedsValue"), path: ["value"] });
+		if (!pair.name && pair.value) ctx.addIssue({ code: "custom", message: i18n.t("validation.relays.matcherNeedsName"), path: ["name"] });
 	});
 
-// A route's async job block is set through config.json or the API; the form carries it untouched.
-export const relayJobSchema = z.object({
-	id_path: z.string().trim().min(1, "Enter where the start reply carries the job id"),
-	poll: z.object({
-		method: z.string().optional(),
-		path: z
-			.string()
-			.trim()
-			.min(1, "Enter the poll path")
-			.refine((p) => p.startsWith("/"), "Enter a rooted path such as /jobs/{{job.id}}"),
-		headers: z.record(z.string(), z.string()).optional(),
-		body: z.string().optional(),
-		content_type: z.string().optional(),
-	}),
-	status_path: z.string().trim().min(1, "Enter where the poll reply carries the status"),
-	succeeded: z.array(z.string()).min(1, "Enter at least one succeeded status"),
-	failed: z.array(z.string()).optional(),
-	interval_seconds: z.number().int().min(1, "At least 1 second").optional(),
-	timeout_seconds: z.number().int().min(1, "At least 1 second").optional(),
-	usage: relayUsageBaseSchema.optional(),
-});
+// Forced body fields are edited as path/JSON pairs, checked as core's validateBodyOverrides does.
+const relayBodyOverrideSegment = /^[A-Za-z0-9_-]+$/;
+
+export function isRelayBodyOverridePath(path: string): boolean {
+	// An all-digit key is an array index to the gateway's JSON setter, and -1 an array append.
+	return path.split(".").every((segment) => relayBodyOverrideSegment.test(segment) && !/^[0-9]+$/.test(segment) && segment !== "-1");
+}
+
+// JSON.parse reads 1e400 as Infinity, which the API request would send as null.
+export function hasNonFiniteNumber(value: unknown): boolean {
+	if (typeof value === "number") return !Number.isFinite(value);
+	if (Array.isArray(value)) return value.some(hasNonFiniteNumber);
+	if (value && typeof value === "object") return Object.values(value).some(hasNonFiniteNumber);
+	return false;
+}
+
+// Two paths that reach one parent key under different letter case (options.a, Options.b).
+function parentCaseClash(a: string, b: string): boolean {
+	const as = a.split(".");
+	const bs = b.split(".");
+	for (let i = 0; i < Math.min(as.length, bs.length) - 1; i++) {
+		if (as[i] === bs[i]) continue;
+		return as[i].toLowerCase() === bs[i].toLowerCase();
+	}
+	return false;
+}
+
+/** The non-blank field paths of a body overrides list. */
+export const bodyOverridePaths = (pairs: { name: string }[] | undefined) => (pairs ?? []).map((pair) => pair.name.trim()).filter(Boolean);
+
+/** The first relay and route path the gateway refuses together once the route's fields are merged over the relay's. */
+export function bodyOverrideMergeClash(relayPaths: string[], routePaths: string[]): { relay: string; route: string } | undefined {
+	const route = routePaths.filter(isRelayBodyOverridePath);
+	for (const r of relayPaths) {
+		// The route's field replaces a relay field at exactly the same path.
+		if (!isRelayBodyOverridePath(r) || route.includes(r)) continue;
+		const rl = r.toLowerCase();
+		for (const p of route) {
+			const pl = p.toLowerCase();
+			if (rl === pl || rl.startsWith(pl + ".") || pl.startsWith(rl + ".") || parentCaseClash(r, p)) return { relay: r, route: p };
+		}
+	}
+	return undefined;
+}
+
+/** Whether JSON text holds a whole number JavaScript cannot keep exactly, which a save would round. */
+type RawJSON = { readonly rawJSON: string };
+const jsonWithRaw = JSON as unknown as { rawJSON?: (text: string) => RawJSON };
+
+/** Whether this browser can send a number's exact digits (JSON.rawJSON and the reviver's source text). */
+export const exactJSONNumbers = typeof jsonWithRaw.rawJSON === "function";
+
+/**
+ * JSON.parse that keeps a number JSON would round (past 2^53, or written in more digits than a double
+ * holds) as its exact digits; JSON.stringify writes them back unchanged. Without browser support it is
+ * plain JSON.parse.
+ */
+export function parseJSONExact(text: string): unknown {
+	if (!exactJSONNumbers) return JSON.parse(text);
+	const reviver = (_key: string, value: unknown, context?: { source?: string }) =>
+		typeof value === "number" && context?.source !== undefined && roundsWholeNumber(context.source)
+			? jsonWithRaw.rawJSON!(context.source)
+			: value;
+	return JSON.parse(text, reviver as (key: string, value: unknown) => unknown);
+}
+
+/**
+ * Whether a JSON number denotes a whole number that JSON.parse cannot hold exactly, in any spelling
+ * (1.0, 1e3). Past 1e21 a number is written as a float anyway (1e300), so it is left alone.
+ */
+export function roundsWholeNumber(token: string): boolean {
+	const m = /^(-?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(token);
+	if (!m) return false;
+	const [, sign, whole, frac = "", exp = "0"] = m;
+	const digits = whole + frac;
+	const shift = Number(exp) - frac.length;
+	let exact: string;
+	if (shift >= 0) {
+		// A number typed in exponent form past 21 digits (1e300) is a float on purpose; one typed in full is checked.
+		if (m[4] !== undefined && digits.replace(/^0+/, "").length + shift > 21) return false;
+		exact = digits + "0".repeat(shift);
+	} else {
+		if (digits.length + shift <= 0) return false; // the point moves past every digit: below 1 (100e-4)
+		if (!/^0*$/.test(digits.slice(digits.length + shift))) return false; // a fraction, not a whole number
+		exact = digits.slice(0, digits.length + shift) || "0";
+	}
+	// Compared with the digits JSON writes out, not the double: 1000000000000000128 is exact but is sent as ...100.
+	const sent = String(Number(token));
+	// One that overflows to Infinity cannot be sent as typed either (a key written twice still reaches here).
+	if (!Number.isFinite(Number(token))) return true;
+	// A whole number that rounds to 1e21 or more is sent in exponent form (1e+21), so it changes too.
+	if (/e/i.test(sent)) return true;
+	return BigInt(sent) !== BigInt(sign + exact);
+}
+
+export function hasUnsafeInteger(text: string): boolean {
+	return someNumberToken(text, roundsWholeNumber);
+}
+
+/** Whether a non-zero number in this JSON text reads as 0 (1e-400): saving it would send 0. */
+export function hasVanishingNumber(text: string): boolean {
+	return someNumberToken(text, (token) => Number(token) === 0 && /[1-9]/.test(token.split(/[eE]/)[0]));
+}
+
+// Tests each number written in JSON text, as written, skipping strings.
+function someNumberToken(text: string, test: (token: string) => boolean): boolean {
+	for (let i = 0; i < text.length; i++) {
+		const c = text[i];
+		if (c === '"') {
+			for (i++; i < text.length && text[i] !== '"'; i++) if (text[i] === "\\") i++;
+			continue;
+		}
+		if (c === "-" || (c >= "0" && c <= "9")) {
+			const token = /^-?\d+(\.\d+)?([eE][+-]?\d+)?/.exec(text.slice(i))?.[0] ?? c;
+			if (test(token)) return true;
+			i += token.length - 1;
+		}
+	}
+	return false;
+}
+
+export function isJSONText(text: string): boolean {
+	if (!text.trim()) return false;
+	try {
+		JSON.parse(text);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+export const relayBodyOverridesSchema = z
+	.array(z.object({ name: z.string().trim(), value: z.string().trim() }))
+	.superRefine((pairs, ctx) => {
+		const seen = new Map<string, number>();
+		pairs.forEach((pair, i) => {
+			if (!pair.name && !pair.value) return;
+			if (!pair.name) {
+				ctx.addIssue({ code: "custom", message: i18n.t("validation.relays.bodyOverrideNeedsPath"), path: [i, "name"] });
+				return;
+			}
+			if (!pair.value) ctx.addIssue({ code: "custom", message: i18n.t("validation.relays.bodyOverrideNeedsValue"), path: [i, "value"] });
+			else if (!isJSONText(pair.value))
+				ctx.addIssue({ code: "custom", message: i18n.t("validation.relays.bodyOverrideValueJson"), path: [i, "value"] });
+			else if (hasNonFiniteNumber(JSON.parse(pair.value)))
+				ctx.addIssue({ code: "custom", message: i18n.t("validation.relays.bodyOverrideFiniteNumber"), path: [i, "value"] });
+			else if (hasVanishingNumber(pair.value))
+				ctx.addIssue({ code: "custom", message: i18n.t("validation.relays.bodyOverrideTinyNumber"), path: [i, "value"] });
+			// Where the browser can keep the digits (JSON.rawJSON) they are sent exactly, so nothing to refuse.
+			else if (!exactJSONNumbers && hasUnsafeInteger(pair.value))
+				ctx.addIssue({ code: "custom", message: i18n.t("validation.relays.bodyOverrideUnsafeInteger"), path: [i, "value"] });
+			if (!isRelayBodyOverridePath(pair.name)) {
+				ctx.addIssue({ code: "custom", message: i18n.t("validation.relays.bodyOverridePathFormat"), path: [i, "name"] });
+				return;
+			}
+			const lower = pair.name.toLowerCase();
+			if (seen.has(lower)) ctx.addIssue({ code: "custom", message: i18n.t("validation.relays.bodyOverrideDup"), path: [i, "name"] });
+			else seen.set(lower, i);
+			const clash = pairs.slice(0, i).find((other) => isRelayBodyOverridePath(other.name) && parentCaseClash(other.name, pair.name));
+			if (clash) {
+				const parent = clash.name.split(".").find((segment, j) => segment !== pair.name.split(".")[j]);
+				ctx.addIssue({ code: "custom", message: i18n.t("validation.relays.bodyOverrideParentCase", { parent }), path: [i, "name"] });
+			}
+		});
+		seen.forEach((i, lower) => {
+			for (let prefix = lower; prefix.includes("."); ) {
+				prefix = prefix.slice(0, prefix.lastIndexOf("."));
+				const parent = seen.get(prefix);
+				if (parent !== undefined)
+					ctx.addIssue({
+						code: "custom",
+						message: i18n.t("validation.relays.bodyOverrideNested", { path: pairs[i].name, parent: pairs[parent].name }),
+						path: [i, "name"],
+					});
+			}
+		});
+	});
+
+// The longest a job may run before it is written off, as the gateway caps it (7 days), and its default.
+const RELAY_JOB_MAX_TIMEOUT_SECONDS = 604800;
+const RELAY_JOB_DEFAULT_TIMEOUT_SECONDS = 3600;
+
+// A route's async job, edited in the async job sheet. The checks mirror the gateway's, so a refused
+// save shows on the field instead of in a toast.
+export const relayJobSchema = z
+	.object({
+		id_path: z.string().trim().min(1, msg("validation.relays.jobIdPath")),
+		poll: z.object({
+			method: z.string().optional(),
+			path: z
+				.string()
+				.trim()
+				.min(1, msg("validation.relays.pollPathRequired"))
+				.refine((p) => p.startsWith("/"), {
+					error: () => i18n.t("validation.relays.pollPathRooted", { example: `/jobs/${JOB_ID_PLACEHOLDER}` }),
+				}),
+			headers: z.record(z.string(), z.string()).optional(),
+			body: z.string().optional(),
+			content_type: z.string().optional(),
+		}),
+		status_path: z.string().trim().min(1, msg("validation.relays.statusPathRequired")),
+		succeeded: z.array(z.string()).min(1, msg("validation.relays.succeededRequired")),
+		failed: z.array(z.string()).optional(),
+		// null is a cleared field: the editor keeps it so the control shows it empty, and cleanJob drops it.
+		interval_seconds: z.number().int().min(1, msg("validation.relays.atLeastOneSecond")).nullish(),
+		timeout_seconds: z
+			.number()
+			.int()
+			.min(1, msg("validation.relays.atLeastOneSecond"))
+			.max(RELAY_JOB_MAX_TIMEOUT_SECONDS, msg("validation.relays.jobTimeoutMax"))
+			.nullish(),
+		usage: relayUsageBaseSchema.optional(),
+		reused_id_is_new_job: z.boolean().optional(),
+	})
+	.superRefine((job, ctx) => {
+		const token = JOB_ID_PLACEHOLDER;
+		// With a body the gateway sends its own Content-Type, so a header row of that name is not sent.
+		const sentHeaders = Object.entries(job.poll.headers ?? {}).filter(
+			([name]) => !job.poll.body || name.trim().toLowerCase() !== "content-type",
+		);
+		const mentioned = (job.poll.path + (job.poll.body ?? "") + sentHeaders.map(([, v]) => v).join("")).includes(token);
+		if (!mentioned)
+			ctx.addIssue({ code: "custom", message: i18n.t("validation.relays.pollNeedsJobId", { token }), path: ["poll", "path"] });
+		// A blank value is dropped from a route's matchers, so the status route built from it would match every call.
+		for (const [name, value] of Object.entries(job.poll.headers ?? {}))
+			if (name.trim() && !value.trim())
+				ctx.addIssue({ code: "custom", message: i18n.t("validation.relays.pollHeaderValueRequired", { name }), path: ["poll", "headers"] });
+		const timeout = job.timeout_seconds ?? RELAY_JOB_DEFAULT_TIMEOUT_SECONDS;
+		if (job.interval_seconds != null && job.interval_seconds > timeout)
+			ctx.addIssue({
+				code: "custom",
+				message: i18n.t("validation.relays.jobIntervalOverTimeout", { timeout }),
+				path: ["interval_seconds"],
+			});
+		// Folded like Go's strings.EqualFold, one character to one: "ſ" and "S" collide, "ß" and "SS" do not.
+		const fold = (s: string) =>
+			[...s]
+				.map((c) => {
+					const upper = c.toUpperCase();
+					return [...upper].length === 1 ? upper.toLowerCase() : c.toLowerCase();
+				})
+				.join("");
+		const failed = new Set((job.failed ?? []).map(fold));
+		const both = job.succeeded.find((s) => failed.has(fold(s)));
+		if (both !== undefined)
+			ctx.addIssue({ code: "custom", message: i18n.t("validation.relays.jobStatusBoth", { status: both }), path: ["failed"] });
+	});
 
 export const relayRouteFormSchema = z.object({
 	method: z.enum(["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"]),
@@ -2305,7 +3036,7 @@ export const relayRouteFormSchema = z.object({
 		pairs.forEach((pair, i) => {
 			const name = pair.name.trim().toLowerCase();
 			if (!name) return;
-			if (seen.has(name)) ctx.addIssue({ code: "custom", message: "This header is already matched on this route", path: [i, "name"] });
+			if (seen.has(name)) ctx.addIssue({ code: "custom", message: i18n.t("validation.relays.headerMatchedDup"), path: [i, "name"] });
 			seen.add(name);
 		});
 	}),
@@ -2314,7 +3045,13 @@ export const relayRouteFormSchema = z.object({
 	stream: z.boolean().optional(),
 	usage: relayUsageBaseSchema.optional(),
 	job: relayJobSchema.optional(),
+	body_overrides: relayBodyOverridesSchema.optional(),
+	inherit_body_overrides: z.boolean().optional(),
 });
+
+// The async job sheet: the start route with its job, which is required there.
+export const relayAsyncJobFormSchema = relayRouteFormSchema.extend({ job: relayJobSchema });
+export type RelayAsyncJobForm = z.infer<typeof relayAsyncJobFormSchema>;
 
 // The endpoint editor form. Extra headers are edited as pairs; the credential is a SecretVar so env.
 // and vault references round-trip, and a redacted value sent back keeps the stored secret.
@@ -2326,13 +3063,28 @@ export const relayNetworkFormSchema = z.object({
 	ca_cert_pem: z.string().optional(),
 });
 
+/** The route form schema inside a relay: the gateway refuses a route field that clashes with an inherited relay field. */
+export function relayRouteFormSchemaFor(relayPaths: string[] | undefined) {
+	return relayRouteFormSchema.superRefine((route, ctx) => {
+		if (route.inherit_body_overrides === false || !relayPaths?.length) return;
+		const pairs = route.body_overrides ?? [];
+		const clash = bodyOverrideMergeClash(relayPaths, bodyOverridePaths(pairs));
+		if (!clash) return;
+		ctx.addIssue({
+			code: "custom",
+			message: i18n.t("validation.relays.bodyOverrideRelayConflict", { other: clash.relay }),
+			path: ["body_overrides", pairs.findIndex((pair) => pair.name.trim() === clash.route), "name"],
+		});
+	});
+}
+
 export const relayFormSchema = z
 	.object({
 		name: z
 			.string()
 			.trim()
-			.regex(/^[A-Za-z0-9._-]{1,64}$/, "Use 1-64 letters, digits, dots, dashes or underscores")
-			.refine((n) => n !== "." && n !== "..", "A relay cannot be named . or .."),
+			.regex(/^[A-Za-z0-9._-]{1,64}$/, msg("validation.relays.relayNameFormat"))
+			.refine((n) => n !== "." && n !== "..", msg("validation.relays.relayNameDots")),
 		description: z.string().optional(),
 		base_url: z
 			.string()
@@ -2350,7 +3102,7 @@ export const relayFormSchema = z
 				} catch {
 					return false;
 				}
-			}, "Enter an absolute http(s) URL without a query, fragment or user info"),
+			}, msg("validation.relays.baseUrlFormat")),
 		auth: relayAuthSchema,
 		credential_value: _secretVarBase.optional(),
 		aws: z
@@ -2371,10 +3123,11 @@ export const relayFormSchema = z
 			pairs.forEach((pair, i) => {
 				const name = pair.name.trim().toLowerCase();
 				const hasValue = isSecretVarSet(pair.value);
-				if (name && !hasValue) ctx.addIssue({ code: "custom", message: "Enter a value for this header", path: [i, "value"] });
-				if (!name && hasValue) ctx.addIssue({ code: "custom", message: "Enter a header name", path: [i, "name"] });
+				if (name && !hasValue)
+					ctx.addIssue({ code: "custom", message: i18n.t("validation.relays.headerValueRequired"), path: [i, "value"] });
+				if (!name && hasValue) ctx.addIssue({ code: "custom", message: i18n.t("validation.relays.headerNameEnter"), path: [i, "name"] });
 				if (!name) return;
-				if (seen.has(name)) ctx.addIssue({ code: "custom", message: "This header is already set", path: [i, "name"] });
+				if (seen.has(name)) ctx.addIssue({ code: "custom", message: i18n.t("validation.relays.headerAlreadySet"), path: [i, "name"] });
 				seen.add(name);
 			});
 		}),
@@ -2396,24 +3149,43 @@ export const relayFormSchema = z
 					if (!p.trim()) return;
 					const parsed = relayGlob.safeParse(p);
 					if (!parsed.success)
-						ctx.addIssue({ code: "custom", message: `Line ${i + 1}: ${parsed.error.issues[0]?.message ?? "invalid path"}` });
+						ctx.addIssue({
+							code: "custom",
+							message: i18n.t("validation.relays.lineError", {
+								line: i + 1,
+								message: parsed.error.issues[0]?.message ?? i18n.t("validation.relays.invalidPath"),
+							}),
+						});
 				});
 			}),
 		}),
 		routes: z.array(relayRouteFormSchema),
 		skip_route_check: z.boolean(),
 		ignore_upstream_cost: z.boolean(),
+		body_overrides: relayBodyOverridesSchema,
 	})
 	.superRefine((form, ctx) => {
+		// The gateway checks each route's fields merged over the relay's, so a relay field can clash with a route's.
+		const relayPaths = bodyOverridePaths(form.body_overrides);
+		form.routes.forEach((route) => {
+			if (route.inherit_body_overrides === false) return;
+			const clash = bodyOverrideMergeClash(relayPaths, bodyOverridePaths(route.body_overrides));
+			if (!clash) return;
+			ctx.addIssue({
+				code: "custom",
+				message: i18n.t("validation.relays.bodyOverrideRouteConflict", { other: clash.route, route: `${route.method} ${route.path}` }),
+				path: ["body_overrides", form.body_overrides.findIndex((pair) => pair.name.trim() === clash.relay), "name"],
+			});
+		});
 		const type = form.auth.type;
 		if (type === "aws_sigv4") {
 			if (!isSecretVarSet(form.aws?.region))
-				ctx.addIssue({ code: "custom", message: "Region is required for SigV4", path: ["aws", "region"] });
+				ctx.addIssue({ code: "custom", message: i18n.t("validation.relays.regionSigV4"), path: ["aws", "region"] });
 		} else if (type !== "none" && !isSecretVarSet(form.credential_value)) {
-			ctx.addIssue({ code: "custom", message: "The credential is required for this auth type", path: ["credential_value"] });
+			ctx.addIssue({ code: "custom", message: i18n.t("validation.relays.credentialRequired"), path: ["credential_value"] });
 		}
 		if ((form.proxy.type === "http" || form.proxy.type === "socks5") && !isSecretVarSet(form.proxy.url)) {
-			ctx.addIssue({ code: "custom", message: "Proxy URL is required", path: ["proxy", "url"] });
+			ctx.addIssue({ code: "custom", message: i18n.t("validation.relays.proxyUrlRequired"), path: ["proxy", "url"] });
 		}
 		// The backend checks every route against the relay pricing it inherits, so a relay edit that
 		// leaves a per-unit route without a units path is refused; say which route on the relay field.
@@ -2424,13 +3196,14 @@ export const relayFormSchema = z
 		if (broken && !relayUsageUnitsPathError(form.usage)) {
 			ctx.addIssue({
 				code: "custom",
-				message: `Units path is required: route ${broken.method} ${broken.path} charges per unit and inherits it from the relay`,
+				message: i18n.t("validation.relays.unitsPathRequiredInherited", { method: broken.method, path: broken.path }),
 				path: ["usage", "units_path"],
 			});
 		}
 	});
 
 export type RelayFormValues = z.infer<typeof relayFormSchema>;
+export type RelayRouteForm = RelayFormValues["routes"][number];
 
 // The sample call the Test tab sends to the usage preview; the path mirrors the relay's own guard.
 export const relayPreviewSampleSchema = z.object({
@@ -2438,10 +3211,99 @@ export const relayPreviewSampleSchema = z.object({
 	path: z
 		.string()
 		.trim()
-		.min(1, "Path is required")
+		.min(1, msg("validation.relays.pathRequired"))
 		.refine(
 			(p) => p.startsWith("/") && !p.startsWith("//") && !p.includes("://") && !p.includes("\\"),
-			"Enter a rooted path such as /v1/search",
+			msg("validation.relays.rootedPathSearch"),
 		),
-	status_code: z.number().int().min(100, "Status must be between 100 and 599").max(599, "Status must be between 100 and 599"),
+	status_code: z.number().int().min(100, msg("validation.relays.statusRange")).max(599, msg("validation.relays.statusRange")),
 });
+// Datasheet editor (app/workspace/datasheet-editor). An empty input or an "upstream"
+// choice leaves the key out of the override, so it keeps following the synced
+// datasheet. Pricing values are checked per field with pricingFieldError.
+const datasheetTriState = z.enum(["upstream", "on", "off"]);
+const datasheetLimit = z
+	.string()
+	.refine((v) => v.trim() === "" || (/^\d+$/.test(v.trim()) && Number(v) > 0), msg("validation.valueMustBeAPositiveWholeNumber"));
+
+export const datasheetOverrideFormSchema = z
+	.object({
+		provider: z.string(),
+		model: z.string(),
+		mode: z.string(),
+		isCustom: z.boolean(),
+		limits: z.object({ context_length: datasheetLimit, max_input_tokens: datasheetLimit, max_output_tokens: datasheetLimit }),
+		deprecated: datasheetTriState,
+		pricingValues: z.record(z.string(), z.string()),
+		flags: z.record(z.string(), datasheetTriState),
+		otherParamsJSON: z.string(),
+		preservedPricing: z.record(z.string(), z.unknown()),
+	})
+	.superRefine((data, ctx) => {
+		if (data.isCustom) {
+			if (!data.provider.trim()) ctx.addIssue({ code: "custom", path: ["provider"], message: i18n.t("validation.providerIsRequired") });
+			if (!data.model.trim()) ctx.addIssue({ code: "custom", path: ["model"], message: i18n.t("validation.modelNameIsRequired") });
+			if (!data.mode.trim()) ctx.addIssue({ code: "custom", path: ["mode"], message: i18n.t("validation.modeIsRequired") });
+		}
+		if (data.otherParamsJSON.trim() === "") return;
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(data.otherParamsJSON);
+		} catch {
+			parsed = undefined;
+		}
+		if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+			ctx.addIssue({ code: "custom", path: ["otherParamsJSON"], message: i18n.t("validation.mustBeAJsonObject") });
+		} else if ("provider" in parsed) {
+			ctx.addIssue({ code: "custom", path: ["otherParamsJSON"], message: i18n.t("validation.providerCannotBePatched") });
+		}
+	});
+
+export type DatasheetOverrideFormSchema = z.infer<typeof datasheetOverrideFormSchema>;
+// modelRouterIdentitySchema is a model router's name and description, as the
+// creation wizard and the router sheet ask for them.
+export const modelRouterIdentitySchema = z.object({
+	name: z.string().trim().min(1, msg("validation.nameIsRequired")),
+	description: z.string().trim(),
+});
+
+export type ModelRouterIdentityFormSchema = z.infer<typeof modelRouterIdentitySchema>;
+
+// The entity a non-global routing scope points at, named for its missing-entity message.
+function modelRouterScopeNoun(scope: string): string {
+	if (scope === "team") return i18n.t("routing.team", { ns: "models" });
+	if (scope === "customer") return i18n.t("routing.customer", { ns: "models" });
+	if (scope === "user") return i18n.t("routing.user", { ns: "models" });
+	return i18n.t("routing.scopeVirtualKey", { ns: "models" });
+}
+
+// modelRouterSheetSchema is the router sheet's form: the router's name and
+// description, whether it is on, and where it takes requests. The priority is
+// kept as typed so a bad entry shows under its field; the condition is edited
+// by the condition builder beside the form.
+export const modelRouterSheetSchema = modelRouterIdentitySchema
+	.extend({
+		enabled: z.boolean(),
+		scope: z.string(),
+		scope_id: z.string(),
+		priority: z.string(),
+	})
+	.superRefine((data, ctx) => {
+		if (data.scope !== "global" && !data.scope_id.trim()) {
+			ctx.addIssue({
+				code: "custom",
+				path: ["scope_id"],
+				message: i18n.t("routing.scopeRequired", { ns: "models", scope: modelRouterScopeNoun(data.scope) }),
+			});
+		}
+		const priority = Number(data.priority);
+		if (data.priority.trim() === "" || !Number.isInteger(priority) || priority < 0 || priority > 1000) {
+			ctx.addIssue({
+				code: "custom",
+				path: ["priority"],
+				message: i18n.t("routing.modelRouters.routing.priorityInvalid", { ns: "models" }),
+			});
+		}
+	});
+
+export type ModelRouterSheetFormSchema = z.infer<typeof modelRouterSheetSchema>;

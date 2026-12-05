@@ -705,4 +705,256 @@ wait "$pid" 2>/dev/null || true
   assert.match(log, /^client\[\d+\] 127\.0\.0\.1: connected to api\.openai\.com:443$/m, `no record after the reset: ${JSON.stringify(log)}`);
 });
 
+// Relays reach their fixture over plain HTTP, which squid logs as an absolute-form request,
+// not a CONNECT. The log readers must count those too, or the relay pillar could never pass.
+await test("proxy_hosts_on_port reads plain-HTTP requests as well as CONNECT tunnels", () => {
+  const lib = readFileSync(path.join(REPO_ROOT, "tests/e2e/api/runners/proxy/proxy-lib.sh"), "utf8");
+  const libFunction = (name) => {
+    const m = lib.match(new RegExp(`^${name}\\(\\) \\{[\\s\\S]*?\\n\\}`, "m"));
+    return m ? m[0] : "";
+  };
+  const dir = mkdtempSync(path.join(tmpdir(), "proxy-matrix-plainhttp-"));
+  writeFileSync(
+    path.join(dir, "squid-access.log"),
+    [
+      "3128 127.0.0.1 CONNECT api.openai.com:443 200 u 1000.000 100",
+      "3128 127.0.0.1 POST http://10.1.2.3:8783/v1/echo?tag=x 200 u 1001.000 5",
+      "3128 127.0.0.1 GET http://example.com/x 200 u 1002.000 5",
+      "3128 127.0.0.1 POST http://10.1.2.3:8783/v1/echo 407 - 1003.000 1",
+      "3130 127.0.0.1 POST http://10.1.2.3:8783/v1/echo 200 u 1004.000 5",
+    ].join("\n") + "\n",
+  );
+  const script = `set -euo pipefail
+PROXY_DIR="$1"
+${libFunction("proxy_hosts_on_port")}
+${libFunction("proxy_hosts_on_port_since")}
+proxy_hosts_on_port 3128
+echo ---
+proxy_hosts_on_port_since 3128 1001
+`;
+  let out;
+  try {
+    out = execFileSync("bash", ["-c", script, "bash", dir], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+  assert.strictEqual(out, "api.openai.com:443\n10.1.2.3:8783\nexample.com:80\n---\nexample.com:80\n", "plain-HTTP targets are read; a 407 and another port are not");
+});
+
+// Every relay in the profile must take the cell's proxy the way the providers do, and reach
+// its fixture by the host's address so no proxy exempts it as loopback.
+await test("seed_cell gives the relays the cell's proxy and the fixture's address", () => {
+  const fn = shellFunction("seed_cell");
+  const profile = path.join(REPO_ROOT, "tests/integrations/python/config.json");
+  const relays = JSON.parse(readFileSync(profile, "utf8")).relays ?? [];
+  assert.ok(relays.length > 0 && relays.every((r) => r.base_url.startsWith("http://127.0.0.1:")), "precondition: the profile's relays point at 127.0.0.1");
+  const want = {
+    global: (r) => r.proxy_config === undefined,
+    provider: (r) => r.proxy_config?.type === "http" && r.proxy_config.url === "http://127.0.0.1:3128" && r.proxy_config.username === "u",
+    env: (r) => r.proxy_config?.type === "environment",
+  };
+  for (const mode of Object.keys(want)) {
+    const dir = mkdtempSync(path.join(tmpdir(), "proxy-matrix-relays-"));
+    const script = `set -euo pipefail
+APP_DIR="$1/app"; PROXY_DIR="$1"; NO_PROXY_LIST=localhost; INFRA_PROXY=http://127.0.0.1:3129; CA_BUNDLE=""
+PROXY_USER=u; PROXY_PASS=p; RELAY_UPSTREAM_IP=10.1.2.3
+harness_seed_app_dir() { mkdir -p "$1"; cp "${profile}" "$1/config.json"; }
+cell_proxy_url() { echo "http://127.0.0.1:3128"; }
+${fn}
+seed_cell ${mode} http
+jq -c '.relays' "$APP_DIR/config.json"
+`;
+    let out;
+    try {
+      out = execFileSync("bash", ["-c", script, "bash", dir], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+    const seeded = JSON.parse(out);
+    assert.strictEqual(seeded.length, relays.length, `${mode}: relays were dropped`);
+    for (const r of seeded) {
+      assert.ok(r.base_url.startsWith("http://10.1.2.3:"), `${mode}: ${r.name} still points at ${r.base_url}`);
+      assert.ok(want[mode](r), `${mode}: ${r.name} has proxy_config ${JSON.stringify(r.proxy_config)}`);
+    }
+  }
+});
+
+// The relay pillar's host is RELAY_UPSTREAM, which stands for the address the relays reach their
+// fixture on: it must resolve to that address, and a cell that never proxied it must fail.
+await test("assert_cell_routes resolves RELAY_UPSTREAM to the relay fixture's address", () => {
+  const fn = ["cell_proxy_hosts", "assert_cell_routes"].map(shellFunction).join("\n");
+  const dir = mkdtempSync(path.join(tmpdir(), "proxy-matrix-relayhost-"));
+  const manifest = path.join(dir, "manifest.json");
+  writeFileSync(manifest, JSON.stringify({ pillars: [{ key: "relay", hosts: ["RELAY_UPSTREAM"] }] }));
+  const run = (seen) => {
+    writeFileSync(path.join(dir, "seen"), seen);
+    const script = `set -euo pipefail
+MANIFEST="${manifest}"; RELAY_UPSTREAM_IP=10.1.2.3
+SEEN="$1/seen"; PROXY_HTTP_PORT=3128; PROXY_INFRA_PORT=3130
+proxy_hosts_on_port() { if [ "$1" = 3128 ]; then cat "$SEEN"; fi; }
+proxy_hosts_on_port_since() { :; }
+${fn}
+assert_cell_routes provider http
+`;
+    try {
+      execFileSync("bash", ["-c", script, "bash", dir], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+      return 0;
+    } catch (err) {
+      return err.status;
+    }
+  };
+  try {
+    assert.strictEqual(run("10.1.2.3:8783\n"), 0, "the relay fixture's address in the cell proxy's log satisfies the pillar");
+    assert.notStrictEqual(run("10.1.2.30:8783\n"), 0, "another address must not satisfy it");
+    assert.notStrictEqual(run("110.1.2.3:8783\n"), 0, "an address ending in the fixture's must not satisfy it");
+    assert.notStrictEqual(run("api.openai.com:443\n"), 0, "a cell that never proxied the relay must fail");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// The fixture health probe must reach the fixture directly: a runner that exports http_proxy or
+// ALL_PROXY without the fixture's address in NO_PROXY would send it to that proxy and report a
+// ready fixture as down.
+await test("the relay fixture health probes bypass inherited proxies", () => {
+  const probes = source.split("\n").filter((line) => line.includes("/__relay/health") && /\bcurl\b/.test(line));
+  assert.ok(probes.length >= 2, "expected the polling probe and the final check");
+  for (const probe of probes) {
+    assert.ok(probe.includes("--noproxy '*'"), `probe does not bypass inherited proxies: ${probe.trim()}`);
+  }
+});
+
+// release-pipeline.yml jobs keyed by name, each with its raw block, needs list and if condition.
+function releasePipelineJobs() {
+  const workflow = readFileSync(path.join(REPO_ROOT, ".github/workflows/release-pipeline.yml"), "utf8");
+  const body = workflow.slice(workflow.indexOf("\njobs:\n") + "\njobs:\n".length);
+  const jobs = new Map();
+  for (const block of body.split(/\n(?=  [A-Za-z0-9_-]+:\n)/)) {
+    const name = block.match(/^  ([A-Za-z0-9_-]+):\n/)?.[1];
+    if (!name) continue;
+    const needsRaw = block.match(/^    needs:\s*(\[[^\]]*\]|[A-Za-z0-9_-]+)/m)?.[1] ?? "";
+    const needs = needsRaw.replace(/[[\]]/g, "").split(/[\s,]+/).filter(Boolean);
+    const cond = block.match(/^    if:\s*(?:[|>]\n((?:      .*\n?)+)|(.*))/m);
+    jobs.set(name, { block, needs, cond: cond ? (cond[1] ?? cond[2]).replace(/\s+/g, " ").trim() : "" });
+  }
+  return jobs;
+}
+
+// Runs check-skip's "Resolve tests_only" step with the given trigger and returns its exit code and outputs.
+function runResolveTestsOnly({ event, testsOnly, skipTests }) {
+  const step = releasePipelineJobs().get("check-skip").block.match(/- name: Resolve tests_only\n[\s\S]*?run: \|\n((?:          .*\n?)+)/);
+  assert.ok(step, "Resolve tests_only step not found in check-skip");
+  const script = step[1]
+    .replace(/^ {10}/gm, "")
+    .replaceAll("${{ github.event_name }}", event)
+    .replaceAll("${{ inputs.tests_only }}", testsOnly)
+    .replaceAll("${{ inputs.skip_tests }}", skipTests);
+  assert.ok(!script.includes("${{"), `unsubstituted expression left in the step:\n${script}`);
+  const dir = mkdtempSync(path.join(tmpdir(), "tests-only-"));
+  const output = path.join(dir, "output");
+  writeFileSync(output, "");
+  try {
+    let code = 0;
+    try {
+      execFileSync("bash", ["-e", "-c", script], { env: { ...process.env, GITHUB_OUTPUT: output }, stdio: ["ignore", "pipe", "pipe"] });
+    } catch (err) {
+      code = err.status;
+    }
+    return { code, output: readFileSync(output, "utf8") };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+const TESTS_ONLY_OFF = "needs.check-skip.outputs.tests-only != 'true'";
+
+await test("tests_only=true on a dispatch selects the tests-only path", () => {
+  const { code, output } = runResolveTestsOnly({ event: "workflow_dispatch", testsOnly: "true", skipTests: "false" });
+  assert.strictEqual(code, 0, output);
+  assert.strictEqual(output.trim(), "tests-only=true");
+});
+
+await test("tests_only=true with skip_tests=true fails check-skip", () => {
+  const { code, output } = runResolveTestsOnly({ event: "workflow_dispatch", testsOnly: "true", skipTests: "true" });
+  assert.notStrictEqual(code, 0, "conflicting inputs must fail the step");
+  assert.ok(!output.includes("tests-only="), `no output may be written on failure: ${output}`);
+});
+
+await test("push and default dispatch runs stay off the tests-only path", () => {
+  for (const trigger of [
+    { event: "push", testsOnly: "", skipTests: "" },
+    { event: "push", testsOnly: "true", skipTests: "" },
+    { event: "workflow_dispatch", testsOnly: "false", skipTests: "false" },
+    { event: "workflow_dispatch", testsOnly: "false", skipTests: "true" },
+  ]) {
+    const { code, output } = runResolveTestsOnly(trigger);
+    assert.strictEqual(code, 0, `${JSON.stringify(trigger)}: ${output}`);
+    assert.strictEqual(output.trim(), "tests-only=false", JSON.stringify(trigger));
+  }
+});
+
+await test("tests_only applies the same exclusions as --skip-core-test", () => {
+  const jobs = releasePipelineJobs();
+  assert.ok(jobs.get("check-skip").block.includes("skip-core-test: ${{ steps.tests_only.outputs.tests-only == 'true' && 'true' || steps.check.outputs.skip-core-test }}"));
+  const excluded = [...jobs].filter(([, job]) => job.cond.includes("needs.check-skip.outputs.skip-core-test != 'true'"));
+  assert.deepStrictEqual(excluded.map(([name]) => name).sort(), ["test-core", "test-core-integrations", "test-proxy-e2e"]);
+});
+
+// Every test job is gated on a module's needs-release flag, so tests-only must force all of them on,
+// and otherwise pass detect-all-changes.sh's value through untouched.
+await test("tests-only forces every module's test selection on and leaves it unchanged otherwise", () => {
+  const jobs = releasePipelineJobs();
+  assert.match(jobs.get("check-skip").block, /^      tests-only: \$\{\{ steps\.tests_only\.outputs\.tests-only \}\}$/m);
+  const detect = jobs.get("detect-changes").block;
+  const flags = [...detect.matchAll(/^      ([a-z-]+-needs?-release):/gm)].map((m) => m[1]);
+  assert.deepStrictEqual(flags.sort(), ["bifrost-http-needs-release", "core-needs-release", "docker-needs-release", "framework-needs-release", "plugins-need-release"]);
+  for (const flag of flags) {
+    const line = detect.match(new RegExp(`^      ${flag}: (.*)$`, "m"))[1];
+    assert.strictEqual(line, `\${{ needs.check-skip.outputs.tests-only == 'true' && 'true' || steps.detect.outputs.${flag} }}`, flag);
+  }
+  assert.ok(jobs.get("detect-changes").needs.includes("check-skip"), "detect-changes must need check-skip to read tests-only");
+});
+
+// Anything that is not a test or the shared setup publishes something or waits on a release override,
+// so it must be gated off directly or only run after a job that is.
+await test("tests-only suppresses every release override, release, Docker, changelog and notify job", () => {
+  const jobs = releasePipelineJobs();
+  const isTestPath = (name) => /^(check-skip|approve-run|detect-changes|build-gateway|resolve-cli-versions|test-.+)$/.test(name);
+  const gated = new Set();
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const [name, job] of jobs) {
+      if (isTestPath(name) || gated.has(name)) continue;
+      if (job.cond.includes(TESTS_ONLY_OFF) || job.needs.some((n) => gated.has(n) && job.cond.includes(`needs.${n}.result == 'success'`))) {
+        gated.add(name);
+        changed = true;
+      }
+    }
+  }
+  const ungated = [...jobs.keys()].filter((name) => !isTestPath(name) && !gated.has(name));
+  assert.deepStrictEqual(ungated, [], "jobs that would still run under tests_only");
+  for (const name of ["approve-flaky-test-core", "approve-memory-regression", "core-release", "framework-release", "plugins-release", "bifrost-http-prep", "bifrost-http-release", "docker-manifest", "docker-manifest-ubi9", "push-mintlify-changelog", "notify"]) {
+    assert.ok(gated.has(name), `${name} is not gated off under tests_only`);
+  }
+  for (const name of jobs.keys()) {
+    if (isTestPath(name)) assert.ok(!jobs.get(name).cond.includes("tests-only"), `${name} changes behavior under tests-only`);
+  }
+});
+
+// The R2 report prefix is keyed by the transport version the release notes link to; a tests-only run
+// must not overwrite a published release's reports.
+await test("tests-only skips every R2 test report upload", () => {
+  const uploads = [];
+  for (const [name, job] of releasePipelineJobs()) {
+    for (const step of job.block.split(/\n(?=\s+- (?:name|uses):)/)) {
+      if (step.includes("upload-test-reports-to-r2.sh")) uploads.push({ name, step });
+    }
+  }
+  assert.ok(uploads.length >= 2, "expected the provider and CLI harness report uploads");
+  for (const { name, step } of uploads) {
+    assert.ok(step.includes(TESTS_ONLY_OFF), `${name} uploads to R2 under tests_only:\n${step}`);
+  }
+});
+
 console.log(`\n${passed} passed`);

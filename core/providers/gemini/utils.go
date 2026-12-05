@@ -28,20 +28,7 @@ var defaultGeminiImageURLSchemes = []string{"http", "https"}
 // isGemini3Plus returns true if the model is Gemini 3.0 or higher.
 // Uses simple string operations for hot path performance.
 func isGemini3Plus(model string) bool {
-	model = strings.ToLower(model)
-	idx := strings.Index(model, "gemini-")
-	if idx == -1 {
-		return false
-	}
-	afterPrefix := model[idx+7:] // len("gemini-") = 7
-	if len(afterPrefix) == 0 {
-		return false
-	}
-	firstChar := afterPrefix[0]
-	if firstChar < '0' || firstChar > '9' {
-		return false
-	}
-	return firstChar >= '3'
+	return schemas.IsGemini3PlusModel(model)
 }
 
 // isGemini4Plus reports whether model is Gemini 4.0 or newer.
@@ -103,6 +90,42 @@ func defaultEffortControl(model string) *schemas.EffortControl {
 	// clamps onto it, so "medium" on a low/high model lands on "high" without a
 	// second mechanism saying the same thing.
 	return &schemas.EffortControl{Levels: supportedThinkingLevels(model)}
+}
+
+// setRawServiceTier writes the attempt's service tier into a raw generateContent body, so a key
+// or alias tier also reaches client bytes sent as-is. flex and priority set service_tier; default
+// removes it, since Google documents an omitted tier as Standard. A camelCase serviceTier is
+// replaced so the body carries one value. The typed path, a request with no tier, and a body
+// already in that state are returned unchanged.
+func setRawServiceTier(ctx *schemas.BifrostContext, body []byte, tier *schemas.BifrostServiceTier) []byte {
+	if tier == nil || len(body) == 0 {
+		return body
+	}
+	if raw, ok := ctx.Value(schemas.BifrostContextKeyUseRawRequestBody).(bool); !ok || !raw {
+		return body
+	}
+	out := body
+	if providerUtils.JSONFieldExists(out, "serviceTier") {
+		if updated, err := providerUtils.DeleteJSONField(out, "serviceTier"); err == nil {
+			out = updated
+		}
+	}
+	want := mapBifrostServiceTierToGemini(*tier)
+	if want != ServiceTierFlex && want != ServiceTierPriority {
+		if providerUtils.JSONFieldExists(out, "service_tier") {
+			if updated, err := providerUtils.DeleteJSONField(out, "service_tier"); err == nil {
+				out = updated
+			}
+		}
+		return out
+	}
+	if providerUtils.GetJSONField(out, "service_tier").String() == string(want) {
+		return out
+	}
+	if updated, err := providerUtils.SetJSONField(out, "service_tier", string(want)); err == nil {
+		out = updated
+	}
+	return out
 }
 
 // NormalizeRawGenerateContentRequestForCompatibility applies the same
@@ -1108,6 +1131,28 @@ func ConvertGeminiFinishReasonToBifrost(providerReason FinishReason) string {
 	return string(providerReason)
 }
 
+// MalformedOutputError returns a retryable error when the first candidate ended with
+// MALFORMED_FUNCTION_CALL or MALFORMED_RESPONSE, and nil otherwise. Gemini uses these
+// when the model produced output it could not encode, typically a broken tool call,
+// so the candidate carries nothing usable. The finish reason map above renders them
+// as "stop", which a caller sees as a successful, empty turn: an agent client then
+// ends its turn mid-task. Failing with a 502 instead lets the retry loop and any
+// configured fallbacks treat it like the transient upstream failure it is.
+func (response *GenerateContentResponse) MalformedOutputError() *schemas.BifrostError {
+	if response == nil || len(response.Candidates) == 0 || response.Candidates[0] == nil {
+		return nil
+	}
+	reason := response.Candidates[0].FinishReason
+	if reason != FinishReasonMalformedFunctionCall && reason != FinishReasonMalformedResponse {
+		return nil
+	}
+	message := "gemini returned " + string(reason) + " with no usable output"
+	if finishMessage := response.Candidates[0].FinishMessage; finishMessage != "" {
+		message += ": " + finishMessage
+	}
+	return providerUtils.NewProviderAPIError(message, nil, fasthttp.StatusBadGateway, schemas.Ptr(strings.ToLower(string(reason))), nil)
+}
+
 // geminiResponsesStatus derives the Responses status and incomplete_details from a
 // stop reason already converted by ConvertGeminiFinishReasonToBifrost. Error finish
 // reasons are handled by the callers (status "failed") before this is consulted.
@@ -1726,8 +1771,40 @@ func mapBifrostServiceTierToGemini(tier schemas.BifrostServiceTier) ServiceTier 
 	}
 }
 
-// convertBifrostToolsToGemini converts Bifrost tools to Gemini format
-func convertBifrostToolsToGemini(bifrostTools []schemas.ChatTool) ([]Tool, error) {
+// marshalGeminiToolParameters marshals tool parameters, bounding recursive maps that
+// Gemini and Vertex both reject.
+func marshalGeminiToolParameters(params *schemas.ToolFunctionParameters, flattenRoot, bound bool) (json.RawMessage, error) {
+	raw, err := providerUtils.MarshalSorted(schemas.FlattenRootCompositionIf(params, flattenRoot && params.Properties.Len() == 0))
+	if err != nil || !bound {
+		return raw, err
+	}
+	return schemas.BoundRecursiveToolSchemaMaps(raw), nil
+}
+
+// boundGeminiInteractionsParameters bounds recursive maps in parameters that carry definitions.
+func boundGeminiInteractionsParameters(params *schemas.ToolFunctionParameters) (*schemas.ToolFunctionParameters, error) {
+	if params == nil || (params.Defs.Len() == 0 && params.Definitions.Len() == 0) {
+		return params, nil
+	}
+	raw, err := providerUtils.MarshalSorted(params)
+	if err != nil {
+		return nil, err
+	}
+	out := schemas.BoundRecursiveToolSchemaMaps(raw)
+	if bytes.Equal(out, raw) {
+		return params, nil
+	}
+	var bounded schemas.ToolFunctionParameters
+	if err := schemas.Unmarshal(out, &bounded); err != nil {
+		return nil, err
+	}
+	return &bounded, nil
+}
+
+// convertBifrostToolsToGemini converts Bifrost tools to Gemini format. flattenRoot merges a
+// root oneOf/anyOf/allOf that carries every parameter for models that cannot read one in
+// every function-calling mode; a schema with root properties is sent as declared.
+func convertBifrostToolsToGemini(bifrostTools []schemas.ChatTool, flattenRoot, bound bool) ([]Tool, error) {
 	geminiTool := Tool{}
 
 	for _, tool := range bifrostTools {
@@ -1739,11 +1816,11 @@ func convertBifrostToolsToGemini(bifrostTools []schemas.ChatTool) ([]Tool, error
 				Name: tool.Function.Name,
 			}
 			if tool.Function.Parameters != nil {
-				raw, err := providerUtils.MarshalSorted(tool.Function.Parameters)
+				raw, err := marshalGeminiToolParameters(tool.Function.Parameters, flattenRoot, bound)
 				if err != nil {
 					return nil, fmt.Errorf("marshal tool %q parameters: %w", tool.Function.Name, err)
 				}
-				fd.ParametersJSONSchema = json.RawMessage(raw)
+				fd.ParametersJSONSchema = raw
 			}
 			if tool.Function.Description != nil {
 				fd.Description = *tool.Function.Description
@@ -3362,16 +3439,17 @@ func geminiFunctionOutputValue(output string) any {
 }
 
 // extractFunctionResponseOutput extracts the output text from a FunctionResponse.
-// It first tries to extract the "output" field if present, otherwise marshals the entire response.
-// Returns an empty string if the response is nil or extraction fails.
+// It unwraps only the documented {"output": X} envelope, where "output" is the sole key.
+// Any sibling field (stderr, ok, error, ...) means the whole object is the tool result,
+// so the raw response is returned intact rather than dropping the siblings.
+// Returns an empty string if the response is nil.
 func extractFunctionResponseOutput(funcResp *FunctionResponse) string {
 	if funcResp == nil || funcResp.Response == nil {
 		return ""
 	}
 
-	// Try to extract "output" field first
 	var respMap map[string]json.RawMessage
-	if err := sonic.Unmarshal(funcResp.Response, &respMap); err == nil {
+	if err := sonic.Unmarshal(funcResp.Response, &respMap); err == nil && len(respMap) == 1 {
 		if outputVal, ok := respMap["output"]; ok {
 			var outputStr string
 			if err := sonic.Unmarshal(outputVal, &outputStr); err == nil {
@@ -3381,7 +3459,7 @@ func extractFunctionResponseOutput(funcResp *FunctionResponse) string {
 		}
 	}
 
-	// If no "output" key or unmarshal failed, return raw JSON
+	// No sole "output" key, or not a JSON object: return the raw JSON
 	return string(funcResp.Response)
 }
 

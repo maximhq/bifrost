@@ -1,7 +1,6 @@
-- feat: relay calls are checked against the virtual key's relay grants and charged to its virtual key, team and customer budgets
-- feat: SageMaker passthrough requests are governed
-- feat: MCP prompt and resource reads are governed like tool calls
-- fix: models named in server tools (such as the Anthropic advisor tool's model) are checked against the virtual key's model restrictions
-- fix: virtual keys sent in the Ocp-Apim-Subscription-Key header by Azure AI Speech clients are resolved
-- fix: Databricks key aliases stay unprefixed when a virtual key load balances them
-- chore: upgraded core to v1.14.0 and framework to v1.11.0
+- feat: the Codex passthrough model list is filtered to the caller's allowed models
+- feat: virtual keys are read from the `xi-api-key` header for ElevenLabs clients
+- fix: updating the budget of a config.json virtual key no longer fails with `invalid reset duration format` (thanks [@High-PO](https://github.com/High-PO)!)
+- fix: a team's cached virtual keys follow its new customer
+- fix: calendar-aligned rate limits stay enforced on the last day of the period [@pratyagarwal](https://github.com/pratyagarwal)
+- chore: upgraded Go to 1.27.4, core to v1.16.0 and framework to v1.13.0

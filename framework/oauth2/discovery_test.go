@@ -557,11 +557,53 @@ func TestRegisterDynamicClient_SendsApplicationType(t *testing.T) {
 		"http://[::1]:8080/api/oauth/callback":           "native",
 	} {
 		t.Run(redirectURI, func(t *testing.T) {
-			_, _, err := registerDynamicClient(context.Background(), as.URL+"/register", redirectURI, nil)
+			_, _, err := registerDynamicClient(context.Background(), as.URL+"/register", redirectURI, nil, ClientIdentity{})
 			require.NoError(t, err)
 			assert.Equal(t, want, got.Load())
 		})
 	}
+}
+
+// DCR sends the configured client identity, and the default name with no client_uri or logo_uri otherwise.
+func TestRegisterDynamicClient_SendsClientIdentity(t *testing.T) {
+	provider, _ := newDCRProvider(t)
+	var got atomic.Value
+	mux := http.NewServeMux()
+	mux.HandleFunc("/register", func(w http.ResponseWriter, r *http.Request) {
+		var req map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		got.Store(req)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(map[string]any{"client_id": "registered"})
+	})
+	as := httptest.NewServer(mux)
+	t.Cleanup(as.Close)
+	register := func() map[string]any {
+		t.Helper()
+		_, _, err := registerDynamicClient(context.Background(), as.URL+"/register", "https://bifrost.example.com/api/oauth/callback", nil, provider.ClientIdentity())
+		require.NoError(t, err)
+		return got.Load().(map[string]any)
+	}
+
+	req := register()
+	assert.Equal(t, ClientName, req["client_name"])
+	assert.NotContains(t, req, "client_uri")
+	assert.NotContains(t, req, "logo_uri")
+
+	provider.SetClientIdentity(func() ClientIdentity {
+		return ClientIdentity{Name: "Acme AI Gateway", URI: "https://acme.example.com", LogoURI: "https://acme.example.com/logo.png"}
+	})
+	req = register()
+	assert.Equal(t, "Acme AI Gateway", req["client_name"])
+	assert.Equal(t, "https://acme.example.com", req["client_uri"])
+	assert.Equal(t, "https://acme.example.com/logo.png", req["logo_uri"])
+
+	provider.SetClientIdentity(func() ClientIdentity { return ClientIdentity{LogoURI: "https://acme.example.com/logo.png"} })
+	assert.Equal(t, ClientName, provider.ClientIdentity().Name, "an unset name falls back to the default")
+	provider.SetClientIdentity(nil)
+	assert.Equal(t, ClientIdentity{Name: ClientName}, provider.ClientIdentity())
+	assert.Equal(t, ClientIdentity{Name: ClientName}, (*OAuth2Provider)(nil).ClientIdentity())
 }
 
 // Client ID Metadata Document URLs: https, a non-root path without dot segments, no credentials or fragment.
@@ -698,4 +740,50 @@ func TestCheckAuthorizationResponseIssuer(t *testing.T) {
 			}
 		})
 	}
+}
+
+// callerValueKey stands in for a request-scoped value on the caller's context,
+// such as a *fasthttp.RequestCtx user value.
+type callerValueKey struct{}
+
+// TestOAuthRequestsNeverReadCallerValuesWhileDialing pins that an outbound OAuth
+// request hands net/http a context without the caller's values. net/http dials
+// on a goroutine that can outlive the request and reads values from its context
+// as it dials; a handler passes its *fasthttp.RequestCtx, whose user values are
+// not safe for concurrent use, and keeps writing them once the call returns, so
+// a dial that could still read them raced the handler (go test -race).
+// Cancellation must still reach the request.
+func TestOAuthRequestsNeverReadCallerValuesWhileDialing(t *testing.T) {
+	if logger == nil {
+		logger = bifrost.NewNoOpLogger()
+		t.Cleanup(func() { logger = nil })
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer server.Close()
+
+	var dialed atomic.Int32
+	var leaked atomic.Value
+	prev := testDialContextOverride
+	testDialContextOverride = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		dialed.Add(1)
+		if v := ctx.Value(callerValueKey{}); v != nil {
+			leaked.Store(v)
+		}
+		return (&net.Dialer{}).DialContext(ctx, network, addr)
+	}
+	t.Cleanup(func() { testDialContextOverride = prev })
+
+	ctx := context.WithValue(withRequirePublicTarget(context.Background(), false), callerValueKey{}, "request-scoped")
+	_, _ = DiscoverOAuthMetadata(ctx, server.URL)
+	require.Positive(t, dialed.Load(), "the request must have dialed")
+	assert.Nil(t, leaked.Load(), "the dial must not read the caller's values")
+
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	before := dialed.Load()
+	_, err := DiscoverOAuthMetadata(cancelled, server.URL)
+	require.Error(t, err, "a cancelled caller must still stop the request")
+	assert.Equal(t, before, dialed.Load(), "a cancelled request must not dial")
 }

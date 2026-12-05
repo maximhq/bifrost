@@ -4,9 +4,69 @@
 
 Official Helm charts for deploying [Bifrost](https://github.com/maximhq/bifrost) - a high-performance AI gateway with unified interface for multiple providers.
 
-**Latest Version:** 2.1.46
+**Latest Version:** 2.1.52
 
 ## Changelog
+
+### 2.1.52
+
+- Added `bifrost.scim.config.minSessionDuration` (default `30m`, every SSO provider), which renders into `scim_config.config.minSessionDuration`. It is the shortest time a sign-in stays trusted before Bifrost re-checks it with the IdP: whole days or h/m/s pairs (`30m`, `8h`, `1d`), between 5m and 7d. It applies with SCIM on or off.
+
+### 2.1.51
+
+- Added `vectorStore.type: pgvector` with `vectorStore.pgvector` (`external` connection, `existingSecret`/`passwordCommand`, pool settings), rendered into `vector_store.config` as a Postgres connection. With `external.enabled: false` it connects to the chart's PostgreSQL; the chart refuses it when there is neither.
+- The bundled PostgreSQL image stays `postgres:16-alpine`, which has no pgvector. To use pgvector with it, set `postgresql.image.repository: pgvector/pgvector` and `postgresql.image.tag: "0.8.0-pg16"`. Switching an existing install needs a reindex first; follow the [pgvector migration steps](#migration-guide-for-existing-bundled-postgresql).
+- Added `bifrost.mcp.clientConfigs[].clientCredentials.audience` (`client_credentials.audience`): the `audience` sent on the token request, for authorization servers such as Auth0 that pick the API from it (the API Identifier). Empty sends none.
+- `bifrost.relays[].body_overrides` and `bifrost.relays[].routes[].body_overrides` no longer cap each dotted path segment at 128 characters, matching the gateway.
+
+### 2.1.50
+
+- Added `bifrost.relays[].body_overrides` and `bifrost.relays[].routes[].body_overrides` (`relays[].body_overrides`, `relays[].routes[].body_overrides`): JSON fields forced into every request body, whatever the caller sent. A route's value replaces the relay's for the same path.
+- Added `bifrost.relays[].routes[].inherit_body_overrides` (`relays[].routes[].inherit_body_overrides`): `false` leaves the relay's `body_overrides` out of that route.
+- Added `bifrost.relays[].routes[].job` (`relays[].routes[].job`): the route starts an upstream async job, such as AWS Textract's StartDocumentAnalysis, which Bifrost polls and charges once when it finishes instead of on every status check.
+- Added `client_credentials` to `bifrost.mcp.clientConfigs[].authType`, with a `clientCredentials` block that renders into `client_credentials`: Bifrost requests one token with credentials registered at the server's authorization server.
+- Added `aws_sigv4` to `bifrost.mcp.clientConfigs[].authType`, with an `awsSigV4` block (`region`, `service`, `roleArn`, `externalId`, `sessionName`) that renders into `aws_sigv4`: Bifrost signs requests with its own AWS identity, for Amazon Bedrock AgentCore Gateway and other IAM-protected servers.
+- `aws_sigv4` is accepted for `http`, `sse` and `openapi` clients, and `client_credentials` for `http` and `sse`. The chart refuses both on `stdio`.
+
+### 2.1.49
+
+- Added `serviceMonitor` to create a Prometheus Operator ServiceMonitor that scrapes Bifrost's `/metrics`. Off by default.
+- Added `serviceMonitor.basicAuth` and `serviceMonitor.authorization` for scraping when auth is enabled. `basicAuth` reuses your existing auth Secret.
+- The chart now refuses `serviceMonitor.enabled: true` when telemetry metrics are turned off.
+- The main Service now carries the `app.kubernetes.io/component: server` label, so the ServiceMonitor scrapes only that Service.
+- Added `bifrost.mcp.clientConfigs[].serverTypeOnSlug` to turn code mode on or off for a client on its own `/mcp/<slug>` endpoint.
+- Added `bifrost.client.mcpClientMetadataUrl` to host Bifrost's MCP Client ID Metadata Document elsewhere, for MCP servers that cannot reach Bifrost.
+- Added `bifrost.modelRouters` to configure model routers, which classify requests as simple, medium or complex and send each tier to a chosen model. They run after routing rules. With config.json as the source of truth, `[]` removes stored routers.
+- `bifrost.governance.complexityAnalyzerConfig.classifier` now accepts `llm`, which requires the `llm` block.
+- Added Prometheus metrics for the embedded Redis: `vectorStore.redis.metrics.enabled` runs a `redis_exporter` sidecar on port 9121.
+- Added `vectorStore.redis.metrics.serviceMonitor` to create a Prometheus Operator ServiceMonitor for the Redis exporter, with optional basic auth.
+- Added `vectorStore.redis.master.extraEnv` and `envFrom` to pass environment variables such as `REDIS_ARGS` to the embedded Redis. They work with Redis auth enabled.
+- Fixed the embedded Redis not saving its data to the persistent volume when Redis auth is enabled, which lost data whenever the pod was replaced. **Behavior change:** the Redis pod restarts once on upgrade.
+- Added `bifrost.client.usageEstimationTokenizers` to choose the tokenizers that estimate usage for cancelled or timed-out streams.
+- Added `bifrost.datasheetOverrides` for pricing and model-parameter overrides that survive datasheet syncs. With config.json as the source of truth, `[]` removes stored overrides.
+- Baseten keys now accept a per-alias `deployment_url`.
+- The semantic cache now accepts `byteplus` and `baseten` as providers.
+- Added `bifrost.client.mcpOpenapiMaxSpecMb` (`client.mcp_openapi_max_spec_mb`) to raise or lower the size limit on an openapi MCP client's spec. 0 keeps the 32 MiB default.
+- Added `bifrost.client.bifrostUrl` (`client.bifrost_url`), the gateway's public base URL including `server.basePath`. `/v1/mcp` needs it; it accepts env and vault references.
+- Added `bifrost.client.bifrostMcpAllowWrites` (`client.bifrost_mcp_allow_writes`) to stop `/v1/mcp` serving configuration changes as tools. On by default.
+- Added `bifrost.framework.pricing.openapiUrl` (`framework.pricing.openapi_url`) to point `/v1/mcp` at a local OpenAPI spec on air-gapped installs.
+
+### 2.1.48
+
+- Added `bifrost.mcp.clientConfigs[].oauthConfig.useClientMetadataDocument` (`use_client_metadata_document`): register with Bifrost's Client ID Metadata Document even when the authorization server does not advertise it.
+- Added `bifrost.mcp.clientConfigs[].oauthConfig.resource` (`resource`): the OAuth resource indicator, discovered when omitted.
+- Added `workloadIdentity.additionalTrustedIssuers` to every `bifrost.scim.config` provider (enterprise): issuers whose workload tokens can be mapped to service accounts.
+- Added `storage.logsStore.captureClientIp` (`logs_store.capture_client_ip`): record the caller's IP on logs. Off by default.
+- Added `bifrost.mcp.clientConfigs[].perUserDiscovery` (`per_user_discovery`): discover each caller's tools with their own credential. Needs a per-user `authType`.
+- `sse`, `stdio` and `websocket` MCP clients now refuse per-user auth types at render time.
+- `bifrost.governance.routingRules[].id` (`governance.routing_rules[].id`) is now optional: a rule without one is matched by `name`, `scope` and `scope_id`.
+
+### 2.1.47
+
+- Added `bifrost.server.basePath` (`server.base_path`) to serve Bifrost under a URL path prefix behind an ingress (e.g. `https://abc.com/bifrost`). The UI, redirects and OAuth callback URLs use the prefix. Requests are accepted with or without it, so the ingress can forward or strip it and probes stay on `/health`.
+- Added `socks5` as a `bifrost.proxyConfig.type` (`proxy_config.type`): `url` is then a `socks5://` or `socks5h://` proxy URL; a bare `host:port` takes its scheme from the type. The values schema previously rejected it, so a SOCKS5 global proxy could only be set from the dashboard.
+- `bifrost.client.oauth2ServerConfig.issuerUrl` (`client.oauth2_server_config.issuer_url`): a trailing slash is now ignored.
+- Bumped `appVersion` from `2.3.1` to `2.4.0`.
 
 ### 2.1.46
 
@@ -999,7 +1059,7 @@ Bifrost supports multiple vector stores for semantic caching:
 | Parameter             | Description                                              | Default |
 | --------------------- | -------------------------------------------------------- | ------- |
 | `vectorStore.enabled` | Enable vector store                                      | `false` |
-| `vectorStore.type`    | Vector store type: `none`, `weaviate`, `redis`, `qdrant`, `pinecone`, or `chromem` | `none`  |
+| `vectorStore.type`    | Vector store type: `none`, `weaviate`, `redis`, `qdrant`, `pinecone`, `chromem`, or `pgvector` | `none`  |
 
 #### Weaviate
 
@@ -1027,6 +1087,13 @@ vectorStore:
     # external:
     #   enabled: true
     #   host: "redis.example.com"
+    # master:
+    #   extraEnv: [] # Extra EnvVar entries for the Redis container, e.g. REDIS_ARGS
+    #   envFrom: [] # secretRef / configMapRef sources for the Redis container
+    metrics:
+      enabled: false # redis_exporter sidecar + `metrics` Service port (9121) + prometheus.io annotations
+      # serviceMonitor:
+      #   enabled: false # Prometheus Operator ServiceMonitor
 ```
 
 #### Qdrant
@@ -1042,6 +1109,92 @@ vectorStore:
     #   enabled: true
     #   host: "qdrant.example.com"
 ```
+
+#### pgvector
+
+pgvector keeps vectors in a PostgreSQL database, so a deployment that already runs Postgres needs no other service. It opens a connection pool of its own, which adds `vectorStore.pgvector.maxOpenConns` (default 50) to each pod's connections. The database needs the [pgvector](https://github.com/pgvector/pgvector) extension, version 0.8.0 or later. Bifrost runs `CREATE EXTENSION vector` at startup when its database user is allowed to. Otherwise it refuses to start and prints the command an administrator has to run.
+
+By default pgvector connects to the chart's PostgreSQL, the database the config store uses: `postgresql.external` when it is enabled, otherwise the bundled one when `storage.mode` is `postgres` and `postgresql.enabled` is true. The chart refuses to render pgvector with neither. On a fresh install with the bundled database, switch it to the pgvector image as well (see **Bundled PostgreSQL** below):
+
+```yaml
+storage:
+  mode: postgres
+postgresql:
+  enabled: true
+  image:
+    repository: pgvector/pgvector
+    tag: "0.8.0-pg16"
+vectorStore:
+  enabled: true
+  type: pgvector
+```
+
+With your own PostgreSQL, set `postgresql.external` (`enabled: true`, `host`, `database`, `user` and a password) in place of the `postgresql` block above; the database needs the extension, as described under **External PostgreSQL** below.
+
+To keep vectors in a separate database, enable `vectorStore.pgvector.external`. The password can come from `password`, `existingSecret` (with `passwordKey`), or `passwordCommand`:
+
+```yaml
+vectorStore:
+  enabled: true
+  type: pgvector
+  pgvector:
+    external:
+      enabled: true
+      host: "vectors.example.com"
+      port: 5432
+      user: "bifrost"
+      database: "vectors"
+      sslMode: require
+      existingSecret: "bifrost-pgvector"
+    maxOpenConns: 20
+```
+
+**External PostgreSQL** (RDS, Cloud SQL, Azure Database for PostgreSQL, Supabase, and others): these make the extension available, but it still has to be created in the database, and older engine minor versions only offer 0.7. Before enabling pgvector, check the version on offer:
+
+```sql
+SELECT default_version, installed_version FROM pg_available_extensions WHERE name = 'vector';
+```
+
+`default_version` must be 0.8.0 or later; if it is not, upgrade the engine's minor version. Then:
+
+- If `installed_version` is empty and Bifrost's database user may not create extensions, have an administrator run `CREATE EXTENSION vector;` in that database before Bifrost starts.
+- If `installed_version` is set but below 0.8.0, Bifrost does not upgrade it and refuses to start. Have an administrator run `ALTER EXTENSION vector UPDATE;` in that database once `default_version` is 0.8.0 or later.
+
+**Bundled PostgreSQL** (`postgresql.enabled: true`): the default `postgres:16-alpine` image does **not** include pgvector, and the chart keeps it as the default so existing installs are untouched. On a **new** install, opt in by switching the image:
+
+```yaml
+postgresql:
+  enabled: true
+  image:
+    repository: pgvector/pgvector
+    tag: "0.8.0-pg16"
+```
+
+> **Warning: switching an existing bundled install.** `pgvector/pgvector` is Debian-based (glibc). `postgres:16-alpine` uses musl, and the two sort text differently. Indexes built under one can return wrong results or let duplicates past unique constraints under the other, often without any error, so every index has to be rebuilt before Bifrost uses the database again. If you would rather not do this by hand, leave the bundled database alone and use an external PostgreSQL that has pgvector.
+
+#### Migration Guide for Existing Bundled PostgreSQL
+
+Switch the image with `kubectl`, not `helm upgrade`: an upgrade restores `replicaCount` and would start Bifrost again before the reindex. Keep the same major version (`pg16`). If any step fails, stop there and leave Bifrost stopped until it is fixed.
+
+1. If a GitOps controller (Argo CD, Flux) manages the release, suspend its sync until step 6 is done and its source values carry the new image.
+2. Stop Bifrost, and any other client of the database, and wait until no Bifrost pod is left. Find the deployment names with `kubectl get deploy -n <namespace> -l app.kubernetes.io/instance=<release>`; the PostgreSQL one ends in `-postgresql`.
+   - `kubectl scale deployment <bifrost-deployment> -n <namespace> --replicas=0`
+   - `kubectl get pods -n <namespace> -l app.kubernetes.io/instance=<release>,app.kubernetes.io/component=server` (repeat until it lists no pods; an error is not an empty list)
+3. Back up the database. Go on only if the file ends with `-- PostgreSQL database dump complete`:
+   - `kubectl exec -n <namespace> deploy/<postgresql-deployment> -- pg_dump -U <username> -d <database> > bifrost-backup.sql`
+4. Switch the image and wait for the rollout:
+   - `kubectl set image deployment/<postgresql-deployment> -n <namespace> postgresql=pgvector/pgvector:0.8.0-pg16`
+   - `kubectl rollout status deployment/<postgresql-deployment> -n <namespace>`
+5. Rebuild every index. Without a name, `REINDEX DATABASE` (PostgreSQL 16+) rebuilds the database `-d` connects to. Go on only if it prints `REINDEX`:
+   - `kubectl exec -n <namespace> deploy/<postgresql-deployment> -- psql -U <username> -d <database> -v ON_ERROR_STOP=1 -c 'REINDEX DATABASE;'`
+6. Record the image in the release, pinned to the chart version it already runs (`<chart-version>` is the part after `bifrost-` in the `CHART` column of `helm list -n <namespace>`), so the upgrade changes nothing else. Check that `postgresql.image` in the release now shows `pgvector/pgvector` and `0.8.0-pg16`, then start Bifrost again:
+   - `helm upgrade <release> bifrost/bifrost -n <namespace> --version <chart-version> --reuse-values --set postgresql.image.repository=pgvector/pgvector --set postgresql.image.tag=0.8.0-pg16`
+   - `helm get values <release> -n <namespace> --all -o json | jq '.postgresql.image'`
+   - `kubectl scale deployment <bifrost-deployment> -n <namespace> --replicas=<replicas>` (`replicaCount`, or `autoscaling.minReplicas` when autoscaling is on; an HPA does not scale up from zero)
+
+`<username>` and `<database>` are `postgresql.auth.username` and `postgresql.auth.database` (both `bifrost` by default).
+
+**Note:** The two images run PostgreSQL under different user IDs (70 on alpine, 999 on Debian). The image entrypoint takes ownership of the data directory when it starts as root, which is the chart default. If you set `postgresql.primary.containerSecurityContext.runAsUser`, fix ownership of the volume before switching.
 
 ### Bifrost Application Configuration
 
@@ -1365,6 +1518,67 @@ Bifrost exposes Prometheus metrics at `/metrics`:
 # Get metrics
 curl http://localhost:8080/metrics
 ```
+
+### Prometheus Operator (ServiceMonitor)
+
+If you run the Prometheus Operator (e.g. via [kube-prometheus-stack](https://github.com/prometheus-community/helm-charts/tree/main/charts/kube-prometheus-stack)), enable the bundled `ServiceMonitor` so Prometheus scrapes the `/metrics` endpoint automatically:
+
+```yaml
+serviceMonitor:
+  enabled: true
+  # Must match your Prometheus instance's serviceMonitorSelector.
+  additionalLabels:
+    release: kube-prometheus-stack
+  interval: 30s
+  scrapeTimeout: 10s
+  path: /metrics
+  # Optionally drop high-cardinality series:
+  # metricRelabelings:
+  #   - sourceLabels: [__name__]
+  #     regex: "go_gc_.*"
+  #     action: drop
+```
+
+The `ServiceMonitor` targets the service's `http` port. The `monitoring.coreos.com/v1` CRDs must be installed in the cluster for the rendered manifest to apply — rendering does not require them, so `helm template` and offline GitOps tooling (Argo CD, Flux) work without cluster access. Leave `serviceMonitor.enabled: false` (the default) if you use OpenTelemetry push-based metrics or a Prometheus scrape-annotation setup instead.
+
+#### Scraping with authentication enabled
+
+Bifrost's auth middleware is global. When auth is on (`bifrost.authConfig.isEnabled` or `bifrost.governance.authConfig.isEnabled`), `/metrics` requires credentials too, as it is not one of the routes that stay open without auth (such as `/health`). **An unauthenticated scrape gets a `401` and the target silently sits at `up=0`**: the Prometheus UI shows a target, no error is logged by the chart, and no Bifrost metrics are ever stored.
+
+Enable `serviceMonitor.basicAuth` so the scrape authenticates with the admin credentials:
+
+```yaml
+bifrost:
+  authConfig:
+    isEnabled: true
+    # Prometheus reads scrape credentials from a Secret, so the admin credentials
+    # must live in one — inline adminUsername/adminPassword cannot be used for scraping.
+    existingSecret: bifrost-secrets
+    usernameKey: admin-username
+    passwordKey: admin-password
+
+serviceMonitor:
+  enabled: true
+  basicAuth:
+    enabled: true
+    # In the release namespace these fields default to the active authConfig above,
+    # so rotating the admin password rotates the scrape credentials with it.
+```
+
+The Secret must exist in the `ServiceMonitor`'s namespace. Auth-config Secret inheritance is available only when the `ServiceMonitor` uses the Helm release namespace; if you set `serviceMonitor.namespace` to another namespace, set `serviceMonitor.basicAuth.existingSecret` explicitly to a Secret there. If `basicAuth.enabled` is true and no Secret can be resolved, the render fails rather than producing a `ServiceMonitor` that would quietly scrape 401s.
+
+Prometheus picks up a changed Secret on its next scrape, but Bifrost reads the admin credentials as environment variables when the pod starts. After rotating the Secret, restart the pods (`kubectl rollout restart`); until they restart, scrapes send the new password and get `401`.
+
+The render also fails if `bifrost.plugins.telemetry.config.metrics_enabled` is `false`: `/metrics` then returns `404`, so the target would sit at `up=0` all the same.
+
+To authenticate with a bearer token instead, use `serviceMonitor.authorization` (mutually exclusive with `basicAuth`), with `credentials` pointing at the Secret that holds the token; the render fails without them. Bifrost accepts a session token or a base64-encoded `username:password` as the bearer token. Session tokens expire, so a static Secret holding one needs rotating, or scrapes start returning `401`; `basicAuth` has no such expiry.
+
+**What the scrape credentials can do.** Bifrost has no metrics-only credential: the basic-auth admin credentials, a base64 `username:password` bearer token and a session token all pass the same auth check as the dashboard and the management API. Whoever holds the scrape credentials therefore has admin access to Bifrost, not just to `/metrics`. Treat them that way:
+
+- The Prometheus Operator copies the referenced credentials into the configuration it generates for Prometheus, so they also live in the Prometheus namespace. Restrict who can read Secrets there and in the `ServiceMonitor`'s namespace.
+- With the default `http` scheme the credentials cross the pod network in plain text on every scrape. Use `scheme: https` with `tlsConfig` when Bifrost serves TLS, or a service mesh that encrypts pod-to-pod traffic.
+
+**Leaving `/metrics` unauthenticated instead.** Adding `/metrics` to `bifrost.client.whitelistedRoutes` skips scrape auth, but it opens the endpoint to every client that can reach Bifrost, not only Prometheus. The chart's default ingress routes every path (`path: /`, `pathType: Prefix`), so `/metrics` (and `/<prefix>/metrics` with `bifrost.server.basePath`) becomes reachable from outside the cluster. The metrics carry customer, team, user and virtual key names and IDs as labels, so this discloses tenant and key information. Only whitelist `/metrics` if the ingress does not expose it (a path rule or controller deny for `/metrics`) and a NetworkPolicy limits in-cluster access to Prometheus.
 
 For OpenTelemetry integration:
 

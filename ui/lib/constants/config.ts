@@ -1,4 +1,4 @@
-import { BaseProvider, ConcurrencyAndBufferSize, NetworkConfig } from "@/lib/types/config";
+import { BaseProvider, ConcurrencyAndBufferSize, KnownProvider, NetworkConfig, ServiceTier } from "@/lib/types/config";
 import { ProviderName } from "./logs";
 
 /**
@@ -65,14 +65,18 @@ export const ModelPlaceholders = {
 	runway: "e.g. gen4_turbo_image_to_video, gen3a_turbo_image_to_video",
 	runware: "e.g. runware:100@1, runware:101@1",
 	fireworks: "e.g. accounts/fireworks/models/deepseek-v3p2",
-	sarvam: "e.g. sarvam-30b, sarvam-105b",
+	sarvam: "e.g. sarvam-105b, glm5.3-flash, gemma4",
 	wafer: "e.g. glm-5.2, kimi-k2.6",
 	minimax: "e.g. MiniMax-M3, image-01, MiniMax-H3",
 	byteplus: "e.g. deepseek-v4-flash-260425, dola-seedream-5-0-pro-260628, dreamina-seedance-2-5-260628",
+	machgen: "e.g. MiniMax-H3, Kling-v3, FLUX.2-dev",
+	baseten: "e.g. zai-org/GLM-5.3, openai/gpt-oss-120b",
+	kimchi: "e.g. deepseek-v4.1-flash, glm-5.3-flash, minimax-m3",
 	databricks: "e.g. databricks-claude-sonnet-4-5, system.ai.claude-sonnet-4-5",
 	cloudflare: "e.g. @cf/meta/llama-4-scout-17b-16e-instruct, @cf/baai/bge-large-en-v1.5",
 	"github-copilot": "e.g. gpt-5.5, claude-sonnet-4-6",
 	typesafe: "e.g. jev-1.13.0, jev-latest, jev-preview",
+	soniox: "e.g. stt-async-v6, stt-rt-v6, tts-rt-v2",
 };
 
 export const isKeyRequiredByProvider: Record<ProviderName, boolean> = {
@@ -109,10 +113,14 @@ export const isKeyRequiredByProvider: Record<ProviderName, boolean> = {
 	wafer: true,
 	minimax: true,
 	byteplus: true,
+	machgen: true,
+	baseten: true,
+	kimchi: true,
 	databricks: false,
 	cloudflare: true,
 	"github-copilot": true,
 	typesafe: true,
+	soniox: true,
 };
 
 export const DefaultNetworkConfig = {
@@ -148,7 +156,8 @@ export const MCP_STATUS_COLORS: Record<string, string> = {
 	// pending_verification, deliberately distinct from needs_reauth's red
 	// ("action required").
 	unstable: "bg-yellow-100 text-yellow-800 border-yellow-200 dark:border-yellow-800/40 dark:bg-yellow-950/40 dark:text-yellow-300",
-	pending_verification: "bg-yellow-100 text-yellow-800 border-yellow-200 dark:border-yellow-800/40 dark:bg-yellow-950/40 dark:text-yellow-300",
+	pending_verification:
+		"bg-yellow-100 text-yellow-800 border-yellow-200 dark:border-yellow-800/40 dark:bg-yellow-950/40 dark:text-yellow-300",
 	disabled: "bg-orange-100 text-orange-800 border-orange-200 dark:border-orange-800/40 dark:bg-orange-950/40 dark:text-orange-300",
 	// Same red as `error`: the client's credential has died and it can't be
 	// used until a human reauthorizes it, mirroring the "destructive" treatment
@@ -177,6 +186,16 @@ export const MCP_CREDENTIAL_STATUS_COLORS: Record<string, string> = {
 	// Fallback for a status value this build does not know. Neutral on
 	// purpose: an unrecognized status must not read as usable.
 	unknown: "bg-gray-100 text-gray-800 border-gray-200 dark:border-border dark:bg-muted dark:text-muted-foreground",
+};
+
+// Service tiers a key or alias may set, by base provider; mirrors keyServiceTiers in core/schemas/account.go.
+// A provider not listed takes no key tier, so the setting is hidden for it.
+export const PROVIDER_SERVICE_TIERS: Partial<Record<KnownProvider, ServiceTier[]>> = {
+	openai: ["auto", "default", "flex", "priority", "fast", "ultrafast"],
+	azure: ["auto", "default", "flex", "priority"],
+	anthropic: ["auto", "default"],
+	vertex: ["default", "flex", "priority"],
+	gemini: ["default", "flex", "priority"],
 };
 
 // Mapping of what IS supported by each base provider

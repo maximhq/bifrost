@@ -31,14 +31,17 @@ type WSLiveHandler struct {
 	sessions *bfws.SessionManager
 }
 
-// NewWSLiveHandler creates a new GPT Live WebSocket handler.
-func NewWSLiveHandler(client *bifrost.Bifrost, config *lib.Config, pool *bfws.Pool) *WSLiveHandler {
+// NewWSLiveHandler creates a new GPT Live WebSocket handler. client, config and pool are required.
+func NewWSLiveHandler(client *bifrost.Bifrost, config *lib.Config, pool *bfws.Pool) (*WSLiveHandler, error) {
+	if err := requireWSDependencies("ws live", client, config, pool); err != nil {
+		return nil, err
+	}
 	return &WSLiveHandler{
 		gateway:  &liveGateway{client: client, config: config, handlerStore: config},
 		config:   config,
 		pool:     pool,
 		sessions: bfws.NewSessionManager(config.WebSocketConfig.MaxConnections),
-	}
+	}, nil
 }
 
 // RegisterRoutes registers the GPT Live primary and sideband endpoints at the base path and the
@@ -94,7 +97,7 @@ func (h *WSLiveHandler) handleUpgrade(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	h.upgrade(ctx, up, func(clientConn *realtimeClientConn) {
-		h.serveSession(clientConn, up.preReqCtx, up.auth, up.path, up.middlewareValues)
+		h.serveSession(clientConn, up.preReqCtx, up.setupHeaders, up.path, up.middlewareValues)
 	})
 }
 
@@ -121,7 +124,7 @@ func (h *WSLiveHandler) handleAttach(ctx *fasthttp.RequestCtx) {
 
 // openSideband selects a key and dials the provider's attach endpoint on it.
 func (h *WSLiveHandler) openSideband(up *liveRequest) (*liveSidebandRelay, *schemas.BifrostError) {
-	ctx, cancel := h.gateway.sessionContext(up.auth, up.preReqCtx, up.middlewareValues, up.path)
+	ctx, cancel := h.gateway.sessionContext(up.setupHeaders, up.preReqCtx, up.middlewareValues, up.path)
 	startedAt := time.Now()
 	hooks, bifrostErr := h.gateway.admitSideband(ctx, up.providerKey, up.sessionID)
 	if bifrostErr != nil {
@@ -179,7 +182,7 @@ func (h *WSLiveHandler) serveSideband(relay *liveSidebandRelay, clientConn *real
 }
 
 // serveSession runs one live session: bootstrap, admission, dial, relay, close.
-func (h *WSLiveHandler) serveSession(clientConn *realtimeClientConn, preReqCtx *schemas.BifrostContext, auth *authHeaders, path string, middlewareValues map[any]any) {
+func (h *WSLiveHandler) serveSession(clientConn *realtimeClientConn, preReqCtx *schemas.BifrostContext, setupHeaders *sessionHeaders, path string, middlewareValues map[any]any) {
 	clientConn.startHeartbeat()
 	defer clientConn.stopHeartbeat()
 
@@ -203,7 +206,7 @@ func (h *WSLiveHandler) serveSession(clientConn *realtimeClientConn, preReqCtx *
 	}
 	defer h.sessions.Remove(clientConn.conn)
 
-	admission, bifrostErr := h.gateway.admit(auth, preReqCtx, middlewareValues, path, target, session.ID())
+	admission, bifrostErr := h.gateway.admit(setupHeaders, preReqCtx, middlewareValues, path, target, session.ID())
 	if bifrostErr != nil {
 		clientConn.writeRealtimeError(bifrostErr)
 		return
@@ -253,8 +256,8 @@ func (h *WSLiveHandler) dial(ctx *schemas.BifrostContext, provider schemas.LiveP
 		return nil, bifrostErr
 	}
 	var proxyConfig *schemas.ProxyConfig
-	if providerCfg, cfgErr := h.config.GetProviderConfigRaw(providerKey); cfgErr == nil && providerCfg != nil {
-		proxyConfig = providerCfg.ProxyConfig
+	if stored, ok := h.config.LiveStore.Collections.Providers.Get(string(providerKey)); ok {
+		proxyConfig = stored.Config.ProxyConfig
 	}
 	upstream, err := h.pool.Get(bfws.PoolKey{Provider: providerKey, KeyID: key.ID, Endpoint: wsURL}, mapToHTTPHeader(headers), proxyConfig)
 	if err != nil {

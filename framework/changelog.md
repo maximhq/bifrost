@@ -1,21 +1,25 @@
-- feat: relay config store, virtual key relay grants, relay logs (SQL and ClickHouse) and async job settlement
-- feat: Warp topics: clustering tables, topic assignment at index time, discovery, labelling, themes, windowed counts with trends, log filters by topic, pending vector deletes, pruning, config.json support and upkeep as a job
-- feat: added Azure Blob object storage for logs and skills with connection-string or default Azure identity authentication, JSON/gzip and Parquet support (thanks [@CallumWayve](https://github.com/CallumWayve)!)
-- feat: MCP config store persists max protocol versions, discovered resources, prompts and tool details, prompt and resource allow-lists, OAuth issuer bindings and CIMD client ids
-- feat: per-provider passthrough allowlist, SageMaker and Azure speech / Voice Live key columns, and Voice Live and per-token video pricing columns
-- feat: ClickHouse log store gets user agent mappings, and per-entity rollups read usage in one pass
-- feat: model catalog keeps each model's provider-reported creation time
-- feat: MiniMax and BytePlus video jobs are settled and priced by the video job sweeper, with Seedance priced by output tokens
-- fix: MCP OAuth discovery uses protected resource metadata only when its resource matches the MCP server URL (RFC 9728)
-- fix: logstore builds without cgo again (thanks [@jeremym-tanium](https://github.com/jeremym-tanium)!)
-- fix: Gemini image models called without the IMAGE response modality (e.g. from Antigravity on /genai) are priced from their image_generation row instead of logging $0, output image tokens bill at the image-token rate, and unattributed output tokens on image calls bill at the text rate
-- fix: image pricing falls back to per-image or per-pixel rates when reported tokens have no rate
-- fix: datasheet sync stores one deterministic price when rows fold onto one key (thanks [@aharshit123456](https://github.com/aharshit123456)!)
-- fix: datasheet rows without model_parameters no longer make compat strip sampling params (thanks [@ege-arhan](https://github.com/ege-arhan)!)
-- fix: GitHub Copilot datasheet rows match the github_copilot provider
-- fix: Anthropic advisor iterations are priced at the advisor model's rate
-- fix: abandoned oauth_configs rows from never-completed MCP OAuth installs are swept, an expired credential with no refresh token is marked needs_reauth, and token and header credential cache evictions reach other processes
-- fix: materialized view maintenance is bounded server-side and cancelled on shutdown
-- fix: config.json without a classifier keeps the runtime classifier on reload, SQLite client-config writes are serialized, and relay credentials are hashed by reference
-- fix: passthrough logs record the served service tier
-- chore: upgraded core to v1.14.0
+- feat: model routers - `model_routers` and `model_router_targets` tables with config.json support, and the log-store tables and columns for phrase suggestions and routed requests
+- feat: client gateways - `oauth2_server_config.gateways` and device-code columns on `oauth2_authorize_requests` for Claude Code gateway sign-in
+- feat: datasheet overrides - `governance_datasheet_overrides` table merged over the synced datasheet, surviving upstream sync
+- feat: model catalog resolves `regex:` key aliases
+- feat: MachGen video jobs are settled and priced by the video job sweeper
+- feat: openapimcp - spec size limit rises to 32 MiB by default and is configurable with `mcp_openapi_max_spec_mb`
+- feat: warp - management reads and creates through the Bifrost MCP, with confirmation before writes, and model router search filters
+- feat: MCP settings - `slug_code_mode`, `mcp_client_metadata_url` and `mcp_server_max_protocol_version` storage
+- feat: encrypt - PBKDF2-HMAC-SHA-256 key derivation and password hashing in FIPS 140-3 mode; both formats stay readable
+- feat: usage estimation settings and cost for estimated tokens
+- feat: MCP log stats with cancelled counts, a latency histogram and previous-period comparison, and user, team and customer filter data
+- fix: logstore - Postgres retention deletes shrink their batch on statement timeouts, and retention tables get tighter autovacuum settings
+- fix: logstore - ClickHouse hybrid storage updates `has_object` in batches
+- fix: logstore - Relay Logs filter values read the last 30 days, and MCP log team and customer filters match JSON array columns
+- fix: logstore - log list previews fall back to the latest tool call or result
+- fix: logstore - include stop reason in log list and session queries (thanks [@Constantine3](https://github.com/Constantine3)!)
+- fix: modelcatalog - `allowed_models` accepts a key alias that resolves to an allowed model (thanks [@aharshit123456](https://github.com/aharshit123456)!)
+- fix: modelcatalog - stored model parameters survive the URL sync (thanks [@Constantine3](https://github.com/Constantine3)!)
+- fix: modelcatalog - ElevenLabs Scribe works with wildcard virtual keys
+- fix: configstore - config hashes are deterministic for map fields (thanks [@rojinebrahimi](https://github.com/rojinebrahimi)!)
+- fix: configstore - customer and team saves no longer rewrite their associations
+- fix: configstore - config.json MCP clients sync tool_sync_interval and tool_execution_timeout edits on restart (thanks [@ykakade](https://github.com/ykakade)!)
+- fix: jobaccounting - Seedance video settlements record output tokens
+- fix: openapimcp - every tool argument gets a name clients accept
+- chore: upgraded Go to 1.27.4 and core to v1.16.0
