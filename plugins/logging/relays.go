@@ -264,6 +264,11 @@ func (p *LoggerPlugin) PostRelayHook(ctx *schemas.BifrostContext, resp *schemas.
 		}
 		entry.Path = stripQuery(entry.Path)
 	}
+	if refused && evicted && policy.storeContent && policy.hidden {
+		// Under retention the evicted partial kept the query in the row's object, and an update that
+		// names no retained path leaves the stored one. Name the path without its query to replace it.
+		entry.RetainedPath = schemas.Ptr(entry.Path)
+	}
 	if resp != nil && resp.Usage != nil && resp.Usage.Job != nil {
 		// The reply names the relay that started the job; the entry was found by the caller's
 		// x-request-id, which another relay's call in flight may share.

@@ -7092,6 +7092,26 @@ func TestRelayLogDropsContentOfAnUnauthenticatedRefusal(t *testing.T) {
 		_, named := relayLogUpdateColumns(&logstore.RelayLog{ID: "row", Path: "/search?q=1"}, false)["path"]
 		require.False(t, named, "an accepted caller's visible row keeps the path the partial stored")
 	})
+	t.Run("under retention, reconciling onto an evicted partial replaces the query its object kept", func(t *testing.T) {
+		// With content hidden and retained, the partial row's object holds the full path. A hybrid
+		// store keeps a stored retained path unless the update names one, so the update must.
+		plugin := policyTestPlugin(boolPtr(true), boolPtr(true), true)
+		plugin.ctx = context.Background()
+		plugin.writeQueue = make(chan *writeQueueEntry, 1)
+		plugin.evictedRelayPartials.Store("req-evicted-relay", evictedRelayPartial{rowID: "row-evicted", path: "/search", relayName: "tavily", at: time.Now()})
+		ctx := policyCtx(false, nil)
+		ctx.SetValue(schemas.BifrostContextKeyRequestID, "req-evicted-relay")
+		_, _, err := plugin.PostRelayHook(ctx, nil, refusal("virtual_key_required", 401))
+		require.NoError(t, err)
+		update := (<-plugin.writeQueue).endpointLogUpdate
+		require.NotNil(t, update, "an evicted call reconciles with an update")
+		require.Equal(t, "row-evicted", update.id)
+		retained, _ := update.updates[logstore.RelayRetainedPathUpdate].(*string)
+		require.NotNil(t, retained, "the update names a retained path")
+		require.Equal(t, "/search", *retained, "and it carries no query")
+		require.Contains(t, update.updates, "request_body")
+		require.Nil(t, update.updates["request_body"])
+	})
 	t.Run("an accepted caller refused the relay keeps its content", func(t *testing.T) {
 		entry := run(t, policyTestPlugin(nil, nil, false), "", refusal("relay_blocked", 403))
 		require.False(t, entry.ContentHidden)
