@@ -2305,6 +2305,30 @@ func (c *recordingReadDeadlineConn) SetReadDeadline(d time.Time) error {
 	return c.Conn.SetReadDeadline(d)
 }
 
+func TestStreamBodyDrainKeepsFixedDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const budget = 100 * time.Millisecond
+		client, peer := net.Pipe()
+		defer client.Close()
+		defer peer.Close()
+		ctx := context.Background()
+		socket := &streamConn{Conn: client, ctx: ctx, idleTimeout: time.Second, readingBody: true}
+		body := &streamBody{reader: socket, conn: socket}
+		go func() {
+			time.Sleep(budget / 2)
+			_, _ = peer.Write([]byte("x"))
+		}()
+
+		start := time.Now()
+		if err := body.drainForReuse(ctx, budget, maxStreamDrainBytes); err == nil {
+			t.Fatal("expected an incomplete drain")
+		}
+		if elapsed := time.Since(start); elapsed != budget {
+			t.Fatalf("drain took %v after partial progress, want %v", elapsed, budget)
+		}
+	})
+}
+
 // Network progress renews the idle budget even before gzip initialization returns.
 func TestContextTransport_GzipHeaderProgressRenewsIdleTimeout(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
