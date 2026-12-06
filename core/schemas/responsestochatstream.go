@@ -114,6 +114,11 @@ func (state *ResponsesToChatStreamState) find(event *BifrostResponsesStreamRespo
 	itemID := responsesStreamItemID(event)
 	if itemID != "" {
 		if call := state.byItemID[itemID]; call != nil {
+			if event.OutputIndex != nil {
+				if _, exists := state.byOutputIndex[*event.OutputIndex]; !exists {
+					state.byOutputIndex[*event.OutputIndex] = call
+				}
+			}
 			return call
 		}
 	}

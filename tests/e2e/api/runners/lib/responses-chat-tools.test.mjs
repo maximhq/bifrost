@@ -8,6 +8,7 @@ const folder = collection.item.find(item => item.name.startsWith('435. Responses
 const parallel = folder.item.find(item => item.name.includes('parallel streamed tools'));
 const single = folder.item.find(item => item.name.includes('single streamed tools'));
 const mixed = folder.item.find(item => item.name.includes('mixed streamed tools'));
+const lateIndex = collection.item.find(item => item.name.includes('(late-tool-output-index)')).item;
 
 // failuresFor runs the Postman assertions against synthetic SSE and returns their errors.
 function failuresFor(parts, item = parallel, ending = 'data: [DONE]\n\n') {
@@ -79,6 +80,15 @@ test('mixed stream rejects an empty custom input', () => {
   const failures = failuresFor([{ ...custom, index: 0, custom: { ...custom.custom, input: '' } }], mixed);
   assert.ok(failures.some(error => error.message.includes('custom input missing')));
 });
+
+for (const item of lateIndex) {
+  test(`${item.name} requires the entire fixture input`, () => {
+    const call = { index: 0, id: 'call_0', type: 'custom', custom: { name: 'code_exec', input: 'print(1)' } };
+    assert.deepEqual(failuresFor([call], item), []);
+    const incomplete = { ...call, custom: { ...call.custom, input: 'print(' } };
+    assert.ok(failuresFor([incomplete], item).some(error => error.message.includes('incomplete custom input')));
+  });
+}
 
 for (const [name, item, parts] of [
   ['parallel', parallel, [read, glob]],

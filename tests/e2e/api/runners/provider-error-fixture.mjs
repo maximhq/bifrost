@@ -260,6 +260,19 @@ const server = http.createServer((req, res) => {
 		// "toString" must be an unknown model, not an inherited function.
 		const name = model.split("~")[0];
 		if (path === "/v1/responses") {
+			if (model === "gpt-5-pro" && parsed.stream === true && JSON.stringify(parsed.input ?? "").includes("late-output-index-fixture")) {
+				const response = { id: "resp_tool_fixture", object: "response", created_at: 1, model, status: "in_progress", output: [] };
+				const events = [
+					{ type: "response.created", response },
+					{ type: "response.output_item.added", item: { type: "custom_tool_call", id: "ct_0", call_id: "call_0", name: "code_exec" } },
+					{ type: "response.custom_tool_call_input.delta", item_id: "ct_0", output_index: 0, delta: "print(" },
+					{ type: "response.custom_tool_call_input.delta", output_index: 0, delta: "1)" },
+					{ type: "response.custom_tool_call_input.done", item_id: "ct_0", output_index: 0, input: "print(1)" },
+					{ type: "response.completed", response: { ...response, status: "completed" } },
+				];
+				res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
+				return res.end(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join("") + "data: [DONE]\n\n");
+			}
 			// A Responses request whose model names an error behaviour gets that error; any other model gets the
 			// fixed reasoning response below.
 			const failing = Object.hasOwn(behaviours, name) ? behaviours[name]() : undefined;

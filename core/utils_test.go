@@ -869,6 +869,38 @@ func TestWrapConvertedStreamPostHookRunnerPreservesToolCalls(t *testing.T) {
 			},
 		},
 		{
+			name: "custom input keeps fragments when the output index arrives later",
+			events: []string{
+				`{"type":"response.output_item.added","item":{"type":"custom_tool_call","id":"ct_0","call_id":"call_0","name":"code_exec"}}`,
+				`{"type":"response.custom_tool_call_input.delta","item_id":"ct_0","output_index":0,"delta":"print("}`,
+				`{"type":"response.custom_tool_call_input.delta","output_index":0,"delta":"1)"}`,
+				`{"type":"response.custom_tool_call_input.done","item_id":"ct_0","output_index":0,"input":"print(1)"}`,
+			},
+			want: map[uint16]toolCall{0: {id: "call_0", name: "code_exec", arguments: "print(1)"}},
+		},
+		{
+			name: "function arguments keep fragments when the output index arrives later",
+			events: []string{
+				`{"type":"response.output_item.added","item":{"type":"function_call","id":"fc_0","call_id":"call_0","name":"read","arguments":""}}`,
+				`{"type":"response.function_call_arguments.delta","item_id":"fc_0","output_index":0,"delta":"{\"path\":"}`,
+				`{"type":"response.function_call_arguments.delta","output_index":0,"delta":"\"ok\"}"}`,
+			},
+			want: map[uint16]toolCall{0: {id: "call_0", name: "read", arguments: `{"path":"ok"}`}},
+		},
+		{
+			name: "a later output index does not take another call's index",
+			events: []string{
+				`{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_0","call_id":"call_0","name":"read","arguments":""}}`,
+				`{"type":"response.output_item.added","item":{"type":"custom_tool_call","id":"ct_1","call_id":"call_1","name":"code_exec"}}`,
+				`{"type":"response.custom_tool_call_input.delta","item_id":"ct_1","output_index":0,"delta":"x"}`,
+				`{"type":"response.function_call_arguments.delta","output_index":0,"delta":"{}"}`,
+			},
+			want: map[uint16]toolCall{
+				0: {id: "call_0", name: "read", arguments: "{}"},
+				1: {id: "call_1", name: "code_exec", arguments: "x"},
+			},
+		},
+		{
 			name: "completed item supplies missing arguments",
 			events: []string{
 				`{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_0","call_id":"call_0","name":"read","arguments":""}}`,

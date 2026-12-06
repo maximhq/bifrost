@@ -2,6 +2,19 @@
 
 End-to-end API tests for the Bifrost API using Postman collections and [Newman](https://www.npmjs.com/package/newman) (CLI).
 
+## Late streamed tool output index
+
+Folder 447 checks both Chat HTTP routes against the local Responses fixture. Use
+the fixture and isolated gateway setup under [Fixed-length response truncation](#fixed-length-response-truncation),
+then run:
+
+```bash
+make run-provider-harness-test PROVIDER=openai FEATURE="late-tool-output-index" BASE_URL=http://localhost:8790 ENV_FILE=tmp/content-length-truncation.env.json COMPAT=off DB_VERIFY=0 SKIP_STREAM_CANCEL=1
+```
+
+The fixture emits a custom tool call with a late output index; both routes must
+return its complete `print(1)` input. No live provider is called.
+
 ## Immediate registration of management-created provider prefixes
 
 Folder 378 (`provider-prefix-registration`) creates fresh providers with discovery
