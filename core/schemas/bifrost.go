@@ -507,6 +507,7 @@ const (
 	BifrostContextKeyCompatAzureDeepseek                 BifrostContextKey = "bifrost-compat-azure-deepseek"              // bool (per-request override from x-bf-compat header)
 	BifrostContextKeyCompatForceReasoningOnlyToResponses BifrostContextKey = "bifrost-compat-reasoning-only-to-responses" // bool (per-request override from x-bf-compat header)
 	BifrostContextKeyCompatConvertDecisionToResponses    BifrostContextKey = "bifrost-compat-decision-to-responses"       // bool (per-request override from x-bf-compat header)
+	BifrostContextKeyCompatConfiguredDecisionEmulation   BifrostContextKey = "bifrost-compat-decision-configured"         // bool (set by compat plugin on every decision request - DO NOT SET THIS MANUALLY) - its convert_decision_to_responses setting for this request, kept apart from the caller's override above
 	BifrostContextKeySupportsAssistantPrefill            BifrostContextKey = "bifrost-supports-assistant-prefill"         // bool (set by compat plugin) - if model supports assistant prefill
 	BifrostContextKeyDisableStore                        BifrostContextKey = "bifrost-disable-store"                      // bool (set by the provider for its attempt) - forces store=false on the converted OpenAI-compatible chat or Responses request
 	BifrostContextKeyCompatDroppedParams                 BifrostContextKey = "bifrost-compat-dropped-params"              // []string (set by compat plugin) - params stripped from the request because the model catalog did not allowlist them; read back in PostLLMHook to populate extra_fields.dropped_compat_plugin_params
@@ -865,7 +866,8 @@ type Fallback struct {
 // - ImageGenerationRequest
 // NOTE: Bifrost Request is submitted back to pool after every use so DO NOT keep references to this struct after use, especially in go routines.
 type BifrostRequest struct {
-	RequestType RequestType
+	RequestType             RequestType
+	ProviderResolutionError string `json:"-"` // why a PreRequestHook left the provider unset; see validateRequestAfterPreRequestHooks
 
 	ListModelsRequest            *BifrostListModelsRequest
 	ModelRetrieveRequest         *BifrostModelRetrieveRequest
