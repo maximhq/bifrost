@@ -441,6 +441,8 @@
 			"tokenPlaceholder": "dapi... oder env.DATABRICKS_TOKEN"
 		},
 		"custom": {
+			"supportsStructuredToolOutputs": "Strukturierte Tool-Bilder",
+			"supportsStructuredToolOutputsHelp": "URL-basierte Bilder in Tool-Ergebnissen für kompatible benutzerdefinierte OpenAI-Anbieter beibehalten",
 			"waitForUsage": "Auf abschließenden Usage-Chunk warten?",
 			"waitForUsageHelp": "Nach finish_reason weiterlesen, damit der abschließende Usage-Chunk erfasst wird. Ohne dies erfasst die Anfrage null Tokens und null Kosten"
 		},

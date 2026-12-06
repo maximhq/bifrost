@@ -461,6 +461,8 @@
 			"tokenPlaceholder": "dapi... или env.DATABRICKS_TOKEN"
 		},
 		"custom": {
+			"supportsStructuredToolOutputs": "Структурированные изображения инструментов",
+			"supportsStructuredToolOutputsHelp": "Сохранять изображения с URL в результатах инструментов для пользовательских провайдеров, совместимых с OpenAI",
 			"waitForUsage": "Ждать завершающий usage-фрагмент?",
 			"waitForUsageHelp": "Продолжать чтение после finish_reason, чтобы собрать завершающий usage-фрагмент. Без этого запрос записывает ноль токенов и нулевую стоимость"
 		},

@@ -441,6 +441,8 @@
 			"tokenPlaceholder": "dapi... 或 env.DATABRICKS_TOKEN"
 		},
 		"custom": {
+			"supportsStructuredToolOutputs": "結構化工具圖片",
+			"supportsStructuredToolOutputsHelp": "為相容 OpenAI 的自訂供應商保留工具結果中帶 URL 的圖片",
 			"waitForUsage": "等待末尾的用量資料塊？",
 			"waitForUsageHelp": "在收到 finish_reason 後繼續讀取，以獲取末尾的用量資料塊。否則，該請求記錄的 token 數和費用均為零。"
 		},

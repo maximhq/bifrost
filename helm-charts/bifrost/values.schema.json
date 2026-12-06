@@ -8925,6 +8925,10 @@
             "base_provider_type": {
               "type": "string"
             },
+            "supports_structured_tool_outputs": {
+              "type": "boolean",
+              "description": "Preserve image blocks with nonempty URLs in chat tool results for custom OpenAI-compatible providers. Audio and file blocks remain text placeholders. Without this setting, vision models receive tool images in a following user message; text-only models receive placeholders."
+            },
             "allowed_requests": {
               "type": "object",
               "additionalProperties": {
