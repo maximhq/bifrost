@@ -83,18 +83,11 @@ if app_exists "$APP_NAME" && [ "$SECRETS_RC" -ne 0 ]; then
 fi
 
 has_secret() {
-  # Match NAME followed by a space or tab (fully deployed), and also
-  # "* NAME ..." (staged) and "! NAME ..." (partially deployed) so reruns
-  # do not treat a staged DATABASE_URL as missing and call postgres attach again.
-  case "
-$EXISTING_SECRETS" in
-    *"
-$1 "*|*"
-$1	"*|*"
-* $1 "*|*"
-! $1 "*) return 0 ;;
-  esac
-  return 1
+  # Match NAME at start of line or after any whitespace/status prefix, followed
+  # by a space, tab, or end-of-line. grep -E handles leading padding that newer
+  # flyctl versions add to column values, as well as "* NAME ..." (staged) and
+  # "! NAME ..." (partially deployed) rows.
+  printf '%s\n' "$EXISTING_SECRETS" | grep -E "(^|[[:space:]])$1([[:space:]]|$)" >/dev/null
 }
 
 log "Creating the app"
