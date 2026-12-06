@@ -98,7 +98,10 @@ func startWebSocketTestServer(t *testing.T) (*WebSocketHandler, string, func()) 
 	t.Helper()
 
 	ctx, cancel := context.WithCancel(context.Background())
-	h := NewWebSocketHandler(ctx, nil)
+	h, err := NewWebSocketHandler(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	r := router.New()
 	h.RegisterRoutes(r)

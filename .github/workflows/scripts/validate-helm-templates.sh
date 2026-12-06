@@ -1004,6 +1004,12 @@ assert c.get("resource") == "", c' \
   "${CC_CLIENT[@]}" \
   --set 'bifrost.mcp.clientConfigs[0].clientCredentials.clientSecret=env.CC_SECRET' \
   --set-string 'bifrost.mcp.clientConfigs[0].clientCredentials.resource='
+check_config "mcp clientCredentials: audience renders into audience" \
+  'c = cfg["mcp"]["client_configs"][0]["client_credentials"]
+assert c.get("audience") == "https://api.example.com/mcp", c' \
+  "${CC_CLIENT[@]}" \
+  --set 'bifrost.mcp.clientConfigs[0].clientCredentials.clientSecret=env.CC_SECRET' \
+  --set 'bifrost.mcp.clientConfigs[0].clientCredentials.audience=https://api.example.com/mcp'
 check_config "mcp clientCredentials: an omitted resource is left out" \
   'c = cfg["mcp"]["client_configs"][0]["client_credentials"]
 assert "resource" not in c, c' \
@@ -1223,6 +1229,37 @@ expect_render_failure "scim: schema rejects a crossAppAccess accessTokenTtl unde
 expect_render_failure "scim: schema rejects a URL in tokenExchangeHosts" "tokenExchangeHosts" \
   "${OKTA_SCIM[@]}" \
   --set 'bifrost.scim.config.tokenExchangeHosts[0]=https://auth.example.com'
+
+# minSessionDuration is the shared session floor; every provider's schema branch must accept it
+# and pass it through, and the chart renders scim_config even with SCIM disabled.
+scim_provider_args() {
+  case $1 in
+    okta) echo "--set bifrost.scim.config.issuerUrl=https://acme.okta.com/oauth2/default" ;;
+    entra) echo "--set bifrost.scim.config.tenantId=00000000-0000-0000-0000-000000000000" ;;
+    keycloak) echo "--set bifrost.scim.config.serverUrl=https://keycloak.company.com --set bifrost.scim.config.realm=bifrost" ;;
+    zitadel) echo "--set bifrost.scim.config.domain=acme.zitadel.cloud" ;;
+    google) echo "--set bifrost.scim.config.domain=company.com" ;;
+    sailpoint) echo "--set bifrost.scim.config.product=isc --set bifrost.scim.config.tenant=acme" ;;
+    generic) echo "--set bifrost.scim.config.issuerUrl=https://idp.company.com" ;;
+  esac
+}
+for provider in okta entra keycloak zitadel google sailpoint generic; do
+  # shellcheck disable=SC2046 # the provider args are split into separate --set flags on purpose
+  check_config "scim: $provider renders minSessionDuration" \
+    'assert cfg["scim_config"]["config"]["minSessionDuration"] == "8h", "minSessionDuration changed: %r" % cfg["scim_config"]["config"].get("minSessionDuration")' \
+    --set bifrost.scim.enabled=true --set bifrost.scim.provider="$provider" \
+    --set bifrost.scim.config.clientId=bifrost --set bifrost.scim.config.clientSecret=env.SCIM_CLIENT_SECRET \
+    $(scim_provider_args "$provider") \
+    --set bifrost.scim.config.minSessionDuration=8h
+done
+check_config "scim: minSessionDuration renders with SCIM disabled" \
+  'assert cfg["scim_config"]["enabled"] is False, "scim_config.enabled changed: %r" % cfg["scim_config"].get("enabled")
+assert cfg["scim_config"]["config"]["minSessionDuration"] == "1d", "minSessionDuration changed: %r" % cfg["scim_config"]["config"].get("minSessionDuration")' \
+  --set bifrost.scim.enabled=false --set bifrost.scim.provider=okta \
+  --set bifrost.scim.config.minSessionDuration=1d
+expect_render_failure "scim: schema rejects a malformed minSessionDuration" "does not match pattern" \
+  "${OKTA_SCIM[@]}" \
+  --set bifrost.scim.config.minSessionDuration=soon
 
 # Workload identity's additional trusted issuers ride on the SSO provider's config, keyed by
 # name: the chart passes them through as declared, and the values schema refuses an issuer the
@@ -1635,6 +1672,56 @@ expect_render_failure "gateways: Claude Code requires issuerUrl" "issuerUrl is r
 expect_render_failure "gateways: enabled telemetry needs a destination" "destinations" \
   --set "$GW.issuerUrl=https://bifrost.example.com" --set "$GW.gateways.claudeCode.enabled=true" \
   --set "$GW.gateways.claudeCode.telemetry.enabled=true"
+
+# pgvector renders its own Postgres connection: the external block when enabled,
+# otherwise the chart's PostgreSQL, and refuses to render with neither.
+echo ""
+echo -e "${CYAN}🧭 Testing pgvector vector store...${NC}"
+echo "---------------------------------------------------"
+check_config "pgvector: falls back to the chart's PostgreSQL" \
+  'vs = cfg["vector_store"]
+assert vs["enabled"] is True and vs["type"] == "pgvector", "vector_store: %r" % vs
+c = vs["config"]
+assert c["host"].endswith("-postgresql") and c["port"] == "5432" and c["db_name"] == "bifrost", "config: %r" % c
+assert c["user"] == "bifrost" and c["password"] == "testpass" and c["ssl_mode"] == "disable", "config: %r" % c' \
+  --set storage.mode=postgres --set postgresql.enabled=true \
+  --set postgresql.auth.password=testpass --set vectorStore.enabled=true --set vectorStore.type=pgvector
+check_config "pgvector: the README fresh-install example renders on the bundled pgvector image" \
+  'c = cfg["vector_store"]["config"]
+assert c["host"].endswith("-postgresql") and c["db_name"] == "bifrost", "config: %r" % c' \
+  --set storage.mode=postgres --set postgresql.enabled=true \
+  --set postgresql.image.repository=pgvector/pgvector --set postgresql.image.tag=0.8.0-pg16 \
+  --set vectorStore.enabled=true --set vectorStore.type=pgvector
+check_config "pgvector: renders an external database with a secret password and pool settings" \
+  'c = cfg["vector_store"]["config"]
+assert c["host"] == "vec.db" and c["db_name"] == "vectors" and c["user"] == "vec" and c["ssl_mode"] == "require", "config: %r" % c
+assert c["password"] == "env.BIFROST_PGVECTOR_PASSWORD", "password: %r" % c.get("password")
+assert c["max_open_conns"] == 20 and c["statement_timeout"] == "30s", "pool: %r" % c' \
+  --set storage.mode=sqlite --set vectorStore.enabled=true --set vectorStore.type=pgvector \
+  --set vectorStore.pgvector.external.enabled=true --set vectorStore.pgvector.external.host=vec.db \
+  --set vectorStore.pgvector.external.user=vec --set vectorStore.pgvector.external.database=vectors \
+  --set vectorStore.pgvector.external.existingSecret=vecsecret \
+  --set vectorStore.pgvector.maxOpenConns=20 --set vectorStore.pgvector.statementTimeout=30s
+check_config "pgvector: shares the external PostgreSQL's password command" \
+  'c = cfg["vector_store"]["config"]
+assert c["host"] == "pg.db" and c["password_command"] == {"command": "aws"} and "password" not in c, "config: %r" % c' \
+  --set vectorStore.enabled=true --set vectorStore.type=pgvector \
+  --set postgresql.external.enabled=true --set postgresql.external.host=pg.db \
+  --set postgresql.external.database=bifrost --set postgresql.external.sslMode=require \
+  --set postgresql.external.passwordCommand.command=aws
+# helm upgrade --reuse-values keeps the old release's values, which predate the
+# vectorStore.pgvector block; enabling pgvector on such a release must still render.
+check_config "pgvector: renders when vectorStore.pgvector is missing (helm upgrade --reuse-values)" \
+  'c = cfg["vector_store"]["config"]
+assert c["host"].endswith("-postgresql") and c["db_name"] == "bifrost", "config: %r" % c' \
+  --set storage.mode=postgres --set postgresql.enabled=true \
+  --set vectorStore.enabled=true --set vectorStore.type=pgvector --set vectorStore.pgvector=null
+expect_render_failure "pgvector: refused with no PostgreSQL to connect to" "vectorStore.type pgvector needs a PostgreSQL database" \
+  --set storage.mode=sqlite --set vectorStore.enabled=true --set vectorStore.type=pgvector
+expect_render_failure "pgvector: refused when the external database has no host" "vectorStore.pgvector.external.host is required" \
+  --set vectorStore.enabled=true --set vectorStore.type=pgvector \
+  --set vectorStore.pgvector.external.enabled=true --set vectorStore.pgvector.external.user=u \
+  --set vectorStore.pgvector.external.database=d
 
 # Cleanup
 rm -f /tmp/helm-template-output.yaml

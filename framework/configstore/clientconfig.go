@@ -151,6 +151,9 @@ type ClientConfig struct {
 	RoutingChainMaxDepth                    int                                   `json:"routing_chain_max_depth"`                       // Maximum depth for routing rule chain evaluation (default: 10)
 	MCPExternalClientURL                    *schemas.SecretVar                    `json:"mcp_external_client_url,omitempty"`             // Public base URL used as redirect_uri when Bifrost acts as an OAuth client to upstream MCP servers. Supports env var syntax ("env.MY_VAR")
 	MCPClientMetadataURL                    *schemas.SecretVar                    `json:"mcp_client_metadata_url,omitempty"`             // Full URL where Bifrost's Client ID Metadata Document is hosted; empty serves it under mcp_external_client_url
+	MCPOAuthClientName                      string                                `json:"mcp_oauth_client_name,omitempty"`               // client_name Bifrost presents to upstream MCP authorization servers; empty uses the default
+	MCPOAuthClientURI                       string                                `json:"mcp_oauth_client_uri,omitempty"`                // client_uri Bifrost presents; empty uses the MCP external client URL
+	MCPOAuthLogoURI                         string                                `json:"mcp_oauth_logo_uri,omitempty"`                  // logo_uri Bifrost presents; empty sends none
 	SkillsExternalClientURL                 *schemas.SecretVar                    `json:"skills_external_client_url,omitempty"`          // Public base URL for Skills Repository marketplaces; empty disables marketplace serving
 	A2AStoreRawRequestResponse              bool                                  `json:"a2a_store_raw_request_response"`
 	A2AExternalClientURL                    *schemas.SecretVar                    `json:"a2a_external_client_url,omitempty"` // Public base URL used for Agent Gateway push-notification callback URLs and served agent card URLs. Supports env var syntax ("env.MY_VAR") and vault refs
@@ -580,6 +583,16 @@ func (c *ClientConfig) GenerateClientConfigHash() (string, error) {
 		} else {
 			hash.Write([]byte("clientMetadataURL:val:" + c.MCPClientMetadataURL.GetValue()))
 		}
+	}
+	// Only hashed when set to avoid hash churn on existing configs that predate the fields.
+	if c.MCPOAuthClientName != "" {
+		writeLengthPrefixed(hash, "mcpOAuthClientName:", c.MCPOAuthClientName)
+	}
+	if c.MCPOAuthClientURI != "" {
+		writeLengthPrefixed(hash, "mcpOAuthClientURI:", c.MCPOAuthClientURI)
+	}
+	if c.MCPOAuthLogoURI != "" {
+		writeLengthPrefixed(hash, "mcpOAuthLogoURI:", c.MCPOAuthLogoURI)
 	}
 	if c.SkillsExternalClientURL != nil {
 		if c.SkillsExternalClientURL.IsFromSecret() {

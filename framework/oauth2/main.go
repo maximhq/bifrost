@@ -86,6 +86,7 @@ type OAuth2Provider struct {
 
 	clientMetadataPaths  atomic.Pointer[clientMetadataPaths]                           // set once at startup; see SetClientMetadataDocumentPaths
 	hostedClientMetadata atomic.Pointer[func() string]                                 // see SetHostedClientMetadataDocumentURL
+	clientIdentity       atomic.Pointer[func() ClientIdentity]                         // see SetClientIdentity
 	credentialsRotated   atomic.Pointer[func(ctx context.Context, mcpClientID string)] // see SetCredentialsRotatedHook
 
 	// userTokens caches per-user access-token lookups keyed by
@@ -891,7 +892,7 @@ func (p *OAuth2Provider) InitiateOAuthFlow(ctx context.Context, config *schemas.
 		logger.Debug("client_id not provided, attempting dynamic client registration (RFC 7591)")
 
 		var err error
-		clientID, clientSecret, err = registerDynamicClient(ctx, *registrationURL, config.RedirectURI, scopes)
+		clientID, clientSecret, err = registerDynamicClient(ctx, *registrationURL, config.RedirectURI, scopes, p.ClientIdentity())
 		if err != nil {
 			return nil, fmt.Errorf("dynamic client registration failed: %w. Please provide client_id manually", err)
 		}
@@ -1973,7 +1974,7 @@ func (p *OAuth2Provider) ReregisterDynamicClient(ctx context.Context, oauthConfi
 	}
 
 	ctx = withRequirePublicTarget(ctx, p.requirePublicTargetFor(ctx, "", templateConfig))
-	clientID, clientSecret, err := registerDynamicClient(ctx, registrationURL, redirectURI, scopes)
+	clientID, clientSecret, err := registerDynamicClient(ctx, registrationURL, redirectURI, scopes, p.ClientIdentity())
 	if err != nil {
 		return "", "", false, fmt.Errorf("dynamic client registration failed: %w", err)
 	}
@@ -2269,6 +2270,34 @@ func (p *OAuth2Provider) SetHostedClientMetadataDocumentURL(hostedURL func() str
 		return
 	}
 	p.hostedClientMetadata.Store(&hostedURL)
+}
+
+// SetClientIdentity installs identity, which returns the admin's client_name, client_uri and logo_uri
+// overrides. nil removes it.
+func (p *OAuth2Provider) SetClientIdentity(identity func() ClientIdentity) {
+	if p == nil {
+		return
+	}
+	if identity == nil {
+		p.clientIdentity.Store(nil)
+		return
+	}
+	p.clientIdentity.Store(&identity)
+}
+
+// ClientIdentity returns how Bifrost presents itself to upstream authorization servers. Name is never
+// empty; URI and LogoURI are empty unless configured.
+func (p *OAuth2Provider) ClientIdentity() ClientIdentity {
+	var identity ClientIdentity
+	if p != nil {
+		if configured := p.clientIdentity.Load(); configured != nil {
+			identity = (*configured)()
+		}
+	}
+	if identity.Name == "" {
+		identity.Name = ClientName
+	}
+	return identity
 }
 
 // ClientMetadataDocumentURL returns Bifrost's Client ID Metadata Document URL for a sign-in presenting

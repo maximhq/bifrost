@@ -239,6 +239,7 @@ describe("authRows", () => {
 					client_secret: { value: "<redacted>" },
 					auth_method: "client_secret_basic",
 					scopes: ["mcp:read"],
+					audience: "https://api.example.com",
 				},
 			}),
 			"Shared",
@@ -248,6 +249,7 @@ describe("authRows", () => {
 		expect(row(secret, "client_credentials_authentication")).toMatchObject({ value: "client_secret_basic" });
 		expect(row(secret, "client_credentials_scopes")).toMatchObject({ chips: ["mcp:read"] });
 		expect(row(secret, "client_credentials_resource")).toMatchObject({ value: "The server URL" });
+		expect(row(secret, "client_credentials_audience")).toMatchObject({ value: "https://api.example.com" });
 
 		const keyed = authRows(
 			config({
@@ -264,6 +266,7 @@ describe("authRows", () => {
 		expect(row(keyed, "client_credentials_token_url")).toMatchObject({ value: "Not set" });
 		expect(row(keyed, "client_credentials_authentication")).toMatchObject({ value: "Private key (private_key_jwt) · ES256" });
 		expect(row(keyed, "client_credentials_resource")).toMatchObject({ value: "Not sent" });
+		expect(row(keyed, "client_credentials_audience")).toBeUndefined();
 	});
 
 	it("summarizes AWS SigV4, naming a reference rather than its masked value", () => {
