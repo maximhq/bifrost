@@ -371916,7 +371916,7 @@
       ]
     },
     {
-      "name": "413. Gemini chat replays extra_content.google.thought_signature (#8149 / PR #8775) (extra content signature)",
+      "name": "441. Gemini chat replays extra_content.google.thought_signature (#8149 / PR #8775) (extra content signature)",
       "description": "convertBifrostMessagesToGemini recovered a replayed tool call's thought signature only from the \"<id>_ts_<sig>\" id suffix and from reasoning_details, and wrote skip_thought_signature_validator otherwise. A client that sends the signature back as extra_content.google.thought_signature, the field Google's OpenAI-compatible endpoint uses, got its real signature replaced by the sentinel. The signature is captured from a live turn (Gemini validates what it is given, so a made-up blob would fail for an unrelated reason), moved by the replay row into extra_content on a bare id with no reasoning_details, and the case reads the request Bifrost sent upstream (x-bf-send-back-raw-request) to pin that the same signature, not the sentinel, is on the wire. The capture row fails when no signature came back, and the replay row fails when the capture stored nothing, so a run cannot pass having tested nothing.",
       "item": [
         {
@@ -372187,8 +372187,22 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "var wire = JSON.stringify(rr || null);",
                   "pm.test('made-up extra_content signature: healed by the fail-soft retry', function () {",
-                  "  pm.expect(pm.response.code, 'want 200: ' + (pm.response.text() || '').slice(0, 400)).to.eql(200);",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "pm.test('made-up extra_content signature: the retried request carries the sentinel, not the made-up value', function () {",
+                  "  pm.expect(rr, 'raw_request missing or unparseable - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 300)).to.be.an('object');",
+                  "  var sigs = [];",
+                  "  (rr.contents || []).forEach(function (c) { (c.parts || []).forEach(function (p) { if (p.functionCall && p.thoughtSignature) { sigs.push(p.thoughtSignature); } }); });",
+                  "  pm.expect(sigs.length, 'no function call part with a thoughtSignature on the wire: ' + wire.slice(0, 800)).to.be.above(0);",
+                  "  pm.expect(sigs, 'made-up signature still on the wire after the retry: ' + wire.slice(0, 800)).to.not.include('bWFkZS11cC10aG91Z2h0LXNpZ25hdHVyZQ==');",
+                  "  pm.expect(sigs, 'sentinel not sent on the retried request: ' + wire.slice(0, 800)).to.include('skip_thought_signature_validator');",
                   "});"
                 ]
               }
@@ -372208,7 +372222,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\"model\": \"gemini/gemini-3.6-flash\", \"messages\": [{\"role\": \"user\", \"content\": \"What time is it in Tokyo? Use the get_time tool.\"}, {\"role\": \"assistant\", \"content\": null, \"tool_calls\": [{\"id\": \"call_madeup_gemini_8149\", \"type\": \"function\", \"function\": {\"name\": \"get_time\", \"arguments\": \"{}\"}, \"extra_content\": {\"google\": {\"thought_signature\": \"bWFkZS11cC10aG91Z2h0LXNpZ25hdHVyZQ==\"}}}]}, {\"role\": \"tool\", \"tool_call_id\": \"call_madeup_gemini_8149\", \"content\": \"{\\\"time\\\": \\\"21:00 JST\\\"}\"}, {\"role\": \"user\", \"content\": \"Reply with the time only.\"}], \"tools\": [{\"type\": \"function\", \"function\": {\"name\": \"get_time\", \"description\": \"Get the current time\", \"parameters\": {\"type\": \"object\", \"properties\": {\"timezone\": {\"type\": \"string\"}}, \"required\": []}}}], \"max_tokens\": 2048}"
+              "raw": "{\"model\": \"gemini/gemini-3.6-flash\", \"messages\": [{\"role\": \"user\", \"content\": \"What time is it in Tokyo? Use the get_time tool.\"}, {\"role\": \"assistant\", \"content\": null, \"tool_calls\": [{\"id\": \"call_madeup_gemini_8149\", \"type\": \"function\", \"function\": {\"name\": \"get_time\", \"arguments\": \"{}\"}, \"extra_content\": {\"google\": {\"thought_signature\": \"bWFkZS11cC10aG91Z2h0LXNpZ25hdHVyZQ==\"}}}]}, {\"role\": \"tool\", \"tool_call_id\": \"call_madeup_gemini_8149\", \"content\": \"{\\\"time\\\": \\\"21:00 JST\\\"}\"}], \"tools\": [{\"type\": \"function\", \"function\": {\"name\": \"get_time\", \"description\": \"Get the current time\", \"parameters\": {\"type\": \"object\", \"properties\": {\"timezone\": {\"type\": \"string\"}}, \"required\": []}}}], \"max_tokens\": 2048}"
             },
             "url": {
               "raw": "{{baseUrl}}/v1/chat/completions",
@@ -372231,8 +372245,22 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "var wire = JSON.stringify(rr || null);",
                   "pm.test('made-up extra_content signature: healed by the fail-soft retry', function () {",
-                  "  pm.expect(pm.response.code, 'want 200: ' + (pm.response.text() || '').slice(0, 400)).to.eql(200);",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "pm.test('made-up extra_content signature: the retried request carries the sentinel, not the made-up value', function () {",
+                  "  pm.expect(rr, 'raw_request missing or unparseable - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 300)).to.be.an('object');",
+                  "  var sigs = [];",
+                  "  (rr.contents || []).forEach(function (c) { (c.parts || []).forEach(function (p) { if (p.functionCall && p.thoughtSignature) { sigs.push(p.thoughtSignature); } }); });",
+                  "  pm.expect(sigs.length, 'no function call part with a thoughtSignature on the wire: ' + wire.slice(0, 800)).to.be.above(0);",
+                  "  pm.expect(sigs, 'made-up signature still on the wire after the retry: ' + wire.slice(0, 800)).to.not.include('bWFkZS11cC10aG91Z2h0LXNpZ25hdHVyZQ==');",
+                  "  pm.expect(sigs, 'sentinel not sent on the retried request: ' + wire.slice(0, 800)).to.include('skip_thought_signature_validator');",
                   "});"
                 ]
               }
@@ -372252,7 +372280,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\"model\": \"vertex/gemini-3.7-flash\", \"messages\": [{\"role\": \"user\", \"content\": \"What time is it in Tokyo? Use the get_time tool.\"}, {\"role\": \"assistant\", \"content\": null, \"tool_calls\": [{\"id\": \"call_madeup_vertex_8149\", \"type\": \"function\", \"function\": {\"name\": \"get_time\", \"arguments\": \"{}\"}, \"extra_content\": {\"google\": {\"thought_signature\": \"bWFkZS11cC10aG91Z2h0LXNpZ25hdHVyZQ==\"}}}]}, {\"role\": \"tool\", \"tool_call_id\": \"call_madeup_vertex_8149\", \"content\": \"{\\\"time\\\": \\\"21:00 JST\\\"}\"}, {\"role\": \"user\", \"content\": \"Reply with the time only.\"}], \"tools\": [{\"type\": \"function\", \"function\": {\"name\": \"get_time\", \"description\": \"Get the current time\", \"parameters\": {\"type\": \"object\", \"properties\": {\"timezone\": {\"type\": \"string\"}}, \"required\": []}}}], \"max_tokens\": 2048}"
+              "raw": "{\"model\": \"vertex/gemini-3.7-flash\", \"messages\": [{\"role\": \"user\", \"content\": \"What time is it in Tokyo? Use the get_time tool.\"}, {\"role\": \"assistant\", \"content\": null, \"tool_calls\": [{\"id\": \"call_madeup_vertex_8149\", \"type\": \"function\", \"function\": {\"name\": \"get_time\", \"arguments\": \"{}\"}, \"extra_content\": {\"google\": {\"thought_signature\": \"bWFkZS11cC10aG91Z2h0LXNpZ25hdHVyZQ==\"}}}]}, {\"role\": \"tool\", \"tool_call_id\": \"call_madeup_vertex_8149\", \"content\": \"{\\\"time\\\": \\\"21:00 JST\\\"}\"}], \"tools\": [{\"type\": \"function\", \"function\": {\"name\": \"get_time\", \"description\": \"Get the current time\", \"parameters\": {\"type\": \"object\", \"properties\": {\"timezone\": {\"type\": \"string\"}}, \"required\": []}}}], \"max_tokens\": 2048}"
             },
             "url": {
               "raw": "{{baseUrl}}/v1/chat/completions",
