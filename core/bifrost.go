@@ -60,6 +60,7 @@ import (
 	"github.com/maximhq/bifrost/core/providers/sgl"
 	"github.com/maximhq/bifrost/core/providers/soniox"
 	"github.com/maximhq/bifrost/core/providers/typesafe"
+	"github.com/maximhq/bifrost/core/providers/uncensoredlabs"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/providers/vertex"
 	"github.com/maximhq/bifrost/core/providers/vllm"
@@ -5163,6 +5164,8 @@ func (bifrost *Bifrost) createBaseProvider(providerKey schemas.ModelProvider, co
 		return githubcopilot.NewGithubCopilotProvider(config, bifrost.logger)
 	case schemas.SGL:
 		return sgl.NewSGLProvider(config, bifrost.logger)
+	case schemas.UncensoredLabs:
+		return uncensoredlabs.NewUncensoredLabsProvider(config, bifrost.logger)
 	case schemas.Parasail:
 		return parasail.NewParasailProvider(config, bifrost.logger)
 	case schemas.Perplexity:
