@@ -2433,3 +2433,40 @@ func TestDeepCopyChatMessagePreservesAzureContext(t *testing.T) {
 		t.Errorf("the copy shares the original's context bytes")
 	}
 }
+
+// --- ChatContentBlock video_url ---
+
+// Regression: video_url content parts (vLLM/Qwen-style multimodal video input)
+// previously had no struct field, so the payload was silently dropped at
+// unmarshal and OpenAI-compatible backends received `{"type":"video_url"}`
+// with no body, failing validation ("video_url Field required").
+func TestSonic_ChatContentBlock_VideoURLRoundTrip(t *testing.T) {
+	input := `{"type":"video_url","video_url":{"url":"data:video/mp4;base64,AAAA"}}`
+
+	var block ChatContentBlock
+	err := Unmarshal([]byte(input), &block)
+	require.NoError(t, err)
+
+	assert.Equal(t, ChatContentBlockTypeVideo, block.Type)
+	require.NotNil(t, block.VideoURLStruct, "video_url payload must survive unmarshal")
+	assert.Equal(t, "data:video/mp4;base64,AAAA", block.VideoURLStruct.URL)
+
+	output, err := Marshal(block)
+	require.NoError(t, err)
+	assert.JSONEq(t, input, string(output))
+}
+
+func TestDeepCopyChatMessagePreservesVideoURL(t *testing.T) {
+	original := ChatMessage{
+		Role: ChatMessageRoleUser,
+		Content: &ChatMessageContent{ContentBlocks: []ChatContentBlock{{
+			Type:           ChatContentBlockTypeVideo,
+			VideoURLStruct: &ChatInputVideo{URL: "data:video/mp4;base64,AAAA"},
+		}}},
+	}
+	copied := DeepCopyChatMessage(original)
+	got := copied.Content.ContentBlocks[0].VideoURLStruct
+	require.NotNil(t, got, "deep copy dropped the video_url payload")
+	assert.Equal(t, "data:video/mp4;base64,AAAA", got.URL)
+	assert.NotSame(t, original.Content.ContentBlocks[0].VideoURLStruct, got)
+}
