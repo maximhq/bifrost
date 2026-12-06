@@ -3,6 +3,7 @@ package bifrost
 import (
 	"context"
 	"net/http"
+	"reflect"
 	"testing"
 	"time"
 
@@ -247,6 +248,14 @@ func TestDispatchChat_KeepsProviderErrorWhenReplayDoesNotApply(t *testing.T) {
 		{name: "named message", provider: schemas.OpenAI, message: responsesRequiredMessage, prepare: func(_ *schemas.BifrostContext, req *schemas.BifrostChatRequest) {
 			req.Input[0].Name = new("alice")
 		}},
+		{name: "chat-only param via extra params", provider: schemas.OpenAI, message: responsesRequiredMessage, prepare: func(_ *schemas.BifrostContext, req *schemas.BifrostChatRequest) {
+			req.Params.ExtraParams = map[string]interface{}{"seed": 7}
+		}},
+		{name: "assistant message with content and refusal", provider: schemas.OpenAI, message: responsesRequiredMessage, prepare: func(_ *schemas.BifrostContext, req *schemas.BifrostChatRequest) {
+			req.Input = append(req.Input,
+				schemas.ChatMessage{Role: schemas.ChatMessageRoleAssistant, Content: &schemas.ChatMessageContent{ContentStr: new("It is noon.")}, ChatAssistantMessage: &schemas.ChatAssistantMessage{Refusal: new("")}},
+				schemas.ChatMessage{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("And now?")}})
+		}},
 	}
 	for _, tc := range cases {
 		for _, stream := range []bool{false, true} {
@@ -448,6 +457,85 @@ func TestDispatchChat_ReplayDoesNotCoverARetryOnAnotherModel(t *testing.T) {
 			_, bifrostErr = dispatchChatRequest(t, client, provider, ctx, req, stream)
 			require.Nil(t, bifrostErr)
 			require.Equal(t, 2, provider.chatCalls, "the rotated model is tried on chat first")
+		})
+	}
+}
+
+// Every ChatParameters field is either one ToResponsesRequest carries, which a
+// sample value shows converts, or it keeps the request on chat. A field added to
+// ChatParameters later takes the second branch until it is added to the allowlist.
+func TestChatParamsConvertLosslessly_AllowlistsEveryField(t *testing.T) {
+	var responseFormat interface{} = map[string]interface{}{"type": "json_object"}
+	carried := map[string]func(*schemas.ChatParameters){
+		"LogProbs": nil, "MaxCompletionTokens": nil, "Metadata": nil, "ParallelToolCalls": nil,
+		"PromptCacheKey": nil, "PromptCacheRetention": nil, "PromptCacheOptions": nil, "SafetyIdentifier": nil,
+		"ServiceTier": nil, "Store": nil, "Temperature": nil, "TopLogProbs": nil, "TopP": nil,
+		"ToolChoice": nil, "User": nil, "Verbosity": nil, "Reasoning": nil, "StreamOptions": nil,
+		"N":              func(p *schemas.ChatParameters) { p.N = new(1) },
+		"ResponseFormat": func(p *schemas.ChatParameters) { p.ResponseFormat = &responseFormat },
+		"Modalities":     func(p *schemas.ChatParameters) { p.Modalities = []string{"text"} },
+		"Tools": func(p *schemas.ChatParameters) {
+			p.Tools = []schemas.ChatTool{{Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{Name: "get_time"}}}
+		},
+	}
+	fields := reflect.TypeOf(schemas.ChatParameters{})
+	for i := 0; i < fields.NumField(); i++ {
+		field := fields.Field(i)
+		t.Run(field.Name, func(t *testing.T) {
+			var p schemas.ChatParameters
+			value := reflect.ValueOf(&p).Elem().Field(i)
+			switch field.Type.Kind() {
+			case reflect.Pointer:
+				value.Set(reflect.New(field.Type.Elem()))
+			case reflect.Slice:
+				value.Set(reflect.MakeSlice(field.Type, 1, 1))
+			case reflect.Map:
+				m := reflect.MakeMap(field.Type)
+				m.SetMapIndex(reflect.New(field.Type.Key()).Elem(), reflect.New(field.Type.Elem()).Elem())
+				value.Set(m)
+			default:
+				t.Fatalf("no sample for a %s field; extend the test", field.Type.Kind())
+			}
+			set, isCarried := carried[field.Name]
+			if !isCarried {
+				require.False(t, chatParamsConvertLosslessly(&p), "%s is not carried by ToResponsesRequest, so it must keep the request on chat", field.Name)
+				return
+			}
+			if set != nil {
+				p = schemas.ChatParameters{}
+				set(&p)
+			}
+			require.True(t, chatParamsConvertLosslessly(&p), "%s is carried by ToResponsesRequest", field.Name)
+		})
+	}
+}
+
+// Only message shapes ToResponsesMessages keeps whole are converted.
+func TestChatMessageConvertsLosslessly(t *testing.T) {
+	text := func(s string) *schemas.ChatMessageContent { return &schemas.ChatMessageContent{ContentStr: new(s)} }
+	blocks := func(b ...schemas.ChatContentBlock) *schemas.ChatMessageContent {
+		return &schemas.ChatMessageContent{ContentBlocks: b}
+	}
+	for _, tc := range []struct {
+		name    string
+		message schemas.ChatMessage
+		want    bool
+	}{
+		{"user text", schemas.ChatMessage{Role: schemas.ChatMessageRoleUser, Content: text("hi")}, true},
+		{"user image", schemas.ChatMessage{Role: schemas.ChatMessageRoleUser, Content: blocks(schemas.ChatContentBlock{Type: schemas.ChatContentBlockTypeImage, ImageURLStruct: &schemas.ChatInputImage{URL: "https://example.com/a.png"}})}, true},
+		{"user image by file id", schemas.ChatMessage{Role: schemas.ChatMessageRoleUser, Content: blocks(schemas.ChatContentBlock{Type: schemas.ChatContentBlockTypeImage, ImageURLStruct: &schemas.ChatInputImage{FileID: new("file-1")}})}, false},
+		{"user audio", schemas.ChatMessage{Role: schemas.ChatMessageRoleUser, Content: blocks(schemas.ChatContentBlock{Type: schemas.ChatContentBlockTypeInputAudio, InputAudio: &schemas.ChatInputAudio{Data: "AAAA"}})}, false},
+		{"named user", schemas.ChatMessage{Role: schemas.ChatMessageRoleUser, Name: new("alice"), Content: text("hi")}, false},
+		{"system image", schemas.ChatMessage{Role: schemas.ChatMessageRoleSystem, Content: blocks(schemas.ChatContentBlock{Type: schemas.ChatContentBlockTypeImage, ImageURLStruct: &schemas.ChatInputImage{URL: "https://example.com/a.png"}})}, false},
+		{"assistant text", schemas.ChatMessage{Role: schemas.ChatMessageRoleAssistant, Content: text("noon")}, true},
+		{"assistant refusal", schemas.ChatMessage{Role: schemas.ChatMessageRoleAssistant, ChatAssistantMessage: &schemas.ChatAssistantMessage{Refusal: new("no")}}, true},
+		{"assistant text and refusal", schemas.ChatMessage{Role: schemas.ChatMessageRoleAssistant, Content: text("noon"), ChatAssistantMessage: &schemas.ChatAssistantMessage{Refusal: new("")}}, false},
+		{"assistant audio", schemas.ChatMessage{Role: schemas.ChatMessageRoleAssistant, Content: text("noon"), ChatAssistantMessage: &schemas.ChatAssistantMessage{Audio: &schemas.ChatAudioMessageAudio{}}}, false},
+		{"tool text", schemas.ChatMessage{Role: schemas.ChatMessageRoleTool, Content: text("12:00"), ChatToolMessage: &schemas.ChatToolMessage{ToolCallID: new("call_1")}}, true},
+		{"tool audio", schemas.ChatMessage{Role: schemas.ChatMessageRoleTool, Content: blocks(schemas.ChatContentBlock{Type: schemas.ChatContentBlockTypeInputAudio, InputAudio: &schemas.ChatInputAudio{Data: "AAAA"}}), ChatToolMessage: &schemas.ChatToolMessage{ToolCallID: new("call_1")}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, chatMessageConvertsLosslessly(&tc.message))
 		})
 	}
 }

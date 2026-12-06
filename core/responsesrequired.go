@@ -2,6 +2,7 @@ package bifrost
 
 import (
 	"net/http"
+	"reflect"
 	"slices"
 	"strings"
 
@@ -53,9 +54,9 @@ func isResponsesRequiredError(err *schemas.BifrostError) bool {
 
 // chatServableViaResponses reports whether the Responses conversion keeps what the
 // caller asked for: the provider serves Responses natively, the request is not a
-// raw body sent byte for byte, no message carries a participant name, and it sets
-// no chat parameter the Responses API lacks (the same parameter guard
-// routeChatReasoningMode applies).
+// raw body sent byte for byte, and every parameter and message it carries is one
+// the conversion maps without loss (an allowlist, so anything not known to convert
+// keeps the provider's error).
 func chatServableViaResponses(ctx *schemas.BifrostContext, provider schemas.Provider, req *schemas.BifrostChatRequest) bool {
 	if !schemas.ChatReasoningModeRequiresResponses(schemas.ResolveBaseProvider(ctx, provider.GetProviderKey())) {
 		return false
@@ -63,11 +64,93 @@ func chatServableViaResponses(ctx *schemas.BifrostContext, provider schemas.Prov
 	if useRawBody, _ := ctx.Value(schemas.BifrostContextKeyUseRawRequestBody).(bool); useRawBody {
 		return false
 	}
-	// The Responses input has no participant name, so a named message would lose it.
-	if slices.ContainsFunc(req.Input, func(message schemas.ChatMessage) bool { return message.Name != nil }) {
+	return chatParamsConvertLosslessly(req.Params) && !slices.ContainsFunc(req.Input, func(message schemas.ChatMessage) bool { return !chatMessageConvertsLosslessly(&message) })
+}
+
+// chatParamsConvertLosslessly reports whether ToResponsesRequest carries every set
+// chat parameter. It clears the fields the conversion maps and requires the rest
+// to be unset, so a field added to ChatParameters later is not converted until it
+// is added here. ExtraParams must be empty: its keys are forwarded unchecked.
+func chatParamsConvertLosslessly(p *schemas.ChatParameters) bool {
+	if p == nil {
+		return true
+	}
+	if len(p.ExtraParams) > 0 || (p.N != nil && *p.N != 1) {
 		return false
 	}
-	return req.Params == nil || len(chatParamsWithoutResponsesEquivalent(req.Params)) == 0
+	// Only these reasoning settings, a response format the converter understands, a
+	// text-only modality and the stream options it maps carry over.
+	if p.Reasoning != nil && (p.Reasoning.Enabled != nil || p.Reasoning.Display != nil) {
+		return false
+	}
+	if p.ResponseFormat != nil && schemas.ResponsesTextConfigFormatFromChatResponseFormat(p.ResponseFormat) == nil {
+		return false
+	}
+	if slices.ContainsFunc(p.Modalities, func(modality string) bool { return modality != "text" }) {
+		return false
+	}
+	if p.StreamOptions != nil && p.StreamOptions.IncludeUsage != nil && !*p.StreamOptions.IncludeUsage {
+		return false
+	}
+	if slices.ContainsFunc(p.Tools, func(tool schemas.ChatTool) bool {
+		return tool.Type != schemas.ChatToolTypeFunction && tool.Type != schemas.ChatToolTypeCustom
+	}) {
+		return false
+	}
+	rest := *p
+	rest.ExtraParams, rest.N, rest.Reasoning, rest.ResponseFormat, rest.Modalities, rest.StreamOptions, rest.Tools = nil, nil, nil, nil, nil, nil, nil
+	rest.LogProbs, rest.MaxCompletionTokens, rest.Metadata, rest.ParallelToolCalls = nil, nil, nil, nil
+	rest.PromptCacheKey, rest.PromptCacheRetention, rest.PromptCacheOptions, rest.SafetyIdentifier = nil, nil, nil, nil
+	rest.ServiceTier, rest.Store, rest.Temperature, rest.TopLogProbs, rest.TopP = nil, nil, nil, nil, nil
+	rest.ToolChoice, rest.User, rest.Verbosity = nil, nil, nil
+	return reflect.ValueOf(rest).IsZero()
+}
+
+// chatMessageConvertsLosslessly reports whether ToResponsesMessages keeps
+// everything a chat message carries: no participant name (the Responses input has
+// none), content blocks the role's Responses item takes, an assistant message that
+// is either text or a refusal (the conversion keeps only the refusal when both are
+// set) without audio, images, annotations or Azure context, and a tool result whose
+// media every Responses provider reads (ToolResultForResponses changes nothing).
+func chatMessageConvertsLosslessly(message *schemas.ChatMessage) bool {
+	if message.Name != nil {
+		return false
+	}
+	switch message.Role {
+	case schemas.ChatMessageRoleSystem, schemas.ChatMessageRoleDeveloper:
+		return message.ChatToolMessage == nil && message.ChatAssistantMessage == nil && chatContentConvertsLosslessly(message.Content, schemas.ChatContentBlockTypeText)
+	case schemas.ChatMessageRoleUser:
+		return message.ChatToolMessage == nil && message.ChatAssistantMessage == nil && chatContentConvertsLosslessly(message.Content, schemas.ChatContentBlockTypeText, schemas.ChatContentBlockTypeImage, schemas.ChatContentBlockTypeFile)
+	case schemas.ChatMessageRoleAssistant:
+		if message.ChatToolMessage != nil {
+			return false
+		}
+		if am := message.ChatAssistantMessage; am != nil {
+			if am.Audio != nil || len(am.Images) > 0 || len(am.Annotations) > 0 || len(am.Context) > 0 {
+				return false
+			}
+			if am.Refusal != nil && message.Content != nil && ((message.Content.ContentStr != nil && *message.Content.ContentStr != "") || len(message.Content.ContentBlocks) > 0) {
+				return false
+			}
+		}
+		return chatContentConvertsLosslessly(message.Content, schemas.ChatContentBlockTypeText)
+	case schemas.ChatMessageRoleTool:
+		return message.ChatAssistantMessage == nil && message.ChatToolMessage != nil && schemas.ToolResultForResponses(message) == message
+	}
+	return false
+}
+
+// chatContentConvertsLosslessly reports whether every content block is one of the
+// allowed types and carries only fields the Responses content block keeps.
+func chatContentConvertsLosslessly(content *schemas.ChatMessageContent, allowed ...schemas.ChatContentBlockType) bool {
+	if content == nil {
+		return true
+	}
+	return !slices.ContainsFunc(content.ContentBlocks, func(block schemas.ChatContentBlock) bool {
+		return !slices.Contains(allowed, block.Type) || block.Refusal != nil || block.InputAudio != nil ||
+			(block.Citations != nil && block.Type != schemas.ChatContentBlockTypeFile) ||
+			(block.ImageURLStruct != nil && block.ImageURLStruct.FileID != nil)
+	})
 }
 
 // chatHasFunctionToolsWithReasoning reports whether a chat request has the shape
