@@ -15877,6 +15877,13 @@
             "additionalProperties": false
             }
           }
+        },
+        "connectors": {
+          "type": "array",
+          "description": "Audit log connectors that stream every committed audit event to an external platform: Splunk HTTP Event Collector, a Sumo Logic HTTP Logs & Metrics Source, or an Amazon Security Lake custom source. One entry per type. An entry is applied when it is new or changed in this file, so a change made in the dashboard is kept until the file entry itself changes. When config.json is the source of truth, the file entries always win and connectors the file does not list are removed. Secrets accept a literal value, an env.VAR_NAME reference or a secret reference. An enabled entry that fails validation is skipped and logged; startup continues.",
+          "items": {
+            "$ref": "#/$defs/audit_log_connector"
+          }
         }
       },
       "additionalProperties": false,
@@ -15887,6 +15894,501 @@
         ]
       },
       "then": { "required": ["active_key_id"] }
+    },
+    "audit_log_connector": {
+      "type": "object",
+      "description": "One audit log connector. Field types are checked for every entry; the destination rules (required fields, URL schemes, patterns, ranges) only when enabled is true, as at startup.",
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": [
+            "splunk",
+            "sumologic",
+            "securitylake"
+          ],
+          "description": "Destination type."
+        },
+        "enabled": {
+          "type": "boolean",
+          "description": "Whether the connector runs. Default: false",
+          "default": false
+        },
+        "config": {
+          "type": "object",
+          "description": "Settings for the destination named by type."
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "splunk"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "properties": {
+              "config": {
+                "$ref": "#/$defs/audit_log_connector_splunk_config"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "splunk"
+              },
+              "enabled": {
+                "const": true
+              }
+            },
+            "required": [
+              "type",
+              "enabled"
+            ]
+          },
+          "then": {
+            "required": [
+              "config"
+            ],
+            "properties": {
+              "config": {
+                "$ref": "#/$defs/audit_log_connector_splunk_delivery"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "sumologic"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "properties": {
+              "config": {
+                "$ref": "#/$defs/audit_log_connector_sumologic_config"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "sumologic"
+              },
+              "enabled": {
+                "const": true
+              }
+            },
+            "required": [
+              "type",
+              "enabled"
+            ]
+          },
+          "then": {
+            "required": [
+              "config"
+            ],
+            "properties": {
+              "config": {
+                "$ref": "#/$defs/audit_log_connector_sumologic_delivery"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "securitylake"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "properties": {
+              "config": {
+                "$ref": "#/$defs/audit_log_connector_securitylake_config"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "securitylake"
+              },
+              "enabled": {
+                "const": true
+              }
+            },
+            "required": [
+              "type",
+              "enabled"
+            ]
+          },
+          "then": {
+            "required": [
+              "config"
+            ],
+            "properties": {
+              "config": {
+                "$ref": "#/$defs/audit_log_connector_securitylake_delivery"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "audit_log_connector_splunk_config": {
+      "type": "object",
+      "description": "Splunk HTTP Event Collector settings.",
+      "properties": {
+        "endpoint": {
+          "type": "string",
+          "description": "HEC base URL (for example https://splunk.example.com:8088) or the full /services/collector/event URL. Must use https unless allow_http is true."
+        },
+        "token": {
+          "$ref": "#/$defs/relay_secret",
+          "description": "HEC token. Sent as 'Authorization: Splunk <token>'."
+        },
+        "index": {
+          "type": "string",
+          "description": "Target index. Empty uses the token's default index."
+        },
+        "source": {
+          "type": "string",
+          "description": "HEC source field. Default: bifrost"
+        },
+        "sourcetype": {
+          "type": "string",
+          "description": "HEC sourcetype field. Default: bifrost:audit"
+        },
+        "host": {
+          "type": "string",
+          "description": "HEC host field. Empty lets Splunk set it."
+        },
+        "ca_cert": {
+          "$ref": "#/$defs/relay_secret",
+          "description": "PEM CA certificate to trust for a self-signed or private-CA HEC endpoint."
+        },
+        "insecure_skip_verify": {
+          "type": "boolean",
+          "description": "Disable TLS certificate verification. Default: false",
+          "default": false
+        },
+        "allow_http": {
+          "type": "boolean",
+          "description": "Allow a plain http:// endpoint. The HEC token and every audit event then travel unencrypted. Default: false",
+          "default": false
+        },
+        "indexer_ack": {
+          "type": "boolean",
+          "description": "Use HEC indexer acknowledgement: resend batches Splunk does not confirm as indexed, up to a limit. The HEC token must have indexer acknowledgement enabled. Default: false",
+          "default": false
+        },
+        "high_severity_only": {
+          "type": "boolean",
+          "description": "Forward only high-severity audit events. Default: false",
+          "default": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "audit_log_connector_sumologic_config": {
+      "type": "object",
+      "description": "Sumo Logic HTTP Logs & Metrics Source settings.",
+      "properties": {
+        "url": {
+          "$ref": "#/$defs/relay_secret",
+          "description": "HTTP Source URL. It embeds the collector token, so treat it as a secret. Must use https."
+        },
+        "source_category": {
+          "type": "string",
+          "description": "X-Sumo-Category header."
+        },
+        "source_name": {
+          "type": "string",
+          "description": "X-Sumo-Name header. Default: bifrost-audit"
+        },
+        "source_host": {
+          "type": "string",
+          "description": "X-Sumo-Host header."
+        },
+        "high_severity_only": {
+          "type": "boolean",
+          "description": "Forward only high-severity audit events. Default: false",
+          "default": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "audit_log_connector_securitylake_config": {
+      "type": "object",
+      "description": "Amazon Security Lake custom source settings. Events are written as OCSF API Activity records in Parquet.",
+      "properties": {
+        "location": {
+          "type": "string",
+          "description": "Custom source location, for example s3://aws-security-data-lake-us-east-1-abc/ext/bifrost/."
+        },
+        "region": {
+          "type": "string",
+          "description": "AWS region of the Security Lake bucket, for example us-east-1."
+        },
+        "account_id": {
+          "type": "string",
+          "description": "12-digit AWS account ID used in the object partition path."
+        },
+        "role_arn": {
+          "type": "string",
+          "description": "Provider role ARN that Security Lake created for the custom source."
+        },
+        "external_id": {
+          "$ref": "#/$defs/relay_secret",
+          "description": "External ID required to assume the provider role."
+        },
+        "access_key_id": {
+          "$ref": "#/$defs/relay_secret",
+          "description": "Static AWS access key ID used to assume the role. Omit to use the default AWS credential chain. Set together with secret_access_key."
+        },
+        "secret_access_key": {
+          "$ref": "#/$defs/relay_secret",
+          "description": "Static AWS secret access key. Set together with access_key_id."
+        },
+        "flush_interval_seconds": {
+          "type": "integer",
+          "description": "How often buffered events are written as an object: 60 to 86400, or 0 for the default. Default: 300"
+        },
+        "high_severity_only": {
+          "type": "boolean",
+          "description": "Forward only high-severity audit events. Default: false",
+          "default": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "audit_log_connector_splunk_delivery": {
+      "description": "Rules a Splunk entry must meet when enabled.",
+      "required": [
+        "endpoint",
+        "token"
+      ],
+      "properties": {
+        "endpoint": {
+          "pattern": "^[Hh][Tt][Tt][Pp][Ss]?://[^/?#\\s]+"
+        },
+        "token": {
+          "$ref": "#/$defs/audit_log_connector_required_secret"
+        }
+      },
+      "if": {
+        "properties": {
+          "endpoint": {
+            "pattern": "^[Hh][Tt][Tt][Pp]://"
+          }
+        },
+        "required": [
+          "endpoint"
+        ]
+      },
+      "then": {
+        "properties": {
+          "allow_http": {
+            "const": true
+          }
+        },
+        "required": [
+          "allow_http"
+        ]
+      }
+    },
+    "audit_log_connector_sumologic_delivery": {
+      "description": "Rules a Sumo Logic entry must meet when enabled.",
+      "required": [
+        "url"
+      ],
+      "properties": {
+        "url": {
+          "$ref": "#/$defs/audit_log_connector_https_secret"
+        }
+      }
+    },
+    "audit_log_connector_securitylake_delivery": {
+      "description": "Rules a Security Lake entry must meet when enabled.",
+      "required": [
+        "location",
+        "region",
+        "account_id",
+        "role_arn",
+        "external_id"
+      ],
+      "properties": {
+        "location": {
+          "pattern": "^s3://[^/]+"
+        },
+        "region": {
+          "pattern": "^[a-z]{2}(-[a-z]+)+-[0-9]+$"
+        },
+        "account_id": {
+          "pattern": "^[0-9]{12}$"
+        },
+        "role_arn": {
+          "pattern": "^arn:aws.*:role/"
+        },
+        "external_id": {
+          "$ref": "#/$defs/audit_log_connector_required_secret"
+        },
+        "flush_interval_seconds": {
+          "anyOf": [
+            {
+              "const": 0
+            },
+            {
+              "minimum": 60,
+              "maximum": 86400
+            }
+          ]
+        }
+      },
+      "dependentRequired": {
+        "access_key_id": [
+          "secret_access_key"
+        ],
+        "secret_access_key": [
+          "access_key_id"
+        ]
+      }
+    },
+    "audit_log_connector_required_secret": {
+      "description": "A secret that must resolve to a value when the connector is enabled: a non-empty literal or env./vault. reference, or a structured secret with a non-empty value, an env or vault reference, or from_env.",
+      "anyOf": [
+        {
+          "type": "string",
+          "minLength": 1
+        },
+        {
+          "type": "object",
+          "required": [
+            "value"
+          ],
+          "properties": {
+            "value": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "ref",
+            "type"
+          ],
+          "properties": {
+            "ref": {
+              "type": "string",
+              "minLength": 1
+            },
+            "type": {
+              "enum": [
+                "env",
+                "vault"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "env_var",
+            "from_env"
+          ]
+        }
+      ]
+    },
+    "audit_log_connector_https_secret": {
+      "description": "A required secret holding a URL. A literal (a string, or an object whose value is not an env or vault reference) must be an absolute https URL with a host. A reference is checked when it is resolved, at startup.",
+      "allOf": [
+        {
+          "$ref": "#/$defs/audit_log_connector_required_secret"
+        },
+        {
+          "if": {
+            "type": "string"
+          },
+          "then": {
+            "anyOf": [
+              {
+                "pattern": "^(env|vault)\\."
+              },
+              {
+                "pattern": "^[Hh][Tt][Tt][Pp][Ss]://[^/?#\\s]+"
+              }
+            ]
+          }
+        },
+        {
+          "if": {
+            "type": "object",
+            "required": [
+              "value"
+            ],
+            "properties": {
+              "value": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "not": {
+              "required": [
+                "type"
+              ],
+              "properties": {
+                "type": {
+                  "enum": [
+                    "env",
+                    "vault"
+                  ]
+                }
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "value": {
+                "anyOf": [
+                  {
+                    "pattern": "^(env|vault)\\."
+                  },
+                  {
+                    "pattern": "^[Hh][Tt][Tt][Pp][Ss]://[^/?#\\s]+"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      ]
     },
     "large_payload_optimization": {
       "type": "object",
