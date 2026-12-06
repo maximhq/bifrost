@@ -66,9 +66,10 @@ type BumpAllSkillsVersionRequest struct {
 
 // NewSkillsHandler creates a new SkillsHandler. store is nil when the config store is disabled;
 // the routes then answer 503 from RequireConfigStoreMiddleware.
-// objectStore may be nil; when nil, file uploads fall back to DB blobs.
-func NewSkillsHandler(store configstore.ConfigStore, objectStore objectstore.ObjectStore) *SkillsHandler {
-	return &SkillsHandler{store: store, objectStore: objectStore}
+// objectStore may be nil; when nil, file uploads fall back to DB blobs. Nothing is required, so the
+// error is always nil.
+func NewSkillsHandler(store configstore.ConfigStore, objectStore objectstore.ObjectStore) (*SkillsHandler, error) {
+	return &SkillsHandler{store: store, objectStore: objectStore}, nil
 }
 
 // RegisterRoutes registers the routes for the SkillsHandler.
@@ -643,7 +644,10 @@ func (h *SkillsHandler) shiftVersion(ctx *fasthttp.RequestCtx) {
 	written := map[string]any{"id": id, "name": shiftedName, "latest_version": req.Version}
 	rec := lib.RecordAuditChange(ctx, "skill.version_shifted", "skill", id, shiftedName, previous, written)
 
-	skill, err := h.store.GetSkill(ctx, id)
+	// The read-back is retried as a reload's re-read is, so one failed read does not fail the answer.
+	skill, err := lib.ReadDBRowWithRetries(ctx, func(readCtx context.Context) (*tables.TableSkill, error) {
+		return h.store.GetSkill(readCtx, id)
+	})
 	if err != nil {
 		logger.Error("failed to reload skill after version shift: %v", err)
 		SendError(ctx, fasthttp.StatusInternalServerError, "version shifted but failed to reload skill")
@@ -721,7 +725,9 @@ func (h *SkillsHandler) updateSkill(ctx *fasthttp.RequestCtx) {
 	}
 
 	rec := lib.RecordAuditChange(ctx, "skill.updated", "skill", id, skill.Name, before, auditSkill(skill))
-	reloadedSkill, err := h.store.GetSkill(ctx, id)
+	reloadedSkill, err := lib.ReadDBRowWithRetries(ctx, func(readCtx context.Context) (*tables.TableSkill, error) {
+		return h.store.GetSkill(readCtx, id)
+	})
 	if err != nil {
 		logger.Error("failed to reload skill after update: %v", err)
 		SendError(ctx, fasthttp.StatusInternalServerError, "skill updated but failed to reload skill")
