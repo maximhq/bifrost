@@ -734,21 +734,26 @@ func lastKnownListModelsShortCircuit(ctx *schemas.BifrostContext, req *schemas.B
 
 // stripClientRawFields removes the raw request/response bytes that were captured only for
 // storage (the drop flags on ctx) from a response or error about to reach the client, including
-// the errors nested in list-models key statuses.
-func stripClientRawFields(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) {
+// the errors nested in list-models key statuses. It returns the error to hand the client: a copy
+// when anything was dropped, because a post-hook (the logging plugin's error_details) may keep the
+// original and serialize it later. The response is stripped in place: post-hooks copy what they
+// keep from it (the logging plugin stores the model list and marshals the raw bytes up front).
+func stripClientRawFields(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) *schemas.BifrostError {
 	dropReq, _ := ctx.Value(schemas.BifrostContextKeyDropRawRequestFromClient).(bool)
 	dropResp, _ := ctx.Value(schemas.BifrostContextKeyDropRawResponseFromClient).(bool)
 	if !dropReq && !dropResp {
-		return
+		return bifrostErr
 	}
 	if bifrostErr != nil {
+		clientErr := *bifrostErr
 		if dropReq {
-			bifrostErr.ExtraFields.RawRequest = nil
+			clientErr.ExtraFields.RawRequest = nil
 		}
 		if dropResp {
-			bifrostErr.ExtraFields.RawResponse = nil
+			clientErr.ExtraFields.RawResponse = nil
 		}
-		bifrostErr.ExtraFields.KeyStatuses = keyStatusesWithoutRaw(bifrostErr.ExtraFields.KeyStatuses, dropReq, dropResp)
+		clientErr.ExtraFields.KeyStatuses = keyStatusesWithoutRaw(clientErr.ExtraFields.KeyStatuses, dropReq, dropResp)
+		bifrostErr = &clientErr
 	}
 	if resp != nil {
 		extraField := resp.GetExtraFields()
@@ -762,6 +767,7 @@ func stripClientRawFields(ctx *schemas.BifrostContext, resp *schemas.BifrostResp
 			resp.ListModelsResponse.KeyStatuses = keyStatusesWithoutRaw(resp.ListModelsResponse.KeyStatuses, dropReq, dropResp)
 		}
 	}
+	return bifrostErr
 }
 
 // listLastKnownModels serves a provider's last-known catalog models for a first-page poll that
@@ -772,6 +778,10 @@ func stripClientRawFields(ctx *schemas.BifrostContext, resp *schemas.BifrostResp
 // log row with the poll, whose late reply may still land on the poll's own row; it names the poll
 // as its parent request so the logs show it as that poll's last-known pass.
 func (bifrost *Bifrost) listLastKnownModels(ctx *schemas.BifrostContext, pollRequestID string, req *schemas.BifrostListModelsRequest, pollErr *schemas.BifrostError) *schemas.BifrostListModelsResponse {
+	// The abandoned poll's worker may still read req, and the pass's pre-hooks may write the
+	// request they get, so the pass runs on its own copy, taken after the poll's pre-hooks routed it.
+	passReq := *req
+	req = &passReq
 	models := bifrost.lastKnownModelsFromCatalog(req.Provider, req.Unfiltered)
 	if len(models) == 0 {
 		return nil
@@ -6757,7 +6767,7 @@ func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.Bif
 				resp.PopulateExtraFields(req.RequestType, provider, model, model)
 			}
 			drainAndAttachPluginLogs(ctx)
-			stripClientRawFields(ctx, resp, bifrostErr)
+			bifrostErr = stripClientRawFields(ctx, resp, bifrostErr)
 			if bifrostErr != nil {
 				return nil, bifrostErr
 			}
@@ -6773,7 +6783,7 @@ func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.Bif
 				resp.PopulateExtraFields(req.RequestType, provider, model, model)
 			}
 			drainAndAttachPluginLogs(ctx)
-			stripClientRawFields(ctx, resp, bifrostErr)
+			bifrostErr = stripClientRawFields(ctx, resp, bifrostErr)
 			if bifrostErr != nil {
 				return nil, bifrostErr
 			}
@@ -6875,7 +6885,7 @@ func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.Bif
 		if bifrostErr != nil {
 			bifrost.releaseChannelMessage(msg)
 			// A post-hook can turn the reply into an error; strip it like any other.
-			stripClientRawFields(ctx, nil, bifrostErr)
+			bifrostErr = stripClientRawFields(ctx, nil, bifrostErr)
 			return nil, bifrostErr
 		}
 		bifrost.releaseChannelMessage(msg)
@@ -6902,7 +6912,7 @@ func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.Bif
 		drainAndAttachPluginLogs(msg.Context)
 		bifrost.releaseChannelMessage(msg)
 		// Strip raw fields on error path too.
-		stripClientRawFields(ctx, resp, bifrostErrPtr)
+		bifrostErrPtr = stripClientRawFields(ctx, resp, bifrostErrPtr)
 		if bifrostErrPtr != nil {
 			return nil, bifrostErrPtr
 		}

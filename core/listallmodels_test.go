@@ -895,3 +895,158 @@ func TestListModelsPostHookRejectionDropsRawFromClient(t *testing.T) {
 		t.Fatalf("post-hook rejection sent raw_response to the client with store-only raw capture: %s", body)
 	}
 }
+
+// passRequestWriter writes the list request the last-known pass's pre-hook receives, as the
+// LLMPlugin contract allows; the pass is the list call that names a parent request.
+type passRequestWriter struct{}
+
+func (p *passRequestWriter) GetName() string { return "pass-request-writer" }
+func (p *passRequestWriter) Cleanup() error  { return nil }
+func (p *passRequestWriter) PreRequestHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) error {
+	return nil
+}
+func (p *passRequestWriter) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+	if parent, _ := ctx.Value(schemas.BifrostContextKeyParentRequestID).(string); parent != "" && req.ListModelsRequest != nil {
+		req.ListModelsRequest.Provider = schemas.Groq
+		req.ListModelsRequest.PageSize = schemas.DefaultPageSize
+		req.ListModelsRequest.PageToken = ""
+	}
+	return req, nil, nil
+}
+func (p *passRequestWriter) PostLLMHook(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+	return resp, bifrostErr, nil
+}
+
+// The abandoned poll's worker still reads the poll's list request after the page deadline, so the
+// last-known pass must not hand that same request to its pre-hooks, which may write it. This test
+// only fails under -race (the shared request is a data race, not a wrong result).
+func TestListAllModelsLastKnownPassDoesNotShareThePollRequest(t *testing.T) {
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	lateSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-release
+		openAIStyleModelsHandler("late-model")(w, r)
+	}))
+	t.Cleanup(func() {
+		releaseOnce.Do(func() { close(release) })
+		lateSrv.Close()
+	})
+
+	account := NewMockAccount()
+	account.AddProviderWithBaseURL(schemas.Groq, 1, 10, lateSrv.URL)
+	account.SetKeysForProvider(schemas.Groq, wildcardKey(schemas.Groq))
+	tuneProviderForTest(t, account, schemas.Groq)
+
+	oldTimeout := listAllModelsProviderTimeout
+	listAllModelsProviderTimeout = 400 * time.Millisecond
+	t.Cleanup(func() { listAllModelsProviderTimeout = oldTimeout })
+
+	client, initErr := Init(context.Background(), schemas.BifrostConfig{
+		Account:      account,
+		Logger:       NewNoOpLogger(),
+		ModelCatalog: &staticListerCatalog{modelsByProvider: map[schemas.ModelProvider][]string{schemas.Groq: {"llama-3.3-70b-versatile"}}},
+		LLMPlugins:   []schemas.LLMPlugin{&passRequestWriter{}},
+	})
+	if initErr != nil {
+		t.Fatalf("Init failed: %v", initErr)
+	}
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	defer ctx.Cancel()
+	resp, bfErr := client.ListAllModels(ctx, &schemas.BifrostListModelsRequest{})
+	if bfErr != nil {
+		t.Fatalf("ListAllModels returned error: %s", bfErr.GetErrorString())
+	}
+	if !containsModelID(resp, "groq/llama-3.3-70b-versatile") {
+		t.Fatalf("last-known models for the timed-out provider missing from aggregate; got %v", modelIDs(resp))
+	}
+	// Let the abandoned worker finish reading its request before the race detector's verdict.
+	releaseOnce.Do(func() { close(release) })
+	client.Shutdown()
+}
+
+// errorRetainer keeps the error pointer its post-hook receives, the way the logging plugin keeps
+// it as error_details and serializes it later, and notes whether it carried raw bytes then.
+type errorRetainer struct {
+	mu        sync.Mutex
+	retained  *schemas.BifrostError
+	rawAtHook bool
+}
+
+func (p *errorRetainer) GetName() string { return "error-retainer" }
+func (p *errorRetainer) Cleanup() error  { return nil }
+func (p *errorRetainer) PreRequestHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) error {
+	return nil
+}
+func (p *errorRetainer) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+	return req, nil, nil
+}
+func (p *errorRetainer) PostLLMHook(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+	if bifrostErr != nil {
+		p.mu.Lock()
+		p.retained = bifrostErr
+		p.rawAtHook = errorCarriesRaw(bifrostErr)
+		p.mu.Unlock()
+	}
+	return resp, bifrostErr, nil
+}
+
+// errorCarriesRaw reports whether err, or an error nested in its key statuses, has raw bytes.
+func errorCarriesRaw(err *schemas.BifrostError) bool {
+	if err.ExtraFields.RawRequest != nil || err.ExtraFields.RawResponse != nil {
+		return true
+	}
+	for _, ks := range err.ExtraFields.KeyStatuses {
+		if ks.Error != nil && (ks.Error.ExtraFields.RawRequest != nil || ks.Error.ExtraFields.RawResponse != nil) {
+			return true
+		}
+	}
+	return false
+}
+
+// Stripping store-only raw bytes for the client must not touch the error a post-hook kept: the
+// logging plugin stores that one, raw fields included, after the client already got its copy.
+func TestListModelsClientRawStripLeavesRetainedErrorIntact(t *testing.T) {
+	failingSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"error":{"message":"upstream exploded","type":"server_error"}}`))
+	}))
+	t.Cleanup(failingSrv.Close)
+
+	account := NewMockAccount()
+	account.AddProviderWithBaseURL(schemas.Groq, 1, 10, failingSrv.URL)
+	account.SetKeysForProvider(schemas.Groq, wildcardKey(schemas.Groq))
+	tuneProviderForTest(t, account, schemas.Groq)
+	account.configs[schemas.Groq].StoreRawRequestResponse = true
+
+	retainer := &errorRetainer{}
+	client, initErr := Init(context.Background(), schemas.BifrostConfig{
+		Account:    account,
+		Logger:     NewNoOpLogger(),
+		LLMPlugins: []schemas.LLMPlugin{retainer},
+	})
+	if initErr != nil {
+		t.Fatalf("Init failed: %v", initErr)
+	}
+	t.Cleanup(client.Shutdown)
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	defer ctx.Cancel()
+	resp, bfErr := client.ListModelsRequest(ctx, &schemas.BifrostListModelsRequest{Provider: schemas.Groq})
+	if bfErr == nil {
+		t.Fatalf("expected the provider error; got %v", modelIDs(resp))
+	}
+	retainer.mu.Lock()
+	retained, rawAtHook := retainer.retained, retainer.rawAtHook
+	retainer.mu.Unlock()
+	if retained == nil || !rawAtHook {
+		t.Fatal("the post-hook saw no error with raw bytes, so the test proves nothing")
+	}
+	if errorCarriesRaw(bfErr) {
+		t.Fatalf("the client error still carries raw bytes with store-only raw capture: %+v", bfErr.ExtraFields)
+	}
+	if !errorCarriesRaw(retained) {
+		t.Fatal("stripping the client error removed the raw bytes from the error the post-hook kept")
+	}
+}
