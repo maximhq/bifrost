@@ -62,7 +62,7 @@ type Store struct {
 	mu                     sync.RWMutex
 	pricingData            *livestore.Table[string, configstoreTables.TableModelPricing] // model|provider|mode → row
 	baseModelIndex         *livestore.Table[string, string]                              // model → canonical base name
-	capabilityKeys         *livestore.Table[string, string]                              // model|provider| without a chat/responses/completion row → key its lookup picks
+	modelKeys              *livestore.Table[string, []string]                            // model|provider| → its pricing keys, sorted
 	familyKeys             *livestore.Table[string, string]                              // EncodeKey(base model, provider) → key a family lookup picks
 	supportedResponseTypes *livestore.Table[string, []string]                            // model → [chat_completion, responses, …]
 	supportedParams        *livestore.Table[string, []string]                            // model → [temperature, top_p, …]
@@ -406,8 +406,14 @@ func (s *Store) capabilityEntryForExactUnsafe(model string, provider schemas.Mod
 			return convertTablePricingToEntry(&pricing)
 		}
 	}
-	key, ok := s.capabilityKeys.Get(makeKeyNormalized(model, string(provider), ""))
-	if !ok {
+	keys, _ := s.modelKeys.Get(makeKeyNormalized(model, string(provider), ""))
+	var key string
+	for _, candidate := range keys {
+		if key == "" || capabilityKeyBefore(candidate, key) {
+			key = candidate
+		}
+	}
+	if key == "" {
 		return nil
 	}
 	return s.capabilityEntryForKeyUnsafe(key)
@@ -455,32 +461,27 @@ func capabilityKeyBefore(key, current string) bool {
 	return rankKey < rankCurrent || (rankKey == rankCurrent && key < current)
 }
 
-// rebuildCapabilityIndexUnsafe refills capabilityKeys and familyKeys from pricingData, so a
-// capability lookup that misses the preferred modes reads one entry instead of walking every row.
-// capabilityKeys holds, for each model and provider with no chat, responses or text-completion
-// row, its alphabetically first key; familyKeys holds, for each base model and provider, the key
-// of the family's rows that capabilityKeyBefore puts first. baseModelIndex must already hold this
-// rebuild's base models. Caller MUST hold s.mu write-lock.
-func (s *Store) rebuildCapabilityIndexUnsafe() {
-	byModel := make(map[string]string)
+// rebuildKeyIndexesUnsafe refills modelKeys and familyKeys from pricingData, so a lookup by model
+// and provider, or by base model and provider, reads one entry instead of walking every row.
+// modelKeys holds, for each model and provider, its pricing keys in sort order; familyKeys holds, for
+// each base model and provider, the key of the family's rows that capabilityKeyBefore puts first.
+// baseModelIndex must already hold this rebuild's base models. Caller MUST hold s.mu write-lock.
+func (s *Store) rebuildKeyIndexesUnsafe() {
+	byModel := make(map[string][]string)
 	byFamily := make(map[string]string)
-	pick := func(index map[string]string, indexKey, key string) {
-		if current, ok := index[indexKey]; !ok || capabilityKeyBefore(key, current) {
-			index[indexKey] = key
-		}
-	}
 	for key, pricing := range tableEntries(s.pricingData) {
 		if i := strings.LastIndexByte(key, '|'); i >= 0 {
-			pick(byModel, key[:i+1], key)
+			byModel[key[:i+1]] = append(byModel[key[:i+1]], key)
 		}
-		pick(byFamily, livestore.EncodeKey(s.baseModelNameUnsafe(pricing.Model), normalizeProvider(pricing.Provider)), key)
-	}
-	for prefix, key := range byModel {
-		if capabilityKeyRank(key) < len(capabilityModes) {
-			delete(byModel, prefix)
+		family := livestore.EncodeKey(s.baseModelNameUnsafe(pricing.Model), normalizeProvider(pricing.Provider))
+		if current, ok := byFamily[family]; !ok || capabilityKeyBefore(key, current) {
+			byFamily[family] = key
 		}
 	}
-	fillTable(s.capabilityKeys, byModel)
+	for _, keys := range byModel {
+		slices.Sort(keys)
+	}
+	fillTable(s.modelKeys, byModel)
 	fillTable(s.familyKeys, byFamily)
 }
 
@@ -572,9 +573,9 @@ func pricingRowBeats(row, current configstoreTables.TableModelPricing) bool {
 // --- Internal: rebuild the datasheet view from current pricingData ---
 
 // rebuildDatasheetViewUnsafe regenerates baseModelIndex, datasheetByProvider,
-// and deprecatedByProvider from rows, then the capability indexes from
-// pricingData. Every write to pricingData ends here, so the indexes never lag
-// it. Caller MUST hold s.mu write-lock.
+// and deprecatedByProvider from rows, then the key indexes from pricingData.
+// Every write to pricingData ends here, so the indexes never lag it. Caller
+// MUST hold s.mu write-lock.
 func (s *Store) rebuildDatasheetViewUnsafe(rows []configstoreTables.TableModelPricing) {
 	s.baseModelIndex.Flush()
 	providerModels := make(map[schemas.ModelProvider]map[string]struct{})
@@ -621,7 +622,7 @@ func (s *Store) rebuildDatasheetViewUnsafe(rows []configstoreTables.TableModelPr
 		s.deprecatedByProvider.Put(provider, models)
 	}
 
-	s.rebuildCapabilityIndexUnsafe()
+	s.rebuildKeyIndexesUnsafe()
 	s.writeGen.Add(1)
 }
 

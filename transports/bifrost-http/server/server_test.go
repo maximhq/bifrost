@@ -371,11 +371,10 @@ func TestVirtualMCPAssignmentsFollowTheKey(t *testing.T) {
 	require.NoError(t, err)
 	def := &configstoreTables.TableVirtualMCP{Name: "research", Enabled: true}
 	require.NoError(t, store.CreateVirtualMCP(ctx, def))
-	reloaded, err := server.ReloadVirtualMCP(ctx, def.ID)
-	require.NoError(t, err)
-	require.Equal(t, "research", reloaded.Name)
-	_, held := server.Config.LiveStore.Collections.VirtualMCPs.Get(registry.VirtualMCPKey(def.ID))
+	require.NoError(t, server.ReloadVirtualMCP(ctx, def.ID))
+	rec, held := server.Config.LiveStore.Collections.VirtualMCPs.Get(registry.VirtualMCPKey(def.ID))
 	require.True(t, held, "the definition is in memory")
+	require.Equal(t, "research", rec.Name)
 
 	require.NoError(t, store.AttachVirtualMCPToVirtualKey(ctx, def.ID, "vk-1"))
 	require.NoError(t, server.ReloadVirtualMCPAssignment(ctx, "vk-1", def.ID, true))
@@ -447,7 +446,11 @@ func (*agentGatewayRouteStore) ListAgentRegistrations(context.Context) ([]schema
 func (*agentGatewayRouteStore) GetAgentRegistration(context.Context, string) (*schemas.AgentRegistration, error) {
 	return nil, agent.ErrNotFound
 }
-func (*agentGatewayRouteStore) DeleteAgentRegistration(context.Context, string) error { return nil }
+
+// DeleteAgentRegistration accepts every delete.
+func (*agentGatewayRouteStore) DeleteAgentRegistration(context.Context, string) error {
+	return nil
+}
 func (*agentGatewayRouteStore) ListDueAgentPushDeliveries(context.Context, time.Time, int) ([]schemas.AgentPushDelivery, error) {
 	return nil, nil
 }
@@ -558,18 +561,26 @@ func TestAgentGatewayRoutesRegisteredAfterStartupInitialization(t *testing.T) {
 	SetLogger(agentGatewayRouteLogger{})
 	t.Cleanup(func() { SetLogger(nil) })
 	requireNoError(s.InitializeAgentGateway(context.Background(), nil))
-	firstHandler := s.AgentGatewayHandler
-	if firstHandler == nil {
-		t.Fatal("expected Agent Gateway handler to be initialized")
+	firstManager := s.agentGatewayManager
+	if firstManager == nil {
+		t.Fatal("expected Agent Gateway manager to be initialized")
 	}
 	defer s.CloseAgentGateway()
+	// The handler is built with the manager, so a change applied before the routes are registered
+	// reaches the agents through it; the routes wait for RegisterAgentGatewayRoutes.
+	firstHandler := s.AgentGatewayHandler
+	if firstHandler == nil {
+		t.Fatal("expected Agent Gateway handler to be built with its manager")
+	}
+	if status := routeStatus(s.Router, fasthttp.MethodGet, "/api/agents"); status != fasthttp.StatusTeapot {
+		t.Fatalf("/api/agents returned %d before its routes were registered, want the router's not-found", status)
+	}
 	requireNoError(s.InitializeAgentGateway(context.Background(), nil))
-	if s.AgentGatewayHandler != firstHandler {
-		t.Fatal("expected Agent Gateway handler to be constructed only once")
+	if s.agentGatewayManager != firstManager || s.AgentGatewayHandler != firstHandler {
+		t.Fatal("expected Agent Gateway manager and handler to be constructed only once")
 	}
 
-	s.AgentGatewayHandler.RegisterManagementRoutes(s.Router)
-	s.AgentGatewayHandler.RegisterProtocolRoutes(s.Router)
+	requireNoError(s.RegisterAgentGatewayRoutes(nil, nil))
 	s.Router.NotFound = func(ctx *fasthttp.RequestCtx) { ctx.SetStatusCode(fasthttp.StatusTeapot) }
 
 	for _, route := range []struct {
@@ -1299,17 +1310,6 @@ func TestOnKeyUpdated_DisabledKeySkipsFetchButInvalidatesCache(t *testing.T) {
 	}
 }
 
-// reloadProviderConfigStore is the minimum ConfigStore ReloadProvider needs:
-// it only ever calls GetProvider before touching the model catalog.
-type reloadProviderConfigStore struct {
-	configstore.ConfigStore
-	provider *configstoreTables.TableProvider
-}
-
-func (s *reloadProviderConfigStore) GetProvider(context.Context, schemas.ModelProvider) (*configstoreTables.TableProvider, error) {
-	return s.provider, nil
-}
-
 // newReloadProviderServer builds a BifrostHTTPServer wired for ReloadProvider
 // with model discovery guaranteed to write nothing.
 //
@@ -1328,19 +1328,14 @@ func (s *reloadProviderConfigStore) GetProvider(context.Context, schemas.ModelPr
 // server never has.
 func newReloadProviderServer(t testing.TB, catalog *modelcatalog.ModelCatalog, provider schemas.ModelProvider, keys []schemas.Key, keyless bool) *BifrostHTTPServer {
 	customProviderConfig := &schemas.CustomProviderConfig{
-		IsKeyLess:       keyless,
-		AllowedRequests: &schemas.AllowedRequests{ListModels: false},
+		BaseProviderType: schemas.OpenAI,
+		IsKeyLess:        keyless,
+		AllowedRequests:  &schemas.AllowedRequests{ListModels: false},
 	}
 	return &BifrostHTTPServer{
 		Ctx:    schemas.NewBifrostContext(context.Background(), schemas.NoDeadline),
 		Client: &bifrost.Bifrost{},
-		Config: libtest.FileOnly(t, &lib.Config{
-			ConfigStore: &reloadProviderConfigStore{provider: &configstoreTables.TableProvider{
-				Name:                 string(provider),
-				CustomProviderConfig: customProviderConfig,
-			}},
-			ModelCatalog: catalog,
-		}, map[schemas.ModelProvider]configstore.ProviderConfig{
+		Config: libtest.WithProviders(t, &lib.Config{ModelCatalog: catalog}, map[schemas.ModelProvider]configstore.ProviderConfig{
 			provider: {
 				CustomProviderConfig: customProviderConfig,
 			},
@@ -1439,8 +1434,12 @@ func newProviderRegistrationFixture(t *testing.T) *providerRegistrationFixture {
 	cfg.BasePlugins.Store(&[]schemas.BasePlugin{gov, routingPlugin})
 	s := &BifrostHTTPServer{Config: cfg, Client: client, Ctx: schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)}
 	r := router.New()
-	handlers.NewProviderHandler(s, cfg, client).RegisterRoutes(r)
-	handlers.NewInferenceHandler(s, client, cfg).RegisterRoutes(r)
+	providerHandler, err := handlers.NewProviderHandler(s, cfg, client)
+	require.NoError(t, err)
+	providerHandler.RegisterRoutes(r)
+	inferenceHandler, err := handlers.NewInferenceHandler(s, client, cfg)
+	require.NoError(t, err)
+	inferenceHandler.RegisterRoutes(r)
 	integrations.NewOpenAIRouter(client, cfg, s, noopTestLogger{}).RegisterRoutes(r)
 	createBody := fmt.Sprintf(`{"provider":%q,"network_config":{"base_url":%q,"allow_private_network":true,"max_retries":0},"concurrency_and_buffer_size":{"concurrency":1,"buffer_size":2},"custom_provider_config":{"base_provider_type":"openai","is_key_less":true,"allowed_requests":{"chat_completion":true,"chat_completion_stream":true,"responses":true,"responses_stream":true}}}`, target, upstream.URL)
 	return &providerRegistrationFixture{router: r, server: s, provider: target, createBody: createBody, targetCalls: &targetCalls, otherCalls: &otherCalls}
@@ -1539,7 +1538,7 @@ type reloadWithRequest struct {
 	body           string
 }
 
-func (r *reloadWithRequest) ReloadProvider(ctx context.Context, provider schemas.ModelProvider, isNew bool) (*configstoreTables.TableProvider, error) {
+func (r *reloadWithRequest) ReloadProvider(ctx context.Context, provider schemas.ModelProvider, isNew bool, opts ...livestore.RefreshOption) (*configstoreTables.TableProvider, error) {
 	table, err := r.BifrostHTTPServer.ReloadProvider(ctx, provider, isNew)
 	if err != nil || r.calls.Add(1) > 1 {
 		return table, err
@@ -1558,8 +1557,12 @@ func startReloadWithRequest(t *testing.T, fixture *providerRegistrationFixture, 
 	t.Helper()
 	manager := &reloadWithRequest{BifrostHTTPServer: fixture.server, t: t, model: string(fixture.provider) + "/registration-model", fail: fail}
 	r := router.New()
-	handlers.NewProviderHandler(manager, fixture.server.Config, fixture.server.Client).RegisterRoutes(r)
-	handlers.NewInferenceHandler(fixture.server, fixture.server.Client, fixture.server.Config).RegisterRoutes(r)
+	providerHandler, err := handlers.NewProviderHandler(manager, fixture.server.Config, fixture.server.Client)
+	require.NoError(t, err)
+	providerHandler.RegisterRoutes(r)
+	inferenceHandler, err := handlers.NewInferenceHandler(fixture.server, fixture.server.Client, fixture.server.Config)
+	require.NoError(t, err)
+	inferenceHandler.RegisterRoutes(r)
 	fixture.router = r
 	baseURL, httpClient := fixture.startGateway(t)
 	manager.baseURL, manager.client = baseURL, httpClient
@@ -1586,6 +1589,7 @@ type deleteObserver struct {
 	onDelete func(schemas.ModelProvider)
 }
 
+// DeleteProvider reports the provider to onDelete, then deletes it through the store.
 func (d *deleteObserver) DeleteProvider(ctx context.Context, provider schemas.ModelProvider, tx ...*gorm.DB) error {
 	d.onDelete(provider)
 	return d.ConfigStore.DeleteProvider(ctx, provider, tx...)
@@ -1637,6 +1641,14 @@ func TestProviderRegistration_ConcurrentCreateWaitsForRollback(t *testing.T) {
 	result := <-second
 	require.Equal(t, 200, result[0], result[1])
 	assert.True(t, schemas.IsKnownProvider(string(fixture.provider)), "the rollback unregistered the second create's prefix")
+
+	// The rollback deleted the provider, and with it the key's provider config naming it, as every
+	// provider delete does, and memory followed; the key is granted the provider again for the request.
+	ctx := context.Background()
+	require.NoError(t, fixture.server.Config.ConfigStore.CreateVirtualKeyProviderConfig(ctx, &configstoreTables.TableVirtualKeyProviderConfig{
+		VirtualKeyID: "registration-vk", Provider: string(fixture.provider), AllowedModels: schemas.WhiteList{"*"}, AllowAllKeys: true, Weight: schemas.Ptr(0.0),
+	}))
+	require.NoError(t, fixture.server.Config.LiveStore.Refresh(ctx, []livestore.Ref{{Kind: livestore.KindVirtualKey, ID: "registration-vk"}}))
 
 	status, body = providerRegistrationHTTPRequest(t, httpClient, "POST", baseURL+"/v1/chat/completions", fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"Hi"}]}`, string(fixture.provider)+"/registration-model"), "sk-bf-registration")
 	require.Equal(t, 200, status, body)
@@ -2489,7 +2501,7 @@ func TestIssue8212RetentionChange(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				cfg := &lib.Config{ConfigStore: cs, LogsStore: ls, ClientConfig: initial}
+				cfg := &lib.Config{ConfigStore: cs, LogsStore: ls, ClientConfig: initial, LiveStore: liveStoreForTest(t)}
 				s := &BifrostHTTPServer{Config: cfg}
 				manager, ok := ls.(logstore.LogRetentionManager)
 				if !ok {
@@ -2532,7 +2544,9 @@ func TestIssue8212RetentionChange(t *testing.T) {
 
 				// Exercise the production route and the actual server reload callback.
 				r := router.New()
-				handlers.NewConfigHandler(s, cfg).RegisterRoutes(r)
+				configHandler, err := handlers.NewConfigHandler(s, s, cfg)
+				require.NoError(t, err)
+				configHandler.RegisterRoutes(r)
 				var req fasthttp.Request
 				req.Header.SetMethod("PUT")
 				req.Header.SetContentType("application/json")
@@ -3776,10 +3790,10 @@ func scopedModelConfigIDs(gs *governance.LocalGovernanceStore, scope, scopeID st
 }
 
 // TestRemovingADeletedTeamOrCustomerClearsItsReferences checks that removing a team or customer
-// whose row the database has deleted leaves no key or team naming it, as the removal always
-// has: the records under it are re-read with the reference the delete cleared. The delete routes
-// therefore delete the row before they remove the record; removed first, the records under it
-// would be re-read still naming it.
+// whose row the database has deleted leaves no key or team naming it: the records naming it are
+// re-read, through its links, with the reference the delete cleared. The delete routes therefore
+// delete the row before they remove the record; removed first, the records under it would be
+// re-read still naming it.
 func TestRemovingADeletedTeamOrCustomerClearsItsReferences(t *testing.T) {
 	server, gs := governedServer(t)
 	ctx := context.Background()
@@ -3948,52 +3962,9 @@ func TestRemoveProviderWithoutGovernanceOrCatalog(t *testing.T) {
 			defer client.Shutdown()
 
 			server := &BifrostHTTPServer{Config: cfg, Client: client, Ctx: schemas.NewBifrostContext(context.Background(), time.Time{})}
+			require.NoError(t, cfg.ConfigStore.DeleteProvider(context.Background(), provider))
 			require.NoError(t, server.RemoveProvider(context.Background(), provider))
 			require.False(t, cfg.IsProviderConfigured(provider))
-		})
-	}
-}
-
-// deleteProviderErrStore answers every provider delete with err.
-type deleteProviderErrStore struct {
-	configstore.ConfigStore
-	err error
-}
-
-func (s deleteProviderErrStore) DeleteProvider(context.Context, schemas.ModelProvider, ...*gorm.DB) error {
-	return s.err
-}
-
-// TestRemoveProviderStoreErrors pins that an already deleted provider is lib.ErrNotFound and any other store error is not.
-func TestRemoveProviderStoreErrors(t *testing.T) {
-	prevLogger := logger
-	logger = noopTestLogger{}
-	defer func() { logger = prevLogger }()
-	lib.SetLogger(noopTestLogger{})
-
-	for _, tc := range []struct {
-		name     string
-		err      error
-		notFound bool
-	}{
-		{"already deleted", configstore.ErrNotFound, true},
-		{"database error", errors.New("connection refused"), false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			cfg := libtest.Config(t, nil, nil)
-			cfg.ConfigStore = deleteProviderErrStore{ConfigStore: cfg.ConfigStore, err: tc.err}
-			client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
-				Account: lib.NewBaseAccount(cfg),
-				Logger:  bifrost.NewDefaultLogger(schemas.LogLevelError),
-			})
-			require.NoError(t, err)
-			defer client.Shutdown()
-
-			server := &BifrostHTTPServer{Config: cfg, Client: client, Ctx: schemas.NewBifrostContext(context.Background(), time.Time{})}
-			err = server.RemoveProvider(context.Background(), "gone-provider")
-			require.Error(t, err)
-			require.Equal(t, tc.notFound, errors.Is(err, lib.ErrNotFound))
-			require.False(t, lib.IsSavedNotApplied(err))
 		})
 	}
 }

@@ -123,7 +123,8 @@ func TestAgentGatewayMutationStopsWhenPreviousRegistrationReadFails(t *testing.T
 	defer manager.Close()
 
 	mutations := &recordingAgentRegistrationManager{}
-	h := NewAgentGatewayHandler(manager, mutations, &lib.Config{}, nil)
+	h, err := NewAgentGatewayHandler(manager, mutations, &lib.Config{LiveStore: liveStoreForTest(t)}, pricingOverrideTestGovernanceManager{})
+	require.NoError(t, err)
 
 	updateCtx := &fasthttp.RequestCtx{}
 	updateCtx.SetUserValue("name", "agent-one")
@@ -137,6 +138,21 @@ func TestAgentGatewayMutationStopsWhenPreviousRegistrationReadFails(t *testing.T
 	h.delete(deleteCtx)
 	require.Equal(t, fasthttp.StatusInternalServerError, deleteCtx.Response.StatusCode())
 	require.Zero(t, mutations.deleteCalls)
+}
+
+// TestAgentGatewayRemoveRegistrationReturnsTheRecordRemovalError pins that removing a
+// registration deleted elsewhere returns the error when its record cannot be dropped, so the caller
+// can report it instead of it being only logged.
+func TestAgentGatewayRemoveRegistrationReturnsTheRecordRemovalError(t *testing.T) {
+	manager, err := agent.NewManager(context.Background(), &agentAuthStore{}, nil, "", http.DefaultClient, agent.ManagerConfig{})
+	require.NoError(t, err)
+	defer manager.Close()
+
+	h, err := NewAgentGatewayHandler(manager, &recordingAgentRegistrationManager{}, &lib.Config{LiveStore: liveStoreForTest(t)}, pricingOverrideTestGovernanceManager{})
+	require.NoError(t, err)
+	err = h.RemoveRegistration(context.Background(), "agent-one")
+	require.Error(t, err)
+	require.True(t, lib.IsSavedNotApplied(err), "the error is the saved-but-not-loaded marker: %v", err)
 }
 
 // agentAuthCache serves the store's keys as the governance store does, as records.
@@ -348,7 +364,8 @@ func TestAgentGatewayInspectRouteUsesAdminMiddlewareAndNormalizesSecurity(t *tes
 	manager, err := agent.NewManager(context.Background(), &agentAuthStore{}, nil, "", http.DefaultClient, agent.ManagerConfig{PrivateAllowlistProvider: func() []string { return []string{"127.0.0.1"} }})
 	require.NoError(t, err)
 	defer manager.Close()
-	h := NewAgentGatewayHandler(manager, nil, &lib.Config{ClientConfig: &configstore.ClientConfig{A2AExternalClientURL: schemas.NewSecretVar("http://gateway")}}, nil)
+	h, err := NewAgentGatewayHandler(manager, localAgentManager{runtime: manager}, &lib.Config{LiveStore: liveStoreForTest(t), ClientConfig: &configstore.ClientConfig{A2AExternalClientURL: schemas.NewSecretVar("http://gateway")}}, pricingOverrideTestGovernanceManager{})
+	require.NoError(t, err)
 	r := router.New()
 	authenticated := false
 	h.RegisterManagementRoutes(r, func(next fasthttp.RequestHandler) fasthttp.RequestHandler {
@@ -385,6 +402,69 @@ func TestAgentGatewayInspectRouteUsesAdminMiddlewareAndNormalizesSecurity(t *tes
 	}, response.SecuritySchemes)
 }
 
+// TestAgentGatewaySavedAgentInspectRouteRestoresMaskedCredentials checks that
+// only the route naming a saved agent swaps masked placeholders for the stored
+// credentials, so the nameless route used before an agent exists never does.
+func TestAgentGatewaySavedAgentInspectRouteRestoresMaskedCredentials(t *testing.T) {
+	card := &a2a.AgentCard{Name: "saved-fixture", Version: "1", SupportedInterfaces: []*a2a.AgentInterface{a2a.NewAgentInterface("https://agent.example/rpc", a2a.TransportProtocolJSONRPC)}}
+	cardHandler := a2asrv.NewStaticAgentCardHandler(card)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Api-Key") != "stored-key" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		cardHandler.ServeHTTP(w, r)
+	}))
+	defer upstream.Close()
+	cardURL := upstream.URL + a2asrv.WellKnownAgentCardPath
+	store := &agentAuthStore{registrations: map[string]schemas.AgentRegistration{"saved": {
+		Name:          "saved",
+		AgentCardURL:  cardURL,
+		DiscoveryAuth: &schemas.UpstreamAuth{Type: schemas.MCPAuthTypeHeaders, Headers: map[string]schemas.SecretVar{"X-Api-Key": *schemas.NewSecretVar("stored-key")}},
+	}}}
+	manager, err := agent.NewManager(context.Background(), store, nil, "", http.DefaultClient, agent.ManagerConfig{PrivateAllowlistProvider: func() []string { return []string{"127.0.0.1"} }})
+	require.NoError(t, err)
+	defer manager.Close()
+	h, err := NewAgentGatewayHandler(manager, localAgentManager{runtime: manager}, &lib.Config{LiveStore: liveStoreForTest(t), ClientConfig: &configstore.ClientConfig{A2AExternalClientURL: schemas.NewSecretVar("http://gateway")}}, pricingOverrideTestGovernanceManager{})
+	require.NoError(t, err)
+	r := router.New()
+	h.RegisterManagementRoutes(r)
+	server := &fasthttp.Server{Handler: r.Handler}
+	listener := fasthttputil.NewInmemoryListener()
+	go server.Serve(listener) //nolint:errcheck
+	defer listener.Close()
+	defer server.Shutdown()
+	client := &fasthttp.Client{Dial: func(string) (net.Conn, error) { return listener.Dial() }}
+	body := `{"agent_card_url":` + strconv.Quote(cardURL) + `,"discovery_auth":{"type":"headers","headers":{"X-Api-Key":{"value":"<REDACTED>"}}}}`
+	inspect := func(path string) *fasthttp.Response {
+		req := fasthttp.AcquireRequest()
+		defer fasthttp.ReleaseRequest(req)
+		resp := &fasthttp.Response{}
+		req.Header.SetMethod(fasthttp.MethodPost)
+		req.SetRequestURI("http://test.local" + path)
+		req.SetBodyString(body)
+		require.NoError(t, client.Do(req, resp))
+		return resp
+	}
+
+	resp := inspect("/api/agents/saved/inspect")
+	require.Equal(t, fasthttp.StatusOK, resp.StatusCode(), string(resp.Body()))
+	var response agent.InspectResponse
+	require.NoError(t, json.Unmarshal(resp.Body(), &response))
+	require.Equal(t, "saved-fixture", response.Name)
+
+	resp = inspect("/api/agents/inspect")
+	require.Equal(t, fasthttp.StatusBadRequest, resp.StatusCode(), "the nameless route sends the placeholder as submitted: %s", resp.Body())
+
+	resp = inspect("/api/agents/missing/inspect")
+	require.Equal(t, fasthttp.StatusNotFound, resp.StatusCode(), string(resp.Body()))
+
+	store.getErr = errors.New("database unavailable")
+	resp = inspect("/api/agents/saved/inspect")
+	require.Equal(t, fasthttp.StatusInternalServerError, resp.StatusCode(), string(resp.Body()))
+	require.NotContains(t, string(resp.Body()), "database unavailable", "store errors are not sent to the client")
+}
+
 func TestAgentGatewayManagementErrorMapsNotFoundSentinels(t *testing.T) {
 	h := &AgentGatewayHandler{}
 	for _, err := range []error{configstore.ErrNotFound, agent.ErrNotFound} {
@@ -410,7 +490,8 @@ func TestAgentGatewayManagementHistoryRoutesUseAdminMiddlewareAndHydrateDetail(t
 	manager, err := agent.NewManager(context.Background(), &agentAuthStore{}, nil, "", http.DefaultClient, agent.ManagerConfig{})
 	require.NoError(t, err)
 	defer manager.Close()
-	h := NewAgentGatewayHandler(manager, nil, &lib.Config{LogsStore: logs}, nil)
+	h, err := NewAgentGatewayHandler(manager, localAgentManager{runtime: manager}, &lib.Config{LiveStore: liveStoreForTest(t), LogsStore: logs}, pricingOverrideTestGovernanceManager{})
+	require.NoError(t, err)
 	r := router.New()
 	authenticated := false
 	adminMiddleware := func(next fasthttp.RequestHandler) fasthttp.RequestHandler {
@@ -710,7 +791,8 @@ func TestAgentGatewayRegisteredProtocolRouteResolvesUserAndEnforcesGrant(t *test
 	// under test lives in the pipeline rather than in the manager.
 	pipeline := &grantPipeline{granted: map[string]bool{"sk-bf-one": true}}
 	manager.SetPluginPipeline(func() agent.PluginPipeline { return pipeline }, func(agent.PluginPipeline) {})
-	h := NewAgentGatewayHandler(manager, nil, &lib.Config{ClientConfig: &configstore.ClientConfig{A2AExternalClientURL: schemas.NewSecretVar("http://gateway"), MCPServerAuthMode: tables.MCPServerAuthModeHeaders, EnforceAuthOnInference: true}}, nil)
+	h, err := NewAgentGatewayHandler(manager, localAgentManager{runtime: manager}, &lib.Config{LiveStore: liveStoreForTest(t), ClientConfig: &configstore.ClientConfig{A2AExternalClientURL: schemas.NewSecretVar("http://gateway"), MCPServerAuthMode: tables.MCPServerAuthModeHeaders, EnforceAuthOnInference: true}}, pricingOverrideTestGovernanceManager{})
+	require.NoError(t, err)
 	r := router.New()
 	credential := "sk-bf-one"
 	r.GET("/agents/a2a/{name}/.well-known/agent-card.json", func(ctx *fasthttp.RequestCtx) {
@@ -794,13 +876,14 @@ func TestAgentGatewayCardUsesConfiguredOrigin(t *testing.T) {
 	mux.Handle("/rpc", a2asrv.NewJSONRPCHandler(a2asrv.NewHandler(upstreamExecutor)))
 
 	store := &agentAuthStore{}
-	config := &lib.Config{ClientConfig: &configstore.ClientConfig{A2AExternalClientURL: schemas.NewSecretVar("http://gateway"), EnforceAuthOnInference: false}}
+	config := &lib.Config{LiveStore: liveStoreForTest(t), ClientConfig: &configstore.ClientConfig{A2AExternalClientURL: schemas.NewSecretVar("http://gateway"), EnforceAuthOnInference: false}}
 	manager, err := agent.NewManager(context.Background(), store, nil, "", http.DefaultClient, agent.ManagerConfig{PrivateAllowlistProvider: func() []string { return []string{"127.0.0.1"} }, AuthPolicy: AgentGatewayAuthPolicy(config)})
 	require.NoError(t, err)
 	defer manager.Close()
 	_, err = manager.Create(context.Background(), agent.CreateRequest{Name: "card-fixture", AgentCardURL: upstream.URL + a2asrv.WellKnownAgentCardPath})
 	require.NoError(t, err)
-	h := NewAgentGatewayHandler(manager, nil, config, nil)
+	h, err := NewAgentGatewayHandler(manager, localAgentManager{runtime: manager}, config, pricingOverrideTestGovernanceManager{})
+	require.NoError(t, err)
 
 	r := router.New()
 	h.RegisterProtocolRoutes(r, AgentGatewayAuthenticationMiddleware(config, &agentAuthCache{store: store}, nil))
@@ -892,7 +975,7 @@ func TestAgentGatewayRESTBindingSharesSecurityPath(t *testing.T) {
 	active := true
 	vk := &tables.TableVirtualKey{ID: "vk-1", Value: *schemas.NewSecretVar("sk-bf-one"), IsActive: &active}
 	store := &agentAuthStore{byID: map[string]*tables.TableVirtualKey{"vk-1": vk}, byValue: map[string]*tables.TableVirtualKey{"sk-bf-one": vk}}
-	config := &lib.Config{ClientConfig: &configstore.ClientConfig{A2AExternalClientURL: schemas.NewSecretVar("http://gateway"), EnforceAuthOnInference: true}}
+	config := &lib.Config{LiveStore: liveStoreForTest(t), ClientConfig: &configstore.ClientConfig{A2AExternalClientURL: schemas.NewSecretVar("http://gateway"), EnforceAuthOnInference: true}}
 	manager, err := agent.NewManager(context.Background(), store, nil, "http://gateway", http.DefaultClient, agent.ManagerConfig{PrivateAllowlistProvider: func() []string { return []string{"127.0.0.1"} }, AuthPolicy: AgentGatewayAuthPolicy(config)})
 	require.NoError(t, err)
 	defer manager.Close()
@@ -901,7 +984,8 @@ func TestAgentGatewayRESTBindingSharesSecurityPath(t *testing.T) {
 	_, err = manager.Create(context.Background(), agent.CreateRequest{Name: "rest-fixture", AgentCardURL: upstream.URL + a2asrv.WellKnownAgentCardPath, VirtualKeyIDs: []string{"vk-1"}})
 	require.NoError(t, err)
 
-	h := NewAgentGatewayHandler(manager, nil, config, nil)
+	h, err := NewAgentGatewayHandler(manager, localAgentManager{runtime: manager}, config, pricingOverrideTestGovernanceManager{})
+	require.NoError(t, err)
 	r := router.New()
 	h.RegisterProtocolRoutes(r, AgentGatewayAuthenticationMiddleware(config, &agentAuthCache{store: store}, nil))
 	server := &fasthttp.Server{Handler: r.Handler}
@@ -952,7 +1036,7 @@ func TestAgentGatewayGovernanceDenialIsNativeAndSkipsUpstream(t *testing.T) {
 	active := true
 	vk := &tables.TableVirtualKey{ID: "vk-denied", Value: *schemas.NewSecretVar("sk-bf-denied"), IsActive: &active}
 	store := &agentAuthStore{byID: map[string]*tables.TableVirtualKey{"vk-denied": vk}, byValue: map[string]*tables.TableVirtualKey{"sk-bf-denied": vk}}
-	config := &lib.Config{ClientConfig: &configstore.ClientConfig{A2AExternalClientURL: schemas.NewSecretVar("http://gateway"), EnforceAuthOnInference: true}}
+	config := &lib.Config{LiveStore: liveStoreForTest(t), ClientConfig: &configstore.ClientConfig{A2AExternalClientURL: schemas.NewSecretVar("http://gateway"), EnforceAuthOnInference: true}}
 	manager, err := agent.NewManager(context.Background(), store, nil, "http://gateway", http.DefaultClient, agent.ManagerConfig{PrivateAllowlistProvider: func() []string { return []string{"127.0.0.1"} }, AuthPolicy: AgentGatewayAuthPolicy(config)})
 	require.NoError(t, err)
 	defer manager.Close()
@@ -960,7 +1044,8 @@ func TestAgentGatewayGovernanceDenialIsNativeAndSkipsUpstream(t *testing.T) {
 	_, err = manager.Create(context.Background(), agent.CreateRequest{Name: "denied-fixture", AgentCardURL: upstream.URL + a2asrv.WellKnownAgentCardPath})
 	require.NoError(t, err)
 
-	h := NewAgentGatewayHandler(manager, nil, config, nil)
+	h, err := NewAgentGatewayHandler(manager, localAgentManager{runtime: manager}, config, pricingOverrideTestGovernanceManager{})
+	require.NoError(t, err)
 	r := router.New()
 	h.RegisterProtocolRoutes(r, AgentGatewayAuthenticationMiddleware(config, &agentAuthCache{store: store}, nil))
 	server := &fasthttp.Server{Handler: r.Handler}
@@ -1039,11 +1124,12 @@ func TestAgentGatewayAnonymousProtocolFollowsLiveEnforcement(t *testing.T) {
 	mux.Handle("/rpc", a2asrv.NewJSONRPCHandler(a2asrv.NewHandler(upstreamExecutor)))
 
 	store := &agentAuthStore{}
-	config := &lib.Config{ClientConfig: &configstore.ClientConfig{A2AExternalClientURL: schemas.NewSecretVar("http://gateway"), EnforceAuthOnInference: false}}
+	config := &lib.Config{LiveStore: liveStoreForTest(t), ClientConfig: &configstore.ClientConfig{A2AExternalClientURL: schemas.NewSecretVar("http://gateway"), EnforceAuthOnInference: false}}
 	manager, err := agent.NewManager(context.Background(), store, nil, "http://gateway", http.DefaultClient, agent.ManagerConfig{PrivateAllowlistProvider: func() []string { return []string{"127.0.0.1"} }, AuthPolicy: AgentGatewayAuthPolicy(config)})
 	require.NoError(t, err)
 	defer manager.Close()
-	h := NewAgentGatewayHandler(manager, nil, config, nil)
+	h, err := NewAgentGatewayHandler(manager, localAgentManager{runtime: manager}, config, pricingOverrideTestGovernanceManager{})
+	require.NoError(t, err)
 	r := router.New()
 	h.RegisterProtocolRoutes(r, AgentGatewayAuthenticationMiddleware(config, &agentAuthCache{store: store}, nil))
 	view, err := manager.Create(context.Background(), agent.CreateRequest{Name: "protocol-fixture", AgentCardURL: upstream.URL + a2asrv.WellKnownAgentCardPath})
@@ -1113,7 +1199,7 @@ func TestAgentGatewayExtendedCardFollowsEnforcementSetting(t *testing.T) {
 	vk := &tables.TableVirtualKey{ID: "vk-1", Value: *schemas.NewSecretVar("sk-bf-one"), IsActive: &active}
 	store := &agentAuthStore{byID: map[string]*tables.TableVirtualKey{"vk-1": vk}, byValue: map[string]*tables.TableVirtualKey{"sk-bf-one": vk}}
 	// Enforcement is deliberately disabled: anonymous traffic is otherwise allowed.
-	config := &lib.Config{ClientConfig: &configstore.ClientConfig{A2AExternalClientURL: schemas.NewSecretVar("http://gateway"), EnforceAuthOnInference: false}}
+	config := &lib.Config{LiveStore: liveStoreForTest(t), ClientConfig: &configstore.ClientConfig{A2AExternalClientURL: schemas.NewSecretVar("http://gateway"), EnforceAuthOnInference: false}}
 	manager, err := agent.NewManager(context.Background(), store, nil, "http://gateway", http.DefaultClient, agent.ManagerConfig{PrivateAllowlistProvider: func() []string { return []string{"127.0.0.1"} }, AuthPolicy: AgentGatewayAuthPolicy(config)})
 	require.NoError(t, err)
 	defer manager.Close()
@@ -1122,7 +1208,8 @@ func TestAgentGatewayExtendedCardFollowsEnforcementSetting(t *testing.T) {
 	_, err = manager.Create(context.Background(), agent.CreateRequest{Name: "extended-fixture", AgentCardURL: upstream.URL + a2asrv.WellKnownAgentCardPath, VirtualKeyIDs: []string{"vk-1"}})
 	require.NoError(t, err)
 
-	h := NewAgentGatewayHandler(manager, nil, config, nil)
+	h, err := NewAgentGatewayHandler(manager, localAgentManager{runtime: manager}, config, pricingOverrideTestGovernanceManager{})
+	require.NoError(t, err)
 	r := router.New()
 	h.RegisterProtocolRoutes(r, AgentGatewayAuthenticationMiddleware(config, &agentAuthCache{store: store}, nil))
 	server := &fasthttp.Server{Handler: r.Handler}
@@ -1211,7 +1298,8 @@ func TestAgentGatewayRequiresExternalURL(t *testing.T) {
 	manager, err := agent.NewManager(context.Background(), &agentAuthStore{}, nil, "", http.DefaultClient, agent.ManagerConfig{})
 	require.NoError(t, err)
 	defer manager.Close()
-	h := NewAgentGatewayHandler(manager, nil, &lib.Config{}, nil)
+	h, err := NewAgentGatewayHandler(manager, localAgentManager{runtime: manager}, &lib.Config{LiveStore: liveStoreForTest(t)}, pricingOverrideTestGovernanceManager{})
+	require.NoError(t, err)
 	r := router.New()
 	shortCircuit := func(next fasthttp.RequestHandler) fasthttp.RequestHandler {
 		return func(ctx *fasthttp.RequestCtx) { ctx.SetStatusCode(fasthttp.StatusOK) }
@@ -1285,7 +1373,8 @@ func TestAgentGatewayInspectionErrorAttribution(t *testing.T) {
 			})
 			require.NoError(t, err)
 			defer manager.Close()
-			handler := NewAgentGatewayHandler(manager, nil, &lib.Config{}, nil)
+			handler, err := NewAgentGatewayHandler(manager, localAgentManager{runtime: manager}, &lib.Config{LiveStore: liveStoreForTest(t)}, pricingOverrideTestGovernanceManager{})
+			require.NoError(t, err)
 			ctx := &fasthttp.RequestCtx{}
 			ctx.Request.SetBodyString(`{"agent_card_url":` + strconv.Quote(tc.url) + `}`)
 			handler.inspect(ctx)
