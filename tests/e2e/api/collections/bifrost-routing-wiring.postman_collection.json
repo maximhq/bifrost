@@ -28853,7 +28853,7 @@
     },
     {
       "name": "A provider-raised passthrough flag stops at its own attempt; the caller's survives the chain (unary)",
-      "description": "Baseten — a standard provider, so the scenario uses the server's global one — raises the extra-params passthrough flag for its own chat attempt and fails on its bad key; the ordered fallback chain ends at an OpenAI-backed provider whose upstream body is read from extra_fields.raw_request (x-bf-send-back-raw-request). The caller sends a provider-native field no neutral schema models (harness_top_k). With no x-bf-passthrough-extra-params header, what the fallback encodes against is the caller's value (false): harness_top_k must NOT be merged into the body the serving fallback receives, even though the raiser set the flag for its own attempt. With the header, the caller's true must survive every attempt: harness_top_k=40 is merged into the same body. On the /openai drop-in route an unknown top-level field is itself the caller's opt-in, so the merged body is expected there too. routing_info marks the served attempt as a fallback of the raiser, and the chain's own log rows pin the order. Red before the fix: the no-header step sees harness_top_k merged, because a fallback ran with whatever flag the provider raised for itself.",
+      "description": "Baseten — a standard provider, so the scenario uses the server's global one — raises the extra-params passthrough flag for its own chat attempt and fails on its bad key; the ordered fallback chain ends at an OpenAI-backed provider whose upstream body is read from extra_fields.raw_request (x-bf-send-back-raw-request). The caller sends a provider-native field no neutral schema models (harness_top_k). With no x-bf-passthrough-extra-params header, what the fallback encodes against is the caller's value (false): harness_top_k must NOT be merged into the body the serving fallback receives, even though the raiser set the flag for its own attempt. With the header, the caller's true must survive every attempt: harness_top_k=40 is merged into the same body. On the /openai drop-in route a top-level unknown field is not an opt-in — that route lifts only a nested extra_params, and only when the header is set — so the no-header step there expects absence and the opt-in step nests the field under extra_params with the header. routing_info marks the served attempt as a fallback of the raiser, and the chain's own log rows pin the order. Red before the fix: the no-header step sees harness_top_k merged, because a fallback ran with whatever flag the provider raised for itself.",
       "item": [
         {
           "id": "rt-passthrough-scoping-unary-fallbacks-01-add-provider",
@@ -29413,7 +29413,7 @@
         },
         {
           "id": "rt-passthrough-scoping-unary-fallbacks-10-route",
-          "name": "10. /openai: the drop-in route's own unknown-field opt-in survives to the serving fallback [passthrough-scoping-unary-fallbacks]",
+          "name": "10. /openai: without the header a top-level unknown field is no opt-in; the serving fallback's body carries no harness_top_k [passthrough-scoping-unary-fallbacks]",
           "event": [
             {
               "listen": "test",
@@ -29435,11 +29435,11 @@
                   "  var rr = (body.extra_fields || {}).raw_request;",
                   "  if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
                   "  if (!rr || typeof rr !== 'object') { throw new Error('extra_fields.raw_request missing: x-bf-send-back-raw-request was not honored'); }",
-                  "  if (rr[\"harness_top_k\"] !== 40) { throw new Error('the fallback body does not carry ' + \"harness_top_k\" + ' (wanted ' + \"40\" + ', got ' + JSON.stringify(rr[\"harness_top_k\"]) + '); body ' + JSON.stringify(rr).slice(0, 400)); }",
+                  "  if (rr[\"harness_top_k\"] !== undefined) { throw new Error('a provider-raised passthrough flag leaked into the fallback body: ' + \"harness_top_k\" + ' = ' + JSON.stringify(rr[\"harness_top_k\"]) + '; body ' + JSON.stringify(rr).slice(0, 400)); }",
                   "}",
                   "var ok = true, errMsg = '';",
                   "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
-                  "pm.test(\"10. /openai: the drop-in route's own unknown-field opt-in survives to the serving fallback [passthrough-scoping-unary-fallbacks]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "pm.test(\"10. /openai: without the header a top-level unknown field is no opt-in; the serving fallback's body carries no harness_top_k [passthrough-scoping-unary-fallbacks]\", function () { if (!ok) { throw new Error(errMsg); } });",
                   "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
                 ]
               }
@@ -29472,6 +29472,74 @@
             "body": {
               "mode": "raw",
               "raw": "{\"model\":\"baseten/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5,\"harness_top_k\":40,\"fallbacks\":[\"catwiring-rt-passthrough-scoping-unary-fallbacks-c-{{run_id}}/gpt-4o-mini\"]}"
+            }
+          }
+        },
+        {
+          "id": "rt-passthrough-scoping-unary-fallbacks-11-route",
+          "name": "11. /openai: with the caller's header and an explicit extra_params opt-in, harness_top_k=40 is merged into the serving fallback's body [passthrough-scoping-unary-fallbacks]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [passthrough-scoping-unary-fallbacks]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  if (!body.choices || body.choices.length === 0) { throw new Error('no choices'); }",
+                  "  var ri = (body.extra_fields || {}).routing_info || {};",
+                  "  var allowedProviders = ['catwiring-rt-passthrough-scoping-unary-fallbacks-c-' + pm.variables.get('run_id')];",
+                  "  if (allowedProviders.indexOf(ri.provider) < 0) { throw new Error('routing_info.provider=' + ri.provider + ' not in ' + JSON.stringify(allowedProviders)); }",
+                  "  if (Boolean(ri.is_fallback) !== true) { throw new Error('is_fallback=' + ri.is_fallback); }",
+                  "  var expectedPrimary = \"baseten\";",
+                  "  if (ri.primary_provider !== expectedPrimary) { throw new Error('primary_provider=' + ri.primary_provider + ' expected ' + expectedPrimary); }",
+                  "  if (ri.primary_model !== \"gpt-4o-mini\") { throw new Error('primary_model=' + ri.primary_model); }",
+                  "  var rr = (body.extra_fields || {}).raw_request;",
+                  "  if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "  if (!rr || typeof rr !== 'object') { throw new Error('extra_fields.raw_request missing: x-bf-send-back-raw-request was not honored'); }",
+                  "  if (rr[\"harness_top_k\"] !== 40) { throw new Error('the fallback body does not carry ' + \"harness_top_k\" + ' (wanted ' + \"40\" + ', got ' + JSON.stringify(rr[\"harness_top_k\"]) + '); body ' + JSON.stringify(rr).slice(0, 400)); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"11. /openai: with the caller's header and an explicit extra_params opt-in, harness_top_k=40 is merged into the serving fallback's body [passthrough-scoping-unary-fallbacks]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-passthrough-extra-params",
+                "value": "true"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/openai/v1/chat/completions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"baseten/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5,\"extra_params\":{\"harness_top_k\":40},\"fallbacks\":[\"catwiring-rt-passthrough-scoping-unary-fallbacks-c-{{run_id}}/gpt-4o-mini\"]}"
             }
           }
         },
@@ -29567,7 +29635,7 @@
     },
     {
       "name": "A provider-raised passthrough flag stops at its own attempt; the caller's survives the chain (stream)",
-      "description": "The same raiser → OpenAI-backed chain as the unary case, on the streaming dispatch: the served stream attaches extra_fields.raw_request to its final SSE frame, and the serving provider is pinned by the fallback's own log row. With no caller header, harness_top_k must not be merged into the body the serving fallback receives; with the header (and, on /openai, via the drop-in route's unknown-field opt-in) it must. Red before the fix: the no-header step sees harness_top_k merged — handleStreamRequest's fallback loop ran on with the flag the last provider raised.",
+      "description": "The same raiser → OpenAI-backed chain as the unary case, on the streaming dispatch: the served stream attaches extra_fields.raw_request to its final SSE frame, every positive step pins the serving provider on the routing-info provider header, and the fallback's own log row pins the chain. With no caller header, harness_top_k must not be merged into the body the serving fallback receives — on /v1 and on /openai alike, where a top-level unknown field is not an opt-in at all. With the header it must, and on /openai the opt-in is explicit: the field nested under extra_params. Red before the fix: the no-header step sees harness_top_k merged — handleStreamRequest's fallback loop ran on with the flag the last provider raised.",
       "item": [
         {
           "id": "rt-passthrough-scoping-stream-fallbacks-01-add-provider",
@@ -30087,6 +30155,8 @@
                   "  if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
                   "  if (!rr || typeof rr !== 'object') { throw new Error('extra_fields.raw_request missing: x-bf-send-back-raw-request was not honored'); }",
                   "  if (rr[\"harness_top_k\"] !== 40) { throw new Error('the fallback body does not carry ' + \"harness_top_k\" + ' (wanted ' + \"40\" + ', got ' + JSON.stringify(rr[\"harness_top_k\"]) + '); body ' + JSON.stringify(rr).slice(0, 400)); }",
+                  "  var headerProvider = 'catwiring-rt-passthrough-scoping-stream-fallbacks-c-' + pm.variables.get('run_id');",
+                  "  if (pm.response.headers.get('x-bifrost-routing-info-provider') !== headerProvider) { throw new Error('x-bifrost-routing-info-provider=' + pm.response.headers.get('x-bifrost-routing-info-provider') + ' expected ' + headerProvider); }",
                   "}",
                   "var ok = true, errMsg = '';",
                   "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
@@ -30131,7 +30201,7 @@
         },
         {
           "id": "rt-passthrough-scoping-stream-fallbacks-10-route",
-          "name": "10. /openai stream: the drop-in route's own unknown-field opt-in survives to the serving fallback [passthrough-scoping-stream-fallbacks]",
+          "name": "10. /openai stream: without the header a top-level unknown field is no opt-in; the serving fallback's body carries no harness_top_k [passthrough-scoping-stream-fallbacks]",
           "event": [
             {
               "listen": "test",
@@ -30155,11 +30225,11 @@
                   "  });",
                   "  if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
                   "  if (!rr || typeof rr !== 'object') { throw new Error('extra_fields.raw_request missing: x-bf-send-back-raw-request was not honored'); }",
-                  "  if (rr[\"harness_top_k\"] !== 40) { throw new Error('the fallback body does not carry ' + \"harness_top_k\" + ' (wanted ' + \"40\" + ', got ' + JSON.stringify(rr[\"harness_top_k\"]) + '); body ' + JSON.stringify(rr).slice(0, 400)); }",
+                  "  if (rr[\"harness_top_k\"] !== undefined) { throw new Error('a provider-raised passthrough flag leaked into the fallback body: ' + \"harness_top_k\" + ' = ' + JSON.stringify(rr[\"harness_top_k\"]) + '; body ' + JSON.stringify(rr).slice(0, 400)); }",
                   "}",
                   "var ok = true, errMsg = '';",
                   "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
-                  "pm.test(\"10. /openai stream: the drop-in route's own unknown-field opt-in survives to the serving fallback [passthrough-scoping-stream-fallbacks]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "pm.test(\"10. /openai stream: without the header a top-level unknown field is no opt-in; the serving fallback's body carries no harness_top_k [passthrough-scoping-stream-fallbacks]\", function () { if (!ok) { throw new Error(errMsg); } });",
                   "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
                 ]
               }
@@ -30192,6 +30262,78 @@
             "body": {
               "mode": "raw",
               "raw": "{\"model\":\"baseten/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5,\"stream\":true,\"harness_top_k\":40,\"fallbacks\":[\"catwiring-rt-passthrough-scoping-stream-fallbacks-c-{{run_id}}/gpt-4o-mini\"]}"
+            }
+          }
+        },
+        {
+          "id": "rt-passthrough-scoping-stream-fallbacks-11-route",
+          "name": "11. /openai stream: with the caller's header and an explicit extra_params opt-in, harness_top_k=40 is merged into the serving fallback's body [passthrough-scoping-stream-fallbacks]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [passthrough-scoping-stream-fallbacks]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('stream route status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var txt = pm.response.text() || '';",
+                  "  if (txt.indexOf('[DONE]') < 0) { throw new Error('the stream never terminated: ' + txt.slice(-400)); }",
+                  "  var rr = null;",
+                  "  txt.split(/\\r?\\n/).forEach(function (line) {",
+                  "    if (line.indexOf('data:') !== 0) { return; }",
+                  "    var payload = line.slice(5).trim();",
+                  "    if (!payload || payload === '[DONE]') { return; }",
+                  "    var frame;",
+                  "    try { frame = JSON.parse(payload); } catch (e) { return; }",
+                  "    var ef = frame.extra_fields || (frame.response || {}).extra_fields || {};",
+                  "    if (ef.raw_request) { rr = ef.raw_request; }",
+                  "  });",
+                  "  if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "  if (!rr || typeof rr !== 'object') { throw new Error('extra_fields.raw_request missing: x-bf-send-back-raw-request was not honored'); }",
+                  "  if (rr[\"harness_top_k\"] !== 40) { throw new Error('the fallback body does not carry ' + \"harness_top_k\" + ' (wanted ' + \"40\" + ', got ' + JSON.stringify(rr[\"harness_top_k\"]) + '); body ' + JSON.stringify(rr).slice(0, 400)); }",
+                  "  var headerProvider = 'catwiring-rt-passthrough-scoping-stream-fallbacks-c-' + pm.variables.get('run_id');",
+                  "  if (pm.response.headers.get('x-bifrost-routing-info-provider') !== headerProvider) { throw new Error('x-bifrost-routing-info-provider=' + pm.response.headers.get('x-bifrost-routing-info-provider') + ' expected ' + headerProvider); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"11. /openai stream: with the caller's header and an explicit extra_params opt-in, harness_top_k=40 is merged into the serving fallback's body [passthrough-scoping-stream-fallbacks]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-passthrough-extra-params",
+                "value": "true"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/openai/v1/chat/completions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"baseten/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5,\"stream\":true,\"extra_params\":{\"harness_top_k\":40},\"fallbacks\":[\"catwiring-rt-passthrough-scoping-stream-fallbacks-c-{{run_id}}/gpt-4o-mini\"]}"
             }
           }
         },
