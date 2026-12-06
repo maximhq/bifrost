@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -3168,6 +3169,9 @@ func BenchmarkVFSLookups(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
 func TestCodeMode_SendsParamHeadersAtModernProtocol(t *testing.T) {
 	upstream := server.NewMCPServer("codemode-param", "1.0.0", server.WithToolCapabilities(true))
 	tool := mcp.NewTool("execute_action")
@@ -3277,5 +3281,229 @@ func TestCodeMode_SendsParamHeadersAtModernProtocol(t *testing.T) {
 	defer mu.Unlock()
 	if len(seenHeaders) != 1 || seenHeaders[0] != "project.list" {
 		t.Fatalf("expected Mcp-Param-Action=project.list on upstream request, got %v", seenHeaders)
+	}
+}
+
+func newOutputTestMode(t *testing.T) *StarlarkCodeMode {
+	t.Helper()
+	return newGithubCodeMode(map[string]string{"search_repos": "Search repositories by query."})
+}
+
+// newGithubCodeMode binds one code-mode server, github, serving a tool per
+// name with the given description.
+func newGithubCodeMode(descriptions map[string]string) *StarlarkCodeMode {
+	mode := NewStarlarkCodeMode(&codemcp.CodeModeConfig{
+		BindingLevel:         schemas.CodeModeBindingLevelServer,
+		ToolExecutionTimeout: time.Second,
+	}, nil)
+	tools := make([]schemas.ChatTool, 0, len(descriptions))
+	for name, desc := range descriptions {
+		tools = append(tools, schemas.ChatTool{Function: &schemas.ChatToolFunction{Name: name, Description: schemas.Ptr(desc)}})
+	}
+	slices.SortFunc(tools, func(a, b schemas.ChatTool) int { return strings.Compare(a.Function.Name, b.Function.Name) })
+	mode.clientManager = &testClientManager{
+		clients: map[string]*schemas.MCPClientState{
+			"github": {
+				Name: "github",
+				ExecutionConfig: &schemas.MCPClientConfig{
+					Name:             "github",
+					IsCodeModeClient: true,
+				},
+			},
+		},
+		tools: map[string][]schemas.ChatTool{"github": tools},
+	}
+	return mode
+}
+
+func outputToolCall(t *testing.T, name string, args map[string]interface{}) schemas.ChatAssistantMessageToolCall {
+	t.Helper()
+	raw, err := json.Marshal(args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return schemas.ChatAssistantMessageToolCall{
+		ID:       schemas.Ptr("call-" + name),
+		Function: schemas.ChatAssistantMessageToolCallFunction{Name: schemas.Ptr(name), Arguments: string(raw)},
+	}
+}
+
+// replyText returns a reader for a handler's (message, error) pair that fails
+// the test unless the handler produced text content.
+func replyText(t *testing.T) func(*schemas.ChatMessage, error) string {
+	return func(msg *schemas.ChatMessage, err error) string {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if msg == nil || msg.Content == nil || msg.Content.ContentStr == nil {
+			t.Fatal("expected tool response content")
+		}
+		return *msg.Content.ContentStr
+	}
+}
+
+// unfence returns the body of a reply that must be one Markdown code fence, so
+// "#" comment lines are not rendered as headings by Markdown clients.
+func unfence(t *testing.T, text, language string) string {
+	t.Helper()
+	open := "```" + language + "\n"
+	if !strings.HasPrefix(text, open) || !strings.HasSuffix(text, "\n```") {
+		t.Fatalf("expected a %q code fence, got:\n%s", language, text)
+	}
+	return strings.TrimSuffix(strings.TrimPrefix(text, open), "\n```")
+}
+
+// The header must state the exact number of lines the caller receives, so a
+// model that trusts it never paginates past the end or misses the last line.
+func TestReadToolFileReportsExactLineCountInFence(t *testing.T) {
+	mode := newOutputTestMode(t)
+	text := replyText(t)(mode.handleReadToolFile(context.Background(), outputToolCall(t, "readToolFile", map[string]interface{}{"fileName": "servers/github.pyi"})))
+	body := unfence(t, text, "python")
+	lines := strings.Split(body, "\n")
+	if want := fmt.Sprintf("# Total lines: %d (complete)", len(lines)); lines[0] != want {
+		t.Fatalf("header = %q, want %q (body has %d lines)", lines[0], want, len(lines))
+	}
+	if !strings.Contains(body, "def search_repos(") {
+		t.Fatalf("expected the tool signature, got:\n%s", body)
+	}
+
+	last := len(lines)
+	sliced := replyText(t)(mode.handleReadToolFile(context.Background(), outputToolCall(t, "readToolFile", map[string]interface{}{"fileName": "servers/github.pyi", "startLine": last, "endLine": last + 5})))
+	if got := unfence(t, sliced, "python"); got != lines[last-1] {
+		t.Fatalf("lines %d-%d = %q, want the last line %q", last, last+5, got, lines[last-1])
+	}
+}
+
+func TestListAndDocsRepliesAreFenced(t *testing.T) {
+	mode := newOutputTestMode(t)
+	list := replyText(t)(mode.handleListToolFiles(context.Background(), outputToolCall(t, "listToolFiles", map[string]interface{}{})))
+	if body := unfence(t, list, "text"); !strings.Contains(body, "github.pyi") {
+		t.Fatalf("expected the server file, got:\n%s", body)
+	}
+	docs := replyText(t)(mode.handleGetToolDocs(context.Background(), outputToolCall(t, "getToolDocs", map[string]interface{}{"server": "github", "tool": "search_repos"})))
+	if body := unfence(t, docs, "python"); !strings.Contains(body, "def search_repos(") {
+		t.Fatalf("expected the tool docs, got:\n%s", body)
+	}
+}
+
+func TestFencedTextOutgrowsBacktickRuns(t *testing.T) {
+	// The content is kept as is, a trailing blank line included.
+	got := fencedText("x = \"```\"\ny = \"````\"\n", "python")
+	want := "`````python\nx = \"```\"\ny = \"````\"\n\n`````"
+	if got != want {
+		t.Fatalf("fencedText = %q, want %q", got, want)
+	}
+}
+
+// A description ending in a newline puts a blank line after its stub line. The
+// header must still match the lines returned, and a slice that selects a blank
+// line must return it.
+func TestReadToolFileKeepsBlankLines(t *testing.T) {
+	mode := newGithubCodeMode(map[string]string{"a_tool": "First.\n", "b_tool": "Second.\n"})
+	read := func(args map[string]interface{}) string {
+		args["fileName"] = "servers/github.pyi"
+		return replyText(t)(mode.handleReadToolFile(context.Background(), outputToolCall(t, "readToolFile", args)))
+	}
+	lines := strings.Split(unfence(t, read(map[string]interface{}{}), "python"), "\n")
+	if want := fmt.Sprintf("# Total lines: %d (complete)", len(lines)); lines[0] != want {
+		t.Fatalf("header = %q, want %q (body has %d lines)", lines[0], want, len(lines))
+	}
+	// blank is the 0-based index of the line after the a_tool stub.
+	blank := slices.IndexFunc(lines, func(l string) bool { return strings.HasPrefix(l, "def a_tool(") }) + 1
+	if blank < 1 || blank >= len(lines) || lines[blank] != "" {
+		t.Fatalf("expected a blank line after the a_tool stub, got:\n%s", strings.Join(lines, "\n"))
+	}
+	// 1-based: lines[blank-1] is line blank, the blank line is line blank+1.
+	if got := unfence(t, read(map[string]interface{}{"startLine": blank, "endLine": blank + 1}), "python"); got != lines[blank-1]+"\n" {
+		t.Fatalf("lines %d-%d = %q, want %q", blank, blank+1, got, lines[blank-1]+"\n")
+	}
+	if got := unfence(t, read(map[string]interface{}{"startLine": blank + 1, "endLine": blank + 1}), "python"); got != "" {
+		t.Fatalf("line %d = %q, want the blank line", blank+1, got)
+	}
+}
+
+// A slice that includes line 1 must not carry the "(complete)" header: the
+// tool description tells the caller to stop paginating on that header.
+func TestReadToolFileSliceFromLineOneNamesItsRange(t *testing.T) {
+	mode := newGithubCodeMode(map[string]string{"a_tool": "First.", "b_tool": "Second.", "c_tool": "Third."})
+	read := func(args map[string]interface{}) []string {
+		args["fileName"] = "servers/github.pyi"
+		return strings.Split(unfence(t, replyText(t)(mode.handleReadToolFile(context.Background(), outputToolCall(t, "readToolFile", args))), "python"), "\n")
+	}
+	full := read(map[string]interface{}{})
+	if len(full) <= 3 {
+		t.Fatalf("expected more than 3 lines, got:\n%s", strings.Join(full, "\n"))
+	}
+	got := read(map[string]interface{}{"startLine": 1, "endLine": 3})
+	want := append([]string{fmt.Sprintf("# Lines 1-3 of %d", len(full))}, full[1:3]...)
+	if !slices.Equal(got, want) {
+		t.Fatalf("lines 1-3 = %q, want %q", got, want)
+	}
+}
+
+// BenchmarkCodeModeDiscoveryReplies measures the successful listToolFiles,
+// readToolFile and getToolDocs replies for a 40-tool server.
+func BenchmarkCodeModeDiscoveryReplies(b *testing.B) {
+	descriptions := make(map[string]string, 40)
+	for i := range 40 {
+		descriptions["tool_"+strconv.Itoa(i)] = "Look up records by id and return the matching rows. Supports paging."
+	}
+	mode := newGithubCodeMode(descriptions)
+	ctx := context.Background()
+	call := func(name, args string) schemas.ChatAssistantMessageToolCall {
+		return schemas.ChatAssistantMessageToolCall{ID: schemas.Ptr("bench"), Function: schemas.ChatAssistantMessageToolCallFunction{Name: schemas.Ptr(name), Arguments: args}}
+	}
+	for _, bc := range []struct {
+		name string
+		run  func() (*schemas.ChatMessage, error)
+	}{
+		{"listToolFiles", func() (*schemas.ChatMessage, error) {
+			return mode.handleListToolFiles(ctx, call("listToolFiles", "{}"))
+		}},
+		{"readToolFile", func() (*schemas.ChatMessage, error) {
+			return mode.handleReadToolFile(ctx, call("readToolFile", `{"fileName":"servers/github.pyi"}`))
+		}},
+		{"getToolDocs", func() (*schemas.ChatMessage, error) {
+			return mode.handleGetToolDocs(ctx, call("getToolDocs", `{"server":"github","tool":"tool_7"}`))
+		}},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if msg, err := bc.run(); err != nil || msg == nil {
+					b.Fatalf("%s failed: %v", bc.name, err)
+				}
+			}
+		})
+	}
+}
+
+func TestExecuteToolCodeOutputIsCompact(t *testing.T) {
+	mode := newOutputTestMode(t)
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+
+	ok := replyText(t)(mode.handleExecuteToolCode(ctx, outputToolCall(t, "executeToolCode", map[string]interface{}{"code": "result = {\"b\": [1, 2], \"a\": \"x\"}"})))
+	if !strings.Contains(ok, "Return value: {\"a\":\"x\",\"b\":[1,2]}") {
+		t.Fatalf("expected a compact sorted JSON return value, got:\n%s", ok)
+	}
+
+	failed := replyText(t)(mode.handleExecuteToolCode(ctx, outputToolCall(t, "executeToolCode", map[string]interface{}{"code": "fail(\"stop\")"})))
+	if strings.Contains(failed, "Environment:") || !strings.HasSuffix(failed, "\n\nAvailable servers: github") {
+		t.Fatalf("expected a one-line server footer, got:\n%s", failed)
+	}
+	// The footer names the servers, so no hint repeats the list.
+	for _, code := range []string{"result = 1 // 0", "result = foo"} {
+		reply := replyText(t)(mode.handleExecuteToolCode(ctx, outputToolCall(t, "executeToolCode", map[string]interface{}{"code": code})))
+		if strings.Count(reply, "github") != 1 || !strings.HasSuffix(reply, "\n\nAvailable servers: github") {
+			t.Fatalf("%s: expected the server list once, in the footer, got:\n%s", code, reply)
+		}
+	}
+
+	bare := NewStarlarkCodeMode(nil, nil)
+	bare.clientManager = &testClientManager{}
+	none := replyText(t)(bare.handleExecuteToolCode(ctx, outputToolCall(t, "executeToolCode", map[string]interface{}{"code": "fail(\"stop\")"})))
+	if strings.Contains(none, "Available servers") || strings.Contains(none, "Environment:") {
+		t.Fatalf("expected no server footer without servers, got:\n%s", none)
 	}
 }
