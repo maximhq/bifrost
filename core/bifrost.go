@@ -148,6 +148,8 @@ type Bifrost struct {
 	retiredWorkerWaits         sync.Map                              // provider old-worker cleanup wait groups (thread-safe), stores *sync.WaitGroup
 	providerLifecycleMu        sync.RWMutex                          // prevents provider updates from racing with shutdown cleanup waits
 	providerMutexes            sync.Map                              // mutexes for each provider to prevent concurrent updates (thread-safe)
+	responsesOnlyChatModels    sync.Map                              // provider+model pairs whose chat requests with function tools and reasoning go through the Responses API, learned from provider 400s; one entry per pair, shared by all keys, kept for the process lifetime
+	responsesOnlyChatLearned   atomic.Bool                           // set once responsesOnlyChatModels holds an entry; chat dispatch skips the lookup until then
 	channelMessagePool         sync.Pool                             // Pool for ChannelMessage objects, initial pool size is set in Init
 	responseChannelPool        sync.Pool                             // Pool for response channels, initial pool size is set in Init
 	errorChannelPool           sync.Pool                             // Pool for error channels, initial pool size is set in Init
@@ -9601,18 +9603,24 @@ func injectedMCPInstructions(ctx *schemas.BifrostContext) *string {
 }
 
 // dispatchChat sends one chat completion to the provider, converting through the
-// Responses API when the request is marked for it. chatRequest is what goes on the
-// wire; original is the caller's request, used only to backfill echoed params, so a
-// turn Bifrost rewrote (injected tools, appended tool results) still echoes what the
+// Responses API when the request is marked for it or the provider rejects it in
+// favour of /v1/responses (see replayChatViaResponses). chatRequest is what goes on
+// the wire; original is the caller's request, used only to backfill echoed params, so
+// a turn Bifrost rewrote (injected tools, appended tool results) still echoes what the
 // caller sent.
 func (bifrost *Bifrost) dispatchChat(ctx *schemas.BifrostContext, provider schemas.Provider, config *schemas.ProviderConfig, key schemas.Key, chatRequest, original *schemas.BifrostChatRequest) (*schemas.BifrostChatResponse, *schemas.BifrostError) {
+	request := chatRequest
 	chatRequest = applyKeyServiceTierChat(ctx, &key, chatRequest)
 	if bifrostError := routeChatReasoningMode(ctx, provider, chatRequest); bifrostError != nil {
 		return nil, bifrostError
 	}
-	if changeType, ok := ctx.Value(schemas.BifrostContextKeyChangeRequestType).(schemas.RequestType); ok && changeType == schemas.ResponsesRequest {
+	automatic := bifrost.chatViaResponses(ctx, provider, request, chatRequest)
+	if changeType, _ := ctx.Value(schemas.BifrostContextKeyChangeRequestType).(schemas.RequestType); automatic || changeType == schemas.ResponsesRequest {
 		responsesRequest := chatRequest.ToResponsesRequest()
 		if responsesRequest != nil {
+			if automatic {
+				applyChatStoreDefault(chatRequest, responsesRequest)
+			}
 			responsesRequest, bifrostError := prepareResponsesRequest(ctx, config, provider, key, responsesRequest)
 			if bifrostError != nil {
 				return nil, bifrostError
@@ -9626,6 +9634,7 @@ func (bifrost *Bifrost) dispatchChat(ctx *schemas.BifrostContext, provider schem
 			if chatResponse != nil {
 				// RawResponse is still the Responses body; integrations must not echo it as chat.
 				chatResponse.ExtraFields.ConvertedRequestType = schemas.ResponsesRequest
+				chatResponse.BackfillParams(original)
 			}
 			return chatResponse, nil
 		}
@@ -9633,6 +9642,9 @@ func (bifrost *Bifrost) dispatchChat(ctx *schemas.BifrostContext, provider schem
 	preparedRequest := prepareChatRequest(ctx, config, provider.GetProviderKey(), chatRequest)
 	chatCompletionResponse, bifrostError := provider.ChatCompletion(ctx, key, preparedRequest)
 	if bifrostError != nil {
+		if bifrost.replayChatViaResponses(ctx, provider, request, chatRequest, bifrostError) {
+			return bifrost.dispatchChat(ctx, provider, config, key, request, original)
+		}
 		return nil, bifrostError
 	}
 	providerUtils.RestoreChatCustomToolCalls(preparedRequest, chatCompletionResponse)
@@ -9674,15 +9686,21 @@ func (bifrost *Bifrost) dispatchResponses(ctx *schemas.BifrostContext, provider 
 }
 
 // dispatchChatStream opens one chat completion stream, converting through the
-// Responses API when the request is marked for it.
+// Responses API when the request is marked for it or the provider rejects it in
+// favour of /v1/responses.
 func (bifrost *Bifrost) dispatchChatStream(ctx *schemas.BifrostContext, provider schemas.Provider, config *schemas.ProviderConfig, key schemas.Key, chatRequest *schemas.BifrostChatRequest, postHookRunner schemas.PostHookRunner, postHookSpanFinalizer func(context.Context)) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+	request := chatRequest
 	chatRequest = applyKeyServiceTierChat(ctx, &key, chatRequest)
 	if bifrostError := routeChatReasoningMode(ctx, provider, chatRequest); bifrostError != nil {
 		return nil, bifrostError
 	}
-	if changeType, ok := ctx.Value(schemas.BifrostContextKeyChangeRequestType).(schemas.RequestType); ok && changeType == schemas.ResponsesRequest {
+	automatic := bifrost.chatViaResponses(ctx, provider, request, chatRequest)
+	if changeType, _ := ctx.Value(schemas.BifrostContextKeyChangeRequestType).(schemas.RequestType); automatic || changeType == schemas.ResponsesRequest {
 		responsesRequest := chatRequest.ToResponsesRequest()
 		if responsesRequest != nil {
+			if automatic {
+				applyChatStoreDefault(chatRequest, responsesRequest)
+			}
 			responsesRequest, bifrostError := prepareResponsesRequest(ctx, config, provider, key, responsesRequest)
 			if bifrostError != nil {
 				return nil, bifrostError
@@ -9692,7 +9710,11 @@ func (bifrost *Bifrost) dispatchChatStream(ctx *schemas.BifrostContext, provider
 		}
 	}
 	preparedRequest := prepareChatRequest(ctx, config, provider.GetProviderKey(), chatRequest)
-	return provider.ChatCompletionStream(ctx, providerUtils.WrapChatCustomToolRestorePostHookRunner(postHookRunner, preparedRequest), postHookSpanFinalizer, key, preparedRequest)
+	stream, bifrostError := provider.ChatCompletionStream(ctx, providerUtils.WrapChatCustomToolRestorePostHookRunner(postHookRunner, preparedRequest), postHookSpanFinalizer, key, preparedRequest)
+	if bifrostError != nil && bifrost.replayChatViaResponses(ctx, provider, request, chatRequest, bifrostError) {
+		return bifrost.dispatchChatStream(ctx, provider, config, key, request, postHookRunner, postHookSpanFinalizer)
+	}
+	return stream, bifrostError
 }
 
 // dispatchResponsesStream opens one Responses API stream, converting through chat

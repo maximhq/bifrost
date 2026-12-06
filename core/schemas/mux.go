@@ -1469,6 +1469,7 @@ func (cr *BifrostChatRequest) ToResponsesRequest() *BifrostResponsesRequest {
 			Temperature:          cr.Params.Temperature,
 			TopLogProbs:          cr.Params.TopLogProbs,
 			TopP:                 cr.Params.TopP,
+			User:                 cr.Params.User,
 			ExtraParams:          cr.Params.ExtraParams,
 
 			// Map specific fields

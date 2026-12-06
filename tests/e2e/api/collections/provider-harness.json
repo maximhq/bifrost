@@ -386997,6 +386997,297 @@
           }
         }
       ]
+    },
+    {
+      "name": "453. Chat rejected in favour of /v1/responses is replayed through Responses (#7275 / PR #10773) (responses-required-replay)",
+      "description": "OpenAI's GPT-5.6 and GPT-6 reasoning models reject a /v1/chat/completions request that carries function tools together with reasoning_effort: 400 \"Function tools with reasoning_effort are not supported for <model> in /v1/chat/completions. To use function tools, use /v1/responses or set reasoning_effort to 'none'.\" The compat toggle force_reasoning_only_models_to_responses (folder 168) only routes a model up front when its datasheet row sets supports_reasoning_with_tool_calls: false, and the gpt-6-luna row does not. Core now replays such a rejected chat request through the provider's Responses API, converts the answer or stream back to chat, and serves later chat requests for that provider and model through Responses directly. A request with a chat parameter the Responses API cannot carry (n > 1, stop, seed, logit_bias, penalties, audio, prediction, web_search_options) keeps the provider's error instead of losing that parameter.\n\n453.1 pins the non-streaming replay: 200, converted_request_type responses, Responses-shaped outbound body with the tool and effort low kept, tool call mapped back to chat. Red before the fix (the provider 400 reached the caller). 453.2 is the streaming variant; in a full run 453.1 has already taught the gateway that gpt-6-luna needs Responses, so 453.2 checks the warm path. 453.4 streams on openai/gpt-5.6-luna, which no other row uses, so its first request is rejected and replayed: the streaming replay branch runs even in a full run. Both stream rows require [DONE] to be the last event. 453.3 pins the guard: with seed set, the provider's 400 is returned unchanged. If the datasheet later marks gpt-6-luna for Responses, 453.1 and 453.2 stay green through the compat route.",
+      "item": [
+        {
+          "name": "453.1 openai/gpt-6-luna chat with tools and reasoning_effort is replayed through Responses - responses-required-replay",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('453.1 exact success status', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var body = pm.response.json() || {};",
+                  "var ef = body.extra_fields || {};",
+                  "var rr = ef.raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "pm.test('453.1 the chat request was replayed through Responses', function () {",
+                  "  pm.expect(ef.converted_request_type, 'expected responses: ' + pm.response.text()).to.eql('responses');",
+                  "  pm.expect(rr, 'raw_request missing: ' + pm.response.text()).to.be.an('object');",
+                  "  pm.expect(rr.input, 'outbound body is not Responses-shaped: ' + JSON.stringify(rr).slice(0, 800)).to.be.an('array');",
+                  "});",
+                  "if (!rr) { return; }",
+                  "pm.test('453.1 tools and reasoning effort low survive the replay', function () {",
+                  "  pm.expect(rr.reasoning, 'reasoning was dropped: ' + JSON.stringify(rr).slice(0, 800)).to.be.an('object');",
+                  "  pm.expect(rr.reasoning.effort).to.eql('low');",
+                  "  pm.expect(rr.tools, 'tools were dropped: ' + JSON.stringify(rr).slice(0, 800)).to.be.an('array').that.is.not.empty;",
+                  "  pm.expect(rr.tools[0].name).to.eql('get_weather');",
+                  "});",
+                  "pm.test('453.1 required get_weather call comes back as a chat tool call', function () {",
+                  "  var msg = body.choices && body.choices[0] && body.choices[0].message;",
+                  "  pm.expect(msg, 'assistant message missing: ' + pm.response.text()).to.be.an('object');",
+                  "  pm.expect(msg.tool_calls, 'tool_calls missing: ' + pm.response.text()).to.be.an('array').that.is.not.empty;",
+                  "  pm.expect(msg.tool_calls[0].function.name).to.eql('get_weather');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-6-luna\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Call get_weather for Paris. Do not answer directly.\"\n    }\n  ],\n  \"reasoning_effort\": \"low\",\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"function\": {\n        \"name\": \"get_weather\",\n        \"description\": \"Get current weather for a city\",\n        \"parameters\": {\n          \"type\": \"object\",\n          \"properties\": {\n            \"city\": {\n              \"type\": \"string\"\n            }\n          },\n          \"required\": [\n            \"city\"\n          ],\n          \"additionalProperties\": false\n        },\n        \"strict\": true\n      }\n    }\n  ],\n  \"tool_choice\": \"required\",\n  \"max_completion_tokens\": 512\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "453.2 openai/gpt-6-luna chat stream with tools and reasoning_effort is replayed through Responses - responses-required-replay",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('453.2 exact success status', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var text = pm.response.text();",
+                  "var converted = false, toolName = null, sawDone = false, lastEvent = null, sawError = false, rr = null;",
+                  "text.split('\\n').forEach(function (line) {",
+                  "  if (line.indexOf('data: ') !== 0) { return; }",
+                  "  var data = line.slice(6).trim();",
+                  "  if (data !== '') { lastEvent = data; }",
+                  "  if (data === '[DONE]') { sawDone = true; return; }",
+                  "  var chunk;",
+                  "  try { chunk = JSON.parse(data); } catch (e) { return; }",
+                  "  if (chunk.error) { sawError = true; }",
+                  "  if ((chunk.extra_fields || {}).converted_request_type === 'responses') { converted = true; }",
+                  "  if ((chunk.extra_fields || {}).raw_request) { rr = chunk.extra_fields.raw_request; }",
+                  "  (chunk.choices || []).forEach(function (ch) {",
+                  "    ((ch.delta || {}).tool_calls || []).forEach(function (t) {",
+                  "      if (t.function && t.function.name) { toolName = t.function.name; }",
+                  "    });",
+                  "  });",
+                  "});",
+                  "pm.test('453.2 stream carries no error event', function () {",
+                  "  pm.expect(sawError, 'error chunk in stream: ' + text.slice(0, 1500)).to.equal(false);",
+                  "});",
+                  "pm.test('453.2 stream chunks report the replay through Responses', function () {",
+                  "  pm.expect(converted, 'no chunk carried converted_request_type=responses: ' + text.slice(0, 1500)).to.equal(true);",
+                  "});",
+                  "pm.test('453.2 required get_weather call streams back as a chat tool-call delta', function () {",
+                  "  pm.expect(toolName, 'no tool-call delta: ' + text.slice(0, 1500)).to.eql('get_weather');",
+                  "});",
+                  "pm.test('453.2 stream terminates with [DONE]', function () {",
+                  "  pm.expect(sawDone, 'missing [DONE]: ' + text.slice(-800)).to.equal(true);",
+                  "  pm.expect(lastEvent, 'events after [DONE]: ' + text.slice(-800)).to.equal('[DONE]');",
+                  "});",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "pm.test('453.2 tools and reasoning effort low survive the replay', function () {",
+                  "  pm.expect(rr, 'raw_request missing from every chunk: ' + text.slice(-1500)).to.be.an('object');",
+                  "  pm.expect(rr && rr.input, 'outbound body is not Responses-shaped: ' + JSON.stringify(rr).slice(0, 800)).to.be.an('array');",
+                  "  pm.expect(rr && rr.reasoning, 'reasoning was dropped: ' + JSON.stringify(rr).slice(0, 800)).to.be.an('object');",
+                  "  pm.expect(rr.reasoning.effort).to.eql('low');",
+                  "  pm.expect(rr.tools, 'tools were dropped: ' + JSON.stringify(rr).slice(0, 800)).to.be.an('array').that.is.not.empty;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-6-luna\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Call get_weather for Paris. Do not answer directly.\"\n    }\n  ],\n  \"reasoning_effort\": \"low\",\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"function\": {\n        \"name\": \"get_weather\",\n        \"description\": \"Get current weather for a city\",\n        \"parameters\": {\n          \"type\": \"object\",\n          \"properties\": {\n            \"city\": {\n              \"type\": \"string\"\n            }\n          },\n          \"required\": [\n            \"city\"\n          ],\n          \"additionalProperties\": false\n        },\n        \"strict\": true\n      }\n    }\n  ],\n  \"tool_choice\": \"required\",\n  \"max_completion_tokens\": 512,\n  \"stream\": true\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-400] 453.3 openai/gpt-6-luna chat with seed keeps the provider error instead of a replay - responses-required-replay",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('453.3 exact status 400: the provider error is returned, not replayed', function () {",
+                  "  pm.expect(pm.response.code, 'expected the provider 400: ' + pm.response.text()).to.equal(400);",
+                  "});",
+                  "var text = pm.response.text();",
+                  "pm.test('453.3 the error is the provider asking for /v1/responses', function () {",
+                  "  pm.expect(text, 'unexpected error: ' + text.slice(0, 1500)).to.include('/v1/responses');",
+                  "});",
+                  "pm.test('453.3 no chat answer was served through Responses without seed', function () {",
+                  "  var body = {};",
+                  "  try { body = JSON.parse(text) || {}; } catch (e) { body = {}; }",
+                  "  pm.expect(body.choices, 'a replayed answer dropped seed: ' + text.slice(0, 1500)).to.equal(undefined);",
+                  "  pm.expect((body.extra_fields || {}).converted_request_type, 'request was converted: ' + text.slice(0, 1500)).to.not.eql('responses');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-6-luna\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Call get_weather for Paris. Do not answer directly.\"\n    }\n  ],\n  \"reasoning_effort\": \"low\",\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"function\": {\n        \"name\": \"get_weather\",\n        \"description\": \"Get current weather for a city\",\n        \"parameters\": {\n          \"type\": \"object\",\n          \"properties\": {\n            \"city\": {\n              \"type\": \"string\"\n            }\n          },\n          \"required\": [\n            \"city\"\n          ],\n          \"additionalProperties\": false\n        },\n        \"strict\": true\n      }\n    }\n  ],\n  \"tool_choice\": \"required\",\n  \"max_completion_tokens\": 512,\n  \"seed\": 7\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "453.4 openai/gpt-5.6-luna chat stream with tools and reasoning_effort is replayed through Responses from a cold start - responses-required-replay",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('453.4 exact success status', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var text = pm.response.text();",
+                  "var converted = false, toolName = null, sawDone = false, lastEvent = null, sawError = false, rr = null;",
+                  "text.split('\\n').forEach(function (line) {",
+                  "  if (line.indexOf('data: ') !== 0) { return; }",
+                  "  var data = line.slice(6).trim();",
+                  "  if (data !== '') { lastEvent = data; }",
+                  "  if (data === '[DONE]') { sawDone = true; return; }",
+                  "  var chunk;",
+                  "  try { chunk = JSON.parse(data); } catch (e) { return; }",
+                  "  if (chunk.error) { sawError = true; }",
+                  "  if ((chunk.extra_fields || {}).converted_request_type === 'responses') { converted = true; }",
+                  "  if ((chunk.extra_fields || {}).raw_request) { rr = chunk.extra_fields.raw_request; }",
+                  "  (chunk.choices || []).forEach(function (ch) {",
+                  "    ((ch.delta || {}).tool_calls || []).forEach(function (t) {",
+                  "      if (t.function && t.function.name) { toolName = t.function.name; }",
+                  "    });",
+                  "  });",
+                  "});",
+                  "pm.test('453.4 stream carries no error event', function () {",
+                  "  pm.expect(sawError, 'error chunk in stream: ' + text.slice(0, 1500)).to.equal(false);",
+                  "});",
+                  "pm.test('453.4 stream chunks report the replay through Responses', function () {",
+                  "  pm.expect(converted, 'no chunk carried converted_request_type=responses: ' + text.slice(0, 1500)).to.equal(true);",
+                  "});",
+                  "pm.test('453.4 required get_weather call streams back as a chat tool-call delta', function () {",
+                  "  pm.expect(toolName, 'no tool-call delta: ' + text.slice(0, 1500)).to.eql('get_weather');",
+                  "});",
+                  "pm.test('453.4 stream terminates with [DONE]', function () {",
+                  "  pm.expect(sawDone, 'missing [DONE]: ' + text.slice(-800)).to.equal(true);",
+                  "  pm.expect(lastEvent, 'events after [DONE]: ' + text.slice(-800)).to.equal('[DONE]');",
+                  "});",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "pm.test('453.4 tools and reasoning effort low survive the replay', function () {",
+                  "  pm.expect(rr, 'raw_request missing from every chunk: ' + text.slice(-1500)).to.be.an('object');",
+                  "  pm.expect(rr && rr.input, 'outbound body is not Responses-shaped: ' + JSON.stringify(rr).slice(0, 800)).to.be.an('array');",
+                  "  pm.expect(rr && rr.reasoning, 'reasoning was dropped: ' + JSON.stringify(rr).slice(0, 800)).to.be.an('object');",
+                  "  pm.expect(rr.reasoning.effort).to.eql('low');",
+                  "  pm.expect(rr.tools, 'tools were dropped: ' + JSON.stringify(rr).slice(0, 800)).to.be.an('array').that.is.not.empty;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-5.6-luna\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Call get_weather for Paris. Do not answer directly.\"\n    }\n  ],\n  \"reasoning_effort\": \"low\",\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"function\": {\n        \"name\": \"get_weather\",\n        \"description\": \"Get current weather for a city\",\n        \"parameters\": {\n          \"type\": \"object\",\n          \"properties\": {\n            \"city\": {\n              \"type\": \"string\"\n            }\n          },\n          \"required\": [\n            \"city\"\n          ],\n          \"additionalProperties\": false\n        },\n        \"strict\": true\n      }\n    }\n  ],\n  \"tool_choice\": \"required\",\n  \"max_completion_tokens\": 512,\n  \"stream\": true\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }
