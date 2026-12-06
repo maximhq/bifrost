@@ -610,14 +610,21 @@ const bareTextContentBlockType schemas.ResponsesMessageContentBlockType = "text"
 // it never issued.
 func isNativeWebSearchCall(message schemas.ResponsesMessage) bool {
 	if message.Type == nil || *message.Type != schemas.ResponsesMessageTypeWebSearchCall ||
-		message.ID == nil || message.Status == nil {
+		message.ID == nil {
 		return false
 	}
 	suffix, ok := strings.CutPrefix(*message.ID, "ws_")
 	if !ok || suffix == "" || strings.Trim(suffix, "0123456789") == "" {
 		return false
 	}
-	switch *message.Status {
+	return isWebSearchCallStatus(message.Status)
+}
+
+func isWebSearchCallStatus(status *string) bool {
+	if status == nil {
+		return false
+	}
+	switch *status {
 	case "in_progress", "searching", "completed", "failed", "incomplete":
 		return true
 	}
@@ -821,7 +828,7 @@ func ToOpenAIResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.B
 		}
 
 		// Gemini streaming sets status on all item types, but OpenAI rejects status on input.
-		// Strip it, with four exceptions. message is a value copy, so the caller's input is
+		// Strip it except where replay requires it. message is a value copy, so the caller's input is
 		// untouched.
 		switch {
 		case message.Type != nil && (*message.Type == schemas.ResponsesMessageTypeApplyPatchCall ||
@@ -838,6 +845,9 @@ func ToOpenAIResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.B
 			// A web_search_call that keeps its native "ws_" id is OpenAI's own item, where
 			// id and status are both required on replay ("Missing required parameter:
 			// input[N].status" otherwise). Foreign ids and statuses (Gemini) are still stripped.
+		case message.Type != nil && *message.Type == schemas.ResponsesMessageTypeWebSearchCall &&
+			message.ID == nil && isWebSearchCallStatus(message.Status):
+			// A replayed web_search_call without an id still needs a valid status.
 		case message.Type != nil && *message.Type == schemas.ResponsesMessageTypeMessage &&
 			message.Role != nil && *message.Role == schemas.ResponsesInputMessageRoleAssistant &&
 			message.ID != nil && *message.ID != "" && message.Status != nil &&
