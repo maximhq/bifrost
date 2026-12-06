@@ -1216,7 +1216,7 @@ function passthroughUnaryBody(rawRequest) {
       routing_info: {
         provider: "catwiring-rt-passthrough-scoping-unary-fallbacks-c-run7",
         is_fallback: true,
-        primary_provider: "catwiring-rt-passthrough-scoping-unary-fallbacks-run7",
+        primary_provider: "baseten",
         primary_model: "gpt-4o-mini",
       },
       raw_request: rawRequest,

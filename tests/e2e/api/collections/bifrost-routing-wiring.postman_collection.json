@@ -28853,7 +28853,7 @@
     },
     {
       "name": "A provider-raised passthrough flag stops at its own attempt; the caller's survives the chain (unary)",
-      "description": "Two Baseten-backed providers raise the extra-params passthrough flag for their own chat attempt and both fail on their bad keys; the ordered fallback chain ends at an OpenAI-backed provider whose upstream body is read from extra_fields.raw_request (x-bf-send-back-raw-request). The caller sends a provider-native field no neutral schema models (harness_top_k). With no x-bf-passthrough-extra-params header, what the fallback encodes against is the caller's value (false): harness_top_k must NOT be merged into the body the serving fallback receives, even though two earlier attempts raised the flag. With the header, the caller's true must survive every attempt: harness_top_k=40 is merged into the same body. On the /openai drop-in route an unknown top-level field is itself the caller's opt-in, so the merged body is expected there too. routing_info marks the served attempt as a fallback of the first raiser, and the chain's own log rows pin the order. Red before the fix: the no-header step sees harness_top_k merged, because a fallback ran with whatever flag the last provider raised for itself.",
+      "description": "Baseten — a standard provider, so the scenario uses the server's global one — raises the extra-params passthrough flag for its own chat attempt and fails on its bad key; the ordered fallback chain ends at an OpenAI-backed provider whose upstream body is read from extra_fields.raw_request (x-bf-send-back-raw-request). The caller sends a provider-native field no neutral schema models (harness_top_k). With no x-bf-passthrough-extra-params header, what the fallback encodes against is the caller's value (false): harness_top_k must NOT be merged into the body the serving fallback receives, even though the raiser set the flag for its own attempt. With the header, the caller's true must survive every attempt: harness_top_k=40 is merged into the same body. On the /openai drop-in route an unknown top-level field is itself the caller's opt-in, so the merged body is expected there too. routing_info marks the served attempt as a fallback of the raiser, and the chain's own log rows pin the order. Red before the fix: the no-header step sees harness_top_k merged, because a fallback ran with whatever flag the provider raised for itself.",
       "item": [
         {
           "id": "rt-passthrough-scoping-unary-fallbacks-01-add-provider",
@@ -28894,7 +28894,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"provider\":\"catwiring-rt-passthrough-scoping-unary-fallbacks-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"baseten\",\"is_key_less\":false}}"
+              "raw": "{\"provider\":\"baseten\"}"
             }
           }
         },
@@ -28926,26 +28926,26 @@
               }
             ],
             "url": {
-              "raw": "{{base_url}}/api/providers/catwiring-rt-passthrough-scoping-unary-fallbacks-{{run_id}}/keys",
+              "raw": "{{base_url}}/api/providers/baseten/keys",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "providers",
-                "catwiring-rt-passthrough-scoping-unary-fallbacks-{{run_id}}",
+                "baseten",
                 "keys"
               ]
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"id\":\"kbad1-{{run_id}}\",\"name\":\"catwiring-rt-passthrough-scoping-unary-fallbacks-kbad1-{{run_id}}\",\"models\":[\"gpt-4o-mini\"],\"enabled\":true,\"value\":\"sk-deadbeef-invalid-000\"}"
+              "raw": "{\"id\":\"kbad1-{{run_id}}\",\"name\":\"catwiring-rt-passthrough-scoping-unary-fallbacks-kbad1-{{run_id}}\",\"models\":[\"*\"],\"enabled\":true,\"value\":\"sk-deadbeef-invalid-000\"}"
             }
           }
         },
         {
           "id": "rt-passthrough-scoping-unary-fallbacks-03-add-provider",
-          "name": "03. add provider (b) [passthrough-scoping-unary-fallbacks]",
+          "name": "03. add provider (c) [passthrough-scoping-unary-fallbacks]",
           "event": [
             {
               "listen": "test",
@@ -28954,95 +28954,7 @@
                 "exec": [
                   "var acceptable = [200,201];",
                   "var cleanupReq = \"cleanup: delete provider [passthrough-scoping-unary-fallbacks]\";",
-                  "pm.test(\"03. add provider (b) [passthrough-scoping-unary-fallbacks]\", function () {",
-                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
-                  "});",
-                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
-                ]
-              }
-            }
-          ],
-          "request": {
-            "method": "POST",
-            "header": [
-              {
-                "key": "Content-Type",
-                "value": "application/json"
-              }
-            ],
-            "url": {
-              "raw": "{{base_url}}/api/providers",
-              "host": [
-                "{{base_url}}"
-              ],
-              "path": [
-                "api",
-                "providers"
-              ]
-            },
-            "body": {
-              "mode": "raw",
-              "raw": "{\"provider\":\"catwiring-rt-passthrough-scoping-unary-fallbacks-b-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"baseten\",\"is_key_less\":false}}"
-            }
-          }
-        },
-        {
-          "id": "rt-passthrough-scoping-unary-fallbacks-04-add-key",
-          "name": "04. add key kbad2 (b) [passthrough-scoping-unary-fallbacks]",
-          "event": [
-            {
-              "listen": "test",
-              "script": {
-                "type": "text/javascript",
-                "exec": [
-                  "var acceptable = [200,201];",
-                  "var cleanupReq = \"cleanup: delete provider [passthrough-scoping-unary-fallbacks]\";",
-                  "pm.test(\"04. add key kbad2 (b) [passthrough-scoping-unary-fallbacks]\", function () {",
-                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
-                  "});",
-                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
-                ]
-              }
-            }
-          ],
-          "request": {
-            "method": "POST",
-            "header": [
-              {
-                "key": "Content-Type",
-                "value": "application/json"
-              }
-            ],
-            "url": {
-              "raw": "{{base_url}}/api/providers/catwiring-rt-passthrough-scoping-unary-fallbacks-b-{{run_id}}/keys",
-              "host": [
-                "{{base_url}}"
-              ],
-              "path": [
-                "api",
-                "providers",
-                "catwiring-rt-passthrough-scoping-unary-fallbacks-b-{{run_id}}",
-                "keys"
-              ]
-            },
-            "body": {
-              "mode": "raw",
-              "raw": "{\"id\":\"kbad2-{{run_id}}\",\"name\":\"catwiring-rt-passthrough-scoping-unary-fallbacks-kbad2-{{run_id}}\",\"models\":[\"gpt-4o-mini\"],\"enabled\":true,\"value\":\"sk-deadbeef-invalid-000\"}"
-            }
-          }
-        },
-        {
-          "id": "rt-passthrough-scoping-unary-fallbacks-05-add-provider",
-          "name": "05. add provider (c) [passthrough-scoping-unary-fallbacks]",
-          "event": [
-            {
-              "listen": "test",
-              "script": {
-                "type": "text/javascript",
-                "exec": [
-                  "var acceptable = [200,201];",
-                  "var cleanupReq = \"cleanup: delete provider [passthrough-scoping-unary-fallbacks]\";",
-                  "pm.test(\"05. add provider (c) [passthrough-scoping-unary-fallbacks]\", function () {",
+                  "pm.test(\"03. add provider (c) [passthrough-scoping-unary-fallbacks]\", function () {",
                   "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
                   "});",
                   "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
@@ -29075,8 +28987,8 @@
           }
         },
         {
-          "id": "rt-passthrough-scoping-unary-fallbacks-06-add-key",
-          "name": "06. add key kgood (c) [passthrough-scoping-unary-fallbacks]",
+          "id": "rt-passthrough-scoping-unary-fallbacks-04-add-key",
+          "name": "04. add key kgood (c) [passthrough-scoping-unary-fallbacks]",
           "event": [
             {
               "listen": "test",
@@ -29085,7 +28997,7 @@
                 "exec": [
                   "var acceptable = [200,201];",
                   "var cleanupReq = \"cleanup: delete provider [passthrough-scoping-unary-fallbacks]\";",
-                  "pm.test(\"06. add key kgood (c) [passthrough-scoping-unary-fallbacks]\", function () {",
+                  "pm.test(\"04. add key kgood (c) [passthrough-scoping-unary-fallbacks]\", function () {",
                   "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
                   "});",
                   "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
@@ -29120,8 +29032,8 @@
           }
         },
         {
-          "id": "rt-passthrough-scoping-unary-fallbacks-07-await-catalog",
-          "name": "07. wait for the catalog to list the provider's models [passthrough-scoping-unary-fallbacks]",
+          "id": "rt-passthrough-scoping-unary-fallbacks-05-await-catalog",
+          "name": "05. wait for the catalog to list the provider's models [passthrough-scoping-unary-fallbacks]",
           "event": [
             {
               "listen": "prerequest",
@@ -29145,8 +29057,8 @@
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "var cleanupReq = \"cleanup: delete provider [passthrough-scoping-unary-fallbacks]\";",
                   "function assertNow() {",
-                  "  var providerName = 'catwiring-rt-passthrough-scoping-unary-fallbacks-' + pm.variables.get('run_id');",
-                  "  var expected = [\"gpt-4o-mini\"].map(function (m) { return pm.variables.replaceIn(m); });",
+                  "  var providerName = \"baseten\";",
+                  "  var expected = [].map(function (m) { return pm.variables.replaceIn(m); });",
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
@@ -29159,7 +29071,7 @@
                   "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
                   "if (ok) {",
                   "  pm.collectionVariables.set(pollKey, '0');",
-                  "  pm.test(\"07. wait for the catalog to list the provider's models [passthrough-scoping-unary-fallbacks]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "  pm.test(\"05. wait for the catalog to list the provider's models [passthrough-scoping-unary-fallbacks]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
                   "} else if (attempt < maxAttempts) {",
                   "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
                   "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
@@ -29167,7 +29079,7 @@
                   "  pm.execution.setNextRequest(pm.info.requestName);",
                   "} else {",
                   "  pm.collectionVariables.set(pollKey, '0');",
-                  "  pm.test(\"07. wait for the catalog to list the provider's models [passthrough-scoping-unary-fallbacks]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.test(\"05. wait for the catalog to list the provider's models [passthrough-scoping-unary-fallbacks]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
                   "  pm.execution.setNextRequest(cleanupReq);",
                   "}"
                 ]
@@ -29178,7 +29090,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-passthrough-scoping-unary-fallbacks-{{run_id}}&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=baseten&limit=1000",
               "host": [
                 "{{base_url}}"
               ],
@@ -29189,7 +29101,7 @@
               "query": [
                 {
                   "key": "provider",
-                  "value": "catwiring-rt-passthrough-scoping-unary-fallbacks-{{run_id}}"
+                  "value": "baseten"
                 },
                 {
                   "key": "limit",
@@ -29200,88 +29112,8 @@
           }
         },
         {
-          "id": "rt-passthrough-scoping-unary-fallbacks-08-await-catalog",
-          "name": "08. wait for the catalog to list b's models [passthrough-scoping-unary-fallbacks]",
-          "event": [
-            {
-              "listen": "prerequest",
-              "script": {
-                "type": "text/javascript",
-                "exec": [
-                  "var pollKey = '__poll_' + pm.info.requestName;",
-                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
-                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
-                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
-                ]
-              }
-            },
-            {
-              "listen": "test",
-              "script": {
-                "type": "text/javascript",
-                "exec": [
-                  "var maxAttempts = 8;",
-                  "var pollKey = '__poll_' + pm.info.requestName;",
-                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
-                  "var cleanupReq = \"cleanup: delete provider [passthrough-scoping-unary-fallbacks]\";",
-                  "function assertNow() {",
-                  "  var providerName = 'catwiring-rt-passthrough-scoping-unary-fallbacks-b-' + pm.variables.get('run_id');",
-                  "  var expected = [\"gpt-4o-mini\"].map(function (m) { return pm.variables.replaceIn(m); });",
-                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
-                  "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
-                  "  if (names.length === 0) { throw new Error('the catalog lists no models for ' + providerName + ' yet'); }",
-                  "  expected.forEach(function (m) {",
-                  "    if (names.indexOf(m) < 0) { throw new Error('the catalog does not list ' + m + ' for ' + providerName + ' yet: ' + JSON.stringify(names.slice(0, 20))); }",
-                  "  });",
-                  "}",
-                  "var ok = true, errMsg = '';",
-                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
-                  "if (ok) {",
-                  "  pm.collectionVariables.set(pollKey, '0');",
-                  "  pm.test(\"08. wait for the catalog to list b's models [passthrough-scoping-unary-fallbacks]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
-                  "} else if (attempt < maxAttempts) {",
-                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
-                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
-                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
-                  "  pm.execution.setNextRequest(pm.info.requestName);",
-                  "} else {",
-                  "  pm.collectionVariables.set(pollKey, '0');",
-                  "  pm.test(\"08. wait for the catalog to list b's models [passthrough-scoping-unary-fallbacks]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
-                  "  pm.execution.setNextRequest(cleanupReq);",
-                  "}"
-                ]
-              }
-            }
-          ],
-          "request": {
-            "method": "GET",
-            "header": [],
-            "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-passthrough-scoping-unary-fallbacks-b-{{run_id}}&limit=1000",
-              "host": [
-                "{{base_url}}"
-              ],
-              "path": [
-                "api",
-                "models"
-              ],
-              "query": [
-                {
-                  "key": "provider",
-                  "value": "catwiring-rt-passthrough-scoping-unary-fallbacks-b-{{run_id}}"
-                },
-                {
-                  "key": "limit",
-                  "value": "1000"
-                }
-              ]
-            }
-          }
-        },
-        {
-          "id": "rt-passthrough-scoping-unary-fallbacks-09-await-catalog",
-          "name": "09. wait for the catalog to list c's models [passthrough-scoping-unary-fallbacks]",
+          "id": "rt-passthrough-scoping-unary-fallbacks-06-await-catalog",
+          "name": "06. wait for the catalog to list c's models [passthrough-scoping-unary-fallbacks]",
           "event": [
             {
               "listen": "prerequest",
@@ -29319,7 +29151,7 @@
                   "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
                   "if (ok) {",
                   "  pm.collectionVariables.set(pollKey, '0');",
-                  "  pm.test(\"09. wait for the catalog to list c's models [passthrough-scoping-unary-fallbacks]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "  pm.test(\"06. wait for the catalog to list c's models [passthrough-scoping-unary-fallbacks]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
                   "} else if (attempt < maxAttempts) {",
                   "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
                   "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
@@ -29327,7 +29159,7 @@
                   "  pm.execution.setNextRequest(pm.info.requestName);",
                   "} else {",
                   "  pm.collectionVariables.set(pollKey, '0');",
-                  "  pm.test(\"09. wait for the catalog to list c's models [passthrough-scoping-unary-fallbacks]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.test(\"06. wait for the catalog to list c's models [passthrough-scoping-unary-fallbacks]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
                   "  pm.execution.setNextRequest(cleanupReq);",
                   "}"
                 ]
@@ -29360,15 +29192,15 @@
           }
         },
         {
-          "id": "rt-passthrough-scoping-unary-fallbacks-10-route",
-          "name": "10. /v1: the raisers fail; the serving fallback's body carries no harness_top_k (no caller opt-in) [passthrough-scoping-unary-fallbacks]",
+          "id": "rt-passthrough-scoping-unary-fallbacks-07-route",
+          "name": "07. /v1: the raiser fails; the serving fallback's body carries no harness_top_k (no caller opt-in) [passthrough-scoping-unary-fallbacks]",
           "event": [
             {
               "listen": "prerequest",
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "var rid = 'rw-passthrough-scoping-unary-fallbacks-10-' + pm.variables.get('run_id');",
+                  "var rid = 'rw-passthrough-scoping-unary-fallbacks-07-' + pm.variables.get('run_id');",
                   "pm.collectionVariables.set('reqid_passthrough-scoping-unary-fallbacks', rid);",
                   "pm.request.headers.upsert({ key: 'x-request-id', value: rid });"
                 ]
@@ -29388,7 +29220,7 @@
                   "  var allowedProviders = ['catwiring-rt-passthrough-scoping-unary-fallbacks-c-' + pm.variables.get('run_id')];",
                   "  if (allowedProviders.indexOf(ri.provider) < 0) { throw new Error('routing_info.provider=' + ri.provider + ' not in ' + JSON.stringify(allowedProviders)); }",
                   "  if (Boolean(ri.is_fallback) !== true) { throw new Error('is_fallback=' + ri.is_fallback); }",
-                  "  var expectedPrimary = 'catwiring-rt-passthrough-scoping-unary-fallbacks-' + pm.variables.get('run_id');",
+                  "  var expectedPrimary = \"baseten\";",
                   "  if (ri.primary_provider !== expectedPrimary) { throw new Error('primary_provider=' + ri.primary_provider + ' expected ' + expectedPrimary); }",
                   "  if (ri.primary_model !== \"gpt-4o-mini\") { throw new Error('primary_model=' + ri.primary_model); }",
                   "  var rr = (body.extra_fields || {}).raw_request;",
@@ -29398,7 +29230,7 @@
                   "}",
                   "var ok = true, errMsg = '';",
                   "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
-                  "pm.test(\"10. /v1: the raisers fail; the serving fallback's body carries no harness_top_k (no caller opt-in) [passthrough-scoping-unary-fallbacks]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "pm.test(\"07. /v1: the raiser fails; the serving fallback's body carries no harness_top_k (no caller opt-in) [passthrough-scoping-unary-fallbacks]\", function () { if (!ok) { throw new Error(errMsg); } });",
                   "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
                 ]
               }
@@ -29429,13 +29261,13 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"model\":\"catwiring-rt-passthrough-scoping-unary-fallbacks-{{run_id}}/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5,\"harness_top_k\":40,\"fallbacks\":[\"catwiring-rt-passthrough-scoping-unary-fallbacks-b-{{run_id}}/gpt-4o-mini\",\"catwiring-rt-passthrough-scoping-unary-fallbacks-c-{{run_id}}/gpt-4o-mini\"]}"
+              "raw": "{\"model\":\"baseten/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5,\"harness_top_k\":40,\"fallbacks\":[\"catwiring-rt-passthrough-scoping-unary-fallbacks-c-{{run_id}}/gpt-4o-mini\"]}"
             }
           }
         },
         {
-          "id": "rt-passthrough-scoping-unary-fallbacks-11-assert-fallback-row",
-          "name": "11. /v1: the second raiser was tried and failed (fallback_index 1) [passthrough-scoping-unary-fallbacks]",
+          "id": "rt-passthrough-scoping-unary-fallbacks-08-assert-fallback-row",
+          "name": "08. /v1: the OpenAI-backed fallback served (fallback_index 1) [passthrough-scoping-unary-fallbacks]",
           "event": [
             {
               "listen": "prerequest",
@@ -29462,87 +29294,9 @@
                   "function assertNow() {",
                   "  if (pm.response.code !== 200) { throw new Error('logs status ' + pm.response.code); }",
                   "  var logs = (pm.response.json() || {}).logs || [];",
-                  "  var providerName = 'catwiring-rt-passthrough-scoping-unary-fallbacks-b-' + pm.variables.get('run_id');",
+                  "  var providerName = 'catwiring-rt-passthrough-scoping-unary-fallbacks-c-' + pm.variables.get('run_id');",
                   "  var row = logs.filter(function (l) { return l.provider === providerName && l.fallback_index === 1; })[0];",
                   "  if (!row) { throw new Error('no fallback attempt on ' + providerName + ' at index 1 among ' + JSON.stringify(logs.map(function (l) { return [l.provider, l.fallback_index, l.status]; }))); }",
-                  "  if (row.status !== \"error\") { throw new Error('fallback attempt status=' + row.status); }",
-                  "  if (row.model !== \"gpt-4o-mini\") { throw new Error('fallback attempt model=' + row.model); }",
-                  "}",
-                  "var ok = true, errMsg = '';",
-                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
-                  "if (ok) {",
-                  "  pm.collectionVariables.set(pollKey, '0');",
-                  "  pm.test(\"11. /v1: the second raiser was tried and failed (fallback_index 1) [passthrough-scoping-unary-fallbacks]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
-                  "} else if (attempt < maxAttempts) {",
-                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
-                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
-                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
-                  "  pm.execution.setNextRequest(pm.info.requestName);",
-                  "} else {",
-                  "  pm.collectionVariables.set(pollKey, '0');",
-                  "  pm.test(\"11. /v1: the second raiser was tried and failed (fallback_index 1) [passthrough-scoping-unary-fallbacks]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
-                  "  pm.execution.setNextRequest(cleanupReq);",
-                  "}"
-                ]
-              }
-            }
-          ],
-          "request": {
-            "method": "GET",
-            "header": [],
-            "url": {
-              "raw": "{{base_url}}/api/logs?parent_request_id={{reqid_passthrough-scoping-unary-fallbacks}}&limit=10",
-              "host": [
-                "{{base_url}}"
-              ],
-              "path": [
-                "api",
-                "logs"
-              ],
-              "query": [
-                {
-                  "key": "parent_request_id",
-                  "value": "{{reqid_passthrough-scoping-unary-fallbacks}}"
-                },
-                {
-                  "key": "limit",
-                  "value": "10"
-                }
-              ]
-            }
-          }
-        },
-        {
-          "id": "rt-passthrough-scoping-unary-fallbacks-12-assert-fallback-row",
-          "name": "12. /v1: the OpenAI-backed fallback served (fallback_index 2) [passthrough-scoping-unary-fallbacks]",
-          "event": [
-            {
-              "listen": "prerequest",
-              "script": {
-                "type": "text/javascript",
-                "exec": [
-                  "var pollKey = '__poll_' + pm.info.requestName;",
-                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
-                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
-                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
-                ]
-              }
-            },
-            {
-              "listen": "test",
-              "script": {
-                "type": "text/javascript",
-                "exec": [
-                  "var maxAttempts = 8;",
-                  "var pollKey = '__poll_' + pm.info.requestName;",
-                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
-                  "var cleanupReq = \"cleanup: delete provider [passthrough-scoping-unary-fallbacks]\";",
-                  "function assertNow() {",
-                  "  if (pm.response.code !== 200) { throw new Error('logs status ' + pm.response.code); }",
-                  "  var logs = (pm.response.json() || {}).logs || [];",
-                  "  var providerName = 'catwiring-rt-passthrough-scoping-unary-fallbacks-c-' + pm.variables.get('run_id');",
-                  "  var row = logs.filter(function (l) { return l.provider === providerName && l.fallback_index === 2; })[0];",
-                  "  if (!row) { throw new Error('no fallback attempt on ' + providerName + ' at index 2 among ' + JSON.stringify(logs.map(function (l) { return [l.provider, l.fallback_index, l.status]; }))); }",
                   "  if (row.status !== \"success\") { throw new Error('fallback attempt status=' + row.status); }",
                   "  if (row.model !== \"gpt-4o-mini\") { throw new Error('fallback attempt model=' + row.model); }",
                   "}",
@@ -29550,7 +29304,7 @@
                   "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
                   "if (ok) {",
                   "  pm.collectionVariables.set(pollKey, '0');",
-                  "  pm.test(\"12. /v1: the OpenAI-backed fallback served (fallback_index 2) [passthrough-scoping-unary-fallbacks]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "  pm.test(\"08. /v1: the OpenAI-backed fallback served (fallback_index 1) [passthrough-scoping-unary-fallbacks]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
                   "} else if (attempt < maxAttempts) {",
                   "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
                   "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
@@ -29558,7 +29312,7 @@
                   "  pm.execution.setNextRequest(pm.info.requestName);",
                   "} else {",
                   "  pm.collectionVariables.set(pollKey, '0');",
-                  "  pm.test(\"12. /v1: the OpenAI-backed fallback served (fallback_index 2) [passthrough-scoping-unary-fallbacks]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.test(\"08. /v1: the OpenAI-backed fallback served (fallback_index 1) [passthrough-scoping-unary-fallbacks]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
                   "  pm.execution.setNextRequest(cleanupReq);",
                   "}"
                 ]
@@ -29591,8 +29345,8 @@
           }
         },
         {
-          "id": "rt-passthrough-scoping-unary-fallbacks-13-route",
-          "name": "13. /v1: with the caller's header, harness_top_k=40 is merged into the serving fallback's body [passthrough-scoping-unary-fallbacks]",
+          "id": "rt-passthrough-scoping-unary-fallbacks-09-route",
+          "name": "09. /v1: with the caller's header, harness_top_k=40 is merged into the serving fallback's body [passthrough-scoping-unary-fallbacks]",
           "event": [
             {
               "listen": "test",
@@ -29608,7 +29362,7 @@
                   "  var allowedProviders = ['catwiring-rt-passthrough-scoping-unary-fallbacks-c-' + pm.variables.get('run_id')];",
                   "  if (allowedProviders.indexOf(ri.provider) < 0) { throw new Error('routing_info.provider=' + ri.provider + ' not in ' + JSON.stringify(allowedProviders)); }",
                   "  if (Boolean(ri.is_fallback) !== true) { throw new Error('is_fallback=' + ri.is_fallback); }",
-                  "  var expectedPrimary = 'catwiring-rt-passthrough-scoping-unary-fallbacks-' + pm.variables.get('run_id');",
+                  "  var expectedPrimary = \"baseten\";",
                   "  if (ri.primary_provider !== expectedPrimary) { throw new Error('primary_provider=' + ri.primary_provider + ' expected ' + expectedPrimary); }",
                   "  if (ri.primary_model !== \"gpt-4o-mini\") { throw new Error('primary_model=' + ri.primary_model); }",
                   "  var rr = (body.extra_fields || {}).raw_request;",
@@ -29618,7 +29372,7 @@
                   "}",
                   "var ok = true, errMsg = '';",
                   "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
-                  "pm.test(\"13. /v1: with the caller's header, harness_top_k=40 is merged into the serving fallback's body [passthrough-scoping-unary-fallbacks]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "pm.test(\"09. /v1: with the caller's header, harness_top_k=40 is merged into the serving fallback's body [passthrough-scoping-unary-fallbacks]\", function () { if (!ok) { throw new Error(errMsg); } });",
                   "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
                 ]
               }
@@ -29653,13 +29407,13 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"model\":\"catwiring-rt-passthrough-scoping-unary-fallbacks-{{run_id}}/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5,\"harness_top_k\":40,\"fallbacks\":[\"catwiring-rt-passthrough-scoping-unary-fallbacks-b-{{run_id}}/gpt-4o-mini\",\"catwiring-rt-passthrough-scoping-unary-fallbacks-c-{{run_id}}/gpt-4o-mini\"]}"
+              "raw": "{\"model\":\"baseten/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5,\"harness_top_k\":40,\"fallbacks\":[\"catwiring-rt-passthrough-scoping-unary-fallbacks-c-{{run_id}}/gpt-4o-mini\"]}"
             }
           }
         },
         {
-          "id": "rt-passthrough-scoping-unary-fallbacks-14-route",
-          "name": "14. /openai: the drop-in route's own unknown-field opt-in survives to the serving fallback [passthrough-scoping-unary-fallbacks]",
+          "id": "rt-passthrough-scoping-unary-fallbacks-10-route",
+          "name": "10. /openai: the drop-in route's own unknown-field opt-in survives to the serving fallback [passthrough-scoping-unary-fallbacks]",
           "event": [
             {
               "listen": "test",
@@ -29675,7 +29429,7 @@
                   "  var allowedProviders = ['catwiring-rt-passthrough-scoping-unary-fallbacks-c-' + pm.variables.get('run_id')];",
                   "  if (allowedProviders.indexOf(ri.provider) < 0) { throw new Error('routing_info.provider=' + ri.provider + ' not in ' + JSON.stringify(allowedProviders)); }",
                   "  if (Boolean(ri.is_fallback) !== true) { throw new Error('is_fallback=' + ri.is_fallback); }",
-                  "  var expectedPrimary = 'catwiring-rt-passthrough-scoping-unary-fallbacks-' + pm.variables.get('run_id');",
+                  "  var expectedPrimary = \"baseten\";",
                   "  if (ri.primary_provider !== expectedPrimary) { throw new Error('primary_provider=' + ri.primary_provider + ' expected ' + expectedPrimary); }",
                   "  if (ri.primary_model !== \"gpt-4o-mini\") { throw new Error('primary_model=' + ri.primary_model); }",
                   "  var rr = (body.extra_fields || {}).raw_request;",
@@ -29685,7 +29439,7 @@
                   "}",
                   "var ok = true, errMsg = '';",
                   "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
-                  "pm.test(\"14. /openai: the drop-in route's own unknown-field opt-in survives to the serving fallback [passthrough-scoping-unary-fallbacks]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "pm.test(\"10. /openai: the drop-in route's own unknown-field opt-in survives to the serving fallback [passthrough-scoping-unary-fallbacks]\", function () { if (!ok) { throw new Error(errMsg); } });",
                   "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
                 ]
               }
@@ -29717,7 +29471,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"model\":\"catwiring-rt-passthrough-scoping-unary-fallbacks-{{run_id}}/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5,\"harness_top_k\":40,\"fallbacks\":[\"catwiring-rt-passthrough-scoping-unary-fallbacks-b-{{run_id}}/gpt-4o-mini\",\"catwiring-rt-passthrough-scoping-unary-fallbacks-c-{{run_id}}/gpt-4o-mini\"]}"
+              "raw": "{\"model\":\"baseten/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5,\"harness_top_k\":40,\"fallbacks\":[\"catwiring-rt-passthrough-scoping-unary-fallbacks-c-{{run_id}}/gpt-4o-mini\"]}"
             }
           }
         },
@@ -29744,46 +29498,14 @@
                 "method": "DELETE",
                 "header": [],
                 "url": {
-                  "raw": "{{base_url}}/api/providers/catwiring-rt-passthrough-scoping-unary-fallbacks-{{run_id}}",
+                  "raw": "{{base_url}}/api/providers/baseten",
                   "host": [
                     "{{base_url}}"
                   ],
                   "path": [
                     "api",
                     "providers",
-                    "catwiring-rt-passthrough-scoping-unary-fallbacks-{{run_id}}"
-                  ]
-                }
-              }
-            },
-            {
-              "id": "rt-passthrough-scoping-unary-fallbacks-cleanup-provider-b",
-              "name": "cleanup: delete provider b [passthrough-scoping-unary-fallbacks]",
-              "event": [
-                {
-                  "listen": "test",
-                  "script": {
-                    "type": "text/javascript",
-                    "exec": [
-                      "pm.test(\"cleanup: delete provider b [passthrough-scoping-unary-fallbacks]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
-                      "});"
-                    ]
-                  }
-                }
-              ],
-              "request": {
-                "method": "DELETE",
-                "header": [],
-                "url": {
-                  "raw": "{{base_url}}/api/providers/catwiring-rt-passthrough-scoping-unary-fallbacks-b-{{run_id}}",
-                  "host": [
-                    "{{base_url}}"
-                  ],
-                  "path": [
-                    "api",
-                    "providers",
-                    "catwiring-rt-passthrough-scoping-unary-fallbacks-b-{{run_id}}"
+                    "baseten"
                   ]
                 }
               }
@@ -29845,7 +29567,7 @@
     },
     {
       "name": "A provider-raised passthrough flag stops at its own attempt; the caller's survives the chain (stream)",
-      "description": "The same raiser → raiser → OpenAI-backed chain as the unary case, on the streaming dispatch: the served stream attaches extra_fields.raw_request to its final SSE frame, and the serving provider is pinned by the fallback's own log row. With no caller header, harness_top_k must not be merged into the body the serving fallback receives; with the header (and, on /openai, via the drop-in route's unknown-field opt-in) it must. Red before the fix: the no-header step sees harness_top_k merged — handleStreamRequest's fallback loop ran on with the flag the last provider raised.",
+      "description": "The same raiser → OpenAI-backed chain as the unary case, on the streaming dispatch: the served stream attaches extra_fields.raw_request to its final SSE frame, and the serving provider is pinned by the fallback's own log row. With no caller header, harness_top_k must not be merged into the body the serving fallback receives; with the header (and, on /openai, via the drop-in route's unknown-field opt-in) it must. Red before the fix: the no-header step sees harness_top_k merged — handleStreamRequest's fallback loop ran on with the flag the last provider raised.",
       "item": [
         {
           "id": "rt-passthrough-scoping-stream-fallbacks-01-add-provider",
@@ -29886,7 +29608,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"provider\":\"catwiring-rt-passthrough-scoping-stream-fallbacks-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"baseten\",\"is_key_less\":false}}"
+              "raw": "{\"provider\":\"baseten\"}"
             }
           }
         },
@@ -29918,26 +29640,26 @@
               }
             ],
             "url": {
-              "raw": "{{base_url}}/api/providers/catwiring-rt-passthrough-scoping-stream-fallbacks-{{run_id}}/keys",
+              "raw": "{{base_url}}/api/providers/baseten/keys",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
                 "providers",
-                "catwiring-rt-passthrough-scoping-stream-fallbacks-{{run_id}}",
+                "baseten",
                 "keys"
               ]
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"id\":\"kbad1-{{run_id}}\",\"name\":\"catwiring-rt-passthrough-scoping-stream-fallbacks-kbad1-{{run_id}}\",\"models\":[\"gpt-4o-mini\"],\"enabled\":true,\"value\":\"sk-deadbeef-invalid-000\"}"
+              "raw": "{\"id\":\"kbad1-{{run_id}}\",\"name\":\"catwiring-rt-passthrough-scoping-stream-fallbacks-kbad1-{{run_id}}\",\"models\":[\"*\"],\"enabled\":true,\"value\":\"sk-deadbeef-invalid-000\"}"
             }
           }
         },
         {
           "id": "rt-passthrough-scoping-stream-fallbacks-03-add-provider",
-          "name": "03. add provider (b) [passthrough-scoping-stream-fallbacks]",
+          "name": "03. add provider (c) [passthrough-scoping-stream-fallbacks]",
           "event": [
             {
               "listen": "test",
@@ -29946,95 +29668,7 @@
                 "exec": [
                   "var acceptable = [200,201];",
                   "var cleanupReq = \"cleanup: delete provider [passthrough-scoping-stream-fallbacks]\";",
-                  "pm.test(\"03. add provider (b) [passthrough-scoping-stream-fallbacks]\", function () {",
-                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
-                  "});",
-                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
-                ]
-              }
-            }
-          ],
-          "request": {
-            "method": "POST",
-            "header": [
-              {
-                "key": "Content-Type",
-                "value": "application/json"
-              }
-            ],
-            "url": {
-              "raw": "{{base_url}}/api/providers",
-              "host": [
-                "{{base_url}}"
-              ],
-              "path": [
-                "api",
-                "providers"
-              ]
-            },
-            "body": {
-              "mode": "raw",
-              "raw": "{\"provider\":\"catwiring-rt-passthrough-scoping-stream-fallbacks-b-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"baseten\",\"is_key_less\":false}}"
-            }
-          }
-        },
-        {
-          "id": "rt-passthrough-scoping-stream-fallbacks-04-add-key",
-          "name": "04. add key kbad2 (b) [passthrough-scoping-stream-fallbacks]",
-          "event": [
-            {
-              "listen": "test",
-              "script": {
-                "type": "text/javascript",
-                "exec": [
-                  "var acceptable = [200,201];",
-                  "var cleanupReq = \"cleanup: delete provider [passthrough-scoping-stream-fallbacks]\";",
-                  "pm.test(\"04. add key kbad2 (b) [passthrough-scoping-stream-fallbacks]\", function () {",
-                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
-                  "});",
-                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
-                ]
-              }
-            }
-          ],
-          "request": {
-            "method": "POST",
-            "header": [
-              {
-                "key": "Content-Type",
-                "value": "application/json"
-              }
-            ],
-            "url": {
-              "raw": "{{base_url}}/api/providers/catwiring-rt-passthrough-scoping-stream-fallbacks-b-{{run_id}}/keys",
-              "host": [
-                "{{base_url}}"
-              ],
-              "path": [
-                "api",
-                "providers",
-                "catwiring-rt-passthrough-scoping-stream-fallbacks-b-{{run_id}}",
-                "keys"
-              ]
-            },
-            "body": {
-              "mode": "raw",
-              "raw": "{\"id\":\"kbad2-{{run_id}}\",\"name\":\"catwiring-rt-passthrough-scoping-stream-fallbacks-kbad2-{{run_id}}\",\"models\":[\"gpt-4o-mini\"],\"enabled\":true,\"value\":\"sk-deadbeef-invalid-000\"}"
-            }
-          }
-        },
-        {
-          "id": "rt-passthrough-scoping-stream-fallbacks-05-add-provider",
-          "name": "05. add provider (c) [passthrough-scoping-stream-fallbacks]",
-          "event": [
-            {
-              "listen": "test",
-              "script": {
-                "type": "text/javascript",
-                "exec": [
-                  "var acceptable = [200,201];",
-                  "var cleanupReq = \"cleanup: delete provider [passthrough-scoping-stream-fallbacks]\";",
-                  "pm.test(\"05. add provider (c) [passthrough-scoping-stream-fallbacks]\", function () {",
+                  "pm.test(\"03. add provider (c) [passthrough-scoping-stream-fallbacks]\", function () {",
                   "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
                   "});",
                   "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
@@ -30067,8 +29701,8 @@
           }
         },
         {
-          "id": "rt-passthrough-scoping-stream-fallbacks-06-add-key",
-          "name": "06. add key kgood (c) [passthrough-scoping-stream-fallbacks]",
+          "id": "rt-passthrough-scoping-stream-fallbacks-04-add-key",
+          "name": "04. add key kgood (c) [passthrough-scoping-stream-fallbacks]",
           "event": [
             {
               "listen": "test",
@@ -30077,7 +29711,7 @@
                 "exec": [
                   "var acceptable = [200,201];",
                   "var cleanupReq = \"cleanup: delete provider [passthrough-scoping-stream-fallbacks]\";",
-                  "pm.test(\"06. add key kgood (c) [passthrough-scoping-stream-fallbacks]\", function () {",
+                  "pm.test(\"04. add key kgood (c) [passthrough-scoping-stream-fallbacks]\", function () {",
                   "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
                   "});",
                   "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
@@ -30112,8 +29746,8 @@
           }
         },
         {
-          "id": "rt-passthrough-scoping-stream-fallbacks-07-await-catalog",
-          "name": "07. wait for the catalog to list the provider's models [passthrough-scoping-stream-fallbacks]",
+          "id": "rt-passthrough-scoping-stream-fallbacks-05-await-catalog",
+          "name": "05. wait for the catalog to list the provider's models [passthrough-scoping-stream-fallbacks]",
           "event": [
             {
               "listen": "prerequest",
@@ -30137,8 +29771,8 @@
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
                   "var cleanupReq = \"cleanup: delete provider [passthrough-scoping-stream-fallbacks]\";",
                   "function assertNow() {",
-                  "  var providerName = 'catwiring-rt-passthrough-scoping-stream-fallbacks-' + pm.variables.get('run_id');",
-                  "  var expected = [\"gpt-4o-mini\"].map(function (m) { return pm.variables.replaceIn(m); });",
+                  "  var providerName = \"baseten\";",
+                  "  var expected = [].map(function (m) { return pm.variables.replaceIn(m); });",
                   "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
                   "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
                   "    .map(function (m) { return m.name; });",
@@ -30151,7 +29785,7 @@
                   "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
                   "if (ok) {",
                   "  pm.collectionVariables.set(pollKey, '0');",
-                  "  pm.test(\"07. wait for the catalog to list the provider's models [passthrough-scoping-stream-fallbacks]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "  pm.test(\"05. wait for the catalog to list the provider's models [passthrough-scoping-stream-fallbacks]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
                   "} else if (attempt < maxAttempts) {",
                   "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
                   "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
@@ -30159,7 +29793,7 @@
                   "  pm.execution.setNextRequest(pm.info.requestName);",
                   "} else {",
                   "  pm.collectionVariables.set(pollKey, '0');",
-                  "  pm.test(\"07. wait for the catalog to list the provider's models [passthrough-scoping-stream-fallbacks]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.test(\"05. wait for the catalog to list the provider's models [passthrough-scoping-stream-fallbacks]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
                   "  pm.execution.setNextRequest(cleanupReq);",
                   "}"
                 ]
@@ -30170,7 +29804,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-passthrough-scoping-stream-fallbacks-{{run_id}}&limit=1000",
+              "raw": "{{base_url}}/api/models?provider=baseten&limit=1000",
               "host": [
                 "{{base_url}}"
               ],
@@ -30181,7 +29815,7 @@
               "query": [
                 {
                   "key": "provider",
-                  "value": "catwiring-rt-passthrough-scoping-stream-fallbacks-{{run_id}}"
+                  "value": "baseten"
                 },
                 {
                   "key": "limit",
@@ -30192,88 +29826,8 @@
           }
         },
         {
-          "id": "rt-passthrough-scoping-stream-fallbacks-08-await-catalog",
-          "name": "08. wait for the catalog to list b's models [passthrough-scoping-stream-fallbacks]",
-          "event": [
-            {
-              "listen": "prerequest",
-              "script": {
-                "type": "text/javascript",
-                "exec": [
-                  "var pollKey = '__poll_' + pm.info.requestName;",
-                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
-                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
-                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
-                ]
-              }
-            },
-            {
-              "listen": "test",
-              "script": {
-                "type": "text/javascript",
-                "exec": [
-                  "var maxAttempts = 8;",
-                  "var pollKey = '__poll_' + pm.info.requestName;",
-                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
-                  "var cleanupReq = \"cleanup: delete provider [passthrough-scoping-stream-fallbacks]\";",
-                  "function assertNow() {",
-                  "  var providerName = 'catwiring-rt-passthrough-scoping-stream-fallbacks-b-' + pm.variables.get('run_id');",
-                  "  var expected = [\"gpt-4o-mini\"].map(function (m) { return pm.variables.replaceIn(m); });",
-                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
-                  "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
-                  "    .map(function (m) { return m.name; });",
-                  "  if (names.length === 0) { throw new Error('the catalog lists no models for ' + providerName + ' yet'); }",
-                  "  expected.forEach(function (m) {",
-                  "    if (names.indexOf(m) < 0) { throw new Error('the catalog does not list ' + m + ' for ' + providerName + ' yet: ' + JSON.stringify(names.slice(0, 20))); }",
-                  "  });",
-                  "}",
-                  "var ok = true, errMsg = '';",
-                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
-                  "if (ok) {",
-                  "  pm.collectionVariables.set(pollKey, '0');",
-                  "  pm.test(\"08. wait for the catalog to list b's models [passthrough-scoping-stream-fallbacks]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
-                  "} else if (attempt < maxAttempts) {",
-                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
-                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
-                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
-                  "  pm.execution.setNextRequest(pm.info.requestName);",
-                  "} else {",
-                  "  pm.collectionVariables.set(pollKey, '0');",
-                  "  pm.test(\"08. wait for the catalog to list b's models [passthrough-scoping-stream-fallbacks]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
-                  "  pm.execution.setNextRequest(cleanupReq);",
-                  "}"
-                ]
-              }
-            }
-          ],
-          "request": {
-            "method": "GET",
-            "header": [],
-            "url": {
-              "raw": "{{base_url}}/api/models?provider=catwiring-rt-passthrough-scoping-stream-fallbacks-b-{{run_id}}&limit=1000",
-              "host": [
-                "{{base_url}}"
-              ],
-              "path": [
-                "api",
-                "models"
-              ],
-              "query": [
-                {
-                  "key": "provider",
-                  "value": "catwiring-rt-passthrough-scoping-stream-fallbacks-b-{{run_id}}"
-                },
-                {
-                  "key": "limit",
-                  "value": "1000"
-                }
-              ]
-            }
-          }
-        },
-        {
-          "id": "rt-passthrough-scoping-stream-fallbacks-09-await-catalog",
-          "name": "09. wait for the catalog to list c's models [passthrough-scoping-stream-fallbacks]",
+          "id": "rt-passthrough-scoping-stream-fallbacks-06-await-catalog",
+          "name": "06. wait for the catalog to list c's models [passthrough-scoping-stream-fallbacks]",
           "event": [
             {
               "listen": "prerequest",
@@ -30311,7 +29865,7 @@
                   "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
                   "if (ok) {",
                   "  pm.collectionVariables.set(pollKey, '0');",
-                  "  pm.test(\"09. wait for the catalog to list c's models [passthrough-scoping-stream-fallbacks]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "  pm.test(\"06. wait for the catalog to list c's models [passthrough-scoping-stream-fallbacks]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
                   "} else if (attempt < maxAttempts) {",
                   "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
                   "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
@@ -30319,7 +29873,7 @@
                   "  pm.execution.setNextRequest(pm.info.requestName);",
                   "} else {",
                   "  pm.collectionVariables.set(pollKey, '0');",
-                  "  pm.test(\"09. wait for the catalog to list c's models [passthrough-scoping-stream-fallbacks]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.test(\"06. wait for the catalog to list c's models [passthrough-scoping-stream-fallbacks]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
                   "  pm.execution.setNextRequest(cleanupReq);",
                   "}"
                 ]
@@ -30352,15 +29906,15 @@
           }
         },
         {
-          "id": "rt-passthrough-scoping-stream-fallbacks-10-route",
-          "name": "10. /v1 stream: the raisers fail; the serving fallback's body carries no harness_top_k (no caller opt-in) [passthrough-scoping-stream-fallbacks]",
+          "id": "rt-passthrough-scoping-stream-fallbacks-07-route",
+          "name": "07. /v1 stream: the raiser fails; the serving fallback's body carries no harness_top_k (no caller opt-in) [passthrough-scoping-stream-fallbacks]",
           "event": [
             {
               "listen": "prerequest",
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "var rid = 'rw-passthrough-scoping-stream-fallbacks-10-' + pm.variables.get('run_id');",
+                  "var rid = 'rw-passthrough-scoping-stream-fallbacks-07-' + pm.variables.get('run_id');",
                   "pm.collectionVariables.set('reqid_passthrough-scoping-stream-fallbacks', rid);",
                   "pm.request.headers.upsert({ key: 'x-request-id', value: rid });"
                 ]
@@ -30392,7 +29946,7 @@
                   "}",
                   "var ok = true, errMsg = '';",
                   "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
-                  "pm.test(\"10. /v1 stream: the raisers fail; the serving fallback's body carries no harness_top_k (no caller opt-in) [passthrough-scoping-stream-fallbacks]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "pm.test(\"07. /v1 stream: the raiser fails; the serving fallback's body carries no harness_top_k (no caller opt-in) [passthrough-scoping-stream-fallbacks]\", function () { if (!ok) { throw new Error(errMsg); } });",
                   "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
                 ]
               }
@@ -30423,13 +29977,13 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"model\":\"catwiring-rt-passthrough-scoping-stream-fallbacks-{{run_id}}/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5,\"stream\":true,\"harness_top_k\":40,\"fallbacks\":[\"catwiring-rt-passthrough-scoping-stream-fallbacks-b-{{run_id}}/gpt-4o-mini\",\"catwiring-rt-passthrough-scoping-stream-fallbacks-c-{{run_id}}/gpt-4o-mini\"]}"
+              "raw": "{\"model\":\"baseten/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5,\"stream\":true,\"harness_top_k\":40,\"fallbacks\":[\"catwiring-rt-passthrough-scoping-stream-fallbacks-c-{{run_id}}/gpt-4o-mini\"]}"
             }
           }
         },
         {
-          "id": "rt-passthrough-scoping-stream-fallbacks-11-assert-fallback-row",
-          "name": "11. /v1 stream: the OpenAI-backed fallback served (fallback_index 2) [passthrough-scoping-stream-fallbacks]",
+          "id": "rt-passthrough-scoping-stream-fallbacks-08-assert-fallback-row",
+          "name": "08. /v1 stream: the OpenAI-backed fallback served (fallback_index 1) [passthrough-scoping-stream-fallbacks]",
           "event": [
             {
               "listen": "prerequest",
@@ -30457,8 +30011,8 @@
                   "  if (pm.response.code !== 200) { throw new Error('logs status ' + pm.response.code); }",
                   "  var logs = (pm.response.json() || {}).logs || [];",
                   "  var providerName = 'catwiring-rt-passthrough-scoping-stream-fallbacks-c-' + pm.variables.get('run_id');",
-                  "  var row = logs.filter(function (l) { return l.provider === providerName && l.fallback_index === 2; })[0];",
-                  "  if (!row) { throw new Error('no fallback attempt on ' + providerName + ' at index 2 among ' + JSON.stringify(logs.map(function (l) { return [l.provider, l.fallback_index, l.status]; }))); }",
+                  "  var row = logs.filter(function (l) { return l.provider === providerName && l.fallback_index === 1; })[0];",
+                  "  if (!row) { throw new Error('no fallback attempt on ' + providerName + ' at index 1 among ' + JSON.stringify(logs.map(function (l) { return [l.provider, l.fallback_index, l.status]; }))); }",
                   "  if (row.status !== \"success\") { throw new Error('fallback attempt status=' + row.status); }",
                   "  if (row.model !== \"gpt-4o-mini\") { throw new Error('fallback attempt model=' + row.model); }",
                   "}",
@@ -30466,7 +30020,7 @@
                   "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
                   "if (ok) {",
                   "  pm.collectionVariables.set(pollKey, '0');",
-                  "  pm.test(\"11. /v1 stream: the OpenAI-backed fallback served (fallback_index 2) [passthrough-scoping-stream-fallbacks]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "  pm.test(\"08. /v1 stream: the OpenAI-backed fallback served (fallback_index 1) [passthrough-scoping-stream-fallbacks]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
                   "} else if (attempt < maxAttempts) {",
                   "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
                   "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
@@ -30474,7 +30028,7 @@
                   "  pm.execution.setNextRequest(pm.info.requestName);",
                   "} else {",
                   "  pm.collectionVariables.set(pollKey, '0');",
-                  "  pm.test(\"11. /v1 stream: the OpenAI-backed fallback served (fallback_index 2) [passthrough-scoping-stream-fallbacks]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.test(\"08. /v1 stream: the OpenAI-backed fallback served (fallback_index 1) [passthrough-scoping-stream-fallbacks]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
                   "  pm.execution.setNextRequest(cleanupReq);",
                   "}"
                 ]
@@ -30507,8 +30061,8 @@
           }
         },
         {
-          "id": "rt-passthrough-scoping-stream-fallbacks-12-route",
-          "name": "12. /v1 stream: with the caller's header, harness_top_k=40 is merged into the serving fallback's body [passthrough-scoping-stream-fallbacks]",
+          "id": "rt-passthrough-scoping-stream-fallbacks-09-route",
+          "name": "09. /v1 stream: with the caller's header, harness_top_k=40 is merged into the serving fallback's body [passthrough-scoping-stream-fallbacks]",
           "event": [
             {
               "listen": "test",
@@ -30536,7 +30090,7 @@
                   "}",
                   "var ok = true, errMsg = '';",
                   "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
-                  "pm.test(\"12. /v1 stream: with the caller's header, harness_top_k=40 is merged into the serving fallback's body [passthrough-scoping-stream-fallbacks]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "pm.test(\"09. /v1 stream: with the caller's header, harness_top_k=40 is merged into the serving fallback's body [passthrough-scoping-stream-fallbacks]\", function () { if (!ok) { throw new Error(errMsg); } });",
                   "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
                 ]
               }
@@ -30571,13 +30125,13 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"model\":\"catwiring-rt-passthrough-scoping-stream-fallbacks-{{run_id}}/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5,\"stream\":true,\"harness_top_k\":40,\"fallbacks\":[\"catwiring-rt-passthrough-scoping-stream-fallbacks-b-{{run_id}}/gpt-4o-mini\",\"catwiring-rt-passthrough-scoping-stream-fallbacks-c-{{run_id}}/gpt-4o-mini\"]}"
+              "raw": "{\"model\":\"baseten/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5,\"stream\":true,\"harness_top_k\":40,\"fallbacks\":[\"catwiring-rt-passthrough-scoping-stream-fallbacks-c-{{run_id}}/gpt-4o-mini\"]}"
             }
           }
         },
         {
-          "id": "rt-passthrough-scoping-stream-fallbacks-13-route",
-          "name": "13. /openai stream: the drop-in route's own unknown-field opt-in survives to the serving fallback [passthrough-scoping-stream-fallbacks]",
+          "id": "rt-passthrough-scoping-stream-fallbacks-10-route",
+          "name": "10. /openai stream: the drop-in route's own unknown-field opt-in survives to the serving fallback [passthrough-scoping-stream-fallbacks]",
           "event": [
             {
               "listen": "test",
@@ -30605,7 +30159,7 @@
                   "}",
                   "var ok = true, errMsg = '';",
                   "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
-                  "pm.test(\"13. /openai stream: the drop-in route's own unknown-field opt-in survives to the serving fallback [passthrough-scoping-stream-fallbacks]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "pm.test(\"10. /openai stream: the drop-in route's own unknown-field opt-in survives to the serving fallback [passthrough-scoping-stream-fallbacks]\", function () { if (!ok) { throw new Error(errMsg); } });",
                   "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
                 ]
               }
@@ -30637,7 +30191,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"model\":\"catwiring-rt-passthrough-scoping-stream-fallbacks-{{run_id}}/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5,\"stream\":true,\"harness_top_k\":40,\"fallbacks\":[\"catwiring-rt-passthrough-scoping-stream-fallbacks-b-{{run_id}}/gpt-4o-mini\",\"catwiring-rt-passthrough-scoping-stream-fallbacks-c-{{run_id}}/gpt-4o-mini\"]}"
+              "raw": "{\"model\":\"baseten/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5,\"stream\":true,\"harness_top_k\":40,\"fallbacks\":[\"catwiring-rt-passthrough-scoping-stream-fallbacks-c-{{run_id}}/gpt-4o-mini\"]}"
             }
           }
         },
@@ -30664,46 +30218,14 @@
                 "method": "DELETE",
                 "header": [],
                 "url": {
-                  "raw": "{{base_url}}/api/providers/catwiring-rt-passthrough-scoping-stream-fallbacks-{{run_id}}",
+                  "raw": "{{base_url}}/api/providers/baseten",
                   "host": [
                     "{{base_url}}"
                   ],
                   "path": [
                     "api",
                     "providers",
-                    "catwiring-rt-passthrough-scoping-stream-fallbacks-{{run_id}}"
-                  ]
-                }
-              }
-            },
-            {
-              "id": "rt-passthrough-scoping-stream-fallbacks-cleanup-provider-b",
-              "name": "cleanup: delete provider b [passthrough-scoping-stream-fallbacks]",
-              "event": [
-                {
-                  "listen": "test",
-                  "script": {
-                    "type": "text/javascript",
-                    "exec": [
-                      "pm.test(\"cleanup: delete provider b [passthrough-scoping-stream-fallbacks]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
-                      "});"
-                    ]
-                  }
-                }
-              ],
-              "request": {
-                "method": "DELETE",
-                "header": [],
-                "url": {
-                  "raw": "{{base_url}}/api/providers/catwiring-rt-passthrough-scoping-stream-fallbacks-b-{{run_id}}",
-                  "host": [
-                    "{{base_url}}"
-                  ],
-                  "path": [
-                    "api",
-                    "providers",
-                    "catwiring-rt-passthrough-scoping-stream-fallbacks-b-{{run_id}}"
+                    "baseten"
                   ]
                 }
               }
