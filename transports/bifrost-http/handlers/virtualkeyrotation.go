@@ -98,9 +98,12 @@ func (r *VirtualKeyRotator) RotateVirtualKey(ctx context.Context, vkID string) (
 	preloadedVk, err := r.governanceManager.ReloadVirtualKey(ctx, vk.ID)
 	if err != nil {
 		// Memory did not follow the write, so the answer comes from the database: the key read
-		// again after the commit, with its relations as they are stored now. Only if that read
-		// fails too is the answer put together from the row the rotation stored.
-		stored, readErr := r.configStore.GetVirtualKey(ctx, vk.ID)
+		// again after the commit, with its relations as they are stored now. The read is retried
+		// like any row read back after a write. Only if it still fails is the answer put together
+		// from the row the rotation stored.
+		stored, readErr := lib.ReadDBRowWithRetries(ctx, func(readCtx context.Context) (*configstoreTables.TableVirtualKey, error) {
+			return r.configStore.GetVirtualKey(readCtx, vk.ID)
+		})
 		if readErr != nil || stored == nil {
 			stored = rotatedKeyWithRelations(rotated, vk)
 		}

@@ -188,14 +188,14 @@ func TestRotateVirtualKeyRollsBackGrantRevocationWhenKeyUpdateFails(t *testing.T
 // request can commit.
 type writeAfterReadStore struct {
 	*configstore.RDBConfigStore
-	afterRead      func()
-	reads          int
-	failLaterReads bool // every read after the first fails, as a read back after the commit can
+	afterRead     func()
+	reads         int
+	failReadBacks int // how many reads after the first fail, as a read back after the commit can; -1 is all
 }
 
 func (s *writeAfterReadStore) GetVirtualKey(ctx context.Context, id string) (*configstoreTables.TableVirtualKey, error) {
 	s.reads++
-	if s.failLaterReads && s.reads > 1 {
+	if s.reads > 1 && (s.failReadBacks < 0 || s.reads-1 <= s.failReadBacks) {
 		return nil, errors.New("read back failed")
 	}
 	vk, err := s.RDBConfigStore.GetVirtualKey(ctx, id)
@@ -246,22 +246,34 @@ func TestRotateVirtualKeyKeepsAConcurrentDeactivation(t *testing.T) {
 // TestRotateVirtualKeyAnswersWithTheStoredRowWhenTheReloadFails: the same concurrent
 // update, followed by a failed in-memory reload. The answer is then built without the
 // manager: the key read again from the store after the commit, so it carries the other
-// request's changes and the relations as stored. When that read fails too, the answer is
-// the row the rotation stored with the relations of the first read. Both carry the same
-// columns here; they differ only in where the relations come from.
+// request's changes and the relations as stored. That read is retried, so one that fails
+// once still answers from the store. When it keeps failing, the answer is the row the
+// rotation stored with the relations of the first read. All three carry the same columns
+// here; they differ only in where the relations come from.
 func TestRotateVirtualKeyAnswersWithTheStoredRowWhenTheReloadFails(t *testing.T) {
-	for _, readBackFails := range []bool{false, true} {
-		name := "read back after the commit"
-		if readBackFails {
-			name = "the read back fails too"
-		}
-		t.Run(name, func(t *testing.T) { rotateWithAFailedReload(t, readBackFails) })
+	for _, tc := range []struct {
+		name          string
+		failReadBacks int // how many reads after the first fail; -1 is all of them
+		wantReads     int
+	}{
+		{name: "read back after the commit", wantReads: 2},
+		{name: "a read back that fails once is retried", failReadBacks: 1, wantReads: 3},
+		{name: "the read back keeps failing", failReadBacks: -1, wantReads: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) { rotateWithAFailedReload(t, tc.failReadBacks, tc.wantReads) })
 	}
 }
 
-func rotateWithAFailedReload(t *testing.T, readBackFails bool) {
+func rotateWithAFailedReload(t *testing.T, failReadBacks, wantReads int) {
 	rdb := newRotationTestStore(t)
 	ctx := context.Background()
+	if failReadBacks < 0 {
+		// A deadline closer than one retry wait, so the read back gives up after its first failure
+		// instead of spending the whole retry budget.
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, livestore.DefaultWriteRetryWait/2)
+		defer cancel()
+	}
 	require.NoError(t, rdb.CreateVirtualKey(ctx, &configstoreTables.TableVirtualKey{
 		ID: "vk-rotated", Name: "vk-rotated", Description: "before", Value: *schemas.NewSecretVar("sk-bf-vk-rotated"), IsActive: schemas.Ptr(true),
 	}))
@@ -270,7 +282,7 @@ func rotateWithAFailedReload(t *testing.T, readBackFails bool) {
 	}))
 	expiry := time.Now().Add(time.Hour).UTC().Truncate(time.Second)
 
-	store := &writeAfterReadStore{RDBConfigStore: rdb, failLaterReads: readBackFails}
+	store := &writeAfterReadStore{RDBConfigStore: rdb, failReadBacks: failReadBacks}
 	store.afterRead = func() {
 		vk, err := rdb.GetVirtualKey(ctx, "vk-rotated")
 		require.NoError(t, err)
@@ -297,7 +309,7 @@ func rotateWithAFailedReload(t *testing.T, readBackFails bool) {
 	assert.True(t, expiry.Equal(*rotated.ExpiresAt), "expires_at = %v, want %v", rotated.ExpiresAt, expiry)
 	assert.Equal(t, stored.RotatedAt, rotated.RotatedAt)
 	assert.False(t, rotated.PreviousValue.IsSet(), "no cooldown is configured, so no retired value is carried")
-	require.Equal(t, 2, store.reads, "the rotation read the key before the write and again after the commit")
+	require.Equal(t, wantReads, store.reads, "the rotation read the key before the write and again after the commit")
 	require.Len(t, rotated.ProviderConfigs, 1, "the answer carries the key's relations")
 	assert.Equal(t, "openai", rotated.ProviderConfigs[0].Provider)
 }
