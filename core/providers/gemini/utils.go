@@ -1771,10 +1771,53 @@ func mapBifrostServiceTierToGemini(tier schemas.BifrostServiceTier) ServiceTier 
 	}
 }
 
+// marshalGeminiToolParameters marshals tool parameters for Gemini's parametersJsonSchema,
+// dropping an explicit empty root required and bounding recursive maps that Gemini and
+// Vertex both reject.
+func marshalGeminiToolParameters(params *schemas.ToolFunctionParameters, flattenRoot, bound bool) (json.RawMessage, error) {
+	params = schemas.FlattenRootCompositionIf(params, flattenRoot && params.Properties.Len() == 0)
+	raw, err := providerUtils.MarshalSorted(withoutEmptyRootRequired(params))
+	if err != nil || !bound {
+		return raw, err
+	}
+	return schemas.BoundRecursiveToolSchemaMaps(raw), nil
+}
+
+// withoutEmptyRootRequired returns params without an explicit empty root required, copying
+// rather than mutating. Gemini has no strict mode that needs it, so it is omitted as before.
+func withoutEmptyRootRequired(params *schemas.ToolFunctionParameters) *schemas.ToolFunctionParameters {
+	if params == nil || params.Required == nil || len(params.Required) > 0 {
+		return params
+	}
+	cp := *params
+	cp.Required = nil
+	return &cp
+}
+
+// boundGeminiInteractionsParameters bounds recursive maps in parameters that carry definitions.
+func boundGeminiInteractionsParameters(params *schemas.ToolFunctionParameters) (*schemas.ToolFunctionParameters, error) {
+	if params == nil || (params.Defs.Len() == 0 && params.Definitions.Len() == 0) {
+		return params, nil
+	}
+	raw, err := providerUtils.MarshalSorted(params)
+	if err != nil {
+		return nil, err
+	}
+	out := schemas.BoundRecursiveToolSchemaMaps(raw)
+	if bytes.Equal(out, raw) {
+		return params, nil
+	}
+	var bounded schemas.ToolFunctionParameters
+	if err := schemas.Unmarshal(out, &bounded); err != nil {
+		return nil, err
+	}
+	return &bounded, nil
+}
+
 // convertBifrostToolsToGemini converts Bifrost tools to Gemini format. flattenRoot merges a
 // root oneOf/anyOf/allOf that carries every parameter for models that cannot read one in
 // every function-calling mode; a schema with root properties is sent as declared.
-func convertBifrostToolsToGemini(bifrostTools []schemas.ChatTool, flattenRoot bool) ([]Tool, error) {
+func convertBifrostToolsToGemini(bifrostTools []schemas.ChatTool, flattenRoot, bound bool) ([]Tool, error) {
 	geminiTool := Tool{}
 
 	for _, tool := range bifrostTools {
@@ -1786,11 +1829,11 @@ func convertBifrostToolsToGemini(bifrostTools []schemas.ChatTool, flattenRoot bo
 				Name: tool.Function.Name,
 			}
 			if tool.Function.Parameters != nil {
-				raw, err := providerUtils.MarshalSorted(schemas.FlattenRootCompositionIf(tool.Function.Parameters, flattenRoot && tool.Function.Parameters.Properties.Len() == 0))
+				raw, err := marshalGeminiToolParameters(tool.Function.Parameters, flattenRoot, bound)
 				if err != nil {
 					return nil, fmt.Errorf("marshal tool %q parameters: %w", tool.Function.Name, err)
 				}
-				fd.ParametersJSONSchema = json.RawMessage(raw)
+				fd.ParametersJSONSchema = raw
 			}
 			if tool.Function.Description != nil {
 				fd.Description = *tool.Function.Description
@@ -2377,6 +2420,25 @@ func inlineGeminiChatSystemReminder(message schemas.ChatMessage) *Content {
 	return content
 }
 
+// thoughtSignatureFromExtraContent reads extra_content.google.thought_signature, the base64 field
+// Google's OpenAI-compatible endpoint uses to carry a function call's thought signature.
+func thoughtSignatureFromExtraContent(extraContent json.RawMessage) []byte {
+	if len(extraContent) == 0 {
+		return nil
+	}
+	signature := gjson.GetBytes(extraContent, "google.thought_signature")
+	if signature.Type != gjson.String || signature.Str == "" {
+		return nil
+	}
+	// the field's alphabet and padding are not specified, so accept all four base64 variants
+	for _, encoding := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
+		if decoded, err := encoding.DecodeString(signature.Str); err == nil {
+			return decoded
+		}
+	}
+	return nil
+}
+
 // convertBifrostMessagesToGemini converts Bifrost messages to Gemini format
 func convertBifrostMessagesToGemini(messages []schemas.ChatMessage, allowedImageURLSchemes ...string) ([]Content, *Content, error) {
 	if len(allowedImageURLSchemes) == 0 {
@@ -2746,7 +2808,12 @@ func convertBifrostMessagesToGemini(messages []schemas.ChatMessage, allowedImage
 						}
 					}
 
-					if part.ThoughtSignature == nil {
+					// Google's OpenAI-compatible endpoint hands the signature back in extra_content
+					if len(part.ThoughtSignature) == 0 {
+						part.ThoughtSignature = thoughtSignatureFromExtraContent(toolCall.ExtraContent)
+					}
+
+					if len(part.ThoughtSignature) == 0 {
 						part.ThoughtSignature = []byte(skipThoughtSignatureValidator)
 					}
 
