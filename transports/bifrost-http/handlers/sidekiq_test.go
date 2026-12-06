@@ -47,6 +47,14 @@ func (f *fakeSidekiqJobsRunner) Summarize(kind, _ string) (sidekiq.JobSummary, b
 	return s, ok
 }
 
+// newSidekiqHandler builds the jobs handler, failing the test on an error.
+func newSidekiqHandler(t *testing.T, store SidekiqJobsStore, runner SidekiqJobsRunner) *SidekiqHandler {
+	t.Helper()
+	h, err := NewSidekiqHandler(store, runner)
+	require.NoError(t, err)
+	return h
+}
+
 func sidekiqCtx(admin bool) *fasthttp.RequestCtx {
 	SetLogger(&mockLogger{})
 	ctx := &fasthttp.RequestCtx{}
@@ -62,7 +70,7 @@ func TestSidekiqListJobsLeavesOutQuietKinds(t *testing.T) {
 	store := &fakeSidekiqJobsStore{}
 	runner := &fakeSidekiqJobsRunner{quiet: []string{"warp_topic_upkeep"}}
 	ctx := sidekiqCtx(true)
-	NewSidekiqHandler(store, runner).listJobs(ctx)
+	newSidekiqHandler(t, store, runner).listJobs(ctx)
 	require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
 	require.Equal(t, []string{"warp_topic_upkeep"}, store.quiet)
 }
@@ -77,7 +85,7 @@ func TestSidekiqListJobsMapsProgressAndCancellable(t *testing.T) {
 	runner := &fakeSidekiqJobsRunner{summaries: map[string]sidekiq.JobSummary{"counted": {Done: 5, Total: 20, Message: "half-ish"}}}
 
 	ctx := sidekiqCtx(true)
-	NewSidekiqHandler(store, runner).listJobs(ctx)
+	newSidekiqHandler(t, store, runner).listJobs(ctx)
 
 	require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
 	var resp sidekiqJobsResponse
@@ -100,7 +108,7 @@ func TestSidekiqListJobsMapsProgressAndCancellable(t *testing.T) {
 
 func TestSidekiqListJobsSinceParam(t *testing.T) {
 	store := &fakeSidekiqJobsStore{}
-	h := NewSidekiqHandler(store, &fakeSidekiqJobsRunner{})
+	h := newSidekiqHandler(t, store, &fakeSidekiqJobsRunner{})
 
 	ctx := sidekiqCtx(true)
 	ctx.QueryArgs().Set("since", "2026-01-02T03:04:05Z")
@@ -116,17 +124,17 @@ func TestSidekiqListJobsSinceParam(t *testing.T) {
 
 func TestSidekiqListJobsRequiresAdmin(t *testing.T) {
 	ctx := sidekiqCtx(false)
-	NewSidekiqHandler(&fakeSidekiqJobsStore{}, &fakeSidekiqJobsRunner{}).listJobs(ctx)
+	newSidekiqHandler(t, &fakeSidekiqJobsStore{}, &fakeSidekiqJobsRunner{}).listJobs(ctx)
 	require.Equal(t, fasthttp.StatusForbidden, ctx.Response.StatusCode())
 }
 
 func TestSidekiqListJobsUnavailableAndStoreError(t *testing.T) {
 	ctx := sidekiqCtx(true)
-	NewSidekiqHandler(nil, nil).listJobs(ctx)
+	newSidekiqHandler(t, nil, nil).listJobs(ctx)
 	require.Equal(t, fasthttp.StatusServiceUnavailable, ctx.Response.StatusCode())
 
 	ctx = sidekiqCtx(true)
-	NewSidekiqHandler(&fakeSidekiqJobsStore{err: errors.New("db down")}, &fakeSidekiqJobsRunner{}).listJobs(ctx)
+	newSidekiqHandler(t, &fakeSidekiqJobsStore{err: errors.New("db down")}, &fakeSidekiqJobsRunner{}).listJobs(ctx)
 	require.Equal(t, fasthttp.StatusInternalServerError, ctx.Response.StatusCode())
 }
 
@@ -135,7 +143,7 @@ func TestSidekiqCancelJob(t *testing.T) {
 		runner := &fakeSidekiqJobsRunner{cancelled: true}
 		ctx := sidekiqCtx(true)
 		ctx.SetUserValue("id", "job-1")
-		NewSidekiqHandler(&fakeSidekiqJobsStore{}, runner).cancelJob(ctx)
+		newSidekiqHandler(t, &fakeSidekiqJobsStore{}, runner).cancelJob(ctx)
 
 		require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode())
 		require.Equal(t, "job-1", runner.cancelID)
@@ -145,7 +153,7 @@ func TestSidekiqCancelJob(t *testing.T) {
 	t.Run("unknown or finished job is a no-op, not an error", func(t *testing.T) {
 		ctx := sidekiqCtx(true)
 		ctx.SetUserValue("id", "gone")
-		NewSidekiqHandler(&fakeSidekiqJobsStore{}, &fakeSidekiqJobsRunner{cancelled: false}).cancelJob(ctx)
+		newSidekiqHandler(t, &fakeSidekiqJobsStore{}, &fakeSidekiqJobsRunner{cancelled: false}).cancelJob(ctx)
 
 		require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode())
 		require.JSONEq(t, `{"cancelled":false}`, string(ctx.Response.Body()))
@@ -155,7 +163,7 @@ func TestSidekiqCancelJob(t *testing.T) {
 		runner := &fakeSidekiqJobsRunner{cancelled: true}
 		ctx := sidekiqCtx(false)
 		ctx.SetUserValue("id", "job-1")
-		NewSidekiqHandler(&fakeSidekiqJobsStore{}, runner).cancelJob(ctx)
+		newSidekiqHandler(t, &fakeSidekiqJobsStore{}, runner).cancelJob(ctx)
 
 		require.Equal(t, fasthttp.StatusForbidden, ctx.Response.StatusCode())
 		require.Empty(t, runner.cancelID)
@@ -163,14 +171,14 @@ func TestSidekiqCancelJob(t *testing.T) {
 
 	t.Run("missing id is a bad request", func(t *testing.T) {
 		ctx := sidekiqCtx(true)
-		NewSidekiqHandler(&fakeSidekiqJobsStore{}, &fakeSidekiqJobsRunner{}).cancelJob(ctx)
+		newSidekiqHandler(t, &fakeSidekiqJobsStore{}, &fakeSidekiqJobsRunner{}).cancelJob(ctx)
 		require.Equal(t, fasthttp.StatusBadRequest, ctx.Response.StatusCode())
 	})
 
 	t.Run("runner error is a 500", func(t *testing.T) {
 		ctx := sidekiqCtx(true)
 		ctx.SetUserValue("id", "job-1")
-		NewSidekiqHandler(&fakeSidekiqJobsStore{}, &fakeSidekiqJobsRunner{err: errors.New("db down")}).cancelJob(ctx)
+		newSidekiqHandler(t, &fakeSidekiqJobsStore{}, &fakeSidekiqJobsRunner{err: errors.New("db down")}).cancelJob(ctx)
 		require.Equal(t, fasthttp.StatusInternalServerError, ctx.Response.StatusCode())
 	})
 }

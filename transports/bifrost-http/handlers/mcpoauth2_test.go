@@ -12,7 +12,9 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/oauth2"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -31,15 +33,19 @@ func TestClientMetadataDocument(t *testing.T) {
 		wantBase     string
 		wantClientID string
 		wantAppType  string
+		identity     oauth2.ClientIdentity // mcp_oauth_client_name, mcp_oauth_client_uri, mcp_oauth_logo_uri
 	}{
-		{"external URL configured", "https://bifrost.example.com", "", "10.0.0.5:8080", "", "https://bifrost.example.com", "", "web"},
-		{"from the request behind a TLS proxy", "", "", "gateway.example.com", "https", "https://gateway.example.com", "", "web"},
-		{"local deployment", "", "", "localhost:8080", "", "http://localhost:8080", "", "native"},
-		{"hosted document", "https://bifrost.internal.example", hosted, "10.0.0.5:8080", "", "https://bifrost.internal.example", hosted, "web"},
+		{"external URL configured", "https://bifrost.example.com", "", "10.0.0.5:8080", "", "https://bifrost.example.com", "", "web", oauth2.ClientIdentity{}},
+		{"from the request behind a TLS proxy", "", "", "gateway.example.com", "https", "https://gateway.example.com", "", "web", oauth2.ClientIdentity{}},
+		{"local deployment", "", "", "localhost:8080", "", "http://localhost:8080", "", "native", oauth2.ClientIdentity{}},
+		{"hosted document", "https://bifrost.internal.example", hosted, "10.0.0.5:8080", "", "https://bifrost.internal.example", hosted, "web", oauth2.ClientIdentity{}},
+		{"configured identity", "https://bifrost.example.com", "", "10.0.0.5:8080", "", "https://bifrost.example.com", "", "web", oauth2.ClientIdentity{Name: "Acme AI Gateway", URI: "https://acme.example.com", LogoURI: "https://acme.example.com/logo.png"}},
+		{"configured name only", "https://bifrost.example.com", "", "10.0.0.5:8080", "", "https://bifrost.example.com", "", "web", oauth2.ClientIdentity{Name: "Acme AI Gateway"}},
+		{"configured identity on a hosted document", "https://bifrost.internal.example", hosted, "10.0.0.5:8080", "", "https://bifrost.internal.example", hosted, "web", oauth2.ClientIdentity{Name: "Acme AI Gateway", LogoURI: "https://acme.example.com/logo.png"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			clientConfig := &configstore.ClientConfig{}
+			clientConfig := &configstore.ClientConfig{MCPOAuthClientName: tc.identity.Name, MCPOAuthClientURI: tc.identity.URI, MCPOAuthLogoURI: tc.identity.LogoURI}
 			if tc.externalURL != "" {
 				clientConfig.MCPExternalClientURL = schemas.NewSecretVar(tc.externalURL)
 			}
@@ -49,7 +55,7 @@ func TestClientMetadataDocument(t *testing.T) {
 			if tc.wantClientID == "" {
 				tc.wantClientID = tc.wantBase + oauthClientMetadataPath
 			}
-			h := NewOAuthHandler(newTestOAuthProvider(t, nil, bifrost.NewDefaultLogger(schemas.LogLevelError)), nil, &lib.Config{ClientConfig: clientConfig}, nil)
+			h := newMCPOAuthHandler(t, newTestOAuthProvider(t, nil, bifrost.NewDefaultLogger(schemas.LogLevelError)), libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: clientConfig}))
 			ctx := &fasthttp.RequestCtx{}
 			ctx.Request.Header.SetHost(tc.host)
 			if tc.proto != "" {
@@ -65,7 +71,20 @@ func TestClientMetadataDocument(t *testing.T) {
 			require.NoError(t, json.Unmarshal(ctx.Response.Body(), &doc))
 			assert.Equal(t, tc.wantClientID, doc["client_id"], "client_id must equal the URL the document is fetched from")
 			assert.Equal(t, []any{tc.wantBase + "/api/oauth/callback"}, doc["redirect_uris"])
-			assert.Equal(t, "Bifrost MCP Gateway", doc["client_name"])
+			wantName, wantURI := "Bifrost MCP Gateway", tc.wantBase
+			if tc.identity.Name != "" {
+				wantName = tc.identity.Name
+			}
+			if tc.identity.URI != "" {
+				wantURI = tc.identity.URI
+			}
+			assert.Equal(t, wantName, doc["client_name"])
+			assert.Equal(t, wantURI, doc["client_uri"])
+			if tc.identity.LogoURI == "" {
+				assert.NotContains(t, doc, "logo_uri")
+			} else {
+				assert.Equal(t, tc.identity.LogoURI, doc["logo_uri"])
+			}
 			assert.Equal(t, "none", doc["token_endpoint_auth_method"])
 			assert.Equal(t, []any{"authorization_code", "refresh_token"}, doc["grant_types"])
 			assert.Equal(t, []any{"code"}, doc["response_types"])
@@ -77,13 +96,16 @@ func TestClientMetadataDocument(t *testing.T) {
 // BenchmarkClientMetadataDocument measures serving Bifrost's Client ID Metadata Document, with a
 // configured external URL and with the base derived from the request.
 func BenchmarkClientMetadataDocument(b *testing.B) {
-	for name, externalURL := range map[string]string{"external URL": "https://bifrost.example.com", "from request": ""} {
+	for name, externalURL := range map[string]string{"external URL": "https://bifrost.example.com", "from request": "", "configured identity": "https://bifrost.example.com"} {
 		b.Run(name, func(b *testing.B) {
 			clientConfig := &configstore.ClientConfig{}
+			if name == "configured identity" {
+				clientConfig.MCPOAuthClientName, clientConfig.MCPOAuthClientURI, clientConfig.MCPOAuthLogoURI = "Acme AI Gateway", "https://acme.example.com", "https://acme.example.com/logo.png"
+			}
 			if externalURL != "" {
 				clientConfig.MCPExternalClientURL = schemas.NewSecretVar(externalURL)
 			}
-			h := NewOAuthHandler(newTestOAuthProvider(b, nil, bifrost.NewDefaultLogger(schemas.LogLevelError)), nil, &lib.Config{ClientConfig: clientConfig}, nil)
+			h := newMCPOAuthHandler(b, newTestOAuthProvider(b, nil, bifrost.NewDefaultLogger(schemas.LogLevelError)), libtest.WithSettings(b, &lib.Config{}, libtest.Settings{Client: clientConfig}))
 			ctx := &fasthttp.RequestCtx{}
 			ctx.Request.Header.SetHost("gateway.example.com")
 			ctx.Request.SetRequestURI(oauthClientMetadataPath)
@@ -120,7 +142,7 @@ func TestHandleOAuthCallback_ChecksIssuer(t *testing.T) {
 			SetLogger(&mockLogger{})
 			store := newRealOAuth2Store(t)
 			provider := newTestOAuthProvider(t, store, bifrost.NewDefaultLogger(schemas.LogLevelError))
-			h := NewOAuthHandler(provider, nil, &lib.Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}, OAuthProvider: provider}, nil)
+			h := newMCPOAuthHandler(t, provider, libtest.WithSettings(t, &lib.Config{ConfigStore: store, OAuthProvider: provider}, libtest.Settings{Client: &configstore.ClientConfig{}}))
 			ctx := bgCtx()
 			require.NoError(t, store.CreateOauthConfig(ctx, &tables.TableOauthConfig{
 				ID: "cfg-1", ClientID: schemas.NewSecretVar("client"), AuthorizeURL: issuer + "/authorize", TokenURL: "http://127.0.0.1:1/token",
@@ -194,7 +216,7 @@ func TestOAuthCallback_ReturnsToThePageTheSignInStartedFrom(t *testing.T) {
 		cfg, store, _ := newOAuthSignIn(t, false)
 		setFlowOrigin(t, store, "state-1", tables.MCPOauthFlowOriginHome)
 
-		location := callOAuthCallbackAs(t, NewOAuthHandler(cfg.OAuthProvider, nil, cfg, &signInMCPManager{}), code, signInDashboardSession(t, store))
+		location := callOAuthCallbackAs(t, newSignInOAuthHandler(t, cfg, &signInMCPManager{}), code, signInDashboardSession(t, store))
 
 		assert.Equal(t, home+"&sign_in=connected&mcp_client_id=client-notes", location)
 	})
@@ -203,7 +225,7 @@ func TestOAuthCallback_ReturnsToThePageTheSignInStartedFrom(t *testing.T) {
 		cfg, store, _ := newOAuthSignIn(t, false)
 		setFlowOrigin(t, store, "state-1", tables.MCPOauthFlowOriginHome)
 
-		location := callOAuthCallbackAs(t, NewOAuthHandler(cfg.OAuthProvider, nil, cfg, &signInMCPManager{}), code, "")
+		location := callOAuthCallbackAs(t, newSignInOAuthHandler(t, cfg, &signInMCPManager{}), code, "")
 
 		assert.Equal(t, home+"&sign_in=connected&mcp_client_id=client-notes", location)
 	})
@@ -212,7 +234,7 @@ func TestOAuthCallback_ReturnsToThePageTheSignInStartedFrom(t *testing.T) {
 		cfg, store, _ := newOAuthSignIn(t, false)
 		setFlowOrigin(t, store, "state-1", tables.MCPOauthFlowOriginHome)
 
-		location := callOAuthCallbackAs(t, NewOAuthHandler(cfg.OAuthProvider, nil, cfg, &signInMCPManager{}), "state=state-1&error=access_denied", "")
+		location := callOAuthCallbackAs(t, newSignInOAuthHandler(t, cfg, &signInMCPManager{}), "state=state-1&error=access_denied", "")
 
 		assert.Equal(t, home+"&sign_in=failed&mcp_client_id=client-notes&error="+url.QueryEscape("Authentication was denied or failed. Please try again."), location)
 	})
@@ -223,7 +245,7 @@ func TestOAuthCallback_ReturnsToThePageTheSignInStartedFrom(t *testing.T) {
 		cfg, store, _ := newOAuthSignIn(t, false)
 		setFlowOrigin(t, store, "state-1", tables.MCPOauthFlowOriginHome)
 
-		location := callOAuthCallbackAs(t, NewOAuthHandler(cfg.OAuthProvider, nil, cfg, &signInMCPManager{}), code, signInDashboardSession(t, store))
+		location := callOAuthCallbackAs(t, newSignInOAuthHandler(t, cfg, &signInMCPManager{}), code, signInDashboardSession(t, store))
 
 		assert.Equal(t, "/bifrost"+home+"&sign_in=connected&mcp_client_id=client-notes", location)
 	})
@@ -233,7 +255,7 @@ func TestOAuthCallback_ReturnsToThePageTheSignInStartedFrom(t *testing.T) {
 		setFlowOrigin(t, store, "state-1", tables.MCPOauthFlowOriginHome)
 		manager := &signInMCPManager{verifyErr: errors.New("upstream unavailable")}
 
-		location := callOAuthCallbackAs(t, NewOAuthHandler(cfg.OAuthProvider, nil, cfg, manager), code, signInDashboardSession(t, store))
+		location := callOAuthCallbackAs(t, newSignInOAuthHandler(t, cfg, manager), code, signInDashboardSession(t, store))
 
 		assert.Equal(t, home+"&sign_in=connected&mcp_client_id=client-notes&tools=pending&client=notes", location)
 	})
@@ -242,7 +264,7 @@ func TestOAuthCallback_ReturnsToThePageTheSignInStartedFrom(t *testing.T) {
 		cfg, store, _ := newOAuthSignIn(t, false)
 		setFlowOrigin(t, store, "state-1", tables.MCPOauthFlowOriginHome)
 
-		location := callOAuthCallbackAs(t, NewOAuthHandler(cfg.OAuthProvider, nil, cfg, &signInMCPManager{}), "state=state-1&error=access_denied", signInDashboardSession(t, store))
+		location := callOAuthCallbackAs(t, newSignInOAuthHandler(t, cfg, &signInMCPManager{}), "state=state-1&error=access_denied", signInDashboardSession(t, store))
 
 		assert.Equal(t, home+"&sign_in=failed&mcp_client_id=client-notes&error="+url.QueryEscape("Authentication was denied or failed. Please try again."), location)
 	})
@@ -262,7 +284,7 @@ func TestOAuthCallback_ReturnsToThePageTheSignInStartedFrom(t *testing.T) {
 		createUserOAuthFlow(t, store, "client-notes", "alice", "state-1")
 		setFlowOrigin(t, store, "state-1", tables.MCPOauthFlowOriginHome)
 
-		location := callOAuthCallbackAs(t, NewOAuthHandler(cfg.OAuthProvider, nil, cfg, &signInMCPManager{}), code, signInDashboardSession(t, store))
+		location := callOAuthCallbackAs(t, newSignInOAuthHandler(t, cfg, &signInMCPManager{}), code, signInDashboardSession(t, store))
 
 		assert.Equal(t, home+"&sign_in=failed&mcp_client_id=client-notes&error="+url.QueryEscape("OAuth authentication failed. Please try again."), location)
 	})
@@ -292,7 +314,7 @@ func TestOAuthCallback_KeepsTheDefaultPageForAnUnknownOrigin(t *testing.T) {
 				cookie = signInDashboardSession(t, store)
 			}
 
-			location := callOAuthCallbackAs(t, NewOAuthHandler(cfg.OAuthProvider, nil, cfg, &signInMCPManager{}), "state=state-1&code=code-1", cookie)
+			location := callOAuthCallbackAs(t, newSignInOAuthHandler(t, cfg, &signInMCPManager{}), "state=state-1&code=code-1", cookie)
 
 			assert.Equal(t, tc.want, location)
 		})

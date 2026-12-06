@@ -49,11 +49,14 @@ type OAuth2IssuanceHandler struct {
 	clientMetadata *oauth2ClientMetadataResolver // resolves Client ID Metadata Document client_ids
 }
 
-// NewOAuth2IssuanceHandler creates a new issuance handler. identityResolver may
-// be nil — the VK-refresh cutoff degrades to a no-op, consistent with the
-// consent handler offering vk when no resolver is present.
-func NewOAuth2IssuanceHandler(store *lib.Config, tempTokens *temptoken.Service, identityResolver OAuth2IdentityResolver) *OAuth2IssuanceHandler {
-	return &OAuth2IssuanceHandler{store: store, tempTokens: tempTokens, identityResolver: identityResolver, clientMetadata: defaultClientMetadataResolver}
+// NewOAuth2IssuanceHandler creates a new issuance handler. store is required. tempTokens may be
+// nil. identityResolver may be nil; the VK-refresh cutoff then degrades to a no-op, consistent
+// with the consent handler offering vk when no resolver is present.
+func NewOAuth2IssuanceHandler(store *lib.Config, tempTokens *temptoken.Service, identityResolver OAuth2IdentityResolver) (*OAuth2IssuanceHandler, error) {
+	if store == nil {
+		return nil, MissingDependency("oauth2 issuance", "store")
+	}
+	return &OAuth2IssuanceHandler{store: store, tempTokens: tempTokens, identityResolver: identityResolver, clientMetadata: defaultClientMetadataResolver}, nil
 }
 
 // Bounds on the client-controlled free-text fields of the issuance endpoints.
@@ -86,10 +89,7 @@ func (h *OAuth2IssuanceHandler) RegisterRoutes(r *router.Router, middlewares ...
 // (mcp_server_auth_mode=headers) disables the issuer and not just its metadata.
 // Every issuance handler returns 404 when this is false, matching discovery.
 func (h *OAuth2IssuanceHandler) issuanceEnabled() bool {
-	h.store.Mu.RLock()
-	enabled := h.store.ClientConfig.IsMCPOAuthDiscoveryEnabled()
-	h.store.Mu.RUnlock()
-	return enabled
+	return h.store.ClientSettings().IsMCPOAuthDiscoveryEnabled()
 }
 
 // --- POST /oauth2/register (RFC 7591 DCR) ---

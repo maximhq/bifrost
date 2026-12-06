@@ -29,6 +29,7 @@ import (
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/grant"
 	"github.com/maximhq/bifrost/framework/livestore"
+	"github.com/maximhq/bifrost/framework/livestore/livestoretest"
 	"github.com/maximhq/bifrost/framework/livestore/registry"
 	"gorm.io/gorm"
 )
@@ -2457,7 +2458,7 @@ func TestValidateProfile(t *testing.T) {
 // TestResourceEndpointGoesWithItsMCPClient checks that a discovered upstream token endpoint is
 // state of its MCP client: removing the client from the live store drops the endpoint.
 func TestResourceEndpointGoesWithItsMCPClient(t *testing.T) {
-	live := testLiveStore(t)
+	live := livestoretest.New(t)
 	p, err := NewOAuth2Provider(nil, live, nil)
 	if err != nil {
 		t.Fatal(err)
