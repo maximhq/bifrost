@@ -2178,7 +2178,7 @@ func (request *BedrockConverseRequest) ToBifrostResponsesRequest(ctx *schemas.Bi
 				bifrostReq.Params.Tools = append(bifrostReq.Params.Tools, toolSearch)
 			} else if tool.SystemTool != nil {
 				// Nova system tools: nova_grounding → web_search, nova_code_interpreter → code_interpreter.
-				// Preserve the submitted system-tool name so pin validation matches it.
+				// Keep the neutral tool nameless; validateResponsesToolChoicePin matches the Nova pin aliases.
 				var toolType schemas.ResponsesToolType
 				switch tool.SystemTool.Name {
 				case BedrockSystemToolNovaGrounding:
@@ -2188,10 +2188,8 @@ func (request *BedrockConverseRequest) ToBifrostResponsesRequest(ctx *schemas.Bi
 				default:
 					continue
 				}
-				name := string(tool.SystemTool.Name)
 				bifrostReq.Params.Tools = append(bifrostReq.Params.Tools, schemas.ResponsesTool{
 					Type: toolType,
-					Name: &name,
 				})
 			} else if tool.CachePoint != nil && !schemas.IsNovaModelFamily(ctx, bifrostReq.Model) {
 				// add cache control to last tool in tools array

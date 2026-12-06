@@ -385695,7 +385695,7 @@
     },
     {
       "name": "430. Bedrock unknown tool_choice pin (#9797 / PR #9811)",
-      "description": "Regression cases for #9797 / PR #9811: the 9 [EXPECT-400] cases verify that Bedrock tool_choice pins naming a tool not present in tools are rejected with HTTP 400 naming the raw client-sent pin across Chat Completions, Responses, Anthropic Messages, Anthropic Messages Stream, Bedrock Converse, and Bedrock Converse Stream. The 2 positive HTTP 200 cases verify that Nova system tools (nova_grounding, nova_code_interpreter) routed via Bedrock Converse to an openai/ model have their top-level name stripped before OpenAI serialization.",
+      "description": "Regression cases for #9797 / PR #9811: the 9 [EXPECT-400] cases verify that Bedrock tool_choice pins naming a tool not present in tools are rejected with HTTP 400 naming the raw client-sent pin across Chat Completions, Responses, Anthropic Messages, Anthropic Messages Stream, Bedrock Converse, and Bedrock Converse Stream. The 2 positive HTTP 200 cases verify that Nova system tools (nova_grounding, nova_code_interpreter) routed via Bedrock Converse to an openai/ model serialize with no top-level name (the Nova name stays inside the Bedrock validator and is never placed on the neutral tool).",
       "item": [
         {
           "name": "[EXPECT-400] Bedrock Chat Completions unknown tool_choice pin - pin names tool never sent - #9797",
@@ -386126,9 +386126,9 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "// Regression for #9797/#9811 (round 10): Nova's nova_grounding systemTool",
-                  "// preserves its name at Bedrock Converse ingress, so routing to an openai/",
-                  "// model must strip the top-level name before OpenAI serialization.",
+                  "// Regression for #9797/#9811 (round 12): Nova's nova_grounding systemTool",
+                  "// stays nameless on the neutral tool (pin matching lives in the Bedrock",
+                  "// validator), so routing to an openai/ model emits no top-level name.",
                   "var raw = pm.response.text() || '';",
                   "pm.test('Bedrock Converse nova_grounding on openai/ model returns 200 without name error', function () {",
                   "  pm.expect(pm.response.code, 'failed: ' + raw).to.equal(200);",
@@ -386174,9 +386174,9 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "// Regression for #9797/#9811 (round 10): Nova's nova_code_interpreter systemTool",
-                  "// preserves its name at Bedrock Converse ingress, so routing to an openai/",
-                  "// model must strip the top-level name before OpenAI serialization.",
+                  "// Regression for #9797/#9811 (round 12): Nova's nova_code_interpreter systemTool",
+                  "// stays nameless on the neutral tool (pin matching lives in the Bedrock",
+                  "// validator), so routing to an openai/ model emits no top-level name.",
                   "var raw = pm.response.text() || '';",
                   "pm.test('Bedrock Converse nova_code_interpreter on openai/ model returns 200 without name error', function () {",
                   "  pm.expect(pm.response.code, 'failed: ' + raw).to.equal(200);",

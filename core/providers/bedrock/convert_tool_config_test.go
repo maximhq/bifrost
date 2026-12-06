@@ -2744,7 +2744,7 @@ func TestBedrockToolSpecPreservesExplicitEmptyRequired(t *testing.T) {
 }
 
 func TestBedrockConverseIngress_NovaSystemToolPins(t *testing.T) {
-	runIngress := func(t *testing.T, systemTool, pinName string, stream bool) (*BedrockConverseRequest, error) {
+	runIngress := func(t *testing.T, systemTool, pinName string, stream bool) (*schemas.BifrostResponsesRequest, *BedrockConverseRequest, error) {
 		t.Helper()
 		body := fmt.Sprintf(`{
 			"messages": [{"role": "user", "content": [{"text": "Search for today's news"}]}],
@@ -2767,41 +2767,60 @@ func TestBedrockConverseIngress_NovaSystemToolPins(t *testing.T) {
 			t.Fatalf("ingress: %v", err)
 		}
 		bifrostReq.Provider = schemas.Bedrock
-		return ToBedrockResponsesRequest(ctx, bifrostReq)
+		bedrockReq, err := ToBedrockResponsesRequest(ctx, bifrostReq)
+		return bifrostReq, bedrockReq, err
 	}
 
 	t.Run("nova_grounding", func(t *testing.T) {
-		req, err := runIngress(t, string(BedrockSystemToolNovaGrounding), string(BedrockSystemToolNovaGrounding), false)
+		bifrostReq, req, err := runIngress(t, string(BedrockSystemToolNovaGrounding), string(BedrockSystemToolNovaGrounding), false)
 		if err != nil {
 			t.Fatalf("expected nova_grounding system-tool pin to succeed, got %v", err)
 		}
+		if len(bifrostReq.Params.Tools) != 1 || bifrostReq.Params.Tools[0].Name != nil {
+			t.Fatalf("expected nameless converted neutral tool, got %+v", bifrostReq.Params.Tools)
+		}
 		if req.ToolConfig == nil || len(req.ToolConfig.Tools) != 1 || req.ToolConfig.Tools[0].SystemTool == nil || req.ToolConfig.Tools[0].SystemTool.Name != BedrockSystemToolNovaGrounding {
 			t.Fatalf("expected nova_grounding systemTool in output, got %+v", req.ToolConfig)
+		}
+		if req.ToolConfig.ToolChoice != nil {
+			t.Errorf("expected systemTool pin to be dropped after validation, got ToolChoice=%+v", req.ToolConfig.ToolChoice)
 		}
 	})
 
 	t.Run("nova_code_interpreter", func(t *testing.T) {
-		req, err := runIngress(t, string(BedrockSystemToolNovaCodeInterpreter), string(BedrockSystemToolNovaCodeInterpreter), false)
+		bifrostReq, req, err := runIngress(t, string(BedrockSystemToolNovaCodeInterpreter), string(BedrockSystemToolNovaCodeInterpreter), false)
 		if err != nil {
 			t.Fatalf("expected nova_code_interpreter system-tool pin to succeed, got %v", err)
+		}
+		if len(bifrostReq.Params.Tools) != 1 || bifrostReq.Params.Tools[0].Name != nil {
+			t.Fatalf("expected nameless converted neutral tool, got %+v", bifrostReq.Params.Tools)
 		}
 		if req.ToolConfig == nil || len(req.ToolConfig.Tools) != 1 || req.ToolConfig.Tools[0].SystemTool == nil || req.ToolConfig.Tools[0].SystemTool.Name != BedrockSystemToolNovaCodeInterpreter {
 			t.Fatalf("expected nova_code_interpreter systemTool in output, got %+v", req.ToolConfig)
 		}
+		if req.ToolConfig.ToolChoice != nil {
+			t.Errorf("expected systemTool pin to be dropped after validation, got ToolChoice=%+v", req.ToolConfig.ToolChoice)
+		}
 	})
 
 	t.Run("nova_grounding_converse_stream", func(t *testing.T) {
-		req, err := runIngress(t, string(BedrockSystemToolNovaGrounding), string(BedrockSystemToolNovaGrounding), true)
+		bifrostReq, req, err := runIngress(t, string(BedrockSystemToolNovaGrounding), string(BedrockSystemToolNovaGrounding), true)
 		if err != nil {
 			t.Fatalf("expected nova_grounding system-tool pin on converse-stream to succeed, got %v", err)
+		}
+		if len(bifrostReq.Params.Tools) != 1 || bifrostReq.Params.Tools[0].Name != nil {
+			t.Fatalf("expected nameless converted neutral tool, got %+v", bifrostReq.Params.Tools)
 		}
 		if req.ToolConfig == nil || len(req.ToolConfig.Tools) != 1 || req.ToolConfig.Tools[0].SystemTool == nil || req.ToolConfig.Tools[0].SystemTool.Name != BedrockSystemToolNovaGrounding {
 			t.Fatalf("expected nova_grounding systemTool in output, got %+v", req.ToolConfig)
 		}
+		if req.ToolConfig.ToolChoice != nil {
+			t.Errorf("expected systemTool pin to be dropped after validation, got ToolChoice=%+v", req.ToolConfig.ToolChoice)
+		}
 	})
 
 	t.Run("unknown_pin_with_nova_grounding_rejected", func(t *testing.T) {
-		_, err := runIngress(t, string(BedrockSystemToolNovaGrounding), "nonexistent_tool", false)
+		_, _, err := runIngress(t, string(BedrockSystemToolNovaGrounding), "nonexistent_tool", false)
 		if err == nil {
 			t.Fatalf("expected error for unknown tool_choice pin, got nil")
 		}
@@ -2814,7 +2833,42 @@ func TestBedrockConverseIngress_NovaSystemToolPins(t *testing.T) {
 	})
 }
 
-func TestBedrockConverseIngress_NovaSystemTools_OpenAIRouteStripsName(t *testing.T) {
+func TestValidateResponsesToolChoicePin_NovaAliases(t *testing.T) {
+	t.Run("nameless_web_search_matches_nova_grounding", func(t *testing.T) {
+		err := validateResponsesToolChoicePin(
+			string(BedrockSystemToolNovaGrounding),
+			[]schemas.ResponsesTool{{Type: schemas.ResponsesToolTypeWebSearch}},
+		)
+		if err != nil {
+			t.Fatalf("expected nameless web_search to match nova_grounding pin, got %v", err)
+		}
+	})
+
+	t.Run("nameless_code_interpreter_matches_nova_code_interpreter", func(t *testing.T) {
+		err := validateResponsesToolChoicePin(
+			string(BedrockSystemToolNovaCodeInterpreter),
+			[]schemas.ResponsesTool{{Type: schemas.ResponsesToolTypeCodeInterpreter}},
+		)
+		if err != nil {
+			t.Fatalf("expected nameless code_interpreter to match nova_code_interpreter pin, got %v", err)
+		}
+	})
+
+	t.Run("nameless_web_search_rejects_unknown_pin", func(t *testing.T) {
+		err := validateResponsesToolChoicePin(
+			"nonexistent_tool",
+			[]schemas.ResponsesTool{{Type: schemas.ResponsesToolTypeWebSearch}},
+		)
+		if err == nil {
+			t.Fatalf("expected unknown pin error, got nil")
+		}
+		if !strings.Contains(err.Error(), "nonexistent_tool") || !strings.Contains(err.Error(), "is not defined in tools") {
+			t.Errorf("expected error to name nonexistent_tool, got %v", err)
+		}
+	})
+}
+
+func TestBedrockConverseIngress_NovaSystemTools_OpenAIRouteNoName(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
 		systemTool     BedrockSystemToolType
@@ -2877,8 +2931,8 @@ func TestBedrockConverseIngress_NovaSystemTools_OpenAIRouteStripsName(t *testing
 			if _, hasName := decoded.Tools[0]["name"]; hasName {
 				t.Errorf("expected no top-level name on OpenAI %s tool, got %v (raw=%s)", tc.wantOpenAIType, decoded.Tools[0]["name"], string(raw))
 			}
-			if bifrostReq.Params.Tools[0].Name == nil || *bifrostReq.Params.Tools[0].Name != string(tc.systemTool) {
-				t.Errorf("expected caller's bifrostReq tool Name %q to remain unmutated, got %v", tc.systemTool, bifrostReq.Params.Tools[0].Name)
+			if bifrostReq.Params.Tools[0].Name != nil {
+				t.Errorf("expected ingress tool Name to be nil, got %q", *bifrostReq.Params.Tools[0].Name)
 			}
 		})
 	}
@@ -2941,6 +2995,31 @@ func TestConvertToolConfigFromFiltered_CustomPin(t *testing.T) {
 		}
 		if toolConfig.ToolChoice.Tool.Name != "lookup" {
 			t.Errorf("expected ToolChoice.Tool.Name=lookup, got %q", toolConfig.ToolChoice.Tool.Name)
+		}
+	})
+
+	t.Run("custom_tool_silent_drop", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		params := &schemas.ChatParameters{
+			Tools: []schemas.ChatTool{
+				{
+					Type:   schemas.ChatToolTypeCustom,
+					Custom: &schemas.ChatToolCustom{Name: "lookup"},
+				},
+			},
+			ToolChoice: &schemas.ChatToolChoice{
+				ChatToolChoiceStruct: &schemas.ChatToolChoiceStruct{
+					Type:   schemas.ChatToolChoiceTypeCustom,
+					Custom: &schemas.ChatToolChoiceCustom{Name: "lookup"},
+				},
+			},
+		}
+		toolConfig, _, err := convertToolConfigFromFiltered(ctx, model, caps, params, params.Tools)
+		if err != nil {
+			t.Fatalf("expected no error for valid custom pin on custom tool, got %v", err)
+		}
+		if toolConfig != nil && toolConfig.ToolChoice != nil {
+			t.Errorf("expected silent drop of custom pin on unforwarded custom tool, got ToolChoice=%+v", toolConfig.ToolChoice)
 		}
 	})
 

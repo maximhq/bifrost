@@ -720,6 +720,19 @@ func validateToolChoicePin(rawPin string, sentTools []schemas.ChatTool) error {
 	return nil
 }
 
+// matchesBedrockNovaSystemToolPin reports whether rawPin is the Bedrock Converse
+// system-tool name corresponding to a nameless neutral web_search or code_interpreter tool.
+func matchesBedrockNovaSystemToolPin(toolType schemas.ResponsesToolType, rawPin string) bool {
+	switch toolType {
+	case schemas.ResponsesToolTypeWebSearch:
+		return rawPin == string(BedrockSystemToolNovaGrounding)
+	case schemas.ResponsesToolTypeCodeInterpreter:
+		return rawPin == string(BedrockSystemToolNovaCodeInterpreter)
+	default:
+		return false
+	}
+}
+
 // validateResponsesToolChoicePin is the Responses API variant of validateToolChoicePin.
 // It checks if a tool_choice pin names a tool that was sent by the client.
 // The rawPin must be the exact name the client sent (before aliasing).
@@ -733,14 +746,15 @@ func validateResponsesToolChoicePin(rawPin string, sentTools []schemas.Responses
 		if tool.Name != nil {
 			name = *tool.Name
 		}
-		if name == "" {
+		isNameless := name == ""
+		if isNameless {
 			name = bedrockServerToolNameForType(string(tool.Type))
 		}
 		if name == "" {
 			allHaveNames = false
 			continue
 		}
-		if name == rawPin {
+		if name == rawPin || (isNameless && matchesBedrockNovaSystemToolPin(tool.Type, rawPin)) {
 			return nil // pin matches a sent tool
 		}
 	}

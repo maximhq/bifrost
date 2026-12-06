@@ -6104,21 +6104,18 @@ func TestToOpenAIResponsesRequest_RootSchemaComposition(t *testing.T) {
 	}
 }
 
-func TestToOpenAIResponsesRequest_StripsHostedToolName(t *testing.T) {
+func TestToOpenAIResponsesRequest_NamelessHostedToolsOmitName(t *testing.T) {
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	inputTools := []schemas.ResponsesTool{
 		{
 			Type: schemas.ResponsesToolTypeWebSearch,
-			Name: schemas.Ptr("nova_grounding"),
 		},
 		{
 			Type:                   schemas.ResponsesToolTypeWebSearch,
-			Name:                   schemas.Ptr("nova_grounding"),
 			ResponsesToolWebSearch: &schemas.ResponsesToolWebSearch{},
 		},
 		{
 			Type: schemas.ResponsesToolTypeCodeInterpreter,
-			Name: schemas.Ptr("nova_code_interpreter"),
 		},
 		{
 			Type:                  schemas.ResponsesToolTypeFunction,
@@ -6156,9 +6153,4 @@ func TestToOpenAIResponsesRequest_StripsHostedToolName(t *testing.T) {
 	}
 	require.Equal(t, "get_weather", decoded.Tools[3]["name"])
 	require.Equal(t, "custom_tool", decoded.Tools[4]["name"])
-
-	// Caller's input slice must remain unmutated.
-	require.Equal(t, "nova_grounding", *inputTools[0].Name)
-	require.Equal(t, "nova_grounding", *inputTools[1].Name)
-	require.Equal(t, "nova_code_interpreter", *inputTools[2].Name)
 }
