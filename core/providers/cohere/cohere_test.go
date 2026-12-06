@@ -169,6 +169,93 @@ func TestToCohereResponsesRequest_InstructionsLeadSystemInput(t *testing.T) {
 	}
 }
 
+func cohereUsageWithCache() *cohere.CohereUsage {
+	return &cohere.CohereUsage{
+		Tokens: &cohere.CohereTokenUsage{
+			InputTokens:  schemas.Ptr(120),
+			OutputTokens: schemas.Ptr(30),
+		},
+		CachedTokens: schemas.Ptr(96),
+	}
+}
+
+func TestCohereChatStreamMessageEndCarriesCachedTokens(t *testing.T) {
+	event := cohere.CohereStreamEvent{
+		Type: cohere.StreamEventMessageEnd,
+		Delta: &cohere.CohereStreamDelta{
+			FinishReason: schemas.Ptr(cohere.FinishReasonComplete),
+			Usage:        cohereUsageWithCache(),
+		},
+	}
+
+	streamResp, bifrostErr, done := event.ToBifrostChatCompletionStream()
+	require.Nil(t, bifrostErr)
+	require.True(t, done)
+	require.NotNil(t, streamResp)
+	require.NotNil(t, streamResp.Usage)
+
+	assert.Equal(t, 120, streamResp.Usage.PromptTokens)
+	assert.Equal(t, 30, streamResp.Usage.CompletionTokens)
+	assert.Equal(t, 150, streamResp.Usage.TotalTokens)
+	require.NotNil(t, streamResp.Usage.PromptTokensDetails)
+	assert.Equal(t, 96, streamResp.Usage.PromptTokensDetails.CachedReadTokens)
+
+	// Same usage as the non-streaming conversion of the same Cohere usage.
+	nonStream := (&cohere.CohereChatResponse{
+		FinishReason: schemas.Ptr(cohere.FinishReasonComplete),
+		Usage:        cohereUsageWithCache(),
+	}).ToBifrostChatResponse("command-a-03-2025")
+	assert.Equal(t, nonStream.Usage, streamResp.Usage)
+}
+
+func TestCohereChatStreamMessageEndCachedTokensWithoutTokens(t *testing.T) {
+	// cached_tokens and tokens are independent optional fields in the Cohere usage schema.
+	event := cohere.CohereStreamEvent{
+		Type: cohere.StreamEventMessageEnd,
+		Delta: &cohere.CohereStreamDelta{
+			FinishReason: schemas.Ptr(cohere.FinishReasonComplete),
+			Usage:        &cohere.CohereUsage{CachedTokens: schemas.Ptr(96)},
+		},
+	}
+
+	streamResp, bifrostErr, done := event.ToBifrostChatCompletionStream()
+	require.Nil(t, bifrostErr)
+	require.True(t, done)
+	require.NotNil(t, streamResp)
+	require.NotNil(t, streamResp.Usage)
+
+	require.NotNil(t, streamResp.Usage.PromptTokensDetails)
+	assert.Equal(t, 96, streamResp.Usage.PromptTokensDetails.CachedReadTokens)
+	assert.Equal(t, 0, streamResp.Usage.TotalTokens)
+
+	// Same usage as the non-streaming conversion of the same Cohere usage.
+	nonStream := (&cohere.CohereChatResponse{
+		FinishReason: schemas.Ptr(cohere.FinishReasonComplete),
+		Usage:        &cohere.CohereUsage{CachedTokens: schemas.Ptr(96)},
+	}).ToBifrostChatResponse("command-a-03-2025")
+	assert.Equal(t, nonStream.Usage, streamResp.Usage)
+}
+
+func BenchmarkCohereChatStreamMessageEnd(b *testing.B) {
+	event := cohere.CohereStreamEvent{
+		Type: cohere.StreamEventMessageEnd,
+		Delta: &cohere.CohereStreamDelta{
+			FinishReason: schemas.Ptr(cohere.FinishReasonComplete),
+			Usage: &cohere.CohereUsage{
+				Tokens: &cohere.CohereTokenUsage{
+					InputTokens:  schemas.Ptr(120),
+					OutputTokens: schemas.Ptr(30),
+				},
+				CachedTokens: schemas.Ptr(96),
+			},
+		},
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		_, _, _ = event.ToBifrostChatCompletionStream()
+	}
+}
+
 // Media in a Responses tool output reaches Cohere as a placeholder, as on the Chat path.
 func TestToCohereResponsesRequest_ToolOutputNamesMedia(t *testing.T) {
 	req, err := cohere.ToCohereResponsesRequest(&schemas.BifrostResponsesRequest{
