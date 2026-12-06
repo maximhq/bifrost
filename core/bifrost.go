@@ -6672,7 +6672,7 @@ func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.Bif
 			}
 		}
 		if reroutedPq == nil {
-			return bifrost.rejectUnqueuedRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, newBifrostErrorFromMsg("provider is shutting down"))
+			return bifrost.rejectUnqueuedRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, newBifrostProviderShuttingDownError())
 		}
 		pq = reroutedPq
 	}
@@ -6682,7 +6682,7 @@ func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.Bif
 	case pq.queue <- msg:
 		// Message was sent successfully
 	case <-pq.done:
-		return bifrost.rejectUnqueuedRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, newBifrostErrorFromMsg("provider is shutting down"))
+		return bifrost.rejectUnqueuedRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, newBifrostProviderShuttingDownError())
 	case <-ctx.Done():
 		return bifrost.rejectUnqueuedRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, newBifrostCtxDoneError(ctx, "while waiting for queue space"))
 	default:
@@ -6692,13 +6692,13 @@ func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.Bif
 		}
 		// Re-check closing flag before blocking send (lock-free atomic check)
 		if pq.isClosing() {
-			return bifrost.rejectUnqueuedRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, newBifrostErrorFromMsg("provider is shutting down"))
+			return bifrost.rejectUnqueuedRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, newBifrostProviderShuttingDownError())
 		}
 		select {
 		case pq.queue <- msg:
 			// Message was sent successfully
 		case <-pq.done:
-			return bifrost.rejectUnqueuedRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, newBifrostErrorFromMsg("provider is shutting down"))
+			return bifrost.rejectUnqueuedRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, newBifrostProviderShuttingDownError())
 		case <-ctx.Done():
 			return bifrost.rejectUnqueuedRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, newBifrostCtxDoneError(ctx, "while waiting for queue space"))
 		}
@@ -7067,7 +7067,7 @@ func (bifrost *Bifrost) tryStreamRequest(ctx *schemas.BifrostContext, req *schem
 			}
 		}
 		if reroutedPq == nil {
-			return bifrost.rejectUnqueuedStreamRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, newBifrostErrorFromMsg("provider is shutting down"))
+			return bifrost.rejectUnqueuedStreamRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, newBifrostProviderShuttingDownError())
 		}
 		pq = reroutedPq
 	}
@@ -7077,7 +7077,7 @@ func (bifrost *Bifrost) tryStreamRequest(ctx *schemas.BifrostContext, req *schem
 	case pq.queue <- msg:
 		// Message was sent successfully
 	case <-pq.done:
-		return bifrost.rejectUnqueuedStreamRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, newBifrostErrorFromMsg("provider is shutting down"))
+		return bifrost.rejectUnqueuedStreamRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, newBifrostProviderShuttingDownError())
 	case <-ctx.Done():
 		return bifrost.rejectUnqueuedStreamRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, newBifrostCtxDoneError(ctx, "while waiting for queue space"))
 	default:
@@ -7087,13 +7087,13 @@ func (bifrost *Bifrost) tryStreamRequest(ctx *schemas.BifrostContext, req *schem
 		}
 		// Re-check closing flag before blocking send (lock-free atomic check)
 		if pq.isClosing() {
-			return bifrost.rejectUnqueuedStreamRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, newBifrostErrorFromMsg("provider is shutting down"))
+			return bifrost.rejectUnqueuedStreamRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, newBifrostProviderShuttingDownError())
 		}
 		select {
 		case pq.queue <- msg:
 			// Message was sent successfully
 		case <-pq.done:
-			return bifrost.rejectUnqueuedStreamRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, newBifrostErrorFromMsg("provider is shutting down"))
+			return bifrost.rejectUnqueuedStreamRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, newBifrostProviderShuttingDownError())
 		case <-ctx.Done():
 			return bifrost.rejectUnqueuedStreamRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, newBifrostCtxDoneError(ctx, "while waiting for queue space"))
 		}
@@ -8407,17 +8407,9 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 					// Draining a still-open queue-wait span: close it before discarding.
 					bifrost.endQueueWaitSpan(r)
 					provKey, mod, _ := r.GetRequestFields()
-					bifrost.sendWorkerError(r, schemas.BifrostError{
-						IsBifrostError: false,
-						Error: &schemas.ErrorField{
-							Message: "provider is shutting down",
-						},
-						ExtraFields: schemas.BifrostErrorExtraFields{
-							RequestType:            r.RequestType,
-							Provider:               provKey,
-							OriginalModelRequested: mod,
-						},
-					})
+					bifrostErr := newBifrostProviderShuttingDownError()
+					bifrostErr.PopulateExtraFields(r.RequestType, provKey, mod, mod)
+					bifrost.sendWorkerError(r, *bifrostErr)
 				default:
 					return
 				}
@@ -11410,18 +11402,9 @@ func (bifrost *Bifrost) drainQueueWithErrors(pq *ProviderQueue) {
 			// Draining a still-open queue-wait span: close it before discarding.
 			bifrost.endQueueWaitSpan(r)
 			provKey, mod, _ := r.GetRequestFields()
-			// r.Err is a buffered channel of size 1 drained on acquire, so the send
-			// completes immediately; sendWorkerError handles a caller that has already
-			// abandoned the handoff (bills and releases instead of sending).
-			bifrost.sendWorkerError(r, schemas.BifrostError{
-				IsBifrostError: false,
-				Error:          &schemas.ErrorField{Message: "provider is shutting down"},
-				ExtraFields: schemas.BifrostErrorExtraFields{
-					RequestType:            r.RequestType,
-					Provider:               provKey,
-					OriginalModelRequested: mod,
-				},
-			})
+			bifrostErr := newBifrostProviderShuttingDownError()
+			bifrostErr.PopulateExtraFields(r.RequestType, provKey, mod, mod)
+			bifrost.sendWorkerError(r, *bifrostErr)
 		default:
 			return
 		}
