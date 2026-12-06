@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -257,7 +258,7 @@ func TestUpdateConfig_DisableUsageEstimation(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := newRealOAuth2Store(t)
 	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
-	h := &ConfigHandler{store: cfg, manager: stubConfigManager{}, pluginManager: noopPluginManager{}}
+	h := &ConfigHandler{store: cfg, manager: stubConfigManager{config: cfg}}
 	save := func(t *testing.T, body string) int {
 		t.Helper()
 		ctx := putConfigCtx(`{"client_config":{` + body + `"log_retention_days":7}}`)
@@ -276,23 +277,29 @@ func TestUpdateConfig_DisableUsageEstimation(t *testing.T) {
 
 	require.Equal(t, fasthttp.StatusOK, save(t, `"disable_usage_estimation":true,`))
 	assert.True(t, stored(t))
-	assert.True(t, cfg.ClientConfig.DisableUsageEstimation, "the live config follows the save")
+	assert.True(t, cfg.ClientSettings().DisableUsageEstimation, "the live config follows the save")
 
 	require.Equal(t, fasthttp.StatusOK, save(t, ``))
 	assert.True(t, stored(t), "omitted keeps the stored value")
-	assert.True(t, cfg.ClientConfig.DisableUsageEstimation, "omitted keeps the live value")
+	assert.True(t, cfg.ClientSettings().DisableUsageEstimation, "omitted keeps the live value")
 
 	ctx := putConfigCtx(`{"client_config":{"disable_usage_estimation": null,"log_retention_days":14}}`)
 	h.updateConfig(ctx)
 	assert.Equal(t, fasthttp.StatusBadRequest, ctx.Response.StatusCode())
 	assert.Contains(t, string(ctx.Response.Body()), "disable_usage_estimation must be true or false")
 	assert.True(t, stored(t), "a rejected null leaves the stored value unchanged")
-	assert.True(t, cfg.ClientConfig.DisableUsageEstimation, "a rejected null leaves the live value unchanged")
+	assert.True(t, cfg.ClientSettings().DisableUsageEstimation, "a rejected null leaves the live value unchanged")
 	persisted, err := store.GetClientConfig(bgCtx())
 	require.NoError(t, err)
 	assert.EqualValues(t, 7, persisted.LogRetentionDays, "no part of the rejected save is persisted")
 
-	require.Equal(t, fasthttp.StatusOK, save(t, `"disable_usage_estimation":false,`))
-	assert.False(t, stored(t))
-	assert.False(t, cfg.ClientConfig.DisableUsageEstimation, "explicit false clears the live setting")
+	// A Go client can marshal ClientConfig to clear a previously set opt-out.
+	persisted.DisableUsageEstimation = false
+	body, err := json.Marshal(map[string]any{"client_config": persisted})
+	require.NoError(t, err)
+	ctx = putConfigCtx(string(body))
+	h.updateConfig(ctx)
+	require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+	assert.False(t, stored(t), "serialized false clears the stored setting")
+	assert.False(t, cfg.ClientSettings().DisableUsageEstimation, "serialized false clears the live setting")
 }

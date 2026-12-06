@@ -23,8 +23,7 @@ import (
 // holds the first choice only, so n>1 streams are undercounted.
 func Estimate(ctx *schemas.BifrostContext, request *schemas.BifrostRequest, model string, failure *schemas.BifrostError) {
 	idle, ok := estimable(failure)
-	// A stored run goes on without its stream and is settled once, for all of it.
-	if !ok || failure.ExtraFields.ProviderJob != nil {
+	if !ok {
 		return
 	}
 	estimate(ctx, ctx.GetAccumulatedResponse(), request, model, failure, idle)
@@ -54,10 +53,11 @@ func reportedUsage(ctx *schemas.BifrostContext, failure *schemas.BifrostError, i
 	return reported
 }
 
-// estimable reports whether failure is a cancellation, a timeout or a stream idle
-// timeout (idle), the only failures whose usage is estimated.
+// estimable reports whether a cancellation, timeout or stream idle timeout (idle)
+// can be billed on the stream error rather than settled separately.
 func estimable(failure *schemas.BifrostError) (idle, ok bool) {
-	if failure == nil || failure.Error == nil {
+	// A stored run goes on without its stream and is settled once, for all of it.
+	if failure == nil || failure.Error == nil || failure.ExtraFields.ProviderJob != nil {
 		return false, false
 	}
 	// A stream that goes silent mid-output fails untyped, wrapping ErrStreamIdleTimeout.

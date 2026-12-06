@@ -318,6 +318,15 @@ func TestKeepReported(t *testing.T) {
 		t.Fatalf("idle timeout usage=%+v want a copy of %+v, not estimated", got, reported)
 	}
 
+	tracked := &schemas.BifrostError{
+		Error:       idle.Error,
+		ExtraFields: schemas.BifrostErrorExtraFields{ProviderJob: &schemas.BifrostPassthroughJob{ID: "v1_x"}},
+	}
+	KeepReported(ctx, tracked)
+	if got := tracked.ExtraFields.BilledUsage; got != nil {
+		t.Fatalf("billed partial usage for a tracked job that settles separately: %+v", got)
+	}
+
 	other := &schemas.BifrostError{Error: &schemas.ErrorField{Message: "Error reading stream", Error: fmt.Errorf("unexpected EOF")}}
 	KeepReported(ctx, other)
 	if other.ExtraFields.BilledUsage != nil {

@@ -321864,7 +321864,7 @@
       "description": "PUT /api/config accepts only booleans for disable_usage_estimation when supplied. Explicit null must not be interpreted as false and turn estimation back on.",
       "item": [
         {
-          "name": "448.1 [EXPECT-400] Usage estimation opt-out rejects null on PUT /api/config - #10216",
+          "name": "448.1 [EXPECT-400] openai usage estimation opt-out rejects null on PUT /api/config - #10216",
           "event": [
             {
               "listen": "test",
