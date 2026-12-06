@@ -356559,6 +356559,1306 @@
       ]
     },
     {
+      "name": "372. Gemini audio URL input (gemini audio url) (PR #2200)",
+      "description": "A Gemini chat or Responses request may carry input_audio with a url instead of base64 data. Provider methods download it before conversion and send it to Gemini as inline data, so converters stay free of HTTP calls. Each case points at the WAV fixture in this repository through raw.githubusercontent.com, and requires a non-empty answer plus audio tokens in the usage block: a route that dropped the URL would send Gemini no audio, and the model can still answer with text saying so, so a text-only check would pass. Vertex Gemini shares ResolveChatAudioURLs and ResolveResponsesAudioURLs. Downloads go through the shared SSRF-checked fetcher, so a URL on a non-public address is refused with a 400 naming the block before any upstream call. Other providers do not fetch the url: on the OpenAI wire it is dropped when data is present and forwarded otherwise, like file_url. The vertex/gemini-2.5-flash cases cover each Vertex route the change reaches: chat, chat streaming, Responses, Responses streaming and Responses input_tokens (CountTokens), each with a gs:// reference (forwarded as fileData.fileUri, never downloaded) or an https URL (downloaded by the shared resolver), asserting status 200 and audio tokens in the usage. A gs:// URL with no format and no audio extension in the object name is refused with a 400 naming the block, before any upstream call, because Vertex rejects a fileData part with no mimeType. Inline batch (BatchCreate with requests) also resolves audio URLs, but a batch job completes asynchronously and its results carry no synchronous usage to assert, so it is pinned by the Go tests in core/providers/vertex/batch_conversion_test.go instead of a harness case. Adding .m4a to uriExtensionMIMETypes also changes the fileData.mimeType emitted for typeless .m4a URLs across every GenerateContent route: the .m4a [EXPECT-4XX] cases cover gemini/gemini-2.5-flash (typeless file_url) and vertex/gemini-2.5-flash (typeless gs:// file_url and input_audio) across chat, chat streaming, Responses, Responses streaming, and Responses input_tokens (CountTokens), inspecting extra_fields.raw_request via x-bf-send-back-raw-request to pin that fileData.mimeType is exactly audio/m4a on the outbound wire.",
+      "item": [
+        {
+          "name": "gemini/gemini-2.5-flash chat completions input_audio url is downloaded and understood - #2200",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.be.below(400);",
+                  "var body = pm.response.json();",
+                  "pm.test('model answers about the audio fetched from the URL', function () {",
+                  "  var content = (((body.choices || [])[0] || {}).message || {}).content;",
+                  "  pm.expect(content, 'no answer text: ' + pm.response.text()).to.be.a('string').and.not.empty;",
+                  "});",
+                  "pm.test('Gemini counted the downloaded audio as prompt audio tokens', function () {",
+                  "  var details = (body.usage || {}).prompt_tokens_details || {};",
+                  "  pm.expect(details.audio_tokens, 'no audio tokens: ' + pm.response.text()).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gemini/gemini-2.5-flash\",\n  \"max_tokens\": 1024,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"text\",\n          \"text\": \"In a few words, describe the sound in this clip.\"\n        },\n        {\n          \"type\": \"input_audio\",\n          \"input_audio\": {\n            \"url\": \"https://raw.githubusercontent.com/maximhq/bifrost/7f355066418bb19c8ddfcee9dadb74c6500cff09/tests/e2e/api/fixtures/sample.wav\",\n            \"format\": \"wav\"\n          }\n        }\n      ]\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "gemini/gemini-2.5-flash chat completions input_audio url without format takes the type from the download - #2200",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.be.below(400);",
+                  "var body = pm.response.json();",
+                  "pm.test('model answers about the audio fetched from the URL', function () {",
+                  "  var content = (((body.choices || [])[0] || {}).message || {}).content;",
+                  "  pm.expect(content, 'no answer text: ' + pm.response.text()).to.be.a('string').and.not.empty;",
+                  "});",
+                  "pm.test('Gemini counted the downloaded audio as prompt audio tokens', function () {",
+                  "  var details = (body.usage || {}).prompt_tokens_details || {};",
+                  "  pm.expect(details.audio_tokens, 'no audio tokens: ' + pm.response.text()).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gemini/gemini-2.5-flash\",\n  \"max_tokens\": 1024,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"text\",\n          \"text\": \"In a few words, describe the sound in this clip.\"\n        },\n        {\n          \"type\": \"input_audio\",\n          \"input_audio\": {\n            \"url\": \"https://raw.githubusercontent.com/maximhq/bifrost/7f355066418bb19c8ddfcee9dadb74c6500cff09/tests/e2e/api/fixtures/sample.wav\"\n          }\n        }\n      ]\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "gemini/gemini-2.5-flash responses input_audio url is downloaded and understood - #2200",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.be.below(400);",
+                  "var body = pm.response.json();",
+                  "pm.test('model answers about the audio fetched from the URL', function () {",
+                  "  var hasText = (body.output || []).some(function (item) {",
+                  "    return item.type === 'message' && (item.content || []).some(function (part) { return part.type === 'output_text' && typeof part.text === 'string' && part.text.length > 0; });",
+                  "  });",
+                  "  pm.expect(hasText, 'no answer text: ' + pm.response.text()).to.eql(true);",
+                  "});",
+                  "pm.test('Gemini counted the downloaded audio as input audio tokens', function () {",
+                  "  var details = (body.usage || {}).input_tokens_details || {};",
+                  "  pm.expect(details.audio_tokens, 'no audio tokens: ' + pm.response.text()).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gemini/gemini-2.5-flash\",\n  \"max_output_tokens\": 1024,\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"In a few words, describe the sound in this clip.\"\n        },\n        {\n          \"type\": \"input_audio\",\n          \"input_audio\": {\n            \"url\": \"https://raw.githubusercontent.com/maximhq/bifrost/7f355066418bb19c8ddfcee9dadb74c6500cff09/tests/e2e/api/fixtures/sample.wav\",\n            \"format\": \"wav\"\n          }\n        }\n      ]\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "gemini/gemini-2.5-flash chat completions input_audio url on a metadata address is refused with 400 [EXPECT-400] - #2200",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('a non-public audio URL is refused as a caller error, not a 500', function () {",
+                  "  pm.expect(pm.response.code, 'want 400: ' + pm.response.text()).to.eql(400);",
+                  "});",
+                  "var message = ((pm.response.json() || {}).error || {}).message || '';",
+                  "pm.test('the error names the refused block', function () {",
+                  "  pm.expect(message, 'error body: ' + pm.response.text()).to.include('messages[0].content[1]');",
+                  "});",
+                  "pm.test('the fetcher blocked the metadata address, not a timeout or TLS failure', function () {",
+                  "  pm.expect(message, 'error body: ' + pm.response.text()).to.include('blocked connection to non-public address 169.254.169.254');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gemini/gemini-2.5-flash\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"text\",\n          \"text\": \"In a few words, describe the sound in this clip.\"\n        },\n        {\n          \"type\": \"input_audio\",\n          \"input_audio\": {\n            \"url\": \"https://169.254.169.254/latest/meta-data/audio.wav\",\n            \"format\": \"wav\"\n          }\n        }\n      ]\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "vertex/gemini-2.5-flash chat completions input_audio gs:// url is forwarded as fileData and understood - #2200",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "var body = pm.response.json();",
+                  "pm.test('model answers about the audio the URL names', function () {",
+                  "  var content = (((body.choices || [])[0] || {}).message || {}).content;",
+                  "  pm.expect(content, 'no answer text: ' + pm.response.text()).to.be.a('string').and.not.empty;",
+                  "});",
+                  "pm.test('Vertex counted the audio as prompt audio tokens', function () {",
+                  "  var details = (body.usage || {}).prompt_tokens_details || {};",
+                  "  pm.expect(details.audio_tokens, 'no audio tokens: ' + pm.response.text()).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/gemini-2.5-flash\",\n  \"max_tokens\": 1024,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"text\",\n          \"text\": \"In a few words, describe the sound in this clip.\"\n        },\n        {\n          \"type\": \"input_audio\",\n          \"input_audio\": {\n            \"url\": \"gs://cloud-samples-data/generative-ai/audio/pixel.mp3\",\n            \"format\": \"mp3\"\n          }\n        }\n      ]\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "vertex/gemini-2.5-flash chat completions input_audio https url is downloaded and understood - #2200",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "var body = pm.response.json();",
+                  "pm.test('model answers about the audio the URL names', function () {",
+                  "  var content = (((body.choices || [])[0] || {}).message || {}).content;",
+                  "  pm.expect(content, 'no answer text: ' + pm.response.text()).to.be.a('string').and.not.empty;",
+                  "});",
+                  "pm.test('Vertex counted the audio as prompt audio tokens', function () {",
+                  "  var details = (body.usage || {}).prompt_tokens_details || {};",
+                  "  pm.expect(details.audio_tokens, 'no audio tokens: ' + pm.response.text()).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/gemini-2.5-flash\",\n  \"max_tokens\": 1024,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"text\",\n          \"text\": \"In a few words, describe the sound in this clip.\"\n        },\n        {\n          \"type\": \"input_audio\",\n          \"input_audio\": {\n            \"url\": \"https://raw.githubusercontent.com/maximhq/bifrost/7f355066418bb19c8ddfcee9dadb74c6500cff09/tests/e2e/api/fixtures/sample.wav\",\n            \"format\": \"wav\"\n          }\n        }\n      ]\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "vertex/gemini-2.5-flash chat completions stream input_audio gs:// url is forwarded and understood - #2200",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "var text = '', audio = null, errors = [], done = false;",
+                  "pm.response.text().split('\\n').forEach(function (line) {",
+                  "  if (line.indexOf('data:') !== 0) { return; }",
+                  "  var payload = line.slice(5).trim();",
+                  "  if (payload === '[DONE]') { done = true; return; }",
+                  "  var ev; try { ev = JSON.parse(payload); } catch (e) { return; }",
+                  "  if (ev && ev.error) { errors.push(payload); }",
+                  "  var delta = ((ev.choices || [])[0] || {}).delta || {};",
+                  "  if (typeof delta.content === 'string') { text += delta.content; }",
+                  "  if (ev.usage) { audio = (ev.usage.prompt_tokens_details || {}).audio_tokens; }",
+                  "});",
+                  "pm.test('the stream completes without an error event', function () {",
+                  "  pm.expect(errors, 'SSE error events: ' + errors.join(' | ')).to.be.empty;",
+                  "  pm.expect(done, 'the stream never reached data: [DONE]: ' + pm.response.text().slice(-800)).to.equal(true);",
+                  "});",
+                  "pm.test('model streams an answer about the audio the URL names', function () {",
+                  "  pm.expect(text, 'no streamed text: ' + pm.response.text().slice(-800)).to.not.be.empty;",
+                  "});",
+                  "pm.test('Vertex counted the audio as prompt audio tokens in the stream usage', function () {",
+                  "  pm.expect(audio, 'no audio tokens in the stream usage: ' + pm.response.text().slice(-800)).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/gemini-2.5-flash\",\n  \"max_tokens\": 1024,\n  \"stream\": true,\n  \"stream_options\": {\n    \"include_usage\": true\n  },\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"text\",\n          \"text\": \"In a few words, describe the sound in this clip.\"\n        },\n        {\n          \"type\": \"input_audio\",\n          \"input_audio\": {\n            \"url\": \"gs://cloud-samples-data/generative-ai/audio/pixel.mp3\",\n            \"format\": \"mp3\"\n          }\n        }\n      ]\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "vertex/gemini-2.5-flash responses input_audio gs:// url is forwarded as fileData and understood - #2200",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "var body = pm.response.json();",
+                  "pm.test('model answers about the audio the URL names', function () {",
+                  "  var hasText = (body.output || []).some(function (item) {",
+                  "    return item.type === 'message' && (item.content || []).some(function (part) { return part.type === 'output_text' && typeof part.text === 'string' && part.text.length > 0; });",
+                  "  });",
+                  "  pm.expect(hasText, 'no answer text: ' + pm.response.text()).to.eql(true);",
+                  "});",
+                  "pm.test('Vertex counted the audio as input audio tokens', function () {",
+                  "  var details = (body.usage || {}).input_tokens_details || {};",
+                  "  pm.expect(details.audio_tokens, 'no audio tokens: ' + pm.response.text()).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/gemini-2.5-flash\",\n  \"max_output_tokens\": 1024,\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"In a few words, describe the sound in this clip.\"\n        },\n        {\n          \"type\": \"input_audio\",\n          \"input_audio\": {\n            \"url\": \"gs://cloud-samples-data/generative-ai/audio/pixel.mp3\",\n            \"format\": \"mp3\"\n          }\n        }\n      ]\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "vertex/gemini-2.5-flash responses input_audio https url is downloaded and understood - #2200",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "var body = pm.response.json();",
+                  "pm.test('model answers about the audio the URL names', function () {",
+                  "  var hasText = (body.output || []).some(function (item) {",
+                  "    return item.type === 'message' && (item.content || []).some(function (part) { return part.type === 'output_text' && typeof part.text === 'string' && part.text.length > 0; });",
+                  "  });",
+                  "  pm.expect(hasText, 'no answer text: ' + pm.response.text()).to.eql(true);",
+                  "});",
+                  "pm.test('Vertex counted the audio as input audio tokens', function () {",
+                  "  var details = (body.usage || {}).input_tokens_details || {};",
+                  "  pm.expect(details.audio_tokens, 'no audio tokens: ' + pm.response.text()).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/gemini-2.5-flash\",\n  \"max_output_tokens\": 1024,\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"In a few words, describe the sound in this clip.\"\n        },\n        {\n          \"type\": \"input_audio\",\n          \"input_audio\": {\n            \"url\": \"https://raw.githubusercontent.com/maximhq/bifrost/7f355066418bb19c8ddfcee9dadb74c6500cff09/tests/e2e/api/fixtures/sample.wav\",\n            \"format\": \"wav\"\n          }\n        }\n      ]\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "vertex/gemini-2.5-flash responses stream input_audio https url is downloaded and understood - #2200",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "var text = '', audio = null, errors = [], completed = false;",
+                  "pm.response.text().split('\\n').forEach(function (line) {",
+                  "  if (line.indexOf('data:') !== 0) { return; }",
+                  "  var payload = line.slice(5).trim();",
+                  "  var ev; try { ev = JSON.parse(payload); } catch (e) { return; }",
+                  "  if (ev && (ev.error || ev.type === 'error' || ev.type === 'response.failed')) { errors.push(payload); }",
+                  "  if (ev.type === 'response.output_text.delta' && typeof ev.delta === 'string') { text += ev.delta; }",
+                  "  if (ev.type === 'response.completed') {",
+                  "    completed = true;",
+                  "    audio = (((ev.response || {}).usage || {}).input_tokens_details || {}).audio_tokens;",
+                  "  }",
+                  "});",
+                  "pm.test('the stream completes without an error event', function () {",
+                  "  pm.expect(errors, 'SSE error events: ' + errors.join(' | ')).to.be.empty;",
+                  "  pm.expect(completed, 'no response.completed event: ' + pm.response.text().slice(-800)).to.equal(true);",
+                  "});",
+                  "pm.test('model streams an answer about the audio the URL names', function () {",
+                  "  pm.expect(text, 'no streamed text: ' + pm.response.text().slice(-800)).to.not.be.empty;",
+                  "});",
+                  "pm.test('Vertex counted the audio as input audio tokens on response.completed', function () {",
+                  "  pm.expect(audio, 'no audio tokens on response.completed: ' + pm.response.text().slice(-800)).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/gemini-2.5-flash\",\n  \"max_output_tokens\": 1024,\n  \"stream\": true,\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"In a few words, describe the sound in this clip.\"\n        },\n        {\n          \"type\": \"input_audio\",\n          \"input_audio\": {\n            \"url\": \"https://raw.githubusercontent.com/maximhq/bifrost/7f355066418bb19c8ddfcee9dadb74c6500cff09/tests/e2e/api/fixtures/sample.wav\",\n            \"format\": \"wav\"\n          }\n        }\n      ]\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "vertex/gemini-2.5-flash responses input_tokens counts gs:// input_audio as audio - #2200",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "var body = pm.response.json();",
+                  "pm.test('Vertex countTokens counted the audio as input audio tokens', function () {",
+                  "  pm.expect(body.input_tokens, 'input_tokens missing: ' + pm.response.text()).to.be.a('number').and.above(0);",
+                  "  var details = body.input_tokens_details || {};",
+                  "  pm.expect(details.audio_tokens, 'no audio tokens: ' + pm.response.text()).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/gemini-2.5-flash\",\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"In a few words, describe the sound in this clip.\"\n        },\n        {\n          \"type\": \"input_audio\",\n          \"input_audio\": {\n            \"url\": \"gs://cloud-samples-data/generative-ai/audio/pixel.mp3\",\n            \"format\": \"mp3\"\n          }\n        }\n      ]\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses/input_tokens",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses",
+                "input_tokens"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "vertex/gemini-2.5-flash responses input_tokens counts downloaded https input_audio as audio - #2200",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "var body = pm.response.json();",
+                  "pm.test('Vertex countTokens counted the audio as input audio tokens', function () {",
+                  "  pm.expect(body.input_tokens, 'input_tokens missing: ' + pm.response.text()).to.be.a('number').and.above(0);",
+                  "  var details = body.input_tokens_details || {};",
+                  "  pm.expect(details.audio_tokens, 'no audio tokens: ' + pm.response.text()).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/gemini-2.5-flash\",\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"In a few words, describe the sound in this clip.\"\n        },\n        {\n          \"type\": \"input_audio\",\n          \"input_audio\": {\n            \"url\": \"https://raw.githubusercontent.com/maximhq/bifrost/7f355066418bb19c8ddfcee9dadb74c6500cff09/tests/e2e/api/fixtures/sample.wav\",\n            \"format\": \"wav\"\n          }\n        }\n      ]\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses/input_tokens",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses",
+                "input_tokens"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "vertex/gemini-2.5-flash chat completions input_audio gs:// url with no format or audio extension is refused with 400 [EXPECT-400] - #2200",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('a gs:// audio URL with no format and no audio extension is refused as a caller error', function () {",
+                  "  pm.expect(pm.response.code, 'want 400: ' + pm.response.text()).to.eql(400);",
+                  "});",
+                  "var message = ((pm.response.json() || {}).error || {}).message || '';",
+                  "pm.test('the error names the block and asks for the audio format', function () {",
+                  "  pm.expect(message, 'error body: ' + pm.response.text()).to.include('messages[0].content[1]');",
+                  "  pm.expect(message, 'error body: ' + pm.response.text()).to.include('set the audio format');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/gemini-2.5-flash\",\n  \"max_tokens\": 1024,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"text\",\n          \"text\": \"In a few words, describe the sound in this clip.\"\n        },\n        {\n          \"type\": \"input_audio\",\n          \"input_audio\": {\n            \"url\": \"gs://cloud-samples-data/generative-ai/audio/pixel\"\n          }\n        }\n      ]\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "gemini/gemini-2.5-flash chat completions typeless .m4a file_url emits fileData mimeType audio/m4a [EXPECT-4XX] - #2200",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "pm.test('upstream rejected the nonexistent .m4a file URI with 4xx, not a local Bifrost error', function () {",
+                  "  pm.expect(pm.response.code, 'expected 4xx: ' + txt).to.be.within(400, 499);",
+                  "  pm.expect(body.is_bifrost_error, 'rejection must come from Gemini, not Bifrost: ' + txt).to.not.eql(true);",
+                  "});",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "pm.test('outbound Gemini request sets fileData.mimeType to audio/m4a for typeless .m4a file_url', function () {",
+                  "  pm.expect(rr, 'raw_request missing or unparseable - x-bf-send-back-raw-request not honored: ' + txt).to.be.an('object');",
+                  "  var wire = JSON.stringify(rr);",
+                  "  var fileData = null;",
+                  "  (rr.contents || []).forEach(function (c) {",
+                  "    (c.parts || []).forEach(function (p) {",
+                  "      if (p && p.fileData) { fileData = p.fileData; }",
+                  "    });",
+                  "  });",
+                  "  pm.expect(fileData, 'no fileData part on the Gemini wire: ' + wire + ' | response: ' + txt).to.be.an('object');",
+                  "  pm.expect(fileData.fileUri, 'fileUri did not survive verbatim: ' + wire + ' | response: ' + txt).to.eql('https://generativelanguage.googleapis.com/v1beta/files/bifrost-harness-no-such-file.m4a');",
+                  "  pm.expect(fileData.mimeType, 'expected fileData.mimeType audio/m4a: ' + wire + ' | response: ' + txt).to.eql('audio/m4a');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gemini/gemini-2.5-flash\",\n  \"max_tokens\": 16,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"file\",\n          \"file\": {\n            \"file_url\": \"https://generativelanguage.googleapis.com/v1beta/files/bifrost-harness-no-such-file.m4a\"\n          }\n        },\n        {\n          \"type\": \"text\",\n          \"text\": \"In a few words, describe the sound in this clip.\"\n        }\n      ]\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "gemini/gemini-2.5-flash chat completions stream typeless .m4a file_url emits fileData mimeType audio/m4a [EXPECT-4XX] - #2200",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "pm.test('upstream rejected the nonexistent .m4a file URI with 4xx, not a local Bifrost error', function () {",
+                  "  pm.expect(pm.response.code, 'expected 4xx: ' + txt).to.be.within(400, 499);",
+                  "  pm.expect(body.is_bifrost_error, 'rejection must come from Gemini, not Bifrost: ' + txt).to.not.eql(true);",
+                  "});",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "pm.test('outbound Gemini request sets fileData.mimeType to audio/m4a for typeless .m4a file_url', function () {",
+                  "  pm.expect(rr, 'raw_request missing or unparseable - x-bf-send-back-raw-request not honored: ' + txt).to.be.an('object');",
+                  "  var wire = JSON.stringify(rr);",
+                  "  var fileData = null;",
+                  "  (rr.contents || []).forEach(function (c) {",
+                  "    (c.parts || []).forEach(function (p) {",
+                  "      if (p && p.fileData) { fileData = p.fileData; }",
+                  "    });",
+                  "  });",
+                  "  pm.expect(fileData, 'no fileData part on the Gemini wire: ' + wire + ' | response: ' + txt).to.be.an('object');",
+                  "  pm.expect(fileData.fileUri, 'fileUri did not survive verbatim: ' + wire + ' | response: ' + txt).to.eql('https://generativelanguage.googleapis.com/v1beta/files/bifrost-harness-no-such-file.m4a');",
+                  "  pm.expect(fileData.mimeType, 'expected fileData.mimeType audio/m4a: ' + wire + ' | response: ' + txt).to.eql('audio/m4a');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gemini/gemini-2.5-flash\",\n  \"max_tokens\": 16,\n  \"stream\": true,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"file\",\n          \"file\": {\n            \"file_url\": \"https://generativelanguage.googleapis.com/v1beta/files/bifrost-harness-no-such-file.m4a\"\n          }\n        },\n        {\n          \"type\": \"text\",\n          \"text\": \"In a few words, describe the sound in this clip.\"\n        }\n      ]\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "gemini/gemini-2.5-flash responses typeless .m4a file_url emits fileData mimeType audio/m4a [EXPECT-4XX] - #2200",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "pm.test('upstream rejected the nonexistent .m4a file URI with 4xx, not a local Bifrost error', function () {",
+                  "  pm.expect(pm.response.code, 'expected 4xx: ' + txt).to.be.within(400, 499);",
+                  "  pm.expect(body.is_bifrost_error, 'rejection must come from Gemini, not Bifrost: ' + txt).to.not.eql(true);",
+                  "});",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "pm.test('outbound Gemini request sets fileData.mimeType to audio/m4a for typeless .m4a file_url', function () {",
+                  "  pm.expect(rr, 'raw_request missing or unparseable - x-bf-send-back-raw-request not honored: ' + txt).to.be.an('object');",
+                  "  var wire = JSON.stringify(rr);",
+                  "  var fileData = null;",
+                  "  (rr.contents || []).forEach(function (c) {",
+                  "    (c.parts || []).forEach(function (p) {",
+                  "      if (p && p.fileData) { fileData = p.fileData; }",
+                  "    });",
+                  "  });",
+                  "  pm.expect(fileData, 'no fileData part on the Gemini wire: ' + wire + ' | response: ' + txt).to.be.an('object');",
+                  "  pm.expect(fileData.fileUri, 'fileUri did not survive verbatim: ' + wire + ' | response: ' + txt).to.eql('https://generativelanguage.googleapis.com/v1beta/files/bifrost-harness-no-such-file.m4a');",
+                  "  pm.expect(fileData.mimeType, 'expected fileData.mimeType audio/m4a: ' + wire + ' | response: ' + txt).to.eql('audio/m4a');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gemini/gemini-2.5-flash\",\n  \"max_output_tokens\": 16,\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_file\",\n          \"file_url\": \"https://generativelanguage.googleapis.com/v1beta/files/bifrost-harness-no-such-file.m4a\"\n        },\n        {\n          \"type\": \"input_text\",\n          \"text\": \"In a few words, describe the sound in this clip.\"\n        }\n      ]\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "gemini/gemini-2.5-flash responses stream typeless .m4a file_url emits fileData mimeType audio/m4a [EXPECT-4XX] - #2200",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "pm.test('upstream rejected the nonexistent .m4a file URI with 4xx, not a local Bifrost error', function () {",
+                  "  pm.expect(pm.response.code, 'expected 4xx: ' + txt).to.be.within(400, 499);",
+                  "  pm.expect(body.is_bifrost_error, 'rejection must come from Gemini, not Bifrost: ' + txt).to.not.eql(true);",
+                  "});",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "pm.test('outbound Gemini request sets fileData.mimeType to audio/m4a for typeless .m4a file_url', function () {",
+                  "  pm.expect(rr, 'raw_request missing or unparseable - x-bf-send-back-raw-request not honored: ' + txt).to.be.an('object');",
+                  "  var wire = JSON.stringify(rr);",
+                  "  var fileData = null;",
+                  "  (rr.contents || []).forEach(function (c) {",
+                  "    (c.parts || []).forEach(function (p) {",
+                  "      if (p && p.fileData) { fileData = p.fileData; }",
+                  "    });",
+                  "  });",
+                  "  pm.expect(fileData, 'no fileData part on the Gemini wire: ' + wire + ' | response: ' + txt).to.be.an('object');",
+                  "  pm.expect(fileData.fileUri, 'fileUri did not survive verbatim: ' + wire + ' | response: ' + txt).to.eql('https://generativelanguage.googleapis.com/v1beta/files/bifrost-harness-no-such-file.m4a');",
+                  "  pm.expect(fileData.mimeType, 'expected fileData.mimeType audio/m4a: ' + wire + ' | response: ' + txt).to.eql('audio/m4a');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gemini/gemini-2.5-flash\",\n  \"max_output_tokens\": 16,\n  \"stream\": true,\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_file\",\n          \"file_url\": \"https://generativelanguage.googleapis.com/v1beta/files/bifrost-harness-no-such-file.m4a\"\n        },\n        {\n          \"type\": \"input_text\",\n          \"text\": \"In a few words, describe the sound in this clip.\"\n        }\n      ]\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "gemini/gemini-2.5-flash responses input_tokens typeless .m4a file_url emits fileData mimeType audio/m4a [EXPECT-4XX] - #2200",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "pm.test('upstream rejected the nonexistent .m4a file URI with 4xx, not a local Bifrost error', function () {",
+                  "  pm.expect(pm.response.code, 'expected 4xx: ' + txt).to.be.within(400, 499);",
+                  "  pm.expect(body.is_bifrost_error, 'rejection must come from Gemini, not Bifrost: ' + txt).to.not.eql(true);",
+                  "});",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "pm.test('outbound Gemini request sets fileData.mimeType to audio/m4a for typeless .m4a file_url', function () {",
+                  "  pm.expect(rr, 'raw_request missing or unparseable - x-bf-send-back-raw-request not honored: ' + txt).to.be.an('object');",
+                  "  var wire = JSON.stringify(rr);",
+                  "  var fileData = null;",
+                  "  ((rr.generateContentRequest && rr.generateContentRequest.contents) || []).forEach(function (c) {",
+                  "    (c.parts || []).forEach(function (p) {",
+                  "      if (p && p.fileData) { fileData = p.fileData; }",
+                  "    });",
+                  "  });",
+                  "  pm.expect(fileData, 'no fileData part on the Gemini wire: ' + wire + ' | response: ' + txt).to.be.an('object');",
+                  "  pm.expect(fileData.fileUri, 'fileUri did not survive verbatim: ' + wire + ' | response: ' + txt).to.eql('https://generativelanguage.googleapis.com/v1beta/files/bifrost-harness-no-such-file.m4a');",
+                  "  pm.expect(fileData.mimeType, 'expected fileData.mimeType audio/m4a: ' + wire + ' | response: ' + txt).to.eql('audio/m4a');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gemini/gemini-2.5-flash\",\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_file\",\n          \"file_url\": \"https://generativelanguage.googleapis.com/v1beta/files/bifrost-harness-no-such-file.m4a\"\n        },\n        {\n          \"type\": \"input_text\",\n          \"text\": \"In a few words, describe the sound in this clip.\"\n        }\n      ]\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses/input_tokens",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses",
+                "input_tokens"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "vertex/gemini-2.5-flash chat completions typeless .m4a gs:// file_url and input_audio emit fileData mimeType audio/m4a [EXPECT-4XX] - #2200",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "pm.test('upstream rejected the nonexistent gs:// .m4a URIs with 4xx, not a local Bifrost error', function () {",
+                  "  pm.expect(pm.response.code, 'expected 4xx: ' + txt).to.be.within(400, 499);",
+                  "  pm.expect(body.is_bifrost_error, 'rejection must come from Vertex, not Bifrost: ' + txt).to.not.eql(true);",
+                  "});",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "pm.test('outbound Vertex request sets fileData.mimeType to audio/m4a for typeless gs:// .m4a file_url and input_audio', function () {",
+                  "  pm.expect(rr, 'raw_request missing or unparseable - x-bf-send-back-raw-request not honored: ' + txt).to.be.an('object');",
+                  "  var wire = JSON.stringify(rr);",
+                  "  var byUri = {};",
+                  "  (rr.contents || []).forEach(function (c) {",
+                  "    (c.parts || []).forEach(function (p) {",
+                  "      if (p && p.fileData && p.fileData.fileUri) { byUri[p.fileData.fileUri] = p.fileData; }",
+                  "    });",
+                  "  });",
+                  "  var filePart = byUri['gs://bifrost-harness-no-such-bucket/file.m4a'];",
+                  "  pm.expect(filePart, 'no fileData part for typeless file_url on Vertex wire: ' + wire + ' | response: ' + txt).to.be.an('object');",
+                  "  pm.expect(filePart.mimeType, 'expected fileData.mimeType audio/m4a for file_url: ' + wire + ' | response: ' + txt).to.eql('audio/m4a');",
+                  "  var audioPart = byUri['gs://bifrost-harness-no-such-bucket/audio.m4a'];",
+                  "  pm.expect(audioPart, 'no fileData part for typeless input_audio on Vertex wire: ' + wire + ' | response: ' + txt).to.be.an('object');",
+                  "  pm.expect(audioPart.mimeType, 'expected fileData.mimeType audio/m4a for input_audio: ' + wire + ' | response: ' + txt).to.eql('audio/m4a');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/gemini-2.5-flash\",\n  \"max_tokens\": 16,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"file\",\n          \"file\": {\n            \"file_url\": \"gs://bifrost-harness-no-such-bucket/file.m4a\"\n          }\n        },\n        {\n          \"type\": \"input_audio\",\n          \"input_audio\": {\n            \"url\": \"gs://bifrost-harness-no-such-bucket/audio.m4a\"\n          }\n        },\n        {\n          \"type\": \"text\",\n          \"text\": \"In a few words, describe the sound in these clips.\"\n        }\n      ]\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "vertex/gemini-2.5-flash chat completions stream typeless .m4a gs:// file_url and input_audio emit fileData mimeType audio/m4a [EXPECT-4XX] - #2200",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "pm.test('upstream rejected the nonexistent gs:// .m4a URIs with 4xx, not a local Bifrost error', function () {",
+                  "  pm.expect(pm.response.code, 'expected 4xx: ' + txt).to.be.within(400, 499);",
+                  "  pm.expect(body.is_bifrost_error, 'rejection must come from Vertex, not Bifrost: ' + txt).to.not.eql(true);",
+                  "});",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "pm.test('outbound Vertex request sets fileData.mimeType to audio/m4a for typeless gs:// .m4a file_url and input_audio', function () {",
+                  "  pm.expect(rr, 'raw_request missing or unparseable - x-bf-send-back-raw-request not honored: ' + txt).to.be.an('object');",
+                  "  var wire = JSON.stringify(rr);",
+                  "  var byUri = {};",
+                  "  (rr.contents || []).forEach(function (c) {",
+                  "    (c.parts || []).forEach(function (p) {",
+                  "      if (p && p.fileData && p.fileData.fileUri) { byUri[p.fileData.fileUri] = p.fileData; }",
+                  "    });",
+                  "  });",
+                  "  var filePart = byUri['gs://bifrost-harness-no-such-bucket/file.m4a'];",
+                  "  pm.expect(filePart, 'no fileData part for typeless file_url on Vertex wire: ' + wire + ' | response: ' + txt).to.be.an('object');",
+                  "  pm.expect(filePart.mimeType, 'expected fileData.mimeType audio/m4a for file_url: ' + wire + ' | response: ' + txt).to.eql('audio/m4a');",
+                  "  var audioPart = byUri['gs://bifrost-harness-no-such-bucket/audio.m4a'];",
+                  "  pm.expect(audioPart, 'no fileData part for typeless input_audio on Vertex wire: ' + wire + ' | response: ' + txt).to.be.an('object');",
+                  "  pm.expect(audioPart.mimeType, 'expected fileData.mimeType audio/m4a for input_audio: ' + wire + ' | response: ' + txt).to.eql('audio/m4a');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/gemini-2.5-flash\",\n  \"max_tokens\": 16,\n  \"stream\": true,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"file\",\n          \"file\": {\n            \"file_url\": \"gs://bifrost-harness-no-such-bucket/file.m4a\"\n          }\n        },\n        {\n          \"type\": \"input_audio\",\n          \"input_audio\": {\n            \"url\": \"gs://bifrost-harness-no-such-bucket/audio.m4a\"\n          }\n        },\n        {\n          \"type\": \"text\",\n          \"text\": \"In a few words, describe the sound in these clips.\"\n        }\n      ]\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "vertex/gemini-2.5-flash responses typeless .m4a gs:// file_url and input_audio emit fileData mimeType audio/m4a [EXPECT-4XX] - #2200",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "pm.test('upstream rejected the nonexistent gs:// .m4a URIs with 4xx, not a local Bifrost error', function () {",
+                  "  pm.expect(pm.response.code, 'expected 4xx: ' + txt).to.be.within(400, 499);",
+                  "  pm.expect(body.is_bifrost_error, 'rejection must come from Vertex, not Bifrost: ' + txt).to.not.eql(true);",
+                  "});",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "pm.test('outbound Vertex request sets fileData.mimeType to audio/m4a for typeless gs:// .m4a file_url and input_audio', function () {",
+                  "  pm.expect(rr, 'raw_request missing or unparseable - x-bf-send-back-raw-request not honored: ' + txt).to.be.an('object');",
+                  "  var wire = JSON.stringify(rr);",
+                  "  var byUri = {};",
+                  "  (rr.contents || []).forEach(function (c) {",
+                  "    (c.parts || []).forEach(function (p) {",
+                  "      if (p && p.fileData && p.fileData.fileUri) { byUri[p.fileData.fileUri] = p.fileData; }",
+                  "    });",
+                  "  });",
+                  "  var filePart = byUri['gs://bifrost-harness-no-such-bucket/file.m4a'];",
+                  "  pm.expect(filePart, 'no fileData part for typeless file_url on Vertex wire: ' + wire + ' | response: ' + txt).to.be.an('object');",
+                  "  pm.expect(filePart.mimeType, 'expected fileData.mimeType audio/m4a for file_url: ' + wire + ' | response: ' + txt).to.eql('audio/m4a');",
+                  "  var audioPart = byUri['gs://bifrost-harness-no-such-bucket/audio.m4a'];",
+                  "  pm.expect(audioPart, 'no fileData part for typeless input_audio on Vertex wire: ' + wire + ' | response: ' + txt).to.be.an('object');",
+                  "  pm.expect(audioPart.mimeType, 'expected fileData.mimeType audio/m4a for input_audio: ' + wire + ' | response: ' + txt).to.eql('audio/m4a');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/gemini-2.5-flash\",\n  \"max_output_tokens\": 16,\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_file\",\n          \"file_url\": \"gs://bifrost-harness-no-such-bucket/file.m4a\"\n        },\n        {\n          \"type\": \"input_audio\",\n          \"input_audio\": {\n            \"url\": \"gs://bifrost-harness-no-such-bucket/audio.m4a\"\n          }\n        },\n        {\n          \"type\": \"input_text\",\n          \"text\": \"In a few words, describe the sound in these clips.\"\n        }\n      ]\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "vertex/gemini-2.5-flash responses stream typeless .m4a gs:// file_url and input_audio emit fileData mimeType audio/m4a [EXPECT-4XX] - #2200",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "pm.test('upstream rejected the nonexistent gs:// .m4a URIs with 4xx, not a local Bifrost error', function () {",
+                  "  pm.expect(pm.response.code, 'expected 4xx: ' + txt).to.be.within(400, 499);",
+                  "  pm.expect(body.is_bifrost_error, 'rejection must come from Vertex, not Bifrost: ' + txt).to.not.eql(true);",
+                  "});",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "pm.test('outbound Vertex request sets fileData.mimeType to audio/m4a for typeless gs:// .m4a file_url and input_audio', function () {",
+                  "  pm.expect(rr, 'raw_request missing or unparseable - x-bf-send-back-raw-request not honored: ' + txt).to.be.an('object');",
+                  "  var wire = JSON.stringify(rr);",
+                  "  var byUri = {};",
+                  "  (rr.contents || []).forEach(function (c) {",
+                  "    (c.parts || []).forEach(function (p) {",
+                  "      if (p && p.fileData && p.fileData.fileUri) { byUri[p.fileData.fileUri] = p.fileData; }",
+                  "    });",
+                  "  });",
+                  "  var filePart = byUri['gs://bifrost-harness-no-such-bucket/file.m4a'];",
+                  "  pm.expect(filePart, 'no fileData part for typeless file_url on Vertex wire: ' + wire + ' | response: ' + txt).to.be.an('object');",
+                  "  pm.expect(filePart.mimeType, 'expected fileData.mimeType audio/m4a for file_url: ' + wire + ' | response: ' + txt).to.eql('audio/m4a');",
+                  "  var audioPart = byUri['gs://bifrost-harness-no-such-bucket/audio.m4a'];",
+                  "  pm.expect(audioPart, 'no fileData part for typeless input_audio on Vertex wire: ' + wire + ' | response: ' + txt).to.be.an('object');",
+                  "  pm.expect(audioPart.mimeType, 'expected fileData.mimeType audio/m4a for input_audio: ' + wire + ' | response: ' + txt).to.eql('audio/m4a');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/gemini-2.5-flash\",\n  \"max_output_tokens\": 16,\n  \"stream\": true,\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_file\",\n          \"file_url\": \"gs://bifrost-harness-no-such-bucket/file.m4a\"\n        },\n        {\n          \"type\": \"input_audio\",\n          \"input_audio\": {\n            \"url\": \"gs://bifrost-harness-no-such-bucket/audio.m4a\"\n          }\n        },\n        {\n          \"type\": \"input_text\",\n          \"text\": \"In a few words, describe the sound in these clips.\"\n        }\n      ]\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "vertex/gemini-2.5-flash responses input_tokens typeless .m4a gs:// file_url and input_audio emit fileData mimeType audio/m4a [EXPECT-4XX] - #2200",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "pm.test('upstream rejected the nonexistent gs:// .m4a URIs with 4xx, not a local Bifrost error', function () {",
+                  "  pm.expect(pm.response.code, 'expected 4xx: ' + txt).to.be.within(400, 499);",
+                  "  pm.expect(body.is_bifrost_error, 'rejection must come from Vertex, not Bifrost: ' + txt).to.not.eql(true);",
+                  "});",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "pm.test('outbound Vertex request sets fileData.mimeType to audio/m4a for typeless gs:// .m4a file_url and input_audio', function () {",
+                  "  pm.expect(rr, 'raw_request missing or unparseable - x-bf-send-back-raw-request not honored: ' + txt).to.be.an('object');",
+                  "  var wire = JSON.stringify(rr);",
+                  "  var byUri = {};",
+                  "  (rr.contents || []).forEach(function (c) {",
+                  "    (c.parts || []).forEach(function (p) {",
+                  "      if (p && p.fileData && p.fileData.fileUri) { byUri[p.fileData.fileUri] = p.fileData; }",
+                  "    });",
+                  "  });",
+                  "  var filePart = byUri['gs://bifrost-harness-no-such-bucket/file.m4a'];",
+                  "  pm.expect(filePart, 'no fileData part for typeless file_url on Vertex wire: ' + wire + ' | response: ' + txt).to.be.an('object');",
+                  "  pm.expect(filePart.mimeType, 'expected fileData.mimeType audio/m4a for file_url: ' + wire + ' | response: ' + txt).to.eql('audio/m4a');",
+                  "  var audioPart = byUri['gs://bifrost-harness-no-such-bucket/audio.m4a'];",
+                  "  pm.expect(audioPart, 'no fileData part for typeless input_audio on Vertex wire: ' + wire + ' | response: ' + txt).to.be.an('object');",
+                  "  pm.expect(audioPart.mimeType, 'expected fileData.mimeType audio/m4a for input_audio: ' + wire + ' | response: ' + txt).to.eql('audio/m4a');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/gemini-2.5-flash\",\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_file\",\n          \"file_url\": \"gs://bifrost-harness-no-such-bucket/file.m4a\"\n        },\n        {\n          \"type\": \"input_audio\",\n          \"input_audio\": {\n            \"url\": \"gs://bifrost-harness-no-such-bucket/audio.m4a\"\n          }\n        },\n        {\n          \"type\": \"input_text\",\n          \"text\": \"In a few words, describe the sound in these clips.\"\n        }\n      ]\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses/input_tokens",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses",
+                "input_tokens"
+              ]
+            }
+          },
+          "response": []
+        }
+      ]
+    },
+    {
       "name": "374. Key alias reaches the advisor tool model (advisor alias) [SERIAL]",
       "description": "A key alias is applied per attempt to the request model, but Bifrost forwarded an advisor tool's model (Anthropic advisor_20260301) as the client named it, so a client naming the advisor by its alias got a provider error while the same name worked as the request model. Governance already checks the alias name the client sent; the fix sends each advisor tool's model under the attempt key's alias, on the parsed tools and on the raw body Claude Code clients forward verbatim. The setup adds an Anthropic key on the profile's credential, weight 0 so rotation never picks it, mapping harness-advisor-alias to claude-opus-4-8; every case pins it with x-bf-api-key. Before the fix Anthropic rejects the unknown advisor model; after it each route answers 200. The cleanup deletes the key.",
       "item": [
