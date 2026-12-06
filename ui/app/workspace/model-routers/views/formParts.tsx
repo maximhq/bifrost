@@ -18,11 +18,15 @@ import { Label } from "@/components/ui/label";
 import { ModelSelector } from "@/components/ui/modelSelector";
 import { ProviderSelector, type ProviderSelectorOption } from "@/components/ui/providerSelector";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { ProviderIcons, ProviderIconType, RenderProviderIcon } from "@/lib/constants/icons";
+import { getProviderLabel } from "@/lib/constants/logs";
 import { getUserPicker } from "@/lib/registries/userPicker";
+import type { ModelRouterTarget } from "@/lib/types/complexityRouter";
 import { ROUTING_RULE_SCOPES, RoutingFallbackFormData, RoutingTargetFormData } from "@/lib/types/routingRules";
+import { parseTTFTTimeoutInput } from "@/lib/utils/routingRules";
 import { isValidRuleGroupType } from "@/lib/utils/routingRuleGroupQuery";
 import type { TFunction } from "i18next";
-import { Edit, MoreHorizontal, Trash2, X } from "lucide-react";
+import { Box, Edit, MoreHorizontal, Trash2, X } from "lucide-react";
 import { lazy, Suspense, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { RuleGroupType } from "react-querybuilder";
@@ -301,6 +305,56 @@ function ProviderKeySelect({ idPrefix, clearLabel, provider, keyId, allKeys, onC
 	);
 }
 
+interface TTFTCutoffFieldProps {
+	/** Element id; the test ids are built from it. */
+	id: string;
+	// The cutoff as typed: empty is off.
+	value: string;
+	onChange: (value: string) => void;
+	error?: string;
+	// Whether the router has a fallback for the cutoff to move to.
+	hasFallback: boolean;
+	// Whether the saved targets have different cutoffs and the field is untouched: each target
+	// keeps its own until one is typed, as the routing rule sheet showed (summarizeTTFTDisplay).
+	mixed?: boolean;
+}
+
+// TTFTCutoffField is a router's one first-token cutoff, the same field for a
+// conditional router and a classifier router: a deadline for the first
+// streamed token, after which the request moves to its next fallback. Without
+// a fallback it applies only when the request brings its own, which it warns
+// about. Targets with different cutoffs show as mixed, and still warn.
+export function TTFTCutoffField({ id, value, onChange, error, hasFallback, mixed = false }: TTFTCutoffFieldProps) {
+	const { t } = useTranslation("models");
+	const active = mixed || typeof parseTTFTTimeoutInput(value) === "number";
+	return (
+		<div className="space-y-3">
+			<Label htmlFor={id}>{t("routing.ttftCutoffMs")}</Label>
+			<Input
+				id={id}
+				type="text"
+				inputMode="numeric"
+				placeholder={mixed ? t("routing.ttftMixed") : t("routing.off")}
+				value={value}
+				onChange={(event) => onChange(event.target.value)}
+				aria-invalid={error ? true : undefined}
+				data-testid={`${id}-input`}
+			/>
+			<p className="text-muted-foreground text-xs">{t("routing.ttftHelp")}</p>
+			{error && (
+				<p className="text-destructive text-sm" data-testid={`${id}-error`}>
+					{error}
+				</p>
+			)}
+			{!error && active && !hasFallback && (
+				<p className="text-sm text-amber-600 dark:text-amber-500" data-testid={`${id}-no-fallback-warning`}>
+					{t("routing.modelRouters.conditional.ttftNoFallbackWarning")}
+				</p>
+			)}
+		</div>
+	);
+}
+
 interface FallbackRowProps {
 	fallback: RoutingFallbackFormData;
 	index: number;
@@ -503,4 +557,20 @@ export function TargetRow({ target, index, idPrefix, referencedProviderOptions, 
 			/>
 		</div>
 	);
+}
+
+// TargetGlyph is a target's provider icon, or a plain box for a provider
+// without one and for a target that keeps the request's model.
+export function TargetGlyph({ provider }: { provider?: string }) {
+	if (provider && Object.prototype.hasOwnProperty.call(ProviderIcons, provider)) {
+		return <RenderProviderIcon provider={provider as ProviderIconType} size="xs" className="h-4 w-4 shrink-0" />;
+	}
+	return <Box className="text-muted-foreground h-4 w-4 shrink-0" aria-hidden />;
+}
+
+// targetName is how the routers list and overview name a target, as routing
+// rules named it: the provider and the model, "Any" for either one the target
+// leaves to the request.
+export function targetName(target: ModelRouterTarget, t: (key: "targetAny" | "targetAnyModel") => string): string {
+	return [target.provider ? getProviderLabel(target.provider) : t("targetAny"), target.model || t("targetAnyModel")].join(" / ");
 }

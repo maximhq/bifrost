@@ -888,6 +888,47 @@ test.describe("LLM Logs", () => {
       await expect(logsPage.page.getByText("Refund requests")).toBeVisible();
     });
 
+    // The routers the logs name come from the server, so the list is mocked
+    // here: what the browser has to show is that a router is picked by name,
+    // that one deleted since is still offered, and that the choice lands in
+    // the URL and the request for the rows by id.
+    test("should filter by a model router and keep it in the URL", async ({ logsPage }) => {
+      await logsPage.page.route("**/api/logs/filterdata**", async (route) => {
+        const dimensions = new URL(route.request().url()).searchParams.get("dimensions");
+        if (dimensions !== "model_routers") return route.continue();
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            model_routers: [
+              { id: "router-premium", name: "premium-tier" },
+              { id: "router-retired", name: "retired-tier (deleted)" },
+            ],
+          }),
+        });
+      });
+      const logRequests: string[] = [];
+      logsPage.page.on("request", (request) => {
+        if (request.url().includes("/api/logs?")) logRequests.push(request.url());
+      });
+
+      await logsPage.dismissToasts();
+      const toggle = logsPage.page.getByTestId("model-routers-filter-toggle");
+      if (!(await toggle.isVisible().catch(() => false))) {
+        await logsPage.filtersButton.first().click();
+        await toggle.waitFor({ state: "visible", timeout: 5000 });
+      }
+      await toggle.click();
+      await expect(logsPage.page.getByText("retired-tier (deleted)")).toBeVisible();
+      await logsPage.page.getByTestId("model-routers-filter-checkbox-premium-tier").click();
+
+      await expect
+        .poll(() => logsPage.page.url(), { timeout: 8000, intervals: [300, 500, 500] })
+        .toContain("model_router_ids=router-premium");
+      await expect.poll(() => logRequests.some((url) => url.includes("model_router_ids=router-premium")), { timeout: 8000 }).toBe(true);
+      await expect(logsPage.page.getByTestId("model-routers-filter-checkbox-premium-tier")).toBeChecked();
+    });
+
     test("should combine multiple filters", async ({ logsPage }) => {
       // Apply multiple filters if they're visible
       const searchVisible = await logsPage.searchInput
