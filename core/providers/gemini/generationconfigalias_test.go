@@ -1,9 +1,11 @@
 package gemini
 
 import (
+	"context"
 	"encoding/json"
 	"testing"
 
+	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -110,4 +112,116 @@ func TestGenerationConfig_AcceptsSnakeCaseCommonFields(t *testing.T) {
 	require.NotNil(t, cfg.ThinkingConfig.ThinkingBudget)
 	assert.Equal(t, int32(1024), *cfg.ThinkingConfig.ThinkingBudget)
 	assert.True(t, cfg.ThinkingConfig.IncludeThoughts)
+}
+
+func TestThinkingConfig_IncludeThoughtsExplicitFalse(t *testing.T) {
+	const model = "gemini-2.5-flash"
+
+	cases := []struct {
+		name           string
+		body           string
+		wantReasoning  bool
+		wantSummary    string
+		wantIncludeOut bool
+	}{
+		{
+			name:          "no thinkingConfig",
+			body:          `{}`,
+			wantReasoning: false,
+		},
+		{
+			name:           "level only keeps default true",
+			body:           `{"thinkingConfig": {"thinkingLevel": "LOW"}}`,
+			wantReasoning:  true,
+			wantSummary:    "",
+			wantIncludeOut: true,
+		},
+		{
+			name:           "level with explicit includeThoughts false",
+			body:           `{"thinkingConfig": {"thinkingLevel": "LOW", "includeThoughts": false}}`,
+			wantReasoning:  true,
+			wantSummary:    "none",
+			wantIncludeOut: false,
+		},
+		{
+			name:           "explicit includeThoughts false alone (snake_case)",
+			body:           `{"thinking_config": {"include_thoughts": false}}`,
+			wantReasoning:  true,
+			wantSummary:    "none",
+			wantIncludeOut: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var cfg GenerationConfig
+			require.NoError(t, json.Unmarshal([]byte(tc.body), &cfg))
+
+			req := &GeminiGenerationRequest{
+				Model:            model,
+				GenerationConfig: cfg,
+			}
+			params := req.convertGenerationConfigToResponsesParameters(schemas.Vertex, model)
+			if !tc.wantReasoning {
+				assert.Nil(t, params.Reasoning)
+				return
+			}
+			require.NotNil(t, params.Reasoning)
+			if tc.wantSummary == "" {
+				assert.Nil(t, params.Reasoning.Summary)
+			} else {
+				require.NotNil(t, params.Reasoning.Summary)
+				assert.Equal(t, tc.wantSummary, *params.Reasoning.Summary)
+			}
+
+			outCfg, err := req.convertParamsToGenerationConfigResponses(params, schemas.Vertex, model)
+			require.NoError(t, err)
+			require.NotNil(t, outCfg.ThinkingConfig)
+			assert.Equal(t, tc.wantIncludeOut, outCfg.ThinkingConfig.IncludeThoughts)
+		})
+	}
+}
+
+func TestToGeminiChatCompletionRequest_ReasoningSummaryNone(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	model := "gemini-2.5-flash"
+
+	outNone, err := ToGeminiChatCompletionRequest(ctx, &schemas.BifrostChatRequest{
+		Provider: schemas.Vertex,
+		Model:    model,
+		Input: []schemas.ChatMessage{
+			{
+				Role:    schemas.ChatMessageRoleUser,
+				Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("What is 17 * 23?")},
+			},
+		},
+		Params: &schemas.ChatParameters{
+			Reasoning: &schemas.ChatReasoning{
+				Effort:  schemas.Ptr("low"),
+				Summary: schemas.Ptr("none"),
+			},
+		},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, outNone.GenerationConfig.ThinkingConfig)
+	assert.False(t, outNone.GenerationConfig.ThinkingConfig.IncludeThoughts)
+
+	outDefault, err := ToGeminiChatCompletionRequest(ctx, &schemas.BifrostChatRequest{
+		Provider: schemas.Vertex,
+		Model:    model,
+		Input: []schemas.ChatMessage{
+			{
+				Role:    schemas.ChatMessageRoleUser,
+				Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("What is 17 * 23?")},
+			},
+		},
+		Params: &schemas.ChatParameters{
+			Reasoning: &schemas.ChatReasoning{
+				Effort: schemas.Ptr("low"),
+			},
+		},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, outDefault.GenerationConfig.ThinkingConfig)
+	assert.True(t, outDefault.GenerationConfig.ThinkingConfig.IncludeThoughts)
 }
