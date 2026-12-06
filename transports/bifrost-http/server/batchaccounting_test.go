@@ -5,8 +5,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"reflect"
 	"sync"
 	"testing"
+	"time"
 
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/relay"
@@ -16,7 +18,10 @@ import (
 	"github.com/maximhq/bifrost/framework/jobaccounting"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/framework/modelcatalog"
+	"github.com/maximhq/bifrost/framework/tracing"
 	"github.com/maximhq/bifrost/plugins/governance"
+	"github.com/maximhq/bifrost/plugins/logging"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/handlers"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/stretchr/testify/assert"
@@ -215,6 +220,9 @@ type removableGovernancePlugin struct {
 
 func (removableGovernancePlugin) GetName() string { return governance.PluginName }
 func (removableGovernancePlugin) Cleanup() error  { return nil }
+func (removableGovernancePlugin) ReportUsage(context.Context, jobaccounting.UsageReport) error {
+	return nil
+}
 func (removableGovernancePlugin) ReportRelayUsage(context.Context, jobaccounting.RelayUsageReport) error {
 	return nil
 }
@@ -237,15 +245,23 @@ func TestRemoveGovernanceRestartsRelaySweeper(t *testing.T) {
 	}, noopTestLogger{})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = ls.Close(ctx) })
-	cfg := &lib.Config{LiveStore: liveStoreForTest(t), ConfigStore: cs, LogsStore: ls}
-	cfg.BasePlugins.Store(&[]schemas.BasePlugin{removableGovernancePlugin{}})
+	loggerPlugin := &logging.LoggerPlugin{}
+	loggerPlugin.SetBatchUsageReporter(removableGovernancePlugin{})
+	cfg := &lib.Config{LiveStore: liveStoreForTest(t), SharedTables: &lib.SharedTables{}, ConfigStore: cs, LogsStore: ls}
+	cfg.BasePlugins.Store(&[]schemas.BasePlugin{removableGovernancePlugin{}, loggerPlugin})
 	cfg.UpdatePluginOverallStatus(governance.PluginName, governance.PluginName, schemas.PluginStatusActive, nil, nil)
 	client, err := bifrost.Init(ctx, schemas.BifrostConfig{Account: lib.NewBaseAccount(cfg), Logger: bifrost.NewDefaultLogger(schemas.LogLevelError)})
 	require.NoError(t, err)
 	defer client.Shutdown()
 	bifrostCtx := schemas.NewBifrostContext(ctx, schemas.NoDeadline)
 	defer bifrostCtx.Cancel()
-	s := &BifrostHTTPServer{Ctx: bifrostCtx, Config: cfg, Client: client, relays: relay.NewManager(nil, nil)}
+	s := &BifrostHTTPServer{
+		Ctx:               bifrostCtx,
+		Config:            cfg,
+		Client:            client,
+		relays:            relay.NewManager(nil, nil),
+		TracingMiddleware: handlers.NewTracingMiddleware(tracing.NewTracer(tracing.NewTraceStore(time.Minute, noopTestLogger{}), nil, noopTestLogger{})),
+	}
 	running, cancel := context.WithCancel(ctx)
 	defer cancel()
 	s.endpointSweeperCancel = cancel
@@ -257,4 +273,5 @@ func TestRemoveGovernanceRestartsRelaySweeper(t *testing.T) {
 	assert.NotNil(t, s.endpointSweeperCancel, "a replacement sweeper is started")
 	assert.True(t, s.relays.HasJobLookup(), "the replacement sweeper wired the relay job lookup")
 	assert.Nil(t, s.endpointUsageReporter(), "and no reporter is left for a new one")
+	assert.True(t, reflect.ValueOf(loggerPlugin).Elem().FieldByName("batchUsageReporter").IsNil(), "logging plugin batch reporter is cleared after governance removal")
 }
