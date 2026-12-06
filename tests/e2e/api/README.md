@@ -230,6 +230,50 @@ HTTP handler directly, with no port bound, so an unknown or malformed request
 target is answered 404 rather than thrown on — a throw there rejects the async
 listener's promise, answers nothing, and takes the fixture down mid-folder.
 
+## Rate limits that leave cached read tokens out
+
+Folder `447. Rate limits that leave cached read tokens out (cached read rate limit)` runs
+against a local synthetic Anthropic endpoint and an isolated gateway. It makes no live
+provider calls and needs no key. The fixture answers every message, unary or streamed,
+with 100 uncached input tokens, 9000 cache reads, 300 cache writes and 20 output tokens.
+Run the following commands from the repository root.
+
+Start the fixture in one terminal:
+
+```bash
+node tests/e2e/api/runners/cached-read-rate-limit-fixture.mjs
+```
+
+Start a fresh gateway in another terminal. The config seeds the governance through
+startup config: keys whose request is charged to a limit that counts cached reads (by
+default, or with `exclude_cached_read_tokens: false`) and to a limit that leaves them out,
+plus two keys with a 2000-token cap, one leaving reads out and one counting them.
+
+```bash
+cached_read_dir=$(mktemp -d)
+cp tests/e2e/api/provider_config/cached-read-rate-limit.config.json "$cached_read_dir/config.json"
+BIFROST_SETUP_TOKEN=cached-read-local-token go run ./transports/bifrost-http -app-dir "$cached_read_dir" -host 127.0.0.1 -port 8802
+```
+
+Run the cases in a third terminal:
+
+```bash
+newman run tests/e2e/api/collections/provider-harness.json \
+  --folder "447. Rate limits that leave cached read tokens out (cached read rate limit)" \
+  --env-var baseUrl=http://127.0.0.1:8802 \
+  --env-var cachedReadRateLimitFixture=1 \
+  --env-var setup_token=cached-read-local-token
+```
+
+Each case reads a key's counters from memory (`?from_memory=true`), sends one request,
+polls until the request is counted, and asserts what each limit charged: the gross for a
+limit that counts cached reads, the gross minus the reads for one that leaves them out,
+and one request on both. The cap cases admit three requests under a cap that leaves
+reads out and refuse the second request under the same cap counting them. The cap cases
+need unused caps, so run the folder once per fresh gateway. The cases are skipped unless
+`cachedReadRateLimitFixture=1`. The fixture's handler is covered offline by
+`runners/lib/cached-read-rate-limit.test.mjs` (`make test-harness-runner-lib`).
+
 ## Extra-content-only stream deltas
 
 Folder 266 pins that OpenAI-compatible chat streams forward chunks whose delta carries only

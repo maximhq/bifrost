@@ -1145,6 +1145,8 @@ func (s *RDBLogStore) BulkUpdateCost(ctx context.Context, updates map[string]Cos
 // inc_number values are observed, subsequent scans use inc_number so rows flushed
 // late by the async log writer are not skipped. Actual-reset windows filter each
 // resource and dimension before aggregation; excluded rows still advance the cursor.
+// A rate limit windows.ExcludeCachedReadTokens names takes each row's total minus
+// its cached read tokens, never below zero.
 func (s *RDBLogStore) GetNodeUsageAfter(ctx context.Context, nodeID string, cursor NodeUsageCursor, windows NodeUsageWindows) (*NodeUsageAggregate, error) {
 	type logRow struct {
 		ID           string    `gorm:"column:id"`
@@ -1152,6 +1154,7 @@ func (s *RDBLogStore) GetNodeUsageAfter(ctx context.Context, nodeID string, curs
 		IncNumber    *int64    `gorm:"column:inc_number"`
 		Cost         float64   `gorm:"column:cost"`
 		TotalTokens  int64     `gorm:"column:total_tokens"`
+		CachedReads  int64     `gorm:"column:cached_read_tokens"`
 		BudgetIDs    *string   `gorm:"column:budget_ids"`
 		RateLimitIDs *string   `gorm:"column:rate_limit_ids"`
 	}
@@ -1185,7 +1188,7 @@ func (s *RDBLogStore) GetNodeUsageAfter(ctx context.Context, nodeID string, curs
 	}
 
 	err := query.
-		Select("id, timestamp, inc_number, COALESCE(cost, 0) as cost, COALESCE(total_tokens, 0) as total_tokens, budget_ids, rate_limit_ids").
+		Select("id, timestamp, inc_number, COALESCE(cost, 0) as cost, COALESCE(total_tokens, 0) as total_tokens, COALESCE(cached_read_tokens, 0) as cached_read_tokens, budget_ids, rate_limit_ids").
 		Order(orderBy).
 		Find(&rows).Error
 	if err != nil {
@@ -1242,7 +1245,11 @@ func (s *RDBLogStore) GetNodeUsageAfter(ctx context.Context, nodeID string, curs
 							rateLimitRequests[id]++
 						}
 						if cutoff := windows.Tokens[id]; cutoff == 0 || row.Timestamp.UnixNano() >= cutoff {
-							rateLimitTokens[id] += row.TotalTokens
+							if windows.ExcludeCachedReadTokens[id] {
+								rateLimitTokens[id] += max(row.TotalTokens-max(row.CachedReads, 0), 0)
+							} else {
+								rateLimitTokens[id] += row.TotalTokens
+							}
 						}
 					}
 				}

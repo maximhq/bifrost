@@ -3301,10 +3301,14 @@ type DashboardResult struct {
 // NodeUsageWindows holds actual-reset cutoffs in Unix nanoseconds, independently
 // for budgets, tokens and requests. Missing or zero values mean no known reset.
 // Callers own the maps and must not mutate them during a read.
+// ExcludeCachedReadTokens names the rate limits that leave prompt cache reads out
+// of their token count: a row adds its total minus its cached reads to them,
+// never below zero.
 type NodeUsageWindows struct {
-	Budgets  map[string]int64
-	Tokens   map[string]int64
-	Requests map[string]int64
+	Budgets                 map[string]int64
+	Tokens                  map[string]int64
+	Requests                map[string]int64
+	ExcludeCachedReadTokens map[string]bool
 }
 
 // NodeUsageCursor identifies the last log row included in a node usage scan.

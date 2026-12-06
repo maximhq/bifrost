@@ -6496,3 +6496,72 @@ func TestMigrationWidenProviderJobColumns(t *testing.T) {
 	require.NoError(t, db.Exec(insert, long, long).Error)
 	require.NoError(t, migrationWidenProviderJobColumns(context.Background(), db, testMigrationLogger), "running it again is a no-op")
 }
+
+// TestRateLimitExcludeCachedReadTokensColumnUpgradesAPopulatedDatabase: on a database that already
+// holds a rate limit and has no exclude_cached_read_tokens column, the migration chain adds the
+// column, the existing row reads false with its limits and usage untouched, and running the chain
+// again changes nothing. The column's migration is found by an ID containing "cached_read".
+func TestRateLimitExcludeCachedReadTokensColumnUpgradesAPopulatedDatabase(t *testing.T) {
+	const column = "exclude_cached_read_tokens"
+	for _, ndb := range indexMigrationDBs(t) {
+		t.Run(ndb.name, func(t *testing.T) {
+			db := ndb.db
+			ctx := context.Background()
+			require.NoError(t, triggerMigrations(ctx, db, testMigrationLogger))
+			require.True(t, db.Migrator().HasColumn(&tables.TableRateLimit{}, column), "a fresh install has the column")
+
+			// The database as a build before the column left it: a populated row and no column.
+			seedPopulatedRateLimit(t, db)
+			require.NoError(t, db.Migrator().DropColumn(&tables.TableRateLimit{}, column))
+			require.NoError(t, db.Exec("DELETE FROM migrations WHERE id LIKE ?", "%cached_read%").Error)
+
+			for run := 1; run <= 2; run++ {
+				require.NoError(t, triggerMigrations(ctx, db, testMigrationLogger), "run %d", run)
+				require.True(t, db.Migrator().HasColumn(&tables.TableRateLimit{}, column), "run %d", run)
+				var row struct {
+					Exclude           bool
+					TokenMaxLimit     int64
+					TokenCurrentUsage int64
+				}
+				require.NoError(t, db.Raw("SELECT "+column+" AS exclude, token_max_limit, token_current_usage FROM governance_rate_limits WHERE id = ?", "rl-populated").Scan(&row).Error)
+				assert.False(t, row.Exclude, "an existing limit keeps counting cached reads")
+				assert.Equal(t, int64(5000), row.TokenMaxLimit)
+				assert.Equal(t, int64(1234), row.TokenCurrentUsage)
+			}
+		})
+	}
+}
+
+// TestRateLimitRowsSurviveRepeatedMigrations pins what an upgrade must keep for a rate limit that
+// already exists: its limits and usage read back unchanged after the migration chain runs again.
+func TestRateLimitRowsSurviveRepeatedMigrations(t *testing.T) {
+	for _, ndb := range indexMigrationDBs(t) {
+		t.Run(ndb.name, func(t *testing.T) {
+			db := ndb.db
+			ctx := context.Background()
+			require.NoError(t, triggerMigrations(ctx, db, testMigrationLogger))
+			seedPopulatedRateLimit(t, db)
+			require.NoError(t, triggerMigrations(ctx, db, testMigrationLogger))
+
+			var got tables.TableRateLimit
+			require.NoError(t, db.First(&got, "id = ?", "rl-populated").Error)
+			require.NotNil(t, got.TokenMaxLimit)
+			assert.Equal(t, int64(5000), *got.TokenMaxLimit)
+			assert.Equal(t, int64(1234), got.TokenCurrentUsage)
+			require.NotNil(t, got.RequestMaxLimit)
+			assert.Equal(t, int64(50), *got.RequestMaxLimit)
+		})
+	}
+}
+
+// seedPopulatedRateLimit writes one rate limit with limits and usage, naming only the columns every
+// schema version has.
+func seedPopulatedRateLimit(t *testing.T, db *gorm.DB) {
+	t.Helper()
+	now := time.Now().UTC()
+	require.NoError(t, db.Exec(`INSERT INTO governance_rate_limits
+		(id, token_max_limit, token_reset_duration, token_current_usage, token_last_reset,
+		 request_max_limit, request_reset_duration, request_current_usage, request_last_reset, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		"rl-populated", 5000, "1h", 1234, now, 50, "1h", 7, now, now, now).Error)
+}
