@@ -52,7 +52,7 @@ func TestHiddenRequestTypesRoutes(t *testing.T) {
 			mgr.hidden = nil
 		}
 		h := &LoggingHandler{
-			logManager: mgr, redactedKeysManager: noRedactedKeys{},
+			logManager: mgr, redactedKeysResolver: noRedactedKeys{},
 			config: &lib.Config{ClientConfig: &configstore.ClientConfig{HiddenRequestTypes: hidden}},
 		}
 		r := router.New()
@@ -76,7 +76,7 @@ func TestHiddenRequestTypesRoutes(t *testing.T) {
 
 func TestHiddenRequestTypesFilterCache(t *testing.T) {
 	h := withFilterDataCaches(t, &LoggingHandler{
-		logManager: &visibilityLogManager{t: t}, redactedKeysManager: noRedactedKeys{},
+		logManager: &visibilityLogManager{t: t}, redactedKeysResolver: noRedactedKeys{},
 		config: &lib.Config{ClientConfig: &configstore.ClientConfig{}, LogsStoreConfig: &logstore.Config{Type: logstore.LogStoreTypeSQLite}},
 	})
 	r := router.New()

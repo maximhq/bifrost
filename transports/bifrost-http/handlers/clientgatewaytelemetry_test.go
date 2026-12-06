@@ -221,7 +221,7 @@ func signedInExport(t *testing.T, h *clientGatewayEndpoint, vk *configtables.Tab
 func TestClientGateway_TelemetryForwarding(t *testing.T) {
 	h, _, _, cfg := newClaudeCodeGateway(t, true)
 	t.Cleanup(func() { h.Close(context.Background()) })
-	vk := seedGatewayVK(t, cfg.ConfigStore, "vk-telemetry", "sk-bf-telemetry")
+	vk := seedGatewayVK(t, cfg, "vk-telemetry", "sk-bf-telemetry")
 	collector := newTelemetryCollector(t, http.StatusOK)
 	enableTelemetry(t, h, collector, "prompt")
 
@@ -260,7 +260,7 @@ func TestClientGateway_TelemetryForwarding(t *testing.T) {
 func TestClientGateway_TelemetryOutcomes(t *testing.T) {
 	h, _, _, cfg := newClaudeCodeGateway(t, true)
 	t.Cleanup(func() { h.Close(context.Background()) })
-	vk := seedGatewayVK(t, cfg.ConfigStore, "vk-telemetry", "sk-bf-telemetry")
+	vk := seedGatewayVK(t, cfg, "vk-telemetry", "sk-bf-telemetry")
 	body, err := proto.Marshal(sampleMetricsExport())
 	require.NoError(t, err)
 	counter := func(outcome string) float64 {
@@ -292,7 +292,7 @@ func TestClientGateway_TelemetryOutcomes(t *testing.T) {
 func TestTelemetryForwarder_CollectorErrorsAreCounted(t *testing.T) {
 	h, _, _, cfg := newClaudeCodeGateway(t, true)
 	t.Cleanup(func() { h.Close(context.Background()) })
-	vk := seedGatewayVK(t, cfg.ConfigStore, "vk-telemetry", "sk-bf-telemetry")
+	vk := seedGatewayVK(t, cfg, "vk-telemetry", "sk-bf-telemetry")
 	collector := newTelemetryCollector(t, http.StatusServiceUnavailable)
 	enableTelemetry(t, h, collector)
 	body, err := proto.Marshal(sampleMetricsExport())
@@ -313,7 +313,7 @@ func TestTelemetryForwarder_CollectorErrorsAreCounted(t *testing.T) {
 // the exports already queued before it returns, and refuses new ones after.
 func TestTelemetryForwarder_CloseDrainsQueue(t *testing.T) {
 	h, _, _, cfg := newClaudeCodeGateway(t, true)
-	vk := seedGatewayVK(t, cfg.ConfigStore, "vk-telemetry", "sk-bf-telemetry")
+	vk := seedGatewayVK(t, cfg, "vk-telemetry", "sk-bf-telemetry")
 	collector := newTelemetryCollector(t, http.StatusOK)
 	enableTelemetry(t, h, collector)
 	body, err := proto.Marshal(sampleMetricsExport())

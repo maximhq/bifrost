@@ -443,6 +443,10 @@ Settings files apply in this order, highest first: managed settings, `--settings
 Claude Code sends `x-claude-code-session-id` on every request, so a session sticks to the provider and key that served it and keeps hitting the same prompt cache, with nothing to configure. See [Session Affinity](/providers/session-affinity).
 </Tip>
 
+<Tip>
+When a [model router](/features/routers) classifies Claude Code's requests, set `CLAUDE_CODE_GATEWAY_HINT_HEADERS=1` in the same `env` block. Claude Code then labels each request with `x-claude-code-request-class`, and the router keeps side requests (compaction, titles, suggestions, auto mode classifier checks) from changing the conversation's tier. See [Claude Code side requests](/features/routers#session-aware-routing).
+</Tip>
+
 Claude Code maps its `sonnet`, `opus`, and `haiku` aliases through `ANTHROPIC_DEFAULT_SONNET_MODEL`, `ANTHROPIC_DEFAULT_OPUS_MODEL`, and `ANTHROPIC_DEFAULT_HAIKU_MODEL`. `ANTHROPIC_MODEL` or `--model` selects the session model. A `model` value in settings that names a specific model ID overrides the alias mapping for new sessions, so remove it or set it to an alias when you manage models through these variables.
 
 The `env` snippets below show only the model variables. Add them to the same `env` block as your base URL and credential.
