@@ -15,6 +15,7 @@ import (
 
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/internal/llmtests"
+	"github.com/maximhq/bifrost/core/providers/gemini"
 	"github.com/maximhq/bifrost/core/providers/ollama"
 	"github.com/maximhq/bifrost/core/providers/typesafe"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
@@ -256,7 +257,10 @@ func TestOllamaListModelsUsesNativeTags(t *testing.T) {
 	require.Equal(t, "library", *qwen.OwnedBy)
 	require.NotNil(t, qwen.Name)
 	require.Equal(t, "qwen3.8:27b", *qwen.Name)
-	require.Equal(t, []string{"completion", "vision", "tools", "thinking"}, qwen.SupportedMethods)
+	require.Equal(t, []string{"text_completion"}, qwen.SupportedMethods)
+	require.Equal(t, []string{"tools", "thinking"}, qwen.SupportedParameters)
+	require.NotNil(t, qwen.Architecture)
+	require.Equal(t, []string{"text", "image"}, qwen.Architecture.InputModalities)
 }
 
 func TestOllamaListModelsFallsBackToOpenAIModelsWhenTagsMissing(t *testing.T) {
@@ -304,7 +308,211 @@ func TestOllamaListModelsFallsBackToOpenAIModelsWhenTagsMissing(t *testing.T) {
 	require.Equal(t, "library", *qwen.OwnedBy)
 }
 
+func TestOllamaListModelsFallsBackWhenNativeCatalogIsUnsupported(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		status int
+		body   string
+	}{
+		"method not allowed":     {status: http.StatusMethodNotAllowed, body: `{"error":"method not allowed"}`},
+		"not implemented":        {status: http.StatusNotImplemented, body: `{"error":"not implemented"}`},
+		"object without models":  {status: http.StatusOK, body: `{"object":"list"}`},
+		"models is not an array": {status: http.StatusOK, body: `{"models":null}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var mu sync.Mutex
+			var requests []ollamaListModelsRequestLog
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				listModelsRequestLog(&requests, &mu, r)
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case "/api/tags":
+					w.WriteHeader(tc.status)
+					_, _ = fmt.Fprint(w, tc.body)
+				case "/v1/models":
+					_, _ = fmt.Fprint(w, ollamaOpenAIModelsResponseBody)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+
+			provider := newOllamaListModelsProvider(t, server.URL)
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			response, bifrostErr := provider.ListModels(ctx, []schemas.Key{ollamaListModelsKey()}, &schemas.BifrostListModelsRequest{
+				Provider:   schemas.Ollama,
+				Unfiltered: true,
+			})
+			require.Nil(t, bifrostErr)
+			require.Len(t, response.Data, 2)
+
+			mu.Lock()
+			gotRequests := append([]ollamaListModelsRequestLog(nil), requests...)
+			mu.Unlock()
+			require.Equal(t, []ollamaListModelsRequestLog{
+				{Path: "/api/tags", Auth: "Bearer ollama-token", Extra: "present"},
+				{Path: "/v1/models", Auth: "Bearer ollama-token", Extra: "present"},
+			}, gotRequests)
+		})
+	}
+}
+
+func TestOllamaListModelsKeepsNativeEmptyCatalog(t *testing.T) {
+	t.Parallel()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/tags" {
+			t.Errorf("empty native catalog fell back to %s", r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"models":[]}`)
+	}))
+	defer server.Close()
+
+	provider := newOllamaListModelsProvider(t, server.URL)
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	response, bifrostErr := provider.ListModels(ctx, []schemas.Key{ollamaListModelsKey()}, &schemas.BifrostListModelsRequest{
+		Provider:   schemas.Ollama,
+		Unfiltered: true,
+	})
+	require.Nil(t, bifrostErr)
+	require.NotNil(t, response)
+	require.Empty(t, response.Data)
+}
+
+func TestOllamaListModelsDoesNotFallBackOnAuthErrors(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		status  int
+		message string
+	}{
+		"unauthorized": {status: http.StatusUnauthorized, message: "unauthorized"},
+		"forbidden":    {status: http.StatusForbidden, message: "forbidden"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var mu sync.Mutex
+			var requests []ollamaListModelsRequestLog
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				listModelsRequestLog(&requests, &mu, r)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.status)
+				_, _ = fmt.Fprintf(w, `{"error":%q}`, tc.message)
+			}))
+			defer server.Close()
+
+			provider := newOllamaListModelsProvider(t, server.URL)
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			_, bifrostErr := provider.ListModels(ctx, []schemas.Key{ollamaListModelsKey()}, &schemas.BifrostListModelsRequest{
+				Provider:   schemas.Ollama,
+				Unfiltered: true,
+			})
+			require.NotNil(t, bifrostErr)
+			require.Equal(t, schemas.Ptr(tc.status), bifrostErr.StatusCode)
+			require.NotNil(t, bifrostErr.Error)
+			require.Equal(t, tc.message, bifrostErr.Error.Message)
+
+			mu.Lock()
+			gotRequests := append([]ollamaListModelsRequestLog(nil), requests...)
+			mu.Unlock()
+			require.Equal(t, []ollamaListModelsRequestLog{{Path: "/api/tags", Auth: "Bearer ollama-token", Extra: "present"}}, gotRequests)
+		})
+	}
+}
+
+func TestOllamaListModelsPathOverrideUsesOnlyOverridePath(t *testing.T) {
+	t.Parallel()
+	var mu sync.Mutex
+	var requests []ollamaListModelsRequestLog
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		listModelsRequestLog(&requests, &mu, r)
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/custom-models" {
+			_, _ = fmt.Fprint(w, ollamaOpenAIModelsResponseBody)
+			return
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = fmt.Fprint(w, `{"error":"wrong path"}`)
+	}))
+	defer server.Close()
+
+	provider := newOllamaListModelsProvider(t, server.URL)
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyURLPath, "/custom-models")
+	response, bifrostErr := provider.ListModels(ctx, []schemas.Key{ollamaListModelsKey()}, &schemas.BifrostListModelsRequest{
+		Provider:   schemas.Ollama,
+		Unfiltered: true,
+	})
+	require.Nil(t, bifrostErr)
+	require.Len(t, response.Data, 2)
+
+	mu.Lock()
+	gotRequests := append([]ollamaListModelsRequestLog(nil), requests...)
+	mu.Unlock()
+	require.Equal(t, []ollamaListModelsRequestLog{{Path: "/custom-models", Auth: "Bearer ollama-token", Extra: "present"}}, gotRequests)
+}
+
+func TestOllamaListModelsMapsCapabilitiesToCallableMetadata(t *testing.T) {
+	t.Parallel()
+	native := &ollama.OllamaListModelsResponse{Models: []ollama.OllamaListModel{{
+		Name:         "capable:latest",
+		Model:        "capable:latest",
+		Capabilities: []string{"completion", "embedding", "vision", "tools", "thinking"},
+	}}}
+
+	response := native.ToBifrostListModelsResponse(schemas.Ollama, schemas.WhiteList{"*"}, nil, nil, true)
+	require.Len(t, response.Data, 1)
+	model := response.Data[0]
+	require.ElementsMatch(t, []string{"text_completion", "embedding"}, model.SupportedMethods)
+	require.NotContains(t, model.SupportedMethods, "vision")
+	require.NotContains(t, model.SupportedMethods, "tools")
+	require.NotContains(t, model.SupportedMethods, "thinking")
+	require.ElementsMatch(t, []string{"tools", "thinking"}, model.SupportedParameters)
+	require.NotNil(t, model.Architecture)
+	require.ElementsMatch(t, []string{"text", "image"}, model.Architecture.InputModalities)
+
+	genaiResponse := gemini.ToGeminiListModelsResponse(response)
+	require.Len(t, genaiResponse.Models, 1)
+	require.NotContains(t, genaiResponse.Models[0].SupportedGenerationMethods, "vision")
+	require.NotContains(t, genaiResponse.Models[0].SupportedGenerationMethods, "tools")
+	require.NotContains(t, genaiResponse.Models[0].SupportedGenerationMethods, "thinking")
+}
+
 var benchmarkOllamaListModelsResult *schemas.BifrostListModelsResponse
+
+func BenchmarkOllamaListModelsNativeRequest(b *testing.B) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/tags" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, ollamaTagsResponseBody)
+	}))
+	defer server.Close()
+
+	provider, err := ollama.NewOllamaProvider(&schemas.ProviderConfig{
+		NetworkConfig: schemas.NetworkConfig{
+			BaseURL:                        server.URL,
+			DefaultRequestTimeoutInSeconds: 30,
+			ExtraHeaders:                   map[string]schemas.SecretVar{"X-Ollama-Test": *schemas.NewSecretVar("present")},
+		},
+	}, bifrost.NewNoOpLogger())
+	if err != nil {
+		b.Fatal(err)
+	}
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	keys := []schemas.Key{ollamaListModelsKey()}
+	request := &schemas.BifrostListModelsRequest{Provider: schemas.Ollama, Unfiltered: true}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		response, bifrostErr := provider.ListModels(ctx, keys, request)
+		if bifrostErr != nil {
+			b.Fatalf("list models failed: %v", bifrostErr)
+		}
+		benchmarkOllamaListModelsResult = response
+	}
+}
 
 func BenchmarkOllamaListModelsResponseToBifrost(b *testing.B) {
 	var response ollama.OllamaListModelsResponse

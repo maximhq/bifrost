@@ -71,10 +71,15 @@ func (response *OllamaListModelsResponse) ToBifrostListModelsResponse(providerKe
 		}
 
 		for _, result := range pipeline.FilterModel(modelID) {
+			supportedMethods, supportedParameters, supportsVision := ollamaModelCapabilities(model.Capabilities)
 			entry := schemas.Model{
-				ID:               string(providerKey) + "/" + result.ResolvedID,
-				OwnedBy:          schemas.Ptr(ollamaModelOwner(modelID)),
-				SupportedMethods: append([]string(nil), model.Capabilities...),
+				ID:                  string(providerKey) + "/" + result.ResolvedID,
+				OwnedBy:             schemas.Ptr(ollamaModelOwner(modelID)),
+				SupportedMethods:    supportedMethods,
+				SupportedParameters: supportedParameters,
+			}
+			if supportsVision {
+				entry.Architecture = &schemas.Architecture{InputModalities: []string{"text", "image"}}
 			}
 			if model.Name != "" {
 				entry.Name = schemas.Ptr(model.Name)
@@ -97,6 +102,37 @@ func (response *OllamaListModelsResponse) ToBifrostListModelsResponse(providerKe
 		pipeline.BackfillModels(included)...)
 
 	return bifrostResponse
+}
+
+// ollamaModelCapabilities separates callable request types from feature metadata.
+func ollamaModelCapabilities(capabilities []string) ([]string, []string, bool) {
+	var methods []string
+	var parameters []string
+	supportsVision := false
+
+	for _, capability := range capabilities {
+		switch capability {
+		case "completion":
+			methods = appendUniqueString(methods, string(schemas.TextCompletionRequest))
+		case "embedding":
+			methods = appendUniqueString(methods, string(schemas.EmbeddingRequest))
+		case "tools", "thinking":
+			parameters = appendUniqueString(parameters, capability)
+		case "vision":
+			supportsVision = true
+		}
+	}
+
+	return methods, parameters, supportsVision
+}
+
+func appendUniqueString(values []string, value string) []string {
+	for _, existing := range values {
+		if existing == value {
+			return values
+		}
+	}
+	return append(values, value)
 }
 
 // ollamaModelOwner derives the owner namespace the same way Ollama's OpenAI-compatible
