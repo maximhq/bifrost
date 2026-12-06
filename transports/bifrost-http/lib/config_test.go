@@ -24832,48 +24832,82 @@ func TestLoadClientConfig_ToolManagerOnlyFileReconciles(t *testing.T) {
 	assert.Equal(t, 9, unchanged.MCPAgentDepth, "an unchanged file must keep dashboard edits")
 }
 
-// A row stored before the 180s default, under a config.json with a tool_manager_config but
-// no client section and no timeout, carries the hash of that file under the old 30s default.
-// The file did not change, so an upgrade must keep a timeout the dashboard saved and move the
-// stored hash forward instead of treating the new default as a file edit.
-func TestLoadClientConfig_ToolManagerOnlyFileKeepsTimeoutAcrossDefaultChange(t *testing.T) {
+// A row stored by a release before #10771, under a config.json with a tool_manager_config but
+// no client section, carries that release's hash of the file: the default client config, with
+// the old 30s tool timeout default, and tm applied. The file did not change, so an upgrade must
+// keep what the dashboard saved and move the stored hash forward instead of treating the new
+// hash as a file edit, whether or not the file sets the timeout.
+func TestLoadClientConfig_ToolManagerOnlyFileKeepsDashboardEditsAcrossHashChange(t *testing.T) {
 	initTestLogger()
-	store := createTestSQLiteConfigStore(t, t.TempDir())
-	ctx := context.Background()
-	tm := &schemas.MCPToolManagerConfig{MaxAgentDepth: 5}
-	start := func() *configstore.ClientConfig {
-		t.Helper()
-		cfg := &Config{ConfigStore: store}
-		require.NoError(t, loadClientConfig(ctx, cfg, &ConfigData{MCP: &MCPFileConfig{MCPConfig: schemas.MCPConfig{ToolManagerConfig: tm}}}))
-		stored, err := store.GetClientConfig(ctx)
-		require.NoError(t, err)
-		return stored
+	for name, fileTM := range map[string]schemas.MCPToolManagerConfig{
+		"file omits the timeout": {MaxAgentDepth: 5},
+		"file sets the timeout":  {MaxAgentDepth: 5, ToolExecutionTimeout: schemas.Duration(60 * time.Second)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := createTestSQLiteConfigStore(t, t.TempDir())
+			ctx := context.Background()
+			tm := &fileTM
+			start := func() *configstore.ClientConfig {
+				t.Helper()
+				cfg := &Config{ConfigStore: store, boot: &bootConfig{}}
+				require.NoError(t, loadClientConfig(ctx, cfg, &ConfigData{MCP: &MCPFileConfig{MCPConfig: schemas.MCPConfig{ToolManagerConfig: tm}}}))
+				stored, err := store.GetClientConfig(ctx)
+				require.NoError(t, err)
+				return stored
+			}
+
+			stored := start()
+			if tm.ToolExecutionTimeout.D() <= 0 {
+				assert.Equal(t, 180, stored.MCPToolExecutionTimeout, "a fresh store gets the 180s default")
+			}
+
+			// Rewrite the row as the previous release left it: its hash, plus a timeout and
+			// an agent depth the dashboard set afterwards.
+			legacy := new(DefaultClientConfig)
+			applyToolManagerToClientConfig(legacy, tm)
+			if tm.ToolExecutionTimeout.D() <= 0 {
+				legacy.MCPToolExecutionTimeout = legacyDefaultMCPToolExecutionTimeout
+			}
+			legacyHash, err := legacy.GenerateClientConfigHashWithToolManager(tm)
+			require.NoError(t, err)
+			currentHash, err := toolManagerOnlyHash(tm)
+			require.NoError(t, err)
+			require.NotEqual(t, currentHash, legacyHash, "the hash must have changed, or this test proves nothing")
+			stored.ConfigHash = legacyHash
+			stored.MCPToolExecutionTimeout = 45
+			stored.MCPAgentDepth = 9
+			require.NoError(t, store.UpdateClientConfig(ctx, stored))
+
+			upgraded := start()
+			assert.Equal(t, 45, upgraded.MCPToolExecutionTimeout, "an unchanged file must keep the dashboard's timeout across the hash change")
+			assert.Equal(t, 9, upgraded.MCPAgentDepth, "an unchanged file must keep the dashboard's agent depth across the hash change")
+			assert.Equal(t, currentHash, upgraded.ConfigHash, "the stored hash must move to the current one")
+
+			// The file's own edit still wins afterwards.
+			tm = &schemas.MCPToolManagerConfig{MaxAgentDepth: 6}
+			assert.Equal(t, 6, start().MCPAgentDepth, "an edited tool_manager_config must still reach the store")
+		})
 	}
+}
 
-	stored := start()
-	assert.Equal(t, 180, stored.MCPToolExecutionTimeout, "a fresh store gets the 180s default")
-
-	// Rewrite the row as the previous release left it: the 30s-default hash, plus a timeout
-	// the dashboard set afterwards.
-	legacy := new(DefaultClientConfig)
-	applyToolManagerToClientConfig(legacy, tm)
-	legacy.MCPToolExecutionTimeout = legacyDefaultMCPToolExecutionTimeout
-	legacyHash, err := legacy.GenerateClientConfigHashWithToolManager(tm)
+// TestToolManagerOnlyHash_IgnoresClientDefaults pins that the hash of a tool_manager_config-only
+// file covers what the file sets and nothing else. If a DefaultClientConfig default fed into it,
+// changing that default would change the hash of an unchanged file, and the next start would
+// apply the file over the dashboard's settings as if it had been edited.
+func TestToolManagerOnlyHash_IgnoresClientDefaults(t *testing.T) {
+	tm := &schemas.MCPToolManagerConfig{MaxAgentDepth: 5}
+	before, err := toolManagerOnlyHash(tm)
 	require.NoError(t, err)
-	currentHash, err := toolManagerOnlyHash(tm)
+
+	saved := DefaultClientConfig
+	t.Cleanup(func() { DefaultClientConfig = saved })
+	DefaultClientConfig.MCPToolExecutionTimeout = 600
+	DefaultClientConfig.MCPAgentDepth = 20
+	DefaultClientConfig.MaxRequestBodySizeMB = 500
+
+	after, err := toolManagerOnlyHash(tm)
 	require.NoError(t, err)
-	require.NotEqual(t, currentHash, legacyHash, "the default change must change the hash, or this test proves nothing")
-	stored.ConfigHash = legacyHash
-	stored.MCPToolExecutionTimeout = 45
-	require.NoError(t, store.UpdateClientConfig(ctx, stored))
-
-	upgraded := start()
-	assert.Equal(t, 45, upgraded.MCPToolExecutionTimeout, "an unchanged file must keep the dashboard's timeout across the default change")
-	assert.Equal(t, currentHash, upgraded.ConfigHash, "the stored hash must move to the current one")
-
-	// The file's own edit still wins afterwards.
-	tm = &schemas.MCPToolManagerConfig{MaxAgentDepth: 6}
-	assert.Equal(t, 6, start().MCPAgentDepth, "an edited tool_manager_config must still reach the store")
+	assert.Equal(t, before, after, "changing client config defaults must not change the hash of an unchanged file")
 }
 
 // TestLoadClientConfig_InvalidAllowlistIsNeverPersisted pins that client config
