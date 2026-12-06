@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -192,7 +193,7 @@ func refreshTestMatViews(t *testing.T, db *gorm.DB) {
 	t.Helper()
 	resetTestMatViewRefreshGate()
 	ctx := context.Background()
-	err := refreshMatViews(ctx, db)
+	err := refreshMatViews(ctx, db, 0)
 	require.NoError(t, err, "Failed to refresh materialized views")
 }
 
@@ -654,4 +655,185 @@ func TestMCPContentSearch_Postgres(t *testing.T) {
 	}, PaginationOptions{Limit: 100})
 	require.NoError(t, err)
 	assert.Equal(t, 1, len(result.Logs), "Should find 1 MCP log matching 'temperature' in result")
+}
+
+// TestGetUserSpendMatViewPath checks that on Postgres with the matview ready, a window
+// of a day or more reads mv_logs_hourly: a row inserted after the refresh is not seen.
+func TestGetUserSpendMatViewPath(t *testing.T) {
+	store, db := setupPerfTestDB(t)
+	ctx := context.Background()
+
+	end := time.Now().UTC().Truncate(time.Hour)
+	start := end.Add(-7 * 24 * time.Hour)
+	insertSpendLog(t, db, "a1", "alice", end.Add(-3*time.Hour), 3)
+	insertSpendLog(t, db, "a2", "alice", end.Add(-5*24*time.Hour), 2)
+	insertSpendLog(t, db, "b1", "bob", end.Add(-2*time.Hour), 7)
+	insertSpendLog(t, db, "n1", "", end.Add(-time.Hour), 50)
+	refreshTestMatViews(t, db)
+	store.matViewsReady.Store(true)
+	insertSpendLog(t, db, "late", "carol", end.Add(-time.Hour), 9) // only in the raw table
+
+	filters := SearchFilters{StartTime: &start, EndTime: &end}
+	require.True(t, store.canUseMatViewForFreshAggregate(filters))
+	got, err := store.GetUserSpend(ctx, filters)
+	require.NoError(t, err)
+	assert.Equal(t, []UserSpendEntry{{UserID: "alice", TotalCost: 5}, {UserID: "bob", TotalCost: 7}}, sortedSpend(got))
+}
+
+// TestGetUserSpendMatViewTrimsBoundaryHours checks a window that starts and ends mid-hour
+// counts only rows inside it: whole hours come from the matview, and the two partial
+// boundary hours come from the raw table, so rows in those hours but outside the window
+// are not counted.
+func TestGetUserSpendMatViewTrimsBoundaryHours(t *testing.T) {
+	store, db := setupPerfTestDB(t)
+	ctx := context.Background()
+
+	base := time.Now().UTC().Truncate(time.Hour).Add(-3 * 24 * time.Hour)
+	start := base.Add(30 * time.Minute)                                     // mid-hour
+	end := base.Add(2*24*time.Hour + 30*time.Minute)                        // mid-hour, a 48h window
+	insertSpendLog(t, db, "before", "alice", base.Add(10*time.Minute), 100) // start's hour, before start
+	insertSpendLog(t, db, "head", "alice", base.Add(45*time.Minute), 1)     // start's hour, inside
+	insertSpendLog(t, db, "mid", "alice", base.Add(24*time.Hour), 2)        // interior hour
+	insertSpendLog(t, db, "tail", "bob", end.Add(-10*time.Minute), 4)       // end's hour, inside
+	insertSpendLog(t, db, "after", "bob", end.Add(10*time.Minute), 200)     // end's hour, after end
+	refreshTestMatViews(t, db)
+	store.matViewsReady.Store(true)
+
+	filters := SearchFilters{StartTime: &start, EndTime: &end}
+	require.True(t, store.canUseMatViewForFreshAggregate(filters))
+	got, err := store.GetUserSpend(ctx, filters)
+	require.NoError(t, err)
+	assert.Equal(t, []UserSpendEntry{{UserID: "alice", TotalCost: 3}, {UserID: "bob", TotalCost: 4}}, sortedSpend(got))
+}
+
+// The cost and latency sorts order DESC NULLS LAST, which a plain btree on the
+// column cannot produce, so on Postgres they rely on the
+// idx_*_desc_nulls_last performance indexes. Without a matching index the
+// planner seq-scans every row that survives the WHERE clause to find the top
+// page. Row-order tests stay green either way, so this pins the plan: the
+// ORDER BY searchLogs builds must be served by an index, not a Seq Scan.
+func TestSearchLogsCostAndLatencySortUsesIndex_Postgres(t *testing.T) {
+	_, db := setupPerfTestDB(t)
+	ctx := context.Background()
+
+	// Enough rows, 10% with no cost or latency, that a full scan plus top-N
+	// sort costs more than walking an index for one page.
+	require.NoError(t, db.Exec(`
+		INSERT INTO logs (id, timestamp, object_type, provider, model, status, created_at, cost, latency)
+		SELECT 'sort-plan-' || g, now() - g * interval '1 second', 'chat_completion', 'openai', 'gpt-4',
+			'success', now(),
+			CASE WHEN g % 10 = 0 THEN NULL ELSE (g % 997) * 0.001 END,
+			CASE WHEN g % 10 = 0 THEN NULL ELSE (g % 991) * 1.0 END
+		FROM generate_series(1, 50000) AS g
+	`).Error)
+
+	conn := acquirePerfTestSQLConn(t, ctx, db)
+	require.NoError(t, ensurePerformanceIndexes(ctx, conn, testLogger{}))
+	require.NoError(t, db.Exec("ANALYZE logs").Error)
+
+	cases := []struct {
+		sortBy, order, index string
+	}{
+		{"cost", "desc", "idx_logs_cost_desc_nulls_last"},
+		{"latency", "desc", "idx_logs_latency_desc_nulls_last"},
+		{"cost", "asc", "idx_logs_cost"},
+		{"latency", "asc", "idx_logs_latency"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.sortBy+"_"+tc.order, func(t *testing.T) {
+			var lines []string
+			require.NoError(t, db.Raw("EXPLAIN SELECT id FROM logs ORDER BY "+logsOrderClause(tc.sortBy, tc.order)+" LIMIT 50").Scan(&lines).Error)
+			plan := strings.Join(lines, "\n")
+			assert.NotContains(t, plan, "Seq Scan", "sort by %s %s should not scan the whole table:\n%s", tc.sortBy, tc.order, plan)
+			assert.Regexp(t, `Index (Only )?Scan( Backward)? using `+tc.index+` `, plan, "sort by %s %s should walk %s:\n%s", tc.sortBy, tc.order, tc.index, plan)
+		})
+	}
+}
+
+// TestRelayLogSessionIDIndexBuiltConcurrentlyOnPostgres pins the upgrade path of
+// relay_logs_add_session_id on a populated relay_logs: the migration adds only the column, so it
+// never scans the table under a lock that blocks inserts, and the background builder then
+// produces a valid index CONCURRENTLY.
+func TestRelayLogSessionIDIndexBuiltConcurrentlyOnPostgres(t *testing.T) {
+	db := trySetupPostgresDB(t)
+	if db == nil {
+		t.Skip("Postgres not available, skipping test")
+	}
+	ctx := context.Background()
+	db.Exec("DROP TABLE IF EXISTS relay_logs CASCADE")
+	db.Exec("CREATE TABLE IF NOT EXISTS migrations (id VARCHAR(255) PRIMARY KEY)")
+	db.Exec("DELETE FROM migrations")
+	require.NoError(t, triggerMigrations(ctx, db, testLogger{}))
+	t.Cleanup(func() {
+		db.Exec("DROP TABLE IF EXISTS relay_logs CASCADE")
+		db.Exec("DELETE FROM migrations")
+	})
+
+	// A deployment upgraded from before the column: rows present, no column, no index.
+	require.NoError(t, db.Exec("DROP INDEX IF EXISTS idx_relay_logs_session_id").Error)
+	require.NoError(t, db.Migrator().DropColumn(&RelayLog{}, "session_id"))
+	now := time.Now().UTC()
+	rows := make([]*RelayLog, 0, 200)
+	for i := 0; i < 200; i++ {
+		id := fmt.Sprintf("relay-%03d", i)
+		rows = append(rows, &RelayLog{ID: id, RequestID: id, Timestamp: now, RelayName: "docs", Status: RelayLogStatusSuccess})
+	}
+	require.NoError(t, db.Omit("session_id").Create(&rows).Error)
+	require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", "relay_logs_add_session_id").Error)
+
+	require.NoError(t, migrationAddRelayLogSessionID(ctx, db, testLogger{}))
+	assert.True(t, db.Migrator().HasColumn(&RelayLog{}, "session_id"), "the migration adds the column")
+	conn := acquirePerfTestSQLConn(t, ctx, db)
+	valid, err := pgIndexValid(ctx, conn, "relay_logs", "idx_relay_logs_session_id")
+	require.NoError(t, err)
+	assert.False(t, valid, "the migration does not build the index on Postgres")
+
+	require.NoError(t, ensurePerformanceIndexes(ctx, conn, testLogger{}))
+	valid, err = pgIndexValid(ctx, conn, "relay_logs", "idx_relay_logs_session_id")
+	require.NoError(t, err)
+	assert.True(t, valid, "the background builder builds a valid index")
+	var predicate string
+	require.NoError(t, db.Raw("SELECT pg_get_indexdef(indexrelid) FROM pg_index WHERE indexrelid = 'idx_relay_logs_session_id'::regclass").Scan(&predicate).Error)
+	assert.Contains(t, predicate, "WHERE (session_id IS NOT NULL)", "the index stays partial, as the model's tag declares")
+	var count int64
+	require.NoError(t, db.Model(&RelayLog{}).Count(&count).Error)
+	assert.EqualValues(t, 200, count, "existing rows are untouched")
+}
+
+// TestRelayLogContentSearchUsesFTSOnPostgres pins that content_search on Postgres matches either
+// body through the same expression the GIN indexes are built on, as MCP content search does.
+func TestRelayLogContentSearchUsesFTSOnPostgres(t *testing.T) {
+	db := trySetupPostgresDB(t)
+	if db == nil {
+		t.Skip("Postgres not available, skipping test")
+	}
+	ctx := context.Background()
+	db.Exec("DROP TABLE IF EXISTS relay_logs CASCADE")
+	db.Exec("CREATE TABLE IF NOT EXISTS migrations (id VARCHAR(255) PRIMARY KEY)")
+	db.Exec("DELETE FROM migrations")
+	require.NoError(t, triggerMigrations(ctx, db, testLogger{}))
+	t.Cleanup(func() {
+		db.Exec("DROP TABLE IF EXISTS relay_logs CASCADE")
+		db.Exec("DELETE FROM migrations")
+	})
+	store := &RDBLogStore{db: db, logger: testLogger{}}
+	now := time.Now().UTC()
+	_, err := store.BatchCreateRelayLogsIfNotExists(ctx, []*RelayLog{
+		{ID: "req", RequestID: "req", Timestamp: now, RelayName: "docs", Status: RelayLogStatusSuccess, RequestBody: strPtr(`{"query":"wombat facts"}`)},
+		{ID: "resp", RequestID: "resp", Timestamp: now, RelayName: "docs", Status: RelayLogStatusSuccess, ResponseBody: strPtr(`{"answer":"platypus"}`)},
+	})
+	require.NoError(t, err)
+	for term, want := range map[string]string{"wombat": "req", "platypus": "resp"} {
+		page, err := store.SearchRelayLogs(ctx, RelayLogFilters{ContentSearch: term}, PaginationOptions{Limit: 10})
+		require.NoError(t, err)
+		require.Len(t, page.Logs, 1, "content_search %q", term)
+		assert.Equal(t, want, page.Logs[0].ID)
+	}
+	conn := acquirePerfTestSQLConn(t, ctx, db)
+	require.NoError(t, ensurePerformanceIndexes(ctx, conn, testLogger{}))
+	for _, index := range []string{"idx_relay_logs_request_body_fts", "idx_relay_logs_response_body_fts"} {
+		valid, err := pgIndexValid(ctx, conn, "relay_logs", index)
+		require.NoError(t, err)
+		assert.True(t, valid, "%s is built", index)
+	}
 }

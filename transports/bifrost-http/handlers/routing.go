@@ -21,9 +21,11 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/plugins/routing/complexity"
+	"github.com/maximhq/bifrost/plugins/routing/complexity/suggest"
 	"github.com/maximhq/bifrost/plugins/routing/rules"
-	"github.com/maximhq/bifrost/transports/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/valyala/fasthttp"
 )
 
@@ -38,9 +40,12 @@ var ErrRoutingPluginUnavailable = errors.New("routing plugin unavailable")
 // Writes land in the config store first; these calls refresh the in-memory state that
 // request evaluation reads, so an edit takes effect without a restart.
 type RoutingManager interface {
-	ReloadRoutingRule(ctx context.Context, id string) error
+	ReloadRoutingRule(ctx context.Context, id string, opts ...livestore.RefreshOption) error
 	RemoveRoutingRule(ctx context.Context, id string) error
-	ReloadComplexityAnalyzerConfig(ctx context.Context, config *complexity.AnalyzerConfig) error
+	// ReloadComplexityAnalyzerConfig re-reads the complexity settings record through
+	// lib.RefreshLiveStore (AdminRetry unless opts are given) and hands it to the routing plugin;
+	// a read that still fails keeps the previous record and returns a *lib.SavedNotAppliedError.
+	ReloadComplexityAnalyzerConfig(ctx context.Context, opts ...livestore.RefreshOption) error
 	// ValidateComplexityAnalyzerConfig checks runtime dependencies that static
 	// JSON validation cannot prove, such as an external VectorStore being
 	// configured for semantic.vector_store "vector_store" mode.
@@ -60,6 +65,22 @@ type RoutingManager interface {
 	ListComplexityGenerations(ctx context.Context) ([]complexity.GenerationInfo, error)
 	// DeleteComplexityGeneration removes one retired generation.
 	DeleteComplexityGeneration(ctx context.Context, namespace string) error
+	// ReloadModelRouter serves a saved model router.
+	ReloadModelRouter(ctx context.Context, id string, opts ...livestore.RefreshOption) error
+	// ReloadModelRouterTargets serves a saved router's targets, leaving its
+	// classifiers as they are.
+	ReloadModelRouterTargets(ctx context.Context, id string, opts ...livestore.RefreshOption) error
+	// ReloadModelRouterRouting serves a saved router's routing, leaving its
+	// classifiers and targets as they are.
+	ReloadModelRouterRouting(ctx context.Context, id string, opts ...livestore.RefreshOption) error
+	// RemoveModelRouter stops serving a deleted router.
+	RemoveModelRouter(ctx context.Context, id string) error
+	// GetModelRouterStatus reports one router's classifier readiness;
+	// configstore.ErrNotFound for a router not served.
+	GetModelRouterStatus(ctx context.Context, id string) (complexity.SemanticStatusInfo, complexity.LLMStatusInfo, error)
+	// RetryModelRouterWarmup restarts one router's failed semantic warmup;
+	// configstore.ErrNotFound for a router not served.
+	RetryModelRouterWarmup(ctx context.Context, id string) (complexity.SemanticStatusInfo, bool, error)
 }
 
 // complexityStatusResponse is the analyzer status payload. SemanticStatusInfo is
@@ -73,26 +94,34 @@ type complexityStatusResponse struct {
 	// that drifts from the gateway's. It is the editable half only; the fixed
 	// tier-name reinforcement is appended server-side and never exposed.
 	LLMDefaultPrompt string `json:"llm_default_prompt,omitempty"`
+	// DecisionDefaults is the shipped decision-model per-tier criteria, served for the same
+	// reason as LLMDefaultPrompt. The fixed question, decision rule, and
+	// context rule are never exposed because they are not editable.
+	DecisionDefaults configstore.ComplexityDecisionGuidanceDefaults `json:"decision_defaults"`
+	// SuggestionDefaultInstructions is the shipped phrase-suggestion
+	// instructions, served for the same reason: the editable half only.
+	SuggestionDefaultInstructions     string                                                `json:"suggestion_default_instructions"`
+	SuggestionDefaultTierInstructions string                                                `json:"suggestion_default_tier_instructions"`       // shipped tier-step question
+	SuggestionDefaultTierPrompt       string                                                `json:"suggestion_default_tier_prompt,omitempty"`   // see getModelRouterStatus
+	SuggestionDefaultTierCriteria     map[string]configstore.ComplexityDecisionTierDefaults `json:"suggestion_default_tier_criteria,omitempty"` // see getModelRouterStatus
 }
 
 // RoutingHandler manages HTTP requests for routing rules and complexity analyzer config.
 type RoutingHandler struct {
-	configStore    configstore.ConfigStore
-	routingManager RoutingManager
+	configStore configstore.ConfigStore
+	manager     RoutingManager
 }
 
-// NewRoutingHandler creates a routing handler. Both the manager and the config store are
-// required: rules are persisted in the store and applied through the manager.
+// NewRoutingHandler creates a routing handler. The manager is required: rules are persisted in
+// the config store and applied through the manager. configStore is nil when the config store is
+// disabled; the routes then answer 503 from RequireConfigStoreMiddleware.
 func NewRoutingHandler(manager RoutingManager, configStore configstore.ConfigStore) (*RoutingHandler, error) {
 	if manager == nil {
-		return nil, fmt.Errorf("routing manager is required")
-	}
-	if configStore == nil {
-		return nil, fmt.Errorf("config store is required")
+		return nil, MissingDependency("routing", "manager")
 	}
 	return &RoutingHandler{
-		routingManager: manager,
-		configStore:    configStore,
+		manager:     manager,
+		configStore: configStore,
 	}, nil
 }
 
@@ -126,6 +155,8 @@ func (h *RoutingHandler) RegisterRoutes(r *router.Router, middlewares ...schemas
 	r.Handle(fasthttp.MethodPost, "/api/routing/complexity-analyzer-status/retry", lib.ChainMiddlewares(h.retryComplexitySemanticWarmup, middlewares...))
 	r.Handle(fasthttp.MethodGet, "/api/routing/complexity-analyzer-generations", lib.ChainMiddlewares(h.listComplexityGenerations, middlewares...))
 	r.Handle(fasthttp.MethodDelete, "/api/routing/complexity-analyzer-generations/{namespace}", lib.ChainMiddlewares(h.deleteComplexityGeneration, middlewares...))
+	h.registerComplexitySuggestionRoutes(r, middlewares...)
+	h.registerModelRouterRoutes(r, middlewares...)
 }
 
 // RoutingTarget represents a single weighted routing target within a rule.
@@ -136,36 +167,58 @@ type RoutingTarget struct {
 	Model    *string `json:"model,omitempty"`    // nil = use incoming model
 	KeyID    *string `json:"key_id,omitempty"`   // nil = no key pin
 	Weight   float64 `json:"weight"`             // must be > 0; all weights must sum to 1
+
+	TTFTTimeoutMs *int `json:"ttft_timeout_ms,omitempty"` // nil or 0 = no TTFT deadline
 }
 
 // CreateRoutingRuleRequest represents the request body for creating a routing rule
 type CreateRoutingRuleRequest struct {
-	Name          string          `json:"name" validate:"required"`
-	Description   string          `json:"description,omitempty"`
-	Enabled       *bool           `json:"enabled,omitempty"`    // nil = use DB default (true)
-	ChainRule     *bool           `json:"chain_rule,omitempty"` // nil = use DB default (false)
-	CelExpression string          `json:"cel_expression"`
-	Targets       []RoutingTarget `json:"targets"` // Required; weights must sum to 1
-	Fallbacks     []string        `json:"fallbacks,omitempty"`
-	Scope         string          `json:"scope,omitempty"` // Defaults to "global" if not provided
-	ScopeID       *string         `json:"scope_id,omitempty"`
-	Query         map[string]any  `json:"query,omitempty"`
-	Priority      int             `json:"priority,omitempty"` // Defaults to 0 if not provided
+	Name          string                              `json:"name" validate:"required"`
+	Description   string                              `json:"description,omitempty"`
+	Enabled       *bool                               `json:"enabled,omitempty"`    // nil = use DB default (true)
+	ChainRule     *bool                               `json:"chain_rule,omitempty"` // nil = use DB default (false)
+	CelExpression string                              `json:"cel_expression"`
+	Targets       []RoutingTarget                     `json:"targets"` // Required; weights must sum to 1
+	Fallbacks     []configstoreTables.RoutingFallback `json:"fallbacks,omitempty"`
+	Scope         string                              `json:"scope,omitempty"` // Defaults to "global" if not provided
+	ScopeID       *string                             `json:"scope_id,omitempty"`
+	Query         map[string]any                      `json:"query,omitempty"`
+	Priority      int                                 `json:"priority,omitempty"` // Defaults to 0 if not provided
 }
 
 // UpdateRoutingRuleRequest represents the request body for updating a routing rule
 type UpdateRoutingRuleRequest struct {
-	Name          *string         `json:"name,omitempty"`
-	Description   *string         `json:"description,omitempty"`
-	Enabled       *bool           `json:"enabled,omitempty"`
-	ChainRule     *bool           `json:"chain_rule,omitempty"`
-	CelExpression *string         `json:"cel_expression,omitempty"`
-	Targets       []RoutingTarget `json:"targets,omitempty"` // If provided, replaces all existing targets; weights must sum to 1
-	Fallbacks     []string        `json:"fallbacks,omitempty"`
-	Query         map[string]any  `json:"query,omitempty"`
-	Priority      *int            `json:"priority,omitempty"`
-	Scope         *string         `json:"scope,omitempty"`
-	ScopeID       *string         `json:"scope_id,omitempty"`
+	Name          *string                             `json:"name,omitempty"`
+	Description   *string                             `json:"description,omitempty"`
+	Enabled       *bool                               `json:"enabled,omitempty"`
+	ChainRule     *bool                               `json:"chain_rule,omitempty"`
+	CelExpression *string                             `json:"cel_expression,omitempty"`
+	Targets       []RoutingTarget                     `json:"targets,omitempty"` // If provided, replaces all existing targets; weights must sum to 1
+	Fallbacks     []configstoreTables.RoutingFallback `json:"fallbacks,omitempty"`
+	Query         map[string]any                      `json:"query,omitempty"`
+	Priority      *int                                `json:"priority,omitempty"`
+	Scope         *string                             `json:"scope,omitempty"`
+	ScopeID       *string                             `json:"scope_id,omitempty"`
+}
+
+// maxRoutingTTFTTimeoutMs caps a target's TTFT deadline; it mirrors
+// ttft_timeout_ms's maximum in config.schema.json.
+const maxRoutingTTFTTimeoutMs = 300000
+
+// validateRoutingTTFTTimeout checks a target's ttft_timeout_ms; nil and 0 mean "no deadline".
+func validateRoutingTTFTTimeout(ms *int) error {
+	if ms != nil && (*ms < 0 || *ms > maxRoutingTTFTTimeoutMs) {
+		return fmt.Errorf("ttft_timeout_ms must be between 1 and %d (0 disables it)", maxRoutingTTFTTimeoutMs)
+	}
+	return nil
+}
+
+// nilIfZero normalizes a 0 ("no deadline") ttft_timeout_ms to nil so it is stored as NULL.
+func nilIfZero(ms *int) *int {
+	if ms == nil || *ms == 0 {
+		return nil
+	}
+	return ms
 }
 
 // validRoutingScopes contains the allowed scope values for routing rules
@@ -211,9 +264,10 @@ func (h *RoutingHandler) validateRoutingScopeID(ctx context.Context, scope strin
 			return fmt.Errorf("failed to verify customer: %w", err)
 		}
 	case "user":
-		// User ids live outside the config store (they arrive on requests via
-		// the resolved identity context), so existence cannot be verified
-		// here; the id is matched at eval time against the calling user.
+		// User ids are not config store rows (they arrive on requests via the
+		// resolved identity context), so the id is not looked up here and is
+		// matched at eval time against the calling user. A store that does hold
+		// users may refuse one the caller cannot see when the rule is saved.
 	}
 	return nil
 }
@@ -241,18 +295,21 @@ func validateRoutingScope(scope string) error {
 	return nil
 }
 
-// validateRoutingTargets checks that all weights are positive, that no two
-// targets share the same (provider, model, key_id) identity, and that all
-// weights sum to 1.
+// validateRoutingTargets checks that every weight is greater than 0 (as
+// config.schema.json and the dashboard form require), that no two targets share
+// the same (provider, model, key_id) identity, and that all weights sum to 1.
 func validateRoutingTargets(targets []RoutingTarget) error {
 	seen := make(map[string]struct{}, len(targets))
 	total := 0.0
 	for _, t := range targets {
-		if t.Weight < 0 {
-			return fmt.Errorf("each target weight must be positive")
+		if !(t.Weight > 0) {
+			return fmt.Errorf("each target weight must be greater than 0, got %v", t.Weight)
 		}
 		if t.KeyID != nil && *t.KeyID != "" && (t.Provider == nil || *t.Provider == "") {
 			return fmt.Errorf("key_id requires provider to be set")
+		}
+		if err := validateRoutingTTFTTimeout(t.TTFTTimeoutMs); err != nil {
+			return err
 		}
 
 		// Canonicalise identity: lowercase provider/model, treat nil == "".
@@ -282,27 +339,23 @@ func validateRoutingTargets(targets []RoutingTarget) error {
 	return nil
 }
 
-// validateRoutingFallbacks ensures each fallback parses to a non-empty known provider via
-// schemas.ParseModelString (e.g. "openai/gpt-4o", or "azure/" to use the incoming model).
-func validateRoutingFallbacks(fallbacks []string) error {
+// validateRoutingFallbacks ensures each fallback names a known provider. The legacy string form only
+// splits on a known prefix, so an unknown one surfaces as an empty provider; the object form carries
+// the provider verbatim, so it is checked against the registry explicitly to match.
+func validateRoutingFallbacks(fallbacks []configstoreTables.RoutingFallback) error {
 	for i, fb := range fallbacks {
-		if strings.TrimSpace(fb) == "" {
-			return fmt.Errorf("fallbacks[%d] must not be empty", i)
+		provider := strings.TrimSpace(string(fb.Provider))
+		if provider == "" || !schemas.IsKnownProvider(provider) {
+			return fmt.Errorf("fallbacks[%d] %q is invalid: must use a known provider prefix (e.g. \"openai/gpt-4o\" or \"azure/\" for the incoming model)", i, fb.String())
 		}
-		provider, _ := schemas.ParseModelString(fb, "")
-		if provider == "" {
-			return fmt.Errorf("fallbacks[%d] %q is invalid: must use a known provider prefix (e.g. \"openai/gpt-4o\" or \"azure/\" for the incoming model)", i, fb)
+		if fb.ProviderKeyName != nil && strings.TrimSpace(*fb.ProviderKeyName) != "" {
+			return fmt.Errorf("fallbacks[%d] provider_key_name is a config.json-only field; send key_id over the API", i)
 		}
 	}
 	return nil
 }
 
 func (h *RoutingHandler) getComplexityAnalyzerConfig(ctx *fasthttp.RequestCtx) {
-	if h.configStore == nil {
-		SendError(ctx, fasthttp.StatusServiceUnavailable, "config store not available")
-		return
-	}
-
 	cfg, err := h.configStore.GetComplexityAnalyzerConfig(ctx)
 	if err != nil {
 		if !errors.Is(err, configstore.ErrConfigUnreadable) {
@@ -324,15 +377,19 @@ func (h *RoutingHandler) getComplexityAnalyzerConfig(ctx *fasthttp.RequestCtx) {
 		SendJSON(ctx, defaults)
 		return
 	}
-	SendJSON(ctx, cfg)
+	// A suggestions block saved before they moved to model routers is not
+	// served: it does nothing, and a client that saves back what it read
+	// would be refused for it.
+	served := *cfg
+	served.Suggestions = nil
+	SendJSON(ctx, served)
 }
 
-func (h *RoutingHandler) updateComplexityAnalyzerConfig(ctx *fasthttp.RequestCtx) {
-	if h.configStore == nil {
-		SendError(ctx, fasthttp.StatusServiceUnavailable, "config store not available")
-		return
-	}
+// complexityConfigSuggestionsError refuses a suggestions block on the
+// complexity analyzer config: phrase suggestions are made for model routers.
+const complexityConfigSuggestionsError = "phrase suggestions are set per model router (suggestions on /api/routing/model-routers/{id}), not on the complexity analyzer config"
 
+func (h *RoutingHandler) updateComplexityAnalyzerConfig(ctx *fasthttp.RequestCtx) {
 	var payload complexity.AnalyzerConfig
 	decoder := json.NewDecoder(bytes.NewReader(ctx.PostBody()))
 	decoder.DisallowUnknownFields()
@@ -344,6 +401,10 @@ func (h *RoutingHandler) updateComplexityAnalyzerConfig(ctx *fasthttp.RequestCtx
 		SendError(ctx, fasthttp.StatusBadRequest, "invalid request format: multiple JSON values")
 		return
 	}
+	if payload.Suggestions != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, complexityConfigSuggestionsError)
+		return
+	}
 
 	normalized, err := complexity.ValidateAndNormalize(&payload)
 	if err != nil {
@@ -351,7 +412,7 @@ func (h *RoutingHandler) updateComplexityAnalyzerConfig(ctx *fasthttp.RequestCtx
 		return
 	}
 
-	if err := h.routingManager.ValidateComplexityAnalyzerConfig(ctx, normalized); err != nil {
+	if err := h.manager.ValidateComplexityAnalyzerConfig(ctx, normalized); err != nil {
 		// An unreachable routing plugin says nothing about the submitted config, so it
 		// must not be reported as a rejected payload the operator could fix by editing.
 		if errors.Is(err, ErrRoutingPluginUnavailable) {
@@ -362,24 +423,22 @@ func (h *RoutingHandler) updateComplexityAnalyzerConfig(ctx *fasthttp.RequestCtx
 		return
 	}
 
+	before, _ := h.configStore.GetComplexityAnalyzerConfig(ctx)
 	if err := h.configStore.UpdateComplexityAnalyzerConfig(ctx, normalized); err != nil {
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to update complexity analyzer config: %v", err))
 		return
 	}
-	if err := h.reloadComplexityAnalyzerConfig(ctx, normalized); err != nil {
-		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to reload complexity analyzer config in memory: %v, please restart bifrost to sync with the database", err))
+	rec := lib.RecordAuditChange(ctx, "complexity_analyzer_config.updated", "complexity_analyzer_config", "complexity_analyzer_config", "Complexity analyzer config", auditComplexityConfig(before), normalized)
+	if err := h.manager.ReloadComplexityAnalyzerConfig(ctx); err != nil {
+		logger.Warn("failed to reload complexity analyzer config: %v", err)
+		SendReloadFailure(ctx, "Complexity analyzer config updated")
 		return
 	}
-
+	rec.SetAfter(normalized)
 	SendJSON(ctx, normalized)
 }
 
 func (h *RoutingHandler) resetComplexityAnalyzerConfig(ctx *fasthttp.RequestCtx) {
-	if h.configStore == nil {
-		SendError(ctx, fasthttp.StatusServiceUnavailable, "config store not available")
-		return
-	}
-
 	// Reset owns the two sections it is named for — the tier boundaries and the
 	// phrase lists — and nothing else. The rest of the record is deployment
 	// state configured elsewhere: the embedding provider, model, and storage
@@ -396,36 +455,48 @@ func (h *RoutingHandler) resetComplexityAnalyzerConfig(ctx *fasthttp.RequestCtx)
 	// The store performs the swap: reading the record here and writing it back
 	// would leave a window in which a concurrent save of the preserved sections
 	// is read before the save and overwritten after it.
+	before, _ := h.configStore.GetComplexityAnalyzerConfig(ctx)
 	defaults := complexity.DefaultAnalyzerConfig()
 	restored, err := h.configStore.ResetComplexityAnalyzerConfig(ctx, &defaults)
 	if err != nil {
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to reset complexity analyzer config: %v", err))
 		return
 	}
-	if err := h.reloadComplexityAnalyzerConfig(ctx, restored); err != nil {
-		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to reload complexity analyzer config in memory: %v, please restart bifrost to sync with the database", err))
+	rec := lib.RecordAuditChange(ctx, "complexity_analyzer_config.reset", "complexity_analyzer_config", "complexity_analyzer_config", "Complexity analyzer config", auditComplexityConfig(before), restored)
+	if err := h.manager.ReloadComplexityAnalyzerConfig(ctx); err != nil {
+		logger.Warn("failed to reload complexity analyzer config: %v", err)
+		SendReloadFailure(ctx, "Complexity analyzer config reset")
 		return
 	}
-
+	rec.SetAfter(restored)
 	SendJSON(ctx, restored)
 }
 
-func (h *RoutingHandler) reloadComplexityAnalyzerConfig(ctx context.Context, config *complexity.AnalyzerConfig) error {
-	return h.routingManager.ReloadComplexityAnalyzerConfig(ctx, config)
+// auditComplexityConfig returns cfg for the audit diff, or nil when nothing was stored.
+func auditComplexityConfig(cfg *complexity.AnalyzerConfig) any {
+	if cfg == nil {
+		return nil
+	}
+	return cfg
 }
 
 // getComplexitySemanticStatus returns the non-persisted readiness of semantic
 // complexity routing so configuration clients can distinguish saved from ready.
 func (h *RoutingHandler) getComplexitySemanticStatus(ctx *fasthttp.RequestCtx) {
-	status, err := h.routingManager.GetComplexitySemanticStatus(ctx)
+	status, err := h.manager.GetComplexitySemanticStatus(ctx)
 	if err != nil {
 		SendError(ctx, fasthttp.StatusServiceUnavailable, fmt.Sprintf("failed to get semantic complexity status: %v", err))
 		return
 	}
-	response := complexityStatusResponse{SemanticStatusInfo: status}
+	response := complexityStatusResponse{
+		SemanticStatusInfo:                status,
+		DecisionDefaults:                  configstore.DefaultComplexityDecisionGuidance(),
+		SuggestionDefaultInstructions:     suggest.DefaultInstructions(),
+		SuggestionDefaultTierInstructions: suggest.DefaultTierInstructions(),
+	}
 	// The llm classifier state rides the same endpoint and must not be able to
 	// fail the whole response.
-	if llmStatus, llmErr := h.routingManager.GetComplexityLLMStatus(ctx); llmErr != nil {
+	if llmStatus, llmErr := h.manager.GetComplexityLLMStatus(ctx); llmErr != nil {
 		logger.Warn("failed to get llm complexity status: %v", llmErr)
 	} else {
 		response.LLM = &llmStatus
@@ -437,7 +508,7 @@ func (h *RoutingHandler) getComplexitySemanticStatus(ctx *fasthttp.RequestCtx) {
 // retryComplexitySemanticWarmup restarts a failed semantic warmup without
 // changing the saved analyzer configuration.
 func (h *RoutingHandler) retryComplexitySemanticWarmup(ctx *fasthttp.RequestCtx) {
-	status, retried, err := h.routingManager.RetryComplexitySemanticWarmup(ctx)
+	status, retried, err := h.manager.RetryComplexitySemanticWarmup(ctx)
 	if err != nil {
 		SendError(ctx, fasthttp.StatusServiceUnavailable, fmt.Sprintf("failed to retry semantic complexity warmup: %v", err))
 		return
@@ -446,6 +517,7 @@ func (h *RoutingHandler) retryComplexitySemanticWarmup(ctx *fasthttp.RequestCtx)
 		SendError(ctx, fasthttp.StatusConflict, "semantic complexity warmup can only be retried after a failure")
 		return
 	}
+	lib.RecordAuditChange(ctx, "complexity_analyzer.warmup_retried", "complexity_analyzer", "complexity_analyzer", "Complexity analyzer", nil, map[string]any{"retried": true})
 	SendJSONWithStatus(ctx, complexityStatusResponse{SemanticStatusInfo: status}, fasthttp.StatusAccepted)
 }
 
@@ -626,10 +698,11 @@ func (h *RoutingHandler) createRoutingRule(ctx *fasthttp.RequestCtx) {
 	targets := make([]configstoreTables.TableRoutingTarget, 0, len(req.Targets))
 	for _, t := range req.Targets {
 		targets = append(targets, configstoreTables.TableRoutingTarget{
-			Provider: t.Provider,
-			Model:    t.Model,
-			KeyID:    t.KeyID,
-			Weight:   t.Weight,
+			Provider:      t.Provider,
+			Model:         t.Model,
+			KeyID:         t.KeyID,
+			Weight:        t.Weight,
+			TTFTTimeoutMs: nilIfZero(t.TTFTTimeoutMs),
 		})
 	}
 
@@ -660,16 +733,31 @@ func (h *RoutingHandler) createRoutingRule(ctx *fasthttp.RequestCtx) {
 
 	// Create in database
 	if err := h.configStore.CreateRoutingRule(ctx, rule); err != nil {
+		if errors.Is(err, configstore.ErrRoutingRulePriorityTaken) {
+			SendError(ctx, fasthttp.StatusConflict, fmt.Sprintf("%v; use a different priority", err))
+			return
+		}
+		if errors.Is(err, configstore.ErrAlreadyExists) {
+			SendError(ctx, fasthttp.StatusConflict, err.Error())
+			return
+		}
+		// A store may refuse a reference it cannot resolve for the caller with
+		// ErrNotFound, and that is a bad request, not a server failure.
+		if errors.Is(err, configstore.ErrNotFound) {
+			SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+			return
+		}
 		SendError(ctx, 500, fmt.Sprintf("Failed to create routing rule: %v", err))
 		return
 	}
 
+	lib.RecordAuditChange(ctx, "routing_rule.created", "routing_rule", rule.ID, rule.Name, nil, rule)
 	// Update in-memory store via manager callback
-	if err := h.routingManager.ReloadRoutingRule(ctx, rule.ID); err != nil {
-		SendError(ctx, 500, fmt.Sprintf("Failed to reload routing rule in memory: %v, please restart bifrost to sync with the database", err))
+	if err := h.manager.ReloadRoutingRule(ctx, rule.ID); err != nil {
+		logger.Error("failed to reload routing rule %s after create: %v", rule.ID, err)
+		SendReloadFailure(ctx, "Routing rule created")
 		return
 	}
-
 	SendJSON(ctx, map[string]interface{}{
 		"message": "Routing rule created successfully",
 		"rule":    rule,
@@ -697,6 +785,7 @@ func (h *RoutingHandler) updateRoutingRule(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, 500, "Failed to retrieve routing rule")
 		return
 	}
+	before := lib.AuditSnapshot(rule)
 
 	// Update fields if provided
 	if req.Name != nil && *req.Name != "" {
@@ -732,10 +821,11 @@ func (h *RoutingHandler) updateRoutingRule(ctx *fasthttp.RequestCtx) {
 		newTargets := make([]configstoreTables.TableRoutingTarget, 0, len(req.Targets))
 		for _, t := range req.Targets {
 			newTargets = append(newTargets, configstoreTables.TableRoutingTarget{
-				Provider: t.Provider,
-				Model:    t.Model,
-				KeyID:    t.KeyID,
-				Weight:   t.Weight,
+				Provider:      t.Provider,
+				Model:         t.Model,
+				KeyID:         t.KeyID,
+				Weight:        t.Weight,
+				TTFTTimeoutMs: nilIfZero(t.TTFTTimeoutMs),
 			})
 		}
 		rule.Targets = newTargets
@@ -782,16 +872,31 @@ func (h *RoutingHandler) updateRoutingRule(ctx *fasthttp.RequestCtx) {
 
 	// Update in database
 	if err := h.configStore.UpdateRoutingRule(ctx, rule); err != nil {
+		if errors.Is(err, configstore.ErrRoutingRulePriorityTaken) {
+			SendError(ctx, fasthttp.StatusConflict, fmt.Sprintf("%v; use a different priority", err))
+			return
+		}
+		if errors.Is(err, configstore.ErrAlreadyExists) {
+			SendError(ctx, fasthttp.StatusConflict, err.Error())
+			return
+		}
+		// A store may refuse a reference it cannot resolve for the caller with
+		// ErrNotFound, and that is a bad request, not a server failure.
+		if errors.Is(err, configstore.ErrNotFound) {
+			SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+			return
+		}
 		SendError(ctx, 500, fmt.Sprintf("Failed to update routing rule in database: %v", err))
 		return
 	}
 
+	lib.RecordAuditChange(ctx, "routing_rule.updated", "routing_rule", rule.ID, rule.Name, before, rule)
 	// Update in-memory store via manager callback
-	if err := h.routingManager.ReloadRoutingRule(ctx, rule.ID); err != nil {
-		SendError(ctx, 500, fmt.Sprintf("Failed to reload routing rule in memory: %v, please restart bifrost to sync with the database", err))
+	if err := h.manager.ReloadRoutingRule(ctx, rule.ID); err != nil {
+		logger.Error("failed to reload routing rule %s after update: %v", rule.ID, err)
+		SendReloadFailure(ctx, "Routing rule updated")
 		return
 	}
-
 	SendJSON(ctx, map[string]interface{}{
 		"message": "Routing rule updated successfully",
 		"rule":    rule,
@@ -802,21 +907,30 @@ func (h *RoutingHandler) updateRoutingRule(ctx *fasthttp.RequestCtx) {
 func (h *RoutingHandler) deleteRoutingRule(ctx *fasthttp.RequestCtx) {
 	ruleID := ctx.UserValue("rule_id").(string)
 
+	existing, _ := h.configStore.GetRoutingRule(ctx, ruleID)
 	// Delete from database
 	if err := h.configStore.DeleteRoutingRule(ctx, ruleID); err != nil {
 		if errors.Is(err, configstore.ErrNotFound) {
 			SendError(ctx, 404, "Routing rule not found")
 			return
 		}
-		SendError(ctx, 500, fmt.Sprintf("Failed to delete routing rule from database: %v", err))
+		logger.Error("failed to delete routing rule %s: %v", ruleID, err)
+		SendError(ctx, 500, "Failed to delete routing rule from database")
 		return
 	}
 
-	// Remove from in-memory store via manager callback (non-fatal: DB already updated)
-	if err := h.routingManager.RemoveRoutingRule(ctx, ruleID); err != nil {
-		logger.Error("failed to remove routing rule from memory: %v", err)
+	targetName := ruleID
+	var before any
+	if existing != nil {
+		targetName = existing.Name
+		before = existing
 	}
-
+	lib.RecordAuditChange(ctx, "routing_rule.deleted", "routing_rule", ruleID, targetName, before, nil)
+	if err := h.manager.RemoveRoutingRule(ctx, ruleID); err != nil {
+		logger.Error("failed to remove routing rule %s from memory after its delete: %v", ruleID, err)
+		SendReloadFailure(ctx, "Routing rule deleted")
+		return
+	}
 	SendJSON(ctx, map[string]interface{}{
 		"message": "Routing rule deleted successfully",
 	})
@@ -837,7 +951,7 @@ type complexityGenerationsResponse struct {
 // backend holds no phrase text, so without this listing a retired generation is
 // an opaque hash an operator has no safe way to identify.
 func (h *RoutingHandler) listComplexityGenerations(ctx *fasthttp.RequestCtx) {
-	generations, err := h.routingManager.ListComplexityGenerations(ctx)
+	generations, err := h.manager.ListComplexityGenerations(ctx)
 	if err != nil {
 		SendError(ctx, fasthttp.StatusServiceUnavailable, fmt.Sprintf("failed to list complexity generations: %v", err))
 		return
@@ -859,7 +973,7 @@ func (h *RoutingHandler) deleteComplexityGeneration(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	if err := h.routingManager.DeleteComplexityGeneration(ctx, namespace); err != nil {
+	if err := h.manager.DeleteComplexityGeneration(ctx, namespace); err != nil {
 		switch {
 		case errors.Is(err, complexity.ErrGenerationActive):
 			SendError(ctx, fasthttp.StatusConflict, err.Error())
@@ -872,5 +986,6 @@ func (h *RoutingHandler) deleteComplexityGeneration(ctx *fasthttp.RequestCtx) {
 		}
 		return
 	}
+	lib.RecordAuditChange(ctx, "complexity_generation.deleted", "complexity_generation", namespace, namespace, map[string]any{"namespace": namespace}, nil)
 	SendJSON(ctx, map[string]string{"status": "deleted", "namespace": namespace})
 }

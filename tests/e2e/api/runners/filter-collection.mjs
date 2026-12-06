@@ -15,8 +15,8 @@
 
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
 import { readReport } from "./lib/read-report.mjs";
-import { buildHaystack } from "./lib/haystack.mjs";
-import { walkRequests, buildProducerIndex, chainedDependencies } from "./lib/chained-vars.mjs";
+import { buildHaystack, declaredProviderOf } from "./lib/haystack.mjs";
+import { walkRequests, buildProducerIndex, chainedDependencies, scriptDependencies } from "./lib/chained-vars.mjs";
 import { retryableNames } from "./lib/rate-limit-retry.mjs";
 import {
   DEFAULT_TARGET_SECONDS,
@@ -62,6 +62,11 @@ const EXCLUDE_FEATURE_ANY_PARTS = (args["exclude-feature-any"] || "")
 // the run-provider-harness-test Makefile target) instead of being forked and only then failing
 // with newman's "Unable to find a folder or request" once it tries to apply --folder itself.
 const FOLDER = (args.folder || "").toLowerCase();
+// --only-serial / --exclude-serial split the run into the parallel sweep and a pass of its own for
+// the [SERIAL] folders (see serialFolderKey). A [SERIAL] folder changes gateway-wide state, so the
+// sweep excludes them and the harness runs them afterwards, alone against the gateway.
+const ONLY_SERIAL = args["only-serial"] === "true";
+const EXCLUDE_SERIAL = args["exclude-serial"] === "true";
 // --class assigns every item to exactly ONE modality class (see CLASS_ORDER) and keeps only the
 // requested one. It exists so a provider fork can be sharded further without any item running
 // twice: --feature-any cannot do this job because the classes overlap heavily (a streaming vision
@@ -128,13 +133,17 @@ if (!SOURCE || (!OUT && !PLAN)) {
   console.error("[filter-collection] --source and --out are required");
   process.exit(2);
 }
+if (ONLY_SERIAL && EXCLUDE_SERIAL) {
+  console.error("[filter-collection] --only-serial and --exclude-serial select nothing together");
+  process.exit(2);
+}
 if (PLAN && (!PLAN_PROVIDERS.length || !PLAN_CLASSES.length)) {
   console.error("[filter-collection] --plan needs --providers and --classes");
   process.exit(2);
 }
-if (!PLAN && !PROVIDER && !FEATURE_PARTS.length && !FEATURE_ANY_PARTS.length && !EXCLUDE_FEATURE_ANY_PARTS.length && !FOLDER && !CLASS && !SHARD_COUNT && !RERUN_FAILED && !RERUN_RATE_LIMITED && !SMOKE) {
+if (!PLAN && !PROVIDER && !FEATURE_PARTS.length && !FEATURE_ANY_PARTS.length && !EXCLUDE_FEATURE_ANY_PARTS.length && !FOLDER && !CLASS && !SHARD_COUNT && !RERUN_FAILED && !RERUN_RATE_LIMITED && !SMOKE && !ONLY_SERIAL && !EXCLUDE_SERIAL) {
   console.error(
-    "[filter-collection] need at least one of: --provider, --feature, --feature-any, --exclude-feature-any, --folder, --class, --shard, --rerun-failed, --rerun-rate-limited, --smoke"
+    "[filter-collection] need at least one of: --provider, --feature, --feature-any, --exclude-feature-any, --folder, --class, --shard, --rerun-failed, --rerun-rate-limited, --smoke, --only-serial, --exclude-serial"
   );
   process.exit(2);
 }
@@ -152,6 +161,11 @@ const PROVIDER_KEYWORDS = {
   xai: ["xai", "grok"],
   replicate: ["replicate", "/replicate", "flux", "black-forest-labs"],
   runware: ["runware", "runware/"],
+  machgen: ["machgen", "machgen/"],
+  typesafe: ["typesafe", "/typesafe", "jev-"],
+  // Not a provider: MCP management rows (OAuth discovery, client registration) name no model, so no
+  // provider fork selects them. PROVIDER=mcp runs them, together with FEATURE to narrow the set.
+  mcp: ["mcp"],
 };
 
 // Haystack = item JSON + ancestor folder names. Folder names encode the harness
@@ -239,9 +253,28 @@ if (CLASS && !ALL_CLASSES.includes(CLASS)) {
   process.exit(2);
 }
 
+// A folder whose name carries [SERIAL] runs whole, in collection order, inside ONE newman process.
+// It is for cases that change gateway-wide state (a feature flag, a singleton config) around the
+// request under test: setup, the request, cleanup. Nothing has to chain those steps through a
+// variable, so producer expansion does not hold them together, and both sharding axes used to
+// scatter them - the request ran in a fork that never did its setup while another fork's cleanup
+// undid the setup under it. Two such folders in different forks do the same to each other, since
+// the state they change is shared. So all of them go to one cell: class "other", slice 1, and a
+// filter that selects any step selects the folder (see withWholeSerialFolders).
+//
+// This only orders the forks of one run. Two runs against the same gateway still overlap, which is
+// why every run gets its own BASE_URL.
+const SERIAL_TAG = "[serial]";
+const serialFolderKey = (ancestorNames) => {
+  const names = ancestorNames || [];
+  const i = names.findIndex((name) => (name || "").toLowerCase().includes(SERIAL_TAG));
+  return i === -1 ? "" : names.slice(0, i + 1).join(" > ");
+};
+
 // Resolved against the same haystack every other predicate uses, so folder names count. Returns
 // exactly one class per item, which is what makes the shard set a partition rather than an overlap.
 const classifyItem = (item, ancestorNames) => {
+  if (serialFolderKey(ancestorNames)) return CLASS_OTHER;
   const haystack = buildHaystack(item, ancestorNames);
   for (const cls of CLASS_ORDER) {
     const aliases = FEATURE_ALIASES[cls] || [cls];
@@ -265,12 +298,48 @@ const matchesKeyword = (item, ancestorNames, haystack, keyword) => {
   return aliases.some((alias) => haystack.includes(alias));
 };
 
+// sdkRouteProviderOf returns the provider a typed Interactions request on /genai, or a Responses
+// request on the OpenAI SDK route, names through a "<provider>/" prefix on its body's model or
+// agent, when the route's own family does not cover it. A typed Interactions request with no such
+// prefix returns the route's family (an array), so the caller keeps it out of every other partition.
+// Anything else returns undefined.
+// Scoped to the rows this rule was written for: the typed Interactions route, and Interactions rows
+// that reach Gemini through the OpenAI SDK's Responses route. Widening it re-partitions hundreds of
+// rows that other folders already rely on.
+const SDK_ROUTE_FAMILY = [
+  [/\/genai\/v1(beta1?)?\/(projects\/[^/]+\/locations\/[^/]+\/)?interactions/, ["gemini", "vertex"], false],
+  [/\/openai\/v1\/responses/, ["openai"], true],
+];
+const sdkRouteProviderOf = (item, ancestorNames) => {
+  const req = item.request || {};
+  const url = (typeof req.url === "string" ? req.url : req.url?.raw) || "";
+  const route = SDK_ROUTE_FAMILY.find(([re]) => re.test(url));
+  if (!route) return undefined;
+  if (route[2] && !(ancestorNames || []).some((n) => /interactions/i.test(n))) return undefined;
+  const m = (req.body?.raw || "").match(/"(?:model|agent)"\s*:\s*"([a-z_-]+)\//);
+  if (m && Object.hasOwn(PROVIDER_KEYWORDS, m[1]) && !route[1].includes(m[1])) return m[1];
+  // A typed Interactions row with no foreign prefix runs on the route's own family, whatever
+  // provider a fallback or the case name mentions.
+  return route[2] ? undefined : route[1];
+};
+
 // The `provider` override exists for --plan, which sizes every (provider, class) cell in one pass
 // and so must evaluate this predicate once per provider in the roster. Defaulting to the global
 // keeps every normal call site unchanged, and routing the collision rules through the parameter
 // rather than the global is what keeps the planner's cells identical to the shards' own selection.
 const itemMatchesProvider = (item, ancestorNames, provider = PROVIDER) => {
   if (!provider) return true;
+  // A request that names a known provider in a "provider" form field belongs to that provider
+  // only. Its URL can match another provider's route keyword (an Azure upload posts to
+  // /openai/v1/files), and that keyword must not pull it into the other partition.
+  const declared = declaredProviderOf(item);
+  if (declared && Object.hasOwn(PROVIDER_KEYWORDS, declared)) return declared === provider;
+  // A request on a provider SDK route (/genai, /openai) whose body names its model or agent with
+  // another provider's prefix runs on that provider: the route only picks the wire shape. The
+  // route keyword must not pull it into the route's own partition, and the prefix decides.
+  const routed = sdkRouteProviderOf(item, ancestorNames);
+  if (typeof routed === "string") return routed === provider;
+  if (routed && !routed.includes(provider)) return false;
   const keywords = PROVIDER_KEYWORDS[provider] || [provider];
   const haystack = buildHaystack(item, ancestorNames);
   // OpenRouter rows (model "openrouter/<vendor>/<model>") embed vendor substrings like
@@ -279,6 +348,12 @@ const itemMatchesProvider = (item, ancestorNames, provider = PROVIDER) => {
   const isOpenRouter = haystack.includes("openrouter");
   if (provider === "openrouter") return isOpenRouter;
   if (isOpenRouter) return false;
+  // GitHub Copilot rows (model "github-copilot/<model>") serve gpt-, claude- and gemini models,
+  // so they'd otherwise be claimed by those partitions and run without Copilot credentials.
+  // Route them exclusively to github-copilot, which is opt-in via PROVIDER=github-copilot.
+  const isCopilot = haystack.includes("github-copilot");
+  if (provider === "github-copilot") return isCopilot;
+  if (isCopilot) return false;
   // Bedrock Mantle rows (model "bedrock_mantle/...") contain the substring "bedrock", so they'd
   // otherwise be claimed by the bedrock partition too. Route them exclusively to bedrock_mantle.
   const isMantle = haystack.includes("bedrock_mantle") || haystack.includes("bedrock-mantle");
@@ -286,10 +361,21 @@ const itemMatchesProvider = (item, ancestorNames, provider = PROVIDER) => {
   if (isMantle) return false;
   // Vertex rows run Gemini models (model "vertex/gemini-..."), so they'd otherwise be claimed
   // by the gemini partition too - same collision class as openrouter/bedrock_mantle above.
-  // Route them exclusively to vertex.
+  // Route them exclusively to vertex. Vertex Model Garden rows ("vertex/minimaxai/minimax-m2-maas")
+  // name the model vendor the same way, so minimax is excluded for the same reason.
   const isVertex = PROVIDER_KEYWORDS.vertex.some((k) => haystack.includes(k));
   if (provider === "vertex") return isVertex;
-  if (isVertex && (provider === "gemini" || provider === "anthropic")) return false;
+  if (isVertex && (provider === "gemini" || provider === "anthropic" || provider === "minimax")) return false;
+  // Rows that send a Gemini, OpenAI, Azure or Baseten model through the Anthropic Messages ingress
+  // (POST /anthropic/v1/messages with model "gemini/...", "openai/...", "azure/..." or "baseten/...") contain
+  // "anthropic" only because of the route or folder name, yet the upstream call goes to the
+  // model's own provider - same collision class as vertex above. Keep them out of the anthropic
+  // partition; they still match their own provider's keywords through the model prefix.
+  if (provider === "anthropic" && /"model"\s*:\s*"(gemini|openai|azure|baseten)\//.test(item.request?.body?.raw || "")) return false;
+  // A row that sends an OpenAI model on an OpenAI-shaped route can name Gemini in its folder or name, as one that
+  // replays Gemini's items does. It calls OpenAI, so a gemini run leaves it to the openai partition. A row on a
+  // Google SDK route stays: that is the ingress under test.
+  if (provider === "gemini" && /"model"\s*:\s*"openai\//.test(item.request?.body?.raw || "") && /\/v1\/(responses|chat\/completions)$/.test((item.request?.url?.raw || "").split("?")[0]) && !(item.request?.url?.raw || "").includes("/genai/")) return false;
   // Runware rows name the upstream vendor inside the AIR model id ("runware/anthropic:claude@...",
   // "runware/google:gemini@...", "runware/minimax:..."), so they'd otherwise be claimed by those
   // partitions too - same collision class as openrouter/bedrock_mantle/vertex above. Route them
@@ -297,6 +383,32 @@ const itemMatchesProvider = (item, ancestorNames, provider = PROVIDER) => {
   const isRunware = haystack.includes("runware");
   if (provider === "runware") return isRunware;
   if (isRunware) return false;
+  // MachGen model ids often carry the original vendor ("machgen/MiniMax-H3", "machgen/FLUX.2-dev"),
+  // so the minimax and replicate ("flux") partitions would claim them too. Route them exclusively
+  // to machgen, so those runs do not try to reach MachGen without its key.
+  const isMachGen = haystack.includes("machgen");
+  if (provider === "machgen") return isMachGen;
+  if (isMachGen) return false;
+
+  // Soniox rows on the OpenAI drop-in routes carry the openai keywords in their URL, so route them exclusively to soniox.
+  // A Soniox row is known by its model prefix, name, URL or folder; prose in a request body is not identity.
+  const isSoniox =
+    /"model"\s*:\s*"soniox\//.test(item.request?.body?.raw || "") ||
+    buildHaystack({ ...item, request: { ...item.request, body: undefined } }, ancestorNames).includes("soniox");
+  if (provider === "soniox") return isSoniox;
+  if (isSoniox) return false;
+  // Hugging Face's router reaches Baseten-hosted models ("huggingface/baseten/..."), so those rows
+  // contain "baseten" too. They call Hugging Face with a Hugging Face token, never the baseten
+  // provider, so keep them out of the baseten partition. A Hugging Face row is known by what it
+  // calls or is named: its model prefix, or its name, URL, description or folder. Prose in a
+  // request body is not identity, so a Baseten prompt that mentions Hugging Face stays a Baseten
+  // row, and the huggingface partition does not claim it either.
+  const bodyRaw = item.request?.body?.raw || "";
+  const isHuggingFace =
+    /"model"\s*:\s*"huggingface\//.test(bodyRaw) ||
+    buildHaystack({ ...item, request: { ...item.request, body: undefined } }, ancestorNames).includes("huggingface");
+  if (provider === "baseten" && isHuggingFace) return false;
+  if (provider === "huggingface" && !isHuggingFace && /"model"\s*:\s*"baseten\//.test(bodyRaw)) return false;
   // bedrock_openai rows (token-parity-matrix.mjs's "one more model per provider" addition -
   // gpt-oss-family models on Bedrock) contain "openai" in the backend key/model, so they'd
   // otherwise be claimed by the openai partition too - same collision class as above. Route
@@ -304,6 +416,11 @@ const itemMatchesProvider = (item, ancestorNames, provider = PROVIDER) => {
   // keyword with no extra logic needed for that direction).
   const isBedrockOpenai = haystack.includes("bedrock_openai");
   if (isBedrockOpenai && provider === "openai") return false;
+  // Azure GPT Live rows create sessions on Azure, named by the model ("azure/gpt-live-1") or by the
+  // Azure OpenAI SDK user agent, but their route and model name also match the openai keywords, so
+  // an openai run would bill a second Azure session. Route them exclusively to azure.
+  const isAzureLive = haystack.includes("/live/sessions") && (/"model"\s*:\s*"azure\//.test(item.request?.body?.raw || "") || haystack.includes("azureopenai"));
+  if (isAzureLive && provider === "openai") return false;
   return keywords.some((k) => haystack.includes(k));
 };
 
@@ -393,6 +510,14 @@ const itemMatchesRerunFailed = (item) => {
   return failedNames.has(item.name);
 };
 
+// Keeps an item in the pass it belongs to: with --only-serial only [SERIAL] folders, with
+// --exclude-serial everything else, and with neither, everything.
+const itemMatchesSerialPass = (ancestorNames) => {
+  if (!ONLY_SERIAL && !EXCLUDE_SERIAL) return true;
+  const serial = !!serialFolderKey(ancestorNames);
+  return ONLY_SERIAL ? serial : !serial;
+};
+
 const itemIsExcluded = (item, ancestorNames) => {
   if (!EXCLUDE_FEATURE_ANY_PARTS.length) return false;
   const haystack = buildHaystack(item, ancestorNames);
@@ -406,6 +531,7 @@ const itemIsExcluded = (item, ancestorNames) => {
 const passes = (item, ancestorNames, overrides = {}) => {
   if (!item.request) return true; // folders pass; we filter their items below
   if (itemIsExcluded(item, ancestorNames)) return false;
+  if (!itemMatchesSerialPass(ancestorNames)) return false;
   return itemMatchesProvider(item, ancestorNames, overrides.provider ?? PROVIDER) &&
     itemMatchesFeature(item, ancestorNames) &&
     itemMatchesFeatureAny(item, ancestorNames) &&
@@ -437,8 +563,31 @@ const filterTree = (items, keep) => {
 // --provider/--feature slicing whenever the two ends of a chain match differently. So after the
 // user's predicates decide the initial set, pull in each selected item's producers transitively.
 // Collection order is untouched, and producers already precede consumers there.
+//
+// Earlier consumers of the same variable are pulled in too. A chain's middle step can change
+// server state (a session binding, say) without setting any variable, so it is never anybody's
+// producer, and cost slicing would otherwise run the final step in a shard without it - against
+// state the middle step never touched. Consumer counts stay small (at most a handful per variable
+// in this collection), so this never balloons a shard.
 const expandWithProducers = (selected, entries) => {
   const producerIndex = buildProducerIndex(entries);
+  // Both kinds of chain: a {{var}} in the body or URL, and a collectionVariables.get() in a
+  // script. The second is the cache-parity rounds - see scriptDependencies - and was the gap that
+  // let --rerun-failed replay every "round 2 (read)" without its "round 1 (write)", and let a
+  // cost slice put the two rounds of one cell in different newman processes. Both read as
+  // read=0 write=N: a cold write, not a cache defect.
+  const depsOf = (item) => [
+    ...chainedDependencies(item, producerIndex),
+    ...scriptDependencies(item, producerIndex),
+  ];
+  const position = new Map(entries.map(({ item }, i) => [item, i]));
+  const consumersOf = new Map();
+  for (const { item } of entries) {
+    for (const { variable } of depsOf(item)) {
+      if (!consumersOf.has(variable)) consumersOf.set(variable, []);
+      consumersOf.get(variable).push(item);
+    }
+  }
 
   const keep = new Set(selected);
   const queue = [...selected];
@@ -450,18 +599,60 @@ const expandWithProducers = (selected, entries) => {
     // request that sets nothing while the actual producer is never pulled in -
     // leaving the consumer to fail on an unsubstituted {{var}}, which is the
     // failure this whole function exists to prevent.
-    for (const { producer, producerItem: dep, variable } of chainedDependencies(item, producerIndex)) {
+    for (const { producer, producerItem: dep, variable } of depsOf(item)) {
+      for (const step of consumersOf.get(variable) || []) {
+        if (keep.has(step) || position.get(step) >= position.get(item)) continue;
+        keep.add(step);
+        queue.push(step);
+        pulled.push(`${item.name} <- ${variable} <- ${step.name} (earlier chain step)`);
+      }
       if (!dep || keep.has(dep)) continue;
       keep.add(dep);
       queue.push(dep);
       pulled.push(`${item.name} <- ${variable} <- ${producer}`);
     }
   }
+  // An "interactions cleanup" step whose every producer already runs is kept too, although it comes
+  // later: producers are pulled in for any consumer, so a filtered run creates the stored run and
+  // would otherwise never delete it. It is added alone, never expanded, so it brings in no other
+  // request. Scoped to the Interactions folders; other suites keep their own cleanup arrangements.
+  for (const { item, ancestors } of entries) {
+    if (keep.has(item) || !/interactions cleanup:/i.test(item.name || "")) continue;
+    // An explicit exclusion still wins: the cleanup is added for its producers, not re-selected.
+    if (itemIsExcluded(item, ancestors)) continue;
+    const deps = depsOf(item);
+    if (!deps.length || !deps.every(({ producerItem }) => producerItem && keep.has(producerItem))) continue;
+    keep.add(item);
+    pulled.push(`${item.name} (cleanup of ${deps.map((d) => d.variable).join(", ")})`);
+  }
   if (pulled.length) {
     console.error(`[filter-collection] pulled in ${pulled.length} prerequisite request(s) for chained variables:`);
     for (const line of pulled) console.error(`  ${line}`);
   }
   return keep;
+};
+
+// Slices everything except the [SERIAL] folders, which all ride in slice 1 so that no two of them
+// run concurrently. Their cost is not balanced against the other slices: there are a handful of
+// such rows, and a lighter slice 1 is cheaper than a request racing its own cleanup.
+const sliceKeepingSerialFolders = (matched, serialKeyOf) => {
+  const serial = matched.filter((item) => serialKeyOf.get(item));
+  const sliced = sliceByCost(matched.filter((item) => !serialKeyOf.get(item)), SHARD_COUNT, SHARD_INDEX, timings);
+  return SHARD_INDEX === 1 ? [...serial, ...sliced] : sliced;
+};
+
+// A [SERIAL] folder is all or nothing: one selected step brings every step. A rerun of the failed
+// request or a narrow FEATURE would otherwise replay it without its setup, or change the gateway
+// and never run the cleanup that puts it back.
+const withWholeSerialFolders = (selected, entries, serialKeyOf) => {
+  const wanted = new Set(selected.map((item) => serialKeyOf.get(item)).filter(Boolean));
+  if (!wanted.size) return selected;
+  const have = new Set(selected);
+  const pulled = entries.map(({ item }) => item).filter((item) => wanted.has(serialKeyOf.get(item)) && !have.has(item));
+  if (pulled.length) {
+    console.error(`[filter-collection] pulled in ${pulled.length} request(s) to keep [SERIAL] folder(s) whole`);
+  }
+  return [...selected, ...pulled];
 };
 
 const collection = JSON.parse(readFileSync(SOURCE, "utf8"));
@@ -527,9 +718,12 @@ const matched = entries.filter(({ item, ancestors }) => passes(item, ancestors))
 // survive across invocations. Slicing afterwards would cut producers away from the consumers that
 // were just given them. The cost is that a producer shared by consumers in two slices runs in
 // both, which is the same duplication --class sharding already accepts for the same reason.
-const selected = SHARD_COUNT ? sliceByCost(matched, SHARD_COUNT, SHARD_INDEX, timings) : matched;
+const serialKeyOf = new Map(entries.map(({ item, ancestors }) => [item, serialFolderKey(ancestors)]));
+const sliced = SHARD_COUNT ? sliceKeepingSerialFolders(matched, serialKeyOf) : matched;
+// The sweep never pulls a [SERIAL] folder back in: those run in their own pass.
+const selected = EXCLUDE_SERIAL ? sliced : withWholeSerialFolders(sliced, entries, serialKeyOf);
 const keep = expandWithProducers(selected, entries);
 const filtered = { ...collection, item: filterTree(collection.item || [], keep) };
 const totalAfter = JSON.stringify(filtered).match(/"request":/g)?.length || 0;
 writeFileSync(OUT, JSON.stringify(filtered, null, 2));
-console.error(`[filter-collection] wrote ${OUT} with ${totalAfter} requests after filter (provider=${PROVIDER || "-"}, feature=${FEATURE_PARTS.join("+") || "-"}, feature-any=${FEATURE_ANY_PARTS.join("|") || "-"}, class=${CLASS || "-"}, shard=${SHARD_COUNT ? `${SHARD_INDEX}/${SHARD_COUNT} of ${matched.length}` : "-"}, smoke=${SMOKE || "-"}, rerun-failed=${RERUN_FAILED})`);
+console.error(`[filter-collection] wrote ${OUT} with ${totalAfter} requests after filter (provider=${PROVIDER || "-"}, feature=${FEATURE_PARTS.join("+") || "-"}, feature-any=${FEATURE_ANY_PARTS.join("|") || "-"}, class=${CLASS || "-"}, shard=${SHARD_COUNT ? `${SHARD_INDEX}/${SHARD_COUNT} of ${matched.length}` : "-"}, smoke=${SMOKE || "-"}, rerun-failed=${RERUN_FAILED}, serial=${ONLY_SERIAL ? "only" : EXCLUDE_SERIAL ? "excluded" : "-"})`);

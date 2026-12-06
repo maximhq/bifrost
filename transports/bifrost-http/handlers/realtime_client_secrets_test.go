@@ -4,17 +4,29 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
 	bifrost "github.com/maximhq/bifrost/core"
 	openaiProvider "github.com/maximhq/bifrost/core/providers/openai"
 	"github.com/maximhq/bifrost/core/schemas"
-	"github.com/maximhq/bifrost/framework/kvstore"
+	"github.com/maximhq/bifrost/framework/grant"
 	"github.com/maximhq/bifrost/plugins/governance"
-	"github.com/maximhq/bifrost/transports/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/valyala/fasthttp"
 )
+
+// newRealtimeClientSecretsHandler builds the handler over config with a client that no test here
+// calls, failing the test on an error.
+func newRealtimeClientSecretsHandler(t *testing.T, config *lib.Config) *RealtimeClientSecretsHandler {
+	t.Helper()
+	h, err := NewRealtimeClientSecretsHandler(&bifrost.Bifrost{}, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h
+}
 
 func TestRealtimeSessionRoutesOnlyExposeGAClientSecrets(t *testing.T) {
 	handler := &RealtimeClientSecretsHandler{}
@@ -357,12 +369,15 @@ func TestRewriteGASessionTranscriptionModelNoOpForFullRealtimeSession(t *testing
 func TestParseRealtimeEphemeralKeyMapping(t *testing.T) {
 	t.Parallel()
 
-	token, ttl, ok := parseRealtimeEphemeralKeyMapping([]byte(`{
+	token, ttl, nested, ok := parseRealtimeEphemeralKeyMapping([]byte(`{
 		"value": "ek_test_123",
 		"expires_at": 4102444800
 	}`))
 	if !ok {
 		t.Fatal("expected ephemeral mapping to be parsed")
+	}
+	if nested {
+		t.Fatal("expected top-level secret shape")
 	}
 	if token != "ek_test_123" {
 		t.Fatalf("token = %q, want %q", token, "ek_test_123")
@@ -375,7 +390,7 @@ func TestParseRealtimeEphemeralKeyMapping(t *testing.T) {
 func TestParseRealtimeEphemeralKeyMapping_NestedFallback(t *testing.T) {
 	t.Parallel()
 
-	token, ttl, ok := parseRealtimeEphemeralKeyMapping([]byte(`{
+	token, ttl, nested, ok := parseRealtimeEphemeralKeyMapping([]byte(`{
 		"client_secret": {
 			"value": "ek_test_nested",
 			"expires_at": 4102444800
@@ -383,6 +398,9 @@ func TestParseRealtimeEphemeralKeyMapping_NestedFallback(t *testing.T) {
 	}`))
 	if !ok {
 		t.Fatal("expected nested ephemeral mapping to be parsed")
+	}
+	if !nested {
+		t.Fatal("expected nested secret shape")
 	}
 	if token != "ek_test_nested" {
 		t.Fatalf("token = %q, want %q", token, "ek_test_nested")
@@ -392,55 +410,116 @@ func TestParseRealtimeEphemeralKeyMapping_NestedFallback(t *testing.T) {
 	}
 }
 
-func TestCacheRealtimeEphemeralKeyMappingStoresKeyID(t *testing.T) {
+// TestParseRealtimeEphemeralKeyMapping_RejectsCompositeShapes is a regression
+// test for a coderabbit-caught bug: json.Unmarshal preserves fields absent from
+// the new JSON, so a top-level field left over from the failed first parse could
+// combine with a nested field into a token/expiry pair no single shape carried.
+func TestParseRealtimeEphemeralKeyMapping_RejectsCompositeShapes(t *testing.T) {
 	t.Parallel()
 
-	store, err := kvstore.New(kvstore.Config{})
-	if err != nil {
-		t.Fatalf("kvstore.New() error = %v", err)
+	// Top-level value + nested expiry: neither shape is complete on its own.
+	if _, _, _, ok := parseRealtimeEphemeralKeyMapping([]byte(`{
+		"value": "ek_top_only",
+		"client_secret": {
+			"expires_at": 4102444800
+		}
+	}`)); ok {
+		t.Fatal("top-level value must not combine with nested expires_at")
 	}
-	defer store.Close()
 
-	body := []byte(`{
-		"value": "ek_test_456",
-		"expires_at": ` + "4102444800" + `
-	}`)
-	cacheRealtimeEphemeralKeyMapping(store, body, "key_123", "sk-bf-test")
-
-	raw, err := store.Get(buildRealtimeEphemeralKeyMappingKey("ek_test_456"))
-	if err != nil {
-		t.Fatalf("store.Get() error = %v", err)
-	}
-	mapping, ok := raw.(realtimeEphemeralKeyMapping)
-	if !ok {
-		t.Fatalf("cached value type = %T, want realtimeEphemeralKeyMapping", raw)
-	}
-	if mapping.KeyID != "key_123" {
-		t.Fatalf("mapping.KeyID = %q, want %q", mapping.KeyID, "key_123")
-	}
-	if mapping.VirtualKey != "sk-bf-test" {
-		t.Fatalf("mapping.VirtualKey = %q, want %q", mapping.VirtualKey, "sk-bf-test")
+	// Top-level expiry + nested value: the mirror composite.
+	if _, _, _, ok := parseRealtimeEphemeralKeyMapping([]byte(`{
+		"expires_at": 4102444800,
+		"client_secret": {
+			"value": "ek_nested_only"
+		}
+	}`)); ok {
+		t.Fatal("nested value must not combine with top-level expires_at")
 	}
 }
 
-func TestCacheRealtimeEphemeralKeyMappingSkipsExpiredSecrets(t *testing.T) {
+func TestRealtimeMappingVirtualKeyUsesRequestHeader(t *testing.T) {
 	t.Parallel()
 
-	store, err := kvstore.New(kvstore.Config{})
-	if err != nil {
-		t.Fatalf("kvstore.New() error = %v", err)
+	var ctx fasthttp.RequestCtx
+	ctx.Request.Header.Set("Authorization", "Bearer sk-bf-header")
+
+	if got := governance.ParseVirtualKeyFromFastHTTPRequest(&ctx); got == nil || *got != "sk-bf-header" {
+		t.Fatalf("ParseVirtualKeyFromFastHTTPRequest() = %v, want request virtual key", got)
 	}
-	defer store.Close()
+}
+
+func TestRealtimeMappingVirtualKeyUsesSettledBearerCredential(t *testing.T) {
+	t.Parallel()
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	lib.RecordCredential(ctx, grant.NewCredential(grant.CredentialVirtualKey, "sk-bf-bearer"))
+
+	if got := realtimeMappingVirtualKey(ctx); got != "sk-bf-bearer" {
+		t.Fatalf("realtimeMappingVirtualKey() = %q, want settled bearer virtual key", got)
+	}
+}
+
+func TestRealtimeMappingVirtualKeyFallsBackToContextValue(t *testing.T) {
+	t.Parallel()
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyVirtualKey, "sk-bf-context")
+
+	if got := realtimeMappingVirtualKey(ctx); got != "sk-bf-context" {
+		t.Fatalf("realtimeMappingVirtualKey() = %q, want context virtual key", got)
+	}
+}
+
+func TestReplaceAndCacheRealtimeEphemeralToken(t *testing.T) {
+	t.Parallel()
+
+	_, tables := realtimeKeysForTest(t)
+	store := tables.RealtimeKeys
+
+	resp := &schemas.BifrostPassthroughResponse{Body: []byte(`{
+		"value": "ek_provider_456",
+		"expires_at": 4102444800
+	}`)}
+	if bifrostErr := replaceAndCacheRealtimeEphemeralToken(store, resp, "key_123", "sk-bf-test"); bifrostErr != nil {
+		t.Fatalf("replaceAndCacheRealtimeEphemeralToken() error = %v", bifrostErr)
+	}
+
+	var rewritten struct {
+		Value string `json:"value"`
+	}
+	if err := json.Unmarshal(resp.Body, &rewritten); err != nil {
+		t.Fatalf("json.Unmarshal() error = %v", err)
+	}
+	if !strings.HasPrefix(rewritten.Value, "ek_bf_") {
+		t.Fatalf("returned token = %q, want Bifrost token", rewritten.Value)
+	}
+	if rewritten.Value == "ek_provider_456" {
+		t.Fatal("returned provider token unchanged")
+	}
+
+	mapping, ok := store.Get(buildRealtimeEphemeralKeyMappingKey(rewritten.Value))
+	if !ok {
+		t.Fatal("expected the mapping to be stored")
+	}
+	if mapping.KeyID != "key_123" || mapping.VirtualKey != "sk-bf-test" || mapping.ProviderToken != "ek_provider_456" {
+		t.Fatalf("mapping = %#v, want key, virtual key, and provider token", mapping)
+	}
+}
+
+func TestReplaceAndCacheRealtimeEphemeralTokenRejectsExpiredSecret(t *testing.T) {
+	t.Parallel()
+
+	_, tables := realtimeKeysForTest(t)
+	store := tables.RealtimeKeys
 
 	expired := time.Now().Add(-time.Minute).Unix()
-	body := fmt.Appendf(nil, `{
+	resp := &schemas.BifrostPassthroughResponse{Body: fmt.Appendf(nil, `{
 		"value": "ek_expired",
 		"expires_at": %d
-	}`, expired)
-	cacheRealtimeEphemeralKeyMapping(store, body, "key_123", "")
-
-	if _, err := store.Get(buildRealtimeEphemeralKeyMappingKey("ek_expired")); err == nil {
-		t.Fatal("expected no cached mapping for expired token")
+	}`, expired)}
+	if bifrostErr := replaceAndCacheRealtimeEphemeralToken(store, resp, "key_123", ""); bifrostErr == nil {
+		t.Fatal("expected expired provider secret to be rejected")
 	}
 }
 
@@ -556,6 +635,10 @@ func (m *mockRealtimeMintingGovernancePlugin) LoadBalanceProvider(_ *schemas.Bif
 	return nil
 }
 
+func (m *mockRealtimeMintingGovernancePlugin) IsMCPAllowedForUser(_ context.Context, _, _ string) bool {
+	return false
+}
+
 func TestRealtimeClientSecretsEvaluateMintingGovernance_RequiresAccess(t *testing.T) {
 	t.Parallel()
 
@@ -572,7 +655,7 @@ func TestRealtimeClientSecretsEvaluateMintingGovernance_RequiresAccess(t *testin
 	plugins := []schemas.BasePlugin{plugin}
 	config.BasePlugins.Store(&plugins)
 
-	handler := NewRealtimeClientSecretsHandler(nil, config)
+	handler := newRealtimeClientSecretsHandler(t, config)
 	bifrostCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	defer bifrostCtx.Done()
 
@@ -598,7 +681,7 @@ func TestRealtimeClientSecretsEvaluateMintingGovernance_PassesContext(t *testing
 	}
 	config.BasePlugins.Store(&plugins)
 
-	handler := NewRealtimeClientSecretsHandler(nil, config)
+	handler := newRealtimeClientSecretsHandler(t, config)
 	bifrostCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	defer bifrostCtx.Done()
 	bifrostCtx.SetValue(schemas.BifrostContextKeyUserID, "user_123")
@@ -627,7 +710,7 @@ func TestRealtimeClientSecretsEvaluateMintingGovernance_PassesContext(t *testing
 func TestRealtimeClientSecretsEvaluateMintingGovernance_ContinuesWithoutGovernance(t *testing.T) {
 	t.Parallel()
 
-	handler := NewRealtimeClientSecretsHandler(nil, &lib.Config{})
+	handler := newRealtimeClientSecretsHandler(t, &lib.Config{})
 	bifrostCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	defer bifrostCtx.Done()
 

@@ -259,6 +259,23 @@ func TestResponsesToolUnmarshalNullFunctionWrapper(t *testing.T) {
 	assert.NotNil(t, tool.ResponsesToolFunction)
 }
 
+// TestResponsesToolRoundTripPreservesExplicitEmptyRequired checks the /v1/responses
+// ingress: strict validators reject a zero-argument schema without required, so an
+// explicit required: [] must survive decode and re-encode.
+func TestResponsesToolRoundTripPreservesExplicitEmptyRequired(t *testing.T) {
+	const input = `{"type":"function","name":"run_tests","parameters":{"type":"object","properties":{},"required":[],"additionalProperties":false},"strict":true}`
+
+	var tool ResponsesTool
+	require.NoError(t, Unmarshal([]byte(input), &tool))
+	require.NotNil(t, tool.ResponsesToolFunction)
+	require.NotNil(t, tool.ResponsesToolFunction.Parameters)
+	require.NotNil(t, tool.ResponsesToolFunction.Parameters.Required, "decode must keep an explicit [] distinct from an absent required")
+
+	out, err := MarshalSorted(tool)
+	require.NoError(t, err)
+	assert.Equal(t, input, string(out))
+}
+
 // TestResponsesToolMarshalUnmarshalRoundTrip walks every tool type through
 // Unmarshal -> MarshalSorted and asserts the JSON is preserved. This is the
 // broadest guard on the decoder refactor: if any type's embedded struct stops
@@ -280,6 +297,7 @@ func TestResponsesToolMarshalUnmarshalRoundTrip(t *testing.T) {
 		{name: "file_search", in: `{"type":"file_search","vector_store_ids":["vs_1"]}`},
 		{name: "mcp", in: `{"type":"mcp","server_label":"srv","server_url":"https://example.com"}`},
 		{name: "local_shell", in: `{"type":"local_shell"}`},
+		{name: "computer", in: `{"type":"computer"}`},
 		{name: "image_generation", in: `{"type":"image_generation"}`},
 		{name: "web_search canonical", in: `{"type":"web_search","max_uses":3}`},
 		{
@@ -323,6 +341,25 @@ func TestResponsesToolMarshalUnmarshalRoundTrip(t *testing.T) {
 			assert.JSONEq(t, want, string(out))
 		})
 	}
+}
+
+// TestResponsesToolComputerRoundTripsBare locks in issue #7425: OpenAI's
+// computer tool for GPT-6 Astra / GPT-5.6 is exactly {"type":"computer"}. It
+// used to be folded into computer_use_preview by the "computer" prefix match
+// (meant for Anthropic's dated computer_20250124 variants), and OpenAI then
+// rejected the request with "Tool 'computer_use_preview' is not supported".
+// Byte-equality matters: OpenAI 400s on any extra field (display_*, environment).
+func TestResponsesToolComputerRoundTripsBare(t *testing.T) {
+	const in = `{"type":"computer"}`
+
+	var tool ResponsesTool
+	require.NoError(t, Unmarshal([]byte(in), &tool))
+	assert.Equal(t, ResponsesToolTypeComputer, tool.Type)
+	assert.Nil(t, tool.ResponsesToolComputerUsePreview)
+
+	out, err := MarshalSorted(tool)
+	require.NoError(t, err)
+	assert.Equal(t, in, string(out))
 }
 
 // =============================================================================

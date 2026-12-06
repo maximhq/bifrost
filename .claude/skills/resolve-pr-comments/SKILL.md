@@ -228,11 +228,11 @@ gh api repos/OWNER/REPO/pulls/PR_NUMBER/comments/COMMENT_ID/replies -X POST -f b
 - `COMMENT_ID` is the numeric comment id (same as GraphQL `databaseId` from the thread's first comment).
 - Request body: only `body` (string). No `in_reply_to`, `commit_id`, or path params.
 
-## Step 5a: Run unit tests, then hand over the harness command
+## Step 5a: Run the tests, then hand over the harness command
 
 After the local edits for a comment (or for the batch), run the tests yourself and report the result. Do **not** run the provider harness - that run is the user's to trigger.
 
-Use the Makefile recipes, never raw `go test`. For a non-exempt wire-visible change under `core/` or a provider package, `make test-core` is required rather than optional: it is the canonical provider-test harness, and AGENTS.md names it and the unit tests together as the agent's finish line.
+Use the Makefile recipes, never raw `go test`. A non-exempt wire-visible change on any layer of the request path (`core/`, `framework/`, `transports/bifrost-http/`, `plugins/`) requires the regression tests from AGENTS.md "Testing" rather than treating them as optional - unit tests plus a provider-harness case. When `core/` or a provider package is touched, `make test-core` is the canonical provider-test harness, and AGENTS.md names it and the unit tests together as the agent's finish line.
 
 ```bash
 # scoped to the tests you touched (preferred; PATTERN is a regex)
@@ -243,6 +243,12 @@ make test-core PROVIDER=<provider> TESTCASE=<leaf-subtest-name>
 ```
 
 Report which scope ran, with pass and fail counts. A bare `make test-core PROVIDER=<provider>` runs only the live `Test<Provider>` e2e umbrella and skips every standalone unit test in that package, so it is never a substitute for a scoped run.
+
+A fix to MCP behaviour (MCP clients, `/mcp`, tool execution, MCP tools in inference, filtering, Virtual MCPs, per-user discovery, MCP logs) needs MCP harness cases instead of a provider-harness case: write them from `.claude/skills/mcp-harness/SKILL.md` and run them yourself with `TESTS=<ID>,<ID> make run-mcp-harness-test`, since that harness is hermetic. Report the IDs and results; hand over the provider-harness block below only when the fix also changes how a provider converts tool definitions or tool calls.
+
+A fix to semantic cache behaviour (what the cache writes, hits or replays, `cache_debug` and the cache headers, identity scoping, the clear endpoints, the plugin's config, the vector stores) needs semantic cache wiring rows instead of a provider-harness case: write them from `.claude/skills/semantic-cache-wiring/SKILL.md`, regenerate the collection, run the offline checks from skill section 5 (unit tests on the plugin's fake stores, the transport tests, `node tests/e2e/api/runners/lib/semantic-cache-wiring.test.mjs`) with the commands as the section writes them, since no Makefile recipe runs plugin or transport tests by name and the raw `go test` rule above is about provider tests, and close the report with skill section 5's block in place of the provider-harness block below: the whole plugin package, whose existing tests need `OPENAI_API_KEY` and a running Weaviate and skip themselves without them, and the suite's live run scoped to the folders the fix reaches. Both need provider keys and are paid. Report a skipped test as skipped, never as passed. Hand over the provider-harness block as well only when the fix also changes what a provider receives or returns on a request the cache does not answer.
+
+A fix to routing behaviour (routing rules, model routers and the complexity router, the model catalog and key aliases, virtual key routing and governance load balancing, key selection, key pins and direct keys, session affinity, fallbacks and retries, `routing_info` and the routing log) needs routing harness cases instead of a provider-harness case: write them from `.claude/skills/routing-harness/SKILL.md`, extending the generator when it has no step for the case, regenerate the collections, run the Go tests from skill section 5 with the commands as the section writes them (no Makefile recipe runs these packages' tests by name, and the raw `go test` rule above is about provider tests) and `node tests/e2e/api/collections/collection-scripts.test.mjs`, and close the report with the routing harness runs (skill section 5) in place of the provider-harness block below, since those runs are paid. Hand over the provider-harness block as well when the fix also changes what a provider receives or returns, or touches an existing routing folder in `provider-harness.json`.
 
 Close the report with this block. Both commands must be final and copy-pasteable: the `make dev` line that starts the server, and the single-line `make run-provider-harness-test` line that runs against it. Do not draw a box around them, since border characters make the commands impossible to select.
 
@@ -256,12 +262,12 @@ lsof -nP -iTCP:8080 -sTCP:LISTEN
 make dev APP_DIR=$(pwd)/tests/integrations/python
 
 # 3. run the harness against that server
-make run-provider-harness-test APP_DIR=$(pwd)/tests/integrations/python CI=1 HARNESS_MAX_REQUESTS=<ceiling> PROVIDER=<provider> FEATURE="<keyword>"
+make run-provider-harness-test PROVIDER=<provider> FEATURE="<keyword>"
 ```
 
-`APP_DIR` must be an **absolute** path. `run-provider-harness-test` uses it verbatim (Makefile:2255), unlike `make dev` which wraps it in `$(abspath)`; a relative value resolves against the wrong cwd in `logs-db-url.js` and the dbverify reporter.
+Do not pass `APP_DIR` or `CI=1` to `run-provider-harness-test`. `APP_DIR` already defaults to `tests/integrations/python` (Makefile:2255), the same profile `make dev` is pointed at, and `CI=1` suppresses the interactive HTML viewer that makes a live run readable. `make dev` is the one that needs `APP_DIR` spelled out, because it is what decides which code and config the server runs.
 
-**Never print the block with a placeholder still in it.** `<ceiling>`, `<provider>` and `<keyword>` are for this template only. Substitute the real values for the change before showing it, so every line can be pasted straight into a shell, and say in one line why that scope covers the change. If the change is not wire-visible (comments, renames, test-only edits), skip the block and say it is exempt instead.
+**Never print the block with a placeholder still in it.** `<provider>` and `<keyword>` are for this template only. Substitute the real values for the change before showing it, so every line can be pasted straight into a shell, and say in one line why that scope covers the change. If the change is not wire-visible (comments, renames, test-only edits), skip the block and say it is exempt instead.
 
 ## Step 5b: Push and Reply to FIX comments
 
@@ -331,7 +337,7 @@ If count is 0 (across all pages), report success. If comments remain:
 6. **Update tracking file** after each action
 7. **Some bots are slow** - CodeRabbit may take minutes to auto-resolve after push
 8. **User pushes manually** - This skill never commits or pushes; the user must push code changes before expecting auto-resolution of FIX actions
-9. **Never run the provider harness** - run the unit tests, then print the Step 5a block with both final commands filled in so the user runs the harness themselves
+9. **Never run the provider harness** - run the tests via `make test-core`, then print the Step 5a block with both final commands filled in so the user runs the harness themselves
 
 ## Error Handling
 

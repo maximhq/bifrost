@@ -591,6 +591,8 @@ func TestLogStoreParity(t *testing.T) {
 		"complexity_mechanisms": {ComplexityMechanisms: []string{"lexical"}},
 		"mechanism_skipped":     {ComplexityMechanisms: []string{"skipped"}},
 		"session":               {SessionID: "session-1"},
+		"roots_only":            {RootsOnly: true},
+		"group_sessions":        {RootsOnly: true, GroupSessions: true},
 		"objects":               {Objects: []string{"embedding"}},
 		"aliases":               {Aliases: []string{"a1"}},
 		"selected_keys":         {SelectedKeyIDs: []string{"sk1"}},
@@ -609,7 +611,7 @@ func TestLogStoreParity(t *testing.T) {
 		"missing_cost":          {MissingCostOnly: true},
 		"cache_direct":          {CacheHitTypes: []string{"direct"}},
 		"cache_semantic":        {CacheHitTypes: []string{"semantic"}},
-		"metadata":              {MetadataFilters: map[string]string{"env": "prod"}},
+		"metadata":              {MetadataFilters: map[string][]string{"env": {"prod"}}},
 		"content_search":        {ContentSearch: "charlie"},
 		"parent_request":        {ParentRequestID: "sess1"},
 		"request_id":            {RequestID: "p4"},
@@ -1033,7 +1035,7 @@ func TestLogStoreParity(t *testing.T) {
 		}
 		start := NodeUsageCursor{Timestamp: base.Add(-time.Hour)}
 		assertParity(t, stores, 1e-6, func(ctx context.Context, s LogStore) (any, error) {
-			a, err := s.GetNodeUsageAfter(ctx, "pnode", start)
+			a, err := s.GetNodeUsageAfter(ctx, "pnode", start, NodeUsageWindows{})
 			if err != nil {
 				return nil, err
 			}
@@ -1042,9 +1044,9 @@ func TestLogStoreParity(t *testing.T) {
 		// Cursor advance parity: a second scan from each store's own returned
 		// cursor must aggregate nothing on every backend.
 		for name, s := range stores {
-			first, err := s.GetNodeUsageAfter(ctx, "pnode", start)
+			first, err := s.GetNodeUsageAfter(ctx, "pnode", start, NodeUsageWindows{})
 			require.NoError(t, err, name)
-			second, err := s.GetNodeUsageAfter(ctx, "pnode", first.NextCursor)
+			second, err := s.GetNodeUsageAfter(ctx, "pnode", first.NextCursor, NodeUsageWindows{})
 			require.NoError(t, err, name)
 			assert.Zero(t, second.RowCount, "%s: cursor must not re-aggregate", name)
 		}

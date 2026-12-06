@@ -15,7 +15,7 @@ import (
 	"github.com/fasthttp/router"
 	"github.com/fasthttp/websocket"
 	"github.com/maximhq/bifrost/core/schemas"
-	"github.com/maximhq/bifrost/transports/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/valyala/fasthttp"
 )
 
@@ -77,15 +77,19 @@ type WebSocketHandler struct {
 	done           chan struct{} // Channel to signal when heartbeat goroutine has stopped
 }
 
-// NewWebSocketHandler creates a new WebSocket handler instance
-func NewWebSocketHandler(ctx context.Context, allowedOrigins []string) *WebSocketHandler {
+// NewWebSocketHandler creates a new WebSocket handler instance. ctx is required; allowedOrigins may
+// be empty.
+func NewWebSocketHandler(ctx context.Context, allowedOrigins []string) (*WebSocketHandler, error) {
+	if ctx == nil {
+		return nil, MissingDependency("websocket", "ctx")
+	}
 	return &WebSocketHandler{
 		ctx:            ctx,
 		allowedOrigins: allowedOrigins,
 		clients:        make(map[*websocket.Conn]*WebSocketClient),
 		stopChan:       make(chan struct{}),
 		done:           make(chan struct{}),
-	}
+	}, nil
 }
 
 // RegisterRoutes registers all WebSocket-related routes

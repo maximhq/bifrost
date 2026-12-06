@@ -55,7 +55,7 @@ func TestProviderShutdownRequests(t *testing.T) {
 							ChatRequest: &schemas.BifrostChatRequest{Provider: schemas.OpenAI, Model: "test-model"},
 						}
 						if streaming {
-							_, err := client.tryStreamRequest(ctx, req)
+							_, err := client.tryStreamRequest(ctx, req, 0)
 							errors <- err
 						} else {
 							_, err := client.tryRequest(ctx, req)

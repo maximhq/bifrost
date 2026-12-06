@@ -2,12 +2,20 @@ package logstore
 
 import (
 	"context"
+	bifrost "github.com/maximhq/bifrost/core"
+	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"gorm.io/driver/sqlite"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 	"path/filepath"
 	"reflect"
+	"sort"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/maximhq/bifrost/core/schemas"
 )
 
 type testLogger struct{}
@@ -308,7 +316,7 @@ func TestGetNodeUsageSinceTracksMaxTimestampAndExclusiveCursor(t *testing.T) {
 		}
 	}
 
-	usage, err := store.GetNodeUsageAfter(ctx, nodeID, NodeUsageCursor{Timestamp: base})
+	usage, err := store.GetNodeUsageAfter(ctx, nodeID, NodeUsageCursor{Timestamp: base}, NodeUsageWindows{})
 	if err != nil {
 		t.Fatalf("GetNodeUsageSince() error = %v", err)
 	}
@@ -353,7 +361,7 @@ func TestGetNodeUsageSinceTracksMaxTimestampAndExclusiveCursor(t *testing.T) {
 		t.Fatalf("Create(%s) error = %v", lateEntry.ID, err)
 	}
 
-	usage, err = store.GetNodeUsageAfter(ctx, nodeID, usage.NextCursor)
+	usage, err = store.GetNodeUsageAfter(ctx, nodeID, usage.NextCursor, NodeUsageWindows{})
 	if err != nil {
 		t.Fatalf("GetNodeUsageAfter(after inc cursor) error = %v", err)
 	}
@@ -367,7 +375,7 @@ func TestGetNodeUsageSinceTracksMaxTimestampAndExclusiveCursor(t *testing.T) {
 		t.Fatalf("expected next cursor inc_number %d, got %+v", inc3, usage.NextCursor)
 	}
 
-	usage, err = store.GetNodeUsageAfter(ctx, nodeID, usage.NextCursor)
+	usage, err = store.GetNodeUsageAfter(ctx, nodeID, usage.NextCursor, NodeUsageWindows{})
 	if err != nil {
 		t.Fatalf("GetNodeUsageAfter(after max) error = %v", err)
 	}
@@ -439,7 +447,7 @@ func TestGetNodeUsageAfterIncludesSameTimestampGreaterLogIDs(t *testing.T) {
 	}
 
 	// Cursor after usage-1: should get usage-2 and usage-3 (same timestamp, greater IDs)
-	usage, err := store.GetNodeUsageAfter(ctx, nodeID, NodeUsageCursor{Timestamp: timestamp, LogID: "usage-1"})
+	usage, err := store.GetNodeUsageAfter(ctx, nodeID, NodeUsageCursor{Timestamp: timestamp, LogID: "usage-1"}, NodeUsageWindows{})
 	if err != nil {
 		t.Fatalf("GetNodeUsageAfter() error = %v", err)
 	}
@@ -650,4 +658,191 @@ func TestBulkUpdateCostSQLiteFallback(t *testing.T) {
 				id, logEntry.InputCost, logEntry.OutputCost, logEntry.AdditionalCost, want.Input, want.Output, want.Additional)
 		}
 	}
+}
+
+// insertSpendLog inserts one finished request for a user at ts with the given cost.
+// An empty userID leaves user_id NULL.
+func insertSpendLog(t *testing.T, db *gorm.DB, id, userID string, ts time.Time, cost float64) {
+	t.Helper()
+	row := &Log{ID: id, Timestamp: ts, Status: "success", Provider: "openai", Model: "gpt-4o", Cost: &cost}
+	if userID != "" {
+		u := userID
+		row.UserID = &u
+	}
+	require.NoError(t, db.Create(row).Error)
+}
+
+// sortedSpend orders entries by user id so tests compare them deterministically.
+func sortedSpend(entries []UserSpendEntry) []UserSpendEntry {
+	out := append([]UserSpendEntry(nil), entries...)
+	sort.Slice(out, func(i, j int) bool { return out[i].UserID < out[j].UserID })
+	return out
+}
+
+// TestGetUserSpendRawSumsWindowInOneQuery checks the raw path sums each user's cost
+// inside the window only, skips rows with no user, and runs exactly one query (no
+// previous-period comparison).
+func TestGetUserSpendRawSumsWindowInOneQuery(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&Log{}))
+
+	end := time.Date(2026, 9, 20, 12, 0, 0, 0, time.UTC)
+	start := end.Add(-7 * 24 * time.Hour)
+	insertSpendLog(t, db, "a1", "alice", end.Add(-time.Hour), 3)
+	insertSpendLog(t, db, "a2", "alice", end.Add(-6*24*time.Hour), 2)
+	insertSpendLog(t, db, "a3", "alice", start.Add(-time.Hour), 100) // before the window
+	insertSpendLog(t, db, "b1", "bob", end.Add(-2*time.Hour), 7)
+	insertSpendLog(t, db, "n1", "", end.Add(-time.Hour), 50) // no user
+
+	var queries atomic.Int32
+	require.NoError(t, db.Callback().Query().Before("gorm:query").Register("count_queries", func(*gorm.DB) { queries.Add(1) }))
+	require.NoError(t, db.Callback().Raw().Before("gorm:raw").Register("count_raw", func(*gorm.DB) { queries.Add(1) }))
+
+	store := &RDBLogStore{db: db, logger: bifrost.NewDefaultLogger(schemas.LogLevelInfo)}
+	got, err := store.GetUserSpend(context.Background(), SearchFilters{StartTime: &start, EndTime: &end})
+	require.NoError(t, err)
+	assert.Equal(t, []UserSpendEntry{{UserID: "alice", TotalCost: 5}, {UserID: "bob", TotalCost: 7}}, sortedSpend(got))
+	assert.Equal(t, int32(1), queries.Load(), "one aggregate query, no previous-period read")
+}
+
+// A failed request has no cost and, when it never reached a provider, no
+// latency. Sorted by either, those rows are "no value", not "the largest" or
+// "the smallest": Postgres puts NULLs first under DESC, so "most expensive
+// requests" led with zero-cost failures and Warp named a failed call as the
+// week's most expensive; SQLite puts them first under ASC instead. Both
+// directions, both backends: rows with the value come first.
+func TestSearchLogsSortsMissingCostAndLatencyLast(t *testing.T) {
+	stores := map[string]func(t *testing.T) *RDBLogStore{
+		"sqlite":   newTestSQLiteStore,
+		"postgres": func(t *testing.T) *RDBLogStore { store, _ := setupPerfTestDB(t); return store },
+	}
+	for name, newStore := range stores {
+		t.Run(name, func(t *testing.T) {
+			store := newStore(t)
+			ctx := context.Background()
+			base := time.Date(2026, 1, 2, 3, 4, 0, 0, time.UTC)
+			cheap, dear := 0.01, 2.10
+			fast, slow := 100.0, 45000.0
+			prefix := "sort-nulls-" + name + "-"
+			entries := []*Log{
+				{ID: prefix + "failed", Timestamp: base, Object: "chat_completion", Provider: "anthropic", Model: "m", Status: "error"},
+				{ID: prefix + "cheap-fast", Timestamp: base.Add(time.Minute), Object: "chat_completion", Provider: "openai", Model: "m", Status: "success", Cost: &cheap, Latency: &fast},
+				{ID: prefix + "dear-slow", Timestamp: base.Add(2 * time.Minute), Object: "chat_completion", Provider: "anthropic", Model: "m", Status: "success", Cost: &dear, Latency: &slow},
+			}
+			for _, entry := range entries {
+				require.NoError(t, store.Create(ctx, entry))
+			}
+			filters := SearchFilters{Models: []string{"m"}, Providers: []string{"openai", "anthropic"}}
+			order := func(sortBy, direction string) []string {
+				result, err := store.SearchLogs(ctx, filters, PaginationOptions{Limit: 10, SortBy: sortBy, Order: direction})
+				require.NoError(t, err)
+				ids := []string{}
+				for _, log := range result.Logs {
+					if strings.HasPrefix(log.ID, prefix) {
+						ids = append(ids, strings.TrimPrefix(log.ID, prefix))
+					}
+				}
+				return ids
+			}
+			for _, sortBy := range []string{"cost", "latency"} {
+				require.Equal(t, []string{"dear-slow", "cheap-fast", "failed"}, order(sortBy, "desc"), sortBy+" desc")
+				require.Equal(t, []string{"cheap-fast", "dear-slow", "failed"}, order(sortBy, "asc"), sortBy+" asc")
+			}
+		})
+	}
+}
+
+func TestLogListsPreserveStopReasons(t *testing.T) {
+	store := newTestSQLiteStore(t)
+	ctx := context.Background()
+	t.Cleanup(func() { require.NoError(t, store.Close(ctx)) })
+	sessionID := "stop-reason-session"
+	reasons := []*string{schemas.Ptr("stop"), schemas.Ptr("length"), schemas.Ptr("content_filter"), schemas.Ptr("tool_calls"), schemas.Ptr("provider_specific"), schemas.Ptr(""), nil}
+	want := make(map[string]*string, len(reasons))
+	for i, reason := range reasons {
+		id := "stop-reason-" + string(rune('a'+i))
+		want[id] = reason
+		require.NoError(t, store.Create(ctx, &Log{
+			ID: id, Timestamp: time.Now().UTC(), Object: "chat_completion", Provider: "openai",
+			Model: "gpt-4", Status: "success", ParentRequestID: &sessionID, StopReason: reason,
+		}))
+	}
+	check := func(t *testing.T, logs []Log) {
+		t.Helper()
+		require.Len(t, logs, len(want))
+		for _, log := range logs {
+			require.Contains(t, want, log.ID)
+			assert.Equal(t, want[log.ID], log.StopReason, "stop reason for %s", log.ID)
+		}
+	}
+	t.Run("search", func(t *testing.T) {
+		result, err := store.SearchLogs(ctx, SearchFilters{}, PaginationOptions{Limit: 50})
+		require.NoError(t, err)
+		check(t, result.Logs)
+	})
+	t.Run("session", func(t *testing.T) {
+		result, err := store.GetSessionLogs(ctx, sessionID, PaginationOptions{Limit: 50})
+		require.NoError(t, err)
+		check(t, result.Logs)
+	})
+}
+
+func BenchmarkLogListSelectColumns(b *testing.B) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		b.Fatal(err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { _ = sqlDB.Close() })
+	store := &RDBLogStore{db: db}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		store.listSelectColumns()
+	}
+}
+
+// TestNodeUsageWindowsFilterBeforeAggregation keeps dimensions and insertion cursors independent.
+func TestNodeUsageWindowsFilterBeforeAggregation(t *testing.T) {
+	store := newTestSQLiteStore(t)
+	ctx := context.Background()
+	t.Cleanup(func() { require.NoError(t, store.Close(ctx)) })
+	node := "ghost"
+	boundary := time.Now().Add(-time.Hour).UTC().Truncate(time.Second)
+	for i, stamp := range []time.Time{boundary.Add(-time.Minute), boundary.Add(time.Minute)} {
+		cost := []float64{4, 7}[i]
+		inc := int64(i + 1)
+		require.NoError(t, store.Create(ctx, &Log{ID: []string{"before", "after"}[i], IncNumber: &inc, Timestamp: stamp, Object: "chat.completion", Provider: "openai", Model: "test", Status: "success", ClusterNodeID: &node, Cost: &cost, TotalTokens: (i + 1) * 10, BudgetIDsParsed: []string{"b", "b"}, RateLimitIDsParsed: []string{"r", "r"}}))
+	}
+	cursor := NodeUsageCursor{Timestamp: boundary.Add(-2 * time.Minute)}
+	windows := NodeUsageWindows{Budgets: map[string]int64{"b": boundary.UnixNano()}, Tokens: map[string]int64{"r": boundary.UnixNano()}, Requests: map[string]int64{"r": boundary.Add(2 * time.Minute).UnixNano()}}
+	usage, err := store.GetNodeUsageAfter(ctx, node, cursor, windows)
+	require.NoError(t, err)
+	require.Equal(t, 7.0, usage.BudgetCosts["b"])
+	require.Equal(t, int64(20), usage.RateLimitTokens["r"])
+	require.Zero(t, usage.RateLimitRequests["r"])
+	require.Equal(t, 2, usage.RowCount)
+	require.NotNil(t, usage.NextCursor.IncNumber)
+	// A late-inserted old request is scanned, excluded, and acknowledged by the cursor.
+	cost := 9.0
+	inc := int64(3)
+	require.NoError(t, store.Create(ctx, &Log{ID: "late-old", IncNumber: &inc, Timestamp: boundary.Add(-time.Second), Object: "chat.completion", Provider: "openai", Model: "test", Status: "success", ClusterNodeID: &node, Cost: &cost, TotalTokens: 99, BudgetIDsParsed: []string{"b"}, RateLimitIDsParsed: []string{"r"}}))
+	late, err := store.GetNodeUsageAfter(ctx, node, usage.NextCursor, windows)
+	require.NoError(t, err)
+	require.Empty(t, late.BudgetCosts)
+	require.Empty(t, late.RateLimitTokens)
+	require.Empty(t, late.RateLimitRequests)
+	require.Greater(t, *late.NextCursor.IncNumber, *usage.NextCursor.IncNumber)
+	legacy, err := store.GetNodeUsageAfter(ctx, node, cursor, NodeUsageWindows{})
+	require.NoError(t, err)
+	require.Equal(t, 20.0, legacy.BudgetCosts["b"])
+	// Hybrid storage must use the same row filtering rather than its legacy aggregate reader.
+	hybrid := &HybridLogStore{inner: store}
+	wrapped, err := hybrid.GetNodeUsageAfter(ctx, node, cursor, windows)
+	require.NoError(t, err)
+	require.Equal(t, 7.0, wrapped.BudgetCosts["b"])
 }
