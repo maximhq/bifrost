@@ -3,6 +3,7 @@ package handlers
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
@@ -190,12 +191,17 @@ type writeAfterReadStore struct {
 	*configstore.RDBConfigStore
 	afterRead     func()
 	reads         int
-	failReadBacks int // how many reads after the first fail, as a read back after the commit can; -1 is all
+	failReadBacks int // how many reads after the first fail with a passing error; -1 fails them all for good
 }
 
 func (s *writeAfterReadStore) GetVirtualKey(ctx context.Context, id string) (*configstoreTables.TableVirtualKey, error) {
 	s.reads++
-	if s.reads > 1 && (s.failReadBacks < 0 || s.reads-1 <= s.failReadBacks) {
+	if s.reads > 1 && s.failReadBacks < 0 {
+		// A row this version cannot read: reading again cannot change that, so the read back
+		// gives up at once, with no deadline on the test to make it.
+		return nil, fmt.Errorf("read back failed: %w", configstore.ErrConfigUnreadable)
+	}
+	if s.reads > 1 && s.reads-1 <= s.failReadBacks {
 		return nil, errors.New("read back failed")
 	}
 	vk, err := s.RDBConfigStore.GetVirtualKey(ctx, id)
@@ -247,7 +253,7 @@ func TestRotateVirtualKeyKeepsAConcurrentDeactivation(t *testing.T) {
 // update, followed by a failed in-memory reload. The answer is then built without the
 // manager: the key read again from the store after the commit, so it carries the other
 // request's changes and the relations as stored. That read is retried, so one that fails
-// once still answers from the store. When it keeps failing, the answer is the row the
+// once still answers from the store. When it cannot succeed, the answer is the row the
 // rotation stored with the relations of the first read. All three carry the same columns
 // here; they differ only in where the relations come from.
 func TestRotateVirtualKeyAnswersWithTheStoredRowWhenTheReloadFails(t *testing.T) {
@@ -258,7 +264,7 @@ func TestRotateVirtualKeyAnswersWithTheStoredRowWhenTheReloadFails(t *testing.T)
 	}{
 		{name: "read back after the commit", wantReads: 2},
 		{name: "a read back that fails once is retried", failReadBacks: 1, wantReads: 3},
-		{name: "the read back keeps failing", failReadBacks: -1, wantReads: 2},
+		{name: "the read back cannot succeed", failReadBacks: -1, wantReads: 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) { rotateWithAFailedReload(t, tc.failReadBacks, tc.wantReads) })
 	}
@@ -267,13 +273,6 @@ func TestRotateVirtualKeyAnswersWithTheStoredRowWhenTheReloadFails(t *testing.T)
 func rotateWithAFailedReload(t *testing.T, failReadBacks, wantReads int) {
 	rdb := newRotationTestStore(t)
 	ctx := context.Background()
-	if failReadBacks < 0 {
-		// A deadline closer than one retry wait, so the read back gives up after its first failure
-		// instead of spending the whole retry budget.
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, livestore.DefaultWriteRetryWait/2)
-		defer cancel()
-	}
 	require.NoError(t, rdb.CreateVirtualKey(ctx, &configstoreTables.TableVirtualKey{
 		ID: "vk-rotated", Name: "vk-rotated", Description: "before", Value: *schemas.NewSecretVar("sk-bf-vk-rotated"), IsActive: schemas.Ptr(true),
 	}))
