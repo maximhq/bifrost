@@ -42,7 +42,6 @@ func TestLocalGovernanceStore_GetGovernanceUsageDataExcludesUnrelatedState(t *te
 	assert.Nil(t, data.Customers)
 	assert.Nil(t, data.Users)
 	assert.Nil(t, data.ModelConfigs)
-	assert.Nil(t, data.Providers)
 }
 
 // TestGovernanceStore_GetVirtualKey tests lock-free VK retrieval

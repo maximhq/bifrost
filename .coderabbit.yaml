@@ -145,6 +145,8 @@ reviews:
           prompts), and code that copies a discovery onto a config to carry it. A create passes it to
           CreateMCPClientConfig, a row becomes one through configstore.MCPDiscoveryFromTable, and the runtime gets it
           from the discovery store.
+        - A listing served from memory (from_memory=true) shows the database's rows with live usage, each row once, or
+          answers 500; flag a partial memory fallback: a listing built from live-store records, which lack columns the rows carry.
         - UniqueIndex only where the database also keeps the key unique.
         - A store holding something for a caller (a user, a virtual key, or a token issued to one)
           carries a "// caller-keyed: <store>" comment above its NewTable or NewCache call and a row in a
