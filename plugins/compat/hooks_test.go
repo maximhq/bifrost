@@ -640,18 +640,20 @@ func BenchmarkPreLLMHookDropParams(b *testing.B) {
 	}
 }
 
-// TestPreRequestHookExposesDecisionEmulation pins that a configured convert_decision_to_responses
-// sets the decision-emulation context flag in PreRequestHook, before the model-catalog resolver's
-// PreRequestHook reads it, and only for decision requests.
+// TestPreRequestHookExposesDecisionEmulation pins that PreRequestHook writes the configured
+// convert_decision_to_responses to its own context key for a decision request, before the
+// model-catalog resolver's PreRequestHook reads it, leaves other request types alone and never
+// writes the caller's x-bf-compat override key.
 func TestPreRequestHookExposesDecisionEmulation(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		enabled  bool
 		reqType  schemas.RequestType
+		wantSet  bool
 		wantFlag bool
 	}{
-		{name: "enabled decision sets the flag", enabled: true, reqType: schemas.DecisionRequest, wantFlag: true},
-		{name: "disabled decision leaves it unset", reqType: schemas.DecisionRequest},
+		{name: "enabled decision sets the flag", enabled: true, reqType: schemas.DecisionRequest, wantSet: true, wantFlag: true},
+		{name: "disabled decision sets it false", reqType: schemas.DecisionRequest, wantSet: true},
 		{name: "enabled chat leaves it unset", enabled: true, reqType: schemas.ChatCompletionRequest},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -663,10 +665,53 @@ func TestPreRequestHookExposesDecisionEmulation(t *testing.T) {
 			if err := p.PreRequestHook(ctx, &schemas.BifrostRequest{RequestType: tc.reqType}); err != nil {
 				t.Fatalf("PreRequestHook: %v", err)
 			}
-			got, _ := ctx.Value(schemas.BifrostContextKeyCompatConvertDecisionToResponses).(bool)
-			if got != tc.wantFlag {
-				t.Fatalf("decision emulation flag = %v, want %v", got, tc.wantFlag)
+			got, set := ctx.Value(schemas.BifrostContextKeyCompatConfiguredDecisionEmulation).(bool)
+			if set != tc.wantSet || got != tc.wantFlag {
+				t.Fatalf("configured decision emulation = %v (set %v), want %v (set %v)", got, set, tc.wantFlag, tc.wantSet)
+			}
+			if _, ok := ctx.Value(schemas.BifrostContextKeyCompatConvertDecisionToResponses).(bool); ok {
+				t.Fatal("PreRequestHook wrote the caller's override key")
 			}
 		})
+	}
+}
+
+// TestPreRequestHookReusedContextFollowsConfig pins that an SDK caller reusing one context sees a
+// config change on its next decision request, and that a caller's explicit override survives a
+// disabled config.
+func TestPreRequestHookReusedContextFollowsConfig(t *testing.T) {
+	p, err := Init(Config{ConvertDecisionToResponses: true}, bifrost.NewNoOpLogger(), nil)
+	if err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	ctx := newTestContext()
+	req := &schemas.BifrostRequest{RequestType: schemas.DecisionRequest}
+	emulated := func() bool {
+		override, _ := ctx.Value(schemas.BifrostContextKeyCompatConvertDecisionToResponses).(bool)
+		configured, _ := ctx.Value(schemas.BifrostContextKeyCompatConfiguredDecisionEmulation).(bool)
+		return override || configured
+	}
+
+	if err := p.PreRequestHook(ctx, req); err != nil {
+		t.Fatalf("PreRequestHook: %v", err)
+	}
+	if !emulated() {
+		t.Fatal("enabled config: the decision is not emulated")
+	}
+
+	p.UpdateConfig(Config{})
+	if err := p.PreRequestHook(ctx, req); err != nil {
+		t.Fatalf("PreRequestHook: %v", err)
+	}
+	if emulated() {
+		t.Fatal("disabled config on a reused context: the decision is still emulated")
+	}
+
+	ctx.SetValue(schemas.BifrostContextKeyCompatConvertDecisionToResponses, true)
+	if err := p.PreRequestHook(ctx, req); err != nil {
+		t.Fatalf("PreRequestHook: %v", err)
+	}
+	if !emulated() {
+		t.Fatal("disabled config: the caller's explicit override was lost")
 	}
 }

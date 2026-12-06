@@ -403,6 +403,23 @@ function captureVkTest(testname, sid, cleanupName) {
   ];
 }
 
+// The body of a PUT /api/config: the client_config the scenario read first, with compat's fields
+// from compat (snake_case, e.g. { convert_decision_to_responses: true }) set over it; compat null
+// sends the original back unchanged. Without a stored original (its read failed or never ran) the
+// request is skipped, so a cleanup never replaces the config with a guess.
+function compatConfigPrerequest(sid, compat) {
+  return [
+    `var stored = pm.collectionVariables.get('ccorig_${sid}');`,
+    "if (!stored) {",
+    "  pm.execution.skipRequest();",
+    "} else {",
+    "  var cc = JSON.parse(stored);",
+    `  cc.compat = Object.assign({}, cc.compat || {}, ${JSON.stringify(compat || {})});`,
+    "  pm.request.body.update(JSON.stringify({ client_config: cc }));",
+    "}",
+  ];
+}
+
 // The provider configs of a VK update, built at request time so each carries the id of the config it
 // edits (captured at create; an undefined id is left out). Each config is an object literal inside
 // the one JSON.stringify that builds the body, so its field order is fixed. weight undefined omits the
@@ -449,8 +466,12 @@ function expandScenario(sc) {
   // skip the VK and leak it.
   const hasVkScenario = sc.steps.some((s) => s.type === "createVK");
   const hasRuleScenario = sc.steps.some((s) => s.type === "createRule");
+  const hasCompatScenario = sc.steps.some((s) => s.type === "setCompat");
   const cleanupRule = `cleanup: delete routing rule [${sid}]`;
-  const cleanupTarget = hasRuleScenario ? cleanupRule : hasVkScenario ? cleanupVk : cleanupProvider;
+  const cleanupConfig = `cleanup: restore client config [${sid}]`;
+  // The config restore is the first cleanup item when present, so a failing step never leaves
+  // a global compat setting changed for the scenarios after it.
+  const cleanupTarget = hasCompatScenario ? cleanupConfig : hasRuleScenario ? cleanupRule : hasVkScenario ? cleanupVk : cleanupProvider;
   // A scenario may stand up more than one provider (e.g. governance LB across
   // providers). ref "self" is the scenario's primary provider; any other ref
   // gets its own run-scoped name. All created providers are torn down.
@@ -482,6 +503,7 @@ function expandScenario(sc) {
   let counter = 0;
   let ordinal = 0;
   let hasVk = false;
+  let compatRead = false;
   const nextId = (tag) => `rt-${sid}-${String(++counter).padStart(2, "0")}-${tag}`;
   const uniq = (label) => `${String(++ordinal).padStart(2, "0")}. ${label} [${sid}]`;
 
@@ -816,6 +838,27 @@ function expandScenario(sc) {
           events(step.fromRequest ? pollPrerequest(step.waitSeconds) : null, pollTest(trailName, trailAssert, cleanupTarget))));
         break;
       }
+      case "setCompat": {
+        // A global compat plugin setting, changed through PUT /api/config (a full client_config
+        // replace) so it takes effect without a header. The first setCompat reads the current
+        // client_config once; every setCompat sends that original with its own compat change,
+        // and the cleanup puts the original back.
+        if (!compatRead) {
+          compatRead = true;
+          const rname = uniq("read the client config");
+          items.push(item(nextId("read-config"), rname,
+            request("GET", url(["api", "config"]), null),
+            events(null, [
+              `pm.test(${JSON.stringify(rname)}, function () { pm.expect(pm.response.code, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.equal(200); });`,
+              `if (pm.response.code === 200) { pm.collectionVariables.set('ccorig_${sid}', JSON.stringify(pm.response.json().client_config)); } else { pm.execution.setNextRequest(${JSON.stringify(cleanupTarget)}); }`,
+            ])));
+        }
+        const name = uniq(step.label);
+        items.push(item(nextId("set-compat"), name,
+          request("PUT", url(["api", "config"]), {}),
+          events(compatConfigPrerequest(sid, step.compat), mutationTest(name, [200], cleanupTarget))));
+        break;
+      }
       case "cleanup":
         break;
       default:
@@ -824,6 +867,11 @@ function expandScenario(sc) {
   }
 
   const cleanupItems = [];
+  if (hasCompatScenario) {
+    cleanupItems.push(item(`rt-${sid}-cleanup-config`, cleanupConfig,
+      request("PUT", url(["api", "config"]), {}),
+      events(compatConfigPrerequest(sid, null), cleanupTest(cleanupConfig))));
+  }
   if (hasRuleScenario) {
     cleanupItems.push(item(`rt-${sid}-cleanup-rule`, cleanupRule,
       request("DELETE", url(["api", "governance", "routing-rules", `{{ruleid_${sid}}}`]), null),
@@ -1448,6 +1496,21 @@ const SCENARIOS = [
       { type: "route", endpoint: "decisions", model: "catwiring-dem-{{run_id}}", bareModel: true, useVk: false, expectStatus: 200, expectProviderOneOf: ["self"], expectKeyId: "ka", expectIsFallback: false, label: "/v1/decisions without emulation: B cannot answer, A serves" },
       { type: "route", endpoint: "decisions", model: "catwiring-dem-{{run_id}}", bareModel: true, useVk: false, headers: [{ key: "x-bf-compat", value: '["convert_decision_to_responses"]' }], expectStatus: 400, expectErrorSubstr: "decision model catwiring-dem-{{run_id}} is served by more than one provider (", expectCandidateRefs: ["self", "b"], label: "/v1/decisions with the emulation override: B can answer through Responses, so the bare alias is ambiguous" },
       { type: "route", endpoint: "decisions", model: "catwiring-dem-{{run_id}}", bareModel: true, useVk: false, expectStatus: 200, expectProviderOneOf: ["self"], expectKeyId: "ka", expectIsFallback: false, label: "/v1/decisions without the override again: emulation is off for the next request, A serves" },
+      { type: "cleanup" },
+    ],
+  },
+  {
+    id: "decisions-emulation-config-responses-only-candidate",
+    title: "With decision emulation configured a responses-only provider counts as a bare decision model's candidate",
+    description: "A serves a run-scoped alias as gpt-6-luna and may serve decisions; B maps it to gpt-4o-mini and its allowed_requests allow responses but not decisions. With the compat setting convert_decision_to_responses off, A serves the bare alias. Turned on through PUT /api/config, with no x-bf-compat header, B can answer through Responses, so the bare alias is refused with a 400 naming both. Turned off again, the next request leaves B out and A serves. The cleanup puts the original client config back (#10009).",
+    steps: [
+      { type: "addProvider", ref: "self", keys: [key({ id: "ka", models: ["catwiring-demc-{{run_id}}"], aliases: { "catwiring-demc-{{run_id}}": "gpt-6-luna" } })] },
+      { type: "addProvider", ref: "b", allowedRequests: { list_models: true, decisions: false, responses: true }, keys: [key({ id: "kb", models: ["catwiring-demc-{{run_id}}"], aliases: { "catwiring-demc-{{run_id}}": "gpt-4o-mini" } })] },
+      { type: "route", endpoint: "decisions", model: "catwiring-demc-{{run_id}}", bareModel: true, useVk: false, expectStatus: 200, expectProviderOneOf: ["self"], expectKeyId: "ka", expectIsFallback: false, label: "/v1/decisions with emulation off in config: B cannot answer, A serves" },
+      { type: "setCompat", compat: { convert_decision_to_responses: true }, label: "turn convert_decision_to_responses on through PUT /api/config" },
+      { type: "route", endpoint: "decisions", model: "catwiring-demc-{{run_id}}", bareModel: true, useVk: false, expectStatus: 400, expectErrorSubstr: "decision model catwiring-demc-{{run_id}} is served by more than one provider (", expectCandidateRefs: ["self", "b"], label: "/v1/decisions with emulation on in config and no header: B can answer through Responses, so the bare alias is ambiguous" },
+      { type: "setCompat", compat: { convert_decision_to_responses: false }, label: "turn convert_decision_to_responses off through PUT /api/config" },
+      { type: "route", endpoint: "decisions", model: "catwiring-demc-{{run_id}}", bareModel: true, useVk: false, expectStatus: 200, expectProviderOneOf: ["self"], expectKeyId: "ka", expectIsFallback: false, label: "/v1/decisions with emulation off in config again: B is left out, A serves" },
       { type: "cleanup" },
     ],
   },

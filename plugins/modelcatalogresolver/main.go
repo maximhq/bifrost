@@ -234,9 +234,10 @@ func ResolveProviderFromCatalog(ctx *schemas.BifrostContext, catalog *modelcatal
 
 // allowedForDecision returns the providers whose configuration lets them serve a decision: every
 // provider except a custom provider whose allowed_requests leave decisions out, the gate core
-// applies on each attempt. When the request may be emulated through the Responses API
-// (BifrostContextKeyCompatConvertDecisionToResponses, set by the compat plugin from its
-// convert_decision_to_responses setting or by the per-request override), a custom provider that
+// applies on each attempt. When the request may be emulated through the Responses API (the
+// caller's override BifrostContextKeyCompatConvertDecisionToResponses, or the compat plugin's
+// convert_decision_to_responses setting, which it writes for each decision request to
+// BifrostContextKeyCompatConfiguredDecisionEmulation), a custom provider that
 // allows responses can serve it too, but only for a model compat would emulate on it: one it
 // treats as native (a supports_decisions row, or a typesafe/ name) stays a decision request,
 // which the gate refuses. providers is not changed.
@@ -244,7 +245,9 @@ func (p *Plugin) allowedForDecision(ctx *schemas.BifrostContext, providers []sch
 	if p.live == nil {
 		return providers
 	}
-	emulated, _ := ctx.Value(schemas.BifrostContextKeyCompatConvertDecisionToResponses).(bool)
+	override, _ := ctx.Value(schemas.BifrostContextKeyCompatConvertDecisionToResponses).(bool)
+	configured, _ := ctx.Value(schemas.BifrostContextKeyCompatConfiguredDecisionEmulation).(bool)
+	emulated := override || configured
 	allowed := make([]schemas.ModelProvider, 0, len(providers))
 	for _, prov := range providers {
 		if stored, ok := p.live.Collections.Providers.Get(string(prov)); ok {

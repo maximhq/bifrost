@@ -124,13 +124,14 @@ func (p *CompatPlugin) HTTPTransportStreamChunkHook(ctx *schemas.BifrostContext,
 	return chunk, nil
 }
 
-// PreRequestHook makes a configured convert_decision_to_responses visible before PreLLMHook:
-// it sets the same context flag the per-request override sets, so the model-catalog resolver,
-// whose PreRequestHook runs later, counts a custom provider that allows only responses as one
-// that can serve an emulated decision.
+// PreRequestHook makes the configured convert_decision_to_responses visible before PreLLMHook,
+// so the model-catalog resolver, whose PreRequestHook runs later, counts a custom provider that
+// allows only responses as one that can serve an emulated decision. It writes the setting's value
+// for this request to its own context key on every decision request, true or false, so a reused
+// context follows a later config change, and it leaves the caller's x-bf-compat override alone.
 func (p *CompatPlugin) PreRequestHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) error {
-	if req != nil && req.RequestType == schemas.DecisionRequest && p.config.Load().ConvertDecisionToResponses {
-		ctx.SetValue(schemas.BifrostContextKeyCompatConvertDecisionToResponses, true)
+	if ctx != nil && req != nil && req.RequestType == schemas.DecisionRequest {
+		ctx.SetValue(schemas.BifrostContextKeyCompatConfiguredDecisionEmulation, p.config.Load().ConvertDecisionToResponses)
 	}
 	return nil
 }

@@ -1143,6 +1143,40 @@ test("routing-wiring: a virtual key update builds its provider configs as litera
   }
 });
 
+// A compat config change sends the client_config read at the scenario's start with only its compat
+// fields changed, the cleanup sends that original back as it was, and both are skipped when no
+// original was read, so a failed read never replaces the global config.
+test("routing-wiring: a compat config change keeps the stored client config and skips without one", () => {
+  const puts = routingWiringRequests().filter((item) => item.request.method === "PUT" && listenScript(item, "prerequest").includes("ccorig_"));
+  assert.ok(puts.some((item) => item.name.startsWith("cleanup: restore client config")), "no client config restore found");
+  assert.ok(puts.some((item) => !item.name.startsWith("cleanup:")), "no compat config change found");
+  const original = { compat: { convert_text_to_chat: true, convert_decision_to_responses: false }, max_request_body_size_mb: 100 };
+  for (const item of puts) {
+    const src = listenScript(item, "prerequest");
+    for (const stored of [JSON.stringify(original), undefined]) {
+      let body = null;
+      let skipped = false;
+      const pm = {
+        collectionVariables: { get: () => stored },
+        request: { body: { update: (raw) => { body = raw; } } },
+        execution: { skipRequest: () => { skipped = true; } },
+      };
+      new Function("pm", src)(pm);
+      if (stored === undefined) {
+        assert.ok(skipped && body === null, `${item.name} sent a body without a stored config: ${body}`);
+        continue;
+      }
+      assert.ok(!skipped, `${item.name} skipped with a stored config`);
+      const cc = JSON.parse(body).client_config;
+      assert.strictEqual(cc.max_request_body_size_mb, 100, `${item.name} dropped a stored field: ${body}`);
+      assert.strictEqual(cc.compat.convert_text_to_chat, true, `${item.name} dropped a stored compat field: ${body}`);
+      if (item.name.startsWith("cleanup:")) {
+        assert.deepStrictEqual(cc, original, `${item.name} does not restore the original: ${body}`);
+      }
+    }
+  }
+});
+
 // Every entry of a trail check's expectAbsent is resolved like its expectSubstrings, so an entry
 // naming the run's resources ({{run_id}}) is checked against what the trail really says.
 test("routing-wiring: a trail check resolves run variables in the lines it expects absent", () => {

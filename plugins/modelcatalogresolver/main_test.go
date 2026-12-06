@@ -452,6 +452,52 @@ func TestPreRequestHookDecisionWithSeveralProviders(t *testing.T) {
 	}
 }
 
+// TestPreRequestHookDecisionEmulationOnReusedContext pins the candidates a reused context gets as
+// the compat plugin rewrites its configured emulation flag on each decision request: enabled, a
+// responses-only custom provider makes the bare model ambiguous; disabled, the provider that
+// allows decisions is picked; and the caller's explicit override still counts while the config
+// is off.
+func TestPreRequestHookDecisionEmulationOnReusedContext(t *testing.T) {
+	catalog := testCatalog(t)
+	live := customProvidersForTest(t, map[schemas.ModelProvider]bool{"aaa_gated": false}, "aaa_gated")
+	catalog.UpsertLive("aaa_gated", "aaa_gated-key", false, []string{"shared-model"})
+	plugin, err := Init(catalog, live, nil)
+	if err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	ctx := newTestContext()
+	ctx.SetValue(schemas.BifrostContextKeyRoutingAllowedProviders, []schemas.ModelProvider{schemas.Azure, "aaa_gated"})
+	const ambiguous = "decision model shared-model is served by more than one provider (aaa_gated, azure); send it as provider/model, for example aaa_gated/shared-model, or add a routing rule that sets the provider"
+
+	for _, step := range []struct {
+		name         string
+		configured   bool
+		override     bool
+		wantProvider schemas.ModelProvider
+		wantReason   string
+	}{
+		{name: "config enabled", configured: true, wantReason: ambiguous},
+		{name: "config disabled", wantProvider: schemas.Azure},
+		{name: "config disabled, caller override", override: true, wantReason: ambiguous},
+	} {
+		ctx.SetValue(schemas.BifrostContextKeyCompatConfiguredDecisionEmulation, step.configured)
+		if step.override {
+			ctx.SetValue(schemas.BifrostContextKeyCompatConvertDecisionToResponses, true)
+		}
+		req := &schemas.BifrostRequest{
+			RequestType:     schemas.DecisionRequest,
+			DecisionRequest: &schemas.BifrostDecisionRequest{Model: "shared-model"},
+		}
+		if err := plugin.PreRequestHook(ctx, req); err != nil {
+			t.Fatalf("%s: PreRequestHook: %v", step.name, err)
+		}
+		provider, _, _ := req.GetRequestFields()
+		if provider != step.wantProvider || req.ProviderResolutionError != step.wantReason {
+			t.Fatalf("%s: provider %q, resolution error %q; want %q, %q", step.name, provider, req.ProviderResolutionError, step.wantProvider, step.wantReason)
+		}
+	}
+}
+
 // customProvidersForTest returns a live store holding a custom provider (base openai) for each
 // entry of custom, whose allowed_requests permit list-models, decisions when the value is true,
 // and responses when the provider is listed in responses.

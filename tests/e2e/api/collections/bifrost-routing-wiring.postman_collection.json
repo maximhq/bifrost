@@ -30096,6 +30096,802 @@
       ]
     },
     {
+      "name": "With decision emulation configured a responses-only provider counts as a bare decision model's candidate",
+      "description": "A serves a run-scoped alias as gpt-6-luna and may serve decisions; B maps it to gpt-4o-mini and its allowed_requests allow responses but not decisions. With the compat setting convert_decision_to_responses off, A serves the bare alias. Turned on through PUT /api/config, with no x-bf-compat header, B can answer through Responses, so the bare alias is refused with a 400 naming both. Turned off again, the next request leaves B out and A serves. The cleanup puts the original client config back (#10009).",
+      "item": [
+        {
+          "id": "rt-decisions-emulation-config-responses-only-candidate-01-add-provider",
+          "name": "01. add provider [decisions-emulation-config-responses-only-candidate]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: restore client config [decisions-emulation-config-responses-only-candidate]\";",
+                  "pm.test(\"01. add provider [decisions-emulation-config-responses-only-candidate]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"provider\":\"catwiring-rt-decisions-emulation-config-responses-only-candidate-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-emulation-config-responses-only-candidate-02-add-key",
+          "name": "02. add key ka [decisions-emulation-config-responses-only-candidate]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: restore client config [decisions-emulation-config-responses-only-candidate]\";",
+                  "pm.test(\"02. add key ka [decisions-emulation-config-responses-only-candidate]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers/catwiring-rt-decisions-emulation-config-responses-only-candidate-{{run_id}}/keys",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "catwiring-rt-decisions-emulation-config-responses-only-candidate-{{run_id}}",
+                "keys"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"id\":\"ka-{{run_id}}\",\"name\":\"catwiring-rt-decisions-emulation-config-responses-only-candidate-ka-{{run_id}}\",\"models\":[\"catwiring-demc-{{run_id}}\"],\"enabled\":true,\"value\":\"env.OPENAI_API_KEY\",\"aliases\":{\"catwiring-demc-{{run_id}}\":\"gpt-6-luna\"}}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-emulation-config-responses-only-candidate-03-add-provider",
+          "name": "03. add provider (b) [decisions-emulation-config-responses-only-candidate]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: restore client config [decisions-emulation-config-responses-only-candidate]\";",
+                  "pm.test(\"03. add provider (b) [decisions-emulation-config-responses-only-candidate]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"provider\":\"catwiring-rt-decisions-emulation-config-responses-only-candidate-b-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false,\"allowed_requests\":{\"list_models\":true,\"decisions\":false,\"responses\":true}}}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-emulation-config-responses-only-candidate-04-add-key",
+          "name": "04. add key kb (b) [decisions-emulation-config-responses-only-candidate]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: restore client config [decisions-emulation-config-responses-only-candidate]\";",
+                  "pm.test(\"04. add key kb (b) [decisions-emulation-config-responses-only-candidate]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers/catwiring-rt-decisions-emulation-config-responses-only-candidate-b-{{run_id}}/keys",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "catwiring-rt-decisions-emulation-config-responses-only-candidate-b-{{run_id}}",
+                "keys"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"id\":\"kb-{{run_id}}\",\"name\":\"catwiring-rt-decisions-emulation-config-responses-only-candidate-kb-{{run_id}}\",\"models\":[\"catwiring-demc-{{run_id}}\"],\"enabled\":true,\"value\":\"env.OPENAI_API_KEY\",\"aliases\":{\"catwiring-demc-{{run_id}}\":\"gpt-4o-mini\"}}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-emulation-config-responses-only-candidate-05-await-catalog",
+          "name": "05. wait for the catalog to list the provider's models [decisions-emulation-config-responses-only-candidate]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: restore client config [decisions-emulation-config-responses-only-candidate]\";",
+                  "function assertNow() {",
+                  "  var providerName = 'catwiring-rt-decisions-emulation-config-responses-only-candidate-' + pm.variables.get('run_id');",
+                  "  var expected = [\"catwiring-demc-{{run_id}}\"].map(function (m) { return pm.variables.replaceIn(m); });",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
+                  "    .map(function (m) { return m.name; });",
+                  "  if (names.length === 0) { throw new Error('the catalog lists no models for ' + providerName + ' yet'); }",
+                  "  expected.forEach(function (m) {",
+                  "    if (names.indexOf(m) < 0) { throw new Error('the catalog does not list ' + m + ' for ' + providerName + ' yet: ' + JSON.stringify(names.slice(0, 20))); }",
+                  "  });",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"05. wait for the catalog to list the provider's models [decisions-emulation-config-responses-only-candidate]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"05. wait for the catalog to list the provider's models [decisions-emulation-config-responses-only-candidate]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-decisions-emulation-config-responses-only-candidate-{{run_id}}&limit=1000",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "catwiring-rt-decisions-emulation-config-responses-only-candidate-{{run_id}}"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-emulation-config-responses-only-candidate-06-await-catalog",
+          "name": "06. wait for the catalog to list b's models [decisions-emulation-config-responses-only-candidate]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: restore client config [decisions-emulation-config-responses-only-candidate]\";",
+                  "function assertNow() {",
+                  "  var providerName = 'catwiring-rt-decisions-emulation-config-responses-only-candidate-b-' + pm.variables.get('run_id');",
+                  "  var expected = [\"catwiring-demc-{{run_id}}\"].map(function (m) { return pm.variables.replaceIn(m); });",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
+                  "    .map(function (m) { return m.name; });",
+                  "  if (names.length === 0) { throw new Error('the catalog lists no models for ' + providerName + ' yet'); }",
+                  "  expected.forEach(function (m) {",
+                  "    if (names.indexOf(m) < 0) { throw new Error('the catalog does not list ' + m + ' for ' + providerName + ' yet: ' + JSON.stringify(names.slice(0, 20))); }",
+                  "  });",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"06. wait for the catalog to list b's models [decisions-emulation-config-responses-only-candidate]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"06. wait for the catalog to list b's models [decisions-emulation-config-responses-only-candidate]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-decisions-emulation-config-responses-only-candidate-b-{{run_id}}&limit=1000",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "catwiring-rt-decisions-emulation-config-responses-only-candidate-b-{{run_id}}"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-emulation-config-responses-only-candidate-07-route",
+          "name": "07. /v1/decisions with emulation off in config: B cannot answer, A serves [decisions-emulation-config-responses-only-candidate]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: restore client config [decisions-emulation-config-responses-only-candidate]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  if (!Array.isArray(body.answers) || body.answers.length !== 1 || body.answers[0].type !== 'predicate') { throw new Error('not one predicate answer: ' + pm.response.text()); }",
+                  "  var served = pm.response.headers.get('x-bifrost-routing-info-provider');",
+                  "  var allowedProviders = ['catwiring-rt-decisions-emulation-config-responses-only-candidate-' + pm.variables.get('run_id')];",
+                  "  if (allowedProviders.indexOf(served) < 0) { throw new Error('x-bifrost-routing-info-provider=' + served + ' not in ' + JSON.stringify(allowedProviders)); }",
+                  "  var expectedKey = 'catwiring-rt-decisions-emulation-config-responses-only-candidate-ka-' + pm.variables.get('run_id');",
+                  "  var servedKey = pm.response.headers.get('x-bifrost-routing-info-key');",
+                  "  if (servedKey !== expectedKey) { throw new Error('x-bifrost-routing-info-key=' + servedKey + ' expected ' + expectedKey); }",
+                  "  var isFallback = pm.response.headers.get('x-bifrost-routing-info-is-fallback') === 'true';",
+                  "  if (isFallback !== false) { throw new Error('x-bifrost-routing-info-is-fallback=' + pm.response.headers.get('x-bifrost-routing-info-is-fallback')); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"07. /v1/decisions with emulation off in config: B cannot answer, A serves [decisions-emulation-config-responses-only-candidate]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/decisions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-demc-{{run_id}}\",\"input\":\"Customer message: I was double charged last month and want a refund.\",\"questions\":[{\"type\":\"predicate\",\"name\":\"is_frustrated\",\"instructions\":\"Is the customer frustrated?\"}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-emulation-config-responses-only-candidate-08-read-config",
+          "name": "08. read the client config [decisions-emulation-config-responses-only-candidate]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"08. read the client config [decisions-emulation-config-responses-only-candidate]\", function () { pm.expect(pm.response.code, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.equal(200); });",
+                  "if (pm.response.code === 200) { pm.collectionVariables.set('ccorig_decisions-emulation-config-responses-only-candidate', JSON.stringify(pm.response.json().client_config)); } else { pm.execution.setNextRequest(\"cleanup: restore client config [decisions-emulation-config-responses-only-candidate]\"); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/config",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ]
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-emulation-config-responses-only-candidate-09-set-compat",
+          "name": "09. turn convert_decision_to_responses on through PUT /api/config [decisions-emulation-config-responses-only-candidate]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var stored = pm.collectionVariables.get('ccorig_decisions-emulation-config-responses-only-candidate');",
+                  "if (!stored) {",
+                  "  pm.execution.skipRequest();",
+                  "} else {",
+                  "  var cc = JSON.parse(stored);",
+                  "  cc.compat = Object.assign({}, cc.compat || {}, {\"convert_decision_to_responses\":true});",
+                  "  pm.request.body.update(JSON.stringify({ client_config: cc }));",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200];",
+                  "var cleanupReq = \"cleanup: restore client config [decisions-emulation-config-responses-only-candidate]\";",
+                  "pm.test(\"09. turn convert_decision_to_responses on through PUT /api/config [decisions-emulation-config-responses-only-candidate]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/config",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-emulation-config-responses-only-candidate-10-route",
+          "name": "10. /v1/decisions with emulation on in config and no header: B can answer through Responses, so the bare alias is ambiguous [decisions-emulation-config-responses-only-candidate]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: restore client config [decisions-emulation-config-responses-only-candidate]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 400) { throw new Error('expected status 400 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  var msg = (body.error && (body.error.message || body.error)) || body.message || '';",
+                  "  var expectedSubstr = pm.variables.replaceIn(\"decision model catwiring-demc-{{run_id}} is served by more than one provider (\");",
+                  "  if (String(msg).indexOf(expectedSubstr) < 0) { throw new Error('error message=' + msg + ' expected to contain ' + expectedSubstr); }",
+                  "  var candidates = ['catwiring-rt-decisions-emulation-config-responses-only-candidate-' + pm.variables.get('run_id'), 'catwiring-rt-decisions-emulation-config-responses-only-candidate-b-' + pm.variables.get('run_id')].sort();",
+                  "  var expectedList = '(' + candidates.join(', ') + ');';",
+                  "  if (String(msg).indexOf(expectedList) < 0) { throw new Error('error message=' + msg + ' expected candidate list ' + expectedList); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"10. /v1/decisions with emulation on in config and no header: B can answer through Responses, so the bare alias is ambiguous [decisions-emulation-config-responses-only-candidate]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/decisions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-demc-{{run_id}}\",\"input\":\"Customer message: I was double charged last month and want a refund.\",\"questions\":[{\"type\":\"predicate\",\"name\":\"is_frustrated\",\"instructions\":\"Is the customer frustrated?\"}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-emulation-config-responses-only-candidate-11-set-compat",
+          "name": "11. turn convert_decision_to_responses off through PUT /api/config [decisions-emulation-config-responses-only-candidate]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var stored = pm.collectionVariables.get('ccorig_decisions-emulation-config-responses-only-candidate');",
+                  "if (!stored) {",
+                  "  pm.execution.skipRequest();",
+                  "} else {",
+                  "  var cc = JSON.parse(stored);",
+                  "  cc.compat = Object.assign({}, cc.compat || {}, {\"convert_decision_to_responses\":false});",
+                  "  pm.request.body.update(JSON.stringify({ client_config: cc }));",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200];",
+                  "var cleanupReq = \"cleanup: restore client config [decisions-emulation-config-responses-only-candidate]\";",
+                  "pm.test(\"11. turn convert_decision_to_responses off through PUT /api/config [decisions-emulation-config-responses-only-candidate]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/config",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{}"
+            }
+          }
+        },
+        {
+          "id": "rt-decisions-emulation-config-responses-only-candidate-12-route",
+          "name": "12. /v1/decisions with emulation off in config again: B is left out, A serves [decisions-emulation-config-responses-only-candidate]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: restore client config [decisions-emulation-config-responses-only-candidate]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  if (!Array.isArray(body.answers) || body.answers.length !== 1 || body.answers[0].type !== 'predicate') { throw new Error('not one predicate answer: ' + pm.response.text()); }",
+                  "  var served = pm.response.headers.get('x-bifrost-routing-info-provider');",
+                  "  var allowedProviders = ['catwiring-rt-decisions-emulation-config-responses-only-candidate-' + pm.variables.get('run_id')];",
+                  "  if (allowedProviders.indexOf(served) < 0) { throw new Error('x-bifrost-routing-info-provider=' + served + ' not in ' + JSON.stringify(allowedProviders)); }",
+                  "  var expectedKey = 'catwiring-rt-decisions-emulation-config-responses-only-candidate-ka-' + pm.variables.get('run_id');",
+                  "  var servedKey = pm.response.headers.get('x-bifrost-routing-info-key');",
+                  "  if (servedKey !== expectedKey) { throw new Error('x-bifrost-routing-info-key=' + servedKey + ' expected ' + expectedKey); }",
+                  "  var isFallback = pm.response.headers.get('x-bifrost-routing-info-is-fallback') === 'true';",
+                  "  if (isFallback !== false) { throw new Error('x-bifrost-routing-info-is-fallback=' + pm.response.headers.get('x-bifrost-routing-info-is-fallback')); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"12. /v1/decisions with emulation off in config again: B is left out, A serves [decisions-emulation-config-responses-only-candidate]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/decisions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "decisions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-demc-{{run_id}}\",\"input\":\"Customer message: I was double charged last month and want a refund.\",\"questions\":[{\"type\":\"predicate\",\"name\":\"is_frustrated\",\"instructions\":\"Is the customer frustrated?\"}]}"
+            }
+          }
+        },
+        {
+          "name": "Cleanup",
+          "item": [
+            {
+              "id": "rt-decisions-emulation-config-responses-only-candidate-cleanup-config",
+              "name": "cleanup: restore client config [decisions-emulation-config-responses-only-candidate]",
+              "event": [
+                {
+                  "listen": "prerequest",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "var stored = pm.collectionVariables.get('ccorig_decisions-emulation-config-responses-only-candidate');",
+                      "if (!stored) {",
+                      "  pm.execution.skipRequest();",
+                      "} else {",
+                      "  var cc = JSON.parse(stored);",
+                      "  cc.compat = Object.assign({}, cc.compat || {}, {});",
+                      "  pm.request.body.update(JSON.stringify({ client_config: cc }));",
+                      "}"
+                    ]
+                  }
+                },
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test(\"cleanup: restore client config [decisions-emulation-config-responses-only-candidate]\", function () {",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "PUT",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{base_url}}/api/config",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "config"
+                  ]
+                },
+                "body": {
+                  "mode": "raw",
+                  "raw": "{}"
+                }
+              }
+            },
+            {
+              "id": "rt-decisions-emulation-config-responses-only-candidate-cleanup-provider-self",
+              "name": "cleanup: delete provider [decisions-emulation-config-responses-only-candidate]",
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test(\"cleanup: delete provider [decisions-emulation-config-responses-only-candidate]\", function () {",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "DELETE",
+                "header": [],
+                "url": {
+                  "raw": "{{base_url}}/api/providers/catwiring-rt-decisions-emulation-config-responses-only-candidate-{{run_id}}",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "providers",
+                    "catwiring-rt-decisions-emulation-config-responses-only-candidate-{{run_id}}"
+                  ]
+                }
+              }
+            },
+            {
+              "id": "rt-decisions-emulation-config-responses-only-candidate-cleanup-provider-b",
+              "name": "cleanup: delete provider b [decisions-emulation-config-responses-only-candidate]",
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test(\"cleanup: delete provider b [decisions-emulation-config-responses-only-candidate]\", function () {",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "DELETE",
+                "header": [],
+                "url": {
+                  "raw": "{{base_url}}/api/providers/catwiring-rt-decisions-emulation-config-responses-only-candidate-b-{{run_id}}",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "providers",
+                    "catwiring-rt-decisions-emulation-config-responses-only-candidate-b-{{run_id}}"
+                  ]
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "var required = [];",
+              "for (var i = 0; i < required.length; i++) {",
+              "  var v = required[i];",
+              "  if (!pm.variables.get(v) && !pm.environment.get(v)) {",
+              "    console.log('SKIP: missing ' + v);",
+              "    pm.execution.skipRequest();",
+              "    return;",
+              "  }",
+              "}"
+            ]
+          }
+        }
+      ]
+    },
+    {
       "name": "/openai/v1/decisions serves a bare decision model by openai when openai is a candidate",
       "description": "The standard openai provider and a run-scoped OpenAI-backed provider B both map a run-scoped alias to gpt-6-luna. On /openai/v1/decisions the route's own provider is a candidate, so openai serves the bare alias; on /v1/decisions, which names no provider, the same request is refused with a 400 naming both. Serial-only (global provider) (#10009).",
       "item": [
