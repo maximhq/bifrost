@@ -11610,6 +11610,787 @@
           }
         }
       ]
+    },
+    {
+      "name": "decisions=true follows a saved supports_decisions on a custom Gemini provider",
+      "description": "A custom Gemini provider whose key allows gemini-2.5-flash does not list it with decisions=true. A saved datasheet entry for the provider's own name with supports_decisions=true lists it; updated to supports_decisions=false it is gone again, while the unfiltered read keeps it.",
+      "item": [
+        {
+          "id": "catwiring-decisions-custom-gemini-datasheet-01-add-provider",
+          "name": "01. add provider [decisions-custom-gemini-datasheet]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete datasheet override [decisions-custom-gemini-datasheet]\";",
+                  "pm.test(\"01. add provider [decisions-custom-gemini-datasheet]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"provider\":\"catwiring-decisions-custom-gemini-datasheet-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"gemini\",\"is_key_less\":false}}"
+            }
+          }
+        },
+        {
+          "id": "catwiring-decisions-custom-gemini-datasheet-02-add-key",
+          "name": "02. add key k1 [decisions-custom-gemini-datasheet]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete datasheet override [decisions-custom-gemini-datasheet]\";",
+                  "pm.test(\"02. add key k1 [decisions-custom-gemini-datasheet]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers/catwiring-decisions-custom-gemini-datasheet-{{run_id}}/keys",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "catwiring-decisions-custom-gemini-datasheet-{{run_id}}",
+                "keys"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"id\":\"decisions-custom-gemini-datasheet-k1-{{run_id}}\",\"name\":\"catwiring-mc-decisions-custom-gemini-datasheet-k1-{{run_id}}\",\"value\":\"env.GEMINI_API_KEY\",\"models\":[\"gemini-2.5-flash\"],\"enabled\":true}"
+            }
+          }
+        },
+        {
+          "id": "catwiring-decisions-custom-gemini-datasheet-03-assert-models",
+          "name": "03. model listed without the decisions filter [decisions-custom-gemini-datasheet]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));",
+                  "if (attempt === 0) { var __ws = Date.now(); while (Date.now() - __ws < 2000) {} }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete datasheet override [decisions-custom-gemini-datasheet]\";",
+                  "function assertNow() {",
+                  "  var providerName = 'catwiring-decisions-custom-gemini-datasheet-' + pm.variables.get('run_id');",
+                  "  var expectSubset = [\"gemini-2.5-flash\"];",
+                  "  var expectSuperset = [];",
+                  "  var expectAbsent = [];",
+                  "  var expectAbsentVars = [];",
+                  "  var expectEmpty = false;",
+                  "  var expectNonEmpty = false;",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  var body = pm.response.json();",
+                  "  var names = (body.models || []).filter(function (m) { return m.provider === providerName; })",
+                  "    .map(function (m) { return m.name; });",
+                  "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
+                  "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
+                  "  expectSubset.concat(expectSuperset).forEach(function (m) {",
+                  "    if (names.indexOf(m) < 0) { throw new Error('expected model ' + m + ' in ' + JSON.stringify(names)); }",
+                  "  });",
+                  "  expectAbsentVars.forEach(function (v) {",
+                  "    var captured = pm.variables.get(v);",
+                  "    if (!captured) { throw new Error('captured variable ' + v + ' is empty'); }",
+                  "    expectAbsent = expectAbsent.concat([captured]);",
+                  "  });",
+                  "  expectAbsent.forEach(function (m) {",
+                  "    if (names.indexOf(m) >= 0) { throw new Error('expected model ' + m + ' absent but found in ' + JSON.stringify(names)); }",
+                  "  });",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"03. model listed without the decisions filter [decisions-custom-gemini-datasheet]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"03. model listed without the decisions filter [decisions-custom-gemini-datasheet]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models?provider=catwiring-decisions-custom-gemini-datasheet-{{run_id}}&limit=1000",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "catwiring-decisions-custom-gemini-datasheet-{{run_id}}"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "catwiring-decisions-custom-gemini-datasheet-04-assert-models",
+          "name": "04. decisions=true leaves out a model with no supports_decisions [decisions-custom-gemini-datasheet]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));",
+                  "if (attempt === 0) { var __ws = Date.now(); while (Date.now() - __ws < 1000) {} }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete datasheet override [decisions-custom-gemini-datasheet]\";",
+                  "function assertNow() {",
+                  "  var providerName = 'catwiring-decisions-custom-gemini-datasheet-' + pm.variables.get('run_id');",
+                  "  var expectSubset = [];",
+                  "  var expectSuperset = [];",
+                  "  var expectAbsent = [\"gemini-2.5-flash\"];",
+                  "  var expectAbsentVars = [];",
+                  "  var expectEmpty = false;",
+                  "  var expectNonEmpty = false;",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  var body = pm.response.json();",
+                  "  var names = (body.models || []).filter(function (m) { return m.provider === providerName; })",
+                  "    .map(function (m) { return m.name; });",
+                  "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
+                  "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
+                  "  expectSubset.concat(expectSuperset).forEach(function (m) {",
+                  "    if (names.indexOf(m) < 0) { throw new Error('expected model ' + m + ' in ' + JSON.stringify(names)); }",
+                  "  });",
+                  "  expectAbsentVars.forEach(function (v) {",
+                  "    var captured = pm.variables.get(v);",
+                  "    if (!captured) { throw new Error('captured variable ' + v + ' is empty'); }",
+                  "    expectAbsent = expectAbsent.concat([captured]);",
+                  "  });",
+                  "  expectAbsent.forEach(function (m) {",
+                  "    if (names.indexOf(m) >= 0) { throw new Error('expected model ' + m + ' absent but found in ' + JSON.stringify(names)); }",
+                  "  });",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"04. decisions=true leaves out a model with no supports_decisions [decisions-custom-gemini-datasheet]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"04. decisions=true leaves out a model with no supports_decisions [decisions-custom-gemini-datasheet]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models?provider=catwiring-decisions-custom-gemini-datasheet-{{run_id}}&limit=1000&decisions=true",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "catwiring-decisions-custom-gemini-datasheet-{{run_id}}"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                },
+                {
+                  "key": "decisions",
+                  "value": "true"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "catwiring-decisions-custom-gemini-datasheet-05-save-datasheet-override",
+          "name": "05. save supports_decisions=true for the provider's model [decisions-custom-gemini-datasheet]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete datasheet override [decisions-custom-gemini-datasheet]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('save datasheet override status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  if (!body.override || !body.override.id) { throw new Error('no override id in ' + pm.response.text()); }",
+                  "  pm.collectionVariables.set('dsoid_decisions-custom-gemini-datasheet', body.override.id);",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"05. save supports_decisions=true for the provider's model [decisions-custom-gemini-datasheet]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/models/datasheet/overrides",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models",
+                "datasheet",
+                "overrides"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"provider\":\"catwiring-decisions-custom-gemini-datasheet-{{run_id}}\",\"model\":\"gemini-2.5-flash\",\"mode\":\"chat\",\"is_custom\":true,\"params_patch\":{\"supports_decisions\":true}}"
+            }
+          }
+        },
+        {
+          "id": "catwiring-decisions-custom-gemini-datasheet-06-assert-models",
+          "name": "06. decisions=true lists the model once supports_decisions=true [decisions-custom-gemini-datasheet]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));",
+                  "if (attempt === 0) { var __ws = Date.now(); while (Date.now() - __ws < 2000) {} }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete datasheet override [decisions-custom-gemini-datasheet]\";",
+                  "function assertNow() {",
+                  "  var providerName = 'catwiring-decisions-custom-gemini-datasheet-' + pm.variables.get('run_id');",
+                  "  var expectSubset = [\"gemini-2.5-flash\"];",
+                  "  var expectSuperset = [];",
+                  "  var expectAbsent = [];",
+                  "  var expectAbsentVars = [];",
+                  "  var expectEmpty = false;",
+                  "  var expectNonEmpty = false;",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  var body = pm.response.json();",
+                  "  var names = (body.models || []).filter(function (m) { return m.provider === providerName; })",
+                  "    .map(function (m) { return m.name; });",
+                  "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
+                  "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
+                  "  expectSubset.concat(expectSuperset).forEach(function (m) {",
+                  "    if (names.indexOf(m) < 0) { throw new Error('expected model ' + m + ' in ' + JSON.stringify(names)); }",
+                  "  });",
+                  "  expectAbsentVars.forEach(function (v) {",
+                  "    var captured = pm.variables.get(v);",
+                  "    if (!captured) { throw new Error('captured variable ' + v + ' is empty'); }",
+                  "    expectAbsent = expectAbsent.concat([captured]);",
+                  "  });",
+                  "  expectAbsent.forEach(function (m) {",
+                  "    if (names.indexOf(m) >= 0) { throw new Error('expected model ' + m + ' absent but found in ' + JSON.stringify(names)); }",
+                  "  });",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"06. decisions=true lists the model once supports_decisions=true [decisions-custom-gemini-datasheet]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"06. decisions=true lists the model once supports_decisions=true [decisions-custom-gemini-datasheet]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models?provider=catwiring-decisions-custom-gemini-datasheet-{{run_id}}&limit=1000&decisions=true",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "catwiring-decisions-custom-gemini-datasheet-{{run_id}}"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                },
+                {
+                  "key": "decisions",
+                  "value": "true"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "catwiring-decisions-custom-gemini-datasheet-07-save-datasheet-override",
+          "name": "07. update to supports_decisions=false [decisions-custom-gemini-datasheet]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete datasheet override [decisions-custom-gemini-datasheet]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('save datasheet override status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  if (!body.override || !body.override.id) { throw new Error('no override id in ' + pm.response.text()); }",
+                  "  pm.collectionVariables.set('dsoid_decisions-custom-gemini-datasheet', body.override.id);",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"07. update to supports_decisions=false [decisions-custom-gemini-datasheet]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/models/datasheet/overrides",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models",
+                "datasheet",
+                "overrides"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"provider\":\"catwiring-decisions-custom-gemini-datasheet-{{run_id}}\",\"model\":\"gemini-2.5-flash\",\"mode\":\"chat\",\"is_custom\":true,\"params_patch\":{\"supports_decisions\":false}}"
+            }
+          }
+        },
+        {
+          "id": "catwiring-decisions-custom-gemini-datasheet-08-assert-models",
+          "name": "08. decisions=true leaves the model out once supports_decisions=false [decisions-custom-gemini-datasheet]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));",
+                  "if (attempt === 0) { var __ws = Date.now(); while (Date.now() - __ws < 2000) {} }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete datasheet override [decisions-custom-gemini-datasheet]\";",
+                  "function assertNow() {",
+                  "  var providerName = 'catwiring-decisions-custom-gemini-datasheet-' + pm.variables.get('run_id');",
+                  "  var expectSubset = [];",
+                  "  var expectSuperset = [];",
+                  "  var expectAbsent = [\"gemini-2.5-flash\"];",
+                  "  var expectAbsentVars = [];",
+                  "  var expectEmpty = false;",
+                  "  var expectNonEmpty = false;",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  var body = pm.response.json();",
+                  "  var names = (body.models || []).filter(function (m) { return m.provider === providerName; })",
+                  "    .map(function (m) { return m.name; });",
+                  "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
+                  "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
+                  "  expectSubset.concat(expectSuperset).forEach(function (m) {",
+                  "    if (names.indexOf(m) < 0) { throw new Error('expected model ' + m + ' in ' + JSON.stringify(names)); }",
+                  "  });",
+                  "  expectAbsentVars.forEach(function (v) {",
+                  "    var captured = pm.variables.get(v);",
+                  "    if (!captured) { throw new Error('captured variable ' + v + ' is empty'); }",
+                  "    expectAbsent = expectAbsent.concat([captured]);",
+                  "  });",
+                  "  expectAbsent.forEach(function (m) {",
+                  "    if (names.indexOf(m) >= 0) { throw new Error('expected model ' + m + ' absent but found in ' + JSON.stringify(names)); }",
+                  "  });",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"08. decisions=true leaves the model out once supports_decisions=false [decisions-custom-gemini-datasheet]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"08. decisions=true leaves the model out once supports_decisions=false [decisions-custom-gemini-datasheet]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models?provider=catwiring-decisions-custom-gemini-datasheet-{{run_id}}&limit=1000&decisions=true",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "catwiring-decisions-custom-gemini-datasheet-{{run_id}}"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                },
+                {
+                  "key": "decisions",
+                  "value": "true"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "catwiring-decisions-custom-gemini-datasheet-09-assert-models",
+          "name": "09. the unfiltered read still lists it [decisions-custom-gemini-datasheet]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));",
+                  "if (attempt === 0) { var __ws = Date.now(); while (Date.now() - __ws < 1000) {} }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete datasheet override [decisions-custom-gemini-datasheet]\";",
+                  "function assertNow() {",
+                  "  var providerName = 'catwiring-decisions-custom-gemini-datasheet-' + pm.variables.get('run_id');",
+                  "  var expectSubset = [\"gemini-2.5-flash\"];",
+                  "  var expectSuperset = [];",
+                  "  var expectAbsent = [];",
+                  "  var expectAbsentVars = [];",
+                  "  var expectEmpty = false;",
+                  "  var expectNonEmpty = false;",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  var body = pm.response.json();",
+                  "  var names = (body.models || []).filter(function (m) { return m.provider === providerName; })",
+                  "    .map(function (m) { return m.name; });",
+                  "  if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
+                  "  if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
+                  "  expectSubset.concat(expectSuperset).forEach(function (m) {",
+                  "    if (names.indexOf(m) < 0) { throw new Error('expected model ' + m + ' in ' + JSON.stringify(names)); }",
+                  "  });",
+                  "  expectAbsentVars.forEach(function (v) {",
+                  "    var captured = pm.variables.get(v);",
+                  "    if (!captured) { throw new Error('captured variable ' + v + ' is empty'); }",
+                  "    expectAbsent = expectAbsent.concat([captured]);",
+                  "  });",
+                  "  expectAbsent.forEach(function (m) {",
+                  "    if (names.indexOf(m) >= 0) { throw new Error('expected model ' + m + ' absent but found in ' + JSON.stringify(names)); }",
+                  "  });",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"09. the unfiltered read still lists it [decisions-custom-gemini-datasheet]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"09. the unfiltered read still lists it [decisions-custom-gemini-datasheet]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models?provider=catwiring-decisions-custom-gemini-datasheet-{{run_id}}&limit=1000",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "catwiring-decisions-custom-gemini-datasheet-{{run_id}}"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "Cleanup",
+          "item": [
+            {
+              "id": "catwiring-decisions-custom-gemini-datasheet-cleanup-datasheet-override",
+              "name": "cleanup: delete datasheet override [decisions-custom-gemini-datasheet]",
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "var cleanupReq = \"cleanup: delete provider [decisions-custom-gemini-datasheet]\";",
+                      "function assertNow() {",
+                      "  if ([200, 204, 404].indexOf(pm.response.code) < 0) { throw new Error('cleanup status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                      "}",
+                      "var ok = true, errMsg = '';",
+                      "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                      "pm.test(\"cleanup: delete datasheet override [decisions-custom-gemini-datasheet]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                      "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "DELETE",
+                "header": [],
+                "url": {
+                  "raw": "{{base_url}}/api/models/datasheet/overrides/{{dsoid_decisions-custom-gemini-datasheet}}",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "models",
+                    "datasheet",
+                    "overrides",
+                    "{{dsoid_decisions-custom-gemini-datasheet}}"
+                  ]
+                }
+              }
+            },
+            {
+              "id": "catwiring-decisions-custom-gemini-datasheet-cleanup",
+              "name": "cleanup: delete provider [decisions-custom-gemini-datasheet]",
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test(\"cleanup: delete provider [decisions-custom-gemini-datasheet]\", function () {",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "DELETE",
+                "header": [],
+                "url": {
+                  "raw": "{{base_url}}/api/providers/catwiring-decisions-custom-gemini-datasheet-{{run_id}}",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "providers",
+                    "catwiring-decisions-custom-gemini-datasheet-{{run_id}}"
+                  ]
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "var required = [];",
+              "for (var i = 0; i < required.length; i++) {",
+              "  var v = required[i];",
+              "  if (!pm.variables.get(v) && !pm.environment.get(v)) {",
+              "    console.log('SKIP: missing ' + v);",
+              "    pm.execution.skipRequest();",
+              "    return;",
+              "  }",
+              "}"
+            ]
+          }
+        }
+      ]
     }
   ]
 }
