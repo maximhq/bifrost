@@ -76,14 +76,12 @@ func LegacyLimitsGovernedBy(ctx context.Context, holderKind, holderID string) (s
 	return guard(ctx, holderKind, holderID)
 }
 
-// Config is the configuration for the governance plugin
+// Config is the configuration for the governance plugin. Whether a request must present a
+// credential, the headers it must carry, automatic MCP tool injection and the ownership of provider
+// objects are client settings, which the plugin reads from the live store on every request that needs
+// them, so a change applies from the next request.
 type Config struct {
-	IsVkMandatory         *bool     `json:"is_vk_mandatory"`
-	RequiredHeaders       *[]string `json:"required_headers"` // Pointer to live config slice; changes are reflected immediately without restart
-	IsEnterprise          bool      `json:"is_enterprise"`
-	DisableAutoToolInject *bool     `json:"disable_auto_tool_inject"`
-	// Reports the live client.enforce_vk_object_ownership; nil means on
-	ObjectOwnershipEnforced func() bool `json:"-"`
+	IsEnterprise bool `json:"is_enterprise"`
 	// LogTimestampPrecision is the precision the log store keeps request timestamps at; zero keeps
 	// them exact. Usage counted around a reset compares the request's start at this precision, so
 	// live counters and the logs put a request on the same side of the reset.
@@ -149,14 +147,7 @@ type GovernancePlugin struct {
 	// registrations, keys and the teams and customers they sit under.
 	live *livestore.Store
 
-	cfgMutex sync.RWMutex
-
-	isVkMandatory         *bool
-	requiredHeaders       *[]string // pointer to live config slice; lowercased at check time
-	isEnterprise          bool
-	disableAutoToolInject *bool
-
-	objectOwnershipEnforcedFn func() bool
+	isEnterprise bool
 }
 
 // Init initializes and returns a governance plugin instance.
@@ -169,7 +160,7 @@ type GovernancePlugin struct {
 //   - Enables all governance features with optimized defaults.
 //   - If `configStore` is nil, usage is kept in memory only (no persistence).
 //   - If `modelCatalog` is nil, cost calculation is skipped.
-//   - `config.IsVkMandatory` controls whether `x-bf-vk` is required in PreLLMHook.
+//   - The live store's client settings say whether `x-bf-vk` is required in PreLLMHook.
 //
 // Parameters:
 //   - ctx: base context for the plugin; a child context with cancel is created.
@@ -177,7 +168,7 @@ type GovernancePlugin struct {
 //   - logger: logger used by all subcomponents.
 //   - configStore: configuration store used for persistence; may be nil.
 //   - live: the loaded live store the plugin reads keys, teams, customers, limits, model configs,
-//     providers and MCP clients from; required.
+//     providers, MCP clients and the client settings from; required, with client settings.
 //   - modelCatalog: optional model catalog to compute request cost.
 //
 // Returns:
@@ -210,16 +201,8 @@ func Init(
 		logger.Warn("governance plugin requires MCP catalog to calculate cost, all MCP cost calculations will be skipped.")
 	}
 
-	// Handle nil config - use safe defaults
-	var isVkMandatory *bool
-	var requiredHeaders *[]string
-	var disableAutoToolInject *bool
-	var objectOwnershipEnforcedFn func() bool
-	if config != nil {
-		isVkMandatory = config.IsVkMandatory
-		requiredHeaders = config.RequiredHeaders
-		disableAutoToolInject = config.DisableAutoToolInject
-		objectOwnershipEnforcedFn = config.ObjectOwnershipEnforced
+	if err := requireClientSettings(live); err != nil {
+		return nil, err
 	}
 
 	newStoreStart := time.Now()
@@ -245,25 +228,31 @@ func Init(
 
 	ctx, cancelFunc := context.WithCancel(ctx)
 	plugin := &GovernancePlugin{
-		ctx:                   ctx,
-		cancelFunc:            cancelFunc,
-		store:                 governanceStore,
-		resolver:              resolver,
-		tracker:               tracker,
-		configStore:           configStore,
-		modelCatalog:          modelCatalog,
-		mcpCatalog:            mcpCatalog,
-		logger:                logger,
-		isVkMandatory:         isVkMandatory,
-		cfgMutex:              sync.RWMutex{},
-		requiredHeaders:       requiredHeaders,
-		isEnterprise:          config != nil && config.IsEnterprise,
-		disableAutoToolInject: disableAutoToolInject,
-		live:                  live,
-
-		objectOwnershipEnforcedFn: objectOwnershipEnforcedFn,
+		ctx:          ctx,
+		cancelFunc:   cancelFunc,
+		store:        governanceStore,
+		resolver:     resolver,
+		tracker:      tracker,
+		configStore:  configStore,
+		modelCatalog: modelCatalog,
+		mcpCatalog:   mcpCatalog,
+		logger:       logger,
+		isEnterprise: config != nil && config.IsEnterprise,
+		live:         live,
 	}
 	return plugin, nil
+}
+
+// requireClientSettings fails when live is nil or holds no client settings, which the plugin reads on
+// every request without a nil check.
+func requireClientSettings(live *livestore.Store) error {
+	if live == nil {
+		return fmt.Errorf("governance plugin: %w", livestore.ErrNoLiveStore)
+	}
+	if live.Singletons.ClientSettings.Get() == nil {
+		return fmt.Errorf("governance plugin: %w", livestore.ErrNoClientSettings)
+	}
+	return nil
 }
 
 // InitFromStore initializes and returns a governance plugin instance with a custom store.
@@ -300,19 +289,8 @@ func InitFromStore(
 	if governanceStore == nil {
 		return nil, fmt.Errorf("governance store is nil")
 	}
-	if live == nil {
-		return nil, fmt.Errorf("governance plugin: %w", livestore.ErrNoLiveStore)
-	}
-	// Handle nil config - use safe defaults
-	var isVkMandatory *bool
-	var requiredHeaders *[]string
-	var disableAutoToolInject *bool
-	var objectOwnershipEnforcedFn func() bool
-	if config != nil {
-		isVkMandatory = config.IsVkMandatory
-		requiredHeaders = config.RequiredHeaders
-		disableAutoToolInject = config.DisableAutoToolInject
-		objectOwnershipEnforcedFn = config.ObjectOwnershipEnforced
+	if err := requireClientSettings(live); err != nil {
+		return nil, err
 	}
 	if config != nil {
 		// Set before the tracker exists, so no charge reads it while it is written. A store that
@@ -328,23 +306,17 @@ func InitFromStore(
 	tracker := NewUsageTracker(ctx, governanceStore, resolver, configStore, logger)
 	ctx, cancelFunc := context.WithCancel(ctx)
 	plugin := &GovernancePlugin{
-		ctx:                   ctx,
-		cancelFunc:            cancelFunc,
-		store:                 governanceStore,
-		resolver:              resolver,
-		tracker:               tracker,
-		configStore:           configStore,
-		modelCatalog:          modelCatalog,
-		mcpCatalog:            mcpCatalog,
-		logger:                logger,
-		live:                  live,
-		isVkMandatory:         isVkMandatory,
-		cfgMutex:              sync.RWMutex{},
-		requiredHeaders:       requiredHeaders,
-		isEnterprise:          config != nil && config.IsEnterprise,
-		disableAutoToolInject: disableAutoToolInject,
-
-		objectOwnershipEnforcedFn: objectOwnershipEnforcedFn,
+		ctx:          ctx,
+		cancelFunc:   cancelFunc,
+		store:        governanceStore,
+		resolver:     resolver,
+		tracker:      tracker,
+		configStore:  configStore,
+		modelCatalog: modelCatalog,
+		mcpCatalog:   mcpCatalog,
+		logger:       logger,
+		live:         live,
+		isEnterprise: config != nil && config.IsEnterprise,
 	}
 	return plugin, nil
 }
@@ -394,11 +366,9 @@ func (p *GovernancePlugin) GetName() string {
 	return PluginName
 }
 
-// UpdateEnforceAuthOnInference updates the enforce auth on inference config
-func (p *GovernancePlugin) UpdateEnforceAuthOnInference(enforceAuthOnInference bool) {
-	p.cfgMutex.Lock()
-	defer p.cfgMutex.Unlock()
-	p.isVkMandatory = new(enforceAuthOnInference)
+// vkMandatory reports whether a request must present a credential.
+func (p *GovernancePlugin) vkMandatory() bool {
+	return p.live.Singletons.ClientSettings.Get().EnforceAuthOnInference
 }
 
 // HTTPTransportPreAuthHook is a no-op: this plugin does no credential work, so it has
@@ -732,13 +702,11 @@ func (p *GovernancePlugin) Evaluate(ctx *schemas.BifrostContext, evaluationReque
 	// Step 1: was any authentication presented at all? A credential that was presented and turned out to
 	// grant nothing is a different answer, reported by the identity step below; telling a caller who
 	// supplied a key to supply one is not a useful refusal.
-	p.cfgMutex.RLock()
-	if !PresentedAnyCredential(ctx) && p.isVkMandatory != nil && *p.isVkMandatory {
+	if !presentedCredentialFor(ctx, evaluationRequest) && p.vkMandatory() {
 		message := "virtual key is required. Provide a virtual key via the x-bf-vk header."
 		if p.isEnterprise {
 			message = "authentication is required. Provide a virtual key (x-bf-vk), API key, or user token."
 		}
-		p.cfgMutex.RUnlock()
 		return nil, &schemas.BifrostError{
 			Type:       new("virtual_key_required"),
 			StatusCode: new(401),
@@ -750,7 +718,6 @@ func (p *GovernancePlugin) Evaluate(ctx *schemas.BifrostContext, evaluationReque
 			ExtraFields: schemas.BifrostErrorExtraFields{ErrorType: schemas.ErrorTypePolicyAccessDenied},
 		}
 	}
-	p.cfgMutex.RUnlock()
 
 	// Step 2: the access itself: may it be used at all? Whether a credential is real, active and
 	// unexpired is settled when its permit is built, so this reads the answer off the permits rather
@@ -995,9 +962,7 @@ func (p *GovernancePlugin) PreRequestHook(ctx *schemas.BifrostContext, req *sche
 	// tool grant, never expand it — prune entries the key does not allow.
 	includeToolsProvided := p.pruneMCPIncludeToolsFromContext(ctx, access)
 
-	p.cfgMutex.RLock()
-	autoInjectDisabled := p.disableAutoToolInject != nil && *p.disableAutoToolInject
-	p.cfgMutex.RUnlock()
+	autoInjectDisabled := p.live.Singletons.ClientSettings.Get().MCPDisableAutoToolInject
 	// An include-clients filter opts the request into tool injection even when
 	// auto-injection is disabled (see ParseAndAddToolsToRequest in core/mcp), so
 	// the key's allowlist must be stamped on every path where injection can run.
