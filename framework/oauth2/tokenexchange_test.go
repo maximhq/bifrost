@@ -1722,9 +1722,9 @@ func TestIDJAGExchange_ReusesGrantUntilExpiry(t *testing.T) {
 		t.Fatal("client eviction must drop the held grant")
 	}
 	call(4, 5, "after client eviction")
-	p.EvictUserTokensByUser("user-1")
+	p.idjagGrants.cache.EvictByLabel(registry.CallerLabel(schemas.MCPAuthModeUser, "user-1"))
 	if _, ok := p.idjagGrants.load(key); ok {
-		t.Fatal("user eviction must drop the held grant")
+		t.Fatal("the user's caller label must drop the held grant")
 	}
 }
 
@@ -1841,9 +1841,9 @@ func TestIDJAGGrantCache_Expiring(t *testing.T) {
 	if _, ok := c.load(idjagGrantKey{userID: "old", clientID: "c"}); ok {
 		t.Fatal("an expired grant is a miss")
 	}
-	c.evictWhere(func(k idjagGrantKey) bool { return k.userID == "u3" })
+	c.evictByMCPClient("c")
 	if _, ok := c.load(idjagGrantKey{userID: "u3", clientID: "c"}); ok {
-		t.Fatal("evictWhere must drop matching grants")
+		t.Fatal("evictByMCPClient must drop the client's grants")
 	}
 }
 
