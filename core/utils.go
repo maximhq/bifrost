@@ -974,6 +974,7 @@ func wrapConvertedStreamPostHookRunner(postHookRunner schemas.PostHookRunner, ta
 	var identity chatStreamIdentity
 	var streamedInput map[string]struct{} // custom calls whose input arrived as deltas
 	var toolIndexes map[int]uint16        // chat tool call index by Responses output index
+	var commentary *commentaryHold        // phase "commentary" text awaiting the next item
 	return func(ctx *schemas.BifrostContext, result *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
 		if result != nil {
 			switch targetType {
@@ -990,6 +991,7 @@ func wrapConvertedStreamPostHookRunner(postHookRunner schemas.PostHookRunner, ta
 				if event := result.ResponsesStreamResponse; event != nil {
 					event, streamedInput = customInputAsDelta(event, streamedInput)
 					if converted := event.ToBifrostChatResponse(); converted != nil {
+						commentary = holdCommentaryText(converted, event, commentary)
 						toolIndexes = setChatToolCallIndex(converted, event, toolIndexes)
 						roleSent = setAssistantRoleOnce(converted, roleSent)
 						identity.apply(converted)
@@ -1025,6 +1027,289 @@ func setChatToolCallIndex(chunk *schemas.BifrostChatResponse, event *schemas.Bif
 	}
 	choice.Delta.ToolCalls[0].Index = index
 	return indexes
+}
+
+// commentaryHold buffers the text of one phase "commentary" message item until
+// the next output item decides its fate. Chat Completions cannot express phase,
+// so a commentary message and a final_answer that repeats it would otherwise
+// both land in one choice and show the client the same reply twice. The final
+// text repeats the commentary when it starts with the whole commentary.
+//
+// Once a final_answer item opens, its deltas are compared with the held text and
+// kept back while they are still a prefix. That is what lets a later divergence
+// emit the commentary before any of the final text, including when a delta
+// boundary falls in the middle of the shared prefix.
+type commentaryHold struct {
+	itemID      string
+	outputIndex int // -1 when the added event carried none
+	text        strings.Builder
+	logprobs    []schemas.ContentLogProb
+
+	comparing        bool
+	finalItemID      string
+	finalOutputIndex int // -1 until the final_answer event carries one
+	matched          int // bytes of held matched by final_answer deltas
+	held             string
+	finalText        strings.Builder
+	finalLogprobs    []schemas.ContentLogProb
+}
+
+// holdCommentaryText applies the commentary hold to one converted chunk.
+// Commentary text deltas and their logprobs stay buffered. A following
+// final_answer drops that buffer when its text starts with the whole commentary
+// (a full repeat, whether the final text ends there or continues past it), and
+// then the final text gathered so far is written once, with the final text's
+// own logprobs. A delta that leaves the shared prefix before the commentary is
+// consumed writes the commentary on that chunk immediately before the final
+// text gathered so far, and later final deltas stream live. A final_answer that
+// ends while it is still a proper prefix is not a repeat: the held commentary
+// is written and the shorter final text is not, because every byte of it is the
+// start of the commentary and the rest never arrived. Any other next item, or
+// the end of the stream on the commentary, writes the held commentary on that
+// chunk. A message without a phase is left untouched.
+func holdCommentaryText(chunk *schemas.BifrostChatResponse, event *schemas.BifrostResponsesStreamResponse, hold *commentaryHold) *commentaryHold {
+	switch event.Type {
+	case schemas.ResponsesStreamResponseTypeOutputItemAdded:
+		if hold != nil && hold.comparing {
+			hold = finishCommentaryComparison(chunk, hold)
+		}
+		if hold != nil {
+			if messageHasPhase(event.Item, "final_answer") {
+				beginFinalComparison(hold, event)
+			} else {
+				flushCommentaryText(chunk, hold)
+				hold = nil
+			}
+		}
+		if messageHasPhase(event.Item, "commentary") {
+			hold = &commentaryHold{outputIndex: -1, finalOutputIndex: -1}
+			if event.Item.ID != nil {
+				hold.itemID = *event.Item.ID
+			}
+			if event.OutputIndex != nil {
+				hold.outputIndex = *event.OutputIndex
+			}
+		}
+	case schemas.ResponsesStreamResponseTypeOutputTextDelta:
+		if hold == nil {
+			break
+		}
+		if hold.comparing {
+			if finalOwnsDelta(hold, event) {
+				hold = compareFinalDelta(chunk, hold, event)
+			}
+			break
+		}
+		if commentaryOwnsDelta(hold, event) {
+			if event.Delta != nil {
+				hold.text.WriteString(*event.Delta)
+			}
+			if lp := takeChatDeltaText(chunk); len(lp) > 0 {
+				hold.logprobs = append(hold.logprobs, lp...)
+			}
+		}
+	case schemas.ResponsesStreamResponseTypeOutputItemDone:
+		if hold != nil && hold.comparing {
+			hold = finishCommentaryComparison(chunk, hold)
+		}
+	case schemas.ResponsesStreamResponseTypeCompleted, schemas.ResponsesStreamResponseTypeIncomplete:
+		if hold != nil {
+			if hold.comparing {
+				hold = finishCommentaryComparison(chunk, hold)
+			} else {
+				flushCommentaryText(chunk, hold)
+				hold = nil
+			}
+		}
+	}
+	return hold
+}
+
+// beginFinalComparison starts matching a final_answer item against the held
+// commentary without releasing either text yet.
+func beginFinalComparison(hold *commentaryHold, event *schemas.BifrostResponsesStreamResponse) {
+	hold.comparing = true
+	hold.finalOutputIndex = -1
+	hold.held = hold.text.String()
+	if event.Item != nil && event.Item.ID != nil {
+		hold.finalItemID = *event.Item.ID
+	}
+	if event.OutputIndex != nil {
+		hold.finalOutputIndex = *event.OutputIndex
+	}
+}
+
+// compareFinalDelta matches one final_answer delta against the unmatched suffix
+// of the held commentary. A delta that is still a prefix stays buffered. A delta
+// that consumes the rest of that suffix and continues past it means the final
+// text starts with the whole commentary, which is a full repeat: the commentary
+// and its logprobs are dropped and the final text gathered so far is written
+// once on this chunk, with the final text's own logprobs. Later final deltas
+// stream live. A delta that diverges before the commentary is consumed releases
+// the commentary and then the final text on this chunk.
+func compareFinalDelta(chunk *schemas.BifrostChatResponse, hold *commentaryHold, event *schemas.BifrostResponsesStreamResponse) *commentaryHold {
+	delta := ""
+	if event.Delta != nil {
+		delta = *event.Delta
+	}
+	if lp := takeChatDeltaText(chunk); len(lp) > 0 {
+		hold.finalLogprobs = append(hold.finalLogprobs, lp...)
+	}
+	hold.finalText.WriteString(delta)
+	remaining := ""
+	if hold.matched < len(hold.held) {
+		remaining = hold.held[hold.matched:]
+	}
+	if strings.HasPrefix(remaining, delta) {
+		hold.matched += len(delta)
+		return hold
+	}
+	if strings.HasPrefix(delta, remaining) {
+		hold.matched = len(hold.held)
+		writeFinalText(chunk, hold)
+		return nil
+	}
+	deliverCommentaryThenFinal(chunk, hold)
+	return nil
+}
+
+// finishCommentaryComparison closes a final_answer comparison. A full repeat is
+// a final text that starts with the whole commentary. An exact one, the final
+// text equal to the commentary, releases the final text once and drops the
+// commentary, logprobs included. A final text that continued past the commentary
+// was already released that way, on the delta that passed the end. A
+// final_answer that ended as a proper prefix releases the held commentary
+// instead, and does not write the shorter final text again.
+func finishCommentaryComparison(chunk *schemas.BifrostChatResponse, hold *commentaryHold) *commentaryHold {
+	if hold.matched == len(hold.held) && hold.finalText.Len() == len(hold.held) {
+		writeFinalText(chunk, hold)
+		return nil
+	}
+	flushCommentaryText(chunk, hold)
+	return nil
+}
+
+// finalOwnsDelta reports whether a text delta belongs to the final_answer item
+// under comparison. Items stream one at a time, so a delta with neither item id
+// nor output index belongs to the open item.
+func finalOwnsDelta(hold *commentaryHold, event *schemas.BifrostResponsesStreamResponse) bool {
+	if event.ItemID != nil && hold.finalItemID != "" {
+		return *event.ItemID == hold.finalItemID
+	}
+	if event.OutputIndex != nil && hold.finalOutputIndex >= 0 {
+		return *event.OutputIndex == hold.finalOutputIndex
+	}
+	return true
+}
+
+// heldStreamOutputParam marks a converted chunk whose text or logprobs were
+// withheld. The first-token check treats an empty chat delta as startup
+// metadata and leaves the attempt deadline armed. A non-empty ExtraParams map
+// counts as output for that check, and the map is not serialized, so the
+// withheld text stays off the chunk until the comparison releases it.
+const heldStreamOutputParam = "held_output"
+
+// takeChatDeltaText removes the converted delta's text and returns its logprobs.
+// A delta that carried text or logprobs still counts as output after they move
+// into the hold.
+func takeChatDeltaText(chunk *schemas.BifrostChatResponse) []schemas.ContentLogProb {
+	if chunk == nil || len(chunk.Choices) == 0 {
+		return nil
+	}
+	var lp []schemas.ContentLogProb
+	countsAsOutput := false
+	if probs := chunk.Choices[0].LogProbs; probs != nil {
+		lp = probs.Content
+		chunk.Choices[0].LogProbs = nil
+		countsAsOutput = true
+	}
+	if choice := chunk.Choices[0].ChatStreamResponseChoice; choice != nil && choice.Delta != nil {
+		if choice.Delta.Content != nil && *choice.Delta.Content != "" {
+			countsAsOutput = true
+		}
+		choice.Delta.Content = nil
+	}
+	if countsAsOutput {
+		noteHeldStreamOutput(chunk)
+	}
+	return lp
+}
+
+// noteHeldStreamOutput marks chunk as output for the converted-stream startup
+// check without putting the withheld text back. A map that is already set is
+// already output for that check.
+func noteHeldStreamOutput(chunk *schemas.BifrostChatResponse) {
+	if len(chunk.ExtraParams) > 0 {
+		return
+	}
+	chunk.ExtraParams = map[string]interface{}{heldStreamOutputParam: true}
+}
+
+func deliverCommentaryThenFinal(chunk *schemas.BifrostChatResponse, hold *commentaryHold) {
+	if len(chunk.Choices) == 0 {
+		return
+	}
+	choice := chunk.Choices[0].ChatStreamResponseChoice
+	if choice == nil || choice.Delta == nil {
+		return
+	}
+	text := hold.held + hold.finalText.String()
+	choice.Delta.Content = &text
+	if len(hold.logprobs) == 0 && len(hold.finalLogprobs) == 0 {
+		return
+	}
+	merged := make([]schemas.ContentLogProb, 0, len(hold.logprobs)+len(hold.finalLogprobs))
+	merged = append(merged, hold.logprobs...)
+	merged = append(merged, hold.finalLogprobs...)
+	chunk.Choices[0].LogProbs = &schemas.BifrostLogProbs{Content: merged}
+}
+
+func writeFinalText(chunk *schemas.BifrostChatResponse, hold *commentaryHold) {
+	if hold.finalText.Len() == 0 || len(chunk.Choices) == 0 {
+		return
+	}
+	choice := chunk.Choices[0].ChatStreamResponseChoice
+	if choice == nil || choice.Delta == nil {
+		return
+	}
+	text := hold.finalText.String()
+	choice.Delta.Content = &text
+	if len(hold.finalLogprobs) > 0 {
+		chunk.Choices[0].LogProbs = &schemas.BifrostLogProbs{Content: hold.finalLogprobs}
+	}
+}
+
+func messageHasPhase(item *schemas.ResponsesMessage, phase string) bool {
+	return item != nil && item.Type != nil && *item.Type == schemas.ResponsesMessageTypeMessage &&
+		item.Phase != nil && *item.Phase == phase
+}
+
+// commentaryOwnsDelta reports whether a text delta belongs to the held item.
+// Items stream one at a time, so a delta with neither item id nor output index
+// belongs to the open item; an explicit identifier that disagrees does not.
+func commentaryOwnsDelta(hold *commentaryHold, event *schemas.BifrostResponsesStreamResponse) bool {
+	if event.ItemID != nil && hold.itemID != "" {
+		return *event.ItemID == hold.itemID
+	}
+	if event.OutputIndex != nil && hold.outputIndex >= 0 {
+		return *event.OutputIndex == hold.outputIndex
+	}
+	return true
+}
+
+func flushCommentaryText(chunk *schemas.BifrostChatResponse, hold *commentaryHold) {
+	if hold.text.Len() == 0 || len(chunk.Choices) == 0 {
+		return
+	}
+	choice := chunk.Choices[0].ChatStreamResponseChoice
+	if choice == nil || choice.Delta == nil {
+		return
+	}
+	text := hold.text.String()
+	choice.Delta.Content = &text
+	if len(hold.logprobs) > 0 {
+		chunk.Choices[0].LogProbs = &schemas.BifrostLogProbs{Content: hold.logprobs}
+	}
 }
 
 // customInputAsDelta returns a custom_tool_call_input.done event as a delta when no delta
