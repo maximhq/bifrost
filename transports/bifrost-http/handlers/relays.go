@@ -56,17 +56,14 @@ type RelayManager interface {
 	DeleteRelay(ctx context.Context, name string) ([]string, error)
 }
 
-// NewRelaysHandler builds the handler. runtime, manager, config (with its client config) and
-// governanceManager are required.
+// NewRelaysHandler builds the handler. runtime, manager, config and governanceManager are
+// required.
 func NewRelaysHandler(runtime *relay.Manager, manager RelayManager, config *lib.Config, governanceManager GovernanceManager) (*RelaysHandler, error) {
 	if runtime == nil {
 		return nil, MissingDependency("relays", "runtime")
 	}
 	if config == nil {
 		return nil, MissingDependency("relays", "config")
-	}
-	if config.ClientConfig == nil {
-		return nil, MissingDependency("relays", "config.ClientConfig")
 	}
 	if governanceManager == nil {
 		return nil, MissingDependency("relays", "governanceManager")
@@ -817,7 +814,7 @@ func (h *RelaysHandler) resolveRelayVirtualKeyOptions(ctx *fasthttp.RequestCtx, 
 	for _, key := range h.redactedKeysResolver.GetAllRedactedVirtualKeys(ctx, ids) {
 		existing[key.ID] = struct{}{}
 	}
-	hideDeleted := h.config.ClientConfig.HideDeletedVirtualKeysInFilters
+	hideDeleted := h.config.ClientSettings().HideDeletedVirtualKeysInFilters
 	resolved := make([]logstore.RelayFilterOption, 0, len(options))
 	for _, option := range options {
 		if _, ok := existing[option.ID]; ok {

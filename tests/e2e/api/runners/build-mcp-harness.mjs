@@ -6598,6 +6598,27 @@ const ADM68 = folder("ADM-68 verify-headers activates the admin credential", `Se
   deleteClient("ADM-68", "adm68-h"),
 ]);
 
+const ADM90 = folder("ADM-90 Unauthenticated verify calls cannot dial a private target", "Setup: alpha (echo_tool, add_tool) at 127.0.0.1 and adm90_h, a per_user_headers client on alpha with per_user_header_keys [\"x-key\"]; its verify-headers and verify-exchange paths in whitelisted_routes, so their requests carry no credential; then verify-headers with admin credentials.", [
+  ...freshServer("ADM-90", "alpha", ["echo_tool", "add_tool"]),
+  createClient("ADM-90", HEADERS_BASE("adm90-h", "adm90_h", { per_user_header_keys: ["x-key"], user_headers: { "x-key": "adm90-create" } }), "setup: create the per_user_headers client"),
+  readConfig("ADM-90"), whitelist("ADM-90", ["/api/mcp/client/adm90-h/verify-headers", "/api/mcp/client/adm90-h/verify-exchange"]),
+  mockGet("ADM-90", "alpha", "setup: record alpha's session count", [], ["pm.collectionVariables.set('adm90_sessions', pm.response.json().counters.sessions);"]),
+  unauthReq("ADM-90", "verify-headers without a credential", "POST", "/api/mcp/client/adm90-h/verify-headers", { user_headers: { "x-key": "adm90-unauth" } }, [A.status(403), A.msgContains(PRIVATE_MSG)]),
+  unauthReq("ADM-90", "verify-exchange without a credential", "POST", "/api/mcp/client/adm90-h/verify-exchange", {}, [A.status(403), A.msgContains(PRIVATE_MSG)]),
+  restoreConfig("ADM-90"),
+  mockGet("ADM-90", "alpha", "alpha opened no session and never saw the unauthenticated header", [A.custom("sessions unchanged; headers_seen[X-Key] has no adm90-unauth", [
+    "var b = pm.response.json();",
+    "var before = Number(pm.collectionVariables.get('adm90_sessions'));",
+    "pm.expect(b.counters.sessions, 'body: ' + pm.response.text()).to.equal(before);",
+    "pm.expect((b.counters.headers_seen || {})['X-Key'] || []).to.not.include('adm90-unauth');",
+  ])]),
+  verifyHeaders("ADM-90", "control: verify-headers with admin credentials", "adm90-h", { "x-key": "adm90-admin" }, [A.status(200), A.jsonEquals("status", "success"), A.jsonEquals("tools_count", 2)]),
+  mockGet("ADM-90", "alpha", "control: alpha saw the admin's header", [A.custom("headers_seen[X-Key] includes adm90-admin", [
+    "pm.expect((pm.response.json().counters.headers_seen || {})['X-Key'] || [], 'body: ' + pm.response.text()).to.include('adm90-admin');",
+  ])]),
+  deleteClient("ADM-90", "adm90-h"),
+]);
+
 // pollClientTools re-reads one client every 500ms until it lists n tools or a deadline passes: seconds after the time
 // (ms) kept in t0Var, or after the poll starts without one. It keeps how long after that time the client first listed n
 // tools in <clientId>_seen_ms, or -1 when it never did.
@@ -8494,6 +8515,70 @@ const CONN29 = folder("CONN-29 Audio, resources and links on execute", `Setup: $
   execBody("CONN-29", "execute alpha-media with format=responses", { call_id: "m2", name: "alpha-media", arguments: "{}" }, [A.status(200),
     A.custom("output: the same, with the audio as a placeholder", [`pm.expect(pm.response.json().output, 'body: ' + pm.response.text()).to.eql(${lit(MEDIA_RESPONSES_OUTPUT)});`])], { query: "?format=responses" }),
   deleteClient("CONN-29", "conn29-c"),
+]);
+
+// CONN-30 checks the MCP HTTP client's redirect policy: a redirect is followed only on the registered origin.
+const CONN30_KEY = { auth_type: "headers", headers: { "X-Api-Key": "conn30-key" }, tools_to_execute: ["*"] };
+const headersSeenIs = (name, values) => A.custom(`headers_seen[${name}] is ${lit(values)}`, [
+  `pm.expect((pm.response.json().counters.headers_seen || {})[${lit(name)}] || [], 'body: ' + pm.response.text()).to.eql(${lit(values)});`,
+]);
+const CONN30 = folder("CONN-30 Redirects stay on the registered origin", `Setup: fleet servers conn30a and conn30c, each registered as an HTTP client (per call) with auth_type headers, X-Api-Key "conn30-key", tools_to_execute ["*"]; conn30b and conn30d serve echo_tool and add_tool. conn30a answers every request with a 307 to conn30b on the same fleet URL (same origin). conn30c answers every request, after its client is created, with a 307 to conn30d on the same port but the other loopback host name (localhost for 127.0.0.1, or the reverse), which is a different origin. The same two cases run on SSE clients: conn30e redirects its stream to conn30f on the same origin, and conn30g, after its SSE client is created, redirects message posts to conn30h on the other loopback host name. conn30b and conn30f accept only requests carrying X-Api-Key "conn30-key".`, [
+  ...freshServer("CONN-30", "conn30b", ["echo_tool", "add_tool"]),
+  mockAuth("CONN-30", "conn30b", "setup: conn30b accepts only requests carrying X-Api-Key conn30-key", { require_headers: { "X-Api-Key": "conn30-key" } }),
+  ...freshServer("CONN-30", "conn30a", ["echo_tool", "add_tool"]),
+  mockPost("CONN-30", "conn30a", "faults", "setup: conn30a redirects every request to conn30b with a 307", { faults: { redirect_to: `${CHAOS}/s/conn30b/mcp` } }),
+  createExpect("CONN-30", "create a client on conn30a, which redirects on its own origin", httpClient("conn30-same", "conn30_same", "conn30a", CONN30_KEY), [A.status(200), A.jsonMessage("MCP client connected successfully")]),
+  mockPost("CONN-30", "conn30b", "counters/reset", "setup: reset conn30b's counters so they describe only the execute"),
+  execTool("CONN-30", "execute echo_tool through the same-origin redirect", "conn30_same-echo_tool", [A.status(200)]),
+  mockGet("CONN-30", "conn30b", "the redirect target ran the call with the configured X-Api-Key", [callsIs("echo_tool", 1), headersSeenIs("X-Api-Key", ["conn30-key"])]),
+  mockGet("CONN-30", "conn30a", "conn30a redirected and ran nothing itself", [callsIs("echo_tool", 0)]),
+  deleteClient("CONN-30", "conn30-same"),
+  mockPost("CONN-30", "conn30a", "faults/clear", "teardown: clear conn30a's redirect"),
+  ...freshServer("CONN-30", "conn30d", ["echo_tool", "add_tool"]),
+  ...freshServer("CONN-30", "conn30c", ["echo_tool", "add_tool"]),
+  createClient("CONN-30", httpClient("conn30-cross", "conn30_cross", "conn30c", CONN30_KEY), "setup: create a client on conn30c while it answers normally"),
+  request("CONN-30", "setup: conn30c redirects every request with a 307 to conn30d on the other loopback host name", "POST", "/control/conn30c/faults", {
+    base: CHAOS, noAuth: true, body: { faults: { redirect_to: "{{conn30_cross}}" } }, asserts: [A.status(200)],
+    pre: [
+      "var u = pm.variables.get('chaos_url');",
+      "var cross = u.indexOf('127.0.0.1') >= 0 ? u.replace('127.0.0.1', 'localhost') : u.replace('localhost', '127.0.0.1');",
+      "pm.variables.set('conn30_cross', cross + '/s/conn30d/mcp');",
+    ],
+  }),
+  mockPost("CONN-30", "conn30c", "counters/reset", "setup: reset conn30c's counters"),
+  execTool("CONN-30", "execute echo_tool: the cross-origin 307 is not followed", "conn30_cross-echo_tool", [A.status(400), A.msgContains("failed to establish ephemeral MCP connection"), A.msgContains("request failed with status 307")]),
+  mockGet("CONN-30", "conn30d", "the cross-origin target received no request and never saw X-Api-Key", [counterIs("requests", 0), callsIs("echo_tool", 0), headersSeenIs("X-Api-Key", [])]),
+  mockGet("CONN-30", "conn30c", "the configured X-Api-Key went only to the registered server, which ran nothing", [callsIs("echo_tool", 0), headersSeenIs("X-Api-Key", ["conn30-key"])]),
+  mockPost("CONN-30", "conn30c", "faults/clear", "teardown: clear conn30c's redirect"),
+  deleteClient("CONN-30", "conn30-cross"),
+  ...freshServer("CONN-30", "conn30f", ["echo_tool", "add_tool"]),
+  mockAuth("CONN-30", "conn30f", "setup: conn30f accepts only requests carrying X-Api-Key conn30-key", { require_headers: { "X-Api-Key": "conn30-key" } }),
+  ...freshServer("CONN-30", "conn30e", ["echo_tool", "add_tool"]),
+  mockPost("CONN-30", "conn30e", "faults", "setup: conn30e redirects every request to conn30f's SSE stream with a 307", { faults: { redirect_to: `${CHAOS}/s/conn30f/sse` } }),
+  createExpect("CONN-30", "create an SSE client on conn30e, which redirects its stream on its own origin", sseClient("conn30-sse-same", "conn30_sse_same", "conn30e", CONN30_KEY), [A.status(200), A.jsonMessage("MCP client connected successfully")]),
+  mockPost("CONN-30", "conn30f", "counters/reset", "setup: reset conn30f's counters so they describe only the execute"),
+  execTool("CONN-30", "execute echo_tool on the SSE client that followed the same-origin redirect", "conn30_sse_same-echo_tool", [A.status(200)]),
+  mockGet("CONN-30", "conn30f", "the SSE redirect target ran the call with the configured X-Api-Key", [callsIs("echo_tool", 1), headersSeenIs("X-Api-Key", ["conn30-key"])]),
+  mockGet("CONN-30", "conn30e", "conn30e redirected and ran nothing itself", [callsIs("echo_tool", 0)]),
+  deleteClient("CONN-30", "conn30-sse-same"),
+  mockPost("CONN-30", "conn30e", "faults/clear", "teardown: clear conn30e's redirect"),
+  ...freshServer("CONN-30", "conn30h", ["echo_tool", "add_tool"]),
+  ...freshServer("CONN-30", "conn30g", ["echo_tool", "add_tool"]),
+  createClient("CONN-30", sseClient("conn30-sse-cross", "conn30_sse_cross", "conn30g", CONN30_KEY), "setup: create an SSE client on conn30g while it answers normally"),
+  request("CONN-30", "setup: conn30g redirects every request with a 307 to conn30h on the other loopback host name", "POST", "/control/conn30g/faults", {
+    base: CHAOS, noAuth: true, body: { faults: { redirect_to: "{{conn30_sse_cross}}" } }, asserts: [A.status(200)],
+    pre: [
+      "var u = pm.variables.get('chaos_url');",
+      "var cross = u.indexOf('127.0.0.1') >= 0 ? u.replace('127.0.0.1', 'localhost') : u.replace('localhost', '127.0.0.1');",
+      "pm.variables.set('conn30_sse_cross', cross + '/s/conn30h/sse');",
+    ],
+  }),
+  mockPost("CONN-30", "conn30g", "counters/reset", "setup: reset conn30g's counters"),
+  execTool("CONN-30", "execute echo_tool on the SSE client: the cross-origin 307 on the message post is not followed", "conn30_sse_cross-echo_tool", [A.status(400)]),
+  mockGet("CONN-30", "conn30h", "the cross-origin SSE target received no request and never saw X-Api-Key", [counterIs("requests", 0), callsIs("echo_tool", 0), headersSeenIs("X-Api-Key", [])]),
+  mockGet("CONN-30", "conn30g", "conn30g redirected the message post and ran nothing", [callsIs("echo_tool", 0)]),
+  mockPost("CONN-30", "conn30g", "faults/clear", "teardown: clear conn30g's redirect"),
+  deleteClient("CONN-30", "conn30-sse-cross"),
 ]);
 
 const MEDIA_GATEWAY_CONTENT = MEDIA_CONTENT.map((c) => (c.type === "resource_link" ? { ...c, description: "" } : c));
@@ -12622,6 +12707,37 @@ const AUTH67 = folder("AUTH-67 AWS SigV4 (IAM) auth", "Setup: Bifrost's default 
   deleteClient("AUTH-67", "auth67-p"), deleteClient("AUTH-67", "auth67-r"), deleteClient("AUTH-67", "auth67-o"),
 ]);
 
+// AUTH70_CFG is a pre-registered client's oauth_config on auth70 with the given authorize_url, so only that URL varies.
+const AUTH70_CFG = (authorizeURL) => ({ oauth_config: { client_id: "C1", client_secret: "S1", authorize_url: authorizeURL, token_url: `${CHAOS}/s/auth70/as/token`, scopes: ["a"] } });
+const AUTH70_NO_CLIENT = (name) => request("AUTH-70", `no client ${name} was created`, "GET", `/api/mcp/clients?server=${name}`, { asserts: [A.status(200), A.custom("no client is returned", ["pm.expect(pm.response.json().clients, 'body: ' + pm.response.text()).to.eql([]);"])] });
+const AUTH70_BAD_SCHEME = "Failed to initiate OAuth flow: invalid authorize_url: authorize_url must be an http or https URL";
+const AUTH70 = folder("AUTH-70 authorize_url must be an http(s) URL", `Setup: ${ALLOWLIST_TEXT}; a fleet server auth70 (echo_tool, add_tool) as an OAuth protected resource whose authorization server knows client C1 with secret S1; OAuth clients created on it with oauth_config client_id C1, client_secret S1, the server's token URL and an authorize_url that is the server's own http URL (control), a literal https URL nothing fetches at create (control), a javascript: URL, a relative reference, and an https URL with no host; a fleet server auth70d whose authorization server knows C1 and publishes authorization_endpoint javascript:alert(1), with a discovery-only client and a client that supplies its own authorize_url but no token_url; a shared OAuth client auth70-u on auth70, completed, whose authorize_url an update tries to change to a javascript: URL.`, [
+  ...allowlistOn("AUTH-70"),
+  ...asServer("AUTH-70", "auth70", { clients: [{ client_id: "C1", client_secret: "S1" }] }),
+  createOAuth("AUTH-70", "control: an http authorize_url is accepted", oauthBody("auth70ok-c", "auth70ok", "auth70", AUTH70_CFG(`${CHAOS}/s/auth70/as/authorize`)), "auth70", [statusIs("pending_oauth")]),
+  createOAuth("AUTH-70", "control: an https authorize_url is accepted", oauthBody("auth70s-c", "auth70s", "auth70", AUTH70_CFG("https://as.example.com/authorize")), "auth70s", [statusIs("pending_oauth"),
+    A.custom("authorize_url is the https URL", ["var want = 'https://as.example.com/authorize?';", "pm.expect(String(pm.response.json().authorize_url).slice(0, want.length), 'body: ' + pm.response.text()).to.equal(want);"])]),
+  createExpect("AUTH-70", "a javascript: authorize_url is a 400", oauthBody("auth70js-c", "auth70js", "auth70", AUTH70_CFG("javascript:alert(document.domain)")), [A.status(400), A.msgStartsWith(AUTH70_BAD_SCHEME)]),
+  AUTH70_NO_CLIENT("auth70js-c"),
+  createExpect("AUTH-70", "a relative authorize_url is a 400", oauthBody("auth70rel-c", "auth70rel", "auth70", AUTH70_CFG("/s/auth70/as/authorize")), [A.status(400), A.msgStartsWith(AUTH70_BAD_SCHEME)]),
+  AUTH70_NO_CLIENT("auth70rel-c"),
+  createExpect("AUTH-70", "an https authorize_url with no host is a 400", oauthBody("auth70nh-c", "auth70nh", "auth70", AUTH70_CFG("https:///as/authorize")), [A.status(400), A.msgStartsWith("Failed to initiate OAuth flow: invalid authorize_url: authorize_url must include a host")]),
+  AUTH70_NO_CLIENT("auth70nh-c"),
+
+  ...asServer("AUTH-70", "auth70d", { clients: [{ client_id: "C1", client_secret: "S1" }], authorization_endpoint: "javascript:alert(1)" }),
+  createExpect("AUTH-70", "a discovered javascript: authorization_endpoint fails discovery with a 400", oauthBody("auth70d-c", "auth70d", "auth70d"), [A.status(400), A.msgStartsWith("Failed to initiate OAuth flow: OAuth discovery failed")]),
+  AUTH70_NO_CLIENT("auth70d-c"),
+  createOAuth("AUTH-70", "a supplied authorize_url overrides the discovered javascript: one, and the token URL is still discovered", oauthBody("auth70dt-c", "auth70dt", "auth70d", { oauth_config: { client_id: "C1", client_secret: "S1", authorize_url: `${CHAOS}/s/auth70d/as/authorize`, scopes: ["a"] } }), "auth70dt", [statusIs("pending_oauth"),
+    A.custom("authorize_url is the supplied one", ["var want = pm.variables.get('chaos_url') + '/s/auth70d/as/authorize?';", "pm.expect(String(pm.response.json().authorize_url).slice(0, want.length), 'body: ' + pm.response.text()).to.equal(want);"])]),
+
+  ...connectOAuth("AUTH-70", oauthBody("auth70-u", "auth70u", "auth70", AUTH70_CFG(`${CHAOS}/s/auth70/as/authorize`)), "auth70u", null, "the shared OAuth client"),
+  clientPut("AUTH-70", "an update to a javascript: authorize_url is a 400", "auth70-u", { oauth_config: { authorize_url: "javascript:alert(1)", client_secret: "S1" } }, [A.status(400), A.msgEquals("invalid authorize_url: authorize_url must be an http or https URL")]),
+  clientPost("AUTH-70", "reauthorize still sends the browser to the stored http authorize_url", "auth70-u", "reauthorize", [A.status(200), statusIs("pending_oauth"),
+    A.custom("authorize_url is the stored one", ["var want = pm.variables.get('chaos_url') + '/s/auth70/as/authorize?';", "pm.expect(String(pm.response.json().authorize_url).slice(0, want.length), 'body: ' + pm.response.text()).to.equal(want);"])]),
+  deleteClient("AUTH-70", "auth70-u"),
+  restoreConfig("AUTH-70"),
+]);
+
 // ================================================================ PUD on 2026-07-28, upstream failures, Bifrost tokens and injected tools
 
 // waitAcked polls driven clients, 250ms apart for up to 10s each, until each has its subscriptions/acknowledged.
@@ -14231,9 +14347,9 @@ const collection = {
     { key: "admin_auth_header", value: "" },
   ],
   item: [
-    section("ADM Client admin", "Client admin tests.", [ADM01, ADM02, ADM03, ADM04, ADM05, ADM06, ADM07, ADM08, ADM10, ADM11, ADM12, ADM13, ADM14, ADM15, ADM16, ADM17, ADM18, ADM19, ADM20, ADM21, ADM22, ADM23, ADM24, ADM25, ADM26, ADM27, ADM28, ADM29, ADM30, ADM31, ADM32, ADM33, ADM34, ADM35, ADM37, ADM38, ADM39, ADM40, ADM41, ADM42, ADM43, ADM45, ADM46, ADM47, ADM50, ADM51, ADM52, ADM53, ADM54, ADM55, ADM56, ADM57, ADM58, ADM59, ADM60, ADM61, ADM62, ADM63, ADM65, ADM66, ADM67, ADM68, ADM69, ADM70, ADM71, ADM72, ADM73, ADM74, ADM75, ADM76, ADM77, ADM78, ADM80, ADM81, ADM82, ADM83, ADM84, ADM85, ADM86, ADM87, ADM88, ADM89]),
-    section("AUTH Upstream auth", "Upstream auth tests.", [AUTH01, AUTH02, AUTH03, AUTH04, AUTH05, AUTH06, AUTH07, AUTH08, AUTH09, AUTH10, AUTH11, AUTH12, AUTH13, AUTH14, AUTH15, AUTH16, AUTH17, AUTH18, AUTH19, AUTH20, AUTH21, AUTH23, AUTH24, AUTH25, AUTH27, AUTH28, AUTH29, AUTH30, AUTH31, AUTH32, AUTH33, AUTH34, AUTH35, AUTH36, AUTH37, AUTH38, AUTH39, AUTH40, AUTH41, AUTH42, AUTH43, AUTH44, AUTH45, AUTH47, AUTH48, AUTH49, AUTH50, AUTH51, AUTH52, AUTH53, AUTH54, AUTH55, AUTH56, AUTH57, AUTH58, AUTH59, AUTH60, AUTH61, AUTH62, AUTH63, AUTH64, AUTH65, AUTH66, AUTH67, AUTH68, AUTH69]),
-    section("CONN Connection types", "Connection type tests.", [CONN01, CONN02, CONN03, CONN04, CONN05, CONN06, CONN07, CONN08, CONN09, CONN10, CONN11, CONN12, CONN17, CONN18, CONN19, CONN20, CONN21, CONN22, GO18, CONN23, CONN24, CONN25, CONN27, CONN28, CONN29, GO34, GO36]),
+    section("ADM Client admin", "Client admin tests.", [ADM01, ADM02, ADM03, ADM04, ADM05, ADM06, ADM07, ADM08, ADM10, ADM11, ADM12, ADM13, ADM14, ADM15, ADM16, ADM17, ADM18, ADM19, ADM20, ADM21, ADM22, ADM23, ADM24, ADM25, ADM26, ADM27, ADM28, ADM29, ADM30, ADM31, ADM32, ADM33, ADM34, ADM35, ADM37, ADM38, ADM39, ADM40, ADM41, ADM42, ADM43, ADM45, ADM46, ADM47, ADM50, ADM51, ADM52, ADM53, ADM54, ADM55, ADM56, ADM57, ADM58, ADM59, ADM60, ADM61, ADM62, ADM63, ADM65, ADM66, ADM67, ADM68, ADM69, ADM70, ADM71, ADM72, ADM73, ADM74, ADM75, ADM76, ADM77, ADM78, ADM80, ADM81, ADM82, ADM83, ADM84, ADM85, ADM86, ADM87, ADM88, ADM89, ADM90]),
+    section("AUTH Upstream auth", "Upstream auth tests.", [AUTH01, AUTH02, AUTH03, AUTH04, AUTH05, AUTH06, AUTH07, AUTH08, AUTH09, AUTH10, AUTH11, AUTH12, AUTH13, AUTH14, AUTH15, AUTH16, AUTH17, AUTH18, AUTH19, AUTH20, AUTH21, AUTH23, AUTH24, AUTH25, AUTH27, AUTH28, AUTH29, AUTH30, AUTH31, AUTH32, AUTH33, AUTH34, AUTH35, AUTH36, AUTH37, AUTH38, AUTH39, AUTH40, AUTH41, AUTH42, AUTH43, AUTH44, AUTH45, AUTH47, AUTH48, AUTH49, AUTH50, AUTH51, AUTH52, AUTH53, AUTH54, AUTH55, AUTH56, AUTH57, AUTH58, AUTH59, AUTH60, AUTH61, AUTH62, AUTH63, AUTH64, AUTH65, AUTH66, AUTH67, AUTH68, AUTH69, AUTH70]),
+    section("CONN Connection types", "Connection type tests.", [CONN01, CONN02, CONN03, CONN04, CONN05, CONN06, CONN07, CONN08, CONN09, CONN10, CONN11, CONN12, CONN17, CONN18, CONN19, CONN20, CONN21, CONN22, GO18, CONN23, CONN24, CONN25, CONN27, CONN28, CONN29, CONN30, GO34, GO36]),
     section("EP Bifrost MCP endpoint", "Bifrost MCP endpoint tests.", [EP01, EP02, EP03, EP04, EP05, EP06, EP07, EP08, EP09, EP11, EP12, EP13, EP14, EP15, EP16, EP17, EP18, EP19, EP20, EP21, EP22, EP23, EP24, EP25, EP26, EP27, EP28, EP29, EP30, EP31, EP32, EP33, EP34, EP35, EP36, EP37, EP38, EP39, EP40, EP41, EP42, EP43, EP44, EP45, EP46, EP47, EP48, EP49, EP50, EP51, EP52, EP53, EP54, EP55, EP56, EP57, EP58, EP59, EP60, EP61, EP62, EP63, EP64, EP65, EP66, EP67, EP68, EP69, EP70, EP71, EP72, EP73, EP74, EP75, EP76, EP77, EP78, EP79, EP80, EP81, EP82, EP83, EP84, EP85, EP86, GO01, GO02, GO03, GO06, GO07, GO08, GO09, GO10, GO11, GO12, GO13, GO14, GO33, GO35]),
     section("OAS Bifrost OAuth server", "Bifrost OAuth server tests.", [OAS01, OAS02, OAS03, OAS05, OAS06, OAS07, OAS08, OAS09, OAS10, OAS11, OAS12, OAS13, OAS14, OAS15, OAS16, OAS17, OAS18, OAS19, OAS20, OAS21, OAS23, OAS25, OAS27, OAS28, OAS29, OAS30, OAS31, OAS32, OAS33, OAS34, OAS35, OAS36, OAS38, OAS39, OAS40, OAS42, OAS43, OAS44, OAS45, OAS46, OAS47]),
     section("SET Per-client settings", "Per-client setting tests.", [SET01, SET02, SET07, SET08, SET09, SET14, SET19, SET20, SET18, SET21, SET22, SET33, SET34, SET35, SET26, SET27, SET28, SET29, SET30, SET31, SET32, SET05, SET10, SET11, SET15, SET23]),
