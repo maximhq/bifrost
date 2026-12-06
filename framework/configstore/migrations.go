@@ -618,7 +618,12 @@ var configstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"add_mcp_client_aws_sigv4_json_column"}, run: migrationAddMCPClientAWSSigV4JSONColumn},
 	{IDs: []string{"add_mcp_oauth_flow_origin_column"}, run: migrationAddMCPOauthFlowOriginColumn},
 	{IDs: []string{"add_notification_subject_index"}, run: migrationAddNotificationSubjectIndex},
+	{IDs: []string{"add_client_config_mcp_oauth_client_identity_columns"}, run: migrationAddClientConfigMCPOAuthClientIdentityColumns},
 	{IDs: []string{"add_governance_usage_reset_epochs"}, run: migrationAddGovernanceUsageResetEpochs},
+	{IDs: []string{"normalize_virtual_key_is_active"}, run: migrationNormalizeVirtualKeyIsActive},
+	{IDs: []string{"add_vertex_batch_gcs_config_column"}, run: migrationAddVertexBatchGCSConfigColumn},
+	{IDs: []string{"add_mcp_oauth_flow_browser_binding_column"}, run: migrationAddMCPOauthFlowBrowserBindingColumn},
+	{IDs: []string{"add_framework_config_url_public_only_columns"}, run: migrationAddFrameworkConfigURLPublicOnlyColumns},
 	{IDs: []string{"add_rapidmlx_key_config_column"}, run: migrationAddRapidMLXKeyConfigColumn},
 }
 
@@ -12417,6 +12422,22 @@ func migrationAddVirtualKeyExpiresAtColumn(ctx context.Context, db *gorm.DB, log
 	return nil
 }
 
+func migrationNormalizeVirtualKeyIsActive(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	const migrationName = "normalize_virtual_key_is_active"
+	return RunSingleMigration(ctx, nil, db, logger, &migrator.Migration{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			return tx.Exec("UPDATE governance_virtual_keys SET is_active = TRUE WHERE is_active IS NULL").Error
+		},
+		Rollback: func(*gorm.DB) error {
+			return fmt.Errorf("%s is non-rollbackable: repaired NULLs cannot be distinguished from keys that were already active", migrationName)
+		},
+	})
+}
+
 // migrationAddClientConfigEnforceVKObjectOwnershipColumn adds enforce_vk_object_ownership
 // to config_client. It defaults to true, so an upgrade keeps provider objects bound to the
 // virtual key that created them, as they were before the setting existed.
@@ -12502,6 +12523,44 @@ func migrationAddClientConfigMCPOpenAPIMaxSpecMBColumn(ctx context.Context, db *
 		Rollback: func(tx *gorm.DB) error {
 			tx = tx.WithContext(ctx)
 			return dropColumnIfExists(tx, logger, &tables.TableClientConfig{}, "mcp_openapi_max_spec_mb")
+		},
+	}})
+	if err := m.Migrate(); err != nil {
+		return fmt.Errorf("error running %s migration: %w", migrationName, err)
+	}
+	return nil
+}
+
+// migrationAddClientConfigMCPOAuthClientIdentityColumns adds the client_name, client_uri and logo_uri
+// Bifrost presents to upstream MCP authorization servers. Empty reads as the defaults, so existing rows
+// need no backfill and a rolled-back binary ignores the columns.
+func migrationAddClientConfigMCPOAuthClientIdentityColumns(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_client_config_mcp_oauth_client_identity_columns"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	columns := []string{"mcp_oauth_client_name", "mcp_oauth_client_uri", "mcp_oauth_logo_uri"}
+	m := migrator.New(db, migrator.DefaultOptions, []*migrator.Migration{{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			for _, column := range columns {
+				if err := addColumnIfNotExists(tx, logger, &tables.TableClientConfig{}, column); err != nil {
+					return fmt.Errorf("failed to add %s column: %w", column, err)
+				}
+			}
+			return nil
+		},
+		Rollback: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			for _, column := range columns {
+				if err := dropColumnIfExists(tx, logger, &tables.TableClientConfig{}, column); err != nil {
+					return err
+				}
+			}
+			return nil
 		},
 	}})
 	if err := m.Migrate(); err != nil {
@@ -18101,6 +18160,123 @@ func migrationAddMCPOauthFlowOriginColumn(ctx context.Context, db *gorm.DB, logg
 		return fmt.Errorf("error running %s migration: %w", migrationName, err)
 	}
 	return nil
+}
+
+// migrationAddVertexBatchGCSConfigColumn adds the vertex_batch_gcs_config_json column to the
+// config_keys table. It holds the JSON-serialized batch_gcs_config block of a Vertex key (the
+// Cloud Storage buckets the key serves for file and batch operations), encrypted like the other
+// JSON key columns.
+func migrationAddVertexBatchGCSConfigColumn(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_vertex_batch_gcs_config_column"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	m := migrator.New(db, migrator.DefaultOptions, []*migrator.Migration{{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			if err := addColumnIfNotExists(tx, logger, &tables.TableKey{}, "vertex_batch_gcs_config_json"); err != nil {
+				return fmt.Errorf("failed to add vertex_batch_gcs_config_json column: %w", err)
+			}
+			return nil
+		},
+		Rollback: func(tx *gorm.DB) error {
+			return rollbackVertexBatchGCSConfigColumn(ctx, tx, logger)
+		},
+	}})
+	if err := m.Migrate(); err != nil {
+		return fmt.Errorf("failed to run migration %s: %w", migrationName, err)
+	}
+	return nil
+}
+
+// migrationAddMCPOauthFlowBrowserBindingColumn adds the column that ties a per-user sign-in to
+// the browser that started it. Flows are short-lived (15 minutes); one that was pending across
+// the upgrade has no binding and is started again from the authentication page.
+func migrationAddMCPOauthFlowBrowserBindingColumn(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_mcp_oauth_flow_browser_binding_column"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	m := migrator.New(db, migrator.DefaultOptions, []*migrator.Migration{{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			if err := addColumnIfNotExists(tx, logger, &tables.TableMCPOauthFlow{}, "browser_binding_hash"); err != nil {
+				return fmt.Errorf("failed to add browser_binding_hash column: %w", err)
+			}
+			return nil
+		},
+		Rollback: func(tx *gorm.DB) error {
+			return dropColumnIfExists(tx.WithContext(ctx), logger, &tables.TableMCPOauthFlow{}, "browser_binding_hash")
+		},
+	}})
+	if err := m.Migrate(); err != nil {
+		return fmt.Errorf("failed to run migration %s: %w", migrationName, err)
+	}
+	return nil
+}
+
+// rollbackVertexBatchGCSConfigColumn is the down path of add_vertex_batch_gcs_config_column.
+// It refuses: the column holds operator-entered bucket lists, so dropping it would permanently
+// delete them and leave those keys serving every bucket again. The column is additive and older
+// binaries safely ignore it, which is the same contract the other non-rollbackable
+// operator-settings columns use.
+func rollbackVertexBatchGCSConfigColumn(context.Context, *gorm.DB, schemas.Logger) error {
+	return fmt.Errorf("add_vertex_batch_gcs_config_column is non-rollbackable: dropping vertex_batch_gcs_config_json would permanently delete the bucket list of every Vertex key that has one; the column is additive and older binaries safely ignore it")
+}
+
+// frameworkConfigURLPublicOnlyColumns are the framework_configs columns that
+// record, per catalog URL, whether it was saved through the API.
+var frameworkConfigURLPublicOnlyColumns = []string{"PricingURLPublicOnly", "ModelParametersURLPublicOnly", "MCPLibraryURLPublicOnly"}
+
+// migrationAddFrameworkConfigURLPublicOnlyColumns adds pricing_url_public_only,
+// model_parameters_url_public_only and mcp_library_url_public_only to
+// framework_configs. Each is NOT NULL DEFAULT false, so an existing row keeps
+// the config.json rule for its URLs (private-network hosts and file:// allowed)
+// and an upgrade changes no fetch. A rolled-back binary ignores the columns and
+// its inserts take the default.
+func migrationAddFrameworkConfigURLPublicOnlyColumns(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_framework_config_url_public_only_columns"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	m := migrator.New(db, migrator.DefaultOptions, []*migrator.Migration{{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			for _, field := range frameworkConfigURLPublicOnlyColumns {
+				if err := addColumnIfNotExists(tx, logger, &tables.TableFrameworkConfig{}, field); err != nil {
+					return fmt.Errorf("add %s column: %w", field, err)
+				}
+			}
+			return nil
+		},
+		Rollback: func(tx *gorm.DB) error {
+			return rollbackFrameworkConfigURLPublicOnlyColumns(ctx, tx, logger)
+		},
+	}})
+	if err := m.Migrate(); err != nil {
+		return fmt.Errorf("error running %s migration: %w", migrationName, err)
+	}
+	return nil
+}
+
+// rollbackFrameworkConfigURLPublicOnlyColumns is the down path of
+// add_framework_config_url_public_only_columns. It refuses: the marks are the only record of
+// which catalog URLs were saved through the API. Dropping the columns and adding them back
+// would bring every mark back as false while the URLs stayed, so an API-saved URL would then be
+// fetched as if config.json had set it, private addresses included. The columns are additive
+// and older binaries safely ignore them, the same contract the other non-rollbackable settings
+// columns use.
+func rollbackFrameworkConfigURLPublicOnlyColumns(context.Context, *gorm.DB, schemas.Logger) error {
+	return fmt.Errorf("add_framework_config_url_public_only_columns is non-rollbackable: dropping the public-only marks would let every catalog URL saved through the API be fetched without the public-address rule; the columns are additive and older binaries safely ignore them")
 }
 
 // migrationAddRapidMLXKeyConfigColumn adds the rapidmlx_url column to the key table

@@ -86,6 +86,11 @@ type OAuthConfig struct {
 	// with private_key_jwt client authentication and the ES256 and RS256
 	// algorithms it verifies.
 	ClientCredentials bool `json:"client_credentials,omitempty"`
+	// AuthorizationEndpoint replaces the authorization_endpoint the metadata
+	// publishes, verbatim and unchecked, so a client's handling of a bad
+	// discovered endpoint (a javascript: URL, say) can be tested. Empty
+	// publishes the server's own /authorize.
+	AuthorizationEndpoint string `json:"authorization_endpoint,omitempty"`
 }
 
 // validate rejects a configuration the server would otherwise misread.
@@ -128,6 +133,9 @@ type OAuthClient struct {
 	AuthMethod string `json:"token_endpoint_auth_method,omitempty"`
 	Scope      string `json:"scope,omitempty"`
 	Dynamic    bool   `json:"dynamic,omitempty"`
+	ClientName string `json:"client_name,omitempty"`
+	ClientURI  string `json:"client_uri,omitempty"`
+	LogoURI    string `json:"logo_uri,omitempty"`
 	// PublicKeyPEM verifies the client's private_key_jwt assertions (PKIX "PUBLIC KEY", EC P-256 or RSA).
 	PublicKeyPEM string `json:"public_key_pem,omitempty"`
 }
@@ -671,6 +679,9 @@ func (s *Server) ServeAuthorizationServerMetadata(w http.ResponseWriter, r *http
 		"code_challenge_methods_supported":      []string{"S256"},
 		"token_endpoint_auth_methods_supported": []string{"none", "client_secret_post", "client_secret_basic"},
 	}
+	if cfg.AuthorizationEndpoint != "" {
+		meta["authorization_endpoint"] = cfg.AuthorizationEndpoint
+	}
 	if cfg.Registration == nil || *cfg.Registration {
 		meta["registration_endpoint"] = issuer + "/register"
 	}
@@ -727,6 +738,8 @@ func (s *Server) serveRegister(w http.ResponseWriter, r *http.Request) {
 		ResponseTypes           []string `json:"response_types"`
 		TokenEndpointAuthMethod string   `json:"token_endpoint_auth_method"`
 		Scope                   string   `json:"scope"`
+		ClientURI               string   `json:"client_uri"`
+		LogoURI                 string   `json:"logo_uri"`
 	}
 	// Unknown metadata is accepted, as RFC 7591 asks of a server.
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -750,6 +763,9 @@ func (s *Server) serveRegister(w http.ResponseWriter, r *http.Request) {
 		AuthMethod:   method,
 		Scope:        req.Scope,
 		Dynamic:      true,
+		ClientName:   req.ClientName,
+		ClientURI:    req.ClientURI,
+		LogoURI:      req.LogoURI,
 	}
 	if method != "none" {
 		client.ClientSecret = "cs_" + randomID()

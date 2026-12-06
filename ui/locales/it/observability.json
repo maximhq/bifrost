@@ -143,6 +143,10 @@
 			"noData": "Nessun dato di utilizzo di {{dimension}} disponibile per questo periodo.",
 			"attributedTooltipShort": "Attribuite - una richiesta viene conteggiata per ogni {{dimension}} a cui appartiene, quindi questo valore può superare il conteggio effettivo delle richieste.",
 			"attributedTooltipLong": "Una richiesta viene conteggiata per ogni {{dimension}} a cui appartiene, quindi questo valore può superare il conteggio totale delle richieste.",
+			"groupBy": "Raggruppa per",
+			"groupByModel": "Modello",
+			"groupByModelProvider": "Modello + provider",
+			"servedBy": "Servito da {{providers}}",
 			"newBadge": "nuovo",
 			"requestsCount_one": "{{formattedCount}} richiesta",
 			"requestsCount_other": "{{formattedCount}} richieste"
