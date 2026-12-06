@@ -1441,3 +1441,57 @@ func TestParseOpenAIImageEditRequest_JSONFileIDRefused(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "file_id")
 }
+
+func TestOpenAIWireCostResponse_PreservesTopLevelProvider(t *testing.T) {
+	serving := "Claude Platform on AWS"
+
+	t.Run("preserves provider with usage.cost wrapper", func(t *testing.T) {
+		resp := &schemas.BifrostChatResponse{
+			ID:       "gen-1",
+			Model:    "anthropic/claude-haiku-5.5",
+			Object:   "chat.completion",
+			Provider: schemas.Ptr(serving),
+			Usage: &schemas.BifrostLLMUsage{
+				TotalTokens: 10,
+				Cost:        &schemas.BifrostCost{TotalCost: 0.001},
+			},
+		}
+		raw, err := json.Marshal(openAIWireCostResponse(resp))
+		require.NoError(t, err)
+		var m map[string]any
+		require.NoError(t, json.Unmarshal(raw, &m))
+		assert.Equal(t, serving, m["provider"])
+	})
+
+	t.Run("preserves provider with WithPreservedUsage wrapper", func(t *testing.T) {
+		resp := &schemas.BifrostChatResponse{
+			ID:       "gen-2",
+			Model:    "anthropic/claude-haiku-5.5",
+			Object:   "chat.completion",
+			Provider: schemas.Ptr(serving),
+			Usage: &schemas.BifrostLLMUsage{
+				PromptTokens:             0,
+				PromptTokensExplicitZero: true,
+			},
+		}
+		raw, err := json.Marshal(openAIWireCostResponse(resp))
+		require.NoError(t, err)
+		var m map[string]any
+		require.NoError(t, json.Unmarshal(raw, &m))
+		assert.Equal(t, serving, m["provider"])
+	})
+
+	t.Run("omits top-level provider when nil", func(t *testing.T) {
+		resp := &schemas.BifrostChatResponse{
+			ID:     "gen-3",
+			Model:  "gpt-4o",
+			Object: "chat.completion",
+		}
+		raw, err := json.Marshal(openAIWireCostResponse(resp))
+		require.NoError(t, err)
+		var m map[string]any
+		require.NoError(t, json.Unmarshal(raw, &m))
+		_, hasProvider := m["provider"]
+		assert.False(t, hasProvider)
+	})
+}
