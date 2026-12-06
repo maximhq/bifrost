@@ -3169,6 +3169,9 @@ func BenchmarkVFSLookups(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
 func TestCodeMode_SendsParamHeadersAtModernProtocol(t *testing.T) {
 	upstream := server.NewMCPServer("codemode-param", "1.0.0", server.WithToolCapabilities(true))
 	tool := mcp.NewTool("execute_action")
