@@ -9,6 +9,7 @@ The upstream repository is `maximhq/bifrost` (remote name `upstream`). **Never p
 - **No pushes to upstream.** Do not push commits or branches to the `upstream` remote or any upstream-owned branch. The only remote an agent may push to is the user's own fork (`origin`), and only when the user explicitly asks.
 - **No comments on upstream.** Do not post issue comments, PR review comments, or replies to threads in the upstream repository.
 - **No PRs against upstream.** Do not open a pull request targeting `maximhq/bifrost`, on any branch. Even workflows that describe opening PRs (stack splitting, changelog, sync scripts, PR-comment resolvers) are for the user to run against their own fork, not for the agent to execute against upstream.
+- **All PRs target `origin/twsl/mine`.** Whenever an agent opens a pull request, the base branch must always be the `mine` branch of the user's fork (`twsl/bifrost`), referenced as `origin/twsl/mine`. Never target `upstream/dev`, `origin/dev`, or any other branch. This applies to every PR-opening workflow (stack splitting, changelog, sync scripts, PR-comment resolvers, etc.).
 
 If a task appears to require any of these, stop and ask the user instead. Keep all work local or confined to the user's fork.
 
