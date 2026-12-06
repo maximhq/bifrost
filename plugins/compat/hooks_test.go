@@ -8,18 +8,16 @@ import (
 
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
-	"github.com/maximhq/bifrost/framework/modelcatalog"
-	"github.com/maximhq/bifrost/framework/modelcatalog/datasheet"
 )
 
 // newTestPlugin builds a drop-params-enabled plugin backed by an in-memory
 // catalog seeded with supported, so tests can exercise the full
 // PreLLMHook/PostLLMHook pair without a datasheet sync.
-func newTestPlugin(t *testing.T, supported map[string][]string) *CompatPlugin {
+func newTestPlugin(t testing.TB, supported map[string][]string) *CompatPlugin {
 	t.Helper()
-	ds := datasheet.NewTestStore(nil)
+	ds := testDatasheet(t, nil)
 	ds.SetSupportedParamsForTest(supported)
-	p, err := Init(Config{ShouldDropParams: true, AzureDeepseek: true}, bifrost.NewNoOpLogger(), modelcatalog.NewTestCatalogWithDatasheet(ds))
+	p, err := Init(Config{ShouldDropParams: true, AzureDeepseek: true}, bifrost.NewNoOpLogger(), catalogWithDatasheetForTest(t, ds))
 	if err != nil {
 		t.Fatalf("Init: %v", err)
 	}
@@ -180,12 +178,14 @@ func TestPluginDroppedParamsClearedBetweenAttempts(t *testing.T) {
 func TestReasoningWithToolsResponsesRouting(t *testing.T) {
 	newPlugin := func(t *testing.T, enabled bool) *CompatPlugin {
 		t.Helper()
-		ds := datasheet.NewTestStore(nil)
+		ds := testDatasheet(t, nil)
 		ds.SetSupportedParamsForTest(map[string][]string{
 			"no-reasoning-with-tools": {"reasoning", "tools"},
 			"reasoning-with-tools":    {"reasoning", "tools", "reasoning_with_tool_calls"},
 		})
-		p, err := Init(Config{ShouldDropParams: true, ForceReasoningOnlyModelsToResponses: enabled}, bifrost.NewNoOpLogger(), modelcatalog.NewTestCatalogWithDatasheet(ds))
+		mc := catalogWithDatasheetForTest(t, ds)
+		mc.SetKeyConfigForProvider(schemas.OpenAI, []schemas.Key{{ID: "openai-key", Aliases: schemas.KeyAliases{"team-reasoner": {ModelID: "no-reasoning-with-tools"}}}})
+		p, err := Init(Config{ShouldDropParams: true, ForceReasoningOnlyModelsToResponses: enabled}, bifrost.NewNoOpLogger(), mc)
 		if err != nil {
 			t.Fatalf("Init: %v", err)
 		}
@@ -215,6 +215,7 @@ func TestReasoningWithToolsResponsesRouting(t *testing.T) {
 		{name: "flag false with tools", enabled: true, model: "no-reasoning-with-tools", requestType: schemas.ChatCompletionRequest, withTools: true, wantConverted: true, wantReasoning: true},
 		{name: "flag false with tools stream", enabled: true, model: "no-reasoning-with-tools", requestType: schemas.ChatCompletionStreamRequest, withTools: true, wantConverted: true, wantReasoning: true},
 		{name: "flag false without tools", enabled: true, model: "no-reasoning-with-tools", requestType: schemas.ChatCompletionRequest, wantConverted: true, wantReasoning: true},
+		{name: "alias resolved to flag false model", enabled: true, model: "team-reasoner", requestType: schemas.ChatCompletionRequest, withTools: true, wantConverted: true, wantReasoning: true},
 		{name: "reasoning with tools supported", enabled: true, model: "reasoning-with-tools", requestType: schemas.ChatCompletionRequest, withTools: true, wantReasoning: true},
 		{name: "no datasheet entry", enabled: true, model: "unknown", requestType: schemas.ChatCompletionRequest, withTools: true, wantReasoning: true},
 		{name: "toggle off forces reasoning off", model: "no-reasoning-with-tools", requestType: schemas.ChatCompletionRequest, withTools: true},
@@ -257,7 +258,7 @@ func TestConfigForceReasoningOnlyModelsToResponsesDefaultsOn(t *testing.T) {
 // emulation unless the model catalog lists the model as a native decisions model:
 // a supports_decisions row decides in either direction, and without a row the
 // gpt-6-luna on OpenAI, Typesafe, Clef on Cloudflare, deciders on Perplexity, System One
-// models on Ollama and Microsoft's decision models on Azure are native. Typesafe and other
+// models on Ollama and Microsoft's decision models and gpt-6-luna on Azure are native. Typesafe and other
 // request types are never marked.
 func TestDecisionToResponsesEmulationOptIn(t *testing.T) {
 	rows := map[string]bool{"microsoft/decision-1": true, "typesafe/jev-router": false, "clef": false}
@@ -312,22 +313,35 @@ func TestDecisionToResponsesEmulationOptIn(t *testing.T) {
 		{name: "false row overrides the clef name", enabled: true, req: decision(schemas.Cloudflare, "clef"), wantConverted: true},
 		{name: "decider on perplexity is native", enabled: true, req: decision(schemas.Perplexity, "pplx-decider-v1.1-27b")},
 		{name: "dated decider on perplexity is native", enabled: true, req: decision(schemas.Perplexity, "pplx-decider-v1.1-27b-20261006")},
+		{name: "decision model on baseten is native", enabled: true, req: decision(schemas.Baseten, "decision-models/baseten-joey-2b-latest")},
+		{name: "chat model on baseten marked", enabled: true, req: decision(schemas.Baseten, "zai-org/GLM-5.3"), wantConverted: true},
+		{name: "baseten decision model on openai marked", enabled: true, req: decision(schemas.OpenAI, "decision-models/baseten-joey-2b-latest"), wantConverted: true},
+		{name: "decision model on gemini is native", enabled: true, req: decision(schemas.Gemini, "gemini-decision-1")},
+		{name: "chat model on gemini marked", enabled: true, req: decision(schemas.Gemini, "gemini-3-flash"), wantConverted: true},
+		{name: "gemini decision model on vertex marked", enabled: true, req: decision(schemas.Vertex, "gemini-decision-1"), wantConverted: true},
 		{name: "chat model on perplexity marked", enabled: true, req: decision(schemas.Perplexity, "sonar-pro"), wantConverted: true},
 		{name: "decider on openai marked", enabled: true, req: decision(schemas.OpenAI, "pplx-decider-v1.1-27b"), wantConverted: true},
 		{name: "system one model on ollama is native", enabled: true, req: decision(schemas.Ollama, "nimble")},
 		{name: "tagged system one model on ollama is native", enabled: true, req: decision(schemas.Ollama, "tev1:0.8b")},
 		{name: "clef on ollama is native", enabled: true, req: decision(schemas.Ollama, "clef-flash")},
 		{name: "chat model on ollama marked", enabled: true, req: decision(schemas.Ollama, "llama3.1:latest"), wantConverted: true},
-		{name: "gpt-6-luna on azure marked", enabled: true, req: decision(schemas.Azure, "gpt-6-luna"), wantConverted: true},
+		{name: "gpt-6-luna on azure is native", enabled: true, req: decision(schemas.Azure, "gpt-6-luna")},
+		{name: "dated gpt-6-luna on azure is native", enabled: true, req: decision(schemas.Azure, "gpt-6-luna-2026-09-22")},
 		{name: "gpt-6-luna on groq marked", enabled: true, req: decision(schemas.Groq, "gpt-6-luna"), wantConverted: true},
 		{name: "gpt-6-luna on a custom provider marked", enabled: true, req: decision(schemas.ModelProvider("my-openai"), "gpt-6-luna"), wantConverted: true},
 		{name: "microsoft decision model on azure is native", enabled: true, req: decision(schemas.Azure, "Microsoft-Decision-1")},
 		{name: "chat model on azure marked", enabled: true, req: decision(schemas.Azure, "gpt-4o"), wantConverted: true},
 		{name: "microsoft decision model on openai marked", enabled: true, req: decision(schemas.OpenAI, "Microsoft-Decision-1"), wantConverted: true},
 		{name: "ai_decide on databricks is native", enabled: true, req: decision(schemas.Databricks, "ai_decide")},
+		{name: "openjev on databricks is native", enabled: true, req: decision(schemas.Databricks, "system.ai.openjev-qwen35-4b")},
+		{name: "typesafe jev on databricks is native", enabled: true, req: decision(schemas.Databricks, "system.ai.typesafeai-jev-1-14-0")},
 		{name: "serving endpoint model on databricks marked", enabled: true, req: decision(schemas.Databricks, "databricks-claude-sonnet-4"), wantConverted: true},
 		{name: "ai_decide on openai marked", enabled: true, req: decision(schemas.OpenAI, "ai_decide"), wantConverted: true},
 		{name: "typesafe provider never marked", enabled: true, req: decision(schemas.Typesafe, "jev-latest")},
+		{name: "vllm provider never marked", enabled: true, req: decision(schemas.VLLM, "Qwen/Qwen3-0.6B")},
+		{name: "vllm provider never marked by header", override: true, req: decision(schemas.VLLM, "clef-flash")},
+		{name: "sgl provider never marked", enabled: true, req: decision(schemas.SGL, "clef-flash")},
+		{name: "sgl provider never marked by header", override: true, req: decision(schemas.SGL, "jaredpalmer/kev-4b")},
 		{name: "chat request untouched", enabled: true, req: chat},
 	}
 	for _, tt := range tests {
@@ -365,5 +379,263 @@ func TestConfigConvertDecisionToResponsesDefaultsOff(t *testing.T) {
 	}
 	if !c.ConvertDecisionToResponses {
 		t.Error("convert_decision_to_responses should be true when set")
+	}
+}
+
+// TestDropParamsPrefersProviderQualifiedRow guards against a bare catalog row
+// (here a Decisions-only OpenAI row with no function-calling surface) governing
+// the allowlist of the same model served through another provider.
+func TestDropParamsPrefersProviderQualifiedRow(t *testing.T) {
+	p := newTestPlugin(t, map[string][]string{
+		"openai/gpt-6-luna":            {"temperature", "top_p"},
+		"openrouter/openai/gpt-6-luna": {"temperature", "tools", "tool_choice"},
+	})
+	ctx := newTestContext()
+	req := &schemas.BifrostRequest{
+		RequestType: schemas.ChatCompletionRequest,
+		ChatRequest: &schemas.BifrostChatRequest{
+			Provider: schemas.OpenRouter,
+			Model:    "openai/gpt-6-luna",
+			Params: &schemas.ChatParameters{
+				Tools:      []schemas.ChatTool{{Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{Name: "echo"}}},
+				ToolChoice: &schemas.ChatToolChoice{ChatToolChoiceStr: schemas.Ptr("required")},
+			},
+		},
+	}
+	out, _, err := p.PreLLMHook(ctx, req)
+	if err != nil {
+		t.Fatalf("PreLLMHook: %v", err)
+	}
+	got := out.ChatRequest.Params
+	if len(got.Tools) != 1 || got.ToolChoice == nil {
+		t.Fatalf("tools/tool_choice were dropped using the bare openai row: tools=%d tool_choice=%v", len(got.Tools), got.ToolChoice)
+	}
+
+	// Without a qualified row the bare row still applies (unchanged behavior).
+	p2 := newTestPlugin(t, map[string][]string{"openai/gpt-6-luna": {"temperature"}})
+	req2 := &schemas.BifrostRequest{
+		RequestType: schemas.ChatCompletionRequest,
+		ChatRequest: &schemas.BifrostChatRequest{
+			Provider: schemas.OpenRouter,
+			Model:    "openai/gpt-6-luna",
+			Params:   &schemas.ChatParameters{Tools: []schemas.ChatTool{{Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{Name: "echo"}}}},
+		},
+	}
+	out2, _, err := p2.PreLLMHook(newTestContext(), req2)
+	if err != nil {
+		t.Fatalf("PreLLMHook: %v", err)
+	}
+	if len(out2.ChatRequest.Params.Tools) != 0 {
+		t.Fatalf("bare row fallback should still drop unsupported tools")
+	}
+}
+
+func TestDropParamsPlainModelIgnoresNarrowQualifiedRow(t *testing.T) {
+	// The bare gpt-4.1 row is chat. The live openai/gpt-4.1 row
+	// describes LiteLLM image generation, with a narrower allowlist.
+	p := newTestPlugin(t, map[string][]string{
+		"gpt-4.1":        {"seed", "top_p", "temperature", "tools"},
+		"openai/gpt-4.1": {"temperature", "top_p", "tools"},
+	})
+	req := &schemas.BifrostRequest{
+		RequestType: schemas.ChatCompletionRequest,
+		ChatRequest: &schemas.BifrostChatRequest{
+			Provider: schemas.OpenAI,
+			Model:    "gpt-4.1",
+			Params:   &schemas.ChatParameters{Seed: schemas.Ptr(42)},
+		},
+	}
+	out, _, err := p.PreLLMHook(newTestContext(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := out.ChatRequest.Params.Seed; got == nil || *got != 42 {
+		t.Fatalf("expected seed 42 after compat, got %v", got)
+	}
+}
+
+func TestDropParamsResponsesResolvesAliasBeforeQualifiedLookup(t *testing.T) {
+	p := newTestPlugin(t, map[string][]string{
+		"openai/gpt-6-luna":            {"temperature"},
+		"openrouter/openai/gpt-6-luna": {"max_tool_calls"},
+	})
+	p.modelCatalog.SetKeyConfigForProvider(schemas.OpenRouter, []schemas.Key{{
+		ID:      "router-key",
+		Aliases: schemas.KeyAliases{"luna": {ModelID: "openai/gpt-6-luna"}},
+	}})
+	req := &schemas.BifrostRequest{
+		RequestType: schemas.ResponsesRequest,
+		ResponsesRequest: &schemas.BifrostResponsesRequest{
+			Provider: schemas.OpenRouter,
+			Model:    "luna",
+			Params:   &schemas.ResponsesParameters{MaxToolCalls: schemas.Ptr(3)},
+		},
+	}
+	out, _, err := p.PreLLMHook(newTestContext(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := out.ResponsesRequest.Params.MaxToolCalls; got == nil || *got != 3 {
+		t.Fatalf("expected max_tool_calls 3 after compat, got %v", got)
+	}
+}
+
+func BenchmarkCompatSupportedParameters(b *testing.B) {
+	p := newTestPlugin(b, map[string][]string{
+		"gpt-4.1":                      {"seed", "temperature", "top_p", "tools"},
+		"openai/gpt-4.1":               {"temperature"},
+		"openrouter/openai/gpt-6-luna": {"temperature", "tools", "tool_choice"},
+	})
+	p.modelCatalog.SetKeyConfigForProvider(schemas.OpenRouter, []schemas.Key{{
+		ID:      "router-key",
+		Aliases: schemas.KeyAliases{"luna": {ModelID: "openai/gpt-6-luna"}},
+	}})
+	cases := []struct {
+		name     string
+		provider schemas.ModelProvider
+		model    string
+	}{
+		{"plain", schemas.OpenAI, "gpt-4.1"},
+		{"qualified", schemas.OpenRouter, "openai/gpt-6-luna"},
+		{"alias", schemas.OpenRouter, "luna"},
+		{"miss", schemas.OpenAI, "unknown"},
+	}
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				p.supportedParametersFor(tc.provider, tc.model)
+			}
+		})
+	}
+}
+
+// newAliasDropTestPlugin builds a drop-params plugin whose bedrock key maps
+// key-level aliases onto models that carry a supported-parameter list.
+func newAliasDropTestPlugin(t *testing.T, supported map[string][]string, aliases schemas.KeyAliases) *CompatPlugin {
+	t.Helper()
+	ds := testDatasheet(t, nil)
+	ds.SetSupportedParamsForTest(supported)
+	mc := catalogWithDatasheetForTest(t, ds)
+	mc.SetKeyConfigForProvider(schemas.Bedrock, []schemas.Key{{ID: "bedrock-key", Aliases: aliases}})
+	p, err := Init(Config{ShouldDropParams: true}, bifrost.NewNoOpLogger(), mc)
+	if err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	return p
+}
+
+func newStopChatRequest(provider schemas.ModelProvider, model string) *schemas.BifrostRequest {
+	return &schemas.BifrostRequest{
+		RequestType: schemas.ChatCompletionRequest,
+		ChatRequest: &schemas.BifrostChatRequest{
+			Provider: provider,
+			Model:    model,
+			Params: &schemas.ChatParameters{
+				Stop:        []string{"</block>"},
+				Temperature: schemas.Ptr(0.5),
+			},
+		},
+	}
+}
+
+// TestPluginDropParamsResolvesKeyAlias guards that drop-params reads the
+// supported-parameter list of the model an alias names, not the alias string,
+// which the catalog never has a row for.
+func TestPluginDropParamsResolvesKeyAlias(t *testing.T) {
+	cases := []struct {
+		name      string
+		supported map[string][]string
+		aliases   schemas.KeyAliases
+		model     string
+	}{
+		{
+			name:      "model_id",
+			supported: map[string][]string{"deepseek.v3.2": {"temperature"}},
+			aliases:   schemas.KeyAliases{"claude-deepseek-v3": {ModelID: "deepseek.v3.2"}},
+			model:     "claude-deepseek-v3",
+		},
+		{
+			name:      "model_name wins over an opaque model_id",
+			supported: map[string][]string{"deepseek.v3.2": {"temperature"}},
+			aliases:   schemas.KeyAliases{"claude-deepseek-v3": {ModelID: "abc12xyz", ModelName: schemas.Ptr("deepseek.v3.2")}},
+			model:     "claude-deepseek-v3",
+		},
+		{
+			name:      "alias case-insensitive",
+			supported: map[string][]string{"deepseek.v3.2": {"temperature"}},
+			aliases:   schemas.KeyAliases{"claude-deepseek-v3": {ModelID: "deepseek.v3.2"}},
+			model:     "Claude-DeepSeek-V3",
+		},
+		{
+			// Migrated deployment maps keep the real model as the alias name and an opaque deployment id as model_id.
+			name:      "deployment alias falls back to the alias name's list",
+			supported: map[string][]string{"gpt-4o": {"temperature"}},
+			aliases:   schemas.KeyAliases{"gpt-4o": {ModelID: "my-gpt4o-prod-east"}},
+			model:     "gpt-4o",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newAliasDropTestPlugin(t, tc.supported, tc.aliases)
+			ctx := newTestContext()
+			out, _, err := p.PreLLMHook(ctx, newStopChatRequest(schemas.Bedrock, tc.model))
+			if err != nil {
+				t.Fatalf("PreLLMHook: %v", err)
+			}
+			if out.ChatRequest.Params.Stop != nil {
+				t.Errorf("stop = %v, want it dropped", out.ChatRequest.Params.Stop)
+			}
+			if out.ChatRequest.Params.Temperature == nil {
+				t.Errorf("temperature was dropped, want it kept")
+			}
+			if out.ChatRequest.Model != tc.model {
+				t.Errorf("model = %q, want the alias %q left for core to resolve", out.ChatRequest.Model, tc.model)
+			}
+			dropped, _ := ctx.Value(schemas.BifrostContextKeyCompatDroppedParams).([]string)
+			if !slices.Equal(dropped, []string{"stop"}) {
+				t.Errorf("dropped = %v, want [stop]", dropped)
+			}
+		})
+	}
+}
+
+// TestPluginDropParamsAliasOnOtherProvider guards that an alias is resolved
+// against the request's own provider only.
+func TestPluginDropParamsAliasOnOtherProvider(t *testing.T) {
+	p := newAliasDropTestPlugin(t,
+		map[string][]string{"deepseek.v3.2": {"temperature"}},
+		schemas.KeyAliases{"claude-deepseek-v3": {ModelID: "deepseek.v3.2"}})
+	ctx := newTestContext()
+	out, _, err := p.PreLLMHook(ctx, newStopChatRequest(schemas.OpenAI, "claude-deepseek-v3"))
+	if err != nil {
+		t.Fatalf("PreLLMHook: %v", err)
+	}
+	if out.ChatRequest.Params.Stop == nil {
+		t.Errorf("stop dropped on a provider that has no such alias")
+	}
+}
+
+// BenchmarkPreLLMHookDropParams measures the drop-params PreLLMHook for a plain
+// model and for a key alias, which adds one alias-index lookup.
+func BenchmarkPreLLMHookDropParams(b *testing.B) {
+	ds := testDatasheet(b, nil)
+	ds.SetSupportedParamsForTest(map[string][]string{"deepseek.v3.2": {"temperature"}})
+	mc := catalogWithDatasheetForTest(b, ds)
+	mc.SetKeyConfigForProvider(schemas.Bedrock, []schemas.Key{{ID: "bedrock-key", Aliases: schemas.KeyAliases{"claude-deepseek-v3": {ModelID: "deepseek.v3.2"}}}})
+	p, err := Init(Config{ShouldDropParams: true}, bifrost.NewNoOpLogger(), mc)
+	if err != nil {
+		b.Fatalf("Init: %v", err)
+	}
+	for _, model := range []string{"deepseek.v3.2", "claude-deepseek-v3"} {
+		b.Run(model, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				ctx := newTestContext()
+				if _, _, err := p.PreLLMHook(ctx, newStopChatRequest(schemas.Bedrock, model)); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }

@@ -858,6 +858,11 @@ append_dynamic_mcp_clients_insert() {
     append_v210_fixtures "$db_type" "$faker_sql" "$now"
     append_v220_fixtures "$db_type" "$faker_sql"
     append_v230_fixtures "$db_type" "$faker_sql" "$now"
+    append_v231_fixtures "$db_type" "$faker_sql" "$now"
+    append_v240_fixtures "$db_type" "$faker_sql" "$now"
+    append_v250_fixtures "$db_type" "$faker_sql" "$now"
+    append_v260_fixtures "$db_type" "$faker_sql" "$now"
+    append_v270_fixtures "$db_type" "$faker_sql"
   else
     now="datetime('now')"
     future="datetime('now', '+1 hour')"
@@ -884,6 +889,11 @@ append_dynamic_mcp_clients_insert() {
     append_v210_fixtures "$db_type" "$faker_sql" "$now" "$config_db" "$logs_db"
     append_v220_fixtures "$db_type" "$faker_sql" "$config_db" "$logs_db"
     append_v230_fixtures "$db_type" "$faker_sql" "$now" "$config_db" "$logs_db"
+    append_v231_fixtures "$db_type" "$faker_sql" "$now" "$config_db" "$logs_db"
+    append_v240_fixtures "$db_type" "$faker_sql" "$now" "$config_db" "$logs_db"
+    append_v250_fixtures "$db_type" "$faker_sql" "$now" "$config_db" "$logs_db"
+    append_v260_fixtures "$db_type" "$faker_sql" "$now" "$config_db" "$logs_db"
+    append_v270_fixtures "$db_type" "$faker_sql" "$config_db"
   fi
 }
 
@@ -896,7 +906,7 @@ v200_column_exists() {
     column_exists_postgres "$table" "$column"
   else
     local db="$fixture_config_db"
-    case "$table" in logs|mcp_tool_logs|user_agent_mappings|agent_logs|warp_conversations|warp_messages) db="$fixture_logs_db" ;; esac
+    case "$table" in logs|mcp_tool_logs|user_agent_mappings|agent_logs|warp_conversations|warp_messages|matview_refresh_state|relay_logs|warp_topics|warp_topic_assignments|warp_topic_unmatched|warp_vector_deletes|model_routing_suggestion_runs|model_routing_suggestions|model_routing_vector_deletes) db="$fixture_logs_db" ;; esac
     column_exists_sqlite "$db" "$table" "$column"
   fi
 }
@@ -1005,6 +1015,7 @@ V200_ROW
 
   v200_insert mcp_oauth_flows <<V200_ROW
 id|'mcp-flow-migration-001'
+origin|'home'
 mcp_client_id|'mcp-migration-test-001'
 oauth_config_id|'oauth-config-migration-test-001'
 state|'migration-v200-state'
@@ -1051,6 +1062,10 @@ title|'Migration test'
 message|'Preserve this notification during migration'
 action_label|'View logs'
 action_path|'/workspace/logs'
+subject_type|'mcp_client'
+subject_id|'mcp-migration-test-001'
+resolved_at|$now
+resolution|'Configuration updated'
 created_at|$now
 expires_at|$future
 V200_ROW
@@ -1427,6 +1442,534 @@ finish_reason|'stop'
 total_tokens|42
 cost|0.00042
 V230_ROW
+}
+
+# v2.3.1 introduced these columns plus the rss_feeds and matview_refresh_state
+# tables. Same probing scheme as append_v230_fixtures.
+# - config_keys columns stay NULL (config sync rewrites config_keys on startup)
+# - the MCP client is not an openapi connection, so its spec stays empty
+# - the rss_feeds row omits id so the sequence never collides with the builtin
+#   feeds add_rss_feeds_table seeds, and stays disabled so startup never fetches it
+# - the matview_refresh_state row names no real view, so the refresh loop never
+#   updates or forgets it
+append_v231_fixtures() {
+  local fixture_db_type="$1" fixture_output="$2" now="$3"
+  local fixture_config_db="${4:-}" fixture_logs_db="${5:-}"
+  local table column value predicate
+  while IFS='|' read -r table column value predicate; do
+    if v200_column_exists "$table" "$column"; then
+      echo "UPDATE $table SET $column = $value WHERE $predicate;" >> "$fixture_output"
+    fi
+  done <<'V231_COLUMNS'
+config_agent_registrations|credential_origins|'["https://client.example.com"]'|name = 'migration-test-agent'
+config_agent_registrations|require_public_target|false|name = 'migration-test-agent'
+config_client|skills_external_client_url|''|id = 1
+config_client|a2a_private_allowlist_json|'[]'|id = 1
+config_keys|vertex_use_session_routing|NULL|name = 'migration-test-key-anthropic'
+config_keys|anthropic_workload_identity_json|NULL|name = 'migration-test-key-anthropic'
+config_mcp_clients|openapi_spec|''|client_id = 'mcp-migration-test-001'
+config_mcp_clients|openapi_config_json|NULL|client_id = 'mcp-migration-test-001'
+governance_virtual_keys|metadata|'{"cost_center":"migration-test","owner":"platform"}'|id = 'vk-migration-test-1'
+logs|is_passthrough|false|id = 'log-migration-test-001'
+V231_COLUMNS
+
+  v200_insert rss_feeds slug <<V231_ROW
+slug|'migration-test-feed'
+name|'Migration Test Feed'
+url|'https://feeds.example.com/migration-test.xml'
+icon|''
+icon_url|'https://feeds.example.com/logo.png'
+source|'custom'
+enabled|false
+created_at|$now
+updated_at|$now
+V231_ROW
+
+  v200_insert matview_refresh_state view_name <<V231_ROW
+view_name|'migration_test_view'
+last_started_at|$now
+last_success_at|$now
+last_status|'success'
+last_error|NULL
+last_duration_ms|1500
+last_node|'migration-test-node'
+V231_ROW
+}
+
+# v2.4.0 introduced these columns plus the Relay and Warp topic tables. Same
+# probing scheme as append_v231_fixtures.
+# - config_keys columns stay NULL (config sync rewrites config_keys on startup)
+# - governance_model_pricing columns stay NULL (datasheet-sync-managed)
+# - the MCP client's discovered_* columns stay empty: they mirror what the
+#   server reported, and the test MCP client never connects
+# - the relay uses auth none and no secrets, and config.json declares no relays
+#   section, so loadRelaysConfig neither rewrites nor prunes it
+# - centroid / vector are blobs, so their literal is dialect-specific
+# - warp topic upkeep runs hourly and the test has no vector store, so the
+#   topic rows and the pending vector delete survive the upgrade untouched
+append_v240_fixtures() {
+  local fixture_db_type="$1" fixture_output="$2" now="$3"
+  local fixture_config_db="${4:-}" fixture_logs_db="${5:-}"
+  local table column value predicate blob
+  if [ "$fixture_db_type" = "postgres" ]; then
+    blob="'\\x0000803f0000003f'"
+  else
+    blob="X'0000803F0000003F'"
+  fi
+  while IFS='|' read -r table column value predicate; do
+    if v200_column_exists "$table" "$column"; then
+      echo "UPDATE $table SET $column = $value WHERE $predicate;" >> "$fixture_output"
+    fi
+  done <<'V240_COLUMNS'
+config_client|mcp_max_protocol_version|'2025-06-18'|id = 1
+config_client|skip_access_profile_user_virtual_key_creation|true|id = 1
+config_client|skip_access_profile_user_virtual_key_deletion|true|id = 1
+config_keys|azure_use_speech_endpoints|NULL|name = 'migration-test-key-anthropic'
+config_keys|azure_use_voice_live_endpoints|NULL|name = 'migration-test-key-anthropic'
+config_keys|sagemaker_access_key|NULL|name = 'migration-test-key-anthropic'
+config_keys|sagemaker_secret_key|NULL|name = 'migration-test-key-anthropic'
+config_keys|sagemaker_session_token|NULL|name = 'migration-test-key-anthropic'
+config_keys|sagemaker_region|NULL|name = 'migration-test-key-anthropic'
+config_keys|sagemaker_role_arn|NULL|name = 'migration-test-key-anthropic'
+config_keys|sagemaker_external_id|NULL|name = 'migration-test-key-anthropic'
+config_keys|sagemaker_role_session_name|NULL|name = 'migration-test-key-anthropic'
+config_keys|sagemaker_endpoints_json|NULL|name = 'migration-test-key-anthropic'
+config_mcp_clients|prompts_to_expose_json|'["prompt1"]'|client_id = 'mcp-migration-test-001'
+config_mcp_clients|resources_to_expose_json|'["resource1"]'|client_id = 'mcp-migration-test-001'
+config_mcp_clients|max_protocol_version|'2025-06-18'|client_id = 'mcp-migration-test-001'
+config_mcp_clients|discovered_tool_details_json|''|client_id = 'mcp-migration-test-001'
+config_mcp_clients|discovered_resources_json|''|client_id = 'mcp-migration-test-001'
+config_mcp_clients|discovered_resource_templates_json|''|client_id = 'mcp-migration-test-001'
+config_mcp_clients|discovered_prompts_json|''|client_id = 'mcp-migration-test-001'
+config_providers|passthrough_json|''|name = 'anthropic'
+governance_model_pricing|input_cost_per_token_voice_live|NULL|id = 1
+governance_model_pricing|output_cost_per_token_voice_live|NULL|id = 1
+governance_model_pricing|cache_read_input_token_cost_voice_live|NULL|id = 1
+governance_model_pricing|input_cost_per_audio_token_voice_live|NULL|id = 1
+governance_model_pricing|output_cost_per_audio_token_voice_live|NULL|id = 1
+governance_model_pricing|input_cost_per_standard_speech_audio_token_voice_live|NULL|id = 1
+governance_model_pricing|output_cost_per_standard_speech_audio_token_voice_live|NULL|id = 1
+governance_model_pricing|input_cost_per_custom_speech_audio_token_voice_live|NULL|id = 1
+governance_model_pricing|output_cost_per_custom_speech_audio_token_voice_live|NULL|id = 1
+governance_model_pricing|output_cost_per_video_token|NULL|id = 1
+mcp_oauth_flows|issuer|'https://auth.example.com'|id = 'mcp-flow-migration-001'
+mcp_oauth_flows|iss_parameter_supported|true|id = 'mcp-flow-migration-001'
+mcp_tool_logs|method|'tools/call'|id = 'mcp-log-migration-001'
+oauth2_refresh_tokens|client_display_name|'Migration Test Client'|id LIKE 'oauth2-%'
+oauth_configs|issuer|'https://auth.example.com'|id = 'oauth-config-migration-test-001'
+oauth_configs|iss_parameter_supported|true|id = 'oauth-config-migration-test-001'
+oauth_configs|dynamically_registered|false|id = 'oauth-config-migration-test-001'
+warp_config|topic_discovery_min_requests|25|id = 1
+V240_COLUMNS
+
+  v200_insert config_relays name <<V240_ROW
+name|'migration-test-relay'
+description|'Migration test relay'
+config_json|'{"name":"migration-test-relay","base_url":"https://relay.example.com/v1","auth":{"type":"none"}}'
+credential_value|NULL
+aws_access_key|NULL
+aws_secret_key|NULL
+aws_session_token|NULL
+aws_region|NULL
+aws_role_arn|NULL
+aws_external_id|NULL
+aws_session_name|NULL
+has_aws_credential|false
+extra_headers_json|'{}'
+proxy_type|''
+proxy_url|NULL
+proxy_username|NULL
+proxy_password|NULL
+proxy_ca_cert_pem|NULL
+encryption_status|'plain_text'
+config_hash|'migration-test-relay-hash'
+created_at|$now
+updated_at|$now
+V240_ROW
+
+  v200_insert governance_virtual_key_relay_grants virtual_key_id <<V240_ROW
+virtual_key_id|'vk-migration-test-1'
+relay_name|'migration-test-relay'
+created_at|$now
+V240_ROW
+
+  v200_insert relay_logs <<V240_ROW
+id|'relay-log-migration-001'
+job_debug|'{"outcome":"succeeded","polls":2,"last_http_status":200}'
+timestamp|$now
+created_at|$now
+relay_name|'migration-test-relay'
+kind|'call'
+method|'POST'
+path|'/v1/chat/completions'
+route_path|''
+status|'success'
+status_code|200
+streamed|false
+billable|true
+model|'gpt-4'
+latency|120
+upstream_latency|100
+overhead_latency|20
+overhead_breakdown|'[]'
+bytes_out|512
+cost|0.001
+cost_per_request|0.001
+cost_per_unit|NULL
+extracted_cost|NULL
+units|NULL
+billed_units|NULL
+input_tokens|10
+output_tokens|20
+total_tokens|30
+job_id|NULL
+job_status|NULL
+parent_log_id|NULL
+user_id|NULL
+user_name|NULL
+virtual_key_id|'vk-migration-test-1'
+virtual_key_name|'Migration Test Virtual Key 1'
+team_id|NULL
+team_name|NULL
+customer_id|NULL
+customer_name|NULL
+business_unit_id|NULL
+business_unit_name|NULL
+project_id|NULL
+project_name|NULL
+user_agent|'migration-test/2.4'
+app|'migration-test'
+team_ids|NULL
+team_names|NULL
+customer_ids|NULL
+customer_names|NULL
+business_unit_ids|NULL
+business_unit_names|NULL
+budget_ids|NULL
+rate_limit_ids|NULL
+request_id|'req-relay-migration-001'
+metadata|NULL
+request_headers|NULL
+response_headers|NULL
+request_body|NULL
+response_body|NULL
+error_details|''
+content_hidden|false
+payload_reference|NULL
+has_object|false
+plugin_logs|''
+V240_ROW
+
+  v200_insert warp_topics <<V240_ROW
+id|'3b8f1d2c-6a4e-4f7b-9c10-2e5d8a7f4b61'
+kind|'topic'
+parent_id|''
+label|'Migration test topic'
+centroid|$blob
+assign_floor|0.8
+cohesion|0.9
+example_log_ids|'["log-migration-test-001"]'
+embedding_signature|'openai/text-embedding-3-small/2'
+status|'active'
+merged_into|''
+created_at|$now
+updated_at|$now
+V240_ROW
+
+  v200_insert warp_topic_assignments log_id <<V240_ROW
+log_id|'log-migration-test-001'
+timestamp|$now
+topic_id|'3b8f1d2c-6a4e-4f7b-9c10-2e5d8a7f4b61'
+similarity|0.91
+session_id|''
+user_id|''
+team_id|''
+virtual_key_id|'vk-migration-test-1'
+customer_id|''
+business_unit_id|''
+team_ids|NULL
+customer_ids|NULL
+business_unit_ids|NULL
+provider|'openai'
+model|'gpt-4'
+app|''
+status|'success'
+cost|0.001
+latency|120
+total_tokens|30
+created_at|$now
+assigned_at|$now
+V240_ROW
+
+  v200_insert warp_topic_unmatched log_id <<V240_ROW
+log_id|'log-migration-unmatched-001'
+timestamp|$now
+vector|$blob
+embedding_signature|'openai/text-embedding-3-small/2'
+created_at|$now
+V240_ROW
+
+  v200_insert warp_vector_deletes log_id <<V240_ROW
+log_id|'log-migration-deleted-001'
+namespace|''
+created_at|$now
+V240_ROW
+}
+
+# v2.5.0 introduced these columns (caller identity on every log table, the MCP
+# input-round correlation id, relay large-payload flag) and the per-caller MCP
+# discovery table. Same probing scheme as append_v240_fixtures.
+append_v250_fixtures() {
+  local fixture_db_type="$1" fixture_output="$2" now="$3"
+  local fixture_config_db="${4:-}" fixture_logs_db="${5:-}"
+  local table column value predicate
+  while IFS='|' read -r table column value predicate; do
+    if v200_column_exists "$table" "$column"; then
+      echo "UPDATE $table SET $column = $value WHERE $predicate;" >> "$fixture_output"
+    fi
+  done <<'V250_COLUMNS'
+config_mcp_clients|per_user_discovery|true|client_id = 'mcp-migration-test-001'
+config_mcp_clients|pending_verification|false|client_id = 'mcp-migration-test-001'
+logs|user_email|'migration-test@example.com'|id = 'log-migration-test-001'
+logs|client_ip|'203.0.113.10'|id = 'log-migration-test-001'
+mcp_tool_logs|user_email|'migration-test@example.com'|id = 'mcp-log-migration-001'
+mcp_tool_logs|round_trip_id|'round-trip-migration-001'|id = 'mcp-log-migration-001'
+mcp_tool_logs|client_ip|'203.0.113.10'|id = 'mcp-log-migration-001'
+relay_logs|is_large_payload_response|false|id = 'relay-log-migration-001'
+relay_logs|user_email|'migration-test@example.com'|id = 'relay-log-migration-001'
+relay_logs|session_id|'session-migration-001'|id = 'relay-log-migration-001'
+relay_logs|parent_request_id|'log-migration-test-001'|id = 'relay-log-migration-001'
+relay_logs|agent_correlation_id|'agent-corr-migration-001'|id = 'relay-log-migration-001'
+relay_logs|client_ip|'203.0.113.10'|id = 'relay-log-migration-001'
+V250_COLUMNS
+
+  v200_insert mcp_per_user_discoveries <<V250_ROW
+id|'mcp-per-user-discovery-migration-001'
+virtual_key_id|'vk-migration-test-1'
+user_id|NULL
+mcp_client_id|'mcp-migration-test-001'
+auth_mode|'vk'
+tools_json|'{}'
+instructions|''
+tool_details_json|''
+resources_json|''
+resource_templates_json|''
+prompts_json|''
+discovery_hash|'migration-test-discovery-hash'
+tool_count|0
+prompt_count|0
+resource_count|0
+discovered_at|$now
+created_at|$now
+updated_at|$now
+V250_ROW
+}
+
+# Seed v2.7.0 fields on the existing key and MCP client fixtures.
+append_v270_fixtures() {
+  local fixture_db_type="$1" fixture_output="$2"
+  local fixture_config_db="${3:-}"
+  if v200_column_exists config_keys service_tier; then
+    echo "UPDATE config_keys SET service_tier = 'priority' WHERE name = 'migration-test-key-openai';" >> "$fixture_output"
+  fi
+  if v200_column_exists config_mcp_clients client_credentials_json; then
+    echo "UPDATE config_mcp_clients SET client_credentials_json = '{\"token_url\":\"https://example.com/token\",\"client_id\":\"migration-client\",\"client_secret\":\"env.MIGRATION_TEST_SECRET\"}' WHERE client_id = 'mcp-migration-test-001';" >> "$fixture_output"
+  fi
+  if v200_column_exists config_mcp_clients aws_sigv4_json; then
+    echo "UPDATE config_mcp_clients SET aws_sigv4_json = '{\"region\":\"us-east-1\",\"service\":\"bedrock-agentcore\"}' WHERE client_id = 'mcp-migration-test-001';" >> "$fixture_output"
+  fi
+}
+
+# v2.6.0 introduced these columns and the model router, routing suggestion and
+# datasheet override tables. Same probing scheme as append_v250_fixtures.
+append_v260_fixtures() {
+  local fixture_db_type="$1" fixture_output="$2" now="$3"
+  local fixture_config_db="${4:-}" fixture_logs_db="${5:-}"
+  local table column value predicate
+  while IFS='|' read -r table column value predicate; do
+    if v200_column_exists "$table" "$column"; then
+      echo "UPDATE $table SET $column = $value WHERE $predicate;" >> "$fixture_output"
+    fi
+  done <<'V260_COLUMNS'
+config_client|entity_access_profile_mode|'union'|id = 1
+config_client|mcp_server_max_protocol_version|''|id = 1
+config_client|usage_estimation_tokenizers_json|NULL|id = 1
+config_client|mcp_client_metadata_url|NULL|id = 1
+config_client|mcp_openapi_max_spec_mb|0|id = 1
+config_client|bifrost_url|NULL|id = 1
+config_client|bifrost_mcp_allow_writes|false|id = 1
+config_keys|databricks_scopes|NULL|name = 'migration-test-key-anthropic'
+config_mcp_clients|server_type_on_slug|''|client_id = 'mcp-migration-test-001'
+framework_configs|openapi_url|NULL|id = 1
+governance_budgets|business_unit_id|NULL|id = 'budget-migration-test-1'
+oauth2_authorize_requests|device_code_hash|NULL|id IN ('oauth2-authorize-migration-test-001', 'oauth2-authreq-migration-test-001')
+oauth2_authorize_requests|user_code_hash|NULL|id IN ('oauth2-authorize-migration-test-001', 'oauth2-authreq-migration-test-001')
+oauth_configs|client_metadata_document|false|id = 'oauth-config-migration-test-001'
+warp_config|management_writes|NULL|id = 1
+agent_logs|caller_correlation_id|'caller-corr-migration-001'|id = 'agent-log-migration-001'
+logs|model_router_id|'router-migration-test-001'|id = 'log-migration-test-001'
+logs|model_router_name|'migration-test-router'|id = 'log-migration-test-001'
+V260_COLUMNS
+
+  v200_insert governance_datasheet_overrides <<V260_ROW
+id|'datasheet-override-migration-001'
+provider|'vertex'
+model|'gemini-3.5-flash'
+mode|'chat'
+is_custom|false
+pricing_patch_json|''
+params_patch_json|'{"supports_reasoning_budget":false}'
+baseline_json|'{"params":{"supports_reasoning_budget":null}}'
+config_hash|NULL
+pricing_claim|NULL
+created_at|$now
+updated_at|$now
+V260_ROW
+
+  v200_insert model_routers <<V260_ROW
+id|'router-migration-test-001'
+name|'migration-test-router'
+description|'Migration test model router'
+classifier|'decision'
+enabled|false
+scope|'global'
+scope_id|NULL
+cel_expression|NULL
+query|NULL
+priority|0
+simple_medium_boundary|NULL
+medium_complex_boundary|NULL
+simple_phrases_json|NULL
+medium_phrases_json|NULL
+complex_phrases_json|NULL
+semantic_provider|NULL
+semantic_embedding_model|NULL
+semantic_timeout_ns|NULL
+semantic_min_similarity|NULL
+semantic_message_history_count|NULL
+semantic_count_toward_budgets|NULL
+semantic_vector_store|NULL
+semantic_fallback|NULL
+decision_provider|'openai'
+decision_model|'gpt-4o-mini'
+decision_previous_message_count|NULL
+decision_timeout_ns|NULL
+decision_min_confidence|NULL
+decision_criteria_json|NULL
+llm_provider|NULL
+llm_model|NULL
+llm_timeout_ns|NULL
+llm_prompt|NULL
+llm_message_history_count|NULL
+llm_count_toward_budgets|NULL
+session_enabled|NULL
+suggestions_enabled|NULL
+suggestions_sample_rate|NULL
+suggestions_lookback_days|NULL
+suggestions_max_clustered_requests|NULL
+suggestions_min_cluster_requests|NULL
+suggestions_provider|NULL
+suggestions_model|NULL
+suggestions_instructions|NULL
+suggestions_schedule_every|NULL
+suggestions_schedule_start_at|NULL
+suggestions_tier_classifier|NULL
+suggestions_tier_provider|NULL
+suggestions_tier_model|NULL
+suggestions_tier_instructions|NULL
+suggestions_tier_prompt|NULL
+suggestions_tier_criteria_json|NULL
+config_hashes_json|NULL
+config_hash|NULL
+created_at|$now
+updated_at|$now
+V260_ROW
+
+  v200_insert model_router_targets router_id <<V260_ROW
+router_id|'router-migration-test-001'
+tier|'SIMPLE'
+provider|'openai'
+model|'gpt-4o-mini'
+key_id|NULL
+weight|1
+fallbacks|NULL
+V260_ROW
+
+  v200_insert model_routing_suggestion_schedules router_id <<V260_ROW
+router_id|'router-migration-test-001'
+schedule_hash|'migration-test-schedule-hash'
+next_run_at|$now
+last_run_at|NULL
+last_run_id|''
+version|0
+updated_at|$now
+V260_ROW
+
+  v200_insert model_routing_suggestion_runs <<V260_ROW
+id|'routing-run-migration-001'
+router_id|'router-migration-test-001'
+router_version|'migration-test-version'
+triggered_by|'manual'
+status|'completed'
+embedding_signature|'migration-test-embedding'
+model|'gpt-4o-mini'
+prompt_hash|'migration-test-prompt-hash'
+stage|''
+requests_read|0
+requests_clustered|0
+requests_assigned|0
+requests_skipped|0
+requests_grouped|0
+clusters|0
+clusters_decided|0
+clusters_over_limit|0
+clusters_asked|0
+clusters_done|0
+clusters_failed|0
+clusters_covered|0
+clusters_incoherent|0
+clusters_unreadable|0
+created|0
+refreshed|0
+superseded|0
+cost|0
+error|NULL
+window_start|$now
+started_at|$now
+finished_at|$now
+V260_ROW
+
+  v200_insert model_routing_suggestions <<V260_ROW
+id|'routing-suggestion-migration-001'
+router_id|'router-migration-test-001'
+router_version|'migration-test-version'
+status|'open'
+tier|'SIMPLE'
+phrases|'[]'
+category|'new'
+reason|'Migration test suggestion'
+confidence|'high'
+request_count|1
+coverage|0.5
+nearest_phrase|NULL
+nearest_tier|'SIMPLE'
+nearest_similarity|0
+centroid|NULL
+example_log_ids|'["log-migration-test-001"]'
+current_routing|NULL
+embedding_signature|'migration-test-embedding'
+run_id|'routing-run-migration-001'
+last_seen_at|$now
+resolved_at|NULL
+created_at|$now
+updated_at|$now
+V260_ROW
+
+  v200_insert model_routing_vector_deletes log_id <<V260_ROW
+log_id|'log-migration-deleted-001'
+namespace|''
+created_at|$now
+V260_ROW
 }
 
 # Append dynamic column UPDATEs for columns that may not exist in older schemas (PostgreSQL)
@@ -2720,7 +3263,16 @@ append_dynamic_columns_postgres() {
     cache_read_input_token_cost_flex_above_272k_tokens cache_creation_input_token_cost_above_272k_tokens \
     cache_creation_input_token_cost_flex cache_creation_input_token_cost_flex_above_272k_tokens \
     cache_creation_input_token_cost_priority cache_creation_input_token_cost_fast \
-    cache_creation_input_token_cost_above_1hr_fast cache_read_input_token_cost_fast inference_geo_us_multiplier; do
+    cache_creation_input_token_cost_above_1hr_fast \
+    cache_creation_input_token_cost_above_12hr \
+    cache_creation_input_token_cost_above_12hr_above_272k_tokens \
+    cache_creation_input_token_cost_above_12hr_priority \
+    cache_creation_input_token_cost_above_12hr_above_272k_priority \
+    cache_creation_input_token_cost_above_12hr_flex \
+    cache_creation_input_token_cost_above_12hr_above_272k_flex \
+    cache_creation_input_token_cost_above_12hr_ultrafast \
+    cache_creation_input_token_cost_above_12hr_above_272k_ultrafast \
+    cache_read_input_token_cost_fast inference_geo_us_multiplier; do
     if column_exists_postgres "governance_model_pricing" "$col"; then
       echo "UPDATE governance_model_pricing SET $col = NULL WHERE id = 1;" >> "$output_file"
       echo "UPDATE governance_model_pricing SET $col = NULL WHERE id = 2;" >> "$output_file"
@@ -2914,6 +3466,14 @@ append_dynamic_columns_postgres() {
     cache_creation_input_token_cost_above_272k_tokens_priority \
     cache_creation_input_token_cost_fast \
     cache_creation_input_token_cost_above_1hr_fast \
+    cache_creation_input_token_cost_above_12hr \
+    cache_creation_input_token_cost_above_12hr_above_272k_tokens \
+    cache_creation_input_token_cost_above_12hr_priority \
+    cache_creation_input_token_cost_above_12hr_above_272k_priority \
+    cache_creation_input_token_cost_above_12hr_flex \
+    cache_creation_input_token_cost_above_12hr_above_272k_flex \
+    cache_creation_input_token_cost_above_12hr_ultrafast \
+    cache_creation_input_token_cost_above_12hr_above_272k_ultrafast \
     cache_read_input_token_cost_fast \
     inference_geo_us_multiplier; do
     if column_exists_postgres "governance_model_pricing" "$pricing_col"; then
@@ -2963,6 +3523,14 @@ append_dynamic_columns_postgres() {
     cache_creation_input_token_cost_above_272k_tokens_priority \
     cache_creation_input_token_cost_fast \
     cache_creation_input_token_cost_above_1hr_fast \
+    cache_creation_input_token_cost_above_12hr \
+    cache_creation_input_token_cost_above_12hr_above_272k_tokens \
+    cache_creation_input_token_cost_above_12hr_priority \
+    cache_creation_input_token_cost_above_12hr_above_272k_priority \
+    cache_creation_input_token_cost_above_12hr_flex \
+    cache_creation_input_token_cost_above_12hr_above_272k_flex \
+    cache_creation_input_token_cost_above_12hr_ultrafast \
+    cache_creation_input_token_cost_above_12hr_above_272k_ultrafast \
     cache_read_input_token_cost_fast \
     inference_geo_us_multiplier; do
     if column_exists_postgres "governance_model_pricing" "$pricing_col"; then
@@ -4249,6 +4817,14 @@ append_dynamic_columns_sqlite() {
       cache_creation_input_token_cost_above_272k_tokens_priority \
       cache_creation_input_token_cost_fast \
       cache_creation_input_token_cost_above_1hr_fast \
+      cache_creation_input_token_cost_above_12hr \
+      cache_creation_input_token_cost_above_12hr_above_272k_tokens \
+      cache_creation_input_token_cost_above_12hr_priority \
+      cache_creation_input_token_cost_above_12hr_above_272k_priority \
+      cache_creation_input_token_cost_above_12hr_flex \
+      cache_creation_input_token_cost_above_12hr_above_272k_flex \
+      cache_creation_input_token_cost_above_12hr_ultrafast \
+      cache_creation_input_token_cost_above_12hr_above_272k_ultrafast \
       cache_read_input_token_cost_fast \
       inference_geo_us_multiplier; do
       if column_exists_sqlite "$config_db" "governance_model_pricing" "$pricing_col"; then
@@ -4307,7 +4883,16 @@ append_dynamic_columns_sqlite() {
       cache_read_input_token_cost_flex_above_272k_tokens cache_creation_input_token_cost_above_272k_tokens \
       cache_creation_input_token_cost_flex cache_creation_input_token_cost_flex_above_272k_tokens \
       cache_creation_input_token_cost_priority cache_creation_input_token_cost_fast \
-      cache_creation_input_token_cost_above_1hr_fast cache_read_input_token_cost_fast inference_geo_us_multiplier; do
+      cache_creation_input_token_cost_above_1hr_fast \
+      cache_creation_input_token_cost_above_12hr \
+      cache_creation_input_token_cost_above_12hr_above_272k_tokens \
+      cache_creation_input_token_cost_above_12hr_priority \
+      cache_creation_input_token_cost_above_12hr_above_272k_priority \
+      cache_creation_input_token_cost_above_12hr_flex \
+      cache_creation_input_token_cost_above_12hr_above_272k_flex \
+      cache_creation_input_token_cost_above_12hr_ultrafast \
+      cache_creation_input_token_cost_above_12hr_above_272k_ultrafast \
+      cache_read_input_token_cost_fast inference_geo_us_multiplier; do
       if column_exists_sqlite "$config_db" "governance_model_pricing" "$col"; then
         echo "UPDATE governance_model_pricing SET $col = NULL WHERE id = 1;" >> "$output_file"
         echo "UPDATE governance_model_pricing SET $col = NULL WHERE id = 2;" >> "$output_file"
@@ -5931,7 +6516,7 @@ compare_postgres_snapshots() {
   # Tables to skip entirely (system/tracking tables that change during migration)
   # governance_model_pricing, governance_model_parameters: synced from remote model catalog URL
   # during startup (see framework/modelcatalog/sync.go) - row count grows from seed-only to full catalog
-  local skip_tables="gorp_migrations schema_migrations migrations governance_config governance_model_pricing governance_model_parameters"
+  local skip_tables="gorp_migrations schema_migrations migrations governance_config governance_model_pricing governance_model_parameters matview_refresh_state"
 
   # Tables whose row count is allowed to GROW during migration (rows added by design) but
   # whose pre-existing seeded rows must still be value-compared. Unlike skip_tables (which
@@ -6435,6 +7020,44 @@ validate_postgres_data() {
   compare_postgres_snapshots "$before_snapshot" "$after_snapshot"
 }
 
+# Compare only columns present in the source schema. A missing row, NULL, or
+# empty fixture value must fail even if it is missing on both sides.
+check_sqlite_v270_fixtures() {
+  local phase="$1" version="$2" config_db="$3" logs_db="$4"
+  local table column predicate db snapshot value
+  while IFS='|' read -r table column predicate; do
+    db="$config_db"
+    if [ "$table" = "relay_logs" ]; then db="$logs_db"; fi
+    snapshot="$TEMP_DIR/$version-$table-$column.before"
+    if [ "$phase" = "before" ]; then
+      column_exists_sqlite "$db" "$table" "$column" || continue
+    elif [ ! -f "$snapshot" ]; then
+      continue
+    fi
+
+    if ! value=$(sqlite3 -readonly "$db" "SELECT hex($column) FROM $table WHERE $predicate;") || [ -z "$value" ]; then
+      log_error "Missing $table.$column fixture $phase SQLite migration from $version"
+      return 1
+    fi
+    if [ "$phase" = "before" ]; then
+      printf '%s' "$value" > "$snapshot" || return 1
+    elif [ "$value" != "$(cat "$snapshot")" ]; then
+      log_error "$table.$column changed during SQLite migration from $version"
+      return 1
+    fi
+  done <<'V270_SQLITE_FIXTURES'
+config_keys|service_tier|name = 'migration-test-key-openai'
+config_mcp_clients|client_credentials_json|client_id = 'mcp-migration-test-001' AND length(json_extract(client_credentials_json, '$.client_id')) > 0
+config_mcp_clients|aws_sigv4_json|client_id = 'mcp-migration-test-001' AND length(json_extract(aws_sigv4_json, '$.region')) > 0
+mcp_oauth_flows|origin|id = 'mcp-flow-migration-001'
+notifications|subject_type|id = 'notification-migration-001'
+notifications|subject_id|id = 'notification-migration-001'
+notifications|resolved_at|id = 'notification-migration-001'
+notifications|resolution|id = 'notification-migration-001'
+relay_logs|job_debug|id = 'relay-log-migration-001'
+V270_SQLITE_FIXTURES
+}
+
 validate_sqlite_data() {
   local config_db="$1"
   local logs_db="$2"
@@ -6859,6 +7482,8 @@ EOF
       return 1
     fi
 
+    check_sqlite_v270_fixtures before "$version" "$config_db" "$logs_db" || return 1
+
     # Now run current version to test migration
     log_info "Running current version to test migration..."
 
@@ -6879,6 +7504,8 @@ EOF
     # Stop server before reading SQLite databases to avoid locks
     stop_bifrost
     sleep 2
+
+    check_sqlite_v270_fixtures after "$version" "$config_db" "$logs_db" || return 1
 
     # Validate data
     if ! validate_sqlite_data "$config_db" "$logs_db"; then
