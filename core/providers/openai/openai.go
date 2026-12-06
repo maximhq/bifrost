@@ -1598,6 +1598,8 @@ func HandleOpenAIChatCompletionStreaming(
 		var created int
 		// service_tier is echoed on chunks; propagate to the final chunk for priority/flex billing
 		var serviceTier *schemas.BifrostServiceTier
+		// OpenRouter echoes its serving provider at top level on chunks; propagate to the final chunk
+		var servingProvider *string
 		forwardedTerminalFinishReason := false
 		// Upstream frames read but not yet handed to a chunk. Raw capture must not
 		// depend on whether a frame becomes a forwarded chunk: finish-only and
@@ -1882,6 +1884,9 @@ func HandleOpenAIChatCompletionStreaming(
 				if response.ServiceTier != nil {
 					serviceTier = response.ServiceTier
 				}
+				if response.Provider != nil {
+					servingProvider = response.Provider
+				}
 
 				// Only usage observed once every choice has finished ends a wait_for_usage wait.
 				// Some OpenAI-compatible upstreams report usage incrementally (vLLM's
@@ -2077,6 +2082,9 @@ func HandleOpenAIChatCompletionStreaming(
 			// Preserve captured tier so priority/flex billing applies to the streamed response
 			if serviceTier != nil {
 				response.ServiceTier = serviceTier
+			}
+			if servingProvider != nil {
+				response.Provider = servingProvider
 			}
 			// Set raw request if enabled
 			if sendBackRawRequest {
