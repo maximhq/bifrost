@@ -373288,7 +373288,7 @@
       ]
     },
     {
-      "name": "416. Virtual key quota reports next reset times (PR #10050) (vk-quota-next-reset)",
+      "name": "416. Virtual key quota reports next reset times (PR #10050) (vk-quota-next-reset) [SERIAL]",
       "description": "GET /api/governance/virtual-keys/quota returns each budget and rate limit with its reset_duration and last_reset, but not when the gateway next resets it, so a client has to re-derive the window rules (rolling or calendar-aligned) to show a countdown. PR #10050 adds next_reset to each budget and token_next_reset / request_next_reset to rate_limit and rate_limits[], computed from the same window rules the gateway resets by and omitted for a counter with no reset duration. The seed creates one key with a 1d budget of 10 and a rate limit of 1000 tokens per 1h with no request limit (the request counter has no reset duration); the quota row reads it with the key's own value in x-bf-vk and pins the existing rate-limit fields, token_next_reset within the 1h window on rate_limit and rate_limits[0], request_next_reset absent from both, and the budget next_reset within its 1d window; the cleanup row deletes the key. Management API only: no provider is called.",
       "item": [
         {
