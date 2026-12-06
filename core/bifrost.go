@@ -708,15 +708,17 @@ func lastKnownListModelsShortCircuit(ctx *schemas.BifrostContext, req *schemas.B
 // failed without the worker answering it, or returns nil when the catalog has none or the pass
 // fails. The listing goes through the request pipeline as a short-circuit, so the pre-hooks
 // admit it and the post-hooks narrow it to what the caller may see exactly as for a live poll;
-// the provider is not called again.
-func (bifrost *Bifrost) listLastKnownModels(ctx *schemas.BifrostContext, req *schemas.BifrostListModelsRequest, pollErr *schemas.BifrostError) *schemas.BifrostListModelsResponse {
+// the provider is not called again. The pass reuses the poll's request ID (like the poll's later
+// pages do), so plugins keyed on it, such as the logging plugin, record one list-models entry for
+// the provider instead of a second one next to the timed-out poll's.
+func (bifrost *Bifrost) listLastKnownModels(ctx *schemas.BifrostContext, requestID string, req *schemas.BifrostListModelsRequest, pollErr *schemas.BifrostError) *schemas.BifrostListModelsResponse {
 	models := bifrost.lastKnownModelsFromCatalog(req.Provider, req.Unfiltered)
 	if len(models) == 0 {
 		return nil
 	}
 	lastKnownCtx := schemas.NewBifrostContext(ctx, time.Now().Add(listAllModelsProviderTimeout))
 	defer lastKnownCtx.Cancel()
-	lastKnownCtx.SetValue(schemas.BifrostContextKeyRequestID, uuid.New().String())
+	lastKnownCtx.SetValue(schemas.BifrostContextKeyRequestID, requestID)
 	lastKnownCtx.SetValue(listAllModelsLastKnownKey, lastKnownListModels(req.Provider, models, pollErr))
 	resp, err := bifrost.ListModelsRequest(lastKnownCtx, req)
 	if err != nil {
@@ -855,7 +857,7 @@ func (bifrost *Bifrost) ListAllModels(ctx *schemas.BifrostContext, req *schemas.
 						// tryRequest still waits for it; a poll cut off by the page deadline gets
 						// that answer here instead.
 						if providerRequest.PageToken == "" {
-							if lastKnown := bifrost.listLastKnownModels(ctx, providerRequest, bifrostErr); lastKnown != nil {
+							if lastKnown := bifrost.listLastKnownModels(ctx, requestID, providerRequest, bifrostErr); lastKnown != nil {
 								providerModels = append(providerModels, lastKnown.Data...)
 								providerKeyStatuses = append(providerKeyStatuses, lastKnown.KeyStatuses...)
 								break

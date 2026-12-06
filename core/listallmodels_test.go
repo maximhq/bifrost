@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -585,6 +586,86 @@ func TestListAllModelsServesLastKnownModelsWhenPollTimesOut(t *testing.T) {
 	}
 	if failed.Error == nil || failed.Error.Error == nil || failed.Error.Error.Message == "" {
 		t.Fatalf("failed key status for the timed-out provider carries no error: %+v", failed)
+	}
+}
+
+// listModelsRequestIDRecorder records the request ID every list-models pre-hook sees per
+// provider, the key the logging plugin writes its row under.
+type listModelsRequestIDRecorder struct {
+	mu  sync.Mutex
+	ids map[schemas.ModelProvider][]string
+}
+
+func (p *listModelsRequestIDRecorder) GetName() string { return "list-models-request-id-recorder" }
+func (p *listModelsRequestIDRecorder) Cleanup() error  { return nil }
+func (p *listModelsRequestIDRecorder) PreRequestHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) error {
+	return nil
+}
+func (p *listModelsRequestIDRecorder) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+	if req.RequestType == schemas.ListModelsRequest && req.ListModelsRequest != nil {
+		id, _ := ctx.Value(schemas.BifrostContextKeyRequestID).(string)
+		p.mu.Lock()
+		p.ids[req.ListModelsRequest.Provider] = append(p.ids[req.ListModelsRequest.Provider], id)
+		p.mu.Unlock()
+	}
+	return req, nil, nil
+}
+func (p *listModelsRequestIDRecorder) PostLLMHook(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+	return resp, bifrostErr, nil
+}
+
+// The last-known pass for a timed-out poll runs under the poll's request ID, so a plugin keyed on
+// it (the logging plugin) records one list-models entry for the provider, not a second one.
+func TestListAllModelsLastKnownPassKeepsPollRequestID(t *testing.T) {
+	hang := make(chan struct{})
+	hangingSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-hang
+	}))
+	t.Cleanup(func() {
+		close(hang)
+		hangingSrv.Close()
+	})
+
+	account := NewMockAccount()
+	account.AddProviderWithBaseURL(schemas.Groq, 1, 10, hangingSrv.URL)
+	account.SetKeysForProvider(schemas.Groq, wildcardKey(schemas.Groq))
+	tuneProviderForTest(t, account, schemas.Groq)
+
+	oldTimeout := listAllModelsProviderTimeout
+	listAllModelsProviderTimeout = 400 * time.Millisecond
+	t.Cleanup(func() { listAllModelsProviderTimeout = oldTimeout })
+
+	recorder := &listModelsRequestIDRecorder{ids: map[schemas.ModelProvider][]string{}}
+	client, initErr := Init(context.Background(), schemas.BifrostConfig{
+		Account:      account,
+		Logger:       NewNoOpLogger(),
+		ModelCatalog: &staticListerCatalog{modelsByProvider: map[schemas.ModelProvider][]string{schemas.Groq: {"llama-3.3-70b-versatile"}}},
+		LLMPlugins:   []schemas.LLMPlugin{recorder},
+	})
+	if initErr != nil {
+		t.Fatalf("Init failed: %v", initErr)
+	}
+	t.Cleanup(client.Shutdown)
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	defer ctx.Cancel()
+
+	resp, bfErr := client.ListAllModels(ctx, &schemas.BifrostListModelsRequest{})
+	if bfErr != nil {
+		t.Fatalf("ListAllModels returned error: %s", bfErr.GetErrorString())
+	}
+	if !containsModelID(resp, "groq/llama-3.3-70b-versatile") {
+		t.Fatalf("last-known models for the timed-out provider missing from aggregate; got %v", modelIDs(resp))
+	}
+
+	recorder.mu.Lock()
+	ids := append([]string(nil), recorder.ids[schemas.Groq]...)
+	recorder.mu.Unlock()
+	if len(ids) != 2 {
+		t.Fatalf("want the timed-out poll and the last-known pass to reach the pre-hooks; got request IDs %v", ids)
+	}
+	if ids[0] == "" || ids[0] != ids[1] {
+		t.Fatalf("last-known pass ran under request ID %q, timed-out poll under %q; want the poll's ID", ids[1], ids[0])
 	}
 }
 
