@@ -1,13 +1,17 @@
 package huggingface_test
 
 import (
+	"maps"
 	"os"
+	"reflect"
 	"testing"
 
 	"github.com/maximhq/bifrost/core/internal/llmtests"
 	"github.com/maximhq/bifrost/core/providers/huggingface"
 
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestHuggingface(t *testing.T) {
@@ -129,4 +133,122 @@ func TestUnmarshalHuggingFaceEmbeddingResponse1DPreservesPrecision(t *testing.T)
 	if got == float64(float32(want)) {
 		t.Fatalf("expected preserved precision, got float32-rounded value %0.18f", got)
 	}
+}
+
+func TestToHuggingFaceEmbeddingRequest_DoesNotMutateCallerExtraParams(t *testing.T) {
+	newExtra := func() map[string]interface{} {
+		return map[string]interface{}{"normalize": true, "prompt_name": "query", "custom": "kept"}
+	}
+	text := "hello"
+	req := &schemas.BifrostEmbeddingRequest{
+		Model: "hf-inference/sentence-transformers/all-MiniLM-L6-v2",
+		Input: []schemas.EmbeddingInputItem{
+			{Content: schemas.EmbeddingContent{{Type: schemas.EmbeddingContentPartTypeText, Text: &text}}},
+		},
+		Params: &schemas.EmbeddingParameters{ExtraParams: newExtra()},
+	}
+
+	out, err := huggingface.ToHuggingFaceEmbeddingRequest(req)
+
+	require.NoError(t, err)
+	assert.True(t, reflect.DeepEqual(newExtra(), req.Params.ExtraParams), "caller's ExtraParams was modified: %v", req.Params.ExtraParams)
+	require.NotNil(t, out.Normalize)
+	assert.True(t, *out.Normalize)
+	require.NotNil(t, out.PromptName)
+	assert.Equal(t, "query", *out.PromptName)
+	assert.Equal(t, "kept", out.ExtraParams["custom"])
+}
+
+func TestToHuggingFaceSpeechRequest_DoesNotMutateCallerExtraParams(t *testing.T) {
+	newExtra := func() map[string]interface{} {
+		return map[string]interface{}{"do_sample": true, "max_new_tokens": 64, "custom": "kept"}
+	}
+	req := &schemas.BifrostSpeechRequest{
+		Model:  "hf-inference/facebook/mms-tts-eng",
+		Input:  &schemas.SpeechInput{Input: "hello"},
+		Params: &schemas.SpeechParameters{ExtraParams: newExtra()},
+	}
+
+	out, err := huggingface.ToHuggingFaceSpeechRequest(req)
+
+	require.NoError(t, err)
+	assert.True(t, reflect.DeepEqual(newExtra(), req.Params.ExtraParams), "caller's ExtraParams was modified: %v", req.Params.ExtraParams)
+	require.NotNil(t, out.Parameters.GenerationParameters)
+	require.NotNil(t, out.Parameters.GenerationParameters.DoSample)
+	assert.True(t, *out.Parameters.GenerationParameters.DoSample)
+	assert.Equal(t, "kept", out.ExtraParams["custom"])
+}
+
+func TestToHuggingFaceSpeechRequest_WithoutParamsDoesNotPanic(t *testing.T) {
+	req := &schemas.BifrostSpeechRequest{
+		Model: "hf-inference/facebook/mms-tts-eng",
+		Input: &schemas.SpeechInput{Input: "hello"},
+	}
+
+	out, err := huggingface.ToHuggingFaceSpeechRequest(req)
+
+	require.NoError(t, err)
+	assert.Nil(t, out.ExtraParams)
+}
+
+func TestToHuggingFaceImageGenerationRequest_HFInferenceDoesNotMutateCallerExtraParams(t *testing.T) {
+	newExtra := func() map[string]interface{} {
+		return map[string]interface{}{"custom": "kept"}
+	}
+	req := &schemas.BifrostImageGenerationRequest{
+		Model:  "hf-inference/black-forest-labs/FLUX.1-dev",
+		Input:  &schemas.ImageGenerationInput{Prompt: "a cat"},
+		Params: &schemas.ImageGenerationParameters{ExtraParams: newExtra()},
+	}
+
+	out, err := huggingface.ToHuggingFaceImageGenerationRequest(req)
+
+	require.NoError(t, err)
+	require.NotNil(t, out)
+	assert.True(t, reflect.DeepEqual(newExtra(), req.Params.ExtraParams))
+}
+
+func TestHuggingFaceFalAIImageRequests_PreserveExtraParams(t *testing.T) {
+	t.Run("generation", func(t *testing.T) {
+		extra := map[string]any{"guidance_scale": 4.5, "acceleration": "fast", "custom": "kept"}
+		req := &schemas.BifrostImageGenerationRequest{
+			Model:  "fal-ai/fal-ai/flux/dev",
+			Input:  &schemas.ImageGenerationInput{Prompt: "a cat"},
+			Params: &schemas.ImageGenerationParameters{ExtraParams: maps.Clone(extra)},
+		}
+		for i := 0; i < 2; i++ {
+			out, err := huggingface.ToHuggingFaceImageGenerationRequest(req)
+			require.NoError(t, err)
+			fal, ok := out.(*huggingface.HuggingFaceFalAIImageGenerationRequest)
+			require.True(t, ok)
+			require.Equal(t, schemas.Ptr(4.5), fal.GuidanceScale)
+			require.Equal(t, schemas.Ptr("fast"), fal.Acceleration)
+			require.Equal(t, map[string]any{"custom": "kept"}, fal.ExtraParams)
+
+			stream, err := huggingface.ToHuggingFaceImageStreamRequest(req)
+			require.NoError(t, err)
+			require.Equal(t, schemas.Ptr(4.5), stream.GuidanceScale)
+			require.Equal(t, schemas.Ptr("fast"), stream.Acceleration)
+			require.Equal(t, map[string]any{"custom": "kept"}, stream.ExtraParams)
+		}
+		require.Equal(t, extra, req.Params.ExtraParams)
+	})
+
+	t.Run("edit", func(t *testing.T) {
+		extra := map[string]any{"guidance_scale": 4.5, "use_image_urls": true, "custom": "kept"}
+		req := &schemas.BifrostImageEditRequest{
+			Model:  "fal-ai/fal-ai/flux/dev/image-to-image",
+			Input:  &schemas.ImageEditInput{Prompt: "a cat", Images: []schemas.ImageInput{{Image: []byte("image")}}},
+			Params: &schemas.ImageEditParameters{ExtraParams: maps.Clone(extra)},
+		}
+		for i := 0; i < 2; i++ {
+			out, err := huggingface.ToHuggingFaceImageEditRequest(req)
+			require.NoError(t, err)
+			require.Equal(t, schemas.Ptr(4.5), out.GuidanceScale)
+			require.Len(t, out.ImageURLs, 1)
+			require.Nil(t, out.ImageURL)
+			require.Equal(t, map[string]any{"custom": "kept"}, out.ExtraParams)
+		}
+		require.Equal(t, extra, req.Params.ExtraParams)
+	})
 }

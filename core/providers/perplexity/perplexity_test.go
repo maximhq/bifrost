@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -17,6 +18,7 @@ import (
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/stretchr/testify/require"
 )
 
 func TestPerplexity(t *testing.T) {
@@ -884,5 +886,133 @@ func TestToPerplexityChatCompletionRequest_FlattensToolResultMedia(t *testing.T)
 	text := req.Messages[1].Content.ContentStr
 	if text == nil || !strings.Contains(*text, "[image/png") {
 		t.Fatalf("the tool message must be text naming the image; got %+v", req.Messages[1].Content)
+	}
+}
+
+func newExtraParamsChatRequest() *schemas.BifrostChatRequest {
+	return &schemas.BifrostChatRequest{
+		Model: "sonar",
+		Input: []schemas.ChatMessage{
+			{Role: "user", Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hi")}},
+		},
+		Params: &schemas.ChatParameters{
+			ExtraParams: map[string]interface{}{
+				"search_mode":   "academic",
+				"return_images": true,
+				"custom":        "kept",
+			},
+		},
+	}
+}
+
+func TestToPerplexityChatCompletionRequest_DoesNotMutateCallerExtraParams(t *testing.T) {
+	t.Parallel()
+
+	req := newExtraParamsChatRequest()
+
+	out := perplexity.ToPerplexityChatCompletionRequest(req)
+
+	if out == nil {
+		t.Fatal("expected non-nil result")
+	}
+	if !reflect.DeepEqual(req.Params.ExtraParams, newExtraParamsChatRequest().Params.ExtraParams) {
+		t.Fatalf("caller's ExtraParams was modified: %v", req.Params.ExtraParams)
+	}
+	if out.SearchMode == nil || *out.SearchMode != "academic" {
+		t.Errorf("expected search_mode to be mapped, got %v", out.SearchMode)
+	}
+	if _, ok := out.ExtraParams["search_mode"]; ok {
+		t.Error("search_mode should not stay in the request's ExtraParams once it is mapped")
+	}
+	if out.ExtraParams["custom"] != "kept" {
+		t.Errorf("expected unmapped custom param to be forwarded, got %v", out.ExtraParams)
+	}
+}
+
+func TestToPerplexityChatCompletionRequest_ConvertingTwiceGivesTheSameRequest(t *testing.T) {
+	t.Parallel()
+
+	req := newExtraParamsChatRequest()
+
+	first := perplexity.ToPerplexityChatCompletionRequest(req)
+	second := perplexity.ToPerplexityChatCompletionRequest(req)
+
+	if first.SearchMode == nil || second.SearchMode == nil || *second.SearchMode != *first.SearchMode {
+		t.Errorf("second conversion lost search_mode: first=%v second=%v", first.SearchMode, second.SearchMode)
+	}
+	if first.ReturnImages == nil || second.ReturnImages == nil {
+		t.Errorf("second conversion lost return_images: first=%v second=%v", first.ReturnImages, second.ReturnImages)
+	}
+}
+
+// The conversion consumes keys from ExtraParams, so every iteration gets a fresh map; the cost
+// of building it is the same before and after any change to the conversion.
+func BenchmarkToPerplexityChatCompletionRequest_ExtraParams(b *testing.B) {
+	req := newExtraParamsChatRequest()
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		req.Params.ExtraParams = map[string]interface{}{
+			"search_mode":   "academic",
+			"return_images": true,
+			"custom":        "kept",
+		}
+		_ = perplexity.ToPerplexityChatCompletionRequest(req)
+	}
+}
+
+func nestedExtraParamsChatRequest() *schemas.BifrostChatRequest {
+	req := newExtraParamsChatRequest()
+	req.Params.ExtraParams["web_search_options"] = []any{
+		map[string]any{
+			"search_context_size":              "high",
+			"image_results_enhanced_relevance": true,
+			"search_type":                      "news",
+			"user_location":                    map[string]any{"latitude": 44.65, "longitude": -63.57, "city": "Halifax", "region": "NS", "country": "CA", "location_custom": true},
+			"option_custom":                    true,
+		},
+	}
+	req.Params.ExtraParams["media_response"] = map[string]any{
+		"overrides":    map[string]any{"return_videos": true, "return_images": false, "override_custom": true},
+		"media_custom": true,
+	}
+	return req
+}
+
+func TestToPerplexityChatCompletionRequest_PreservesNestedExtraParams(t *testing.T) {
+	t.Parallel()
+
+	req := nestedExtraParamsChatRequest()
+	original := nestedExtraParamsChatRequest().Params.ExtraParams
+	for conversion := 1; conversion <= 2; conversion++ {
+		out := perplexity.ToPerplexityChatCompletionRequest(req)
+		require.Equal(t, []perplexity.WebSearchOption{{
+			SearchContextSize:             schemas.Ptr("high"),
+			ImageResultsEnhancedRelevance: schemas.Ptr(true),
+			SearchType:                    schemas.Ptr("news"),
+			UserLocation: &perplexity.WebSearchOptionUserLocation{
+				Latitude: schemas.Ptr(44.65), Longitude: schemas.Ptr(-63.57),
+				City: schemas.Ptr("Halifax"), Region: schemas.Ptr("NS"), Country: schemas.Ptr("CA"),
+			},
+		}}, out.WebSearchOptions, "conversion %d", conversion)
+		require.Equal(t, &perplexity.MediaResponse{Overrides: perplexity.MediaResponseOverrides{
+			ReturnVideos: schemas.Ptr(true), ReturnImages: schemas.Ptr(false),
+		}}, out.MediaResponse, "conversion %d", conversion)
+		require.Equal(t, []any{map[string]any{
+			"user_location": map[string]any{"location_custom": true},
+			"option_custom": true,
+		}}, out.ExtraParams["web_search_options"])
+		require.Equal(t, map[string]any{
+			"overrides":    map[string]any{"override_custom": true},
+			"media_custom": true,
+		}, out.ExtraParams["media_response"])
+	}
+	require.Equal(t, original, req.Params.ExtraParams)
+}
+
+func BenchmarkToPerplexityChatCompletionRequest_NestedExtraParams(b *testing.B) {
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		// Both versions receive a fresh input even when conversion mutates it.
+		_ = perplexity.ToPerplexityChatCompletionRequest(nestedExtraParamsChatRequest())
 	}
 }
