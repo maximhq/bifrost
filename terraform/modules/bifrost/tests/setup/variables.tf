@@ -1,6 +1,8 @@
 # All variables pass through to the bifrost module.
 # Defaults match the parent module's defaults.
 
+# No validation here: tests/root_validation.tftest.hcl runs the invalid-input
+# cases against the root module itself so they pin the root's rules.
 variable "cloud_provider" { type = string }
 variable "service" { type = string }
 variable "region" { type = string }
@@ -99,3 +101,23 @@ variable "ingress_annotations" {
   default = {}
 }
 variable "ingress_path" { default = "/" }
+
+variable "setup_token" {
+  type      = string
+  default   = null
+  sensitive = true
+}
+
+variable "create_database" { default = false }
+variable "database_name" { default = "bifrost" }
+variable "database_user" { default = "bifrost" }
+variable "database_instance_class" { default = null }
+variable "database_storage_gb" { default = 20 }
+variable "database_deletion_protection" { default = false }
+variable "database_skip_final_snapshot" { default = true }
+variable "generate_secrets" { default = false }
+variable "key_vault_network_default_action" { default = "Deny" }
+variable "image_registry_credentials" {
+  default   = []
+  sensitive = true
+}

@@ -9,6 +9,8 @@ import (
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/jobaccounting"
+	"github.com/maximhq/bifrost/framework/livestore"
+	"github.com/maximhq/bifrost/framework/livestore/livestoretest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -202,7 +204,7 @@ func TestAccounting_FailedPrimaryThenSuccessfulFallbackBothBilled(t *testing.T) 
 		RateLimits:  []configstoreTables.TableRateLimit{*rl},
 	}, nil, nil)
 	require.NoError(t, err)
-	plugin, err := InitFromStore(context.Background(), &Config{IsVkMandatory: boolPtr(false)}, logger, store, nil, nil, nil, store.live)
+	plugin, err := InitFromStore(context.Background(), &Config{}, logger, store, nil, nil, nil, store.live)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
 
@@ -468,7 +470,7 @@ func TestAccounting_ChargesExactlyWhatWasChecked(t *testing.T) {
 	}, nil, nil)
 	require.NoError(t, err)
 
-	plugin, err := InitFromStore(context.Background(), &Config{IsVkMandatory: boolPtr(false)}, logger, store, nil, nil, nil, store.live)
+	plugin, err := InitFromStore(context.Background(), &Config{}, logger, store, nil, nil, nil, store.live)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
 
@@ -541,7 +543,7 @@ func governedPassthroughFixture(t *testing.T) (*GovernancePlugin, GovernanceStor
 	}, nil, nil)
 	require.NoError(t, err)
 
-	plugin, err := InitFromStore(context.Background(), &Config{IsVkMandatory: boolPtr(false)},
+	plugin, err := InitFromStore(context.Background(), &Config{},
 		logger, store, nil, nil, nil, store.live)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
@@ -875,7 +877,7 @@ func TestAccounting_SessionContinuationSkipsRequestLimits(t *testing.T) {
 		RateLimits:  []configstoreTables.TableRateLimit{*rateLimit},
 	}, nil, nil)
 	require.NoError(t, err)
-	plugin, err := InitFromStore(context.Background(), &Config{IsVkMandatory: boolPtr(false)}, logger, store, nil, nil, nil, store.live)
+	plugin, err := InitFromStore(context.Background(), &Config{}, logger, store, nil, nil, nil, store.live)
 	require.NoError(t, err)
 
 	admission := resolverCtx(store, "sk-bf-live")
@@ -1034,6 +1036,17 @@ func TestInitFromStoreAppliesLogTimestampPrecision(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
 	require.Equal(t, time.Millisecond, store.logTimestampPrecision)
+}
+
+// TestInitRefusesALiveStoreWithoutClientSettings checks that neither constructor builds the plugin, which
+// reads the client settings on every request, on a live store holding none or on no live store.
+func TestInitRefusesALiveStoreWithoutClientSettings(t *testing.T) {
+	for want, live := range map[error]*livestore.Store{livestore.ErrNoClientSettings: livestoretest.New(t), livestore.ErrNoLiveStore: nil} {
+		_, err := Init(t.Context(), nil, NewMockLogger(), nil, live, nil, nil)
+		require.ErrorIs(t, err, want)
+		_, err = InitFromStore(t.Context(), nil, NewMockLogger(), newStandaloneStore(t), nil, nil, nil, live)
+		require.ErrorIs(t, err, want)
+	}
 }
 
 // TestAccountingUsesRequestStartWhenChargeTriggersReset checks the lazy reset
