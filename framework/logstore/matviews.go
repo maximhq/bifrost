@@ -1986,6 +1986,7 @@ func (s *RDBLogStore) getModelHistogramFromMatView(ctx context.Context, filters 
 	var results []struct {
 		BucketTimestamp int64  `gorm:"column:bucket_timestamp"`
 		Model           string `gorm:"column:model"`
+		ModelKey        string `gorm:"column:model_key"`
 		Total           int64  `gorm:"column:total"`
 		Success         int64  `gorm:"column:success"`
 		ErrorCount      int64  `gorm:"column:error_count"`
@@ -1994,15 +1995,16 @@ func (s *RDBLogStore) getModelHistogramFromMatView(ctx context.Context, filters 
 	q := s.scopedLogsDB(ctx).Table("mv_logs_hourly")
 	q = s.applyMatViewFilters(q, filters)
 	q = q.Where("model IS NOT NULL AND model != ''")
+	groupSelect, groupCols := modelGroupColumns("postgres", filters.ModelGroupBy, false)
 	if err := q.Select(fmt.Sprintf(`
 		CAST(FLOOR(EXTRACT(EPOCH FROM hour) / %d) * %d AS BIGINT) AS bucket_timestamp,
-		model,
+		%s,
 		SUM(count) AS total,
 		SUM(success_count) AS success,
 		SUM(error_count) AS error_count,
 		SUM(cancelled_count) AS cancelled_count
-	`, bucketSizeSeconds, bucketSizeSeconds)).
-		Group("bucket_timestamp, model").
+	`, bucketSizeSeconds, bucketSizeSeconds, groupSelect)).
+		Group("bucket_timestamp, " + groupCols).
 		Order("bucket_timestamp ASC").
 		Find(&results).Error; err != nil {
 		return nil, err
@@ -2014,6 +2016,9 @@ func (s *RDBLogStore) getModelHistogramFromMatView(ctx context.Context, filters 
 	grouped := make(map[int64]*bucketAgg)
 	modelsSet := make(map[string]struct{})
 	for _, r := range results {
+		if filters.ModelGroupBy == ModelGroupByModel {
+			r.Model = r.ModelKey
+		}
 		a, ok := grouped[r.BucketTimestamp]
 		if !ok {
 			a = &bucketAgg{byModel: make(map[string]ModelUsageStats)}
@@ -2622,6 +2627,8 @@ func (s *RDBLogStore) getDimensionLatencyHistogramFromMatView(ctx context.Contex
 func (s *RDBLogStore) getModelRankingsFromMatView(ctx context.Context, filters SearchFilters) (*ModelRankingResult, error) {
 	var results []struct {
 		Model              string         `gorm:"column:model"`
+		ModelKey           string         `gorm:"column:model_key"`
+		ProviderList       string         `gorm:"column:provider_list"`
 		CanonicalName      sql.NullString `gorm:"column:canonical_name"`
 		Provider           string         `gorm:"column:provider"`
 		Total              int64          `gorm:"column:total"`
@@ -2638,8 +2645,13 @@ func (s *RDBLogStore) getModelRankingsFromMatView(ctx context.Context, filters S
 	q := s.scopedLogsDB(ctx).Table("mv_logs_hourly")
 	q = s.applyMatViewFilters(q, filters)
 	q = q.Where("model IS NOT NULL AND model != ''")
-	q = q.Select(`
-		model, provider,
+	byModel := filters.ModelGroupBy == ModelGroupByModel
+	groupSelect, groupCols := modelGroupColumns("postgres", filters.ModelGroupBy, true)
+	orderCols := "total DESC, model ASC, provider ASC"
+	if byModel {
+		orderCols = "total DESC, model_key ASC"
+	}
+	q = q.Select(groupSelect + `,
 		MAX(NULLIF(canonical_model_name, '')) AS canonical_name,
 		SUM(count) AS total,
 		SUM(success_count) AS success_count,
@@ -2651,15 +2663,21 @@ func (s *RDBLogStore) getModelRankingsFromMatView(ctx context.Context, filters S
 		SUM(total_additional_cost) AS total_additional_cost,
 		COALESCE(SUM(CASE WHEN status = 'success' AND object_type IN (` + throughputObjectTypesSQL + `) THEN throughput_completion_tokens ELSE 0 END), 0) AS tp_completion_tokens,
 		COALESCE(SUM(CASE WHEN status = 'success' AND object_type IN (` + throughputObjectTypesSQL + `) THEN throughput_latency_ms ELSE 0 END), 0) AS tp_latency_ms
-	`).Group("model, provider").
-		Order("total DESC, model ASC, provider ASC")
+	`).Group(groupCols).
+		Order(orderCols)
 	if err := applyRankingLimit(q, filters).Find(&results).Error; err != nil {
 		return nil, err
+	}
+	if byModel {
+		for i := range results {
+			results[i].Model = results[i].ModelKey
+		}
 	}
 
 	// Previous period for trend (same duration, ending just before current start)
 	type prevRow struct {
 		Model              string  `gorm:"column:model"`
+		ModelKey           string  `gorm:"column:model_key"`
 		Provider           string  `gorm:"column:provider"`
 		Total              int64   `gorm:"column:total"`
 		AvgLatency         float64 `gorm:"column:avg_lat"`
@@ -2690,16 +2708,24 @@ func (s *RDBLogStore) getModelRankingsFromMatView(ctx context.Context, filters S
 		pq := s.scopedLogsDB(ctx).Table("mv_logs_hourly")
 		pq = s.applyMatViewFilters(pq, prevFilters)
 		pq = pq.Where("model IS NOT NULL AND model != ''")
-		if err := pq.Select(`
-			model, provider,
+		prevSelect, _ := modelGroupColumns("postgres", filters.ModelGroupBy, false)
+		if !byModel {
+			prevSelect = "model, provider"
+		}
+		if err := pq.Select(prevSelect + `,
 			SUM(count) AS total,
 			CASE WHEN SUM(count) > 0 THEN SUM(avg_latency * count) / SUM(count) ELSE 0 END AS avg_lat,
 			SUM(total_tokens) AS total_tkns,
 			SUM(total_cost) AS total_cost,
 			COALESCE(SUM(CASE WHEN status = 'success' AND object_type IN (` + throughputObjectTypesSQL + `) THEN throughput_completion_tokens ELSE 0 END), 0) AS tp_completion_tokens,
 			COALESCE(SUM(CASE WHEN status = 'success' AND object_type IN (` + throughputObjectTypesSQL + `) THEN throughput_latency_ms ELSE 0 END), 0) AS tp_latency_ms
-		`).Group("model, provider").Find(&prevResults).Error; err != nil {
+		`).Group(groupCols).Find(&prevResults).Error; err != nil {
 			return nil, fmt.Errorf("failed to get previous period rankings: %w", err)
+		}
+		if byModel {
+			for i := range prevResults {
+				prevResults[i].Model = prevResults[i].ModelKey
+			}
 		}
 	}
 	// Key by model+provider to match current period granularity
@@ -2718,6 +2744,7 @@ func (s *RDBLogStore) getModelRankingsFromMatView(ctx context.Context, filters S
 		entry := ModelRankingEntry{
 			Model:          r.Model,
 			Provider:       r.Provider,
+			Providers:      splitProviderList(r.ProviderList),
 			TotalRequests:  r.Total,
 			SuccessCount:   r.SuccessCount,
 			SuccessRate:    successRate,
