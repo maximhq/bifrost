@@ -1771,14 +1771,27 @@ func mapBifrostServiceTierToGemini(tier schemas.BifrostServiceTier) ServiceTier 
 	}
 }
 
-// marshalGeminiToolParameters marshals tool parameters, bounding recursive maps that
-// Gemini and Vertex both reject.
+// marshalGeminiToolParameters marshals tool parameters for Gemini's parametersJsonSchema,
+// dropping an explicit empty root required and bounding recursive maps that Gemini and
+// Vertex both reject.
 func marshalGeminiToolParameters(params *schemas.ToolFunctionParameters, flattenRoot, bound bool) (json.RawMessage, error) {
-	raw, err := providerUtils.MarshalSorted(schemas.FlattenRootCompositionIf(params, flattenRoot && params.Properties.Len() == 0))
+	params = schemas.FlattenRootCompositionIf(params, flattenRoot && params.Properties.Len() == 0)
+	raw, err := providerUtils.MarshalSorted(withoutEmptyRootRequired(params))
 	if err != nil || !bound {
 		return raw, err
 	}
 	return schemas.BoundRecursiveToolSchemaMaps(raw), nil
+}
+
+// withoutEmptyRootRequired returns params without an explicit empty root required, copying
+// rather than mutating. Gemini has no strict mode that needs it, so it is omitted as before.
+func withoutEmptyRootRequired(params *schemas.ToolFunctionParameters) *schemas.ToolFunctionParameters {
+	if params == nil || params.Required == nil || len(params.Required) > 0 {
+		return params
+	}
+	cp := *params
+	cp.Required = nil
+	return &cp
 }
 
 // boundGeminiInteractionsParameters bounds recursive maps in parameters that carry definitions.
@@ -2407,6 +2420,25 @@ func inlineGeminiChatSystemReminder(message schemas.ChatMessage) *Content {
 	return content
 }
 
+// thoughtSignatureFromExtraContent reads extra_content.google.thought_signature, the base64 field
+// Google's OpenAI-compatible endpoint uses to carry a function call's thought signature.
+func thoughtSignatureFromExtraContent(extraContent json.RawMessage) []byte {
+	if len(extraContent) == 0 {
+		return nil
+	}
+	signature := gjson.GetBytes(extraContent, "google.thought_signature")
+	if signature.Type != gjson.String || signature.Str == "" {
+		return nil
+	}
+	// the field's alphabet and padding are not specified, so accept all four base64 variants
+	for _, encoding := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
+		if decoded, err := encoding.DecodeString(signature.Str); err == nil {
+			return decoded
+		}
+	}
+	return nil
+}
+
 // convertBifrostMessagesToGemini converts Bifrost messages to Gemini format
 func convertBifrostMessagesToGemini(messages []schemas.ChatMessage, allowedImageURLSchemes ...string) ([]Content, *Content, error) {
 	if len(allowedImageURLSchemes) == 0 {
@@ -2776,7 +2808,12 @@ func convertBifrostMessagesToGemini(messages []schemas.ChatMessage, allowedImage
 						}
 					}
 
-					if part.ThoughtSignature == nil {
+					// Google's OpenAI-compatible endpoint hands the signature back in extra_content
+					if len(part.ThoughtSignature) == 0 {
+						part.ThoughtSignature = thoughtSignatureFromExtraContent(toolCall.ExtraContent)
+					}
+
+					if len(part.ThoughtSignature) == 0 {
 						part.ThoughtSignature = []byte(skipThoughtSignatureValidator)
 					}
 

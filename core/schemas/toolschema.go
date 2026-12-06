@@ -125,6 +125,14 @@ func FlattenRootComposition(input *ToolFunctionParameters) (*ToolFunctionParamet
 	out.Type = "object"
 	out.Properties = mergeCompositionBranchProperties(branches)
 	out.Required = intersectCompositionBranchRequired(branches)
+	if len(out.Required) == 0 {
+		// Only an explicit required: [] survives an empty intersection; anything else stays omitted.
+		if input.Required != nil && len(input.Required) == 0 {
+			out.Required = []string{}
+		} else {
+			out.Required = nil
+		}
+	}
 	if allCompositionBranchesDisallowAdditionalProperties(branches) {
 		allow := false
 		out.AdditionalProperties = &AdditionalPropertiesStruct{AdditionalPropertiesBool: &allow}
