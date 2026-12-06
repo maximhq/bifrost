@@ -567,6 +567,14 @@ Key:
       nullable: true
       enum: [auto, default, flex, priority, fast, ultrafast]
       description: "Service tier sent on chat completions and responses requests served by this key, in place of any service_tier the request sets; the request's own tier applies only when neither the key nor the alias sets one. An alias's service_tier overrides the key's. Allowed values by provider: openai auto, default, flex, priority, fast, ultrafast; azure auto, default, flex, priority; anthropic auto, default; vertex and gemini default, flex, priority. Other providers reject it. A value the key's provider does not allow is rejected with 400. Send null on an update to clear it."
+    use_for_evals:
+      type: boolean
+      description: Whether this key can serve evaluation model calls. Evaluations only ever use keys with this set.
+    eval_concurrency:
+      type: [integer, 'null']
+      minimum: 1
+      maximum: 256
+      description: Maximum evaluations in flight on this key at once. With a log store this holds across every Bifrost instance that shares that log store (a SQLite log store belongs to one instance); without one each instance runs its own queue, and the cap holds per instance. Defaults to 4. On an update, null clears the stored value and returns the key to the default; leaving the field out keeps the stored value. A value below 1 or above 256 is refused. A changed value applies on each instance at its next key sync.
     config_hash:
       type: string
       description: Hash of config.json version, used for change detection
