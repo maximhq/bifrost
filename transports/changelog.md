@@ -49,6 +49,7 @@
 
 ## 🐞 Fixed
 
+- **Anonymous Model Listing** - With auth enforced on inference, a `GET /v1/models` that presents no credential returns the `virtual_key_required` 401 at once instead of a 400 `failed to list models` after asking every configured provider, which logged one error and one warning per provider for each anonymous request
 - **Anthropic Passthrough Header Forwarding** - Claude Code API-key requests on `/v1/messages` now merge whitelisted Anthropic passthrough headers (`anthropic-beta`, `anthropic-version`, `anthropic-dangerous-direct-browser-access`) into existing `BifrostContextKeyExtraHeaders` instead of overwriting them, preserving headers forwarded via `header_filter_config.allowlist` (such as `User-Agent`) or `x-bf-eh-*`
 - **A2A Push Relay Startup** - The HTTP server initializes tracing before the relay's first cleanup, fixing a startup data race for programs that embed Bifrost
 - **Custom Provider Prefixes on Create** - A provider created through the API resolves by its `name/model` prefix as soon as its configuration is stored, so requests sent during the post-create reload and model discovery are no longer load balanced to another provider. A create that is rolled back also stops any workers such a request started

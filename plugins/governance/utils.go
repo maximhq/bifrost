@@ -318,6 +318,25 @@ func PresentedAnyCredential(ctx *schemas.BifrostContext) bool {
 	return presentedGrantBearingCredential(ctx) || hasDirectKeyAuth(ctx)
 }
 
+// VirtualKeyRequiredError is the refusal for a request that presented no credential while auth is
+// enforced on inference. Exported so a transport that refuses such a request before the pipeline
+// runs (the models listing, which the pipeline would otherwise refuse once per provider) answers
+// with the same error.
+func VirtualKeyRequiredError(enterprise bool) *schemas.BifrostError {
+	message := "virtual key is required. Provide a virtual key via the x-bf-vk header."
+	if enterprise {
+		message = "authentication is required. Provide a virtual key (x-bf-vk), API key, or user token."
+	}
+	return &schemas.BifrostError{
+		Type:       new("virtual_key_required"),
+		StatusCode: new(401),
+		Error:      &schemas.ErrorField{Message: message},
+		// Declared, like every other refusal here: left to ClassifyErrorType, a bare 401 reads
+		// as the provider rejecting Bifrost's key.
+		ExtraFields: schemas.BifrostErrorExtraFields{ErrorType: schemas.ErrorTypePolicyAccessDenied},
+	}
+}
+
 // presentedCredentialFor answers Evaluate's first step for one request: did it carry a credential
 // that counts for what it is asking to do? For a model call that is PresentedAnyCredential. A
 // direct key counts there because the caller is supplying the provider credential the call will

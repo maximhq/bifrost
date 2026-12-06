@@ -38,6 +38,11 @@ import (
 // are mocked. The live model response deliberately omits all Scribe models.
 func newElevenlabsScribeHandler(tb testing.TB, keys []schemas.Key, virtualKeys []configtables.TableVirtualKey) (*CompletionHandler, *modelcatalog.ModelCatalog, *atomic.Int32) {
 	tb.Helper()
+	return newElevenlabsScribeHandlerWithClient(tb, keys, virtualKeys, &configstore.ClientConfig{}, bifrost.NewNoOpLogger())
+}
+
+func newElevenlabsScribeHandlerWithClient(tb testing.TB, keys []schemas.Key, virtualKeys []configtables.TableVirtualKey, clientConfig *configstore.ClientConfig, log schemas.Logger) (*CompletionHandler, *modelcatalog.ModelCatalog, *atomic.Int32) {
+	tb.Helper()
 	path := filepath.Join(tb.TempDir(), "pricing.json")
 	require.NoError(tb, os.WriteFile(path, []byte(`{
 		"elevenlabs/scribe_v1": {"provider":"elevenlabs","mode":"audio_transcription","base_model":"scribe_v1"},
@@ -100,9 +105,8 @@ func newElevenlabsScribeHandler(tb testing.TB, keys []schemas.Key, virtualKeys [
 		}
 	}))
 	tb.Cleanup(upstream.Close)
-	log := bifrost.NewNoOpLogger()
 	SetLogger(log)
-	config := libtest.FileOnlyGovernance(tb, libtest.WithSettings(tb, &lib.Config{ModelCatalog: catalog}, libtest.Settings{Client: &configstore.ClientConfig{}}), map[schemas.ModelProvider]configstore.ProviderConfig{
+	config := libtest.FileOnlyGovernance(tb, libtest.WithSettings(tb, &lib.Config{ModelCatalog: catalog}, libtest.Settings{Client: clientConfig}), map[schemas.ModelProvider]configstore.ProviderConfig{
 		schemas.Elevenlabs: {
 			NetworkConfig:            &schemas.NetworkConfig{BaseURL: upstream.URL, AllowPrivateNetwork: true},
 			ConcurrencyAndBufferSize: &schemas.ConcurrencyAndBufferSize{Concurrency: 1, BufferSize: 10},
@@ -343,6 +347,45 @@ func TestElevenlabsScribeDiscoveryVirtualKey(t *testing.T) {
 	require.NoError(t, schemas.Unmarshal(ctx.Response.Body(), &response))
 	require.True(t, slices.ContainsFunc(response.Data, func(model schemas.Model) bool { return model.ID == "openai/gpt-4o-mini" }), "%s", ctx.Response.Body())
 	require.False(t, slices.ContainsFunc(response.Data, func(model schemas.Model) bool { return model.ID == "elevenlabs/scribe_v2" }), "%s", ctx.Response.Body())
+}
+
+// listModelsWarnCounter counts the per-provider failure warnings a models fan-out logs.
+type listModelsWarnCounter struct {
+	schemas.Logger
+	providerFailures atomic.Int32
+}
+
+func (l *listModelsWarnCounter) Warn(msg string, args ...any) {
+	if strings.HasPrefix(msg, "failed to list models for provider") {
+		l.providerFailures.Add(1)
+	}
+}
+
+// With auth enforced, an anonymous GET /v1/models is refused once with governance's own 401 instead
+// of being fanned out to every provider and refused per provider; a keyed listing is unchanged.
+func TestListModelsRefusesAnonymousCallerOnceWhenAuthEnforced(t *testing.T) {
+	vk := scribeVirtualKey("listing", schemas.WhiteList{"*"}, nil, true)
+	log := &listModelsWarnCounter{Logger: bifrost.NewNoOpLogger()}
+	handler, _, _ := newElevenlabsScribeHandlerWithClient(t, []schemas.Key{scribeProviderKey()}, []configtables.TableVirtualKey{vk}, &configstore.ClientConfig{EnforceAuthOnInference: true}, log)
+
+	anonymous := &fasthttp.RequestCtx{}
+	anonymous.Request.SetRequestURI("/v1/models")
+	handler.listModels(anonymous)
+	require.Equal(t, fasthttp.StatusUnauthorized, anonymous.Response.StatusCode(), string(anonymous.Response.Body()))
+	var refusal schemas.BifrostError
+	require.NoError(t, schemas.Unmarshal(anonymous.Response.Body(), &refusal))
+	require.NotNil(t, refusal.Type)
+	require.Equal(t, "virtual_key_required", *refusal.Type)
+	require.Zero(t, log.providerFailures.Load(), "an anonymous listing must not be asked of each provider")
+
+	keyed := &fasthttp.RequestCtx{}
+	keyed.Request.SetRequestURI("/v1/models")
+	keyed.Request.Header.Set("x-bf-vk", vk.Value.GetValue())
+	handler.listModels(keyed)
+	require.Equal(t, fasthttp.StatusOK, keyed.Response.StatusCode(), string(keyed.Response.Body()))
+	var listing schemas.BifrostListModelsResponse
+	require.NoError(t, schemas.Unmarshal(keyed.Response.Body(), &listing))
+	require.True(t, slices.ContainsFunc(listing.Data, func(model schemas.Model) bool { return model.ID == "openai/gpt-4o-mini" }), "%s", keyed.Response.Body())
 }
 
 func TestElevenlabsScribeProviderKeyRestrictions(t *testing.T) {

@@ -25,6 +25,7 @@ import (
 
 	"github.com/maximhq/bifrost/core/providers/typesafe"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/plugins/governance"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/valyala/fasthttp"
 )
@@ -999,6 +1000,13 @@ func (h *CompletionHandler) listModels(ctx *fasthttp.RequestCtx) {
 	defer cancel() // Ensure cleanup on function exit
 	if bifrostCtx == nil {
 		SendError(ctx, fasthttp.StatusBadRequest, "Failed to convert context")
+		return
+	}
+	// Refuse an anonymous listing once here: past this point governance refuses it again for every
+	// configured provider, which answers a 400 "failed to list models" and logs one error per provider.
+	if h.config.ClientSettings().EnforceAuthOnInference && !governance.PresentedAnyCredential(bifrostCtx) {
+		enterprise, _ := bifrostCtx.Value(schemas.BifrostContextKeyIsEnterprise).(bool)
+		SendBifrostError(ctx, governance.VirtualKeyRequiredError(enterprise))
 		return
 	}
 	if provider == "" {
