@@ -20,9 +20,18 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # semantic-version needs tags and full history
 
       - name: Report release ref
         run: echo "Publishing container from ${{ github.ref_name }} (${{ github.sha }})"
+
+      - name: Determine semantic version
+        id: version
+        uses: paulhatch/semantic-version@v6
+        with:
+          tag_prefix: "transports/v" # this repo's gateway tags are namespaced e.g. transports/v2.8.0
+          version_format: "${major}.${minor}.${patch}-${increment}"
 
       # Emulate arm64 on the amd64 runner so buildx can build both platforms in
       # this one job, without separate runners or a manifest job.
@@ -54,6 +63,8 @@ jobs:
         with:
           context: .
           file: ./transports/Dockerfile.local
+          build-args: |
+            VERSION=${{ steps.version.outputs.version }}
           platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.docker-meta.outputs.tags }}
