@@ -2,18 +2,17 @@ package integrations
 
 import (
 	"bytes"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net/url"
 	"reflect"
-	"strconv"
 	"strings"
 
 	"github.com/bytedance/sonic"
 	bifrost "github.com/maximhq/bifrost/core"
-	"github.com/maximhq/bifrost/core/providers/gemini"
 	"github.com/maximhq/bifrost/core/schemas"
-	"github.com/maximhq/bifrost/framework/kvstore"
+	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/valyala/fasthttp"
 )
@@ -154,6 +153,7 @@ func extractExactPath(ctx *fasthttp.RequestCtx) string {
 // It propagates the provider's HTTP status code and returns a JSON error body (not SSE format),
 // since no streaming has begun and clients should receive a standard error response.
 func (g *GenericRouter) sendStreamError(ctx *fasthttp.RequestCtx, bifrostCtx *schemas.BifrostContext, config RouteConfig, bifrostErr *schemas.BifrostError) {
+	lib.StampRootSpanError(ctx, bifrostErr)
 	bifrostErr = lib.SanitizeBifrostErrorForClient(bifrostErr)
 	if bifrostErr == nil {
 		bifrostErr = newBifrostErrorWithCode(nil, lib.ClientSafeInternalErrorMessage, fasthttp.StatusInternalServerError)
@@ -193,6 +193,8 @@ func (g *GenericRouter) sendStreamError(ctx *fasthttp.RequestCtx, bifrostCtx *sc
 // sendError sends an error response with the appropriate status code and JSON body.
 // It handles different error types (string, error interface, or arbitrary objects).
 func (g *GenericRouter) sendError(ctx *fasthttp.RequestCtx, bifrostCtx *schemas.BifrostContext, errorConverter ErrorConverter, bifrostErr *schemas.BifrostError) {
+	// Before sanitizing: the span keeps the unredacted detail core already stamps.
+	lib.StampRootSpanError(ctx, bifrostErr)
 	bifrostErr = lib.SanitizeBifrostErrorForClient(bifrostErr)
 	if bifrostErr == nil {
 		bifrostErr = newBifrostErrorWithCode(nil, lib.ClientSafeInternalErrorMessage, fasthttp.StatusInternalServerError)
@@ -436,15 +438,7 @@ func getVirtualKeyFromBifrostContext(ctx *schemas.BifrostContext) *string {
 // getResultTTLFromHeaderWithDefault extracts the result TTL from the x-bf-async-job-result-ttl header.
 // Returns the default TTL if the header is not present or invalid.
 func getResultTTLFromHeaderWithDefault(ctx *fasthttp.RequestCtx, defaultTTL int) int {
-	resultTTL := string(ctx.Request.Header.Peek(schemas.AsyncHeaderResultTTL))
-	if resultTTL == "" {
-		return defaultTTL
-	}
-	resultTTLInt, err := strconv.Atoi(resultTTL)
-	if err != nil || resultTTLInt < 0 {
-		return defaultTTL
-	}
-	return resultTTLInt
+	return logstore.ResolveAsyncJobResultTTL(string(ctx.Request.Header.Peek(schemas.AsyncHeaderResultTTL)), defaultTTL)
 }
 
 // isAnthropicAPIKeyAuth checks if the request uses standard API key authentication.
@@ -472,17 +466,31 @@ func isAnthropicOAuthBearer(authHeader string) bool {
 	return strings.HasPrefix(strings.ToLower(authHeader), "bearer sk-ant-oat")
 }
 
-// isJWTBearer reports whether the Authorization header value carries a JWT bearer
-// token (three dot-separated segments, first one a base64url JSON header starting
-// with "eyJ"), e.g. ChatGPT/Codex OAuth access tokens. Plain "Bearer sk-..." API
-// keys and Bifrost virtual keys do not match.
-func isJWTBearer(authHeader string) bool {
+// chatGPTTokenIssuer is the issuer of the access tokens ChatGPT sign-in gives Codex.
+const chatGPTTokenIssuer = "https://auth.openai.com"
+
+// isChatGPTBearer reports whether the Authorization header value carries a ChatGPT sign-in
+// token: a JWT (three dot-separated segments, the first a base64url JSON header starting with
+// "eyJ") whose issuer is auth.openai.com. The issuer is read without verification, since
+// chatgpt.com verifies the token; the check only keeps other JWTs, such as a user's
+// identity-provider token, from being sent there. API keys and virtual keys do not match.
+func isChatGPTBearer(authHeader string) bool {
 	const prefix = "bearer "
 	if len(authHeader) <= len(prefix) || !strings.EqualFold(authHeader[:len(prefix)], prefix) {
 		return false
 	}
 	parts := strings.Split(strings.TrimSpace(authHeader[len(prefix):]), ".")
-	return len(parts) == 3 && strings.HasPrefix(parts[0], "eyJ") && parts[1] != "" && parts[2] != ""
+	if len(parts) != 3 || !strings.HasPrefix(parts[0], "eyJ") || parts[1] == "" || parts[2] == "" {
+		return false
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(parts[1], "="))
+	if err != nil {
+		return false
+	}
+	var claims struct {
+		Issuer string `json:"iss"`
+	}
+	return sonic.Unmarshal(payload, &claims) == nil && claims.Issuer == chatGPTTokenIssuer
 }
 
 // resolveLargePayloadMetadata returns metadata from the sync context key,
@@ -567,11 +575,4 @@ func getPassthroughProvider(ctx *fasthttp.RequestCtx, store lib.HandlerStore, de
 		}
 	}
 	return "", fmt.Errorf("provider does not match the passthrough route: expected %s or a custom provider based on it", defaultProvider)
-}
-
-func RegisterKVDecoders(store *kvstore.Store) {
-	store.RegisterDecoder("genai_upload_session:", func(data []byte) (any, error) {
-		var v gemini.GeminiResumableUploadSession
-		return &v, sonic.Unmarshal(data, &v)
-	})
 }
