@@ -3273,6 +3273,10 @@ func (s *BifrostHTTPServer) RegisterAPIRoutes(ctx context.Context, managers Mana
 	}
 	// No middleware needed for mcp issuance routes, they should be open
 	if h, ok := CreateHandler(handlers.NewOAuth2IssuanceHandler(s.Config, s.TempTokens, s.OAuth2IdentityResolver)); ok {
+		// This is the handler that serves /oauth2/register, so it carries the registration limit.
+		if err := h.LimitRegistrations(s.Config.LiveStore); err != nil {
+			return err
+		}
 		if s.OAuth2Extensions != nil {
 			h.SetExtensions(s.OAuth2Extensions)
 		}
