@@ -659,7 +659,7 @@ func newAccessTestPluginWithFixture(t testing.TB, vk *configstoreTables.TableVir
 		store = wrap
 	}
 
-	plugin, err := InitFromStore(context.Background(), &Config{IsVkMandatory: boolPtr(false)},
+	plugin, err := InitFromStore(context.Background(), &Config{},
 		logger, store, nil, nil, nil, local.live)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
@@ -853,7 +853,7 @@ func TestResolveAccessCompletesTheIdentity(t *testing.T) {
 		Customers:   []configstoreTables.TableCustomer{*customer},
 	}, nil, &liveFixture{})
 	require.NoError(t, err)
-	plugin, err := InitFromStore(context.Background(), &Config{IsVkMandatory: boolPtr(false)}, logger, local, nil, nil, nil, local.live)
+	plugin, err := InitFromStore(context.Background(), &Config{}, logger, local, nil, nil, nil, local.live)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
 
@@ -901,7 +901,7 @@ func TestResolveAccessStampsContentLoggingDecision(t *testing.T) {
 				VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
 			}, nil, &liveFixture{})
 			require.NoError(t, err)
-			plugin, err := InitFromStore(context.Background(), &Config{IsVkMandatory: boolPtr(false)}, logger, local, nil, nil, nil, local.live)
+			plugin, err := InitFromStore(context.Background(), &Config{}, logger, local, nil, nil, nil, local.live)
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
 
@@ -945,7 +945,7 @@ func TestResolveAccessMarksTraceWhenContentLoggingOff(t *testing.T) {
 				VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
 			}, nil, &liveFixture{})
 			require.NoError(t, err)
-			plugin, err := InitFromStore(context.Background(), &Config{IsVkMandatory: boolPtr(false)}, logger, local, nil, nil, nil, local.live)
+			plugin, err := InitFromStore(context.Background(), &Config{}, logger, local, nil, nil, nil, local.live)
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
 
@@ -999,7 +999,7 @@ func TestResolveAccessStampsTeamContentLogging(t *testing.T) {
 			Teams:       []configstoreTables.TableTeam{team},
 		}, &liveFixture{})
 		local := h.mustGovernanceStore(logger, nil)
-		plugin, err := InitFromStore(context.Background(), &Config{IsVkMandatory: boolPtr(false)}, logger, local, nil, nil, nil, local.live)
+		plugin, err := InitFromStore(context.Background(), &Config{}, logger, local, nil, nil, nil, local.live)
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
 		return plugin, h, team
@@ -1063,7 +1063,7 @@ func TestResolveAccessMarksCallerContentLoggingResolved(t *testing.T) {
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
 	}, nil, &liveFixture{})
 	require.NoError(t, err)
-	plugin, err := InitFromStore(context.Background(), &Config{IsVkMandatory: boolPtr(false)}, logger, local, nil, nil, nil, local.live)
+	plugin, err := InitFromStore(context.Background(), &Config{}, logger, local, nil, nil, nil, local.live)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
 
@@ -1199,7 +1199,7 @@ func benchStore(b *testing.B, vk *configstoreTables.TableVirtualKey) *LocalGover
 // benchPlugin builds a plugin over store for the benchmarks, cleaned up when the benchmark ends.
 func benchPlugin(b *testing.B, store *LocalGovernanceStore) *GovernancePlugin {
 	b.Helper()
-	plugin, err := InitFromStore(context.Background(), &Config{IsVkMandatory: boolPtr(false)},
+	plugin, err := InitFromStore(context.Background(), &Config{},
 		NewMockLogger(), store, nil, nil, nil, store.live)
 	if err != nil {
 		b.Fatal(err)
@@ -1478,7 +1478,8 @@ func TestMandatoryAuthAcceptsAnAuthenticatedIdentity(t *testing.T) {
 	}, nil, &liveFixture{})
 	require.NoError(t, err)
 
-	plugin, err := InitFromStore(context.Background(), &Config{IsVkMandatory: boolPtr(true)},
+	saveClientSettings(t, local.live, configstore.ClientConfig{EnforceAuthOnInference: true})
+	plugin, err := InitFromStore(context.Background(), &Config{},
 		logger, local, nil, nil, nil, local.live)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
@@ -1543,7 +1544,7 @@ func TestEvaluateAdmitsAnUngrantedUserOnlyWhenAsked(t *testing.T) {
 	}, nil, &liveFixture{})
 	require.NoError(t, err)
 
-	plugin, err := InitFromStore(context.Background(), &Config{IsVkMandatory: boolPtr(false)},
+	plugin, err := InitFromStore(context.Background(), &Config{},
 		logger, local, nil, nil, nil, local.live)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
@@ -1868,7 +1869,7 @@ func newSettlingErrorTestPlugin(t *testing.T, err error) *GovernancePlugin {
 	}, nil, &liveFixture{})
 	require.NoError(t, localErr)
 
-	plugin, initErr := InitFromStore(context.Background(), &Config{IsVkMandatory: boolPtr(false)},
+	plugin, initErr := InitFromStore(context.Background(), &Config{},
 		logger, &settlingErrorStore{GovernanceStore: local, err: err}, nil, nil, nil, local.live)
 	require.NoError(t, initErr)
 	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })

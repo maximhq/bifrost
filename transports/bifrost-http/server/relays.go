@@ -43,7 +43,7 @@ func (s *BifrostHTTPServer) InitializeRelays(ctx context.Context, managers Manag
 			},
 		)
 	}
-	manager.SetGlobalProxy(func() (*schemas.ProxyConfig, error) { return lib.InheritedGlobalProxy(s.Config.GetGlobalProxyConfig()) })
+	manager.SetGlobalProxy(func() (*schemas.ProxyConfig, error) { return lib.InheritedGlobalProxy(s.Config.GlobalProxyConfig()) })
 	if err := manager.Reload(ctx); err != nil {
 		logger.Warn("failed to load relays: %v", err)
 	}
