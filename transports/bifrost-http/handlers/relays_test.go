@@ -519,9 +519,6 @@ type fakeRelayRedactedKeys struct{ existing []string }
 func (f fakeRelayRedactedKeys) GetAllRedactedKeys(context.Context, []string) []schemas.Key {
 	return nil
 }
-func (f fakeRelayRedactedKeys) GetAllRedactedRoutingRules(context.Context, []string) []tables.TableRoutingRule {
-	return nil
-}
 func (f fakeRelayRedactedKeys) GetAllRedactedVirtualKeys(_ context.Context, ids []string) []tables.TableVirtualKey {
 	var out []tables.TableVirtualKey
 	for _, id := range ids {

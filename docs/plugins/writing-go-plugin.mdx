@@ -803,6 +803,9 @@ Use this for:
 **Routing Example:**
 
 ```go
+// tierRoutingEngine names this plugin in routing-engine logs and in routing.engines_used.
+const tierRoutingEngine = "tier-routing"
+
 func PreRequestHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) error {
 	provider, model, _ := req.GetRequestFields()
 
@@ -811,10 +814,9 @@ func PreRequestHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) er
 		req.SetProvider(schemas.Anthropic)
 		req.SetModel("claude-3-5-sonnet")
 		// Emit a routing-engine log entry so users can see why this decision was made
-		ctx.AppendRoutingEngineLog(schemas.RoutingEngineRoutingRule, schemas.LogLevelInfo,
+		ctx.AppendRoutingEngineLog(tierRoutingEngine, schemas.LogLevelInfo,
 			fmt.Sprintf("Routed %s to anthropic/claude-3-5-sonnet (tier=premium)", model))
-		schemas.AppendToContextList(ctx, schemas.BifrostContextKeyRoutingEnginesUsed,
-			schemas.RoutingEngineRoutingRule)
+		schemas.AppendToContextList(ctx, schemas.BifrostContextKeyRoutingEnginesUsed, tierRoutingEngine)
 	}
 	return nil
 }
@@ -826,7 +828,7 @@ func PreRequestHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) er
 - `schemas.AppendToContextList(ctx, schemas.BifrostContextKeyRoutingEnginesUsed, engineName)` — records which routing engine(s) participated. Surfaces in telemetry as `routing.engines_used`.
 
 <Info>
-**Plugin order matters for routing.** Built-in routing plugins run in this order within `PreRequestHook`: governance routing rules → governance VK load balancing → enterprise load balancer → model-catalog-resolver (final fallback). Custom plugins can slot in via `placement` + `order` — see [Plugin Sequencing](./sequencing).
+**Plugin order matters for routing.** Built-in routing plugins run in this order within `PreRequestHook`: model routers → governance VK load balancing → enterprise load balancer → model-catalog-resolver (final fallback). Custom plugins can slot in via `placement` + `order` — see [Plugin Sequencing](./sequencing).
 </Info>
 
 <Info>

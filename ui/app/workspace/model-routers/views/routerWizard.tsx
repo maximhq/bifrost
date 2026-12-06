@@ -5,9 +5,9 @@ import { Button } from "@/components/ui/button";
 import { Form } from "@/components/ui/form";
 import { WizardLayout, type WizardStep } from "@/components/wizardLayout";
 import { useCreateModelRouterMutation, useGetModelRouterDefaultsQuery } from "@/lib/store/apis/governanceApi";
-import { ModelRouter, type ModelRouterMode } from "@/lib/types/complexityRouter";
-import { normalizeRoutingRuleGroupQuery } from "@/lib/utils/routingRuleGroupQuery";
-import { validateRateLimitAndBudgetRules, validateRoutingRules } from "@/lib/utils/celConverterRouting";
+import { ModelRouter, type ModelRouterMode } from "@/lib/types/modelRouters";
+import { normalizeRuleGroupQuery } from "@/lib/utils/ruleGroupQuery";
+import { validateRateLimitAndBudgetRules, validateRoutingRegexes } from "@/lib/utils/celConverterRouting";
 import { getErrorMessage } from "@/lib/store";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
 import { zodResolver } from "@hookform/resolvers/zod";
@@ -46,7 +46,7 @@ const STEPS_BY_MODE = {
 } as const satisfies Record<ModelRouterMode, readonly string[]>;
 type StepKey = (typeof STEPS_BY_MODE)[ModelRouterMode][number];
 
-const NEW_CONDITION: ConditionalRouterCondition = { mode: "builder", celExpression: "", query: normalizeRoutingRuleGroupQuery(undefined) };
+const NEW_CONDITION: ConditionalRouterCondition = { mode: "builder", celExpression: "", query: normalizeRuleGroupQuery(undefined) };
 
 interface RouterWizardProps {
 	onCancel: () => void;
@@ -113,7 +113,7 @@ export default function RouterWizard({ onCancel, onCreated }: RouterWizardProps)
 	};
 
 	// createConditional creates a conditional router with its routing, targets
-	// and fallbacks in one call, as creating a routing rule did.
+	// and fallbacks in one call.
 	const createConditional = async () => {
 		// One create at a time: a classifier save still pending would make a second router.
 		if (config.isSaving || creatingConditional) return;
@@ -122,7 +122,7 @@ export default function RouterWizard({ onCancel, onCreated }: RouterWizardProps)
 		setCelError(null);
 		if (Object.keys(checked).length > 0) return;
 		if (condition.mode === "builder") {
-			const regexErrors = validateRoutingRules(condition.query);
+			const regexErrors = validateRoutingRegexes(condition.query);
 			if (regexErrors.length > 0) return void toast.error(tm("routing.invalidRegex", { errors: regexErrors.join("\n") }));
 			const ruleErrors = validateRateLimitAndBudgetRules(condition.query);
 			if (ruleErrors.length > 0) return void toast.error(tm("routing.invalidRuleConfig", { errors: ruleErrors.join("\n") }));
@@ -240,7 +240,7 @@ export default function RouterWizard({ onCancel, onCreated }: RouterWizardProps)
 						{mode === "classifier" && (
 							<div className="space-y-3" data-testid="model-router-wizard-classifier-choice">
 								<p className="text-sm font-medium">{t("mode.classifierQuestion")}</p>
-								<ClassifierChoice value={config.live.classifier} onChange={config.selectClassifier} includeLlm />
+								<ClassifierChoice value={config.live.classifier} onChange={config.selectClassifier} />
 							</div>
 						)}
 					</div>

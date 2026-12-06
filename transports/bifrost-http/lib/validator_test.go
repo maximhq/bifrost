@@ -2739,6 +2739,8 @@ func validateConfig(t *testing.T, schema *jsonschema.Schema, configJSON string) 
 	return schema.Validate(v)
 }
 
+// TestSchemaComplexityAnalyzerDependencies checks the classifier settings' dependencies on a
+// classifier model router, which carries them.
 func TestSchemaComplexityAnalyzerDependencies(t *testing.T) {
 	compiled := compileSchema(t)
 
@@ -2992,7 +2994,7 @@ func TestSchemaComplexityAnalyzerDependencies(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			config := fmt.Sprintf(`{"governance":{"complexity_analyzer_config":%s}}`, tt.analyzer)
+			config := fmt.Sprintf(`{"model_routers":[%s]}`, modelRouterSchemaConfig(tt.analyzer))
 			// Suggestions are a model router's; their rules are checked there.
 			if strings.Contains(tt.analyzer, `"suggestions"`) {
 				config = fmt.Sprintf(`{"model_routers":[%s]}`, modelRouterSchemaConfig(tt.analyzer))
@@ -3050,23 +3052,59 @@ func complexityAnalyzerSchemaConfig(fields ...string) string {
 }
 
 // modelRouterSchemaConfig turns a complexityAnalyzerSchemaConfig into a
-// model_routers entry with the same settings.
+// model_routers entry with the same classifier settings.
 func modelRouterSchemaConfig(analyzer string) string {
-	return `{"id":"suggestions-router","name":"Suggestions router",` + strings.TrimPrefix(analyzer, "{")
+	return `{"id":"router","name":"Router",` + strings.TrimPrefix(analyzer, "{")
 }
 
-// The complexity analyzer config makes no phrase suggestions: only model
-// routers do, so config.json refuses a suggestions block on it, enabled or
-// not, and takes the same block on a router.
-func TestSchemaComplexityAnalyzerConfigRefusesSuggestions(t *testing.T) {
+// A classifier model router carries its own phrase suggestions block, enabled or not.
+func TestSchemaModelRouterTakesSuggestions(t *testing.T) {
 	compiled := compileSchema(t)
 	for _, block := range []string{`{"enabled":true,"provider":"openai","model":"gpt-5"}`, `{"enabled":false}`} {
 		analyzer := complexityAnalyzerSchemaConfig(suggestionsSchemaPrereqs, `,"suggestions":`+block)
-		if err := validateConfig(t, compiled, fmt.Sprintf(`{"governance":{"complexity_analyzer_config":%s}}`, analyzer)); err == nil {
-			t.Fatalf("the complexity config must refuse suggestions %s", block)
-		}
 		if err := validateConfig(t, compiled, fmt.Sprintf(`{"model_routers":[%s]}`, modelRouterSchemaConfig(analyzer))); err != nil {
 			t.Fatalf("a model router must take suggestions %s: %v", block, err)
+		}
+	}
+}
+
+// A classifier model router takes its three tier phrase lists only: the schema declares no tier
+// score thresholds, which no classifier reads, and no other keyword lists. Each refused config is
+// a router the schema takes with one retired field added, so it is refused for that field alone.
+func TestSchemaModelRouterRefusesRetiredClassifierFields(t *testing.T) {
+	compiled := compileSchema(t)
+	router := func(analyzer string) string {
+		return fmt.Sprintf(`{"model_routers":[%s]}`, modelRouterSchemaConfig(analyzer))
+	}
+	base := complexityAnalyzerSchemaConfig()
+	if err := validateConfig(t, compiled, router(base)); err != nil {
+		t.Fatalf("the schema must take a model router with the three tier phrase lists: %v", err)
+	}
+	configs := map[string]string{
+		"tier_boundaries": router(complexityAnalyzerSchemaConfig(`,"tier_boundaries":{"simple_medium":0.15,"medium_complex":0.35}`)),
+	}
+	for _, list := range []string{"code_keywords", "reasoning_keywords", "technical_keywords"} {
+		configs[list] = router(strings.Replace(base, `"keywords":{`, `"keywords":{"`+list+`":["func"],`, 1))
+	}
+	for name, config := range configs {
+		if err := validateConfig(t, compiled, config); err == nil {
+			t.Errorf("the schema must refuse a model router with %s", name)
+		}
+	}
+}
+
+// The schema declares neither governance.routing_rules nor governance.complexity_analyzer_config:
+// model routers carry routing and classifier settings, and the loader refuses a file that sets
+// either key, so an editor validating against the schema flags it as well.
+func TestSchemaRefusesRemovedRoutingKeys(t *testing.T) {
+	compiled := compileSchema(t)
+	configs := map[string]string{
+		"routing_rules":              `{"governance":{"routing_rules":[{"id":"r1","name":"Rule","cel_expression":"true","targets":[{"provider":"openai","model":"gpt-4o-mini","weight":1}]}]}}`,
+		"complexity_analyzer_config": fmt.Sprintf(`{"governance":{"complexity_analyzer_config":%s}}`, complexityAnalyzerSchemaConfig()),
+	}
+	for key, config := range configs {
+		if err := validateConfig(t, compiled, config); err == nil {
+			t.Errorf("the schema must refuse governance.%s", key)
 		}
 	}
 }
@@ -4138,10 +4176,10 @@ func TestSchemaLiveModelsSyncInterval(t *testing.T) {
 func TestSchemaComplexitySemanticTimeout(t *testing.T) {
 	compiled := compileSchema(t)
 	semantic := func(timeout string) string {
-		return `{"governance": {"complexity_analyzer_config": {
+		return `{"model_routers": [{"id": "router", "name": "Router",
 			"keywords": {"simple_keywords": ["hi"], "medium_keywords": ["build"], "complex_keywords": ["design a system"]},
 			"semantic": {"provider": "openai", "embedding_model": "text-embedding-3-small", "timeout": ` + timeout + `}
-		}}}`
+		}]}`
 	}
 
 	for name, timeout := range map[string]string{
@@ -4177,11 +4215,11 @@ func TestSchemaComplexitySemanticTimeout(t *testing.T) {
 func TestSchemaComplexityLLMTimeout(t *testing.T) {
 	compiled := compileSchema(t)
 	llm := func(timeout string) string {
-		return `{"governance": {"complexity_analyzer_config": {
+		return `{"model_routers": [{"id": "router", "name": "Router",
 			"keywords": {"simple_keywords": ["hi"], "medium_keywords": ["build"], "complex_keywords": ["design a system"]},
 			"semantic": {"provider": "openai", "embedding_model": "text-embedding-3-small", "fallback": "llm"},
 			"llm": {"provider": "openai", "model": "gpt-4.1-mini", "timeout": ` + timeout + `}
-		}}}`
+		}]}`
 	}
 
 	for name, timeout := range map[string]string{
@@ -4220,7 +4258,7 @@ func TestSchemaComplexityLLMFallbackRequiresLLMBlock(t *testing.T) {
 		if body != "" {
 			fields += ", " + body
 		}
-		return `{"governance": {"complexity_analyzer_config": {` + fields + `}}}`
+		return `{"model_routers": [{"id": "router", "name": "Router", ` + fields + `}]}`
 	}
 	const semanticBase = `"provider": "openai", "embedding_model": "text-embedding-3-small"`
 	const llmBlock = `"llm": {"provider": "openai", "model": "gpt-4.1-mini"}`

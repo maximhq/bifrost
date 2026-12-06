@@ -809,8 +809,8 @@ export interface LogEntry {
 	routing_engines_used?: string[];
 	model_router_id?: string; // The model router that took the request
 	model_router_name?: string;
-	complexity_tier?: string; // Complexity tier used for routing ("SIMPLE", "MEDIUM", "COMPLEX"); absent when no routing rule referenced complexity_tier
-	complexity_mechanism?: string; // How the complexity tier was classified ("semantic", "decision", "llm", "session", "skipped"); absent when no routing rule referenced complexity_tier
+	complexity_tier?: string; // Complexity tier used for routing ("SIMPLE", "MEDIUM", "COMPLEX"); absent when no router classified the request
+	complexity_mechanism?: string; // How the complexity tier was classified ("semantic", "decision", "llm", "session", "skipped"); absent when no router classified the request
 	complexity_score?: number; // Classifier score: the semantic classifier's similarity to the nearest reference phrase
 	session_id?: string; // Raw opaque session ID resolved by Bifrost for key stickiness and request correlation
 	routing_engine_logs?: string; // Human-readable routing decision logs
@@ -919,7 +919,7 @@ export interface LogFilters {
 	parent_request_id?: string;
 	selected_key_ids?: string[];
 	virtual_key_ids?: string[];
-	routing_rule_ids?: string[]; // Deprecated: from links made before model routers; the API lists the rule's router
+	routing_rule_ids?: string[]; // Routing rule IDs from older links; the API filters by the router each ID maps to
 	model_router_ids?: string[]; // Requests a model router took
 	routing_engine_used?: string[]; // For filtering by routing engine (routing-rule, governance, loadbalancing)
 	status?: string[];

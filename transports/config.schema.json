@@ -452,7 +452,7 @@
         "routing_chain_max_depth": {
           "type": "integer",
           "minimum": 1,
-          "description": "Maximum depth for routing rule chain evaluation",
+          "description": "The most times the model routers are walked for one request, the first walk included. A chained router's choice (routing.chain) is walked again only while fewer walks than this have run, so 1 never walks a chained choice again",
           "default": 10
         },
         "mcp_external_client_url": {
@@ -1062,7 +1062,7 @@
     },
     "governance": {
       "type": "object",
-      "description": "Governance configuration for budgets, rate limits, customers, teams, virtual keys, and routing rules",
+      "description": "Governance configuration for budgets, rate limits, customers, teams and virtual keys",
       "properties": {
         "budgets": {
           "type": "array",
@@ -1569,7 +1569,7 @@
               },
               "entity_dac": {
                 "type": "object",
-                "description": "Per-entity Data Access Control overrides, keyed by resource name. Each entry narrows or widens the role's global dac for that one entity; entities not listed follow dac. Resources accepting an override as of this release: Logs, MCPLogs, AuditLogs, VirtualKeys, Users, Teams, Customers, BusinessUnits, RBAC, APIKeys, AccessProfiles, PromptRepository, RoutingRules, GuardrailsConfig, MCPGateway, VirtualMCPs, Projects. ",
+                "description": "Per-entity Data Access Control overrides, keyed by resource name. Each entry narrows or widens the role's global dac for that one entity; entities not listed follow dac. Resources accepting an override as of this release: Logs, MCPLogs, AuditLogs, VirtualKeys, Users, Teams, Customers, BusinessUnits, RBAC, APIKeys, AccessProfiles, PromptRepository, Routers, GuardrailsConfig, MCPGateway, VirtualMCPs, Projects. ",
                 "additionalProperties": {
                   "type": "string",
                   "enum": [
@@ -1873,13 +1873,6 @@
             ]
           }
         },
-        "routing_rules": {
-          "type": "array",
-          "description": "Routing rules for dynamic provider/model selection based on CEL expressions",
-          "items": {
-            "$ref": "#/$defs/routing_rule"
-          }
-        },
         "pricing_overrides": {
           "type": "array",
           "description": "Scoped pricing overrides applied at runtime by the model catalog",
@@ -1889,9 +1882,6 @@
         },
         "auth_config": {
           "$ref": "#/$defs/auth_config"
-        },
-        "complexity_analyzer_config": {
-          "$ref": "#/$defs/complexity_analyzer_config"
         },
         "model_configs": {
           "type": "array",
@@ -2668,7 +2658,7 @@
     },
     "model_routers": {
       "type": "array",
-      "description": "Named model routers, each a complexity classifier with its own phrases and settings, the model each tier gets, and the requests it takes after the routing rules. They are separate from governance.complexity_analyzer_config, which routing rules read complexity_tier from. Unless config.json is the source of truth, dashboard edits to sections the file has not changed are kept.",
+      "description": "Named model routers. A conditional router sends the requests its condition takes to weighted targets; a classifier router classifies each request into a tier with its own classifier, phrases and settings, and sends it to that tier's targets. Routers are tried by scope, then priority. Unless config.json is the source of truth, dashboard edits to sections the file has not changed are kept.",
       "items": {
         "$ref": "#/$defs/model_router"
       }
@@ -7016,8 +7006,40 @@
       },
       "additionalProperties": false
     },
+    "condition_builder_query": {
+      "description": "Visual rule builder state for the management UI (react-querybuilder). Omitted unless exported from the dashboard. Not evaluated at routing runtime (cel_expression is). When present, must include combinator and rules[] so arbitrary metadata cannot be mistaken for builder state.",
+      "anyOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "object",
+          "required": [
+            "combinator",
+            "rules"
+          ],
+          "properties": {
+            "combinator": {
+              "type": "string",
+              "enum": [
+                "and",
+                "or"
+              ]
+            },
+            "rules": {
+              "type": "array",
+              "items": {
+                "type": "object"
+              },
+              "description": "Leaf rules (field, operator, value) and/or nested combinator+rules groups from the query builder."
+            }
+          },
+          "additionalProperties": true
+        }
+      ]
+    },
     "routing_fallback": {
-      "description": "A fallback in a routing rule's chain. Either the 'provider/model' string ('provider/' keeps the incoming model), or an object that additionally pins a provider key. A string must start with a provider and a slash: a bare provider name such as 'openai' names no provider and is skipped at request time.",
+      "description": "A fallback in a model router's chain. Either the 'provider/model' string ('provider/' keeps the incoming model), or an object that additionally pins a provider key. A string must start with a provider and a slash: a bare provider name such as 'openai' names no provider and is skipped at request time.",
       "oneOf": [
         {
           "type": "string",
@@ -7060,196 +7082,6 @@
           "additionalProperties": false
         }
       ]
-    },
-    "routing_target": {
-      "type": "object",
-      "description": "A single weighted routing target within a rule. All fields except weight are optional; omitting provider or model means use the incoming request value. Weights across all targets in a rule must sum to 1.",
-      "properties": {
-        "provider": {
-          "type": "string",
-          "minLength": 1,
-          "description": "Target provider name (e.g., 'openai', 'azure'). Omit to use the incoming request provider"
-        },
-        "model": {
-          "type": "string",
-          "minLength": 1,
-          "description": "Target model name. Omit to use the incoming request model"
-        },
-        "provider_key_name": {
-          "type": "string",
-          "minLength": 1,
-          "description": "Optional provider key name. Resolved to internal key_id at config load time. Requires provider."
-        },
-        "key_id": {
-          "type": "string",
-          "minLength": 1,
-          "description": "Optional provider key ID to pin for this target. Requires provider. Not together with provider_key_name."
-        },
-        "weight": {
-          "type": "number",
-          "description": "Probability weight for this target (must be > 0). All weights in a rule must sum to 1",
-          "exclusiveMinimum": 0,
-          "maximum": 1
-        },
-        "ttft_timeout_ms": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 300000,
-          "description": "Time-to-first-token (TTFT) deadline in milliseconds for streaming requests routed to this target. An attempt that produces no first token in time is cut off and the next fallback runs. The last attempt is never cut off, so the setting only takes effect when fallbacks exist. Omit to disable."
-        }
-      },
-      "required": [
-        "weight"
-      ],
-      "dependentRequired": {
-        "key_id": [
-          "provider"
-        ],
-        "provider_key_name": [
-          "provider"
-        ]
-      },
-      "not": {
-        "required": [
-          "key_id",
-          "provider_key_name"
-        ]
-      },
-      "additionalProperties": false
-    },
-    "routing_rule": {
-      "type": "object",
-      "description": "Routing rule for dynamic provider/model selection",
-      "properties": {
-        "id": {
-          "type": "string",
-          "description": "Unique routing rule ID. Optional: a rule without an id is matched to the stored rule with the same name, scope and scope_id, and gets a generated ID the first time it is stored, so name must be unique within the scope. A rule with an id is matched by id, so changing the id creates a new rule; with source_of_truth split the old rule stays in the database."
-        },
-        "name": {
-          "type": "string",
-          "description": "Human-readable rule name"
-        },
-        "description": {
-          "type": "string",
-          "description": "Optional description of the rule"
-        },
-        "enabled": {
-          "type": "boolean",
-          "description": "Whether the rule is enabled",
-          "default": true
-        },
-        "cel_expression": {
-          "type": "string",
-          "description": "CEL (Common Expression Language) expression for rule evaluation"
-        },
-        "chain_rule": {
-          "type": "boolean",
-          "default": false,
-          "description": "If true, re-evaluates routing chain after this rule matches"
-        },
-        "targets": {
-          "type": "array",
-          "minItems": 1,
-          "description": "Weighted routing targets. Weights must sum to 1. Omit provider or model to use the incoming request value.",
-          "items": {
-            "$ref": "#/$defs/routing_target"
-          }
-        },
-        "provider": false,
-        "model": false,
-        "fallbacks": {
-          "type": "array",
-          "description": "Fallback provider chain in order",
-          "items": {
-            "$ref": "#/$defs/routing_fallback"
-          }
-        },
-        "scope": {
-          "type": "string",
-          "enum": [
-            "global",
-            "team",
-            "customer",
-            "virtual_key"
-          ],
-          "description": "Rule scope level. User-scoped rules can be created through the API and UI only: config.json does not support them, and a user-scoped rule in it is dropped at load with a warning.",
-          "default": "global"
-        },
-        "scope_id": {
-          "type": [
-            "string",
-            "null"
-          ],
-          "description": "ID (not name) of the team, customer or virtual key. Required for non-global scopes; ignored for global. A new rule whose scope_id does not resolve is dropped at load with a warning; an edit that does not resolve keeps the stored rule, if the stored rule's own scope still resolves, and is dropped otherwise."
-        },
-        "priority": {
-          "type": "integer",
-          "description": "Evaluation order within the rule's scope (scope plus scope_id); lower runs first. Must be unique within that scope, counting disabled rules and rules created in the UI or API. Defaults to 0, so two rules in one scope that both omit priority collide, and at startup Bifrost keeps the first and skips the other with a warning. A rule whose priority is held by a stored rule that config.json does not declare (for example the old row left behind by changing a rule's id) is also skipped with a warning. Give every rule that shares a scope its own priority.",
-          "default": 0
-        },
-        "query": {
-          "description": "Visual rule builder state for the management UI (react-querybuilder). Omitted unless exported from the dashboard. Not evaluated at routing runtime (cel_expression is). When present, must include combinator and rules[] so arbitrary metadata cannot be mistaken for builder state.",
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "type": "object",
-              "required": [
-                "combinator",
-                "rules"
-              ],
-              "properties": {
-                "combinator": {
-                  "type": "string",
-                  "enum": [
-                    "and",
-                    "or"
-                  ]
-                },
-                "rules": {
-                  "type": "array",
-                  "items": {
-                    "type": "object"
-                  },
-                  "description": "Leaf rules (field, operator, value) and/or nested combinator+rules groups from the query builder."
-                }
-              },
-              "additionalProperties": true
-            }
-          ]
-        }
-      },
-      "required": [
-        "name",
-        "targets"
-      ],
-      "additionalProperties": false,
-      "if": {
-        "properties": {
-          "scope": {
-            "enum": [
-              "team",
-              "customer",
-              "virtual_key"
-            ]
-          }
-        },
-        "required": [
-          "scope"
-        ]
-      },
-      "then": {
-        "required": [
-          "scope_id"
-        ],
-        "properties": {
-          "scope_id": {
-            "type": "string",
-            "minLength": 1
-          }
-        }
-      }
     },
     "virtual_key_provider_config": {
       "type": "object",
@@ -7352,254 +7184,48 @@
       },
       "additionalProperties": false
     },
-    "complexity_tier_boundaries": {
+    "complexity_keywords": {
       "type": "object",
-      "description": "Lexical score thresholds. simple_medium and medium_complex are applied by the complexity analyzer; complex_reasoning is retired and accepted for backward compatibility only.",
+      "description": "The phrases that describe each tier. A semantic classifier embeds them as its exemplars. With a semantic block, the three lists may hold at most 750 phrases combined; additive config.json merges are checked against that limit.",
       "properties": {
-        "simple_medium": {
-          "type": "number",
-          "exclusiveMinimum": 0,
-          "exclusiveMaximum": 1,
-          "description": "Active lexical boundary applied by the complexity analyzer: a request scoring below this classifies as SIMPLE."
+        "simple_keywords": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2000
+          }
         },
-        "medium_complex": {
-          "type": "number",
-          "exclusiveMinimum": 0,
-          "exclusiveMaximum": 1,
-          "description": "Active lexical boundary applied by the complexity analyzer: a request scoring below this classifies as MEDIUM, and at or above it as COMPLEX. Must remain greater than simple_medium when supplied, both for the analyzer and for backward compatibility."
+        "medium_keywords": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2000
+          }
         },
-        "complex_reasoning": {
-          "type": "number",
-          "exclusiveMinimum": 0,
-          "exclusiveMaximum": 1,
-          "deprecated": true,
-          "description": "Retired REASONING-tier boundary. Accepted for backward compatibility but ignored because REASONING is merged into COMPLEX."
+        "complex_keywords": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2000
+          }
         }
       },
       "required": [
-        "simple_medium",
-        "medium_complex"
-      ],
-      "additionalProperties": false
-    },
-    "complexity_analyzer_keywords": {
-      "type": "object",
-      "description": "User-editable keyword scoring signals. The legacy four-list shape remains accepted for config.json compatibility. When the semantic block is present, the three normalized tier lists may contain at most 750 phrases combined; additive config.json merges are checked against that combined limit.",
-      "oneOf": [
-        {
-          "title": "Three-tier complexity keywords",
-          "properties": {
-            "simple_keywords": {
-              "type": "array",
-              "minItems": 1,
-              "items": {
-                "type": "string",
-                "minLength": 1,
-                "maxLength": 2000
-              }
-            },
-            "medium_keywords": {
-              "type": "array",
-              "minItems": 1,
-              "items": {
-                "type": "string",
-                "minLength": 1,
-                "maxLength": 2000
-              }
-            },
-            "complex_keywords": {
-              "type": "array",
-              "minItems": 1,
-              "items": {
-                "type": "string",
-                "minLength": 1,
-                "maxLength": 2000
-              }
-            }
-          },
-          "required": [
-            "simple_keywords",
-            "medium_keywords",
-            "complex_keywords"
-          ],
-          "additionalProperties": false
-        },
-        {
-          "title": "Deprecated legacy complexity keywords",
-          "deprecated": true,
-          "properties": {
-            "code_keywords": {
-              "type": "array",
-              "minItems": 1,
-              "deprecated": true,
-              "description": "Deprecated legacy field. Values are merged into medium_keywords.",
-              "items": {
-                "type": "string",
-                "minLength": 1
-              }
-            },
-            "reasoning_keywords": {
-              "type": "array",
-              "minItems": 1,
-              "deprecated": true,
-              "description": "Deprecated legacy field. Values are migrated to complex_keywords.",
-              "items": {
-                "type": "string",
-                "minLength": 1
-              }
-            },
-            "technical_keywords": {
-              "type": "array",
-              "minItems": 1,
-              "deprecated": true,
-              "description": "Deprecated legacy field. Values are merged into medium_keywords.",
-              "items": {
-                "type": "string",
-                "minLength": 1
-              }
-            },
-            "simple_keywords": {
-              "type": "array",
-              "minItems": 1,
-              "items": {
-                "type": "string",
-                "minLength": 1
-              }
-            }
-          },
-          "required": [
-            "code_keywords",
-            "reasoning_keywords",
-            "technical_keywords",
-            "simple_keywords"
-          ],
-          "additionalProperties": false
-        }
-      ]
-    },
-    "complexity_analyzer_config": {
-      "type": "object",
-      "description": "Runtime configuration for complexity_tier CEL routing with semantic or decision-model classification",
-      "properties": {
-        "tier_boundaries": {
-          "$ref": "#/$defs/complexity_tier_boundaries"
-        },
-        "keywords": {
-          "$ref": "#/$defs/complexity_analyzer_keywords"
-        },
-        "classifier": {
-          "type": "string",
-          "enum": [
-            "semantic",
-            "decision",
-            "llm"
-          ],
-          "default": "semantic",
-          "description": "Primary complexity classifier: semantic, decision or llm. Defaults to semantic."
-        },
-        "semantic": {
-          "$ref": "#/$defs/complexity_semantic_config"
-        },
-        "decision": {
-          "$ref": "#/$defs/complexity_decision_config"
-        },
-        "llm": {
-          "$ref": "#/$defs/complexity_llm_config"
-        },
-        "session": {
-          "$ref": "#/$defs/complexity_session_config"
-        }
-      },
-      "required": [
-        "keywords"
-      ],
-      "allOf": [
-        {
-          "description": "The llm classifier answers with the llm block's model, so choosing it needs that block; the loader rejects it otherwise.",
-          "if": {
-            "required": [
-              "classifier"
-            ],
-            "properties": {
-              "classifier": {
-                "const": "llm"
-              }
-            }
-          },
-          "then": {
-            "required": [
-              "llm"
-            ]
-          }
-        },
-        {
-          "if": {
-            "properties": {
-              "session": {
-                "properties": {
-                  "enabled": {
-                    "const": true
-                  }
-                },
-                "required": [
-                  "enabled"
-                ]
-              }
-            },
-            "required": [
-              "session"
-            ],
-            "not": {
-              "required": [
-                "classifier"
-              ],
-              "properties": {
-                "classifier": {
-                  "enum": [
-                    "decision",
-                    "llm"
-                  ]
-                }
-              }
-            }
-          },
-          "then": {
-            "required": [
-              "semantic"
-            ]
-          }
-        },
-        {
-          "description": "Selecting the llm fallback without configuring the classifier it names loads a semantic classifier whose non-answers have nothing to fall back to; the loader rejects it for the same reason.",
-          "if": {
-            "required": [
-              "semantic"
-            ],
-            "properties": {
-              "semantic": {
-                "required": [
-                  "fallback"
-                ],
-                "properties": {
-                  "fallback": {
-                    "const": "llm"
-                  }
-                }
-              }
-            }
-          },
-          "then": {
-            "required": [
-              "llm"
-            ]
-          }
-        }
+        "simple_keywords",
+        "medium_keywords",
+        "complex_keywords"
       ],
       "additionalProperties": false
     },
     "model_router": {
       "type": "object",
-      "description": "One model router: an id, a name, a description and a mode; its targets; and the routing that decides which requests it takes, after the routing rules. A classifier router carries the same settings as complexity_analyzer_config and has a target list per tier. A conditional router classifies nothing and has one target list.",
+      "description": "One model router: an id, a name, a description and a mode; its targets; and the routing that decides which requests it takes. A classifier router carries its own classifier settings (the classifier, its phrases, and its semantic, decision or llm block) and has a target list per tier. A conditional router classifies nothing and has one target list.",
       "properties": {
         "id": {
           "type": "string",
@@ -7609,7 +7235,7 @@
           "not": {
             "const": "defaults"
           },
-          "description": "Stable router id: any text of up to 255 characters, as a routing rule's id is. `defaults` is reserved: it names the endpoint that serves a new router's defaults."
+          "description": "Stable router id: any text of up to 255 characters, so a router made from a routing rule keeps the rule's id. `defaults` is reserved: it names the endpoint that serves a new router's defaults."
         },
         "name": {
           "type": "string",
@@ -7631,11 +7257,8 @@
           "default": "classifier",
           "description": "How the router routes. classifier (the default) classifies each request it takes as SIMPLE, MEDIUM or COMPLEX and sends it to its target for that tier. conditional classifies nothing: it sends every request its routing takes to one of its targets, which name no tier, and needs none of the classifier settings. The mode is set when the router is created and a later change in the file is not applied."
         },
-        "tier_boundaries": {
-          "$ref": "#/$defs/complexity_tier_boundaries"
-        },
         "keywords": {
-          "$ref": "#/$defs/complexity_analyzer_keywords"
+          "$ref": "#/$defs/complexity_keywords"
         },
         "classifier": {
           "type": "string",
@@ -7671,7 +7294,7 @@
         },
         "fallbacks": {
           "type": "array",
-          "description": "A conditional router's fallback chain, used whichever of its targets is chosen, as a routing rule's was. A non-empty list replaces the request's chain. Omit to keep the fallbacks set in the dashboard; an empty list clears them. A classifier router sets fallbacks on each of its targets instead.",
+          "description": "A conditional router's fallback chain, used whichever of its targets is chosen. A non-empty list replaces the request's chain. Omit to keep the fallbacks set in the dashboard; an empty list clears them. A classifier router sets fallbacks on each of its targets instead.",
           "items": {
             "$ref": "#/$defs/routing_fallback"
           }
@@ -7936,7 +7559,7 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 300000,
-          "description": "Time-to-first-token (TTFT) deadline in milliseconds for streaming requests routed to this target, as on a routing rule's target. It takes effect only when the request has fallbacks. Omit for no deadline."
+          "description": "Time-to-first-token (TTFT) deadline in milliseconds for streaming requests routed to this target. It takes effect only when the request has fallbacks. Omit for no deadline."
         },
         "fallbacks": {
           "type": "array",
@@ -7967,7 +7590,7 @@
     },
     "model_router_routing": {
       "type": "object",
-      "description": "Which requests a model router takes, and what happens once it has. Routers are tried after the routing rules, on the request as the routing rules left it: narrowest scope first (virtual key, user, team, customer, then global), by priority within a scope. An enabled router whose condition holds takes the request: a conditional router applies one of its targets, and a classifier router classifies the request and applies its target for that tier. A router that applies a target ends the walk unless it is chained. Omit to keep the routing set in the dashboard; a router created without it starts off, global, after the other global routers.",
+      "description": "Which requests a model router takes, and what happens once it has. Routers are tried narrowest scope first (virtual key, user, team, customer, then global), by priority within a scope. An enabled router whose condition holds takes the request: a conditional router applies one of its targets, and a classifier router classifies the request and applies its target for that tier. A router that applies a target ends the walk unless it is chained. Omit to keep the routing set in the dashboard; a router created without it is global, after the other global routers, and on for a conditional router or off for a classifier router.",
       "properties": {
         "enabled": {
           "type": "boolean",
@@ -7994,20 +7617,20 @@
         },
         "cel_expression": {
           "type": "string",
-          "description": "Optional CEL condition over the request as the routing rules left it (model, provider, headers and so on). Empty takes every request in the scope. A condition of model == \"<name>\" lets apps ask for the router by that model name. It cannot use complexity_tier: the router decides the tier once it takes the request."
+          "description": "Optional CEL condition over the request as it reaches this router (model, provider, headers and so on), after any chained router before it. Empty takes every request in the scope. A condition of model == \"<name>\" lets apps ask for the router by that model name. It cannot use complexity_tier: the router decides the tier once it takes the request."
         },
         "query": {
-          "$ref": "#/$defs/routing_rule/properties/query"
+          "$ref": "#/$defs/condition_builder_query"
         },
         "priority": {
           "type": "integer",
           "minimum": 0,
-          "description": "Order within the scope; lower is tried first. Unique within the scope among model routers, separate from routing rule priorities."
+          "description": "Order within the scope; lower is tried first. Unique within the scope among model routers."
         },
         "chain": {
           "type": "boolean",
           "default": false,
-          "description": "Walk the routers again, from the top, on the provider and model this router chose, as a routing rule with chain_rule re-enters the rules. A chained router fires once in a request, the walk repeats at most routing_chain_max_depth times, and only the last router's key, fallbacks and first-token deadline are applied."
+          "description": "Walk the routers again, from the top, on the provider and model this router chose. A chained router fires once in a request, the routers are walked at most routing_chain_max_depth times in all, the first walk included, and only the last router's key, fallbacks and first-token deadline are applied."
         },
         "empty_target": {
           "type": "string",
@@ -8050,7 +7673,7 @@
     },
     "complexity_suggestions_config": {
       "type": "object",
-      "description": "Phrase suggestions for a semantic model router (the complexity analyzer config makes none). When enabled, a sample of the vectors the semantic classifier already computes for classified requests is kept, under each request's log ID, so suggestions can cluster real traffic in the router's embedding space. Only the vector and routing metadata are stored; request text stays in the logs. Capture requires a top-level vector_store: vectors are written only there, never to the embedded storage the semantic classifier can use, so without one nothing is captured. Captured vectors are deleted with their logs, and an hourly cleanup removes those older than lookback_days or the log retention, whichever is shorter. A vector can therefore outlast that limit until the next cleanup, up to an hour, and longer while the vector store is unavailable, since failed deletes are only retried at later cleanups. Turning suggestions off stops sampling but keeps cleaning up what was captured on the configured lookback_days. Removing or disabling the routing plugin deletes every captured vector.",
+      "description": "Phrase suggestions for a semantic model router. When enabled, a sample of the vectors the semantic classifier already computes for classified requests is kept, under each request's log ID, so suggestions can cluster real traffic in the router's embedding space. Only the vector and routing metadata are stored; request text stays in the logs. Capture requires a top-level vector_store: vectors are written only there, never to the embedded storage the semantic classifier can use, so without one nothing is captured. Captured vectors are deleted with their logs, and an hourly cleanup removes those older than lookback_days or the log retention, whichever is shorter. A vector can therefore outlast that limit until the next cleanup, up to an hour, and longer while the vector store is unavailable, since failed deletes are only retried at later cleanups. Turning suggestions off stops sampling but keeps cleaning up what was captured on the configured lookback_days. Removing or disabling the routing plugin deletes every captured vector.",
       "properties": {
         "enabled": {
           "type": "boolean",
@@ -8293,7 +7916,7 @@
     },
     "complexity_semantic_config": {
       "type": "object",
-      "description": "Embedding-based (semantic) complexity classification settings. Presence of this block enables the semantic classifier. The classifier embeds the analyzer's shared per-tier keyword lists as its exemplars.",
+      "description": "Embedding-based (semantic) complexity classification settings, used when the router's classifier is \"semantic\": the semantic classifier embeds the router's per-tier phrases (keywords) as its exemplars. A router with another classifier ignores this block; setting it does not turn the semantic classifier on.",
       "properties": {
         "provider": {
           "type": "string",

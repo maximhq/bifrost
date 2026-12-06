@@ -1538,7 +1538,7 @@ func TestGeminiLiveRouteTakesTheKeyFromTheQuery(t *testing.T) {
 	require.ErrorIs(t, err, ws.ErrBadHandshake)
 	require.Equal(t, fasthttp.StatusUnauthorized, response.StatusCode)
 
-	// Routing rules read the query, and never see the credential in it.
+	// Model router conditions read the query, and never see the credential in it.
 	recorder := &liveTurnRecorder{}
 	upstream := newFakeGeminiLive(t, func(frame []byte, _ int) []string {
 		switch {

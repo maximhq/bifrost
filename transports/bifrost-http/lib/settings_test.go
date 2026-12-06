@@ -34,25 +34,23 @@ func TestSettingsAccessorsReadTheLiveStoreRecords(t *testing.T) {
 	pricingURL := "https://pricing.example.com/datasheet.json"
 	proxy := &configstoreTables.GlobalProxyConfig{Enabled: true, URL: "http://proxy.example:3128"}
 	auth := &configstore.AuthConfig{AdminUserName: schemas.NewSecretVar("admin"), AdminPassword: schemas.NewSecretVar("hash"), IsEnabled: true}
-	complexity := &configstore.ComplexityAnalyzerConfig{Classifier: "keywords"}
 	c := settingsStore(t, &bootConfig{
 		client: client, framework: &configstoreTables.TableFrameworkConfig{PricingURL: &pricingURL}, proxy: proxy,
-		governance: &configstore.GovernanceConfig{AuthConfig: auth, ComplexityAnalyzerConfig: complexity},
+		governance: &configstore.GovernanceConfig{AuthConfig: auth},
 	})
 
 	assert.Same(t, client, c.ClientSettings())
 	assert.False(t, c.ShouldEnforceVKObjectOwnership(), "the record's setting wins over the default")
 	assert.Same(t, proxy, c.GlobalProxyConfig())
 	assert.Same(t, auth, c.AuthSettings())
-	assert.Same(t, complexity, c.ComplexitySettings())
 	pricing := c.FrameworkSettings().Pricing
 	assert.Equal(t, pricingURL, *pricing.PricingURL)
 	assert.Equal(t, modelcatalog.DefaultModelParametersURL, *pricing.ModelParametersURL, "a source the record leaves unset reads its default")
 }
 
 // TestSettingsAccessorsReturnTheDefaultsWithoutARecord checks that a kind with no record reads its
-// package default: DefaultClientConfig's values, the framework defaults, and no proxy, auth or
-// complexity settings.
+// package default: DefaultClientConfig's values, the framework defaults, and no proxy or auth
+// settings.
 func TestSettingsAccessorsReturnTheDefaultsWithoutARecord(t *testing.T) {
 	for name, c := range map[string]*Config{"empty live store": settingsStore(t, &bootConfig{})} {
 		client := c.ClientSettings()
@@ -62,7 +60,6 @@ func TestSettingsAccessorsReturnTheDefaultsWithoutARecord(t *testing.T) {
 		assert.True(t, c.ShouldEnforceVKObjectOwnership(), name)
 		assert.Nil(t, c.GlobalProxyConfig(), name)
 		assert.Nil(t, c.AuthSettings(), name)
-		assert.Nil(t, c.ComplexitySettings(), name)
 		pricing := c.FrameworkSettings().Pricing
 		assert.Equal(t, modelcatalog.DefaultPricingURL, *pricing.PricingURL, name)
 		assert.Equal(t, int64(modelcatalog.DefaultLiveModelsSyncInterval.Seconds()), *pricing.LiveModelsSyncInterval, name)

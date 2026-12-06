@@ -1417,27 +1417,6 @@ func (s *BifrostHTTPServer) ValidateComplexityAnalyzerConfig(_ context.Context, 
 	return routingPlugin.ValidateComplexityAnalyzerConfig(config)
 }
 
-// GetComplexitySemanticStatus returns the current semantic classifier readiness
-// from the routing plugin.
-func (s *BifrostHTTPServer) GetComplexitySemanticStatus(_ context.Context) (complexity.SemanticStatusInfo, error) {
-	routingPlugin, err := s.getRoutingPlugin()
-	if err != nil {
-		return complexity.SemanticStatusInfo{}, fmt.Errorf("routing plugin not found: %w", err)
-	}
-	return routingPlugin.ComplexitySemanticStatus(), nil
-}
-
-// RetryComplexitySemanticWarmup restarts a failed semantic warmup using its
-// saved configuration and reports whether the classifier accepted the retry.
-func (s *BifrostHTTPServer) RetryComplexitySemanticWarmup(_ context.Context) (complexity.SemanticStatusInfo, bool, error) {
-	routingPlugin, err := s.getRoutingPlugin()
-	if err != nil {
-		return complexity.SemanticStatusInfo{}, false, fmt.Errorf("routing plugin not found: %w", err)
-	}
-	status, retried := routingPlugin.RetryComplexitySemanticWarmup()
-	return status, retried, nil
-}
-
 // ListComplexityGenerations reports the exemplar generations held in the
 // configured vector store.
 func (s *BifrostHTTPServer) ListComplexityGenerations(ctx context.Context) ([]complexity.GenerationInfo, error) {
@@ -1455,65 +1434,6 @@ func (s *BifrostHTTPServer) DeleteComplexityGeneration(ctx context.Context, name
 		return fmt.Errorf("routing plugin not found: %w", err)
 	}
 	return routingPlugin.DeleteComplexityGeneration(ctx, namespace)
-}
-
-// GetComplexityLLMStatus returns the llm fallback classifier's readiness from
-// the routing plugin.
-func (s *BifrostHTTPServer) GetComplexityLLMStatus(_ context.Context) (complexity.LLMStatusInfo, error) {
-	routingPlugin, err := s.getRoutingPlugin()
-	if err != nil {
-		return complexity.LLMStatusInfo{}, fmt.Errorf("routing plugin not found: %w", err)
-	}
-	return routingPlugin.ComplexityLLMStatus(), nil
-}
-
-// ReloadComplexityAnalyzerConfig re-reads the complexity settings record after its rows were
-// written, through lib.RefreshLiveStore (AdminRetry unless opts are given; a peer passes
-// DBLookupRetry), then hands the record to the routing plugin. A read that still fails keeps the
-// previous record, leaves the plugin as it was and returns a *lib.SavedNotAppliedError; a plugin
-// that is missing or refuses the record returns its error with the record already applied.
-func (s *BifrostHTTPServer) ReloadComplexityAnalyzerConfig(ctx context.Context, opts ...livestore.RefreshOption) error {
-	if err := s.Config.RefreshComplexitySettings(ctx, opts...); err != nil {
-		return err
-	}
-	routingPlugin, err := s.getRoutingPlugin()
-	if err != nil {
-		return fmt.Errorf("routing plugin not found: %w", err)
-	}
-	return routingPlugin.ReloadComplexityAnalyzerConfig(s.Config.ComplexitySettings())
-}
-
-// ReloadRoutingRule brings a written routing rule into memory, where the routing plugin reads it.
-// A rule whose row cannot be read keeps its record and returns the read error; a rule whose row is
-// gone was deleted meanwhile, so its record is dropped and configstore.ErrNotFound returned, as a
-// reload of a missing rule always has. Without the routing plugin it returns that plugin's error
-// after refreshing, so memory follows the database either way.
-func (s *BifrostHTTPServer) ReloadRoutingRule(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
-	_, pluginErr := s.getRoutingPlugin()
-	err := s.refreshRows(ctx, []livestore.Ref{{Kind: livestore.KindRoutingRule, ID: id}}, opts...)
-	if err == nil {
-		if _, held := s.Config.LiveStore.Collections.RoutingRules.Get(id); !held {
-			err = configstore.ErrNotFound
-		}
-	}
-	if pluginErr != nil {
-		return fmt.Errorf("routing plugin not found: %w", pluginErr)
-	}
-	if err != nil {
-		return fmt.Errorf("failed to get routing rule from config store: %w", err)
-	}
-	return nil
-}
-
-// RemoveRoutingRule drops a deleted routing rule from memory, compiled program included. Without
-// the routing plugin it returns that plugin's error after dropping it.
-func (s *BifrostHTTPServer) RemoveRoutingRule(ctx context.Context, id string) error {
-	_, pluginErr := s.getRoutingPlugin()
-	err := s.removeRecord(ctx, livestore.KindRoutingRule, id)
-	if pluginErr != nil {
-		return fmt.Errorf("routing plugin not found: %w", pluginErr)
-	}
-	return err
 }
 
 // ReloadWebhookEndpoint re-reads a single webhook endpoint into the live store
@@ -3087,8 +3007,8 @@ func (s *BifrostHTTPServer) RegisterAPIRoutes(ctx context.Context, managers Mana
 			h.RegisterRoutesWithOverrides(s.Router, overrides, configRoutes...)
 		}
 	}
-	// Routing rules and the complexity analyzer config live in the config store. With the store
-	// disabled the handler is still built, and its routes answer 503 like every configuration route.
+	// Model routers live in the config store. With the store disabled the handler is still built,
+	// and its routes answer 503 like every configuration route.
 	if h, ok := CreateHandler(handlers.NewRoutingHandler(managers, s.Config.ConfigStore)); ok {
 		h.RegisterRoutes(s.Router, configRoutes...)
 	}

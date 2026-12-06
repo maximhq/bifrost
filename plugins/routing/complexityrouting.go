@@ -309,11 +309,6 @@ func (p *RoutingPlugin) agentComplexityTier(ctx *schemas.BifrostContext, rt *mod
 	return tier
 }
 
-// classifyComplexityInput classifies with the Complexity Router page's classifiers.
-func (p *RoutingPlugin) classifyComplexityInput(ctx *schemas.BifrostContext, input complexity.ComplexityInput) complexityProposal {
-	return p.classifyRouterInput(ctx, input, p.complexityRuntime())
-}
-
 // classifyRouterInput classifies the input with the router's classifiers, or
 // reuses the answer an earlier router with the same classifier settings got
 // for this request. Only the classifier's own answer is reused: session
@@ -494,14 +489,6 @@ func (p *RoutingPlugin) publishLocalSessionFallback(
 func (p *RoutingPlugin) logComplexitySessionError(operation string, err error) {
 	if p.logger != nil {
 		p.logger.Warn("[Routing] complexity session store %s failed: %v", operation, err)
-	}
-}
-
-// publishComplexityProposal publishes a classifier result and its routing log.
-func publishComplexityProposal(ctx *schemas.BifrostContext, proposal complexityProposal) {
-	publishComplexityDecision(ctx, proposal.Result, proposal.Mechanism, proposal.Score)
-	if proposal.LogMessage != "" {
-		ctx.AppendRoutingEngineLog(schemas.RoutingEngineRoutingRule, proposal.LogLevel, proposal.LogMessage)
 	}
 }
 

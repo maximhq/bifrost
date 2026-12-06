@@ -129,8 +129,8 @@ func ValidateModelRouterTargets(mode string, targets []tables.TableModelRouterTa
 }
 
 // ValidateModelRouterFallbacks checks a router's own fallback chain. Only a
-// conditional router has one, for whichever of its targets is chosen, as a
-// routing rule had; a classifier router's fallbacks belong to each tier's
+// conditional router has one, for whichever of its targets is chosen; a
+// classifier router's fallbacks belong to each tier's
 // target. Each entry must name a known provider.
 func ValidateModelRouterFallbacks(mode string, fallbacks []tables.RoutingFallback) error {
 	if len(fallbacks) == 0 {

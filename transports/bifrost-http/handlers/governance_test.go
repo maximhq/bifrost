@@ -4027,38 +4027,6 @@ func TestValidateRoutingFallbacks(t *testing.T) {
 	}
 }
 
-// TestValidateRoutingTargetsWeights pins the target weight rule the API, config.schema.json
-// (exclusiveMinimum 0) and the dashboard form all state: every weight is greater than 0 and the
-// weights sum to 1. The API alone used to accept a zero weight, a target that is never drawn.
-func TestValidateRoutingTargetsWeights(t *testing.T) {
-	openai, anthropic := "openai", "anthropic"
-	target := func(provider string, weight float64) RoutingTarget {
-		return RoutingTarget{Provider: &provider, Weight: weight}
-	}
-	tests := []struct {
-		name    string
-		targets []RoutingTarget
-		wantErr string
-	}{
-		{name: "one target at 1", targets: []RoutingTarget{target(openai, 1)}},
-		{name: "two targets summing to 1", targets: []RoutingTarget{target(openai, 0.7), target(anthropic, 0.3)}},
-		{name: "a zero weight beside a full one", targets: []RoutingTarget{target(openai, 1), target(anthropic, 0)}, wantErr: "greater than 0"},
-		{name: "a negative weight", targets: []RoutingTarget{target(openai, 1.5), target(anthropic, -0.5)}, wantErr: "greater than 0"},
-		{name: "weights not summing to 1", targets: []RoutingTarget{target(openai, 0.5)}, wantErr: "sum to 1"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			err := validateRoutingTargets(tt.targets)
-			if tt.wantErr == "" {
-				require.NoError(t, err)
-				return
-			}
-			require.Error(t, err)
-			require.Contains(t, err.Error(), tt.wantErr)
-		})
-	}
-}
-
 // --- customer calendar_aligned handler tests ---
 
 type mockCustomerStore struct {

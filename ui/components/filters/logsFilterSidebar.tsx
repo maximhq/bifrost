@@ -21,7 +21,7 @@ import {
 	COMPLEXITY_MECHANISM_VALUES,
 	COMPLEXITY_TIER_VALUES,
 	LEGACY_COMPLEXITY_TIER_VALUES,
-} from "@/lib/types/complexityRouter";
+} from "@/lib/types/modelRouters";
 import type { LogFilters } from "@/lib/types/logs";
 import { cn } from "@/lib/utils";
 import { metadataFilterValueCount, normalizeMetadataFilters, toggleMetadataFilterValue } from "@/lib/utils/metadataFilters";
