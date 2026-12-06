@@ -65,6 +65,9 @@ var (
 	// ErrNoLiveStore is what a component that needs the live store wraps when it is given none,
 	// so every such refusal reads the same and can be matched with errors.Is.
 	ErrNoLiveStore = errors.New("live store is required")
+	// ErrNoClientSettings is what a component that reads the client settings on every request wraps
+	// when it is given a live store that holds none, so it fails when it is built.
+	ErrNoClientSettings = errors.New("the live store holds no client settings")
 )
 
 // UniqueConflictError reports a write refused because it would leave more than one record under
@@ -245,13 +248,15 @@ func Rec[T any](c *Collection[T], v *T) Record {
 
 // Store owns every collection and table, and the one write path for configuration records.
 // Collections holds the typed collection of each config store table; a build that registers
-// collections of its own keeps their handles beside it. Views holds the tables the store derives
-// from those collections for every component.
+// collections of its own keeps their handles beside it. Singletons holds the kinds stored as one
+// value, the settings. Views holds the tables the store derives from those collections for every
+// component.
 //
 // tablesMu is separate from mu, which a publish holds while subscribers run, so a table call made
 // from a subscriber can never wait on its own publish.
 type Store struct {
 	Collections *Collections
+	Singletons  *Singletons
 	Views       *Views
 
 	mu       sync.Mutex  // the kind registry, and one publish at a time
@@ -416,6 +421,35 @@ func (s *Store) freeze() error {
 // them here.
 func (s *Store) DB() *gorm.DB {
 	return s.db
+}
+
+// Link is a relation a registration declares, through ChildOf, ChildIDsOf or References: Child's
+// records name a Parent record.
+type Link struct {
+	Parent, Child Kind
+}
+
+// Links lists the links of every registered kind, by parent and then child, for a check that each
+// relation in the database has one. The registry is fixed once the store loads; before that it is
+// read under the registry lock.
+func (s *Store) Links() []Link {
+	if !s.frozen.Load() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+	}
+	var out []Link
+	for parent, links := range s.children {
+		for _, l := range links {
+			out = append(out, Link{Parent: parent, Child: l.child.kindName()})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Parent != out[j].Parent {
+			return out[i].Parent < out[j].Parent
+		}
+		return out[i].Child < out[j].Child
+	})
+	return out
 }
 
 // LoadAll fixes the registry and fills every collection from db. The kinds' rows are read

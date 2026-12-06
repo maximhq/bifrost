@@ -118,6 +118,26 @@ reviews:
         - Store.Collections holds config-store collections only; flag methods added to it that merge records or hide state.
         - Store.Views holds tables derived from collections that several packages read, rebuilt by a subscriber once per
           publish; a table only one component uses stays with that component.
+        - Settings (client with the MCP settings, framework, global proxy, auth, complexity analyzer) are live-store
+          records read through their lib.Config accessor (ClientSettings, FrameworkSettings, GlobalProxyConfig,
+          AuthSettings, ComplexitySettings), or, in a plugin, framework package or handler given the live store, from
+          its singleton (live.Singletons.ClientSettings.Get()). Flag a new plain settings field on lib.Config, a settings
+          value read on the request path any other way (a collection Get, a config store read), a write that changes a
+          value either one returned, and a plugin config, framework package or handler that takes a pointer into settings
+          or a reader function. A singleton's Get returns nil when nothing is stored. Everything that reads one checks for
+          nil: a plugin, handler or other component once, when it is built, returning an error
+          (livestore.ErrNoClientSettings for the client settings); one built before the store loads, or that runs without
+          the setting, on each read. Flag a component that does neither, and do not ask for a check on each read of one
+          that refuses nil when it is built.
+        - A settings write saves the rows, then its manager reload (ReloadClientConfigFromConfigStore, UpdateSyncConfig,
+          ReloadProxyConfig, ReloadAuthConfig, ReloadComplexityAnalyzerConfig) re-reads the record through
+          lib.RefreshLiveStore and applies the runtime (header matcher, HTTP client factories, auth middleware, routing
+          plugin, tool manager, refreshers) from the record. Flag a setting applied to the runtime from the request or
+          before its row commits, a manager reload that takes the new value as a parameter, a failed re-read answered with
+          anything but handlers.SendReloadFailure, and a lib.Config built without a live store outside
+          LoadConfig. No setting is an exception. Flag a database step of the save (the restart-required flag, the
+          session flush after an auth change) skipped because the reload failed. The model catalog download a framework
+          settings save starts is not a step of the save: its failure is logged and the next sync retries it.
         - Records hold only what their loader fills: flag a record type reused with fields its loader never sets, and
           settings and provider keys merged back into one value (functions that need keys take them as a parameter).
         - UniqueIndex only where the database also keeps the key unique.
@@ -142,11 +162,14 @@ reviews:
           records naming it, or a separate reloadGrantingVirtualKeys call), a 200 after a failed re-read, an audit event
           recorded after the manager call, and a 404 that still changes memory. Deleting a prompt version updates its
           prompt, so it follows the update rule.
+        - Owner update: the update refreshes the owner alone; its owned children (budgets, rate limits, scoped model
+          configs, discovery bindings) are re-read with it. Flag an update that gathers the children it deleted to remove
+          them by ID.
         - A committed write is never rolled back because only its re-read failed; it answers handlers.SendReloadFailure.
           A row a reload reads before its refresh, and a row a handler reads back after its write to answer, are read with
           retries (lib.ReadDBRowWithRetries); a failed read-back is answered through sendReadBackFailure (a row gone or
-          unreadable gets the route's own 404 or 409, any other failure the same 500), except the skill, plugin and proxy
-          config saves, which keep their own answer; steps after the commit (usage reset, calendar
+          unreadable gets the route's own 404 or 409, any other failure the same 500), except the skill and plugin saves,
+          which keep their own answer; steps after the commit (usage reset, calendar
           adoption, pricing reload) answer the same 500; a step after the commit that is a further write of its own, not
           memory following the write (a client update's virtual key MCP configs), answers its own 500 naming what failed;
           a once-shown value (rotated key, webhook secret) answers 2xx with the value and loaded: false, and a bulk
@@ -159,8 +182,15 @@ reviews:
           instead of the re-read. A manager method, callback or hook a write triggers returns its error; flag one that
           returns nothing or only logs, unless its caller is a background job, which logs.
         - Never write configuration from memory: a partial update merges onto a database read, never onto the live record,
-          and a settings save never rewrites child rows. Node-owned state (usage, reset times and epochs, discovery status)
-          is exempt.
+          and a settings save never rewrites child rows. A merge a store method does itself reads the row
+          inside its own transaction; a handler that merges reads the row first. Flag a merge onto a live record: a field the request omits, a masked or redacted value restored, a stored
+          field carried over (a config hash) or a rollback's previous state taken from memory, and a missing row merged
+          onto memory instead of the defaults. Comparing with the live record to gate a request or to decide what the
+          running client, plugin or matcher must change is fine, and that decision is made against what runs, never the stored
+          row (a row another process wrote may be ahead of it). Also flag a memory change or an announcement to other processes (a sync
+          delegate, a broadcast) made before the database write commits, so a failed write would leave memory or a peer
+          ahead of the database. Node-owned state (usage, reset times and epochs, discovery status) is exempt. A new partial
+          update adds a row to TestEveryPartialUpdateMergesOntoTheDatabase.
         - Only an explicit delete removes a record without reading it. A reload or reconcile that lists rows itself and
           finds a held record missing from that list must re-read that record (a plain ref), not remove it. RefreshKind
           lists and publishes under every record lock, so its listing is never older than a held record and its
@@ -184,7 +214,7 @@ reviews:
           domain's manager not named manager, or a field holding a core or framework runtime not named runtime;
         - a New...Handler constructor in transports/bifrost-http/handlers without an error result, one that accepts a
           required dependency (its manager, governanceManager, store, config or client, or a field of one its routes
-          need in every mode, such as config.LiveStore, config.ClientConfig, the OAuth provider or the per-user
+          need in every mode, such as config.LiveStore, the OAuth provider or the per-user
           discovery store) as nil instead of refusing it with handlers.MissingDependency (which wraps
           handlers.ErrMissingDependency and names the handler and the parameter), and a server site that does not build the
           handler through server.CreateHandler with its wiring and route registration in the same if-block (it logs
@@ -381,7 +411,7 @@ reviews:
         For logstore/configstore changes, check migration behavior, duration serialization, and map-copy race prevention.
         When migrations are added or changed, verify they avoid deadlocks on large tables and create indexes concurrently.
         If a migration cannot be rolled back, explicitly flag it as non-rollbackable.
-        Live-store links: a record type that names another kind's record links to it where the kind registers (`ChildOf`/`ChildIDsOf` for owned children a parent's refresh re-reads, `References`/`ReferencesByIndex` for records a parent's removal must follow). Flag a new record field naming another kind's record with no link, and engine code in framework/livestore (outside registry.go and the registry package) that names a specific kind.
+        Live-store links: a record type that names another kind's record links to it where the kind registers (`ChildOf`/`ChildIDsOf` for owned children a parent's refresh re-reads, `References`/`ReferencesByIndex` for records a parent's removal must follow). Flag a new record field naming another kind's record with no link, a new held table or reference column missing from `heldTables` or `unkeyedReferences` in TestEveryReferenceIsALink (framework/livestore/registry/linkcontract_test.go), an `unlinkedReferences` entry whose reason the code does not bear out, and engine code in framework/livestore (outside registry.go and the registry package) that names a specific kind.
     - path: "transports/**"
       instructions: |
         Treat transports/config.schema.json as the source of truth for config fields.

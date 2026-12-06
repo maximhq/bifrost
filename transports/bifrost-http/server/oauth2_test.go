@@ -9,6 +9,7 @@ import (
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/handlers"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -157,7 +158,7 @@ func TestDropStaleMCPOAuthState(t *testing.T) {
 // TestStopOAuth2BackgroundStopsClientGatewaysWithoutSweepWorker pins that shutdown drains the
 // client gateways even without a config store, where no OAuth2 sweep worker is started.
 func TestStopOAuth2BackgroundStopsClientGatewaysWithoutSweepWorker(t *testing.T) {
-	gateways, err := handlers.NewClientGatewayHandler(&lib.Config{LiveStore: liveStoreForTest(t), ClientConfig: &configstore.ClientConfig{}}, nil, nil)
+	gateways, err := handlers.NewClientGatewayHandler(libtest.WithSettings(t, &lib.Config{LiveStore: liveStoreForTest(t)}, libtest.Settings{Client: &configstore.ClientConfig{}}), nil, nil)
 	require.NoError(t, err)
 	s := &BifrostHTTPServer{ClientGatewayHandler: gateways}
 	s.stopOAuth2Background()

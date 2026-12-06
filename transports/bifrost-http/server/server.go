@@ -43,6 +43,7 @@ import (
 	"github.com/maximhq/bifrost/framework/vectorstore"
 	"github.com/maximhq/bifrost/framework/warp"
 	"github.com/maximhq/bifrost/framework/webhooks"
+	"github.com/maximhq/bifrost/plugins/compat"
 	"github.com/maximhq/bifrost/plugins/governance"
 	"github.com/maximhq/bifrost/plugins/logging"
 	"github.com/maximhq/bifrost/plugins/otel"
@@ -372,13 +373,13 @@ func (s *BifrostHTTPServer) UpdateMCPClientCredentials(ctx context.Context, id s
 // RemoveMCPClient makes memory and the runtime follow an MCP client delete the caller committed: the
 // runtime stops serving it and its record is dropped, and the records that named it follow their
 // links (see lib.Config.RemoveMCPClient). The hosted MCP server is synced whatever that returned, so
-// it lists what the runtime serves even when a re-read failed. The OAuth tokens, header credentials
-// and per-user discoveries bound to the client are evicted on every exit.
+// it lists what the runtime serves even when a re-read failed. The OAuth tokens and header
+// credentials bound to the client are evicted on every exit; its callers' per-user discoveries go
+// with its record.
 func (s *BifrostHTTPServer) RemoveMCPClient(ctx context.Context, id string) error {
 	defer func() {
 		s.Config.OAuthProvider.EvictUserTokensByMCPClient(id)
 		s.Config.MCPHeadersProvider.EvictCredentialsByMCPClient(id)
-		s.Config.MCPPerUserDiscoveryStore.EvictDiscoveriesByMCPClient(id)
 	}()
 	err := s.Config.RemoveMCPClient(ctx, id)
 	if syncErr := s.MCPServerHandler.SyncMCPServer(ctx); syncErr != nil {
@@ -1466,13 +1467,20 @@ func (s *BifrostHTTPServer) GetComplexityLLMStatus(_ context.Context) (complexit
 	return routingPlugin.ComplexityLLMStatus(), nil
 }
 
-// ReloadComplexityAnalyzerConfig reloads the complexity analyzer config into the routing plugin.
-func (s *BifrostHTTPServer) ReloadComplexityAnalyzerConfig(ctx context.Context, config *complexity.AnalyzerConfig) error {
+// ReloadComplexityAnalyzerConfig re-reads the complexity settings record after its rows were
+// written, through lib.RefreshLiveStore (AdminRetry unless opts are given; a peer passes
+// DBLookupRetry), then hands the record to the routing plugin. A read that still fails keeps the
+// previous record, leaves the plugin as it was and returns a *lib.SavedNotAppliedError; a plugin
+// that is missing or refuses the record returns its error with the record already applied.
+func (s *BifrostHTTPServer) ReloadComplexityAnalyzerConfig(ctx context.Context, opts ...livestore.RefreshOption) error {
+	if err := s.Config.RefreshComplexitySettings(ctx, opts...); err != nil {
+		return err
+	}
 	routingPlugin, err := s.getRoutingPlugin()
 	if err != nil {
 		return fmt.Errorf("routing plugin not found: %w", err)
 	}
-	return routingPlugin.ReloadComplexityAnalyzerConfig(config)
+	return routingPlugin.ReloadComplexityAnalyzerConfig(s.Config.ComplexitySettings())
 }
 
 // ReloadRoutingRule brings a written routing rule into memory, where the routing plugin reads it.
@@ -1650,23 +1658,26 @@ func (s *BifrostHTTPServer) FlushMCPHeaderCredentialCache(ctx context.Context) {
 	s.Config.MCPHeadersProvider.FlushCredentialCache()
 }
 
-// ReloadClientConfigFromConfigStore reloads the client config from config store
-func (s *BifrostHTTPServer) ReloadClientConfigFromConfigStore(ctx context.Context) error {
+// ReloadClientConfigFromConfigStore re-reads the client settings record after its row was written,
+// through lib.RefreshLiveStore (AdminRetry unless opts are given; a peer passes DBLookupRetry), and
+// applies the record to everything that holds a copy: the logs cleaner, the compat plugin, the Bifrost
+// MCP and /mcp, the OAuth allowlist, the auth and CORS middleware, the core client (drop_excess_requests and the
+// usage tokenizers) and its MCP tool manager. The compiled header matcher follows the record by
+// itself. A read that still fails keeps the previous record, applies nothing and returns a
+// *lib.SavedNotAppliedError.
+func (s *BifrostHTTPServer) ReloadClientConfigFromConfigStore(ctx context.Context, opts ...livestore.RefreshOption) error {
 	if s.Config == nil || s.Config.ConfigStore == nil {
 		return fmt.Errorf("config store not found")
 	}
-	config, err := s.Config.ConfigStore.GetClientConfig(context.Background())
-	if err != nil {
-		return fmt.Errorf("failed to get client config: %v", err)
+	if err := s.Config.RefreshClientSettings(ctx, opts...); err != nil {
+		return err
 	}
-	if config == nil {
-		return fmt.Errorf("client config not found")
-	}
-	s.Config.Mu.Lock()
-	*s.Config.ClientConfig = *config
-	s.Config.Mu.Unlock()
+	config := s.Config.ClientSettings()
 	if s.LogsCleaner != nil {
 		s.LogsCleaner.UpdateRetentionDays(config.LogRetentionDays)
+	}
+	if plugin, err := lib.FindPluginAs[*compat.CompatPlugin](s.Config, compat.PluginName); err == nil {
+		plugin.UpdateConfig(compat.Config(config.Compat))
 	}
 	s.reloadBifrostMCP(ctx)
 	// Cluster peers reload here too, so every node's /mcp follows the cap.
@@ -1685,97 +1696,69 @@ func (s *BifrostHTTPServer) ReloadClientConfigFromConfigStore(ctx context.Contex
 		s.AuthMiddleware.UpdateTempTokenAuthEnabled(config.MCPEnableTempTokenAuth)
 	}
 	// Refresh the CORS middleware's immutable snapshot so its requests pick up the
-	// new AllowedOrigins/AllowedHeaders/DumpErrorsInConsoleLogs without racing the
-	// in-place ClientConfig mutation above.
+	// new AllowedOrigins/AllowedHeaders/DumpErrorsInConsoleLogs.
 	if s.CORSMiddleware != nil {
 		s.CORSMiddleware.UpdateConfig(s.Config)
 	}
-	// Reloading config in bifrost client
+	// Reloading config in bifrost client. The MCP settings reach the running tool manager below;
+	// the boot MCPConfig carries only the handles and boot-time fields core was started with.
 	if s.Client != nil {
 		account := lib.NewBaseAccount(s.Config)
-		var mcpConfig *schemas.MCPConfig
-		if s.Config.MCPConfig != nil {
-			mcpConfig = s.Config.MCPConfig
-		}
 		s.Client.ReloadConfig(schemas.BifrostConfig{
 			Account:            account,
-			InitialPoolSize:    s.Config.ClientConfig.InitialPoolSize,
-			DropExcessRequests: s.Config.ClientConfig.DropExcessRequests,
+			InitialPoolSize:    config.InitialPoolSize,
+			DropExcessRequests: config.DropExcessRequests,
 			LLMPlugins:         s.Config.GetLoadedLLMPlugins(),
 			MCPPlugins:         s.Config.GetLoadedMCPPlugins(),
 			A2APlugins:         s.Config.GetLoadedA2APlugins(),
 			RelayPlugins:       s.Config.GetLoadedRelayPlugins(),
-			MCPConfig:          mcpConfig,
+			MCPConfig:          s.Config.MCPConfig,
 			Logger:             logger,
 
-			// Read from this reload's snapshot: ClientConfig is rewritten under Mu
-			// by a concurrent config save.
 			UsageEstimationTokenizers: config.UsageEstimationTokenizers,
 		})
 		if err := s.Client.UpdateToolManagerConfig(
-			s.Config.ClientConfig.MCPAgentDepth,
-			s.Config.ClientConfig.MCPToolExecutionTimeout,
-			s.Config.ClientConfig.MCPCodeModeBindingLevel,
-			s.Config.ClientConfig.MCPDisableAutoToolInject,
-			s.Config.ClientConfig.MCPMaxInstructionsPerClient,
-			s.Config.ClientConfig.MCPMaxInstructionsTotal,
+			config.MCPAgentDepth,
+			config.MCPToolExecutionTimeout,
+			config.MCPCodeModeBindingLevel,
+			config.MCPDisableAutoToolInject,
+			config.MCPMaxInstructionsPerClient,
+			config.MCPMaxInstructionsTotal,
 		); err != nil {
 			logger.Warn("failed to sync MCP tool manager config during client config reload: %v", err)
 		}
-		if err := s.Client.UpdateCodeModeLimits(s.Config.ClientConfig.MCPCodeModeLimits); err != nil {
+		if err := s.Client.UpdateCodeModeLimits(config.MCPCodeModeLimits); err != nil {
 			logger.Warn("failed to sync code mode limits during client config reload: %v", err)
 		}
 		// The global tool sync interval is client-config-backed too (minutes).
-		// Re-time the checkers of every client that follows it, and keep the
-		// in-memory MCPConfig aligned so a later reload carries the current
-		// value. This path also serves cluster peers reloading the client
-		// config, so one node's edit re-times every node.
-		syncInterval := time.Duration(s.Config.ClientConfig.MCPToolSyncInterval) * time.Minute
-		if s.Config.MCPConfig != nil {
-			s.Config.MCPConfig.ToolSyncInterval = syncInterval
-		}
+		// Re-time the checkers of every client that follows it. This path also
+		// serves cluster peers reloading the client config, so one node's edit
+		// re-times every node.
+		syncInterval := time.Duration(config.MCPToolSyncInterval) * time.Minute
 		if err := s.Client.UpdateMCPToolSyncInterval(syncInterval); err != nil {
 			logger.Warn("failed to sync MCP tool sync interval during client config reload: %v", err)
 		}
-		if s.Config.MCPConfig != nil {
-			s.Config.MCPConfig.MaxProtocolVersion = s.Config.ClientConfig.MCPMaxProtocolVersion
-		}
-		if err := s.Client.UpdateMCPMaxProtocolVersion(s.Config.ClientConfig.MCPMaxProtocolVersion); err != nil {
+		if err := s.Client.UpdateMCPMaxProtocolVersion(config.MCPMaxProtocolVersion); err != nil {
 			logger.Warn("failed to sync MCP max protocol version during client config reload: %v", err)
 		}
 	}
 	return nil
 }
 
-// UpdateAuthConfig updates auth config in the config store and updates the AuthMiddleware's in-memory config
-func (s *BifrostHTTPServer) UpdateAuthConfig(ctx context.Context, authConfig *configstore.AuthConfig) error {
-	if authConfig == nil {
-		return fmt.Errorf("auth config is nil")
-	}
+// ReloadAuthConfig re-reads the auth settings record after its rows were written, through
+// lib.RefreshLiveStore (AdminRetry unless opts are given; a peer passes DBLookupRetry), and hands the
+// record to the auth middleware, which then permanently clears the one-time bootstrap setup token: an
+// admin account exists from here on. A read that still fails keeps the previous record and middleware
+// and returns a *lib.SavedNotAppliedError.
+func (s *BifrostHTTPServer) ReloadAuthConfig(ctx context.Context, opts ...livestore.RefreshOption) error {
 	if s.Config == nil || s.Config.ConfigStore == nil {
 		return fmt.Errorf("config store not found")
 	}
-	// Allow disabling auth without credentials, but require them when enabling
-	if authConfig.IsEnabled && (authConfig.AdminUserName == nil || authConfig.AdminUserName.GetValue() == "" || authConfig.AdminPassword == nil || authConfig.AdminPassword.GetValue() == "") {
-		return fmt.Errorf("username and password are required when auth is enabled")
-	}
-	// Update the config store
-	if err := s.Config.ConfigStore.UpdateAuthConfig(ctx, authConfig); err != nil {
+	if err := s.Config.RefreshAuthSettings(ctx, opts...); err != nil {
 		return err
 	}
-	// Update the AuthMiddleware's in-memory config
 	if s.AuthMiddleware != nil {
-		// Fetch the updated config from the store to ensure we have the latest
-		updatedAuthConfig, err := s.Config.ConfigStore.GetAuthConfig(ctx)
-		if err != nil {
-			logger.Warn("failed to get auth config from store after update: %v", err)
-			// Still update with what we have
-			s.AuthMiddleware.UpdateAuthConfig(authConfig)
-		} else {
-			s.AuthMiddleware.UpdateAuthConfig(updatedAuthConfig)
-		}
-		// The first admin account now exists (or already did) — permanently
-		// invalidate the bootstrap setup token. No-op if already cleared.
+		s.AuthMiddleware.UpdateAuthConfig(s.Config.AuthSettings())
 		s.AuthMiddleware.ClearBootstrapToken()
 	}
 	return nil
@@ -1802,27 +1785,6 @@ func (s *BifrostHTTPServer) ValidateConfiguredSetupToken(token string) bool {
 	return s.AuthMiddleware.CheckConfiguredSetupToken(token)
 }
 
-// UpdateDropExcessRequests updates excess requests config
-func (s *BifrostHTTPServer) UpdateDropExcessRequests(ctx context.Context, value bool) {
-	if s.Config == nil {
-		return
-	}
-	s.Client.UpdateDropExcessRequests(value)
-}
-
-// UpdateMCPToolManagerConfig updates the MCP tool manager config.
-// Always pass the current disableAutoToolInject value so it is not reset by an update that
-// only meant to change something else.
-func (s *BifrostHTTPServer) UpdateMCPToolManagerConfig(ctx context.Context, maxAgentDepth int, toolExecutionTimeoutInSeconds int, codeModeBindingLevel string, disableAutoToolInject bool, maxInstructionsPerClient int, maxInstructionsTotal int, codeModeLimits *schemas.MCPCodeModeLimits) error {
-	if s.Config == nil {
-		return fmt.Errorf("config not found")
-	}
-	if err := s.Client.UpdateToolManagerConfig(maxAgentDepth, toolExecutionTimeoutInSeconds, codeModeBindingLevel, disableAutoToolInject, maxInstructionsPerClient, maxInstructionsTotal); err != nil {
-		return err
-	}
-	return s.Client.UpdateCodeModeLimits(codeModeLimits)
-}
-
 // reloadObservabilityPlugins reloads all observability plugins in the tracing middleware
 func (s *BifrostHTTPServer) reloadObservabilityPlugins() {
 	observabilityPlugins := s.CollectObservabilityPlugins()
@@ -1830,10 +1792,19 @@ func (s *BifrostHTTPServer) reloadObservabilityPlugins() {
 	s.TracingMiddleware.SetObservabilityPlugins(observabilityPlugins, s.CollectObservabilityLimits())
 }
 
-// ReloadPricingManager reloads the pricing manager
-func (s *BifrostHTTPServer) UpdateSyncConfig(ctx context.Context) error {
+// UpdateSyncConfig re-reads the framework settings record after its row was written, through
+// lib.RefreshLiveStore (AdminRetry unless opts are given; a peer passes DBLookupRetry), then
+// rebuilds /v1/mcp and restarts the pricing and live model refreshers from the record, on the node
+// that saved the settings and on every node that re-reads them. A read that still fails keeps the
+// previous record, restarts nothing and returns a *lib.SavedNotAppliedError. The sync the pricing
+// refresher starts with is not part of the save: a sync that fails is logged, and the next one
+// retries it.
+func (s *BifrostHTTPServer) UpdateSyncConfig(ctx context.Context, opts ...livestore.RefreshOption) error {
 	if s.Config == nil {
 		return fmt.Errorf("config not found")
+	}
+	if err := s.Config.RefreshFrameworkSettings(ctx, opts...); err != nil {
+		return err
 	}
 	// openapi_url lives in the framework config, so a save that changed it
 	// rebuilds /v1/mcp here; the rebuild is a no-op when nothing it reads changed.
@@ -1841,25 +1812,15 @@ func (s *BifrostHTTPServer) UpdateSyncConfig(ctx context.Context) error {
 	if s.Config.ModelCatalog == nil {
 		return fmt.Errorf("pricing manager not found")
 	}
-	// Snapshot the pricing pointer and release the read lock before restarting
-	// the refresher: that path takes Config.Mu.RLock again through
-	// LiveModelsSyncInterval, and sync.RWMutex read locks are not reentrant.
-	// Safe to use after unlocking because the config update path publishes a
-	// whole new FrameworkConfig rather than mutating this struct in place.
-	s.Config.Mu.RLock()
-	var pricing *modelcatalog.Config
-	if s.Config.FrameworkConfig != nil {
-		pricing = s.Config.FrameworkConfig.Pricing
-	}
-	s.Config.Mu.RUnlock()
-	if pricing == nil {
-		return fmt.Errorf("framework config not found")
-	}
+	pricing := s.Config.FrameworkSettings().Pricing
 	// The live model refresher reads its interval from the same framework
 	// config block, so pick up a changed (or newly disabled) value here rather
 	// than waiting for a restart.
 	s.RestartLiveModelRefresher(s.backgroundCtx())
-	return s.Config.ModelCatalog.UpdateSyncConfig(ctx, pricing)
+	if err := s.Config.ModelCatalog.UpdateSyncConfig(ctx, pricing); err != nil {
+		logger.Warn("framework settings applied, but the model catalog sync failed and will be retried: %v", err)
+	}
+	return nil
 }
 
 // ResolveAccess answers what the request may reach, so a route that never enters the request
@@ -2023,14 +1984,7 @@ func (s *BifrostHTTPServer) LiveModelsSyncInterval() time.Duration {
 	if s.Config == nil {
 		return modelcatalog.DefaultLiveModelsSyncInterval
 	}
-	// FrameworkConfig is swapped wholesale by the config update handler, so the
-	// pointer read needs Config.Mu like every other accessor on this struct.
-	s.Config.Mu.RLock()
-	defer s.Config.Mu.RUnlock()
-	if s.Config.FrameworkConfig == nil || s.Config.FrameworkConfig.Pricing == nil {
-		return modelcatalog.DefaultLiveModelsSyncInterval
-	}
-	configured := s.Config.FrameworkConfig.Pricing.LiveModelsSyncInterval
+	configured := s.Config.FrameworkSettings().Pricing.LiveModelsSyncInterval
 	if configured == nil {
 		return modelcatalog.DefaultLiveModelsSyncInterval
 	}
@@ -2436,22 +2390,30 @@ func (s *BifrostHTTPServer) UpsertModelPricingAttributes(ctx context.Context, en
 	return nil
 }
 
-// ReloadProxyConfig reloads the proxy configuration
-func (s *BifrostHTTPServer) ReloadProxyConfig(ctx context.Context, config *tables.GlobalProxyConfig) error {
+// ReloadProxyConfig re-reads the global proxy settings record after its row was written, through
+// lib.RefreshLiveStore (AdminRetry unless opts are given; a peer passes DBLookupRetry), points
+// every outbound client factory at the record, and rebuilds the providers and relays that inherit
+// the proxy. A read that still fails keeps the previous record, changes nothing and returns a
+// *lib.SavedNotAppliedError.
+func (s *BifrostHTTPServer) ReloadProxyConfig(ctx context.Context, opts ...livestore.RefreshOption) error {
 	if s.Config == nil {
 		return fmt.Errorf("config not found")
 	}
-	// Point every factory client at the new proxy, then store the config and rebuild
-	// the providers that inherit it for inference. The config's factory is the one
-	// registered as the process default; a server that runs its own bootstrap
-	// (enterprise) may never set s.HTTPClientFactory, so update both.
+	// The record first, so a failed read leaves the factories on the proxy the record holds. The
+	// providers that inherit the proxy are rebuilt from it once the factories follow.
+	if err := s.Config.RefreshGlobalProxySettings(ctx, opts...); err != nil {
+		return err
+	}
+	config := s.Config.GlobalProxyConfig()
+	// The config's factory is the one registered as the process default; a server that runs its
+	// own bootstrap may never set s.HTTPClientFactory, so update both.
 	if s.Config.HTTPClientFactory != nil {
 		s.Config.HTTPClientFactory.UpdateProxyConfig(config.ToNetwork())
 	}
 	if s.HTTPClientFactory != nil && s.HTTPClientFactory != s.Config.HTTPClientFactory {
 		s.HTTPClientFactory.UpdateProxyConfig(config.ToNetwork())
 	}
-	if err := s.Config.SetGlobalProxyConfig(config); err != nil {
+	if err := s.Config.RebuildProxyInheritingProviders(); err != nil {
 		return err
 	}
 	s.rebuildRelays(ctx)
@@ -2460,25 +2422,6 @@ func (s *BifrostHTTPServer) ReloadProxyConfig(ctx context.Context, config *table
 		return nil
 	}
 	logger.Info("proxy configuration reloaded: enabled=%t, type=%s", config.Enabled, config.Type)
-	return nil
-}
-
-// ReloadHeaderFilterConfig reloads the header filter configuration
-func (s *BifrostHTTPServer) ReloadHeaderFilterConfig(ctx context.Context, config *tables.GlobalHeaderFilterConfig) error {
-	if s.Config == nil {
-		return fmt.Errorf("config not found")
-	}
-	// Store the raw header filter config in ClientConfig
-	s.Config.ClientConfig.HeaderFilterConfig = config
-	// Compile into optimized matcher for O(1) per-request lookups
-	s.Config.SetHeaderMatcher(lib.NewHeaderMatcher(config))
-	allowlistLen := 0
-	denylistLen := 0
-	if config != nil {
-		allowlistLen = len(config.Allowlist)
-		denylistLen = len(config.Denylist)
-	}
-	logger.Info("header filter configuration reloaded: allowlist=%d, denylist=%d", allowlistLen, denylistLen)
 	return nil
 }
 
@@ -3128,7 +3071,7 @@ func (s *BifrostHTTPServer) RegisterAPIRoutes(ctx context.Context, managers Mana
 	}
 	governancePlugin, _ := lib.FindPluginAs[schemas.LLMPlugin](s.Config, governancePluginName)
 	if governancePlugin != nil {
-		if h, ok := CreateHandler(handlers.NewGovernanceHandler(managers, s.Config.ConfigStore, govLogManager, s.ExternalQuotaBudgetResolver, s.VirtualKeyAssigneeResolver, s.VirtualKeyBusinessUnitResolver)); ok {
+		if h, ok := CreateHandler(handlers.NewGovernanceHandler(managers, s.Config.ConfigStore, s.Config.LiveStore, govLogManager, s.ExternalQuotaBudgetResolver, s.VirtualKeyAssigneeResolver, s.VirtualKeyBusinessUnitResolver)); ok {
 			s.GovernanceHandler = h
 			h.SetExternalGovernanceBatchResolver(s.ExternalGovernanceBatchResolver)
 			h.SetExternalEntityGovernanceResolver(s.ExternalEntityGovernanceResolver)
@@ -3168,7 +3111,7 @@ func (s *BifrostHTTPServer) RegisterAPIRoutes(ctx context.Context, managers Mana
 	// without one.
 	logger.Debug("initializing websocket server")
 	if s.WebSocketHandler == nil {
-		s.WebSocketHandler, _ = CreateHandler(handlers.NewWebSocketHandler(s.Ctx, s.Config.ClientConfig.AllowedOrigins))
+		s.WebSocketHandler, _ = CreateHandler(handlers.NewWebSocketHandler(s.Ctx, s.Config.ClientSettings().AllowedOrigins))
 	}
 	if s.WebSocketHandler != nil {
 		s.WebSocketHandler.RegisterRoutes(s.Router, middlewares...)
@@ -3295,13 +3238,13 @@ func (s *BifrostHTTPServer) RegisterAPIRoutes(ctx context.Context, managers Mana
 		// A rotation the provider makes itself drops what the update API drops after its own, inline as there.
 		s.Config.OAuthProvider.SetCredentialsRotatedHook(dropStaleMCPOAuthState(managers))
 	}
-	if h, ok := CreateHandler(handlers.NewConfigHandler(managers, managers, s.Config)); ok {
+	if h, ok := CreateHandler(handlers.NewConfigHandler(managers, s.Config)); ok {
 		h.RegisterRoutes(s.Router, middlewares...)
 	}
 	if h, ok := CreateHandler(handlers.NewPluginsHandler(managers, s.Config.ConfigStore)); ok {
 		h.RegisterRoutes(s.Router, configRoutes...)
 	}
-	if h, ok := CreateHandler(handlers.NewSessionHandler(s.Config.ConfigStore, s.WSTicketStore)); ok {
+	if h, ok := CreateHandler(handlers.NewSessionHandler(s.Config.ConfigStore, s.WSTicketStore, s.Config.LiveStore)); ok {
 		if s.setupLockInstalled && s.AuthMiddleware != nil {
 			h.SetSetupLock(s.AuthMiddleware)
 		}
@@ -3716,7 +3659,7 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 	// Initialize WebSocket handler early so plugins can wire event broadcasters during Init.
 	// Log callbacks are registered later in RegisterAPIRoutes when logging plugin is available.
 	// Its routes are registered in RegisterAPIRoutes.
-	if h, ok := CreateHandler(handlers.NewWebSocketHandler(s.Ctx, s.Config.ClientConfig.AllowedOrigins)); ok {
+	if h, ok := CreateHandler(handlers.NewWebSocketHandler(s.Ctx, s.Config.ClientSettings().AllowedOrigins)); ok {
 		s.WebSocketHandler = h
 		s.Config.EventBroadcaster = h.BroadcastEvent
 	}
@@ -3758,7 +3701,7 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 			}
 		} else {
 			// We will check if the config file has the log retention days set
-			logRetentionDays = s.Config.ClientConfig.LogRetentionDays
+			logRetentionDays = s.Config.ClientSettings().LogRetentionDays
 		}
 		logger.Info("log retention days: %d", logRetentionDays)
 		if logRetentionDays > 0 {
@@ -3787,7 +3730,7 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 	// Initialize the webhook delivery dispatcher (requires both stores; the
 	// in-memory endpoint store on Config serves endpoint lookups).
 	if s.Config.LogsStore != nil && s.Config.ConfigStore != nil {
-		s.WebhookDispatcher = webhooks.NewDispatcher(ctx, "", s.Config.ClientConfig.WebhookConfig.DeliveryHistoryRetention(), s.Config.ConfigStore, s.Config.LogsStore, s.Config, logger, webhooks.WithHTTPClientFactory(s.HTTPClientFactory))
+		s.WebhookDispatcher = webhooks.NewDispatcher(ctx, "", s.Config.ClientSettings().WebhookConfig.DeliveryHistoryRetention(), s.Config.ConfigStore, s.Config.LogsStore, s.Config, logger, webhooks.WithHTTPClientFactory(s.HTTPClientFactory))
 		s.WebhookDispatcher.Start()
 		logger.Info("webhook dispatcher initialized")
 	}
@@ -3812,6 +3755,7 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 	// passed to Init and again on the client below, so a manager created
 	// lazily (no mcp block in config.json) gets it too.
 	openAPIFactory := openapimcp.Factory(openapimcp.WithConfigDir(s.Config.ConfigDir()), openapimcp.WithMaxSpecBytes(s.Config.MCPOpenAPIMaxSpecBytes))
+	clientSettings := s.Config.ClientSettings()
 	tableMCPConfig := s.Config.MCPConfig
 	var mcpConfig *schemas.MCPConfig
 	if tableMCPConfig != nil {
@@ -3837,8 +3781,8 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 	}
 	s.Client, err = bifrost.Init(ctx, schemas.BifrostConfig{
 		Account:            account,
-		InitialPoolSize:    s.Config.ClientConfig.InitialPoolSize,
-		DropExcessRequests: s.Config.ClientConfig.DropExcessRequests,
+		InitialPoolSize:    clientSettings.InitialPoolSize,
+		DropExcessRequests: clientSettings.DropExcessRequests,
 		LLMPlugins:         s.Config.GetLoadedLLMPlugins(),
 		MCPPlugins:         s.Config.GetLoadedMCPPlugins(),
 		A2APlugins:         s.Config.GetLoadedA2APlugins(),
@@ -3853,7 +3797,7 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 		MCPSharedDiscoveryStore:  sharedDiscoveryStore,
 		MCPPerUserDiscoveryStore: perUserDiscoveryStore,
 
-		UsageEstimationTokenizers: s.Config.ClientConfig.UsageEstimationTokenizers,
+		UsageEstimationTokenizers: clientSettings.UsageEstimationTokenizers,
 	})
 	if err != nil {
 		return fmt.Errorf("failed to initialize bifrost: %v", err)
@@ -3888,7 +3832,7 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 		// No auth runs in this mode, so mark every API request as bypassed; otherwise the
 		// handlers that require genuine auth for dangerous changes see an unmarked request and
 		// let it through.
-		apiMiddlewares = append(apiMiddlewares, handlers.AuthBypassedMiddleware(s.Config.ClientConfig.AllowedOrigins, s.Config.ClientConfig.WhitelistedRoutes))
+		apiMiddlewares = append(apiMiddlewares, handlers.AuthBypassedMiddleware(s.Config.ClientSettings().AllowedOrigins, s.Config.ClientSettings().WhitelistedRoutes))
 	} else {
 		// Use a signed (stateless) ticket store when an encryption key is configured
 		// so tickets are verifiable across nodes; otherwise fall back to in-memory.
@@ -3926,7 +3870,7 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 		if s.Config.MCPHeadersProvider != nil {
 			s.Config.MCPHeadersProvider.SetTempTokenService(s.TempTokens)
 		}
-		s.AuthMiddleware, err = handlers.InitAuthMiddleware(s.Config.ConfigStore, s.WSTicketStore, s.TempTokens, s.Config.SetupToken)
+		s.AuthMiddleware, err = handlers.InitAuthMiddleware(s.Config.ConfigStore, s.Config.ClientSettings(), s.WSTicketStore, s.TempTokens, s.Config.SetupToken)
 		if err != nil {
 			s.WSTicketStore.Stop()
 			s.WSTicketStore = nil
@@ -4097,7 +4041,7 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 
 	// Checking if config has server config and use it to set read buffer size
 	logger.Debug("server read buffer size: %d", s.Config.ServerConfig.ReadBufferSize)
-	maxRequestBodySizeMB := s.Config.ClientConfig.MaxRequestBodySizeMB
+	maxRequestBodySizeMB := s.Config.ClientSettings().MaxRequestBodySizeMB
 	lib.ApplyBodyBufferPoolLimit(s.Config.ServerConfig, maxRequestBodySizeMB*1024*1024)
 	// Create fasthttp server instance
 	s.Server = newFastHTTPServer(handlers.ServerRootHandler(s.CORSMiddleware, s.Config, s.Router.Handler), maxRequestBodySizeMB, s.Config.ServerConfig.ReadBufferSize, logger.Warn)
