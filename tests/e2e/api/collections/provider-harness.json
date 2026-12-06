@@ -385695,7 +385695,7 @@
     },
     {
       "name": "430. Bedrock unknown tool_choice pin (#9797 / PR #9811)",
-      "description": "Regression cases for #9797 / PR #9811: Bedrock tool_choice pins naming a tool not present in tools must be rejected with HTTP 400 naming the raw client-sent pin across Chat Completions, Responses, Anthropic Messages, Anthropic Messages Stream, Bedrock Converse, and Bedrock Converse Stream.",
+      "description": "Regression cases for #9797 / PR #9811: the 9 [EXPECT-400] cases verify that Bedrock tool_choice pins naming a tool not present in tools are rejected with HTTP 400 naming the raw client-sent pin across Chat Completions, Responses, Anthropic Messages, Anthropic Messages Stream, Bedrock Converse, and Bedrock Converse Stream. The 2 positive HTTP 200 cases verify that Nova system tools (nova_grounding, nova_code_interpreter) routed via Bedrock Converse to an openai/ model have their top-level name stripped before OpenAI serialization.",
       "item": [
         {
           "name": "[EXPECT-400] Bedrock Chat Completions unknown tool_choice pin - pin names tool never sent - #9797",
@@ -386113,6 +386113,102 @@
                 "bedrock",
                 "model",
                 "{{bedrockModel}}",
+                "converse"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Bedrock Converse Nova grounding via openai/ model - hosted tool carries no top-level name - #9797",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Regression for #9797/#9811 (round 10): Nova's nova_grounding systemTool",
+                  "// preserves its name at Bedrock Converse ingress, so routing to an openai/",
+                  "// model must strip the top-level name before OpenAI serialization.",
+                  "var raw = pm.response.text() || '';",
+                  "pm.test('Bedrock Converse nova_grounding on openai/ model returns 200 without name error', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + raw).to.equal(200);",
+                  "  var j = {};",
+                  "  try { j = pm.response.json(); } catch (e) { pm.expect.fail('response was not JSON: ' + raw.slice(0, 300)); }",
+                  "  pm.expect(j.error, 'unexpected error: ' + raw).to.be.undefined;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"text\": \"What is the current weather in Tokyo?\"\n        }\n      ]\n    }\n  ],\n  \"toolConfig\": {\n    \"tools\": [\n      {\n        \"systemTool\": {\n          \"name\": \"nova_grounding\"\n        }\n      }\n    ],\n    \"toolChoice\": {\n      \"auto\": {}\n    }\n  },\n  \"inferenceConfig\": {\n    \"maxTokens\": 256\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/bedrock/model/openai%2Fgpt-4o/converse",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "bedrock",
+                "model",
+                "openai%2Fgpt-4o",
+                "converse"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Bedrock Converse Nova code interpreter via openai/ model - hosted tool carries no top-level name - #9797",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Regression for #9797/#9811 (round 10): Nova's nova_code_interpreter systemTool",
+                  "// preserves its name at Bedrock Converse ingress, so routing to an openai/",
+                  "// model must strip the top-level name before OpenAI serialization.",
+                  "var raw = pm.response.text() || '';",
+                  "pm.test('Bedrock Converse nova_code_interpreter on openai/ model returns 200 without name error', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + raw).to.equal(200);",
+                  "  var j = {};",
+                  "  try { j = pm.response.json(); } catch (e) { pm.expect.fail('response was not JSON: ' + raw.slice(0, 300)); }",
+                  "  pm.expect(j.error, 'unexpected error: ' + raw).to.be.undefined;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"text\": \"Compute 12 * 13.\"\n        }\n      ]\n    }\n  ],\n  \"toolConfig\": {\n    \"tools\": [\n      {\n        \"systemTool\": {\n          \"name\": \"nova_code_interpreter\"\n        }\n      }\n    ],\n    \"toolChoice\": {\n      \"auto\": {}\n    }\n  },\n  \"inferenceConfig\": {\n    \"maxTokens\": 256\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/bedrock/model/openai%2Fgpt-4o/converse",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "bedrock",
+                "model",
+                "openai%2Fgpt-4o",
                 "converse"
               ]
             }
