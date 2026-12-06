@@ -96,7 +96,7 @@ func createBedrockConverseStreamRouteConfig(pathPrefix string, handlerStore lib.
 		StreamConfig: &StreamConfig{
 			ErrorConverter: bedrockStreamErrorConverter,
 			ResponsesStreamResponseConverter: func(ctx *schemas.BifrostContext, resp *schemas.BifrostResponsesStreamResponse) (string, interface{}, error) {
-				bedrockEvent, err := bedrock.ToBedrockConverseStreamResponse(resp)
+				bedrockEvent, err := bedrock.ToBedrockConverseStreamResponseWithContext(ctx, resp)
 				if err != nil {
 					return "", nil, err
 				}

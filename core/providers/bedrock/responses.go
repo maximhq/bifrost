@@ -1715,13 +1715,107 @@ func buildBedrockTokenUsage(usage *schemas.ResponsesResponseUsage) *BedrockToken
 	return out
 }
 
-// ToBedrockConverseStreamResponse converts a Bifrost Responses stream response to Bedrock streaming format
-// Returns a BedrockStreamEvent that represents the streaming event in Bedrock's format
+type bedrockConverseStreamStateKeyType struct{}
+
+var bedrockConverseStreamStateKey = bedrockConverseStreamStateKeyType{}
+
+// bedrockConverseStreamState assigns unique sequential Converse contentBlockIndex values
+// per stream item/content block and tracks whether a tool block already received an input
+// delta (so native Bedrock streams do not get a duplicate delta on output_item.done).
+type bedrockConverseStreamState struct {
+	mu                sync.Mutex
+	blockIndices      map[string]int
+	nextBlockIndex    int
+	sawToolInputDelta map[string]bool
+}
+
+func getOrCreateBedrockConverseStreamState(ctx *schemas.BifrostContext) *bedrockConverseStreamState {
+	if ctx == nil {
+		return nil
+	}
+	if state, ok := ctx.Value(bedrockConverseStreamStateKey).(*bedrockConverseStreamState); ok && state != nil {
+		return state
+	}
+	state := &bedrockConverseStreamState{
+		blockIndices:      make(map[string]int),
+		sawToolInputDelta: make(map[string]bool),
+	}
+	ctx.SetValue(bedrockConverseStreamStateKey, state)
+	return state
+}
+
+func bedrockConverseBlockKey(bifrostResp *schemas.BifrostResponsesStreamResponse) string {
+	contentIdx := 0
+	if bifrostResp.ContentIndex != nil {
+		contentIdx = *bifrostResp.ContentIndex
+	}
+	if bifrostResp.OutputIndex != nil {
+		return fmt.Sprintf("out:%d:%d", *bifrostResp.OutputIndex, contentIdx)
+	}
+	if bifrostResp.ItemID != nil && *bifrostResp.ItemID != "" {
+		return fmt.Sprintf("item:%s:%d", *bifrostResp.ItemID, contentIdx)
+	}
+	if bifrostResp.Item != nil && bifrostResp.Item.ID != nil && *bifrostResp.Item.ID != "" {
+		return fmt.Sprintf("item:%s:%d", *bifrostResp.Item.ID, contentIdx)
+	}
+	return fmt.Sprintf("bare:%d", contentIdx)
+}
+
+func (s *bedrockConverseStreamState) blockIndexFor(key string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if idx, ok := s.blockIndices[key]; ok {
+		return idx
+	}
+	idx := s.nextBlockIndex
+	s.blockIndices[key] = idx
+	s.nextBlockIndex++
+	return idx
+}
+
+func (s *bedrockConverseStreamState) markToolInputDelta(key string) {
+	if s == nil || key == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sawToolInputDelta[key] = true
+}
+
+func (s *bedrockConverseStreamState) hasToolInputDelta(key string) bool {
+	if s == nil || key == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sawToolInputDelta[key]
+}
+
+func resolveBedrockConverseContentBlockIndex(state *bedrockConverseStreamState, bifrostResp *schemas.BifrostResponsesStreamResponse) int {
+	if state != nil {
+		return state.blockIndexFor(bedrockConverseBlockKey(bifrostResp))
+	}
+	if bifrostResp.ContentIndex != nil {
+		return *bifrostResp.ContentIndex
+	}
+	return 0
+}
+
+// ToBedrockConverseStreamResponse converts a Bifrost Responses stream response to Bedrock streaming format.
+// Returns a BedrockStreamEvent that represents the streaming event in Bedrock's format.
 func ToBedrockConverseStreamResponse(bifrostResp *schemas.BifrostResponsesStreamResponse) (*BedrockStreamEvent, error) {
+	return ToBedrockConverseStreamResponseWithContext(nil, bifrostResp)
+}
+
+// ToBedrockConverseStreamResponseWithContext converts a Bifrost Responses stream response to
+// Bedrock streaming format while preserving per-stream block index allocation and tool input
+// delta tracking across events in ctx.
+func ToBedrockConverseStreamResponseWithContext(ctx *schemas.BifrostContext, bifrostResp *schemas.BifrostResponsesStreamResponse) (*BedrockStreamEvent, error) {
 	if bifrostResp == nil {
 		return nil, fmt.Errorf("bifrost stream response is nil")
 	}
 
+	state := getOrCreateBedrockConverseStreamState(ctx)
 	event := &BedrockStreamEvent{}
 
 	switch bifrostResp.Type {
@@ -1739,10 +1833,6 @@ func ToBedrockConverseStreamResponse(bifrostResp *schemas.BifrostResponsesStream
 	case schemas.ResponsesStreamResponseTypeOutputItemAdded:
 		// Content block start — handles nova_grounding (web_search_call), function calls, and text items.
 		if bifrostResp.Item != nil {
-			contentBlockIndex := 0
-			if bifrostResp.ContentIndex != nil {
-				contentBlockIndex = *bifrostResp.ContentIndex
-			}
 			// web_search_call (nova_grounding): prefer CallID when present, fall back to Item.ID
 			// for native OpenAI web_search_call items that omit call_id.
 			if bifrostResp.Item.Type != nil && *bifrostResp.Item.Type == schemas.ResponsesMessageTypeWebSearchCall {
@@ -1755,6 +1845,7 @@ func ToBedrockConverseStreamResponse(bifrostResp *schemas.BifrostResponsesStream
 				if toolUseID == "" {
 					return nil, nil
 				}
+				contentBlockIndex := resolveBedrockConverseContentBlockIndex(state, bifrostResp)
 				event.ContentBlockIndex = &contentBlockIndex
 				event.Start = &BedrockContentBlockStart{
 					ToolUse: &BedrockToolUseStart{
@@ -1764,6 +1855,7 @@ func ToBedrockConverseStreamResponse(bifrostResp *schemas.BifrostResponsesStream
 				}
 			} else if bifrostResp.Item.ResponsesToolMessage != nil && bifrostResp.Item.ResponsesToolMessage.Name != nil && bifrostResp.Item.ResponsesToolMessage.CallID != nil {
 				// Regular function call
+				contentBlockIndex := resolveBedrockConverseContentBlockIndex(state, bifrostResp)
 				event.ContentBlockIndex = &contentBlockIndex
 				event.Start = &BedrockContentBlockStart{
 					ToolUse: &BedrockToolUseStart{
@@ -1781,14 +1873,11 @@ func ToBedrockConverseStreamResponse(bifrostResp *schemas.BifrostResponsesStream
 
 	case schemas.ResponsesStreamResponseTypeOutputTextAnnotationAdded:
 		if bifrostResp.Annotation != nil {
-			contentBlockIndex := 0
-			if bifrostResp.ContentIndex != nil {
-				contentBlockIndex = *bifrostResp.ContentIndex
-			}
 			citation := bedrockCitationFromAnnotation(*bifrostResp.Annotation)
 			if citation == nil {
 				return nil, nil
 			}
+			contentBlockIndex := resolveBedrockConverseContentBlockIndex(state, bifrostResp)
 			event.ContentBlockIndex = &contentBlockIndex
 			event.Delta = &BedrockContentBlockDelta{
 				Citation: citation,
@@ -1813,10 +1902,7 @@ func ToBedrockConverseStreamResponse(bifrostResp *schemas.BifrostResponsesStream
 			if toolUseID == "" && bifrostResp.Item.ID != nil {
 				toolUseID = *bifrostResp.Item.ID
 			}
-			contentBlockIndex := 0
-			if bifrostResp.ContentIndex != nil {
-				contentBlockIndex = *bifrostResp.ContentIndex
-			}
+			contentBlockIndex := resolveBedrockConverseContentBlockIndex(state, bifrostResp)
 			event.ContentBlockIndex = &contentBlockIndex
 			event.Start = &BedrockContentBlockStart{
 				ToolUse: &BedrockToolUseStart{
@@ -1831,10 +1917,7 @@ func ToBedrockConverseStreamResponse(bifrostResp *schemas.BifrostResponsesStream
 	case schemas.ResponsesStreamResponseTypeCodeInterpreterCallCodeDelta:
 		// nova_code_interpreter toolUse delta — wrap snippet back into {"snippet":"..."} JSON
 		if bifrostResp.Delta != nil && *bifrostResp.Delta != "" {
-			contentBlockIndex := 0
-			if bifrostResp.ContentIndex != nil {
-				contentBlockIndex = *bifrostResp.ContentIndex
-			}
+			contentBlockIndex := resolveBedrockConverseContentBlockIndex(state, bifrostResp)
 			inputJSON, _ := json.Marshal(map[string]string{"snippet": *bifrostResp.Delta})
 			event.ContentBlockIndex = &contentBlockIndex
 			event.Delta = &BedrockContentBlockDelta{
@@ -1855,10 +1938,7 @@ func ToBedrockConverseStreamResponse(bifrostResp *schemas.BifrostResponsesStream
 	case schemas.ResponsesStreamResponseTypeOutputTextDelta:
 		// Text delta
 		if bifrostResp.Delta != nil && *bifrostResp.Delta != "" {
-			contentBlockIndex := 0
-			if bifrostResp.ContentIndex != nil {
-				contentBlockIndex = *bifrostResp.ContentIndex
-			}
+			contentBlockIndex := resolveBedrockConverseContentBlockIndex(state, bifrostResp)
 			event.ContentBlockIndex = &contentBlockIndex
 			event.Delta = &BedrockContentBlockDelta{
 				Text: bifrostResp.Delta,
@@ -1871,10 +1951,8 @@ func ToBedrockConverseStreamResponse(bifrostResp *schemas.BifrostResponsesStream
 	case schemas.ResponsesStreamResponseTypeFunctionCallArgumentsDelta:
 		// Tool use delta (function call arguments)
 		if bifrostResp.Delta != nil {
-			contentBlockIndex := 0
-			if bifrostResp.ContentIndex != nil {
-				contentBlockIndex = *bifrostResp.ContentIndex
-			}
+			contentBlockIndex := resolveBedrockConverseContentBlockIndex(state, bifrostResp)
+			state.markToolInputDelta(bedrockConverseBlockKey(bifrostResp))
 			event.ContentBlockIndex = &contentBlockIndex
 			event.Delta = &BedrockContentBlockDelta{
 				ToolUse: &BedrockToolUseDelta{
@@ -1885,15 +1963,11 @@ func ToBedrockConverseStreamResponse(bifrostResp *schemas.BifrostResponsesStream
 
 	case schemas.ResponsesStreamResponseTypeReasoningSummaryTextDelta:
 		// Reasoning content delta
-		contentBlockIndex := 0
-		if bifrostResp.ContentIndex != nil {
-			contentBlockIndex = *bifrostResp.ContentIndex
-		}
-		event.ContentBlockIndex = &contentBlockIndex
-
 		// Check if this is a signature delta or text delta
 		if bifrostResp.Signature != nil {
 			// This is a signature delta
+			contentBlockIndex := resolveBedrockConverseContentBlockIndex(state, bifrostResp)
+			event.ContentBlockIndex = &contentBlockIndex
 			event.Delta = &BedrockContentBlockDelta{
 				ReasoningContent: &BedrockReasoningContentText{
 					Signature: bifrostResp.Signature,
@@ -1901,6 +1975,8 @@ func ToBedrockConverseStreamResponse(bifrostResp *schemas.BifrostResponsesStream
 			}
 		} else if bifrostResp.Delta != nil && *bifrostResp.Delta != "" {
 			// This is reasoning text delta
+			contentBlockIndex := resolveBedrockConverseContentBlockIndex(state, bifrostResp)
+			event.ContentBlockIndex = &contentBlockIndex
 			event.Delta = &BedrockContentBlockDelta{
 				ReasoningContent: &BedrockReasoningContentText{
 					Text: bifrostResp.Delta,
@@ -1922,12 +1998,36 @@ func ToBedrockConverseStreamResponse(bifrostResp *schemas.BifrostResponsesStream
 		// Item done - emit contentBlockStop. Bedrock terminates every content block
 		// with a contentBlockStop event carrying the block's index; consumers that
 		// assemble the message on block boundaries never finalize a block without it.
-		contentBlockIndex := 0
-		if bifrostResp.ContentIndex != nil {
-			contentBlockIndex = *bifrostResp.ContentIndex
-		}
+		contentBlockIndex := resolveBedrockConverseContentBlockIndex(state, bifrostResp)
 		event.ContentBlockIndex = &contentBlockIndex
 		event.ContentBlockStop = true
+
+		// Native OpenAI web_search_call items carry the completed search query on
+		// output_item.done with no prior argument-delta events; emit the {"query":...}
+		// toolUse input delta before contentBlockStop unless an argument delta was
+		// already streamed for this block (native Bedrock path).
+		if bifrostResp.Item != nil && bifrostResp.Item.Type != nil &&
+			*bifrostResp.Item.Type == schemas.ResponsesMessageTypeWebSearchCall &&
+			!state.hasToolInputDelta(bedrockConverseBlockKey(bifrostResp)) &&
+			(state != nil || bifrostResp.BedrockContentBlockIndex == nil) {
+			hasToolUseID := (bifrostResp.Item.ResponsesToolMessage != nil &&
+				bifrostResp.Item.ResponsesToolMessage.CallID != nil &&
+				*bifrostResp.Item.ResponsesToolMessage.CallID != "") ||
+				(bifrostResp.Item.ID != nil && *bifrostResp.Item.ID != "")
+			if hasToolUseID && bifrostResp.Item.ResponsesToolMessage != nil &&
+				bifrostResp.Item.ResponsesToolMessage.Action != nil &&
+				bifrostResp.Item.ResponsesToolMessage.Action.ResponsesWebSearchToolCallAction != nil {
+				if q := bifrostResp.Item.ResponsesToolMessage.Action.ResponsesWebSearchToolCallAction.Query; q != nil && *q != "" {
+					if inputBytes, err := json.Marshal(map[string]string{"query": *q}); err == nil {
+						event.Delta = &BedrockContentBlockDelta{
+							ToolUse: &BedrockToolUseDelta{
+								Input: string(inputBytes),
+							},
+						}
+					}
+				}
+			}
+		}
 
 	// response.incomplete is terminal too: a truncated or filtered turn must still close
 	// with messageStop, or the client never sees the stop reason or usage.

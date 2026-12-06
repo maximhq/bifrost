@@ -2114,7 +2114,7 @@ func ToBedrockInvokeMessagesStreamResponse(ctx *schemas.BifrostContext, resp *sc
 
 	// Nova models: delegate to existing converse stream response (same format)
 	if schemas.IsNovaModel(model) {
-		bedrockEvent, err := ToBedrockConverseStreamResponse(resp)
+		bedrockEvent, err := ToBedrockConverseStreamResponseWithContext(ctx, resp)
 		if err != nil {
 			return "", nil, err
 		}
