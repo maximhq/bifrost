@@ -8,11 +8,15 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
+	"io"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -797,6 +801,122 @@ func TestHTTPMetricsExporterHonoursEndpointScheme(t *testing.T) {
 		}
 		if got := hits.Load(); got != 1 {
 			t.Errorf("plaintext receiver saw %d requests, want 1", got)
+		}
+	})
+}
+
+func TestHTTPMetricsForceFlushBoundsRetryWait(t *testing.T) {
+	t.Setenv("OTEL_METRIC_EXPORT_TIMEOUT", "30000")
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if hits.Add(1) == 1 {
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.Header().Set("Retry-After", "10")
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	plugin, err := Init(context.Background(), &Config{Profiles: []*Profile{{
+		Enabled: true, Protocol: ProtocolHTTP, MetricsEnabled: true,
+		MetricsEndpoint: schemas.NewSecretVar(srv.URL + "/v1/metrics"),
+		ExportTimeout:   1, MetricsPushInterval: 300,
+	}}}, testLogger{}, nil, "")
+	if err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	t.Cleanup(func() { _ = plugin.Cleanup() })
+
+	// A caller with a longer deadline still gets the profile's export budget.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	start := time.Now()
+	err = plugin.GetMetricsExporter().provider.ForceFlush(ctx)
+	if err == nil || !strings.Contains(err.Error(), "retry-able request failure") {
+		t.Errorf("ForceFlush returned %v, want the initial retryable error when the export deadline expires", err)
+	}
+	if elapsed := time.Since(start); elapsed < 750*time.Millisecond || elapsed >= 3*time.Second {
+		t.Errorf("ForceFlush took %v, want it to end near export_timeout (1s)", elapsed)
+	}
+	if got := hits.Load(); got != 1 {
+		t.Errorf("collector received %d attempts, want only the initial attempt", got)
+	}
+}
+
+func TestMetricsExportRefusesRedirects(t *testing.T) {
+	for _, code := range redirectCodes {
+		t.Run(strconv.Itoa(code), func(t *testing.T) {
+			collectorURL, collectorHits, targetHits := redirectPair(t, code)
+
+			exp, err := createHTTPExporter(context.Background(), &MetricsConfig{Endpoint: collectorURL + "/v1/metrics", Insecure: true})
+			if err != nil {
+				t.Fatalf("createHTTPExporter: %v", err)
+			}
+			defer func() { _ = exp.Shutdown(context.Background()) }()
+
+			assertRedirectRefused(t, exp.Export(context.Background(), oneMetric()), code, collectorHits, targetHits)
+		})
+	}
+}
+
+func TestHTTPMetricsExportTimeout(t *testing.T) {
+	t.Setenv("OTEL_EXPORTER_OTLP_TIMEOUT", "2000")
+	t.Setenv("OTEL_EXPORTER_OTLP_METRICS_TIMEOUT", "3000")
+	for _, tc := range []struct {
+		name    string
+		timeout time.Duration
+		want    time.Duration
+	}{
+		{name: "unset keeps the 10s default", want: 10 * time.Second},
+		{name: "set is used as is", timeout: 7 * time.Second, want: 7 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, err := newMetricsHTTPClient(&MetricsConfig{Endpoint: "http://127.0.0.1:4318/v1/metrics", ExportTimeout: tc.timeout})
+			if err != nil {
+				t.Fatalf("newMetricsHTTPClient: %v", err)
+			}
+			if client.Timeout != tc.want {
+				t.Errorf("metrics client timeout = %v, want %v", client.Timeout, tc.want)
+			}
+		})
+	}
+
+	t.Run("profile export_timeout cuts a hung metrics export", func(t *testing.T) {
+		var hung atomic.Bool
+		attempt := make(chan time.Duration, 1)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !hung.CompareAndSwap(false, true) {
+				return // later exports, including the one at shutdown, succeed at once
+			}
+			// The server only notices the client giving up once the body is read.
+			_, _ = io.Copy(io.Discard, r.Body)
+			start := time.Now()
+			<-r.Context().Done()
+			attempt <- time.Since(start)
+		}))
+		t.Cleanup(srv.Close)
+
+		raw := fmt.Sprintf(`{"profiles": [
+			{"traces_enabled": false, "protocol": "http", "metrics_enabled": true, "metrics_endpoint": %q, "export_timeout": 1}
+		]}`, srv.URL+"/v1/metrics")
+		var cfg Config
+		if err := sonic.Unmarshal([]byte(raw), &cfg); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		plugin, err := Init(context.Background(), &cfg, testLogger{}, nil, "")
+		if err != nil {
+			t.Fatalf("Init: %v", err)
+		}
+		t.Cleanup(func() { _ = plugin.Cleanup() })
+
+		go func() { _ = plugin.GetMetricsExporter().provider.ForceFlush(context.Background()) }()
+		select {
+		case got := <-attempt:
+			if got > 3*time.Second {
+				t.Errorf("metrics export ran %v, want it cut near export_timeout (1s)", got)
+			}
+		case <-time.After(8 * time.Second):
+			t.Fatal("metrics export still running after 8s, want it cut at export_timeout (1s)")
 		}
 	})
 }

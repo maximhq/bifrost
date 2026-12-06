@@ -1150,7 +1150,7 @@
 			"traceHeadersHelp": "Wird zusätzlich zu den gemeinsamen Headern nur an den Trace-Endpunkt gesendet.",
 			"format": "Format",
 			"exportTimeout": "Export-Timeout (Sekunden)",
-			"exportTimeoutHelp": "Maximale Zeit für einen einzelnen Trace-Export (1–60 Sekunden). Traces werden nach diesem Limit verworfen und nicht erneut versucht, damit ein nicht erreichbarer Collector die Anfrageverarbeitung nicht verlangsamt.",
+			"exportTimeoutHelp": "Maximale Dauer für einen Trace-Export oder einen HTTP-Metrikexport, einschließlich Wiederholungsversuchen beim HTTP-Metrikexport (1–60 Sekunden). Leer lassen, um 5 Sekunden für Traces und 10 Sekunden für HTTP-Metriken zu verwenden. Gilt nicht für gRPC-Metriken.",
 			"requestHeaders": "Request-Header",
 			"optional": "(optional)",
 			"requestHeadersHelp": "Kommagetrennte Liste von Request-Headern, die erfasst und als Span-Attribute ausgegeben werden sollen. Unterstützt exakte Namen und Wildcard-Muster (z. B. erfasst x-custom-* alle Header mit diesem Präfix, * erfasst alle Header; beachte, dass * auch sensible Header wie Authorization erfasst).",
