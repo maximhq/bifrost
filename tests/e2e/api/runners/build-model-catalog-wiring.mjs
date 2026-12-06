@@ -160,7 +160,10 @@ function inferenceAssertLines(resolvedModel) {
 // `minResponseMs` requires the listing to have taken at least that long, which
 // proves a poll was held until the page deadline rather than failing fast;
 // `maxResponseMs` requires it to have answered before that bound, which proves
-// the page deadline cut the poll off rather than the provider's own timeout.
+// the page deadline cut the poll off rather than the provider's own timeout. The
+// aggregate also waits on every other configured provider, so that bound holds
+// only on a server the runner booted clean (`clean_server` is "true", set by
+// the runner's --binary mode); on an existing gateway it is skipped.
 function listAllModelsAssertLines(sid, { subset = [], failedStatus = false, minResponseMs = 0, maxResponseMs = 0 }) {
   return [
     `var providerName = ${jsProviderName(sid)};`,
@@ -170,7 +173,7 @@ function listAllModelsAssertLines(sid, { subset = [], failedStatus = false, minR
     `var maxResponseMs = ${maxResponseMs};`,
     "if (pm.response.code !== 200) { throw new Error('/v1/models status ' + pm.response.code + ': ' + pm.response.text()); }",
     "if (pm.response.responseTime < minResponseMs) { throw new Error('/v1/models answered in ' + pm.response.responseTime + 'ms, before the ' + minResponseMs + 'ms page deadline: the upstream failed fast instead of hanging, so the deadline path was not exercised'); }",
-    "if (maxResponseMs > 0 && pm.response.responseTime >= maxResponseMs) { throw new Error('/v1/models answered in ' + pm.response.responseTime + 'ms, at or after the ' + maxResponseMs + 'ms bound: the page deadline did not cut the poll off, so the listing waited on the provider timeout instead'); }",
+    "if (maxResponseMs > 0 && pm.variables.get('clean_server') === 'true' && pm.response.responseTime >= maxResponseMs) { throw new Error('/v1/models answered in ' + pm.response.responseTime + 'ms, at or after the ' + maxResponseMs + 'ms bound: the page deadline did not cut the poll off, so the listing waited on the provider timeout instead'); }",
     "var body = pm.response.json();",
     "var ids = (body.data || []).map(function (m) { return m.id; })",
     "  .filter(function (id) { return id.indexOf(providerName + '/') === 0; });",

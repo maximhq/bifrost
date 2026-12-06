@@ -152,11 +152,17 @@ fi
 # server), unless SILENT_UPSTREAM_URL already names one.
 SILENT_UPSTREAM_PID=""
 cleanup() {
+    # stop_clean_bifrost reads $? to keep server.log for a failed run; the commands
+    # below reset it, so capture it here and hand it back right before the call
+    # (errexit off, or handing back a failure would end the trap before the call).
+    local status=$?
+    set +e
     if [ -n "$SILENT_UPSTREAM_PID" ]; then
         kill "$SILENT_UPSTREAM_PID" 2>/dev/null || true
         wait "$SILENT_UPSTREAM_PID" 2>/dev/null || true
     fi
     if declare -F stop_clean_bifrost >/dev/null; then
+        (exit "$status")
         stop_clean_bifrost "$API_DIR/$REPORT_DIR"
     fi
 }
@@ -182,6 +188,9 @@ if [ -n "$BIFROST_BINARY" ]; then
     source "$SCRIPT_DIR/../lib/clean-bifrost.sh"
     boot_clean_bifrost "$BIFROST_BINARY" "$PORT" || exit 1
     BIFROST_BASE_URL="http://localhost:$PORT"
+    # Only a server booted clean holds no other providers that could delay the
+    # aggregate listing, so the list-models-timeout upper bound applies only here.
+    cmd+=(--env-var "clean_server=true")
 fi
 if [ -n "${BIFROST_BASE_URL:-}" ]; then
     cmd+=(--env-var "base_url=$BIFROST_BASE_URL")
