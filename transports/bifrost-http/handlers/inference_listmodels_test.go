@@ -106,17 +106,18 @@ func newElevenlabsScribeHandler(tb testing.TB, keys []schemas.Key, virtualKeys [
 		ClientConfig: &configstore.ClientConfig{}, ModelCatalog: catalog,
 	}, map[schemas.ModelProvider]configstore.ProviderConfig{
 		schemas.Elevenlabs: {
-			Keys:                     keys,
 			NetworkConfig:            &schemas.NetworkConfig{BaseURL: upstream.URL, AllowPrivateNetwork: true},
 			ConcurrencyAndBufferSize: &schemas.ConcurrencyAndBufferSize{Concurrency: 1, BufferSize: 10},
 		},
 		schemas.OpenAI: {
-			Keys:                     []schemas.Key{{ID: "openai-key", Models: schemas.WhiteList{"*"}, Value: *schemas.NewSecretVar("openai-provider-key"), Weight: 1}},
 			NetworkConfig:            &schemas.NetworkConfig{BaseURL: upstream.URL, AllowPrivateNetwork: true},
 			ConcurrencyAndBufferSize: &schemas.ConcurrencyAndBufferSize{Concurrency: 1, BufferSize: 10},
 		},
+	}, map[schemas.ModelProvider][]schemas.Key{
+		schemas.Elevenlabs: keys,
+		schemas.OpenAI:     {{ID: "openai-key", Models: schemas.WhiteList{"*"}, Value: *schemas.NewSecretVar("openai-provider-key"), Weight: 1}},
 	}, &configstore.GovernanceConfig{VirtualKeys: virtualKeys})
-	catalog.SetKeyConfigForProvider(schemas.OpenAI, libtest.Providers(config)[schemas.OpenAI].Keys)
+	catalog.SetKeyConfigForProvider(schemas.OpenAI, config.GetProviderKeys(schemas.OpenAI))
 	plugin, err := governance.Init(tb.Context(), nil, log, nil, config.LiveStore, catalog, nil)
 	require.NoError(tb, err)
 	client, err := bifrost.Init(tb.Context(), schemas.BifrostConfig{
@@ -125,7 +126,9 @@ func newElevenlabsScribeHandler(tb testing.TB, keys []schemas.Key, virtualKeys [
 	})
 	require.NoError(tb, err)
 	tb.Cleanup(client.Shutdown)
-	return NewInferenceHandler(nil, client, config), catalog, calls
+	h, err := NewInferenceHandler(nil, client, config)
+	require.NoError(tb, err)
+	return h, catalog, calls
 }
 
 func scribeVirtualKey(name string, allowed schemas.WhiteList, blocked schemas.BlackList, allProviders bool) configtables.TableVirtualKey {
@@ -268,7 +271,7 @@ func scribeCatalogAccess(catalog *modelcatalog.ModelCatalog, vk configtables.Tab
 		BlacklistedModels: config.BlacklistedModels, KeyIDs: config.KeyIDs(),
 	}}, nil)
 	return grant.NewAccess([]schemas.Permit{permit}, "", nil, "", func(provider, model string, allowed []string) bool {
-		return catalog.IsModelAllowedForProvider(schemas.ModelProvider(provider), model, nil, schemas.WhiteList(allowed))
+		return catalog.IsModelAllowedForProvider(schemas.ModelProvider(provider), model, nil, nil, schemas.WhiteList(allowed))
 	})
 }
 
@@ -283,11 +286,11 @@ func TestElevenlabsScribeDiscoveryVirtualKey(t *testing.T) {
 		scribeVirtualKey("discovery-blocked", schemas.WhiteList{"*"}, schemas.BlackList{"scribe_v2"}, true),
 	}
 	handler, catalog, _ := newElevenlabsScribeHandler(t, []schemas.Key{scribeProviderKey()}, vks)
-	manager := &mockModelsManager{
+	manager := &mockProviderManager{
 		filtered:   map[schemas.ModelProvider][]string{schemas.Elevenlabs: catalog.GetModelsForProvider(schemas.Elevenlabs)},
 		unfiltered: map[schemas.ModelProvider][]string{schemas.Elevenlabs: catalog.GetUnfilteredModelsForProvider(schemas.Elevenlabs)},
 	}
-	management := &ProviderHandler{modelsManager: manager, config: handler.config}
+	management := &ProviderHandler{manager: manager, config: handler.config}
 	providerModels := [][]string{
 		{"elevenlabs/eleven_turbo_v2_5", "elevenlabs/dictation"},
 		{"elevenlabs/dictation"},
@@ -457,8 +460,8 @@ func TestApplyListModelsProviderFilterDelegatesToTheModelsManager(t *testing.T) 
 		// serve the request, and the response is filtered per model afterwards.
 		{Provider: "anthropic"},
 	}, nil)
-	manager := &mockModelsManager{access: grant.NewAccess([]schemas.Permit{permit}, "", nil, "", nil)}
-	h := &CompletionHandler{modelsManager: manager}
+	manager := &mockProviderManager{access: grant.NewAccess([]schemas.Permit{permit}, "", nil, "", nil)}
+	h := &CompletionHandler{accessResolver: manager}
 
 	bifrostCtx := schemas.NewBifrostContext(context.Background(), time.Time{})
 
@@ -486,8 +489,8 @@ func TestApplyListModelsProviderFilterDelegatesToTheModelsManager(t *testing.T) 
 // Nothing resolved must leave the fan-out alone. Publishing an empty list here would mean "no
 // provider may serve this", turning an unrestricted request into one that lists nothing.
 func TestApplyListModelsProviderFilterLeavesFanOutAloneWhenNothingResolved(t *testing.T) {
-	manager := &mockModelsManager{}
-	h := &CompletionHandler{modelsManager: manager}
+	manager := &mockProviderManager{}
+	h := &CompletionHandler{accessResolver: manager}
 
 	bifrostCtx := schemas.NewBifrostContext(context.Background(), time.Time{})
 
@@ -582,3 +585,50 @@ func catalogWithDatasheetForTest(t testing.TB, ds *datasheet.Store) *modelcatalo
 
 // datasheetForTest returns a datasheet over a new live store closed when the test ends.
 var datasheetForTest = datasheettest.New
+// TestResponsesRetrieveForwardsLastEventID pins that GET /v1/responses/{id}?stream=true resumes a
+// Gemini Interactions stream at the caller's last_event_id rather than replaying it from the start.
+func TestResponsesRetrieveForwardsLastEventID(t *testing.T) {
+	query := make(chan string, 1)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case query <- r.URL.RawQuery:
+		default:
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "event: interaction.completed\ndata: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"v1_r\",\"status\":\"completed\",\"model\":\"gemini-3.8-flash\"}}\n\n")
+	}))
+	defer upstream.Close()
+	log := bifrost.NewNoOpLogger()
+	SetLogger(log)
+	config := libtest.FileOnlyGovernance(t, &lib.Config{ClientConfig: &configstore.ClientConfig{}},
+		map[schemas.ModelProvider]configstore.ProviderConfig{
+			schemas.Gemini: {
+				NetworkConfig:            &schemas.NetworkConfig{BaseURL: upstream.URL + "/v1beta", AllowPrivateNetwork: true},
+				ConcurrencyAndBufferSize: &schemas.ConcurrencyAndBufferSize{Concurrency: 1, BufferSize: 10},
+			},
+		},
+		map[schemas.ModelProvider][]schemas.Key{
+			schemas.Gemini: {{ID: "gemini-key", Models: schemas.WhiteList{"*"}, Value: *schemas.NewSecretVar("k"), Weight: 1}},
+		},
+		nil,
+	)
+	client, err := bifrost.Init(t.Context(), schemas.BifrostConfig{Account: lib.NewBaseAccount(config), Logger: log})
+	require.NoError(t, err)
+	defer client.Shutdown()
+	h, err := NewInferenceHandler(nil, client, config)
+	require.NoError(t, err)
+
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Request.Header.SetMethod("GET")
+	ctx.Request.SetRequestURI("/v1/responses/v1_r?provider=gemini&stream=true&last_event_id=evt_1")
+	ctx.SetUserValue("response_id", "v1_r")
+	h.responsesRetrieve(ctx)
+	require.Equal(t, 200, ctx.Response.StatusCode())
+	_, _ = io.ReadAll(ctx.Response.BodyStream())
+	select {
+	case got := <-query:
+		require.Contains(t, got, "last_event_id=evt_1")
+	case <-time.After(5 * time.Second):
+		t.Fatal("the upstream was never called")
+	}
+}

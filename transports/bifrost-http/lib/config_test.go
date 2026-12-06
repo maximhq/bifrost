@@ -359,6 +359,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -382,9 +385,11 @@ import (
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/encrypt"
 	"github.com/maximhq/bifrost/framework/featureflags"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/framework/mcpcatalog"
 	"github.com/maximhq/bifrost/framework/modelcatalog"
+	"github.com/maximhq/bifrost/framework/oauth2"
 	"github.com/maximhq/bifrost/framework/objectstore"
 	"github.com/maximhq/bifrost/framework/vectorstore"
 	"github.com/maximhq/bifrost/plugins/governance"
@@ -679,6 +684,7 @@ type MockConfigStore struct {
 
 	clientConfig     *configstore.ClientConfig
 	providers        map[schemas.ModelProvider]configstore.ProviderConfig
+	providerKeys     map[schemas.ModelProvider][]schemas.Key // each provider's key rows, in creation order
 	mcpConfig        *schemas.MCPConfig
 	mcpClients       []*schemas.MCPClientConfig
 	governanceConfig *configstore.GovernanceConfig
@@ -718,6 +724,7 @@ type MockConfigStore struct {
 func NewMockConfigStore() *MockConfigStore {
 	return &MockConfigStore{
 		providers:     make(map[schemas.ModelProvider]configstore.ProviderConfig),
+		providerKeys:  make(map[schemas.ModelProvider][]schemas.Key),
 		configEntries: make(map[string]string),
 	}
 }
@@ -840,12 +847,25 @@ func (m *MockConfigStore) UpdateClientMetadata(ctx context.Context, patch map[st
 }
 
 // Provider config
-func (m *MockConfigStore) UpdateProvidersConfig(ctx context.Context, providers map[schemas.ModelProvider]configstore.ProviderConfig, tx ...*gorm.DB) error {
+
+// UpdateProvidersConfig replaces the stored providers and, like the real store, writes keys[p] for
+// each provider p with an entry in keys while a provider without one keeps its stored keys.
+func (m *MockConfigStore) UpdateProvidersConfig(ctx context.Context, providers map[schemas.ModelProvider]configstore.ProviderConfig, keys map[schemas.ModelProvider][]schemas.Key, tx ...*gorm.DB) error {
+	storedKeys := make(map[schemas.ModelProvider][]schemas.Key, len(providers))
+	for provider := range providers {
+		if providerKeys, ok := keys[provider]; ok {
+			storedKeys[provider] = providerKeys
+		} else {
+			storedKeys[provider] = m.providerKeys[provider]
+		}
+	}
 	m.providers = providers
+	m.providerKeys = storedKeys
 	m.providersConfigUpdated = true
 	return nil
 }
 
+// GetProvidersConfig returns the stored providers, keyless as the real store returns them.
 func (m *MockConfigStore) GetProvidersConfig(ctx context.Context) (map[schemas.ModelProvider]configstore.ProviderConfig, error) {
 	if len(m.providers) == 0 {
 		return nil, nil
@@ -853,63 +873,76 @@ func (m *MockConfigStore) GetProvidersConfig(ctx context.Context) (map[schemas.M
 	return m.providers, nil
 }
 
+// AddProvider stores a new provider without keys, as the real store does; CreateProviderKey adds them.
 func (m *MockConfigStore) AddProvider(ctx context.Context, provider schemas.ModelProvider, config configstore.ProviderConfig, tx ...*gorm.DB) error {
 	m.providers[provider] = config
+	m.setProviderKeys(provider, nil)
 	return nil
 }
 
+// UpdateProvider replaces a provider's settings; its keys stay as stored.
 func (m *MockConfigStore) UpdateProvider(ctx context.Context, provider schemas.ModelProvider, config configstore.ProviderConfig, tx ...*gorm.DB) error {
 	m.providers[provider] = config
 	return nil
 }
 
+// DeleteProvider removes a provider and its keys.
 func (m *MockConfigStore) DeleteProvider(ctx context.Context, provider schemas.ModelProvider, tx ...*gorm.DB) error {
 	delete(m.providers, provider)
+	delete(m.providerKeys, provider)
 	return nil
 }
 
+// setProviderKeys stores a provider's keys, making the key map on first use so a mock built as a
+// bare literal works too.
+func (m *MockConfigStore) setProviderKeys(provider schemas.ModelProvider, keys []schemas.Key) {
+	if m.providerKeys == nil {
+		m.providerKeys = make(map[schemas.ModelProvider][]schemas.Key)
+	}
+	m.providerKeys[provider] = keys
+}
+
+// GetProviderKeys returns a copy of a provider's keys, or ErrNotFound when the provider is not stored.
 func (m *MockConfigStore) GetProviderKeys(ctx context.Context, provider schemas.ModelProvider) ([]schemas.Key, error) {
-	config, ok := m.providers[provider]
-	if !ok {
+	if _, ok := m.providers[provider]; !ok {
 		return nil, configstore.ErrNotFound
 	}
-	return append([]schemas.Key(nil), config.Keys...), nil
+	return append([]schemas.Key(nil), m.providerKeys[provider]...), nil
 }
 
+// CreateProviderKey appends a key to a stored provider's keys.
 func (m *MockConfigStore) CreateProviderKey(ctx context.Context, provider schemas.ModelProvider, key schemas.Key, tx ...*gorm.DB) error {
-	config, ok := m.providers[provider]
-	if !ok {
+	if _, ok := m.providers[provider]; !ok {
 		return configstore.ErrNotFound
 	}
-	config.Keys = append(config.Keys, key)
-	m.providers[provider] = config
+	m.setProviderKeys(provider, append(m.providerKeys[provider], key))
 	return nil
 }
 
+// UpdateProviderKey replaces the key with keyID in a stored provider's keys.
 func (m *MockConfigStore) UpdateProviderKey(ctx context.Context, provider schemas.ModelProvider, keyID string, key schemas.Key, tx ...*gorm.DB) error {
-	config, ok := m.providers[provider]
-	if !ok {
+	if _, ok := m.providers[provider]; !ok {
 		return configstore.ErrNotFound
 	}
-	for i := range config.Keys {
-		if config.Keys[i].ID == keyID {
-			config.Keys[i] = key
-			m.providers[provider] = config
+	keys := m.providerKeys[provider]
+	for i := range keys {
+		if keys[i].ID == keyID {
+			keys[i] = key
 			return nil
 		}
 	}
 	return configstore.ErrNotFound
 }
 
+// DeleteProviderKey removes the key with keyID from a stored provider's keys.
 func (m *MockConfigStore) DeleteProviderKey(ctx context.Context, provider schemas.ModelProvider, keyID string, tx ...*gorm.DB) error {
-	config, ok := m.providers[provider]
-	if !ok {
+	if _, ok := m.providers[provider]; !ok {
 		return configstore.ErrNotFound
 	}
-	for i := range config.Keys {
-		if config.Keys[i].ID == keyID {
-			config.Keys = append(config.Keys[:i], config.Keys[i+1:]...)
-			m.providers[provider] = config
+	keys := m.providerKeys[provider]
+	for i := range keys {
+		if keys[i].ID == keyID {
+			m.setProviderKeys(provider, append(keys[:i:i], keys[i+1:]...))
 			return nil
 		}
 	}
@@ -1053,6 +1086,7 @@ func (m *MockConfigStore) GetProtectedMCPLibrarySlugs(ctx context.Context) ([]st
 	return []string{}, nil
 }
 
+// DeleteMCPClientConfig drops the client with this ID.
 func (m *MockConfigStore) DeleteMCPClientConfig(ctx context.Context, id string) error {
 	filtered := make([]*schemas.MCPClientConfig, 0, len(m.mcpClients))
 	for _, client := range m.mcpClients {
@@ -1207,6 +1241,7 @@ func (m *MockConfigStore) UpdateCustomer(ctx context.Context, customer *tables.T
 	return nil
 }
 
+// DeleteCustomer accepts every delete.
 func (m *MockConfigStore) DeleteCustomer(ctx context.Context, id string, tx ...*gorm.DB) error {
 	return nil
 }
@@ -1236,6 +1271,7 @@ func (m *MockConfigStore) UpdateTeam(ctx context.Context, team *tables.TableTeam
 	return nil
 }
 
+// DeleteTeam accepts every delete.
 func (m *MockConfigStore) DeleteTeam(ctx context.Context, id string, tx ...*gorm.DB) error {
 	return nil
 }
@@ -1273,6 +1309,7 @@ func (m *MockConfigStore) UpdateVirtualKey(ctx context.Context, virtualKey *tabl
 	return nil
 }
 
+// DeleteVirtualKey accepts every delete.
 func (m *MockConfigStore) DeleteVirtualKey(ctx context.Context, id string, tx ...*gorm.DB) error {
 	return nil
 }
@@ -1301,6 +1338,7 @@ func (m *MockConfigStore) GetAgentRegistration(ctx context.Context, name string)
 	return nil, nil
 }
 
+// DeleteAgentRegistration accepts every delete.
 func (m *MockConfigStore) DeleteAgentRegistration(ctx context.Context, name string) error {
 	return nil
 }
@@ -1373,6 +1411,7 @@ func (m *MockConfigStore) ListExpiredVirtualKeysForDeletion(ctx context.Context,
 	return nil, nil
 }
 
+// DeleteExpiredVirtualKey deletes nothing: no key qualifies.
 func (m *MockConfigStore) DeleteExpiredVirtualKey(ctx context.Context, id string, now time.Time, includeUnset bool) (*tables.TableVirtualKey, error) {
 	return nil, nil
 }
@@ -2687,7 +2726,11 @@ func (m *MockConfigStore) CreateFolder(ctx context.Context, folder *tables.Table
 func (m *MockConfigStore) UpdateFolder(ctx context.Context, folder *tables.TableFolder) error {
 	return nil
 }
-func (m *MockConfigStore) DeleteFolder(ctx context.Context, id string) error { return nil }
+
+// DeleteFolder accepts every delete.
+func (m *MockConfigStore) DeleteFolder(ctx context.Context, id string) error {
+	return nil
+}
 
 // Prompt Repository - Prompts
 func (m *MockConfigStore) GetPrompts(ctx context.Context, folderID *string) ([]tables.TablePrompt, error) {
@@ -2723,7 +2766,11 @@ func (m *MockConfigStore) GetLatestPromptVersion(ctx context.Context, promptID s
 func (m *MockConfigStore) CreatePromptVersion(ctx context.Context, version *tables.TablePromptVersion) error {
 	return nil
 }
-func (m *MockConfigStore) DeletePromptVersion(ctx context.Context, id uint) error { return nil }
+
+// DeletePromptVersion accepts every delete.
+func (m *MockConfigStore) DeletePromptVersion(ctx context.Context, id uint) error {
+	return nil
+}
 
 // Skills Repository
 func (m *MockConfigStore) CreateSkill(ctx context.Context, skill *tables.TableSkill, version string, objectStore objectstore.ObjectStore) error {
@@ -2826,7 +2873,9 @@ func createTempDir(t *testing.T) string {
 	return dir
 }
 
-// createConfigFile creates a config.json file with the given data
+// createConfigFile creates a config.json file with the given data. ConfigData holds a provider's
+// keys in ProviderKeys, apart from its Providers entry, and marshals without them, so the
+// "providers" section is written here in the file's shape: each entry with its "keys" nested.
 func createConfigFile(t *testing.T, dir string, data *ConfigData) {
 	t.Helper()
 	configPath := filepath.Join(dir, "config.json")
@@ -2834,9 +2883,54 @@ func createConfigFile(t *testing.T, dir string, data *ConfigData) {
 	if err != nil {
 		t.Fatalf("failed to marshal config data: %v", err)
 	}
+	if data != nil && (data.Providers != nil || data.ProviderKeys != nil) {
+		var sections map[string]json.RawMessage
+		if err := json.Unmarshal(jsonData, &sections); err != nil {
+			t.Fatalf("failed to split config data into sections: %v", err)
+		}
+		providersJSON, err := json.Marshal(providerFileEntries(data.Providers, data.ProviderKeys))
+		if err != nil {
+			t.Fatalf("failed to marshal config.json providers: %v", err)
+		}
+		sections["providers"] = providersJSON
+		if jsonData, err = json.MarshalIndent(sections, "", "  "); err != nil {
+			t.Fatalf("failed to marshal config data: %v", err)
+		}
+	}
 	if err := os.WriteFile(configPath, jsonData, 0644); err != nil {
 		t.Fatalf("failed to write config file: %v", err)
 	}
+}
+
+// providerFileEntries joins ConfigData's Providers and ProviderKeys into config.json's
+// "providers" entries, each provider's keys nested inside its entry.
+func providerFileEntries(providers map[string]configstore.ProviderConfig, keys map[string][]schemas.Key) map[string]providerFileEntry {
+	entries := make(map[string]providerFileEntry, len(providers))
+	for name, config := range providers {
+		entries[name] = providerFileEntry{Keys: keys[name], ProviderConfig: config}
+	}
+	for name, providerKeys := range keys {
+		if _, ok := entries[name]; !ok {
+			entries[name] = providerFileEntry{Keys: providerKeys}
+		}
+	}
+	return entries
+}
+
+// splitProviderEntries splits config.json "providers" entries into ConfigData's Providers and
+// ProviderKeys, as ConfigData.UnmarshalJSON does. A nil map gives nil maps, so the file keeps no
+// "providers" entries.
+func splitProviderEntries(entries map[string]providerFileEntry) (map[string]configstore.ProviderConfig, map[string][]schemas.Key) {
+	if entries == nil {
+		return nil, nil
+	}
+	providers := make(map[string]configstore.ProviderConfig, len(entries))
+	keys := make(map[string][]schemas.Key, len(entries))
+	for name, entry := range entries {
+		providers[name] = entry.ProviderConfig
+		keys[name] = entry.Keys
+	}
+	return providers, keys
 }
 
 // TestValidateClientConfig_AuthCodeTTL covers the load-time invariant check that
@@ -2929,6 +3023,82 @@ func TestValidateClientConfig_AllowedRedirectURIsWildcard(t *testing.T) {
 			require.Contains(t, err.Error(), "allowed_redirect_uris")
 		} else {
 			require.NoError(t, err, "%v", tc.uris)
+		}
+	}
+}
+
+// TestValidateClientConfig_BrowserBaseURL pins that a malformed browser_base_url
+// stops startup rather than falling back to the issuer, which on a split network
+// would send browsers to a hostname they cannot resolve.
+func TestValidateClientConfig_BrowserBaseURL(t *testing.T) {
+	for _, tc := range []struct {
+		value   string
+		wantErr bool
+	}{
+		{"", false},
+		{"https://bifrost.corp.example.com", false},
+		{"https://bifrost.corp.example.com/bifrost/", false},
+		{"bifrost.corp.example.com", true},
+		{"ftp://bifrost.corp.example.com", true},
+		{"https://bifrost.corp.example.com?x=1", true},
+		{"https://user:pass@bifrost.corp.example.com", true},
+	} {
+		err := validateClientConfig(&configstore.ClientConfig{OAuth2ServerConfig: &tables.OAuth2ServerConfig{BrowserBaseURL: schemas.NewSecretVar(tc.value)}})
+		if tc.wantErr {
+			require.Error(t, err, tc.value)
+			require.Contains(t, err.Error(), "browser_base_url")
+			require.NotContains(t, err.Error(), tc.value, "the error must not echo a value that may come from a secret")
+		} else {
+			require.NoError(t, err, tc.value)
+		}
+	}
+
+	t.Setenv("BIFROST_TEST_BROWSER_URL", "")
+	err := validateClientConfig(&configstore.ClientConfig{OAuth2ServerConfig: &tables.OAuth2ServerConfig{BrowserBaseURL: schemas.NewSecretVar("env.BIFROST_TEST_BROWSER_URL")}})
+	require.ErrorContains(t, err, "browser_base_url references env.BIFROST_TEST_BROWSER_URL, which resolves to an empty value")
+}
+
+// TestValidateClientConfig_AdditionalIssuers pins the rules that keep issuer
+// selection unambiguous: each entry needs the primary, is an absolute URL, and
+// has a hostname no other issuer uses, since the hostname picks the issuer.
+func TestValidateClientConfig_AdditionalIssuers(t *testing.T) {
+	t.Setenv("BIFROST_TEST_TUNNEL_ISSUER", "")
+	cfg := func(primary string, extra ...string) *configstore.ClientConfig {
+		oc := &tables.OAuth2ServerConfig{}
+		if primary != "" {
+			oc.IssuerURL = schemas.NewSecretVar(primary)
+		}
+		for _, e := range extra {
+			oc.AdditionalIssuerURLs = append(oc.AdditionalIssuerURLs, schemas.NewSecretVar(e))
+		}
+		return &configstore.ClientConfig{OAuth2ServerConfig: oc}
+	}
+	tooMany := make([]string, configstore.MaxAdditionalIssuerURLs+1)
+	for i := range tooMany {
+		tooMany[i] = fmt.Sprintf("https://tunnel-%d.example.com", i)
+	}
+	for name, tc := range map[string]struct {
+		cc      *configstore.ClientConfig
+		wantErr string
+	}{
+		"none":                     {cfg("https://corp.example.com"), ""},
+		"one, with a base path":    {cfg("https://corp.example.com", "https://tunnel.example.com/bifrost/"), ""},
+		"without a primary":        {cfg("", "https://tunnel.example.com"), "requires issuer_url"},
+		"not absolute":             {cfg("https://corp.example.com", "tunnel.example.com"), "additional_issuer_urls[0] must be an absolute"},
+		"empty entry":              {cfg("https://corp.example.com", ""), "additional_issuer_urls[0] is empty"},
+		"unresolved reference":     {cfg("https://corp.example.com", "env.BIFROST_TEST_TUNNEL_ISSUER"), "additional_issuer_urls[0] references env.BIFROST_TEST_TUNNEL_ISSUER, which resolves to an empty value"},
+		"primary's hostname":       {cfg("https://corp.example.com", "https://CORP.example.com:443/other"), "repeats the hostname"},
+		"IPv6 zone identifier":     {cfg("https://corp.example.com", "https://[fe80::1%25eth0]"), "additional_issuer_urls[0] host must not be percent-encoded"},
+		"percent-encoded hostname": {cfg("https://corp.example.com", "https://tunn%65l.example.com"), "additional_issuer_urls[0] must be an absolute"},
+		"IPv6 with a port":         {cfg("https://corp.example.com", "https://[2001:db8::1]:8443"), ""},
+		"another entry's hostname": {cfg("https://corp.example.com", "https://tunnel.example.com", "http://tunnel.example.com:80"), "additional_issuer_urls[1] repeats the hostname"},
+		"over the limit":           {cfg("https://corp.example.com", tooMany...), "at most"},
+	} {
+		err := validateClientConfig(tc.cc)
+		if tc.wantErr == "" {
+			require.NoError(t, err, name)
+		} else {
+			require.ErrorContains(t, err, tc.wantErr, name)
 		}
 	}
 }
@@ -3233,8 +3403,9 @@ func makeClientConfig(initialPoolSize int, enableLogging bool) *configstore.Clie
 	}
 }
 
-func makeProviderConfig(keyName, keyValue string) configstore.ProviderConfig {
-	return configstore.ProviderConfig{
+// makeProviderConfig creates a config.json provider entry with one key.
+func makeProviderConfig(keyName, keyValue string) providerFileEntry {
+	return providerFileEntry{
 		Keys: []schemas.Key{
 			{
 				ID:     uuid.NewString(),
@@ -3301,13 +3472,14 @@ func createTestSQLiteConfigStore(t *testing.T, dir string) configstore.ConfigSto
 }
 
 // makeConfigDataWithProviders creates a ConfigData with only providers configured
-func makeConfigDataWithProviders(providers map[string]configstore.ProviderConfig) *ConfigData {
+func makeConfigDataWithProviders(providers map[string]providerFileEntry) *ConfigData {
 	return makeConfigDataWithProvidersAndDir(providers, "")
 }
 
 // makeConfigDataWithProvidersAndDir creates a ConfigData with providers and a specific temp directory for the DB
-func makeConfigDataWithProvidersAndDir(providers map[string]configstore.ProviderConfig, tempDir string) *ConfigData {
+func makeConfigDataWithProvidersAndDir(providers map[string]providerFileEntry, tempDir string) *ConfigData {
 	dbPath := filepath.Join(tempDir, "config.db")
+	providerConfigs, providerKeys := splitProviderEntries(providers)
 	return &ConfigData{
 		Client: &configstore.ClientConfig{
 			InitialPoolSize:      10,
@@ -3322,18 +3494,20 @@ func makeConfigDataWithProvidersAndDir(providers map[string]configstore.Provider
 				Path: dbPath,
 			},
 		},
-		Providers: providers,
+		Providers:    providerConfigs,
+		ProviderKeys: providerKeys,
 	}
 }
 
 // makeConfigDataWithVirtualKeys creates a ConfigData with providers and virtual keys
-func makeConfigDataWithVirtualKeys(providers map[string]configstore.ProviderConfig, vks []tables.TableVirtualKey) *ConfigData {
+func makeConfigDataWithVirtualKeys(providers map[string]providerFileEntry, vks []tables.TableVirtualKey) *ConfigData {
 	return makeConfigDataWithVirtualKeysAndDir(providers, vks, "")
 }
 
 // makeConfigDataWithVirtualKeysAndDir creates a ConfigData with providers, virtual keys, and a specific temp directory
-func makeConfigDataWithVirtualKeysAndDir(providers map[string]configstore.ProviderConfig, vks []tables.TableVirtualKey, tempDir string) *ConfigData {
+func makeConfigDataWithVirtualKeysAndDir(providers map[string]providerFileEntry, vks []tables.TableVirtualKey, tempDir string) *ConfigData {
 	dbPath := filepath.Join(tempDir, "config.db")
+	providerConfigs, providerKeys := splitProviderEntries(providers)
 	return &ConfigData{
 		Client: &configstore.ClientConfig{
 			InitialPoolSize:      10,
@@ -3348,7 +3522,8 @@ func makeConfigDataWithVirtualKeysAndDir(providers map[string]configstore.Provid
 				Path: dbPath,
 			},
 		},
-		Providers: providers,
+		Providers:    providerConfigs,
+		ProviderKeys: providerKeys,
 		Governance: &configstore.GovernanceConfig{
 			VirtualKeys: vks,
 		},
@@ -3356,12 +3531,12 @@ func makeConfigDataWithVirtualKeysAndDir(providers map[string]configstore.Provid
 }
 
 // makeConfigDataFull creates a full ConfigData with all configurations
-func makeConfigDataFull(client *configstore.ClientConfig, providers map[string]configstore.ProviderConfig, governance *configstore.GovernanceConfig) *ConfigData {
+func makeConfigDataFull(client *configstore.ClientConfig, providers map[string]providerFileEntry, governance *configstore.GovernanceConfig) *ConfigData {
 	return makeConfigDataFullWithDir(client, providers, governance, "")
 }
 
 // makeConfigDataFullWithDir creates a full ConfigData with all configurations and a specific temp directory
-func makeConfigDataFullWithDir(client *configstore.ClientConfig, providers map[string]configstore.ProviderConfig, governance *configstore.GovernanceConfig, tempDir string) *ConfigData {
+func makeConfigDataFullWithDir(client *configstore.ClientConfig, providers map[string]providerFileEntry, governance *configstore.GovernanceConfig, tempDir string) *ConfigData {
 	if client == nil {
 		client = &configstore.ClientConfig{
 			InitialPoolSize:      10,
@@ -3371,6 +3546,7 @@ func makeConfigDataFullWithDir(client *configstore.ClientConfig, providers map[s
 		}
 	}
 	dbPath := filepath.Join(tempDir, "config.db")
+	providerConfigs, providerKeys := splitProviderEntries(providers)
 	return &ConfigData{
 		Client: client,
 		ConfigStoreConfig: &configstore.Config{
@@ -3380,14 +3556,15 @@ func makeConfigDataFullWithDir(client *configstore.ClientConfig, providers map[s
 				Path: dbPath,
 			},
 		},
-		Providers:  providers,
-		Governance: governance,
+		Providers:    providerConfigs,
+		ProviderKeys: providerKeys,
+		Governance:   governance,
 	}
 }
 
-// makeProviderConfigWithNetwork creates a provider config with network settings
-func makeProviderConfigWithNetwork(keyName, keyValue, baseURL string) configstore.ProviderConfig {
-	return configstore.ProviderConfig{
+// makeProviderConfigWithNetwork creates a config.json provider entry with one key and network settings
+func makeProviderConfigWithNetwork(keyName, keyValue, baseURL string) providerFileEntry {
+	return providerFileEntry{
 		Keys: []schemas.Key{
 			{
 				ID:     uuid.NewString(),
@@ -3396,18 +3573,22 @@ func makeProviderConfigWithNetwork(keyName, keyValue, baseURL string) configstor
 				Weight: 1,
 			},
 		},
-		NetworkConfig: &schemas.NetworkConfig{
-			BaseURL: baseURL,
+		ProviderConfig: configstore.ProviderConfig{
+			NetworkConfig: &schemas.NetworkConfig{
+				BaseURL: baseURL,
+			},
 		},
 	}
 }
 
-// makeProviderConfigWithMultipleKeys creates a provider config with multiple keys
-func makeProviderConfigWithMultipleKeys(keys []schemas.Key, baseURL string) configstore.ProviderConfig {
-	return configstore.ProviderConfig{
+// makeProviderConfigWithMultipleKeys creates a config.json provider entry with multiple keys
+func makeProviderConfigWithMultipleKeys(keys []schemas.Key, baseURL string) providerFileEntry {
+	return providerFileEntry{
 		Keys: keys,
-		NetworkConfig: &schemas.NetworkConfig{
-			BaseURL: baseURL,
+		ProviderConfig: configstore.ProviderConfig{
+			NetworkConfig: &schemas.NetworkConfig{
+				BaseURL: baseURL,
+			},
 		},
 	}
 }
@@ -3489,13 +3670,34 @@ func verifyProviderInDB(t *testing.T, store configstore.ConfigStore, provider sc
 	if err != nil {
 		t.Fatalf("failed to get providers from DB: %v", err)
 	}
-	cfg, exists := providers[provider]
-	if !exists {
+	if _, exists := providers[provider]; !exists {
 		t.Fatalf("provider %s not found in DB", provider)
 	}
-	if len(cfg.Keys) != expectedKeyCount {
-		t.Errorf("expected %d keys for provider %s, got %d", expectedKeyCount, provider, len(cfg.Keys))
+	keys, err := store.GetProviderKeys(ctx, provider)
+	if err != nil {
+		t.Fatalf("failed to get keys of provider %s from DB: %v", provider, err)
 	}
+	if len(keys) != expectedKeyCount {
+		t.Errorf("expected %d keys for provider %s, got %d", expectedKeyCount, provider, len(keys))
+	}
+}
+
+// dbProvidersAndKeys reads every provider store holds and, for each, its keys in creation order:
+// what GetProvidersConfig returned in one map before a provider's keys moved out of its config.
+func dbProvidersAndKeys(ctx context.Context, store configstore.ConfigStore) (map[schemas.ModelProvider]configstore.ProviderConfig, map[schemas.ModelProvider][]schemas.Key, error) {
+	providers, err := store.GetProvidersConfig(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	keys := make(map[schemas.ModelProvider][]schemas.Key, len(providers))
+	for provider := range providers {
+		providerKeys, err := store.GetProviderKeys(ctx, provider)
+		if err != nil {
+			return nil, nil, err
+		}
+		keys[provider] = providerKeys
+	}
+	return providers, keys, nil
 }
 
 // verifyVirtualKeyInDB checks that a virtual key exists in the database
@@ -3622,27 +3824,25 @@ func TestLoadConfig_ClientConfig_Merge(t *testing.T) {
 
 // TestLoadConfig_Providers_Merge tests provider keys merge from DB and file
 func TestLoadConfig_Providers_Merge(t *testing.T) {
-	// Setup DB providers
-	dbProviders := make(map[schemas.ModelProvider]configstore.ProviderConfig)
-	dbProviders[schemas.OpenAI] = configstore.ProviderConfig{
-		Keys: []schemas.Key{
-			{
-				ID:     "key-1",
-				Name:   "openai-db-key-1",
-				Value:  *schemas.NewSecretVar("sk-db-123"),
-				Weight: 1,
-			},
-			{
-				ID:     "key-2",
-				Name:   "openai-db-key-2",
-				Value:  *schemas.NewSecretVar("sk-db-456"),
-				Weight: 1,
-			},
+	// Setup DB provider keys
+	dbKeys := make(map[schemas.ModelProvider][]schemas.Key)
+	dbKeys[schemas.OpenAI] = []schemas.Key{
+		{
+			ID:     "key-1",
+			Name:   "openai-db-key-1",
+			Value:  *schemas.NewSecretVar("sk-db-123"),
+			Weight: 1,
+		},
+		{
+			ID:     "key-2",
+			Name:   "openai-db-key-2",
+			Value:  *schemas.NewSecretVar("sk-db-456"),
+			Weight: 1,
 		},
 	}
 
 	// Setup file providers with some overlapping and some new keys
-	fileProviders := map[string]configstore.ProviderConfig{
+	fileProviders := map[string]providerFileEntry{
 		"openai": {
 			Keys: []schemas.Key{
 				{
@@ -3664,12 +3864,12 @@ func TestLoadConfig_Providers_Merge(t *testing.T) {
 	// Simulate merge logic
 	for providerName, fileCfg := range fileProviders {
 		provider := schemas.ModelProvider(providerName)
-		if existingCfg, exists := dbProviders[provider]; exists {
+		if existingKeys, exists := dbKeys[provider]; exists {
 			// Merge keys
 			keysToAdd := make([]schemas.Key, 0)
 			for _, newKey := range fileCfg.Keys {
 				found := false
-				for _, existingKey := range existingCfg.Keys {
+				for _, existingKey := range existingKeys {
 					if existingKey.Name == newKey.Name || existingKey.ID == newKey.ID || existingKey.Value == newKey.Value {
 						found = true
 						break
@@ -3679,20 +3879,19 @@ func TestLoadConfig_Providers_Merge(t *testing.T) {
 					keysToAdd = append(keysToAdd, newKey)
 				}
 			}
-			existingCfg.Keys = append(existingCfg.Keys, keysToAdd...)
-			dbProviders[provider] = existingCfg
+			dbKeys[provider] = append(existingKeys, keysToAdd...)
 		}
 	}
 
 	// Verify merge results
-	openaiCfg := dbProviders[schemas.OpenAI]
-	if len(openaiCfg.Keys) != 3 {
-		t.Errorf("Expected 3 keys after merge (2 from DB + 1 new from file), got %d", len(openaiCfg.Keys))
+	openaiKeys := dbKeys[schemas.OpenAI]
+	if len(openaiKeys) != 3 {
+		t.Errorf("Expected 3 keys after merge (2 from DB + 1 new from file), got %d", len(openaiKeys))
 	}
 
 	// Verify the keys
 	keyNames := make(map[string]bool)
-	for _, key := range openaiCfg.Keys {
+	for _, key := range openaiKeys {
 		keyNames[key.Name] = true
 	}
 
@@ -3858,6 +4057,67 @@ func TestMergeMCPConfig_HashReconciliationUpdatesAndCreates(t *testing.T) {
 	require.NotEmpty(t, byName["filesystem_tools"].ConfigHash)
 }
 
+// TestMergeMCPConfig_ToolSyncIntervalAndTimeoutEditsSyncFromFile: an edit to only
+// tool_sync_interval or tool_execution_timeout on an existing config.json client
+// must update the stored client on restart, not keep the stored row.
+func TestMergeMCPConfig_ToolSyncIntervalAndTimeoutEditsSyncFromFile(t *testing.T) {
+	initTestLogger()
+
+	tests := []struct {
+		name  string
+		edit  func(c *schemas.MCPClientConfig)
+		check func(t *testing.T, row tables.TableMCPClient)
+	}{
+		{
+			name: "tool_sync_interval",
+			edit: func(c *schemas.MCPClientConfig) { c.ToolSyncInterval = 60 * time.Second },
+			check: func(t *testing.T, row tables.TableMCPClient) {
+				require.Equal(t, 60, row.ToolSyncInterval)
+			},
+		},
+		{
+			name: "tool_execution_timeout",
+			edit: func(c *schemas.MCPClientConfig) { c.ToolExecutionTimeout = 45 * time.Second },
+			check: func(t *testing.T, row tables.TableMCPClient) {
+				require.Equal(t, 45, row.ToolExecutionTimeout)
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			client := func() *schemas.MCPClientConfig {
+				return &schemas.MCPClientConfig{
+					Name:             "echo_http",
+					ConnectionType:   schemas.MCPConnectionTypeHTTP,
+					ConnectionString: schemas.NewSecretVar("http://localhost:3001/mcp"),
+					ToolsToExecute:   schemas.WhiteList{"*"},
+				}
+			}
+
+			stored := client()
+			stored.ID = "mcp-existing"
+			storedRow, err := mcpClientConfigToTable(stored)
+			require.NoError(t, err)
+			stored.ConfigHash, err = configstore.GenerateMCPClientHash(storedRow)
+			require.NoError(t, err)
+			store := NewMockConfigStore()
+			store.mcpConfig = &schemas.MCPConfig{}
+			store.mcpClients = []*schemas.MCPClientConfig{stored}
+
+			fileClient := client()
+			tc.edit(fileClient)
+			fileMCP := &MCPFileConfig{ClientConfigs: []*schemas.MCPClientConfig{fileClient}}
+
+			cfg := &Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}, boot: &bootConfig{}}
+			mergeMCPConfig(context.Background(), cfg, &ConfigData{MCP: fileMCP}, store.mcpClients)
+
+			require.Len(t, store.mcpClientConfigUpdates, 1, "an edit to only %s in config.json must update the stored client", tc.name)
+			require.Equal(t, "mcp-existing", store.mcpClientConfigUpdates[0].ID)
+			tc.check(t, store.mcpClientConfigUpdates[0].Config)
+		})
+	}
+}
+
 // TestSourceOfTruthConfigJSON_MCPMissingLeavesDBUntouched verifies missing mcp does not prune DB MCP clients.
 func TestSourceOfTruthConfigJSON_MCPMissingLeavesDBUntouched(t *testing.T) {
 	initTestLogger()
@@ -3950,6 +4210,212 @@ func TestLoadMCPConfig_RefusesAuthTypesCreateRefuses(t *testing.T) {
 	require.NotNil(t, cfg.MCPConfig)
 	assert.Equal(t, []string{"plain_http"}, mcpClientNames(cfg.boot.mcpClients), "the runtime")
 	assert.Equal(t, []string{"plain_http"}, mcpClientNames(store.mcpConfigsCreated), "the store")
+}
+
+// TestLoadMCPConfig_ClientCredentialsResolvesTokenEndpoint: a config.json
+// client_credentials client without token_url has it discovered and stored on
+// load, the way the API does on save; one whose endpoint cannot be resolved, or
+// that runs over STDIO, is skipped.
+func TestLoadMCPConfig_ClientCredentialsResolvesTokenEndpoint(t *testing.T) {
+	initTestLogger()
+	var upstream *httptest.Server
+	mux := http.NewServeMux()
+	mux.HandleFunc("/mcp", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("WWW-Authenticate", `Bearer resource_metadata="`+upstream.URL+`/prm"`)
+		w.WriteHeader(http.StatusUnauthorized)
+	})
+	mux.HandleFunc("/prm", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"resource": upstream.URL + "/mcp", "authorization_servers": []string{upstream.URL}})
+	})
+	mux.HandleFunc("/.well-known/oauth-authorization-server", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"issuer": upstream.URL, "token_endpoint": upstream.URL + "/token", "grant_types_supported": []string{"client_credentials"}})
+	})
+	upstream = httptest.NewServer(mux)
+	t.Cleanup(upstream.Close)
+	bare := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(bare.Close)
+	// The discovery client refuses loopback addresses outside tests.
+	oauth2.SetDiscoveryDialContextForTests((&net.Dialer{}).DialContext)
+	t.Cleanup(func() { oauth2.SetDiscoveryDialContextForTests(nil) })
+
+	cc := func() *schemas.MCPClientCredentialsConfig {
+		return &schemas.MCPClientCredentialsConfig{ClientID: schemas.NewSecretVar("bifrost"), ClientSecret: schemas.NewSecretVar("s")}
+	}
+	store := NewMockConfigStore()
+	store.mcpConfig = &schemas.MCPConfig{}
+	cfg := &Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}}
+	configData := &ConfigData{MCP: &MCPFileConfig{ClientConfigs: []*schemas.MCPClientConfig{
+		{Name: "cc_discovered", ConnectionType: schemas.MCPConnectionTypeHTTP, ConnectionString: schemas.NewSecretVar(upstream.URL + "/mcp"), AuthType: schemas.MCPAuthTypeClientCredentials, ClientCredentials: cc()},
+		{Name: "cc_no_metadata", ConnectionType: schemas.MCPConnectionTypeHTTP, ConnectionString: schemas.NewSecretVar(bare.URL + "/mcp"), AuthType: schemas.MCPAuthTypeClientCredentials, ClientCredentials: cc()},
+		{Name: "cc_on_stdio", ConnectionType: schemas.MCPConnectionTypeSTDIO, StdioConfig: &schemas.MCPStdioConfig{Command: "true"}, AuthType: schemas.MCPAuthTypeClientCredentials, ClientCredentials: cc()},
+	}}}
+
+	loadMCPConfig(context.Background(), cfg, configData)
+
+	require.NotNil(t, cfg.MCPConfig)
+	assert.Equal(t, []string{"cc_discovered"}, mcpClientNames(cfg.boot.mcpClients))
+	require.Len(t, store.mcpConfigsCreated, 1)
+	stored := store.mcpConfigsCreated[0].ClientCredentials
+	require.NotNil(t, stored)
+	assert.Equal(t, upstream.URL+"/token", stored.TokenURL, "the discovered endpoint is stored")
+	assert.Equal(t, schemas.ClientSecretBasic, stored.AuthMethod)
+}
+
+// ccMetadataUpstream is an MCP server whose authorization server, on the same
+// host, advertises the client_credentials grant at <host>/token.
+func ccMetadataUpstream(t *testing.T) *httptest.Server {
+	t.Helper()
+	var upstream *httptest.Server
+	mux := http.NewServeMux()
+	mux.HandleFunc("/mcp", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("WWW-Authenticate", `Bearer resource_metadata="`+upstream.URL+`/prm"`)
+		w.WriteHeader(http.StatusUnauthorized)
+	})
+	mux.HandleFunc("/prm", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"resource": upstream.URL + "/mcp", "authorization_servers": []string{upstream.URL}})
+	})
+	mux.HandleFunc("/.well-known/oauth-authorization-server", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"issuer": upstream.URL, "token_endpoint": upstream.URL + "/token", "grant_types_supported": []string{"client_credentials"}})
+	})
+	upstream = httptest.NewServer(mux)
+	t.Cleanup(upstream.Close)
+	return upstream
+}
+
+// TestLoadMCPConfig_ClientCredentialsStoredClient: a config.json entry for a
+// stored client_credentials client is prepared against what will run: the stored
+// connection string (connection_string is pinned), and the stored block when the
+// entry omits one. A new client without the block is still skipped.
+func TestLoadMCPConfig_ClientCredentialsStoredClient(t *testing.T) {
+	for _, sourceOfTruth := range []string{"", SourceOfTruthConfigJSON} {
+		t.Run("source_of_truth="+sourceOfTruth, func(t *testing.T) { testLoadMCPConfigClientCredentialsStoredClient(t, sourceOfTruth) })
+	}
+}
+
+func testLoadMCPConfigClientCredentialsStoredClient(t *testing.T, sourceOfTruth string) {
+	initTestLogger()
+	stored := ccMetadataUpstream(t)
+	other := ccMetadataUpstream(t)
+	// The real dialer with loopback allowlisted: reachable unless a client must stay public.
+	require.NoError(t, ApplyMCPOAuthPrivateAllowlist([]string{"127.0.0.1"}))
+	t.Cleanup(func() { require.NoError(t, ApplyMCPOAuthPrivateAllowlist(nil)) })
+	sot := sourceOfTruth == SourceOfTruthConfigJSON
+
+	storedBlock := &schemas.MCPClientCredentialsConfig{TokenURL: stored.URL + "/token", ClientID: schemas.NewSecretVar("bifrost"), ClientSecret: schemas.NewSecretVar("s"), AuthMethod: schemas.ClientSecretBasic}
+	storedClient := func(name string) *schemas.MCPClientConfig {
+		return &schemas.MCPClientConfig{
+			ID: name + "-id", Name: name, ConnectionType: schemas.MCPConnectionTypeHTTP, ConnectionString: schemas.NewSecretVar(stored.URL + "/mcp"),
+			AuthType: schemas.MCPAuthTypeClientCredentials, ClientCredentials: storedBlock, ToolsToExecute: []string{"old"}, ConfigHash: "stored-hash",
+		}
+	}
+	publicOnly := storedClient("cc_public")
+	publicOnly.RequirePublicTarget = true
+	fileBlock := func() *schemas.MCPClientCredentialsConfig {
+		return &schemas.MCPClientCredentialsConfig{ClientID: schemas.NewSecretVar("bifrost"), ClientSecret: schemas.NewSecretVar("s")}
+	}
+	store := NewMockConfigStore()
+	store.mcpConfig = &schemas.MCPConfig{}
+	store.mcpClients = []*schemas.MCPClientConfig{
+		storedClient("cc_no_block"), storedClient("cc_moved"), publicOnly, storedClient("cc_no_auth_type"), storedClient("cc_old_a"), storedClient("cc_old_b"),
+		storedClient("cc_unset_ref"),
+	}
+	cfg := &Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}}
+	configData := &ConfigData{SourceOfTruth: sourceOfTruth, MCP: &MCPFileConfig{ClientConfigs: []*schemas.MCPClientConfig{
+		// Discovered under the stored public-only rule, so the loopback server is refused.
+		{Name: "cc_public", ConnectionType: schemas.MCPConnectionTypeHTTP, ConnectionString: schemas.NewSecretVar(stored.URL + "/mcp"), AuthType: schemas.MCPAuthTypeClientCredentials, ClientCredentials: fileBlock()},
+		// auth_type omitted: the stored client_credentials type runs, so the block is prepared.
+		{Name: "cc_no_auth_type", ConnectionType: schemas.MCPConnectionTypeHTTP, ConnectionString: schemas.NewSecretVar(stored.URL + "/mcp"), ClientCredentials: fileBlock()},
+		// A credential reference that resolves to nothing is refused, for a stored client and a new one.
+		{Name: "cc_unset_ref", ConnectionType: schemas.MCPConnectionTypeHTTP, ConnectionString: schemas.NewSecretVar(stored.URL + "/mcp"), AuthType: schemas.MCPAuthTypeClientCredentials,
+			ClientCredentials: &schemas.MCPClientCredentialsConfig{ClientID: schemas.NewSecretVar("bifrost"), ClientSecret: schemas.NewSecretVar("env.BIFROST_TEST_UNSET_CC_SECRET")}},
+		{Name: "cc_new_unset_ref", ConnectionType: schemas.MCPConnectionTypeHTTP, ConnectionString: schemas.NewSecretVar(stored.URL + "/mcp"), AuthType: schemas.MCPAuthTypeClientCredentials,
+			ClientCredentials: &schemas.MCPClientCredentialsConfig{ClientID: schemas.NewSecretVar("env.BIFROST_TEST_UNSET_CC_ID"), ClientSecret: schemas.NewSecretVar("s")}},
+		// Renamed, matched by client_id where config.json is the source of truth.
+		{ID: "cc_old_a-id", Name: "cc_renamed_a", ConnectionType: schemas.MCPConnectionTypeHTTP, ConnectionString: schemas.NewSecretVar(stored.URL + "/mcp"), AuthType: schemas.MCPAuthTypeClientCredentials, ToolsToExecute: []string{"new"}},
+		{ID: "cc_old_b-id", Name: "cc_renamed_b", ConnectionType: schemas.MCPConnectionTypeHTTP, ConnectionString: schemas.NewSecretVar(stored.URL + "/mcp"), AuthType: schemas.MCPAuthTypeClientCredentials,
+			ClientCredentials: &schemas.MCPClientCredentialsConfig{ClientID: schemas.NewSecretVar("bifrost")}},
+		{Name: "cc_no_block", ConnectionType: schemas.MCPConnectionTypeHTTP, ConnectionString: schemas.NewSecretVar(stored.URL + "/mcp"), AuthType: schemas.MCPAuthTypeClientCredentials, ToolsToExecute: []string{"new"}},
+		{Name: "cc_moved", ConnectionType: schemas.MCPConnectionTypeHTTP, ConnectionString: schemas.NewSecretVar(other.URL + "/mcp"), AuthType: schemas.MCPAuthTypeClientCredentials,
+			ClientCredentials: &schemas.MCPClientCredentialsConfig{ClientID: schemas.NewSecretVar("bifrost"), ClientSecret: schemas.NewSecretVar("s")}},
+		{Name: "cc_new_no_block", ConnectionType: schemas.MCPConnectionTypeHTTP, ConnectionString: schemas.NewSecretVar(stored.URL + "/mcp"), AuthType: schemas.MCPAuthTypeClientCredentials},
+	}}}
+
+	loadMCPConfig(context.Background(), cfg, configData)
+
+	// The rows written to the store; the mock rewrites its runtime copies lossily.
+	written := map[string]tables.TableMCPClient{}
+	for _, u := range store.mcpClientConfigUpdates {
+		written[u.Config.Name] = u.Config
+	}
+	require.Contains(t, written, "cc_no_block", "the entry is applied, not skipped")
+	assert.Equal(t, schemas.WhiteList{"new"}, written["cc_no_block"].ToolsToExecute, "the entry's other changes apply")
+	require.NotNil(t, written["cc_no_block"].ClientCredentials, "the stored block is kept")
+	assert.True(t, storedBlock.Equal(written["cc_no_block"].ClientCredentials), "the stored block is kept")
+	require.Contains(t, written, "cc_moved")
+	assert.Equal(t, stored.URL+"/mcp", written["cc_moved"].ConnectionString.GetValue(), "connection_string stays pinned")
+	require.NotNil(t, written["cc_moved"].ClientCredentials)
+	assert.Equal(t, stored.URL+"/token", written["cc_moved"].ClientCredentials.TokenURL, "the token endpoint is discovered from the stored server")
+	assert.NotContains(t, mcpClientNames(store.mcpConfigsCreated), "cc_new_no_block", "a new client still needs the block")
+
+	assert.NotContains(t, written, "cc_public", "discovery keeps the stored public-only rule, so the entry is skipped")
+	require.Contains(t, written, "cc_no_auth_type")
+	require.NotNil(t, written["cc_no_auth_type"].ClientCredentials)
+	assert.Equal(t, stored.URL+"/token", written["cc_no_auth_type"].ClientCredentials.TokenURL, "the block is prepared for the stored type")
+
+	storedIDs := map[string]bool{}
+	for _, c := range store.mcpClients {
+		storedIDs[c.ID] = true
+	}
+	assert.True(t, storedIDs["cc_public-id"], "a skipped entry keeps its stored client")
+	assert.NotContains(t, written, "cc_unset_ref", "an unresolved credential does not replace the stored block")
+	assert.True(t, storedIDs["cc_unset_ref-id"], "an unresolved credential keeps the stored client")
+	assert.NotContains(t, mcpClientNames(store.mcpConfigsCreated), "cc_new_unset_ref", "a new client with an unresolved credential is not created")
+	if !sot {
+		return
+	}
+	byID := map[string]tables.TableMCPClient{}
+	for _, u := range store.mcpClientConfigUpdates {
+		byID[u.ID] = u.Config
+	}
+	require.Contains(t, byID, "cc_old_a-id", "the renamed entry is matched by client_id and applied")
+	assert.Equal(t, schemas.WhiteList{"new"}, byID["cc_old_a-id"].ToolsToExecute)
+	require.NotNil(t, byID["cc_old_a-id"].ClientCredentials)
+	assert.True(t, storedBlock.Equal(byID["cc_old_a-id"].ClientCredentials), "the stored block is kept")
+	assert.True(t, storedIDs["cc_old_b-id"], "a rejected renamed entry keeps the client it matched by client_id")
+}
+
+// TestMCPClientConfigToTable_CarriesClientCredentials: the config.json row keeps
+// the client_credentials block, so it is hashed and stored on sync.
+func TestMCPClientConfigToTable_CarriesClientCredentials(t *testing.T) {
+	cc := &schemas.MCPClientCredentialsConfig{TokenURL: "https://as.example.com/token", ClientID: schemas.NewSecretVar("bifrost"), ClientSecret: schemas.NewSecretVar("s")}
+	row, err := mcpClientConfigToTable(&schemas.MCPClientConfig{Name: "cc", ConnectionType: schemas.MCPConnectionTypeHTTP, AuthType: schemas.MCPAuthTypeClientCredentials, ClientCredentials: cc})
+	require.NoError(t, err)
+	require.NotNil(t, row.ClientCredentials)
+	assert.True(t, row.ClientCredentials.Equal(cc))
+}
+
+// TestMCPClientConfigToTable_CarriesAWSSigV4: the config.json row keeps the
+// aws_sigv4 block, so it is hashed and stored on sync.
+func TestMCPClientConfigToTable_CarriesAWSSigV4(t *testing.T) {
+	cfg := &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("us-east-1"), RoleARN: schemas.NewSecretVar("arn:aws:iam::123456789012:role/r")}
+	row, err := mcpClientConfigToTable(&schemas.MCPClientConfig{Name: "gateway", ConnectionType: schemas.MCPConnectionTypeHTTP, AuthType: schemas.MCPAuthTypeAWSSigV4, AWSSigV4: cfg})
+	require.NoError(t, err)
+	require.NotNil(t, row.AWSSigV4)
+	assert.True(t, row.AWSSigV4.Equal(cfg))
+}
+
+// TestResolveMCPClientAuthType_AWSSigV4: aws_sigv4 signs an HTTP request, so it is
+// accepted for http, sse and openapi, and refused for STDIO.
+func TestResolveMCPClientAuthType_AWSSigV4(t *testing.T) {
+	for _, connectionType := range []schemas.MCPConnectionType{schemas.MCPConnectionTypeHTTP, schemas.MCPConnectionTypeSSE, schemas.MCPConnectionTypeOpenAPI} {
+		got, err := ResolveMCPClientAuthType(schemas.MCPAuthTypeAWSSigV4, connectionType)
+		require.NoError(t, err, connectionType)
+		assert.Equal(t, schemas.MCPAuthTypeAWSSigV4, got)
+	}
+	_, err := ResolveMCPClientAuthType(schemas.MCPAuthTypeAWSSigV4, schemas.MCPConnectionTypeSTDIO)
+	require.ErrorContains(t, err, `auth_type "aws_sigv4" is not supported for connection_type 'stdio'`)
+	_, err = ResolveMCPClientAuthType("aws_iam", schemas.MCPConnectionTypeHTTP)
+	require.ErrorContains(t, err, "client_credentials, aws_sigv4")
 }
 
 // TestLoadMCPConfig_OmittedAuthTypeLoadsAsHeaders pins that a config.json client
@@ -4161,9 +4627,6 @@ func TestLoadConfig_Governance_Merge(t *testing.T) {
 func TestGenerateProviderConfigHash(t *testing.T) {
 	// Create a provider config
 	config1 := configstore.ProviderConfig{
-		Keys: []schemas.Key{
-			{ID: "key-1", Name: "test-key", Value: *schemas.NewSecretVar("sk-123"), Weight: 1},
-		},
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL: "https://api.example.com",
 		},
@@ -4180,11 +4643,8 @@ func TestGenerateProviderConfigHash(t *testing.T) {
 		t.Error("Expected non-empty hash")
 	}
 
-	// Same config should produce same hash
+	// Same config should produce same hash (keys are not part of a provider config, so they cannot change it)
 	config2 := configstore.ProviderConfig{
-		Keys: []schemas.Key{
-			{ID: "different-id", Name: "different-name", Value: *schemas.NewSecretVar("different-value"), Weight: 2}, // Keys should NOT affect hash
-		},
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL: "https://api.example.com",
 		},
@@ -4202,9 +4662,6 @@ func TestGenerateProviderConfigHash(t *testing.T) {
 
 	// Different config should produce different hash
 	config3 := configstore.ProviderConfig{
-		Keys: []schemas.Key{
-			{ID: "key-1", Name: "test-key", Value: *schemas.NewSecretVar("sk-123"), Weight: 1},
-		},
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL: "https://different-api.example.com", // Different base URL
 		},
@@ -4232,9 +4689,6 @@ func TestGenerateProviderConfigHash(t *testing.T) {
 
 	// Different SendBackRawResponse should produce different hash
 	config5 := configstore.ProviderConfig{
-		Keys: []schemas.Key{
-			{ID: "key-1", Name: "test-key", Value: *schemas.NewSecretVar("sk-123"), Weight: 1},
-		},
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL: "https://api.example.com",
 		},
@@ -4252,9 +4706,6 @@ func TestGenerateProviderConfigHash(t *testing.T) {
 
 	// Different ConcurrencyAndBufferSize should produce different hash
 	config6 := configstore.ProviderConfig{
-		Keys: []schemas.Key{
-			{ID: "key-1", Name: "test-key", Value: *schemas.NewSecretVar("sk-123"), Weight: 1},
-		},
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL: "https://api.example.com",
 		},
@@ -4276,9 +4727,6 @@ func TestGenerateProviderConfigHash(t *testing.T) {
 
 	// Different ProxyConfig should produce different hash
 	config7 := configstore.ProviderConfig{
-		Keys: []schemas.Key{
-			{ID: "key-1", Name: "test-key", Value: *schemas.NewSecretVar("sk-123"), Weight: 1},
-		},
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL: "https://api.example.com",
 		},
@@ -4300,9 +4748,6 @@ func TestGenerateProviderConfigHash(t *testing.T) {
 
 	// Different CustomProviderConfig should produce different hash
 	config8 := configstore.ProviderConfig{
-		Keys: []schemas.Key{
-			{ID: "key-1", Name: "test-key", Value: *schemas.NewSecretVar("sk-123"), Weight: 1},
-		},
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL: "https://api.example.com",
 		},
@@ -4648,9 +5093,6 @@ func TestGenerateKeyHash(t *testing.T) {
 func TestProviderHashComparison_MatchingHash(t *testing.T) {
 	// Create a provider config (simulating what's in config.json)
 	fileConfig := configstore.ProviderConfig{
-		Keys: []schemas.Key{
-			{ID: "key-1", Name: "openai-key", Value: *schemas.NewSecretVar("sk-file-123"), Weight: 1},
-		},
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL: "https://api.openai.com",
 		},
@@ -4665,23 +5107,28 @@ func TestProviderHashComparison_MatchingHash(t *testing.T) {
 
 	// Create DB config with same hash (simulating unchanged config.json)
 	dbConfig := configstore.ProviderConfig{
-		Keys: []schemas.Key{
-			{ID: "key-1", Name: "openai-key", Value: *schemas.NewSecretVar("sk-db-different"), Weight: 1}, // DB may have different key value (edited via dashboard)
-		},
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL: "https://api.openai.com",
 		},
 		SendBackRawResponse: false,
 		ConfigHash:          fileHash, // Same hash as file
 	}
+	// The file's key "openai-key" holds sk-file-123; the DB's was edited via the dashboard.
+	dbKeys := []schemas.Key{
+		{ID: "key-1", Name: "openai-key", Value: *schemas.NewSecretVar("sk-db-different"), Weight: 1}, // DB may have different key value (edited via dashboard)
+	}
 
 	// Simulate the hash comparison logic
 	providersInConfigStore := map[schemas.ModelProvider]configstore.ProviderConfig{
 		schemas.OpenAI: dbConfig,
 	}
+	keysInConfigStore := map[schemas.ModelProvider][]schemas.Key{
+		schemas.OpenAI: dbKeys,
+	}
 
 	// When hash matches, we should keep DB config
 	existingCfg := providersInConfigStore[schemas.OpenAI]
+	existingKeys := keysInConfigStore[schemas.OpenAI]
 	if existingCfg.ConfigHash == fileHash {
 		// Hash matches - keep DB config
 		// This is the expected path
@@ -4690,18 +5137,18 @@ func TestProviderHashComparison_MatchingHash(t *testing.T) {
 	}
 
 	// Verify DB config is preserved (key value from DB, not file)
-	if existingCfg.Keys[0].Value != *schemas.NewSecretVar("sk-db-different") {
-		t.Errorf("Expected DB key value to be preserved, got %v", existingCfg.Keys[0].Value)
+	if existingKeys[0].Value != *schemas.NewSecretVar("sk-db-different") {
+		t.Errorf("Expected DB key value to be preserved, got %v", existingKeys[0].Value)
 	}
 }
 
 // TestProviderHashComparison_DifferentHash tests that file config is used when hashes differ
 func TestProviderHashComparison_DifferentHash(t *testing.T) {
 	// Create a provider config (simulating what's in config.json - CHANGED)
+	fileKeys := []schemas.Key{
+		{ID: "key-1", Name: "openai-key", Value: *schemas.NewSecretVar("sk-file-123"), Weight: 1},
+	}
 	fileConfig := configstore.ProviderConfig{
-		Keys: []schemas.Key{
-			{ID: "key-1", Name: "openai-key", Value: *schemas.NewSecretVar("sk-file-123"), Weight: 1},
-		},
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL: "https://api.openai.com/v2", // Changed URL
 		},
@@ -4717,31 +5164,34 @@ func TestProviderHashComparison_DifferentHash(t *testing.T) {
 
 	// Create DB config with different hash (config.json was changed)
 	dbConfig := configstore.ProviderConfig{
-		Keys: []schemas.Key{
-			{ID: "key-1", Name: "openai-key", Value: *schemas.NewSecretVar("sk-db-123"), Weight: 1},
-			{ID: "key-2", Name: "dashboard-added-key", Value: *schemas.NewSecretVar("sk-dashboard"), Weight: 1}, // Key added via dashboard
-		},
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL: "https://api.openai.com", // Old URL
 		},
 		SendBackRawResponse: false, // Old setting
 		ConfigHash:          "old-different-hash",
 	}
+	dbKeys := []schemas.Key{
+		{ID: "key-1", Name: "openai-key", Value: *schemas.NewSecretVar("sk-db-123"), Weight: 1},
+		{ID: "key-2", Name: "dashboard-added-key", Value: *schemas.NewSecretVar("sk-dashboard"), Weight: 1}, // Key added via dashboard
+	}
 
 	// Simulate the hash comparison logic
 	providersInConfigStore := map[schemas.ModelProvider]configstore.ProviderConfig{
 		schemas.OpenAI: dbConfig,
 	}
+	keysInConfigStore := map[schemas.ModelProvider][]schemas.Key{
+		schemas.OpenAI: dbKeys,
+	}
 
 	existingCfg := providersInConfigStore[schemas.OpenAI]
 	if existingCfg.ConfigHash != fileHash {
 		// Hash mismatch - sync from file, but preserve dashboard-added keys
-		mergedKeys := fileConfig.Keys
+		mergedKeys := fileKeys
 
 		// Find keys in DB that aren't in file (added via dashboard)
-		for _, dbKey := range existingCfg.Keys {
+		for _, dbKey := range keysInConfigStore[schemas.OpenAI] {
 			found := false
-			for _, fileKey := range fileConfig.Keys {
+			for _, fileKey := range fileKeys {
 				dbKeyHash, _ := configstore.GenerateKeyHash(schemas.Key{
 					Name:   dbKey.Name,
 					Value:  dbKey.Value,
@@ -4761,7 +5211,7 @@ func TestProviderHashComparison_DifferentHash(t *testing.T) {
 		}
 
 		// Update the result
-		fileConfig.Keys = mergedKeys
+		keysInConfigStore[schemas.OpenAI] = mergedKeys
 		providersInConfigStore[schemas.OpenAI] = fileConfig
 	} else {
 		t.Error("Expected hash mismatch")
@@ -4769,6 +5219,7 @@ func TestProviderHashComparison_DifferentHash(t *testing.T) {
 
 	// Verify file config is now used
 	resultConfig := providersInConfigStore[schemas.OpenAI]
+	resultKeys := keysInConfigStore[schemas.OpenAI]
 
 	if resultConfig.NetworkConfig.BaseURL != "https://api.openai.com/v2" {
 		t.Errorf("Expected file BaseURL, got %s", resultConfig.NetworkConfig.BaseURL)
@@ -4779,13 +5230,13 @@ func TestProviderHashComparison_DifferentHash(t *testing.T) {
 	}
 
 	// Verify dashboard-added key is preserved
-	if len(resultConfig.Keys) != 2 {
-		t.Errorf("Expected 2 keys (1 from file + 1 dashboard-added), got %d", len(resultConfig.Keys))
+	if len(resultKeys) != 2 {
+		t.Errorf("Expected 2 keys (1 from file + 1 dashboard-added), got %d", len(resultKeys))
 	}
 
 	hasFileKey := false
 	hasDashboardKey := false
-	for _, key := range resultConfig.Keys {
+	for _, key := range resultKeys {
 		if key.Name == "openai-key" {
 			hasFileKey = true
 		}
@@ -4804,11 +5255,9 @@ func TestProviderHashComparison_DifferentHash(t *testing.T) {
 
 // TestProviderHashComparison_ProviderOnlyInDB tests that provider added via dashboard is preserved
 func TestProviderHashComparison_ProviderOnlyInDB(t *testing.T) {
-	// DB has a provider that was added via dashboard (not in config.json)
+	// DB has a provider that was added via dashboard (not in config.json), with key
+	// "dashboard-provider-key", which the provider hash does not cover.
 	dbConfig := configstore.ProviderConfig{
-		Keys: []schemas.Key{
-			{ID: "key-1", Name: "dashboard-provider-key", Value: *schemas.NewSecretVar("sk-dashboard-123"), Weight: 1},
-		},
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL: "https://api.custom-provider.com",
 		},
@@ -4828,7 +5277,7 @@ func TestProviderHashComparison_ProviderOnlyInDB(t *testing.T) {
 	}
 
 	// File providers (doesn't include custom-provider)
-	fileProviders := map[string]configstore.ProviderConfig{
+	fileProviders := map[string]providerFileEntry{
 		"openai": {
 			Keys: []schemas.Key{
 				{ID: "key-1", Name: "openai-key", Value: *schemas.NewSecretVar("sk-openai-123"), Weight: 1},
@@ -4844,7 +5293,7 @@ func TestProviderHashComparison_ProviderOnlyInDB(t *testing.T) {
 
 		if _, exists := providersInConfigStore[provider]; !exists {
 			// New provider from file - add it
-			providersInConfigStore[provider] = fileCfg
+			providersInConfigStore[provider] = fileCfg.ProviderConfig
 		}
 		// Note: We don't delete providers that are only in DB
 	}
@@ -4869,9 +5318,6 @@ func TestProviderHashComparison_ProviderOnlyInDB(t *testing.T) {
 func TestProviderHashComparison_RoundTrip(t *testing.T) {
 	// First load: config.json content
 	fileConfig := configstore.ProviderConfig{
-		Keys: []schemas.Key{
-			{ID: "key-1", Name: "openai-key", Value: *schemas.NewSecretVar("sk-original-123"), Weight: 1},
-		},
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL: "https://api.openai.com",
 		},
@@ -4892,9 +5338,6 @@ func TestProviderHashComparison_RoundTrip(t *testing.T) {
 
 	// Second load: same config.json (no changes)
 	secondFileConfig := configstore.ProviderConfig{
-		Keys: []schemas.Key{
-			{ID: "key-1", Name: "openai-key", Value: *schemas.NewSecretVar("sk-original-123"), Weight: 1},
-		},
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL: "https://api.openai.com",
 		},
@@ -4925,9 +5368,6 @@ func TestProviderHashComparison_RoundTrip(t *testing.T) {
 func TestProviderHashComparison_DashboardEditThenSameFile(t *testing.T) {
 	// Initial file config
 	fileConfig := configstore.ProviderConfig{
-		Keys: []schemas.Key{
-			{ID: "key-1", Name: "openai-key", Value: *schemas.NewSecretVar("sk-original-123"), Weight: 1},
-		},
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL: "https://api.openai.com",
 		},
@@ -4937,27 +5377,28 @@ func TestProviderHashComparison_DashboardEditThenSameFile(t *testing.T) {
 	fileHash, _ := fileConfig.GenerateConfigHash("openai")
 	fileConfig.ConfigHash = fileHash
 
-	// Simulate: user edits key value via dashboard (but provider config hash stays same)
+	// Simulate: user edits key value via dashboard (but provider config hash stays same).
+	// The file's key "openai-key" holds sk-original-123.
 	dbConfig := configstore.ProviderConfig{
-		Keys: []schemas.Key{
-			{ID: "key-1", Name: "openai-key", Value: *schemas.NewSecretVar("sk-dashboard-modified-456"), Weight: 1}, // Modified via dashboard
-		},
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL: "https://api.openai.com",
 		},
 		SendBackRawResponse: false,
 		ConfigHash:          fileHash, // Hash based on provider config, not keys
 	}
+	dbKeys := []schemas.Key{
+		{ID: "key-1", Name: "openai-key", Value: *schemas.NewSecretVar("sk-dashboard-modified-456"), Weight: 1}, // Modified via dashboard
+	}
 
 	providersInConfigStore := map[schemas.ModelProvider]configstore.ProviderConfig{
 		schemas.OpenAI: dbConfig,
 	}
+	keysInConfigStore := map[schemas.ModelProvider][]schemas.Key{
+		schemas.OpenAI: dbKeys,
+	}
 
 	// Reload with same file config
 	reloadFileConfig := configstore.ProviderConfig{
-		Keys: []schemas.Key{
-			{ID: "key-1", Name: "openai-key", Value: *schemas.NewSecretVar("sk-original-123"), Weight: 1},
-		},
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL: "https://api.openai.com",
 		},
@@ -4976,8 +5417,9 @@ func TestProviderHashComparison_DashboardEditThenSameFile(t *testing.T) {
 	}
 
 	// Verify dashboard-modified key value is preserved
-	if existingCfg.Keys[0].Value != *schemas.NewSecretVar("sk-dashboard-modified-456") {
-		t.Errorf("Expected dashboard-modified key value to be preserved, got %v", existingCfg.Keys[0].Value)
+	existingKeys := keysInConfigStore[schemas.OpenAI]
+	if existingKeys[0].Value != *schemas.NewSecretVar("sk-dashboard-modified-456") {
+		t.Errorf("Expected dashboard-modified key value to be preserved, got %v", existingKeys[0].Value)
 	}
 }
 
@@ -4985,7 +5427,6 @@ func TestProviderHashComparison_DashboardEditThenSameFile(t *testing.T) {
 func TestProviderHashComparison_OptionalFieldsPresence(t *testing.T) {
 	// Config with no optional fields
 	configNoOptional := configstore.ProviderConfig{
-		Keys:                []schemas.Key{{ID: "key-1", Name: "test", Value: *schemas.NewSecretVar("sk-123"), Weight: 1}},
 		SendBackRawResponse: false,
 	}
 
@@ -4996,7 +5437,6 @@ func TestProviderHashComparison_OptionalFieldsPresence(t *testing.T) {
 
 	// Config with NetworkConfig
 	configWithNetwork := configstore.ProviderConfig{
-		Keys: []schemas.Key{{ID: "key-1", Name: "test", Value: *schemas.NewSecretVar("sk-123"), Weight: 1}},
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL: "https://api.example.com",
 		},
@@ -5014,7 +5454,6 @@ func TestProviderHashComparison_OptionalFieldsPresence(t *testing.T) {
 
 	// Config with ProxyConfig
 	configWithProxy := configstore.ProviderConfig{
-		Keys: []schemas.Key{{ID: "key-1", Name: "test", Value: *schemas.NewSecretVar("sk-123"), Weight: 1}},
 		ProxyConfig: &schemas.ProxyConfig{
 			Type: "http",
 			URL:  schemas.NewSecretVar("http://proxy.example.com"),
@@ -5033,7 +5472,6 @@ func TestProviderHashComparison_OptionalFieldsPresence(t *testing.T) {
 
 	// Config with ConcurrencyAndBufferSize
 	configWithConcurrency := configstore.ProviderConfig{
-		Keys: []schemas.Key{{ID: "key-1", Name: "test", Value: *schemas.NewSecretVar("sk-123"), Weight: 1}},
 		ConcurrencyAndBufferSize: &schemas.ConcurrencyAndBufferSize{
 			Concurrency: 10,
 			BufferSize:  100,
@@ -5052,7 +5490,6 @@ func TestProviderHashComparison_OptionalFieldsPresence(t *testing.T) {
 
 	// Config with CustomProviderConfig
 	configWithCustom := configstore.ProviderConfig{
-		Keys: []schemas.Key{{ID: "key-1", Name: "test", Value: *schemas.NewSecretVar("sk-123"), Weight: 1}},
 		CustomProviderConfig: &schemas.CustomProviderConfig{
 			BaseProviderType: "openai",
 		},
@@ -5070,7 +5507,6 @@ func TestProviderHashComparison_OptionalFieldsPresence(t *testing.T) {
 
 	// Config with SendBackRawResponse true vs false
 	configWithRawResponse := configstore.ProviderConfig{
-		Keys:                []schemas.Key{{ID: "key-1", Name: "test", Value: *schemas.NewSecretVar("sk-123"), Weight: 1}},
 		SendBackRawResponse: true,
 	}
 
@@ -5085,7 +5521,6 @@ func TestProviderHashComparison_OptionalFieldsPresence(t *testing.T) {
 
 	// Config with ALL optional fields
 	configAllFields := configstore.ProviderConfig{
-		Keys: []schemas.Key{{ID: "key-1", Name: "test", Value: *schemas.NewSecretVar("sk-123"), Weight: 1}},
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL: "https://api.example.com",
 		},
@@ -5247,7 +5682,6 @@ func TestKeyHashComparison_OptionalFieldsPresence(t *testing.T) {
 func TestProviderHashComparison_FieldValueChanges(t *testing.T) {
 	// Base config
 	baseConfig := configstore.ProviderConfig{
-		Keys: []schemas.Key{{ID: "key-1", Name: "test", Value: *schemas.NewSecretVar("sk-123"), Weight: 1}},
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL: "https://api.example.com",
 		},
@@ -5258,7 +5692,6 @@ func TestProviderHashComparison_FieldValueChanges(t *testing.T) {
 
 	// Change BaseURL
 	configChangedURL := configstore.ProviderConfig{
-		Keys: []schemas.Key{{ID: "key-1", Name: "test", Value: *schemas.NewSecretVar("sk-123"), Weight: 1}},
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL: "https://api.different.com", // Changed
 		},
@@ -5273,7 +5706,6 @@ func TestProviderHashComparison_FieldValueChanges(t *testing.T) {
 
 	// Add extra headers
 	configWithHeaders := configstore.ProviderConfig{
-		Keys: []schemas.Key{{ID: "key-1", Name: "test", Value: *schemas.NewSecretVar("sk-123"), Weight: 1}},
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL: "https://api.example.com",
 			ExtraHeaders: schemas.NewSecretVarMap(map[string]string{
@@ -5291,7 +5723,6 @@ func TestProviderHashComparison_FieldValueChanges(t *testing.T) {
 
 	// Change concurrency values
 	configWithConc1 := configstore.ProviderConfig{
-		Keys: []schemas.Key{{ID: "key-1", Name: "test", Value: *schemas.NewSecretVar("sk-123"), Weight: 1}},
 		ConcurrencyAndBufferSize: &schemas.ConcurrencyAndBufferSize{
 			Concurrency: 10,
 			BufferSize:  100,
@@ -5301,7 +5732,6 @@ func TestProviderHashComparison_FieldValueChanges(t *testing.T) {
 	hashConc1, _ := configWithConc1.GenerateConfigHash("openai")
 
 	configWithConc2 := configstore.ProviderConfig{
-		Keys: []schemas.Key{{ID: "key-1", Name: "test", Value: *schemas.NewSecretVar("sk-123"), Weight: 1}},
 		ConcurrencyAndBufferSize: &schemas.ConcurrencyAndBufferSize{
 			Concurrency: 20, // Changed
 			BufferSize:  100,
@@ -5324,7 +5754,6 @@ func stringPtr(s string) *string {
 func TestProviderHashComparison_FieldRemoved(t *testing.T) {
 	// Original config with all fields
 	originalConfig := configstore.ProviderConfig{
-		Keys: []schemas.Key{{ID: "key-1", Name: "test", Value: *schemas.NewSecretVar("sk-123"), Weight: 1}},
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL: "https://api.example.com",
 			ExtraHeaders: schemas.NewSecretVarMap(map[string]string{
@@ -5346,7 +5775,6 @@ func TestProviderHashComparison_FieldRemoved(t *testing.T) {
 
 	// NetworkConfig removed
 	configNoNetwork := configstore.ProviderConfig{
-		Keys: []schemas.Key{{ID: "key-1", Name: "test", Value: *schemas.NewSecretVar("sk-123"), Weight: 1}},
 		// NetworkConfig: nil (removed)
 		ConcurrencyAndBufferSize: &schemas.ConcurrencyAndBufferSize{
 			Concurrency: 10,
@@ -5367,7 +5795,6 @@ func TestProviderHashComparison_FieldRemoved(t *testing.T) {
 
 	// ConcurrencyAndBufferSize removed
 	configNoConcurrency := configstore.ProviderConfig{
-		Keys: []schemas.Key{{ID: "key-1", Name: "test", Value: *schemas.NewSecretVar("sk-123"), Weight: 1}},
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL: "https://api.example.com",
 			ExtraHeaders: schemas.NewSecretVarMap(map[string]string{
@@ -5390,7 +5817,6 @@ func TestProviderHashComparison_FieldRemoved(t *testing.T) {
 
 	// ProxyConfig removed
 	configNoProxy := configstore.ProviderConfig{
-		Keys: []schemas.Key{{ID: "key-1", Name: "test", Value: *schemas.NewSecretVar("sk-123"), Weight: 1}},
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL: "https://api.example.com",
 			ExtraHeaders: schemas.NewSecretVarMap(map[string]string{
@@ -5413,7 +5839,6 @@ func TestProviderHashComparison_FieldRemoved(t *testing.T) {
 
 	// SendBackRawResponse changed to false
 	configNoRawResponse := configstore.ProviderConfig{
-		Keys: []schemas.Key{{ID: "key-1", Name: "test", Value: *schemas.NewSecretVar("sk-123"), Weight: 1}},
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL: "https://api.example.com",
 			ExtraHeaders: schemas.NewSecretVarMap(map[string]string{
@@ -5439,7 +5864,6 @@ func TestProviderHashComparison_FieldRemoved(t *testing.T) {
 
 	// ExtraHeaders removed from NetworkConfig
 	configNoHeaders := configstore.ProviderConfig{
-		Keys: []schemas.Key{{ID: "key-1", Name: "test", Value: *schemas.NewSecretVar("sk-123"), Weight: 1}},
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL: "https://api.example.com",
 			// ExtraHeaders removed
@@ -5463,7 +5887,6 @@ func TestProviderHashComparison_FieldRemoved(t *testing.T) {
 
 	// All optional fields removed
 	configMinimal := configstore.ProviderConfig{
-		Keys:                []schemas.Key{{ID: "key-1", Name: "test", Value: *schemas.NewSecretVar("sk-123"), Weight: 1}},
 		SendBackRawResponse: false,
 	}
 
@@ -5584,7 +6007,6 @@ func TestKeyHashComparison_FieldRemoved(t *testing.T) {
 func TestProviderHashComparison_PartialFieldChanges(t *testing.T) {
 	// Base config
 	baseConfig := configstore.ProviderConfig{
-		Keys: []schemas.Key{{ID: "key-1", Name: "test", Value: *schemas.NewSecretVar("sk-123"), Weight: 1}},
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL:                        "https://api.example.com",
 			DefaultRequestTimeoutInSeconds: 30,
@@ -5596,7 +6018,6 @@ func TestProviderHashComparison_PartialFieldChanges(t *testing.T) {
 
 	// Timeout set to 0 (default/removed)
 	configNoTimeout := configstore.ProviderConfig{
-		Keys: []schemas.Key{{ID: "key-1", Name: "test", Value: *schemas.NewSecretVar("sk-123"), Weight: 1}},
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL:                        "https://api.example.com",
 			DefaultRequestTimeoutInSeconds: 0, // Removed/default
@@ -5612,7 +6033,6 @@ func TestProviderHashComparison_PartialFieldChanges(t *testing.T) {
 
 	// MaxRetries set to 0 (default/removed)
 	configNoRetries := configstore.ProviderConfig{
-		Keys: []schemas.Key{{ID: "key-1", Name: "test", Value: *schemas.NewSecretVar("sk-123"), Weight: 1}},
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL:                        "https://api.example.com",
 			DefaultRequestTimeoutInSeconds: 30,
@@ -5628,7 +6048,6 @@ func TestProviderHashComparison_PartialFieldChanges(t *testing.T) {
 
 	// Timeout value changed
 	configDifferentTimeout := configstore.ProviderConfig{
-		Keys: []schemas.Key{{ID: "key-1", Name: "test", Value: *schemas.NewSecretVar("sk-123"), Weight: 1}},
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL:                        "https://api.example.com",
 			DefaultRequestTimeoutInSeconds: 60, // Changed from 30
@@ -5647,7 +6066,6 @@ func TestProviderHashComparison_PartialFieldChanges(t *testing.T) {
 func TestProviderHashComparison_FullLifecycle(t *testing.T) {
 	// === STEP 1: Initial state - provider exists in DB from previous config.json ===
 	initialConfig := configstore.ProviderConfig{
-		Keys: []schemas.Key{{ID: "key-1", Name: "openai-key", Value: *schemas.NewSecretVar("sk-initial-123"), Weight: 1}},
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL: "https://api.openai.com/v1",
 		},
@@ -5666,7 +6084,6 @@ func TestProviderHashComparison_FullLifecycle(t *testing.T) {
 
 	// === STEP 2: New config.json comes with changes ===
 	newFileConfig := configstore.ProviderConfig{
-		Keys: []schemas.Key{{ID: "key-1", Name: "openai-key", Value: *schemas.NewSecretVar("sk-new-456"), Weight: 1}},
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL:    "https://api.openai.com/v2", // Changed!
 			MaxRetries: 5,                           // Added!
@@ -5707,7 +6124,6 @@ func TestProviderHashComparison_FullLifecycle(t *testing.T) {
 
 	// === STEP 4: Same config.json loaded again - should NOT update ===
 	sameFileConfig := configstore.ProviderConfig{
-		Keys: []schemas.Key{{ID: "key-1", Name: "openai-key", Value: *schemas.NewSecretVar("sk-new-456"), Weight: 1}},
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL:    "https://api.openai.com/v2",
 			MaxRetries: 5,
@@ -5755,7 +6171,6 @@ func TestProviderHashComparison_MultipleUpdates(t *testing.T) {
 
 	// === Round 1: Initial config ===
 	config1 := configstore.ProviderConfig{
-		Keys: []schemas.Key{{ID: "key-1", Name: "key", Value: *schemas.NewSecretVar("sk-v1"), Weight: 1}},
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL: "https://api.v1.com",
 		},
@@ -5772,7 +6187,6 @@ func TestProviderHashComparison_MultipleUpdates(t *testing.T) {
 
 	// === Round 2: Update config.json ===
 	config2 := configstore.ProviderConfig{
-		Keys: []schemas.Key{{ID: "key-1", Name: "key", Value: *schemas.NewSecretVar("sk-v2"), Weight: 1}},
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL: "https://api.v2.com", // Changed
 		},
@@ -5792,7 +6206,6 @@ func TestProviderHashComparison_MultipleUpdates(t *testing.T) {
 
 	// === Round 3: Another update ===
 	config3 := configstore.ProviderConfig{
-		Keys: []schemas.Key{{ID: "key-1", Name: "key", Value: *schemas.NewSecretVar("sk-v3"), Weight: 1}},
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL:    "https://api.v3.com", // Changed again
 			MaxRetries: 3,                    // Added
@@ -5814,7 +6227,6 @@ func TestProviderHashComparison_MultipleUpdates(t *testing.T) {
 
 	// === Round 4: Same as Round 3 (no change) ===
 	config4 := configstore.ProviderConfig{
-		Keys: []schemas.Key{{ID: "key-1", Name: "key", Value: *schemas.NewSecretVar("sk-v3"), Weight: 1}},
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL:    "https://api.v3.com",
 			MaxRetries: 3,
@@ -5833,7 +6245,6 @@ func TestProviderHashComparison_MultipleUpdates(t *testing.T) {
 
 	// === Round 5: Revert to Round 1 config ===
 	config5 := configstore.ProviderConfig{
-		Keys: []schemas.Key{{ID: "key-1", Name: "key", Value: *schemas.NewSecretVar("sk-v1"), Weight: 1}},
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL: "https://api.v1.com",
 		},
@@ -5880,8 +6291,8 @@ func TestProviderHashComparison_ProviderChangedKeysUnchanged(t *testing.T) {
 	}
 	originalKeyHash, _ := configstore.GenerateKeyHash(originalKey)
 
+	dbKeys := []schemas.Key{originalKey}
 	dbConfig := configstore.ProviderConfig{
-		Keys: []schemas.Key{originalKey},
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL:    "https://api.openai.com/v1",
 			MaxRetries: 3,
@@ -5905,7 +6316,6 @@ func TestProviderHashComparison_ProviderChangedKeysUnchanged(t *testing.T) {
 	sameKeyHash, _ := configstore.GenerateKeyHash(sameKey)
 
 	fileConfig := configstore.ProviderConfig{
-		Keys: []schemas.Key{sameKey},
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL:    "https://api.openai.com/v2", // CHANGED!
 			MaxRetries: 5,                           // CHANGED!
@@ -5936,21 +6346,21 @@ func TestProviderHashComparison_ProviderChangedKeysUnchanged(t *testing.T) {
 	// - Keep existing keys from DB (they weren't changed in file)
 
 	updatedConfig := configstore.ProviderConfig{
-		Keys:                dbConfig.Keys,                  // Keep original keys from DB
+		// Keep original keys from DB
 		NetworkConfig:       fileConfig.NetworkConfig,       // Update from file
 		SendBackRawResponse: fileConfig.SendBackRawResponse, // Update from file
 		ConfigHash:          fileProviderHash,               // New provider hash
 	}
 
 	// Verify keys are preserved (same values as DB)
-	if len(updatedConfig.Keys) != 1 {
-		t.Errorf("Expected 1 key, got %d", len(updatedConfig.Keys))
+	if len(dbKeys) != 1 {
+		t.Errorf("Expected 1 key, got %d", len(dbKeys))
 	}
-	if updatedConfig.Keys[0].Value.GetValue() != "sk-original-123" {
-		t.Errorf("Expected key value to be preserved, got %v", updatedConfig.Keys[0].Value)
+	if dbKeys[0].Value.GetValue() != "sk-original-123" {
+		t.Errorf("Expected key value to be preserved, got %v", dbKeys[0].Value)
 	}
-	if len(updatedConfig.Keys[0].Models) != 2 {
-		t.Errorf("Expected 2 models to be preserved, got %d", len(updatedConfig.Keys[0].Models))
+	if len(dbKeys[0].Models) != 2 {
+		t.Errorf("Expected 2 models to be preserved, got %d", len(dbKeys[0].Models))
 	}
 
 	// Verify provider config is updated
@@ -5980,7 +6390,6 @@ func TestProviderHashComparison_KeysChangedProviderUnchanged(t *testing.T) {
 	originalKeyHash, _ := configstore.GenerateKeyHash(originalKey)
 
 	dbConfig := configstore.ProviderConfig{
-		Keys: []schemas.Key{originalKey},
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL:    "https://api.openai.com/v1",
 			MaxRetries: 3,
@@ -6003,8 +6412,8 @@ func TestProviderHashComparison_KeysChangedProviderUnchanged(t *testing.T) {
 	}
 	changedKeyHash, _ := configstore.GenerateKeyHash(changedKey)
 
+	fileKeys := []schemas.Key{changedKey}
 	fileConfig := configstore.ProviderConfig{
-		Keys: []schemas.Key{changedKey},
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL:    "https://api.openai.com/v1", // SAME
 			MaxRetries: 3,                           // SAME
@@ -6029,41 +6438,48 @@ func TestProviderHashComparison_KeysChangedProviderUnchanged(t *testing.T) {
 		t.Log("✓ Key hash changed (expected)")
 	}
 
-	// === Simulate sync logic: Keep provider, update keys ===
-	// When provider hash matches but key hashes differ:
-	// - Keep provider-level config from DB
-	// - Update keys from file (they were changed)
+	// === Reconcile through the loader's merge: the provider hash matches, so its settings stay as
+	// stored, while the key whose hash changed is taken from the file under its stored ID ===
+	initTestLogger()
+	storedKey := originalKey
+	storedKey.ConfigHash = originalKeyHash
+	fileConfig.ConfigHash = fileProviderHash
+	providers := map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: dbConfig}
+	keys := map[schemas.ModelProvider][]schemas.Key{schemas.OpenAI: {storedKey}}
+	mergeProviderWithHash(schemas.OpenAI, fileConfig, fileKeys, providers, keys)
 
-	updatedConfig := configstore.ProviderConfig{
-		Keys:                fileConfig.Keys,              // Update keys from file
-		NetworkConfig:       dbConfig.NetworkConfig,       // Keep from DB
-		SendBackRawResponse: dbConfig.SendBackRawResponse, // Keep from DB
-		ConfigHash:          dbProviderHash,               // Provider hash unchanged
+	merged := providers[schemas.OpenAI]
+	if merged.NetworkConfig == nil || merged.NetworkConfig.BaseURL != "https://api.openai.com/v1" {
+		t.Errorf("Expected BaseURL to be preserved from DB, got %+v", merged.NetworkConfig)
+	} else if merged.NetworkConfig.MaxRetries != 3 {
+		t.Errorf("Expected MaxRetries to be preserved from DB, got %d", merged.NetworkConfig.MaxRetries)
 	}
-
-	// Verify provider config is preserved
-	if updatedConfig.NetworkConfig.BaseURL != "https://api.openai.com/v1" {
-		t.Error("Expected BaseURL to be preserved from DB")
-	}
-	if updatedConfig.NetworkConfig.MaxRetries != 3 {
-		t.Error("Expected MaxRetries to be preserved from DB")
-	}
-	if updatedConfig.SendBackRawResponse {
+	if merged.SendBackRawResponse {
 		t.Error("Expected SendBackRawResponse to be preserved from DB (false)")
 	}
+	if merged.ConfigHash != dbProviderHash {
+		t.Error("Expected the stored provider hash to be kept")
+	}
 
-	// Verify keys are updated
-	if len(updatedConfig.Keys) != 1 {
-		t.Errorf("Expected 1 key, got %d", len(updatedConfig.Keys))
+	mergedKeys := keys[schemas.OpenAI]
+	if len(mergedKeys) != 1 {
+		t.Fatalf("Expected 1 key, got %d", len(mergedKeys))
 	}
-	if updatedConfig.Keys[0].Value.GetValue() != "sk-new-456" {
-		t.Errorf("Expected key value to be updated, got %v", updatedConfig.Keys[0].Value)
+	key := mergedKeys[0]
+	if key.ID != "key-1" {
+		t.Errorf("Expected the stored key ID to be kept, got %q", key.ID)
 	}
-	if len(updatedConfig.Keys[0].Models) != 3 {
-		t.Errorf("Expected 3 models (updated), got %d", len(updatedConfig.Keys[0].Models))
+	if key.Value.GetValue() != "sk-new-456" {
+		t.Errorf("Expected key value to be updated, got %v", key.Value)
 	}
-	if updatedConfig.Keys[0].Weight != 2.0 {
-		t.Errorf("Expected weight to be 2.0 (updated), got %f", updatedConfig.Keys[0].Weight)
+	if len(key.Models) != 3 {
+		t.Errorf("Expected 3 models (updated), got %d", len(key.Models))
+	}
+	if key.Weight != 2.0 {
+		t.Errorf("Expected weight to be 2.0 (updated), got %f", key.Weight)
+	}
+	if key.ConfigHash != changedKeyHash {
+		t.Error("Expected the key to carry the file's key hash")
 	}
 
 	t.Log("✓ Provider preserved, keys updated")
@@ -6082,7 +6498,6 @@ func TestProviderHashComparison_BothChangedIndependently(t *testing.T) {
 	originalKeyHash, _ := configstore.GenerateKeyHash(originalKey)
 
 	dbConfig := configstore.ProviderConfig{
-		Keys: []schemas.Key{originalKey},
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL: "https://api.openai.com/v1",
 		},
@@ -6104,13 +6519,13 @@ func TestProviderHashComparison_BothChangedIndependently(t *testing.T) {
 	changedKeyHash, _ := configstore.GenerateKeyHash(changedKey)
 
 	fileConfig := configstore.ProviderConfig{
-		Keys: []schemas.Key{changedKey},
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL:    "https://api.openai.com/v2", // CHANGED
 			MaxRetries: 5,                           // ADDED
 		},
 		SendBackRawResponse: true, // CHANGED
 	}
+	fileKeys := []schemas.Key{changedKey}
 	fileProviderHash, _ := fileConfig.GenerateConfigHash("openai")
 
 	t.Logf("File - Provider hash: %s", fileProviderHash[:16]+"...")
@@ -6132,6 +6547,7 @@ func TestProviderHashComparison_BothChangedIndependently(t *testing.T) {
 	// === Simulate sync: Update everything from file ===
 	updatedConfig := fileConfig
 	updatedConfig.ConfigHash = fileProviderHash
+	updatedKeys := fileKeys
 
 	// Verify both provider and keys are updated
 	if updatedConfig.NetworkConfig.BaseURL != "https://api.openai.com/v2" {
@@ -6140,10 +6556,10 @@ func TestProviderHashComparison_BothChangedIndependently(t *testing.T) {
 	if !updatedConfig.SendBackRawResponse {
 		t.Error("Expected SendBackRawResponse to be updated")
 	}
-	if updatedConfig.Keys[0].Value.GetValue() != "sk-new-456" {
+	if updatedKeys[0].Value.GetValue() != "sk-new-456" {
 		t.Error("Expected key value to be updated")
 	}
-	if updatedConfig.Keys[0].Weight != 2.0 {
+	if updatedKeys[0].Weight != 2.0 {
 		t.Error("Expected key weight to be updated")
 	}
 
@@ -6163,7 +6579,6 @@ func TestProviderHashComparison_NeitherChanged(t *testing.T) {
 	originalKeyHash, _ := configstore.GenerateKeyHash(originalKey)
 
 	dbConfig := configstore.ProviderConfig{
-		Keys: []schemas.Key{originalKey},
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL: "https://api.openai.com/v1",
 		},
@@ -6186,7 +6601,6 @@ func TestProviderHashComparison_NeitherChanged(t *testing.T) {
 	sameKeyHash, _ := configstore.GenerateKeyHash(sameKey)
 
 	fileConfig := configstore.ProviderConfig{
-		Keys: []schemas.Key{sameKey},
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL: "https://api.openai.com/v1", // SAME
 		},
@@ -6233,8 +6647,8 @@ func TestKeyLevelSync_ProviderHashMatch_SingleKeyChanged(t *testing.T) {
 	}
 	dbKeyHash, _ := configstore.GenerateKeyHash(dbKey)
 
+	dbKeys := []schemas.Key{dbKey}
 	dbConfig := configstore.ProviderConfig{
-		Keys: []schemas.Key{dbKey},
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL: "https://api.openai.com/v1",
 		},
@@ -6255,8 +6669,8 @@ func TestKeyLevelSync_ProviderHashMatch_SingleKeyChanged(t *testing.T) {
 	}
 	fileKeyHash, _ := configstore.GenerateKeyHash(fileKey)
 
+	fileKeys := []schemas.Key{fileKey}
 	fileConfig := configstore.ProviderConfig{
-		Keys: []schemas.Key{fileKey},
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL: "https://api.openai.com/v1", // SAME
 		},
@@ -6281,13 +6695,13 @@ func TestKeyLevelSync_ProviderHashMatch_SingleKeyChanged(t *testing.T) {
 	// === Simulate key-level sync logic ===
 	mergedKeys := make([]schemas.Key, 0)
 	fileKeysByName := make(map[string]int)
-	for i, fk := range fileConfig.Keys {
+	for i, fk := range fileKeys {
 		fileKeysByName[fk.Name] = i
 	}
 
-	for _, dbk := range dbConfig.Keys {
+	for _, dbk := range dbKeys {
 		if fileIdx, exists := fileKeysByName[dbk.Name]; exists {
-			fk := fileConfig.Keys[fileIdx]
+			fk := fileKeys[fileIdx]
 			fkHash, _ := configstore.GenerateKeyHash(fk)
 			dkHash, _ := configstore.GenerateKeyHash(schemas.Key{
 				Name:   dbk.Name,
@@ -6312,7 +6726,7 @@ func TestKeyLevelSync_ProviderHashMatch_SingleKeyChanged(t *testing.T) {
 
 	// Add keys only in file
 	for _, idx := range fileKeysByName {
-		mergedKeys = append(mergedKeys, fileConfig.Keys[idx])
+		mergedKeys = append(mergedKeys, fileKeys[idx])
 	}
 
 	// === Verify results ===
@@ -6349,8 +6763,8 @@ func TestKeyLevelSync_ProviderHashMatch_NewKeyInFile(t *testing.T) {
 		Weight: 1.0,
 	}
 
+	dbKeys := []schemas.Key{dbKey}
 	dbConfig := configstore.ProviderConfig{
-		Keys: []schemas.Key{dbKey},
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL: "https://api.openai.com/v1",
 		},
@@ -6374,8 +6788,8 @@ func TestKeyLevelSync_ProviderHashMatch_NewKeyInFile(t *testing.T) {
 		Weight: 1.0,
 	}
 
+	fileKeys := []schemas.Key{fileKey1, newFileKey}
 	fileConfig := configstore.ProviderConfig{
-		Keys: []schemas.Key{fileKey1, newFileKey},
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL: "https://api.openai.com/v1", // SAME
 		},
@@ -6391,13 +6805,13 @@ func TestKeyLevelSync_ProviderHashMatch_NewKeyInFile(t *testing.T) {
 	// === Simulate key-level sync logic ===
 	mergedKeys := make([]schemas.Key, 0)
 	fileKeysByName := make(map[string]int)
-	for i, fk := range fileConfig.Keys {
+	for i, fk := range fileKeys {
 		fileKeysByName[fk.Name] = i
 	}
 
-	for _, dbk := range dbConfig.Keys {
+	for _, dbk := range dbKeys {
 		if fileIdx, exists := fileKeysByName[dbk.Name]; exists {
-			fk := fileConfig.Keys[fileIdx]
+			fk := fileKeys[fileIdx]
 			fkHash, _ := configstore.GenerateKeyHash(fk)
 			dkHash, _ := configstore.GenerateKeyHash(schemas.Key{
 				Name:   dbk.Name,
@@ -6422,7 +6836,7 @@ func TestKeyLevelSync_ProviderHashMatch_NewKeyInFile(t *testing.T) {
 
 	// Add keys only in file (NEW keys)
 	for name, idx := range fileKeysByName {
-		mergedKeys = append(mergedKeys, fileConfig.Keys[idx])
+		mergedKeys = append(mergedKeys, fileKeys[idx])
 		t.Logf("✓ New key '%s' added from file", name)
 	}
 
@@ -6478,8 +6892,8 @@ func TestKeyLevelSync_ProviderHashMatch_KeyOnlyInDB(t *testing.T) {
 		Weight: 2.0,
 	}
 
+	dbKeys := []schemas.Key{dbKey1, dashboardKey}
 	dbConfig := configstore.ProviderConfig{
-		Keys: []schemas.Key{dbKey1, dashboardKey},
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL: "https://api.openai.com/v1",
 		},
@@ -6496,8 +6910,9 @@ func TestKeyLevelSync_ProviderHashMatch_KeyOnlyInDB(t *testing.T) {
 		Weight: 1.0,                               // SAME
 	}
 
+	fileKeys := []schemas.Key{fileKey1}
 	fileConfig := configstore.ProviderConfig{
-		Keys: []schemas.Key{fileKey1}, // Dashboard key NOT here
+		// Dashboard key NOT here
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL: "https://api.openai.com/v1", // SAME
 		},
@@ -6513,13 +6928,13 @@ func TestKeyLevelSync_ProviderHashMatch_KeyOnlyInDB(t *testing.T) {
 	// === Simulate key-level sync logic ===
 	mergedKeys := make([]schemas.Key, 0)
 	fileKeysByName := make(map[string]int)
-	for i, fk := range fileConfig.Keys {
+	for i, fk := range fileKeys {
 		fileKeysByName[fk.Name] = i
 	}
 
-	for _, dbk := range dbConfig.Keys {
+	for _, dbk := range dbKeys {
 		if fileIdx, exists := fileKeysByName[dbk.Name]; exists {
-			fk := fileConfig.Keys[fileIdx]
+			fk := fileKeys[fileIdx]
 			fkHash, _ := configstore.GenerateKeyHash(fk)
 			dkHash, _ := configstore.GenerateKeyHash(schemas.Key{
 				Name:   dbk.Name,
@@ -6545,7 +6960,7 @@ func TestKeyLevelSync_ProviderHashMatch_KeyOnlyInDB(t *testing.T) {
 
 	// Add keys only in file
 	for _, idx := range fileKeysByName {
-		mergedKeys = append(mergedKeys, fileConfig.Keys[idx])
+		mergedKeys = append(mergedKeys, fileKeys[idx])
 	}
 
 	// === Verify results ===
@@ -6603,8 +7018,8 @@ func TestKeyLevelSync_ProviderHashMatch_MixedScenario(t *testing.T) {
 		Weight: 3.0,
 	}
 
+	dbKeys := []schemas.Key{unchangedKey, changedKey, dashboardKey}
 	dbConfig := configstore.ProviderConfig{
-		Keys: []schemas.Key{unchangedKey, changedKey, dashboardKey},
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL: "https://api.openai.com/v1",
 		},
@@ -6636,8 +7051,8 @@ func TestKeyLevelSync_ProviderHashMatch_MixedScenario(t *testing.T) {
 	}
 	// Note: dashboardKey is NOT in file
 
+	fileKeys := []schemas.Key{fileUnchangedKey, fileChangedKey, newFileKey}
 	fileConfig := configstore.ProviderConfig{
-		Keys: []schemas.Key{fileUnchangedKey, fileChangedKey, newFileKey},
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL: "https://api.openai.com/v1", // SAME
 		},
@@ -6653,13 +7068,13 @@ func TestKeyLevelSync_ProviderHashMatch_MixedScenario(t *testing.T) {
 	// === Simulate key-level sync logic ===
 	mergedKeys := make([]schemas.Key, 0)
 	fileKeysByName := make(map[string]int)
-	for i, fk := range fileConfig.Keys {
+	for i, fk := range fileKeys {
 		fileKeysByName[fk.Name] = i
 	}
 
-	for _, dbk := range dbConfig.Keys {
+	for _, dbk := range dbKeys {
 		if fileIdx, exists := fileKeysByName[dbk.Name]; exists {
-			fk := fileConfig.Keys[fileIdx]
+			fk := fileKeys[fileIdx]
 			fkHash, _ := configstore.GenerateKeyHash(fk)
 			dkHash, _ := configstore.GenerateKeyHash(schemas.Key{
 				Name:   dbk.Name,
@@ -6684,7 +7099,7 @@ func TestKeyLevelSync_ProviderHashMatch_MixedScenario(t *testing.T) {
 	}
 
 	for name, idx := range fileKeysByName {
-		mergedKeys = append(mergedKeys, fileConfig.Keys[idx])
+		mergedKeys = append(mergedKeys, fileKeys[idx])
 		t.Logf("  Key '%s': FILE-ONLY → adding new key", name)
 	}
 
@@ -6764,7 +7179,6 @@ func TestKeyLevelSync_ProviderHashMatch_MultipleKeysChanged(t *testing.T) {
 	}
 
 	dbConfig := configstore.ProviderConfig{
-		Keys: dbKeys,
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL: "https://api.openai.com/v1",
 		},
@@ -6780,7 +7194,6 @@ func TestKeyLevelSync_ProviderHashMatch_MultipleKeysChanged(t *testing.T) {
 	}
 
 	fileConfig := configstore.ProviderConfig{
-		Keys: fileKeys,
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL: "https://api.openai.com/v1", // SAME
 		},
@@ -6795,14 +7208,14 @@ func TestKeyLevelSync_ProviderHashMatch_MultipleKeysChanged(t *testing.T) {
 	// === Simulate key-level sync logic ===
 	mergedKeys := make([]schemas.Key, 0)
 	fileKeysByName := make(map[string]int)
-	for i, fk := range fileConfig.Keys {
+	for i, fk := range fileKeys {
 		fileKeysByName[fk.Name] = i
 	}
 
 	changedCount := 0
-	for _, dbk := range dbConfig.Keys {
+	for _, dbk := range dbKeys {
 		if fileIdx, exists := fileKeysByName[dbk.Name]; exists {
-			fk := fileConfig.Keys[fileIdx]
+			fk := fileKeys[fileIdx]
 			fkHash, _ := configstore.GenerateKeyHash(fk)
 			dkHash, _ := configstore.GenerateKeyHash(schemas.Key{
 				Name:   dbk.Name,
@@ -6825,7 +7238,7 @@ func TestKeyLevelSync_ProviderHashMatch_MultipleKeysChanged(t *testing.T) {
 	}
 
 	for _, idx := range fileKeysByName {
-		mergedKeys = append(mergedKeys, fileConfig.Keys[idx])
+		mergedKeys = append(mergedKeys, fileKeys[idx])
 	}
 
 	// === Verify all 3 keys were detected as changed ===
@@ -6913,13 +7326,13 @@ func TestKeyHashComparison_KeyContentChanged(t *testing.T) {
 func TestProviderHashComparison_NewProvider(t *testing.T) {
 	// Create a provider config (simulating new provider in config.json)
 	fileConfig := configstore.ProviderConfig{
-		Keys: []schemas.Key{
-			{ID: "key-1", Name: "anthropic-key", Value: *schemas.NewSecretVar("sk-ant-123"), Weight: 1},
-		},
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL: "https://api.anthropic.com",
 		},
 		SendBackRawResponse: false,
+	}
+	fileKeys := []schemas.Key{
+		{ID: "key-1", Name: "anthropic-key", Value: *schemas.NewSecretVar("sk-ant-123"), Weight: 1},
 	}
 
 	// Generate hash for the file config
@@ -6931,12 +7344,14 @@ func TestProviderHashComparison_NewProvider(t *testing.T) {
 
 	// Empty DB (no existing providers)
 	providersInConfigStore := map[schemas.ModelProvider]configstore.ProviderConfig{}
+	keysInConfigStore := map[schemas.ModelProvider][]schemas.Key{}
 
 	provider := schemas.Anthropic
 
 	// Simulate the logic: provider doesn't exist, add from file
 	if _, exists := providersInConfigStore[provider]; !exists {
 		providersInConfigStore[provider] = fileConfig
+		keysInConfigStore[provider] = fileKeys
 	}
 
 	// Verify provider was added
@@ -6945,17 +7360,18 @@ func TestProviderHashComparison_NewProvider(t *testing.T) {
 	}
 
 	resultConfig := providersInConfigStore[provider]
+	resultKeys := keysInConfigStore[provider]
 
 	if resultConfig.ConfigHash != fileHash {
 		t.Error("Expected ConfigHash to be set from file")
 	}
 
-	if len(resultConfig.Keys) != 1 {
-		t.Errorf("Expected 1 key, got %d", len(resultConfig.Keys))
+	if len(resultKeys) != 1 {
+		t.Errorf("Expected 1 key, got %d", len(resultKeys))
 	}
 
-	if resultConfig.Keys[0].Name != "anthropic-key" {
-		t.Errorf("Expected key name 'anthropic-key', got %s", resultConfig.Keys[0].Name)
+	if resultKeys[0].Name != "anthropic-key" {
+		t.Errorf("Expected key name 'anthropic-key', got %s", resultKeys[0].Name)
 	}
 }
 
@@ -7510,7 +7926,6 @@ func TestProviderHashComparison_AzureProviderFullLifecycle(t *testing.T) {
 	}
 
 	initialConfig := configstore.ProviderConfig{
-		Keys: []schemas.Key{initialAzureKey},
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL: "https://myazure.openai.azure.com/openai",
 		},
@@ -7524,6 +7939,9 @@ func TestProviderHashComparison_AzureProviderFullLifecycle(t *testing.T) {
 	// Simulate DB state
 	providersInDB := map[schemas.ModelProvider]configstore.ProviderConfig{
 		"azure": initialConfig,
+	}
+	keysInDB := map[schemas.ModelProvider][]schemas.Key{
+		"azure": {initialAzureKey},
 	}
 
 	t.Logf("Step 1 - Initial DB provider hash: %s", initialProviderHash[:16]+"...")
@@ -7544,7 +7962,6 @@ func TestProviderHashComparison_AzureProviderFullLifecycle(t *testing.T) {
 	}
 
 	dbConfigAfterDashboardEdit := configstore.ProviderConfig{
-		Keys: []schemas.Key{dashboardEditedKey},
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL: "https://myazure.openai.azure.com/openai",
 		},
@@ -7553,6 +7970,7 @@ func TestProviderHashComparison_AzureProviderFullLifecycle(t *testing.T) {
 	}
 
 	providersInDB["azure"] = dbConfigAfterDashboardEdit
+	keysInDB["azure"] = []schemas.Key{dashboardEditedKey}
 
 	dashboardKeyHash, _ := configstore.GenerateKeyHash(dashboardEditedKey)
 	t.Logf("Step 2 - After dashboard edit, key hash: %s (different from initial)", dashboardKeyHash[:16]+"...")
@@ -7563,18 +7981,6 @@ func TestProviderHashComparison_AzureProviderFullLifecycle(t *testing.T) {
 
 	// === STEP 3: Same config.json loaded (unchanged) - should NOT update, preserve dashboard edits ===
 	sameFileConfig := configstore.ProviderConfig{
-		Keys: []schemas.Key{
-			{
-				ID:      "azure-key-1",
-				Name:    "azure-openai-key",
-				Value:   *schemas.NewSecretVar("azure-api-key-initial"), // Original value from file
-				Weight:  1,
-				Aliases: schemas.KeyAliases{"gpt-4": {ModelID: "gpt-4-deployment"}},
-				AzureKeyConfig: &schemas.AzureKeyConfig{
-					Endpoint: *schemas.NewSecretVar("https://myazure.openai.azure.com"),
-				},
-			},
-		},
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL: "https://myazure.openai.azure.com/openai",
 		},
@@ -7585,6 +7991,7 @@ func TestProviderHashComparison_AzureProviderFullLifecycle(t *testing.T) {
 
 	// Provider hash should match (config.json unchanged)
 	existingCfg := providersInDB["azure"]
+	existingKeys := keysInDB["azure"]
 	if existingCfg.ConfigHash != sameFileProviderHash {
 		t.Errorf("Expected provider hash to match - config.json unchanged. DB: %s, File: %s",
 			existingCfg.ConfigHash[:16], sameFileProviderHash[:16])
@@ -7593,24 +8000,24 @@ func TestProviderHashComparison_AzureProviderFullLifecycle(t *testing.T) {
 	t.Logf("Step 3 - Hash matches, dashboard edits preserved ✓")
 
 	// Verify dashboard-edited key value is preserved
-	if existingCfg.Keys[0].Value.GetValue() != "azure-api-key-dashboard-edited" {
-		t.Errorf("Expected dashboard-edited key value to be preserved, got %v", existingCfg.Keys[0].Value)
+	if existingKeys[0].Value.GetValue() != "azure-api-key-dashboard-edited" {
+		t.Errorf("Expected dashboard-edited key value to be preserved, got %v", existingKeys[0].Value)
 	}
 
 	// === STEP 4: Config.json changed (Azure endpoint updated) - should trigger sync ===
-	newFileConfig := configstore.ProviderConfig{
-		Keys: []schemas.Key{
-			{
-				ID:      "azure-key-1",
-				Name:    "azure-openai-key",
-				Value:   *schemas.NewSecretVar("azure-api-key-initial"),
-				Weight:  1,
-				Aliases: schemas.KeyAliases{"gpt-4": {ModelID: "gpt-4-deployment"}, "gpt-4o": {ModelID: "gpt-4o-deployment"}},
-				AzureKeyConfig: &schemas.AzureKeyConfig{
-					Endpoint: *schemas.NewSecretVar("https://new-azure.openai.azure.com"), // Changed!
-				},
+	newFileKeys := []schemas.Key{
+		{
+			ID:      "azure-key-1",
+			Name:    "azure-openai-key",
+			Value:   *schemas.NewSecretVar("azure-api-key-initial"),
+			Weight:  1,
+			Aliases: schemas.KeyAliases{"gpt-4": {ModelID: "gpt-4-deployment"}, "gpt-4o": {ModelID: "gpt-4o-deployment"}},
+			AzureKeyConfig: &schemas.AzureKeyConfig{
+				Endpoint: *schemas.NewSecretVar("https://new-azure.openai.azure.com"), // Changed!
 			},
 		},
+	}
+	newFileConfig := configstore.ProviderConfig{
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL: "https://new-azure.openai.azure.com/openai", // Changed!
 		},
@@ -7618,7 +8025,7 @@ func TestProviderHashComparison_AzureProviderFullLifecycle(t *testing.T) {
 	}
 
 	newFileProviderHash, _ := newFileConfig.GenerateConfigHash("azure")
-	newFileKeyHash, _ := configstore.GenerateKeyHash(newFileConfig.Keys[0])
+	newFileKeyHash, _ := configstore.GenerateKeyHash(newFileKeys[0])
 
 	t.Logf("Step 4 - New file provider hash: %s", newFileProviderHash[:16]+"...")
 	t.Logf("Step 4 - New file key hash: %s", newFileKeyHash[:16]+"...")
@@ -7633,9 +8040,9 @@ func TestProviderHashComparison_AzureProviderFullLifecycle(t *testing.T) {
 	mergedKeys := []schemas.Key{}
 
 	// For each key in file, check if it exists in DB
-	for _, fileKey := range newFileConfig.Keys {
+	for _, fileKey := range newFileKeys {
 		found := false
-		for _, dbKey := range existingCfg.Keys {
+		for _, dbKey := range existingKeys {
 			if dbKey.Name == fileKey.Name || dbKey.ID == fileKey.ID {
 				// Key exists in both - use file version (config.json changed)
 				mergedKeys = append(mergedKeys, fileKey)
@@ -7650,9 +8057,9 @@ func TestProviderHashComparison_AzureProviderFullLifecycle(t *testing.T) {
 	}
 
 	// Preserve dashboard-added keys that aren't in file
-	for _, dbKey := range existingCfg.Keys {
+	for _, dbKey := range existingKeys {
 		found := false
-		for _, fileKey := range newFileConfig.Keys {
+		for _, fileKey := range newFileKeys {
 			if dbKey.Name == fileKey.Name || dbKey.ID == fileKey.ID {
 				found = true
 				break
@@ -7665,18 +8072,19 @@ func TestProviderHashComparison_AzureProviderFullLifecycle(t *testing.T) {
 	}
 
 	updatedConfig := configstore.ProviderConfig{
-		Keys:                mergedKeys,
 		NetworkConfig:       newFileConfig.NetworkConfig,
 		SendBackRawResponse: newFileConfig.SendBackRawResponse,
 		ConfigHash:          newFileProviderHash,
 	}
 
 	providersInDB["azure"] = updatedConfig
+	keysInDB["azure"] = mergedKeys
 
 	t.Logf("Step 4 - Sync complete, DB updated ✓")
 
 	// === STEP 5: Verify final state ===
 	finalConfig := providersInDB["azure"]
+	finalKeys := keysInDB["azure"]
 
 	// Verify provider config updated
 	if finalConfig.NetworkConfig.BaseURL != "https://new-azure.openai.azure.com/openai" {
@@ -7690,14 +8098,14 @@ func TestProviderHashComparison_AzureProviderFullLifecycle(t *testing.T) {
 	}
 
 	// Verify Azure key config updated
-	if len(finalConfig.Keys) != 1 {
-		t.Errorf("Expected 1 key, got %d", len(finalConfig.Keys))
+	if len(finalKeys) != 1 {
+		t.Errorf("Expected 1 key, got %d", len(finalKeys))
 	}
-	if finalConfig.Keys[0].AzureKeyConfig.Endpoint.GetValue() != "https://new-azure.openai.azure.com" {
-		t.Errorf("Expected updated Azure endpoint, got %s", finalConfig.Keys[0].AzureKeyConfig.Endpoint.GetValue())
+	if finalKeys[0].AzureKeyConfig.Endpoint.GetValue() != "https://new-azure.openai.azure.com" {
+		t.Errorf("Expected updated Azure endpoint, got %s", finalKeys[0].AzureKeyConfig.Endpoint.GetValue())
 	}
-	if len(finalConfig.Keys[0].Aliases) != 2 {
-		t.Errorf("Expected 2 deployments, got %d", len(finalConfig.Keys[0].Aliases))
+	if len(finalKeys[0].Aliases) != 2 {
+		t.Errorf("Expected 2 deployments, got %d", len(finalKeys[0].Aliases))
 	}
 
 	t.Log("Step 5 - Final state verified, Azure provider lifecycle complete ✓")
@@ -7720,7 +8128,6 @@ func TestProviderHashComparison_BedrockProviderFullLifecycle(t *testing.T) {
 	}
 
 	initialConfig := configstore.ProviderConfig{
-		Keys: []schemas.Key{initialBedrockKey},
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL:    "https://bedrock-runtime.us-east-1.amazonaws.com",
 			MaxRetries: 3,
@@ -7735,6 +8142,9 @@ func TestProviderHashComparison_BedrockProviderFullLifecycle(t *testing.T) {
 	// Simulate DB state
 	providersInDB := map[schemas.ModelProvider]configstore.ProviderConfig{
 		"bedrock": initialConfig,
+	}
+	keysInDB := map[schemas.ModelProvider][]schemas.Key{
+		"bedrock": {initialBedrockKey},
 	}
 
 	t.Logf("Step 1 - Initial DB provider hash: %s", initialProviderHash[:16]+"...")
@@ -7755,32 +8165,19 @@ func TestProviderHashComparison_BedrockProviderFullLifecycle(t *testing.T) {
 	}
 
 	dbConfigAfterDashboardAdd := configstore.ProviderConfig{
-		Keys:                []schemas.Key{initialBedrockKey, dashboardAddedKey}, // Added via dashboard
+		// Added via dashboard
 		NetworkConfig:       initialConfig.NetworkConfig,
 		SendBackRawResponse: false,
 		ConfigHash:          initialProviderHash, // Provider hash unchanged
 	}
 
 	providersInDB["bedrock"] = dbConfigAfterDashboardAdd
+	keysInDB["bedrock"] = []schemas.Key{initialBedrockKey, dashboardAddedKey} // Added via dashboard
 
 	t.Logf("Step 2 - Dashboard added second key ✓")
 
 	// === STEP 3: Same config.json loaded (unchanged) - should NOT update, preserve dashboard keys ===
 	sameFileConfig := configstore.ProviderConfig{
-		Keys: []schemas.Key{
-			{
-				ID:      "bedrock-key-1",
-				Name:    "aws-bedrock-key",
-				Value:   *schemas.NewSecretVar(""),
-				Weight:  1,
-				Aliases: schemas.KeyAliases{"claude-3-sonnet": {ModelID: "anthropic.claude-3-sonnet-20240229-v1:0"}},
-				BedrockKeyConfig: &schemas.BedrockKeyConfig{
-					AccessKey: *schemas.NewSecretVar("AKIAIOSFODNN7EXAMPLE"),
-					SecretKey: *schemas.NewSecretVar("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"),
-					Region:    schemas.NewSecretVar("us-east-1"),
-				},
-			},
-		},
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL:    "https://bedrock-runtime.us-east-1.amazonaws.com",
 			MaxRetries: 3,
@@ -7792,6 +8189,7 @@ func TestProviderHashComparison_BedrockProviderFullLifecycle(t *testing.T) {
 
 	// Provider hash should match (config.json unchanged)
 	existingCfg := providersInDB["bedrock"]
+	existingKeys := keysInDB["bedrock"]
 	if existingCfg.ConfigHash != sameFileProviderHash {
 		t.Errorf("Expected provider hash to match - config.json unchanged. DB: %s, File: %s",
 			existingCfg.ConfigHash[:16], sameFileProviderHash[:16])
@@ -7800,27 +8198,27 @@ func TestProviderHashComparison_BedrockProviderFullLifecycle(t *testing.T) {
 	t.Logf("Step 3 - Hash matches, dashboard-added key preserved ✓")
 
 	// Verify dashboard-added key is preserved
-	if len(existingCfg.Keys) != 2 {
-		t.Errorf("Expected 2 keys (1 original + 1 dashboard-added), got %d", len(existingCfg.Keys))
+	if len(existingKeys) != 2 {
+		t.Errorf("Expected 2 keys (1 original + 1 dashboard-added), got %d", len(existingKeys))
 	}
 
 	// === STEP 4: Config.json changed (region and new deployment) - should trigger sync but preserve dashboard keys ===
-	newFileConfig := configstore.ProviderConfig{
-		Keys: []schemas.Key{
-			{
-				ID:      "bedrock-key-1",
-				Name:    "aws-bedrock-key",
-				Value:   *schemas.NewSecretVar(""),
-				Weight:  1,
-				Aliases: schemas.KeyAliases{"claude-3-sonnet": {ModelID: "anthropic.claude-3-sonnet-20240229-v1:0"}, "claude-3-opus": {ModelID: "anthropic.claude-3-opus-20240229-v1:0"}},
-				BedrockKeyConfig: &schemas.BedrockKeyConfig{
-					AccessKey: *schemas.NewSecretVar("AKIAIOSFODNN7EXAMPLE"),
-					SecretKey: *schemas.NewSecretVar("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"),
-					Region:    schemas.NewSecretVar("us-west-2"),                                                           // Changed!
-					ARN:       schemas.NewSecretVar("arn:aws:bedrock:us-west-2:123456789012:inference-profile/my-profile"), // Added!
-				},
+	newFileKeys := []schemas.Key{
+		{
+			ID:      "bedrock-key-1",
+			Name:    "aws-bedrock-key",
+			Value:   *schemas.NewSecretVar(""),
+			Weight:  1,
+			Aliases: schemas.KeyAliases{"claude-3-sonnet": {ModelID: "anthropic.claude-3-sonnet-20240229-v1:0"}, "claude-3-opus": {ModelID: "anthropic.claude-3-opus-20240229-v1:0"}},
+			BedrockKeyConfig: &schemas.BedrockKeyConfig{
+				AccessKey: *schemas.NewSecretVar("AKIAIOSFODNN7EXAMPLE"),
+				SecretKey: *schemas.NewSecretVar("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"),
+				Region:    schemas.NewSecretVar("us-west-2"),                                                           // Changed!
+				ARN:       schemas.NewSecretVar("arn:aws:bedrock:us-west-2:123456789012:inference-profile/my-profile"), // Added!
 			},
 		},
+	}
+	newFileConfig := configstore.ProviderConfig{
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL:    "https://bedrock-runtime.us-west-2.amazonaws.com", // Changed!
 			MaxRetries: 5,                                                 // Changed!
@@ -7829,7 +8227,7 @@ func TestProviderHashComparison_BedrockProviderFullLifecycle(t *testing.T) {
 	}
 
 	newFileProviderHash, _ := newFileConfig.GenerateConfigHash("bedrock")
-	newFileKeyHash, _ := configstore.GenerateKeyHash(newFileConfig.Keys[0])
+	newFileKeyHash, _ := configstore.GenerateKeyHash(newFileKeys[0])
 
 	t.Logf("Step 4 - New file provider hash: %s", newFileProviderHash[:16]+"...")
 	t.Logf("Step 4 - New file key hash: %s", newFileKeyHash[:16]+"...")
@@ -7843,14 +8241,14 @@ func TestProviderHashComparison_BedrockProviderFullLifecycle(t *testing.T) {
 	mergedKeys := []schemas.Key{}
 
 	// For each key in file, update or add
-	for _, fileKey := range newFileConfig.Keys {
+	for _, fileKey := range newFileKeys {
 		mergedKeys = append(mergedKeys, fileKey)
 	}
 
 	// Preserve dashboard-added keys that aren't in file
-	for _, dbKey := range existingCfg.Keys {
+	for _, dbKey := range existingKeys {
 		found := false
-		for _, fileKey := range newFileConfig.Keys {
+		for _, fileKey := range newFileKeys {
 			if dbKey.Name == fileKey.Name || dbKey.ID == fileKey.ID {
 				found = true
 				break
@@ -7863,18 +8261,19 @@ func TestProviderHashComparison_BedrockProviderFullLifecycle(t *testing.T) {
 	}
 
 	updatedConfig := configstore.ProviderConfig{
-		Keys:                mergedKeys,
 		NetworkConfig:       newFileConfig.NetworkConfig,
 		SendBackRawResponse: newFileConfig.SendBackRawResponse,
 		ConfigHash:          newFileProviderHash,
 	}
 
 	providersInDB["bedrock"] = updatedConfig
+	keysInDB["bedrock"] = mergedKeys
 
 	t.Logf("Step 4 - Sync complete, DB updated ✓")
 
 	// === STEP 5: Verify final state ===
 	finalConfig := providersInDB["bedrock"]
+	finalKeys := keysInDB["bedrock"]
 
 	// Verify provider config updated
 	if finalConfig.NetworkConfig.BaseURL != "https://bedrock-runtime.us-west-2.amazonaws.com" {
@@ -7891,19 +8290,19 @@ func TestProviderHashComparison_BedrockProviderFullLifecycle(t *testing.T) {
 	}
 
 	// Verify we have both keys (1 updated from file + 1 dashboard-added)
-	if len(finalConfig.Keys) != 2 {
-		t.Errorf("Expected 2 keys (1 from file + 1 dashboard-added), got %d", len(finalConfig.Keys))
+	if len(finalKeys) != 2 {
+		t.Errorf("Expected 2 keys (1 from file + 1 dashboard-added), got %d", len(finalKeys))
 	}
 
 	// Find the file key and verify its updates
 	var fileKey *schemas.Key
 	var dashboardKey *schemas.Key
-	for i := range finalConfig.Keys {
-		if finalConfig.Keys[i].Name == "aws-bedrock-key" {
-			fileKey = &finalConfig.Keys[i]
+	for i := range finalKeys {
+		if finalKeys[i].Name == "aws-bedrock-key" {
+			fileKey = &finalKeys[i]
 		}
-		if finalConfig.Keys[i].Name == "aws-bedrock-key-eu" {
-			dashboardKey = &finalConfig.Keys[i]
+		if finalKeys[i].Name == "aws-bedrock-key-eu" {
+			dashboardKey = &finalKeys[i]
 		}
 	}
 
@@ -7934,21 +8333,6 @@ func TestProviderHashComparison_BedrockProviderFullLifecycle(t *testing.T) {
 
 	// === STEP 6: Same config.json loaded again - should NOT update ===
 	sameNewFileConfig := configstore.ProviderConfig{
-		Keys: []schemas.Key{
-			{
-				ID:      "bedrock-key-1",
-				Name:    "aws-bedrock-key",
-				Value:   *schemas.NewSecretVar(""),
-				Weight:  1,
-				Aliases: schemas.KeyAliases{"claude-3-sonnet": {ModelID: "anthropic.claude-3-sonnet-20240229-v1:0"}, "claude-3-opus": {ModelID: "anthropic.claude-3-opus-20240229-v1:0"}},
-				BedrockKeyConfig: &schemas.BedrockKeyConfig{
-					AccessKey: *schemas.NewSecretVar("AKIAIOSFODNN7EXAMPLE"),
-					SecretKey: *schemas.NewSecretVar("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"),
-					Region:    schemas.NewSecretVar("us-west-2"),
-					ARN:       schemas.NewSecretVar("arn:aws:bedrock:us-west-2:123456789012:inference-profile/my-profile"),
-				},
-			},
-		},
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL:    "https://bedrock-runtime.us-west-2.amazonaws.com",
 			MaxRetries: 5,
@@ -7974,21 +8358,22 @@ func TestProviderHashComparison_AzureNewProviderFromConfig(t *testing.T) {
 
 	// Empty DB - no Azure provider
 	providersInDB := map[schemas.ModelProvider]configstore.ProviderConfig{}
+	keysInDB := map[schemas.ModelProvider][]schemas.Key{}
 
 	// File has Azure provider with Azure key config
-	fileConfig := configstore.ProviderConfig{
-		Keys: []schemas.Key{
-			{
-				ID:      "azure-key-1",
-				Name:    "azure-openai-key",
-				Value:   *schemas.NewSecretVar("azure-api-key-123"),
-				Weight:  1,
-				Aliases: schemas.KeyAliases{"gpt-4": {ModelID: "gpt-4-deployment"}},
-				AzureKeyConfig: &schemas.AzureKeyConfig{
-					Endpoint: *schemas.NewSecretVar("https://myazure.openai.azure.com"),
-				},
+	fileKeys := []schemas.Key{
+		{
+			ID:      "azure-key-1",
+			Name:    "azure-openai-key",
+			Value:   *schemas.NewSecretVar("azure-api-key-123"),
+			Weight:  1,
+			Aliases: schemas.KeyAliases{"gpt-4": {ModelID: "gpt-4-deployment"}},
+			AzureKeyConfig: &schemas.AzureKeyConfig{
+				Endpoint: *schemas.NewSecretVar("https://myazure.openai.azure.com"),
 			},
 		},
+	}
+	fileConfig := configstore.ProviderConfig{
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL: "https://myazure.openai.azure.com/openai",
 		},
@@ -8005,6 +8390,7 @@ func TestProviderHashComparison_AzureNewProviderFromConfig(t *testing.T) {
 	if _, exists := providersInDB["azure"]; !exists {
 		// Provider not in DB - add from file
 		providersInDB["azure"] = fileConfig
+		keysInDB["azure"] = fileKeys
 		t.Log("✓ Azure provider not in DB - added from config.json")
 	}
 
@@ -8020,14 +8406,15 @@ func TestProviderHashComparison_AzureNewProviderFromConfig(t *testing.T) {
 	}
 
 	// Verify Azure key config is present
-	if len(addedConfig.Keys) != 1 {
-		t.Errorf("Expected 1 key, got %d", len(addedConfig.Keys))
+	addedKeys := keysInDB["azure"]
+	if len(addedKeys) != 1 {
+		t.Errorf("Expected 1 key, got %d", len(addedKeys))
 	}
-	if addedConfig.Keys[0].AzureKeyConfig == nil {
+	if addedKeys[0].AzureKeyConfig == nil {
 		t.Fatal("Expected AzureKeyConfig to be present")
 	}
-	if addedConfig.Keys[0].AzureKeyConfig.Endpoint.GetValue() != "https://myazure.openai.azure.com" {
-		t.Errorf("Expected Azure endpoint, got %v", addedConfig.Keys[0].AzureKeyConfig.Endpoint)
+	if addedKeys[0].AzureKeyConfig.Endpoint.GetValue() != "https://myazure.openai.azure.com" {
+		t.Errorf("Expected Azure endpoint, got %v", addedKeys[0].AzureKeyConfig.Endpoint)
 	}
 
 	t.Log("✓ New Azure provider added to DB with correct hash and config")
@@ -8040,23 +8427,24 @@ func TestProviderHashComparison_BedrockNewProviderFromConfig(t *testing.T) {
 
 	// Empty DB - no Bedrock provider
 	providersInDB := map[schemas.ModelProvider]configstore.ProviderConfig{}
+	keysInDB := map[schemas.ModelProvider][]schemas.Key{}
 
 	// File has Bedrock provider with Bedrock key config
-	fileConfig := configstore.ProviderConfig{
-		Keys: []schemas.Key{
-			{
-				ID:      "bedrock-key-1",
-				Name:    "aws-bedrock-key",
-				Value:   *schemas.NewSecretVar(""),
-				Weight:  1,
-				Aliases: schemas.KeyAliases{"claude-3": {ModelID: "anthropic.claude-3-sonnet-20240229-v1:0"}},
-				BedrockKeyConfig: &schemas.BedrockKeyConfig{
-					AccessKey: *schemas.NewSecretVar("AKIAIOSFODNN7EXAMPLE"),
-					SecretKey: *schemas.NewSecretVar("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"),
-					Region:    schemas.NewSecretVar("us-east-1"),
-				},
+	fileKeys := []schemas.Key{
+		{
+			ID:      "bedrock-key-1",
+			Name:    "aws-bedrock-key",
+			Value:   *schemas.NewSecretVar(""),
+			Weight:  1,
+			Aliases: schemas.KeyAliases{"claude-3": {ModelID: "anthropic.claude-3-sonnet-20240229-v1:0"}},
+			BedrockKeyConfig: &schemas.BedrockKeyConfig{
+				AccessKey: *schemas.NewSecretVar("AKIAIOSFODNN7EXAMPLE"),
+				SecretKey: *schemas.NewSecretVar("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"),
+				Region:    schemas.NewSecretVar("us-east-1"),
 			},
 		},
+	}
+	fileConfig := configstore.ProviderConfig{
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL:    "https://bedrock-runtime.us-east-1.amazonaws.com",
 			MaxRetries: 3,
@@ -8074,6 +8462,7 @@ func TestProviderHashComparison_BedrockNewProviderFromConfig(t *testing.T) {
 	if _, exists := providersInDB["bedrock"]; !exists {
 		// Provider not in DB - add from file
 		providersInDB["bedrock"] = fileConfig
+		keysInDB["bedrock"] = fileKeys
 		t.Log("✓ Bedrock provider not in DB - added from config.json")
 	}
 
@@ -8089,17 +8478,18 @@ func TestProviderHashComparison_BedrockNewProviderFromConfig(t *testing.T) {
 	}
 
 	// Verify Bedrock key config is present
-	if len(addedConfig.Keys) != 1 {
-		t.Errorf("Expected 1 key, got %d", len(addedConfig.Keys))
+	addedKeys := keysInDB["bedrock"]
+	if len(addedKeys) != 1 {
+		t.Errorf("Expected 1 key, got %d", len(addedKeys))
 	}
-	if addedConfig.Keys[0].BedrockKeyConfig == nil {
+	if addedKeys[0].BedrockKeyConfig == nil {
 		t.Fatal("Expected BedrockKeyConfig to be present")
 	}
-	if addedConfig.Keys[0].BedrockKeyConfig.AccessKey.GetValue() != "AKIAIOSFODNN7EXAMPLE" {
-		t.Errorf("Expected Bedrock AccessKey, got %v", addedConfig.Keys[0].BedrockKeyConfig.AccessKey)
+	if addedKeys[0].BedrockKeyConfig.AccessKey.GetValue() != "AKIAIOSFODNN7EXAMPLE" {
+		t.Errorf("Expected Bedrock AccessKey, got %v", addedKeys[0].BedrockKeyConfig.AccessKey)
 	}
-	if addedConfig.Keys[0].BedrockKeyConfig.Region.GetValue() != "us-east-1" {
-		t.Errorf("Expected Bedrock region us-east-1, got %v", *addedConfig.Keys[0].BedrockKeyConfig.Region)
+	if addedKeys[0].BedrockKeyConfig.Region.GetValue() != "us-east-1" {
+		t.Errorf("Expected Bedrock region us-east-1, got %v", *addedKeys[0].BedrockKeyConfig.Region)
 	}
 
 	t.Log("✓ New Bedrock provider added to DB with correct hash and config")
@@ -8111,19 +8501,19 @@ func TestProviderHashComparison_AzureDBValuePreservedWhenHashMatches(t *testing.
 	// Expected: Hash matches (structure same), DB value should NOT be overwritten
 
 	// DB has Azure config - key value was edited via dashboard
-	dbConfig := configstore.ProviderConfig{
-		Keys: []schemas.Key{
-			{
-				ID:      "azure-key-1",
-				Name:    "azure-openai-key",
-				Value:   *schemas.NewSecretVar("DASHBOARD-EDITED-SECRET-KEY"), // Dashboard edited this!
-				Weight:  1,
-				Aliases: schemas.KeyAliases{"gpt-4": {ModelID: "gpt-4-deployment"}},
-				AzureKeyConfig: &schemas.AzureKeyConfig{
-					Endpoint: *schemas.NewSecretVar("https://myazure.openai.azure.com"),
-				},
+	dbKeys := []schemas.Key{
+		{
+			ID:      "azure-key-1",
+			Name:    "azure-openai-key",
+			Value:   *schemas.NewSecretVar("DASHBOARD-EDITED-SECRET-KEY"), // Dashboard edited this!
+			Weight:  1,
+			Aliases: schemas.KeyAliases{"gpt-4": {ModelID: "gpt-4-deployment"}},
+			AzureKeyConfig: &schemas.AzureKeyConfig{
+				Endpoint: *schemas.NewSecretVar("https://myazure.openai.azure.com"),
 			},
 		},
+	}
+	dbConfig := configstore.ProviderConfig{
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL: "https://myazure.openai.azure.com/openai",
 		},
@@ -8137,21 +8527,24 @@ func TestProviderHashComparison_AzureDBValuePreservedWhenHashMatches(t *testing.
 	providersInDB := map[schemas.ModelProvider]configstore.ProviderConfig{
 		"azure": dbConfig,
 	}
+	keysInDB := map[schemas.ModelProvider][]schemas.Key{
+		"azure": dbKeys,
+	}
 
 	// File config has SAME STRUCTURE but DIFFERENT key value
-	fileConfig := configstore.ProviderConfig{
-		Keys: []schemas.Key{
-			{
-				ID:      "azure-key-1",
-				Name:    "azure-openai-key",
-				Value:   *schemas.NewSecretVar("original-key-from-file"), // Different value than DB!
-				Weight:  1,
-				Aliases: schemas.KeyAliases{"gpt-4": {ModelID: "gpt-4-deployment"}},
-				AzureKeyConfig: &schemas.AzureKeyConfig{
-					Endpoint: *schemas.NewSecretVar("https://myazure.openai.azure.com"), // Same
-				},
+	fileKeys := []schemas.Key{
+		{
+			ID:      "azure-key-1",
+			Name:    "azure-openai-key",
+			Value:   *schemas.NewSecretVar("original-key-from-file"), // Different value than DB!
+			Weight:  1,
+			Aliases: schemas.KeyAliases{"gpt-4": {ModelID: "gpt-4-deployment"}},
+			AzureKeyConfig: &schemas.AzureKeyConfig{
+				Endpoint: *schemas.NewSecretVar("https://myazure.openai.azure.com"), // Same
 			},
 		},
+	}
+	fileConfig := configstore.ProviderConfig{
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL: "https://myazure.openai.azure.com/openai", // Same
 		},
@@ -8159,6 +8552,10 @@ func TestProviderHashComparison_AzureDBValuePreservedWhenHashMatches(t *testing.
 	}
 
 	fileHash, _ := fileConfig.GenerateConfigHash("azure")
+	// The file's key differs from the DB's; keys are not part of the provider hash.
+	if fileKeys[0].Value.GetValue() == dbKeys[0].Value.GetValue() {
+		t.Fatal("scenario needs the file's key value to differ from the DB's")
+	}
 
 	// === Key assertion: Provider hashes should MATCH (structure is same) ===
 	if dbHash != fileHash {
@@ -8176,14 +8573,14 @@ func TestProviderHashComparison_AzureDBValuePreservedWhenHashMatches(t *testing.
 	}
 
 	// === Verify DB value was NOT overwritten ===
-	if existingConfig.Keys[0].Value.GetValue() != "DASHBOARD-EDITED-SECRET-KEY" {
+	if keysInDB["azure"][0].Value.GetValue() != "DASHBOARD-EDITED-SECRET-KEY" {
 		t.Errorf("DB value should NOT be overwritten! Expected 'DASHBOARD-EDITED-SECRET-KEY', got '%v'",
-			existingConfig.Keys[0].Value)
+			keysInDB["azure"][0].Value)
 	}
 	t.Log("✓ DB value preserved (dashboard edit NOT overwritten)")
 
 	// === Verify Azure config in DB is intact ===
-	if existingConfig.Keys[0].AzureKeyConfig.Endpoint.GetValue() != "https://myazure.openai.azure.com" {
+	if keysInDB["azure"][0].AzureKeyConfig.Endpoint.GetValue() != "https://myazure.openai.azure.com" {
 		t.Error("Azure endpoint should be preserved")
 	}
 	t.Log("✓ Azure config preserved in DB")
@@ -8195,21 +8592,21 @@ func TestProviderHashComparison_BedrockDBValuePreservedWhenHashMatches(t *testin
 	// Expected: Hash matches (structure same), DB credentials should NOT be overwritten
 
 	// DB has Bedrock config - credentials were edited via dashboard
-	dbConfig := configstore.ProviderConfig{
-		Keys: []schemas.Key{
-			{
-				ID:      "bedrock-key-1",
-				Name:    "aws-bedrock-key",
-				Value:   *schemas.NewSecretVar(""),
-				Weight:  1,
-				Aliases: schemas.KeyAliases{"claude-3": {ModelID: "anthropic.claude-3-sonnet-20240229-v1:0"}},
-				BedrockKeyConfig: &schemas.BedrockKeyConfig{
-					AccessKey: *schemas.NewSecretVar("DASHBOARD-EDITED-ACCESS-KEY"), // Dashboard edited!
-					SecretKey: *schemas.NewSecretVar("DASHBOARD-EDITED-SECRET-KEY"), // Dashboard edited!
-					Region:    schemas.NewSecretVar("us-east-1"),
-				},
+	dbKeys := []schemas.Key{
+		{
+			ID:      "bedrock-key-1",
+			Name:    "aws-bedrock-key",
+			Value:   *schemas.NewSecretVar(""),
+			Weight:  1,
+			Aliases: schemas.KeyAliases{"claude-3": {ModelID: "anthropic.claude-3-sonnet-20240229-v1:0"}},
+			BedrockKeyConfig: &schemas.BedrockKeyConfig{
+				AccessKey: *schemas.NewSecretVar("DASHBOARD-EDITED-ACCESS-KEY"), // Dashboard edited!
+				SecretKey: *schemas.NewSecretVar("DASHBOARD-EDITED-SECRET-KEY"), // Dashboard edited!
+				Region:    schemas.NewSecretVar("us-east-1"),
 			},
 		},
+	}
+	dbConfig := configstore.ProviderConfig{
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL:    "https://bedrock-runtime.us-east-1.amazonaws.com",
 			MaxRetries: 3,
@@ -8223,23 +8620,26 @@ func TestProviderHashComparison_BedrockDBValuePreservedWhenHashMatches(t *testin
 	providersInDB := map[schemas.ModelProvider]configstore.ProviderConfig{
 		"bedrock": dbConfig,
 	}
+	keysInDB := map[schemas.ModelProvider][]schemas.Key{
+		"bedrock": dbKeys,
+	}
 
 	// File config has SAME STRUCTURE but DIFFERENT credentials
-	fileConfig := configstore.ProviderConfig{
-		Keys: []schemas.Key{
-			{
-				ID:      "bedrock-key-1",
-				Name:    "aws-bedrock-key",
-				Value:   *schemas.NewSecretVar(""),
-				Weight:  1,
-				Aliases: schemas.KeyAliases{"claude-3": {ModelID: "anthropic.claude-3-sonnet-20240229-v1:0"}},
-				BedrockKeyConfig: &schemas.BedrockKeyConfig{
-					AccessKey: *schemas.NewSecretVar("AKIAIOSFODNN7EXAMPLE"),                     // Different!
-					SecretKey: *schemas.NewSecretVar("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"), // Different!
-					Region:    schemas.NewSecretVar("us-east-1"),                                 // Same
-				},
+	fileKeys := []schemas.Key{
+		{
+			ID:      "bedrock-key-1",
+			Name:    "aws-bedrock-key",
+			Value:   *schemas.NewSecretVar(""),
+			Weight:  1,
+			Aliases: schemas.KeyAliases{"claude-3": {ModelID: "anthropic.claude-3-sonnet-20240229-v1:0"}},
+			BedrockKeyConfig: &schemas.BedrockKeyConfig{
+				AccessKey: *schemas.NewSecretVar("AKIAIOSFODNN7EXAMPLE"),                     // Different!
+				SecretKey: *schemas.NewSecretVar("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"), // Different!
+				Region:    schemas.NewSecretVar("us-east-1"),                                 // Same
 			},
 		},
+	}
+	fileConfig := configstore.ProviderConfig{
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL:    "https://bedrock-runtime.us-east-1.amazonaws.com", // Same
 			MaxRetries: 3,                                                 // Same
@@ -8248,6 +8648,10 @@ func TestProviderHashComparison_BedrockDBValuePreservedWhenHashMatches(t *testin
 	}
 
 	fileHash, _ := fileConfig.GenerateConfigHash("bedrock")
+	// The file's credentials differ from the DB's; keys are not part of the provider hash.
+	if fileKeys[0].BedrockKeyConfig.AccessKey.GetValue() == dbKeys[0].BedrockKeyConfig.AccessKey.GetValue() {
+		t.Fatal("scenario needs the file's credentials to differ from the DB's")
+	}
 
 	// === Key assertion: Provider hashes should MATCH (structure is same) ===
 	if dbHash != fileHash {
@@ -8264,18 +8668,18 @@ func TestProviderHashComparison_BedrockDBValuePreservedWhenHashMatches(t *testin
 	}
 
 	// === Verify DB credentials were NOT overwritten ===
-	if existingConfig.Keys[0].BedrockKeyConfig.AccessKey.GetValue() != "DASHBOARD-EDITED-ACCESS-KEY" {
+	if keysInDB["bedrock"][0].BedrockKeyConfig.AccessKey.GetValue() != "DASHBOARD-EDITED-ACCESS-KEY" {
 		t.Errorf("DB AccessKey should NOT be overwritten! Expected 'DASHBOARD-EDITED-ACCESS-KEY', got '%v'",
-			existingConfig.Keys[0].BedrockKeyConfig.AccessKey)
+			keysInDB["bedrock"][0].BedrockKeyConfig.AccessKey)
 	}
-	if existingConfig.Keys[0].BedrockKeyConfig.SecretKey.GetValue() != "DASHBOARD-EDITED-SECRET-KEY" {
+	if keysInDB["bedrock"][0].BedrockKeyConfig.SecretKey.GetValue() != "DASHBOARD-EDITED-SECRET-KEY" {
 		t.Errorf("DB SecretKey should NOT be overwritten! Expected 'DASHBOARD-EDITED-SECRET-KEY', got '%v'",
-			existingConfig.Keys[0].BedrockKeyConfig.SecretKey)
+			keysInDB["bedrock"][0].BedrockKeyConfig.SecretKey)
 	}
 	t.Log("✓ DB credentials preserved (dashboard edits NOT overwritten)")
 
 	// === Verify Bedrock config in DB is intact ===
-	if existingConfig.Keys[0].BedrockKeyConfig.Region.GetValue() != "us-east-1" {
+	if keysInDB["bedrock"][0].BedrockKeyConfig.Region.GetValue() != "us-east-1" {
 		t.Error("Bedrock region should be preserved")
 	}
 	t.Log("✓ Bedrock config preserved in DB")
@@ -8287,18 +8691,18 @@ func TestProviderHashComparison_AzureConfigChangedInFile(t *testing.T) {
 	// Expected: Hash differs, DB should be updated with new config and hash
 
 	// DB has existing Azure config
-	dbConfig := configstore.ProviderConfig{
-		Keys: []schemas.Key{
-			{
-				ID:     "azure-key-1",
-				Name:   "azure-openai-key",
-				Value:  *schemas.NewSecretVar("azure-api-key-123"),
-				Weight: 1,
-				AzureKeyConfig: &schemas.AzureKeyConfig{
-					Endpoint: *schemas.NewSecretVar("https://old-azure.openai.azure.com"),
-				},
+	dbKeys := []schemas.Key{
+		{
+			ID:     "azure-key-1",
+			Name:   "azure-openai-key",
+			Value:  *schemas.NewSecretVar("azure-api-key-123"),
+			Weight: 1,
+			AzureKeyConfig: &schemas.AzureKeyConfig{
+				Endpoint: *schemas.NewSecretVar("https://old-azure.openai.azure.com"),
 			},
 		},
+	}
+	dbConfig := configstore.ProviderConfig{
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL: "https://old-azure.openai.azure.com/openai",
 		},
@@ -8311,21 +8715,24 @@ func TestProviderHashComparison_AzureConfigChangedInFile(t *testing.T) {
 	providersInDB := map[schemas.ModelProvider]configstore.ProviderConfig{
 		"azure": dbConfig,
 	}
+	keysInDB := map[schemas.ModelProvider][]schemas.Key{
+		"azure": dbKeys,
+	}
 
 	// File has CHANGED Azure config (new endpoint)
-	fileConfig := configstore.ProviderConfig{
-		Keys: []schemas.Key{
-			{
-				ID:      "azure-key-1",
-				Name:    "azure-openai-key",
-				Value:   *schemas.NewSecretVar("azure-api-key-123"),
-				Weight:  1,
-				Aliases: schemas.KeyAliases{"gpt-4o": {ModelID: "gpt-4o-deployment"}},
-				AzureKeyConfig: &schemas.AzureKeyConfig{
-					Endpoint: *schemas.NewSecretVar("https://NEW-azure.openai.azure.com"), // Changed!
-				},
+	fileKeys := []schemas.Key{
+		{
+			ID:      "azure-key-1",
+			Name:    "azure-openai-key",
+			Value:   *schemas.NewSecretVar("azure-api-key-123"),
+			Weight:  1,
+			Aliases: schemas.KeyAliases{"gpt-4o": {ModelID: "gpt-4o-deployment"}},
+			AzureKeyConfig: &schemas.AzureKeyConfig{
+				Endpoint: *schemas.NewSecretVar("https://NEW-azure.openai.azure.com"), // Changed!
 			},
 		},
+	}
+	fileConfig := configstore.ProviderConfig{
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL: "https://NEW-azure.openai.azure.com/openai", // Changed!
 		},
@@ -8344,6 +8751,7 @@ func TestProviderHashComparison_AzureConfigChangedInFile(t *testing.T) {
 
 	// === Simulate sync: hash differs -> update DB from file ===
 	providersInDB["azure"] = fileConfig
+	keysInDB["azure"] = fileKeys
 	t.Log("✓ DB updated from config.json")
 
 	// === Verify DB was updated ===
@@ -8352,8 +8760,8 @@ func TestProviderHashComparison_AzureConfigChangedInFile(t *testing.T) {
 	if updatedConfig.ConfigHash != fileHash {
 		t.Error("Expected DB hash to be updated")
 	}
-	if updatedConfig.Keys[0].AzureKeyConfig.Endpoint.GetValue() != "https://NEW-azure.openai.azure.com" {
-		t.Errorf("Expected new Azure endpoint, got %v", updatedConfig.Keys[0].AzureKeyConfig.Endpoint)
+	if keysInDB["azure"][0].AzureKeyConfig.Endpoint.GetValue() != "https://NEW-azure.openai.azure.com" {
+		t.Errorf("Expected new Azure endpoint, got %v", keysInDB["azure"][0].AzureKeyConfig.Endpoint)
 	}
 	if !updatedConfig.SendBackRawResponse {
 		t.Error("Expected SendBackRawResponse to be updated to true")
@@ -8368,20 +8776,20 @@ func TestProviderHashComparison_BedrockConfigChangedInFile(t *testing.T) {
 	// Expected: Hash differs, DB should be updated with new config and hash
 
 	// DB has existing Bedrock config
-	dbConfig := configstore.ProviderConfig{
-		Keys: []schemas.Key{
-			{
-				ID:     "bedrock-key-1",
-				Name:   "aws-bedrock-key",
-				Value:  *schemas.NewSecretVar(""),
-				Weight: 1,
-				BedrockKeyConfig: &schemas.BedrockKeyConfig{
-					AccessKey: *schemas.NewSecretVar("AKIAIOSFODNN7EXAMPLE"),
-					SecretKey: *schemas.NewSecretVar("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"),
-					Region:    schemas.NewSecretVar("us-east-1"),
-				},
+	dbKeys := []schemas.Key{
+		{
+			ID:     "bedrock-key-1",
+			Name:   "aws-bedrock-key",
+			Value:  *schemas.NewSecretVar(""),
+			Weight: 1,
+			BedrockKeyConfig: &schemas.BedrockKeyConfig{
+				AccessKey: *schemas.NewSecretVar("AKIAIOSFODNN7EXAMPLE"),
+				SecretKey: *schemas.NewSecretVar("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"),
+				Region:    schemas.NewSecretVar("us-east-1"),
 			},
 		},
+	}
+	dbConfig := configstore.ProviderConfig{
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL:    "https://bedrock-runtime.us-east-1.amazonaws.com",
 			MaxRetries: 3,
@@ -8395,24 +8803,27 @@ func TestProviderHashComparison_BedrockConfigChangedInFile(t *testing.T) {
 	providersInDB := map[schemas.ModelProvider]configstore.ProviderConfig{
 		"bedrock": dbConfig,
 	}
+	keysInDB := map[schemas.ModelProvider][]schemas.Key{
+		"bedrock": dbKeys,
+	}
 
 	// File has CHANGED Bedrock config (new region, new ARN)
-	fileConfig := configstore.ProviderConfig{
-		Keys: []schemas.Key{
-			{
-				ID:      "bedrock-key-1",
-				Name:    "aws-bedrock-key",
-				Value:   *schemas.NewSecretVar(""),
-				Weight:  1,
-				Aliases: schemas.KeyAliases{"claude-3-opus": {ModelID: "anthropic.claude-3-opus-20240229-v1:0"}},
-				BedrockKeyConfig: &schemas.BedrockKeyConfig{
-					AccessKey: *schemas.NewSecretVar("AKIAIOSFODNN7EXAMPLE"),
-					SecretKey: *schemas.NewSecretVar("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"),
-					Region:    schemas.NewSecretVar("us-west-2"),                                                            // Changed!
-					ARN:       schemas.NewSecretVar("arn:aws:bedrock:us-west-2:123456789012:inference-profile/new-profile"), // Added!
-				},
+	fileKeys := []schemas.Key{
+		{
+			ID:      "bedrock-key-1",
+			Name:    "aws-bedrock-key",
+			Value:   *schemas.NewSecretVar(""),
+			Weight:  1,
+			Aliases: schemas.KeyAliases{"claude-3-opus": {ModelID: "anthropic.claude-3-opus-20240229-v1:0"}},
+			BedrockKeyConfig: &schemas.BedrockKeyConfig{
+				AccessKey: *schemas.NewSecretVar("AKIAIOSFODNN7EXAMPLE"),
+				SecretKey: *schemas.NewSecretVar("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"),
+				Region:    schemas.NewSecretVar("us-west-2"),                                                            // Changed!
+				ARN:       schemas.NewSecretVar("arn:aws:bedrock:us-west-2:123456789012:inference-profile/new-profile"), // Added!
 			},
 		},
+	}
+	fileConfig := configstore.ProviderConfig{
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL:    "https://bedrock-runtime.us-west-2.amazonaws.com", // Changed!
 			MaxRetries: 5,                                                 // Changed!
@@ -8432,6 +8843,7 @@ func TestProviderHashComparison_BedrockConfigChangedInFile(t *testing.T) {
 
 	// === Simulate sync: hash differs -> update DB from file ===
 	providersInDB["bedrock"] = fileConfig
+	keysInDB["bedrock"] = fileKeys
 	t.Log("✓ DB updated from config.json")
 
 	// === Verify DB was updated ===
@@ -8440,10 +8852,10 @@ func TestProviderHashComparison_BedrockConfigChangedInFile(t *testing.T) {
 	if updatedConfig.ConfigHash != fileHash {
 		t.Error("Expected DB hash to be updated")
 	}
-	if updatedConfig.Keys[0].BedrockKeyConfig.Region.GetValue() != "us-west-2" {
-		t.Errorf("Expected new Bedrock region, got %v", *updatedConfig.Keys[0].BedrockKeyConfig.Region)
+	if keysInDB["bedrock"][0].BedrockKeyConfig.Region.GetValue() != "us-west-2" {
+		t.Errorf("Expected new Bedrock region, got %v", *keysInDB["bedrock"][0].BedrockKeyConfig.Region)
 	}
-	if updatedConfig.Keys[0].BedrockKeyConfig.ARN == nil {
+	if keysInDB["bedrock"][0].BedrockKeyConfig.ARN == nil {
 		t.Error("Expected ARN to be set")
 	}
 	if updatedConfig.NetworkConfig.MaxRetries != 5 {
@@ -9378,7 +9790,7 @@ func TestSQLite_Provider_NewProviderFromFile(t *testing.T) {
 	tempDir := createTempDir(t)
 
 	// Create config.json with a new provider
-	providers := map[string]configstore.ProviderConfig{
+	providers := map[string]providerFileEntry{
 		"openai": makeProviderConfigWithNetwork("openai-key-1", "sk-test-123", "https://api.openai.com"),
 	}
 	configData := makeConfigDataWithProvidersAndDir(providers, tempDir)
@@ -9416,7 +9828,7 @@ func TestSQLite_Provider_HashMatch_DBPreserved(t *testing.T) {
 	tempDir := createTempDir(t)
 
 	// Create config.json with a provider
-	providers := map[string]configstore.ProviderConfig{
+	providers := map[string]providerFileEntry{
 		"openai": makeProviderConfigWithNetwork("openai-key-1", "sk-test-123", "https://api.openai.com"),
 	}
 	configData := makeConfigDataWithProvidersAndDir(providers, tempDir)
@@ -9459,7 +9871,7 @@ func TestSQLite_Provider_HashMismatch_FileSync(t *testing.T) {
 	tempDir := createTempDir(t)
 
 	// Create config.json with a provider
-	providers := map[string]configstore.ProviderConfig{
+	providers := map[string]providerFileEntry{
 		"openai": makeProviderConfigWithNetwork("openai-key-1", "sk-test-123", "https://api.openai.com"),
 	}
 	configData := makeConfigDataWithProvidersAndDir(providers, tempDir)
@@ -9478,7 +9890,7 @@ func TestSQLite_Provider_HashMismatch_FileSync(t *testing.T) {
 	config1.Close(ctx)
 
 	// Modify config.json - change the BaseURL
-	providers2 := map[string]configstore.ProviderConfig{
+	providers2 := map[string]providerFileEntry{
 		"openai": makeProviderConfigWithNetwork("openai-key-1", "sk-test-123", "https://api.openai.com/v2"),
 	}
 	configData2 := makeConfigDataWithProvidersAndDir(providers2, tempDir)
@@ -9511,7 +9923,7 @@ func TestSQLite_Provider_DBOnlyProvider_Preserved(t *testing.T) {
 	tempDir := createTempDir(t)
 
 	// Create config.json with OpenAI provider only
-	providers := map[string]configstore.ProviderConfig{
+	providers := map[string]providerFileEntry{
 		"openai": makeProviderConfigWithNetwork("openai-key-1", "sk-test-123", "https://api.openai.com"),
 	}
 	configData := makeConfigDataWithProvidersAndDir(providers, tempDir)
@@ -9526,14 +9938,6 @@ func TestSQLite_Provider_DBOnlyProvider_Preserved(t *testing.T) {
 
 	// Add Anthropic provider directly to DB (simulating dashboard addition)
 	anthropicConfig := configstore.ProviderConfig{
-		Keys: []schemas.Key{
-			{
-				ID:     uuid.NewString(),
-				Name:   "anthropic-key-1",
-				Value:  *schemas.NewSecretVar("sk-anthropic-123"),
-				Weight: 1,
-			},
-		},
 		NetworkConfig: &schemas.NetworkConfig{
 			BaseURL: "https://api.anthropic.com",
 		},
@@ -9542,9 +9946,17 @@ func TestSQLite_Provider_DBOnlyProvider_Preserved(t *testing.T) {
 	anthropicConfig.ConfigHash = anthropicHash
 
 	// Update providers in DB to include both
-	existingProviders, _ := config1.ConfigStore.GetProvidersConfig(ctx)
+	existingProviders, existingKeys, _ := dbProvidersAndKeys(ctx, config1.ConfigStore)
 	existingProviders[schemas.Anthropic] = anthropicConfig
-	err = config1.ConfigStore.UpdateProvidersConfig(ctx, existingProviders)
+	existingKeys[schemas.Anthropic] = []schemas.Key{
+		{
+			ID:     uuid.NewString(),
+			Name:   "anthropic-key-1",
+			Value:  *schemas.NewSecretVar("sk-anthropic-123"),
+			Weight: 1,
+		},
+	}
+	err = config1.ConfigStore.UpdateProvidersConfig(ctx, existingProviders, existingKeys)
 	if err != nil {
 		t.Fatalf("Failed to add Anthropic to DB: %v", err)
 	}
@@ -9575,7 +9987,7 @@ func TestSQLite_SourceOfTruthConfigJSON_ProviderAndKeysPruned(t *testing.T) {
 	initTestLogger()
 	tempDir := createTempDir(t)
 
-	providers := map[string]configstore.ProviderConfig{
+	providers := map[string]providerFileEntry{
 		"openai": makeProviderConfigWithNetwork("openai-key-1", "sk-test-123", "https://api.openai.com"),
 	}
 	configData := makeConfigDataWithProvidersAndDir(providers, tempDir)
@@ -9585,26 +9997,24 @@ func TestSQLite_SourceOfTruthConfigJSON_ProviderAndKeysPruned(t *testing.T) {
 	config1, err := LoadConfig(ctx, tempDir)
 	require.NoError(t, err)
 
-	existingProviders, err := config1.ConfigStore.GetProvidersConfig(ctx)
+	existingProviders, existingKeys, err := dbProvidersAndKeys(ctx, config1.ConfigStore)
 	require.NoError(t, err)
-	openaiConfig := existingProviders[schemas.OpenAI]
-	openaiConfig.Keys = append(openaiConfig.Keys, schemas.Key{
+	existingKeys[schemas.OpenAI] = append(existingKeys[schemas.OpenAI], schemas.Key{
 		ID:     uuid.NewString(),
 		Name:   "dashboard-openai-key",
 		Value:  *schemas.NewSecretVar("sk-dashboard-openai"),
 		Weight: 1,
 	})
-	existingProviders[schemas.OpenAI] = openaiConfig
 	existingProviders[schemas.Anthropic] = configstore.ProviderConfig{
-		Keys: []schemas.Key{{
-			ID:     uuid.NewString(),
-			Name:   "anthropic-key-1",
-			Value:  *schemas.NewSecretVar("sk-anthropic-123"),
-			Weight: 1,
-		}},
 		NetworkConfig: &schemas.NetworkConfig{BaseURL: "https://api.anthropic.com"},
 	}
-	require.NoError(t, config1.ConfigStore.UpdateProvidersConfig(ctx, existingProviders))
+	existingKeys[schemas.Anthropic] = []schemas.Key{{
+		ID:     uuid.NewString(),
+		Name:   "anthropic-key-1",
+		Value:  *schemas.NewSecretVar("sk-anthropic-123"),
+		Weight: 1,
+	}}
+	require.NoError(t, config1.ConfigStore.UpdateProvidersConfig(ctx, existingProviders, existingKeys))
 	config1.Close(ctx)
 
 	configData.SourceOfTruth = SourceOfTruthConfigJSON
@@ -9614,13 +10024,13 @@ func TestSQLite_SourceOfTruthConfigJSON_ProviderAndKeysPruned(t *testing.T) {
 	require.NoError(t, err)
 	defer config2.Close(ctx)
 
-	dbProviders, err := config2.ConfigStore.GetProvidersConfig(ctx)
+	dbProviders, dbKeys, err := dbProvidersAndKeys(ctx, config2.ConfigStore)
 	require.NoError(t, err)
 	require.Len(t, dbProviders, 1)
 	require.Contains(t, dbProviders, schemas.OpenAI)
 	require.NotContains(t, dbProviders, schemas.Anthropic)
-	require.Len(t, dbProviders[schemas.OpenAI].Keys, 1)
-	require.Equal(t, "openai-key-1", dbProviders[schemas.OpenAI].Keys[0].Name)
+	require.Len(t, dbKeys[schemas.OpenAI], 1)
+	require.Equal(t, "openai-key-1", dbKeys[schemas.OpenAI][0].Name)
 }
 
 // TestSQLite_Provider_RoundTrip tests load -> modify via DB -> reload same file -> no changes
@@ -9629,7 +10039,7 @@ func TestSQLite_Provider_RoundTrip(t *testing.T) {
 	tempDir := createTempDir(t)
 
 	// Create config.json
-	providers := map[string]configstore.ProviderConfig{
+	providers := map[string]providerFileEntry{
 		"openai": makeProviderConfigWithNetwork("openai-key-1", "sk-test-123", "https://api.openai.com"),
 	}
 	configData := makeConfigDataWithProvidersAndDir(providers, tempDir)
@@ -9643,14 +10053,14 @@ func TestSQLite_Provider_RoundTrip(t *testing.T) {
 	}
 
 	// Get original state
-	dbProviders1, _ := config1.ConfigStore.GetProvidersConfig(ctx)
+	dbProviders1, dbKeys1, _ := dbProvidersAndKeys(ctx, config1.ConfigStore)
 	originalHash := dbProviders1[schemas.OpenAI].ConfigHash
-	originalKeyValue := dbProviders1[schemas.OpenAI].Keys[0].Value
+	originalKeyValue := dbKeys1[schemas.OpenAI][0].Value
 
 	// Modify key value in DB (simulating dashboard edit)
-	dbProviders1[schemas.OpenAI].Keys[0].Value = *schemas.NewSecretVar("sk-dashboard-modified")
+	dbKeys1[schemas.OpenAI][0].Value = *schemas.NewSecretVar("sk-dashboard-modified")
 	// Note: We keep the same hash since only the key value changed, not provider config
-	err = config1.ConfigStore.UpdateProvidersConfig(ctx, dbProviders1)
+	err = config1.ConfigStore.UpdateProvidersConfig(ctx, dbProviders1, dbKeys1)
 	if err != nil {
 		t.Fatalf("Failed to update provider in DB: %v", err)
 	}
@@ -9664,14 +10074,14 @@ func TestSQLite_Provider_RoundTrip(t *testing.T) {
 	defer config2.Close(ctx)
 
 	// Verify hash is unchanged
-	dbProviders2, _ := config2.ConfigStore.GetProvidersConfig(ctx)
+	dbProviders2, dbKeys2, _ := dbProvidersAndKeys(ctx, config2.ConfigStore)
 	if dbProviders2[schemas.OpenAI].ConfigHash != originalHash {
 		t.Error("Hash should remain unchanged when config.json hasn't changed")
 	}
 
 	// The key value should be from DB (dashboard edit preserved) since hash matches
 	// This demonstrates that when hashes match, DB config is kept
-	if dbProviders2[schemas.OpenAI].Keys[0].Value == originalKeyValue {
+	if dbKeys2[schemas.OpenAI][0].Value == originalKeyValue {
 		t.Log("Note: Key value preserved from initial load (hash match means DB preserved)")
 	}
 }
@@ -9686,12 +10096,14 @@ func TestSQLite_Key_NewKeyFromFile(t *testing.T) {
 	tempDir := createTempDir(t)
 
 	// Create config.json with a provider and one key
-	providers := map[string]configstore.ProviderConfig{
+	providers := map[string]providerFileEntry{
 		"openai": {
 			Keys: []schemas.Key{
 				{ID: uuid.NewString(), Name: "openai-key-1", Value: *schemas.NewSecretVar("sk-key1-123"), Weight: 1},
 			},
-			NetworkConfig: &schemas.NetworkConfig{BaseURL: "https://api.openai.com"},
+			ProviderConfig: configstore.ProviderConfig{
+				NetworkConfig: &schemas.NetworkConfig{BaseURL: "https://api.openai.com"},
+			},
 		},
 	}
 	configData := makeConfigDataWithProvidersAndDir(providers, tempDir)
@@ -9706,13 +10118,68 @@ func TestSQLite_Key_NewKeyFromFile(t *testing.T) {
 	defer config.Close(ctx)
 
 	// Verify the key exists
-	dbProviders, _ := config.ConfigStore.GetProvidersConfig(ctx)
-	if len(dbProviders[schemas.OpenAI].Keys) != 1 {
-		t.Errorf("Expected 1 key, got %d", len(dbProviders[schemas.OpenAI].Keys))
+	_, dbKeys, err := dbProvidersAndKeys(ctx, config.ConfigStore)
+	require.NoError(t, err)
+	require.Len(t, dbKeys[schemas.OpenAI], 1)
+	if len(dbKeys[schemas.OpenAI]) != 1 {
+		t.Errorf("Expected 1 key, got %d", len(dbKeys[schemas.OpenAI]))
 	}
-	if dbProviders[schemas.OpenAI].Keys[0].Name != "openai-key-1" {
-		t.Errorf("Expected key name 'openai-key-1', got '%s'", dbProviders[schemas.OpenAI].Keys[0].Name)
+	if dbKeys[schemas.OpenAI][0].Name != "openai-key-1" {
+		t.Errorf("Expected key name 'openai-key-1', got '%s'", dbKeys[schemas.OpenAI][0].Name)
 	}
+}
+
+// TestSQLite_Provider_InlineKeysLoadInFileOrder pins that a config.json provider entry with its keys
+// inline, written as raw JSON, loads every key in file order into the live store and the config
+// store and stores the provider config hash that config produced before keys were split from the
+// provider config, and that a restart over the same file and store neither duplicates nor reorders
+// the keys and keeps their IDs.
+func TestSQLite_Provider_InlineKeysLoadInFileOrder(t *testing.T) {
+	initTestLogger()
+	ctx := context.Background()
+	tempDir := createTempDir(t)
+	// The provider config hash this entry stored before the split; keys are not part of it.
+	const pinnedConfigHash = "65144382c49fb06e7c163cf894aaa6cf6c8ae48ad54e55670b8857140c364612"
+	raw := `{
+		"config_store": {"enabled": true, "type": "sqlite", "config": {"path": ` + fmt.Sprintf("%q", filepath.Join(tempDir, "config.db")) + `}},
+		"providers": {"openai": {"keys":[{"name":"a","value":"sk-a","models":["*"],"weight":1},{"name":"b","value":"sk-b","models":["*"],"weight":1},{"name":"c","value":"sk-c","models":["*"],"weight":1}],"network_config":{"base_url":"https://api.example.com","default_request_timeout_in_seconds":30},"concurrency_and_buffer_size":{"concurrency":3,"buffer_size":10},"send_back_raw_response":true}}
+	}`
+	require.NoError(t, os.WriteFile(filepath.Join(tempDir, "config.json"), []byte(raw), 0o644))
+	wantNames := []string{"a", "b", "c"}
+	wantValues := []string{"sk-a", "sk-b", "sk-c"}
+
+	// load runs LoadConfig over the directory and returns the key IDs, after checking that the live
+	// store and the config store both hold the file's keys in file order with the same IDs.
+	load := func(boot string) []string {
+		t.Helper()
+		config, err := LoadConfig(ctx, tempDir)
+		require.NoError(t, err, boot)
+		defer config.Close(ctx)
+
+		liveKeys := config.GetProviderKeys(schemas.OpenAI)
+		storedKeys, err := config.ConfigStore.GetProviderKeys(ctx, schemas.OpenAI)
+		require.NoError(t, err, boot)
+		require.Len(t, liveKeys, len(wantNames), "%s: live keys", boot)
+		require.Len(t, storedKeys, len(wantNames), "%s: stored keys", boot)
+		ids := make([]string, len(storedKeys))
+		for i := range storedKeys {
+			assert.Equal(t, wantNames[i], storedKeys[i].Name, "%s: stored key %d", boot, i)
+			assert.Equal(t, wantValues[i], storedKeys[i].Value.GetValue(), "%s: stored key %d", boot, i)
+			assert.Equal(t, wantNames[i], liveKeys[i].Name, "%s: live key %d", boot, i)
+			assert.Equal(t, storedKeys[i].ID, liveKeys[i].ID, "%s: live key %d", boot, i)
+			assert.NotEmpty(t, storedKeys[i].ID, "%s: stored key %d", boot, i)
+			ids[i] = storedKeys[i].ID
+		}
+
+		stored, err := config.ConfigStore.GetProviderConfig(ctx, schemas.OpenAI)
+		require.NoError(t, err, boot)
+		require.NotNil(t, stored, boot)
+		assert.Equal(t, pinnedConfigHash, stored.ConfigHash, "%s: stored provider config hash", boot)
+		return ids
+	}
+
+	firstIDs := load("first boot")
+	assert.Equal(t, firstIDs, load("restart"), "a restart keeps each key's ID")
 }
 
 // TestSQLite_Key_HashMatch_DBKeyPreserved tests that DB key is preserved when unchanged
@@ -9721,12 +10188,14 @@ func TestSQLite_Key_HashMatch_DBKeyPreserved(t *testing.T) {
 	tempDir := createTempDir(t)
 
 	// Create config.json
-	providers := map[string]configstore.ProviderConfig{
+	providers := map[string]providerFileEntry{
 		"openai": {
 			Keys: []schemas.Key{
 				{ID: uuid.NewString(), Name: "key-1", Value: *schemas.NewSecretVar("sk-key1-123"), Weight: 1},
 			},
-			NetworkConfig: &schemas.NetworkConfig{BaseURL: "https://api.openai.com"},
+			ProviderConfig: configstore.ProviderConfig{
+				NetworkConfig: &schemas.NetworkConfig{BaseURL: "https://api.openai.com"},
+			},
 		},
 	}
 	configData := makeConfigDataWithProvidersAndDir(providers, tempDir)
@@ -9740,8 +10209,10 @@ func TestSQLite_Key_HashMatch_DBKeyPreserved(t *testing.T) {
 	}
 
 	// Get original key ID
-	dbProviders1, _ := config1.ConfigStore.GetProvidersConfig(ctx)
-	originalKeyID := dbProviders1[schemas.OpenAI].Keys[0].ID
+	_, dbKeys1, err := dbProvidersAndKeys(ctx, config1.ConfigStore)
+	require.NoError(t, err)
+	require.NotEmpty(t, dbKeys1[schemas.OpenAI])
+	originalKeyID := dbKeys1[schemas.OpenAI][0].ID
 	config1.Close(ctx)
 
 	// Second load with same config
@@ -9752,15 +10223,17 @@ func TestSQLite_Key_HashMatch_DBKeyPreserved(t *testing.T) {
 	defer config2.Close(ctx)
 
 	// Verify key ID is preserved (same key, not recreated)
-	dbProviders2, _ := config2.ConfigStore.GetProvidersConfig(ctx)
-	if dbProviders2[schemas.OpenAI].Keys[0].ID != originalKeyID {
+	_, dbKeys2, err := dbProvidersAndKeys(ctx, config2.ConfigStore)
+	require.NoError(t, err)
+	require.NotEmpty(t, dbKeys2[schemas.OpenAI])
+	if dbKeys2[schemas.OpenAI][0].ID != originalKeyID {
 		t.Errorf("Expected key ID to be preserved on reload: got %s, want %s",
-			dbProviders2[schemas.OpenAI].Keys[0].ID, originalKeyID)
+			dbKeys2[schemas.OpenAI][0].ID, originalKeyID)
 	}
 
 	// Key should still be present
-	if len(dbProviders2[schemas.OpenAI].Keys) != 1 {
-		t.Errorf("Expected 1 key after reload, got %d", len(dbProviders2[schemas.OpenAI].Keys))
+	if len(dbKeys2[schemas.OpenAI]) != 1 {
+		t.Errorf("Expected 1 key after reload, got %d", len(dbKeys2[schemas.OpenAI]))
 	}
 }
 
@@ -9771,12 +10244,14 @@ func TestSQLite_Key_DashboardAddedKey_Preserved(t *testing.T) {
 
 	// Create config.json with one key
 	keyID1 := uuid.NewString()
-	providers := map[string]configstore.ProviderConfig{
+	providers := map[string]providerFileEntry{
 		"openai": {
 			Keys: []schemas.Key{
 				{ID: keyID1, Name: "file-key", Value: *schemas.NewSecretVar("sk-file-123"), Weight: 1},
 			},
-			NetworkConfig: &schemas.NetworkConfig{BaseURL: "https://api.openai.com"},
+			ProviderConfig: configstore.ProviderConfig{
+				NetworkConfig: &schemas.NetworkConfig{BaseURL: "https://api.openai.com"},
+			},
 		},
 	}
 	configData := makeConfigDataWithProvidersAndDir(providers, tempDir)
@@ -9790,16 +10265,14 @@ func TestSQLite_Key_DashboardAddedKey_Preserved(t *testing.T) {
 	}
 
 	// Add a second key directly to DB (simulating dashboard addition)
-	dbProviders1, _ := config1.ConfigStore.GetProvidersConfig(ctx)
-	openaiConfig := dbProviders1[schemas.OpenAI]
-	openaiConfig.Keys = append(openaiConfig.Keys, schemas.Key{
+	dbProviders1, dbKeys1, _ := dbProvidersAndKeys(ctx, config1.ConfigStore)
+	dbKeys1[schemas.OpenAI] = append(dbKeys1[schemas.OpenAI], schemas.Key{
 		ID:     uuid.NewString(),
 		Name:   "dashboard-key",
 		Value:  *schemas.NewSecretVar("sk-dashboard-456"),
 		Weight: 1,
 	})
-	dbProviders1[schemas.OpenAI] = openaiConfig
-	err = config1.ConfigStore.UpdateProvidersConfig(ctx, dbProviders1)
+	err = config1.ConfigStore.UpdateProvidersConfig(ctx, dbProviders1, dbKeys1)
 	if err != nil {
 		t.Fatalf("Failed to add dashboard key: %v", err)
 	}
@@ -9813,14 +10286,14 @@ func TestSQLite_Key_DashboardAddedKey_Preserved(t *testing.T) {
 	defer config2.Close(ctx)
 
 	// Verify both keys exist (dashboard-added key preserved)
-	dbProviders2, _ := config2.ConfigStore.GetProvidersConfig(ctx)
-	if len(dbProviders2[schemas.OpenAI].Keys) != 2 {
-		t.Errorf("Expected 2 keys (1 from file + 1 from dashboard), got %d", len(dbProviders2[schemas.OpenAI].Keys))
+	_, dbKeys2, _ := dbProvidersAndKeys(ctx, config2.ConfigStore)
+	if len(dbKeys2[schemas.OpenAI]) != 2 {
+		t.Errorf("Expected 2 keys (1 from file + 1 from dashboard), got %d", len(dbKeys2[schemas.OpenAI]))
 	}
 
 	// Check key names
 	keyNames := make(map[string]bool)
-	for _, k := range dbProviders2[schemas.OpenAI].Keys {
+	for _, k := range dbKeys2[schemas.OpenAI] {
 		keyNames[k.Name] = true
 	}
 	if !keyNames["file-key"] {
@@ -9838,12 +10311,14 @@ func TestSQLite_Key_KeyValueChange_Detected(t *testing.T) {
 
 	// Create config.json with a key
 	keyID := uuid.NewString()
-	providers := map[string]configstore.ProviderConfig{
+	providers := map[string]providerFileEntry{
 		"openai": {
 			Keys: []schemas.Key{
 				{ID: keyID, Name: "test-key", Value: *schemas.NewSecretVar("sk-original-123"), Weight: 1},
 			},
-			NetworkConfig: &schemas.NetworkConfig{BaseURL: "https://api.openai.com"},
+			ProviderConfig: configstore.ProviderConfig{
+				NetworkConfig: &schemas.NetworkConfig{BaseURL: "https://api.openai.com"},
+			},
 		},
 	}
 	configData := makeConfigDataWithProvidersAndDir(providers, tempDir)
@@ -9857,19 +10332,21 @@ func TestSQLite_Key_KeyValueChange_Detected(t *testing.T) {
 	}
 
 	// Verify original value
-	dbProviders1, _ := config1.ConfigStore.GetProvidersConfig(ctx)
-	if dbProviders1[schemas.OpenAI].Keys[0].Value.GetValue() != "sk-original-123" {
-		t.Errorf("Expected original key value, got %v", dbProviders1[schemas.OpenAI].Keys[0].Value)
+	_, dbKeys1, _ := dbProvidersAndKeys(ctx, config1.ConfigStore)
+	if dbKeys1[schemas.OpenAI][0].Value.GetValue() != "sk-original-123" {
+		t.Errorf("Expected original key value, got %v", dbKeys1[schemas.OpenAI][0].Value)
 	}
 	config1.Close(ctx)
 
 	// Modify config.json - change key value AND network config to trigger hash mismatch
-	providers2 := map[string]configstore.ProviderConfig{
+	providers2 := map[string]providerFileEntry{
 		"openai": {
 			Keys: []schemas.Key{
 				{ID: keyID, Name: "test-key", Value: *schemas.NewSecretVar("sk-modified-456"), Weight: 1},
 			},
-			NetworkConfig: &schemas.NetworkConfig{BaseURL: "https://api.openai.com/v2"}, // Changed to trigger hash mismatch
+			ProviderConfig: configstore.ProviderConfig{
+				NetworkConfig: &schemas.NetworkConfig{BaseURL: "https://api.openai.com/v2"}, // Changed to trigger hash mismatch
+			},
 		},
 	}
 	configData2 := makeConfigDataWithProvidersAndDir(providers2, tempDir)
@@ -9883,9 +10360,9 @@ func TestSQLite_Key_KeyValueChange_Detected(t *testing.T) {
 	defer config2.Close(ctx)
 
 	// When hash mismatches (provider config changed), file key value should be synced
-	dbProviders2, _ := config2.ConfigStore.GetProvidersConfig(ctx)
-	if dbProviders2[schemas.OpenAI].Keys[0].Value.GetValue() != "sk-modified-456" {
-		t.Errorf("Expected key value to be updated to 'sk-modified-456', got '%v'", dbProviders2[schemas.OpenAI].Keys[0].Value)
+	_, dbKeys2, _ := dbProvidersAndKeys(ctx, config2.ConfigStore)
+	if dbKeys2[schemas.OpenAI][0].Value.GetValue() != "sk-modified-456" {
+		t.Errorf("Expected key value to be updated to 'sk-modified-456', got '%v'", dbKeys2[schemas.OpenAI][0].Value)
 	}
 }
 
@@ -9897,13 +10374,15 @@ func TestSQLite_Key_MultipleKeys_MergeLogic(t *testing.T) {
 	// Create config.json with two keys
 	keyID1 := uuid.NewString()
 	keyID2 := uuid.NewString()
-	providers := map[string]configstore.ProviderConfig{
+	providers := map[string]providerFileEntry{
 		"openai": {
 			Keys: []schemas.Key{
 				{ID: keyID1, Name: "key-1", Value: *schemas.NewSecretVar("sk-key1-123"), Weight: 1},
 				{ID: keyID2, Name: "key-2", Value: *schemas.NewSecretVar("sk-key2-456"), Weight: 2},
 			},
-			NetworkConfig: &schemas.NetworkConfig{BaseURL: "https://api.openai.com"},
+			ProviderConfig: configstore.ProviderConfig{
+				NetworkConfig: &schemas.NetworkConfig{BaseURL: "https://api.openai.com"},
+			},
 		},
 	}
 	configData := makeConfigDataWithProvidersAndDir(providers, tempDir)
@@ -9917,21 +10396,19 @@ func TestSQLite_Key_MultipleKeys_MergeLogic(t *testing.T) {
 	}
 
 	// Verify two keys exist
-	dbProviders1, _ := config1.ConfigStore.GetProvidersConfig(ctx)
-	if len(dbProviders1[schemas.OpenAI].Keys) != 2 {
-		t.Errorf("Expected 2 keys, got %d", len(dbProviders1[schemas.OpenAI].Keys))
+	dbProviders1, dbKeys1, _ := dbProvidersAndKeys(ctx, config1.ConfigStore)
+	if len(dbKeys1[schemas.OpenAI]) != 2 {
+		t.Errorf("Expected 2 keys, got %d", len(dbKeys1[schemas.OpenAI]))
 	}
 
 	// Add a third key via dashboard
-	openaiConfig := dbProviders1[schemas.OpenAI]
-	openaiConfig.Keys = append(openaiConfig.Keys, schemas.Key{
+	dbKeys1[schemas.OpenAI] = append(dbKeys1[schemas.OpenAI], schemas.Key{
 		ID:     uuid.NewString(),
 		Name:   "key-3-dashboard",
 		Value:  *schemas.NewSecretVar("sk-key3-789"),
 		Weight: 1,
 	})
-	dbProviders1[schemas.OpenAI] = openaiConfig
-	err = config1.ConfigStore.UpdateProvidersConfig(ctx, dbProviders1)
+	err = config1.ConfigStore.UpdateProvidersConfig(ctx, dbProviders1, dbKeys1)
 	if err != nil {
 		t.Fatalf("Failed to add third key: %v", err)
 	}
@@ -9945,14 +10422,14 @@ func TestSQLite_Key_MultipleKeys_MergeLogic(t *testing.T) {
 	defer config2.Close(ctx)
 
 	// Verify all three keys exist
-	dbProviders2, _ := config2.ConfigStore.GetProvidersConfig(ctx)
-	if len(dbProviders2[schemas.OpenAI].Keys) != 3 {
-		t.Errorf("Expected 3 keys after merge, got %d", len(dbProviders2[schemas.OpenAI].Keys))
+	_, dbKeys2, _ := dbProvidersAndKeys(ctx, config2.ConfigStore)
+	if len(dbKeys2[schemas.OpenAI]) != 3 {
+		t.Errorf("Expected 3 keys after merge, got %d", len(dbKeys2[schemas.OpenAI]))
 	}
 
 	// Verify key names
 	keyNames := make(map[string]bool)
-	for _, k := range dbProviders2[schemas.OpenAI].Keys {
+	for _, k := range dbKeys2[schemas.OpenAI] {
 		keyNames[k.Name] = true
 	}
 	if !keyNames["key-1"] || !keyNames["key-2"] || !keyNames["key-3-dashboard"] {
@@ -9970,7 +10447,7 @@ func TestSQLite_VirtualKey_NewFromFile(t *testing.T) {
 	tempDir := createTempDir(t)
 
 	// Create config.json with providers and a virtual key
-	providers := map[string]configstore.ProviderConfig{
+	providers := map[string]providerFileEntry{
 		"openai": makeProviderConfigWithNetwork("openai-key-1", "sk-test-123", "https://api.openai.com"),
 	}
 	vks := []tables.TableVirtualKey{
@@ -10010,7 +10487,7 @@ func TestSQLite_VirtualKey_HashMatch_DBPreserved(t *testing.T) {
 	tempDir := createTempDir(t)
 
 	// Create config.json with a virtual key
-	providers := map[string]configstore.ProviderConfig{
+	providers := map[string]providerFileEntry{
 		"openai": makeProviderConfigWithNetwork("openai-key-1", "sk-test-123", "https://api.openai.com"),
 	}
 	vks := []tables.TableVirtualKey{
@@ -10051,7 +10528,7 @@ func TestSQLite_VirtualKey_HashMismatch_FileSync(t *testing.T) {
 	tempDir := createTempDir(t)
 
 	// Create config.json with a virtual key
-	providers := map[string]configstore.ProviderConfig{
+	providers := map[string]providerFileEntry{
 		"openai": makeProviderConfigWithNetwork("openai-key-1", "sk-test-123", "https://api.openai.com"),
 	}
 	vks := []tables.TableVirtualKey{
@@ -10134,7 +10611,7 @@ func TestSQLite_VirtualKey_DBOnlyVK_Preserved(t *testing.T) {
 	tempDir := createTempDir(t)
 
 	// Create config.json with one VK
-	providers := map[string]configstore.ProviderConfig{
+	providers := map[string]providerFileEntry{
 		"openai": makeProviderConfigWithNetwork("openai-key-1", "sk-test-123", "https://api.openai.com"),
 	}
 	vks := []tables.TableVirtualKey{
@@ -10196,7 +10673,7 @@ func TestSQLite_VirtualKey_WithProviderConfigs(t *testing.T) {
 	tempDir := createTempDir(t)
 
 	// Create config.json with providers and a virtual key with provider configs
-	providers := map[string]configstore.ProviderConfig{
+	providers := map[string]providerFileEntry{
 		"openai": makeProviderConfigWithNetwork("openai-key-1", "sk-test-123", "https://api.openai.com"),
 	}
 	vks := []tables.TableVirtualKey{
@@ -10270,7 +10747,7 @@ func TestSQLite_VirtualKey_MergePath_WithProviderConfigs(t *testing.T) {
 	tempDir := createTempDir(t)
 
 	// Step 1: Create initial config.json with a simple VK (no ProviderConfigs)
-	providers := map[string]configstore.ProviderConfig{
+	providers := map[string]providerFileEntry{
 		"openai": makeProviderConfigWithNetwork("openai-key-1", "sk-test-123", "https://api.openai.com"),
 	}
 	vks := []tables.TableVirtualKey{
@@ -10367,12 +10844,14 @@ func TestSQLite_VirtualKey_MergePath_WithProviderConfigKeys(t *testing.T) {
 
 	// Step 1: Create initial config.json with a provider that has keys
 	keyID := uuid.NewString()
-	providers := map[string]configstore.ProviderConfig{
+	providers := map[string]providerFileEntry{
 		"openai": {
 			Keys: []schemas.Key{
 				{ID: keyID, Name: "openai-key-1", Value: *schemas.NewSecretVar("sk-test-123"), Weight: 1},
 			},
-			NetworkConfig: &schemas.NetworkConfig{BaseURL: "https://api.openai.com"},
+			ProviderConfig: configstore.ProviderConfig{
+				NetworkConfig: &schemas.NetworkConfig{BaseURL: "https://api.openai.com"},
+			},
 		},
 	}
 	vks := []tables.TableVirtualKey{
@@ -10550,7 +11029,7 @@ func TestSQLite_VKProviderConfig_NewConfig(t *testing.T) {
 	tempDir := createTempDir(t)
 
 	// Create config.json with a VK that has provider configs
-	providers := map[string]configstore.ProviderConfig{
+	providers := map[string]providerFileEntry{
 		"openai": makeProviderConfigWithNetwork("openai-key-1", "sk-test-123", "https://api.openai.com"),
 	}
 	vks := []tables.TableVirtualKey{
@@ -10616,7 +11095,7 @@ func TestSQLite_VKProviderConfig_KeyIDsWildcardFlipsAllowAllKeys(t *testing.T) {
 	tempDir := createTempDir(t)
 	ctx := context.Background()
 
-	providers := map[string]configstore.ProviderConfig{
+	providers := map[string]providerFileEntry{
 		"openai": makeProviderConfigWithNetwork("openai-key-1", "sk-test-123", "https://api.openai.com"),
 	}
 
@@ -10700,12 +11179,14 @@ func TestSQLite_VKProviderConfig_KeyReference(t *testing.T) {
 
 	// Create provider key first
 	keyID := uuid.NewString()
-	providers := map[string]configstore.ProviderConfig{
+	providers := map[string]providerFileEntry{
 		"openai": {
 			Keys: []schemas.Key{
 				{ID: keyID, Name: "openai-key-1", Value: *schemas.NewSecretVar("sk-test-123"), Weight: 1},
 			},
-			NetworkConfig: &schemas.NetworkConfig{BaseURL: "https://api.openai.com"},
+			ProviderConfig: configstore.ProviderConfig{
+				NetworkConfig: &schemas.NetworkConfig{BaseURL: "https://api.openai.com"},
+			},
 		},
 	}
 
@@ -10960,26 +11441,30 @@ func TestSQLite_FullLifecycle_InitialLoad(t *testing.T) {
 	keyID1 := uuid.NewString()
 	keyID2 := uuid.NewString()
 
-	providers := map[string]configstore.ProviderConfig{
+	providers := map[string]providerFileEntry{
 		"openai": {
 			Keys: []schemas.Key{
 				{ID: keyID1, Name: "openai-key-1", Value: *schemas.NewSecretVar("sk-openai-123"), Weight: 1},
 				{ID: keyID2, Name: "openai-key-2", Value: *schemas.NewSecretVar("sk-openai-456"), Weight: 2},
 			},
-			NetworkConfig: &schemas.NetworkConfig{
-				BaseURL: "https://api.openai.com",
-			},
-			ConcurrencyAndBufferSize: &schemas.ConcurrencyAndBufferSize{
-				Concurrency: 10,
-				BufferSize:  100,
+			ProviderConfig: configstore.ProviderConfig{
+				NetworkConfig: &schemas.NetworkConfig{
+					BaseURL: "https://api.openai.com",
+				},
+				ConcurrencyAndBufferSize: &schemas.ConcurrencyAndBufferSize{
+					Concurrency: 10,
+					BufferSize:  100,
+				},
 			},
 		},
 		"anthropic": {
 			Keys: []schemas.Key{
 				{ID: uuid.NewString(), Name: "anthropic-key-1", Value: *schemas.NewSecretVar("sk-anthropic-123"), Weight: 1},
 			},
-			NetworkConfig: &schemas.NetworkConfig{
-				BaseURL: "https://api.anthropic.com",
+			ProviderConfig: configstore.ProviderConfig{
+				NetworkConfig: &schemas.NetworkConfig{
+					BaseURL: "https://api.anthropic.com",
+				},
 			},
 		},
 	}
@@ -11088,7 +11573,7 @@ func TestSQLite_FullLifecycle_SecondLoadNoChanges(t *testing.T) {
 	tempDir := createTempDir(t)
 
 	// Create config.json
-	providers := map[string]configstore.ProviderConfig{
+	providers := map[string]providerFileEntry{
 		"openai": makeProviderConfigWithNetwork("openai-key-1", "sk-test-123", "https://api.openai.com"),
 	}
 	vks := []tables.TableVirtualKey{
@@ -11136,13 +11621,15 @@ func TestSQLite_FullLifecycle_FileChange_Selective(t *testing.T) {
 	tempDir := createTempDir(t)
 
 	// Create config.json with two providers and two VKs
-	providers := map[string]configstore.ProviderConfig{
+	providers := map[string]providerFileEntry{
 		"openai": makeProviderConfigWithNetwork("openai-key-1", "sk-openai-123", "https://api.openai.com"),
 		"anthropic": {
 			Keys: []schemas.Key{
 				{ID: uuid.NewString(), Name: "anthropic-key-1", Value: *schemas.NewSecretVar("sk-anthropic-123"), Weight: 1},
 			},
-			NetworkConfig: &schemas.NetworkConfig{BaseURL: "https://api.anthropic.com"},
+			ProviderConfig: configstore.ProviderConfig{
+				NetworkConfig: &schemas.NetworkConfig{BaseURL: "https://api.anthropic.com"},
+			},
 		},
 	}
 	vks := []tables.TableVirtualKey{
@@ -11170,13 +11657,15 @@ func TestSQLite_FullLifecycle_FileChange_Selective(t *testing.T) {
 	config1.Close(ctx)
 
 	// Modify config.json - change only OpenAI and vk-1
-	providers2 := map[string]configstore.ProviderConfig{
+	providers2 := map[string]providerFileEntry{
 		"openai": makeProviderConfigWithNetwork("openai-key-1", "sk-openai-123", "https://api.openai.com/v2"), // Changed
 		"anthropic": {
 			Keys: []schemas.Key{
 				{ID: uuid.NewString(), Name: "anthropic-key-1", Value: *schemas.NewSecretVar("sk-anthropic-123"), Weight: 1},
 			},
-			NetworkConfig: &schemas.NetworkConfig{BaseURL: "https://api.anthropic.com"}, // Unchanged
+			ProviderConfig: configstore.ProviderConfig{
+				NetworkConfig: &schemas.NetworkConfig{BaseURL: "https://api.anthropic.com"}, // Unchanged
+			},
 		},
 	}
 	vks2 := []tables.TableVirtualKey{
@@ -11227,12 +11716,14 @@ func TestSQLite_FullLifecycle_DashboardEdits_ThenFileUnchanged(t *testing.T) {
 
 	// Create config.json
 	keyID := uuid.NewString()
-	providers := map[string]configstore.ProviderConfig{
+	providers := map[string]providerFileEntry{
 		"openai": {
 			Keys: []schemas.Key{
 				{ID: keyID, Name: "openai-key-1", Value: *schemas.NewSecretVar("sk-original-123"), Weight: 1},
 			},
-			NetworkConfig: &schemas.NetworkConfig{BaseURL: "https://api.openai.com"},
+			ProviderConfig: configstore.ProviderConfig{
+				NetworkConfig: &schemas.NetworkConfig{BaseURL: "https://api.openai.com"},
+			},
 		},
 	}
 	vks := []tables.TableVirtualKey{
@@ -11250,16 +11741,14 @@ func TestSQLite_FullLifecycle_DashboardEdits_ThenFileUnchanged(t *testing.T) {
 
 	// Simulate dashboard edits:
 	// 1. Add a new key
-	dbProviders1, _ := config1.ConfigStore.GetProvidersConfig(ctx)
-	openaiConfig := dbProviders1[schemas.OpenAI]
-	openaiConfig.Keys = append(openaiConfig.Keys, schemas.Key{
+	dbProviders1, dbKeys1, _ := dbProvidersAndKeys(ctx, config1.ConfigStore)
+	dbKeys1[schemas.OpenAI] = append(dbKeys1[schemas.OpenAI], schemas.Key{
 		ID:     uuid.NewString(),
 		Name:   "dashboard-key",
 		Value:  *schemas.NewSecretVar("sk-dashboard-789"),
 		Weight: 1,
 	})
-	dbProviders1[schemas.OpenAI] = openaiConfig
-	err = config1.ConfigStore.UpdateProvidersConfig(ctx, dbProviders1)
+	err = config1.ConfigStore.UpdateProvidersConfig(ctx, dbProviders1, dbKeys1)
 	if err != nil {
 		t.Fatalf("Failed to add dashboard key: %v", err)
 	}
@@ -11288,13 +11777,13 @@ func TestSQLite_FullLifecycle_DashboardEdits_ThenFileUnchanged(t *testing.T) {
 	defer config2.Close(ctx)
 
 	// Verify dashboard-added key is preserved
-	dbProviders2, _ := config2.ConfigStore.GetProvidersConfig(ctx)
-	if len(dbProviders2[schemas.OpenAI].Keys) != 2 {
-		t.Errorf("Expected 2 keys (1 original + 1 dashboard), got %d", len(dbProviders2[schemas.OpenAI].Keys))
+	_, dbKeys2, _ := dbProvidersAndKeys(ctx, config2.ConfigStore)
+	if len(dbKeys2[schemas.OpenAI]) != 2 {
+		t.Errorf("Expected 2 keys (1 original + 1 dashboard), got %d", len(dbKeys2[schemas.OpenAI]))
 	}
 
 	keyNames := make(map[string]bool)
-	for _, k := range dbProviders2[schemas.OpenAI].Keys {
+	for _, k := range dbKeys2[schemas.OpenAI] {
 		keyNames[k.Name] = true
 	}
 	if !keyNames["openai-key-1"] {
@@ -11478,7 +11967,7 @@ func TestSQLite_VirtualKey_WithMCPConfigs(t *testing.T) {
 	ctx := context.Background()
 
 	// Create config with virtual key
-	providers := map[string]configstore.ProviderConfig{
+	providers := map[string]providerFileEntry{
 		"openai": {
 			Keys: []schemas.Key{
 				{ID: uuid.NewString(), Name: "openai-key", Value: *schemas.NewSecretVar("sk-test123"), Weight: 1},
@@ -11567,7 +12056,7 @@ func TestSQLite_VKMCPConfig_Reconciliation(t *testing.T) {
 	ctx := context.Background()
 
 	// Create initial config
-	providers := map[string]configstore.ProviderConfig{
+	providers := map[string]providerFileEntry{
 		"openai": {
 			Keys: []schemas.Key{
 				{ID: uuid.NewString(), Name: "openai-key", Value: *schemas.NewSecretVar("sk-test123"), Weight: 1},
@@ -11729,7 +12218,7 @@ func TestSQLite_VirtualKey_DashboardProviderConfig_DeletedOnFileChange(t *testin
 	ctx := context.Background()
 
 	// Step 1: Create config.json with VK that has openai provider config
-	providers := map[string]configstore.ProviderConfig{
+	providers := map[string]providerFileEntry{
 		"openai": {
 			Keys: []schemas.Key{
 				{ID: uuid.NewString(), Name: "openai-key", Value: *schemas.NewSecretVar("sk-openai-123"), Weight: 1},
@@ -11889,7 +12378,7 @@ func TestSQLite_VirtualKey_DashboardMCPConfig_DeletedOnFileChange(t *testing.T) 
 	ctx := context.Background()
 
 	// Step 1: Create config.json with VK (no MCP configs initially - we'll add them via DB)
-	providers := map[string]configstore.ProviderConfig{
+	providers := map[string]providerFileEntry{
 		"openai": {
 			Keys: []schemas.Key{
 				{ID: uuid.NewString(), Name: "openai-key", Value: *schemas.NewSecretVar("sk-openai-123"), Weight: 1},
@@ -12059,7 +12548,7 @@ func TestSQLite_VKMCPConfig_AddRemove(t *testing.T) {
 	ctx := context.Background()
 
 	// Create initial config without MCP
-	providers := map[string]configstore.ProviderConfig{
+	providers := map[string]providerFileEntry{
 		"openai": {
 			Keys: []schemas.Key{
 				{ID: uuid.NewString(), Name: "openai-key", Value: *schemas.NewSecretVar("sk-test123"), Weight: 1},
@@ -12190,7 +12679,7 @@ func TestSQLite_VKMCPConfig_UpdateTools(t *testing.T) {
 	tempDir := createTempDir(t)
 	ctx := context.Background()
 
-	providers := map[string]configstore.ProviderConfig{
+	providers := map[string]providerFileEntry{
 		"openai": {
 			Keys: []schemas.Key{
 				{ID: uuid.NewString(), Name: "openai-key", Value: *schemas.NewSecretVar("sk-test123"), Weight: 1},
@@ -12284,7 +12773,7 @@ func TestSQLite_VK_ProviderAndMCPConfigs_Combined(t *testing.T) {
 	ctx := context.Background()
 
 	keyID := uuid.NewString()
-	providers := map[string]configstore.ProviderConfig{
+	providers := map[string]providerFileEntry{
 		"openai": {
 			Keys: []schemas.Key{
 				{ID: keyID, Name: "openai-key", Value: *schemas.NewSecretVar("sk-test123"), Weight: 1},
@@ -12398,7 +12887,7 @@ func TestSQLite_VKMCPConfig_MCPClientNameResolution(t *testing.T) {
 	ctx := context.Background()
 
 	keyID := uuid.NewString()
-	providers := map[string]configstore.ProviderConfig{
+	providers := map[string]providerFileEntry{
 		"openai": {
 			Keys: []schemas.Key{
 				{ID: keyID, Name: "openai-key", Value: *schemas.NewSecretVar("sk-test123"), Weight: 1},
@@ -16194,7 +16683,7 @@ func TestSQLite_Governance_FileCannotSetUsageResetEpochs(t *testing.T) {
 	initTestLogger()
 	ctx := context.Background()
 	dir := createTempDir(t)
-	data := makeConfigDataWithProvidersAndDir(map[string]configstore.ProviderConfig{
+	data := makeConfigDataWithProvidersAndDir(map[string]providerFileEntry{
 		"openai": {Keys: []schemas.Key{{ID: "key-1", Name: "key-1", Value: *schemas.NewSecretVar("sk-test"), Weight: 1}}},
 	}, dir)
 	data.SourceOfTruth = SourceOfTruthConfigJSON
@@ -16688,7 +17177,7 @@ func TestSQLite_SourceOfTruthConfigJSON_KeepsInlineLimitsAcrossRestarts(t *testi
 			SetLogger(recorder)
 			defer initTestLogger()
 			tempDir := createTempDir(t)
-			configData := makeConfigDataWithProvidersAndDir(map[string]configstore.ProviderConfig{
+			configData := makeConfigDataWithProvidersAndDir(map[string]providerFileEntry{
 				"openai": {Keys: []schemas.Key{{ID: "key-1", Name: "key-1", Value: *schemas.NewSecretVar("sk-test"), Weight: 1}}},
 			}, tempDir)
 			configData.SourceOfTruth = SourceOfTruthConfigJSON
@@ -16730,7 +17219,7 @@ func TestSQLite_VirtualKeyInlineBudgetsFollowTheFile(t *testing.T) {
 					}
 					return rows
 				}
-				configData := makeConfigDataWithProvidersAndDir(map[string]configstore.ProviderConfig{
+				configData := makeConfigDataWithProvidersAndDir(map[string]providerFileEntry{
 					"openai": {Keys: []schemas.Key{{ID: "key-1", Name: "key-1", Value: *schemas.NewSecretVar("sk-test"), Weight: 1}}},
 				}, tempDir)
 				configData.SourceOfTruth = sourceOfTruth
@@ -16835,7 +17324,7 @@ func TestSQLite_VirtualKeyInlineBudgetMovesBetweenTiers(t *testing.T) {
 			}
 			return rows
 		}
-		configData := makeConfigDataWithProvidersAndDir(map[string]configstore.ProviderConfig{
+		configData := makeConfigDataWithProvidersAndDir(map[string]providerFileEntry{
 			"openai": {Keys: []schemas.Key{{ID: "key-1", Name: "key-1", Value: *schemas.NewSecretVar("sk-test"), Weight: 1}}},
 		}, tempDir)
 		configData.SourceOfTruth = SourceOfTruthConfigJSON
@@ -16900,7 +17389,7 @@ func TestSQLite_VirtualKeyLimitsFromConfigLandOnModelConfigs(t *testing.T) {
 			rateLimit := func(id string) *tables.TableRateLimit {
 				return &tables.TableRateLimit{ID: id, RequestMaxLimit: &requestMax, RequestResetDuration: &requestDur}
 			}
-			configData := makeConfigDataWithProvidersAndDir(map[string]configstore.ProviderConfig{
+			configData := makeConfigDataWithProvidersAndDir(map[string]providerFileEntry{
 				"openai": {Keys: []schemas.Key{{ID: "key-1", Name: "key-1", Value: *schemas.NewSecretVar("sk-test"), Weight: 1}}},
 			}, tempDir)
 			configData.SourceOfTruth = sourceOfTruth
@@ -16999,7 +17488,7 @@ func TestSQLite_VirtualKeyLimitsFromConfigLandOnModelConfigs(t *testing.T) {
 func TestSQLite_VirtualKeyLimitsFromConfigAdoptTheFilesModelConfig(t *testing.T) {
 	initTestLogger()
 	tempDir := createTempDir(t)
-	configData := makeConfigDataWithProvidersAndDir(map[string]configstore.ProviderConfig{
+	configData := makeConfigDataWithProvidersAndDir(map[string]providerFileEntry{
 		"openai": {Keys: []schemas.Key{{ID: "key-1", Name: "key-1", Value: *schemas.NewSecretVar("sk-test"), Weight: 1}}},
 	}, tempDir)
 	configData.SourceOfTruth = SourceOfTruthConfigJSON
@@ -17039,7 +17528,7 @@ func TestSQLite_ProviderConfigBudgetFromConfigLandsOnTheProviderTier(t *testing.
 	initTestLogger()
 	tempDir := createTempDir(t)
 	declare := func(budgets []tables.TableBudget) *ConfigData {
-		configData := makeConfigDataWithProvidersAndDir(map[string]configstore.ProviderConfig{
+		configData := makeConfigDataWithProvidersAndDir(map[string]providerFileEntry{
 			"openai": {Keys: []schemas.Key{{ID: "key-1", Name: "key-1", Value: *schemas.NewSecretVar("sk-test"), Weight: 1}}},
 		}, tempDir)
 		configData.Governance = &configstore.GovernanceConfig{
@@ -17145,7 +17634,7 @@ func TestSQLite_SourceOfTruthConfigJSON_BulkEntityPruning(t *testing.T) {
 
 	tokenMax := int64(1000)
 	tokenDur := "1h"
-	configData := makeConfigDataWithProvidersAndDir(map[string]configstore.ProviderConfig{
+	configData := makeConfigDataWithProvidersAndDir(map[string]providerFileEntry{
 		"openai": makeProviderConfigWithNetwork("openai-key-1", "sk-test-123", "https://api.openai.com"),
 	}, tempDir)
 	configData.MCP = &MCPFileConfig{
@@ -17163,20 +17652,17 @@ func TestSQLite_SourceOfTruthConfigJSON_BulkEntityPruning(t *testing.T) {
 	config1, err := LoadConfig(ctx, tempDir)
 	require.NoError(t, err)
 
-	dbProviders, err := config1.ConfigStore.GetProvidersConfig(ctx)
+	dbProviders, dbKeys, err := dbProvidersAndKeys(ctx, config1.ConfigStore)
 	require.NoError(t, err)
-	openaiConfig := dbProviders[schemas.OpenAI]
-	openaiConfig.Keys = append(openaiConfig.Keys, schemas.Key{
+	dbKeys[schemas.OpenAI] = append(dbKeys[schemas.OpenAI], schemas.Key{
 		ID:     uuid.NewString(),
 		Name:   "dashboard-openai-key",
 		Value:  *schemas.NewSecretVar("sk-dashboard-openai"),
 		Weight: 1,
 	})
-	dbProviders[schemas.OpenAI] = openaiConfig
-	dbProviders[schemas.Anthropic] = configstore.ProviderConfig{
-		Keys: []schemas.Key{{ID: uuid.NewString(), Name: "anthropic-key-1", Value: *schemas.NewSecretVar("sk-anthropic"), Weight: 1}},
-	}
-	require.NoError(t, config1.ConfigStore.UpdateProvidersConfig(ctx, dbProviders))
+	dbProviders[schemas.Anthropic] = configstore.ProviderConfig{}
+	dbKeys[schemas.Anthropic] = []schemas.Key{{ID: uuid.NewString(), Name: "anthropic-key-1", Value: *schemas.NewSecretVar("sk-anthropic"), Weight: 1}}
+	require.NoError(t, config1.ConfigStore.UpdateProvidersConfig(ctx, dbProviders, dbKeys))
 
 	require.NoError(t, config1.ConfigStore.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{
 		ID:             "mcp-dashboard",
@@ -17203,11 +17689,11 @@ func TestSQLite_SourceOfTruthConfigJSON_BulkEntityPruning(t *testing.T) {
 	require.NoError(t, err)
 	defer config2.Close(ctx)
 
-	dbProviders, err = config2.ConfigStore.GetProvidersConfig(ctx)
+	dbProviders, dbKeys, err = dbProvidersAndKeys(ctx, config2.ConfigStore)
 	require.NoError(t, err)
 	require.Len(t, dbProviders, 1)
-	require.Len(t, dbProviders[schemas.OpenAI].Keys, 1)
-	require.Equal(t, "openai-key-1", dbProviders[schemas.OpenAI].Keys[0].Name)
+	require.Len(t, dbKeys[schemas.OpenAI], 1)
+	require.Equal(t, "openai-key-1", dbKeys[schemas.OpenAI][0].Name)
 
 	mcpClients, err := config2.ConfigStore.GetMCPClientConfigs(ctx)
 	require.NoError(t, err)
@@ -18491,7 +18977,7 @@ func TestKeyWeight_ZeroPreserved(t *testing.T) {
 	tempDir := createTempDir(t)
 
 	keyID := uuid.NewString()
-	providers := map[string]configstore.ProviderConfig{
+	providers := map[string]providerFileEntry{
 		"openai": {
 			Keys: []schemas.Key{
 				{ID: keyID, Name: "zero-weight-key", Value: *schemas.NewSecretVar("sk-test123"), Weight: 0}, // Explicit zero
@@ -18507,17 +18993,17 @@ func TestKeyWeight_ZeroPreserved(t *testing.T) {
 	}
 	defer config.Close(context.Background())
 
-	openaiConfig, exists := providersOf(config)[schemas.OpenAI]
-	if !exists {
+	if _, exists := providersOf(config)[schemas.OpenAI]; !exists {
 		t.Fatal("Expected openai provider to exist")
 	}
+	openaiKeys := config.GetProviderKeys(schemas.OpenAI)
 
-	if len(openaiConfig.Keys) != 1 {
-		t.Fatalf("Expected 1 key, got %d", len(openaiConfig.Keys))
+	if len(openaiKeys) != 1 {
+		t.Fatalf("Expected 1 key, got %d", len(openaiKeys))
 	}
 
-	if openaiConfig.Keys[0].Weight != 0 {
-		t.Errorf("Expected weight 0 (explicitly set), got %f", openaiConfig.Keys[0].Weight)
+	if openaiKeys[0].Weight != 0 {
+		t.Errorf("Expected weight 0 (explicitly set), got %f", openaiKeys[0].Weight)
 	}
 }
 
@@ -18528,7 +19014,7 @@ func TestKeyWeight_DefaultToOneWhenNotSet(t *testing.T) {
 	tempDir := createTempDir(t)
 
 	keyID := uuid.NewString()
-	providers := map[string]configstore.ProviderConfig{
+	providers := map[string]providerFileEntry{
 		"openai": {
 			Keys: []schemas.Key{
 				{ID: keyID, Name: "default-weight-key", Value: *schemas.NewSecretVar("sk-test123"), Weight: 1}, // Explicit 1 (default)
@@ -18544,13 +19030,13 @@ func TestKeyWeight_DefaultToOneWhenNotSet(t *testing.T) {
 	}
 	defer config.Close(context.Background())
 
-	openaiConfig, exists := providersOf(config)[schemas.OpenAI]
-	if !exists {
+	if _, exists := providersOf(config)[schemas.OpenAI]; !exists {
 		t.Fatal("Expected openai provider to exist")
 	}
+	openaiKeys := config.GetProviderKeys(schemas.OpenAI)
 
-	if openaiConfig.Keys[0].Weight != 1.0 {
-		t.Errorf("Expected weight 1.0 (default), got %f", openaiConfig.Keys[0].Weight)
+	if openaiKeys[0].Weight != 1.0 {
+		t.Errorf("Expected weight 1.0 (default), got %f", openaiKeys[0].Weight)
 	}
 }
 
@@ -18561,7 +19047,7 @@ func TestSQLite_Key_WeightZero_RoundTrip(t *testing.T) {
 	tempDir := createTempDir(t)
 
 	keyID := uuid.NewString()
-	providers := map[string]configstore.ProviderConfig{
+	providers := map[string]providerFileEntry{
 		"openai": {
 			Keys: []schemas.Key{
 				{ID: keyID, Name: "zero-weight-key", Value: *schemas.NewSecretVar("sk-test123"), Weight: 0},
@@ -18579,8 +19065,8 @@ func TestSQLite_Key_WeightZero_RoundTrip(t *testing.T) {
 		t.Fatalf("First LoadConfig failed: %v", err)
 	}
 
-	if providersOf(config1)[schemas.OpenAI].Keys[0].Weight != 0 {
-		t.Errorf("First load: Expected weight 0, got %f", providersOf(config1)[schemas.OpenAI].Keys[0].Weight)
+	if config1.GetProviderKeys(schemas.OpenAI)[0].Weight != 0 {
+		t.Errorf("First load: Expected weight 0, got %f", config1.GetProviderKeys(schemas.OpenAI)[0].Weight)
 	}
 	config1.Close(ctx)
 
@@ -18591,9 +19077,9 @@ func TestSQLite_Key_WeightZero_RoundTrip(t *testing.T) {
 	}
 	defer config2.Close(ctx)
 
-	if providersOf(config2)[schemas.OpenAI].Keys[0].Weight != 0 {
+	if config2.GetProviderKeys(schemas.OpenAI)[0].Weight != 0 {
 		t.Errorf("Second load (from DB): Expected weight 0, got %f - weight=0 was incorrectly defaulted to 1.0",
-			providersOf(config2)[schemas.OpenAI].Keys[0].Weight)
+			config2.GetProviderKeys(schemas.OpenAI)[0].Weight)
 	}
 }
 
@@ -18609,7 +19095,7 @@ func TestVKProviderConfig_WeightZeroPreserved(t *testing.T) {
 	tempDir := createTempDir(t)
 
 	// Create providers
-	providers := map[string]configstore.ProviderConfig{
+	providers := map[string]providerFileEntry{
 		"openai": makeProviderConfigWithNetwork("openai-key-1", "sk-test123", "https://api.openai.com"),
 	}
 
@@ -18663,7 +19149,7 @@ func TestSQLite_VKProviderConfig_WeightZero_RoundTrip(t *testing.T) {
 	tempDir := createTempDir(t)
 
 	keyID := uuid.NewString()
-	providers := map[string]configstore.ProviderConfig{
+	providers := map[string]providerFileEntry{
 		"openai": {
 			Keys: []schemas.Key{
 				{ID: keyID, Name: "openai-key", Value: *schemas.NewSecretVar("sk-test123"), Weight: 1},
@@ -18872,7 +19358,7 @@ func TestSQLite_Key_EnabledChange_Detected(t *testing.T) {
 	keyID := uuid.NewString()
 
 	// Initial config with Enabled=true
-	initialConfig := makeConfigDataWithProvidersAndDir(map[string]configstore.ProviderConfig{
+	initialConfig := makeConfigDataWithProvidersAndDir(map[string]providerFileEntry{
 		"openai": {
 			Keys: []schemas.Key{
 				{
@@ -18894,8 +19380,8 @@ func TestSQLite_Key_EnabledChange_Detected(t *testing.T) {
 	}
 
 	// Verify initial state in the in-memory config
-	openaiConfig1 := providersOf(config1)[schemas.OpenAI]
-	if openaiConfig1.Keys[0].Enabled == nil || !*openaiConfig1.Keys[0].Enabled {
+	openaiKeys1 := config1.GetProviderKeys(schemas.OpenAI)
+	if openaiKeys1[0].Enabled == nil || !*openaiKeys1[0].Enabled {
 		t.Fatal("Expected Enabled=true after first load")
 	}
 
@@ -18903,7 +19389,7 @@ func TestSQLite_Key_EnabledChange_Detected(t *testing.T) {
 	config1.Close(context.Background())
 
 	// Update config with Enabled=false
-	updatedConfig := makeConfigDataWithProvidersAndDir(map[string]configstore.ProviderConfig{
+	updatedConfig := makeConfigDataWithProvidersAndDir(map[string]providerFileEntry{
 		"openai": {
 			Keys: []schemas.Key{
 				{
@@ -18925,8 +19411,8 @@ func TestSQLite_Key_EnabledChange_Detected(t *testing.T) {
 	}
 
 	// Verify Enabled changed to false in the in-memory config
-	openaiConfig2 := providersOf(config2)[schemas.OpenAI]
-	if openaiConfig2.Keys[0].Enabled == nil || *openaiConfig2.Keys[0].Enabled {
+	openaiKeys2 := config2.GetProviderKeys(schemas.OpenAI)
+	if openaiKeys2[0].Enabled == nil || *openaiKeys2[0].Enabled {
 		t.Error("Expected Enabled=false after second load, but got true or nil")
 	}
 	config2.Close(context.Background())
@@ -18937,7 +19423,7 @@ func TestSQLite_Key_EnabledChange_Detected(t *testing.T) {
 		t.Fatalf("Third LoadConfig failed: %v", err)
 	}
 	defer config3.Close(context.Background())
-	if enabled := providersOf(config3)[schemas.OpenAI].Keys[0].Enabled; enabled == nil || *enabled {
+	if enabled := config3.GetProviderKeys(schemas.OpenAI)[0].Enabled; enabled == nil || *enabled {
 		t.Error("Expected Enabled=false to be persisted and survive a restart, but got true or nil")
 	}
 }
@@ -18963,7 +19449,7 @@ func TestSQLite_Key_EnabledUIToggleSurvivesUpgrade(t *testing.T) {
 		}
 	}
 	writeConfig := func(enabled *bool) {
-		createConfigFile(t, tempDir, makeConfigDataWithProvidersAndDir(map[string]configstore.ProviderConfig{
+		createConfigFile(t, tempDir, makeConfigDataWithProvidersAndDir(map[string]providerFileEntry{
 			"openai": {Keys: []schemas.Key{makeKey(enabled)}},
 		}, tempDir))
 	}
@@ -18984,7 +19470,7 @@ func TestSQLite_Key_EnabledUIToggleSurvivesUpgrade(t *testing.T) {
 
 	// Turn the key back on the way the UI does (ConfigHash is left as is), and store the hash an
 	// older build wrote for this file
-	key := providersOf(config2)[schemas.OpenAI].Keys[0]
+	key := config2.GetProviderKeys(schemas.OpenAI)[0]
 	key.Enabled = &enabledTrue
 	if err := config2.ConfigStore.UpdateProviderKey(context.Background(), schemas.OpenAI, key.ID, key); err != nil {
 		t.Fatalf("UpdateProviderKey failed: %v", err)
@@ -19004,7 +19490,7 @@ func TestSQLite_Key_EnabledUIToggleSurvivesUpgrade(t *testing.T) {
 		t.Fatalf("Third LoadConfig failed: %v", err)
 	}
 	defer config3.Close(context.Background())
-	if enabled := providersOf(config3)[schemas.OpenAI].Keys[0].Enabled; enabled == nil || !*enabled {
+	if enabled := config3.GetProviderKeys(schemas.OpenAI)[0].Enabled; enabled == nil || !*enabled {
 		t.Error("Expected Enabled=true from the UI to survive a restart with config.json unchanged, but got false")
 	}
 }
@@ -19120,7 +19606,7 @@ func TestSQLite_Key_UseForBatchAPIChange_Detected(t *testing.T) {
 	keyID := uuid.NewString()
 
 	// Initial config with UseForBatchAPI=false
-	initialConfig := makeConfigDataWithProvidersAndDir(map[string]configstore.ProviderConfig{
+	initialConfig := makeConfigDataWithProvidersAndDir(map[string]providerFileEntry{
 		"openai": {
 			Keys: []schemas.Key{
 				{
@@ -19143,13 +19629,13 @@ func TestSQLite_Key_UseForBatchAPIChange_Detected(t *testing.T) {
 	defer config1.Close(context.Background())
 
 	// Verify initial state in the in-memory config
-	openaiConfig1 := providersOf(config1)[schemas.OpenAI]
-	if openaiConfig1.Keys[0].UseForBatchAPI == nil || *openaiConfig1.Keys[0].UseForBatchAPI {
+	openaiKeys1 := config1.GetProviderKeys(schemas.OpenAI)
+	if openaiKeys1[0].UseForBatchAPI == nil || *openaiKeys1[0].UseForBatchAPI {
 		t.Fatal("Expected UseForBatchAPI=false after first load")
 	}
 
 	// Update config with UseForBatchAPI=true
-	updatedConfig := makeConfigDataWithProvidersAndDir(map[string]configstore.ProviderConfig{
+	updatedConfig := makeConfigDataWithProvidersAndDir(map[string]providerFileEntry{
 		"openai": {
 			Keys: []schemas.Key{
 				{
@@ -19172,8 +19658,8 @@ func TestSQLite_Key_UseForBatchAPIChange_Detected(t *testing.T) {
 	defer config2.Close(context.Background())
 
 	// Verify UseForBatchAPI changed to true in the in-memory config
-	openaiConfig2 := providersOf(config2)[schemas.OpenAI]
-	if openaiConfig2.Keys[0].UseForBatchAPI == nil || !*openaiConfig2.Keys[0].UseForBatchAPI {
+	openaiKeys2 := config2.GetProviderKeys(schemas.OpenAI)
+	if openaiKeys2[0].UseForBatchAPI == nil || !*openaiKeys2[0].UseForBatchAPI {
 		t.Error("Expected UseForBatchAPI=true after second load, but got false or nil")
 	}
 }
@@ -19600,7 +20086,7 @@ func TestProviderHashComparison_VertexProviderFullLifecycle(t *testing.T) {
 	keyID := uuid.NewString()
 
 	// Phase 1: Initial load with Vertex config
-	initialConfig := makeConfigDataWithProvidersAndDir(map[string]configstore.ProviderConfig{
+	initialConfig := makeConfigDataWithProvidersAndDir(map[string]providerFileEntry{
 		"vertex": {
 			Keys: []schemas.Key{
 				{
@@ -19626,17 +20112,18 @@ func TestProviderHashComparison_VertexProviderFullLifecycle(t *testing.T) {
 	defer config1.Close(context.Background())
 
 	// Verify initial state
-	providers1, _ := config1.ConfigStore.GetProvidersConfig(context.Background())
-	vertexConfig1 := providers1[schemas.Vertex]
-	if vertexConfig1.Keys[0].VertexKeyConfig == nil {
+	vertexKeys1, err := config1.ConfigStore.GetProviderKeys(context.Background(), schemas.Vertex)
+	require.NoError(t, err)
+	require.NotEmpty(t, vertexKeys1)
+	if vertexKeys1[0].VertexKeyConfig == nil {
 		t.Fatal("Expected VertexKeyConfig after first load")
 	}
-	if vertexConfig1.Keys[0].VertexKeyConfig.ProjectID.GetValue() != "my-project-123" {
-		t.Errorf("Expected ProjectID='my-project-123', got '%s'", vertexConfig1.Keys[0].VertexKeyConfig.ProjectID.GetValue())
+	if vertexKeys1[0].VertexKeyConfig.ProjectID.GetValue() != "my-project-123" {
+		t.Errorf("Expected ProjectID='my-project-123', got '%s'", vertexKeys1[0].VertexKeyConfig.ProjectID.GetValue())
 	}
 
 	// Phase 2: Update config with different Region
-	updatedConfig := makeConfigDataWithProvidersAndDir(map[string]configstore.ProviderConfig{
+	updatedConfig := makeConfigDataWithProvidersAndDir(map[string]providerFileEntry{
 		"vertex": {
 			Keys: []schemas.Key{
 				{
@@ -19662,10 +20149,9 @@ func TestProviderHashComparison_VertexProviderFullLifecycle(t *testing.T) {
 	defer config2.Close(context.Background())
 
 	// Verify Region changed
-	providers2, _ := config2.ConfigStore.GetProvidersConfig(context.Background())
-	vertexConfig2 := providers2[schemas.Vertex]
-	if vertexConfig2.Keys[0].VertexKeyConfig.Region.GetValue() != "europe-west1" {
-		t.Errorf("Expected Region='europe-west1', got '%s'", vertexConfig2.Keys[0].VertexKeyConfig.Region.GetValue())
+	vertexKeys2, _ := config2.ConfigStore.GetProviderKeys(context.Background(), schemas.Vertex)
+	if vertexKeys2[0].VertexKeyConfig.Region.GetValue() != "europe-west1" {
+		t.Errorf("Expected Region='europe-west1', got '%s'", vertexKeys2[0].VertexKeyConfig.Region.GetValue())
 	}
 
 	// Phase 3: Same config again - should not trigger update (hash matches)
@@ -19675,10 +20161,9 @@ func TestProviderHashComparison_VertexProviderFullLifecycle(t *testing.T) {
 	}
 	defer config3.Close(context.Background())
 
-	providers3, _ := config3.ConfigStore.GetProvidersConfig(context.Background())
-	vertexConfig3 := providers3[schemas.Vertex]
-	if vertexConfig3.Keys[0].VertexKeyConfig.Region.GetValue() != "europe-west1" {
-		t.Errorf("Expected Region='europe-west1' preserved, got '%s'", vertexConfig3.Keys[0].VertexKeyConfig.Region.GetValue())
+	vertexKeys3, _ := config3.ConfigStore.GetProviderKeys(context.Background(), schemas.Vertex)
+	if vertexKeys3[0].VertexKeyConfig.Region.GetValue() != "europe-west1" {
+		t.Errorf("Expected Region='europe-west1' preserved, got '%s'", vertexKeys3[0].VertexKeyConfig.Region.GetValue())
 	}
 }
 
@@ -19688,7 +20173,7 @@ func TestProviderHashComparison_VertexNewProviderFromConfig(t *testing.T) {
 	tempDir := createTempDir(t)
 
 	// Create config with Vertex provider
-	configData := makeConfigDataWithProvidersAndDir(map[string]configstore.ProviderConfig{
+	configData := makeConfigDataWithProvidersAndDir(map[string]providerFileEntry{
 		"vertex": {
 			Keys: []schemas.Key{
 				{
@@ -19715,18 +20200,18 @@ func TestProviderHashComparison_VertexNewProviderFromConfig(t *testing.T) {
 
 	// Verify Vertex provider was created
 	providers, _ := config.ConfigStore.GetProvidersConfig(context.Background())
-	vertexConfig, exists := providers[schemas.Vertex]
-	if !exists {
+	if _, exists := providers[schemas.Vertex]; !exists {
 		t.Fatal("Expected Vertex provider to exist in DB")
 	}
-	if len(vertexConfig.Keys) != 1 {
-		t.Fatalf("Expected 1 key, got %d", len(vertexConfig.Keys))
+	vertexKeys, _ := config.ConfigStore.GetProviderKeys(context.Background(), schemas.Vertex)
+	if len(vertexKeys) != 1 {
+		t.Fatalf("Expected 1 key, got %d", len(vertexKeys))
 	}
-	if vertexConfig.Keys[0].VertexKeyConfig == nil {
+	if vertexKeys[0].VertexKeyConfig == nil {
 		t.Fatal("Expected VertexKeyConfig to exist")
 	}
-	if vertexConfig.Keys[0].VertexKeyConfig.ProjectID.GetValue() != "new-project-456" {
-		t.Errorf("Expected ProjectID='new-project-456', got '%s'", vertexConfig.Keys[0].VertexKeyConfig.ProjectID.GetValue())
+	if vertexKeys[0].VertexKeyConfig.ProjectID.GetValue() != "new-project-456" {
+		t.Errorf("Expected ProjectID='new-project-456', got '%s'", vertexKeys[0].VertexKeyConfig.ProjectID.GetValue())
 	}
 }
 
@@ -19738,7 +20223,7 @@ func TestProviderHashComparison_VertexDBValuePreservedWhenHashMatches(t *testing
 	keyID := uuid.NewString()
 
 	// Initial config
-	configData := makeConfigDataWithProvidersAndDir(map[string]configstore.ProviderConfig{
+	configData := makeConfigDataWithProvidersAndDir(map[string]providerFileEntry{
 		"vertex": {
 			Keys: []schemas.Key{
 				{
@@ -19764,9 +20249,9 @@ func TestProviderHashComparison_VertexDBValuePreservedWhenHashMatches(t *testing
 
 	// Manually update the DB with a different AuthCredentials (simulating dashboard edit)
 	providers1, _ := config1.ConfigStore.GetProvidersConfig(context.Background())
-	vertexConfig := providers1[schemas.Vertex]
-	vertexConfig.Keys[0].VertexKeyConfig.AuthCredentials = *schemas.NewSecretVar(`{"type":"service_account","edited":true}`)
-	config1.ConfigStore.UpdateProvidersConfig(context.Background(), providers1)
+	vertexKeys, _ := config1.ConfigStore.GetProviderKeys(context.Background(), schemas.Vertex)
+	vertexKeys[0].VertexKeyConfig.AuthCredentials = *schemas.NewSecretVar(`{"type":"service_account","edited":true}`)
+	config1.ConfigStore.UpdateProvidersConfig(context.Background(), providers1, map[schemas.ModelProvider][]schemas.Key{schemas.Vertex: vertexKeys})
 	config1.Close(context.Background())
 
 	// Reload with same config file - DB value should be preserved since hash matches
@@ -19779,11 +20264,10 @@ func TestProviderHashComparison_VertexDBValuePreservedWhenHashMatches(t *testing
 	// Note: With hash-based reconciliation, when the file hash doesn't change,
 	// the DB values are preserved. Since we modified the DB but not the file,
 	// the file hash still matches the original, so DB values are kept.
-	providers2, _ := config2.ConfigStore.GetProvidersConfig(context.Background())
-	vertexConfig2 := providers2[schemas.Vertex]
+	vertexKeys2, _ := config2.ConfigStore.GetProviderKeys(context.Background(), schemas.Vertex)
 	// The AuthCredentials should be the DB-modified value since file hash matches original
-	if vertexConfig2.Keys[0].VertexKeyConfig.AuthCredentials.GetValue() != `{"type":"service_account","edited":true}` {
-		t.Logf("AuthCredentials: %s", vertexConfig2.Keys[0].VertexKeyConfig.AuthCredentials.GetValue())
+	if vertexKeys2[0].VertexKeyConfig.AuthCredentials.GetValue() != `{"type":"service_account","edited":true}` {
+		t.Logf("AuthCredentials: %s", vertexKeys2[0].VertexKeyConfig.AuthCredentials.GetValue())
 		// This is expected behavior - when file hasn't changed, DB value is preserved
 	}
 }
@@ -19796,7 +20280,7 @@ func TestProviderHashComparison_VertexConfigChangedInFile(t *testing.T) {
 	keyID := uuid.NewString()
 
 	// Initial config
-	initialConfig := makeConfigDataWithProvidersAndDir(map[string]configstore.ProviderConfig{
+	initialConfig := makeConfigDataWithProvidersAndDir(map[string]providerFileEntry{
 		"vertex": {
 			Keys: []schemas.Key{
 				{
@@ -19821,7 +20305,7 @@ func TestProviderHashComparison_VertexConfigChangedInFile(t *testing.T) {
 	config1.Close(context.Background())
 
 	// Update config file with different ProjectID
-	updatedConfig := makeConfigDataWithProvidersAndDir(map[string]configstore.ProviderConfig{
+	updatedConfig := makeConfigDataWithProvidersAndDir(map[string]providerFileEntry{
 		"vertex": {
 			Keys: []schemas.Key{
 				{
@@ -19846,10 +20330,9 @@ func TestProviderHashComparison_VertexConfigChangedInFile(t *testing.T) {
 	defer config2.Close(context.Background())
 
 	// Verify file value wins
-	providers2, _ := config2.ConfigStore.GetProvidersConfig(context.Background())
-	vertexConfig2 := providers2[schemas.Vertex]
-	if vertexConfig2.Keys[0].VertexKeyConfig.ProjectID.GetValue() != "updated-project" {
-		t.Errorf("Expected ProjectID='updated-project' from file, got '%s'", vertexConfig2.Keys[0].VertexKeyConfig.ProjectID.GetValue())
+	vertexKeys2, _ := config2.ConfigStore.GetProviderKeys(context.Background(), schemas.Vertex)
+	if vertexKeys2[0].VertexKeyConfig.ProjectID.GetValue() != "updated-project" {
+		t.Errorf("Expected ProjectID='updated-project' from file, got '%s'", vertexKeys2[0].VertexKeyConfig.ProjectID.GetValue())
 	}
 }
 
@@ -22002,6 +22485,20 @@ func testProviderKey() schemas.Key {
 	return schemas.Key{Name: "test-key", Value: *schemas.NewSecretVar("test-key")}
 }
 
+// addProviderWithKeys stores a provider and then each of keys in order, since AddProvider writes
+// the provider row alone.
+func addProviderWithKeys(ctx context.Context, store configstore.ConfigStore, provider schemas.ModelProvider, config configstore.ProviderConfig, keys []schemas.Key) error {
+	if err := store.AddProvider(ctx, provider, config); err != nil {
+		return err
+	}
+	for _, key := range keys {
+		if err := store.CreateProviderKey(ctx, provider, key); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // TestProviderPrefixRegistration_ConfigLifecycle checks that a provider's "name/model" prefix is
 // recognized once AddProvider returns and stops being recognized once RemoveProvider drops it,
 // and that a failed write leaves it as it was. A provider written to the database elsewhere and
@@ -22010,7 +22507,7 @@ func TestProviderPrefixRegistration_ConfigLifecycle(t *testing.T) {
 	initTestLogger()
 	const provider schemas.ModelProvider = "Config Prefix Registration"
 	t.Cleanup(func() { schemas.UnregisterKnownProvider(provider) })
-	cfg := providerStore(t, nil)
+	cfg := providerStore(t, nil, nil)
 	store := cfg.ConfigStore
 	ctx := context.Background()
 	model := string(provider) + "/namespace/model"
@@ -22046,7 +22543,7 @@ func TestProviderPrefixRegistration_ConfigLifecycle(t *testing.T) {
 	}
 
 	// A provider written elsewhere is registered when this config refreshes it, and unregistered
-	// when a delete whose rows are already gone drops it.
+	// when its delete drops it.
 	cfg.ConfigStore = store
 	if err := store.AddProvider(ctx, provider, configstore.ProviderConfig{}); err != nil {
 		t.Fatal(err)
@@ -22057,10 +22554,7 @@ func TestProviderPrefixRegistration_ConfigLifecycle(t *testing.T) {
 	if !schemas.IsKnownProvider(string(provider)) {
 		t.Fatal("refreshed configuration did not register its prefix")
 	}
-	if err := store.DeleteProvider(ctx, provider); err != nil {
-		t.Fatal(err)
-	}
-	if err := cfg.RemoveProvider(context.WithValue(ctx, schemas.BifrostContextKeySkipDBUpdate, true), provider); err != nil {
+	if err := cfg.RemoveProvider(ctx, provider); err != nil {
 		t.Fatal(err)
 	}
 	if schemas.IsKnownProvider(string(provider)) {
@@ -22070,11 +22564,9 @@ func TestProviderPrefixRegistration_ConfigLifecycle(t *testing.T) {
 
 func TestAddProvider_Success(t *testing.T) {
 	initTestLogger()
-	cfg := providerStore(t, nil)
+	cfg := providerStore(t, nil, nil)
 
-	err := cfg.AddProvider(context.Background(), "test-provider", configstore.ProviderConfig{
-		Keys: []schemas.Key{testProviderKey()},
-	})
+	err := cfg.AddProvider(context.Background(), "test-provider", configstore.ProviderConfig{})
 	if err != nil {
 		t.Fatalf("expected no error, got: %v", err)
 	}
@@ -22085,7 +22577,7 @@ func TestAddProvider_Success(t *testing.T) {
 
 func TestAddProvider_AlreadyExistsInMemory(t *testing.T) {
 	initTestLogger()
-	cfg := providerStore(t, map[schemas.ModelProvider]configstore.ProviderConfig{"test-provider": {}})
+	cfg := providerStore(t, map[schemas.ModelProvider]configstore.ProviderConfig{"test-provider": {}}, nil)
 
 	err := cfg.AddProvider(context.Background(), "test-provider", configstore.ProviderConfig{})
 	if err == nil {
@@ -22102,9 +22594,9 @@ func TestAddProvider_AlreadyExistsInDB_SyncsToMemory(t *testing.T) {
 	t.Cleanup(func() { schemas.UnregisterKnownProvider("test-provider") })
 	// Simulate: provider exists in DB but not in memory. This can happen when a previous
 	// AddProvider wrote to DB but the process failed before the live store heard of it.
-	cfg := providerStore(t, nil)
-	config := configstore.ProviderConfig{Keys: []schemas.Key{testProviderKey()}}
-	if err := cfg.ConfigStore.AddProvider(context.Background(), "test-provider", config); err != nil {
+	cfg := providerStore(t, nil, nil)
+	config := configstore.ProviderConfig{}
+	if err := addProviderWithKeys(context.Background(), cfg.ConfigStore, "test-provider", config, []schemas.Key{testProviderKey()}); err != nil {
 		t.Fatalf("seeding the database: %v", err)
 	}
 
@@ -22128,10 +22620,49 @@ func TestAddProvider_AlreadyExistsInDB_SyncsToMemory(t *testing.T) {
 	}
 }
 
+// TestAddProvider_AlreadyExistsInDB_UnreadableRowFailsAsANotSavedAdd checks that adding a provider
+// whose row is already stored, when that row cannot be read into memory, fails as an add that wrote
+// nothing: the error is neither saved-not-applied nor ErrAlreadyExists, so the caller answers a
+// failed add rather than a created provider.
+func TestAddProvider_AlreadyExistsInDB_UnreadableRowFailsAsANotSavedAdd(t *testing.T) {
+	initTestLogger()
+	const provider schemas.ModelProvider = "test-provider"
+	schemas.UnregisterKnownProvider(provider)
+	t.Cleanup(func() { schemas.UnregisterKnownProvider(provider) })
+	cfg := providerStore(t, nil, nil)
+	if err := cfg.ConfigStore.AddProvider(context.Background(), provider, configstore.ProviderConfig{}); err != nil {
+		t.Fatalf("seeding the database: %v", err)
+	}
+	reads := &failingReads{}
+	reads.install(t, cfg.ConfigStore.DB(), "config_providers")
+	reads.on.Store(true)
+	cfg.ConfigStore = &mockConfigStoreAddProvider{ConfigStore: cfg.ConfigStore, addProviderErr: fmt.Errorf("duplicate provider: %w", configstore.ErrAlreadyExists)}
+	short, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+
+	err := cfg.AddProvider(short, provider, configstore.ProviderConfig{})
+
+	if err == nil {
+		t.Fatal("expected an error when the stored row cannot be read")
+	}
+	if reads.failed.Load() == 0 {
+		t.Fatal("expected the stored row to be read")
+	}
+	if IsSavedNotApplied(err) {
+		t.Fatalf("an add that wrote nothing reported saved-not-applied: %v", err)
+	}
+	if errors.Is(err, ErrAlreadyExists) {
+		t.Fatalf("an unreadable stored row reported ErrAlreadyExists: %v", err)
+	}
+	if cfg.IsProviderConfigured(provider) {
+		t.Fatal("an unreadable stored row should not be in memory")
+	}
+}
+
 func TestAddProvider_DBError_DoesNotSyncToMemory(t *testing.T) {
 	initTestLogger()
 	// Non-duplicate DB errors should NOT add the provider to memory
-	cfg := providerStore(t, nil)
+	cfg := providerStore(t, nil, nil)
 	cfg.ConfigStore = &mockConfigStoreAddProvider{ConfigStore: cfg.ConfigStore, addProviderErr: errors.New("connection refused")}
 
 	err := cfg.AddProvider(context.Background(), "test-provider", configstore.ProviderConfig{})
@@ -22148,11 +22679,9 @@ func TestAddProvider_DBError_DoesNotSyncToMemory(t *testing.T) {
 // write is refused and memory keeps what boot loaded.
 func TestAddProvider_NilConfigStore_Refuses(t *testing.T) {
 	initTestLogger()
-	cfg := withProviders(t, &Config{}, nil)
+	cfg := withProviders(t, &Config{}, nil, nil)
 
-	err := cfg.AddProvider(context.Background(), "test-provider", configstore.ProviderConfig{
-		Keys: []schemas.Key{testProviderKey()},
-	})
+	err := cfg.AddProvider(context.Background(), "test-provider", configstore.ProviderConfig{})
 	if !errors.Is(err, ErrNoConfigStore) {
 		t.Fatalf("expected ErrNoConfigStore, got: %v", err)
 	}
@@ -22182,7 +22711,9 @@ func (m *mockConfigStoreDeleteProvider) DeleteProvider(ctx context.Context, prov
 func TestRemoveProvider_Success(t *testing.T) {
 	initTestLogger()
 	cfg := providerStore(t, map[schemas.ModelProvider]configstore.ProviderConfig{
-		"test-provider": {Keys: []schemas.Key{testProviderKey()}},
+		"test-provider": {},
+	}, map[schemas.ModelProvider][]schemas.Key{
+		"test-provider": {testProviderKey()},
 	})
 
 	err := cfg.RemoveProvider(context.Background(), "test-provider")
@@ -22196,18 +22727,54 @@ func TestRemoveProvider_Success(t *testing.T) {
 
 func TestRemoveProvider_NotFound(t *testing.T) {
 	initTestLogger()
-	cfg := providerStore(t, nil)
+	cfg := providerStore(t, nil, nil)
 
 	err := cfg.RemoveProvider(context.Background(), "nonexistent-provider")
-	if err != nil {
-		t.Fatalf("expected nil, got error: %v", err)
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound, got: %v", err)
+	}
+}
+
+func TestRemoveProvider_RepeatedDelete(t *testing.T) {
+	initTestLogger()
+	cfg := providerStore(t, map[schemas.ModelProvider]configstore.ProviderConfig{
+		"test-provider": {},
+	}, map[schemas.ModelProvider][]schemas.Key{
+		"test-provider": {testProviderKey()},
+	})
+	if err := cfg.RemoveProvider(context.Background(), "test-provider"); err != nil {
+		t.Fatalf("first delete: %v", err)
+	}
+	if err := cfg.RemoveProvider(context.Background(), "test-provider"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("repeated delete: err = %v, want ErrNotFound", err)
+	}
+}
+
+func TestRemoveProvider_StoreRowGoneStillClearsMemory(t *testing.T) {
+	initTestLogger()
+	cfg := providerStore(t, map[schemas.ModelProvider]configstore.ProviderConfig{
+		"test-provider": {},
+	}, map[schemas.ModelProvider][]schemas.Key{
+		"test-provider": {testProviderKey()},
+	})
+	cfg.ConfigStore = &mockConfigStoreDeleteProvider{ConfigStore: cfg.ConfigStore, deleteProviderErr: configstore.ErrNotFound}
+
+	for _, attempt := range []string{"row gone, still in memory", "gone from both"} {
+		if err := cfg.RemoveProvider(context.Background(), "test-provider"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("%s: err = %v, want ErrNotFound", attempt, err)
+		}
+		if cfg.IsProviderConfigured("test-provider") {
+			t.Fatalf("%s: provider should be removed from memory", attempt)
+		}
 	}
 }
 
 func TestRemoveProvider_DBError_DoesNotRemoveFromMemory(t *testing.T) {
 	initTestLogger()
 	cfg := providerStore(t, map[schemas.ModelProvider]configstore.ProviderConfig{
-		"test-provider": {Keys: []schemas.Key{testProviderKey()}},
+		"test-provider": {},
+	}, map[schemas.ModelProvider][]schemas.Key{
+		"test-provider": {testProviderKey()},
 	})
 	cfg.ConfigStore = &mockConfigStoreDeleteProvider{ConfigStore: cfg.ConfigStore, deleteProviderErr: errors.New("connection refused")}
 
@@ -22224,7 +22791,9 @@ func TestRemoveProvider_DBError_DoesNotRemoveFromMemory(t *testing.T) {
 func TestRemoveProvider_NilConfigStore_Refuses(t *testing.T) {
 	initTestLogger()
 	cfg := withProviders(t, &Config{}, map[schemas.ModelProvider]configstore.ProviderConfig{
-		"test-provider": {Keys: []schemas.Key{testProviderKey()}},
+		"test-provider": {},
+	}, map[schemas.ModelProvider][]schemas.Key{
+		"test-provider": {testProviderKey()},
 	})
 
 	err := cfg.RemoveProvider(context.Background(), "test-provider")
@@ -22233,27 +22802,6 @@ func TestRemoveProvider_NilConfigStore_Refuses(t *testing.T) {
 	}
 	if !cfg.IsProviderConfigured("test-provider") {
 		t.Fatal("provider should stay when ConfigStore is nil")
-	}
-}
-
-// A delete whose rows are already gone from the store: the store is not written again, and the
-// provider leaves memory.
-func TestRemoveProvider_SkipDBUpdate(t *testing.T) {
-	initTestLogger()
-	// When skipDBUpdate is set, DeleteProvider should not be called on the store.
-	// Use a mock that would fail if called, proving it was skipped.
-	cfg := providerStore(t, map[schemas.ModelProvider]configstore.ProviderConfig{
-		"test-provider": {Keys: []schemas.Key{testProviderKey()}},
-	})
-	cfg.ConfigStore = &mockConfigStoreDeleteProvider{ConfigStore: cfg.ConfigStore, deleteProviderErr: errors.New("should not be called")}
-
-	ctx := context.WithValue(context.Background(), schemas.BifrostContextKeySkipDBUpdate, true)
-	err := cfg.RemoveProvider(ctx, "test-provider")
-	if err != nil {
-		t.Fatalf("expected no error, got: %v", err)
-	}
-	if cfg.IsProviderConfigured("test-provider") {
-		t.Fatal("provider should be removed from memory when skipDBUpdate is true")
 	}
 }
 
@@ -22488,8 +23036,8 @@ func TestLoadConfig_NoConfigFile_FreshStart(t *testing.T) {
 	require.NotNil(t, config.WebSocketConfig, "WebSocketConfig should have defaults")
 
 	// Verify the shared tables are created
-	require.NotNil(t, config.Shared, "shared tables should be created")
-	require.NotNil(t, config.Shared.Sessions, "the session table should be created")
+	require.NotNil(t, config.SharedTables, "shared tables should be created")
+	require.NotNil(t, config.SharedTables.Sessions, "the session table should be created")
 }
 
 // TestLoadConfig_NoConfigFile_ExistingDB tests LoadConfig with no config.json but existing DB from previous run
@@ -22499,7 +23047,7 @@ func TestLoadConfig_NoConfigFile_ExistingDB(t *testing.T) {
 	ctx := context.Background()
 
 	// First run: create a config.json to populate the DB
-	providers := map[string]configstore.ProviderConfig{
+	providers := map[string]providerFileEntry{
 		"openai": makeProviderConfig("openai-key-1", "sk-test-123"),
 	}
 	configData := makeConfigDataWithProvidersAndDir(providers, tempDir)
@@ -22545,7 +23093,7 @@ func TestLoadConfig_FullConfigFile_FreshDB(t *testing.T) {
 	tempDir := createTempDir(t)
 	ctx := context.Background()
 
-	providers := map[string]configstore.ProviderConfig{
+	providers := map[string]providerFileEntry{
 		"openai": makeProviderConfig("openai-key-1", "sk-openai-123"),
 		"anthropic": {
 			Keys: []schemas.Key{
@@ -22615,9 +23163,9 @@ func TestLoadConfig_PartialConfigFile_OnlyProviders(t *testing.T) {
 	ctx := context.Background()
 
 	configData := makeMinimalConfigData(tempDir)
-	configData.Providers = map[string]configstore.ProviderConfig{
+	configData.Providers, configData.ProviderKeys = splitProviderEntries(map[string]providerFileEntry{
 		"openai": makeProviderConfig("openai-key-1", "sk-test-123"),
-	}
+	})
 
 	createConfigFile(t, tempDir, configData)
 
@@ -22771,10 +23319,10 @@ func TestLoadConfig_PartialConfigFile_ClientAndProviders(t *testing.T) {
 		MaxRequestBodySizeMB: 50,
 		AllowedOrigins:       []string{"*"},
 	}
-	configData.Providers = map[string]configstore.ProviderConfig{
+	configData.Providers, configData.ProviderKeys = splitProviderEntries(map[string]providerFileEntry{
 		"openai":    makeProviderConfig("openai-key", "sk-openai-abc"),
 		"anthropic": makeProviderConfig("anthropic-key", "sk-anthropic-def"),
-	}
+	})
 
 	createConfigFile(t, tempDir, configData)
 
@@ -22798,11 +23346,10 @@ func TestLoadConfig_ConfigFile_NoConfigStoreSection(t *testing.T) {
 	ctx := context.Background()
 
 	// Create config.json without config_store section
-	configData := &ConfigData{
-		Providers: map[string]configstore.ProviderConfig{
-			"openai": makeProviderConfig("openai-key", "sk-test-123"),
-		},
-	}
+	configData := &ConfigData{}
+	configData.Providers, configData.ProviderKeys = splitProviderEntries(map[string]providerFileEntry{
+		"openai": makeProviderConfig("openai-key", "sk-test-123"),
+	})
 	createConfigFile(t, tempDir, configData)
 
 	config, err := LoadConfig(ctx, tempDir)
@@ -22829,10 +23376,10 @@ func TestLoadConfig_ConfigFile_ConfigStoreDisabled(t *testing.T) {
 		ConfigStoreConfig: &configstore.Config{
 			Enabled: false,
 		},
-		Providers: map[string]configstore.ProviderConfig{
-			"openai": makeProviderConfig("openai-key", "sk-test-456"),
-		},
 	}
+	configData.Providers, configData.ProviderKeys = splitProviderEntries(map[string]providerFileEntry{
+		"openai": makeProviderConfig("openai-key", "sk-test-456"),
+	})
 	createConfigFile(t, tempDir, configData)
 
 	config, err := LoadConfig(ctx, tempDir)
@@ -22867,12 +23414,11 @@ func TestLoadConfig_NoConfigFile_SecondRun(t *testing.T) {
 	require.NotNil(t, config1)
 
 	// Manually add a provider to DB to simulate dashboard addition
-	testProvider := configstore.ProviderConfig{
-		Keys: []schemas.Key{
-			{ID: uuid.NewString(), Name: "manual-key", Value: *schemas.NewSecretVar("sk-manual-123"), Weight: 1},
-		},
+	testProviderKeys := []schemas.Key{
+		{ID: uuid.NewString(), Name: "manual-key", Value: *schemas.NewSecretVar("sk-manual-123"), Weight: 1},
 	}
-	err = config1.ConfigStore.AddProvider(ctx, schemas.OpenAI, testProvider)
+	testProvider := configstore.ProviderConfig{}
+	err = addProviderWithKeys(ctx, config1.ConfigStore, schemas.OpenAI, testProvider, testProviderKeys)
 	require.NoError(t, err)
 	config1.Close(ctx)
 
@@ -22896,7 +23442,7 @@ func TestLoadConfig_PartialConfigFile_WithExistingDB(t *testing.T) {
 	ctx := context.Background()
 
 	// First run: full config.json
-	providers1 := map[string]configstore.ProviderConfig{
+	providers1 := map[string]providerFileEntry{
 		"openai": {
 			Keys: []schemas.Key{
 				{ID: "openai-key-1", Name: "openai-key", Value: *schemas.NewSecretVar("test-openai-key"), Weight: 1},
@@ -22924,13 +23470,13 @@ func TestLoadConfig_PartialConfigFile_WithExistingDB(t *testing.T) {
 
 	// Second run: config.json with only changed providers (no governance section)
 	configData2 := makeMinimalConfigData(tempDir)
-	configData2.Providers = map[string]configstore.ProviderConfig{
+	configData2.Providers, configData2.ProviderKeys = splitProviderEntries(map[string]providerFileEntry{
 		"openai": {
 			Keys: []schemas.Key{
 				{ID: "openai-key-1", Name: "openai-key", Value: *schemas.NewSecretVar("test-openai-key-updated"), Weight: 1},
 			},
 		},
-	}
+	})
 	// Note: no governance section in this config.json
 	createConfigFile(t, tempDir, configData2)
 
@@ -23030,21 +23576,23 @@ func makeV1ProviderKey(name string, models schemas.WhiteList) schemas.Key {
 	}
 }
 
-// makeV1ProviderConfig builds a minimal configstore.ProviderConfig with the given keys.
-func makeV1ProviderConfig(keys ...schemas.Key) configstore.ProviderConfig {
-	return configstore.ProviderConfig{Keys: keys}
+// makeV1ProviderConfig builds a minimal config.json provider entry with the given keys.
+func makeV1ProviderConfig(keys ...schemas.Key) providerFileEntry {
+	return providerFileEntry{Keys: keys}
 }
 
 // makeV1ConfigData is a convenience constructor for compat tests.
 func makeV1ConfigData(
-	providers map[string]configstore.ProviderConfig,
+	providers map[string]providerFileEntry,
 	mcp *MCPFileConfig,
 	vks []tables.TableVirtualKey,
 ) *ConfigData {
+	providerConfigs, providerKeys := splitProviderEntries(providers)
 	cd := &ConfigData{
-		Version:   1,
-		Providers: providers,
-		MCP:       mcp,
+		Version:      1,
+		Providers:    providerConfigs,
+		ProviderKeys: providerKeys,
+		MCP:          mcp,
 	}
 	if len(vks) > 0 {
 		cd.Governance = &configstore.GovernanceConfig{VirtualKeys: vks}
@@ -23056,7 +23604,7 @@ func makeV1ConfigData(
 // both normalised to ["*"].
 func TestApplyV1Compat_ProviderKey_EmptyModels(t *testing.T) {
 	cd := makeV1ConfigData(
-		map[string]configstore.ProviderConfig{
+		map[string]providerFileEntry{
 			"openai": makeV1ProviderConfig(
 				makeV1ProviderKey("nil-models", nil),
 				makeV1ProviderKey("empty-models", schemas.WhiteList{}),
@@ -23067,7 +23615,7 @@ func TestApplyV1Compat_ProviderKey_EmptyModels(t *testing.T) {
 
 	applyV1Compat(cd)
 
-	for _, key := range cd.Providers["openai"].Keys {
+	for _, key := range cd.ProviderKeys["openai"] {
 		require.Equal(t, schemas.WhiteList{"*"}, key.Models,
 			"key %q: expected models to be normalized to [\"*\"]", key.Name)
 	}
@@ -23077,7 +23625,7 @@ func TestApplyV1Compat_ProviderKey_EmptyModels(t *testing.T) {
 // ["*"] is left untouched.
 func TestApplyV1Compat_ProviderKey_WildcardUnchanged(t *testing.T) {
 	cd := makeV1ConfigData(
-		map[string]configstore.ProviderConfig{
+		map[string]providerFileEntry{
 			"openai": makeV1ProviderConfig(makeV1ProviderKey("wildcard", schemas.WhiteList{"*"})),
 		},
 		nil, nil,
@@ -23085,7 +23633,7 @@ func TestApplyV1Compat_ProviderKey_WildcardUnchanged(t *testing.T) {
 
 	applyV1Compat(cd)
 
-	require.Equal(t, schemas.WhiteList{"*"}, cd.Providers["openai"].Keys[0].Models)
+	require.Equal(t, schemas.WhiteList{"*"}, cd.ProviderKeys["openai"][0].Models)
 }
 
 // TestApplyV1Compat_ProviderKey_ExplicitUnchanged ensures that a specific model
@@ -23093,7 +23641,7 @@ func TestApplyV1Compat_ProviderKey_WildcardUnchanged(t *testing.T) {
 func TestApplyV1Compat_ProviderKey_ExplicitUnchanged(t *testing.T) {
 	models := schemas.WhiteList{"gpt-4o", "gpt-4o-mini"}
 	cd := makeV1ConfigData(
-		map[string]configstore.ProviderConfig{
+		map[string]providerFileEntry{
 			"openai": makeV1ProviderConfig(makeV1ProviderKey("specific", models)),
 		},
 		nil, nil,
@@ -23101,7 +23649,7 @@ func TestApplyV1Compat_ProviderKey_ExplicitUnchanged(t *testing.T) {
 
 	applyV1Compat(cd)
 
-	require.Equal(t, models, cd.Providers["openai"].Keys[0].Models)
+	require.Equal(t, models, cd.ProviderKeys["openai"][0].Models)
 }
 
 // TestApplyV1Compat_VK_EmptyProviderConfigs verifies that a VK with no
@@ -23109,7 +23657,7 @@ func TestApplyV1Compat_ProviderKey_ExplicitUnchanged(t *testing.T) {
 // AllowedModels: ["*"] and AllowAllKeys: true.
 func TestApplyV1Compat_VK_EmptyProviderConfigs(t *testing.T) {
 	cd := makeV1ConfigData(
-		map[string]configstore.ProviderConfig{
+		map[string]providerFileEntry{
 			"openai":    makeV1ProviderConfig(makeV1ProviderKey("k1", nil)),
 			"anthropic": makeV1ProviderConfig(makeV1ProviderKey("k2", nil)),
 		},
@@ -23144,7 +23692,7 @@ func TestApplyV1Compat_VK_EmptyProviderConfigs(t *testing.T) {
 // provider config entry with allowed_models: [] gets normalised to ["*"].
 func TestApplyV1Compat_VK_ProviderConfig_EmptyAllowedModels(t *testing.T) {
 	cd := makeV1ConfigData(
-		map[string]configstore.ProviderConfig{"openai": makeV1ProviderConfig(makeV1ProviderKey("k1", nil))},
+		map[string]providerFileEntry{"openai": makeV1ProviderConfig(makeV1ProviderKey("k1", nil))},
 		nil,
 		[]tables.TableVirtualKey{
 			{
@@ -23167,7 +23715,7 @@ func TestApplyV1Compat_VK_ProviderConfig_EmptyAllowedModels(t *testing.T) {
 // with no keys and AllowAllKeys=false gets AllowAllKeys set to true.
 func TestApplyV1Compat_VK_ProviderConfig_EmptyKeyIDs(t *testing.T) {
 	cd := makeV1ConfigData(
-		map[string]configstore.ProviderConfig{"openai": makeV1ProviderConfig(makeV1ProviderKey("k1", nil))},
+		map[string]providerFileEntry{"openai": makeV1ProviderConfig(makeV1ProviderKey("k1", nil))},
 		nil,
 		[]tables.TableVirtualKey{
 			{
@@ -23190,7 +23738,7 @@ func TestApplyV1Compat_VK_ProviderConfig_EmptyKeyIDs(t *testing.T) {
 // that already has AllowAllKeys=true is left unchanged.
 func TestApplyV1Compat_VK_ProviderConfig_AlreadyAllowAll(t *testing.T) {
 	cd := makeV1ConfigData(
-		map[string]configstore.ProviderConfig{"openai": makeV1ProviderConfig(makeV1ProviderKey("k1", nil))},
+		map[string]providerFileEntry{"openai": makeV1ProviderConfig(makeV1ProviderKey("k1", nil))},
 		nil,
 		[]tables.TableVirtualKey{
 			{
@@ -23214,7 +23762,7 @@ func TestApplyV1Compat_VK_ProviderConfig_AlreadyAllowAll(t *testing.T) {
 // gets one entry per configured MCP client, each with ToolsToExecute: ["*"].
 func TestApplyV1Compat_VK_EmptyMCPConfigs(t *testing.T) {
 	cd := makeV1ConfigData(
-		map[string]configstore.ProviderConfig{"openai": makeV1ProviderConfig(makeV1ProviderKey("k1", nil))},
+		map[string]providerFileEntry{"openai": makeV1ProviderConfig(makeV1ProviderKey("k1", nil))},
 		&MCPFileConfig{
 			ClientConfigs: []*schemas.MCPClientConfig{
 				{Name: "tools-a"},
@@ -23251,7 +23799,7 @@ func TestApplyV1Compat_VK_NonEmptyMCPConfigs(t *testing.T) {
 		{MCPClientName: "tools-a", ToolsToExecute: schemas.WhiteList{"tool1"}},
 	}
 	cd := makeV1ConfigData(
-		map[string]configstore.ProviderConfig{"openai": makeV1ProviderConfig(makeV1ProviderKey("k1", nil))},
+		map[string]providerFileEntry{"openai": makeV1ProviderConfig(makeV1ProviderKey("k1", nil))},
 		&MCPFileConfig{ClientConfigs: []*schemas.MCPClientConfig{{Name: "tools-a"}, {Name: "tools-b"}}},
 		[]tables.TableVirtualKey{
 			{ID: "vk-1", Name: "Has MCP", MCPConfigs: existing},
@@ -23269,21 +23817,21 @@ func TestApplyV1Compat_VK_NonEmptyMCPConfigs(t *testing.T) {
 // governance section is absent.
 func TestApplyV1Compat_NoGovernance(t *testing.T) {
 	cd := makeV1ConfigData(
-		map[string]configstore.ProviderConfig{
+		map[string]providerFileEntry{
 			"openai": makeV1ProviderConfig(makeV1ProviderKey("k1", nil)),
 		},
 		nil, nil,
 	)
 
 	require.NotPanics(t, func() { applyV1Compat(cd) })
-	require.Equal(t, schemas.WhiteList{"*"}, cd.Providers["openai"].Keys[0].Models)
+	require.Equal(t, schemas.WhiteList{"*"}, cd.ProviderKeys["openai"][0].Models)
 }
 
 // TestApplyV1Compat_NoMCP verifies that an empty mcp_configs on a VK is NOT
 // backfilled when the top-level mcp section is absent.
 func TestApplyV1Compat_NoMCP(t *testing.T) {
 	cd := makeV1ConfigData(
-		map[string]configstore.ProviderConfig{"openai": makeV1ProviderConfig(makeV1ProviderKey("k1", nil))},
+		map[string]providerFileEntry{"openai": makeV1ProviderConfig(makeV1ProviderKey("k1", nil))},
 		nil, // no MCP config
 		[]tables.TableVirtualKey{
 			{ID: "vk-1", Name: "No MCP Section", MCPConfigs: []tables.TableVirtualKeyMCPConfig{}},
@@ -23300,7 +23848,7 @@ func TestApplyV1Compat_NoMCP(t *testing.T) {
 // single pass, even when some already have wildcard models.
 func TestApplyV1Compat_MultipleProviders(t *testing.T) {
 	cd := makeV1ConfigData(
-		map[string]configstore.ProviderConfig{
+		map[string]providerFileEntry{
 			"openai": makeV1ProviderConfig(
 				makeV1ProviderKey("empty", schemas.WhiteList{}),
 				makeV1ProviderKey("nil", nil),
@@ -23315,11 +23863,11 @@ func TestApplyV1Compat_MultipleProviders(t *testing.T) {
 
 	applyV1Compat(cd)
 
-	for _, k := range cd.Providers["openai"].Keys {
+	for _, k := range cd.ProviderKeys["openai"] {
 		require.Equal(t, schemas.WhiteList{"*"}, k.Models, "openai key %q should be [*]", k.Name)
 	}
-	require.Equal(t, schemas.WhiteList{"*"}, cd.Providers["anthropic"].Keys[0].Models, "wildcard unchanged")
-	require.Equal(t, schemas.WhiteList{"claude-3-5-sonnet-20241022"}, cd.Providers["anthropic"].Keys[1].Models, "specific unchanged")
+	require.Equal(t, schemas.WhiteList{"*"}, cd.ProviderKeys["anthropic"][0].Models, "wildcard unchanged")
+	require.Equal(t, schemas.WhiteList{"claude-3-5-sonnet-20241022"}, cd.ProviderKeys["anthropic"][1].Models, "specific unchanged")
 }
 
 // =============================================================================
@@ -23352,10 +23900,10 @@ func TestVersionField_DefaultBehavior(t *testing.T) {
 
 	cd := &ConfigData{
 		// Version intentionally omitted — defaults to 0, treated as v2
-		Providers: map[string]configstore.ProviderConfig{
-			"openai": makeV1ProviderConfig(makeV1ProviderKey("k1", schemas.WhiteList{})),
-		},
 	}
+	cd.Providers, cd.ProviderKeys = splitProviderEntries(map[string]providerFileEntry{
+		"openai": makeV1ProviderConfig(makeV1ProviderKey("k1", schemas.WhiteList{})),
+	})
 	createConfigFile(t, tempDir, cd)
 
 	config, err := LoadConfig(ctx, tempDir)
@@ -23364,10 +23912,11 @@ func TestVersionField_DefaultBehavior(t *testing.T) {
 	defer config.Close(ctx)
 
 	// v2 semantics: empty models stays empty (deny all) — must NOT be promoted to ["*"]
-	openaiCfg, ok := providersOf(config)[schemas.OpenAI]
+	_, ok := providersOf(config)[schemas.OpenAI]
 	require.True(t, ok, "openai provider should be present")
-	require.Len(t, openaiCfg.Keys, 1)
-	require.Empty(t, openaiCfg.Keys[0].Models,
+	openaiKeys := config.GetProviderKeys(schemas.OpenAI)
+	require.Len(t, openaiKeys, 1)
+	require.Empty(t, openaiKeys[0].Models,
 		"v2 semantics: empty models must NOT be normalised to [\"*\"]")
 }
 
@@ -23379,12 +23928,10 @@ func TestVersionField_Version1_AppliesCompat(t *testing.T) {
 	tempDir := createTempDir(t)
 	ctx := context.Background()
 
-	cd := &ConfigData{
-		Version: 1,
-		Providers: map[string]configstore.ProviderConfig{
-			"openai": makeV1ProviderConfig(makeV1ProviderKey("k1", schemas.WhiteList{})),
-		},
-	}
+	cd := &ConfigData{Version: 1}
+	cd.Providers, cd.ProviderKeys = splitProviderEntries(map[string]providerFileEntry{
+		"openai": makeV1ProviderConfig(makeV1ProviderKey("k1", schemas.WhiteList{})),
+	})
 	createConfigFile(t, tempDir, cd)
 
 	config, err := LoadConfig(ctx, tempDir)
@@ -23392,10 +23939,11 @@ func TestVersionField_Version1_AppliesCompat(t *testing.T) {
 	require.NotNil(t, config)
 	defer config.Close(ctx)
 
-	openaiCfg, ok := providersOf(config)[schemas.OpenAI]
+	_, ok := providersOf(config)[schemas.OpenAI]
 	require.True(t, ok, "openai provider should be present")
-	require.Len(t, openaiCfg.Keys, 1)
-	require.Equal(t, schemas.WhiteList{"*"}, openaiCfg.Keys[0].Models,
+	openaiKeys := config.GetProviderKeys(schemas.OpenAI)
+	require.Len(t, openaiKeys, 1)
+	require.Equal(t, schemas.WhiteList{"*"}, openaiKeys[0].Models,
 		"v1 semantics: empty models must be normalised to [\"*\"]")
 }
 
@@ -23406,12 +23954,10 @@ func TestVersionField_Version2_NoCompat(t *testing.T) {
 	tempDir := createTempDir(t)
 	ctx := context.Background()
 
-	cd := &ConfigData{
-		Version: 2,
-		Providers: map[string]configstore.ProviderConfig{
-			"anthropic": makeV1ProviderConfig(makeV1ProviderKey("k1", schemas.WhiteList{})),
-		},
-	}
+	cd := &ConfigData{Version: 2}
+	cd.Providers, cd.ProviderKeys = splitProviderEntries(map[string]providerFileEntry{
+		"anthropic": makeV1ProviderConfig(makeV1ProviderKey("k1", schemas.WhiteList{})),
+	})
 	createConfigFile(t, tempDir, cd)
 
 	config, err := LoadConfig(ctx, tempDir)
@@ -23419,10 +23965,11 @@ func TestVersionField_Version2_NoCompat(t *testing.T) {
 	require.NotNil(t, config)
 	defer config.Close(ctx)
 
-	anthropicCfg, ok := providersOf(config)[schemas.Anthropic]
+	_, ok := providersOf(config)[schemas.Anthropic]
 	require.True(t, ok, "anthropic provider should be present")
-	require.Len(t, anthropicCfg.Keys, 1)
-	require.Empty(t, anthropicCfg.Keys[0].Models,
+	anthropicKeys := config.GetProviderKeys(schemas.Anthropic)
+	require.Len(t, anthropicKeys, 1)
+	require.Empty(t, anthropicKeys[0].Models,
 		"v2 semantics: empty models must NOT be normalised")
 }
 
@@ -23487,14 +24034,21 @@ func testMemoryEndpoint(id, name string) *configstoreTables.TableWebhookEndpoint
 	}
 }
 
-func TestWebhookEndpointMemoryStore(t *testing.T) {
-	config := &Config{}
+// TestWebhookEndpointsServedFromTheLiveStore checks webhook endpoints are read from the live store
+// by ID and by name, follow a rename and a delete once refreshed, and come back as stored.
+func TestWebhookEndpointsServedFromTheLiveStore(t *testing.T) {
+	ctx := context.Background()
+	config := providerStore(t, nil, nil)
+	refresh := func(id string, remove bool) {
+		t.Helper()
+		require.NoError(t, config.LiveStore.Refresh(ctx, []livestore.Ref{{Kind: livestore.KindWebhookEndpoint, ID: id, Remove: remove}}))
+	}
 
-	// Empty store misses cleanly.
 	_, ok := config.WebhookEndpointByID("ep-1")
-	assert.False(t, ok)
+	assert.False(t, ok, "an empty store misses cleanly")
 
-	config.SetWebhookEndpoint(testMemoryEndpoint("ep-1", "first"))
+	require.NoError(t, config.ConfigStore.CreateWebhookEndpoint(ctx, testMemoryEndpoint("ep-1", "first")))
+	refresh("ep-1", false)
 	byID, ok := config.WebhookEndpointByID("ep-1")
 	require.True(t, ok)
 	assert.Equal(t, "first", byID.Name)
@@ -23502,32 +24056,31 @@ func TestWebhookEndpointMemoryStore(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, "ep-1", byName.ID)
 
-	// A rename evicts the stale name-index entry.
-	config.SetWebhookEndpoint(testMemoryEndpoint("ep-1", "renamed"))
+	renamed := testMemoryEndpoint("ep-1", "renamed")
+	require.NoError(t, config.ConfigStore.UpdateWebhookEndpoint(ctx, renamed))
+	refresh("ep-1", false)
 	_, ok = config.WebhookEndpointByName("first")
-	assert.False(t, ok)
+	assert.False(t, ok, "a rename drops the old name")
 	_, ok = config.WebhookEndpointByName("renamed")
 	assert.True(t, ok)
 
-	// Mutating the caller's struct after Set must not affect the store.
-	external := testMemoryEndpoint("ep-2", "second")
-	config.SetWebhookEndpoint(external)
-	external.Name = "mutated"
-	stored, ok := config.WebhookEndpointByID("ep-2")
-	require.True(t, ok)
-	assert.Equal(t, "second", stored.Name)
-
-	config.RemoveWebhookEndpoint("ep-1")
+	require.NoError(t, config.ConfigStore.DeleteWebhookEndpoint(ctx, "ep-1"))
+	refresh("ep-1", true)
 	_, ok = config.WebhookEndpointByID("ep-1")
 	assert.False(t, ok)
 	_, ok = config.WebhookEndpointByName("renamed")
 	assert.False(t, ok)
+}
 
-	config.replaceWebhookEndpoints([]configstoreTables.TableWebhookEndpoint{*testMemoryEndpoint("ep-3", "third")})
-	_, ok = config.WebhookEndpointByID("ep-2")
-	assert.False(t, ok, "replace swaps the whole store")
-	_, ok = config.WebhookEndpointByName("third")
-	assert.True(t, ok)
+// loadWebhooksForTest runs the boot's webhook step, then loads a new live store from the config
+// store as the end of LoadConfig does, so reads see the final database state.
+func loadWebhooksForTest(t *testing.T, config *Config, configData *ConfigData) {
+	t.Helper()
+	ctx := context.Background()
+	loadWebhooksConfig(ctx, config, configData)
+	live := newLiveStoreForTest(t)
+	require.NoError(t, config.AttachLiveStore(live))
+	require.NoError(t, live.LoadAll(ctx, config.ConfigStore.DB()))
 }
 
 // parseConfigData round-trips raw config JSON through ConfigData.UnmarshalJSON
@@ -23562,7 +24115,7 @@ func TestLoadWebhooksConfigMerge(t *testing.T) {
 			{"name": "broken", "url": "http://93.184.216.34/hook", "events": ["async_job.completed"]}
 		]
 	}`)
-	loadWebhooksConfig(context.Background(), config, configData)
+	loadWebhooksForTest(t, config, configData)
 
 	names := webhookNamesInStore(t, store)
 	require.Len(t, names, 1)
@@ -23583,7 +24136,7 @@ func TestLoadWebhooksConfigMerge(t *testing.T) {
 			{"name": "from-file", "url": "https://93.184.216.34/hook2", "events": ["async_job.completed"]}
 		]
 	}`)
-	loadWebhooksConfig(context.Background(), config, configData)
+	loadWebhooksForTest(t, config, configData)
 
 	names = webhookNamesInStore(t, store)
 	require.Len(t, names, 2)
@@ -23609,7 +24162,7 @@ func TestLoadWebhooksConfigSourceOfTruthPrunes(t *testing.T) {
 		]
 	}`)
 	require.True(t, configData.isConfigJSONSourceOfTruth(), "fixture must opt into file-as-source-of-truth")
-	loadWebhooksConfig(context.Background(), config, configData)
+	loadWebhooksForTest(t, config, configData)
 
 	names := webhookNamesInStore(t, store)
 	require.Len(t, names, 1)
@@ -23618,7 +24171,7 @@ func TestLoadWebhooksConfigSourceOfTruthPrunes(t *testing.T) {
 	assert.False(t, ok, "rows absent from the file are pruned when it is the source of truth")
 
 	// Re-running with an unchanged file is a no-op (hash match).
-	loadWebhooksConfig(context.Background(), config, configData)
+	loadWebhooksForTest(t, config, configData)
 	assert.Len(t, webhookNamesInStore(t, store), 1)
 }
 
@@ -23639,7 +24192,7 @@ func TestLoadWebhooksConfigInvalidDeclarationKeepsEndpoint(t *testing.T) {
 		]
 	}`)
 	require.True(t, configData.isConfigJSONSourceOfTruth())
-	loadWebhooksConfig(context.Background(), config, configData)
+	loadWebhooksForTest(t, config, configData)
 
 	names := webhookNamesInStore(t, store)
 	assert.Contains(t, names, "keep-me", "an invalid declaration must not prune its existing endpoint")
@@ -23655,7 +24208,7 @@ func TestLoadWebhooksConfigWithoutSection(t *testing.T) {
 	// Source-of-truth mode without a webhooks section must not prune —
 	// presence of the section is what authorizes it.
 	configData := parseConfigData(t, `{"source_of_truth": "config.json"}`)
-	loadWebhooksConfig(context.Background(), config, configData)
+	loadWebhooksForTest(t, config, configData)
 
 	assert.Len(t, webhookNamesInStore(t, store), 1)
 	_, ok := config.WebhookEndpointByName("db-only")
@@ -24566,6 +25119,27 @@ func TestPinMCPClientImmutableFields_MaxProtocolVersion(t *testing.T) {
 }
 
 // TestLoadMCPConfig_FileReloadKeepsSavedMaxProtocolVersion: a cap saved through the UI or API survives a
+// TestPinMCPClientImmutableFields_AWSSigV4: a file entry that omits an aws_sigv4 client's signing block
+// keeps the stored one, which the client cannot run without; a declared block wins.
+func TestPinMCPClientImmutableFields_AWSSigV4(t *testing.T) {
+	initTestLogger()
+	stored := &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("us-east-1")}
+	declared := &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("us-gov-west-1")}
+	for _, tc := range []struct {
+		name       string
+		file, want *schemas.MCPAWSSigV4Config
+	}{
+		{"omitted keeps the stored block", nil, stored},
+		{"declared wins", declared, declared},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			file := &schemas.MCPClientConfig{Name: "gateway", AuthType: schemas.MCPAuthTypeAWSSigV4, AWSSigV4: tc.file}
+			pinMCPClientImmutableFields(file, &schemas.MCPClientConfig{Name: "gateway", AuthType: schemas.MCPAuthTypeAWSSigV4, AWSSigV4: stored})
+			assert.Same(t, tc.want, file.AWSSigV4)
+		})
+	}
+}
+
 // TestPinMCPClientImmutableFields_ExposeLists: a file entry that omits an allow-list keeps the stored one
 // (omitted would otherwise expose everything); a declared list wins.
 func TestPinMCPClientImmutableFields_ExposeLists(t *testing.T) {
@@ -24623,7 +25197,51 @@ func TestLoadMCPConfig_FileReloadKeepsSavedExposeLists(t *testing.T) {
 	assert.Equal(t, schemas.WhiteList{"file:///handbook.md"}, stored.ResourcesToExpose)
 }
 
-// staleMCPReadStore answers GetMCPConfig with what an instance read before another instance's insert committed.
+// TestLoadMCPConfig_FileReloadKeepsStoredAWSSigV4: a file entry that omits an aws_sigv4 client's
+// signing block keeps the stored one in the stored row, not only in the running config, and a
+// changed block is stored.
+func TestLoadMCPConfig_FileReloadKeepsStoredAWSSigV4(t *testing.T) {
+	initTestLogger()
+	ctx := context.Background()
+	fileMCP := func(tools schemas.WhiteList, block *schemas.MCPAWSSigV4Config) *MCPFileConfig {
+		return &MCPFileConfig{ClientConfigs: []*schemas.MCPClientConfig{{
+			Name:             "gateway",
+			ConnectionType:   schemas.MCPConnectionTypeHTTP,
+			ConnectionString: schemas.NewSecretVar("https://gw.gateway.bedrock-agentcore.us-east-1.amazonaws.com/mcp"),
+			AuthType:         schemas.MCPAuthTypeAWSSigV4,
+			AWSSigV4:         block,
+			ToolsToExecute:   tools,
+		}}}
+	}
+	region := func(r string) *schemas.MCPAWSSigV4Config {
+		return &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar(r)}
+	}
+	storedRegion := func(t *testing.T, store configstore.ConfigStore, id string) string {
+		t.Helper()
+		row, err := store.GetMCPClientByID(ctx, id)
+		require.NoError(t, err)
+		require.NotNil(t, row.AWSSigV4, "the stored row must keep a signing block")
+		return row.AWSSigV4.Region.GetValue()
+	}
+	store := createTestSQLiteConfigStore(t, createTempDir(t))
+	first := &Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}}
+	loadMCPConfig(ctx, first, &ConfigData{MCP: fileMCP(schemas.WhiteList{"*"}, region("us-east-1"))})
+	require.Len(t, first.boot.mcpClients, 1)
+	id := first.boot.mcpClients[0].ID
+
+	omitted := &Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}}
+	loadMCPConfig(ctx, omitted, &ConfigData{MCP: fileMCP(schemas.WhiteList{"search"}, nil)})
+	require.Len(t, omitted.boot.mcpClients, 1)
+	require.NotNil(t, omitted.boot.mcpClients[0].AWSSigV4)
+	assert.Equal(t, "us-east-1", omitted.boot.mcpClients[0].AWSSigV4.Region.GetValue(), "running config keeps the block")
+	assert.Equal(t, "us-east-1", storedRegion(t, store, id), "stored row keeps the block")
+
+	changed := &Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}}
+	loadMCPConfig(ctx, changed, &ConfigData{MCP: fileMCP(schemas.WhiteList{"*"}, region("us-west-2"))})
+	assert.Equal(t, "us-west-2", storedRegion(t, store, id), "a changed block is stored")
+}
+
+// staleMCPReadStore answers GetMCPConfig with what a node read before a peer's insert committed.
 type staleMCPReadStore struct {
 	configstore.ConfigStore
 	stale *schemas.MCPConfig
@@ -25417,12 +26035,12 @@ func TestResolveGovernanceKeyReferences_RoutingFallbacks(t *testing.T) {
 	ctx := context.Background()
 	store := createTestSQLiteConfigStore(t, t.TempDir())
 	// Key names are unique across providers; the lookup still checks the name belongs to the fallback's provider.
-	require.NoError(t, store.AddProvider(ctx, schemas.Anthropic, configstore.ProviderConfig{Keys: []schemas.Key{
+	require.NoError(t, addProviderWithKeys(ctx, store, schemas.Anthropic, configstore.ProviderConfig{}, []schemas.Key{
 		{ID: "k-anthropic-prod", Name: "Anthropic Prod", Value: *schemas.NewSecretVar("sk-a"), Models: schemas.WhiteList{"*"}, Weight: 1},
-	}}))
-	require.NoError(t, store.AddProvider(ctx, schemas.Vertex, configstore.ProviderConfig{Keys: []schemas.Key{
+	}))
+	require.NoError(t, addProviderWithKeys(ctx, store, schemas.Vertex, configstore.ProviderConfig{}, []schemas.Key{
 		{ID: "k-vertex-prod", Name: "Vertex Prod", Value: *schemas.NewSecretVar("sk-v"), Models: schemas.WhiteList{"*"}, Weight: 1},
-	}}))
+	}))
 	config := &Config{ConfigStore: store}
 
 	t.Run("resolves names per provider and leaves other entries alone", func(t *testing.T) {
@@ -25730,7 +26348,7 @@ func TestLoadConfig_ClientConfigSyncPreservesClientMetadata(t *testing.T) {
 	tempDir := createTempDir(t)
 	ctx := context.Background()
 
-	configData := makeConfigDataWithProvidersAndDir(map[string]configstore.ProviderConfig{
+	configData := makeConfigDataWithProvidersAndDir(map[string]providerFileEntry{
 		"openai": makeProviderConfigWithNetwork("openai-key-1", "sk-test-123", "https://api.openai.com"),
 	}, tempDir)
 	configData.Client = &configstore.ClientConfig{LogRetentionDays: 30}
@@ -25778,7 +26396,7 @@ func TestLoadConfig_DisableOnboarding(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("BIFROST_DISABLE_ONBOARDING", tc.env)
 			tempDir := createTempDir(t)
-			configData := makeConfigDataWithProvidersAndDir(map[string]configstore.ProviderConfig{}, tempDir)
+			configData := makeConfigDataWithProvidersAndDir(map[string]providerFileEntry{}, tempDir)
 			configData.DisableOnboarding = tc.file
 			createConfigFile(t, tempDir, configData)
 
@@ -25937,7 +26555,7 @@ func TestGetCustomProviderPassthrough(t *testing.T) {
 			Passthrough:          &schemas.PassthroughPolicy{},
 		},
 		"sidecar-off": {CustomProviderConfig: &schemas.CustomProviderConfig{BaseProviderType: schemas.Anthropic}},
-	})
+	}, nil)
 	for _, tc := range []struct {
 		provider    schemas.ModelProvider
 		wantBase    schemas.ModelProvider
@@ -25964,7 +26582,7 @@ func TestSQLite_DirectlyOwnedVirtualKeyLimitsAreRepairedOnReload(t *testing.T) {
 			tempDir := createTempDir(t)
 			requestMax, requestDur := int64(50), "1m"
 			declare := func(step string) *ConfigData {
-				configData := makeConfigDataWithProvidersAndDir(map[string]configstore.ProviderConfig{
+				configData := makeConfigDataWithProvidersAndDir(map[string]providerFileEntry{
 					"openai": {Keys: []schemas.Key{{ID: "key-1", Name: "key-1", Value: *schemas.NewSecretVar("sk-test"), Weight: 1}}},
 				}, tempDir)
 				configData.SourceOfTruth = sourceOfTruth
@@ -26168,7 +26786,7 @@ func TestSQLite_ProviderConfigDroppedFromFileTakesItsTier(t *testing.T) {
 	tempDir := createTempDir(t)
 	requestMax, requestDur := int64(50), "1m"
 	declare := func(step string, providers ...string) *ConfigData {
-		configData := makeConfigDataWithProvidersAndDir(map[string]configstore.ProviderConfig{
+		configData := makeConfigDataWithProvidersAndDir(map[string]providerFileEntry{
 			"openai":    {Keys: []schemas.Key{{ID: "k1", Name: "k1", Value: *schemas.NewSecretVar("sk-a"), Weight: 1}}},
 			"anthropic": {Keys: []schemas.Key{{ID: "k2", Name: "k2", Value: *schemas.NewSecretVar("sk-b"), Weight: 1}}},
 		}, tempDir)
@@ -26360,7 +26978,7 @@ func TestSQLite_ReloadDoesNotCreateCompetingVirtualKeyTiers(t *testing.T) {
 	initTestLogger()
 	ctx := context.Background()
 	declare := func(dir string, withLimits bool, provider *string) *ConfigData {
-		cd := makeConfigDataWithProvidersAndDir(map[string]configstore.ProviderConfig{
+		cd := makeConfigDataWithProvidersAndDir(map[string]providerFileEntry{
 			"openai": {Keys: []schemas.Key{{ID: "k1", Name: "k1", Value: *schemas.NewSecretVar("sk-a"), Weight: 1}}},
 		}, dir)
 		cd.SourceOfTruth = SourceOfTruthConfigJSON
@@ -26435,7 +27053,7 @@ func TestSQLite_DroppedProviderConfigKeepsDeclaredModelConfig(t *testing.T) {
 	ctx := context.Background()
 	dir := createTempDir(t)
 	declare := func(withProviderConfig bool) *ConfigData {
-		cd := makeConfigDataWithProvidersAndDir(map[string]configstore.ProviderConfig{
+		cd := makeConfigDataWithProvidersAndDir(map[string]providerFileEntry{
 			"openai": {Keys: []schemas.Key{{ID: "k1", Name: "k1", Value: *schemas.NewSecretVar("sk-a"), Weight: 1}}},
 		}, dir)
 		cd.SourceOfTruth = SourceOfTruthConfigJSON
@@ -26538,7 +27156,7 @@ func TestSQLite_DeclaredModelConfigAdoptsExistingVirtualKeyTier(t *testing.T) {
 	ctx := context.Background()
 	dir := createTempDir(t)
 	declare := func(step string, named bool) *ConfigData {
-		cd := makeConfigDataWithProvidersAndDir(map[string]configstore.ProviderConfig{
+		cd := makeConfigDataWithProvidersAndDir(map[string]providerFileEntry{
 			"openai": {Keys: []schemas.Key{{ID: "k1", Name: "k1", Value: *schemas.NewSecretVar("sk-a"), Weight: 1}}},
 		}, dir)
 		cd.SourceOfTruth = SourceOfTruthConfigJSON
@@ -26718,7 +27336,7 @@ func TestSQLite_TopLevelBudgetFollowsItsDeclaredOwner(t *testing.T) {
 	ctx := context.Background()
 	dir := createTempDir(t)
 	declare := func(step string, onKey bool, pcID *uint) *ConfigData {
-		cd := makeConfigDataWithProvidersAndDir(map[string]configstore.ProviderConfig{
+		cd := makeConfigDataWithProvidersAndDir(map[string]providerFileEntry{
 			"openai": {Keys: []schemas.Key{{ID: "k1", Name: "k1", Value: *schemas.NewSecretVar("sk-a"), Weight: 1}}},
 		}, dir)
 		cd.SourceOfTruth = SourceOfTruthConfigJSON
@@ -26875,7 +27493,7 @@ func TestSQLite_DroppedProviderKeepsLimitsTheFileRelocated(t *testing.T) {
 	ctx := context.Background()
 	dir := createTempDir(t)
 	declare := func(step string, onProvider bool) *ConfigData {
-		cd := makeConfigDataWithProvidersAndDir(map[string]configstore.ProviderConfig{
+		cd := makeConfigDataWithProvidersAndDir(map[string]providerFileEntry{
 			"openai": {Keys: []schemas.Key{{ID: "k1", Name: "k1", Value: *schemas.NewSecretVar("sk-a"), Weight: 1}}},
 		}, dir)
 		cd.SourceOfTruth = SourceOfTruthConfigJSON
@@ -27089,7 +27707,7 @@ func TestSQLite_DroppedTierKeepsARateLimitAnotherTierShares(t *testing.T) {
 	ctx := context.Background()
 	dir := createTempDir(t)
 	declare := func(step string, withAnthropic bool) *ConfigData {
-		cd := makeConfigDataWithProvidersAndDir(map[string]configstore.ProviderConfig{
+		cd := makeConfigDataWithProvidersAndDir(map[string]providerFileEntry{
 			"openai":    {Keys: []schemas.Key{{ID: "k1", Name: "k1", Value: *schemas.NewSecretVar("sk-a"), Weight: 1}}},
 			"anthropic": {Keys: []schemas.Key{{ID: "k2", Name: "k2", Value: *schemas.NewSecretVar("sk-b"), Weight: 1}}},
 		}, dir)
@@ -27160,7 +27778,7 @@ func TestSQLite_ApiOwnedTierBudgetSurvivesKeyEdit(t *testing.T) {
 	ctx := context.Background()
 	dir := createTempDir(t)
 	declare := func(step string) *ConfigData {
-		cd := makeConfigDataWithProvidersAndDir(map[string]configstore.ProviderConfig{
+		cd := makeConfigDataWithProvidersAndDir(map[string]providerFileEntry{
 			"openai": {Keys: []schemas.Key{{ID: "k1", Name: "k1", Value: *schemas.NewSecretVar("sk-a"), Weight: 1}}},
 		}, dir)
 		cd.Governance = &configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{{
@@ -27249,7 +27867,6 @@ func TestMergeProviderWithHash_LegacyOverrideHashKeepsStoredKeys(t *testing.T) {
 	fileKey := schemas.Key{ID: "file-key", Name: "file", Value: *schemas.NewSecretVar("sk"), Weight: 1}
 	build := func() configstore.ProviderConfig {
 		return configstore.ProviderConfig{
-			Keys: []schemas.Key{fileKey},
 			CustomProviderConfig: &schemas.CustomProviderConfig{
 				BaseProviderType: schemas.OpenAI,
 				RequestPathOverrides: map[schemas.RequestType]string{
@@ -27260,7 +27877,8 @@ func TestMergeProviderWithHash_LegacyOverrideHashKeepsStoredKeys(t *testing.T) {
 			},
 		}
 	}
-	stored := func(t *testing.T) configstore.ProviderConfig {
+	// stored returns the stored provider and its keys: the file key and one added through the API.
+	stored := func(t *testing.T) (configstore.ProviderConfig, []schemas.Key) {
 		cfg := build()
 		legacy, err := cfg.LegacyOverrideOrderConfigHash(string(provider), []schemas.RequestType{
 			schemas.TextCompletionRequest, schemas.ChatCompletionRequest, schemas.EmbeddingRequest,
@@ -27271,9 +27889,8 @@ func TestMergeProviderWithHash_LegacyOverrideHashKeepsStoredKeys(t *testing.T) {
 		storedFileKey := fileKey
 		storedFileKey.ConfigHash = fileKeyHash
 		apiKey := schemas.Key{ID: "api-key", Name: "added-through-api", Value: *schemas.NewSecretVar("sk-api"), Weight: 1}
-		cfg.Keys = []schemas.Key{storedFileKey, apiKey}
 		cfg.ConfigHash = legacy
-		return cfg
+		return cfg, []schemas.Key{storedFileKey, apiKey}
 	}
 
 	t.Run("unchanged file keeps API-added keys", func(t *testing.T) {
@@ -27281,15 +27898,16 @@ func TestMergeProviderWithHash_LegacyOverrideHashKeepsStoredKeys(t *testing.T) {
 		sorted, err := fileCfg.GenerateConfigHash(string(provider))
 		require.NoError(t, err)
 		fileCfg.ConfigHash = sorted
-		dbCfg := stored(t)
+		dbCfg, dbKeys := stored(t)
 		require.NotEqual(t, sorted, dbCfg.ConfigHash)
 
 		providers := map[schemas.ModelProvider]configstore.ProviderConfig{provider: dbCfg}
-		mergeProviderWithHash(provider, fileCfg, providers)
+		keys := map[schemas.ModelProvider][]schemas.Key{provider: dbKeys}
+		mergeProviderWithHash(provider, fileCfg, []schemas.Key{fileKey}, providers, keys)
 		merged := providers[provider]
 		require.Equal(t, sorted, merged.ConfigHash, "the stored hash must be upgraded to the sorted form")
 		names := []string{}
-		for _, k := range merged.Keys {
+		for _, k := range keys[provider] {
 			names = append(names, k.Name)
 		}
 		require.ElementsMatch(t, []string{"file", "added-through-api"}, names, "the API-added key must survive the hash format change")
@@ -27302,8 +27920,9 @@ func TestMergeProviderWithHash_LegacyOverrideHashKeepsStoredKeys(t *testing.T) {
 		require.NoError(t, err)
 		fileCfg.ConfigHash = edited
 
-		providers := map[schemas.ModelProvider]configstore.ProviderConfig{provider: stored(t)}
-		mergeProviderWithHash(provider, fileCfg, providers)
+		dbCfg, dbKeys := stored(t)
+		providers := map[schemas.ModelProvider]configstore.ProviderConfig{provider: dbCfg}
+		mergeProviderWithHash(provider, fileCfg, []schemas.Key{fileKey}, providers, map[schemas.ModelProvider][]schemas.Key{provider: dbKeys})
 		merged := providers[provider]
 		require.Equal(t, edited, merged.ConfigHash)
 		require.True(t, merged.CustomProviderConfig.IsKeyLess, "a changed config.json must still replace the stored provider")
@@ -27330,11 +27949,12 @@ func TestMergeProviderWithHash_UnverifiableLegacyOverrideHashKeepsAPIKeys(t *tes
 			overrides[rt] = "/v1/" + string(rt)
 		}
 		return configstore.ProviderConfig{
-			Keys:                 []schemas.Key{fileKey},
 			CustomProviderConfig: &schemas.CustomProviderConfig{BaseProviderType: schemas.OpenAI, RequestPathOverrides: overrides},
 		}
 	}
-	stored := func(t *testing.T) configstore.ProviderConfig {
+	// stored returns the stored provider, keyed by provider in a map mergeProviderWithHash merges
+	// into, and its keys, the file key and one added through the API, keyed the same way.
+	stored := func(t *testing.T) (map[schemas.ModelProvider]configstore.ProviderConfig, map[schemas.ModelProvider][]schemas.Key) {
 		cfg := build()
 		order := append([]schemas.RequestType{}, requestTypes...)
 		slices.Reverse(order)
@@ -27345,13 +27965,13 @@ func TestMergeProviderWithHash_UnverifiableLegacyOverrideHashKeepsAPIKeys(t *tes
 		storedFileKey := fileKey
 		storedFileKey.ConfigHash = fileKeyHash
 		apiKey := schemas.Key{ID: "api-key", Name: "added-through-api", Value: *schemas.NewSecretVar("sk-api"), Weight: 1}
-		cfg.Keys = []schemas.Key{storedFileKey, apiKey}
 		cfg.ConfigHash = legacy
-		return cfg
+		return map[schemas.ModelProvider]configstore.ProviderConfig{provider: cfg},
+			map[schemas.ModelProvider][]schemas.Key{provider: {storedFileKey, apiKey}}
 	}
-	keyNames := func(cfg configstore.ProviderConfig) []string {
+	keyNames := func(keys []schemas.Key) []string {
 		names := []string{}
-		for _, k := range cfg.Keys {
+		for _, k := range keys {
 			names = append(names, k.Name)
 		}
 		return names
@@ -27362,14 +27982,13 @@ func TestMergeProviderWithHash_UnverifiableLegacyOverrideHashKeepsAPIKeys(t *tes
 		current, err := fileCfg.GenerateConfigHash(string(provider))
 		require.NoError(t, err)
 		fileCfg.ConfigHash = current
-		dbCfg := stored(t)
-		require.NotEqual(t, current, dbCfg.ConfigHash)
+		providers, keys := stored(t)
+		require.NotEqual(t, current, providers[provider].ConfigHash)
 
-		providers := map[schemas.ModelProvider]configstore.ProviderConfig{provider: dbCfg}
-		mergeProviderWithHash(provider, fileCfg, providers)
+		mergeProviderWithHash(provider, fileCfg, []schemas.Key{fileKey}, providers, keys)
 		merged := providers[provider]
 		require.Equal(t, current, merged.ConfigHash, "the stored hash must move to the sorted form so this runs once")
-		require.ElementsMatch(t, []string{"file", "added-through-api"}, keyNames(merged), "the API-added key must survive")
+		require.ElementsMatch(t, []string{"file", "added-through-api"}, keyNames(keys[provider]), "the API-added key must survive")
 	})
 
 	t.Run("edited file still applies its provider settings", func(t *testing.T) {
@@ -27379,26 +27998,26 @@ func TestMergeProviderWithHash_UnverifiableLegacyOverrideHashKeepsAPIKeys(t *tes
 		require.NoError(t, err)
 		fileCfg.ConfigHash = edited
 
-		providers := map[schemas.ModelProvider]configstore.ProviderConfig{provider: stored(t)}
-		mergeProviderWithHash(provider, fileCfg, providers)
+		providers, keys := stored(t)
+		mergeProviderWithHash(provider, fileCfg, []schemas.Key{fileKey}, providers, keys)
 		merged := providers[provider]
 		require.Equal(t, edited, merged.ConfigHash)
 		require.True(t, merged.CustomProviderConfig.IsKeyLess, "a changed config.json must still replace the provider settings")
-		require.ElementsMatch(t, []string{"file", "added-through-api"}, keyNames(merged))
+		require.ElementsMatch(t, []string{"file", "added-through-api"}, keyNames(keys[provider]))
 	})
 
 	t.Run("edited file key is still updated", func(t *testing.T) {
 		fileCfg := build()
-		fileCfg.Keys = []schemas.Key{fileKey}
-		fileCfg.Keys[0].Weight = 2
+		fileKeys := []schemas.Key{fileKey}
+		fileKeys[0].Weight = 2
 		current, err := fileCfg.GenerateConfigHash(string(provider))
 		require.NoError(t, err)
 		fileCfg.ConfigHash = current
 
-		providers := map[schemas.ModelProvider]configstore.ProviderConfig{provider: stored(t)}
-		mergeProviderWithHash(provider, fileCfg, providers)
+		providers, keys := stored(t)
+		mergeProviderWithHash(provider, fileCfg, fileKeys, providers, keys)
 		found := false
-		for _, k := range providers[provider].Keys {
+		for _, k := range keys[provider] {
 			if k.Name == "file" {
 				found = true
 				require.Equal(t, float64(2), k.Weight, "a key edited in config.json must still replace the stored key")
@@ -27413,8 +28032,8 @@ func TestMergeProviderWithHash_UnverifiableLegacyOverrideHashKeepsAPIKeys(t *tes
 		current, err := fileCfg.GenerateConfigHash(string(provider))
 		require.NoError(t, err)
 		fileCfg.ConfigHash = current
-		providers := map[schemas.ModelProvider]configstore.ProviderConfig{provider: stored(t)}
-		mergeProviderWithHash(provider, fileCfg, providers)
+		providers, keys := stored(t)
+		mergeProviderWithHash(provider, fileCfg, []schemas.Key{fileKey}, providers, keys)
 		changes := DrainStartupAuditChanges()
 		require.Len(t, changes, 1, "provider settings were taken from config.json, so the sync is audited")
 		require.Equal(t, string(provider), changes[0].TargetID)
@@ -27426,27 +28045,27 @@ func TestMergeProviderWithHash_UnverifiableLegacyOverrideHashKeepsAPIKeys(t *tes
 		current, err := fileCfg.GenerateConfigHash(string(provider))
 		require.NoError(t, err)
 		fileCfg.ConfigHash = current
-		providers := map[schemas.ModelProvider]configstore.ProviderConfig{provider: stored(t)}
-		mergeProviderWithHash(provider, fileCfg, providers)
-		upgraded := providers[provider]
+		providers, keys := stored(t)
+		mergeProviderWithHash(provider, fileCfg, []schemas.Key{fileKey}, providers, keys)
+		upgraded, upgradedKeys := providers[provider], keys[provider]
 		require.Equal(t, current, upgraded.ConfigHash)
 
 		// Second boot: config.json really changed (provider setting edited, the file key removed).
 		DrainStartupAuditChanges()
 		edited := build()
 		edited.CustomProviderConfig.IsKeyLess = true
-		edited.Keys = nil
 		editedHash, err := edited.GenerateConfigHash(string(provider))
 		require.NoError(t, err)
 		edited.ConfigHash = editedHash
 		require.False(t, edited.ConfigHashLegacyOverrideOrderUnverifiable(upgraded.ConfigHash), "a sorted-era stored hash is never unverifiable")
 
 		providers = map[schemas.ModelProvider]configstore.ProviderConfig{provider: upgraded}
-		mergeProviderWithHash(provider, edited, providers)
+		keys = map[schemas.ModelProvider][]schemas.Key{provider: upgradedKeys}
+		mergeProviderWithHash(provider, edited, nil, providers, keys)
 		merged := providers[provider]
 		require.Equal(t, editedHash, merged.ConfigHash)
 		require.True(t, merged.CustomProviderConfig.IsKeyLess)
-		require.NotContains(t, keyNames(merged), "file", "a key removed from config.json must be removed once the hash is sorted-era")
+		require.NotContains(t, keyNames(keys[provider]), "file", "a key removed from config.json must be removed once the hash is sorted-era")
 		require.Len(t, DrainStartupAuditChanges(), 1, "the edit is audited")
 	})
 }
@@ -27499,7 +28118,7 @@ func newOpenAPIUpdateTestConfig(t *testing.T, failRebuilds bool) (*Config, *sche
 	t.Helper()
 	ctx := context.Background()
 	logger := bifrost.NewDefaultLogger(schemas.LogLevelError)
-	cfg := providerStore(t, nil)
+	cfg := providerStore(t, nil, nil)
 	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{Account: NewBaseAccount(cfg), Logger: logger})
 	require.NoError(t, err)
 	t.Cleanup(client.Shutdown)
@@ -27577,20 +28196,238 @@ func TestRemoveMCPClient_DropsItsCatalogPricing(t *testing.T) {
 	stored.ToolPricing = map[string]float64{"listPets": 0.25}
 	storeMCPClientEdit(t, cfg, stored)
 	require.NoError(t, cfg.refreshMCPClient(context.Background(), stored.ID))
-	catalog, err := mcpcatalog.Init(context.Background(), &mcpcatalog.Config{PricingData: mcpcatalog.MCPPricingData{
-		"petstore/listPets": {Server: "petstore", ToolName: "listPets", CostPerExecution: 0.25},
-		"other/listPets":    {Server: "other", ToolName: "listPets", CostPerExecution: 0.5},
-	}}, bifrost.NewDefaultLogger(schemas.LogLevelError))
+	other := *stored
+	other.ID, other.Name, other.EndpointSlug = stored.ID+"-other", "other", ""
+	other.ToolPricing = map[string]float64{"listPets": 0.5}
+	require.NoError(t, cfg.ConfigStore.CreateMCPClientConfig(context.Background(), &other))
+	require.NoError(t, cfg.refreshMCPClient(context.Background(), other.ID))
+	catalog, err := mcpcatalog.Init(context.Background(), cfg.LiveStore, bifrost.NewDefaultLogger(schemas.LogLevelError))
 	require.NoError(t, err)
 	cfg.MCPCatalog = catalog
+	price, priced := catalog.GetPricingData("petstore", "listPets")
+	require.True(t, priced, "a stored client's price comes from its record")
+	assert.Equal(t, 0.25, price.CostPerExecution)
 
 	// The caller deletes the row before it removes the client.
 	require.NoError(t, cfg.ConfigStore.DeleteMCPClientConfig(context.Background(), stored.ID))
 	require.NoError(t, cfg.RemoveMCPClient(context.Background(), stored.ID))
-	_, priced := catalog.GetPricingData("petstore", "listPets")
+	_, priced = catalog.GetPricingData("petstore", "listPets")
 	assert.False(t, priced, "the deleted client's price is gone")
 	_, priced = catalog.GetPricingData("other", "listPets")
 	assert.True(t, priced, "another client's price stays")
+}
+
+// billingToolsFileClient is a config.json MCP client with this code mode and these tool prices.
+func billingToolsFileClient(codeMode bool, prices map[string]float64) *schemas.MCPClientConfig {
+	return &schemas.MCPClientConfig{
+		Name:             "billing_tools",
+		ConnectionType:   schemas.MCPConnectionTypeHTTP,
+		ConnectionString: schemas.NewSecretVar("http://localhost:3001/mcp"),
+		ToolsToExecute:   schemas.WhiteList{"*"},
+		Headers:          map[string]schemas.SecretVar{"X-Team": *schemas.NewSecretVar("file")},
+		IsCodeModeClient: codeMode,
+		ToolPricing:      prices,
+	}
+}
+
+// bootMCPToolPricing runs the boot's MCP step over store with client as config.json declares it, loads a
+// live store from the database as the end of LoadConfig does, and returns the MCP catalog over it.
+func bootMCPToolPricing(t *testing.T, store configstore.ConfigStore, sourceOfTruth string, client *schemas.MCPClientConfig) *mcpcatalog.MCPCatalog {
+	t.Helper()
+	ctx := context.Background()
+	cfg := &Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}, boot: &bootConfig{}}
+	loadMCPConfig(ctx, cfg, &ConfigData{SourceOfTruth: sourceOfTruth, MCP: &MCPFileConfig{ClientConfigs: []*schemas.MCPClientConfig{client}}})
+	live := newLiveStoreForTest(t)
+	require.NoError(t, live.LoadAll(ctx, store.DB()))
+	catalog, err := mcpcatalog.Init(ctx, live, bifrost.NewDefaultLogger(schemas.LogLevelError))
+	require.NoError(t, err)
+	return catalog
+}
+
+// editStoredMCPClient applies edit to the stored row of the MCP client named name and saves it as the
+// dashboard's update does: a full row without a config hash, so the stored hash stays as it was.
+func editStoredMCPClient(t *testing.T, store configstore.ConfigStore, name string, edit func(*tables.TableMCPClient)) {
+	t.Helper()
+	ctx := context.Background()
+	row, err := store.GetMCPClientByName(ctx, name)
+	require.NoError(t, err)
+	edit(row)
+	row.ConfigHash = ""
+	require.NoError(t, store.UpdateMCPClientConfig(ctx, row.ClientID, row))
+}
+
+// toolPrice returns what catalog charges for tool on the MCP client named server, and fails the test when
+// it prices nothing.
+func toolPrice(t *testing.T, catalog *mcpcatalog.MCPCatalog, server, tool string) float64 {
+	t.Helper()
+	entry, ok := catalog.GetPricingData(server, tool)
+	require.True(t, ok, "%s.%s has no price", server, tool)
+	return entry.CostPerExecution
+}
+
+// mcpFileClientHash returns the config hash of client as config.json declares it.
+func mcpFileClientHash(t *testing.T, client *schemas.MCPClientConfig) string {
+	t.Helper()
+	row, err := mcpClientConfigToTable(client)
+	require.NoError(t, err)
+	hash, err := configstore.GenerateMCPClientHash(row)
+	require.NoError(t, err)
+	return hash
+}
+
+// TestLoadMCPConfig_FileToolPricing: config.json tool prices sync like the client's other fields. A client
+// created from the file is priced from its first boot, and a price edited in the file applies on the next
+// boot. A dashboard price edit survives a boot while the file is unchanged, except with config.json as the
+// source of truth, where every boot rewrites the client from the file.
+func TestLoadMCPConfig_FileToolPricing(t *testing.T) {
+	initTestLogger()
+	for _, tc := range []struct {
+		name, sourceOfTruth    string
+		wantAfterDashboardEdit float64
+	}{
+		{name: "default mode", wantAfterDashboardEdit: 0.75},
+		{name: "config.json source of truth", sourceOfTruth: SourceOfTruthConfigJSON, wantAfterDashboardEdit: 0.5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := createTestSQLiteConfigStore(t, t.TempDir())
+			catalog := bootMCPToolPricing(t, store, tc.sourceOfTruth, billingToolsFileClient(false, map[string]float64{"search": 0.25}))
+			assert.Equal(t, 0.25, toolPrice(t, catalog, "billing_tools", "search"), "a client created from config.json is priced from its first boot")
+
+			catalog = bootMCPToolPricing(t, store, tc.sourceOfTruth, billingToolsFileClient(false, map[string]float64{"search": 0.5}))
+			assert.Equal(t, 0.5, toolPrice(t, catalog, "billing_tools", "search"), "a price edited in config.json applies on the next boot")
+
+			editStoredMCPClient(t, store, "billing_tools", func(row *tables.TableMCPClient) {
+				row.ToolPricing = map[string]float64{"search": 0.75}
+			})
+			catalog = bootMCPToolPricing(t, store, tc.sourceOfTruth, billingToolsFileClient(false, map[string]float64{"search": 0.5}))
+			assert.Equal(t, tc.wantAfterDashboardEdit, toolPrice(t, catalog, "billing_tools", "search"), "a dashboard price edit, then a boot with config.json unchanged")
+		})
+	}
+}
+
+// TestLoadMCPConfig_UpgradeFillsFileToolPricing: the first boot after tool_pricing joined the MCP client
+// hash. Older builds stored a config.json client under a hash that left out its prices (and, before
+// is_code_mode_client was hashed, its code mode), and stored no prices at create. When the stored hash is
+// the file client's under such a formula, that boot keeps the row's other fields, adds the file's price for
+// each tool the row does not price, and moves the hash to the current form, so the next boot changes nothing.
+func TestLoadMCPConfig_UpgradeFillsFileToolPricing(t *testing.T) {
+	initTestLogger()
+	ctx := context.Background()
+	filePrices := map[string]float64{"search": 0.25, "fetch": 0.1}
+	hashOf := func(c *schemas.MCPClientConfig) string { return mcpFileClientHash(t, c) }
+	for _, tc := range []struct {
+		name string
+		// storedCodeMode is the stored row's code mode, hashedCodeMode the one its stored hash was computed
+		// with, and fileCodeMode config.json's.
+		storedCodeMode, hashedCodeMode, fileCodeMode bool
+		storedPrices, wantPrices                     map[string]float64
+		wantHeader                                   string
+	}{
+		{name: "pre-pricing hash, no stored prices", wantPrices: filePrices, wantHeader: "dashboard"},
+		{name: "pre-pricing hash, a stored price wins", storedPrices: map[string]float64{"search": 0.9}, wantPrices: map[string]float64{"search": 0.9, "fetch": 0.1}, wantHeader: "dashboard"},
+		{name: "pre-pricing hash of a code-mode client", storedCodeMode: true, hashedCodeMode: true, fileCodeMode: true, wantPrices: filePrices, wantHeader: "dashboard"},
+		{name: "pre-code-mode and pre-pricing hash", storedCodeMode: true, fileCodeMode: true, wantPrices: filePrices, wantHeader: "dashboard"},
+		{name: "config.json turning code mode on is a file edit", fileCodeMode: true, wantPrices: filePrices, wantHeader: "file"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := createTestSQLiteConfigStore(t, t.TempDir())
+			// What an older build stored: the file client without prices, under its hash then.
+			old := billingToolsFileClient(tc.storedCodeMode, nil)
+			old.ID = "billing-1"
+			old.ConfigHash = hashOf(billingToolsFileClient(tc.hashedCodeMode, nil))
+			require.NoError(t, store.CreateMCPClientConfig(ctx, old))
+			editStoredMCPClient(t, store, "billing_tools", func(row *tables.TableMCPClient) {
+				row.Headers = map[string]schemas.SecretVar{"X-Team": *schemas.NewSecretVar("dashboard")}
+				row.ToolPricing = tc.storedPrices
+				row.MaxInstructionsLength = 4096
+				row.TLSConfig = &schemas.MCPTLSConfig{InsecureSkipVerify: true}
+			})
+
+			catalog := bootMCPToolPricing(t, store, "", billingToolsFileClient(tc.fileCodeMode, filePrices))
+			row, err := store.GetMCPClientByName(ctx, "billing_tools")
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantPrices, row.ToolPricing, "stored prices")
+			header := row.Headers["X-Team"]
+			assert.Equal(t, tc.wantHeader, header.GetValue(), "stored header")
+			if tc.wantHeader == "dashboard" {
+				assert.Equal(t, 4096, row.MaxInstructionsLength, "a dashboard max_instructions_length survives")
+				assert.Equal(t, &schemas.MCPTLSConfig{InsecureSkipVerify: true}, row.TLSConfig, "a dashboard TLS config survives")
+			}
+			assert.Equal(t, hashOf(billingToolsFileClient(tc.fileCodeMode, filePrices)), row.ConfigHash, "the stored hash moves to the current form")
+			for tool, price := range tc.wantPrices {
+				assert.Equal(t, price, toolPrice(t, catalog, "billing_tools", tool), "catalog price of %s", tool)
+			}
+
+			bootMCPToolPricing(t, store, "", billingToolsFileClient(tc.fileCodeMode, filePrices))
+			again, err := store.GetMCPClientByName(ctx, "billing_tools")
+			require.NoError(t, err)
+			assert.Equal(t, row.ToolPricing, again.ToolPricing, "the next boot keeps the prices")
+			assert.Equal(t, row.Headers, again.Headers, "the next boot keeps the header")
+			assert.Equal(t, row.ConfigHash, again.ConfigHash, "the next boot keeps the hash")
+			assert.True(t, row.UpdatedAt.Equal(again.UpdatedAt), "the next boot writes nothing")
+		})
+	}
+}
+
+// TestLoadMCPConfig_UpgradeFillKeepsEveryStoredField: the upgrade boot writes the price fill back as one
+// full-row update, and that update writes nearly every column, so each must carry the stored value. A
+// stored row that differs from config.json in each of them comes back unchanged except for the added price
+// and the moved hash, both in the database and in the client the boot keeps.
+func TestLoadMCPConfig_UpgradeFillKeepsEveryStoredField(t *testing.T) {
+	initTestLogger()
+	ctx := context.Background()
+	store := createTestSQLiteConfigStore(t, t.TempDir())
+	require.NoError(t, store.CreateOauthConfig(ctx, &tables.TableOauthConfig{
+		ID: "billing-oauth", ClientID: schemas.NewSecretVar("registered"), ClientSecret: schemas.NewSecretVar("secret"),
+		AuthorizeURL: "https://auth.example.com/authorize", TokenURL: "https://auth.example.com/token",
+		RedirectURI: "http://127.0.0.1/cb", Scopes: `["read"]`, Status: "authorized",
+	}))
+	description := "Search the billing records"
+	// Stored by an older build from config.json, under that build's hash, then edited everywhere it can be.
+	stored := billingToolsFileClient(false, map[string]float64{"search": 0.9})
+	stored.ID = "billing-1"
+	stored.ConfigHash = mcpFileClientHash(t, billingToolsFileClient(false, nil))
+	stored.ConnectionString = schemas.NewSecretVar("http://localhost:3002/mcp")
+	stored.Headers = map[string]schemas.SecretVar{"X-Team": *schemas.NewSecretVar("dashboard")}
+	stored.TLSConfig = &schemas.MCPTLSConfig{InsecureSkipVerify: true}
+	stored.MaxInstructionsLength = 4096
+	stored.OpenAPIConfig = &schemas.MCPOpenAPIConfig{
+		Spec:    `{"openapi":"3.0.0","info":{"title":"billing","version":"1"},"paths":{}}`,
+		BaseURL: schemas.Ptr("https://billing.example.com"),
+	}
+	stored.TokenExchange = &schemas.MCPTokenExchangeConfig{
+		Audience: "api://billing", ClientID: schemas.NewSecretVar("exchange-app"),
+		ClientSecret: schemas.NewSecretVar("exchange-secret"), Scopes: []string{"billing.read"},
+	}
+	stored.PendingOAuthConfig = &schemas.OAuth2Config{AuthorizeURL: "https://auth.example.com/authorize", TokenURL: "https://auth.example.com/token", Scopes: []string{"read"}}
+	stored.OauthConfigID = schemas.Ptr("billing-oauth")
+	stored.DiscoveredTools = map[string]schemas.ChatTool{"search": {Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{Name: "search", Description: &description}}}
+	stored.DiscoveredInstructions = "Call search first."
+	stored.PerUserHeaderKeys = []string{"x-user-token"} // canonical, as the dashboard stores them
+	stored.ToolsToExecute = schemas.WhiteList{"search"}
+	stored.ToolsToAutoExecute = schemas.WhiteList{"search"}
+	stored.AllowByDefault = true
+	stored.Disabled = true
+	stored.ToolExecutionTimeout = 45 * time.Second
+	stored.IsPingAvailable = schemas.Ptr(false)
+	require.NoError(t, store.CreateMCPClientConfig(ctx, stored))
+	before, err := store.GetMCPClientByName(ctx, "billing_tools")
+	require.NoError(t, err)
+
+	filePrices := map[string]float64{"search": 0.25, "fetch": 0.1}
+	cfg := &Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}, boot: &bootConfig{}}
+	loadMCPConfig(ctx, cfg, &ConfigData{MCP: &MCPFileConfig{ClientConfigs: []*schemas.MCPClientConfig{billingToolsFileClient(false, filePrices)}}})
+
+	after, err := store.GetMCPClientByName(ctx, "billing_tools")
+	require.NoError(t, err)
+	assert.Equal(t, map[string]float64{"search": 0.9, "fetch": 0.1}, after.ToolPricing, "the missing price is added and the stored one wins")
+	assert.Equal(t, mcpFileClientHash(t, billingToolsFileClient(false, filePrices)), after.ConfigHash, "the hash moves to the current form")
+	want := *before
+	want.ToolPricing, want.ToolPricingJSON = after.ToolPricing, after.ToolPricingJSON
+	want.ConfigHash, want.UpdatedAt = after.ConfigHash, after.UpdatedAt
+	assert.Equal(t, want, *after, "every other stored column keeps its value")
+	require.Len(t, cfg.boot.mcpClients, 1)
+	assert.Equal(t, configstore.MCPClientConfigFromTable(after), *cfg.boot.mcpClients[0], "the client the boot keeps matches the row written")
 }
 
 // TestUpdateMCPClient_UnsetPerUserDiscoveryKeepsStored: an update that leaves
@@ -27662,6 +28499,81 @@ func TestLoadClientConfigMCPClientMetadataURL(t *testing.T) {
 
 	require.Empty(t, start(`{"client":{"log_retention_days":7,"mcp_client_metadata_url":""}}`).GetMCPClientMetadataURL())
 	require.Empty(t, start(`{"client":{"log_retention_days":7,"mcp_client_metadata_url":"https://localhost/client.json"}}`).GetMCPClientMetadataURL(), "an unusable URL is dropped")
+}
+
+// TestLoadClientConfigMCPOAuthClientIdentity loads the client identity from config.json into the store,
+// keeps a dashboard edit while the file is unchanged, and drops an unusable value when the file changes.
+func TestLoadClientConfigMCPOAuthClientIdentity(t *testing.T) {
+	initTestLogger()
+	store := createTestSQLiteConfigStore(t, t.TempDir())
+	ctx := context.Background()
+	start := func(raw string) *Config {
+		t.Helper()
+		cfg := &Config{ConfigStore: store}
+		require.NoError(t, loadClientConfig(ctx, cfg, parseConfigData(t, raw)))
+		return cfg
+	}
+	branded := oauth2.ClientIdentity{Name: "Acme AI Gateway", URI: "https://acme.example.com", LogoURI: "https://acme.example.com/logo.png"}
+	file := `{"client":{"log_retention_days":7,"mcp_oauth_client_name":"Acme AI Gateway","mcp_oauth_client_uri":"https://acme.example.com","mcp_oauth_logo_uri":"https://acme.example.com/logo.png"}}`
+	require.Equal(t, branded, start(file).GetMCPOAuthClientIdentity())
+	stored, err := store.GetClientConfig(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "Acme AI Gateway", stored.MCPOAuthClientName)
+
+	stored.MCPOAuthClientName = "Acme Gateway"
+	require.NoError(t, store.UpdateClientConfig(ctx, stored))
+	require.Equal(t, "Acme Gateway", start(file).GetMCPOAuthClientIdentity().Name, "an unchanged file keeps the dashboard's name")
+
+	dropped := start(`{"client":{"log_retention_days":7,"mcp_oauth_client_name":"Acme AI Gateway","mcp_oauth_client_uri":"http://acme.example.com","mcp_oauth_logo_uri":"logo.png"}}`)
+	require.Equal(t, oauth2.ClientIdentity{Name: "Acme AI Gateway"}, dropped.GetMCPOAuthClientIdentity(), "unusable URLs are dropped")
+	require.Equal(t, oauth2.ClientIdentity{}, start(`{"client":{"log_retention_days":7}}`).GetMCPOAuthClientIdentity())
+}
+
+// TestMCPOAuthClientIdentityPolicy is the one table for which client names and client_uri or logo_uri
+// values are accepted, shared by the getter, the API and config.json.
+func TestMCPOAuthClientIdentityPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		value string
+		ok    bool
+	}{
+		{"unset", "", true},
+		{"plain", "Acme AI Gateway", true},
+		{"non-ASCII", "Acme ゲートウェイ", true},
+		{"at the limit", strings.Repeat("a", 255), true},
+		{"over the limit", strings.Repeat("a", 256), false},
+		{"control character", "Acme\nGateway", false},
+		{"invalid UTF-8", "Acme\xff", false},
+	} {
+		t.Run("name/"+tc.name, func(t *testing.T) {
+			require.Equal(t, tc.ok, ValidateMCPOAuthClientName(tc.value) == nil)
+		})
+	}
+	for _, tc := range []struct {
+		name  string
+		value string
+		ok    bool
+	}{
+		{"unset", "", true},
+		{"origin", "https://acme.example.com", true},
+		{"path and query", "https://cdn.acme.example.com/brand/logo.png?v=2", true},
+		{"http", "http://acme.example.com/logo.png", false},
+		{"no scheme", "acme.example.com/logo.png", false},
+		{"no host", "https:///logo.png", false},
+		{"userinfo", "https://user:pass@acme.example.com", false},
+		{"fragment", "https://acme.example.com/#logo", false},
+		{"data URL", "data:image/png;base64,AAAA", false},
+		{"over the limit", "https://acme.example.com/" + strings.Repeat("a", 512), false},
+	} {
+		t.Run("link/"+tc.name, func(t *testing.T) {
+			require.Equal(t, tc.ok, ValidateMCPOAuthClientLink(tc.value) == nil)
+		})
+	}
+
+	client := &configstore.ClientConfig{MCPOAuthClientName: " Acme AI Gateway ", MCPOAuthClientURI: "http://acme.example.com", MCPOAuthLogoURI: "https://acme.example.com/logo.png"}
+	require.Equal(t, oauth2.ClientIdentity{Name: "Acme AI Gateway", LogoURI: "https://acme.example.com/logo.png"}, (&Config{ClientConfig: client}).GetMCPOAuthClientIdentity())
+	require.Equal(t, oauth2.ClientIdentity{}, (*Config)(nil).GetMCPOAuthClientIdentity())
+	require.Equal(t, oauth2.ClientIdentity{}, (&Config{}).GetMCPOAuthClientIdentity())
 }
 
 // TestLoadClientConfigExplicitEmptyA2AURL disables a stored Agent Gateway URL while omission preserves dashboard edits.
@@ -27898,7 +28810,8 @@ func TestLoadRelaysConfig(t *testing.T) {
 	configData := parseConfigData(t, `{
 		"relays": [
 			{"name": "tavily", "base_url": "https://search.example.com", "auth": {"type": "bearer"}, "credential": {"value": "env.TAVILY_KEY"},
-			 "usage": {"cost_per_request": 0.001}, "routes": [{"method": "POST", "path": "/search", "usage": {"units_path": "usage.credits", "cost_per_unit": 0.008}}]},
+			 "usage": {"cost_per_request": 0.001}, "body_overrides": {"include_usage": true},
+			 "routes": [{"method": "POST", "path": "/search", "usage": {"units_path": "usage.credits", "cost_per_unit": 0.008}, "body_overrides": {"search_depth": "advanced"}}]},
 			{"name": "broken", "enabled": true, "base_url": "not a url"}
 		]
 	}`)
@@ -27910,6 +28823,8 @@ func TestLoadRelaysConfig(t *testing.T) {
 	assert.Equal(t, "tvly-from-env", tavily.Credential.Value.GetValue(), "an env reference resolves")
 	assert.True(t, tavily.Credential.Value.IsFromEnv(), "and stays a reference")
 	require.Len(t, tavily.Routes, 1)
+	assert.JSONEq(t, `true`, string(tavily.BodyOverrides["include_usage"]), "relay body_overrides are stored")
+	assert.JSONEq(t, `"advanced"`, string(tavily.Routes[0].BodyOverrides["search_depth"]), "route body_overrides are stored")
 
 	hashes, err := store.GetRelayConfigHashes(context.Background())
 	require.NoError(t, err)
@@ -28189,4 +29104,69 @@ func storedGovernance(t *testing.T, config *Config) *configstore.GovernanceConfi
 		return &configstore.GovernanceConfig{}
 	}
 	return gov
+}
+
+// BenchmarkGetOAuth2SigningKey measures the signing-key read every OAuth2 token issuance and JWT
+// check makes once the key is cached: one request at a time, and from every core at once.
+func BenchmarkGetOAuth2SigningKey(b *testing.B) {
+	live, err := livestore.New()
+	require.NoError(b, err)
+	b.Cleanup(live.Close)
+	cfg := &Config{ConfigStore: NewMockConfigStore()}
+	require.NoError(b, cfg.AttachLiveStore(live))
+	ctx := context.Background()
+	_, err = cfg.GetOAuth2SigningKey(ctx)
+	require.NoError(b, err)
+
+	b.Run("cached", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if _, err := cfg.GetOAuth2SigningKey(ctx); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("cached-parallel", func(b *testing.B) {
+		b.ReportAllocs()
+		b.RunParallel(func(pb *testing.PB) {
+			for pb.Next() {
+				if _, err := cfg.GetOAuth2SigningKey(ctx); err != nil {
+					b.Error(err)
+					return
+				}
+			}
+		})
+	})
+}
+
+// TestProcessProvider_KeyServiceTier pins that a config.json key tier is checked against the
+// key's base provider at load, so a custom provider takes its base provider's tiers.
+func TestProcessProvider_KeyServiceTier(t *testing.T) {
+	cases := []struct {
+		name     string
+		provider string
+		custom   *schemas.CustomProviderConfig
+		tier     schemas.BifrostServiceTier
+		wantErr  bool
+	}{
+		{name: "vertex priority", provider: "vertex", tier: schemas.BifrostServiceTierPriority},
+		{name: "anthropic flex", provider: "anthropic", tier: schemas.BifrostServiceTierFlex, wantErr: true},
+		{name: "groq priority", provider: "groq", tier: schemas.BifrostServiceTierPriority, wantErr: true},
+		{name: "custom openai priority", provider: "my-openai", custom: &schemas.CustomProviderConfig{BaseProviderType: schemas.OpenAI}, tier: schemas.BifrostServiceTierPriority},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := configstore.ProviderConfig{
+				CustomProviderConfig: tc.custom,
+			}
+			keys := []schemas.Key{{Name: "k", Value: *schemas.NewSecretVar("sk-1"), Weight: 1, ServiceTier: schemas.Ptr(tc.tier)}}
+			err := processProvider(nil, tc.provider, cfg, keys, map[schemas.ModelProvider]configstore.ProviderConfig{}, map[schemas.ModelProvider][]schemas.Key{})
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("processProvider err = %v, wantErr %v", err, tc.wantErr)
+			}
+			if err != nil && !strings.Contains(err.Error(), "service_tier") {
+				t.Fatalf("expected the error to name service_tier, got %v", err)
+			}
+		})
+	}
 }

@@ -79,8 +79,9 @@ type BifrostResponsesRetrieveRequest struct {
 	StartingAfter      *int          `json:"starting_after,omitempty"`
 	IncludeObfuscation *bool         `json:"include_obfuscation,omitempty"`
 	// Stream replays the stored response as an SSE stream (OpenAI GET /v1/responses/{id}?stream=true).
-	Stream         *bool  `json:"stream,omitempty"`
-	RawRequestBody []byte `json:"-"`
+	Stream         *bool   `json:"stream,omitempty"`
+	LastEventID    *string `json:"last_event_id,omitempty"` // Gemini Interactions: resume a replayed stream after this event
+	RawRequestBody []byte  `json:"-"`
 }
 
 // GetRawRequestBody implements raw body passthrough when enabled on context.
@@ -281,6 +282,8 @@ type BifrostResponsesResponse struct {
 	ToolUsage            *ToolUsage                          `json:"tool_usage,omitempty"` // Top-level like OpenAI; Usage.ToolUsage mirrors it for pricing and logging
 	ExtraFields          BifrostResponseExtraFields          `json:"extra_fields,omitzero"`
 	ProviderExtraFields  map[string]interface{}              `json:"provider_extra_fields,omitempty"`
+	InputTransformations *[]InputTransformation              `json:"input_transformations,omitempty"`
+	ProviderJob          *BifrostPassthroughJob              `json:"-"` // a stored run (Gemini Interaction) this response reports on, settled once by job accounting
 
 	// Perplexity-specific fields
 	SearchResults []SearchResult `json:"search_results,omitempty"`
@@ -294,6 +297,17 @@ type BifrostResponsesResponse struct {
 // divergence point. A nil *CacheDiagnostics means no divergence / not requested.
 type CacheDiagnostics struct {
 	CacheMissReason *CacheMissReason `json:"cache_miss_reason"`
+}
+
+// InputTransformation is one entry of Anthropic's input_transformations
+// (thinking-binding-controls-2026-08-01): a thinking block the API dropped, or let
+// through, instead of rejecting the request. Path is the block's place as sent.
+// BifrostResponsesResponse carries it for the Anthropic egress only: WithDefaults
+// does not copy it, so OpenAI-shaped surfaces never see it.
+type InputTransformation struct {
+	Type   string `json:"type"`
+	Path   string `json:"path"`
+	Reason string `json:"reason"`
 }
 
 // CacheMissReason identifies the first cache-prefix divergence point. The
@@ -529,12 +543,18 @@ func orDefault[T any](src *T, defaultVal T) *T {
 }
 
 // PromptCacheOptions is the request-wide prompt-caching configuration OpenAI
-// added with the gpt-5.6 family (echoed back on the response). Mode is
-// "implicit" or "explicit"; TTL is the minimum breakpoint lifetime (currently
-// "30m"). Values are passed through untouched.
+// added with the gpt-5.6 family (echoed back on the response). Values are
+// passed through untouched.
 type PromptCacheOptions struct {
-	Mode *string `json:"mode,omitempty"`
-	TTL  *string `json:"ttl,omitempty"`
+	Mode                 *string `json:"mode,omitempty"`                   // "implicit" | "explicit"
+	TTL                  *string `json:"ttl,omitempty"`                    // "30m" | "12h"
+	Prewarm              *bool   `json:"prewarm,omitempty"`                // Write the cache without generating output
+	ComparisonResponseID *string `json:"comparison_response_id,omitempty"` // Response to diff against for cache diagnostics
+}
+
+type ResponsesBackgroundOptions struct {
+	CompletionWindow *string `json:"completion_window,omitempty"` // "soonest" | "2h" | "8h"
+	ContinuationID   *string `json:"continuation_id,omitempty"`   // Caller-chosen ID that prioritizes related runs
 }
 
 // AccessPrograms selects the OpenAI trusted-access programs a Responses request
@@ -602,6 +622,7 @@ type PromptCacheBreakpoint struct {
 type ResponsesParameters struct {
 	AccessPrograms       *AccessPrograms                `json:"access_programs,omitempty"` // OpenAI-only trusted-access program (Daybreak)
 	Background           *bool                          `json:"background,omitempty"`
+	BackgroundOptions    *ResponsesBackgroundOptions    `json:"background_options,omitempty"` // Completion window and continuation ID for background runs (OpenAI)
 	Conversation         *ResponsesResponseConversation `json:"conversation,omitempty"`
 	Include              []string                       `json:"include,omitempty"` // Supported values: "web_search_call.action.sources", "code_interpreter_call.outputs", "computer_call_output.output.image_url", "file_search_call.results", "message.input_image.image_url", "message.output_text.logprobs", "reasoning.encrypted_content"
 	Instructions         *string                        `json:"instructions,omitempty"`
@@ -1773,6 +1794,12 @@ func (m *ResponsesMessage) UnmarshalJSON(data []byte) error {
 				m.ToolSearchOutputTools = json.RawMessage(tools.Raw)
 			}
 		}
+		// A Gemini tool search item carries the signature Google needs back on replay.
+		if t == string(ResponsesMessageTypeToolSearchCall) || t == string(ResponsesMessageTypeToolSearchOutput) {
+			if ec := gjson.GetBytes(data, "encrypted_content"); ec.Type == gjson.String && ec.String() != "" {
+				m.ResponsesReasoning = &ResponsesReasoning{EncryptedContent: Ptr(ec.String())}
+			}
+		}
 		// additional_tools carries the codex tool declarations; same rationale.
 		if t == string(ResponsesMessageTypeAdditionalTools) {
 			if tools := gjson.GetBytes(data, "tools"); tools.IsArray() {
@@ -1915,6 +1942,9 @@ func (m ResponsesMessage) MarshalJSON() ([]byte, error) {
 		aux := &struct {
 			Arguments json.RawMessage `json:"arguments,omitempty"`
 			Tools     json.RawMessage `json:"tools,omitempty"`
+			Summary   json.RawMessage `json:"summary,omitempty"` // shadows the reasoning summary a signature-only ResponsesReasoning would emit as null
+			Error     json.RawMessage `json:"error,omitempty"`   // shadows the in-memory failure text; tool_search_output has no error field
+			Output    json.RawMessage `json:"output,omitempty"`  // shadows the in-memory no-match message; it has no output field either
 			*Alias
 		}{
 			Alias: (*Alias)(&m),
@@ -2349,6 +2379,52 @@ func (m *ResponsesMessage) IsVerbatimItem() bool {
 	return len(m.rawPreserved) > 0
 }
 
+// WithoutEncryptedContent returns m without its encrypted_content, in the decoded field and in the
+// bytes a verbatim item is re-emitted from, and whether either held one. m is not modified.
+func (m ResponsesMessage) WithoutEncryptedContent() (ResponsesMessage, bool) {
+	changed := false
+	if m.ResponsesReasoning != nil && m.ResponsesReasoning.EncryptedContent != nil {
+		reasoning := *m.ResponsesReasoning
+		reasoning.EncryptedContent = nil
+		m.ResponsesReasoning = &reasoning
+		changed = true
+	}
+	if len(m.rawPreserved) > 0 && gjson.GetBytes(m.rawPreserved, "encrypted_content").Exists() {
+		if stripped, err := sjson.DeleteBytes(append([]byte(nil), m.rawPreserved...), "encrypted_content"); err == nil {
+			m.rawPreserved = stripped
+			changed = true
+		}
+	}
+	return m, changed
+}
+
+// WithoutPreservedBytes returns m without the bytes it was decoded from, so it is re-emitted, and can be
+// rebuilt, from its decoded fields. m is not modified.
+func (m ResponsesMessage) WithoutPreservedBytes() ResponsesMessage {
+	m.rawPreserved = nil
+	return m
+}
+
+// SignedToolSearchCalls returns the call ids of the hosted tool searches in input of which an item carries a
+// signature, so a converter treats a call and its output alike when only one does. It does not allocate when
+// there are none.
+func SignedToolSearchCalls(input []ResponsesMessage) map[string]struct{} {
+	var signed map[string]struct{}
+	for i := range input {
+		m := &input[i]
+		if m.Type == nil || (*m.Type != ResponsesMessageTypeToolSearchCall && *m.Type != ResponsesMessageTypeToolSearchOutput) ||
+			m.ResponsesReasoning == nil || m.ResponsesReasoning.EncryptedContent == nil ||
+			m.ResponsesToolMessage == nil || m.CallID == nil || m.IsClientToolSearchItem() {
+			continue
+		}
+		if signed == nil {
+			signed = make(map[string]struct{})
+		}
+		signed[*m.CallID] = struct{}{}
+	}
+	return signed
+}
+
 // IsClientToolSearchItem reports whether m is a tool_search_call or tool_search_output
 // the caller executes itself (execution "client").
 func (m *ResponsesMessage) IsClientToolSearchItem() bool {
@@ -2402,23 +2478,64 @@ func (m *ResponsesMessage) ToolSearchOutputToolNames() []string {
 	return names
 }
 
+// DefersLoading reports whether tool holds a tool back until it is searched for: a
+// namespace when any member is deferred (IsDeferredNamespaceMember), any other tool
+// when its own defer_loading is true.
+func DefersLoading(tool *ResponsesTool) bool {
+	if tool.Type != ResponsesToolTypeNamespace || tool.ResponsesToolNamespace == nil {
+		return tool.DeferLoading != nil && *tool.DeferLoading
+	}
+	for i := range tool.ResponsesToolNamespace.Tools {
+		if IsDeferredNamespaceMember(tool, &tool.ResponsesToolNamespace.Tools[i]) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsDeferredNamespaceMember reports whether a namespace member is deferred: its own
+// defer_loading when set, otherwise the namespace's.
+func IsDeferredNamespaceMember(namespace, member *ResponsesTool) bool {
+	if member.DeferLoading != nil {
+		return *member.DeferLoading
+	}
+	return namespace.DeferLoading != nil && *namespace.DeferLoading
+}
+
+// defaultToolNamespace is the namespace whose members are top-level functions under
+// another spelling (providerUtils.DefaultToolNamespace, which schemas cannot import).
+const defaultToolNamespace = "functions"
+
 // clientToolSearchNames are the function names clients give their own tool search
 // (Claude Code registers ToolSearch; the Anthropic docs example uses tool_search).
 var clientToolSearchNames = []string{"tool_search", "ToolSearch"}
 
 // ClientToolSearchFunctionName returns the name of the function tool the caller runs
 // as its own tool search, or "" when there is none. It only looks when some tool is
-// deferred. A non-deferred function named tool_search or ToolSearch qualifies, as
-// does a function whose earlier result in input carried tool_reference blocks.
+// deferred (DefersLoading). A non-deferred function named tool_search or ToolSearch
+// qualifies, as does a function whose earlier result in input carried tool_reference
+// blocks; a member of the default "functions" namespace counts as a function.
 func ClientToolSearchFunctionName(tools []ResponsesTool, input []ResponsesMessage) string {
-	if !slices.ContainsFunc(tools, func(t ResponsesTool) bool { return t.DeferLoading != nil && *t.DeferLoading }) {
+	if !slices.ContainsFunc(tools, func(t ResponsesTool) bool { return DefersLoading(&t) }) {
 		return ""
 	}
+	isFunction := func(t *ResponsesTool, name string) bool {
+		return t.Type == ResponsesToolTypeFunction && t.Name != nil && *t.Name == name
+	}
 	isEagerFunction := func(name string) bool {
-		return slices.ContainsFunc(tools, func(t ResponsesTool) bool {
-			return t.Type == ResponsesToolTypeFunction && t.Name != nil && *t.Name == name &&
-				(t.DeferLoading == nil || !*t.DeferLoading)
-		})
+		for i := range tools {
+			t := &tools[i]
+			if isFunction(t, name) && !DefersLoading(t) {
+				return true
+			}
+			if t.Type == ResponsesToolTypeNamespace && t.Name != nil && *t.Name == defaultToolNamespace && t.ResponsesToolNamespace != nil &&
+				slices.ContainsFunc(t.ResponsesToolNamespace.Tools, func(m ResponsesTool) bool {
+					return isFunction(&m, name) && !IsDeferredNamespaceMember(t, &m)
+				}) {
+				return true
+			}
+		}
+		return false
 	}
 	for _, name := range clientToolSearchNames {
 		if isEagerFunction(name) {
@@ -4601,6 +4718,9 @@ const (
 	ResponsesStreamResponseTypeProviderRawEvent ResponsesStreamResponseType = "response.provider_raw_event"
 	// SafeguardsUpdate carries an Anthropic classifier event, omitted on OpenAI surfaces.
 	ResponsesStreamResponseTypeSafeguardsUpdate ResponsesStreamResponseType = "response.safeguards_update"
+	// InteractionEvent carries a Gemini Interactions event with no Responses form to the native /genai
+	// route, omitted on OpenAI surfaces.
+	ResponsesStreamResponseTypeInteractionEvent ResponsesStreamResponseType = "response.interaction_event"
 
 	ResponsesStreamResponseTypeCreated    ResponsesStreamResponseType = "response.created"
 	ResponsesStreamResponseTypeInProgress ResponsesStreamResponseType = "response.in_progress"
@@ -4741,6 +4861,8 @@ type BifrostResponsesStreamResponse struct {
 	Message *string                 `json:"message,omitempty"`
 	Param   *string                 `json:"param,omitempty"`
 
+	EventID *string `json:"event_id,omitempty"` // Gemini Interactions: the cursor last_event_id resumes after
+
 	ExtraFields BifrostResponseExtraFields `json:"extra_fields"`
 
 	// SafeguardResults carries the Claude Code auto-mode classifier verdicts found
@@ -4823,13 +4945,14 @@ func (resp *BifrostResponsesStreamResponse) WithDefaults() *BifrostResponsesStre
 	}
 
 	// Filter out non-OpenAI response types
-	if resp.Type == ResponsesStreamResponseTypePing || resp.Type == ResponsesStreamResponseTypeProviderRawEvent || resp.Type == ResponsesStreamResponseTypeSafeguardsUpdate {
+	if resp.Type == ResponsesStreamResponseTypePing || resp.Type == ResponsesStreamResponseTypeProviderRawEvent || resp.Type == ResponsesStreamResponseTypeSafeguardsUpdate || resp.Type == ResponsesStreamResponseTypeInteractionEvent {
 		return nil
 	}
 
 	result := &BifrostResponsesStreamResponse{
 		Type:           resp.Type,
 		SequenceNumber: resp.SequenceNumber,
+		EventID:        resp.EventID,
 	}
 
 	// Copy nested response (applies defaults)

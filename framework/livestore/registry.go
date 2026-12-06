@@ -7,7 +7,9 @@ import (
 	"strings"
 
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/livestore/registry"
+	"gorm.io/gorm"
 )
 
 const (
@@ -23,6 +25,13 @@ const providerKeyListsTable = internalPrefix + "provider_key_lists"
 
 // KindMCPClient names the MCP client collection.
 const KindMCPClient Kind = "mcp_client"
+
+// KindMCPUserDiscovery names the collection of per-user MCP discoveries, and
+// KindMCPUserDiscoveryContent the interned discoveries they hold.
+const (
+	KindMCPUserDiscovery        Kind = "mcp_user_discovery"
+	KindMCPUserDiscoveryContent Kind = "mcp_user_discovery_content"
+)
 
 // Governance kinds: virtual keys, the teams and customers they sit under, the budgets and rate
 // limits those hold, model configs, and virtual MCPs.
@@ -48,9 +57,13 @@ const KindModelRouter Kind = "model_router"
 // KindPricingOverride names the pricing override collection.
 const KindPricingOverride Kind = "pricing_override"
 
-// KindPrompt and KindPromptVersion name the prompt collections: prompts, and their versions with
-// their messages.
+// KindWebhookEndpoint names the webhook endpoint collection.
+const KindWebhookEndpoint Kind = "webhook_endpoint"
+
+// KindFolder, KindPrompt and KindPromptVersion name the prompt collections: folders, prompts, and
+// their versions with their messages.
 const (
+	KindFolder        Kind = "folder"
 	KindPrompt        Kind = "prompt"
 	KindPromptVersion Kind = "prompt_version"
 )
@@ -62,42 +75,42 @@ const KindGrantSet Kind = "grant_set"
 // registers every one of them, so a reader takes them from Store.Collections. The record types and
 // the reads that load them are in the registry package.
 type Collections struct {
-	Providers    *Collection[registry.Provider]    // provider settings; their keys are ProviderKeys
-	ProviderKeys *Collection[registry.ProviderKey] // one record per key, children of Providers
-	MCPClients   *Collection[registry.MCPClient]
-	VirtualKeys  *Collection[registry.VirtualKey]
-	Teams        *Collection[registry.Team]
-	Customers    *Collection[registry.Customer]
-	Budgets      *Collection[registry.Budget]
-	RateLimits   *Collection[registry.RateLimit]
-	ModelConfigs *Collection[registry.ModelConfig]
-	VirtualMCPs  *Collection[registry.VirtualMCP]
-	Agents       *Collection[registry.Agent]
-	RoutingRules *Collection[registry.RoutingRule]
-	ModelRouters *Collection[registry.ModelRouter]
-	Prompts      *Collection[registry.Prompt]
+	Providers          *Collection[registry.Provider]    // provider settings; their keys are ProviderKeys
+	ProviderKeys       *Collection[registry.ProviderKey] // one record per key, children of Providers
+	MCPClients         *Collection[registry.MCPClient]
+	MCPUserDiscoveries *Collection[registry.MCPUserDiscovery]
+	VirtualKeys        *Collection[registry.VirtualKey]
+	Teams              *Collection[registry.Team]
+	Customers          *Collection[registry.Customer]
+	Budgets            *Collection[registry.Budget]
+	RateLimits         *Collection[registry.RateLimit]
+	ModelConfigs       *Collection[registry.ModelConfig]
+	VirtualMCPs        *Collection[registry.VirtualMCP]
+	Agents             *Collection[registry.Agent]
+	RoutingRules       *Collection[registry.RoutingRule]
+	ModelRouters       *Collection[registry.ModelRouter]
+	// Folders holds every prompt folder; removing one removes the prompts in it.
+	Folders *Collection[registry.Folder]
+	Prompts *Collection[registry.Prompt]
 	// PricingOverrides holds every pricing override; the model catalog prices requests with them.
 	PricingOverrides *Collection[registry.PricingOverride]
+	// WebhookEndpoints holds every webhook endpoint, by ID and by name, for async job submissions
+	// and the delivery worker.
+	WebhookEndpoints *Collection[registry.WebhookEndpoint]
 	// PromptVersions holds every prompt version, by prompt and number and as each prompt's latest;
 	// a prompt's refresh re-reads its versions and its removal removes them.
 	PromptVersions *Collection[registry.PromptVersion]
-	// GrantSets holds the grant set of every key, once per content. A key names its own by
-	// VirtualKey.Grants; GrantSet looks one up.
-	GrantSets *Interned[registry.GrantSet]
+	// grantSets holds the grant set of every key, once per content; VirtualKey.Grants holds the
+	// key's shared copy.
+	grantSets *Interned[registry.GrantSet]
+	// mcpDiscoveries holds every per-user MCP discovery once per content; a binding's Discovery
+	// holds its shared copy.
+	mcpDiscoveries *Interned[registry.MCPUserDiscoveryContent]
 }
 
-// GrantSet returns the grant set id names, and false when the store holds none under it.
-func (c *Collections) GrantSet(id registry.GrantSetID) (*registry.GrantSet, bool) {
-	return c.GrantSets.Get(Hash(id))
-}
-
-// FileRecords interns the grant sets of the keys fc holds and returns every record in fc, for
-// LoadRecords: what a gateway without a config store loads from config.json. The sets are interned
-// first, so each is there when its key is.
+// FileRecords returns every record in fc, for LoadRecords: what a gateway without a config store
+// loads from config.json.
 func (c *Collections) FileRecords(fc *registry.FileRecords) []Record {
-	for _, set := range fc.GrantSets {
-		c.GrantSets.Intern(set)
-	}
 	recs := make([]Record, 0, len(fc.Providers)+len(fc.ProviderKeys)+len(fc.VirtualKeys)+len(fc.Teams)+
 		len(fc.Customers)+len(fc.Budgets)+len(fc.RateLimits)+len(fc.ModelConfigs)+len(fc.PricingOverrides))
 	for _, p := range fc.Providers {
@@ -154,6 +167,7 @@ func New(opts ...StoreOption) (*Store, error) {
 		opt(&o)
 	}
 	s := newStore()
+	s.kindOptions = o.kinds
 	cols, err := registerCollections(s, &o)
 	if err != nil {
 		return nil, err
@@ -171,17 +185,70 @@ func New(opts ...StoreOption) (*Store, error) {
 // StoreOption configures the store New returns.
 type StoreOption func(*storeOptions)
 
-// storeOptions holds what the StoreOptions given to New set: the owners of limits a build adds
-// (LimitOwners).
-type storeOptions struct {
-	limits registry.LimitReads
+// GrantReferences links a kind whose records hold a grant set to the kinds the set names:
+// providers, provider keys, MCP clients, agents and virtual MCPs. Deleting one of those deletes the
+// grant rows naming it, so removing it re-reads the records whose set names it (SetNull).
+// Records share interned grant sets, so a removal checks each set once (referencesVia).
+func GrantReferences[T any](grants func(*T) *registry.GrantSet) []Option[T] {
+	return []Option[T]{
+		referencesVia(KindProvider, grants, registry.GrantedProviders, SetNull),
+		referencesVia(KindProviderKey, grants, registry.GrantedProviderKeys, SetNull),
+		referencesVia(KindMCPClient, grants, registry.GrantedMCPClients, SetNull),
+		referencesVia(KindAgent, grants, registry.GrantedAgents, SetNull),
+		referencesVia(KindVirtualMCP, grants, registry.GrantedVirtualMCPs, SetNull),
+	}
 }
 
-// keyReads is how the store reads virtual keys, interning each key's grant set in grants.
-func (o *storeOptions) keyReads(grants *Interned[registry.GrantSet]) registry.KeyReads {
-	return registry.KeyReads{Grants: func(g *registry.GrantSet) registry.GrantSetID {
-		return registry.GrantSetID(grants.Intern(g))
-	}}
+// ModelConfigScope makes the model configs of scope children of parent's records, which the
+// configs' scope IDs name: refreshing a record re-reads the configs of its scope, and removing it
+// removes them (Cascade). toParent turns a scope ID into the record ID of its parent and toScope
+// turns a record ID back into a scope ID; nil keeps IDs as they are, for a parent whose records are
+// keyed by the scope IDs.
+func ModelConfigScope(parent Kind, scope string, toParent, toScope func(string) string) Option[registry.ModelConfig] {
+	parentID := func(m *registry.ModelConfig) string {
+		if m.Scope != scope || m.ScopeID == "" {
+			return ""
+		}
+		if toParent == nil {
+			return m.ScopeID
+		}
+		return toParent(m.ScopeID)
+	}
+	byParent := func(ctx context.Context, db *gorm.DB, parentIDs []string) ([]*registry.ModelConfig, error) {
+		scopeIDs := parentIDs
+		if toScope != nil {
+			scopeIDs = make([]string, 0, len(parentIDs))
+			for _, id := range parentIDs {
+				if scopeID := toScope(id); scopeID != "" {
+					scopeIDs = append(scopeIDs, scopeID)
+				}
+			}
+		}
+		return registry.ModelConfigsByScope(ctx, db, scope, scopeIDs)
+	}
+	return ChildOf(parent, parentID, byParent, Cascade)
+}
+
+// storeOptions holds what the StoreOptions given to New set: the owners of limits a build adds
+// (LimitOwners) and the options it adds to kinds (KindOptions).
+type storeOptions struct {
+	limits registry.LimitReads
+	kinds  map[Kind][]any
+}
+
+// KindOptions adds opts to the registration of kind, for a build that links its own kinds to a kind
+// New registers, such as a References link from that kind to one of the build's. Register applies
+// them after the kind's own options. New fails when kind's records are not T; a link to a kind no
+// collection registers fails LoadAll.
+func KindOptions[T any](kind Kind, opts ...Option[T]) StoreOption {
+	return func(o *storeOptions) {
+		if o.kinds == nil {
+			o.kinds = make(map[Kind][]any)
+		}
+		for _, opt := range opts {
+			o.kinds[kind] = append(o.kinds[kind], opt)
+		}
+	}
 }
 
 // LimitOwners adds a build's own owners of budgets and rate limits to the ones the registry knows,
@@ -205,7 +272,7 @@ func LimitOwners(budgets, rateLimits []registry.LimitOwner) StoreOption {
 func registerCollections(s *Store, o *storeOptions) (*Collections, error) {
 	c := &Collections{}
 	var err error
-	if c.GrantSets, err = s.RegisterInterned[registry.GrantSet](KindGrantSet, func(g *registry.GrantSet) Hash { return Hash(g.ID) }); err != nil {
+	if c.grantSets, err = s.RegisterInterned[registry.GrantSet](KindGrantSet, func(g *registry.GrantSet) Hash { return Hash(g.PoolKey()) }); err != nil {
 		return nil, err
 	}
 	if c.Providers, err = s.Register(KindProvider, []Kind{KindBudget, KindRateLimit}, Loader[registry.Provider]{
@@ -230,6 +297,9 @@ func registerCollections(s *Store, o *storeOptions) (*Collections, error) {
 		UniqueIndex(registry.MCPClientByName, registry.MCPClientName),
 		UniqueIndex(registry.MCPClientBySlug, registry.MCPClientSlug),
 	); err != nil {
+		return nil, err
+	}
+	if err := registerMCPUserDiscoveries(s, c); err != nil {
 		return nil, err
 	}
 	if err := registerGovernance(s, c, o); err != nil {
@@ -266,11 +336,25 @@ func registerCollections(s *Store, o *storeOptions) (*Collections, error) {
 	}); err != nil {
 		return nil, err
 	}
+	if c.WebhookEndpoints, err = s.Register(KindWebhookEndpoint, nil, Loader[registry.WebhookEndpoint]{
+		ID:   registry.WebhookEndpointID,
+		Page: registry.WebhookEndpointsPage,
+		ByID: registry.WebhookEndpointsByID,
+	}, UniqueIndex(registry.WebhookEndpointByName, registry.WebhookEndpointName)); err != nil {
+		return nil, err
+	}
+	if c.Folders, err = s.Register(KindFolder, nil, Loader[registry.Folder]{
+		ID:   registry.FolderID,
+		Page: registry.FoldersPage,
+		ByID: registry.FoldersByID,
+	}); err != nil {
+		return nil, err
+	}
 	if c.Prompts, err = s.Register(KindPrompt, nil, Loader[registry.Prompt]{
 		ID:   registry.PromptID,
 		Page: registry.PromptsPage,
 		ByID: registry.PromptsByID,
-	}); err != nil {
+	}, References(KindFolder, registry.PromptFolders, Cascade)); err != nil {
 		return nil, err
 	}
 	if c.PromptVersions, err = s.Register(KindPromptVersion, []Kind{KindPrompt}, Loader[registry.PromptVersion]{
@@ -346,12 +430,7 @@ func registerGovernance(s *Store, c *Collections, o *storeOptions) error {
 	); err != nil {
 		return err
 	}
-	reads := o.keyReads(c.GrantSets)
-	if c.VirtualKeys, err = s.Register(KindVirtualKey, []Kind{KindBudget, KindRateLimit, KindTeam, KindCustomer, KindVirtualMCP}, Loader[registry.VirtualKey]{
-		ID:   registry.VirtualKeyID,
-		Page: reads.Page,
-		ByID: reads.ByID,
-	},
+	keyOpts := append([]Option[registry.VirtualKey]{
 		UniqueIndex(registry.VirtualKeyByValue, registry.VirtualKeyValue),
 		MultiIndex(registry.VirtualKeyByPreviousValue, registry.VirtualKeyPreviousValue),
 		MultiIndex(registry.VirtualKeyByCreator, func(k *registry.VirtualKey) []string { return []string{registry.VirtualKeyCreator(k)} }),
@@ -359,8 +438,13 @@ func registerGovernance(s *Store, c *Collections, o *storeOptions) error {
 		ReadInBatches[registry.VirtualKey](DefaultReadBatch),
 		ChildIDsOf(KindTeam, registry.VirtualKeyTeamID, registry.VirtualKeyIDsByTeams, SetNull),
 		ChildIDsOf(KindCustomer, registry.VirtualKeyCustomerID, registry.VirtualKeyIDsByCustomers, SetNull),
-		Uses(c.GrantSets, func(k *registry.VirtualKey) Hash { return Hash(k.Grants) }),
-	); err != nil {
+		Interns(c.grantSets, func(k *registry.VirtualKey) **registry.GrantSet { return &k.Grants }),
+	}, GrantReferences(func(k *registry.VirtualKey) *registry.GrantSet { return k.Grants })...)
+	if c.VirtualKeys, err = s.Register(KindVirtualKey, []Kind{KindBudget, KindRateLimit, KindTeam, KindCustomer, KindVirtualMCP}, Loader[registry.VirtualKey]{
+		ID:   registry.VirtualKeyID,
+		Page: registry.VirtualKeysPage,
+		ByID: registry.VirtualKeysByID,
+	}, keyOpts...); err != nil {
 		return err
 	}
 	if c.ModelConfigs, err = s.Register(KindModelConfig, []Kind{KindBudget, KindRateLimit}, Loader[registry.ModelConfig]{
@@ -369,7 +453,8 @@ func registerGovernance(s *Store, c *Collections, o *storeOptions) error {
 		ByID: registry.ModelConfigsByID,
 	},
 		MultiIndex(registry.ModelConfigByScope, func(m *registry.ModelConfig) []string { return []string{registry.ModelConfigScope(m)} }),
-		ChildOf(KindVirtualKey, registry.ModelConfigKeyID, registry.ModelConfigsByKeys, Cascade),
+		ModelConfigScope(KindVirtualKey, tables.ModelConfigScopeVirtualKey, nil, nil),
+		References(KindProvider, registry.ModelConfigProviders, Cascade),
 	); err != nil {
 		return err
 	}
@@ -426,4 +511,28 @@ func buildLimitLinks[T any](links []registry.LimitLink[T]) []Option[T] {
 		opts = append(opts, ChildIDsOf(Kind(l.Parent), l.ParentID, l.ChildIDs, Cascade))
 	}
 	return opts
+}
+
+// registerMCPUserDiscoveries registers the per-user MCP discoveries: bindings keyed by caller and
+// client, read in batches, removed with their client and re-read when it is refreshed, listed by
+// caller, removed with their virtual key (vk mode) through that listing, and holding their
+// discovery's shared copy.
+func registerMCPUserDiscoveries(s *Store, c *Collections) error {
+	var err error
+	poolKey := func(d *registry.MCPUserDiscoveryContent) Hash { return Hash(d.PoolKey()) }
+	if c.mcpDiscoveries, err = s.RegisterInterned[registry.MCPUserDiscoveryContent](KindMCPUserDiscoveryContent, poolKey); err != nil {
+		return err
+	}
+	c.MCPUserDiscoveries, err = s.Register(KindMCPUserDiscovery, []Kind{KindMCPClient}, Loader[registry.MCPUserDiscovery]{
+		ID:   registry.MCPUserDiscoveryID,
+		Page: registry.MCPUserDiscoveriesPage,
+		ByID: registry.MCPUserDiscoveriesByID,
+	},
+		ReadInBatches[registry.MCPUserDiscovery](DefaultReadBatch),
+		ChildIDsOf(KindMCPClient, registry.MCPUserDiscoveryClientID, registry.MCPUserDiscoveryIDsByClients, Cascade),
+		MultiIndex(registry.MCPUserDiscoveryByCaller, registry.MCPUserDiscoveryCallers),
+		ReferencesByIndex[registry.MCPUserDiscovery](KindVirtualKey, registry.MCPUserDiscoveryByCaller, registry.MCPUserDiscoveryVirtualKeyCaller, Cascade),
+		Interns(c.mcpDiscoveries, func(d *registry.MCPUserDiscovery) **registry.MCPUserDiscoveryContent { return &d.Discovery }),
+	)
+	return err
 }

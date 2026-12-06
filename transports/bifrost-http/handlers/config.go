@@ -87,7 +87,7 @@ func getPasswordPolicyFailures(password string) []string {
 	return failures
 }
 
-// ConfigManager is the interface for the config manager
+// ConfigManager applies saved settings changes to the running server.
 type ConfigManager interface {
 	UpdateAuthConfig(ctx context.Context, authConfig *configstore.AuthConfig) error
 	// ValidateSetupToken checks the one-time bootstrap token required to create the
@@ -101,8 +101,6 @@ type ConfigManager interface {
 	ForceReloadPricing(ctx context.Context) error
 	UpdateDropExcessRequests(ctx context.Context, value bool)
 	UpdateMCPToolManagerConfig(ctx context.Context, maxAgentDepth int, toolExecutionTimeoutInSeconds int, codeModeBindingLevel string, disableAutoToolInject bool, maxInstructionsPerClient int, maxInstructionsTotal int, codeModeLimits *schemas.MCPCodeModeLimits) error
-	ReloadPlugin(ctx context.Context, name string, path *string, pluginConfig any, placement *schemas.PluginPlacement, order *int) error
-	RemovePlugin(ctx context.Context, name string) error
 	ReloadProxyConfig(ctx context.Context, config *configstoreTables.GlobalProxyConfig) error
 	ReloadHeaderFilterConfig(ctx context.Context, config *configstoreTables.GlobalHeaderFilterConfig) error
 }
@@ -110,18 +108,36 @@ type ConfigManager interface {
 // ConfigHandler manages runtime configuration updates for Bifrost.
 // It provides endpoints to update and retrieve settings persisted via the ConfigStore backed by sql database.
 type ConfigHandler struct {
-	store         *lib.Config
-	configManager ConfigManager
+	store   *lib.Config
+	manager ConfigManager
+	// pluginManager reloads the compat plugin when a save changes its settings.
+	pluginManager PluginManager
 	saveMu        sync.Mutex // Serializes updateConfig from snapshot through publication
 }
 
-// NewConfigHandler creates a new handler for configuration management.
-// It requires the Bifrost client, a logger, and the config store.
-func NewConfigHandler(configManager ConfigManager, store *lib.Config) *ConfigHandler {
-	return &ConfigHandler{
-		configManager: configManager,
-		store:         store,
+// NewConfigHandler creates a new handler for configuration management. manager, pluginManager
+// and store (with its client config and live store) are required.
+func NewConfigHandler(manager ConfigManager, pluginManager PluginManager, store *lib.Config) (*ConfigHandler, error) {
+	if manager == nil {
+		return nil, MissingDependency("config", "manager")
 	}
+	if pluginManager == nil {
+		return nil, MissingDependency("config", "pluginManager")
+	}
+	if store == nil {
+		return nil, MissingDependency("config", "store")
+	}
+	if store.ClientConfig == nil {
+		return nil, MissingDependency("config", "store.ClientConfig")
+	}
+	if store.LiveStore == nil {
+		return nil, MissingDependency("config", "store.LiveStore")
+	}
+	return &ConfigHandler{
+		manager:       manager,
+		pluginManager: pluginManager,
+		store:         store,
+	}, nil
 }
 
 // RegisterRoutes registers the configuration-related routes.
@@ -368,6 +384,21 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("mcp_client_metadata_url %v", err))
 		return
 	}
+	payload.ClientConfig.MCPOAuthClientName = strings.TrimSpace(payload.ClientConfig.MCPOAuthClientName)
+	payload.ClientConfig.MCPOAuthClientURI = strings.TrimSpace(payload.ClientConfig.MCPOAuthClientURI)
+	payload.ClientConfig.MCPOAuthLogoURI = strings.TrimSpace(payload.ClientConfig.MCPOAuthLogoURI)
+	if err := lib.ValidateMCPOAuthClientName(payload.ClientConfig.MCPOAuthClientName); err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("mcp_oauth_client_name %v", err))
+		return
+	}
+	if err := lib.ValidateMCPOAuthClientLink(payload.ClientConfig.MCPOAuthClientURI); err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("mcp_oauth_client_uri %v", err))
+		return
+	}
+	if err := lib.ValidateMCPOAuthClientLink(payload.ClientConfig.MCPOAuthLogoURI); err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("mcp_oauth_logo_uri %v", err))
+		return
+	}
 	if err := configstore.ValidatePublicBaseURL(payload.ClientConfig.SkillsExternalClientURL.GetValue()); err != nil {
 		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("skills_external_client_url %v", err))
 		return
@@ -402,6 +433,11 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 			return
 		}
 	}
+	// A JSON null would decode as false and silently re-enable estimation. Omit the field to keep its value.
+	if raw, present := clientConfigFields["disable_usage_estimation"]; present && bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		SendError(ctx, fasthttp.StatusBadRequest, "disable_usage_estimation must be true or false")
+		return
+	}
 	// A JSON null would decode as 0 and silently reset the limit; an explicit 0 is the reset.
 	if raw, present := clientConfigFields["mcp_openapi_max_spec_mb"]; present && bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
 		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("mcp_openapi_max_spec_mb must be an integer between 0 (the default, 32) and %d", maxMCPOpenAPISpecMB))
@@ -428,6 +464,7 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to get framework config from store: %v", err))
 		return
 	}
+	frameworkBefore := auditFrameworkConfig(frameworkConfig)
 	var storedPricingURL, storedModelParametersURL, storedMCPLibraryURL *string
 	if frameworkConfig != nil {
 		storedPricingURL, storedModelParametersURL, storedMCPLibraryURL = frameworkConfig.PricingURL, frameworkConfig.ModelParametersURL, frameworkConfig.MCPLibraryURL
@@ -524,7 +561,7 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 			return
 		}
 		if existingAuthConfig == nil && payload.AuthConfig.IsEnabled {
-			if !isSetupTokenAuthenticated(ctx) && !h.configManager.ValidateSetupToken(payload.AuthConfig.SetupToken) {
+			if !isSetupTokenAuthenticated(ctx) && !h.manager.ValidateSetupToken(payload.AuthConfig.SetupToken) {
 				SendError(ctx, fasthttp.StatusForbidden, "a valid setup token is required to create the initial admin account")
 				return
 			}
@@ -586,6 +623,24 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 		}
 		if isAuthBypassed(ctx) && !slices.Equal(previousRedirects, effectiveOAuth2Config.AllowedRedirectURIs) {
 			SendError(ctx, fasthttp.StatusForbidden, "changing allowed_redirect_uris requires an authenticated admin session")
+			return
+		}
+		// It decides where browsers carry the consent link, like a redirect URI.
+		var previousBrowserBaseURL string
+		if currentConfig.OAuth2ServerConfig != nil {
+			previousBrowserBaseURL = currentConfig.OAuth2ServerConfig.BrowserBaseURL.GetValue()
+		}
+		if isAuthBypassed(ctx) && previousBrowserBaseURL != effectiveOAuth2Config.BrowserBaseURL.GetValue() {
+			SendError(ctx, fasthttp.StatusForbidden, "changing browser_base_url requires an authenticated admin session")
+			return
+		}
+		// Each one is an issuer every MCP client trusts.
+		var previousIssuers []*schemas.SecretVar
+		if currentConfig.OAuth2ServerConfig != nil {
+			previousIssuers = currentConfig.OAuth2ServerConfig.AdditionalIssuerURLs
+		}
+		if isAuthBypassed(ctx) && !slices.Equal(secretVarValues(previousIssuers), secretVarValues(effectiveOAuth2Config.AdditionalIssuerURLs)) {
+			SendError(ctx, fasthttp.StatusForbidden, "changing additional_issuer_urls requires an authenticated admin session")
 			return
 		}
 		if isAuthBypassed(ctx) && clientGatewayTelemetryDestinationsChanged(currentConfig.OAuth2ServerConfig, effectiveOAuth2Config) {
@@ -655,6 +710,15 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 	if (effectiveAuthMode == configstoreTables.MCPServerAuthModeOAuth || effectiveAuthMode == configstoreTables.MCPServerAuthModeBoth) &&
 		(effectiveOAuth2Config == nil || !effectiveOAuth2Config.IssuerURL.IsSet() || effectiveOAuth2Config.IssuerURL.GetValue() == "") {
 		SendError(ctx, fasthttp.StatusBadRequest, "oauth2_server_config.issuer_url must be set to a non-empty value when mcp_server_auth_mode is oauth or both")
+		return
+	}
+
+	if err := configstore.ValidateOAuth2BrowserBaseURL(effectiveOAuth2Config); err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+		return
+	}
+	if err := configstore.ValidateOAuth2AdditionalIssuers(effectiveOAuth2Config); err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -784,7 +848,7 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 	var restartReasons []string
 
 	if payload.ClientConfig.DropExcessRequests != currentConfig.DropExcessRequests {
-		h.configManager.UpdateDropExcessRequests(ctx, payload.ClientConfig.DropExcessRequests)
+		h.manager.UpdateDropExcessRequests(ctx, payload.ClientConfig.DropExcessRequests)
 		updatedConfig.DropExcessRequests = payload.ClientConfig.DropExcessRequests
 	}
 
@@ -1034,6 +1098,16 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 	if _, present := clientConfigFields["mcp_client_metadata_url"]; present {
 		updatedConfig.MCPClientMetadataURL = payload.ClientConfig.MCPClientMetadataURL
 	}
+	// Copied only when sent, so a partial save keeps them; an empty value or null restores the default.
+	if _, present := clientConfigFields["mcp_oauth_client_name"]; present {
+		updatedConfig.MCPOAuthClientName = payload.ClientConfig.MCPOAuthClientName
+	}
+	if _, present := clientConfigFields["mcp_oauth_client_uri"]; present {
+		updatedConfig.MCPOAuthClientURI = payload.ClientConfig.MCPOAuthClientURI
+	}
+	if _, present := clientConfigFields["mcp_oauth_logo_uri"]; present {
+		updatedConfig.MCPOAuthLogoURI = payload.ClientConfig.MCPOAuthLogoURI
+	}
 	if _, present := clientConfigFields["skills_external_client_url"]; present {
 		updatedConfig.SkillsExternalClientURL = payload.ClientConfig.SkillsExternalClientURL
 	}
@@ -1070,7 +1144,7 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 			return
 		}
 		updatedConfig.HeaderFilterConfig = payload.ClientConfig.HeaderFilterConfig
-		if err := h.configManager.ReloadHeaderFilterConfig(ctx, payload.ClientConfig.HeaderFilterConfig); err != nil {
+		if err := h.manager.ReloadHeaderFilterConfig(ctx, payload.ClientConfig.HeaderFilterConfig); err != nil {
 			logger.Warn("failed to reload header filter config: %v", err)
 			SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to reload header filter config: %v", err))
 			return
@@ -1095,9 +1169,10 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 			ForceReasoningOnlyModelsToResponses: newCompat.ForceReasoningOnlyModelsToResponses,
 			ConvertDecisionToResponses:          newCompat.ConvertDecisionToResponses,
 		}
-		if err := h.configManager.ReloadPlugin(ctx, compat.PluginName, nil, compatCfg, nil, nil); err != nil {
+		if err := h.pluginManager.ReloadPlugin(ctx, compat.PluginName, nil, compatCfg, nil, nil); err != nil {
 			logger.Warn("failed to load compat plugin: %v", err)
 			if rollbackErr := h.store.ConfigStore.UpdateClientConfig(ctx, currentConfig); rollbackErr != nil {
+				lib.RecordAuditChange(ctx, "config.updated", "config", "client_config", "client_config", before, updatedConfig.Redacted())
 				logger.Error("failed to restore configuration after compat plugin reload failure, stored config now differs from the running gateway: %v", rollbackErr)
 				SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to load compat plugin (%v) and the previous configuration could not be restored (%v); stored settings now differ from the running gateway, retry the save or restart", err, rollbackErr))
 				return
@@ -1125,7 +1200,7 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 		}
 	}
 	// Reloading client config from config store
-	if err := h.configManager.ReloadClientConfigFromConfigStore(ctx); err != nil {
+	if err := h.manager.ReloadClientConfigFromConfigStore(ctx); err != nil {
 		logger.Warn("failed to reload client config from config store: %v", err)
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to reload client config from config store: %v", err))
 		return
@@ -1134,7 +1209,7 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 	// rejected or failed save never leaves them ahead of the database.
 	// Reload MCP tool manager config with all current values in one call
 	if shouldReloadMCPToolManagerConfig && h.store.MCPConfig != nil {
-		if err := h.configManager.UpdateMCPToolManagerConfig(ctx, updatedConfig.MCPAgentDepth, updatedConfig.MCPToolExecutionTimeout, updatedConfig.MCPCodeModeBindingLevel, updatedConfig.MCPDisableAutoToolInject, updatedConfig.MCPMaxInstructionsPerClient, updatedConfig.MCPMaxInstructionsTotal, updatedConfig.MCPCodeModeLimits); err != nil {
+		if err := h.manager.UpdateMCPToolManagerConfig(ctx, updatedConfig.MCPAgentDepth, updatedConfig.MCPToolExecutionTimeout, updatedConfig.MCPCodeModeBindingLevel, updatedConfig.MCPDisableAutoToolInject, updatedConfig.MCPMaxInstructionsPerClient, updatedConfig.MCPMaxInstructionsTotal, updatedConfig.MCPCodeModeLimits); err != nil {
 			logger.Warn(fmt.Sprintf("failed to update mcp tool manager config: %v", err))
 			SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to update mcp tool manager config: %v", err))
 			return
@@ -1270,6 +1345,7 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 			SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to save framework configuration: %v", err))
 			return
 		}
+		lib.RecordAuditChange(ctx, "framework_config.updated", "framework_config", "framework_config", "Framework config", frameworkBefore, auditFrameworkConfig(frameworkConfig))
 		// Publish the new config under the write lock: other request goroutines
 		// read this pointer through LiveModelsSyncInterval and UpdateSyncConfig.
 		// A whole new struct is swapped in rather than mutated in place, which is
@@ -1280,7 +1356,7 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 		h.store.FrameworkConfig = updatedFrameworkConfig
 		h.store.Mu.Unlock()
 		// Reloading pricing manager
-		h.configManager.UpdateSyncConfig(ctx)
+		h.manager.UpdateSyncConfig(ctx)
 	}
 	// Checking auth config and trying to update if required
 	if payload.AuthConfig != nil {
@@ -1338,7 +1414,7 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 			// setup_token or BIFROST_SETUP_TOKEN env var) so that action can't be taken by
 			// an unauthenticated network caller racing the real operator to a freshly
 			// exposed instance.
-			if authConfig == nil && !isSetupTokenAuthenticated(ctx) && !h.configManager.ValidateSetupToken(payload.AuthConfig.SetupToken) {
+			if authConfig == nil && !isSetupTokenAuthenticated(ctx) && !h.manager.ValidateSetupToken(payload.AuthConfig.SetupToken) {
 				SendError(ctx, fasthttp.StatusForbidden, "a valid setup token is required to create the initial admin account; configure setup_token in config.json (or the BIFROST_SETUP_TOKEN env var) and pass it in this request")
 				return
 			}
@@ -1371,12 +1447,13 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 				}
 			}
 			// Save auth config - this handles both first-time creation and updates
-			err = h.configManager.UpdateAuthConfig(ctx, &payload.AuthConfig.AuthConfig)
+			err = h.manager.UpdateAuthConfig(ctx, &payload.AuthConfig.AuthConfig)
 			if err != nil {
 				logger.Warn("failed to update auth config: %v", err)
 				SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to update auth config: %v", err))
 				return
 			}
+			recordAuthConfigChange(ctx, authConfig, &payload.AuthConfig.AuthConfig)
 		} else if authConfig != nil {
 			// Auth is being disabled (or kept disabled) over an existing config - preserve the
 			// credentials that were not resubmitted and update the disabled state.
@@ -1400,12 +1477,13 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 				}
 				payload.AuthConfig.AdminPassword = hashed
 			}
-			err = h.configManager.UpdateAuthConfig(ctx, &payload.AuthConfig.AuthConfig)
+			err = h.manager.UpdateAuthConfig(ctx, &payload.AuthConfig.AuthConfig)
 			if err != nil {
 				logger.Warn("failed to update auth config: %v", err)
 				SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to update auth config: %v", err))
 				return
 			}
+			recordAuthConfigChange(ctx, authConfig, &payload.AuthConfig.AuthConfig)
 		}
 
 		// Flush all existing sessions if auth details have been changed
@@ -1416,7 +1494,7 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 				return
 			}
 		}
-		// Note: AuthMiddleware is updated via ServerCallbacks.UpdateAuthConfig (handled by BifrostHTTPServer)
+		// Note: AuthMiddleware is updated via ConfigManager.UpdateAuthConfig (handled by BifrostHTTPServer)
 	}
 
 	// Set restart required flag if any restart-requiring configs changed
@@ -1439,7 +1517,7 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 
 // forceSyncPricing triggers an immediate pricing sync and resets the pricing sync timer
 func (h *ConfigHandler) forceSyncPricing(ctx *fasthttp.RequestCtx) {
-	if err := h.configManager.ForceReloadPricing(ctx); err != nil {
+	if err := h.manager.ForceReloadPricing(ctx); err != nil {
 		logger.Warn("failed to force pricing sync: %v", err)
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to force pricing sync: %v", err))
 		return
@@ -1593,8 +1671,10 @@ func (h *ConfigHandler) updateProxyConfig(ctx *fasthttp.RequestCtx) {
 	// Recorded once saved: the reload below can fail without undoing the write.
 	lib.RecordAuditChange(ctx, "proxy_config.updated", "proxy_config", "proxy_config", "proxy_config", before, auditProxyConfig(&payload))
 
-	// Pulling the proxy config from the config store
-	newProxyConfig, err := h.store.ConfigStore.GetProxyConfig(ctx)
+	// Pulling the proxy config from the config store, retried as a reload's re-read is.
+	newProxyConfig, err := lib.ReadDBRowWithRetries(ctx, func(readCtx context.Context) (*configstoreTables.GlobalProxyConfig, error) {
+		return h.store.ConfigStore.GetProxyConfig(readCtx)
+	})
 	if err != nil {
 		logger.Warn("failed to get proxy config from store: %v", err)
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to get proxy config from store: %v", err))
@@ -1614,7 +1694,7 @@ func (h *ConfigHandler) updateProxyConfig(ctx *fasthttp.RequestCtx) {
 	}
 
 	// Reload proxy config in the server
-	if err := h.configManager.ReloadProxyConfig(ctx, newProxyConfig); err != nil {
+	if err := h.manager.ReloadProxyConfig(ctx, newProxyConfig); err != nil {
 		logger.Warn("failed to reload proxy config: %v", err)
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to reload proxy config: %v", err))
 		return
@@ -1884,7 +1964,7 @@ func (h *ConfigHandler) verifyStoredAdminCredential(ctx *fasthttp.RequestCtx, st
 			return true
 		}
 	}
-	if payload.SetupToken != "" && h.configManager.ValidateConfiguredSetupToken(payload.SetupToken) {
+	if payload.SetupToken != "" && h.manager.ValidateConfiguredSetupToken(payload.SetupToken) {
 		return true
 	}
 	SendError(ctx, fasthttp.StatusForbidden, "dashboard auth is disabled but an admin account exists; re-enabling it or changing the admin credentials requires current_password (the stored admin password) or a valid setup_token")

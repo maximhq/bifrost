@@ -87,7 +87,7 @@ func TestOwnerReloadAdoptsCalendarBeforeItsLimitsArrive(t *testing.T) {
 	for name, o := range owners {
 		t.Run(name, func(t *testing.T) {
 			ctx := context.Background()
-			config := libtest.Config(t, nil)
+			config := libtest.Config(t, nil, nil)
 			config.ClientConfig = &configstore.ClientConfig{}
 			// Registered before governance, so these run ahead of its own subscribers: what they
 			// read is what a sweep or charge racing the refresh would read.
@@ -139,7 +139,7 @@ func TestOwnerReloadAdoptsCalendarBeforeItsLimitsArrive(t *testing.T) {
 			require.True(t, budgetSeen.Load().Equal(monthStart), "the budget's window was moved before it arrived aligned, not %s", budgetSeen.Load())
 			require.NotNil(t, rateLimitSeen.Load(), "the reload brought the rate limit in aligned")
 			require.True(t, rateLimitSeen.Load().Equal(monthStart), "the rate limit's window was moved before it arrived aligned, not %s", rateLimitSeen.Load())
-			require.Empty(t, gs.ResetExpiredBudgetsInMemory(ctx, "budget"))
+			require.Empty(t, gs.ResetExpiredBudgetsInMemory(ctx, false, "budget"))
 			require.Equal(t, 7.0, gs.LoadBudget(ctx, "budget").CurrentUsage)
 			require.Equal(t, int64(17), gs.LoadRateLimit(ctx, rateLimitID).TokenCurrentUsage)
 		})

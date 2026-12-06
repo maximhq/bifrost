@@ -45,7 +45,9 @@ func TestProviderKeyReadRedactsNestedSecrets(t *testing.T) {
 				}
 			}
 			cfg := libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{
-				provider: {Keys: []schemas.Key{key}},
+				provider: {},
+			}, map[schemas.ModelProvider][]schemas.Key{
+				provider: {key},
 			})
 			memory := &ProviderHandler{config: cfg}
 			database := &ProviderHandler{config: cfg, configStore: cfg.ConfigStore}
@@ -94,13 +96,13 @@ func TestUpdateProviderKey_MergesOntoTheStoredKey(t *testing.T) {
 	ctx := context.Background()
 
 	key := schemas.Key{ID: "k1", Name: "first", Value: *schemas.NewSecretVar("sk-memory"), Models: schemas.WhiteList{"*"}, Weight: 1}
-	cfg := libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: {Keys: []schemas.Key{key}}})
+	cfg := libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: {}}, map[schemas.ModelProvider][]schemas.Key{schemas.OpenAI: {key}})
 	// Written elsewhere: this node's live record still holds the old value.
 	key.Value = *schemas.NewSecretVar("sk-database")
 	if err := cfg.ConfigStore.UpdateProviderKey(ctx, schemas.OpenAI, "k1", key); err != nil {
 		t.Fatalf("writing the key elsewhere: %v", err)
 	}
-	h := &ProviderHandler{config: cfg, modelsManager: &mockModelsManager{}}
+	h := &ProviderHandler{config: cfg, manager: &mockProviderManager{}}
 	attachBifrostClient(t, cfg)
 
 	reqCtx := newTestRequestCtx(`{"name":"first","weight":3}`)
@@ -145,20 +147,20 @@ func TestProviderKeyReads_AnswerWhatIsSaved(t *testing.T) {
 	lib.SetLogger(&mockLogger{})
 	first := schemas.Key{ID: "k1", Name: "first", Value: *schemas.NewSecretVar("sk-1"), Models: schemas.WhiteList{"*"}, Weight: 1}
 	saved := schemas.Key{ID: "k2", Name: "second", Value: *schemas.NewSecretVar("sk-2"), Models: schemas.WhiteList{"*"}, Weight: 1}
-	models := &mockModelsManager{filtered: map[schemas.ModelProvider][]string{schemas.OpenAI: {"gpt-4o"}}}
+	models := &mockProviderManager{filtered: map[schemas.ModelProvider][]string{schemas.OpenAI: {"gpt-4o"}}}
 
-	withStore := libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: {Keys: []schemas.Key{first}}})
+	withStore := libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: {}}, map[schemas.ModelProvider][]schemas.Key{schemas.OpenAI: {first}})
 	if err := withStore.ConfigStore.CreateProviderKey(context.Background(), schemas.OpenAI, saved); err != nil {
 		t.Fatalf("saving the key: %v", err)
 	}
 	if _, ok := withStore.LiveStore.Collections.ProviderKeys.Get("k2"); ok {
 		t.Fatal("precondition: memory must not hold the saved key")
 	}
-	fileOnly := libtest.FileOnly(t, &lib.Config{}, map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: {Keys: []schemas.Key{first, saved}}})
+	fileOnly := libtest.FileOnly(t, &lib.Config{}, map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: {}}, map[schemas.ModelProvider][]schemas.Key{schemas.OpenAI: {first, saved}})
 
 	for name, h := range map[string]*ProviderHandler{
-		"database": {config: withStore, configStore: withStore.ConfigStore, modelsManager: models},
-		"memory":   {config: fileOnly, modelsManager: models},
+		"database": {config: withStore, configStore: withStore.ConfigStore, manager: models},
+		"memory":   {config: fileOnly, manager: models},
 	} {
 		t.Run(name, func(t *testing.T) {
 			ctx := keyRouteRequest(h.listProviderKeys, schemas.OpenAI, "")
@@ -202,9 +204,11 @@ func TestProviderKeyReads_AnswerServerErrorWhenTheDatabaseFails(t *testing.T) {
 	SetLogger(&mockLogger{})
 	lib.SetLogger(&mockLogger{})
 	cfg := libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{
-		schemas.OpenAI: {Keys: []schemas.Key{{ID: "k1", Name: "first", Value: *schemas.NewSecretVar("sk-1"), Models: schemas.WhiteList{"*"}, Weight: 1}}},
+		schemas.OpenAI: {},
+	}, map[schemas.ModelProvider][]schemas.Key{
+		schemas.OpenAI: {{ID: "k1", Name: "first", Value: *schemas.NewSecretVar("sk-1"), Models: schemas.WhiteList{"*"}, Weight: 1}},
 	})
-	h := &ProviderHandler{config: cfg, configStore: cfg.ConfigStore, modelsManager: &mockModelsManager{
+	h := &ProviderHandler{config: cfg, configStore: cfg.ConfigStore, manager: &mockProviderManager{
 		filtered: map[schemas.ModelProvider][]string{schemas.OpenAI: {"gpt-4o"}},
 	}}
 	sqlDB, err := cfg.ConfigStore.DB().DB()
@@ -417,6 +421,7 @@ func TestDecodeKeyUpdate_PartialBody(t *testing.T) {
 			SGLKeyConfig:      &schemas.SGLKeyConfig{URL: *schemas.NewSecretVar("http://old:30000")},
 			Enabled:           schemas.Ptr(false),
 			UseForBatchAPI:    schemas.Ptr(true),
+			ServiceTier:       schemas.Ptr(schemas.BifrostServiceTierPriority),
 			Description:       "primary",
 		}
 	}
@@ -455,6 +460,9 @@ func TestDecodeKeyUpdate_PartialBody(t *testing.T) {
 		if merged.Description != "primary" {
 			t.Fatalf("description: got %q, want primary", merged.Description)
 		}
+		if merged.ServiceTier == nil || *merged.ServiceTier != schemas.BifrostServiceTierPriority {
+			t.Fatalf("service_tier: got %v, want the stored priority", merged.ServiceTier)
+		}
 		// The fields that were sent still apply.
 		if len(merged.Models) != 2 || merged.Models[0] != "m1" {
 			t.Fatalf("models: got %v, want [m1 m2]", merged.Models)
@@ -475,7 +483,7 @@ func TestDecodeKeyUpdate_PartialBody(t *testing.T) {
 	})
 
 	t.Run("fields sent explicitly empty are cleared", func(t *testing.T) {
-		merged := update(t, `{"value":"","weight":0,"models":[],"description":"","sgl_key_config":null}`)
+		merged := update(t, `{"value":"","weight":0,"models":[],"description":"","sgl_key_config":null,"service_tier":null}`)
 		if merged.Value.GetValue() != "" {
 			t.Fatalf("value: got %q, want it cleared", merged.Value.GetValue())
 		}
@@ -490,6 +498,9 @@ func TestDecodeKeyUpdate_PartialBody(t *testing.T) {
 		}
 		if merged.SGLKeyConfig != nil {
 			t.Fatalf("sgl_key_config: got %+v, want nil", merged.SGLKeyConfig)
+		}
+		if merged.ServiceTier != nil {
+			t.Fatalf("service_tier: got %v, want it cleared", *merged.ServiceTier)
 		}
 	})
 }
@@ -1141,8 +1152,8 @@ func TestProviderKeyWrites_AnthropicWorkloadIdentity(t *testing.T) {
 	for _, tc := range createCases {
 		t.Run("create "+tc.name, func(t *testing.T) {
 			h := &ProviderHandler{
-				config: libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{tc.provider: tc.config}),
-				modelsManager: &mockModelsManager{},
+				config:        libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{tc.provider: tc.config}, nil),
+				manager: &mockProviderManager{},
 			}
 			attachBifrostClient(t, h.config)
 			ctx := newTestRequestCtx(tc.body)
@@ -1152,7 +1163,7 @@ func TestProviderKeyWrites_AnthropicWorkloadIdentity(t *testing.T) {
 				t.Fatalf("status got %d, want %d; body=%s", ctx.Response.StatusCode(), tc.wantStatus, ctx.Response.Body())
 			}
 			body := string(ctx.Response.Body())
-			keys := libtest.Providers(h.config)[tc.provider].Keys
+			keys := h.config.GetProviderKeys(tc.provider)
 			if tc.wantStatus != fasthttp.StatusOK {
 				if !strings.Contains(body, tc.wantBody) {
 					t.Fatalf("expected the error to contain %q, got %s", tc.wantBody, body)
@@ -1176,8 +1187,8 @@ func TestProviderKeyWrites_AnthropicWorkloadIdentity(t *testing.T) {
 			c.IdentitySource = inlineIdentitySource(schemas.NewSecretVar(jwt))
 		})}
 		h := &ProviderHandler{
-			config: libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{schemas.Anthropic: {Keys: []schemas.Key{stored}}}),
-			modelsManager: &mockModelsManager{},
+			config:        libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{schemas.Anthropic: {}}, map[schemas.ModelProvider][]schemas.Key{schemas.Anthropic: {stored}}),
+			manager: &mockProviderManager{},
 		}
 		attachBifrostClient(t, h.config)
 		masked := jwt[:4] + strings.Repeat("*", 24) + jwt[len(jwt)-4:]
@@ -1188,7 +1199,7 @@ func TestProviderKeyWrites_AnthropicWorkloadIdentity(t *testing.T) {
 		if ctx.Response.StatusCode() != fasthttp.StatusOK {
 			t.Fatalf("status got %d, want 200; body=%s", ctx.Response.StatusCode(), ctx.Response.Body())
 		}
-		got := libtest.Providers(h.config)[schemas.Anthropic].Keys[0]
+		got := h.config.GetProviderKeys(schemas.Anthropic)[0]
 		if got.Weight != 2 {
 			t.Fatalf("weight got %v, want the update applied", got.Weight)
 		}
@@ -1206,8 +1217,8 @@ func TestProviderKeyWrites_AnthropicWorkloadIdentity(t *testing.T) {
 			c.IdentitySource = inlineIdentitySource(schemas.NewSecretVar(jwt))
 		})}
 		h := &ProviderHandler{
-			config: libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{schemas.Anthropic: {Keys: []schemas.Key{stored}}}),
-			modelsManager: &mockModelsManager{},
+			config:        libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{schemas.Anthropic: {}}, map[schemas.ModelProvider][]schemas.Key{schemas.Anthropic: {stored}}),
+			manager: &mockProviderManager{},
 		}
 		attachBifrostClient(t, h.config)
 		redacted, err := h.redactedKeyOf(context.Background(), schemas.Anthropic, "key-1")
@@ -1232,7 +1243,7 @@ func TestProviderKeyWrites_AnthropicWorkloadIdentity(t *testing.T) {
 		if ctx.Response.StatusCode() != fasthttp.StatusOK {
 			t.Fatalf("status got %d, want 200; body=%s", ctx.Response.StatusCode(), ctx.Response.Body())
 		}
-		got := libtest.Providers(h.config)[schemas.Anthropic].Keys[0]
+		got := h.config.GetProviderKeys(schemas.Anthropic)[0]
 		if got.Weight != 3 {
 			t.Fatalf("weight got %v, want the update applied", got.Weight)
 		}
@@ -1252,8 +1263,8 @@ func TestProviderKeyWrites_AnthropicWorkloadIdentity(t *testing.T) {
 		newHandler := func(t *testing.T) *ProviderHandler {
 			stored := schemas.Key{ID: "key-1", Name: "wif", Weight: 1, AnthropicKeyConfig: anthropicWIFTestConfig(nil)}
 			h := &ProviderHandler{
-				config: libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{schemas.Anthropic: {Keys: []schemas.Key{stored}}}),
-				modelsManager: &mockModelsManager{},
+				config:        libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{schemas.Anthropic: {}}, map[schemas.ModelProvider][]schemas.Key{schemas.Anthropic: {stored}}),
+				manager: &mockProviderManager{},
 			}
 			attachBifrostClient(t, h.config)
 			return h
@@ -1266,7 +1277,7 @@ func TestProviderKeyWrites_AnthropicWorkloadIdentity(t *testing.T) {
 			if ctx.Response.StatusCode() != fasthttp.StatusOK {
 				t.Fatalf("status got %d, want 200; body=%s", ctx.Response.StatusCode(), ctx.Response.Body())
 			}
-			return libtest.Providers(h.config)[schemas.Anthropic].Keys[0]
+			return h.config.GetProviderKeys(schemas.Anthropic)[0]
 		}
 
 		if got := update(t, newHandler(t), `{"weight":2}`); !got.AnthropicKeyConfig.HasWorkloadIdentity() {
@@ -1284,19 +1295,21 @@ func TestProviderKeyWrites_AnthropicWorkloadIdentity(t *testing.T) {
 
 // refreshHandlerForTest builds a ProviderHandler with one keyed provider and a
 // recording models manager.
-func refreshHandlerForTest(t testing.TB, mgr *mockModelsManager) *ProviderHandler {
+func refreshHandlerForTest(t testing.TB, mgr *mockProviderManager) *ProviderHandler {
 	SetLogger(&mockLogger{})
 	lib.SetLogger(&mockLogger{})
 	return &ProviderHandler{
 		config: libtest.FileOnly(t, &lib.Config{}, map[schemas.ModelProvider]configstore.ProviderConfig{
-			"openai": {Keys: []schemas.Key{{ID: "key-1"}}},
+			"openai": {},
+		}, map[schemas.ModelProvider][]schemas.Key{
+			"openai": {{ID: "key-1"}},
 		}),
-		modelsManager: mgr,
+		manager: mgr,
 	}
 }
 
 func TestRefreshProviderModels_DelegatesToModelsManager(t *testing.T) {
-	mgr := &mockModelsManager{}
+	mgr := &mockProviderManager{}
 	h := refreshHandlerForTest(t, mgr)
 
 	ctx := newTestRequestCtx("")
@@ -1312,7 +1325,7 @@ func TestRefreshProviderModels_DelegatesToModelsManager(t *testing.T) {
 }
 
 func TestRefreshProviderKeyModels_DelegatesToModelsManager(t *testing.T) {
-	mgr := &mockModelsManager{}
+	mgr := &mockProviderManager{}
 	h := refreshHandlerForTest(t, mgr)
 
 	ctx := newTestRequestCtx("")
@@ -1332,7 +1345,7 @@ func TestRefreshProviderKeyModels_DelegatesToModelsManager(t *testing.T) {
 // stacking another (enabled keys x 2) burst of upstream calls, so the UI can
 // tell the user to wait instead of silently doubling the load.
 func TestRefreshProviderModels_InFlightReturns409(t *testing.T) {
-	mgr := &mockModelsManager{refreshErr: ErrRefreshInProgress}
+	mgr := &mockProviderManager{refreshErr: ErrRefreshInProgress}
 	h := refreshHandlerForTest(t, mgr)
 
 	ctx := newTestRequestCtx("")
@@ -1345,7 +1358,7 @@ func TestRefreshProviderModels_InFlightReturns409(t *testing.T) {
 }
 
 func TestRefreshProviderKeyModels_UnknownKeyReturns404(t *testing.T) {
-	mgr := &mockModelsManager{}
+	mgr := &mockProviderManager{}
 	h := refreshHandlerForTest(t, mgr)
 
 	ctx := newTestRequestCtx("")
@@ -1362,7 +1375,7 @@ func TestRefreshProviderKeyModels_UnknownKeyReturns404(t *testing.T) {
 }
 
 func TestRefreshProviderModels_UnknownProviderReturns404(t *testing.T) {
-	mgr := &mockModelsManager{}
+	mgr := &mockProviderManager{}
 	h := refreshHandlerForTest(t, mgr)
 
 	ctx := newTestRequestCtx("")
@@ -1390,14 +1403,15 @@ func TestDeleteProviderKey_KeylessProviderRemovesResidualKey(t *testing.T) {
 	h := &ProviderHandler{
 		config: libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{
 			provider: {
-				Keys: []schemas.Key{{ID: "residual-key", Name: "residual", Value: *schemas.NewSecretVar("sk-residual"), Weight: 1, Enabled: schemas.Ptr(false)}},
 				CustomProviderConfig: &schemas.CustomProviderConfig{
 					IsKeyLess:        true,
 					BaseProviderType: schemas.OpenAI,
 				},
 			},
+		}, map[schemas.ModelProvider][]schemas.Key{
+			provider: {{ID: "residual-key", Name: "residual", Value: *schemas.NewSecretVar("sk-residual"), Weight: 1, Enabled: schemas.Ptr(false)}},
 		}),
-		modelsManager: &mockModelsManager{},
+		manager: &mockProviderManager{},
 	}
 	attachBifrostClient(t, h.config)
 
@@ -1409,7 +1423,7 @@ func TestDeleteProviderKey_KeylessProviderRemovesResidualKey(t *testing.T) {
 	if ctx.Response.StatusCode() != fasthttp.StatusOK {
 		t.Fatalf("delete residual key on keyless provider: status got %d, want 200; body=%s", ctx.Response.StatusCode(), ctx.Response.Body())
 	}
-	if keys := libtest.Providers(h.config)[provider].Keys; len(keys) != 0 {
+	if keys := h.config.GetProviderKeys(provider); len(keys) != 0 {
 		t.Fatalf("residual key still stored after delete: %+v", keys)
 	}
 }
@@ -1428,8 +1442,8 @@ func TestCreateProviderKey_CustomBedrockRequiresRegion(t *testing.T) {
 					BaseProviderType: schemas.Bedrock,
 				},
 			},
-		}),
-		modelsManager: &mockModelsManager{},
+		}, nil),
+		manager: &mockProviderManager{},
 	}
 
 	ctx := newTestRequestCtx(`{"value":"AKIAEXAMPLEKEY","weight":1.0,"bedrock_key_config":{}}`)
@@ -1480,14 +1494,16 @@ func TestUpdateProviderKey_EndpointGuardWhenAuthBypassed(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			h := &ProviderHandler{
 				config: libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{
-					schemas.Ollama: {Keys: []schemas.Key{{
+					schemas.Ollama: {},
+				}, map[schemas.ModelProvider][]schemas.Key{
+					schemas.Ollama: {{
 						ID:              "key-1",
 						Name:            "ollama-key",
 						Weight:          1,
 						OllamaKeyConfig: &schemas.OllamaKeyConfig{URL: *schemas.NewSecretVar(storedURL)},
-					}}},
+					}},
 				}),
-				modelsManager: &mockModelsManager{},
+				manager: &mockProviderManager{},
 			}
 			attachBifrostClient(t, h.config)
 
@@ -1501,7 +1517,7 @@ func TestUpdateProviderKey_EndpointGuardWhenAuthBypassed(t *testing.T) {
 			if ctx.Response.StatusCode() != tc.wantStatus {
 				t.Fatalf("status got %d, want %d; body=%s", ctx.Response.StatusCode(), tc.wantStatus, ctx.Response.Body())
 			}
-			stored := libtest.Providers(h.config)[schemas.Ollama].Keys[0]
+			stored := h.config.GetProviderKeys(schemas.Ollama)[0]
 			if got := stored.OllamaKeyConfig.URL.GetValue(); got != tc.wantURL {
 				t.Fatalf("stored url got %q, want %q", got, tc.wantURL)
 			}
@@ -1536,14 +1552,16 @@ func TestProviderKeyWeight_RejectsNegative(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			h := &ProviderHandler{
 				config: libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{
-					schemas.OpenAI: {Keys: []schemas.Key{{
+					schemas.OpenAI: {},
+				}, map[schemas.ModelProvider][]schemas.Key{
+					schemas.OpenAI: {{
 						ID:     "key-1",
 						Name:   "openai-key",
 						Value:  *schemas.NewSecretVar("sk-stored"),
 						Weight: 1,
-					}}},
+					}},
 				}),
-				modelsManager: &mockModelsManager{},
+				manager: &mockProviderManager{},
 			}
 			attachBifrostClient(t, h.config)
 
@@ -1562,12 +1580,89 @@ func TestProviderKeyWeight_RejectsNegative(t *testing.T) {
 			if tc.wantStatus == fasthttp.StatusBadRequest && !strings.Contains(string(ctx.Response.Body()), "weight") {
 				t.Fatalf("expected the error to name the weight, got %s", ctx.Response.Body())
 			}
-			keys := libtest.Providers(h.config)[schemas.OpenAI].Keys
+			keys := h.config.GetProviderKeys(schemas.OpenAI)
 			if tc.create && tc.wantStatus == fasthttp.StatusBadRequest && len(keys) != 1 {
 				t.Fatalf("a rejected key must not be stored, got %d keys", len(keys))
 			}
 			if keys[0].Weight != tc.wantWeight {
 				t.Fatalf("stored weight of key-1 got %v, want %v", keys[0].Weight, tc.wantWeight)
+			}
+		})
+	}
+}
+
+// TestProviderKeyServiceTier_RejectsUnsupported pins that neither key write path stores a
+// service_tier, on the key or an alias, that the key's provider does not take, since a stored
+// tier fills every request that sets none.
+func TestProviderKeyServiceTier_RejectsUnsupported(t *testing.T) {
+	SetLogger(&mockLogger{})
+	lib.SetLogger(&mockLogger{})
+
+	cases := []struct {
+		name       string
+		provider   schemas.ModelProvider
+		create     bool
+		body       string
+		wantStatus int
+		wantTier   string // the stored service_tier of key-1 after the call
+	}{
+		{name: "create with an unknown key tier", provider: schemas.OpenAI, create: true, body: `{"name":"new-key","value":"sk-test","service_tier":"prioroty"}`, wantStatus: fasthttp.StatusBadRequest, wantTier: "default"},
+		{name: "create with an unknown alias tier", provider: schemas.OpenAI, create: true, body: `{"name":"new-key","value":"sk-test","aliases":{"a":{"model_id":"gpt-4o","service_tier":"prioroty"}}}`, wantStatus: fasthttp.StatusBadRequest, wantTier: "default"},
+		{name: "create with a supported key tier", provider: schemas.OpenAI, create: true, body: `{"name":"new-key","value":"sk-test","service_tier":"priority"}`, wantStatus: fasthttp.StatusOK, wantTier: "default"},
+		{name: "create with a tier the provider does not offer", provider: schemas.Anthropic, create: true, body: `{"name":"new-key","value":"sk-test","service_tier":"flex"}`, wantStatus: fasthttp.StatusBadRequest, wantTier: "default"},
+		{name: "create with a tier on a provider without key tiers", provider: schemas.Groq, create: true, body: `{"name":"new-key","value":"sk-test","service_tier":"priority"}`, wantStatus: fasthttp.StatusBadRequest, wantTier: "default"},
+		{name: "update to an unknown key tier", provider: schemas.OpenAI, body: `{"name":"stored-key","service_tier":"prioroty"}`, wantStatus: fasthttp.StatusBadRequest, wantTier: "default"},
+		{name: "update to an unknown alias tier", provider: schemas.OpenAI, body: `{"name":"stored-key","aliases":{"a":{"model_id":"gpt-4o","service_tier":"prioroty"}}}`, wantStatus: fasthttp.StatusBadRequest, wantTier: "default"},
+		{name: "update to an alias tier the provider does not offer", provider: schemas.Anthropic, body: `{"name":"stored-key","aliases":{"a":{"model_id":"claude-sonnet-4-6","service_tier":"priority"}}}`, wantStatus: fasthttp.StatusBadRequest, wantTier: "default"},
+		{name: "update to a supported key tier", provider: schemas.OpenAI, body: `{"name":"stored-key","service_tier":"priority"}`, wantStatus: fasthttp.StatusOK, wantTier: "priority"},
+		{name: "update to a supported anthropic key tier", provider: schemas.Anthropic, body: `{"name":"stored-key","service_tier":"auto"}`, wantStatus: fasthttp.StatusOK, wantTier: "auto"},
+		{name: "update clearing the key tier", provider: schemas.OpenAI, body: `{"name":"stored-key","service_tier":null}`, wantStatus: fasthttp.StatusOK, wantTier: ""},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{
+				tc.provider: {},
+			}, map[schemas.ModelProvider][]schemas.Key{
+				tc.provider: {{
+					ID:          "key-1",
+					Name:        "stored-key",
+					Value:       *schemas.NewSecretVar("sk-stored"),
+					Weight:      1,
+					ServiceTier: schemas.Ptr(schemas.BifrostServiceTierDefault),
+				}},
+			})
+			attachBifrostClient(t, cfg)
+			h := &ProviderHandler{config: cfg, manager: &mockProviderManager{}}
+
+			ctx := newTestRequestCtx(tc.body)
+			ctx.SetUserValue("provider", string(tc.provider))
+			if tc.create {
+				h.createProviderKey(ctx)
+			} else {
+				ctx.SetUserValue("key_id", "key-1")
+				h.updateProviderKey(ctx)
+			}
+
+			if ctx.Response.StatusCode() != tc.wantStatus {
+				t.Fatalf("status got %d, want %d; body=%s", ctx.Response.StatusCode(), tc.wantStatus, ctx.Response.Body())
+			}
+			if tc.wantStatus == fasthttp.StatusBadRequest && !strings.Contains(string(ctx.Response.Body()), "service_tier") {
+				t.Fatalf("expected the error to name service_tier, got %s", ctx.Response.Body())
+			}
+			keys, err := cfg.ConfigStore.GetProviderKeys(context.Background(), tc.provider)
+			if err != nil {
+				t.Fatalf("reading keys: %v", err)
+			}
+			if tc.create && tc.wantStatus == fasthttp.StatusBadRequest && len(keys) != 1 {
+				t.Fatalf("a rejected key must not be stored, got %d keys", len(keys))
+			}
+			got := ""
+			if keys[0].ServiceTier != nil {
+				got = string(*keys[0].ServiceTier)
+			}
+			if got != tc.wantTier {
+				t.Fatalf("stored service_tier of key-1 got %q, want %q", got, tc.wantTier)
 			}
 		})
 	}
@@ -1717,18 +1812,18 @@ func TestProviderKeyEndpointGuard_CoversEveryDialTarget(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			providerConfig := configstore.ProviderConfig{}
+			var storedKeys []schemas.Key
 			if tc.stored != nil {
-				providerConfig.Keys = []schemas.Key{*tc.stored}
+				storedKeys = []schemas.Key{*tc.stored}
 			}
 			h := &ProviderHandler{
-				config: libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{tc.provider: providerConfig}),
-				modelsManager: &mockModelsManager{},
+				config:        libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{tc.provider: {}}, map[schemas.ModelProvider][]schemas.Key{tc.provider: storedKeys}),
+				manager: &mockProviderManager{},
 			}
 			attachBifrostClient(t, h.config)
 			// Snapshot by value: the live record's Keys slice is shared, so an in-place edit
 			// during a rejected update would change a slice kept by reference as well.
-			before, err := json.Marshal(libtest.Providers(h.config)[tc.provider].Keys)
+			before, err := json.Marshal(h.config.GetProviderKeys(tc.provider))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1752,7 +1847,7 @@ func TestProviderKeyEndpointGuard_CoversEveryDialTarget(t *testing.T) {
 			if tc.wantNamed != "" && !strings.Contains(string(ctx.Response.Body()), tc.wantNamed) {
 				t.Fatalf("the refusal must name %s, got %s", tc.wantNamed, ctx.Response.Body())
 			}
-			keys := libtest.Providers(h.config)[tc.provider].Keys
+			keys := h.config.GetProviderKeys(tc.provider)
 			switch {
 			case tc.want403 && tc.stored != nil:
 				after, err := json.Marshal(keys)
@@ -1798,16 +1893,16 @@ func TestProviderKeyURL_RejectsLinkLocalDestination(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			providerConfig := configstore.ProviderConfig{}
+			var storedKeys []schemas.Key
 			if tc.stored {
-				providerConfig.Keys = []schemas.Key{{
+				storedKeys = []schemas.Key{{
 					ID: "key-1", Name: "ollama-key", Weight: 1,
 					OllamaKeyConfig: &schemas.OllamaKeyConfig{URL: *schemas.NewSecretVar(storedURL)},
 				}}
 			}
 			h := &ProviderHandler{
-				config: libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{schemas.Ollama: providerConfig}),
-				modelsManager: &mockModelsManager{},
+				config:        libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{schemas.Ollama: {}}, map[schemas.ModelProvider][]schemas.Key{schemas.Ollama: storedKeys}),
+				manager: &mockProviderManager{},
 			}
 			attachBifrostClient(t, h.config)
 
@@ -1823,7 +1918,7 @@ func TestProviderKeyURL_RejectsLinkLocalDestination(t *testing.T) {
 			if ctx.Response.StatusCode() != tc.wantStatus {
 				t.Fatalf("status got %d, want %d; body=%s", ctx.Response.StatusCode(), tc.wantStatus, ctx.Response.Body())
 			}
-			keys := libtest.Providers(h.config)[schemas.Ollama].Keys
+			keys := h.config.GetProviderKeys(schemas.Ollama)
 			switch {
 			case tc.wantStatus != fasthttp.StatusOK && tc.stored:
 				if len(keys) != 1 || keys[0].OllamaKeyConfig.URL.GetValue() != storedURL {
@@ -1870,8 +1965,8 @@ func TestProviderKeyRegion_RejectsHostShapedValues(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			h := &ProviderHandler{
-				config: libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{tc.provider: {}}),
-				modelsManager: &mockModelsManager{},
+				config:        libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{tc.provider: {}}, nil),
+				manager: &mockProviderManager{},
 			}
 			attachBifrostClient(t, h.config)
 			ctx := newTestRequestCtx(tc.body)
@@ -1884,7 +1979,7 @@ func TestProviderKeyRegion_RejectsHostShapedValues(t *testing.T) {
 				if !strings.Contains(string(ctx.Response.Body()), "region") {
 					t.Fatalf("rejection must name the region field, got %s", ctx.Response.Body())
 				}
-				if len(libtest.Providers(h.config)[tc.provider].Keys) != 0 {
+				if len(h.config.GetProviderKeys(tc.provider)) != 0 {
 					t.Fatal("a rejected key must not be persisted")
 				}
 			}
@@ -2155,8 +2250,8 @@ func TestProviderKeyWrites_RejectUnknownOAuthKeyConfigFields(t *testing.T) {
 
 	t.Run("create", func(t *testing.T) {
 		h := &ProviderHandler{
-			config: libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: {}}),
-			modelsManager: &mockModelsManager{},
+			config:        libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: {}}, nil),
+			manager: &mockProviderManager{},
 		}
 		attachBifrostClient(t, h.config)
 		ctx := newTestRequestCtx(`{"name":"oauth","weight":1,"oauth_key_config":` + block + `}`)
@@ -2174,14 +2269,16 @@ func TestProviderKeyWrites_RejectUnknownOAuthKeyConfigFields(t *testing.T) {
 	t.Run("update", func(t *testing.T) {
 		h := &ProviderHandler{
 			config: libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{
-				schemas.OpenAI: {Keys: []schemas.Key{{ID: "key-1", Name: "oauth", Weight: 1, OAuthKeyConfig: &schemas.OAuthKeyConfig{
+				schemas.OpenAI: {},
+			}, map[schemas.ModelProvider][]schemas.Key{
+				schemas.OpenAI: {{ID: "key-1", Name: "oauth", Weight: 1, OAuthKeyConfig: &schemas.OAuthKeyConfig{
 					GrantType:    schemas.OAuthGrantClientCredentials,
 					TokenURL:     *schemas.NewSecretVar("https://idp.example/oauth2/token"),
 					ClientID:     schemas.NewSecretVar("id"),
 					ClientSecret: schemas.NewSecretVar("s"),
-				}}}},
+				}}},
 			}),
-			modelsManager: &mockModelsManager{},
+			manager: &mockProviderManager{},
 		}
 		attachBifrostClient(t, h.config)
 		ctx := newTestRequestCtx(`{"oauth_key_config":` + block + `}`)
@@ -2195,7 +2292,7 @@ func TestProviderKeyWrites_RejectUnknownOAuthKeyConfigFields(t *testing.T) {
 		if body := string(ctx.Response.Body()); !strings.Contains(body, `oauth_key_config: unknown field \"scope\"`) {
 			t.Fatalf("the response must name the unknown field, got %s", body)
 		}
-		if stored := libtest.Providers(h.config)[schemas.OpenAI].Keys[0]; len(stored.OAuthKeyConfig.Scopes) != 0 || stored.OAuthKeyConfig.ClientID.GetValue() != "id" {
+		if stored := h.config.GetProviderKeys(schemas.OpenAI)[0]; len(stored.OAuthKeyConfig.Scopes) != 0 || stored.OAuthKeyConfig.ClientID.GetValue() != "id" {
 			t.Fatalf("the stored key must be untouched, got %+v", stored.OAuthKeyConfig)
 		}
 	})

@@ -101,9 +101,6 @@ func (ep *clientGatewayEndpoint) telemetryIdentity(ctx *fasthttp.RequestCtx) *cl
 func (ep *clientGatewayEndpoint) telemetryConfig() *configtables.ClientGatewayTelemetryConfig {
 	ep.store.Mu.RLock()
 	defer ep.store.Mu.RUnlock()
-	if ep.store.ClientConfig == nil {
-		return nil
-	}
 	return ep.profile.Telemetry(ep.store.ClientConfig.OAuth2ServerConfig)
 }
 
@@ -410,8 +407,8 @@ type telemetryForwarder struct {
 
 // newTelemetryForwarder creates the forwarder; its workers start with the first
 // queued export. httpClient, when non-nil, supplies the outbound client (the
-// proxy-aware factory in a running server).
-func newTelemetryForwarder(httpClient func() *http.Client) *telemetryForwarder {
+// proxy-aware factory in a running server). identityLimiter paces exports per identity.
+func newTelemetryForwarder(httpClient func() *http.Client, identityLimiter *ipRateLimiter) *telemetryForwarder {
 	if httpClient == nil {
 		fallback := &http.Client{Timeout: clientGatewayTelemetryExportTimeout}
 		httpClient = func() *http.Client { return fallback }
@@ -420,7 +417,7 @@ func newTelemetryForwarder(httpClient func() *http.Client) *telemetryForwarder {
 		queue:           make(chan telemetryItem, clientGatewayTelemetryQueueItems),
 		maxBytes:        clientGatewayTelemetryQueueBytes,
 		client:          httpClient,
-		identityLimiter: newIPRateLimiter(clientGatewayTelemetryIdentityLimit, time.Minute),
+		identityLimiter: identityLimiter,
 		metrics:         newTelemetryMetrics(),
 		done:            make(chan struct{}),
 	}

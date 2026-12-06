@@ -64,6 +64,71 @@ type ProviderLimit struct {
 	RateLimitID string
 }
 
+// GrantedProviders lists the providers g's provider configs name, by name; none for a nil set.
+func GrantedProviders(g *GrantSet) []string {
+	if g == nil || len(g.Providers) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(g.Providers))
+	for _, p := range g.Providers {
+		out = append(out, p.Provider)
+	}
+	return out
+}
+
+// GrantedProviderKeys lists the key_ids g's provider configs name. A config that allows every key
+// of its provider ("*") names none: deleting one of those keys removes no grant row.
+func GrantedProviderKeys(g *GrantSet) []string {
+	if g == nil {
+		return nil
+	}
+	var out []string
+	for _, p := range g.Providers {
+		for _, id := range p.KeyIDs {
+			if id != "*" {
+				out = append(out, id)
+			}
+		}
+	}
+	return out
+}
+
+// GrantedMCPClients lists the MCP clients g grants, by client_id.
+func GrantedMCPClients(g *GrantSet) []string {
+	if g == nil || len(g.MCP) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(g.MCP))
+	for _, m := range g.MCP {
+		out = append(out, m.ClientID)
+	}
+	return out
+}
+
+// GrantedAgents lists the agents g grants, by name.
+func GrantedAgents(g *GrantSet) []string {
+	if g == nil {
+		return nil
+	}
+	return g.Agents
+}
+
+// GrantedVirtualMCPs lists the virtual MCPs assigned in g, by primary key (VirtualMCPKey).
+func GrantedVirtualMCPs(g *GrantSet) []string {
+	if g == nil || len(g.VirtualMCPIDs) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(g.VirtualMCPIDs))
+	for _, id := range g.VirtualMCPIDs {
+		out = append(out, VirtualMCPKey(id))
+	}
+	return out
+}
+
+// PoolKey is the set's key in the shared pool of grant sets: its content hash, set when the set is
+// sealed.
+func (g *GrantSet) PoolKey() [16]byte { return g.ID }
+
 // SealGrantSet sets g's ID from its content and returns g. Every field is written length-prefixed,
 // with nil apart from empty, so two sets that differ in anything differ in what is hashed. A set is
 // sealed once, after it is built and before it is interned.

@@ -16,6 +16,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/framework/webhooks"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
@@ -26,21 +27,24 @@ import (
 
 // configWebhookManager adapts a *lib.Config to WebhookEndpointManager,
 // mirroring the base server's per-endpoint reload/remove so handler tests
-// observe the same in-memory refresh the real wiring produces.
+// observe the same live-store refresh the real wiring produces.
 type configWebhookManager struct{ config *lib.Config }
 
-func (m configWebhookManager) ReloadWebhookEndpoint(ctx context.Context, id string) error {
-	endpoint, err := m.config.ConfigStore.GetWebhookEndpointByID(ctx, id)
-	if err != nil {
+// ReloadWebhookEndpoint re-reads the endpoint into the live store; a row that is gone answers
+// configstore.ErrNotFound, as the server does.
+func (m configWebhookManager) ReloadWebhookEndpoint(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
+	if err := m.config.LiveStore.Refresh(ctx, []livestore.Ref{{Kind: livestore.KindWebhookEndpoint, ID: id}}); err != nil {
 		return err
 	}
-	m.config.SetWebhookEndpoint(endpoint)
+	if _, ok := m.config.LiveStore.Collections.WebhookEndpoints.Get(id); !ok {
+		return configstore.ErrNotFound
+	}
 	return nil
 }
 
+// RemoveWebhookEndpoint drops the endpoint from the live store.
 func (m configWebhookManager) RemoveWebhookEndpoint(ctx context.Context, id string) error {
-	m.config.RemoveWebhookEndpoint(id)
-	return nil
+	return m.config.LiveStore.Refresh(ctx, []livestore.Ref{{Kind: livestore.KindWebhookEndpoint, ID: id, Remove: true}})
 }
 
 func newWebhookTestHandler(t *testing.T) (*WebhookHandler, *lib.Config) {
@@ -64,9 +68,14 @@ func newWebhookTestHandler(t *testing.T) (*WebhookHandler, *lib.Config) {
 	t.Cleanup(func() { logsStore.Close(context.Background()) })
 
 	config := &lib.Config{ConfigStore: store, LogsStore: logsStore}
+	live := liveStoreForTest(t)
+	require.NoError(t, config.AttachLiveStore(live))
+	require.NoError(t, live.LoadAll(ctx, store.DB()))
 	dispatcher := webhooks.NewDispatcher(ctx, "", 30*24*time.Hour, store, logsStore, config, testLogger{})
 	t.Cleanup(dispatcher.Stop)
-	return NewWebhookHandler(configWebhookManager{config}, config, dispatcher), config
+	h, err := NewWebhookHandler(configWebhookManager{config}, config, dispatcher)
+	require.NoError(t, err)
+	return h, config
 }
 
 func newWebhookRequestCtx(body string, pathParams map[string]string) *fasthttp.RequestCtx {
@@ -570,27 +579,47 @@ func TestWebhookHandlerPrivateEndpointRegistrationRequiresAuth(t *testing.T) {
 // failingReloadWebhookManager reports a reload failure after the database write has committed.
 type failingReloadWebhookManager struct{ configWebhookManager }
 
-func (failingReloadWebhookManager) ReloadWebhookEndpoint(context.Context, string) error {
+func (failingReloadWebhookManager) ReloadWebhookEndpoint(context.Context, string, ...livestore.RefreshOption) error {
 	return errors.New("reload failed")
 }
 
+// TestWebhookHandlerAuditsCommittedChangesWhenReloadFails checks a webhook write whose in-memory
+// reload fails still records its audit event, and answers as a saved change: create and secret
+// rotation return the one-time secret with loaded false, since it is shown nowhere else, and update
+// answers the shared saved-but-not-loaded 500.
 func TestWebhookHandlerAuditsCommittedChangesWhenReloadFails(t *testing.T) {
 	handler, config := newWebhookTestHandler(t)
 	id, _ := createTestWebhookEndpoint(t, handler, "reload-fail")
-	failing := NewWebhookHandler(failingReloadWebhookManager{configWebhookManager{config}}, config, nil)
+	failing, err := NewWebhookHandler(failingReloadWebhookManager{configWebhookManager{config}}, config, nil)
+	require.NoError(t, err)
+	requireSecretNotLoaded := func(ctx *fasthttp.RequestCtx) {
+		t.Helper()
+		var body struct {
+			Secret string `json:"secret"`
+			Loaded *bool  `json:"loaded"`
+		}
+		require.NoError(t, json.Unmarshal(ctx.Response.Body(), &body))
+		require.NotEmpty(t, body.Secret, "the one-time secret is still returned")
+		require.NotNil(t, body.Loaded)
+		require.False(t, *body.Loaded)
+	}
 
 	createCtx := newWebhookRequestCtx(`{"name":"reload-fail-new","url":"https://93.184.216.34/hook","events":["async_job.completed"]}`, nil)
 	failing.createWebhookEndpoint(createCtx)
-	require.Equal(t, fasthttp.StatusInternalServerError, createCtx.Response.StatusCode())
+	require.Equal(t, fasthttp.StatusCreated, createCtx.Response.StatusCode())
+	requireSecretNotLoaded(createCtx)
 	requireSingleAuditChange(t, createCtx, "webhook.created")
 
 	updateCtx := newWebhookRequestCtx(`{"name":"reload-fail","url":"https://93.184.216.34/other","events":["async_job.completed"]}`, map[string]string{"id": id})
 	failing.updateWebhookEndpoint(updateCtx)
 	require.Equal(t, fasthttp.StatusInternalServerError, updateCtx.Response.StatusCode())
+	require.Contains(t, string(updateCtx.Response.Body()), "Webhook endpoint updated in database but failed to reload in-memory state")
+	require.NotContains(t, string(updateCtx.Response.Body()), "reload failed", "the answer carries no error text")
 	requireSingleAuditChange(t, updateCtx, "webhook.updated")
 
 	rotateCtx := newWebhookRequestCtx("", map[string]string{"id": id})
 	failing.rotateWebhookEndpointSecret(rotateCtx)
-	require.Equal(t, fasthttp.StatusInternalServerError, rotateCtx.Response.StatusCode())
+	require.Equal(t, fasthttp.StatusOK, rotateCtx.Response.StatusCode())
+	requireSecretNotLoaded(rotateCtx)
 	requireSingleAuditChange(t, rotateCtx, "webhook.secret_rotated")
 }

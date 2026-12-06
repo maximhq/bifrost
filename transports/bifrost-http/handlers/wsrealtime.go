@@ -47,8 +47,12 @@ type WSRealtimeHandler struct {
 	sessions     *bfws.SessionManager
 }
 
-// NewWSRealtimeHandler creates a new Realtime WebSocket handler.
-func NewWSRealtimeHandler(client *bifrost.Bifrost, config *lib.Config, pool *bfws.Pool) *WSRealtimeHandler {
+// NewWSRealtimeHandler creates a new Realtime WebSocket handler. client, config and pool are
+// required.
+func NewWSRealtimeHandler(client *bifrost.Bifrost, config *lib.Config, pool *bfws.Pool) (*WSRealtimeHandler, error) {
+	if err := requireWSDependencies("ws realtime", client, config, pool); err != nil {
+		return nil, err
+	}
 	maxConns := config.WebSocketConfig.MaxConnections
 
 	return &WSRealtimeHandler{
@@ -57,7 +61,7 @@ func NewWSRealtimeHandler(client *bifrost.Bifrost, config *lib.Config, pool *bfw
 		handlerStore: config,
 		pool:         pool,
 		sessions:     bfws.NewSessionManager(maxConns),
-	}
+	}, nil
 }
 
 // RegisterRoutes registers the Realtime WebSocket endpoint at the base path and the OpenAI and Azure integration paths,
@@ -677,7 +681,7 @@ func (h *WSRealtimeHandler) openRealtimeUpstream(
 	}
 	var proxyConfig *schemas.ProxyConfig
 	if stored, ok := h.config.LiveStore.Collections.Providers.Get(string(providerKey)); ok {
-		proxyConfig = stored.Settings.ProxyConfig
+		proxyConfig = stored.Config.ProxyConfig
 	}
 	upstream, err := h.pool.Get(bfws.PoolKey{
 		Provider: providerKey,

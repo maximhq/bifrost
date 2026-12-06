@@ -28,10 +28,6 @@ func (stubConfigManager) UpdateDropExcessRequests(context.Context, bool)        
 func (stubConfigManager) UpdateMCPToolManagerConfig(context.Context, int, int, string, bool, int, int, *schemas.MCPCodeModeLimits) error {
 	return nil
 }
-func (stubConfigManager) ReloadPlugin(context.Context, string, *string, any, *schemas.PluginPlacement, *int) error {
-	return nil
-}
-func (stubConfigManager) RemovePlugin(context.Context, string) error { return nil }
 func (stubConfigManager) ReloadProxyConfig(context.Context, *configtables.GlobalProxyConfig) error {
 	return nil
 }
@@ -46,8 +42,8 @@ func (stubConfigManager) ReloadHeaderFilterConfig(context.Context, *configtables
 func TestUpdateConfig_PersistsVKRotationCooldown(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := newRealOAuth2Store(t)
-	cfg := newTestOAuth2Config(store, configtables.MCPServerAuthModeHeaders, false)
-	h := &ConfigHandler{store: cfg, configManager: stubConfigManager{}}
+	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
+	h := &ConfigHandler{store: cfg, manager: stubConfigManager{}, pluginManager: noopPluginManager{}}
 
 	save := func(t *testing.T, cooldownJSON string) {
 		t.Helper()
@@ -93,8 +89,8 @@ func TestUpdateConfig_PersistsVKRotationCooldown(t *testing.T) {
 func TestUpdateConfig_MCPMaxProtocolVersion(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := newRealOAuth2Store(t)
-	cfg := newTestOAuth2Config(store, configtables.MCPServerAuthModeHeaders, false)
-	h := &ConfigHandler{store: cfg, configManager: stubConfigManager{}}
+	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
+	h := &ConfigHandler{store: cfg, manager: stubConfigManager{}, pluginManager: noopPluginManager{}}
 	save := func(t *testing.T, body string) int {
 		t.Helper()
 		ctx := putConfigCtx(`{"client_config":{` + body + `"log_retention_days":7}}`)
@@ -138,7 +134,7 @@ func TestUpdateConfig_MCPMaxProtocolVersion(t *testing.T) {
 
 	// A refused cap changes nothing live: drop_excess_requests in the same request is not applied.
 	recorder := &dropExcessRecorder{}
-	h.configManager = recorder
+	h.manager = recorder
 	require.Equal(t, fasthttp.StatusBadRequest, save(t, `"drop_excess_requests":true,"mcp_server_max_protocol_version":"latest",`))
 	assert.Empty(t, recorder.applied, "drop_excess_requests was applied before the cap was refused")
 	persisted, err := store.GetClientConfig(bgCtx())
@@ -175,9 +171,9 @@ func (r *tokenizerRecorder) ReloadClientConfigFromConfigStore(context.Context) e
 func TestUpdateConfig_UsageEstimationTokenizers(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := newRealOAuth2Store(t)
-	cfg := newTestOAuth2Config(store, configtables.MCPServerAuthModeHeaders, false)
+	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
 	recorder := &tokenizerRecorder{}
-	h := &ConfigHandler{store: cfg, configManager: recorder}
+	h := &ConfigHandler{store: cfg, manager: recorder, pluginManager: noopPluginManager{}}
 	recorder.stored = func() []string {
 		persisted, err := store.GetClientConfig(bgCtx())
 		require.NoError(t, err)
@@ -222,13 +218,12 @@ func TestUpdateConfig_UsageEstimationTokenizers(t *testing.T) {
 	assert.Empty(t, recorder.applied[2])
 }
 
-// PUT /api/config sets disable_usage_estimation and persists it. Omitting the field keeps the stored
-// value.
+// PUT /api/config accepts both booleans, keeps the stored value on omission, and rejects null.
 func TestUpdateConfig_DisableUsageEstimation(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := newRealOAuth2Store(t)
-	cfg := newTestOAuth2Config(store, configtables.MCPServerAuthModeHeaders, false)
-	h := &ConfigHandler{store: cfg, configManager: stubConfigManager{}}
+	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
+	h := &ConfigHandler{store: cfg, manager: stubConfigManager{}, pluginManager: noopPluginManager{}}
 	save := func(t *testing.T, body string) int {
 		t.Helper()
 		ctx := putConfigCtx(`{"client_config":{` + body + `"log_retention_days":7}}`)
@@ -251,7 +246,19 @@ func TestUpdateConfig_DisableUsageEstimation(t *testing.T) {
 
 	require.Equal(t, fasthttp.StatusOK, save(t, ``))
 	assert.True(t, stored(t), "omitted keeps the stored value")
+	assert.True(t, cfg.ClientConfig.DisableUsageEstimation, "omitted keeps the live value")
+
+	ctx := putConfigCtx(`{"client_config":{"disable_usage_estimation": null,"log_retention_days":14}}`)
+	h.updateConfig(ctx)
+	assert.Equal(t, fasthttp.StatusBadRequest, ctx.Response.StatusCode())
+	assert.Contains(t, string(ctx.Response.Body()), "disable_usage_estimation must be true or false")
+	assert.True(t, stored(t), "a rejected null leaves the stored value unchanged")
+	assert.True(t, cfg.ClientConfig.DisableUsageEstimation, "a rejected null leaves the live value unchanged")
+	persisted, err := store.GetClientConfig(bgCtx())
+	require.NoError(t, err)
+	assert.EqualValues(t, 7, persisted.LogRetentionDays, "no part of the rejected save is persisted")
 
 	require.Equal(t, fasthttp.StatusOK, save(t, `"disable_usage_estimation":false,`))
 	assert.False(t, stored(t))
+	assert.False(t, cfg.ClientConfig.DisableUsageEstimation, "explicit false clears the live setting")
 }

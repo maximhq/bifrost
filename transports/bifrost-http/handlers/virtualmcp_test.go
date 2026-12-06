@@ -12,6 +12,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -39,7 +40,8 @@ func TestValidateToolSpecs_NamesAClientByID(t *testing.T) {
 	manager := mcp.NewMCPManager(context.Background(), schemas.MCPConfig{}, mcpClientsAccount{clients: []*schemas.MCPClientConfig{alpha}}, nil, &mockLogger{}, nil)
 	require.NoError(t, manager.AddClient(context.Background(), alpha.ID))
 	client.SetMCPManager(manager)
-	h := &VirtualMCPHandler{client: client, logger: &mockLogger{}}
+	h, err := NewVirtualMCPHandler(&lib.Config{}, client, pricingOverrideTestGovernanceManager{}, &mockLogger{})
+	require.NoError(t, err)
 
 	assert.Equal(t, "", h.validateToolSpecs([]configstoreTables.MCPToolSpec{{MCPClientID: "client-alpha", ToolNames: []string{"echo"}}}))
 	assert.Equal(t, "invalid MCP client IDs: alpha", h.validateToolSpecs([]configstoreTables.MCPToolSpec{{MCPClientID: "alpha", ToolNames: []string{"echo"}}}))
@@ -77,7 +79,8 @@ func TestListVirtualMCPs_FiltersByMCPClientID(t *testing.T) {
 			Name: name, Enabled: true, ParsedTools: []configstoreTables.MCPToolSpec{{MCPClientID: "other", ToolNames: []string{"*"}}},
 		}))
 	}
-	h := &VirtualMCPHandler{store: &lib.Config{ConfigStore: store}, logger: &mockLogger{}}
+	h, err := NewVirtualMCPHandler(&lib.Config{ConfigStore: store}, &bifrost.Bifrost{}, pricingOverrideTestGovernanceManager{}, &mockLogger{})
+	require.NoError(t, err)
 
 	list := func(query string) map[string]any {
 		t.Helper()
@@ -113,7 +116,7 @@ type failingAssignmentGovernanceManager struct {
 }
 
 // ReloadVirtualMCPAssignment records the reload and fails it.
-func (m *failingAssignmentGovernanceManager) ReloadVirtualMCPAssignment(_ context.Context, _ string, _ uint, attached bool) error {
+func (m *failingAssignmentGovernanceManager) ReloadVirtualMCPAssignment(_ context.Context, _ string, _ uint, attached bool, opts ...livestore.RefreshOption) error {
 	m.reloads = append(m.reloads, attached)
 	return errors.New("reload failed")
 }
@@ -146,6 +149,7 @@ func TestVirtualMCPAssignmentReloadFailureAnswers500(t *testing.T) {
 	attach := call(h.attachVirtualKey)
 	assert.Equal(t, fasthttp.StatusInternalServerError, attach.Response.StatusCode(), string(attach.Response.Body()))
 	assert.Contains(t, string(attach.Response.Body()), "Virtual MCP assignment attached in database but failed to reload in-memory state")
+	requireSingleAuditChange(t, attach, "virtual_mcp.virtual_key_attached")
 	ids, err := store.GetVirtualMCPIDsForVirtualKey(ctx, "vk-1")
 	require.NoError(t, err)
 	assert.Equal(t, []uint{def.ID}, ids, "the attachment stands")
@@ -153,9 +157,78 @@ func TestVirtualMCPAssignmentReloadFailureAnswers500(t *testing.T) {
 	detach := call(h.detachVirtualKey)
 	assert.Equal(t, fasthttp.StatusInternalServerError, detach.Response.StatusCode(), string(detach.Response.Body()))
 	assert.Contains(t, string(detach.Response.Body()), "Virtual MCP assignment detached in database but failed to reload in-memory state")
+	requireSingleAuditChange(t, detach, "virtual_mcp.virtual_key_detached")
 	ids, err = store.GetVirtualMCPIDsForVirtualKey(ctx, "vk-1")
 	require.NoError(t, err)
 	assert.Empty(t, ids, "the detachment stands")
 
 	assert.Equal(t, []bool{true, false}, manager.reloads)
+}
+
+// vmcpDeleteGovernanceManager records the definition removals a Virtual MCP delete asks for and
+// answers each with err.
+type vmcpDeleteGovernanceManager struct {
+	reloadCountingGovernanceManager
+	removed []uint
+	err     error
+}
+
+// RemoveVirtualMCP records the removal and drops nothing.
+func (m *vmcpDeleteGovernanceManager) RemoveVirtualMCP(_ context.Context, id uint) error {
+	m.removed = append(m.removed, id)
+	return m.err
+}
+
+// newVirtualMCPDeleteFixture saves a Virtual MCP assigned to one key and returns its ID.
+func newVirtualMCPDeleteFixture(t *testing.T, store configstore.ConfigStore) uint {
+	t.Helper()
+	ctx := context.Background()
+	def := &configstoreTables.TableVirtualMCP{Name: "Assigned", Enabled: true, ParsedTools: []configstoreTables.MCPToolSpec{{MCPClientID: "c1", ToolNames: []string{"*"}}}}
+	require.NoError(t, store.CreateVirtualMCP(ctx, def))
+	require.NoError(t, store.CreateVirtualKey(ctx, &configstoreTables.TableVirtualKey{ID: "vk-assigned", Name: "assigned", Value: *schemas.NewSecretVar("sk-bf-assigned"), IsActive: schemas.Ptr(true)}))
+	require.NoError(t, store.AttachVirtualMCPToVirtualKey(ctx, def.ID, "vk-assigned"))
+	return def.ID
+}
+
+// deleteVirtualMCPRequest deletes the Virtual MCP id through the handler and returns the request.
+func deleteVirtualMCPRequest(h *VirtualMCPHandler, id uint) *fasthttp.RequestCtx {
+	reqCtx := newTestRequestCtx("")
+	reqCtx.SetUserValue("id", strconv.FormatUint(uint64(id), 10))
+	h.deleteVirtualMCP(reqCtx)
+	return reqCtx
+}
+
+// TestDeleteVirtualMCPMakesOneRemovalAndNoKeyReloadOfItsOwn pins that a delete cascades over the
+// assignments and makes one removal call and no key reload of its own: the removal re-reads the
+// keys the Virtual MCP was assigned to through the live store's links, so no key record keeps the
+// deleted ID (TestDeleteRoutesFollowTheDeleteRule checks the re-read).
+func TestDeleteVirtualMCPMakesOneRemovalAndNoKeyReloadOfItsOwn(t *testing.T) {
+	store := setupPricingOverrideHandlerStore(t)
+	id := newVirtualMCPDeleteFixture(t, store)
+	gm := &vmcpDeleteGovernanceManager{}
+	h := &VirtualMCPHandler{store: &lib.Config{ConfigStore: store}, governanceManager: gm, logger: &mockLogger{}}
+
+	reqCtx := deleteVirtualMCPRequest(h, id)
+	require.Equal(t, fasthttp.StatusOK, reqCtx.Response.StatusCode(), string(reqCtx.Response.Body()))
+	assert.Equal(t, []uint{id}, gm.removed, "one removal call")
+	assert.Empty(t, gm.reloadedBatches, "no separate key reload")
+	assigned, err := store.GetVirtualKeyIDsForVirtualMCP(context.Background(), id)
+	require.NoError(t, err)
+	assert.Empty(t, assigned, "the delete cascaded over the assignment")
+}
+
+// TestDeleteVirtualMCPAnswers500WhenAssignedKeysCannotReload pins that a delete whose removal fails
+// is saved but answered 500, as every write whose in-memory reload fails is.
+func TestDeleteVirtualMCPAnswers500WhenAssignedKeysCannotReload(t *testing.T) {
+	store := setupPricingOverrideHandlerStore(t)
+	id := newVirtualMCPDeleteFixture(t, store)
+	gm := &vmcpDeleteGovernanceManager{err: &lib.SavedNotAppliedError{Err: errors.New("database unreachable")}}
+	h := &VirtualMCPHandler{store: &lib.Config{ConfigStore: store}, governanceManager: gm, logger: &mockLogger{}}
+
+	reqCtx := deleteVirtualMCPRequest(h, id)
+	assert.Equal(t, fasthttp.StatusInternalServerError, reqCtx.Response.StatusCode())
+	assert.Contains(t, string(reqCtx.Response.Body()), "Virtual MCP deleted in database but failed to reload in-memory state")
+	requireSingleAuditChange(t, reqCtx, "virtual_mcp.deleted")
+	_, err := store.GetVirtualMCPByID(context.Background(), id)
+	assert.ErrorIs(t, err, configstore.ErrNotFound, "the delete itself was saved")
 }

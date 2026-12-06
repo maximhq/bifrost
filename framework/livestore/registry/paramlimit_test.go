@@ -31,8 +31,8 @@ func withMissingIDs(ids ...string) []string {
 // TestProvidersByNameReadsMoreNamesThanTheParameterLimit checks that a refresh of more provider
 // names than one statement may bind still reads the ones that exist.
 func TestProvidersByNameReadsMoreNamesThanTheParameterLimit(t *testing.T) {
-	store := newProviderDB(t, map[schemas.ModelProvider]configstore.ProviderConfig{
-		schemas.OpenAI: {Keys: []schemas.Key{key("o1")}},
+	store := newProviderDB(t, map[schemas.ModelProvider][]schemas.Key{
+		schemas.OpenAI: {key("o1")},
 	})
 	rows, err := ProvidersByName(context.Background(), store.DB(), withMissingIDs(string(schemas.OpenAI)))
 	require.NoError(t, err)
@@ -44,8 +44,8 @@ func TestProvidersByNameReadsMoreNamesThanTheParameterLimit(t *testing.T) {
 // of more providers' keys, than one statement may bind still reads the ones that exist.
 func TestProviderKeysByIDReadsMoreIDsThanTheParameterLimit(t *testing.T) {
 	ctx := context.Background()
-	store := newProviderDB(t, map[schemas.ModelProvider]configstore.ProviderConfig{
-		schemas.OpenAI: {Keys: []schemas.Key{key("o1")}},
+	store := newProviderDB(t, map[schemas.ModelProvider][]schemas.Key{
+		schemas.OpenAI: {key("o1")},
 	})
 	recs, err := ProviderKeysByID(ctx, store.DB(), withMissingIDs("o1"))
 	require.NoError(t, err)
@@ -102,12 +102,12 @@ func TestTeamsByIDReadsMoreTeamsThanTheParameterLimit(t *testing.T) {
 	}
 }
 
-// TestModelConfigsByKeysReadsMoreKeysThanTheParameterLimit checks that a refresh of the model
-// configs of more keys than one statement may bind still reads the ones those keys scope.
-func TestModelConfigsByKeysReadsMoreKeysThanTheParameterLimit(t *testing.T) {
+// TestModelConfigsByScopeReadsMoreScopeIDsThanTheParameterLimit checks that a refresh of the model
+// configs of more scope IDs than one statement may bind still reads the ones those IDs scope.
+func TestModelConfigsByScopeReadsMoreScopeIDsThanTheParameterLimit(t *testing.T) {
 	db := newProviderDB(t, nil).DB()
 	insert(t, db, &tables.TableModelConfig{ID: "mc-1", ModelName: "gpt-4o", Scope: tables.ModelConfigScopeVirtualKey, ScopeID: ptr("vk-1")})
-	rows, err := ModelConfigsByKeys(context.Background(), db, withMissingIDs("vk-1"))
+	rows, err := ModelConfigsByScope(context.Background(), db, tables.ModelConfigScopeVirtualKey, withMissingIDs("vk-1"))
 	require.NoError(t, err)
 	require.Equal(t, []string{"mc-1"}, modelConfigIDsOf(rows))
 }
@@ -299,4 +299,18 @@ func TestPricingOverridesByIDReadsMoreIDsThanTheParameterLimit(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, rows, 1)
 	require.Equal(t, "po-1", PricingOverrideID(rows[0]))
+}
+
+// TestWebhookEndpointsByIDReadsMoreIDsThanTheParameterLimit checks that a refresh of more webhook
+// endpoint IDs than one statement may bind still reads the endpoints that exist.
+func TestWebhookEndpointsByIDReadsMoreIDsThanTheParameterLimit(t *testing.T) {
+	db := newProviderDB(t, nil).DB()
+	insert(t, db, &tables.TableWebhookEndpoint{
+		ID: "wh-1", Name: "billing-hook", URL: "https://93.184.216.34/hook",
+		Events: []tables.WebhookEvent{tables.WebhookEventAsyncJobCompleted},
+	})
+	rows, err := WebhookEndpointsByID(context.Background(), db, withMissingIDs("wh-1"))
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.Equal(t, "wh-1", WebhookEndpointID(rows[0]))
 }

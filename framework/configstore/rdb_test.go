@@ -674,20 +674,19 @@ func TestUpdateProvidersConfig_CreateNew(t *testing.T) {
 	store := setupRDBTestStore(t)
 	ctx := context.Background()
 
-	providers := map[schemas.ModelProvider]ProviderConfig{
+	providers := map[schemas.ModelProvider]ProviderConfig{"openai": {}}
+	keys := map[schemas.ModelProvider][]schemas.Key{
 		"openai": {
-			Keys: []schemas.Key{
-				{
-					ID:     "key-uuid-1",
-					Name:   "openai-primary",
-					Value:  *schemas.NewSecretVar("sk-test-key"),
-					Weight: 1.0,
-				},
+			{
+				ID:     "key-uuid-1",
+				Name:   "openai-primary",
+				Value:  *schemas.NewSecretVar("sk-test-key"),
+				Weight: 1.0,
 			},
 		},
 	}
 
-	err := store.UpdateProvidersConfig(ctx, providers)
+	err := store.UpdateProvidersConfig(ctx, providers, keys)
 	require.NoError(t, err)
 
 	// Verify provider was created
@@ -695,8 +694,44 @@ func TestUpdateProvidersConfig_CreateNew(t *testing.T) {
 	require.NoError(t, err)
 	assert.Len(t, result, 1)
 	assert.Contains(t, result, schemas.ModelProvider("openai"))
-	assert.Len(t, result["openai"].Keys, 1)
-	assert.Equal(t, "openai-primary", result["openai"].Keys[0].Name)
+	openaiKeys := storedProviderKeys(t, store, "openai")
+	assert.Len(t, openaiKeys, 1)
+	assert.Equal(t, "openai-primary", openaiKeys[0].Name)
+}
+
+// TestUpdateProvidersConfig_ServiceTierRoundTrip pins that a key's service_tier and an alias's
+// survive save and reload, and that clearing the key tier persists.
+func TestUpdateProvidersConfig_ServiceTierRoundTrip(t *testing.T) {
+	store := setupRDBTestStore(t)
+	ctx := context.Background()
+	priority := schemas.BifrostServiceTierPriority
+	flex := schemas.BifrostServiceTierFlex
+
+	key := schemas.Key{
+		ID:          "key-uuid-1",
+		Name:        "vertex-priority",
+		Value:       *schemas.NewSecretVar("sk-test-key"),
+		Weight:      0,
+		ServiceTier: &priority,
+		Aliases:     schemas.KeyAliases{"carbon-flex": {ModelID: "gemini-4-carbon", ServiceTier: &flex}},
+	}
+	require.NoError(t, store.UpdateProvidersConfig(ctx, map[schemas.ModelProvider]ProviderConfig{"vertex": {}}, map[schemas.ModelProvider][]schemas.Key{"vertex": {key}}))
+
+	keys := storedProviderKeys(t, store, "vertex")
+	require.Len(t, keys, 1)
+	got := keys[0]
+	require.NotNil(t, got.ServiceTier, "key service_tier must survive the round trip")
+	assert.Equal(t, priority, *got.ServiceTier)
+	alias, ok := got.Aliases["carbon-flex"]
+	require.True(t, ok)
+	require.NotNil(t, alias.ServiceTier, "alias service_tier must survive the round trip")
+	assert.Equal(t, flex, *alias.ServiceTier)
+
+	key.ServiceTier = nil
+	require.NoError(t, store.UpdateProvidersConfig(ctx, map[schemas.ModelProvider]ProviderConfig{"vertex": {}}, map[schemas.ModelProvider][]schemas.Key{"vertex": {key}}))
+	keys = storedProviderKeys(t, store, "vertex")
+	require.Len(t, keys, 1)
+	assert.Nil(t, keys[0].ServiceTier, "clearing the key service_tier must persist")
 }
 
 func TestUpdateProvidersConfig_UpdateExistingByKeyID(t *testing.T) {
@@ -704,40 +739,36 @@ func TestUpdateProvidersConfig_UpdateExistingByKeyID(t *testing.T) {
 	ctx := context.Background()
 
 	// Create initial provider with key
-	providers := map[schemas.ModelProvider]ProviderConfig{
+	providers := map[schemas.ModelProvider]ProviderConfig{"openai": {}}
+	keys := map[schemas.ModelProvider][]schemas.Key{
 		"openai": {
-			Keys: []schemas.Key{
-				{
-					ID:     "key-uuid-1",
-					Name:   "openai-primary",
-					Value:  *schemas.NewSecretVar("sk-test-key-v1"),
-					Weight: 1.0,
-				},
+			{
+				ID:     "key-uuid-1",
+				Name:   "openai-primary",
+				Value:  *schemas.NewSecretVar("sk-test-key-v1"),
+				Weight: 1.0,
 			},
 		},
 	}
-	err := store.UpdateProvidersConfig(ctx, providers)
+	err := store.UpdateProvidersConfig(ctx, providers, keys)
 	require.NoError(t, err)
 
 	// Update with same KeyID but different value
-	providers["openai"] = ProviderConfig{
-		Keys: []schemas.Key{
-			{
-				ID:     "key-uuid-1", // Same KeyID
-				Name:   "openai-primary",
-				Value:  *schemas.NewSecretVar("sk-test-key-v2"), // Updated value
-				Weight: 2.0,
-			},
+	keys["openai"] = []schemas.Key{
+		{
+			ID:     "key-uuid-1", // Same KeyID
+			Name:   "openai-primary",
+			Value:  *schemas.NewSecretVar("sk-test-key-v2"), // Updated value
+			Weight: 2.0,
 		},
 	}
-	err = store.UpdateProvidersConfig(ctx, providers)
+	err = store.UpdateProvidersConfig(ctx, providers, keys)
 	require.NoError(t, err)
 
 	// Verify key was updated, not duplicated
-	result, err := store.GetProvidersConfig(ctx)
-	require.NoError(t, err)
-	assert.Len(t, result["openai"].Keys, 1)
-	assert.Equal(t, "sk-test-key-v2", result["openai"].Keys[0].Value.Val)
+	openaiKeys := storedProviderKeys(t, store, "openai")
+	assert.Len(t, openaiKeys, 1)
+	assert.Equal(t, "sk-test-key-v2", openaiKeys[0].Value.Val)
 }
 
 func TestUpdateProvidersConfig_UpdateExistingByName_FallbackFix(t *testing.T) {
@@ -747,41 +778,37 @@ func TestUpdateProvidersConfig_UpdateExistingByName_FallbackFix(t *testing.T) {
 	ctx := context.Background()
 
 	// Create initial provider with key
-	providers := map[schemas.ModelProvider]ProviderConfig{
+	providers := map[schemas.ModelProvider]ProviderConfig{"openai": {}}
+	keys := map[schemas.ModelProvider][]schemas.Key{
 		"openai": {
-			Keys: []schemas.Key{
-				{
-					ID:     "original-uuid",
-					Name:   "openai-primary",
-					Value:  *schemas.NewSecretVar("sk-test-key-v1"),
-					Weight: 1.0,
-				},
+			{
+				ID:     "original-uuid",
+				Name:   "openai-primary",
+				Value:  *schemas.NewSecretVar("sk-test-key-v1"),
+				Weight: 1.0,
 			},
 		},
 	}
-	err := store.UpdateProvidersConfig(ctx, providers)
+	err := store.UpdateProvidersConfig(ctx, providers, keys)
 	require.NoError(t, err)
 
 	// Simulate config reload with NEW UUID (as happens when loading from config file)
-	providers["openai"] = ProviderConfig{
-		Keys: []schemas.Key{
-			{
-				ID:     "new-uuid-from-config-reload", // Different UUID!
-				Name:   "openai-primary",              // Same name
-				Value:  *schemas.NewSecretVar("sk-test-key-v2"),
-				Weight: 1.5,
-			},
+	keys["openai"] = []schemas.Key{
+		{
+			ID:     "new-uuid-from-config-reload", // Different UUID!
+			Name:   "openai-primary",              // Same name
+			Value:  *schemas.NewSecretVar("sk-test-key-v2"),
+			Weight: 1.5,
 		},
 	}
-	err = store.UpdateProvidersConfig(ctx, providers)
+	err = store.UpdateProvidersConfig(ctx, providers, keys)
 	require.NoError(t, err, "Should not fail with unique constraint violation")
 
 	// Verify key was updated (not duplicated) and original KeyID preserved
-	result, err := store.GetProvidersConfig(ctx)
-	require.NoError(t, err)
-	assert.Len(t, result["openai"].Keys, 1, "Should have exactly one key, not duplicated")
-	assert.Equal(t, "sk-test-key-v2", result["openai"].Keys[0].Value.Val, "Value should be updated")
-	assert.Equal(t, "original-uuid", result["openai"].Keys[0].ID, "Original KeyID should be preserved")
+	openaiKeys := storedProviderKeys(t, store, "openai")
+	assert.Len(t, openaiKeys, 1, "Should have exactly one key, not duplicated")
+	assert.Equal(t, "sk-test-key-v2", openaiKeys[0].Value.Val, "Value should be updated")
+	assert.Equal(t, "original-uuid", openaiKeys[0].ID, "Original KeyID should be preserved")
 }
 
 // storedProviderKey returns provider's stored key keyID as GetProviderKeys reads it, failing the
@@ -799,6 +826,15 @@ func storedProviderKey(t *testing.T, store *RDBConfigStore, provider schemas.Mod
 	return nil
 }
 
+// storedProviderKeys returns provider's stored keys as GetProviderKeys reads them, in creation
+// order, failing the test when the read fails.
+func storedProviderKeys(t *testing.T, store *RDBConfigStore, provider schemas.ModelProvider) []schemas.Key {
+	t.Helper()
+	keys, err := store.GetProviderKeys(context.Background(), provider)
+	require.NoError(t, err)
+	return keys
+}
+
 // TestUpdateProvidersConfig_EnabledFromFileIsPersisted verifies that an explicit enabled
 // value on an existing key is written to the store, while a key that leaves enabled unset
 // keeps the stored value (for example a toggle made in the UI).
@@ -807,15 +843,14 @@ func TestUpdateProvidersConfig_EnabledFromFileIsPersisted(t *testing.T) {
 	ctx := context.Background()
 	enabledFalse := false
 
-	providers := map[schemas.ModelProvider]ProviderConfig{
+	providers := map[schemas.ModelProvider]ProviderConfig{"openai": {}}
+	keys := map[schemas.ModelProvider][]schemas.Key{
 		"openai": {
-			Keys: []schemas.Key{
-				{ID: "key-a", Name: "key-a", Value: *schemas.NewSecretVar("sk-a"), Weight: 1.0},
-				{ID: "key-b", Name: "key-b", Value: *schemas.NewSecretVar("sk-b"), Weight: 1.0},
-			},
+			{ID: "key-a", Name: "key-a", Value: *schemas.NewSecretVar("sk-a"), Weight: 1.0},
+			{ID: "key-b", Name: "key-b", Value: *schemas.NewSecretVar("sk-b"), Weight: 1.0},
 		},
 	}
-	require.NoError(t, store.UpdateProvidersConfig(ctx, providers))
+	require.NoError(t, store.UpdateProvidersConfig(ctx, providers, keys))
 
 	// key-b is disabled outside the file, as the UI toggle does
 	keyB := storedProviderKey(t, store, "openai", "key-b")
@@ -823,18 +858,14 @@ func TestUpdateProvidersConfig_EnabledFromFileIsPersisted(t *testing.T) {
 	require.NoError(t, store.UpdateProviderKey(ctx, "openai", "key-b", *keyB))
 
 	// The file now disables key-a and still leaves enabled unset on key-b
-	providers["openai"] = ProviderConfig{
-		Keys: []schemas.Key{
-			{ID: "key-a", Name: "key-a", Value: *schemas.NewSecretVar("sk-a"), Weight: 1.0, Enabled: &enabledFalse},
-			{ID: "key-b", Name: "key-b", Value: *schemas.NewSecretVar("sk-b"), Weight: 1.0},
-		},
+	keys["openai"] = []schemas.Key{
+		{ID: "key-a", Name: "key-a", Value: *schemas.NewSecretVar("sk-a"), Weight: 1.0, Enabled: &enabledFalse},
+		{ID: "key-b", Name: "key-b", Value: *schemas.NewSecretVar("sk-b"), Weight: 1.0},
 	}
-	require.NoError(t, store.UpdateProvidersConfig(ctx, providers))
+	require.NoError(t, store.UpdateProvidersConfig(ctx, providers, keys))
 
-	result, err := store.GetProvidersConfig(ctx)
-	require.NoError(t, err)
 	enabledByName := map[string]bool{}
-	for _, key := range result["openai"].Keys {
+	for _, key := range storedProviderKeys(t, store, "openai") {
 		require.NotNil(t, key.Enabled)
 		enabledByName[key.Name] = *key.Enabled
 	}
@@ -847,27 +878,27 @@ func TestUpdateProvidersConfig_MultipleKeys(t *testing.T) {
 	ctx := context.Background()
 
 	providers := map[schemas.ModelProvider]ProviderConfig{
+		"openai":    {},
+		"anthropic": {},
+	}
+	keys := map[schemas.ModelProvider][]schemas.Key{
 		"openai": {
-			Keys: []schemas.Key{
-				{ID: "key-1", Name: "openai-primary", Value: *schemas.NewSecretVar("sk-key-1"), Weight: 1.0},
-				{ID: "key-2", Name: "openai-secondary", Value: *schemas.NewSecretVar("sk-key-2"), Weight: 0.5},
-			},
+			{ID: "key-1", Name: "openai-primary", Value: *schemas.NewSecretVar("sk-key-1"), Weight: 1.0},
+			{ID: "key-2", Name: "openai-secondary", Value: *schemas.NewSecretVar("sk-key-2"), Weight: 0.5},
 		},
 		"anthropic": {
-			Keys: []schemas.Key{
-				{ID: "key-3", Name: "anthropic-main", Value: *schemas.NewSecretVar("sk-key-3"), Weight: 1.0},
-			},
+			{ID: "key-3", Name: "anthropic-main", Value: *schemas.NewSecretVar("sk-key-3"), Weight: 1.0},
 		},
 	}
 
-	err := store.UpdateProvidersConfig(ctx, providers)
+	err := store.UpdateProvidersConfig(ctx, providers, keys)
 	require.NoError(t, err)
 
 	result, err := store.GetProvidersConfig(ctx)
 	require.NoError(t, err)
 	assert.Len(t, result, 2)
-	assert.Len(t, result["openai"].Keys, 2)
-	assert.Len(t, result["anthropic"].Keys, 1)
+	assert.Len(t, storedProviderKeys(t, store, "openai"), 2)
+	assert.Len(t, storedProviderKeys(t, store, "anthropic"), 1)
 }
 
 func TestProviderKeyCRUD(t *testing.T) {
@@ -876,7 +907,7 @@ func TestProviderKeyCRUD(t *testing.T) {
 
 	err := store.UpdateProvidersConfig(ctx, map[schemas.ModelProvider]ProviderConfig{
 		"openai": {},
-	})
+	}, nil)
 	require.NoError(t, err)
 
 	keys, err := store.GetProviderKeys(ctx, "openai")
@@ -933,14 +964,16 @@ func TestProviderKeyCRUD(t *testing.T) {
 }
 
 // TestUpdateProviderLeavesKeyRowsAsStored checks that UpdateProvider writes the provider's settings
-// and nothing else: the keys it is handed are ignored, every key row stays as stored, and the
-// config hash and status keep their stored values.
+// and nothing else: every key row stays as stored, and the config hash and status keep their
+// stored values.
 func TestUpdateProviderLeavesKeyRowsAsStored(t *testing.T) {
 	store := setupRDBTestStore(t)
 	ctx := context.Background()
 	stored := schemas.Key{ID: "k1", Name: "first", Value: *schemas.NewSecretVar("sk-1"), Weight: 1}
 	require.NoError(t, store.UpdateProvidersConfig(ctx, map[schemas.ModelProvider]ProviderConfig{
-		"openai": {ConfigHash: "from-file", Keys: []schemas.Key{stored}},
+		"openai": {ConfigHash: "from-file"},
+	}, map[schemas.ModelProvider][]schemas.Key{
+		"openai": {stored},
 	}))
 	require.NoError(t, store.UpdateStatus(ctx, "openai", "", "list_models_failed", "upstream 503"))
 	var before tables.TableKey
@@ -949,7 +982,6 @@ func TestUpdateProviderLeavesKeyRowsAsStored(t *testing.T) {
 	require.NoError(t, store.UpdateProvider(ctx, "openai", ProviderConfig{
 		SendBackRawRequest: true,
 		ConfigHash:         "from-request",
-		Keys:               []schemas.Key{{ID: "k2", Name: "second", Value: *schemas.NewSecretVar("sk-2")}},
 	}))
 
 	config, err := store.GetProviderConfig(ctx, "openai")
@@ -957,7 +989,7 @@ func TestUpdateProviderLeavesKeyRowsAsStored(t *testing.T) {
 	assert.True(t, config.SendBackRawRequest, "the settings are saved")
 	assert.Equal(t, "from-file", config.ConfigHash)
 	assert.Equal(t, "list_models_failed", config.Status)
-	require.Len(t, config.Keys, 1, "no key row is added or deleted")
+	require.Len(t, storedProviderKeys(t, store, "openai"), 1, "no key row is added or deleted")
 	var after tables.TableKey
 	require.NoError(t, store.DB().Where("key_id = ?", "k1").First(&after).Error)
 	assert.Equal(t, before.UpdatedAt, after.UpdatedAt, "the key row is not rewritten")
@@ -972,8 +1004,11 @@ func TestGetProviderKeyReadsOneKeyOfItsProvider(t *testing.T) {
 	store := setupRDBTestStore(t)
 	ctx := context.Background()
 	require.NoError(t, store.UpdateProvidersConfig(ctx, map[schemas.ModelProvider]ProviderConfig{
-		"openai":    {Keys: []schemas.Key{{ID: "o1", Name: "o1", Value: *schemas.NewSecretVar("sk-o1"), Weight: 2}}},
-		"anthropic": {Keys: []schemas.Key{{ID: "a1", Name: "a1", Value: *schemas.NewSecretVar("sk-a1"), Weight: 1}}},
+		"openai":    {},
+		"anthropic": {},
+	}, map[schemas.ModelProvider][]schemas.Key{
+		"openai":    {{ID: "o1", Name: "o1", Value: *schemas.NewSecretVar("sk-o1"), Weight: 2}},
+		"anthropic": {{ID: "a1", Name: "a1", Value: *schemas.NewSecretVar("sk-a1"), Weight: 1}},
 	}))
 
 	key, err := store.GetProviderKey(ctx, "openai", "o1")
@@ -988,13 +1023,13 @@ func TestGetProviderKeyReadsOneKeyOfItsProvider(t *testing.T) {
 	require.ErrorIs(t, err, ErrNotFound)
 }
 
-// TestProviderKeyReadsReturnCreationOrder checks that GetProviderKeys and GetProvidersConfig list a
-// provider's keys by row ID, the order they were created in, even when created_at says otherwise,
-// as clock skew between nodes can make it.
+// TestProviderKeyReadsReturnCreationOrder checks that GetProviderKeys lists a provider's keys by
+// row ID, the order they were created in, even when created_at says otherwise, as clock skew
+// between nodes can make it.
 func TestProviderKeyReadsReturnCreationOrder(t *testing.T) {
 	store := setupRDBTestStore(t)
 	ctx := context.Background()
-	require.NoError(t, store.UpdateProvidersConfig(ctx, map[schemas.ModelProvider]ProviderConfig{"openai": {}}))
+	require.NoError(t, store.UpdateProvidersConfig(ctx, map[schemas.ModelProvider]ProviderConfig{"openai": {}}, nil))
 	want := []string{"k1", "k2", "k3"}
 	for _, id := range want {
 		require.NoError(t, store.CreateProviderKey(ctx, "openai", schemas.Key{ID: id, Name: id, Value: *schemas.NewSecretVar("sk-" + id), Weight: 1}))
@@ -1012,9 +1047,6 @@ func TestProviderKeyReadsReturnCreationOrder(t *testing.T) {
 	keys, err := store.GetProviderKeys(ctx, "openai")
 	require.NoError(t, err)
 	assert.Equal(t, want, ids(keys))
-	providers, err := store.GetProvidersConfig(ctx)
-	require.NoError(t, err)
-	assert.Equal(t, want, ids(providers["openai"].Keys))
 }
 
 func TestProviderKeyCRUD_ProviderMustExist(t *testing.T) {
@@ -2556,14 +2588,13 @@ func TestCreateVirtualKeyProviderConfig_WithKeys(t *testing.T) {
 	ctx := context.Background()
 
 	// Create provider with keys first
-	providers := map[schemas.ModelProvider]ProviderConfig{
+	providers := map[schemas.ModelProvider]ProviderConfig{"openai": {}}
+	keys := map[schemas.ModelProvider][]schemas.Key{
 		"openai": {
-			Keys: []schemas.Key{
-				{ID: "key-for-pc", Name: "openai-pc-key", Value: *schemas.NewSecretVar("sk-test"), Weight: 1.0},
-			},
+			{ID: "key-for-pc", Name: "openai-pc-key", Value: *schemas.NewSecretVar("sk-test"), Weight: 1.0},
 		},
 	}
-	err := store.UpdateProvidersConfig(ctx, providers)
+	err := store.UpdateProvidersConfig(ctx, providers, keys)
 	require.NoError(t, err)
 
 	// Create virtual key
@@ -2607,7 +2638,9 @@ func TestReplaceVirtualKeyProviderConfigsPreservesParity(t *testing.T) {
 	store := setupRDBTestStore(t)
 	ctx := context.Background()
 	require.NoError(t, store.UpdateProvidersConfig(ctx, map[schemas.ModelProvider]ProviderConfig{
-		"openai": {Keys: []schemas.Key{{ID: "replacement-key", Name: "replacement-key", Value: *schemas.NewSecretVar("secret"), Weight: 1}}},
+		"openai": {},
+	}, map[schemas.ModelProvider][]schemas.Key{
+		"openai": {{ID: "replacement-key", Name: "replacement-key", Value: *schemas.NewSecretVar("secret"), Weight: 1}},
 	}))
 	vk := &tables.TableVirtualKey{ID: "vk-replace-pcs", Name: "replace", Value: *schemas.NewSecretVar("vk-replace"), IsActive: schemas.Ptr(true)}
 	require.NoError(t, store.CreateVirtualKey(ctx, vk))
@@ -2673,8 +2706,11 @@ func TestReplaceVirtualKeyProviderConfigsResolvesKeysByName(t *testing.T) {
 	store := setupRDBTestStore(t)
 	ctx := context.Background()
 	require.NoError(t, store.UpdateProvidersConfig(ctx, map[schemas.ModelProvider]ProviderConfig{
-		"openai":    {Keys: []schemas.Key{{ID: "openai-key-id", Name: "openai-name", Value: *schemas.NewSecretVar("s1"), Weight: 1}}},
-		"anthropic": {Keys: []schemas.Key{{ID: "anthropic-key-id", Name: "anthropic-name", Value: *schemas.NewSecretVar("s2"), Weight: 1}}},
+		"openai":    {},
+		"anthropic": {},
+	}, map[schemas.ModelProvider][]schemas.Key{
+		"openai":    {{ID: "openai-key-id", Name: "openai-name", Value: *schemas.NewSecretVar("s1"), Weight: 1}},
+		"anthropic": {{ID: "anthropic-key-id", Name: "anthropic-name", Value: *schemas.NewSecretVar("s2"), Weight: 1}},
 	}))
 	vk := &tables.TableVirtualKey{ID: "vk-replace-by-name", Name: "by-name", Value: *schemas.NewSecretVar("vk-by-name"), IsActive: schemas.Ptr(true)}
 	require.NoError(t, store.CreateVirtualKey(ctx, vk))
@@ -2783,20 +2819,19 @@ func TestCreateVirtualKeyProviderConfig_UnresolvedKeys(t *testing.T) {
 
 // TestDeleteProviderKey_RemovesVirtualKeyProviderConfigKeyAssociations checks that a key's
 // assignments to virtual keys go with the key's own delete, and that a provider settings save
-// handed a key list without the key leaves the key and its assignments alone.
+// leaves the key and its assignments alone.
 func TestDeleteProviderKey_RemovesVirtualKeyProviderConfigKeyAssociations(t *testing.T) {
 	store := setupRDBTestStore(t)
 	ctx := context.Background()
 
-	providers := map[schemas.ModelProvider]ProviderConfig{
+	providers := map[schemas.ModelProvider]ProviderConfig{"openai": {}}
+	keys := map[schemas.ModelProvider][]schemas.Key{
 		"openai": {
-			Keys: []schemas.Key{
-				{ID: "key-a", Name: "openai-key-a", Value: *schemas.NewSecretVar("sk-a"), Weight: 1.0},
-				{ID: "key-b", Name: "openai-key-b", Value: *schemas.NewSecretVar("sk-b"), Weight: 1.0},
-			},
+			{ID: "key-a", Name: "openai-key-a", Value: *schemas.NewSecretVar("sk-a"), Weight: 1.0},
+			{ID: "key-b", Name: "openai-key-b", Value: *schemas.NewSecretVar("sk-b"), Weight: 1.0},
 		},
 	}
-	err := store.UpdateProvidersConfig(ctx, providers)
+	err := store.UpdateProvidersConfig(ctx, providers, keys)
 	require.NoError(t, err)
 
 	vk := &tables.TableVirtualKey{
@@ -2820,12 +2855,7 @@ func TestDeleteProviderKey_RemovesVirtualKeyProviderConfigKeyAssociations(t *tes
 	err = store.CreateVirtualKeyProviderConfig(ctx, pc)
 	require.NoError(t, err)
 
-	updatedProviderConfig := ProviderConfig{
-		Keys: []schemas.Key{
-			{ID: "key-a", Name: "openai-key-a", Value: *schemas.NewSecretVar("sk-a"), Weight: 1.0},
-		},
-	}
-	require.NoError(t, store.UpdateProvider(ctx, "openai", updatedProviderConfig))
+	require.NoError(t, store.UpdateProvider(ctx, "openai", ProviderConfig{}))
 	result, err := store.GetVirtualKey(ctx, "vk-update-provider-cleanup")
 	require.NoError(t, err)
 	require.Len(t, result.ProviderConfigs, 1)
@@ -2844,12 +2874,11 @@ func TestDeleteProvider_RemovesVirtualKeyProviderConfigs(t *testing.T) {
 	store := setupRDBTestStore(t)
 	ctx := context.Background()
 
-	providers := map[schemas.ModelProvider]ProviderConfig{
-		"openai": {
-			Keys: []schemas.Key{{ID: "key-delete", Name: "openai-key-delete", Value: *schemas.NewSecretVar("sk-delete"), Weight: 1.0}},
-		},
+	providers := map[schemas.ModelProvider]ProviderConfig{"openai": {}}
+	keys := map[schemas.ModelProvider][]schemas.Key{
+		"openai": {{ID: "key-delete", Name: "openai-key-delete", Value: *schemas.NewSecretVar("sk-delete"), Weight: 1.0}},
 	}
-	err := store.UpdateProvidersConfig(ctx, providers)
+	err := store.UpdateProvidersConfig(ctx, providers, keys)
 	require.NoError(t, err)
 
 	vk := &tables.TableVirtualKey{
@@ -3020,6 +3049,53 @@ func TestUpdateClientConfig_MCPClientMetadataURLRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, unsetHash, emptyHash, "configs written before the field existed keep their hash")
 	assert.NotEqual(t, unsetHash, hostedHash)
+}
+
+// TestUpdateClientConfig_MCPOAuthClientIdentityRoundTrip pins that the client_name, client_uri and logo_uri
+// overrides persist and are hashed only when set.
+func TestUpdateClientConfig_MCPOAuthClientIdentityRoundTrip(t *testing.T) {
+	store := setupRDBTestStore(t)
+	ctx := context.Background()
+
+	unset := ClientConfig{EnableLogging: new(true), InitialPoolSize: 100, LogRetentionDays: 30, MaxRequestBodySizeMB: 50, EnforceVKObjectOwnership: true}
+	branded := unset
+	branded.MCPOAuthClientName = "Acme AI Gateway"
+	branded.MCPOAuthClientURI = "https://acme.example.com"
+	branded.MCPOAuthLogoURI = "https://acme.example.com/logo.png"
+	require.NoError(t, store.UpdateClientConfig(ctx, &branded))
+	result, err := store.GetClientConfig(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, "Acme AI Gateway", result.MCPOAuthClientName)
+	assert.Equal(t, "https://acme.example.com", result.MCPOAuthClientURI)
+	assert.Equal(t, "https://acme.example.com/logo.png", result.MCPOAuthLogoURI)
+
+	unsetHash, err := unset.GenerateClientConfigHash()
+	require.NoError(t, err)
+	hashes := map[string]bool{unsetHash: true}
+	for _, set := range []func(*ClientConfig){
+		func(c *ClientConfig) { c.MCPOAuthClientName = "Acme AI Gateway" },
+		func(c *ClientConfig) { c.MCPOAuthClientURI = "https://acme.example.com" },
+		func(c *ClientConfig) { c.MCPOAuthLogoURI = "https://acme.example.com" },
+	} {
+		changed := unset
+		set(&changed)
+		hash, err := changed.GenerateClientConfigHash()
+		require.NoError(t, err)
+		assert.False(t, hashes[hash], "each field changes the hash on its own")
+		hashes[hash] = true
+	}
+
+	// A name that spells out the next field's prefix must not hash like a name plus that field.
+	split := unset
+	split.MCPOAuthClientName = "Acme"
+	split.MCPOAuthClientURI = "https://acme.example.com"
+	joined := unset
+	joined.MCPOAuthClientName = "AcmemcpOAuthClientURI:https://acme.example.com"
+	splitHash, err := split.GenerateClientConfigHash()
+	require.NoError(t, err)
+	joinedHash, err := joined.GenerateClientConfigHash()
+	require.NoError(t, err)
+	assert.NotEqual(t, splitHash, joinedHash)
 }
 
 func TestUpdateClientConfig_MCPOpenAPIMaxSpecMBRoundTrip(t *testing.T) {
@@ -3989,15 +4065,14 @@ func TestFullVirtualKeyFlow(t *testing.T) {
 	ctx := context.Background()
 
 	// Step 1: Create provider with keys
-	providers := map[schemas.ModelProvider]ProviderConfig{
+	providers := map[schemas.ModelProvider]ProviderConfig{"openai": {}}
+	keys := map[schemas.ModelProvider][]schemas.Key{
 		"openai": {
-			Keys: []schemas.Key{
-				{ID: "key-1", Name: "openai-main", Value: *schemas.NewSecretVar("sk-main"), Weight: 1.0},
-				{ID: "key-2", Name: "openai-backup", Value: *schemas.NewSecretVar("sk-backup"), Weight: 0.5},
-			},
+			{ID: "key-1", Name: "openai-main", Value: *schemas.NewSecretVar("sk-main"), Weight: 1.0},
+			{ID: "key-2", Name: "openai-backup", Value: *schemas.NewSecretVar("sk-backup"), Weight: 0.5},
 		},
 	}
-	err := store.UpdateProvidersConfig(ctx, providers)
+	err := store.UpdateProvidersConfig(ctx, providers, keys)
 	require.NoError(t, err)
 
 	// Step 2: Create budget
@@ -6347,7 +6422,7 @@ func TestProviderInjectedToolsRoundTrip(t *testing.T) {
 
 	require.NoError(t, store.UpdateProvidersConfig(ctx, map[schemas.ModelProvider]ProviderConfig{
 		schemas.OpenAI: {InjectedTools: webSearch},
-	}))
+	}, nil))
 	all, err := store.GetProvidersConfig(ctx)
 	require.NoError(t, err)
 	assert.Equal(t, webSearch, all[schemas.OpenAI].InjectedTools)
@@ -6382,7 +6457,7 @@ func TestProviderPassthroughRoundTrip(t *testing.T) {
 
 	require.NoError(t, store.UpdateProvidersConfig(ctx, map[schemas.ModelProvider]ProviderConfig{
 		schemas.OpenAI: {Passthrough: policy},
-	}))
+	}, nil))
 	all, err := store.GetProvidersConfig(ctx)
 	require.NoError(t, err)
 	assert.Equal(t, policy, all[schemas.OpenAI].Passthrough)
@@ -6940,7 +7015,9 @@ func TestPerUserDiscovery_KeepsToolDetailsResourcesAndPrompts(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, got)
 	assert.Equal(t, search.Annotations, got.Tools["search"].Annotations)
-	assert.Equal(t, search.MCP, got.Tools["search"].MCP)
+	expectedMetadata := *search.MCP
+	expectedMetadata.HasParamHeaders = schemas.Ptr(false)
+	assert.Equal(t, &expectedMetadata, got.Tools["search"].MCP)
 	require.Len(t, got.Resources, 1)
 	assert.Equal(t, "file:///handbook.md", got.Resources[0].URI)
 	require.Len(t, got.ResourceTemplates, 1)
@@ -7588,6 +7665,25 @@ func TestUpdateMCPClientConfig_KeepsPerUserDiscoveryWhenUnset(t *testing.T) {
 	row.PerUserDiscovery = schemas.Ptr(false)
 	require.NoError(t, store.UpdateMCPClientConfig(ctx, "pud-client", row))
 	assert.Equal(t, schemas.Ptr(false), stored(), "an update can turn the flag off")
+}
+
+// TestCreateMCPClientConfigStoresToolPricing pins that creating a client stores its tool prices, so a
+// client created from config.json is priced from its first boot.
+func TestCreateMCPClientConfigStoresToolPricing(t *testing.T) {
+	store := setupRDBTestStore(t)
+	ctx := context.Background()
+	require.NoError(t, store.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{
+		ID:               "priced-client",
+		Name:             "priced_client",
+		ConnectionType:   schemas.MCPConnectionTypeHTTP,
+		ConnectionString: schemas.NewSecretVar("https://example.invalid/mcp"),
+		AuthType:         schemas.MCPAuthTypeHeaders,
+		ToolsToExecute:   []string{"*"},
+		ToolPricing:      map[string]float64{"search": 0.25},
+	}))
+	row, err := store.GetMCPClientByID(ctx, "priced-client")
+	require.NoError(t, err)
+	assert.Equal(t, map[string]float64{"search": 0.25}, row.ToolPricing)
 }
 
 // TestUpdateMCPClientConfigHash pins that the hash upgrade writes config_hash alone, and only from the

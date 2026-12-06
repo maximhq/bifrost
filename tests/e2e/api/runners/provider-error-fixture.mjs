@@ -13,23 +13,27 @@ const errorBody = (message, type, code) => JSON.stringify({ error: { message, ty
 // deadline always fires first and short enough to stay inside any request timeout.
 const SLOW_MS = 2000;
 
+const completionResponse = (model, extraUsage = {}) => ({
+	status: 200,
+	headers: {},
+	body: JSON.stringify({
+		id: `chatcmpl-${model}`,
+		object: "chat.completion",
+		created: 1,
+		model,
+		choices: [{ index: 0, message: { role: "assistant", content: "hello" }, finish_reason: "stop" }],
+		usage: { prompt_tokens: 10, completion_tokens: 1, total_tokens: 11, ...extraUsage },
+	}),
+});
+
 const behaviours = {
+	"upstream-400-detail": () => ({ status: 400, headers: {}, body: JSON.stringify({ detail: 'Error: 400 - Bad Request - {"object":"error","message":"The input exceeds context length.","type":"BadRequestError","code":400}' }) }),
 	"upstream-500": () => ({ status: 500, headers: {}, body: errorBody("internal server error", "server_error", "internal_error") }),
 	"upstream-503": () => ({ status: 503, headers: {}, body: errorBody("service unavailable", "server_error", "service_unavailable") }),
 	"upstream-429": () => ({ status: 429, headers: { "Retry-After": "7" }, body: errorBody("rate limit exceeded", "rate_limit_error", "rate_limit_exceeded") }),
 	"upstream-429-ms": () => ({ status: 429, headers: { "retry-after-ms": "2500" }, body: errorBody("rate limit exceeded", "rate_limit_error", "rate_limit_exceeded") }),
-	"upstream-ok": () => ({
-		status: 200,
-		headers: {},
-		body: JSON.stringify({
-			id: "chatcmpl-upstream-ok",
-			object: "chat.completion",
-			created: 1,
-			model: "upstream-ok",
-			choices: [{ index: 0, message: { role: "assistant", content: "hello" }, finish_reason: "stop" }],
-			usage: { prompt_tokens: 10, completion_tokens: 1, total_tokens: 11 },
-		}),
-	}),
+	"upstream-ok": () => completionResponse("upstream-ok"),
+	"upstream-zero-cost": () => completionResponse("upstream-zero-cost", { cost: 0 }),
 };
 // upstream-slow answers as upstream-ok does, after SLOW_MS.
 behaviours["upstream-slow"] = () => ({ ...behaviours["upstream-ok"](), delayMs: SLOW_MS });
@@ -159,7 +163,7 @@ const server = http.createServer((req, res) => {
 		});
 		return;
 	}
-	if (req.method !== "POST" || (path !== "/v1/chat/completions" && path !== "/openai/v1/chat/completions" && path !== "/v1/responses" && path !== "/v1/live/sessions")) {
+	if (req.method !== "POST" || (path !== "/v1/chat/completions" && path !== "/openai/v1/chat/completions" && path !== "/v1/responses" && path !== "/v1/live/sessions" && path !== "/v1/messages")) {
 		return send(404, {}, errorBody("not found", "invalid_request_error", "not_found"));
 	}
 	const chunks = [];
@@ -206,6 +210,18 @@ const server = http.createServer((req, res) => {
 		// than reaching the string handling below, which would throw and stop the fixture.
 		const model = typeof parsed.model === "string" ? parsed.model : "";
 		hits[model] = (hits[model] || 0) + 1;
+		if (path === "/v1/messages") {
+			if (req.headers["x-api-key"] !== "test-key") {
+				return send(401, {}, errorBody("Incorrect API key provided", "authentication_error", "invalid_api_key"));
+			}
+			if (model !== "upstream-anthropic-error-code") {
+				return send(404, {}, errorBody(`unknown fixture model ${model}`, "invalid_request_error", "model_not_found"));
+			}
+			return send(429, {}, JSON.stringify({
+				type: "error",
+				error: { type: "rate_limit_error", message: "slow down", code: "quota_exceeded" },
+			}));
+		}
 		// test-key is the only credential the fixture accepts. A request bearing any other key is refused
 		// with 401 before its model is looked at, which is how a provider refuses a caller's direct key.
 		const auth = req.headers.authorization;

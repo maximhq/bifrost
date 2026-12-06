@@ -6,6 +6,7 @@ import (
 
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/queryscope"
 	"github.com/maximhq/bifrost/plugins/routing"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
@@ -24,7 +25,7 @@ import (
 // matters is that the read got past the store to it.
 func TestModelRouterReloadsReadTheStoredRouter(t *testing.T) {
 	ctx := context.Background()
-	config := libtest.Config(t, nil)
+	config := libtest.Config(t, nil, nil)
 	router := &configstore.ModelRouter{ID: "support", Name: "Support", ComplexityAnalyzerConfig: configstore.ComplexityAnalyzerConfig{
 		TierBoundaries: configstore.ComplexityTierBoundaries{SimpleMedium: 0.10, MediumComplex: 0.30},
 		Keywords: configstore.ComplexityEditableKeywordConfig{
@@ -41,7 +42,7 @@ func TestModelRouterReloadsReadTheStoredRouter(t *testing.T) {
 	_, err := config.ConfigStore.GetModelRouter(callerCtx, "support")
 	require.ErrorIs(t, err, configstore.ErrNotFound, "the caller cannot see the router")
 
-	for name, reload := range map[string]func(context.Context, string) error{
+	for name, reload := range map[string]func(context.Context, string, ...livestore.RefreshOption) error{
 		"targets": server.ReloadModelRouterTargets,
 		"routing": server.ReloadModelRouterRouting,
 	} {
