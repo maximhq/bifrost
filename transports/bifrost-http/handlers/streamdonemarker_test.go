@@ -319,6 +319,7 @@ data: [DONE]
 				require.Equal(t, "[]", gjson.Get(terminal, "choices").Raw)
 				finish := strings.TrimPrefix(frames[len(frames)-3], "data: ")
 				require.Equal(t, "stop", gjson.Get(finish, "choices.0.finish_reason").String())
+				require.Equal(t, "null", gjson.Get(finish, "usage").Raw, "%s", body)
 			} else {
 				require.Equal(t, "stop", gjson.Get(terminal, "choices.0.finish_reason").String())
 			}
