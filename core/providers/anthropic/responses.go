@@ -5782,10 +5782,10 @@ func (response *AnthropicMessageResponse) ToBifrostResponsesResponse(ctx *schema
 				ContentBlocks: response.Content,
 			},
 		}
-		// A Claude turn keeps each thinking run at its position, so the output replayed as
-		// the next request's input (or returned on /anthropic/v1/messages) keeps every
-		// signed thinking block after the content it was produced after.
-		outputMessages := convertAnthropicMessagesToBifrostMessages(ctx, []AnthropicMessage{tempMsg}, nil, true, false, schemas.IsAnthropicModel(response.Model))
+		// Keep each thinking run at its wire position: a client replays this turn, and
+		// Anthropic rejects thinking blocks that moved. The backend already produced this
+		// order, so emitting it as-is is always the faithful translation (no model gate).
+		outputMessages := convertAnthropicMessagesToBifrostMessages(ctx, []AnthropicMessage{tempMsg}, nil, true, false, true)
 		if len(outputMessages) > 0 {
 			// Lift the response-level code-execution container onto every
 			// code_interpreter_call so it round-trips (id is neutral; expiry is carried).
