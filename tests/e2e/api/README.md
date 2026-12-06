@@ -230,6 +230,71 @@ HTTP handler directly, with no port bound, so an unknown or malformed request
 target is answered 404 rather than thrown on — a throw there rejects the async
 listener's promise, answers nothing, and takes the fixture down mid-folder.
 
+## Rate limits that leave cached read tokens out
+
+Folder `447. Rate limits that leave cached read tokens out (cached read rate limit) [SERIAL]` runs
+against local synthetic Anthropic and Bedrock endpoints and an isolated gateway. It makes
+no live provider calls and needs no key. The fixture answers every request with 100
+uncached input tokens, 9000 cache reads, 300 cache writes and 20 output tokens: Anthropic
+Messages unary or streamed on port 8801, and Bedrock Converse, ConverseStream (AWS event
+stream frames), InvokeModel and InvokeModelWithResponseStream (Anthropic events in base64
+`chunk` frames) over TLS on port 8804, with a plain-HTTP control port on
+8805 (`GET /__connects` lists the Bedrock requests it answered). The Bedrock provider takes
+endpoint overrides and a trusted CA but no plain-HTTP base URL, so the fixture mints a CA
+at start and writes the gateway config with it. The fixture also serves the empty pricing
+and model-parameters datasheets a fresh gateway downloads at boot (`GET /pricing.json` and
+`GET /model-parameters.json` on 8801), and the config points the gateway at them, so the
+run itself needs no outbound network.
+
+The gateway config is written by the fixture from
+`tests/e2e/api/provider_config/cached-read-rate-limit.config.json`, with its ports and CA filled
+in. It seeds the governance through startup config: keys whose request is charged to a limit that
+counts cached reads (by default, or with `exclude_cached_read_tokens: false`) and to a limit
+that leaves them out, a Bedrock key charged the same way, plus two keys with a 2000-token cap,
+one leaving reads out and one counting them.
+
+Run the folder with one command from the repository root:
+
+```bash
+make run-cached-read-rate-limit-harness [BINARY=path/to/bifrost-http] [FIXTURE_PORT=8801] [HARNESS_PORT=8802]
+```
+
+The fixture listens on `FIXTURE_PORT`, its Bedrock endpoint on `FIXTURE_PORT`+3 and its control
+port on `FIXTURE_PORT`+4; the gateway listens on `HARNESS_PORT`. Each run uses a fresh private
+app dir: the runner (`runners/run-cached-read-rate-limit-harness.sh`) starts the fixture and
+waits until it has written the gateway config, starts the gateway and waits for `/health`,
+checks that the gateway it started owns the listening port, runs the folder with Newman, and
+on every exit, an interrupt included, stops everything and removes the directory. It refuses
+to start when any of its ports is already in use. Read the script to run one step on its own.
+CI does not run the folder. The folder is tagged `[SERIAL]`: its cap cases depend on the
+requests before them, so a filtered run of the provider harness (`FEATURE=`, `RERUN_FAILED=1`)
+that selects any of its requests runs the whole folder.
+
+Prerequisites, set up once while online: Node.js at the version in the repository's `.nvmrc`
+(the fixture needs `crc32` from `node:zlib`, which older releases lack, and the runner refuses
+a Node without it), `newman` and `newman-reporter-htmlextra` installed globally (the target
+installs them with `npm install -g` when they are missing), and a gateway binary. Pass one
+with `BINARY=` to skip the build; without it the target runs `make build LOCAL=1`, which needs
+the Go workspace (`make setup-workspace`, once), and builds the UI with the Go module and npm
+caches. The runner also uses `openssl` (the fixture mints its TLS certificates with it),
+`curl`, `nc`, and `ss` or `lsof`: it checks for each before starting anything and fails by
+name when one is missing. With those in place the run needs no provider credentials and no
+outbound access.
+
+Each case reads a key's counters from memory (`?from_memory=true`), sends one request,
+polls until the request is counted, and asserts what each limit charged: the gross for a
+limit that counts cached reads, the gross minus the reads for one that leaves them out,
+and one request on both. The cap cases admit three requests under a cap that leaves
+reads out and refuse the second request under the same cap counting them. The Bedrock
+cases send native `/bedrock` Converse, ConverseStream, InvokeModel and
+InvokeModelWithResponseStream (thinking on for both Invoke cases, so the provider calls
+InvokeModel and InvokeModelWithResponseStream upstream), re-read each stream's counters
+two seconds after it was counted to show it was charged once, and read the fixture's control port to show each
+case reached its own runtime API. The cap cases
+need unused caps, which each run of the target provides with its fresh gateway. The cases are skipped unless
+`cachedReadRateLimitFixture=1`. The fixture's handler is covered offline by
+`runners/lib/cached-read-rate-limit.test.mjs` (`make test-harness-runner-lib`).
+
 ## Extra-content-only stream deltas
 
 Folder 266 pins that OpenAI-compatible chat streams forward chunks whose delta carries only

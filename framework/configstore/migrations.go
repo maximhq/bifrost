@@ -630,6 +630,7 @@ var configstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"widen_batch_jobs_id_and_batch_id"}, run: migrationWidenProviderJobIDColumns},
 	{IDs: []string{"add_avatar_pricing_columns"}, run: migrationAddAvatarPricingColumns},
 	{IDs: []string{"add_raw_request_response_mode_column"}, run: migrationAddRawRequestResponseModeColumn},
+	{IDs: []string{"add_rate_limit_exclude_cached_read_tokens"}, run: migrationAddRateLimitExcludeCachedReadTokens},
 }
 
 // warpLogEmbeddingColumns are the semantic-search configuration columns added
@@ -18228,6 +18229,57 @@ func migrationAddGovernanceUsageResetEpochs(ctx context.Context, db *gorm.DB, lo
 	}})
 	return migration.Migrate()
 }
+
+// migrationAddRateLimitExcludeCachedReadTokens adds the rate limit flag that leaves
+// prompt cache reads out of its token count. Existing rows read false, so every
+// limit keeps counting cached reads until it is changed. The add is idempotent.
+// Rolling back drops the column, which only loses the flag.
+func migrationAddRateLimitExcludeCachedReadTokens(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	return RunSingleMigration(ctx, nil, db, logger, rateLimitExcludeCachedReadTokensMigration(ctx, logger))
+}
+
+// rateLimitExcludeCachedReadTokensMigration is the add_rate_limit_exclude_cached_read_tokens
+// migration: Migrate adds governance_rate_limits.exclude_cached_read_tokens and Rollback drops it
+// (see dropRateLimitExcludeCachedReadTokens).
+func rateLimitExcludeCachedReadTokensMigration(ctx context.Context, logger schemas.Logger) *migrator.Migration {
+	return &migrator.Migration{
+		ID: "add_rate_limit_exclude_cached_read_tokens",
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			return addColumnIfNotExists(tx, logger, &tables.TableRateLimit{}, "ExcludeCachedReadTokens")
+		},
+		Rollback: func(tx *gorm.DB) error {
+			return dropRateLimitExcludeCachedReadTokens(tx.WithContext(ctx), logger)
+		},
+	}
+}
+
+// dropRateLimitExcludeCachedReadTokens drops governance_rate_limits.exclude_cached_read_tokens if it
+// exists. On SQLite it uses a native DROP COLUMN, which removes the column in place: GORM's SQLite
+// DropColumn rebuilds the table with DROP TABLE, whose implicit delete fails, with foreign keys on,
+// while virtual key provider configs reference a rate limit, and the pragma that would turn foreign
+// keys off has no effect inside the migrator's transaction. The column carries no index or
+// constraint, so SQLite (3.35 and later) can drop it in place. Other dialects use dropColumnIfExists.
+func dropRateLimitExcludeCachedReadTokens(tx *gorm.DB, logger schemas.Logger) error {
+	const column = "exclude_cached_read_tokens"
+	if tx.Dialector.Name() != "sqlite" {
+		return dropColumnIfExists(tx, logger, &tables.TableRateLimit{}, column)
+	}
+	if !tx.Migrator().HasColumn(&tables.TableRateLimit{}, column) {
+		return nil
+	}
+	if logger != nil {
+		logger.Info("[migrator] dropping column %s from table governance_rate_limits", column)
+	}
+	if err := tx.Exec("ALTER TABLE governance_rate_limits DROP COLUMN " + column).Error; err != nil {
+		return fmt.Errorf("failed to drop governance_rate_limits.%s: %w", column, err)
+	}
+	return nil
+}
+
 func migrationWidenProviderJobColumns(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
 	migrationName := "widen_batch_jobs_provider_status_and_endpoint"
 	logger.Info("[configstore] starting migration %s", migrationName)

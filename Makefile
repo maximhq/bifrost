@@ -71,7 +71,7 @@ define EXPOSE_ENV
 	fi
 endef
 
-.PHONY: test-memory all help dev dev-pulse build-ui build build-cli run run-cli install-air install-pulse clean test test-cli install-ui setup-workspace work-init work-clean docs docker-image docker-run cleanup-enterprise mod-tidy test-integrations test-integrations-py test-integrations-ts install-playwright run-e2e run-a11y-audit run-e2e-ui run-e2e-headed e2e-ui-down run-e2e-api run-mcp-codemode-test run-warp-test format ui install-newman run-provider-harness-test smoke-provider-harness-test run-cli-harness-test cli-harness-report test-harness-runner-lib run-video-costing-test list-video-costing-cases test-semantic-cache test-semantic-cache-complete _test-semantic-cache-complete-inner helm-index install-microsocks socks5-proxy install-tinyproxy http-proxy install-squid install-stunnel run-e2e-api-proxy run-mcp-harness-test run-relay-harness-test run-log-store-matrix
+.PHONY: test-memory all help dev dev-pulse build-ui build build-cli run run-cli install-air install-pulse clean test test-cli install-ui setup-workspace work-init work-clean docs docker-image docker-run cleanup-enterprise mod-tidy test-integrations test-integrations-py test-integrations-ts install-playwright run-e2e run-a11y-audit run-e2e-ui run-e2e-headed e2e-ui-down run-e2e-api run-mcp-codemode-test run-warp-test format ui install-newman run-provider-harness-test smoke-provider-harness-test run-cli-harness-test cli-harness-report test-harness-runner-lib run-cached-read-rate-limit-harness run-video-costing-test list-video-costing-cases test-semantic-cache test-semantic-cache-complete _test-semantic-cache-complete-inner helm-index install-microsocks socks5-proxy install-tinyproxy http-proxy install-squid install-stunnel run-e2e-api-proxy run-mcp-harness-test run-relay-harness-test run-log-store-matrix
 
 all: help
 
@@ -2189,6 +2189,21 @@ test-harness-runner-lib: ## Run the provider-harness runner unit tests (tests/e2
 	done; \
 	if [ "$$RC" -ne 0 ]; then $(ECHO) "$(RED)harness runner lib tests failed$(NC)"; else $(ECHO) "$(GREEN)harness runner lib tests passed$(NC)"; fi; \
 	exit $$RC
+
+run-cached-read-rate-limit-harness: install-newman ## Run provider-harness folder 447 (rate limits that leave cached read tokens out). Hermetic: starts the synthetic Anthropic and Bedrock fixture (Bedrock on FIXTURE_PORT+3 over TLS, its control port on +4) and its own gateway on a fresh app dir; the fixture also serves the pricing and model-parameters datasheets the gateway downloads at boot, so with newman installed and a binary given the run needs no key and no outbound network (the folder is [SERIAL] and the ports must be free). Builds tmp/bifrost-http unless BINARY is given (Usage: make run-cached-read-rate-limit-harness [BINARY=path/to/bifrost-http] [FIXTURE_PORT=8801] [HARNESS_PORT=8802])
+	@BINARY="$(BINARY)"; \
+	if [ -z "$$BINARY" ]; then \
+		$(MAKE) build LOCAL=1 || exit 1; \
+		BINARY=tmp/bifrost-http; \
+	fi; \
+	if [ ! -x "$$BINARY" ]; then \
+		$(ECHO) "$(RED)Error: bifrost-http binary not found or not executable: $$BINARY$(NC)"; \
+		exit 1; \
+	fi; \
+	BINARY="$$(cd "$$(dirname "$$BINARY")" && pwd)/$$(basename "$$BINARY")"; \
+	$(USE_NODE); \
+	./tests/e2e/api/runners/run-cached-read-rate-limit-harness.sh --binary "$$BINARY" \
+		--fixture-port "$(or $(FIXTURE_PORT),8801)" --port "$(or $(HARNESS_PORT),8802)"
 
 # Video bills at SETTLEMENT, minutes after the POST returns, so neither newman
 # (no way to wait for an out-of-band row) nor a Go test (no provider) can check
