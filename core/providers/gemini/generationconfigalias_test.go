@@ -1,6 +1,7 @@
 package gemini
 
 import (
+	"context"
 	"encoding/json"
 	"testing"
 
@@ -179,4 +180,48 @@ func TestThinkingConfig_IncludeThoughtsExplicitFalse(t *testing.T) {
 			assert.Equal(t, tc.wantIncludeOut, outCfg.ThinkingConfig.IncludeThoughts)
 		})
 	}
+}
+
+func TestToGeminiChatCompletionRequest_ReasoningSummaryNone(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	model := "gemini-2.5-flash"
+
+	outNone, err := ToGeminiChatCompletionRequest(ctx, &schemas.BifrostChatRequest{
+		Provider: schemas.Vertex,
+		Model:    model,
+		Input: []schemas.ChatMessage{
+			{
+				Role:    schemas.ChatMessageRoleUser,
+				Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("What is 17 * 23?")},
+			},
+		},
+		Params: &schemas.ChatParameters{
+			Reasoning: &schemas.ChatReasoning{
+				Effort:  schemas.Ptr("low"),
+				Summary: schemas.Ptr("none"),
+			},
+		},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, outNone.GenerationConfig.ThinkingConfig)
+	assert.False(t, outNone.GenerationConfig.ThinkingConfig.IncludeThoughts)
+
+	outDefault, err := ToGeminiChatCompletionRequest(ctx, &schemas.BifrostChatRequest{
+		Provider: schemas.Vertex,
+		Model:    model,
+		Input: []schemas.ChatMessage{
+			{
+				Role:    schemas.ChatMessageRoleUser,
+				Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("What is 17 * 23?")},
+			},
+		},
+		Params: &schemas.ChatParameters{
+			Reasoning: &schemas.ChatReasoning{
+				Effort: schemas.Ptr("low"),
+			},
+		},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, outDefault.GenerationConfig.ThinkingConfig)
+	assert.True(t, outDefault.GenerationConfig.ThinkingConfig.IncludeThoughts)
 }
