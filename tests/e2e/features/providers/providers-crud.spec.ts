@@ -850,6 +850,8 @@ test.describe("Providers", () => {
         const saved = await response.json();
         return saved.custom_provider_config?.supports_structured_tool_outputs;
       }).toBe(true);
+      // The server can expose the new value before the form resets after saving.
+      await expect(save).toBeDisabled();
 
       await page.getByTestId("allowed-request-switch-list_models").click();
       await save.click();

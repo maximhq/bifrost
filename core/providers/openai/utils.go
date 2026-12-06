@@ -369,7 +369,9 @@ func convertBifrostMessagesToOpenAIMessages(messages []schemas.ChatMessage, hois
 				content := openaiMessages[i].Content
 				cloned := false
 				for j, block := range content.ContentBlocks {
-					if block.Type != schemas.ChatContentBlockTypeImage || (block.CachePoint == nil && block.GuardContent == nil) {
+					isRefusal := block.Type == schemas.ChatContentBlockTypeRefusal
+					isImageWithProviderFields := block.Type == schemas.ChatContentBlockTypeImage && (block.CachePoint != nil || block.GuardContent != nil)
+					if !isRefusal && !isImageWithProviderFields {
 						continue
 					}
 					if !cloned {
@@ -379,8 +381,19 @@ func convertBifrostMessagesToOpenAIMessages(messages []schemas.ChatMessage, hois
 						openaiMessages[i].Content = content
 						cloned = true
 					}
-					block.CachePoint = nil
-					block.GuardContent = nil
+					if isRefusal {
+						block.Type = schemas.ChatContentBlockTypeText
+						if block.Text == nil {
+							block.Text = block.Refusal
+						}
+						if block.Text == nil {
+							block.Text = schemas.Ptr("")
+						}
+						block.Refusal = nil
+					} else {
+						block.CachePoint = nil
+						block.GuardContent = nil
+					}
 					content.ContentBlocks[j] = block
 				}
 			}

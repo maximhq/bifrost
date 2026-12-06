@@ -86,6 +86,39 @@ func TestToOpenAIChatRequest_CustomProviderCanKeepStructuredToolOutputMedia(t *t
 	}
 }
 
+func TestToOpenAIChatRequest_StructuredToolOutputKeepsRefusalAsText(t *testing.T) {
+	data := "data:image/png;base64,iVBORw0KGgo="
+	request := structuredToolOutputChatRequest(&data)
+	refusal := schemas.ChatContentBlock{Type: schemas.ChatContentBlockTypeRefusal, Refusal: schemas.Ptr("not available")}
+	request.Input[0].Content.ContentBlocks = append([]schemas.ChatContentBlock{refusal}, request.Input[0].Content.ContentBlocks...)
+	ctx := schemas.NewBifrostContext(nil, schemas.NoDeadline)
+	provider := &OpenAIProvider{customProviderConfig: &schemas.CustomProviderConfig{SupportsStructuredToolOutputs: true}}
+	provider.setStructuredToolOutputsContext(ctx)
+	ctx.SetValue(schemas.BifrostContextKeyBaseProviderType, schemas.OpenAI)
+
+	converted := ToOpenAIChatRequest(ctx, request)
+	if len(converted.Messages) != 1 || converted.Messages[0].Content == nil {
+		t.Fatalf("expected one tool message, got %#v", converted.Messages)
+	}
+	blocks := converted.Messages[0].Content.ContentBlocks
+	if len(blocks) != 2 || blocks[0].Type != schemas.ChatContentBlockTypeText || blocks[0].Text == nil || *blocks[0].Text != "not available" {
+		t.Fatalf("refusal must become tool text, got %#v", blocks)
+	}
+	if blocks[1].Type != schemas.ChatContentBlockTypeImage || blocks[1].ImageURLStruct == nil || blocks[1].ImageURLStruct.URL != data {
+		t.Fatalf("tool image must keep its URL, got %#v", blocks[1])
+	}
+	wire, err := schemas.MarshalSorted(converted)
+	if err != nil {
+		t.Fatalf("marshal converted request: %v", err)
+	}
+	if strings.Contains(string(wire), `"type":"refusal"`) {
+		t.Fatalf("tool refusal must not reach the OpenAI wire: %s", wire)
+	}
+	if request.Input[0].Content.ContentBlocks[0].Type != schemas.ChatContentBlockTypeRefusal {
+		t.Fatal("conversion must not mutate the caller's refusal block")
+	}
+}
+
 func TestConvertBifrostMessagesToOpenAIMessages_ReplacesImagesWithoutURLWhenOptedIn(t *testing.T) {
 	imageURL := "https://example.com/image.png"
 	typ := schemas.ResponsesMessageTypeFunctionCallOutput
