@@ -357,6 +357,9 @@ func (s *RDBConfigStore) UpdateClientConfig(ctx context.Context, config *ClientC
 		RoutingChainMaxDepth:                      config.RoutingChainMaxDepth,
 		MCPExternalClientURL:                      mcpExternalURLToString(config.MCPExternalClientURL),
 		MCPClientMetadataURL:                      mcpExternalURLToString(config.MCPClientMetadataURL),
+		MCPOAuthClientName:                        config.MCPOAuthClientName,
+		MCPOAuthClientURI:                         config.MCPOAuthClientURI,
+		MCPOAuthLogoURI:                           config.MCPOAuthLogoURI,
 		SkillsExternalClientURL:                   mcpExternalURLToString(config.SkillsExternalClientURL),
 		A2AStoreRawRequestResponse:                config.A2AStoreRawRequestResponse,
 		A2AExternalClientURL:                      mcpExternalURLToString(config.A2AExternalClientURL),
@@ -686,6 +689,9 @@ func (s *RDBConfigStore) GetClientConfig(ctx context.Context) (*ClientConfig, er
 		RoutingChainMaxDepth:                    dbConfig.RoutingChainMaxDepth,
 		MCPExternalClientURL:                    schemas.NewSecretVar(dbConfig.MCPExternalClientURL),
 		MCPClientMetadataURL:                    schemas.NewSecretVar(dbConfig.MCPClientMetadataURL),
+		MCPOAuthClientName:                      dbConfig.MCPOAuthClientName,
+		MCPOAuthClientURI:                       dbConfig.MCPOAuthClientURI,
+		MCPOAuthLogoURI:                         dbConfig.MCPOAuthLogoURI,
 		SkillsExternalClientURL:                 schemas.NewSecretVar(dbConfig.SkillsExternalClientURL),
 		A2AStoreRawRequestResponse:              dbConfig.A2AStoreRawRequestResponse,
 		A2AExternalClientURL:                    schemas.NewSecretVar(dbConfig.A2AExternalClientURL),
@@ -3966,7 +3972,7 @@ func VirtualKeySearchTerm(search string) string {
 // alone knows about) without restating these three.
 //
 // Subqueries rather than joins: a join against teams/customers would multiply
-// rows and collide with the budget_spent sort join. The subqueries go through
+// rows. The subqueries go through
 // Model() so GORM's soft-delete scope applies and a deleted team cannot
 // resurrect its keys into the results.
 func VirtualKeySearchConditions(db *gorm.DB, search string) *gorm.DB {
@@ -4125,6 +4131,9 @@ func (s *RDBConfigStore) getVirtualKeysWindow(ctx context.Context, db *gorm.DB, 
 	if err != nil {
 		return nil, 0, err
 	}
+	if len(params.IDs) > 0 {
+		baseQuery = baseQuery.Where(queryscope.InStrings(db, "governance_virtual_keys.id", params.IDs))
+	}
 
 	// Get total count before pagination
 	var totalCount int64
@@ -4142,8 +4151,6 @@ func (s *RDBConfigStore) getVirtualKeysWindow(ctx context.Context, db *gorm.DB, 
 		switch params.SortBy {
 		case "name":
 			orderClause = fmt.Sprintf("governance_virtual_keys.name %s, governance_virtual_keys.id ASC", dir)
-		case "budget_spent":
-			orderClause = fmt.Sprintf("COALESCE(vk_budget_totals.total_usage, 0) %s, governance_virtual_keys.id ASC", dir)
 		case "created_at":
 			orderClause = fmt.Sprintf("governance_virtual_keys.created_at %s, governance_virtual_keys.id ASC", dir)
 		case "status":
@@ -4152,16 +4159,9 @@ func (s *RDBConfigStore) getVirtualKeysWindow(ctx context.Context, db *gorm.DB, 
 	}
 
 	// Fetch with preloads and pagination
-	query := preloadVirtualKeyBaseRelations(baseQuery)
-	if params.SortBy == "budget_spent" {
-		// A virtual key can have multiple budgets (different reset intervals); take MAX so the
-		// highest-spending budget drives the sort without duplicating rows.
-		query = query.Joins(`LEFT JOIN (
-			SELECT virtual_key_id, MAX(current_usage) AS total_usage
-			FROM governance_budgets
-			WHERE virtual_key_id IS NOT NULL
-			GROUP BY virtual_key_id
-		) AS vk_budget_totals ON vk_budget_totals.virtual_key_id = governance_virtual_keys.id`)
+	query := baseQuery
+	if !params.SkipRelations {
+		query = preloadVirtualKeyBaseRelations(baseQuery)
 	}
 	// Load the requested window in chunks of at most virtualKeyInternalPageSize.
 	// Each preload (ProviderConfigs.Budgets, ProviderConfigs.Keys, ...) binds one
@@ -5180,13 +5180,20 @@ func (s *RDBConfigStore) SetVirtualMCPConfigIssues(ctx context.Context, id uint,
 }
 
 // DeleteVirtualMCP removes a Virtual MCP and its VK assignments (explicit, so it holds on any DB
-// regardless of FK cascade support).
+// regardless of FK cascade support), ErrNotFound when it does not exist.
 func (s *RDBConfigStore) DeleteVirtualMCP(ctx context.Context, id uint) error {
 	return s.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := tx.Where("tool_group_id = ?", id).Delete(&tables.TableVirtualKeyVirtualMCP{}).Error; err != nil {
 			return err
 		}
-		return tx.Delete(&tables.TableVirtualMCP{}, id).Error
+		result := tx.Delete(&tables.TableVirtualMCP{}, id)
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected == 0 {
+			return ErrNotFound
+		}
+		return nil
 	})
 }
 

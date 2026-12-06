@@ -379,10 +379,10 @@ func TestDBLookupRetryRereadsAFailedRead(t *testing.T) {
 	require.Equal(t, int32(2), reads.Load(), "the failed read and one retry")
 }
 
-// TestRemoveProviderKeyCatchesUpWhenTheRowIsAlreadyGone checks a retried key delete whose row is
-// already gone, as after a delete whose refresh failed: it still answers not found, and memory and
-// the keys requests are served from drop the key, so the retry converges.
-func TestRemoveProviderKeyCatchesUpWhenTheRowIsAlreadyGone(t *testing.T) {
+// TestRemoveProviderKeyLeavesMemoryWhenTheRowIsAlreadyGone checks a key delete whose row is already
+// gone, as after a delete made elsewhere: it answers not found and leaves memory and the keys
+// requests are served from as they are, since this delete removed nothing.
+func TestRemoveProviderKeyLeavesMemoryWhenTheRowIsAlreadyGone(t *testing.T) {
 	initTestLogger()
 	ctx := context.Background()
 	cfg := providerStore(t, map[schemas.ModelProvider]configstore.ProviderConfig{
@@ -402,21 +402,14 @@ func TestRemoveProviderKeyCatchesUpWhenTheRowIsAlreadyGone(t *testing.T) {
 
 	require.ErrorIs(t, cfg.RemoveProviderKey(ctx, schemas.OpenAI, "k2"), ErrNotFound)
 	_, ok = storedKey(cfg, schemas.OpenAI, "k2")
-	require.False(t, ok, "the live record still holds the deleted key")
+	require.True(t, ok, "memory is left as it is")
 	keys, err := NewBaseAccount(cfg).GetKeysForProvider(ctx, schemas.OpenAI)
 	require.NoError(t, err)
 	var ids []string
 	for _, k := range keys {
 		ids = append(ids, k.ID)
 	}
-	require.Equal(t, []string{"k1"}, ids, "requests are still served the deleted key")
-
-	// With the provider's row gone too the answer stays not found and the key is dropped. A key
-	// delete never reads its provider, so the provider record stays until its own delete arrives.
-	require.NoError(t, cfg.ConfigStore.DeleteProvider(ctx, schemas.OpenAI))
-	require.ErrorIs(t, cfg.RemoveProviderKey(ctx, schemas.OpenAI, "k1"), ErrNotFound)
-	_, ok = storedKey(cfg, schemas.OpenAI, "k1")
-	require.False(t, ok)
+	require.ElementsMatch(t, []string{"k1", "k2"}, ids, "the keys served are left as they are")
 }
 
 // failingReads makes every read of table on db fail while it is on, as an unreachable database
@@ -788,6 +781,64 @@ func TestMCPClientWritesReachMemoryThroughTheDatabase(t *testing.T) {
 	require.ErrorIs(t, err, ErrNotFound, "a removed client leaves memory")
 }
 
+// removeFailingMCPManager is an MCP manager whose runtime removal of a client fails, as when the
+// runtime cannot stop it. Everything else is the wrapped manager's.
+type removeFailingMCPManager struct {
+	coremcp.MCPManagerInterface
+	err error
+}
+
+// RemoveClient fails with err and leaves the client served.
+func (m removeFailingMCPManager) RemoveClient(string) error { return m.err }
+
+// TestRemoveMCPClientDropsItsRecordWhenTheRuntimeCannotStopIt checks an MCP client delete whose
+// runtime removal fails: the row is gone, so the client's record still leaves memory and the key
+// granting it is re-read without the grant, and the runtime's error is returned as saved but not
+// applied.
+func TestRemoveMCPClientDropsItsRecordWhenTheRuntimeCannotStopIt(t *testing.T) {
+	initTestLogger()
+	ctx := context.Background()
+	upstream := mcpserver.NewMCPServer("docs", "1.0.0", mcpserver.WithToolCapabilities(true))
+	upstream.AddTool(mcp.NewTool("search"), func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return mcp.NewToolResultText("found"), nil
+	})
+	ts := httptest.NewServer(mcpserver.NewStreamableHTTPServer(upstream))
+	t.Cleanup(ts.Close)
+
+	c := providerStore(t, nil, nil)
+	runtime := newNoopProviderClient(t, c)
+	c.SetBifrostClient(runtime)
+	client := &schemas.MCPClientConfig{
+		ID: "docs-id", Name: "docs", ConnectionType: schemas.MCPConnectionTypeHTTP,
+		ConnectionString: schemas.NewSecretVar(ts.URL), AuthType: schemas.MCPAuthTypeNone, ToolsToExecute: schemas.WhiteList{"*"},
+	}
+	require.NoError(t, c.ConfigStore.CreateMCPClientConfig(ctx, client))
+	require.NoError(t, c.AddMCPClient(ctx, client.ID))
+	require.NoError(t, c.ConfigStore.CreateVirtualKey(ctx, &configstoreTables.TableVirtualKey{
+		ID: "vk-1", Name: "vk-1", Value: *schemas.NewSecretVar("sk-bf-vk-1"), IsActive: schemas.Ptr(true),
+	}))
+	row, err := c.ConfigStore.GetMCPClientByID(ctx, client.ID)
+	require.NoError(t, err)
+	require.NoError(t, c.ConfigStore.CreateVirtualKeyMCPConfig(ctx, &configstoreTables.TableVirtualKeyMCPConfig{VirtualKeyID: "vk-1", MCPClientID: row.ID, ToolsToExecute: []string{"*"}}))
+	require.NoError(t, RefreshLiveStore(ctx, c.LiveStore, []livestore.Ref{{Kind: livestore.KindVirtualKey, ID: "vk-1"}}))
+	vk, ok := c.LiveStore.Collections.VirtualKeys.Get("vk-1")
+	require.True(t, ok)
+	require.Equal(t, []string{client.ID}, registry.GrantedMCPClients(vk.Grants), "fixture check: the key grants the client")
+
+	stopFailed := errors.New("SYNTHETIC runtime could not stop the client")
+	runtime.SetMCPManager(removeFailingMCPManager{MCPManagerInterface: runtime.MCPManager, err: stopFailed})
+	require.NoError(t, c.ConfigStore.DeleteMCPClientConfig(ctx, client.ID))
+	err = c.RemoveMCPClient(ctx, client.ID)
+	require.ErrorIs(t, err, stopFailed, "the runtime's error is returned")
+	require.True(t, IsSavedNotApplied(err), "the delete is saved but the runtime did not follow: %v", err)
+
+	_, ok = c.liveMCPClient(client.ID)
+	require.False(t, ok, "the deleted client's record leaves memory")
+	vk, ok = c.LiveStore.Collections.VirtualKeys.Get("vk-1")
+	require.True(t, ok)
+	require.Empty(t, registry.GrantedMCPClients(vk.Grants), "the key granting the client is re-read without the grant")
+}
+
 // TestMCPHeaderAllowlistFollowsTheClients checks the MCP header allowlist view: it combines every
 // client's allowed extra headers, follows a client's row as it is written and refreshed, and becomes
 // unrestricted while any client allows every header.
@@ -951,4 +1002,57 @@ func TestOAuth2SigningKeyFailedLoadIsNotCached(t *testing.T) {
 	_, err = cfg.GetOAuth2SigningKey(ctx)
 	require.NoError(t, err)
 	require.Equal(t, int32(2), store.calls.Load(), "the failed load is retried once and the key is then cached")
+}
+
+// TestReadDBRowWithRetriesRetriesAFailedReadAndNotAMissingRow pins the retried pre-read a reload makes
+// of a row its write just committed: a read that fails is retried until it succeeds, a missing row
+// is returned at once, and a read that keeps failing past the context's deadline is a saved but
+// not applied error.
+func TestReadDBRowWithRetriesRetriesAFailedReadAndNotAMissingRow(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	calls := 0
+	row, err := ReadDBRowWithRetries(ctx, func(context.Context) (string, error) {
+		calls++
+		if calls == 1 {
+			return "", errors.New("connection reset")
+		}
+		return "row", nil
+	})
+	if err != nil || row != "row" || calls != 2 {
+		t.Fatalf("ReadDBRowWithRetries = %q, %v after %d reads; want the row after two reads", row, err, calls)
+	}
+
+	calls = 0
+	_, err = ReadDBRowWithRetries(ctx, func(context.Context) (string, error) {
+		calls++
+		return "", configstore.ErrNotFound
+	})
+	if calls != 1 || !errors.Is(err, configstore.ErrNotFound) || !IsSavedNotApplied(err) {
+		t.Fatalf("missing row: %v after %d reads; want one read and a saved but not applied not-found", err, calls)
+	}
+
+	short, cancelShort := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancelShort()
+	_, err = ReadDBRowWithRetries(short, func(context.Context) (string, error) {
+		return "", errors.New("connection reset")
+	})
+	if !IsSavedNotApplied(err) {
+		t.Fatalf("failing read: %v; want a saved but not applied error", err)
+	}
+}
+
+// TestReadDBRowWithRetriesReturnsAnUnreadableRowAtOnce pins that a row this version cannot read is
+// returned after one read, as a missing row is: reading it again cannot change what is stored.
+func TestReadDBRowWithRetriesReturnsAnUnreadableRowAtOnce(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	calls := 0
+	_, err := ReadDBRowWithRetries(ctx, func(context.Context) (string, error) {
+		calls++
+		return "", fmt.Errorf("%w: row 1", configstore.ErrConfigUnreadable)
+	})
+	if calls != 1 || !errors.Is(err, configstore.ErrConfigUnreadable) || !IsSavedNotApplied(err) {
+		t.Fatalf("unreadable row: %v after %d reads; want one read and a saved but not applied unreadable error", err, calls)
+	}
 }

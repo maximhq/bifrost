@@ -534,3 +534,179 @@ users-projects:
         $ref: '../../openapi.yaml#/components/responses/BadRequest'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
+
+scim-provider-project-rules:
+  get:
+    operationId: getIdentityProviderProjectRules
+    x-mint:
+      metadata:
+        tag: Enterprise
+      content: |
+        <Note>
+          This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.
+        </Note>
+
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `UserProvisioning:View` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: Get identity provider project rules
+    description: |
+      Returns the identity provider's attribute-to-project rules: the rules that
+      place users into projects from their IdP claims or SCIM attributes. These
+      are the same rules the provider config holds under
+      `attributeProjectMappings`.
+
+      Each rule carries the project's id and its current name, so a renamed
+      project shows its new name. A rule whose project has since been deleted
+      is still returned, with an empty `project`. With no rules, `rules` is `[]`.
+    tags:
+      - Projects
+    parameters:
+      - name: name
+        in: path
+        required: true
+        description: >-
+          Identity provider key, as used by `/api/scim/providers/{name}`, for
+          example `okta`, `entra`, `keycloak`, `google`, `auth0`, `zitadel`,
+          `sailpoint` or `generic`. Matched case-insensitively.
+        schema:
+          type: string
+    security:
+      - ManagementBearerAuth: []
+    responses:
+      '200':
+        description: The provider's project rules
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/management/projects.yaml#/IdentityProviderProjectRulesResponse'
+      '400':
+        description: The provider name is not a known identity provider.
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/inference/common.yaml#/BifrostError'
+      '403':
+        $ref: '../../openapi.yaml#/components/responses/Forbidden'
+      '404':
+        description: The provider has not been configured.
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/inference/common.yaml#/BifrostError'
+      '500':
+        $ref: '../../openapi.yaml#/components/responses/InternalError'
+
+  put:
+    operationId: replaceIdentityProviderProjectRules
+    x-mint:
+      metadata:
+        tag: Enterprise
+      content: |
+        <Note>
+          This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.
+        </Note>
+
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `UserProvisioning:Update` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: Replace identity provider project rules
+    description: |
+      Replaces the identity provider's attribute-to-project rules with the list
+      in the body. Every other provider setting is left as stored. To add one
+      rule, send the current list plus the new rule; send `{"rules": []}` to
+      remove every project rule.
+
+      Rules are stored the same way a provider config save stores them:
+
+      - Each rule names its project by `projectId`, by `project` name (matched
+        case-insensitively), or both. When both are sent, the id wins.
+      - `value` is trimmed.
+      - A rule naming a project that does not exist is not saved. The request
+        still succeeds and lists the rule under `skipped_mappings`.
+      - When SCIM provisioning is on for the provider, every rule's `attribute`
+        must already be declared under `claimScimAttributes` in the provider
+        config, which says whether the claim arrives as a user attribute or a
+        group. Otherwise the request is refused with `400`, naming each
+        undeclared claim, and nothing is saved. Declare new claims through the
+        provider config first.
+
+      The response returns the rules as saved. Memberships change at each SCIM
+      push, when an admin runs a reconcile, and at each user's next login unless
+      `claimsSyncMode` is `scim`, which ignores sign-in claims; a rule
+      removed here removes only the memberships rules created, never a member
+      added by hand.
+    tags:
+      - Projects
+    parameters:
+      - name: name
+        in: path
+        required: true
+        description: >-
+          Identity provider key, as used by `/api/scim/providers/{name}`, for
+          example `okta`, `entra`, `keycloak`, `google`, `auth0`, `zitadel`,
+          `sailpoint` or `generic`. Matched case-insensitively.
+        schema:
+          type: string
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: '../../schemas/management/projects.yaml#/ReplaceIdentityProviderProjectRulesRequest'
+          example:
+            rules:
+              - attribute: groups
+                value: eng-${*}
+                project: Engineering
+              - attribute: department
+                value: Sales
+                projectId: 7a3e9b44-0c2d-4f61-8e15-d0b2c6a4f981
+    security:
+      - ManagementBearerAuth: []
+    responses:
+      '200':
+        description: Rules saved
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/management/projects.yaml#/ReplaceIdentityProviderProjectRulesResponse'
+            example:
+              rules:
+                - attribute: groups
+                  value: eng-${*}
+                  projectId: c1f0a7d2-5b1e-4e0f-9d43-2b8a6f1c9e10
+                  project: Engineering
+              skipped_mappings:
+                - list: attributeProjectMappings
+                  attribute: department
+                  value: Sales
+                  target: 7a3e9b44-0c2d-4f61-8e15-d0b2c6a4f981
+                  reason: project id 7a3e9b44-0c2d-4f61-8e15-d0b2c6a4f981 does not exist
+      '400':
+        description: >-
+          The body is not valid JSON or has no `rules`, the provider name is not
+          a known identity provider, or SCIM provisioning is on and a rule uses a
+          claim not declared under `claimScimAttributes`.
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/inference/common.yaml#/BifrostError'
+      '403':
+        $ref: '../../openapi.yaml#/components/responses/Forbidden'
+      '404':
+        description: The provider has not been configured.
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/inference/common.yaml#/BifrostError'
+      '500':
+        $ref: '../../openapi.yaml#/components/responses/InternalError'
