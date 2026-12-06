@@ -573,6 +573,7 @@ func (s *Store) dropRemovedOverrideOnlyParams() {
 	s.entryOverridesMu.RUnlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	var removedLower map[string]struct{}
 	for model := range tableEntries(s.paramsOverrideOnly) {
 		if _, ok := stillPatched[model]; ok {
 			continue
@@ -580,6 +581,19 @@ func (s *Store) dropRemovedOverrideOnlyParams() {
 		s.supportedParams.Delete(model)
 		s.supportedResponseTypes.Delete(model)
 		s.paramsOverrideOnly.Delete(model)
+		if removedLower == nil {
+			removedLower = make(map[string]struct{})
+		}
+		removedLower[strings.ToLower(model)] = struct{}{}
+	}
+	if len(removedLower) > 0 {
+		for key := range tableEntries(s.supportedParamsByProviderMode) {
+			if sep := strings.IndexByte(key, '|'); sep >= 0 {
+				if _, ok := removedLower[key[:sep]]; ok {
+					s.supportedParamsByProviderMode.Delete(key)
+				}
+			}
+		}
 	}
 }
 

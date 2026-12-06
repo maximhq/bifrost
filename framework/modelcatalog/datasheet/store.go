@@ -422,6 +422,7 @@ func (s *Store) GetSupportedParametersForRequest(provider schemas.ModelProvider,
 	}
 
 	for _, candidate := range candidates {
+		isQualified := strings.Contains(candidate, "/")
 		if reqProvider != "" {
 			if params, ok := lookup(candidate, reqProvider, reqMode); ok {
 				return params
@@ -430,13 +431,15 @@ func (s *Store) GetSupportedParametersForRequest(provider schemas.ModelProvider,
 		if params, ok := lookup(candidate, "", reqMode); ok {
 			return params
 		}
-		if reqProvider != "" {
-			if params, ok := lookup(candidate, reqProvider, ""); ok {
+		if !isQualified || reqMode == "" {
+			if reqProvider != "" {
+				if params, ok := lookup(candidate, reqProvider, ""); ok {
+					return params
+				}
+			}
+			if params, ok := lookup(candidate, "", ""); ok {
 				return params
 			}
-		}
-		if params, ok := lookup(candidate, "", ""); ok {
-			return params
 		}
 	}
 	return nil
