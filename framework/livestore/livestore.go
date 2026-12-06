@@ -232,6 +232,51 @@ func (o refreshOptions) withinLimit() bool {
 	return !o.errWithin || time.Now().Before(o.errUntil)
 }
 
+// RetryRead runs read, a read of one row made outside Refresh, with the retries opts give a
+// Refresh's reads, so a caller that reads a row itself waits for it exactly as a Refresh given the
+// same options waits for its rows. read reports whether it found the row: one it did not find is
+// read again as RetryMissing says, wait apart, and a read that fails with an error is run again,
+// with the missing-row retries, as RetryErrors or RetryErrorsWithin says. It returns the last
+// read's result, so a row still missing after the retries is found false with a nil error, and a
+// read still failing returns its error. With neither option a missing row is returned at once and
+// a failed read is not retried.
+func RetryRead(ctx context.Context, read func(context.Context) (bool, error), opts ...RefreshOption) (bool, error) {
+	var cfg refreshOptions
+	for _, o := range opts {
+		o(&cfg)
+	}
+	if cfg.errWithin {
+		if deadline, ok := ctx.Deadline(); ok {
+			cfg.errUntil = deadline
+		} else {
+			cfg.errUntil = time.Now().Add(cfg.errBudget)
+		}
+	}
+	for attempt := 0; ; attempt++ {
+		found, err := readWaitingForMissing(ctx, read, cfg)
+		if err == nil || !cfg.retryError(attempt) || ctx.Err() != nil {
+			return found, err
+		}
+		if retryWait(ctx, cfg.errWait) != nil || !cfg.withinLimit() {
+			return false, err
+		}
+	}
+}
+
+// readWaitingForMissing is one attempt of RetryRead: read, then read again while the row is
+// missing, as many times as RetryMissing allows, the wait apart, as Refresh reads a row it did not
+// find. A failed read or an ended context ends the attempt with its error.
+func readWaitingForMissing(ctx context.Context, read func(context.Context) (bool, error), cfg refreshOptions) (bool, error) {
+	found, err := read(ctx)
+	for attempt := 0; err == nil && !found && attempt < cfg.retries; attempt++ {
+		if err := sleep(ctx, cfg.wait); err != nil {
+			return false, err
+		}
+		found, err = read(ctx)
+	}
+	return found, err
+}
+
 // Record is one record handed to LoadRecords. Build it with Rec.
 type Record struct {
 	coll  kindHandle // the collection Rec built it from, which LoadRecords checks is its own
