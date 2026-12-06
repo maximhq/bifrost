@@ -891,21 +891,15 @@ func TestLargeResponseConfiguredIdleTimeout(t *testing.T) {
 				if large != (phase == "after_handoff") || !errors.Is(cause, ErrStreamIdleTimeout) {
 					t.Fatalf("large=%t cause=%v, want the configured body idle timeout during %s", large, cause, phase)
 				}
-				// The decoded timer uses the exact budget. The socket can share
-				// an armed deadline across a quarter-window of successful reads.
-				wantElapsed := budget
-				if phase == "gzip_header" {
-					wantElapsed += budget / 4
-				}
-				if elapsed := time.Since(started); elapsed != wantElapsed {
-					t.Errorf("%s timed out after %v, want %v", phase, elapsed, wantElapsed)
+				if elapsed := time.Since(started); elapsed != budget {
+					t.Errorf("%s timed out after %v, want %v", phase, elapsed, budget)
 				}
 				if phase == "decoded_prefetch" {
 					if ctx.Value(schemas.BifrostContextKeyConnectionClosed) != true {
 						t.Fatal("decoded idle timer did not close the stalled read")
 					}
-				} else if !probe.setAt.Equal(started) || !probe.deadline.Equal(started.Add(budget+budget/4)) {
-					t.Errorf("%s socket deadline armed at %v for %v, want %v for %v", phase, probe.setAt, probe.deadline, started, started.Add(budget+budget/4))
+				} else if !probe.setAt.Equal(started) || !probe.deadline.Equal(started.Add(budget)) {
+					t.Errorf("%s socket deadline armed at %v for %v, want %v for %v", phase, probe.setAt, probe.deadline, started, started.Add(budget))
 				}
 			}
 			t.Run(phase+"/"+override.String(), func(t *testing.T) { synctest.Test(t, run) })
@@ -1757,12 +1751,8 @@ func TestContextTransport_StreamBodyLifecycle(t *testing.T) {
 				select {
 				case <-done:
 					if trigger == "idle" {
-						want := idleTimeout
-						if !cleanup {
-							want += idleTimeout / 4
-						}
-						if elapsed := time.Since(stalledAt); elapsed != want {
-							t.Errorf("idle read lasted %v, want %v", elapsed, want)
+						if elapsed := time.Since(stalledAt); elapsed != idleTimeout {
+							t.Errorf("idle read lasted %v, want %v", elapsed, idleTimeout)
 						}
 					}
 					if cleanup {
@@ -1830,7 +1820,7 @@ func TestStreamConnCoalescesReadDeadlines(t *testing.T) {
 				t.Fatal(err)
 			}
 			remaining := time.Until(wire.deadline)
-			if remaining < idle || remaining > idle+idle/4 {
+			if remaining < idle-idle/4 || remaining > idle {
 				t.Fatalf("read %d: remaining idle budget = %v", i, remaining)
 			}
 			time.Sleep(time.Millisecond)
@@ -1839,6 +1829,53 @@ func TestStreamConnCoalescesReadDeadlines(t *testing.T) {
 			t.Fatalf("100 reads over one idle window installed %d deadlines, want 4", wire.writes)
 		}
 	})
+}
+
+func TestStreamConnSharedDeadlinePreservesReadBudget(t *testing.T) {
+	const idle = 100 * time.Millisecond
+	for _, outcome := range []string{"idle", "request_deadline", "data"} {
+		t.Run(outcome, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				wire, peer := net.Pipe()
+				defer wire.Close()
+				defer peer.Close()
+				ctx := context.Background()
+				if outcome == "request_deadline" {
+					ctx = pendingDeadlineContext{Context: ctx, deadline: time.Now().Add(110 * time.Millisecond)}
+				}
+				conn := &streamConn{Conn: wire, ctx: ctx, readingBody: true, idleTimeout: idle}
+				go func() {
+					_, _ = peer.Write([]byte("a"))
+					if outcome == "data" {
+						time.Sleep(110 * time.Millisecond)
+						_, _ = peer.Write([]byte("b"))
+					}
+				}()
+				var buf [1]byte
+				if _, err := conn.Read(buf[:]); err != nil {
+					t.Fatal(err)
+				}
+				// The second read starts inside the coalescing window. The first
+				// socket deadline expires 80 ms into its 100 ms idle budget.
+				time.Sleep(20 * time.Millisecond)
+				start := time.Now()
+				n, err := conn.Read(buf[:])
+				wantErr, wantElapsed := ErrStreamIdleTimeout, idle
+				switch outcome {
+				case "data":
+					wantErr, wantElapsed = nil, 90*time.Millisecond
+					if n != 1 || buf[0] != 'b' {
+						t.Errorf("second read = %d, %q", n, buf[:])
+					}
+				case "request_deadline":
+					wantErr, wantElapsed = context.DeadlineExceeded, 90*time.Millisecond
+				}
+				if elapsed := time.Since(start); !errors.Is(err, wantErr) || elapsed != wantElapsed {
+					t.Errorf("second read took %v with %v, want %v with %v", elapsed, err, wantElapsed, wantErr)
+				}
+			})
+		})
+	}
 }
 
 func TestStreamConnSuccessfulReadAllocs(t *testing.T) {

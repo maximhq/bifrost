@@ -480,6 +480,11 @@
       "type": "string"
     },
     {
+      "key": "vertexPublisherCompactionModel",
+      "value": "vertex/gpt-6.2-sol",
+      "type": "string"
+    },
+    {
       "key": "bedrockGuardrailIdentifier",
       "value": "",
       "type": "string"
@@ -384264,10 +384269,17 @@
               "  if (err || !before || before.code !== 200) return;",
               "  var count = before.json().data[0].requests;",
               "  var headers = { 'Content-Type': 'application/json', 'x-bf-api-key': pm.request.headers.get('x-bf-api-key') };",
-              "  var followUp = JSON.parse(pm.variables.replaceIn(pm.request.body.raw));",
-              "  if ('stream' in followUp) followUp.stream = false;",
-              "  if (followUp.messages) followUp.messages[0].content = 'hi'; else followUp.input = 'hi';",
-              "  pm.sendRequest({ url: pm.variables.replaceIn(pm.request.url.toString()), method: 'POST', header: headers, body: { mode: 'raw', raw: JSON.stringify(followUp) } }, function (followErr, follow) {",
+              "  var url = pm.variables.replaceIn(pm.request.url.toString());",
+              "  var model = JSON.parse(pm.variables.replaceIn(pm.request.body.raw)).model;",
+              "  var followUp;",
+              "  if (url.endsWith('/responses/compact')) {",
+              "    followUp = { model: model, input: 'hi' };",
+              "  } else if (url.endsWith('/responses')) {",
+              "    followUp = { model: model, stream: false, input: 'hi' };",
+              "  } else {",
+              "    followUp = { model: model, stream: false, messages: [{ role: 'user', content: 'hi' }] };",
+              "  }",
+              "  pm.sendRequest({ url: url, method: 'POST', header: headers, body: { mode: 'raw', raw: JSON.stringify(followUp) } }, function (followErr, follow) {",
               "    pm.test('the next request succeeds after the auth rejection', function () {",
               "      pm.expect(followErr, String(followErr)).to.equal(null);",
               "      pm.expect(follow.code, follow.text()).to.equal(200);",
@@ -384410,7 +384422,7 @@
           }
         },
         {
-          "name": "399.5 Vertex OpenAI publisher compaction reloads credentials after an unreadable auth error (vertex body lifecycle) [EXPECT-401] - #8283",
+          "name": "399.5 Vertex publisher responses/compact reloads credentials after an unreadable auth error (vertex body lifecycle) [EXPECT-401] - #8283",
           "request": {
             "method": "POST",
             "header": [
@@ -384425,7 +384437,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"model\": \"vertex/gpt-6.2-sol\",\n  \"input\": \"body-lifecycle-auth-401\"\n}"
+              "raw": "{\n  \"model\": \"{{vertexPublisherCompactionModel}}\",\n  \"input\": \"body-lifecycle-auth-401\"\n}"
             },
             "url": {
               "raw": "{{baseUrl}}/v1/responses/compact",
@@ -385652,7 +385664,7 @@
           }
         },
         {
-          "name": "openai/body-lifecycle-gzip stream-body-lifecycle gzip header idle timeout [EXPECT-500] - #8283",
+          "name": "openai/body-lifecycle-gzip stream-body-lifecycle gzip header idle timeout [EXPECT-504] - #8283",
           "event": [
             {
               "listen": "test",
@@ -385660,7 +385672,7 @@
                 "type": "text/javascript",
                 "exec": [
                   "var body = pm.response.text();",
-                  "pm.test('exact gateway status', function () { pm.expect(pm.response.code, body).to.eql(500); });",
+                  "pm.test('exact gateway status', function () { pm.expect(pm.response.code, body).to.eql(504); });",
                   "pm.test('response completes under the body idle budget', function () { pm.expect(pm.response.responseTime, body).to.be.below(4000); });",
                   "pm.test('expected body outcome', function () { pm.expect(body, body).to.include('stream idle timeout'); });"
                 ]

@@ -4708,13 +4708,17 @@ func ProcessAndSendError(
 			return
 		}
 	}
-	// Send scanner error through channel
-	bifrostError := &schemas.BifrostError{
-		IsBifrostError: true,
-		Error: &schemas.ErrorField{
-			Message: fmt.Sprintf("Error reading stream: %v", err),
-			Error:   err,
-		},
+	var bifrostError *schemas.BifrostError
+	if errors.Is(err, ErrStreamIdleTimeout) {
+		bifrostError = NewBifrostTimeoutError(err.Error(), err)
+	} else {
+		bifrostError = &schemas.BifrostError{
+			IsBifrostError: true,
+			Error: &schemas.ErrorField{
+				Message: fmt.Sprintf("Error reading stream: %v", err),
+				Error:   err,
+			},
+		}
 	}
 	// A read error (an idle timeout, a dropped connection) ends the stream like a
 	// cancel does, so it bills the usage the provider already reported.

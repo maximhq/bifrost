@@ -3274,12 +3274,12 @@ func TestChatStreamBodyLifecycle(t *testing.T) {
 	collectChunks(t, warmStream)
 	warmProvider.streamingClient.CloseIdleConnections()
 	warmServer.Close()
-	for _, path := range []string{"error_body", "gzip_initialization", "cleanup_drain"} {
+	for _, path := range []string{"error_body", "gzip_initialization", "malformed_gzip", "cleanup_drain"} {
 		t.Run(path, func(t *testing.T) {
 			release := make(chan struct{})
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "text/event-stream")
-				if path == "gzip_initialization" {
+				if path == "gzip_initialization" || path == "malformed_gzip" {
 					w.Header().Set("Content-Encoding", "gzip")
 				}
 				if path == "error_body" {
@@ -3288,6 +3288,10 @@ func TestChatStreamBodyLifecycle(t *testing.T) {
 					w.WriteHeader(http.StatusOK)
 				}
 				w.(http.Flusher).Flush()
+				if path == "malformed_gzip" {
+					_, _ = io.WriteString(w, "invalid gzip header")
+					return
+				}
 				if path == "cleanup_drain" {
 					_, _ = io.WriteString(w, chatChunk("hello", nil)+upstreamErrorFrame)
 					w.(http.Flusher).Flush()
@@ -3343,15 +3347,15 @@ func TestChatStreamBodyLifecycle(t *testing.T) {
 				}
 				return
 			}
-			wantStatus := http.StatusGatewayTimeout
-			if path == "gzip_initialization" {
-				wantStatus = http.StatusInternalServerError // existing generic SSE read-error mapping
-				if out.err == nil && len(out.chunks) == 1 {
-					out.err = out.chunks[0].BifrostError
-				}
+			if out.err == nil && len(out.chunks) == 1 {
+				out.err = out.chunks[0].BifrostError
 			}
-			if out.err == nil || out.err.Error == nil || !errors.Is(out.err.Error.Error, providerUtils.ErrStreamIdleTimeout) {
-				t.Fatalf("provider lost the body idle error: %+v", out)
+			wantCause, wantStatus := providerUtils.ErrStreamIdleTimeout, http.StatusGatewayTimeout
+			if path == "malformed_gzip" {
+				wantCause, wantStatus = gzip.ErrHeader, http.StatusInternalServerError
+			}
+			if out.err == nil || out.err.Error == nil || !errors.Is(out.err.Error.Error, wantCause) {
+				t.Fatalf("provider lost %v: %+v", wantCause, out)
 			}
 			if out.err.EffectiveHTTPStatus() != wantStatus {
 				t.Fatalf("status = %d, want %d: %v", out.err.EffectiveHTTPStatus(), wantStatus, out.err)

@@ -161,7 +161,8 @@ test("lifecycle harness skips disabled requests and cleans up enabled providers"
         error: { message: "failed to decode response body", error: "unexpected EOF" },
         extra_fields: { retry_after_ms: status === 429 ? 7000 : status === 503 ? 2500 : 0 },
       })
-      : status === 504 ? "request timed out" : status === 500 ? "stream idle timeout" : "hello fixture cleanup error";
+      : item.name.includes("body-lifecycle-gzip ") ? "stream idle timeout"
+      : status === 504 ? "request timed out" : "hello fixture cleanup error";
     const script = (phase) => [...(folder.event || []), ...(item.event || [])]
       .filter((event) => event.listen === phase).map((event) => event.script.exec.join("\n")).join("\n");
     for (const scenario of [
@@ -237,7 +238,7 @@ test("lifecycle harness skips disabled requests and cleans up enabled providers"
 test("Vertex lifecycle harness detects a retained rejected token source", async (t) => {
   const collection = JSON.parse(readFileSync(new URL("../../collections/provider-harness.json", import.meta.url), "utf8"));
   const folder = collection.item.find((item) => item.name.includes("Vertex error-body credential eviction (vertex body lifecycle)"));
-  assert.equal(folder.item.length, 4);
+  assert.equal(folder.item.length, 5);
   const script = folder.event.find((event) => event.listen === "test").script.exec.join("\n");
   for (const item of folder.item) {
     for (const refreshed of [false, true]) {
@@ -250,11 +251,14 @@ test("Vertex lifecycle harness detects a retained rejected token source", async 
         if (refreshed) scope.set("vertexOAuthCounterUrl", counterUrl);
         const replaceIn = (s) => s.replace(/\{\{(\w+)\}\}/g, (_, key) => scope.get(key));
         const headers = new Map(item.request.header.map(({ key, value }) => [key, value]));
-        headers.set("Content-Length", String(Buffer.byteLength(item.request.body.raw)));
+        const original = JSON.parse(replaceIn(item.request.body.raw));
+        // The rejection and its follow-up are separate API payloads.
+        const raw = JSON.stringify({ ...original, metadata: { initialRequest: "only" } });
+        headers.set("Content-Length", String(Buffer.byteLength(raw)));
         const pm = {
           info: { requestName: item.name },
           variables: { get: (k) => scope.get(k), replaceIn },
-          request: { url: { toString: () => item.request.url.raw }, body: item.request.body, headers },
+          request: { url: { toString: () => item.request.url.raw }, body: { raw }, headers },
           response: { code: Number(item.name.match(/\[EXPECT-(\d+)\]/)[1]), text: () => "gzip: invalid header" },
           test: (name, fn) => { try { fn(); } catch (error) { failures.push({ name, error }); } },
           expect: (actual, message) => ({ to: { equal: (expected) => assert.equal(actual, expected, message), include: (expected) => assert.ok(actual.includes(expected), message) } }),
@@ -263,12 +267,12 @@ test("Vertex lifecycle harness detects a retained rejected token source", async 
             if (calls === 2) {
               assert.equal(req.method, item.request.method);
               assert.equal(req.url, pm.variables.replaceIn(item.request.url.raw));
-              assert.deepEqual(req.header, { "Content-Type": "application/json", "x-bf-api-key": "vertex-us-central1" });
-              const { model } = JSON.parse(replaceIn(item.request.body.raw));
-              const expected = item.request.url.path.includes("responses")
-                ? { model, stream: false, input: "hi" }
-                : { model, stream: false, messages: [{ role: "user", content: "hi" }] };
-              assert.deepEqual(JSON.parse(req.body.raw), expected);
+              assert.deepEqual(req.header, { "Content-Type": "application/json", "x-bf-api-key": headers.get("x-bf-api-key") });
+              const expected = { model: original.model };
+              if (Object.hasOwn(original, "stream")) expected.stream = false;
+              if (item.request.url.path.includes("responses")) expected.input = "hi";
+              else expected.messages = [{ role: "user", content: "hi" }];
+              assert.equal(req.body.raw, JSON.stringify(expected));
               cb(null, { code: 200, text: () => "hello" });
             } else {
               assert.equal(req, counterUrl);

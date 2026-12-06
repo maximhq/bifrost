@@ -135,7 +135,7 @@ func (provider *OpenAIProvider) LiveSessionContent(ctx *schemas.BifrostContext, 
 	}
 
 	latency, bifrostErr, wait := providerUtils.MakeRequestWithContext(ctx, provider.streamingClient, req, resp)
-	defer wait()
+	wait() // The request worker must finish before the pooled response can be released.
 	if bifrostErr != nil {
 		providerUtils.ReleaseStreamingResponse(ctx, resp)
 		return nil, bifrostErr

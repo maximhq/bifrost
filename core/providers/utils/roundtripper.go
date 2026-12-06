@@ -414,14 +414,14 @@ func (c *chunkedBody) Read(p []byte) (int, error) {
 }
 
 // streamConn bounds each network read after headers, rather than each decoded
-// body Read. Burst reads share a deadline, with up to a quarter-window of slack
-// so every read still gets at least the full idle timeout. Header and body share
-// one buffered reader, preserving bytes read ahead with the headers.
+// body Read. Burst reads share a socket deadline. If it fires during a later
+// read, that read can use the rest of its own idle budget. Header and body
+// share one buffered reader, preserving bytes read ahead with the headers.
 type streamConn struct {
 	net.Conn
 	ctx          context.Context
 	idleTimeout  time.Duration
-	idleDeadline time.Time // unclamped socket deadline, including the refresh interval
+	idleDeadline time.Time // last installed body deadline before the context clamp
 	readingBody  bool
 }
 
@@ -432,29 +432,40 @@ func (c *streamConn) Read(p []byte) (int, error) {
 	if err := c.ctx.Err(); err != nil {
 		return 0, err
 	}
-	if time.Until(c.idleDeadline) <= c.idleTimeout {
-		idleDeadline := time.Now().Add(c.idleTimeout).Add(c.idleTimeout / 4)
-		deadline := idleDeadline
-		if ctxDeadline, ok := c.ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
-			deadline = ctxDeadline
+	idleDeadline := time.Now().Add(c.idleTimeout)
+	refresh := idleDeadline.Sub(c.idleDeadline) >= c.idleTimeout/4
+	for {
+		if refresh {
+			deadline := idleDeadline
+			if ctxDeadline, ok := c.ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+				deadline = ctxDeadline
+			}
+			if err := c.Conn.SetReadDeadline(deadline); err != nil {
+				return 0, err
+			}
+			c.idleDeadline = idleDeadline
 		}
-		if err := c.Conn.SetReadDeadline(deadline); err != nil {
-			return 0, err
+		n, err := c.Conn.Read(p)
+		if err == nil {
+			return n, nil
 		}
-		c.idleDeadline = idleDeadline
-	}
-	n, err := c.Conn.Read(p)
-	if err == nil {
-		return n, nil
-	}
-	var timeoutErr interface{ Timeout() bool }
-	if errors.As(err, &timeoutErr) && timeoutErr.Timeout() {
+		var timeoutErr interface{ Timeout() bool }
+		if !errors.As(err, &timeoutErr) || !timeoutErr.Timeout() {
+			return n, err
+		}
 		if ctxDeadline, ok := c.ctx.Deadline(); ok && !ctxDeadline.After(c.idleDeadline) {
 			return n, context.DeadlineExceeded
 		}
-		return n, ErrStreamIdleTimeout
+		if !c.idleDeadline.Before(idleDeadline) {
+			return n, ErrStreamIdleTimeout
+		}
+		// Only the shared deadline expired. Return any bytes already received,
+		// or retry once with this read's original deadline.
+		if n > 0 {
+			return n, nil
+		}
+		refresh = true
 	}
-	return n, err
 }
 
 // streamBody is the io.Reader handed out as Response.BodyStream for a streamed
