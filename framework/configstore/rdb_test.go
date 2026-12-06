@@ -2026,6 +2026,67 @@ func TestUpdateVirtualKey_UnresolvablePreviousValueRejected(t *testing.T) {
 	assert.Contains(t, err.Error(), "could not be resolved")
 }
 
+// TestRotateVirtualKeyValue_WritesOnlyRotationColumns: the rotation write takes the row as
+// stored, not a copy the caller read earlier, so fields changed since then are kept; the
+// retired value is the stored one, kept for the cooldown or dropped without one.
+func TestRotateVirtualKeyValue_WritesOnlyRotationColumns(t *testing.T) {
+	store := setupRDBTestStore(t)
+	ctx := context.Background()
+
+	require.NoError(t, store.CreateVirtualKey(ctx, &tables.TableVirtualKey{
+		ID:          "vk-rotate",
+		Name:        "Rotate Key",
+		Description: "before",
+		Value:       *schemas.NewSecretVar("vk-first-value"),
+		IsActive:    schemas.Ptr(true),
+	}))
+	edited, err := store.GetVirtualKey(ctx, "vk-rotate")
+	require.NoError(t, err)
+	edited.IsActive = schemas.Ptr(false)
+	edited.Description = "switched off"
+	edited.Metadata = map[string]string{"team": "platform"}
+	require.NoError(t, store.UpdateVirtualKey(ctx, edited))
+
+	before := time.Now().UTC()
+	rotated, err := store.RotateVirtualKeyValue(ctx, "vk-rotate", "vk-second-value", 5*time.Minute)
+	require.NoError(t, err)
+	assert.Equal(t, "vk-second-value", rotated.Value.GetValue(), "the returned row carries the plain value")
+	assert.Equal(t, "vk-first-value", rotated.PreviousValue.GetValue())
+
+	stored, err := store.GetVirtualKey(ctx, "vk-rotate")
+	require.NoError(t, err)
+	assert.Equal(t, "vk-second-value", stored.Value.GetValue())
+	assert.Equal(t, rotated.ValueHash, stored.ValueHash)
+	assert.Equal(t, "vk-first-value", stored.PreviousValue.GetValue())
+	assert.NotEmpty(t, stored.PreviousValueHash)
+	require.NotNil(t, stored.RotatedAt)
+	require.NotNil(t, stored.PreviousValueExpiresAt)
+	assert.True(t, stored.HasActivePreviousValue(before))
+	assert.False(t, stored.HasActivePreviousValue(before.Add(6*time.Minute)))
+	assert.False(t, stored.IsActiveValue(), "rotation must not write is_active")
+	assert.Equal(t, "switched off", stored.Description)
+	assert.Equal(t, "Rotate Key", stored.Name)
+	assert.Equal(t, map[string]string{"team": "platform"}, stored.Metadata)
+
+	// Without a cooldown the grace state is cleared, and nothing else changes.
+	_, err = store.RotateVirtualKeyValue(ctx, "vk-rotate", "vk-third-value", 0)
+	require.NoError(t, err)
+	stored, err = store.GetVirtualKey(ctx, "vk-rotate")
+	require.NoError(t, err)
+	assert.Equal(t, "vk-third-value", stored.Value.GetValue())
+	assert.False(t, stored.PreviousValue.IsSet())
+	assert.Empty(t, stored.PreviousValueHash)
+	assert.Nil(t, stored.PreviousValueExpiresAt)
+	require.NotNil(t, stored.RotatedAt)
+	assert.False(t, stored.IsActiveValue())
+	assert.Equal(t, map[string]string{"team": "platform"}, stored.Metadata)
+
+	_, err = store.RotateVirtualKeyValue(ctx, "vk-rotate", "vk-third-value", 0)
+	require.Error(t, err, "rotating to the current value is refused")
+	_, err = store.RotateVirtualKeyValue(ctx, "vk-missing", "vk-any-value", 0)
+	assert.ErrorIs(t, err, ErrNotFound)
+}
+
 func TestVirtualKeyHasActivePreviousValue(t *testing.T) {
 	now := time.Now().UTC()
 	past := now.Add(-time.Minute)

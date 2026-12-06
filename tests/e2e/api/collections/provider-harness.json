@@ -385553,6 +385553,122 @@
           ]
         }
       ]
+    },
+    {
+      "name": "424. Rotating a switched-off virtual key leaves it switched off (vk-rotation-keeps-inactive)",
+      "description": "Pins what a rotation leaves alone. POST /api/governance/virtual-keys/{vk_id}/rotate replaces the key's value and its rotation fields only: a key switched off with PUT /api/governance/virtual-keys/{vk_id} {\"is_active\": false} is still switched off after it is rotated, and keeps the description that update set.\n\nThe bug this belongs to is a race: the rotation read the key, another request switched it off, and the rotation wrote its earlier copy back, is_active included. Requests here run one after another, so no case can put the update between the rotation's read and its write; the Go tests (TestRotateVirtualKeyKeepsAConcurrentDeactivation, TestRotateVirtualKeyAnswersWithTheStoredRowWhenTheReloadFails, TestRotateVirtualKeyValue_WritesOnlyRotationColumns) pin that. This case passes with or without the fix and pins the sequential behaviour on the route.\n\nThe case creates a run-scoped virtual key, switches it off, rotates it, reads it back and deletes it. No inference request is sent. The case name carries openai only so the openai provider filter selects it. Run with FEATURE=\"vk-rotation-keeps-inactive\".",
+      "item": [
+        {
+          "name": "openai virtual key switched off then rotated gets a new value and stays switched off - vk-rotation-keeps-inactive",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                  "var mgmtHeaders = {'Content-Type': 'application/json'};",
+                  "if (managementToken) { mgmtHeaders.Authorization = 'Bearer ' + managementToken; }",
+                  "function mgmt(method, path, body, cb) {",
+                  "  var req = {url: pm.variables.replaceIn('{{baseUrl}}') + path, method: method, header: mgmtHeaders};",
+                  "  if (body !== null) { req.body = {mode: 'raw', raw: body}; }",
+                  "  pm.sendRequest(req, cb);",
+                  "}",
+                  "if (managementToken) { pm.request.headers.upsert({key: 'Authorization', value: 'Bearer ' + managementToken}); }",
+                  "pm.variables.unset('vkRotationKeepsInactiveId');",
+                  "mgmt('POST', '/api/governance/virtual-keys', JSON.stringify({name: 'harness-vk-rotation-keeps-inactive-run-' + Date.now() + '-' + Math.floor(Math.random() * 1e9), description: 'created active'}), function (err, res) {",
+                  "  var vk = (!err && res.code === 200) ? ((res.json() || {}).virtual_key || {}) : {};",
+                  "  pm.test('setup: created the run-scoped virtual key', function () {",
+                  "    pm.expect(err).to.equal(null);",
+                  "    pm.expect(res.code, res.text()).to.equal(200);",
+                  "    pm.expect(vk.id, res.text()).to.be.a('string').and.not.empty;",
+                  "  });",
+                  "  pm.variables.set('vkRotationKeepsInactiveId', vk.id || 'missing');",
+                  "  pm.variables.set('vkRotationKeepsInactiveValue', vk.value || '');",
+                  "  if (!vk.id) { return; }",
+                  "  mgmt('PUT', '/api/governance/virtual-keys/' + encodeURIComponent(vk.id), JSON.stringify({is_active: false, description: 'switched off'}), function (err2, res2) {",
+                  "    pm.test('setup: switched the virtual key off', function () {",
+                  "      pm.expect(err2).to.equal(null);",
+                  "      pm.expect(res2.code, res2.text()).to.equal(200);",
+                  "      pm.expect(((res2.json() || {}).virtual_key || {}).is_active, res2.text()).to.equal(false);",
+                  "    });",
+                  "  });",
+                  "});"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                  "var mgmtHeaders = {'Content-Type': 'application/json'};",
+                  "if (managementToken) { mgmtHeaders.Authorization = 'Bearer ' + managementToken; }",
+                  "function mgmt(method, path, body, cb) {",
+                  "  var req = {url: pm.variables.replaceIn('{{baseUrl}}') + path, method: method, header: mgmtHeaders};",
+                  "  if (body !== null) { req.body = {mode: 'raw', raw: body}; }",
+                  "  pm.sendRequest(req, cb);",
+                  "}",
+                  "var id = pm.variables.get('vkRotationKeepsInactiveId');",
+                  "var oldValue = pm.variables.get('vkRotationKeepsInactiveValue');",
+                  "var text = pm.response.text();",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "var rotated = body.virtual_key || {};",
+                  "pm.test('the rotation returns a new value for a key that is still switched off', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + text).to.equal(200);",
+                  "  pm.expect(rotated.value, text).to.be.a('string').and.match(/^sk-bf-/);",
+                  "  pm.expect(rotated.value, 'the value must change').to.not.equal(oldValue);",
+                  "  pm.expect(rotated.is_active, 'rotation must not switch the key back on: ' + text).to.equal(false);",
+                  "  pm.expect(rotated.description, text).to.equal('switched off');",
+                  "});",
+                  "if (!id || id === 'missing') { return; }",
+                  "mgmt('GET', '/api/governance/virtual-keys/' + encodeURIComponent(id), null, function (err, res) {",
+                  "  pm.test('the stored key has the new value and is still switched off', function () {",
+                  "    pm.expect(err).to.equal(null);",
+                  "    pm.expect(res.code, res.text()).to.equal(200);",
+                  "    var stored = (res.json() || {}).virtual_key || {};",
+                  "    pm.expect(stored.value, res.text()).to.equal(rotated.value);",
+                  "    pm.expect(stored.is_active, 'rotation must not switch the key back on: ' + res.text()).to.equal(false);",
+                  "    pm.expect(stored.description, res.text()).to.equal('switched off');",
+                  "    pm.expect(stored.rotated_at, res.text()).to.be.a('string').and.not.empty;",
+                  "  });",
+                  "  mgmt('DELETE', '/api/governance/virtual-keys/' + encodeURIComponent(id), null, function (err2, res2) {",
+                  "    pm.test('cleanup: deleted the run-scoped virtual key', function () {",
+                  "      pm.expect(err2).to.equal(null);",
+                  "      pm.expect(res2.code, res2.text()).to.be.below(300);",
+                  "    });",
+                  "  });",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/governance/virtual-keys/{{vkRotationKeepsInactiveId}}/rotate",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "governance",
+                "virtual-keys",
+                "{{vkRotationKeepsInactiveId}}",
+                "rotate"
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }
