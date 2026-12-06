@@ -49,9 +49,6 @@ const noSemanticClassifierLog = "Complexity analysis skipped: no embedding model
 
 // Config is the configuration for the routing plugin
 type Config struct {
-	// ChainMaxDepth caps how many times a chain_rule may re-enter evaluation.
-	// Pointer to live config value; changes are reflected immediately without restart.
-	ChainMaxDepth *int `json:"routing_chain_max_depth"`
 	// ComplexityAnalyzerConfig overrides the analyzer defaults. When nil, the persisted
 	// config is used, falling back to the built-in defaults.
 	ComplexityAnalyzerConfig *complexity.AnalyzerConfig `json:"complexity_analyzer_config,omitempty"`
@@ -63,16 +60,6 @@ type Config struct {
 	// Warm is the table exemplar warming is coordinated through (see
 	// ComplexityWarmTable). Runtime only; never serialized.
 	Warm *livestore.Table[string, string] `json:"-"`
-}
-
-// chainMaxDepthOrDefault resolves the configured chain depth, falling back to the default.
-// The pointer is kept live so a config edit takes effect without a restart.
-func (c *Config) chainMaxDepthOrDefault() *int {
-	if c != nil && c.ChainMaxDepth != nil {
-		return c.ChainMaxDepth
-	}
-	defaultDepth := rules.DefaultChainMaxDepth
-	return &defaultDepth
 }
 
 // RoutingPlugin evaluates routing rules for every request.
@@ -194,9 +181,8 @@ func InitFromStore(
 	}
 
 	live := ruleStore.LiveStore()
-	chainMaxDepth := config.chainMaxDepthOrDefault()
 
-	engine, err := rules.NewEngine(ruleStore, governancePlugin, logger, chainMaxDepth)
+	engine, err := rules.NewEngine(ruleStore, governancePlugin, logger)
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize routing engine: %w", err)
 	}
@@ -723,7 +709,8 @@ func (p *RoutingPlugin) persistComplexityTurnTier(ctx *schemas.BifrostContext) {
 		return
 	}
 	sessionID, _ := ctx.Value(schemas.BifrostContextKeySessionID).(string)
-	if sessionID == "" {
+	// Only a turn of the conversation sets the turn's tier; a side request routes on its own.
+	if sessionID == "" || claudeCodeSideRequest(ctx) {
 		return
 	}
 	// One request can be classified for a routing rule's complexity_tier and

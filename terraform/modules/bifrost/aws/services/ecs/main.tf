@@ -28,6 +28,15 @@ locals {
 
 # --- ECS Task Definition ---
 
+locals {
+  # Plain environment of the container. The config hash is not read by Bifrost;
+  # it only makes the task definition change with config.json.
+  container_environment = concat(
+    var.extra_environment,
+    var.config_hash == null ? [] : [{ name = "BIFROST_CONFIG_HASH", value = var.config_hash }],
+  )
+}
+
 resource "aws_ecs_task_definition" "bifrost" {
   family                   = "${var.name_prefix}-task"
   network_mode             = "awsvpc"
@@ -54,12 +63,17 @@ resource "aws_ecs_task_definition" "bifrost" {
         }
       ]
 
-      secrets = [
-        {
-          name      = "BIFROST_CONFIG"
-          valueFrom = var.secret_arn
-        }
-      ]
+      environment = local.container_environment
+
+      secrets = concat(
+        [
+          {
+            name      = "BIFROST_CONFIG"
+            valueFrom = var.secret_arn
+          }
+        ],
+        var.extra_secrets,
+      )
 
       healthCheck = {
         command     = ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:${var.container_port}${var.health_check_path} || exit 1"]
@@ -127,11 +141,12 @@ resource "aws_ecs_service" "bifrost" {
 resource "aws_lb" "bifrost" {
   count = var.create_load_balancer ? 1 : 0
 
-  name               = "${var.name_prefix}-alb"
-  internal           = false
-  load_balancer_type = "application"
-  security_groups    = var.security_group_ids
-  subnets            = var.subnet_ids
+  name                       = "${var.name_prefix}-alb"
+  internal                   = false
+  load_balancer_type         = "application"
+  security_groups            = var.load_balancer_security_group_ids != null ? var.load_balancer_security_group_ids : var.security_group_ids
+  subnets                    = var.subnet_ids
+  drop_invalid_header_fields = true
 
   tags = merge(var.tags, {
     Name = "${var.name_prefix}-alb"

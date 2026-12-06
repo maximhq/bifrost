@@ -8,11 +8,13 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/mark3labs/mcp-go/server"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
 	configtables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/grant"
 	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/livestore/registry"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -28,14 +30,14 @@ func newTestMCPHandler(cfg *lib.Config) *MCPServerHandler {
 	return h
 }
 
-// liveKeys is a live store holding keys and nothing else, as one loaded from the config store
-// would hold them.
-func liveKeys(t *testing.T, keys ...*configtables.TableVirtualKey) *livestore.Store {
+// liveKeys is a live store holding keys and the client settings record of cfg, as one loaded from
+// the config store would hold them.
+func liveKeys(t *testing.T, cfg *lib.Config, keys ...*configtables.TableVirtualKey) *livestore.Store {
 	t.Helper()
 	live, err := livestore.New()
 	require.NoError(t, err)
 	t.Cleanup(live.Close)
-	records := make([]livestore.Record, 0, len(keys))
+	records := []livestore.Record{livestore.Rec(live.Singletons.ClientSettings.Collection, cfg.ClientSettings())}
 	for _, k := range keys {
 		records = append(records, livestore.Rec(live.Collections.VirtualKeys, registry.VirtualKeyFromTable(k, nil, nil)))
 	}
@@ -182,7 +184,7 @@ func TestAuthenticate_JWTPath(t *testing.T) {
 	t.Run("oauth mode: vk JWT stamps the key's value for governance to resolve", func(t *testing.T) {
 		activeVK := &configtables.TableVirtualKey{ID: "vk-row-1", Value: *schemas.NewSecretVar("sk-bf-active"), IsActive: new(true)}
 		cfg := newTestOAuth2Config(t, &mockOAuth2Store{signingKey: key}, configtables.MCPServerAuthModeOAuth, false)
-		cfg.LiveStore = liveKeys(t, activeVK)
+		cfg.LiveStore = liveKeys(t, cfg, activeVK)
 		h := newTestMCPHandler(cfg)
 
 		ctx, bifrostCtx := newRequestCtx()
@@ -198,7 +200,7 @@ func TestAuthenticate_JWTPath(t *testing.T) {
 	t.Run("vk JWT with an inactive key is stamped rather than refused here", func(t *testing.T) {
 		inactiveVK := &configtables.TableVirtualKey{ID: "vk-row-1", Value: *schemas.NewSecretVar("sk-bf-x"), IsActive: new(false)}
 		cfg := newTestOAuth2Config(t, &mockOAuth2Store{signingKey: key}, configtables.MCPServerAuthModeBoth, false)
-		cfg.LiveStore = liveKeys(t, inactiveVK)
+		cfg.LiveStore = liveKeys(t, cfg, inactiveVK)
 		h := newTestMCPHandler(cfg)
 
 		ctx, bifrostCtx := newRequestCtx()
@@ -210,7 +212,7 @@ func TestAuthenticate_JWTPath(t *testing.T) {
 
 	t.Run("vk JWT for an unknown key is rejected", func(t *testing.T) {
 		cfg := newTestOAuth2Config(t, &mockOAuth2Store{signingKey: key}, configtables.MCPServerAuthModeBoth, false)
-		cfg.LiveStore = liveKeys(t)
+		cfg.LiveStore = liveKeys(t, cfg)
 		h := newTestMCPHandler(cfg)
 
 		ctx, bifrostCtx := newRequestCtx()
@@ -224,7 +226,7 @@ func TestAuthenticate_JWTPath(t *testing.T) {
 		activeVK := &configtables.TableVirtualKey{ID: "vk-row-1", Value: *schemas.NewSecretVar("sk-bf-active"), IsActive: new(true)}
 		store := &mockOAuth2Store{signingKey: key, vksByID: map[string]*configtables.TableVirtualKey{"vk-row-1": activeVK}}
 		cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeBoth, false)
-		cfg.ClientConfig.OAuth2ServerConfig.DisableVKIdentity = true
+		libtest.SaveClientSettings(t, cfg, func(s *configstore.ClientConfig) { s.OAuth2ServerConfig.DisableVKIdentity = true })
 		h := newTestMCPHandler(cfg)
 		h.identityResolver = &fakeResolver{userModeAvailable: true}
 
@@ -606,7 +608,7 @@ func TestMCPRefusals(t *testing.T) {
 		for _, mode := range []configtables.MCPServerAuthMode{configtables.MCPServerAuthModeBoth, configtables.MCPServerAuthModeOAuth} {
 			store := &mockOAuth2Store{signingKey: key, vksByID: map[string]*configtables.TableVirtualKey{}}
 			cfg := newTestOAuth2Config(t, store, mode, false)
-			cfg.LiveStore = liveStoreForTest(t)
+			cfg.LiveStore = liveKeys(t, cfg)
 			h := newTestMCPHandler(cfg)
 			ctx, bifrostCtx := newRequestCtx()
 			ctx.Request.Header.Set("Authorization", "Bearer "+goneVKToken)
@@ -710,8 +712,8 @@ func TestVerifyBifrostToken(t *testing.T) {
 	// With MCP OAuth off and the issuer cleared, a request whose Host rebuilds
 	// the old issuer must not make an already-issued token verify again.
 	cfg := h.config
-	cfg.ClientConfig.MCPServerAuthMode = configtables.MCPServerAuthModeHeaders
-	cfg.ClientConfig.OAuth2ServerConfig.IssuerURL = nil
+	libtest.SaveClientSettings(t, cfg, func(s *configstore.ClientConfig) { s.MCPServerAuthMode = configtables.MCPServerAuthModeHeaders })
+	libtest.SaveClientSettings(t, cfg, func(s *configstore.ClientConfig) { s.OAuth2ServerConfig.IssuerURL = nil })
 	spoofed := &fasthttp.RequestCtx{}
 	spoofed.Request.Header.SetHost("bifrost.test")
 	spoofed.Request.Header.Set("X-Forwarded-Proto", "https")

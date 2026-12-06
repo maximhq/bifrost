@@ -363,7 +363,7 @@
         },
         "enforce_vk_object_ownership": {
           "type": "boolean",
-          "description": "Restrict provider objects (files, batches, videos, containers, container files, cached contents and live sessions) to the virtual key that created them. Another virtual key gets 404 for them and does not see them in list responses. Requests without a virtual key are not restricted. Creators are recorded even while this is off, so turning it back on also covers objects created meanwhile; an object whose creator could not be recorded stays reachable to every virtual key.",
+          "description": "Restrict provider objects (files, batches, videos, containers, container files, cached contents, stored responses and live sessions) to the virtual key that created them. Another virtual key gets 404 for them and does not see them in list responses. Requests without a virtual key are not restricted. Creators are recorded even while this is off, so turning it back on also covers objects created meanwhile; an object whose creator could not be recorded stays reachable to every virtual key.",
           "default": true
         },
         "skip_access_profile_user_virtual_key_creation": {
@@ -522,6 +522,21 @@
             }
           ],
           "description": "Full HTTPS URL where you host Bifrost's Client ID Metadata Document, for upstream MCP servers that cannot reach Bifrost. Bifrost presents it as its client_id. Publish the document served at /api/oauth/client-metadata.json there unchanged: its client_id must equal this URL with the scheme and host lowercased and a default :443 port removed, the form Bifrost presents, and its redirect_uris keep Bifrost's callback under mcp_external_client_url. Unset, the document is served under mcp_external_client_url. Must have a path, and no query or fragment. Supports env var syntax: \"env.MY_VAR\"."
+        },
+        "mcp_oauth_client_name": {
+          "type": "string",
+          "maxLength": 255,
+          "description": "Name Bifrost presents as its client_name to upstream MCP authorization servers, in its Client ID Metadata Document and in dynamic client registration. At most 255 bytes of UTF-8, with no control characters. Unset, it is \"Bifrost MCP Gateway\". A dynamic registration keeps the name it was made with, and a copy of the document hosted at mcp_client_metadata_url must be published again after a change."
+        },
+        "mcp_oauth_client_uri": {
+          "type": "string",
+          "maxLength": 512,
+          "description": "HTTPS URL of the page Bifrost presents as its client_uri to upstream MCP authorization servers. At most 512 bytes, with no userinfo or fragment. Unset, the Client ID Metadata Document uses mcp_external_client_url, or the URL the document was requested on when that is unset too, and dynamic client registration sends none."
+        },
+        "mcp_oauth_logo_uri": {
+          "type": "string",
+          "maxLength": 512,
+          "description": "HTTPS URL of the logo Bifrost presents as its logo_uri to upstream MCP authorization servers, which load it on their consent page. At most 512 bytes, with no userinfo or fragment. Unset, none is sent."
         },
         "skills_external_client_url": {
           "anyOf": [
@@ -2727,9 +2742,10 @@
             "redis",
             "qdrant",
             "pinecone",
-            "chromem"
+            "chromem",
+            "pgvector"
           ],
-          "description": "Vector store type (use \"redis\" for Redis or Valkey-compatible endpoints). \"chromem\" runs in-process rather than against a service, so its data is local to one node and is not shared between replicas"
+          "description": "Vector store type (use \"redis\" for Redis or Valkey-compatible endpoints). \"chromem\" runs in-process rather than against a service, so its data is local to one node and is not shared between replicas. \"pgvector\" keeps vectors in a Postgres database with the pgvector extension, which may be the one the config or logs store already uses"
         },
         "config": {
           "description": "Backend-specific settings. The block must match the backend named by the sibling \"type\"; the conditionals below pin it to that backend rather than accepting any backend's shape",
@@ -2748,6 +2764,9 @@
             },
             {
               "$ref": "#/$defs/chromem_config"
+            },
+            {
+              "$ref": "#/$defs/pgvector_config"
             }
           ]
         }
@@ -2856,6 +2875,28 @@
             "properties": {
               "config": {
                 "$ref": "#/$defs/chromem_config"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "const": "pgvector"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "config"
+            ],
+            "properties": {
+              "config": {
+                "$ref": "#/$defs/pgvector_config"
               }
             }
           }
@@ -4709,16 +4750,16 @@
                   "properties": {
                     "disable_content_logging": {
                       "type": "boolean",
-                      "description": "Disable logging of request and response content"
+                      "description": "Not read. Set client.disable_content_logging instead."
                     },
                     "retain_content_in_object_storage": {
                       "type": "boolean",
-                      "description": "When content logging is disabled, offload the full content to object storage as hidden instead of dropping it. Hidden content is never served back through the API/UI. Requires object storage to be configured on the logs store.",
+                      "description": "Not read. Set client.retain_content_in_object_storage instead.",
                       "default": false
                     },
                     "allow_per_request_content_storage_override": {
                       "type": "boolean",
-                      "description": "Allow individual requests to override content storage via the x-bf-disable-content-logging header or context key, and to opt in to raw-byte persistence in logs via x-bf-store-raw-request-response. When false (default), per-request storage overrides are ignored. Does not control sending raw bytes back to callers \u2014 see allow_per_request_raw_override.",
+                      "description": "Not read. Set client.allow_per_request_content_storage_override instead.",
                       "default": false
                     },
                     "logging_headers": {
@@ -4726,7 +4767,7 @@
                       "items": {
                         "type": "string"
                       },
-                      "description": "List of headers to capture in log metadata"
+                      "description": "Not read. Set client.logging_headers instead."
                     }
                   },
                   "additionalProperties": false
@@ -4753,14 +4794,14 @@
                   "properties": {
                     "is_vk_mandatory": {
                       "type": "boolean",
-                      "description": "Whether virtual key (x-bf-vk header) is mandatory for all requests"
+                      "description": "Not read. Set client.enforce_auth_on_inference instead."
                     },
                     "required_headers": {
                       "type": "array",
                       "items": {
                         "type": "string"
                       },
-                      "description": "List of headers that must be present in requests"
+                      "description": "Not read. Set client.required_headers instead."
                     },
                     "is_enterprise": {
                       "type": "boolean",
@@ -7929,7 +7970,7 @@
       "properties": {
         "enabled": {
           "type": "boolean",
-          "description": "Capture a sample of classified requests for phrase suggestions; default false. Captured requests are kept in Bifrost's vector store, which must be a shared one (Weaviate, Qdrant, Redis or Pinecone): with Chromem, or no vector store, nothing is captured and suggestion runs are refused. Runs started through the API need this block and a suggestion model (provider and model here, or an llm block), not enabled; with false, suggestions run only on demand, never on the schedule. A run started without a suggestion model is accepted and then fails."
+          "description": "Capture a sample of classified requests for phrase suggestions; default false. Captured requests are kept in Bifrost's vector store, which must be a shared one (Weaviate, Qdrant, Redis, Pinecone or pgvector): with Chromem, or no vector store, nothing is captured and suggestion runs are refused. Runs started through the API need this block and a suggestion model (provider and model here, or an llm block), not enabled; with false, suggestions run only on demand, never on the schedule. A run started without a suggestion model is accepted and then fails."
         },
         "sample_rate": {
           "type": "number",
@@ -9714,6 +9755,34 @@
                   "description": "Send each request's prompt_cache_key to Gemini models as session_id. Vertex routes requests with the same session ID to one replica, so they reuse its implicit cache. Enable only if Google has turned on session routing for this key's project.",
                   "default": false
                 },
+                "batch_gcs_config": {
+                  "type": "object",
+                  "description": "Cloud Storage buckets this key serves for Vertex file and batch operations. A key that lists buckets serves only those buckets, and only objects inside an entry's prefix when one is set. A key that lists none accepts whichever bucket the request names.",
+                  "properties": {
+                    "buckets": {
+                      "type": "array",
+                      "description": "List of GCS bucket configurations",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "bucket_name": {
+                            "type": "string",
+                            "description": "GCS bucket name"
+                          },
+                          "prefix": {
+                            "type": "string",
+                            "description": "GCS object name prefix. Names a folder: \"jobs\" and \"jobs/\" both mean objects under \"jobs/\""
+                          }
+                        },
+                        "required": [
+                          "bucket_name"
+                        ],
+                        "additionalProperties": false
+                      }
+                    }
+                  },
+                  "additionalProperties": false
+                },
                 "aws_workload_identity": {
                   "type": "object",
                   "description": "GCP Workload Identity Federation from the workload's AWS identity (EKS IRSA / Pod Identity, ECS task role, EC2 instance profile, AWS_* env vars). Bifrost signs an STS GetCallerIdentity request with the AWS SDK default chain and exchanges it at GCP STS, so no service-account key or static AWS key is needed. Takes precedence over auth_credentials; the two must not be combined.",
@@ -10889,6 +10958,10 @@
             "resource": {
               "type": "string",
               "description": "Resource indicator (RFC 8707) sent on the token request. Omitted: the MCP server URL. Empty string: not sent, for authorization servers that reject it."
+            },
+            "audience": {
+              "type": "string",
+              "description": "audience parameter sent on the token request, for authorization servers that choose the API from it rather than from resource, such as Auth0 (the API Identifier). Empty (default): not sent."
             }
           },
           "required": [
@@ -12095,6 +12168,127 @@
       ],
       "additionalProperties": false
     },
+    "pgvector_config": {
+      "type": "object",
+      "description": "pgvector configuration for vector store: the Postgres database the vectors live in. It can be the database the config or logs store uses or a separate one; pgvector opens a connection pool of its own either way. The database needs the pgvector extension, 0.8.0 or later; Bifrost installs it when its database user may, and otherwise refuses to start with the CREATE EXTENSION command an administrator has to run.",
+      "properties": {
+        "host": {
+          "type": "string",
+          "description": "Database host"
+        },
+        "port": {
+          "type": "string",
+          "description": "Database port"
+        },
+        "user": {
+          "type": "string",
+          "description": "Database user"
+        },
+        "password": {
+          "type": "string",
+          "description": "Database password. Use password_command instead when the password must be generated dynamically."
+        },
+        "password_command": {
+          "type": "object",
+          "description": "Command executed without a shell to produce the database password on stdout for each new physical connection.",
+          "properties": {
+            "command": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "^\\S+$",
+              "description": "Executable path or name to run"
+            },
+            "args": {
+              "type": "array",
+              "description": "Arguments passed directly to the executable",
+              "items": {
+                "type": "string"
+              },
+              "default": []
+            },
+            "timeout": {
+              "type": "string",
+              "description": "Command timeout as a Go duration string (default: 10s)",
+              "pattern": "^[1-9][0-9]*(ns|us|\u00b5s|ms|s|m|h)$",
+              "default": "10s"
+            },
+            "cache_ttl": {
+              "type": "string",
+              "description": "How long a resolved password is reused across new physical connections (Go duration string, default 60s). Without caching the command runs on every new connection. Keep this below the credential's validity window: a rotation shorter than the TTL will fail connections until the cached value expires.",
+              "pattern": "^[1-9][0-9]*(ns|us|\u00b5s|ms|s|m|h)$",
+              "default": "60s"
+            }
+          },
+          "required": [
+            "command"
+          ],
+          "additionalProperties": false
+        },
+        "db_name": {
+          "type": "string",
+          "description": "Database name"
+        },
+        "ssl_mode": {
+          "type": "string",
+          "description": "Database SSL mode"
+        },
+        "max_idle_conns": {
+          "type": "integer",
+          "description": "Maximum number of idle connections in the pool (default: 5). 0 also means the default, not zero idle connections.",
+          "minimum": 0,
+          "default": 5
+        },
+        "max_open_conns": {
+          "type": "integer",
+          "description": "Maximum number of open connections to the database (default: 50)",
+          "minimum": 2,
+          "default": 50
+        },
+        "conn_max_lifetime": {
+          "type": "string",
+          "description": "Maximum lifetime for physical database connections as a Go duration string",
+          "pattern": "^[1-9][0-9]*(ns|us|\u00b5s|ms|s|m|h)$"
+        },
+        "conn_max_idle_time": {
+          "type": "string",
+          "description": "How long an idle physical connection is kept before being closed (Go duration string, default 5m). Without this the idle cap alone controls pool size, so bursts above max_idle_conns close and reopen connections repeatedly. Note the config store, logs store and pgvector each open their own pool, so a pod's connection ceiling is the sum of their max_open_conns.",
+          "pattern": "^[1-9][0-9]*(ns|us|\u00b5s|ms|s|m|h)$",
+          "default": "5m"
+        },
+        "statement_timeout": {
+          "type": "string",
+          "description": "Server-side statement_timeout set on every runtime pool connection (Go duration string, default 120s). Bounds a runaway query so it cannot hold a pooled connection and its locks indefinitely. \"0\" or a negative value leaves the server default.",
+          "pattern": "^(0|[-+]?([0-9]+(\\.[0-9]+)?(ns|us|\u00b5s|ms|s|m|h))+)$",
+          "default": "120s"
+        },
+        "idle_in_transaction_session_timeout": {
+          "type": "string",
+          "description": "Server-side idle_in_transaction_session_timeout set on every runtime pool connection (Go duration string, default 120s). Ends a session left idle inside an open transaction, which would otherwise hold row locks and block vacuum. \"0\" or a negative value leaves the server default.",
+          "pattern": "^(0|[-+]?([0-9]+(\\.[0-9]+)?(ns|us|\u00b5s|ms|s|m|h))+)$",
+          "default": "120s"
+        }
+      },
+      "required": [
+        "host",
+        "port",
+        "user",
+        "db_name",
+        "ssl_mode"
+      ],
+      "oneOf": [
+        {
+          "required": [
+            "password"
+          ]
+        },
+        {
+          "required": [
+            "password_command"
+          ]
+        }
+      ],
+      "additionalProperties": false
+    },
     "chromem_config": {
       "type": "object",
       "description": "Embedded chromem configuration for vector store. Chromem runs in-process (pure Go, no external service), so its data lives on one node and is never shared between replicas, and every filtered read is a full scan of the namespace. Suited to small, node-local vector sets rather than a shared cache.",
@@ -12693,6 +12887,9 @@
         "bulkSyncInterval": {
           "$ref": "#/$defs/scim_bulk_sync_interval"
         },
+        "minSessionDuration": {
+          "$ref": "#/$defs/scim_min_session_duration"
+        },
         "authProxy": {
           "$ref": "#/$defs/scim_auth_proxy"
         },
@@ -12801,6 +12998,9 @@
         "bulkSyncInterval": {
           "$ref": "#/$defs/scim_bulk_sync_interval"
         },
+        "minSessionDuration": {
+          "$ref": "#/$defs/scim_min_session_duration"
+        },
         "authProxy": {
           "$ref": "#/$defs/scim_auth_proxy"
         },
@@ -12892,6 +13092,9 @@
         },
         "bulkSyncInterval": {
           "$ref": "#/$defs/scim_bulk_sync_interval"
+        },
+        "minSessionDuration": {
+          "$ref": "#/$defs/scim_min_session_duration"
         },
         "authProxy": {
           "$ref": "#/$defs/scim_auth_proxy"
@@ -12997,6 +13200,9 @@
         "bulkSyncInterval": {
           "$ref": "#/$defs/scim_bulk_sync_interval"
         },
+        "minSessionDuration": {
+          "$ref": "#/$defs/scim_min_session_duration"
+        },
         "authProxy": {
           "$ref": "#/$defs/scim_auth_proxy"
         },
@@ -13087,6 +13293,9 @@
         },
         "bulkSyncInterval": {
           "$ref": "#/$defs/scim_bulk_sync_interval"
+        },
+        "minSessionDuration": {
+          "$ref": "#/$defs/scim_min_session_duration"
         },
         "authProxy": {
           "$ref": "#/$defs/scim_auth_proxy"
@@ -13195,6 +13404,9 @@
         },
         "bulkSyncInterval": {
           "$ref": "#/$defs/scim_bulk_sync_interval"
+        },
+        "minSessionDuration": {
+          "$ref": "#/$defs/scim_min_session_duration"
         },
         "authProxy": {
           "$ref": "#/$defs/scim_auth_proxy"
@@ -13342,6 +13554,9 @@
         },
         "bulkSyncInterval": {
           "$ref": "#/$defs/scim_bulk_sync_interval"
+        },
+        "minSessionDuration": {
+          "$ref": "#/$defs/scim_min_session_duration"
         },
         "authProxy": {
           "$ref": "#/$defs/scim_auth_proxy"
@@ -16156,6 +16371,12 @@
       "pattern": "^([0-9]+d|([0-9]+(\\.[0-9]+)?(h|m|s))+)$",
       "default": "24h",
       "description": "How often the directory reconcile lists the IdP's users through its admin API and deprovisions the ones it no longer returns, as whole days or h/m/s pairs (e.g. '12h', '1h30m', '7d'). Must be between 1h and 30d. Defaults to 24h. Inert when SCIM provisioning is enabled or the provider has no directory API access (e.g. Okta without apiToken)."
+    },
+    "scim_min_session_duration": {
+      "type": "string",
+      "pattern": "^([0-9]+d|([0-9]+(\\.[0-9]+)?(h|m|s))+)$",
+      "default": "30m",
+      "description": "Shortest lifetime of a Bifrost SSO session before it is re-checked with the IdP, as whole days or h/m/s pairs (e.g. '30m', '8h', '1d'). A session lasts the longer of this and the IdP token's expiry. Must be between 5m and 7d. Defaults to 30m. Longer values mean fewer IdP calls, but role changes and IdP-side disables take longer to reach signed-in users. Applies whether or not SCIM provisioning is enabled."
     },
     "scim_attribute_business_unit_mappings": {
       "type": "array",
