@@ -2773,8 +2773,8 @@ func (s *BifrostHTTPServer) RemovePlugin(ctx context.Context, displayName string
 		_, isObservability = plugin.(schemas.ObservabilityPlugin)
 	}
 
-	// Stop and drain the relay sweeper before unregistering governance so an
-	// in-flight sweep cannot report against a closed governance store.
+	// Stop and drain the active relay sweeper before unregistering governance;
+	// if a concurrent reload starts another in between, the restart below stops it again.
 	isGovernance := s.Ctx != nil && name == s.getGovernancePluginName()
 	if isGovernance {
 		s.stopEndpointJobSweeper()

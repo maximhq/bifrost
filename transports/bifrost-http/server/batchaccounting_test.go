@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	bifrost "github.com/maximhq/bifrost/core"
@@ -208,22 +209,32 @@ func TestWireBatchAccountingRestartsRelaySweeperWithoutLogging(t *testing.T) {
 // Embeds the interface so it counts as governance; only these methods are ever called.
 type removableGovernancePlugin struct {
 	governance.BaseGovernancePlugin
+	onCleanup func()
 }
 
 func (removableGovernancePlugin) GetName() string { return governance.PluginName }
-func (removableGovernancePlugin) Cleanup() error  { return nil }
+func (p removableGovernancePlugin) Cleanup() error {
+	if p.onCleanup != nil {
+		p.onCleanup()
+	}
+	return nil
+}
 func (removableGovernancePlugin) ReportRelayUsage(context.Context, jobaccounting.RelayUsageReport) error {
 	return nil
 }
 
-// Removing governance must not leave the relay sweeper charging through the removed plugin.
+// Removing governance must drain the active relay sweeper before Cleanup runs
+// and leave no reporter for the restarted sweeper.
 func TestRemoveGovernanceRestartsRelaySweeper(t *testing.T) {
 	prevLogger := logger
 	logger = noopTestLogger{}
 	defer func() { logger = prevLogger }()
 	ctx := context.Background()
+	var cleanedUp atomic.Bool
 	cfg := &lib.Config{LiveStore: liveStoreForTest(t)}
-	cfg.BasePlugins.Store(&[]schemas.BasePlugin{removableGovernancePlugin{}})
+	cfg.BasePlugins.Store(&[]schemas.BasePlugin{removableGovernancePlugin{onCleanup: func() {
+		cleanedUp.Store(true)
+	}}})
 	cfg.UpdatePluginOverallStatus(governance.PluginName, governance.PluginName, schemas.PluginStatusActive, nil, nil)
 	client, err := bifrost.Init(ctx, schemas.BifrostConfig{Account: lib.NewBaseAccount(cfg), Logger: bifrost.NewDefaultLogger(schemas.LogLevelError)})
 	require.NoError(t, err)
@@ -233,11 +244,20 @@ func TestRemoveGovernanceRestartsRelaySweeper(t *testing.T) {
 	s := &BifrostHTTPServer{Ctx: bifrostCtx, Config: cfg, Client: client}
 	running, cancel := context.WithCancel(ctx)
 	defer cancel()
+	done := make(chan struct{})
+	var cleanupRanBeforeDrain atomic.Bool
+	go func() {
+		<-running.Done()
+		cleanupRanBeforeDrain.Store(cleanedUp.Load())
+		close(done)
+	}()
 	s.endpointSweeperCancel = cancel
+	s.endpointSweeperDone = done
 	require.NotNil(t, s.endpointUsageReporter(), "governance reports usage before it is removed")
 
 	require.NoError(t, s.RemovePlugin(ctx, governance.PluginName))
 
 	assert.ErrorIs(t, running.Err(), context.Canceled, "the sweeper holding the removed plugin is stopped")
+	assert.False(t, cleanupRanBeforeDrain.Load(), "sweeper must drain before governance Cleanup runs")
 	assert.Nil(t, s.endpointUsageReporter(), "and no reporter is left for a new one")
 }
