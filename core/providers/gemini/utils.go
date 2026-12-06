@@ -1684,7 +1684,8 @@ func convertParamsToGenerationConfig(params *schemas.ChatParameters, responseMod
 	if params.Reasoning != nil && caps.SupportsReasoning(defaultSupportsReasoning(model)) {
 		includeThoughts := params.Reasoning.Summary == nil || *params.Reasoning.Summary != "none"
 		config.ThinkingConfig = &GenerationConfigThinkingConfig{
-			IncludeThoughts: includeThoughts,
+			IncludeThoughts:    includeThoughts,
+			includeThoughtsSet: true,
 		}
 
 		hasMaxTokens := params.Reasoning.MaxTokens != nil
