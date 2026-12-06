@@ -1,6 +1,6 @@
 // Package types holds the wire contracts shared by the circuit breaker plugin
 // and its admin API. It lives in the twsl edition; its seed document is a
-// twsl.json section and its live document is the edition's config-store table.
+// config.json plugin entry and its live document is the edition's config-store table.
 package types
 
 import (

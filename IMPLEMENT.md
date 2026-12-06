@@ -188,7 +188,6 @@ safety.
 └── twsl/                                          # the edition layer (separate Go module)
     ├── go.mod
     ├── cmd/bifrost-http/main.go                   # composition root
-    ├── config/                                    # twsl.json loader (edition-only settings)
     ├── boot/
     │   └── registrations.go                       # AfterPlugins + route registrar
     ├── handlers/                                  # twsl-only routes / route overrides
@@ -196,8 +195,9 @@ safety.
     └── auth/                                      # SCIM, RBAC, SSO, OAuth2Extensions
 ```
 
-Edition-only settings live in `twsl.json` next to `config.json` (override with `TWSL_CONFIG`);
-OSS `config.json` and `transports/config.schema.json` are not extended for them (§5.5).
+Both editions read the same `config.json`; edition plugins take their settings from their own
+plugin entries there, through `lib.Config` (§5.5). `transports/config.schema.json` is not extended
+for them.
 
 The frontend counterpart is **not** a subfolder of either module for now: `ui/app/twsl/` is a real,
 committed directory in the tree, injected in `ui/tsconfig.json` ahead of the fallbacks (§1.1, Part
@@ -231,7 +231,7 @@ its `config.json` handling untouched.
 ```go
 // twsl/boot
 func (e *Edition) AfterPlugins(ctx context.Context, s *bifrostServer.BifrostHTTPServer) error {
-    plugin, err := factory(ctx, s.Config, e.Config)
+    plugin, err := factory(ctx, s.Config)
     if err != nil {
         return err
     }
@@ -248,9 +248,9 @@ func (e *Edition) AfterPlugins(ctx context.Context, s *bifrostServer.BifrostHTTP
 
 Consequences:
 
-- Edition plugins are not in `config.json` and not known to the OSS `/api/plugins` routes. Their
-  settings and enabled state come from `twsl.json` (§5.5); a management API for them is a twsl
-  route (§5.7).
+- Edition plugins are not in the OSS plugin switch and not known to the OSS `/api/plugins` routes.
+  Their settings and enabled state come from their own `config.json` plugin entries (§5.5); a
+  management API for them is a twsl route (§5.7).
 - `pre_builtin` only for plugins that must run before governance/routing; everything else is
   `post_builtin`.
 - No change to `core/` is needed: `bifrost.Init` already receives the sorted plugin slices from
@@ -410,14 +410,14 @@ it unset and keeps the OSS stack.
 ```go
 package boot
 
-// Edition carries twsl.json into the server's registration seams.
+// Edition carries the edition's compiled-in plugins into the server's
+// registration seams.
 type Edition struct {
-    Config  *twslconfig.Config
     plugins []pluginRegistration
 }
 
-func New(cfg *twslconfig.Config) *Edition {
-    e := &Edition{Config: cfg}
+func New() *Edition {
+    e := &Edition{}
     // e.register("twsl-guardrails", guardrailsFactory, schemas.PluginPlacementPostBuiltin, 10)
     return e
 }
@@ -443,39 +443,40 @@ see the loaded config.
 Register each seam in exactly one place. Keep a short comment per registration naming the OSS seam
 it fills; that is how the frontend fallback comments document their contract.
 
-### 5.5 Edition settings — `twsl/config` and `twsl.json`
+### 5.5 Edition settings — `config.json` plugin entries
 
-twsl-only settings are **not** added to OSS `lib.Config` or
-`transports/config.schema.json`. They live in `twsl.json`, read next to `config.json` (or from
-`TWSL_CONFIG`), and each feature decodes its own named section:
+Edition settings live in the same `config.json` the OSS server reads, under the plugin entry for
+the feature. `lib.Config` already carries the decoded entries, so no OSS config type or schema is
+extended and no separate edition file is loaded:
 
 ```json
 {
-  "version": 1,
-  "guardrails": { "enabled": true, "block": ["pii"] }
+  "plugins": [
+    { "name": "guardrails", "enabled": true, "config": { "block": ["pii"] } }
+  ]
 }
 ```
 
 ```go
-cfg, err := twslconfig.LoadForDir(bifrostServer.GetDefaultConfigDir(server.AppDir))
-edition := boot.New(cfg)
-
-// In a factory or handler:
-var settings guardrails.Settings
-if err := edition.Config.Decode("guardrails", &settings); err != nil {
-    return nil, err
+for _, entry := range cfg.PluginConfigs {
+    if entry == nil || entry.Name != guardrails.PluginName || !entry.Enabled {
+        continue
+    }
+    settings, err := server.MarshalPluginConfig[guardrails.Settings](entry.Config)
+    if err != nil {
+        return nil, err
+    }
+    // ...
 }
 ```
 
 Rules:
 
-- A missing file is an empty config, not an error. Invalid JSON, a non-numeric `version` or a
-  wrongly shaped section fails startup.
-- Unknown top-level sections are kept, not rejected, so an older binary boots against a file
-  written for a newer one.
-- Never put secrets or OSS provider settings here; those stay in `config.json`.
-- The loader lives at [twsl/config/config.go](twsl/config/config.go) with its tests in
-  `twsl/config/config_test.go`.
+- An absent entry leaves the feature on with its defaults; `enabled: false` skips it.
+- A malformed entry's config fails startup.
+- Do not add edition-only top-level keys to `config.json` or extend `transports/config.schema.json`.
+- A feature that owns stored state keeps its seed in its plugin entry and its live document in the
+  edition's config-store table.
 
 ### 5.6 Pure plugins — `twsl-plugins/plugins/<feature>/plugin.go`
 
@@ -520,9 +521,9 @@ Rules for these packages:
 
 - A package belongs here only if it compiles without `transports/`. If it needs `lib.Config`,
   a route, a store handle from the edition, or a handler, move it to `twsl/`.
-- The factory adapter in `twsl/boot` reads the edition settings with `e.Config.Decode(section, &settings)`
-  (and any OSS handles from `*lib.Config`) and calls the pure constructor; the plugin itself never
-  sees `lib.Config` or `twsl.json`.
+- The factory adapter in `twsl/boot` reads its settings from its `config.json` plugin entry with
+  `server.MarshalPluginConfig` (and any OSS handles from `*lib.Config`) and calls the pure
+  constructor; the plugin itself never sees `lib.Config` or the config file.
 - Pick the narrowest interface that reaches the feature. Use `HTTPTransportPlugin` for
   header/body/auth translation, `LLMPlugin` for inference behaviour, `MCPPlugin`/`A2APlugin`/
   `RelayPlugin` for those surfaces, `ObservabilityPlugin` for async export.
@@ -600,7 +601,7 @@ components directly from OSS pages except through the alias. Run `npm run i18n:c
 | New config entities | Tables + migrations + manager refresh | `twsl/tables`, `twsl/migrations` |
 | RBAC / SCIM / SSO | `Bootstrap` auth chain, `OAuth2Extensions`, resolvers | `twsl/auth` |
 | Feature flags | `framework/featureflags.MustRegister` with `EnterpriseOnly` | `twsl/boot` |
-| Edition-only settings | `twsl.json` section decoded by the owning feature | `twsl/config` |
+| Edition-only settings | `config.json` plugin entry decoded by the owning feature | `twsl/boot` |
 | Vault | `schemas.Vault*Hook` | `twsl/boot` |
 | Branded shell | `ShellRewriter` | `twsl/boot` |
 | Row-level visibility | `VisibilityFilterProvider` on context | `twsl/auth` |
@@ -613,7 +614,7 @@ components directly from OSS pages except through the alias. Run `npm run i18n:c
 1. [x] Add `BootstrapWith` / `BootstrapOption` (`server/bootstrapoptions.go`) and make `Bootstrap` a wrapper; the OSS path passes no options.
 2. [x] Add `twsl/go.mod`, `twsl-plugins/go.mod` and the `go work use` block in `Makefile:setup-workspace`, plus `make build-twsl`; verify a clean `make build` (GOWORK=off) still succeeds without either folder.
 4. [x] Create `twsl/cmd/bifrost-http/main.go` mirroring OSS main, and `twsl/boot/registrations.go` with the route registrar.
-5. [x] Add `twsl/config` (`twsl.json` + `TWSL_CONFIG`) for edition-only settings; never extend OSS `ConfigData` for them.
+5. [x] Read edition plugin settings from their `config.json` plugin entries through `lib.Config`; never extend OSS `ConfigData` or `transports/config.schema.json` for them.
 6. [ ] Move feature flags and cross-cutting hooks into `twsl/boot` as they are needed.
 7. [ ] Move each pure plugin into `twsl-plugins/plugins/<feature>/` and register its factory from `twsl/boot`; move everything that needs the server into `twsl/`.
 8. [ ] Move enterprise-only handlers/routes into `twsl/handlers/`; replace forked OSS handler code with `GovernanceRouteOverrides` wherever possible.
@@ -657,8 +658,9 @@ components directly from OSS pages except through the alias. Run `npm run i18n:c
 - `BifrostContextKeyIsEnterprise` is set by an enterprise-style bootstrap before `Bootstrap`; OSS
   code checks it during plugin loading and auth setup, so setting it later has no effect, and an
   additive edition (like twsl today) leaves it unset to keep the OSS governance/prompts/auth stack.
-- twsl-only settings go in `twsl.json` (`twsl/config`), never in `config.json`: do not extend OSS
-  `ConfigData` or `transports/config.schema.json` for them. `TWSL_CONFIG` overrides the path.
+- Both editions use one `config.json`: twsl-only settings go in their own plugin entry there,
+  read through `lib.Config`. Do not add edition-only top-level keys or extend OSS `ConfigData` or
+  `transports/config.schema.json`.
 - Do not change `transports/config.schema.json` casually — it is the source of truth, and the
   enterprise-only fields are already enumerated by the schema-sync skill.
 - Context keys reserved by Bifrost are silently dropped when `BlockRestrictedWrites()` is active;

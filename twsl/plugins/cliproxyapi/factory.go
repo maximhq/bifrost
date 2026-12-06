@@ -8,7 +8,6 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/server"
-	twslconfig "github.com/twsl/bifrost/twsl/config"
 )
 
 // New builds the adapter from the handles the edition server already owns. It
@@ -18,7 +17,7 @@ import (
 // A config store is required for every route, so a gateway without one skips
 // the adapter entirely. An explicit config.json entry with enabled=false also
 // skips it; an absent entry leaves it on.
-func New(_ context.Context, cfg *lib.Config, _ *twslconfig.Config) (schemas.BasePlugin, error) {
+func New(_ context.Context, cfg *lib.Config) (schemas.BasePlugin, error) {
 	if cfg == nil {
 		return nil, fmt.Errorf("%s plugin: config is required", PluginName)
 	}

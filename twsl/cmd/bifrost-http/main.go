@@ -22,7 +22,6 @@ import (
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/profiling"
 	bifrostServer "github.com/maximhq/bifrost/transports/v2/bifrost-http/server"
 	"github.com/twsl/bifrost/twsl/boot"
-	twslconfig "github.com/twsl/bifrost/twsl/config"
 )
 
 // Version is the edition build version; the build target overrides it with
@@ -65,16 +64,9 @@ func main() {
 
 	pprofServer := profiling.Start()
 	ctx := context.Background()
-	// Edition settings live in twsl.json next to config.json, never in OSS
-	// lib.Config. A missing file is an empty config.
-	cfg, err := twslconfig.LoadForDir(bifrostServer.GetDefaultConfigDir(server.AppDir))
-	if err != nil {
-		logger.Error("failed to load twsl config: %v", err)
-		os.Exit(1)
-	}
-	edition := boot.New(cfg)
+	edition := boot.New()
 	start := time.Now()
-	err = server.BootstrapWith(ctx,
+	err := server.BootstrapWith(ctx,
 		bifrostServer.WithAfterPlugins(edition.AfterPlugins),
 		bifrostServer.WithRouteRegistrar(edition.RegisterRoutes),
 	)

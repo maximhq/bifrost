@@ -2,39 +2,28 @@ package boot
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"os"
-	"path/filepath"
 	"testing"
 
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/livestore/livestoretest"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	bifrostServer "github.com/maximhq/bifrost/transports/v2/bifrost-http/server"
-	twslconfig "github.com/twsl/bifrost/twsl/config"
 	circuitbreaker "github.com/twsl/bifrost/twsl/plugins/circuitbreaker"
 	cliproxyapi "github.com/twsl/bifrost/twsl/plugins/cliproxyapi"
 	twsltypes "github.com/twsl/bifrost/twsl/types"
 )
 
-func settingsWithSection(t *testing.T, section string, value any) *twslconfig.Config {
+func configWithPlugin(t *testing.T, name string, enabled bool, pluginConfig any) *lib.Config {
 	t.Helper()
-	raw, err := json.Marshal(value)
-	if err != nil {
-		t.Fatal(err)
+	return &lib.Config{
+		LiveStore: livestoretest.New(t),
+		PluginConfigs: []*schemas.PluginConfig{{
+			Name:    name,
+			Enabled: enabled,
+			Config:  pluginConfig,
+		}},
 	}
-	path := filepath.Join(t.TempDir(), twslconfig.FileName)
-	body := append([]byte(`{"version":1,"`+section+`":`), raw...)
-	body = append(body, '}')
-	if err := os.WriteFile(path, body, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	settings, err := twslconfig.Load(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return settings
 }
 
 type testPlugin struct{ name string }
@@ -45,10 +34,10 @@ func (p *testPlugin) Cleanup() error  { return nil }
 func TestAfterPluginsInstallsAndOrders(t *testing.T) {
 	s := &bifrostServer.BifrostHTTPServer{Config: &lib.Config{LiveStore: livestoretest.New(t)}}
 	e := &Edition{}
-	e.register("edition-late", func(context.Context, *lib.Config, *twslconfig.Config) (schemas.BasePlugin, error) {
+	e.register("edition-late", func(context.Context, *lib.Config) (schemas.BasePlugin, error) {
 		return &testPlugin{name: "edition-late"}, nil
 	}, schemas.PluginPlacementPostBuiltin, 20)
-	e.register("edition-early", func(context.Context, *lib.Config, *twslconfig.Config) (schemas.BasePlugin, error) {
+	e.register("edition-early", func(context.Context, *lib.Config) (schemas.BasePlugin, error) {
 		return &testPlugin{name: "edition-early"}, nil
 	}, schemas.PluginPlacementPreBuiltin, 10)
 
@@ -78,7 +67,7 @@ func TestAfterPluginsWithoutPluginsIsNoop(t *testing.T) {
 }
 
 func TestNewRegistersEditionPlugins(t *testing.T) {
-	e := New(nil)
+	e := New()
 	if len(e.plugins) != 2 {
 		t.Fatalf("plugins = %+v, want the cliproxyapi adapter and the circuit breaker", e.plugins)
 	}
@@ -93,7 +82,7 @@ func TestNewRegistersEditionPlugins(t *testing.T) {
 func TestAfterPluginsPropagatesFactoryError(t *testing.T) {
 	s := &bifrostServer.BifrostHTTPServer{Config: &lib.Config{}}
 	e := &Edition{}
-	e.register("broken", func(context.Context, *lib.Config, *twslconfig.Config) (schemas.BasePlugin, error) {
+	e.register("broken", func(context.Context, *lib.Config) (schemas.BasePlugin, error) {
 		return nil, errors.New("boom")
 	}, schemas.PluginPlacementPostBuiltin, 1)
 	if err := e.AfterPlugins(context.Background(), s); err == nil {
@@ -101,7 +90,7 @@ func TestAfterPluginsPropagatesFactoryError(t *testing.T) {
 	}
 }
 
-func TestCircuitBreakerFactoryDecodesTwslSection(t *testing.T) {
+func TestCircuitBreakerFactoryDecodesPluginConfig(t *testing.T) {
 	seed := twsltypes.CircuitBreakerConfig{Policies: []twsltypes.CircuitBreakerPolicy{{
 		Name:             "spillover",
 		PrimaryProvider:  "azure",
@@ -115,8 +104,8 @@ func TestCircuitBreakerFactoryDecodesTwslSection(t *testing.T) {
 			}},
 		},
 	}}}
-	settings := settingsWithSection(t, circuitBreakerSection, seed)
-	plugin, err := newCircuitBreaker(context.Background(), &lib.Config{LiveStore: livestoretest.New(t)}, settings)
+	cfg := configWithPlugin(t, circuitbreaker.PluginName, true, &seed)
+	plugin, err := newCircuitBreaker(context.Background(), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,8 +114,31 @@ func TestCircuitBreakerFactoryDecodesTwslSection(t *testing.T) {
 	}
 }
 
-func TestCircuitBreakerFactoryRejectsInvalidTwslSection(t *testing.T) {
-	settings := settingsWithSection(t, circuitBreakerSection, twsltypes.CircuitBreakerConfig{
+func TestCircuitBreakerFactoryDecodesPluginConfigFromJSONShape(t *testing.T) {
+	cfg := configWithPlugin(t, circuitbreaker.PluginName, true, map[string]any{
+		"policies": []any{map[string]any{
+			"name": "spillover", "enabled": true,
+			"primary_provider": "azure", "primary_model": "gpt-4o-ptu",
+			"fallback_provider": "azure", "fallback_model": "gpt-4o-paygo",
+			"condition": map[string]any{
+				"operator": "OR",
+				"signals": []any{map[string]any{
+					"source": "response_header", "header_name": "X-Spill", "header_value": "true",
+				}},
+			},
+		}},
+	})
+	plugin, err := newCircuitBreaker(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plugin == nil || plugin.GetName() != circuitbreaker.PluginName {
+		t.Fatalf("plugin = %v, want %s", plugin, circuitbreaker.PluginName)
+	}
+}
+
+func TestCircuitBreakerFactoryRejectsInvalidPluginConfig(t *testing.T) {
+	invalid := twsltypes.CircuitBreakerConfig{
 		Policies: []twsltypes.CircuitBreakerPolicy{{
 			Name: "broken", PrimaryProvider: "azure", PrimaryModel: "a", FallbackProvider: "azure", FallbackModel: "b",
 			Condition: twsltypes.CircuitBreakerCondition{
@@ -136,8 +148,31 @@ func TestCircuitBreakerFactoryRejectsInvalidTwslSection(t *testing.T) {
 				}},
 			},
 		}},
-	})
-	if _, err := newCircuitBreaker(context.Background(), &lib.Config{LiveStore: livestoretest.New(t)}, settings); err == nil {
-		t.Fatal("expected the invalid twsl.json policy to be rejected")
+	}
+	cfg := configWithPlugin(t, circuitbreaker.PluginName, true, &invalid)
+	if _, err := newCircuitBreaker(context.Background(), cfg); err == nil {
+		t.Fatal("expected the invalid config.json policy to be rejected")
+	}
+}
+
+func TestCircuitBreakerFactorySkipsDisabledPlugin(t *testing.T) {
+	cfg := configWithPlugin(t, circuitbreaker.PluginName, false, nil)
+	plugin, err := newCircuitBreaker(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plugin != nil {
+		t.Fatalf("plugin = %v, want nil for a disabled config entry", plugin)
+	}
+}
+
+func TestCircuitBreakerFactoryWithoutConfigEntry(t *testing.T) {
+	cfg := &lib.Config{LiveStore: livestoretest.New(t)}
+	plugin, err := newCircuitBreaker(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plugin == nil || plugin.GetName() != circuitbreaker.PluginName {
+		t.Fatalf("plugin = %v, want the circuit breaker with default policies", plugin)
 	}
 }

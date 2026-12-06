@@ -42,8 +42,8 @@ type Plugin struct {
 }
 
 // Init builds the plugin from explicit handles and a decoded policy document.
-// The boot adapter owns twsl.json and lib.Config; this package only consumes
-// the resolved config. When a store is configured it owns the document, and
+// The boot adapter owns the config.json plugin entry and lib.Config; this
+// package only consumes the resolved config. When a store is configured it owns the document, and
 // its stored value wins over the seed.
 func Init(
 	ctx context.Context,
@@ -53,7 +53,7 @@ func Init(
 	live *livestore.Store,
 ) (*Plugin, error) {
 	if configStore == nil && logger != nil {
-		logger.Warn("circuit breaker plugin has no config store; policies come from twsl.json only")
+		logger.Warn("circuit breaker plugin has no config store; policies come from config.json only")
 	}
 	store, err := NewStore(ctx, live)
 	if err != nil {

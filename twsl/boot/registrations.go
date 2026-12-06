@@ -12,7 +12,6 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	bifrostServer "github.com/maximhq/bifrost/transports/v2/bifrost-http/server"
-	twslconfig "github.com/twsl/bifrost/twsl/config"
 	twslhandlers "github.com/twsl/bifrost/twsl/handlers"
 	"github.com/twsl/bifrost/twsl/migrations"
 	circuitbreaker "github.com/twsl/bifrost/twsl/plugins/circuitbreaker"
@@ -21,23 +20,30 @@ import (
 	twsltypes "github.com/twsl/bifrost/twsl/types"
 )
 
-// circuitBreakerSection is the twsl.json section holding the seed policy
-// document. The plugin itself never reads twsl.json or lib.Config.
-const circuitBreakerSection = "circuit_breaker"
-
-// newCircuitBreaker adapts the edition settings and OSS handles to the plugin's
-// explicit constructor. A configured store owns the document after boot;
-// twsl.json seeds it only when the row is first created.
-func newCircuitBreaker(ctx context.Context, cfg *lib.Config, settings *twslconfig.Config) (schemas.BasePlugin, error) {
+// newCircuitBreaker adapts the OSS handles to the plugin's explicit
+// constructor. Its seed policies come from the circuit-breaker entry in
+// config.json; a configured store owns the document after boot and seeds it
+// only when the row is first created.
+func newCircuitBreaker(ctx context.Context, cfg *lib.Config) (schemas.BasePlugin, error) {
 	if cfg == nil {
 		return nil, fmt.Errorf("circuit breaker factory requires the transport config")
 	}
 	var seed *twsltypes.CircuitBreakerConfig
-	if _, ok := settings.Section(circuitBreakerSection); ok {
-		seed = &twsltypes.CircuitBreakerConfig{}
-		if err := settings.Decode(circuitBreakerSection, seed); err != nil {
-			return nil, err
+	for _, entry := range cfg.PluginConfigs {
+		if entry == nil || entry.Name != circuitbreaker.PluginName {
+			continue
 		}
+		if !entry.Enabled {
+			return nil, nil
+		}
+		parsed, err := bifrostServer.MarshalPluginConfig[twsltypes.CircuitBreakerConfig](entry.Config)
+		if err != nil {
+			return nil, fmt.Errorf("invalid %s plugin config: %w", circuitbreaker.PluginName, err)
+		}
+		seed = parsed
+		break
+	}
+	if seed != nil {
 		if err := twsltypes.ValidateCircuitBreakerConfig(seed); err != nil {
 			return nil, err
 		}
@@ -60,7 +66,7 @@ var logger = bifrost.NewDefaultLogger(schemas.LogLevelInfo)
 // PluginFactory builds one edition plugin. It runs after the OSS plugins are
 // loaded and before the bifrost client is built, so the plugin joins the same
 // pipeline without the OSS loader knowing its name.
-type PluginFactory func(ctx context.Context, cfg *lib.Config, settings *twslconfig.Config) (schemas.BasePlugin, error)
+type PluginFactory func(ctx context.Context, cfg *lib.Config) (schemas.BasePlugin, error)
 
 // pluginRegistration is one compiled-in edition plugin and where it runs.
 type pluginRegistration struct {
@@ -70,25 +76,22 @@ type pluginRegistration struct {
 	order     int
 }
 
-// Edition carries the edition settings into the server's registration seams.
+// Edition carries the edition's compiled-in plugins into the server's
+// registration seams.
 type Edition struct {
-	Config   *twslconfig.Config
 	plugins  []pluginRegistration
 	cliproxy *cliproxyapi.Plugin
 	server   *bifrostServer.BifrostHTTPServer
 }
 
-// New builds the edition. A nil config behaves like an absent twsl.json.
-func New(cfg *twslconfig.Config) *Edition {
-	if cfg == nil {
-		cfg = &twslconfig.Config{}
-	}
-	e := &Edition{Config: cfg}
+// New builds the edition.
+func New() *Edition {
+	e := &Edition{}
 	// CLIProxyAPI adapter: compiled in, post-builtin like telemetry. Its factory
 	// skips it when there is no config store or config.json disables it.
 	e.register(cliproxyapi.PluginName, cliproxyapi.New, schemas.PluginPlacementPostBuiltin, 10)
 	// Circuit breaker: compiled in, post-builtin like the other edition plugin.
-	// Its seed policies come from the twsl.json circuit_breaker section.
+	// Its seed policies come from its config.json plugin entry.
 	e.register(circuitbreaker.PluginName, newCircuitBreaker, schemas.PluginPlacementPostBuiltin, 11)
 	return e
 }
@@ -111,7 +114,7 @@ func (e *Edition) AfterPlugins(ctx context.Context, s *bifrostServer.BifrostHTTP
 		return nil
 	}
 	for _, reg := range e.plugins {
-		plugin, err := reg.factory(ctx, s.Config, e.Config)
+		plugin, err := reg.factory(ctx, s.Config)
 		if err != nil {
 			return fmt.Errorf("edition plugin %s: %w", reg.name, err)
 		}

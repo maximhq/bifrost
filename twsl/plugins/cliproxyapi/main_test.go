@@ -75,7 +75,7 @@ func TestStoreErrorsAreReturned(t *testing.T) {
 }
 
 func TestFactorySkipsWhenStoreIsMissing(t *testing.T) {
-	plugin, err := New(t.Context(), &lib.Config{}, nil)
+	plugin, err := New(t.Context(), &lib.Config{})
 	if err != nil || plugin != nil {
 		t.Fatalf("New without a config store = (%v, %v), want (nil, nil)", plugin, err)
 	}
@@ -88,7 +88,7 @@ func TestFactorySkipsWhenDisabled(t *testing.T) {
 			Name: PluginName, Enabled: false,
 		}},
 	}
-	plugin, err := New(t.Context(), cfg, nil)
+	plugin, err := New(t.Context(), cfg)
 	if err != nil || plugin != nil {
 		t.Fatalf("New when disabled = (%v, %v), want (nil, nil)", plugin, err)
 	}
@@ -101,7 +101,7 @@ func TestFactoryBuildsAdapterWithConfigEntry(t *testing.T) {
 			Name: PluginName, Enabled: true, Config: map[string]any{},
 		}},
 	}
-	plugin, err := New(t.Context(), cfg, nil)
+	plugin, err := New(t.Context(), cfg)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}

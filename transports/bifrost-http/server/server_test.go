@@ -49,6 +49,7 @@ import (
 
 	"github.com/maximhq/bifrost/plugins/governance"
 	"github.com/maximhq/bifrost/plugins/logging"
+	"github.com/maximhq/bifrost/plugins/modelsdevpricing"
 	"github.com/maximhq/bifrost/plugins/routing"
 	"github.com/maximhq/bifrost/plugins/routing/complexity"
 	"github.com/maximhq/bifrost/plugins/routing/rules"
@@ -1302,6 +1303,121 @@ func TestOnKeyUpdated_DisabledKeySkipsFetchButInvalidatesCache(t *testing.T) {
 	if models := server.Config.ModelCatalog.GetModelsForProvider("custom-provider"); len(models) != 0 {
 		t.Fatalf("expected InvalidateLive to drop the disabled key's cached models, got %v", models)
 	}
+}
+
+// triggerRecordingPlugin stands in for the models-dev-pricing plugin and counts the on-demand
+// syncs the server asks for.
+type triggerRecordingPlugin struct {
+	triggers atomic.Int32
+}
+
+// GetName returns the models-dev-pricing plugin name.
+func (p *triggerRecordingPlugin) GetName() string { return modelsdevpricing.PluginName }
+
+// Cleanup implements schemas.BasePlugin.
+func (p *triggerRecordingPlugin) Cleanup() error { return nil }
+
+// Trigger implements modelsDevPricingTrigger.
+func (p *triggerRecordingPlugin) Trigger() { p.triggers.Add(1) }
+
+// newTriggerFixtureServer returns a server holding plugin as its models-dev-pricing plugin over a
+// custom provider whose list-models is disabled, so discovery never reaches the network and the
+// only observable effect of each admin action is the sync trigger.
+func newTriggerFixtureServer(t *testing.T, plugin *triggerRecordingPlugin) *BifrostHTTPServer {
+	t.Helper()
+	prevLogger := logger
+	logger = noopTestLogger{}
+	t.Cleanup(func() { logger = prevLogger })
+
+	cfg := libtest.FileOnly(t, &lib.Config{
+		ModelCatalog: catalogForTest(t, nil),
+	}, map[schemas.ModelProvider]configstore.ProviderConfig{
+		"custom-provider": {
+			CustomProviderConfig: &schemas.CustomProviderConfig{
+				BaseProviderType: schemas.OpenAI,
+				AllowedRequests:  &schemas.AllowedRequests{ListModels: false},
+			},
+		},
+	}, map[schemas.ModelProvider][]schemas.Key{
+		"custom-provider": {{ID: "key-1", Value: *schemas.NewSecretVar("sk-test"), Models: schemas.WhiteList{"*"}, Weight: 1}},
+	})
+	plugins := []schemas.BasePlugin{plugin}
+	cfg.BasePlugins.Store(&plugins)
+	return &BifrostHTTPServer{Config: cfg, Client: &bifrost.Bifrost{}}
+}
+
+// TestModelCatalogChangesTriggerModelsDevPricing pins that every admin action that changes the
+// live model catalog asks the models-dev-pricing plugin to re-sync at once, instead of leaving the
+// new models unpriced until the background interval.
+func TestModelCatalogChangesTriggerModelsDevPricing(t *testing.T) {
+	ctx := context.Background()
+	tests := []struct {
+		name string
+		act  func(t *testing.T, s *BifrostHTTPServer)
+	}{
+		{
+			name: "key added",
+			act: func(t *testing.T, s *BifrostHTTPServer) {
+				require.NoError(t, s.OnKeyAdded(ctx, "custom-provider", schemas.Key{ID: "key-2"}))
+			},
+		},
+		{
+			name: "key updated",
+			act: func(t *testing.T, s *BifrostHTTPServer) {
+				require.NoError(t, s.OnKeyUpdated(ctx, "custom-provider", schemas.Key{ID: "key-1"}))
+			},
+		},
+		{
+			name: "key deleted",
+			act: func(t *testing.T, s *BifrostHTTPServer) {
+				require.NoError(t, s.OnKeyDeleted(ctx, "custom-provider", "key-1"))
+			},
+		},
+		{
+			name: "one key refreshed",
+			act: func(t *testing.T, s *BifrostHTTPServer) {
+				require.NoError(t, s.RefreshLiveModelsForKey(ctx, "custom-provider", "key-1"))
+			},
+		},
+		{
+			name: "all keys refreshed",
+			act: func(t *testing.T, s *BifrostHTTPServer) {
+				require.NoError(t, s.RefreshLiveModelsForAllKeys(ctx, "custom-provider"))
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			plugin := &triggerRecordingPlugin{}
+			tt.act(t, newTriggerFixtureServer(t, plugin))
+			require.Equal(t, int32(1), plugin.triggers.Load(), "expected exactly one models-dev-pricing sync")
+		})
+	}
+}
+
+// TestReloadProviderTriggersModelsDevPricing pins the provider create/update path: ReloadProvider
+// refreshes model discovery, so it must ask the models-dev-pricing plugin to re-sync too.
+func TestReloadProviderTriggersModelsDevPricing(t *testing.T) {
+	prevLogger := logger
+	logger = noopTestLogger{}
+	defer func() { logger = prevLogger }()
+
+	plugin := &triggerRecordingPlugin{}
+	server := newReloadProviderServer(t, catalogForTest(t, nil), "custom-provider",
+		[]schemas.Key{{ID: "key-1", Value: *schemas.NewSecretVar("sk-test"), Models: schemas.WhiteList{"*"}, Weight: 1}}, false)
+	plugins := []schemas.BasePlugin{plugin}
+	server.Config.BasePlugins.Store(&plugins)
+
+	_, err := server.ReloadProvider(context.Background(), "custom-provider", false)
+	require.NoError(t, err)
+	require.Equal(t, int32(1), plugin.triggers.Load(), "expected exactly one models-dev-pricing sync")
+}
+
+// TestTriggerModelsDevPricingWithoutPluginIsNoOp pins that the trigger is safe when the plugin is
+// disabled or absent, which is the default in most tests and deployments.
+func TestTriggerModelsDevPricingWithoutPluginIsNoOp(t *testing.T) {
+	server := &BifrostHTTPServer{Config: &lib.Config{}}
+	server.triggerModelsDevPricing()
 }
 
 // newReloadProviderServer builds a BifrostHTTPServer wired for ReloadProvider
