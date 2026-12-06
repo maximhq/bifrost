@@ -149,14 +149,14 @@ type SkillsServingHandler struct {
 	gitRepos     *skillsGitRepoCache
 }
 
-// NewSkillsServingHandler creates a new SkillsServingHandler.
-// Returns nil if the live configuration is missing. store is nil when the config store is
-// disabled; the routes then answer 503 from RequireConfigStoreMiddleware.
-func NewSkillsServingHandler(store configstore.ConfigStore, objectStore objectstore.ObjectStore, config *lib.Config) *SkillsServingHandler {
+// NewSkillsServingHandler creates a new SkillsServingHandler. config is required. store is nil when
+// the config store is disabled; the routes then answer 503 from RequireConfigStoreMiddleware.
+// objectStore may be nil, in which case skill files are read from the database.
+func NewSkillsServingHandler(store configstore.ConfigStore, objectStore objectstore.ObjectStore, config *lib.Config) (*SkillsServingHandler, error) {
 	if config == nil {
-		return nil
+		return nil, MissingDependency("skills serving", "config")
 	}
-	return &SkillsServingHandler{config: config, store: store, objectStore: objectStore, gitAvailable: CheckGitAvailability(), gitRepos: newSkillsGitRepoCache()}
+	return &SkillsServingHandler{config: config, store: store, objectStore: objectStore, gitAvailable: CheckGitAvailability(), gitRepos: newSkillsGitRepoCache()}, nil
 }
 
 // Close removes every cached bare repository export. Call it on server shutdown.
@@ -1706,7 +1706,7 @@ func (h *SkillsServingHandler) listAllSkills(ctx *fasthttp.RequestCtx) ([]tables
 // requireMarketplaceURL disables marketplace routes without affecting management or downloads.
 func (h *SkillsServingHandler) requireMarketplaceURL(next fasthttp.RequestHandler) fasthttp.RequestHandler {
 	return func(ctx *fasthttp.RequestCtx) {
-		if h.config == nil || h.config.GetSkillsExternalClientURL() == "" {
+		if h.config.GetSkillsExternalClientURL() == "" {
 			SendError(ctx, fasthttp.StatusServiceUnavailable, "skills marketplace disabled: configure skills_external_client_url")
 			return
 		}

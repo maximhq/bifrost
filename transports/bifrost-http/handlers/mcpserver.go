@@ -38,8 +38,8 @@ var sseHeartbeatInterval = 15 * time.Second
 // every caller, so it carries no caller's name.
 const mcpServerName = "bifrost"
 
-// MCPToolExecutor interface defines the method needed for executing MCP tools
-type MCPToolManager interface {
+// MCPToolExecutor runs MCP tools for the MCP server endpoint.
+type MCPToolExecutor interface {
 	GetAvailableMCPTools(ctx context.Context) []schemas.ChatTool
 	// GetMCPServerInstructions returns the upstream instructions this request may see,
 	// already aggregated and size-bounded. Scoped by the same context the tool filter reads.
@@ -69,7 +69,7 @@ type MCPGatewayAdmitter interface {
 // MCPServerHandler manages HTTP requests for MCP server operations
 // It implements the MCP protocol over HTTP streaming (SSE) for MCP clients
 type MCPServerHandler struct {
-	toolManager MCPToolManager
+	toolExecutor MCPToolExecutor
 	// admitter answers what the request may reach. Optional: without one nothing resolves access,
 	// and every request is served unrestricted.
 	admitter MCPGatewayAdmitter
@@ -132,23 +132,32 @@ func (h *MCPServerHandler) GatewayAudience(ctx *fasthttp.RequestCtx) string {
 	return oauth2GatewayAudience(ctx, h.config)
 }
 
-// NewMCPServerHandler creates a new MCP server handler instance
-func NewMCPServerHandler(ctx context.Context, config *lib.Config, toolManager MCPToolManager, admitter MCPGatewayAdmitter, identityResolver OAuth2IdentityResolver) (*MCPServerHandler, error) {
+// NewMCPServerHandler creates a new MCP server handler instance. config, with its client config and
+// live store, and toolExecutor are required. admitter may be nil, in which case nothing governs the
+// gateway and a request reaches every enabled client; identityResolver may be nil, in which case
+// the user-mode checks on a token are skipped.
+func NewMCPServerHandler(ctx context.Context, config *lib.Config, toolExecutor MCPToolExecutor, admitter MCPGatewayAdmitter, identityResolver OAuth2IdentityResolver) (*MCPServerHandler, error) {
 	if config == nil {
-		return nil, fmt.Errorf("config is required")
+		return nil, MissingDependency("mcp server", "config")
 	}
-	if toolManager == nil {
-		return nil, fmt.Errorf("tool manager is required")
+	if toolExecutor == nil {
+		return nil, MissingDependency("mcp server", "toolExecutor")
+	}
+	if config.ClientConfig == nil {
+		return nil, MissingDependency("mcp server", "config.ClientConfig")
+	}
+	if config.LiveStore == nil {
+		return nil, MissingDependency("mcp server", "config.LiveStore")
 	}
 
 	handler := &MCPServerHandler{
-		toolManager:      toolManager,
+		toolExecutor:     toolExecutor,
 		admitter:         admitter,
 		config:           config,
 		identityResolver: identityResolver,
 	}
 
-	handler.served, _ = toolManager.(MCPResourcesAndPromptsServer)
+	handler.served, _ = toolExecutor.(MCPResourcesAndPromptsServer)
 	handler.mcpServer = handler.buildServer()
 	handler.transport = newMCPTransport(handler.mcpServer)
 	handler.UpdateServerMaxProtocolVersion(config.ClientConfig.MCPServerMaxProtocolVersion)
@@ -367,7 +376,7 @@ func (h *MCPServerHandler) install(perCaller *perCallerEntries) {
 	h.perCaller.Store(h.perCaller.Load().union(perCaller))
 	// App-only tools are installed too; who may see and call them is decided per request.
 	// Installs every tool /mcp or a client's /mcp/<slug> may serve; code mode is decided per request.
-	availableTools := h.toolManager.GetAvailableMCPTools(coremcp.WithGatewayTools(ctx))
+	availableTools := h.toolExecutor.GetAvailableMCPTools(coremcp.WithGatewayTools(ctx))
 	tools, index := h.serverTools(availableTools)
 	index = h.indexServerTypesOnSlug(ctx, index, availableTools)
 	tools = append(tools, h.perCallerServerTools(perCaller, tools)...)
@@ -411,7 +420,7 @@ func (h *MCPServerHandler) forwardDiscoverInstructions(ctx context.Context, _ an
 // setInstructions applies the request's upstream instructions. Silent when there are none, so no
 // upstream instructions means no field at all rather than an empty one.
 func (h *MCPServerHandler) setInstructions(ctx context.Context, field *string) {
-	if instructions := h.toolManager.GetMCPServerInstructions(ctx); instructions != "" {
+	if instructions := h.toolExecutor.GetMCPServerInstructions(ctx); instructions != "" {
 		*field = instructions
 	}
 }
@@ -498,7 +507,7 @@ func (h *MCPServerHandler) runTool(ctx context.Context, toolName string, declare
 	ctx = withInputResumption(withCallerCapabilities(ctx), request.Params.MultiRoundTripParams)
 	ctx = withProgressRelay(ctx, request.Params.Meta)
 	ctx = withCallerMeta(ctx, request.Params.Meta)
-	toolMessage, err := h.toolManager.ExecuteChatMCPTool(ctx, &toolCall)
+	toolMessage, err := h.toolExecutor.ExecuteChatMCPTool(ctx, &toolCall)
 	if err != nil {
 		logger.Debug("[mcp-server] tool handler error tool=%q error=%s", toolName, bifrost.GetErrorMessage(err))
 		if authReq := err.ExtraFields.MCPAuthRequired; authReq != nil {
@@ -684,7 +693,7 @@ func (h *MCPServerHandler) narrowListedTools(ctx context.Context, _ any, _ *mcp.
 	}
 	callerCtx := withCallerCapabilities(ctx)
 	if narrowed || perCaller != nil {
-		available := h.toolManager.GetAvailableMCPTools(callerCtx)
+		available := h.toolExecutor.GetAvailableMCPTools(callerCtx)
 		// By index: a ChatTool is too large for a map to hold inline.
 		callers := make(map[string]int, len(available))
 		for i, tool := range available {
@@ -713,9 +722,6 @@ func (h *MCPServerHandler) narrowListedTools(ctx context.Context, _ any, _ *mcp.
 // indexServerTypesOnSlug records the clients whose own /mcp/<slug> overrides code mode, and whether the
 // code-mode tools were installed only for such a slug.
 func (h *MCPServerHandler) indexServerTypesOnSlug(ctx context.Context, index *gatewayToolIndex, installed []schemas.ChatTool) *gatewayToolIndex {
-	if h.config == nil {
-		return index
-	}
 	modes := h.serverTypesOnSlug()
 	if len(modes) == 0 {
 		return index
@@ -724,7 +730,7 @@ func (h *MCPServerHandler) indexServerTypesOnSlug(ctx context.Context, index *ga
 		index = &gatewayToolIndex{}
 	}
 	index.serverTypesOnSlug = modes
-	index.codeModeOnlyOnSlug = listsCodeModeTools(installed) && !listsCodeModeTools(h.toolManager.GetAvailableMCPTools(coremcp.WithAllTools(ctx)))
+	index.codeModeOnlyOnSlug = listsCodeModeTools(installed) && !listsCodeModeTools(h.toolExecutor.GetAvailableMCPTools(coremcp.WithAllTools(ctx)))
 	return index
 }
 
@@ -738,9 +744,6 @@ type mcpClientCodeModes struct {
 // serverTypesOnSlug returns every enabled MCP client with a server_type_on_slug override, keyed by
 // client name; nil when none has one.
 func (h *MCPServerHandler) serverTypesOnSlug() map[string]mcpClientCodeModes {
-	if h.config == nil {
-		return nil
-	}
 	var result map[string]mcpClientCodeModes
 	h.config.LiveStore.Collections.MCPClients.Range(func(client *registry.MCPClient) bool {
 		if client.Config.Disabled {
@@ -762,7 +765,7 @@ func (h *MCPServerHandler) serverTypesOnSlug() map[string]mcpClientCodeModes {
 // enabledMCPClientBySlug returns the MCP client served at /mcp/<slug>. A disabled client is not
 // found, so its endpoint is not served (admit 403).
 func (h *MCPServerHandler) enabledMCPClientBySlug(slug string) (*registry.MCPClient, bool) {
-	if h.config == nil || slug == "" {
+	if slug == "" {
 		return nil, false
 	}
 	client, ok := h.config.LiveStore.Collections.MCPClients.GetBy(registry.MCPClientBySlug, slug)

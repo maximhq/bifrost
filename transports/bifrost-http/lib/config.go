@@ -24,6 +24,7 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/bytedance/sonic"
 	"github.com/google/uuid"
@@ -1814,6 +1815,18 @@ func sanitizeMCPExternalOAuthURLs(client *configstore.ClientConfig) {
 	if err := ValidateClientMetadataURL(client.MCPClientMetadataURL.GetValue()); err != nil {
 		logger.Warn("mcp_client_metadata_url %v; Bifrost's Client ID Metadata Document will be served under mcp_external_client_url", err)
 		client.MCPClientMetadataURL = nil
+	}
+	if err := ValidateMCPOAuthClientName(client.MCPOAuthClientName); err != nil {
+		logger.Warn("mcp_oauth_client_name %v; the default client name will be used", err)
+		client.MCPOAuthClientName = ""
+	}
+	if err := ValidateMCPOAuthClientLink(client.MCPOAuthClientURI); err != nil {
+		logger.Warn("mcp_oauth_client_uri %v; the MCP external client URL will be used", err)
+		client.MCPOAuthClientURI = ""
+	}
+	if err := ValidateMCPOAuthClientLink(client.MCPOAuthLogoURI); err != nil {
+		logger.Warn("mcp_oauth_logo_uri %v; no logo will be presented", err)
+		client.MCPOAuthLogoURI = ""
 	}
 	if err := configstore.ValidatePublicBaseURL(client.SkillsExternalClientURL.GetValue()); err != nil {
 		logger.Warn("skills_external_client_url %v; marketplace serving will be disabled", err)
@@ -8834,13 +8847,11 @@ func (c *Config) liveProviderKey(provider schemas.ModelProvider, keyID string) (
 	return rec, true
 }
 
-// refreshRef runs one refresh of a record on the live store, retrying a failed read with
-// AdminRetry; noun names the record's kind in the errors it returns.
-func (c *Config) refreshRef(ctx context.Context, noun string, ref livestore.Ref) error {
-	if c.LiveStore == nil {
-		return fmt.Errorf("%s %s: %w", noun, ref.ID, livestore.ErrNoLiveStore)
-	}
-	if err := c.LiveStore.Refresh(ctx, []livestore.Ref{ref}, AdminRetry()...); err != nil {
+// refreshRef brings one record a write just changed into the live store through RefreshLiveStore;
+// noun names the record's kind in the error it returns, which is a *SavedNotAppliedError. opts,
+// when given, replace AdminRetry for the read.
+func (c *Config) refreshRef(ctx context.Context, noun string, ref livestore.Ref, opts ...livestore.RefreshOption) error {
+	if err := RefreshLiveStore(ctx, c.LiveStore, []livestore.Ref{ref}, opts...); err != nil {
 		return fmt.Errorf("failed to refresh %s %s: %w", noun, ref.ID, err)
 	}
 	return nil
@@ -8852,8 +8863,9 @@ func (c *Config) liveMCPClient(id string) (*registry.MCPClient, bool) {
 }
 
 // refreshMCPClient re-reads an MCP client's row into the live store; a row that is gone removes it.
-func (c *Config) refreshMCPClient(ctx context.Context, id string) error {
-	return c.refreshRef(ctx, "MCP client", livestore.Ref{Kind: livestore.KindMCPClient, ID: id})
+// opts, when given, replace AdminRetry for the read.
+func (c *Config) refreshMCPClient(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
+	return c.refreshRef(ctx, "MCP client", livestore.Ref{Kind: livestore.KindMCPClient, ID: id}, opts...)
 }
 
 // removeMCPClient drops a deleted MCP client from the live store without reading the database.
@@ -8999,6 +9011,58 @@ func (c *Config) GetMCPClientMetadataURL() string {
 		return ""
 	}
 	return normalizeClientMetadataURL(value)
+}
+
+// maxMCPOAuthClientNameLen bounds mcp_oauth_client_name to its column.
+const maxMCPOAuthClientNameLen = 255
+
+// GetMCPOAuthClientIdentity returns the client_name, client_uri and logo_uri overrides Bifrost presents
+// to upstream MCP authorization servers. Unset or invalid fields are empty.
+func (c *Config) GetMCPOAuthClientIdentity() oauth2.ClientIdentity {
+	if c == nil {
+		return oauth2.ClientIdentity{}
+	}
+	c.Mu.RLock()
+	defer c.Mu.RUnlock()
+	if c.ClientConfig == nil {
+		return oauth2.ClientIdentity{}
+	}
+	var identity oauth2.ClientIdentity
+	if name := strings.TrimSpace(c.ClientConfig.MCPOAuthClientName); ValidateMCPOAuthClientName(name) == nil {
+		identity.Name = name
+	}
+	if uri := strings.TrimSpace(c.ClientConfig.MCPOAuthClientURI); ValidateMCPOAuthClientLink(uri) == nil {
+		identity.URI = uri
+	}
+	if uri := strings.TrimSpace(c.ClientConfig.MCPOAuthLogoURI); ValidateMCPOAuthClientLink(uri) == nil {
+		identity.LogoURI = uri
+	}
+	return identity
+}
+
+// ValidateMCPOAuthClientName checks the client_name Bifrost presents: at most 255 bytes and no control
+// characters. "" is valid and means the default.
+func ValidateMCPOAuthClientName(value string) error {
+	if len(value) > maxMCPOAuthClientNameLen {
+		return fmt.Errorf("must be at most %d bytes", maxMCPOAuthClientNameLen)
+	}
+	if !utf8.ValidString(value) || strings.ContainsFunc(value, unicode.IsControl) {
+		return fmt.Errorf("must not contain control characters")
+	}
+	return nil
+}
+
+// ValidateMCPOAuthClientLink checks a client_uri or logo_uri Bifrost presents: an absolute https URL of at
+// most 512 bytes with no userinfo or fragment. "" is valid and means unset.
+func ValidateMCPOAuthClientLink(value string) error {
+	if value == "" {
+		return nil
+	}
+	parsed, err := url.Parse(value)
+	if err != nil || len(value) > 512 || parsed.Scheme != "https" || parsed.Hostname() == "" || parsed.User != nil || parsed.Fragment != "" || strings.Contains(value, "#") {
+		return fmt.Errorf("must be an HTTPS URL of at most 512 bytes, with no userinfo or fragment")
+	}
+	return nil
 }
 
 // ValidateClientMetadataURL checks a hosted Client ID Metadata Document URL: https, a path other than "/",
@@ -9847,7 +9911,9 @@ func (c *Config) AddProvider(ctx context.Context, provider schemas.ModelProvider
 		// refreshed into memory, and ErrAlreadyExists lets the caller proceed with an update.
 		if errors.Is(err, configstore.ErrAlreadyExists) {
 			if refreshErr := c.refreshProvider(ctx, provider); refreshErr != nil {
-				return refreshErr
+				// This call wrote nothing, so a failed read of the stored row is a plain failed
+				// add, not a saved-not-applied one.
+				return errors.New(refreshErr.Error())
 			}
 			logger.Info("provider %s already exists in DB, synced to memory", provider)
 			return fmt.Errorf("provider/provider key name %s: %w", provider, ErrAlreadyExists)
@@ -9977,11 +10043,13 @@ func (c *Config) UpdateProviderKey(ctx context.Context, provider schemas.ModelPr
 	return nil
 }
 
-// RemoveProviderKey deletes one key of an existing provider from the config store, drops its
-// record from the live store without reading the database, and rebuilds the provider's instance.
-// The removal cannot fail on a read, so a deleted key stops serving even when the database is
-// unreachable right after the delete. A key whose row is already gone, as after a delete made
-// elsewhere, is dropped and rebuilt the same way, and then answers ErrNotFound.
+// RemoveProviderKey deletes one key of an existing provider from the config store and makes memory
+// and the runtime follow: the key's record is dropped without reading the database, and the virtual
+// keys whose grants named the key are re-read in the same refresh (the live store follows the key's
+// links), then the provider's instance is rebuilt. A key memory does not hold, or whose row is
+// already gone, answers ErrNotFound and leaves memory as it is. Once the delete has committed, a
+// failed re-read or rebuild is a *SavedNotAppliedError; the key's removal stands either way, so the
+// instance is rebuilt without the key even when the re-read failed.
 func (c *Config) RemoveProviderKey(ctx context.Context, provider schemas.ModelProvider, keyID string) error {
 	if _, ok := c.liveProviderKey(provider, keyID); !ok {
 		return ErrNotFound
@@ -9989,54 +10057,42 @@ func (c *Config) RemoveProviderKey(ctx context.Context, provider schemas.ModelPr
 	if c.ConfigStore == nil {
 		return ErrNoConfigStore
 	}
-	err := c.ConfigStore.DeleteProviderKey(ctx, provider, keyID)
-	gone := errors.Is(err, configstore.ErrNotFound)
-	if err != nil && !gone {
+	if err := c.ConfigStore.DeleteProviderKey(ctx, provider, keyID); err != nil {
+		if errors.Is(err, configstore.ErrNotFound) {
+			return ErrNotFound
+		}
 		return fmt.Errorf("failed to delete provider key from store: %w", err)
 	}
-	if err := c.refreshRef(ctx, "provider key", livestore.Ref{Kind: livestore.KindProviderKey, ID: keyID, Remove: true}); err != nil {
-		if gone {
-			return err
-		}
-		return &SavedNotAppliedError{Err: err}
-	}
+	followErr := c.refreshRef(ctx, "provider key", livestore.Ref{Kind: livestore.KindProviderKey, ID: keyID, Remove: true})
 	if err := c.client.UpdateProvider(provider); err != nil {
-		err = fmt.Errorf("failed to update provider: %w", err)
-		if gone {
-			return err
-		}
-		return &SavedNotAppliedError{Err: err}
+		followErr = errors.Join(followErr, &SavedNotAppliedError{Err: fmt.Errorf("failed to update provider: %w", err)})
 	}
-	if gone {
-		return ErrNotFound
+	if followErr != nil {
+		return followErr
 	}
 	logger.Info("Removed key %s from provider: %s", keyID, provider)
 	return nil
 }
 
 // RemoveProvider deletes a provider and its keys from the config store and drops it from the live
-// store. When the store holds no such provider the live store still drops it, and ErrNotFound is
-// returned. With BifrostContextKeySkipDBUpdate set, the rows are already gone from the config store,
-// so only the live store changes.
+// store, for a provider add that is rolled back. When the store holds no such provider the live
+// store still drops it, and ErrNotFound is returned.
 func (c *Config) RemoveProvider(ctx context.Context, provider schemas.ModelProvider) error {
-	skipDBUpdate, _ := ctx.Value(schemas.BifrostContextKeySkipDBUpdate).(bool)
+	if c.ConfigStore == nil {
+		return ErrNoConfigStore
+	}
 	var notFound error
-	if !skipDBUpdate {
-		if c.ConfigStore == nil {
-			return ErrNoConfigStore
+	if err := c.ConfigStore.DeleteProvider(ctx, provider); err != nil {
+		if !errors.Is(err, configstore.ErrNotFound) {
+			return fmt.Errorf("failed to delete provider config from store: %w", err)
 		}
-		if err := c.ConfigStore.DeleteProvider(ctx, provider); err != nil {
-			if !errors.Is(err, configstore.ErrNotFound) {
-				return fmt.Errorf("failed to delete provider config from store: %w", err)
-			}
-			notFound = ErrNotFound // already deleted: memory only has to catch up
-		}
+		notFound = ErrNotFound // already deleted: memory only has to catch up
 	}
 	if !c.IsProviderConfigured(provider) {
 		return notFound
 	}
 	if err := c.removeProvider(ctx, provider); err != nil {
-		if skipDBUpdate || notFound != nil {
+		if notFound != nil {
 			return err
 		}
 		return &SavedNotAppliedError{Err: err}
@@ -10054,13 +10110,14 @@ func (c *Config) SetBifrostClient(client *bifrost.Bifrost) {
 
 // AddMCPClient connects the MCP client whose row the caller has written: it loads the row into the
 // live store and the discovery the row holds into the discovery store, then the runtime connects
-// the client from them; the MCP catalog prices its tools from that record. When connecting fails
-// the client is dropped from the live store again and the error is returned as is, so the caller
-// can report a failed connect and delete the row.
+// the client from them; the MCP catalog prices its tools from that record. When the row cannot be
+// read into the live store, a *SavedNotAppliedError is returned and the row stands. When connecting
+// fails the client is dropped from the live store again and the error is returned as is, so the
+// caller can report a failed connect and delete the row.
 //
 // A client the live store held before the call is never dropped: the runtime refuses an ID it
 // already has and keeps serving that client, so the live store keeps it too.
-func (c *Config) AddMCPClient(ctx context.Context, id string) error {
+func (c *Config) AddMCPClient(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
 	if c.client == nil {
 		return fmt.Errorf("bifrost client not set")
 	}
@@ -10068,7 +10125,7 @@ func (c *Config) AddMCPClient(ctx context.Context, id string) error {
 		return ErrNoConfigStore
 	}
 	_, held := c.liveMCPClient(id)
-	if err := c.refreshMCPClient(ctx, id); err != nil {
+	if err := c.refreshMCPClient(ctx, id, opts...); err != nil {
 		return err
 	}
 	c.restoreMCPDiscovery(ctx, id)
@@ -10088,9 +10145,10 @@ func (c *Config) AddMCPClient(ctx context.Context, id string) error {
 // re-reads the row, then the runtime client takes it (disabling or enabling the client when the
 // edit did); the MCP catalog prices follow the record. An error from an edit that still stands (only reconnecting
 // failed: mcp.ErrMCPSharedConnectFailedAfterUpdate or mcp.ErrMCPEnableConnectFailed) is returned
-// once everything has applied. On any other error the caller rolls the row back and refreshes
-// its live-store record again.
-func (c *Config) UpdateMCPClient(ctx context.Context, id string) error {
+// once everything has applied. When the row cannot be read into the live store, a
+// *SavedNotAppliedError is returned and the row keeps the edit. On any other error the caller rolls
+// the row back and refreshes its live-store record again.
+func (c *Config) UpdateMCPClient(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
 	if c.client == nil {
 		return fmt.Errorf("bifrost client not set")
 	}
@@ -10100,7 +10158,7 @@ func (c *Config) UpdateMCPClient(ctx context.Context, id string) error {
 	if _, ok := c.liveMCPClient(id); !ok {
 		return fmt.Errorf("MCP client '%s' not found", id)
 	}
-	if err := c.refreshMCPClient(ctx, id); err != nil {
+	if err := c.refreshMCPClient(ctx, id, opts...); err != nil {
 		return err
 	}
 	if _, ok := c.liveMCPClient(id); !ok {
@@ -10128,7 +10186,7 @@ func (c *Config) UpdateMCPClient(ctx context.Context, id string) error {
 // UpdateMCPClientCredentials reconnects an existing MCP client with the credentials the caller
 // has written to its row: the live store re-reads the row, the discovery store takes the discovery
 // the row holds when it has none for the client, then the runtime reconnects from them.
-func (c *Config) UpdateMCPClientCredentials(ctx context.Context, id string) error {
+func (c *Config) UpdateMCPClientCredentials(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
 	if c.client == nil {
 		return fmt.Errorf("bifrost client not set")
 	}
@@ -10138,7 +10196,7 @@ func (c *Config) UpdateMCPClientCredentials(ctx context.Context, id string) erro
 	if _, ok := c.liveMCPClient(id); !ok {
 		return fmt.Errorf("MCP client %s not found in in-memory MCP config", id)
 	}
-	if err := c.refreshMCPClient(ctx, id); err != nil {
+	if err := c.refreshMCPClient(ctx, id, opts...); err != nil {
 		return err
 	}
 	c.restoreMCPDiscovery(ctx, id)
@@ -10148,10 +10206,13 @@ func (c *Config) UpdateMCPClientCredentials(ctx context.Context, id string) erro
 	return nil
 }
 
-// RemoveMCPClient removes an MCP client whose row the caller has deleted: from the runtime, from
-// the MCP catalog, whose prices are keyed by client name and would otherwise apply to the next
-// client registered under the same name, and from the live store. A client the live store no
-// longer holds is already removed.
+// RemoveMCPClient makes memory and the runtime follow an MCP client delete the caller committed: the
+// runtime stops serving the client, and its record is dropped without reading the database, so the
+// records that named it follow their links in the same refresh (the virtual keys it was granted to
+// are re-read). The MCP catalog prices tools from the record, so its prices, keyed by client name,
+// go with it and do not apply to the next client registered under that name. The record is dropped
+// whatever the runtime returned, since the row is gone: a runtime that cannot stop the client is
+// returned as a *SavedNotAppliedError, joined with a failed re-read's.
 func (c *Config) RemoveMCPClient(ctx context.Context, id string) error {
 	if c.client == nil {
 		return fmt.Errorf("bifrost client not set")
@@ -10159,16 +10220,14 @@ func (c *Config) RemoveMCPClient(ctx context.Context, id string) error {
 	if c.ConfigStore == nil {
 		return ErrNoConfigStore
 	}
+	var stopErr error
 	// A client is configured but not registered at runtime when its initialization failed.
 	if c.mcpClientRegistered(id) {
 		if err := c.client.RemoveMCPClient(id); err != nil {
-			return fmt.Errorf("failed to remove MCP client: %w", err)
+			stopErr = &SavedNotAppliedError{Err: fmt.Errorf("failed to remove MCP client: %w", err)}
 		}
 	}
-	if _, ok := c.liveMCPClient(id); !ok {
-		return nil
-	}
-	return c.removeMCPClient(ctx, id)
+	return errors.Join(stopErr, c.removeMCPClient(ctx, id))
 }
 
 // DisableMCPClient persists disabled=true to the DB, re-reads the row into the

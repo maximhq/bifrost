@@ -87,9 +87,10 @@
 		"agentSettings": "Agent-Einstellungen",
 		"orgChart": "Organigramm",
 		"incidents": "Vorfälle",
-		"cluster": "Cluster",
+		"systemHealth": "Systemzustand",
 		"clusterNodes": "Knoten",
 		"clusterStorage": "Speicher",
+		"inMemoryData": "Daten im Arbeitsspeicher",
 		"skills": "Skills",
 		"skillsSettings": "Skills-Einstellungen"
 	},
@@ -172,11 +173,12 @@
 		"agentSettings": "Konfiguration des Agent Gateway",
 		"orgChart": "Budgets und Nutzung über Geschäftsbereiche, Teams und Benutzer hinweg",
 		"guardrailIncidents": "Von Guardrails blockierte oder markierte Anfragen",
-		"cluster": "Bifrost-Cluster überwachen",
+		"systemHealth": "Knoten, Speicher und Daten im Arbeitsspeicher überwachen",
 		"clusterNodes": "Knotenzustand, CPU, Arbeitsspeicher und Anfragerate",
 		"clusterStorage": "Datenbanken, Pools und langsame Abfragen von Konfigurations- und Protokollspeicher",
+		"inMemoryData": "Einträge und geschätzte Größe dessen, was jeder Knoten im Arbeitsspeicher hält",
 		"clusterIncidents": "Vorfälle bei Arbeitsspeicher, Nachrichtenzustellung und Datenbank",
-		"clusterSettings": "Überwachung, Aufbewahrung von Stichproben und Speicherschwellenwert",
+		"clusterSettings": "Momentaufnahmen, Überwachung, Aufbewahrung von Stichproben und Speicherschwellenwert",
 		"adaptiveRoutingIncidents": "Vorfälle beim adaptiven Routing",
 		"skills": "Skills und Marketplace-Einstellungen verwalten",
 		"skillsSettings": "Konfiguration des Skills-Marketplace"
@@ -331,6 +333,7 @@
 		"promptRepository": "Prompt-Repository",
 		"modelProviders": "Modellanbieter",
 		"routingTree": "Routing-Baum",
+		"systemHealthSettings": "Systemzustand-Einstellungen",
 		"userProvisioning": "Benutzer-Provisioning"
 	},
 	"error": {

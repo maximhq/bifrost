@@ -1086,6 +1086,7 @@ func (m *MockConfigStore) GetProtectedMCPLibrarySlugs(ctx context.Context) ([]st
 	return []string{}, nil
 }
 
+// DeleteMCPClientConfig drops the client with this ID.
 func (m *MockConfigStore) DeleteMCPClientConfig(ctx context.Context, id string) error {
 	filtered := make([]*schemas.MCPClientConfig, 0, len(m.mcpClients))
 	for _, client := range m.mcpClients {
@@ -1240,6 +1241,7 @@ func (m *MockConfigStore) UpdateCustomer(ctx context.Context, customer *tables.T
 	return nil
 }
 
+// DeleteCustomer accepts every delete.
 func (m *MockConfigStore) DeleteCustomer(ctx context.Context, id string, tx ...*gorm.DB) error {
 	return nil
 }
@@ -1269,6 +1271,7 @@ func (m *MockConfigStore) UpdateTeam(ctx context.Context, team *tables.TableTeam
 	return nil
 }
 
+// DeleteTeam accepts every delete.
 func (m *MockConfigStore) DeleteTeam(ctx context.Context, id string, tx ...*gorm.DB) error {
 	return nil
 }
@@ -1306,6 +1309,7 @@ func (m *MockConfigStore) UpdateVirtualKey(ctx context.Context, virtualKey *tabl
 	return nil
 }
 
+// DeleteVirtualKey accepts every delete.
 func (m *MockConfigStore) DeleteVirtualKey(ctx context.Context, id string, tx ...*gorm.DB) error {
 	return nil
 }
@@ -1334,6 +1338,7 @@ func (m *MockConfigStore) GetAgentRegistration(ctx context.Context, name string)
 	return nil, nil
 }
 
+// DeleteAgentRegistration accepts every delete.
 func (m *MockConfigStore) DeleteAgentRegistration(ctx context.Context, name string) error {
 	return nil
 }
@@ -1406,6 +1411,7 @@ func (m *MockConfigStore) ListExpiredVirtualKeysForDeletion(ctx context.Context,
 	return nil, nil
 }
 
+// DeleteExpiredVirtualKey deletes nothing: no key qualifies.
 func (m *MockConfigStore) DeleteExpiredVirtualKey(ctx context.Context, id string, now time.Time, includeUnset bool) (*tables.TableVirtualKey, error) {
 	return nil, nil
 }
@@ -2720,7 +2726,11 @@ func (m *MockConfigStore) CreateFolder(ctx context.Context, folder *tables.Table
 func (m *MockConfigStore) UpdateFolder(ctx context.Context, folder *tables.TableFolder) error {
 	return nil
 }
-func (m *MockConfigStore) DeleteFolder(ctx context.Context, id string) error { return nil }
+
+// DeleteFolder accepts every delete.
+func (m *MockConfigStore) DeleteFolder(ctx context.Context, id string) error {
+	return nil
+}
 
 // Prompt Repository - Prompts
 func (m *MockConfigStore) GetPrompts(ctx context.Context, folderID *string) ([]tables.TablePrompt, error) {
@@ -2756,7 +2766,11 @@ func (m *MockConfigStore) GetLatestPromptVersion(ctx context.Context, promptID s
 func (m *MockConfigStore) CreatePromptVersion(ctx context.Context, version *tables.TablePromptVersion) error {
 	return nil
 }
-func (m *MockConfigStore) DeletePromptVersion(ctx context.Context, id uint) error { return nil }
+
+// DeletePromptVersion accepts every delete.
+func (m *MockConfigStore) DeletePromptVersion(ctx context.Context, id uint) error {
+	return nil
+}
 
 // Skills Repository
 func (m *MockConfigStore) CreateSkill(ctx context.Context, skill *tables.TableSkill, version string, objectStore objectstore.ObjectStore) error {
@@ -22529,7 +22543,7 @@ func TestProviderPrefixRegistration_ConfigLifecycle(t *testing.T) {
 	}
 
 	// A provider written elsewhere is registered when this config refreshes it, and unregistered
-	// when a delete whose rows are already gone drops it.
+	// when its delete drops it.
 	cfg.ConfigStore = store
 	if err := store.AddProvider(ctx, provider, configstore.ProviderConfig{}); err != nil {
 		t.Fatal(err)
@@ -22540,10 +22554,7 @@ func TestProviderPrefixRegistration_ConfigLifecycle(t *testing.T) {
 	if !schemas.IsKnownProvider(string(provider)) {
 		t.Fatal("refreshed configuration did not register its prefix")
 	}
-	if err := store.DeleteProvider(ctx, provider); err != nil {
-		t.Fatal(err)
-	}
-	if err := cfg.RemoveProvider(context.WithValue(ctx, schemas.BifrostContextKeySkipDBUpdate, true), provider); err != nil {
+	if err := cfg.RemoveProvider(ctx, provider); err != nil {
 		t.Fatal(err)
 	}
 	if schemas.IsKnownProvider(string(provider)) {
@@ -22606,6 +22617,45 @@ func TestAddProvider_AlreadyExistsInDB_SyncsToMemory(t *testing.T) {
 	}
 	if !schemas.IsKnownProvider("test-provider") {
 		t.Fatal("synced configuration should register its provider prefix")
+	}
+}
+
+// TestAddProvider_AlreadyExistsInDB_UnreadableRowFailsAsANotSavedAdd checks that adding a provider
+// whose row is already stored, when that row cannot be read into memory, fails as an add that wrote
+// nothing: the error is neither saved-not-applied nor ErrAlreadyExists, so the caller answers a
+// failed add rather than a created provider.
+func TestAddProvider_AlreadyExistsInDB_UnreadableRowFailsAsANotSavedAdd(t *testing.T) {
+	initTestLogger()
+	const provider schemas.ModelProvider = "test-provider"
+	schemas.UnregisterKnownProvider(provider)
+	t.Cleanup(func() { schemas.UnregisterKnownProvider(provider) })
+	cfg := providerStore(t, nil, nil)
+	if err := cfg.ConfigStore.AddProvider(context.Background(), provider, configstore.ProviderConfig{}); err != nil {
+		t.Fatalf("seeding the database: %v", err)
+	}
+	reads := &failingReads{}
+	reads.install(t, cfg.ConfigStore.DB(), "config_providers")
+	reads.on.Store(true)
+	cfg.ConfigStore = &mockConfigStoreAddProvider{ConfigStore: cfg.ConfigStore, addProviderErr: fmt.Errorf("duplicate provider: %w", configstore.ErrAlreadyExists)}
+	short, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+
+	err := cfg.AddProvider(short, provider, configstore.ProviderConfig{})
+
+	if err == nil {
+		t.Fatal("expected an error when the stored row cannot be read")
+	}
+	if reads.failed.Load() == 0 {
+		t.Fatal("expected the stored row to be read")
+	}
+	if IsSavedNotApplied(err) {
+		t.Fatalf("an add that wrote nothing reported saved-not-applied: %v", err)
+	}
+	if errors.Is(err, ErrAlreadyExists) {
+		t.Fatalf("an unreadable stored row reported ErrAlreadyExists: %v", err)
+	}
+	if cfg.IsProviderConfigured(provider) {
+		t.Fatal("an unreadable stored row should not be in memory")
 	}
 }
 
@@ -22698,14 +22748,6 @@ func TestRemoveProvider_RepeatedDelete(t *testing.T) {
 	if err := cfg.RemoveProvider(context.Background(), "test-provider"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("repeated delete: err = %v, want ErrNotFound", err)
 	}
-	// A cluster peer replaying a delete skips the store, and an absent provider is not its error.
-	peer := context.WithValue(context.Background(), schemas.BifrostContextKeySkipDBUpdate, true)
-	for name, store := range map[string]configstore.ConfigStore{"no store": nil, "with store": cfg.ConfigStore} {
-		cfg.ConfigStore = store
-		if err := cfg.RemoveProvider(peer, "test-provider"); err != nil {
-			t.Fatalf("peer delete %s: %v", name, err)
-		}
-	}
 }
 
 func TestRemoveProvider_StoreRowGoneStillClearsMemory(t *testing.T) {
@@ -22760,29 +22802,6 @@ func TestRemoveProvider_NilConfigStore_Refuses(t *testing.T) {
 	}
 	if !cfg.IsProviderConfigured("test-provider") {
 		t.Fatal("provider should stay when ConfigStore is nil")
-	}
-}
-
-// A delete whose rows are already gone from the store: the store is not written again, and the
-// provider leaves memory.
-func TestRemoveProvider_SkipDBUpdate(t *testing.T) {
-	initTestLogger()
-	// When skipDBUpdate is set, DeleteProvider should not be called on the store.
-	// Use a mock that would fail if called, proving it was skipped.
-	cfg := providerStore(t, map[schemas.ModelProvider]configstore.ProviderConfig{
-		"test-provider": {},
-	}, map[schemas.ModelProvider][]schemas.Key{
-		"test-provider": {testProviderKey()},
-	})
-	cfg.ConfigStore = &mockConfigStoreDeleteProvider{ConfigStore: cfg.ConfigStore, deleteProviderErr: errors.New("should not be called")}
-
-	ctx := context.WithValue(context.Background(), schemas.BifrostContextKeySkipDBUpdate, true)
-	err := cfg.RemoveProvider(ctx, "test-provider")
-	if err != nil {
-		t.Fatalf("expected no error, got: %v", err)
-	}
-	if cfg.IsProviderConfigured("test-provider") {
-		t.Fatal("provider should be removed from memory when skipDBUpdate is true")
 	}
 }
 
@@ -28480,6 +28499,81 @@ func TestLoadClientConfigMCPClientMetadataURL(t *testing.T) {
 
 	require.Empty(t, start(`{"client":{"log_retention_days":7,"mcp_client_metadata_url":""}}`).GetMCPClientMetadataURL())
 	require.Empty(t, start(`{"client":{"log_retention_days":7,"mcp_client_metadata_url":"https://localhost/client.json"}}`).GetMCPClientMetadataURL(), "an unusable URL is dropped")
+}
+
+// TestLoadClientConfigMCPOAuthClientIdentity loads the client identity from config.json into the store,
+// keeps a dashboard edit while the file is unchanged, and drops an unusable value when the file changes.
+func TestLoadClientConfigMCPOAuthClientIdentity(t *testing.T) {
+	initTestLogger()
+	store := createTestSQLiteConfigStore(t, t.TempDir())
+	ctx := context.Background()
+	start := func(raw string) *Config {
+		t.Helper()
+		cfg := &Config{ConfigStore: store}
+		require.NoError(t, loadClientConfig(ctx, cfg, parseConfigData(t, raw)))
+		return cfg
+	}
+	branded := oauth2.ClientIdentity{Name: "Acme AI Gateway", URI: "https://acme.example.com", LogoURI: "https://acme.example.com/logo.png"}
+	file := `{"client":{"log_retention_days":7,"mcp_oauth_client_name":"Acme AI Gateway","mcp_oauth_client_uri":"https://acme.example.com","mcp_oauth_logo_uri":"https://acme.example.com/logo.png"}}`
+	require.Equal(t, branded, start(file).GetMCPOAuthClientIdentity())
+	stored, err := store.GetClientConfig(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "Acme AI Gateway", stored.MCPOAuthClientName)
+
+	stored.MCPOAuthClientName = "Acme Gateway"
+	require.NoError(t, store.UpdateClientConfig(ctx, stored))
+	require.Equal(t, "Acme Gateway", start(file).GetMCPOAuthClientIdentity().Name, "an unchanged file keeps the dashboard's name")
+
+	dropped := start(`{"client":{"log_retention_days":7,"mcp_oauth_client_name":"Acme AI Gateway","mcp_oauth_client_uri":"http://acme.example.com","mcp_oauth_logo_uri":"logo.png"}}`)
+	require.Equal(t, oauth2.ClientIdentity{Name: "Acme AI Gateway"}, dropped.GetMCPOAuthClientIdentity(), "unusable URLs are dropped")
+	require.Equal(t, oauth2.ClientIdentity{}, start(`{"client":{"log_retention_days":7}}`).GetMCPOAuthClientIdentity())
+}
+
+// TestMCPOAuthClientIdentityPolicy is the one table for which client names and client_uri or logo_uri
+// values are accepted, shared by the getter, the API and config.json.
+func TestMCPOAuthClientIdentityPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		value string
+		ok    bool
+	}{
+		{"unset", "", true},
+		{"plain", "Acme AI Gateway", true},
+		{"non-ASCII", "Acme ゲートウェイ", true},
+		{"at the limit", strings.Repeat("a", 255), true},
+		{"over the limit", strings.Repeat("a", 256), false},
+		{"control character", "Acme\nGateway", false},
+		{"invalid UTF-8", "Acme\xff", false},
+	} {
+		t.Run("name/"+tc.name, func(t *testing.T) {
+			require.Equal(t, tc.ok, ValidateMCPOAuthClientName(tc.value) == nil)
+		})
+	}
+	for _, tc := range []struct {
+		name  string
+		value string
+		ok    bool
+	}{
+		{"unset", "", true},
+		{"origin", "https://acme.example.com", true},
+		{"path and query", "https://cdn.acme.example.com/brand/logo.png?v=2", true},
+		{"http", "http://acme.example.com/logo.png", false},
+		{"no scheme", "acme.example.com/logo.png", false},
+		{"no host", "https:///logo.png", false},
+		{"userinfo", "https://user:pass@acme.example.com", false},
+		{"fragment", "https://acme.example.com/#logo", false},
+		{"data URL", "data:image/png;base64,AAAA", false},
+		{"over the limit", "https://acme.example.com/" + strings.Repeat("a", 512), false},
+	} {
+		t.Run("link/"+tc.name, func(t *testing.T) {
+			require.Equal(t, tc.ok, ValidateMCPOAuthClientLink(tc.value) == nil)
+		})
+	}
+
+	client := &configstore.ClientConfig{MCPOAuthClientName: " Acme AI Gateway ", MCPOAuthClientURI: "http://acme.example.com", MCPOAuthLogoURI: "https://acme.example.com/logo.png"}
+	require.Equal(t, oauth2.ClientIdentity{Name: "Acme AI Gateway", LogoURI: "https://acme.example.com/logo.png"}, (&Config{ClientConfig: client}).GetMCPOAuthClientIdentity())
+	require.Equal(t, oauth2.ClientIdentity{}, (*Config)(nil).GetMCPOAuthClientIdentity())
+	require.Equal(t, oauth2.ClientIdentity{}, (&Config{}).GetMCPOAuthClientIdentity())
 }
 
 // TestLoadClientConfigExplicitEmptyA2AURL disables a stored Agent Gateway URL while omission preserves dashboard edits.
