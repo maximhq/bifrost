@@ -196,6 +196,7 @@ func TestWarpLogsViewLinkCarriesEveryFilter(t *testing.T) {
 	notInURL := map[string]string{
 		"roots_only":     "a display mode of the page (grouped), not a filter a tool sets",
 		"group_sessions": "a display mode of the page (sessions collapsed), not a filter a tool sets",
+		"model_group_by": "controls aggregation in model rankings and histograms",
 		"ranking_limit":  "a row cap on ranking queries, not a filter",
 		// Deliberately absent from the Logs page, so a query narrowed by one
 		// gets no link at all (TestWarpResultsFilteredByErrorFieldsCarryNoLogsLink)
