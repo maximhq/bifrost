@@ -1039,7 +1039,7 @@
             "routingChainMaxDepth": {
               "type": "integer",
               "minimum": 1,
-              "description": "Maximum depth for routing rule chain evaluation",
+              "description": "The most times the model routers are walked for one request, the first walk included. A chained router's choice (routing.chain) is walked again only while fewer walks than this have run, so 1 never walks a chained choice again",
               "default": 10
             },
             "allowDirectKeys": {
@@ -2806,7 +2806,7 @@
                   },
                   "entity_dac": {
                     "type": "object",
-                    "description": "Per-entity DAC overrides keyed by resource name. Each entry narrows or widens the role's global dac for that one entity; unlisted entities follow dac. Resources accepting an override as of this chart release: Logs, MCPLogs, AuditLogs, VirtualKeys, Users, Teams, Customers, BusinessUnits, RBAC, APIKeys, AccessProfiles, PromptRepository, RoutingRules, GuardrailsConfig, MCPGateway, VirtualMCPs, Projects. Names are not enumerated here so a resource added by a newer Bifrost works without a chart upgrade; an unrecognised name is logged and skipped at startup. Config is authoritative - the role's whole override set is replaced on each sync, and omitting entity_dac clears it.",
+                    "description": "Per-entity DAC overrides keyed by resource name. Each entry narrows or widens the role's global dac for that one entity; unlisted entities follow dac. Resources accepting an override as of this chart release: Logs, MCPLogs, AuditLogs, VirtualKeys, Users, Teams, Customers, BusinessUnits, RBAC, APIKeys, AccessProfiles, PromptRepository, Routers, GuardrailsConfig, MCPGateway, VirtualMCPs, Projects. Names are not enumerated here so a resource added by a newer Bifrost works without a chart upgrade; an unrecognised name is logged and skipped at startup. Config is authoritative - the role's whole override set is replaced on each sync, and omitting entity_dac clears it.",
                     "additionalProperties": {
                       "type": "string",
                       "enum": ["own-data", "team-data", "business-unit-data", "customer-data", "all-data"]
@@ -2962,164 +2962,6 @@
               "description": "Projects declared under governance.projects: what each allows, what it may spend, and how that is divided between its members. Members are added from the dashboard or the API. Renders into governance.projects.",
               "items": {
                 "$ref": "#/$defs/project"
-              }
-            },
-            "routingRules": {
-              "type": "array",
-              "description": "Routing rules for dynamic provider/model selection based on CEL expressions",
-              "items": {
-                "type": "object",
-                "properties": {
-                  "id": {
-                    "type": "string"
-                  },
-                  "name": {
-                    "type": "string"
-                  },
-                  "description": {
-                    "type": "string"
-                  },
-                  "enabled": {
-                    "type": "boolean",
-                    "default": true
-                  },
-                  "cel_expression": {
-                    "type": "string"
-                  },
-                  "chain_rule": {
-                    "type": "boolean",
-                    "default": false,
-                    "description": "If true, re-evaluates the routing chain after this rule matches"
-                  },
-                  "targets": {
-                    "type": "array",
-                    "minItems": 1,
-                    "description": "Weighted routing targets. Weights must sum to 1.",
-                    "items": {
-                      "type": "object",
-                      "properties": {
-                        "provider": {
-                          "type": "string",
-                          "description": "Target provider name"
-                        },
-                        "model": {
-                          "type": "string",
-                          "description": "Target model name"
-                        },
-                        "provider_key_name": {
-                          "type": "string",
-                          "description": "Optional provider key name. Resolved to internal key_id at config load time."
-                        },
-                        "key_id": {
-                          "type": "string",
-                          "minLength": 1,
-                          "description": "Optional provider key ID to pin. Requires provider. Not together with provider_key_name."
-                        },
-                        "weight": {
-                          "type": "number",
-                          "description": "Probability weight for this target (must be > 0, all weights must sum to 1)",
-                          "exclusiveMinimum": 0,
-                          "maximum": 1
-                        },
-                        "ttft_timeout_ms": {
-                          "type": "integer",
-                          "minimum": 1,
-                          "maximum": 300000,
-                          "description": "Time-to-first-token deadline in milliseconds for streaming requests routed to this target. A slow attempt is cut off and the next fallback runs; the last attempt never is. Omit to disable."
-                        }
-                      },
-                      "required": ["weight"],
-                      "dependentRequired": {
-                        "key_id": ["provider"],
-                        "provider_key_name": ["provider"]
-                      },
-                      "not": {
-                        "required": ["key_id", "provider_key_name"]
-                      }
-                    }
-                  },
-                  "fallbacks": {
-                    "type": "array",
-                    "description": "Fallback chain. Each entry is a 'provider/model' string ('provider/' keeps the incoming model), or an object that additionally pins a provider key. A bare provider name such as 'openai' names no provider and is skipped at request time.",
-                    "items": {
-                      "oneOf": [
-                        {
-                          "type": "string",
-                          "minLength": 1
-                        },
-                        {
-                          "type": "object",
-                          "properties": {
-                            "provider": {
-                              "type": "string",
-                              "minLength": 1,
-                              "description": "Fallback provider name (e.g., 'openai', 'azure')"
-                            },
-                            "model": {
-                              "type": "string",
-                              "minLength": 1,
-                              "description": "Fallback model name. Omit to use the incoming request model"
-                            },
-                            "provider_key_name": {
-                              "type": "string",
-                              "minLength": 1,
-                              "description": "Optional provider key name to pin for this fallback. Resolved to the internal provider key ID at config load time."
-                            },
-                            "key_id": {
-                              "type": "string",
-                              "minLength": 1,
-                              "description": "Optional provider key ID to pin for this fallback. Not together with provider_key_name."
-                            }
-                          },
-                          "required": ["provider"],
-                          "not": {
-                            "required": ["key_id", "provider_key_name"]
-                          },
-                          "additionalProperties": false
-                        }
-                      ]
-                    }
-                  },
-                  "scope": {
-                    "type": "string",
-                    "enum": ["global", "team", "customer", "virtual_key"],
-                    "default": "global",
-                    "description": "Rule scope level. User-scoped rules can be created through the API and UI only: config.json does not support them, and a user-scoped rule is dropped at load with a warning."
-                  },
-                  "scope_id": {
-                    "type": ["string", "null"],
-                    "description": "ID (not name) of the team, customer or virtual key. Required for non-global scopes; ignored for global. A new rule whose scope_id does not resolve is dropped at load with a warning; an edit that does not resolve keeps the stored rule, if the stored rule's own scope still resolves, and is dropped otherwise."
-                  },
-                  "priority": {
-                    "type": "integer",
-                    "default": 0,
-                    "description": "Evaluation order within the rule's scope (scope plus scope_id); lower runs first. Must be unique within that scope, counting disabled rules and rules created in the UI or API. Two rules in one scope that both omit priority collide, and Bifrost exits at startup. Give every rule that shares a scope its own priority."
-                  },
-                  "query": {
-                    "description": "Visual rule builder state for the management UI (react-querybuilder). Omitted unless exported from the dashboard. Not evaluated at routing runtime (cel_expression is). When present, must include combinator and rules[].",
-                    "anyOf": [
-                      {
-                        "type": "null"
-                      },
-                      {
-                        "type": "object",
-                        "required": ["combinator", "rules"],
-                        "properties": {
-                          "combinator": {
-                            "type": "string",
-                            "enum": ["and", "or"]
-                          },
-                          "rules": {
-                            "type": "array",
-                            "description": "Leaf rules (field, operator, value) and/or nested combinator+rules groups from the query builder."
-                          }
-                        },
-                        "additionalProperties": true
-                      }
-                    ]
-                  }
-                },
-                "required": ["name", "targets"]
               }
             },
             "authConfig": {
@@ -3299,341 +3141,6 @@
                 },
                 "required": ["id", "name", "scope_kind", "match_type", "pattern", "request_types"]
               }
-            },
-            "complexityAnalyzerConfig": {
-              "type": ["object", "null"],
-              "description": "Runtime configuration for complexity_tier CEL routing. Select semantic, a decision model or an LLM as the primary classifier; semantic may fall back to LLM or the decision model. Session state reuses the effective tier on tool continuations and can optionally retain the highest tier across turns.",
-              "properties": {
-                "classifier": {
-                  "type": "string",
-                  "enum": ["semantic", "decision", "llm"],
-                  "default": "semantic",
-                  "description": "Primary complexity classifier; defaults to semantic. The decision model uses its provider's credentials; llm classifies with the model in the llm block."
-                },
-                "decision": {
-                  "type": "object",
-                  "description": "Decision-model request settings; credentials come from the selected provider, never from this block.",
-                  "properties": {
-                    "provider": {"type": "string", "description": "Provider serving the decision model, e.g. typesafe or a custom provider with base_provider_type typesafe (Laya, Nimble, Clef). Set together with model; leave both empty for typesafe/jev-latest."},
-                    "model": {"type": "string", "description": "Decision model on that provider, e.g. jev-latest, nimble-latest, english, clef. Set together with provider; leave both empty for typesafe/jev-latest."},
-                    "previous_message_count": {"type": "integer", "minimum": 0, "maximum": 5, "default": 1, "description": "Number of preceding user messages sent with the current request. Assistant messages are excluded."},
-                    "timeout": {"description": "Maximum decision-model classification latency; duration string or milliseconds (default: 1500ms).", "oneOf": [{"type": "string", "pattern": "^[0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h)$"}, {"type": "number", "minimum": 0}], "default": "1500ms"},
-                    "min_confidence": {"type": "number", "minimum": 0, "maximum": 1, "default": 0, "description": "Confidence an answer must reach to publish its tier. An answer below it publishes no tier. A missing confidence is derived from the tier probabilities; an answer with neither is kept. 0 keeps every answer."},
-                    "criteria": {
-                      "type": "object",
-                      "description": "Per-tier overrides of the shipped decision-model definitions, signals, and examples. Any tier or field left out sends the default.",
-                      "properties": {
-                        "SIMPLE": {"type": "object", "properties": {"definition": {"type": "string", "maxLength": 500, "description": "Replaces this tier's shipped definition. Omit to use the default."}, "signals": {"type": "array", "maxItems": 12, "items": {"type": "string", "maxLength": 300}, "description": "Replaces this tier's shipped signals. Omit to use the default."}, "examples": {"type": "array", "maxItems": 12, "items": {"type": "string", "maxLength": 300}, "description": "Replaces this tier's shipped examples. Omit to use the default."}}, "additionalProperties": false},
-                        "MEDIUM": {"type": "object", "properties": {"definition": {"type": "string", "maxLength": 500, "description": "Replaces this tier's shipped definition. Omit to use the default."}, "signals": {"type": "array", "maxItems": 12, "items": {"type": "string", "maxLength": 300}, "description": "Replaces this tier's shipped signals. Omit to use the default."}, "examples": {"type": "array", "maxItems": 12, "items": {"type": "string", "maxLength": 300}, "description": "Replaces this tier's shipped examples. Omit to use the default."}}, "additionalProperties": false},
-                        "COMPLEX": {"type": "object", "properties": {"definition": {"type": "string", "maxLength": 500, "description": "Replaces this tier's shipped definition. Omit to use the default."}, "signals": {"type": "array", "maxItems": 12, "items": {"type": "string", "maxLength": 300}, "description": "Replaces this tier's shipped signals. Omit to use the default."}, "examples": {"type": "array", "maxItems": 12, "items": {"type": "string", "maxLength": 300}, "description": "Replaces this tier's shipped examples. Omit to use the default."}}, "additionalProperties": false}
-                      },
-                      "additionalProperties": false
-                    }
-                  },
-                  "additionalProperties": false
-                },
-                "session": {
-                  "type": "object",
-                  "description": "Session-aware complexity routing. Retains the highest observed tier across normally sequential turns for 24 hours of inactivity. Uses the configured primary classifier and is independent of provider session stickiness.",
-                  "properties": {
-                    "enabled": {
-                      "type": "boolean",
-                      "description": "Enable monotonic session tier retention; default: false."
-                    }
-                  },
-                  "required": ["enabled"],
-                  "additionalProperties": false
-                },
-                "semantic": {
-                  "type": "object",
-                  "description": "Embedding-based (semantic) complexity classification settings. Presence of this block enables the classifier; it embeds the per-tier keyword lists as reference phrases.",
-                  "properties": {
-                    "provider": {
-                      "type": "string",
-                      "minLength": 1,
-                      "description": "Provider used to generate embeddings for complexity classification (must have an enabled key)"
-                    },
-                    "embedding_model": {
-                      "type": "string",
-                      "minLength": 1,
-                      "description": "Model used to generate embeddings for complexity classification"
-                    },
-                    "timeout": {
-                      "description": "Per-request embedding timeout (duration string like '1.5s', or milliseconds as a number; default: 1.5s). On timeout no tier is published for that request.",
-                      "oneOf": [
-                        {
-                          "type": "string",
-                          "pattern": "^[0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h)$"
-                        },
-                        {
-                          "type": "number",
-                          "exclusiveMinimum": 0
-                        }
-                      ]
-                    },
-                    "min_similarity": {
-                      "type": "number",
-                      "minimum": 0,
-                      "exclusiveMaximum": 1,
-                      "description": "Similarity floor a nearest-phrase match must clear before its tier is used (default: 0, nearest phrase always wins). Compared against the backend's own score scale, so retune when switching vector stores."
-                    },
-                    "message_history_count": {
-                      "type": "integer",
-                      "minimum": 1,
-                      "maximum": 10,
-                      "description": "How many of the most recent user messages are combined (oldest first) into the embedded text (default: 1). Only user turns count; system prompts and assistant replies are never embedded."
-                    },
-                    "count_toward_budgets": {
-                      "type": "boolean",
-                      "description": "Record classification embedding cost against governance budgets (record-only, never enforced; default: false)"
-                    },
-                    "vector_store": {
-                      "type": "string",
-                      "enum": ["embedded", "vector_store"],
-                      "description": "Where phrase embeddings are stored: 'embedded' uses the built-in chromem store; 'vector_store' uses the configured top-level vectorStore and falls back to embedded when none is configured (default: embedded)."
-                    },
-                    "fallback": {
-                      "type": "string",
-                      "enum": ["none", "llm", "decision"],
-                      "description": "What answers when semantic classification produces no tier: none (default), the configured LLM classifier, or the configured decision model."
-                    }
-                  },
-                  "required": ["provider", "embedding_model"],
-                  "additionalProperties": false
-                },
-                "llm": {
-                  "type": "object",
-                  "description": "Chat-completion (LLM) classifier settings. Used as the primary classifier when classifier is 'llm', and as the fallback when semantic.fallback selects 'llm', where it runs only after semantic classification produces no tier. Tier names and the response format are fixed and always appended by the gateway.",
-                  "properties": {
-                    "provider": {
-                      "type": "string",
-                      "minLength": 1,
-                      "description": "Provider used to run the classification chat completion (must have an enabled key)"
-                    },
-                    "model": {
-                      "type": "string",
-                      "minLength": 1,
-                      "description": "Chat model asked to name the tier. Every classification it makes waits on one completion from this model, so pick a small, fast one."
-                    },
-                    "timeout": {
-                      "description": "Per-request classification timeout (duration string like '2s', or milliseconds as a number; default: 4s). On timeout no tier is published for that request.",
-                      "oneOf": [
-                        {
-                          "type": "string",
-                          "pattern": "^[0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h)$"
-                        },
-                        {
-                          "type": "number",
-                          "exclusiveMinimum": 0
-                        }
-                      ]
-                    },
-                    "prompt": {
-                      "type": "string",
-                      "maxLength": 4000,
-                      "description": "Replaces the shipped classification guidance (max 4000 characters); empty means the shipped guidance is used. The gateway always appends a fixed tier-name and response-format reinforcement."
-                    },
-                    "message_history_count": {
-                      "type": "integer",
-                      "minimum": 1,
-                      "maximum": 10,
-                      "description": "How many of the most recent user messages are given to the classifier, oldest first (default: 1, the latest message only)."
-                    },
-                    "count_toward_budgets": {
-                      "type": "boolean",
-                      "description": "Record classification completion cost against governance budgets (record-only, never enforced; default: false)"
-                    }
-                  },
-                  "required": ["provider", "model"],
-                  "additionalProperties": false
-                },
-                "tier_boundaries": {
-                  "type": "object",
-                  "deprecated": true,
-                  "description": "Deprecated lexical-classifier score thresholds. Optional and accepted for upgrades, but ignored by semantic classification.",
-                  "properties": {
-                    "simple_medium": {
-                      "type": "number",
-                      "exclusiveMinimum": 0,
-                      "exclusiveMaximum": 1,
-                      "deprecated": true,
-                      "description": "Deprecated and ignored by semantic classification"
-                    },
-                    "medium_complex": {
-                      "type": "number",
-                      "exclusiveMinimum": 0,
-                      "exclusiveMaximum": 1,
-                      "deprecated": true,
-                      "description": "Deprecated and ignored by semantic classification. Must remain greater than simple_medium when the legacy block is supplied."
-                    },
-                    "complex_reasoning": {
-                      "type": "number",
-                      "exclusiveMinimum": 0,
-                      "exclusiveMaximum": 1,
-                      "deprecated": true,
-                      "description": "Retired REASONING-tier boundary. It is ignored during configuration load because REASONING was merged into COMPLEX; accepted only so older values continue to validate."
-                    }
-                  },
-                  "required": ["simple_medium", "medium_complex"],
-                  "additionalProperties": false
-                },
-                "keywords": {
-                  "description": "Required reference phrases per tier when complexityAnalyzerConfig is non-null. Semantic embeds requests and matches the nearest phrase; the decision model does not read these lists. In split mode the lists merge with stored phrases; the legacy four-list shape remains accepted for upgrades.",
-                  "oneOf": [
-                    {
-                      "type": "object",
-                      "properties": {
-                        "simple_keywords": {
-                          "type": "array",
-                          "items": {
-                            "type": "string",
-                            "minLength": 1,
-                            "maxLength": 2000
-                          },
-                          "minItems": 1
-                        },
-                        "medium_keywords": {
-                          "type": "array",
-                          "items": {
-                            "type": "string",
-                            "minLength": 1,
-                            "maxLength": 2000
-                          },
-                          "minItems": 1
-                        },
-                        "complex_keywords": {
-                          "type": "array",
-                          "items": {
-                            "type": "string",
-                            "minLength": 1,
-                            "maxLength": 2000
-                          },
-                          "minItems": 1
-                        }
-                      },
-                      "required": ["simple_keywords", "medium_keywords", "complex_keywords"],
-                      "additionalProperties": false
-                    },
-                    {
-                      "type": "object",
-                      "deprecated": true,
-                      "properties": {
-                        "code_keywords": {
-                          "type": "array",
-                          "items": {
-                            "type": "string",
-                            "minLength": 1
-                          },
-                          "minItems": 1
-                        },
-                        "reasoning_keywords": {
-                          "type": "array",
-                          "items": {
-                            "type": "string",
-                            "minLength": 1
-                          },
-                          "minItems": 1
-                        },
-                        "technical_keywords": {
-                          "type": "array",
-                          "items": {
-                            "type": "string",
-                            "minLength": 1
-                          },
-                          "minItems": 1
-                        },
-                        "simple_keywords": {
-                          "type": "array",
-                          "items": {
-                            "type": "string",
-                            "minLength": 1
-                          },
-                          "minItems": 1
-                        }
-                      },
-                      "required": [
-                        "code_keywords",
-                        "reasoning_keywords",
-                        "technical_keywords",
-                        "simple_keywords"
-                      ],
-                      "additionalProperties": false
-                    }
-                  ]
-                }
-              },
-              "allOf": [
-                {
-                  "if": {
-                    "properties": {
-                      "session": {
-                        "properties": {
-                          "enabled": {
-                            "const": true
-                          }
-                        },
-                        "required": ["enabled"]
-                      }
-                    },
-                    "required": ["session"],
-                    "not": {"required": ["classifier"], "properties": {"classifier": {"enum": ["decision", "llm"]}}}
-                  },
-                  "then": {
-                    "required": ["semantic"]
-                  }
-                },
-                {
-                  "if": {
-                    "properties": {
-                      "semantic": {
-                        "properties": {
-                          "fallback": {
-                            "const": "llm"
-                          }
-                        },
-                        "required": ["fallback"]
-                      }
-                    },
-                    "required": ["semantic"]
-                  },
-                  "then": {
-                    "required": ["llm"]
-                  }
-                },
-                {
-                  "if": {
-                    "properties": {"classifier": {"const": "llm"}},
-                    "required": ["classifier"]
-                  },
-                  "then": {
-                    "required": ["llm"]
-                  }
-                },
-                {
-                  "$comment": "Enabled suggestions capture the semantic classifier's vectors and cluster in its embedding space, so they need it as the primary classifier; the loader rejects them otherwise. The type guard keeps the 'not' below from rejecting a null config.",
-                  "if": {
-                    "type": "object",
-                    "properties": {"suggestions": {"properties": {"enabled": {"const": true}}, "required": ["enabled"]}},
-                    "required": ["suggestions"]
-                  },
-                  "then": {
-                    "required": ["semantic"],
-                    "not": {"required": ["classifier"], "properties": {"classifier": {"enum": ["decision", "llm"]}}}
-                  }
-                },
-                {
-                  "$comment": "Enabled suggestions need a model: their own provider and model (set together), or else the llm block's.",
-                  "if": {
-                    "properties": {"suggestions": {"properties": {"enabled": {"const": true}}, "required": ["enabled"], "not": {"required": ["provider", "model"]}}},
-                    "required": ["suggestions"]
-                  },
-                  "then": {
-                    "required": ["llm"]
-                  }
-                }
-              ],
-              "required": ["keywords"],
-              "additionalProperties": false
             }
           },
           "additionalProperties": false
@@ -5691,7 +5198,7 @@
         },
         "modelRouters": {
           "type": "array",
-          "description": "Named model routers, each a complexity classifier with the settings of governance.complexityAnalyzerConfig, the model each tier gets, and the routing that decides which requests it takes after the routing rules. Rendered as top-level model_routers in config.json whenever declared. With config.json as the source of truth, an explicit list (including []) removes stored routers it does not name; omit the key to leave them alone. Routers are separate from governance.complexityAnalyzerConfig, which routing rules read complexity_tier from.",
+          "description": "Named model routers. A conditional router sends the requests its condition takes to weighted targets; a classifier router classifies each request into a tier with its own classifier, phrases and settings, and sends it to that tier's targets. Routers are tried by scope, then priority. Rendered as top-level model_routers in config.json whenever declared. With config.json as the source of truth, an explicit list (including []) removes stored routers it does not name, except a router the upgrade made from routing rules that the file has never declared; omit the key to leave them alone. Unless config.json is the source of truth, dashboard edits to sections the file has not changed are kept.",
           "items": {
             "$ref": "#/$defs/modelRouter"
           }
@@ -7530,48 +7037,172 @@
   "$defs": {
     "modelRouter": {
       "type": "object",
-      "description": "One model router: an id, a name and a description beside the settings of governance.complexityAnalyzerConfig, whose definitions these properties reuse; the model each tier gets; and the routing that decides which requests it takes.",
+      "description": "One model router: an id, a name, a description and a mode; its targets; and the routing that decides which requests it takes. A classifier router carries its own classifier settings (the classifier, its phrases and its semantic, decision or llm block) and has a target list per tier. A conditional router classifies nothing and has one target list. Keys are written as config.json spells them and render verbatim into model_routers.",
       "properties": {
         "id": {
           "type": "string",
-          "pattern": "^[A-Za-z0-9_-]{1,64}$",
+          "minLength": 1,
+          "maxLength": 255,
+          "pattern": "\\S",
           "not": {"const": "defaults"},
-          "description": "Stable router id. `defaults` is reserved: it names the endpoint that serves a new router's defaults."
+          "description": "Stable router id: any text of up to 255 characters, trimmed of surrounding whitespace. `defaults` is reserved: it names the endpoint that serves a new router's defaults."
         },
         "name": {
           "type": "string",
           "minLength": 1,
           "maxLength": 255,
           "pattern": "\\S",
-          "description": "Display name, unique across routers. Must contain a non-whitespace character."
+          "description": "Display name. Must contain a non-whitespace character. Two routers may share a name: the dashboard and the API keep names distinct within a scope, and the file is not checked."
         },
         "description": {
           "type": "string",
           "description": "What the router is for."
         },
-        "classifier": {"$ref": "#/properties/bifrost/properties/governance/properties/complexityAnalyzerConfig/properties/classifier"},
-        "decision": {"$ref": "#/properties/bifrost/properties/governance/properties/complexityAnalyzerConfig/properties/decision"},
-        "semantic": {"$ref": "#/properties/bifrost/properties/governance/properties/complexityAnalyzerConfig/properties/semantic"},
-        "llm": {"$ref": "#/properties/bifrost/properties/governance/properties/complexityAnalyzerConfig/properties/llm"},
-        "session": {"$ref": "#/properties/bifrost/properties/governance/properties/complexityAnalyzerConfig/properties/session"},
+        "mode": {
+          "type": "string",
+          "enum": ["classifier", "conditional"],
+          "default": "classifier",
+          "description": "How the router routes. classifier (the default) classifies each request it takes as SIMPLE, MEDIUM or COMPLEX and sends it to its target for that tier. conditional classifies nothing: it sends every request its routing takes to one of its targets, which name no tier, and needs none of the classifier settings. The mode is set when the router is created: an entry whose mode differs from the stored router's is skipped with a warning."
+        },
+        "keywords": {
+          "type": "object",
+          "description": "The phrases that describe each tier; required for a classifier router. A semantic classifier embeds them as its exemplars. With a semantic block, the three lists may hold at most 750 phrases combined; additive config.json merges are checked against that limit.",
+          "properties": {
+            "simple_keywords": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1, "maxLength": 2000}},
+            "medium_keywords": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1, "maxLength": 2000}},
+            "complex_keywords": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1, "maxLength": 2000}}
+          },
+          "required": ["simple_keywords", "medium_keywords", "complex_keywords"],
+          "additionalProperties": false
+        },
+        "classifier": {
+          "type": "string",
+          "enum": ["semantic", "decision", "llm"],
+          "default": "semantic",
+          "description": "Primary complexity classifier: semantic, decision or llm. Defaults to semantic. The decision model uses its provider's credentials; llm classifies with the model in the llm block."
+        },
+        "semantic": {
+          "type": "object",
+          "description": "Embedding-based (semantic) complexity classification settings, used when the router's classifier is semantic: the semantic classifier embeds the router's per-tier phrases (keywords) as its exemplars. A router with another classifier ignores this block; setting it does not turn the semantic classifier on.",
+          "properties": {
+            "provider": {"type": "string", "minLength": 1, "description": "Provider used to generate embeddings for complexity classification (must have an enabled key)"},
+            "embedding_model": {"type": "string", "minLength": 1, "description": "Model used to generate embeddings for complexity classification"},
+            "timeout": {
+              "description": "Per-request embedding timeout (duration string like '1.5s' or '1500ms', or milliseconds as a number; default: 1500ms). Zero, in either form, means the default. On timeout no complexity tier is published and the request is recorded as 'skipped'.",
+              "oneOf": [
+                {"type": "string", "pattern": "^([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$"},
+                {"type": "number", "minimum": 0}
+              ],
+              "default": "1500ms"
+            },
+            "min_similarity": {"type": "number", "minimum": 0, "exclusiveMaximum": 1, "description": "Similarity floor a nearest-phrase match must clear before its tier is used; a match below it publishes no tier and is recorded as 'skipped' (default: 0, the nearest phrase always wins). Compared against the backend's own score scale, so retune when switching vector stores."},
+            "message_history_count": {"type": "integer", "minimum": 1, "maximum": 10, "description": "How many of the most recent user messages are combined (oldest first) into the embedded text (default: 1). Only user turns count; system prompts and assistant replies are never embedded."},
+            "count_toward_budgets": {"type": "boolean", "description": "Record classification embedding cost against governance budgets (record-only, never enforced; default: false)"},
+            "vector_store": {"type": "string", "enum": ["embedded", "vector_store"], "description": "Where phrase embeddings are stored: 'embedded' uses the built-in chromem store; 'vector_store' uses the configured top-level vectorStore and falls back to embedded when none is configured (default: embedded)."},
+            "fallback": {"type": "string", "enum": ["none", "llm", "decision"], "description": "What answers when semantic classification produces no tier: none (default), the configured llm classifier, or the configured decision model."}
+          },
+          "required": ["provider", "embedding_model"],
+          "additionalProperties": false
+        },
+        "decision": {
+          "type": "object",
+          "description": "Decision-model request settings; credentials come from the selected provider, never from this block.",
+          "properties": {
+            "provider": {"type": "string", "description": "Provider serving the decision model, e.g. typesafe or a custom provider with base_provider_type typesafe (Laya, Nimble, Clef). Set together with model; leave both empty for typesafe/jev-latest."},
+            "model": {"type": "string", "description": "Decision model on that provider, e.g. jev-latest, nimble-latest, english, clef. Set together with provider; leave both empty for typesafe/jev-latest."},
+            "previous_message_count": {"type": "integer", "minimum": 0, "maximum": 5, "default": 1, "description": "Number of preceding user messages sent with the current request. Assistant messages are excluded."},
+            "timeout": {"description": "Maximum decision-model classification latency; duration string or milliseconds (default: 1500ms).", "oneOf": [{"type": "string", "pattern": "^[0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h)$"}, {"type": "number", "minimum": 0}], "default": "1500ms"},
+            "min_confidence": {"type": "number", "minimum": 0, "maximum": 1, "default": 0, "description": "Confidence an answer must reach to publish its tier. An answer below it publishes no tier. A missing confidence is derived from the tier probabilities; an answer with neither is kept. 0 keeps every answer."},
+            "criteria": {
+              "type": "object",
+              "description": "Per-tier overrides of the shipped decision-model definitions, signals, and examples. Any tier or field left out sends the default.",
+              "properties": {
+                "SIMPLE": {"type": "object", "properties": {"definition": {"type": "string", "maxLength": 500, "description": "Replaces this tier's shipped definition. Omit to use the default."}, "signals": {"type": "array", "maxItems": 12, "items": {"type": "string", "maxLength": 300}, "description": "Replaces this tier's shipped signals. Omit to use the default."}, "examples": {"type": "array", "maxItems": 12, "items": {"type": "string", "maxLength": 300}, "description": "Replaces this tier's shipped examples. Omit to use the default."}}, "additionalProperties": false},
+                "MEDIUM": {"type": "object", "properties": {"definition": {"type": "string", "maxLength": 500, "description": "Replaces this tier's shipped definition. Omit to use the default."}, "signals": {"type": "array", "maxItems": 12, "items": {"type": "string", "maxLength": 300}, "description": "Replaces this tier's shipped signals. Omit to use the default."}, "examples": {"type": "array", "maxItems": 12, "items": {"type": "string", "maxLength": 300}, "description": "Replaces this tier's shipped examples. Omit to use the default."}}, "additionalProperties": false},
+                "COMPLEX": {"type": "object", "properties": {"definition": {"type": "string", "maxLength": 500, "description": "Replaces this tier's shipped definition. Omit to use the default."}, "signals": {"type": "array", "maxItems": 12, "items": {"type": "string", "maxLength": 300}, "description": "Replaces this tier's shipped signals. Omit to use the default."}, "examples": {"type": "array", "maxItems": 12, "items": {"type": "string", "maxLength": 300}, "description": "Replaces this tier's shipped examples. Omit to use the default."}}, "additionalProperties": false}
+              },
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
+        },
+        "llm": {
+          "type": "object",
+          "description": "Chat-completion (LLM) classifier settings. Used as the primary classifier when classifier is 'llm', and as the fallback when semantic.fallback selects 'llm', where it runs only after semantic classification produces no tier. Otherwise the block is kept but not used. Tier names and the response format are fixed and always appended by the gateway.",
+          "properties": {
+            "provider": {"type": "string", "minLength": 1, "description": "Provider used to run the classification chat completion (must have an enabled key)"},
+            "model": {"type": "string", "minLength": 1, "description": "Chat model asked to name the tier. Every classification it makes waits on one completion from this model, so pick a small, fast one."},
+            "timeout": {"description": "Per-request classification timeout (duration string like '2s', or milliseconds as a number; default: 4s). Zero, in either form, means the default. On timeout no complexity tier is published and the request is recorded as 'skipped'.", "oneOf": [{"type": "string", "pattern": "^[0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h)$"}, {"type": "number", "minimum": 0}], "default": "4s"},
+            "prompt": {"type": "string", "maxLength": 4000, "description": "Replaces the shipped classification guidance (max 4000 characters); empty means the shipped guidance is used. The gateway always appends a fixed tier-name and response-format reinforcement."},
+            "message_history_count": {"type": "integer", "minimum": 1, "maximum": 10, "description": "How many of the most recent user messages are given to the classifier, oldest first (default: 1, the latest message only)."},
+            "count_toward_budgets": {"type": "boolean", "description": "Record classification completion cost against governance budgets (record-only, never enforced; default: false)"}
+          },
+          "required": ["provider", "model"],
+          "additionalProperties": false
+        },
+        "session": {
+          "type": "object",
+          "description": "Session-aware complexity routing. When enabled and a supported session identity is present, Bifrost retains the highest tier observed across normally sequential turns for 24 hours of inactivity. The configured primary classifier supplies tiers; overlapping requests are best-effort.",
+          "properties": {
+            "enabled": {"type": "boolean", "description": "Enable monotonic session tier retention; default false."}
+          },
+          "required": ["enabled"],
+          "additionalProperties": false
+        },
         "suggestions": {"$ref": "#/$defs/complexitySuggestionsConfig"},
-        "tier_boundaries": {"$ref": "#/properties/bifrost/properties/governance/properties/complexityAnalyzerConfig/properties/tier_boundaries"},
-        "keywords": {"$ref": "#/properties/bifrost/properties/governance/properties/complexityAnalyzerConfig/properties/keywords"},
         "targets": {
           "type": "array",
-          "description": "The model each tier gets. A tier with no target keeps the request's model; weights within a tier sum to 1. Omit to keep the targets set in the dashboard; an empty list clears them.",
+          "description": "A classifier router's model for each tier, or a conditional router's targets. Weights within a tier, or across a conditional router's targets, sum to 1. Omit to keep the targets set in the dashboard; an empty list clears them.",
           "items": {"$ref": "#/$defs/modelRouterTarget"}
+        },
+        "fallbacks": {
+          "type": "array",
+          "description": "A conditional router's fallback chain, used whichever of its targets is chosen. A non-empty list replaces the request's chain. Omit to keep the fallbacks set in the dashboard; an empty list clears them. A classifier router sets fallbacks on each of its targets instead.",
+          "items": {"$ref": "#/$defs/routingFallback"}
         },
         "routing": {"$ref": "#/$defs/modelRouterRouting"}
       },
-      "required": ["id", "name", "keywords"],
-      "$comment": "The same cross-field rules as complexityAnalyzerConfig: session.enabled needs semantic unless the decision model or the llm is primary, semantic.fallback llm needs llm, classifier llm needs llm, and enabled suggestions need semantic as the primary classifier and a model.",
+      "required": ["id", "name"],
       "allOf": [
-        {"$ref": "#/properties/bifrost/properties/governance/properties/complexityAnalyzerConfig/allOf/0"},
-        {"$ref": "#/properties/bifrost/properties/governance/properties/complexityAnalyzerConfig/allOf/1"},
-        {"$ref": "#/properties/bifrost/properties/governance/properties/complexityAnalyzerConfig/allOf/2"},
-        {"$ref": "#/properties/bifrost/properties/governance/properties/complexityAnalyzerConfig/allOf/3"},
-        {"$ref": "#/properties/bifrost/properties/governance/properties/complexityAnalyzerConfig/allOf/4"}
+        {
+          "$comment": "A classifier router needs its phrases, each of its targets names a tier, and its fallbacks are set on its targets. A conditional router's targets name no tier and carry no fallbacks: its fallbacks are set on the router.",
+          "if": {"required": ["mode"], "properties": {"mode": {"const": "conditional"}}},
+          "then": {"properties": {"targets": {"items": {"not": {"anyOf": [{"required": ["tier"]}, {"required": ["fallbacks"]}]}}}}},
+          "else": {"required": ["keywords"], "not": {"required": ["fallbacks"]}, "properties": {"targets": {"items": {"required": ["tier"]}}}}
+        },
+        {
+          "$comment": "A conditional router classifies nothing, and the loader drops any classifier settings it writes, so these rules hold for classifier routers only.",
+          "if": {"required": ["mode"], "properties": {"mode": {"const": "conditional"}}},
+          "else": {
+            "allOf": [
+              {
+                "$comment": "The llm classifier answers with the llm block's model, so choosing it needs that block; the loader rejects it otherwise.",
+                "if": {"required": ["classifier"], "properties": {"classifier": {"const": "llm"}}},
+                "then": {"required": ["llm"]}
+              },
+              {
+                "$comment": "Session retention needs the semantic block unless the decision model or the llm is the primary classifier.",
+                "if": {"properties": {"session": {"properties": {"enabled": {"const": true}}, "required": ["enabled"]}}, "required": ["session"], "not": {"required": ["classifier"], "properties": {"classifier": {"enum": ["decision", "llm"]}}}},
+                "then": {"required": ["semantic"]}
+              },
+              {
+                "$comment": "Selecting the llm fallback without configuring the classifier it names loads a semantic classifier whose non-answers have nothing to fall back to; the loader rejects it for the same reason.",
+                "if": {"required": ["semantic"], "properties": {"semantic": {"required": ["fallback"], "properties": {"fallback": {"const": "llm"}}}}},
+                "then": {"required": ["llm"]}
+              },
+              {
+                "$comment": "Enabled suggestions capture the semantic classifier's vectors and cluster in its embedding space, so they need it as the primary classifier; the loader rejects them otherwise.",
+                "if": {"properties": {"suggestions": {"properties": {"enabled": {"const": true}}, "required": ["enabled"]}}, "required": ["suggestions"]},
+                "then": {"required": ["semantic"], "not": {"required": ["classifier"], "properties": {"classifier": {"enum": ["decision", "llm"]}}}}
+              },
+              {
+                "$comment": "Enabled suggestions need a model: their own provider and model (set together), or else the llm block's.",
+                "if": {"properties": {"suggestions": {"properties": {"enabled": {"const": true}}, "required": ["enabled"], "not": {"required": ["provider", "model"]}}}, "required": ["suggestions"]},
+                "then": {"required": ["llm"]}
+              }
+            ]
+          }
+        }
       ],
       "additionalProperties": false
     },
@@ -7587,7 +7218,7 @@
           "description": "When suggestion runs start: at start_at and every interval after it. Default: daily at 03:00 UTC.",
           "properties": {
             "every": {"type": "string", "pattern": "^([1-9]|1[0-9]|2[0-3])h$|^([1-9]|[12][0-9]|30)d$|^[1-4]w$", "description": "Interval: 1h-23h, 1d-30d or 1w-4w, as a fixed duration. Default 1d."},
-            "start_at": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$", "description": "The first run, an RFC 3339 time such as 2026-11-12T03:00:00Z; runs repeat every interval from it. Default 1970-01-01T03:00:00Z."}
+            "start_at": {"type": "string", "pattern": "^[0-9]{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12][0-9]|3[01])|(?:0[469]|11)-(?:0[1-9]|[12][0-9]|30)|02-(?:0[1-9]|1[0-9]|2[0-9]))T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](?:\\.[0-9]+)?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])$", "description": "The first run, an RFC 3339 time such as 2026-11-12T03:00:00Z; runs repeat every interval from it. Default 1970-01-01T03:00:00Z."}
           },
           "additionalProperties": false
         },
@@ -7617,29 +7248,31 @@
     },
     "modelRouterTarget": {
       "type": "object",
-      "description": "One model for one tier of a model router. Omitting provider or model keeps the request's value, but a target sets at least one.",
+      "description": "One target of a model router: one model for one tier of a classifier router, or one of a conditional router's targets. Omitting provider or model keeps the request's value, and a target that names neither keeps both while still applying its key, fallbacks and first-token deadline.",
       "properties": {
-        "tier": {"type": "string", "enum": ["SIMPLE", "MEDIUM", "COMPLEX"]},
-        "provider": {"type": "string", "minLength": 1, "description": "Target provider name. Omit to keep the request's provider."},
-        "model": {"type": "string", "minLength": 1, "description": "Target model name. Omit to keep the request's model."},
-        "key_id": {"type": "string", "minLength": 1, "description": "Optional provider key ID to pin for this target. Requires provider."},
-        "weight": {"type": "number", "exclusiveMinimum": 0, "maximum": 1, "description": "Probability weight within the tier (must be > 0). All weights in a tier must sum to 1."},
+        "tier": {"type": "string", "enum": ["SIMPLE", "MEDIUM", "COMPLEX"], "description": "The tier the target serves. Required for a classifier router's targets; a conditional router's targets name none."},
+        "provider": {"type": "string", "minLength": 1, "pattern": "[^\\s\u000b\u0085   -     　]", "description": "Target provider name. Omit to keep the request's provider."},
+        "model": {"type": "string", "minLength": 1, "pattern": "[^\\s\u000b\u0085   -     　]", "description": "Target model name. Omit to keep the request's model."},
+        "provider_key_name": {"type": "string", "minLength": 1, "description": "Optional provider key name. Resolved to internal key_id at config load time. Requires provider."},
+        "key_id": {"type": "string", "minLength": 1, "description": "Optional provider key ID to pin for this target. Requires provider. Not together with provider_key_name."},
+        "weight": {"type": "number", "exclusiveMinimum": 0, "maximum": 1, "description": "Probability weight within the tier, or across a conditional router's targets (must be > 0). The weights of a tier, or of a conditional router, must sum to 1."},
+        "ttft_timeout_ms": {"type": "integer", "minimum": 1, "maximum": 300000, "description": "Time-to-first-token (TTFT) deadline in milliseconds for streaming requests routed to this target. It takes effect only when the request has fallbacks. Omit for no deadline."},
         "fallbacks": {
-          "$ref": "#/properties/bifrost/properties/governance/properties/routingRules/items/properties/fallbacks",
-          "description": "Fallback chain used when this target is chosen. A non-empty list replaces the request's chain; omit it or send [] to keep the chain the routing rules set."
+          "type": "array",
+          "description": "A classifier router's fallback chain for this target. A non-empty list replaces the request's chain when the target is chosen; omit it or send [] to keep the request's own. A conditional router sets its fallbacks on the router, not here.",
+          "items": {"$ref": "#/$defs/routingFallback"}
         }
       },
-      "required": ["tier", "weight"],
-      "$comment": "A blank provider or model is no value: the loader trims both and skips a router whose target then sets neither.",
-      "anyOf": [{"required": ["provider"], "properties": {"provider": {"pattern": "[^\\s\u000b\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]"}}}, {"required": ["model"], "properties": {"model": {"pattern": "[^\\s\u000b\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]"}}}],
-      "dependentRequired": {"key_id": ["provider"]},
+      "required": ["weight"],
+      "dependentRequired": {"key_id": ["provider"], "provider_key_name": ["provider"]},
+      "not": {"required": ["key_id", "provider_key_name"]},
       "additionalProperties": false
     },
     "modelRouterRouting": {
       "type": "object",
-      "description": "Which requests a model router takes. Routers are tried after the routing rules, on the request as the routing rules left it: narrowest scope first (virtual key, user, team, customer, then global), by priority within a scope, and the first enabled router whose condition holds classifies the request. Omit to keep the routing set in the dashboard; a router created without it starts off, global, after the other global routers.",
+      "description": "Which requests a model router takes, and what happens once it has. Routers are tried narrowest scope first (virtual key, user, team, customer, then global), by priority within a scope. An enabled router whose condition holds takes the request: a conditional router applies one of its targets, and a classifier router classifies the request and applies its target for that tier. A router that applies a target ends the walk unless it is chained. Omit to keep the routing set in the dashboard; a router created without it is global, after the other global routers, and on for a conditional router or off for a classifier router.",
       "properties": {
-        "enabled": {"type": "boolean", "default": false, "description": "Whether the router takes requests."},
+        "enabled": {"type": "boolean", "description": "Whether the router takes requests. Left out, a conditional router's routing is on and a classifier router's is off."},
         "scope": {
           "type": "string",
           "enum": ["global", "team", "customer", "virtual_key"],
@@ -7652,22 +7285,65 @@
         },
         "cel_expression": {
           "type": "string",
-          "description": "Optional CEL condition over the request as the routing rules left it. Empty takes every request in the scope. A condition of model == \"<name>\" lets apps ask for the router by that model name. It cannot use complexity_tier: the router decides the tier once it takes the request."
+          "description": "Optional CEL condition over the request as it reaches this router (model, provider, headers and so on), after any chained router before it. Empty takes every request in the scope. A condition of model == \"<name>\" lets apps ask for the router by that model name. It cannot use complexity_tier: the router decides the tier once it takes the request."
         },
-        "query": {"$ref": "#/properties/bifrost/properties/governance/properties/routingRules/items/properties/query"},
+        "query": {
+          "description": "Visual rule builder state for the management UI (react-querybuilder). Omitted unless exported from the dashboard. Not evaluated at routing runtime (cel_expression is). When present, must include combinator and rules[].",
+          "anyOf": [
+            {"type": "null"},
+            {
+              "type": "object",
+              "required": ["combinator", "rules"],
+              "properties": {
+                "combinator": {"type": "string", "enum": ["and", "or"]},
+                "rules": {"type": "array", "items": {"type": "object"}, "description": "Leaf rules (field, operator, value) and/or nested combinator+rules groups from the query builder."}
+              },
+              "additionalProperties": true
+            }
+          ]
+        },
         "priority": {
           "type": "integer",
           "minimum": 0,
-          "description": "Order within the scope; lower is tried first. Unique within the scope among model routers, separate from routing rule priorities."
+          "description": "Order within the scope; lower is tried first. Unique within the scope among model routers."
+        },
+        "chain": {
+          "type": "boolean",
+          "default": false,
+          "description": "Walk the routers again, from the top, on the provider and model this router chose. A chained router fires once in a request, the routers are walked at most client.routing_chain_max_depth times in all, the first walk included, and only the last router's key, fallbacks and first-token deadline are applied."
+        },
+        "empty_target": {
+          "type": "string",
+          "enum": ["next_router", "original_model"],
+          "default": "original_model",
+          "description": "Classifier routers only: what happens to a request the router has no target for, because it produced no tier or the tier has no target. next_router passes the request to the next router. original_model, the default, keeps the request's provider and model and ends the walk. A conditional router with no target always passes the request on."
         }
       },
       "allOf": [
         {
           "if": {"required": ["scope"], "properties": {"scope": {"not": {"const": "global"}}}},
-          "then": {"required": ["scope_id"]}
+          "then": {"required": ["scope_id"], "properties": {"scope_id": {"type": "string", "minLength": 1}}}
         }
       ],
       "additionalProperties": false
+    },
+    "routingFallback": {
+      "description": "A fallback in a model router's chain. Either the 'provider/model' string ('provider/' keeps the incoming model), or an object that additionally pins a provider key. Either form must name a provider Bifrost knows, built in or configured: a router with a fallback that names none is skipped at load with an error.",
+      "oneOf": [
+        {"type": "string", "minLength": 1, "pattern": "^[^/]+/"},
+        {
+          "type": "object",
+          "properties": {
+            "provider": {"type": "string", "minLength": 1, "description": "Fallback provider name (e.g., 'openai', 'azure')"},
+            "model": {"type": "string", "minLength": 1, "description": "Fallback model name. Omit to use the incoming request model"},
+            "provider_key_name": {"type": "string", "minLength": 1, "description": "Optional provider key name. Resolved to internal key_id at config load time. Requires provider."},
+            "key_id": {"type": "string", "minLength": 1, "description": "Optional provider key ID to pin for this fallback. Not together with provider_key_name."}
+          },
+          "required": ["provider"],
+          "not": {"required": ["key_id", "provider_key_name"]},
+          "additionalProperties": false
+        }
+      ]
     },
     "identity_source": {
       "type": "object",

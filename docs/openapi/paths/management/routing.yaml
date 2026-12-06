@@ -1,495 +1,5 @@
-# Routing rule and complexity analyzer endpoints.
-#
-# Routing rules and the complexity analyzer config are also served on the /api/governance
-# paths they used while routing rules lived inside the governance plugin. The *-legacy entries
-# are aliases of the canonical operations: they $ref them with their own operationIds, since
-# OpenAPI requires operationIds to be unique, and x-bifrost-successor marks them deprecated
-# when the spec is bundled.
-
-rules:
-  get:
-    operationId: listRoutingRules
-    x-mint:
-      content: |
-        **Required Permissions**
-
-        | Permission | Granted via |
-        | --- | --- |
-        | `RoutingRules:View` | RBAC role or API key scope |
-
-        [How permissions work](/api/procuring-api-keys#required-permissions)
-    summary: List routing rules
-    description: |
-      Returns a list of all routing rules configured for intelligent request routing across providers.
-    tags:
-      - Routing
-    parameters:
-      - name: scope
-        in: query
-        description: Filter by scope. Returns only enabled rules in that scope and ignores limit, offset and search. A scope other than global needs scope_id.
-        schema:
-          type: string
-          enum: [global, team, customer, virtual_key, user]
-      - name: scope_id
-        in: query
-        description: Filter by scope ID. Required with a scope other than global.
-        schema:
-          type: string
-      - name: limit
-        in: query
-        description: >-
-          Page size, 0 to 100 (default 25). Values above 100 are clamped to 100 without an error, and 0 uses the default, so read `limit` back from the response. Page with `offset` until `offset >= total_count`. Sending limit, offset or
-          search returns one page; without them every rule is returned. Ignored when
-          scope is set.
-        schema:
-          type: integer
-          minimum: 0
-          maximum: 100
-          default: 25
-      - name: offset
-        in: query
-        description: Number of rules to skip.
-        schema:
-          type: integer
-          minimum: 0
-          default: 0
-      - name: search
-        in: query
-        description: Case-insensitive match against the rule's name or CEL expression.
-        schema:
-          type: string
-    security:
-      - ManagementBearerAuth: []
-      - BasicAuth: []
-    responses:
-      '200':
-        description: Successful response
-        content:
-          application/json:
-            schema:
-              $ref: '../../schemas/management/governance.yaml#/ListRoutingRulesResponse'
-      '400':
-        $ref: '../../openapi.yaml#/components/responses/BadRequest'
-      '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
-      '503':
-        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
-
-  post:
-    operationId: createRoutingRule
-    x-mint:
-      content: |
-        **Required Permissions**
-
-        | Permission | Granted via |
-        | --- | --- |
-        | `RoutingRules:Create` | RBAC role or API key scope |
-
-        [How permissions work](/api/procuring-api-keys#required-permissions)
-    summary: Create routing rule
-    description: |
-      Creates a new CEL-based routing rule for intelligent request routing. Provider and model can be left empty to use the incoming request values. Only `name` and at least one target are required: `scope` defaults to `global`, `priority` to `0`, `enabled` to `true` and `chain_rule` to `false`, and an empty `cel_expression` matches every request.
-    tags:
-      - Routing
-    requestBody:
-      required: true
-      content:
-        application/json:
-          schema:
-            $ref: '../../schemas/management/governance.yaml#/CreateRoutingRuleRequest'
-    security:
-      - ManagementBearerAuth: []
-      - BasicAuth: []
-    responses:
-      '200':
-        description: Routing rule created successfully
-        content:
-          application/json:
-            schema:
-              $ref: '../../schemas/management/governance.yaml#/RoutingRuleResponse'
-      '400':
-        $ref: '../../openapi.yaml#/components/responses/BadRequest'
-      '409':
-        description: "Another rule in the same scope and scope_id already uses this priority, for example `routing rule with priority 5 already exists for scope 'global'; use a different priority`, or already has this name."
-        content:
-          application/json:
-            schema:
-              $ref: '../../schemas/inference/common.yaml#/BifrostError'
-      '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
-      '503':
-        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
-
-rules-by-id:
-  get:
-    operationId: getRoutingRule
-    x-mint:
-      content: |
-        **Required Permissions**
-
-        | Permission | Granted via |
-        | --- | --- |
-        | `RoutingRules:View` | RBAC role or API key scope |
-
-        [How permissions work](/api/procuring-api-keys#required-permissions)
-    summary: Get routing rule
-    description: |
-      Returns a specific routing rule by ID.
-    tags:
-      - Routing
-    parameters:
-      - name: rule_id
-        in: path
-        required: true
-        description: Routing rule ID
-        schema:
-          type: string
-    security:
-      - ManagementBearerAuth: []
-      - BasicAuth: []
-    responses:
-      '200':
-        description: Successful response
-        content:
-          application/json:
-            schema:
-              type: object
-              properties:
-                rule:
-                  $ref: '../../schemas/management/governance.yaml#/RoutingRule'
-      '404':
-        description: Routing rule not found
-        content:
-          application/json:
-            schema:
-              $ref: '../../schemas/inference/common.yaml#/BifrostError'
-      '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
-      '503':
-        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
-
-  put:
-    operationId: updateRoutingRule
-    x-mint:
-      content: |
-        **Required Permissions**
-
-        | Permission | Granted via |
-        | --- | --- |
-        | `RoutingRules:Update` | RBAC role or API key scope |
-
-        [How permissions work](/api/procuring-api-keys#required-permissions)
-    summary: Update routing rule
-    description: |
-      Updates an existing routing rule's configuration.
-    tags:
-      - Routing
-    parameters:
-      - name: rule_id
-        in: path
-        required: true
-        description: Routing rule ID
-        schema:
-          type: string
-    requestBody:
-      required: true
-      content:
-        application/json:
-          schema:
-            $ref: '../../schemas/management/governance.yaml#/UpdateRoutingRuleRequest'
-    security:
-      - ManagementBearerAuth: []
-      - BasicAuth: []
-    responses:
-      '200':
-        description: Routing rule updated successfully
-        content:
-          application/json:
-            schema:
-              $ref: '../../schemas/management/governance.yaml#/RoutingRuleResponse'
-      '400':
-        $ref: '../../openapi.yaml#/components/responses/BadRequest'
-      '404':
-        description: Routing rule not found
-        content:
-          application/json:
-            schema:
-              $ref: '../../schemas/inference/common.yaml#/BifrostError'
-      '409':
-        description: "Another rule in the same scope and scope_id already uses this priority, for example `routing rule with priority 5 already exists for scope 'global'; use a different priority`, or already has this name."
-        content:
-          application/json:
-            schema:
-              $ref: '../../schemas/inference/common.yaml#/BifrostError'
-      '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
-      '503':
-        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
-
-  delete:
-    operationId: deleteRoutingRule
-    x-mint:
-      content: |
-        **Required Permissions**
-
-        | Permission | Granted via |
-        | --- | --- |
-        | `RoutingRules:Delete` | RBAC role or API key scope |
-
-        [How permissions work](/api/procuring-api-keys#required-permissions)
-    summary: Delete routing rule
-    description: |
-      Deletes a routing rule.
-    tags:
-      - Routing
-    parameters:
-      - name: rule_id
-        in: path
-        required: true
-        description: Routing rule ID
-        schema:
-          type: string
-    security:
-      - ManagementBearerAuth: []
-      - BasicAuth: []
-    responses:
-      '200':
-        description: Routing rule deleted successfully
-        content:
-          application/json:
-            schema:
-              $ref: '../../schemas/management/common.yaml#/MessageResponse'
-      '404':
-        description: Routing rule not found
-        content:
-          application/json:
-            schema:
-              $ref: '../../schemas/inference/common.yaml#/BifrostError'
-      '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
-      '503':
-        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
-
-# Complexity analyzer
-
-complexity:
-  get:
-    operationId: getComplexityAnalyzerConfig
-    x-mint:
-      content: |
-        <Warning>
-          The Complexity Router is deprecated and will be replaced by Routers in Bifrost v3.0.0, which will migrate your setup. We recommend [Routers](/features/routers) (`/api/routing/model-routers`) for both existing and new setups; see [Moving from the Complexity Router](/features/routers#moving-from-the-complexity-router).
-        </Warning>
-
-        **Required Permissions**
-
-        | Permission | Granted via |
-        | --- | --- |
-        | `Governance:View` | RBAC role or API key scope |
-
-        [How permissions work](/api/procuring-api-keys#required-permissions)
-    summary: Get complexity analyzer config
-    description: Returns the full complexity analyzer runtime config, including the selected classifier, semantic embedding and decision-model settings, optional LLM classifier settings, and per-tier reference phrase lists. Returns built-in defaults if none have been configured.
-    tags:
-      - Routing
-    security:
-      - ManagementBearerAuth: []
-      - BasicAuth: []
-    responses:
-      '200':
-        description: Complexity analyzer config retrieved successfully
-        content:
-          application/json:
-            schema:
-              $ref: '../../schemas/management/governance.yaml#/ComplexityAnalyzerConfig'
-      '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
-      '503':
-        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
-
-  put:
-    operationId: updateComplexityAnalyzerConfig
-    x-mint:
-      content: |
-        <Warning>
-          The Complexity Router is deprecated and will be replaced by Routers in Bifrost v3.0.0, which will migrate your setup. We recommend [Routers](/features/routers) (`/api/routing/model-routers`) for both existing and new setups; see [Moving from the Complexity Router](/features/routers#moving-from-the-complexity-router).
-        </Warning>
-
-        **Required Permissions**
-
-        | Permission | Granted via |
-        | --- | --- |
-        | `Governance:Update` | RBAC role or API key scope |
-
-        [How permissions work](/api/procuring-api-keys#required-permissions)
-    summary: Update complexity analyzer config
-    description: Replaces the full complexity analyzer runtime config and hot-reloads the routing plugin. Changing the embedding configuration or reference phrases triggers a background re-warm of the semantic classifier; unchanged phrases are not re-embedded. Setting semantic.fallback to llm requires an llm block. A decision model can be selected as the primary classifier or semantic fallback; it uses the decision block's provider and model (default typesafe/jev-latest) and that provider's credentials. Phrase suggestions are set per model router, so a suggestions block is refused with 400.
-    tags:
-      - Routing
-    requestBody:
-      required: true
-      content:
-        application/json:
-          schema:
-            $ref: '../../schemas/management/governance.yaml#/ComplexityAnalyzerConfig'
-    security:
-      - ManagementBearerAuth: []
-      - BasicAuth: []
-    responses:
-      '200':
-        description: Complexity analyzer config updated successfully
-        content:
-          application/json:
-            schema:
-              $ref: '../../schemas/management/governance.yaml#/ComplexityAnalyzerConfig'
-      '400':
-        $ref: '../../openapi.yaml#/components/responses/BadRequest'
-      '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
-      '503':
-        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
-
-complexity-reset:
-  post:
-    operationId: resetComplexityAnalyzerConfig
-    x-bifrost-destructive: true
-    x-mint:
-      content: |
-        <Warning>
-          The Complexity Router is deprecated and will be replaced by Routers in Bifrost v3.0.0, which will migrate your setup. We recommend [Routers](/features/routers) (`/api/routing/model-routers`) for both existing and new setups; see [Moving from the Complexity Router](/features/routers#moving-from-the-complexity-router).
-        </Warning>
-
-        **Required Permissions**
-
-        | Permission | Granted via |
-        | --- | --- |
-        | `Governance:Create` | RBAC role or API key scope |
-
-        [How permissions work](/api/procuring-api-keys#required-permissions)
-    summary: Reset complexity analyzer config
-    description: |
-      Restores the built-in reference phrase lists and hot-reloads the routing plugin. The selected classifier, decision-model settings, semantic and LLM configuration, and session settings are preserved.
-    tags:
-      - Routing
-    security:
-      - ManagementBearerAuth: []
-      - BasicAuth: []
-    responses:
-      '200':
-        description: Complexity analyzer config reset successfully
-        content:
-          application/json:
-            schema:
-              $ref: '../../schemas/management/governance.yaml#/ComplexityAnalyzerConfig'
-      '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
-      '503':
-        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
-
-rules-legacy:
-  get:
-    $ref: '#/rules/get'
-    operationId: listRoutingRulesLegacy
-    x-bifrost-successor: '/api/routing/rules'
-    x-bifrost-removal: following-major-release
-  post:
-    $ref: '#/rules/post'
-    operationId: createRoutingRuleLegacy
-    x-bifrost-successor: '/api/routing/rules'
-    x-bifrost-removal: following-major-release
-
-rules-by-id-legacy:
-  get:
-    $ref: '#/rules-by-id/get'
-    operationId: getRoutingRuleLegacy
-    x-bifrost-successor: '/api/routing/rules/{rule_id}'
-    x-bifrost-removal: following-major-release
-  put:
-    $ref: '#/rules-by-id/put'
-    operationId: updateRoutingRuleLegacy
-    x-bifrost-successor: '/api/routing/rules/{rule_id}'
-    x-bifrost-removal: following-major-release
-  delete:
-    $ref: '#/rules-by-id/delete'
-    operationId: deleteRoutingRuleLegacy
-    x-bifrost-successor: '/api/routing/rules/{rule_id}'
-    x-bifrost-removal: following-major-release
-
-complexity-status:
-  get:
-    operationId: getComplexityAnalyzerStatus
-    x-mint:
-      content: |
-        <Warning>
-          The Complexity Router is deprecated and will be replaced by Routers in Bifrost v3.0.0, which will migrate your setup. We recommend [Routers](/features/routers) (`/api/routing/model-routers`) for both existing and new setups; see [Moving from the Complexity Router](/features/routers#moving-from-the-complexity-router).
-        </Warning>
-
-        **Required Permissions**
-
-        | Permission | Granted via |
-        | --- | --- |
-        | `Governance:View` | RBAC role or API key scope |
-
-        [How permissions work](/api/procuring-api-keys#required-permissions)
-    summary: Get complexity classifier status
-    description: |
-      Returns the runtime status of the semantic complexity classifier (disabled, warming, ready, or failed), including warmup progress and whether a previous generation is still serving. When the llm fallback block is configured, also returns its readiness and the shipped default classification prompt.
-    tags:
-      - Routing
-    security:
-      - ManagementBearerAuth: []
-      - BasicAuth: []
-    responses:
-      '200':
-        description: Complexity classifier status retrieved successfully
-        content:
-          application/json:
-            schema:
-              $ref: '../../schemas/management/governance.yaml#/ComplexitySemanticStatus'
-      '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
-      '503':
-        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
-
-complexity-status-retry:
-  post:
-    operationId: retryComplexityAnalyzerWarmup
-    x-mint:
-      content: |
-        <Warning>
-          The Complexity Router is deprecated and will be replaced by Routers in Bifrost v3.0.0, which will migrate your setup. We recommend [Routers](/features/routers) (`/api/routing/model-routers`) for both existing and new setups; see [Moving from the Complexity Router](/features/routers#moving-from-the-complexity-router).
-        </Warning>
-
-        **Required Permissions**
-
-        | Permission | Granted via |
-        | --- | --- |
-        | `Governance:Create` | RBAC role or API key scope |
-
-        [How permissions work](/api/procuring-api-keys#required-permissions)
-    summary: Retry failed complexity classifier warmup
-    description: |
-      Restarts the saved semantic classifier warmup only when its current state is failed. The retry runs asynchronously and does not change the saved configuration.
-    tags:
-      - Routing
-    security:
-      - ManagementBearerAuth: []
-      - BasicAuth: []
-    responses:
-      '202':
-        description: Semantic warmup retry accepted
-        content:
-          application/json:
-            schema:
-              $ref: '../../schemas/management/governance.yaml#/ComplexitySemanticStatus'
-      '409':
-        description: The semantic classifier is not currently failed
-        content:
-          application/json:
-            schema:
-              $ref: '../../schemas/inference/common.yaml#/BifrostError'
-      '503':
-        $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
+# Model router endpoints: the routers, their phrase suggestions, and the exemplar generations
+# their classifiers keep in the vector store.
 
 complexity-generations:
   get:
@@ -505,7 +15,7 @@ complexity-generations:
         [How permissions work](/api/procuring-api-keys#required-permissions)
     summary: List complexity classifier generations
     description: |
-      Lists the exemplar generations held in the vector store for semantic complexity routing, flagging the one currently serving. Every configuration change mints a new fingerprinted generation; a node-local store reclaims the previous one automatically, but on a shared external store retired generations are kept because another replica may still be serving them. The store holds no phrase text, so this listing is the only way to identify what has accumulated.
+      Lists the exemplar generations the model routers' semantic classifiers and the configured vector store hold, flagging the ones a router serves. Every configuration change mints a new fingerprinted generation; a node-local store reclaims the previous one automatically, but on a shared external store retired generations are kept because another replica may still be serving them. The store holds no phrase text, so this listing is the only way to identify what has accumulated.
     tags:
       - Routing
     security:
@@ -539,7 +49,7 @@ complexity-generation-delete:
         [How permissions work](/api/procuring-api-keys#required-permissions)
     summary: Delete a retired complexity generation
     description: |
-      Removes one retired exemplar generation and the vectors it holds. The serving generation is refused, as are namespaces outside the classifier's own naming scheme, so this cannot drop an unrelated collection sharing the same backend. Deleting a generation that is already gone succeeds.
+      Removes one retired exemplar generation and the vectors it holds. A generation any model router serves is refused, as are namespaces outside the classifier's own naming scheme, so this cannot drop an unrelated collection sharing the same backend. Deleting a generation that is already gone succeeds.
     tags:
       - Routing
     security:
@@ -584,25 +94,6 @@ complexity-generation-delete:
             schema:
               $ref: '../../openapi.yaml#/components/schemas/BifrostError'
 
-complexity-legacy:
-  get:
-    $ref: '#/complexity/get'
-    operationId: getComplexityAnalyzerConfigLegacy
-    x-bifrost-successor: '/api/routing/complexity-analyzer-config'
-    x-bifrost-removal: following-major-release
-  put:
-    $ref: '#/complexity/put'
-    operationId: updateComplexityAnalyzerConfigLegacy
-    x-bifrost-successor: '/api/routing/complexity-analyzer-config'
-    x-bifrost-removal: following-major-release
-
-complexity-reset-legacy:
-  post:
-    $ref: '#/complexity-reset/post'
-    operationId: resetComplexityAnalyzerConfigLegacy
-    x-bifrost-successor: '/api/routing/complexity-analyzer-config/reset'
-    x-bifrost-removal: following-major-release
-
 complexity-suggestions:
   get:
     operationId: listComplexitySuggestions
@@ -617,7 +108,7 @@ complexity-suggestions:
         [How permissions work](/api/procuring-api-keys#required-permissions)
     summary: List phrase suggestions
     description: |
-      Lists stored phrase suggestions for the semantic complexity router, largest cluster first, with how many there are per status, the last run, and when the next scheduled run is. Suggestions are written by runs over a sample of routed traffic; see the suggestions block of the model router config.
+      Lists a model router's stored phrase suggestions, largest cluster first, with how many there are per status, the last run, and when the next scheduled run is. Suggestions are written by runs over a sample of routed traffic; see the suggestions block of the model router config.
     tags:
       - Routing
     security:
@@ -1122,9 +613,42 @@ model-routers:
 
         [How permissions work](/api/procuring-api-keys#required-permissions)
     summary: List model routers
-    description: Returns every model router, oldest first. The list is empty until a router is created. A router stored in a form this version cannot read is left out of the list.
+    description: Returns the model routers, oldest first. Sending limit, offset, search or enabled returns one page with `total_count`, `limit` and `offset`; without them every router is returned. The list is empty until a router is created. A router stored in a form this version cannot read is left out of the list.
     tags:
       - Routing
+    parameters:
+      - name: limit
+        in: query
+        description: >-
+          Page size, 0 to 100 (default 25). Values above 100 are clamped to 100 without an error, and 0 uses the default, so read `limit` back from the response. Page with `offset` until `offset >= total_count`. A negative or non-numeric value is 400.
+        schema:
+          type: integer
+          minimum: 0
+          maximum: 100
+          default: 25
+      - name: offset
+        in: query
+        description: Number of routers to skip. A negative or non-numeric value is 400.
+        schema:
+          type: integer
+          minimum: 0
+          default: 0
+      - name: search
+        in: query
+        description: Case-insensitive match against the router's name, description or id.
+        schema:
+          type: string
+      - name: enabled
+        in: query
+        description: true lists only the routers whose routing is on, false only those that are off. A value that is not a boolean is 400.
+        schema:
+          type: boolean
+      - name: include_keywords
+        in: query
+        description: false leaves each router's reference phrases out of the list (each `keywords` list is null); GET /api/routing/model-routers/{router_id} returns them. Default true; a value that is not a boolean is 400.
+        schema:
+          type: boolean
+          default: true
     security:
       - ManagementBearerAuth: []
       - BasicAuth: []
@@ -1135,6 +659,8 @@ model-routers:
           application/json:
             schema:
               $ref: '../../schemas/management/governance.yaml#/ModelRouterList'
+      '400':
+        $ref: '../../openapi.yaml#/components/responses/BadRequest'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
       '503':
@@ -1153,7 +679,7 @@ model-routers:
         [How permissions work](/api/procuring-api-keys#required-permissions)
     summary: Create a model router
     description: |
-      Creates a named model router and starts serving it. An omitted id is generated. Targets in the body are ignored; set them with PUT /api/routing/model-routers/{router_id}/targets. Routing is optional and checked as on PUT /api/routing/model-routers/{router_id}/routing; without it the router starts off, global, with the priority after the last global router. A priority another router in the same scope has is 409.
+      Creates a named model router and starts serving it. An omitted id is generated, and an omitted mode makes a classifier router; the mode cannot be changed afterwards. A conditional router takes no classifier settings: any the body sends are dropped. The targets and, for a conditional router, the fallbacks the body sends are saved with the router, checked as on PUT /api/routing/model-routers/{router_id}/targets. Routing is optional and checked as on PUT /api/routing/model-routers/{router_id}/routing. Without it the router is global, with the priority after the last global router, and a conditional router starts on while a classifier router starts off; routing without a priority puts the router after every router in its scope, and routing without `enabled` starts a conditional router on. An id another router has, a priority another router in the same scope has, or a name another router in the same scope has is 409.
     requestBody:
       required: true
       content:
@@ -1171,7 +697,7 @@ model-routers:
         content:
           application/json:
             schema:
-              $ref: '../../schemas/management/governance.yaml#/ModelRouter'
+              $ref: '../../schemas/management/governance.yaml#/ModelRouterRead'
       '400':
         $ref: '../../openapi.yaml#/components/responses/BadRequest'
       '409':
@@ -1182,13 +708,6 @@ model-routers:
         $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 model-routers-by-id:
-  parameters:
-    - name: router_id
-      in: path
-      required: true
-      description: Model router id.
-      schema:
-        type: string
   get:
     operationId: getModelRouter
     x-mint:
@@ -1207,13 +726,20 @@ model-routers-by-id:
     security:
       - ManagementBearerAuth: []
       - BasicAuth: []
+    parameters:
+      - name: router_id
+        in: path
+        required: true
+        description: Model router id.
+        schema:
+          type: string
     responses:
       '200':
         description: Model router retrieved successfully
         content:
           application/json:
             schema:
-              $ref: '../../schemas/management/governance.yaml#/ModelRouter'
+              $ref: '../../schemas/management/governance.yaml#/ModelRouterRead'
       '404':
         $ref: '../../openapi.yaml#/components/responses/NotFound'
       '409':
@@ -1239,7 +765,7 @@ model-routers-by-id:
 
         [How permissions work](/api/procuring-api-keys#required-permissions)
     summary: Update a model router
-    description: Changes a router's name, description and classifier config, and hot-reloads it. The id in the path names the router. Only what the body sends changes - an omitted name or description keeps the stored one, and a body without any classifier setting keeps the stored config; a body with classifier settings replaces the whole config. Targets and routing in the body are ignored and stay as stored; each is set on its own endpoint.
+    description: Changes a router's name, description and classifier config, and hot-reloads it. The id in the path names the router. Only what the body sends changes - an omitted name or description keeps the stored one, and a body without any classifier setting keeps the stored config; a body with classifier settings replaces the whole config. A conditional router has no classifier config, so classifier settings sent for it are dropped. The mode, targets, fallbacks and routing in the body are ignored and stay as stored; targets and fallbacks are set on PUT /api/routing/model-routers/{router_id}/targets and routing on PUT /api/routing/model-routers/{router_id}/routing. A new name another router in the same scope has is 409.
     requestBody:
       required: true
       content:
@@ -1251,19 +777,26 @@ model-routers-by-id:
     security:
       - ManagementBearerAuth: []
       - BasicAuth: []
+    parameters:
+      - name: router_id
+        in: path
+        required: true
+        description: Model router id.
+        schema:
+          type: string
     responses:
       '200':
         description: Model router updated successfully
         content:
           application/json:
             schema:
-              $ref: '../../schemas/management/governance.yaml#/ModelRouter'
+              $ref: '../../schemas/management/governance.yaml#/ModelRouterRead'
       '400':
         $ref: '../../openapi.yaml#/components/responses/BadRequest'
       '404':
         $ref: '../../openapi.yaml#/components/responses/NotFound'
       '409':
-        description: Another router has this name, or the stored router is in a form this version cannot read and the body sends no classifier settings to replace it; save or reset it
+        description: Another router in the same scope has this name, or the stored router is in a form this version cannot read and the body sends no classifier settings to replace it; save or reset it
         content:
           application/json:
             schema:
@@ -1285,12 +818,19 @@ model-routers-by-id:
 
         [How permissions work](/api/procuring-api-keys#required-permissions)
     summary: Delete a model router
-    description: Deletes a router with its targets and routing.
+    description: Deletes a router with its targets, fallbacks and routing. A router stored in a form this version cannot read can still be deleted.
     tags:
       - Routing
     security:
       - ManagementBearerAuth: []
       - BasicAuth: []
+    parameters:
+      - name: router_id
+        in: path
+        required: true
+        description: Model router id.
+        schema:
+          type: string
     responses:
       '200':
         description: Model router deleted successfully
@@ -1306,13 +846,6 @@ model-routers-by-id:
         $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 model-router-reset:
-  parameters:
-    - name: router_id
-      in: path
-      required: true
-      description: Model router id.
-      schema:
-        type: string
   post:
     operationId: resetModelRouter
     x-mint:
@@ -1325,19 +858,32 @@ model-router-reset:
 
         [How permissions work](/api/procuring-api-keys#required-permissions)
     summary: Reset a model router
-    description: Restores the router's reference phrases to the built-in defaults and hot-reloads it. Its name, classifier, targets, routing and other settings are kept.
+    description: Restores a classifier router's reference phrases to the built-in defaults and hot-reloads it. Its name, classifier, targets, routing and other settings are kept. A conditional router has no phrases to reset, so the request is 400.
     tags:
       - Routing
     security:
       - ManagementBearerAuth: []
       - BasicAuth: []
+    parameters:
+      - name: router_id
+        in: path
+        required: true
+        description: Model router id.
+        schema:
+          type: string
     responses:
       '200':
         description: Model router reset successfully
         content:
           application/json:
             schema:
-              $ref: '../../schemas/management/governance.yaml#/ModelRouter'
+              $ref: '../../schemas/management/governance.yaml#/ModelRouterRead'
+      '400':
+        description: The router is a conditional router, which has no phrases to reset
+        content:
+          application/json:
+            schema:
+              $ref: '../../openapi.yaml#/components/schemas/BifrostError'
       '404':
         $ref: '../../openapi.yaml#/components/responses/NotFound'
       '500':
@@ -1375,13 +921,6 @@ model-router-defaults:
         $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 model-router-targets:
-  parameters:
-    - name: router_id
-      in: path
-      required: true
-      description: Model router id.
-      schema:
-        type: string
   put:
     operationId: setModelRouterTargets
     x-mint:
@@ -1394,7 +933,8 @@ model-router-targets:
 
         [How permissions work](/api/procuring-api-keys#required-permissions)
     summary: Set a model router's targets
-    description: Replaces the model each tier of the router gets, and serves the new targets without restarting the router's classifiers. A tier with no target keeps the request's model; an empty list clears them.
+    description: |
+      Replaces the router's targets, and serves them without restarting its classifiers. A classifier router's targets each name a tier and may carry their own fallback chain; the weights of a tier's targets sum to 1. A conditional router's targets name no tier, their weights sum to 1, and their fallback chain is the router's own `fallbacks`, saved with the targets. `targets` is required and `[]` clears them; `fallbacks` left out keeps the stored chain and `[]` clears it. A classifier router's tier with no target keeps the request's provider and model, or passes the request on when the routing's `empty_target` is `next_router`. Keys are named by `key_id`; `provider_key_name` is a config.json field and is refused with 400, as are unknown fields.
     requestBody:
       required: true
       content:
@@ -1406,13 +946,20 @@ model-router-targets:
     security:
       - ManagementBearerAuth: []
       - BasicAuth: []
+    parameters:
+      - name: router_id
+        in: path
+        required: true
+        description: Model router id.
+        schema:
+          type: string
     responses:
       '200':
         description: Model router targets saved successfully
         content:
           application/json:
             schema:
-              $ref: '../../schemas/management/governance.yaml#/ModelRouter'
+              $ref: '../../schemas/management/governance.yaml#/ModelRouterRead'
       '400':
         $ref: '../../openapi.yaml#/components/responses/BadRequest'
       '404':
@@ -1423,13 +970,6 @@ model-router-targets:
         $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 model-router-routing:
-  parameters:
-    - name: router_id
-      in: path
-      required: true
-      description: Model router id.
-      schema:
-        type: string
   put:
     operationId: setModelRouterRouting
     x-mint:
@@ -1443,7 +983,11 @@ model-router-routing:
         [How permissions work](/api/procuring-api-keys#required-permissions)
     summary: Update a model router's routing
     description: |
-      Changes which requests the router takes: whether it is on, its scope, its condition and its priority within the scope. Each field the body sends replaces the stored value and an omitted field keeps it, as in a routing rule update, so `{"enabled": false}` turns the router off and leaves the rest as it is. A `cel_expression` sent without `query` clears the stored builder state, which described the old condition. Unknown fields are refused with 400. Routers are tried after the routing rules, on the request as the routing rules left it: narrowest scope first (virtual key, user, team, customer, global), by priority within a scope. The first enabled router whose condition holds classifies the request as SIMPLE, MEDIUM or COMPLEX, and its target for that tier replaces the provider and model; no other router is tried. A condition of model == "<name>" lets apps ask for the router by that model name. The condition cannot use complexity_tier. Priorities are unique within a scope among model routers, separate from routing rule priorities. The router's classifier and targets are left as they are.
+      Changes which requests the router takes and what the walk does once it has: whether it is on, its scope, its condition, its priority within the scope, whether it is chained, and what a classifier router does with a request it has no target for. Each field the body sends replaces the stored value and an omitted field keeps it, so `{"enabled": false}` turns the router off and leaves the rest as it is. A `cel_expression` sent without `query` clears the stored builder state, which described the old condition. Unknown fields are refused with 400.
+
+      Routers are walked narrowest scope first (virtual key, user, team, customer, global), by priority within a scope. The first enabled router whose condition holds takes the request: a conditional router applies one of its targets, and a classifier router classifies the request as SIMPLE, MEDIUM or COMPLEX and applies its target for that tier. A router that applies a target ends the walk, unless `chain` is set, which walks the routers again from the top on the provider and model it chose. A conditional router with no target passes the request to the next router. A classifier router that produces no tier, or has no target for it, keeps the request's provider and model and ends the walk, unless `empty_target` is `next_router`, which passes the request on. A condition of model == "<name>" lets apps ask for the router by that model name. The condition cannot use complexity_tier.
+
+      Priorities are unique within a scope; one another router there holds is 409. The scope's team, customer or virtual key must exist when the body sends `scope` or `scope_id` (400 otherwise). Moving the router to a scope where another router has its name is 409. The router's classifier and targets are left as they are.
     requestBody:
       required: true
       content:
@@ -1455,13 +999,20 @@ model-router-routing:
     security:
       - ManagementBearerAuth: []
       - BasicAuth: []
+    parameters:
+      - name: router_id
+        in: path
+        required: true
+        description: Model router id.
+        schema:
+          type: string
     responses:
       '200':
         description: Model router routing saved successfully
         content:
           application/json:
             schema:
-              $ref: '../../schemas/management/governance.yaml#/ModelRouter'
+              $ref: '../../schemas/management/governance.yaml#/ModelRouterRead'
       '400':
         $ref: '../../openapi.yaml#/components/responses/BadRequest'
       '404':
@@ -1474,13 +1025,6 @@ model-router-routing:
         $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
 model-router-status:
-  parameters:
-    - name: router_id
-      in: path
-      required: true
-      description: Model router id.
-      schema:
-        type: string
   get:
     operationId: getModelRouterStatus
     x-mint:
@@ -1493,12 +1037,19 @@ model-router-status:
 
         [How permissions work](/api/procuring-api-keys#required-permissions)
     summary: Get a model router's classifier status
-    description: Returns the readiness of one router's semantic classifier and llm fallback, in the shape of the complexity analyzer status.
+    description: Returns the readiness of one classifier router's semantic classifier and llm fallback, with the shipped prompts and criteria its settings editors start from. A conditional router has no classifier, so the request is 400.
     tags:
       - Routing
     security:
       - ManagementBearerAuth: []
       - BasicAuth: []
+    parameters:
+      - name: router_id
+        in: path
+        required: true
+        description: Model router id.
+        schema:
+          type: string
     responses:
       '200':
         description: Model router status retrieved successfully
@@ -1506,12 +1057,20 @@ model-router-status:
           application/json:
             schema:
               $ref: '../../schemas/management/governance.yaml#/ComplexitySemanticStatus'
+      '400':
+        description: The router is a conditional router, which has no classifier
+        content:
+          application/json:
+            schema:
+              $ref: '../../openapi.yaml#/components/schemas/BifrostError'
       '404':
         description: The model router is not saved
         content:
           application/json:
             schema:
               $ref: '../../openapi.yaml#/components/schemas/BifrostError'
+      '500':
+        $ref: '../../openapi.yaml#/components/responses/InternalError'
       '503':
         description: The model router is saved but not loaded (the message says why), or the routing plugin could not report its status
         content:
@@ -1520,13 +1079,6 @@ model-router-status:
               $ref: '../../openapi.yaml#/components/schemas/BifrostError'
 
 model-router-status-retry:
-  parameters:
-    - name: router_id
-      in: path
-      required: true
-      description: Model router id.
-      schema:
-        type: string
   post:
     operationId: retryModelRouterWarmup
     x-mint:
@@ -1539,12 +1091,19 @@ model-router-status-retry:
 
         [How permissions work](/api/procuring-api-keys#required-permissions)
     summary: Retry a model router's failed warmup
-    description: Restarts one router's semantic classifier warmup when its state is failed. The retry runs asynchronously.
+    description: Restarts one classifier router's semantic classifier warmup when its state is failed. The retry runs asynchronously. A conditional router has no classifier, so the request is 400.
     tags:
       - Routing
     security:
       - ManagementBearerAuth: []
       - BasicAuth: []
+    parameters:
+      - name: router_id
+        in: path
+        required: true
+        description: Model router id.
+        schema:
+          type: string
     responses:
       '202':
         description: Warmup retry started
@@ -1552,6 +1111,12 @@ model-router-status-retry:
           application/json:
             schema:
               $ref: '../../schemas/management/governance.yaml#/ComplexitySemanticStatus'
+      '400':
+        description: The router is a conditional router, which has no classifier
+        content:
+          application/json:
+            schema:
+              $ref: '../../openapi.yaml#/components/schemas/BifrostError'
       '404':
         description: The model router is not saved
         content:
@@ -1564,6 +1129,8 @@ model-router-status-retry:
           application/json:
             schema:
               $ref: '../../openapi.yaml#/components/schemas/BifrostError'
+      '500':
+        $ref: '../../openapi.yaml#/components/responses/InternalError'
       '503':
         description: The model router is saved but not loaded (the message says why), or the routing plugin could not retry its warmup
         content:
@@ -1572,13 +1139,6 @@ model-router-status-retry:
               $ref: '../../openapi.yaml#/components/schemas/BifrostError'
 
 model-router-classify:
-  parameters:
-    - name: router_id
-      in: path
-      required: true
-      description: Model router id.
-      schema:
-        type: string
   post:
     operationId: classifyWithModelRouter
     x-mint:
@@ -1618,6 +1178,13 @@ model-router-classify:
                 previous_user_messages:
                   - here is our S3 upload client in Go
                 expected_tier: MEDIUM
+    parameters:
+      - name: router_id
+        in: path
+        required: true
+        description: Model router id.
+        schema:
+          type: string
     responses:
       '200':
         description: One classification per statement, in input order, and a summary
@@ -1633,6 +1200,8 @@ model-router-classify:
           application/json:
             schema:
               $ref: '../../openapi.yaml#/components/schemas/BifrostError'
+      '500':
+        $ref: '../../openapi.yaml#/components/responses/InternalError'
       '503':
         description: Classification is not available on this deployment, the routing plugin is not loaded, the model router is saved but not loaded, or classifying failed for another reason; the message says which.
         content:

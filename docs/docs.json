@@ -1865,17 +1865,6 @@
             "group": "Routing",
             "pages": [
               {
-                "group": "Routing Rules",
-                "expanded": false,
-                "pages": [
-                  "GET /api/routing/rules",
-                  "POST /api/routing/rules",
-                  "GET /api/routing/rules/{rule_id}",
-                  "PUT /api/routing/rules/{rule_id}",
-                  "DELETE /api/routing/rules/{rule_id}"
-                ]
-              },
-              {
                 "group": "Routers",
                 "expanded": false,
                 "pages": [
@@ -1907,17 +1896,6 @@
                   "POST /api/routing/model-routers/{router_id}/suggestions/test",
                   "POST /api/routing/model-routers/{router_id}/suggestions/impact",
                   "POST /api/routing/model-routers/{router_id}/phrases"
-                ]
-              },
-              {
-                "group": "Complexity Analyzer (deprecated)",
-                "expanded": false,
-                "pages": [
-                  "GET /api/routing/complexity-analyzer-config",
-                  "PUT /api/routing/complexity-analyzer-config",
-                  "POST /api/routing/complexity-analyzer-config/reset",
-                  "GET /api/routing/complexity-analyzer-status",
-                  "POST /api/routing/complexity-analyzer-status/retry"
                 ]
               },
               {
@@ -2911,35 +2889,35 @@
     },
     {
       "source": "/api-reference/governance/list-routing-rules",
-      "destination": "/api-reference/routing/list-routing-rules"
+      "destination": "/features/routers"
     },
     {
       "source": "/api-reference/governance/create-routing-rule",
-      "destination": "/api-reference/routing/create-routing-rule"
+      "destination": "/features/routers"
     },
     {
       "source": "/api-reference/governance/get-routing-rule",
-      "destination": "/api-reference/routing/get-routing-rule"
+      "destination": "/features/routers"
     },
     {
       "source": "/api-reference/governance/update-routing-rule",
-      "destination": "/api-reference/routing/update-routing-rule"
+      "destination": "/features/routers"
     },
     {
       "source": "/api-reference/governance/delete-routing-rule",
-      "destination": "/api-reference/routing/delete-routing-rule"
+      "destination": "/features/routers"
     },
     {
       "source": "/api-reference/governance/get-complexity-analyzer-config",
-      "destination": "/api-reference/routing/get-complexity-analyzer-config"
+      "destination": "/features/routers"
     },
     {
       "source": "/api-reference/governance/update-complexity-analyzer-config",
-      "destination": "/api-reference/routing/update-complexity-analyzer-config"
+      "destination": "/features/routers"
     },
     {
       "source": "/api-reference/governance/reset-complexity-analyzer-config",
-      "destination": "/api-reference/routing/reset-complexity-analyzer-config"
+      "destination": "/features/routers"
     }
   ],
   "footer": {

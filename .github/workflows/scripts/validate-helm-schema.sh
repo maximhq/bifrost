@@ -254,17 +254,17 @@ else
   echo "✅ Provider def required fields match: [$CONFIG_PROVIDER_REQUIRED]"
 fi
 
-# Check routing_rule required fields
-CONFIG_ROUTING_REQUIRED=$(jq -r '."$defs".routing_rule.required // [] | sort | join(",")' "$CONFIG_SCHEMA" 2>/dev/null || echo "")
-HELM_ROUTING_REQUIRED=$(jq -r '.properties.bifrost.properties.governance.properties.routingRules.items.required // [] | sort | join(",")' "$HELM_SCHEMA" 2>/dev/null || echo "")
+# Check model_router required fields
+CONFIG_ROUTER_REQUIRED=$(jq -r '."$defs".model_router.required // [] | sort | join(",")' "$CONFIG_SCHEMA" 2>/dev/null || echo "")
+HELM_ROUTER_REQUIRED=$(jq -r '."$defs".modelRouter.required // [] | sort | join(",")' "$HELM_SCHEMA" 2>/dev/null || echo "")
 
-if [ "$CONFIG_ROUTING_REQUIRED" != "$HELM_ROUTING_REQUIRED" ]; then
-  echo "❌ Routing rule required fields mismatch:"
-  echo "   Config: [$CONFIG_ROUTING_REQUIRED]"
-  echo "   Helm:   [$HELM_ROUTING_REQUIRED]"
+if [ -z "$CONFIG_ROUTER_REQUIRED" ] || [ "$CONFIG_ROUTER_REQUIRED" != "$HELM_ROUTER_REQUIRED" ]; then
+  echo "❌ Model router required fields mismatch:"
+  echo "   Config: [$CONFIG_ROUTER_REQUIRED]"
+  echo "   Helm:   [$HELM_ROUTER_REQUIRED]"
   ERRORS=$((ERRORS + 1))
 else
-  echo "✅ Routing rule required fields match: [$CONFIG_ROUTING_REQUIRED]"
+  echo "✅ Model router required fields match: [$CONFIG_ROUTER_REQUIRED]"
 fi
 
 echo ""
