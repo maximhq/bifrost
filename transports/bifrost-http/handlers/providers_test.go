@@ -287,7 +287,7 @@ func TestUpdateProvider_MergesOntoTheStoredProvider(t *testing.T) {
 
 	reqCtx := newBareRequestCtx()
 	reqCtx.Request.Header.SetMethod(fasthttp.MethodPut)
-	reqCtx.Request.SetBody([]byte(`{"concurrency_and_buffer_size": {"concurrency": 2, "buffer_size": 4}}`))
+	reqCtx.Request.SetBody([]byte(`{"concurrency_and_buffer_size": {"concurrency": 7, "buffer_size": 1}}`))
 	reqCtx.SetUserValue("provider", string(schemas.OpenAI))
 	h.updateProvider(reqCtx)
 	require.Equal(t, fasthttp.StatusOK, reqCtx.Response.StatusCode(), string(reqCtx.Response.Body()))
@@ -296,7 +296,7 @@ func TestUpdateProvider_MergesOntoTheStoredProvider(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, stored.OpenAIConfig, "the update kept the stored setting it was not given")
 	require.True(t, stored.OpenAIConfig.DisableStore)
-	require.Equal(t, 2, stored.ConcurrencyAndBufferSize.Concurrency)
+	require.Equal(t, &schemas.ConcurrencyAndBufferSize{Concurrency: 7, BufferSize: 1}, stored.ConcurrencyAndBufferSize)
 	storedKeys, err := cfg.ConfigStore.GetProviderKeys(ctx, schemas.OpenAI)
 	require.NoError(t, err)
 	require.Len(t, storedKeys, 1, "a settings update leaves the keys alone")
@@ -324,8 +324,9 @@ func TestAddProvider_CustomProviderBaseTypes(t *testing.T) {
 				manager: &mockProviderManager{},
 			}
 			body, err := sonic.Marshal(providerCreatePayload{
-				Provider:             tc.provider,
-				CustomProviderConfig: &schemas.CustomProviderConfig{BaseProviderType: tc.base, IsKeyLess: true},
+				Provider:                 tc.provider,
+				CustomProviderConfig:     &schemas.CustomProviderConfig{BaseProviderType: tc.base, IsKeyLess: true},
+				ConcurrencyAndBufferSize: &schemas.ConcurrencyAndBufferSize{Concurrency: 7, BufferSize: 1},
 			})
 			if err != nil {
 				t.Fatalf("failed to marshal request body: %v", err)
@@ -340,9 +341,12 @@ func TestAddProvider_CustomProviderBaseTypes(t *testing.T) {
 			if ctx.Response.StatusCode() != tc.wantStatus {
 				t.Fatalf("status got %d, want %d; body=%s", ctx.Response.StatusCode(), tc.wantStatus, ctx.Response.Body())
 			}
-			_, exists := libtest.Providers(h.config)[tc.provider]
+			stored, exists := libtest.Providers(h.config)[tc.provider]
 			if exists != (tc.wantStatus == fasthttp.StatusOK) {
 				t.Fatalf("provider persisted=%v, want %v", exists, tc.wantStatus == fasthttp.StatusOK)
+			}
+			if exists {
+				require.Equal(t, &schemas.ConcurrencyAndBufferSize{Concurrency: 7, BufferSize: 1}, stored.ConcurrencyAndBufferSize)
 			}
 		})
 	}

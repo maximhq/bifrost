@@ -459,10 +459,6 @@ func (h *ProviderHandler) addProvider(ctx *fasthttp.RequestCtx) {
 			SendError(ctx, fasthttp.StatusBadRequest, "Buffer size must be greater than 0")
 			return
 		}
-		if payload.ConcurrencyAndBufferSize.Concurrency > payload.ConcurrencyAndBufferSize.BufferSize {
-			SendError(ctx, fasthttp.StatusBadRequest, "Concurrency must be less than or equal to buffer size")
-			return
-		}
 	}
 	// Validate retry backoff values if NetworkConfig is provided
 	if payload.NetworkConfig != nil {
@@ -700,11 +696,6 @@ func (h *ProviderHandler) updateProvider(ctx *fasthttp.RequestCtx) {
 	}
 	if payload.ConcurrencyAndBufferSize.BufferSize == 0 {
 		SendError(ctx, fasthttp.StatusBadRequest, "Buffer size must be greater than 0")
-		return
-	}
-
-	if payload.ConcurrencyAndBufferSize.Concurrency > payload.ConcurrencyAndBufferSize.BufferSize {
-		SendError(ctx, fasthttp.StatusBadRequest, "Concurrency must be less than or equal to buffer size")
 		return
 	}
 

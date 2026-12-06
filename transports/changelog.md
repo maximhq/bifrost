@@ -1,3 +1,4 @@
+[fix]: allow provider queue depth below worker concurrency [@posander](https://github.com/posander)
 [fix]: preserve repeated passthrough request headers [@Zzzisey](https://github.com/Zzzisey)
 
 ## 🔒 Security

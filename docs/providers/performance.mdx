@@ -84,7 +84,7 @@ func (a *MyAccount) GetConfigForProvider(provider schemas.ModelProvider) (*schem
 - `true`: New requests are immediately dropped with an error when queue is full
 
 <Warning>
-**Constraint:** Buffer size must be greater than or equal to concurrency. If `concurrency > buffer_size`, provider setup will fail.
+Buffer size and concurrency are independent. For example, `concurrency: 7` and `buffer_size: 1` allow one request to wait while seven workers are busy.
 </Warning>
 
 ### Initial Pool Size (Global)
