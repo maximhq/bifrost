@@ -158,9 +158,14 @@ func Init(ctx context.Context, config *Config, configStore configstore.ConfigSto
 	// Core providers reach capabilities through this hook — they cannot import
 	// framework, and the catalog owns the datasheet. Every sync that applies a
 	// new sheet drops the cache, so records never outlive their source by more
-	// than one sync.
+	// than one sync. The flush also re-mints every record pointer, which core's
+	// resolution memo (schemas.ResolveModelCapsForRequest) relies on to validate
+	// a hit by identity — pinned by TestGetModelCapabilities_ApplyRemintsRecordPointer.
 	mc.loadCapabilities = mc.datasheetCapabilityLoader
 	providerUtils.SetCapabilityResolver(mc.GetModelCapabilities)
+	// The own-lookup skip reads the datasheet's row presence. Installed beside the
+	// resolver above, and cleared with it.
+	providerUtils.SetCapabilityRowsResolver(mc.datasheet.HasCapabilityRows)
 	mc.datasheet.SetOnModelParametersApplied(mc.capabilities.Flush)
 
 	// If Init returns an error the caller never owns mc and will never call
@@ -172,7 +177,8 @@ func Init(ctx context.Context, config *Config, configStore configstore.ConfigSto
 			// The resolver installed above is process-global and closes over mc.
 			// Left in place it would keep serving capability lookups from a
 			// catalog the caller discarded — and the loader builds its own
-			// context, so cancelling syncCtx does not stop it.
+			// context, so cancelling syncCtx does not stop it. Clearing the
+			// resolver clears the row-presence hook installed with it.
 			providerUtils.SetCapabilityResolver(nil)
 			mc.syncCancel()
 			// The caller keeps the live store, so stop following its overrides.
@@ -460,7 +466,8 @@ func (mc *ModelCatalog) Cleanup() error {
 	mc.cleanupOnce.Do(func() {
 		// Drop the process-global resolver first: it closes over mc, and capability
 		// lookups would otherwise keep running against a torn-down catalog. With no
-		// resolver installed every gate falls back to name detection.
+		// resolver installed every gate falls back to name detection. Clearing the
+		// resolver clears the row-presence hook installed with it.
 		providerUtils.SetCapabilityResolver(nil)
 		if mc.syncCancel != nil {
 			mc.syncCancel()

@@ -3,11 +3,13 @@ package datasheet
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -505,5 +507,306 @@ func TestApplyModelParameters_TextCompletionBackfillMatchesAnyCase(t *testing.T)
 	})
 	if !s.IsRequestTypeSupported("gpt-3.5-turbo-instruct", schemas.TextCompletionRequest) {
 		t.Fatal("expected text_completion to be backfilled from the GPT-3.5-Turbo-Instruct pricing row")
+	}
+}
+
+// The presence a capability lookup answers from reports a provider exactly when a
+// row can answer for it: a provider with no row and no patch is absent, so the
+// catalog skips a lookup that could only return nothing.
+func TestHasCapabilityRows(t *testing.T) {
+	s := newTestStore(t)
+	if s.HasCapabilityRows("acme") {
+		t.Fatal("a store with no params sheet reports a provider present")
+	}
+
+	s.applyModelParameters(map[string]json.RawMessage{
+		"acme/own": json.RawMessage(`{"provider":"acme","max_output_tokens":4096}`),
+	})
+	if !s.HasCapabilityRows("acme") {
+		t.Fatal("a provider with a usable sheet row is reported absent")
+	}
+	if s.HasCapabilityRows("other-acme") {
+		t.Errorf("another provider must not answer from acme's row")
+	}
+
+	// An unusable row contributes nothing to any index, and nothing to presence
+	// either: LoadModelCapabilities rejects it.
+	s2 := newTestStore(t)
+	s2.applyModelParameters(map[string]json.RawMessage{
+		"acme/own":        json.RawMessage(`{"provider":"acme"}`),
+		"acme/malformed":  json.RawMessage(`{"provider":"acme","max_output_tokens":"big"}`),
+		"acme/empty-list": json.RawMessage(`{}`),
+	})
+	if s2.HasCapabilityRows("acme") {
+		t.Error("a provider whose every row is unusable is reported present")
+	}
+}
+
+// A sheet row naming no provider is not a wildcard: the loader skips it, because a
+// row only answers for the provider it names, so it must not report any provider
+// present. Presence is what lets core skip an own lookup, and a wildcard here would
+// turn the skip off for every provider on the strength of a row none of them can be
+// served from. This pins the providerless-row shape's presence directly; the
+// loader's nil answer for the same row is pinned by
+// TestHasCapabilityRows_ProviderlessSheetRowHidesNothing.
+func TestHasCapabilityRows_ProviderlessRowIsNotAWildcard(t *testing.T) {
+	s := newTestStore(t)
+	s.applyModelParameters(map[string]json.RawMessage{
+		"gpt-shared": json.RawMessage(`{"max_output_tokens":4096}`),
+	})
+	for _, provider := range []schemas.ModelProvider{schemas.OpenAI, schemas.Anthropic, "some-custom"} {
+		if s.HasCapabilityRows(provider) {
+			t.Errorf("%s reported present although the sheet's only row names no provider", provider)
+		}
+	}
+
+	// A provider-named row beside it is present, so the absence above is the
+	// providerless row's doing and not an empty-presence artefact.
+	s.applyModelParameters(map[string]json.RawMessage{
+		"gpt-shared":   json.RawMessage(`{"max_output_tokens":4096}`),
+		"acme/only-me": json.RawMessage(`{"provider":"acme","max_output_tokens":4096}`),
+	})
+	if !s.HasCapabilityRows("acme") {
+		t.Error("a row naming a provider must report it present")
+	}
+	if s.HasCapabilityRows("some-custom") {
+		t.Error("a provider named by no row must stay absent")
+	}
+}
+
+// LoadModelCapabilities folds a row's provider with normalizeProvider, so presence
+// must report a folded spelling too: a bedrock_mantle row answers for both.
+func TestHasCapabilityRows_FoldsLikeTheLookup(t *testing.T) {
+	s := newTestStore(t)
+	s.applyModelParameters(map[string]json.RawMessage{
+		"bedrock_mantle/some-model": json.RawMessage(`{"provider":"bedrock_mantle","mode":"chat"}`),
+	})
+	for _, provider := range []schemas.ModelProvider{schemas.BedrockMantle, schemas.Bedrock} {
+		if !s.HasCapabilityRows(provider) {
+			t.Errorf("%s reported absent for a bedrock_mantle row the lookup matches", provider)
+		}
+	}
+	// The lookup compares the row's provider exactly and folded, never lowercased
+	// alone, so a spelling it cannot match must not be reported present either.
+	if s.HasCapabilityRows("bedrock-Mantle") {
+		t.Error("a spelling the lookup cannot match was reported present")
+	}
+}
+
+// A params override can describe a model the sheet does not list, so a patch makes
+// its provider present on its own and drops it again when removed.
+func TestHasCapabilityRows_FollowsParamsOverrides(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	s.applyModelParameters(map[string]json.RawMessage{
+		"sheet-model": json.RawMessage(`{"provider":"openai","mode":"chat"}`),
+	})
+	custom := configstoreTables.TableDatasheetOverride{
+		ID: "custom", Provider: "acme", Model: "patched-model", Mode: "chat", IsCustom: true,
+		ParamsPatch: json.RawMessage(`{"mode": "chat", "supports_function_calling": true}`),
+	}
+	if s.HasCapabilityRows("acme") {
+		t.Fatal("acme reported present with no sheet row and no patch")
+	}
+
+	s.SetEntryOverrides(ctx, []configstoreTables.TableDatasheetOverride{custom})
+	if !s.HasCapabilityRows("acme") {
+		t.Fatal("a provider with a params override is reported absent")
+	}
+	if !s.HasCapabilityRows("ACME") {
+		t.Error("the patch's provider spelling must match regardless of case")
+	}
+
+	s.DeleteEntryOverride(ctx, custom.ID)
+	if s.HasCapabilityRows("acme") {
+		t.Fatal("a removed params override still reports its provider present")
+	}
+	if !s.HasCapabilityRows(schemas.OpenAI) {
+		t.Error("the sheet's own provider must survive an override removal")
+	}
+}
+
+// Presence is structural, not a record of load success: a row whose provider it
+// names keeps the provider present even when a load for one of its models fails,
+// so the next request retries the lookup instead of being short-circuited to
+// "no capabilities". A presence rebuilt from load results would instead forget the
+// provider on the first blip and skip every row it holds until the next apply.
+func TestHasCapabilityRows_SurvivesAFailedLoad(t *testing.T) {
+	const (
+		model  = "flaky-model"
+		rowDDL = `{"provider":"acme","mode":"chat","max_output_tokens":4096}`
+	)
+	ctx := context.Background()
+	s := testStore(t, nil)
+	store := &transientStore{rows: map[string]string{model: rowDDL}}
+	s.configStore = store
+	// The row is in the sheet, which is what presence records — it says nothing
+	// about whether a read of that row will succeed.
+	s.applyModelParameters(map[string]json.RawMessage{model: json.RawMessage(rowDDL)})
+	if !s.HasCapabilityRows("acme") {
+		t.Fatal("a provider with a sheet row must be present before any load")
+	}
+
+	// The store is briefly unreachable. ErrNotFound would only mean "no row", so
+	// the outage is a different error, the one that makes the loader report it.
+	store.failErr = errors.New("store unavailable")
+	caps, err := s.LoadModelCapabilities(ctx, "acme", model)
+	if err == nil {
+		t.Fatalf("expected the failed load to report an error, got caps=%+v", caps)
+	}
+	if !errors.Is(err, store.failErr) {
+		t.Fatalf("expected the store's error to be reported, got %v", err)
+	}
+	if !s.HasCapabilityRows("acme") {
+		t.Fatal("a failed load must not clear presence; the next request has to retry")
+	}
+
+	// The store recovers: the retry that presence kept possible now answers.
+	store.failErr = nil
+	caps, err = s.LoadModelCapabilities(ctx, "acme", model)
+	if err != nil {
+		t.Fatalf("the retry after the outage failed: %v", err)
+	}
+	if caps == nil || caps.MaxOutputTokens == nil || *caps.MaxOutputTokens != 4096 {
+		t.Fatalf("the retry must answer the row, got %+v", caps)
+	}
+	if !s.HasCapabilityRows("acme") {
+		t.Fatal("presence must still report the provider after a successful retry")
+	}
+}
+
+// The sheet presence and the patch presence are read in two separate phases, so a
+// reload that publishes a provider into the sheet lands between them. The re-read
+// after a patch miss is what keeps that provider present: without it a live sheet
+// row would be skipped until the next reload.
+//
+// The test publishes the row from the signal that fires right after the reader's
+// FIRST sheet read, so the gap is reached on every run without a timer: the reader
+// sees acme absent, the row lands, and only the re-read can find it. The patch is
+// cleared at the same moment, so the patch phase the reader is about to run cannot
+// account for the answer either.
+func TestHasCapabilityRows_SheetPublishedBetweenTheTwoReads(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	// acme already answers from a patch, so presence has to transfer an EXISTING
+	// provider from the patch phase to the sheet phase rather than only notice a
+	// provider the sheet has and the patch never had.
+	s.SetEntryOverrides(ctx, []configstoreTables.TableDatasheetOverride{{
+		ID: "acme", Provider: "acme", Model: "acme-model", Mode: "chat", IsCustom: true,
+		ParamsPatch: json.RawMessage(`{"mode": "chat"}`),
+	}})
+	if !s.HasCapabilityRows("acme") {
+		t.Fatal("acme must be present from its patch before the handoff")
+	}
+
+	// Fires once, after the reader's first sheet read, from the reader's goroutine.
+	published := make(chan struct{})
+	var once sync.Once
+	sheetReadSignalForTest = func() {
+		once.Do(func() {
+			// The reload the gap has to survive: acme's row lands in the sheet and
+			// the patch it used to answer from is gone.
+			s.mu.Lock()
+			s.capabilityPresence.store(capabilityPresence{}.withProvider("acme"))
+			s.mu.Unlock()
+			s.entryOverridesMu.Lock()
+			s.patchCapabilityProviders.store(map[string]struct{}{})
+			s.entryOverridesMu.Unlock()
+			close(published)
+		})
+	}
+	t.Cleanup(func() { sheetReadSignalForTest = nil })
+
+	if !s.HasCapabilityRows("acme") {
+		t.Fatal("a row published between the two reads must not be reported absent")
+	}
+	// The signal is what proves the row was published inside the gap rather than
+	// before the call, which would pass even with the re-read removed.
+	select {
+	case <-published:
+	default:
+		t.Fatal("the row was never published during the call, so the re-read was not exercised")
+	}
+}
+
+// transientStore behaves like paramsOnlyConfigStore but can fail one read with an
+// error that is not ErrNotFound, the shape of a momentary store outage. The zero
+// failure is none; the pointer is written by the test between attempts.
+type transientStore struct {
+	configstore.ConfigStore // nil: any other call panics rather than passing
+	rows                    map[string]string
+	failErr                 error
+}
+
+func (s *transientStore) GetModelParametersByModel(_ context.Context, model string) (*configstoreTables.TableModelParameters, error) {
+	if s.failErr != nil {
+		return nil, s.failErr
+	}
+	data, ok := s.rows[model]
+	if !ok {
+		return nil, configstore.ErrNotFound
+	}
+	return &configstoreTables.TableModelParameters{Model: model, Data: data}, nil
+}
+
+// A sheet row naming no provider is not reachable: LoadModelCapabilities skips it
+// because a row only answers when its own provider matches. Presence must not turn
+// such a row into a wildcard, or every unrelated provider would report present and
+// lose the own-lookup skip for a row it can never be served from.
+func TestHasCapabilityRows_ProviderlessSheetRowHidesNothing(t *testing.T) {
+	const (
+		model = "no-provider-model"
+		row   = `{"mode":"chat","max_output_tokens":2048}`
+	)
+	ctx := context.Background()
+	s := newTestStore(t)
+	s.applyModelParameters(map[string]json.RawMessage{model: json.RawMessage(row)})
+
+	// The row cannot serve any provider, which is what makes a narrowed presence
+	// safe here.
+	for _, provider := range []schemas.ModelProvider{"rowless-custom", "unrelated"} {
+		caps, err := s.LoadModelCapabilities(ctx, provider, model)
+		if err != nil {
+			t.Fatalf("LoadModelCapabilities(%s): %v", provider, err)
+		}
+		if caps != nil {
+			t.Fatalf("%s: a row naming no provider must not answer, got %+v", provider, caps)
+		}
+		if s.HasCapabilityRows(provider) {
+			t.Errorf("%s reported present although no row can answer for it", provider)
+		}
+	}
+}
+
+// A params patch installed after the sheet has been read for the last time still
+// makes its provider reachable, so presence must report it present. Reading only the
+// patch source before the final sheet read missed exactly this schedule and reported a
+// live provider absent, which skips the own lookup and loses the patch's row.
+func TestHasCapabilityRows_PatchInstalledAfterTheFinalSheetRead(t *testing.T) {
+	s := newTestStore(t)
+	if s.HasCapabilityRows("acme") {
+		t.Fatal("acme is present before anything publishes it")
+	}
+
+	fired := make(chan struct{})
+	var once sync.Once
+	finalSheetReadSignalForTest = func() {
+		once.Do(func() {
+			s.entryOverridesMu.Lock()
+			s.patchCapabilityProviders.store(map[string]struct{}{"acme": {}})
+			s.patchCapabilities.Store(true)
+			s.entryOverridesMu.Unlock()
+			close(fired)
+		})
+	}
+	t.Cleanup(func() { finalSheetReadSignalForTest = nil })
+
+	if !s.HasCapabilityRows("acme") {
+		t.Fatal("a patch installed after the final sheet read must not be reported absent")
+	}
+	select {
+	case <-fired:
+	default:
+		t.Fatal("the patch was never installed inside the call, so the re-check was not exercised")
 	}
 }

@@ -109,7 +109,10 @@ func (mc *ModelCatalog) ReloadDatasheetOverrides(ctx context.Context) error {
 	return mc.datasheet.ReloadEntryOverrides(ctx)
 }
 
-// notifyDatasheetChanged drops capability records and asks peers to reload.
+// notifyDatasheetChanged drops capability records and asks peers to reload. The
+// flush re-mints every record pointer — the invariant core's resolution memo
+// (schemas.ResolveModelCapsForRequest) validates hits by, pinned by
+// TestGetModelCapabilities_ApplyRemintsRecordPointer.
 func (mc *ModelCatalog) notifyDatasheetChanged(ctx context.Context) {
 	mc.capabilities.Flush()
 	if mc.afterSyncHook != nil {

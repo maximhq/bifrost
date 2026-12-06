@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 )
 
@@ -604,4 +605,133 @@ func TestExtractSupportedParams_ReasoningSummaryFlags(t *testing.T) {
 			t.Errorf("expected %q omitted when false, got %v", param, got)
 		}
 	}
+}
+
+// Presence is a conservative over-approximation of what LoadModelCapabilities can
+// resolve, so short-circuiting a lookup on it must never hide a row: for a catalog
+// holding rows for some providers, a params patch for one the sheet does not list,
+// and nothing at all for the rest, a provider reported absent answers nil for every
+// model the loader could otherwise find. The loader is driven through the real
+// store, so the sheet, the folding and the patch matching are all the production
+// ones.
+//
+// The sheet here names a provider on every row. A row naming none is not reachable
+// by the loader, so it carries no presence; that shape is pinned by
+// TestHasCapabilityRows_ProviderlessRowIsNotAWildcard and
+// TestHasCapabilityRows_ProviderlessSheetRowHidesNothing.
+func TestHasCapabilityRows_ShortCircuitNeverHidesARow(t *testing.T) {
+	ctx := context.Background()
+	sheet := map[string]string{
+		"gpt-5.1":                   `{"provider":"openai","mode":"chat","max_output_tokens":64000}`,
+		"openai/gpt-5.1-mini":       `{"provider":"openai","mode":"chat","max_output_tokens":32000}`,
+		"bedrock_mantle/some-model": `{"provider":"bedrock_mantle","mode":"chat"}`,
+		"acme/only-acme":            `{"provider":"acme","max_output_tokens":4096}`,
+	}
+	// A patch describes a model the sheet does not list at all.
+	patch := configstoreTables.TableDatasheetOverride{
+		ID: "patched", Provider: "patched-provider", Model: "patched-model", Mode: "chat", IsCustom: true,
+		ParamsPatch: json.RawMessage(`{"mode":"chat","max_output_tokens":1024}`),
+	}
+
+	stores := map[string]*Store{
+		"in-memory sheet": func() *Store {
+			s := newTestStore(t)
+			s.SetEntryOverrides(ctx, []configstoreTables.TableDatasheetOverride{patch})
+			s.applyModelParameters(rawParams(t, sheet))
+			return s
+		}(),
+		"config store": func() *Store {
+			s := newTestStore(t)
+			s.configStore = sheetConfigStore{rows: sheet}
+			s.SetEntryOverrides(ctx, []configstoreTables.TableDatasheetOverride{patch})
+			s.applyModelParameters(rawParams(t, sheet))
+			return s
+		}(),
+	}
+
+	providers := []schemas.ModelProvider{
+		schemas.OpenAI, schemas.Bedrock, schemas.BedrockMantle, "acme",
+		"patched-provider", "rowless-custom", "rowless-custom-2",
+	}
+	models := []string{"gpt-5.1", "gpt-5.1-mini", "some-model", "only-acme", "patched-model", "no-such-model"}
+	for name, s := range stores {
+		t.Run(name, func(t *testing.T) {
+			// The providers the catalog holds a row for are reported present, so the
+			// guard below never passes by reporting everything absent.
+			for _, provider := range []schemas.ModelProvider{schemas.OpenAI, schemas.Bedrock, schemas.BedrockMantle, "acme", "patched-provider"} {
+				if !s.HasCapabilityRows(provider) {
+					t.Errorf("%s reported absent although the catalog has a row for it", provider)
+				}
+			}
+			// And a provider with neither a sheet row nor a patch is reported absent,
+			// or the absence assertions below would never run.
+			for _, provider := range []schemas.ModelProvider{"rowless-custom", "rowless-custom-2"} {
+				if s.HasCapabilityRows(provider) {
+					t.Fatalf("%s reported present although the catalog holds nothing for it, so its absence is never checked", provider)
+				}
+			}
+
+			for _, provider := range providers {
+				absent := !s.HasCapabilityRows(provider)
+				for _, model := range models {
+					caps, err := s.LoadModelCapabilities(ctx, provider, model)
+					if err != nil {
+						t.Fatalf("LoadModelCapabilities(%s, %s): %v", provider, model, err)
+					}
+					if absent && caps != nil {
+						t.Fatalf("%s reported absent for %s but the loader answered %+v for %s",
+							name, provider, caps, model)
+					}
+				}
+			}
+
+			// A patch-only row is the one case the absent guard cannot police: the
+			// provider is present, so nothing above reads what the loader answers for
+			// it, and a loader that stopped resolving patch-only rows would still pass.
+			// Both stores must resolve the row the patch describes.
+			caps, err := s.LoadModelCapabilities(ctx, "patched-provider", "patched-model")
+			if err != nil {
+				t.Fatalf("LoadModelCapabilities(patched-provider, patched-model): %v", err)
+			}
+			if caps == nil || caps.MaxOutputTokens == nil || *caps.MaxOutputTokens != 1024 {
+				t.Fatalf("%s must resolve the patch-only row with its patched max_output_tokens, got %+v", name, caps)
+			}
+		})
+	}
+}
+
+// sheetConfigStore answers model-parameter reads from a fixed sheet. The embedded
+// interface is nil, so any other call panics rather than passing.
+type sheetConfigStore struct {
+	configstore.ConfigStore
+	rows map[string]string // model key -> raw JSON
+}
+
+func (s sheetConfigStore) GetModelParameters(context.Context) ([]configstoreTables.TableModelParameters, error) {
+	rows := make([]configstoreTables.TableModelParameters, 0, len(s.rows))
+	for model, data := range s.rows {
+		rows = append(rows, configstoreTables.TableModelParameters{Model: model, Data: data})
+	}
+	return rows, nil
+}
+
+func (s sheetConfigStore) GetModelParametersByModel(_ context.Context, model string) (*configstoreTables.TableModelParameters, error) {
+	data, ok := s.rows[model]
+	if !ok {
+		return nil, configstore.ErrNotFound
+	}
+	return &configstoreTables.TableModelParameters{Model: model, Data: data}, nil
+}
+
+// rawParams converts a model→JSON sheet into the map applyModelParameters takes.
+func rawParams(t testing.TB, sheet map[string]string) map[string]json.RawMessage {
+	t.Helper()
+	out := make(map[string]json.RawMessage, len(sheet))
+	for model, data := range sheet {
+		if !json.Valid([]byte(data)) {
+			t.Fatalf("sheet row %s is not valid JSON: %s", model, data)
+		}
+		out[model] = json.RawMessage(data)
+	}
+	return out
 }
