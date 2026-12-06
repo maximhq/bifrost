@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -591,14 +593,14 @@ func TestListAllModelsServesLastKnownModelsWhenPollTimesOut(t *testing.T) {
 	}
 }
 
-// listModelsRequestIDRecorder records the request ID every list-models pre-hook sees per
-// provider, the key the logging plugin writes its row under, and what each post-hook saw.
+// listModelsRequestIDRecorder records, per provider, the request ID every list-models pre-hook
+// sees (the key the logging plugin writes its row under) and the parent request ID it names, and
+// what each post-hook saw.
 type listModelsRequestIDRecorder struct {
-	mu    sync.Mutex
-	ids   map[schemas.ModelProvider][]string
-	posts []listModelsPost
-	// postSeen, when set, receives one value per post-hook call.
-	postSeen chan struct{}
+	mu      sync.Mutex
+	ids     map[schemas.ModelProvider][]string
+	parents map[string]string
+	posts   []listModelsPost
 }
 
 // listModelsPost is one list-models post-hook call: the request ID, the listed model IDs (nil
@@ -617,8 +619,12 @@ func (p *listModelsRequestIDRecorder) PreRequestHook(ctx *schemas.BifrostContext
 func (p *listModelsRequestIDRecorder) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
 	if req.RequestType == schemas.ListModelsRequest && req.ListModelsRequest != nil {
 		id, _ := ctx.Value(schemas.BifrostContextKeyRequestID).(string)
+		parent, _ := ctx.Value(schemas.BifrostContextKeyParentRequestID).(string)
 		p.mu.Lock()
 		p.ids[req.ListModelsRequest.Provider] = append(p.ids[req.ListModelsRequest.Provider], id)
+		if p.parents != nil {
+			p.parents[id] = parent
+		}
 		p.mu.Unlock()
 	}
 	return req, nil, nil
@@ -641,65 +647,7 @@ func (p *listModelsRequestIDRecorder) PostLLMHook(ctx *schemas.BifrostContext, r
 	p.mu.Lock()
 	p.posts = append(p.posts, post)
 	p.mu.Unlock()
-	if p.postSeen != nil {
-		p.postSeen <- struct{}{}
-	}
 	return resp, bifrostErr, nil
-}
-
-// The last-known pass for a timed-out poll runs under the poll's request ID, so a plugin keyed on
-// it (the logging plugin) records one list-models entry for the provider, not a second one.
-func TestListAllModelsLastKnownPassKeepsPollRequestID(t *testing.T) {
-	hang := make(chan struct{})
-	hangingSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		<-hang
-	}))
-	t.Cleanup(func() {
-		close(hang)
-		hangingSrv.Close()
-	})
-
-	account := NewMockAccount()
-	account.AddProviderWithBaseURL(schemas.Groq, 1, 10, hangingSrv.URL)
-	account.SetKeysForProvider(schemas.Groq, wildcardKey(schemas.Groq))
-	tuneProviderForTest(t, account, schemas.Groq)
-
-	oldTimeout := listAllModelsProviderTimeout
-	listAllModelsProviderTimeout = 400 * time.Millisecond
-	t.Cleanup(func() { listAllModelsProviderTimeout = oldTimeout })
-
-	recorder := &listModelsRequestIDRecorder{ids: map[schemas.ModelProvider][]string{}}
-	client, initErr := Init(context.Background(), schemas.BifrostConfig{
-		Account:      account,
-		Logger:       NewNoOpLogger(),
-		ModelCatalog: &staticListerCatalog{modelsByProvider: map[schemas.ModelProvider][]string{schemas.Groq: {"llama-3.3-70b-versatile"}}},
-		LLMPlugins:   []schemas.LLMPlugin{recorder},
-	})
-	if initErr != nil {
-		t.Fatalf("Init failed: %v", initErr)
-	}
-	t.Cleanup(client.Shutdown)
-
-	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	defer ctx.Cancel()
-
-	resp, bfErr := client.ListAllModels(ctx, &schemas.BifrostListModelsRequest{})
-	if bfErr != nil {
-		t.Fatalf("ListAllModels returned error: %s", bfErr.GetErrorString())
-	}
-	if !containsModelID(resp, "groq/llama-3.3-70b-versatile") {
-		t.Fatalf("last-known models for the timed-out provider missing from aggregate; got %v", modelIDs(resp))
-	}
-
-	recorder.mu.Lock()
-	ids := append([]string(nil), recorder.ids[schemas.Groq]...)
-	recorder.mu.Unlock()
-	if len(ids) != 2 {
-		t.Fatalf("want the timed-out poll and the last-known pass to reach the pre-hooks; got request IDs %v", ids)
-	}
-	if ids[0] == "" || ids[0] != ids[1] {
-		t.Fatalf("last-known pass ran under request ID %q, timed-out poll under %q; want the poll's ID", ids[1], ids[0])
-	}
 }
 
 // A single-provider list call keeps returning the poll error: the last-known
@@ -721,68 +669,6 @@ func TestListModelsRequestDoesNotServeLastKnownModels(t *testing.T) {
 	resp, bfErr := client.ListModelsRequest(ctx, &schemas.BifrostListModelsRequest{Provider: schemas.Groq})
 	if bfErr == nil {
 		t.Fatalf("expected the poll error from a single-provider list call; got %v", modelIDs(resp))
-	}
-}
-
-// An abandoned poll whose provider answers after the last-known pass has run must not reach the
-// post-hooks again under the shared request ID: the logging plugin would rewrite the pass's row
-// with the late reply.
-func TestListAllModelsLateReplyAfterLastKnownPassSkipsPostHooks(t *testing.T) {
-	release := make(chan struct{})
-	var releaseOnce sync.Once
-	lateSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		<-release
-		openAIStyleModelsHandler("late-model")(w, r)
-	}))
-	t.Cleanup(func() {
-		releaseOnce.Do(func() { close(release) })
-		lateSrv.Close()
-	})
-
-	account := NewMockAccount()
-	account.AddProviderWithBaseURL(schemas.Groq, 1, 10, lateSrv.URL)
-	account.SetKeysForProvider(schemas.Groq, wildcardKey(schemas.Groq))
-	tuneProviderForTest(t, account, schemas.Groq)
-
-	oldTimeout := listAllModelsProviderTimeout
-	listAllModelsProviderTimeout = 400 * time.Millisecond
-	t.Cleanup(func() { listAllModelsProviderTimeout = oldTimeout })
-
-	recorder := &listModelsRequestIDRecorder{ids: map[schemas.ModelProvider][]string{}}
-	client, initErr := Init(context.Background(), schemas.BifrostConfig{
-		Account:      account,
-		Logger:       NewNoOpLogger(),
-		ModelCatalog: &staticListerCatalog{modelsByProvider: map[schemas.ModelProvider][]string{schemas.Groq: {"llama-3.3-70b-versatile"}}},
-		LLMPlugins:   []schemas.LLMPlugin{recorder},
-	})
-	if initErr != nil {
-		t.Fatalf("Init failed: %v", initErr)
-	}
-
-	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	defer ctx.Cancel()
-	resp, bfErr := client.ListAllModels(ctx, &schemas.BifrostListModelsRequest{})
-	if bfErr != nil {
-		t.Fatalf("ListAllModels returned error: %s", bfErr.GetErrorString())
-	}
-	if !containsModelID(resp, "groq/llama-3.3-70b-versatile") {
-		t.Fatalf("last-known models for the timed-out provider missing from aggregate; got %v", modelIDs(resp))
-	}
-
-	// The provider answers the abandoned poll now; Shutdown waits for its worker to settle it.
-	releaseOnce.Do(func() { close(release) })
-	client.Shutdown()
-
-	recorder.mu.Lock()
-	posts := append([]listModelsPost(nil), recorder.posts...)
-	recorder.mu.Unlock()
-	if len(posts) != 1 {
-		t.Fatalf("want one list-models post-hook (the last-known pass); got %+v", posts)
-	}
-	for _, id := range posts[0].models {
-		if id == "groq/late-model" {
-			t.Fatalf("the abandoned poll's late reply reached the post-hooks: %+v", posts)
-		}
 	}
 }
 
@@ -846,10 +732,10 @@ func TestListAllModelsLastKnownKeyStatusDropsRawFromClient(t *testing.T) {
 	}
 }
 
-// When the abandoned poll's reply reaches its terminal between the page deadline and the
-// ownership decision, the poll keeps its terminal: the aggregate uses the poll's own outcome, the
-// last-known pass does not run, and the request ID sees one pre-hook/post-hook pair.
-func TestListAllModelsPollReplyAtDeadlineWinsOverLastKnownPass(t *testing.T) {
+// The last-known pass for a timed-out poll runs under its own request ID, naming the poll as its
+// parent, so the logs show it as that poll's last-known pass in its own row. The poll's late reply
+// then reaches only the poll's own request ID and leaves the delivered listing alone.
+func TestListAllModelsLastKnownPassHasItsOwnLabelledRequestID(t *testing.T) {
 	release := make(chan struct{})
 	var releaseOnce sync.Once
 	lateSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -862,32 +748,127 @@ func TestListAllModelsPollReplyAtDeadlineWinsOverLastKnownPass(t *testing.T) {
 	})
 
 	account := NewMockAccount()
-	account.AddProviderWithBaseURL(schemas.OpenAI, 1, 10, lateSrv.URL)
-	account.SetKeysForProvider(schemas.OpenAI, wildcardKey(schemas.OpenAI))
-	tuneProviderForTest(t, account, schemas.OpenAI)
+	account.AddProviderWithBaseURL(schemas.Groq, 1, 10, lateSrv.URL)
+	account.SetKeysForProvider(schemas.Groq, wildcardKey(schemas.Groq))
+	tuneProviderForTest(t, account, schemas.Groq)
 
 	oldTimeout := listAllModelsProviderTimeout
 	listAllModelsProviderTimeout = 400 * time.Millisecond
 	t.Cleanup(func() { listAllModelsProviderTimeout = oldTimeout })
 
-	recorder := &listModelsRequestIDRecorder{ids: map[schemas.ModelProvider][]string{}, postSeen: make(chan struct{}, 4)}
-	// Hold the aggregate between the deadline and the ownership decision until the abandoned
-	// poll's reply has run its post-hooks.
-	listAllModelsBeforeSettle = func() {
-		releaseOnce.Do(func() { close(release) })
-		select {
-		case <-recorder.postSeen:
-		case <-time.After(5 * time.Second):
-			t.Error("the abandoned poll's reply never reached its post-hooks")
-		}
-	}
-	t.Cleanup(func() { listAllModelsBeforeSettle = nil })
-
+	recorder := &listModelsRequestIDRecorder{ids: map[schemas.ModelProvider][]string{}, parents: map[string]string{}}
 	client, initErr := Init(context.Background(), schemas.BifrostConfig{
 		Account:      account,
 		Logger:       NewNoOpLogger(),
-		ModelCatalog: &staticListerCatalog{modelsByProvider: map[schemas.ModelProvider][]string{schemas.OpenAI: {"catalog-model"}}},
+		ModelCatalog: &staticListerCatalog{modelsByProvider: map[schemas.ModelProvider][]string{schemas.Groq: {"llama-3.3-70b-versatile"}}},
 		LLMPlugins:   []schemas.LLMPlugin{recorder},
+	})
+	if initErr != nil {
+		t.Fatalf("Init failed: %v", initErr)
+	}
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	defer ctx.Cancel()
+	resp, bfErr := client.ListAllModels(ctx, &schemas.BifrostListModelsRequest{})
+	if bfErr != nil {
+		t.Fatalf("ListAllModels returned error: %s", bfErr.GetErrorString())
+	}
+	delivered := modelIDs(resp)
+	if !containsModelID(resp, "groq/llama-3.3-70b-versatile") {
+		t.Fatalf("last-known models for the timed-out provider missing from aggregate; got %v", delivered)
+	}
+
+	// The provider answers the abandoned poll now; Shutdown waits for its worker to settle it.
+	releaseOnce.Do(func() { close(release) })
+	client.Shutdown()
+
+	recorder.mu.Lock()
+	ids := append([]string(nil), recorder.ids[schemas.Groq]...)
+	parents := maps.Clone(recorder.parents)
+	posts := append([]listModelsPost(nil), recorder.posts...)
+	recorder.mu.Unlock()
+	if len(ids) != 2 {
+		t.Fatalf("want the timed-out poll and the last-known pass to reach the pre-hooks; got request IDs %v", ids)
+	}
+	poll, pass := ids[0], ids[1]
+	if poll == "" || pass == "" || poll == pass {
+		t.Fatalf("the last-known pass must run under its own request ID; poll %q, pass %q", poll, pass)
+	}
+	if parents[pass] != poll {
+		t.Fatalf("the last-known pass names parent request %q; want the timed-out poll %q", parents[pass], poll)
+	}
+	passPosts := 0
+	for _, post := range posts {
+		if post.requestID != pass {
+			continue
+		}
+		passPosts++
+		if slices.Contains(post.models, "groq/late-model") {
+			t.Fatalf("the poll's late reply reached the last-known pass's request ID: %+v", posts)
+		}
+	}
+	if passPosts != 1 {
+		t.Fatalf("want one post-hook under the last-known pass's request ID; got %+v", posts)
+	}
+	if after := modelIDs(resp); !slices.Equal(after, delivered) {
+		t.Fatalf("the poll's late reply changed the delivered listing from %v to %v", delivered, after)
+	}
+}
+
+// rejectingListModelsPlugin turns every list-models reply into an error whose key statuses carry
+// a nested error with raw bytes, the shape a post-hook rejection hands back to the client.
+type rejectingListModelsPlugin struct {
+	mu          sync.Mutex
+	sawRawReply bool
+}
+
+func (p *rejectingListModelsPlugin) GetName() string { return "reject-list-models" }
+func (p *rejectingListModelsPlugin) Cleanup() error  { return nil }
+func (p *rejectingListModelsPlugin) PreRequestHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) error {
+	return nil
+}
+func (p *rejectingListModelsPlugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+	return req, nil, nil
+}
+func (p *rejectingListModelsPlugin) PostLLMHook(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+	if resp == nil || resp.ListModelsResponse == nil {
+		return resp, bifrostErr, nil
+	}
+	raw := resp.GetExtraFields().RawResponse
+	p.mu.Lock()
+	p.sawRawReply = raw != nil
+	p.mu.Unlock()
+	rejection := &schemas.BifrostError{
+		Error: &schemas.ErrorField{Message: "listing rejected by plugin"},
+		ExtraFields: schemas.BifrostErrorExtraFields{
+			RawResponse: raw,
+			KeyStatuses: []schemas.KeyStatus{{
+				Provider: schemas.OpenAI,
+				Status:   schemas.KeyStatusListModelsFailed,
+				Error:    &schemas.BifrostError{Error: &schemas.ErrorField{Message: "rejected"}, ExtraFields: schemas.BifrostErrorExtraFields{RawResponse: raw}},
+			}},
+		},
+	}
+	return nil, rejection, nil
+}
+
+// A post-hook that rejects a reply returns an error to the client. With raw capture on only for
+// storage, neither that error nor the errors nested in its key statuses may carry raw bytes.
+func TestListModelsPostHookRejectionDropsRawFromClient(t *testing.T) {
+	srv := httptest.NewServer(openAIStyleModelsHandler("gpt-4o"))
+	t.Cleanup(srv.Close)
+
+	account := NewMockAccount()
+	account.AddProviderWithBaseURL(schemas.OpenAI, 1, 10, srv.URL)
+	account.SetKeysForProvider(schemas.OpenAI, wildcardKey(schemas.OpenAI))
+	tuneProviderForTest(t, account, schemas.OpenAI)
+	account.configs[schemas.OpenAI].StoreRawRequestResponse = true
+
+	plugin := &rejectingListModelsPlugin{}
+	client, initErr := Init(context.Background(), schemas.BifrostConfig{
+		Account:    account,
+		Logger:     NewNoOpLogger(),
+		LLMPlugins: []schemas.LLMPlugin{plugin},
 	})
 	if initErr != nil {
 		t.Fatalf("Init failed: %v", initErr)
@@ -896,19 +877,21 @@ func TestListAllModelsPollReplyAtDeadlineWinsOverLastKnownPass(t *testing.T) {
 
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	defer ctx.Cancel()
-	resp, bfErr := client.ListAllModels(ctx, &schemas.BifrostListModelsRequest{})
-	if bfErr != nil {
-		t.Fatalf("ListAllModels returned error: %s", bfErr.GetErrorString())
+	resp, bfErr := client.ListModelsRequest(ctx, &schemas.BifrostListModelsRequest{Provider: schemas.OpenAI})
+	if bfErr == nil {
+		t.Fatalf("expected the post-hook rejection; got %v", modelIDs(resp))
 	}
-
-	recorder.mu.Lock()
-	ids := append([]string(nil), recorder.ids[schemas.OpenAI]...)
-	posts := append([]listModelsPost(nil), recorder.posts...)
-	recorder.mu.Unlock()
-	if len(ids) != 1 || len(posts) != 1 {
-		t.Fatalf("want only the poll's own pre-hook and post-hook; got pre-hook IDs %v, post-hooks %+v", ids, posts)
+	plugin.mu.Lock()
+	sawRaw := plugin.sawRawReply
+	plugin.mu.Unlock()
+	if !sawRaw {
+		t.Fatal("the post-hook saw no raw response on the reply, so the test proves nothing")
 	}
-	if len(posts[0].models) == 0 || !containsModelID(resp, posts[0].models[0]) {
-		t.Fatalf("aggregate does not carry the poll's own outcome %v; got %v", posts[0].models, modelIDs(resp))
+	body, err := json.Marshal(bfErr)
+	if err != nil {
+		t.Fatalf("marshal error: %v", err)
+	}
+	if strings.Contains(string(body), `"raw_response"`) {
+		t.Fatalf("post-hook rejection sent raw_response to the client with store-only raw capture: %s", body)
 	}
 }
