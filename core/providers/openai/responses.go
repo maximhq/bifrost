@@ -1666,6 +1666,9 @@ func (resp *OpenAIResponsesRequest) filterUnsupportedTools(webSearchContentTypes
 			} else if tool.Type == schemas.ResponsesToolTypeWebSearch && tool.ResponsesToolWebSearch != nil {
 				// Create a proper deep copy with new nested pointers to avoid mutating the original
 				newTool := *tool
+				// OpenAI's hosted web_search schema does not accept a top-level name
+				// (e.g. Nova's nova_grounding name preserved on ingress for Bedrock pin matching).
+				newTool.Name = nil
 				newWebSearch := &schemas.ResponsesToolWebSearch{}
 
 				// MaxUses is intentionally omitted (nil) - OpenAI doesn't support it
@@ -1703,7 +1706,13 @@ func (resp *OpenAIResponsesRequest) filterUnsupportedTools(webSearchContentTypes
 				newTool.ResponsesToolWebSearch = newWebSearch
 				filteredTools = append(filteredTools, newTool)
 			} else {
-				filteredTools = append(filteredTools, *tool)
+				newTool := *tool
+				// OpenAI's hosted web_search and code_interpreter schemas do not accept a
+				// top-level name (Nova system tools carry one on ingress for pin validation).
+				if newTool.Type == schemas.ResponsesToolTypeWebSearch || newTool.Type == schemas.ResponsesToolTypeCodeInterpreter {
+					newTool.Name = nil
+				}
+				filteredTools = append(filteredTools, newTool)
 			}
 		} else {
 			dropped = append(dropped, string(tool.Type))

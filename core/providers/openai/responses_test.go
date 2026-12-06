@@ -6103,3 +6103,62 @@ func TestToOpenAIResponsesRequest_RootSchemaComposition(t *testing.T) {
 		})
 	}
 }
+
+func TestToOpenAIResponsesRequest_StripsHostedToolName(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	inputTools := []schemas.ResponsesTool{
+		{
+			Type: schemas.ResponsesToolTypeWebSearch,
+			Name: schemas.Ptr("nova_grounding"),
+		},
+		{
+			Type:                   schemas.ResponsesToolTypeWebSearch,
+			Name:                   schemas.Ptr("nova_grounding"),
+			ResponsesToolWebSearch: &schemas.ResponsesToolWebSearch{},
+		},
+		{
+			Type: schemas.ResponsesToolTypeCodeInterpreter,
+			Name: schemas.Ptr("nova_code_interpreter"),
+		},
+		{
+			Type:                  schemas.ResponsesToolTypeFunction,
+			Name:                  schemas.Ptr("get_weather"),
+			ResponsesToolFunction: &schemas.ResponsesToolFunction{},
+		},
+		{
+			Type:                schemas.ResponsesToolTypeCustom,
+			Name:                schemas.Ptr("custom_tool"),
+			ResponsesToolCustom: &schemas.ResponsesToolCustom{},
+		},
+	}
+
+	req := &schemas.BifrostResponsesRequest{
+		Provider: schemas.OpenAI,
+		Model:    "gpt-4o",
+		Input:    []schemas.ResponsesMessage{{Role: new(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: new("hi")}}},
+		Params:   &schemas.ResponsesParameters{Tools: inputTools},
+	}
+
+	openAIReq := ToOpenAIResponsesRequest(ctx, req)
+	require.NotNil(t, openAIReq)
+	raw, err := openAIReq.MarshalJSON()
+	require.NoError(t, err)
+
+	var decoded struct {
+		Tools []map[string]any `json:"tools"`
+	}
+	require.NoError(t, json.Unmarshal(raw, &decoded))
+	require.Len(t, decoded.Tools, 5)
+
+	for i := 0; i < 3; i++ {
+		_, hasName := decoded.Tools[i]["name"]
+		require.False(t, hasName, "hosted tool %d (%v) must not serialize top-level name: %s", i, decoded.Tools[i]["type"], string(raw))
+	}
+	require.Equal(t, "get_weather", decoded.Tools[3]["name"])
+	require.Equal(t, "custom_tool", decoded.Tools[4]["name"])
+
+	// Caller's input slice must remain unmutated.
+	require.Equal(t, "nova_grounding", *inputTools[0].Name)
+	require.Equal(t, "nova_grounding", *inputTools[1].Name)
+	require.Equal(t, "nova_code_interpreter", *inputTools[2].Name)
+}
