@@ -385944,6 +385944,173 @@
           }
         }
       ]
+    },
+    {
+      "name": "438. Compat keeps chat params on the provider-qualified lookup (PR #9382)",
+      "description": "The plain OpenAI gpt-4.1 chat row accepts seed; a narrower qualified image-generation row must not remove it. OpenRouter openai/gpt-6-luna (#9356) must keep tools under should_drop_params on /v1/chat/completions and /v1/responses.",
+      "item": [
+        {
+          "name": "openai/gpt-4.1 compat preserves chat seed - #9382",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('OpenAI chat succeeds', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "});",
+                  "pm.test('Compat preserves the seed in the upstream request', function () {",
+                  "  var raw = (pm.response.json().extra_fields || {}).raw_request;",
+                  "  var outgoing = typeof raw === 'string' ? JSON.parse(raw) : raw;",
+                  "  pm.expect(outgoing, 'upstream request payload missing').to.be.an('object');",
+                  "  pm.expect(outgoing.seed).to.equal(42);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-compat",
+                "value": "[\"should_drop_params\"]"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\": \"openai/gpt-4.1\", \"messages\": [{\"role\": \"user\", \"content\": \"Reply OK.\"}], \"seed\": 42, \"max_completion_tokens\": 16}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "openrouter/openai/gpt-6-luna compat keeps chat tools - #9356",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('OpenRouter chat succeeds', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "});",
+                  "pm.test('Compat keeps tools in the upstream request', function () {",
+                  "  var raw = (pm.response.json().extra_fields || {}).raw_request;",
+                  "  var outgoing = typeof raw === 'string' ? JSON.parse(raw) : raw;",
+                  "  pm.expect(outgoing, 'upstream request payload missing').to.be.an('object');",
+                  "  pm.expect(outgoing).to.have.property('tools');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-compat",
+                "value": "[\"should_drop_params\"]"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\": \"openrouter/openai/gpt-6-luna\", \"messages\": [{\"role\": \"user\", \"content\": \"Call get_weather for Paris.\"}], \"tools\": [{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get current weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"]}}}], \"tool_choice\": \"required\", \"max_completion_tokens\": 64}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "openrouter/openai/gpt-6-luna compat keeps responses tools - #9356",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('OpenRouter responses succeeds', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "});",
+                  "pm.test('Compat keeps tools in the upstream request', function () {",
+                  "  var raw = (pm.response.json().extra_fields || {}).raw_request;",
+                  "  var outgoing = typeof raw === 'string' ? JSON.parse(raw) : raw;",
+                  "  pm.expect(outgoing, 'upstream request payload missing').to.be.an('object');",
+                  "  pm.expect(outgoing).to.have.property('tools');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-compat",
+                "value": "[\"should_drop_params\"]"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\": \"openrouter/openai/gpt-6-luna\", \"input\": \"Call get_weather for Paris.\", \"tools\": [{\"type\": \"function\", \"name\": \"get_weather\", \"description\": \"Get current weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"]}}], \"tool_choice\": \"required\", \"max_output_tokens\": 64}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }
