@@ -27,6 +27,7 @@ import (
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -41,7 +42,7 @@ func newRelaysTestHandler(t *testing.T) (*RelaysHandler, configstore.ConfigStore
 	}, &mockLogger{})
 	require.NoError(t, err)
 	manager := relay.NewManager(store, nil)
-	h, err := NewRelaysHandler(manager, localRelayManager{runtime: manager}, &lib.Config{ClientConfig: &configstore.ClientConfig{}}, pricingOverrideTestGovernanceManager{})
+	h, err := NewRelaysHandler(manager, localRelayManager{runtime: manager}, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), pricingOverrideTestGovernanceManager{})
 	require.NoError(t, err)
 	return h, store, manager
 }
@@ -166,7 +167,7 @@ func TestRelaysHandlerReloadsGrantedKeysOnDelete(t *testing.T) {
 	_, store, _ := newRelaysTestHandler(t)
 	recorder := &relayChangeRecorder{}
 	runtime := relay.NewManager(store, nil)
-	h, err := NewRelaysHandler(runtime, localRelayManager{runtime: runtime}, &lib.Config{ClientConfig: &configstore.ClientConfig{}}, recorder)
+	h, err := NewRelaysHandler(runtime, localRelayManager{runtime: runtime}, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), recorder)
 	require.NoError(t, err)
 	h.create(pteRequest("POST", `{"name":"tavily","base_url":"https://api.tavily.com","auth":{"type":"bearer"},"credential":{"value":"tvly-1"}}`, ""))
 	require.NoError(t, store.CreateVirtualKey(context.Background(), &tables.TableVirtualKey{ID: "vk-granted", Name: "granted", Value: *schemas.NewSecretVar("sk-bf-granted"), IsActive: schemas.Ptr(true), RelayGrants: []tables.TableVirtualKeyRelayGrant{{VirtualKeyID: "vk-granted", RelayName: "tavily"}}}))
@@ -186,7 +187,7 @@ func TestRelaysHandlerDeleteAnswers500WhenGrantedKeysCannotReload(t *testing.T) 
 	_, store, _ := newRelaysTestHandler(t)
 	recorder := &relayChangeRecorder{failReloads: true}
 	runtime := relay.NewManager(store, nil)
-	h, err := NewRelaysHandler(runtime, localRelayManager{runtime: runtime}, &lib.Config{ClientConfig: &configstore.ClientConfig{}}, recorder)
+	h, err := NewRelaysHandler(runtime, localRelayManager{runtime: runtime}, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), recorder)
 	require.NoError(t, err)
 	h.create(pteRequest("POST", `{"name":"tavily","base_url":"https://api.tavily.com","auth":{"type":"bearer"},"credential":{"value":"tvly-1"}}`, ""))
 	require.NoError(t, store.CreateVirtualKey(context.Background(), &tables.TableVirtualKey{ID: "vk-granted", Name: "granted", Value: *schemas.NewSecretVar("sk-bf-granted"), IsActive: schemas.Ptr(true), RelayGrants: []tables.TableVirtualKeyRelayGrant{{VirtualKeyID: "vk-granted", RelayName: "tavily"}}}))
@@ -279,7 +280,7 @@ func TestRelaysHandlerDelegatesMutationsAndReloads(t *testing.T) {
 	_, store, _ := newRelaysTestHandler(t)
 	manager := relay.NewManager(store, nil)
 	recorder := &relayMutationRecorder{localRelayManager: localRelayManager{runtime: manager}}
-	h, err := NewRelaysHandler(manager, recorder, &lib.Config{ClientConfig: &configstore.ClientConfig{}}, pricingOverrideTestGovernanceManager{})
+	h, err := NewRelaysHandler(manager, recorder, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), pricingOverrideTestGovernanceManager{})
 	require.NoError(t, err)
 
 	h.create(pteRequest("POST", `{"name":"tavily","base_url":"https://api.tavily.com","auth":{"type":"bearer"},"credential":{"value":"tvly-1"}}`, ""))
@@ -291,7 +292,7 @@ func TestRelaysHandlerDelegatesMutationsAndReloads(t *testing.T) {
 
 	// A peer replays the change from the store.
 	peer := relay.NewManager(store, nil)
-	peerHandler, err := NewRelaysHandler(peer, localRelayManager{runtime: peer}, &lib.Config{ClientConfig: &configstore.ClientConfig{}}, pricingOverrideTestGovernanceManager{})
+	peerHandler, err := NewRelaysHandler(peer, localRelayManager{runtime: peer}, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), pricingOverrideTestGovernanceManager{})
 	require.NoError(t, err)
 	require.NoError(t, store.CreateRelay(context.Background(), &schemas.RelayConfig{Name: "docs", BaseURL: "https://docs.example.com", Auth: schemas.RelayAuthConfig{Type: schemas.RelayAuthBearer}, Credential: &schemas.RelayCredential{Value: schemas.NewSecretVar("k")}}, ""))
 	require.NoError(t, peerHandler.ReloadRelay(context.Background(), "docs"))
@@ -499,7 +500,7 @@ func relayLogsTestHandler(t *testing.T, hideDeleted bool) (*RelaysHandler, logst
 	}, &mockLogger{})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = logs.Close(context.Background()) })
-	cfg := &lib.Config{LogsStore: logs, ClientConfig: &configstore.ClientConfig{HideDeletedVirtualKeysInFilters: hideDeleted}}
+	cfg := libtest.WithSettings(t, &lib.Config{LogsStore: logs}, libtest.Settings{Client: &configstore.ClientConfig{HideDeletedVirtualKeysInFilters: hideDeleted}})
 	runtime := relay.NewManager(nil, nil)
 	h, err := NewRelaysHandler(runtime, localRelayManager{runtime: runtime}, cfg, pricingOverrideTestGovernanceManager{})
 	require.NoError(t, err)

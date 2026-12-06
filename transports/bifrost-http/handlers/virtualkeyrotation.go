@@ -11,6 +11,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/plugins/governance"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"gorm.io/gorm"
@@ -23,23 +24,28 @@ import (
 type VirtualKeyRotator struct {
 	configStore       configstore.ConfigStore
 	governanceManager GovernanceManager
+	live              *livestore.Store // holds the client settings, read for the cooldown
 }
 
 // NewVirtualKeyRotator builds a rotator over the given store and governance
 // manager. The manager is what reloads the rotated key into in-memory
 // enforcement (and, in enterprise, gossips it to cluster peers).
-func NewVirtualKeyRotator(configStore configstore.ConfigStore, governanceManager GovernanceManager) *VirtualKeyRotator {
-	return &VirtualKeyRotator{configStore: configStore, governanceManager: governanceManager}
+// The cooldown is read from the client settings in live on each rotation; it fails when live is nil
+// or holds none.
+func NewVirtualKeyRotator(configStore configstore.ConfigStore, governanceManager GovernanceManager, live *livestore.Store) (*VirtualKeyRotator, error) {
+	if live == nil {
+		return nil, fmt.Errorf("virtual key rotator: %w", livestore.ErrNoLiveStore)
+	}
+	if live.Singletons.ClientSettings.Get() == nil {
+		return nil, fmt.Errorf("virtual key rotator: %w", livestore.ErrNoClientSettings)
+	}
+	return &VirtualKeyRotator{configStore: configStore, governanceManager: governanceManager, live: live}, nil
 }
 
-// VKRotationCooldown reads the effective rotation grace period from the stored
-// client config. Errors degrade to 0 (immediate flip), never block a rotation.
+// VKRotationCooldown returns the rotation grace period from the client settings
+// record every node keeps current; zero (an immediate flip) when none is set.
 func (r *VirtualKeyRotator) VKRotationCooldown(ctx context.Context) time.Duration {
-	clientConfig, err := r.configStore.GetClientConfig(ctx)
-	if err != nil || clientConfig == nil {
-		return 0
-	}
-	return clientConfig.VKRotationCooldown.D()
+	return r.live.Singletons.ClientSettings.Get().VKRotationCooldown.D()
 }
 
 // RotateVirtualKey generates a fresh value for the virtual key, applies the
