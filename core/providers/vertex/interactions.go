@@ -406,6 +406,9 @@ func (provider *VertexProvider) interactionsResponsesStream(ctx *schemas.Bifrost
 
 // ResponsesRetrieve implements schemas.ResponsesLifecycleProvider (GET /interactions/{id}).
 func (provider *VertexProvider) ResponsesRetrieve(ctx *schemas.BifrostContext, key schemas.Key, req *schemas.BifrostResponsesRetrieveRequest) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
+	if req != nil && isOpenAIPublisherResponseID(req.ResponseID) {
+		return provider.openAIPublisherRetrieve(ctx, key, req)
+	}
 	return lookupInteraction(provider, ctx, key, func(target *gemini.GeminiInteractionsTarget) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
 		return gemini.InteractionsRetrieve(ctx, target, req)
 	})
@@ -414,6 +417,10 @@ func (provider *VertexProvider) ResponsesRetrieve(ctx *schemas.BifrostContext, k
 // ResponsesRetrieveStream implements schemas.ResponsesLifecycleProvider (GET
 // /interactions/{id}?stream=true).
 func (provider *VertexProvider) ResponsesRetrieveStream(ctx *schemas.BifrostContext, postHookRunner schemas.PostHookRunner, postHookSpanFinalizer func(context.Context), key schemas.Key, req *schemas.BifrostResponsesRetrieveRequest) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+	// The openai publisher rejects the stream query parameter.
+	if req != nil && isOpenAIPublisherResponseID(req.ResponseID) {
+		return nil, providerUtils.NewUnsupportedOperationError(schemas.ResponsesRetrieveStreamRequest, provider.GetProviderKey())
+	}
 	return lookupInteraction(provider, ctx, key, func(target *gemini.GeminiInteractionsTarget) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
 		return gemini.InteractionsRetrieveStream(ctx, target, postHookRunner, postHookSpanFinalizer, req)
 	})
@@ -421,6 +428,9 @@ func (provider *VertexProvider) ResponsesRetrieveStream(ctx *schemas.BifrostCont
 
 // ResponsesDelete implements schemas.ResponsesLifecycleProvider (DELETE /interactions/{id}).
 func (provider *VertexProvider) ResponsesDelete(ctx *schemas.BifrostContext, key schemas.Key, req *schemas.BifrostResponsesDeleteRequest) (*schemas.BifrostResponsesDeleteResponse, *schemas.BifrostError) {
+	if req != nil && isOpenAIPublisherResponseID(req.ResponseID) {
+		return provider.openAIPublisherDelete(ctx, key, req)
+	}
 	return lookupInteraction(provider, ctx, key, func(target *gemini.GeminiInteractionsTarget) (*schemas.BifrostResponsesDeleteResponse, *schemas.BifrostError) {
 		return gemini.InteractionsDelete(ctx, target, req)
 	})
@@ -428,6 +438,10 @@ func (provider *VertexProvider) ResponsesDelete(ctx *schemas.BifrostContext, key
 
 // ResponsesCancel implements schemas.ResponsesLifecycleProvider (POST /interactions/{id}/cancel).
 func (provider *VertexProvider) ResponsesCancel(ctx *schemas.BifrostContext, key schemas.Key, req *schemas.BifrostResponsesCancelRequest) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
+	// The openai publisher rejects background mode, so none of its responses is left to cancel.
+	if req != nil && isOpenAIPublisherResponseID(req.ResponseID) {
+		return nil, providerUtils.NewUnsupportedOperationError(schemas.ResponsesCancelRequest, provider.GetProviderKey())
+	}
 	return lookupInteraction(provider, ctx, key, func(target *gemini.GeminiInteractionsTarget) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
 		return gemini.InteractionsCancel(ctx, target, req)
 	})
@@ -436,6 +450,10 @@ func (provider *VertexProvider) ResponsesCancel(ctx *schemas.BifrostContext, key
 // ResponsesInputItems implements schemas.ResponsesLifecycleProvider from the input steps of GET
 // /interactions/{id}.
 func (provider *VertexProvider) ResponsesInputItems(ctx *schemas.BifrostContext, key schemas.Key, req *schemas.BifrostResponsesInputItemsRequest) (*schemas.BifrostResponsesInputItemsResponse, *schemas.BifrostError) {
+	// The openai publisher serves no input_items route.
+	if req != nil && isOpenAIPublisherResponseID(req.ResponseID) {
+		return nil, providerUtils.NewUnsupportedOperationError(schemas.ResponsesInputItemsRequest, provider.GetProviderKey())
+	}
 	return lookupInteraction(provider, ctx, key, func(target *gemini.GeminiInteractionsTarget) (*schemas.BifrostResponsesInputItemsResponse, *schemas.BifrostError) {
 		return gemini.InteractionsInputItems(ctx, target, req)
 	})
