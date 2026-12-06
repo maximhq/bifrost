@@ -718,6 +718,22 @@ func TestEntryOverride_ParamsPatchMergesIntoQualifiedUpstreamRow(t *testing.T) {
 	assert.Contains(t, s.GetSupportedParameters("openai/gpt-4o"), "tools")
 }
 
+// A patch also reaches the provider's own qualified row, so a lookup by
+// "<provider>/<model>" sees the saved flags rather than the upstream ones.
+func TestEntryOverride_ParamsPatchReachesProviderQualifiedRow(t *testing.T) {
+	s := newTestStore(t)
+	s.SetEntryOverrides(context.Background(), []configstoreTables.TableDatasheetOverride{
+		{ID: "tools", Provider: "openrouter", Model: "openai/gpt-6-luna", Mode: "chat", ParamsPatch: json.RawMessage(`{"supports_function_calling": true}`)},
+	})
+	s.applyModelParameters(map[string]json.RawMessage{
+		"openrouter/openai/gpt-6-luna": json.RawMessage(`{"provider":"openrouter","mode":"chat","supports_function_calling":false}`),
+		"openai/gpt-4.1":               json.RawMessage(`{"provider":"openai","mode":"image_generation"}`),
+	})
+	assert.Contains(t, s.GetSupportedParameters("openai/gpt-6-luna"), "tools")
+	assert.Contains(t, s.GetSupportedParameters("openrouter/openai/gpt-6-luna"), "tools", "the qualified row carries the provider's patch")
+	assert.NotContains(t, s.GetSupportedParameters("openai/gpt-4.1"), "tools", "rows without a patch are untouched")
+}
+
 // Without a config store the parameter indexes are rebuilt from the in-memory
 // sheet when overrides change.
 func TestEntryOverride_ParamsPatchWithoutConfigStoreRebuildsIndexes(t *testing.T) {
