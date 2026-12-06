@@ -53,6 +53,10 @@ resource "google_container_cluster" "bifrost" {
     workload_pool = "${var.project_id}.svc.id.goog"
   }
 
+  # The google provider defaults deletion_protection to true; terraform destroy fails
+  # with "cluster has deletion protection enabled" unless it is explicitly disabled here.
+  deletion_protection = false
+
   resource_labels = var.tags
 }
 
