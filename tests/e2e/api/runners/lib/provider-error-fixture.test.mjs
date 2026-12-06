@@ -93,3 +93,32 @@ test("upstream-zero-cost reports a zero usage.cost", async (t) => {
     .find((chunk) => chunk.usage);
   assert.equal(usage && usage.usage.cost, 0);
 });
+
+test("the Responses stream fixture sends a late output index", async (t) => {
+  const post = await startFixture(t);
+  const response = await post({ model: "gpt-5-pro", stream: true, input: "late-output-index-fixture" }, "/v1/responses");
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get("content-type"), /text\/event-stream/);
+  const events = (await response.text()).split("\n")
+    .filter((line) => line.startsWith("data: {"))
+    .map((line) => JSON.parse(line.slice(6)));
+  assert.equal(events[1].item.id, "ct_0");
+  assert.equal(events[1].output_index, undefined);
+  assert.deepEqual(events.slice(2, 4).map(({ item_id, output_index, delta }) => ({ item_id, output_index, delta })), [
+    { item_id: "ct_0", output_index: 0, delta: "print(" },
+    { item_id: undefined, output_index: 0, delta: "1)" },
+  ]);
+  assert.equal(events[4].input, "print(1)");
+});
+
+test("the Responses stream fixture sends a divergent terminal followed by a matching item", async (t) => {
+  const post = await startFixture(t);
+  const response = await post({ model: "gpt-5-pro", stream: true, input: "divergent-terminal-fixture" }, "/v1/responses");
+  assert.equal(response.status, 200);
+  const events = (await response.text()).split("\n")
+    .filter((line) => line.startsWith("data: {"))
+    .map((line) => JSON.parse(line.slice(6)));
+  assert.equal(events[2].delta, '{"path":');
+  assert.equal(events[3].arguments, '{"name":');
+  assert.equal(events[4].item.arguments, '{"path":"ok"}');
+});
