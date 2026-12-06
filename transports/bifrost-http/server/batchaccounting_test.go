@@ -4,14 +4,17 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"sync"
 	"testing"
 
 	bifrost "github.com/maximhq/bifrost/core"
+	"github.com/maximhq/bifrost/core/relay"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	cstables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/jobaccounting"
+	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/framework/modelcatalog"
 	"github.com/maximhq/bifrost/plugins/governance"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
@@ -222,7 +225,19 @@ func TestRemoveGovernanceRestartsRelaySweeper(t *testing.T) {
 	logger = noopTestLogger{}
 	defer func() { logger = prevLogger }()
 	ctx := context.Background()
-	cfg := &lib.Config{LiveStore: liveStoreForTest(t)}
+	cs, err := configstore.NewConfigStore(ctx, &configstore.Config{
+		Enabled: true, Type: configstore.ConfigStoreTypeSQLite,
+		Config: &configstore.SQLiteConfig{Path: filepath.Join(t.TempDir(), "config.db")},
+	}, noopTestLogger{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = cs.Close(ctx) })
+	ls, err := logstore.NewLogStore(ctx, &logstore.Config{
+		Enabled: true, Type: logstore.LogStoreTypeSQLite,
+		Config: &logstore.SQLiteConfig{Path: filepath.Join(t.TempDir(), "logs.db")},
+	}, noopTestLogger{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ls.Close(ctx) })
+	cfg := &lib.Config{LiveStore: liveStoreForTest(t), ConfigStore: cs, LogsStore: ls}
 	cfg.BasePlugins.Store(&[]schemas.BasePlugin{removableGovernancePlugin{}})
 	cfg.UpdatePluginOverallStatus(governance.PluginName, governance.PluginName, schemas.PluginStatusActive, nil, nil)
 	client, err := bifrost.Init(ctx, schemas.BifrostConfig{Account: lib.NewBaseAccount(cfg), Logger: bifrost.NewDefaultLogger(schemas.LogLevelError)})
@@ -230,7 +245,7 @@ func TestRemoveGovernanceRestartsRelaySweeper(t *testing.T) {
 	defer client.Shutdown()
 	bifrostCtx := schemas.NewBifrostContext(ctx, schemas.NoDeadline)
 	defer bifrostCtx.Cancel()
-	s := &BifrostHTTPServer{Ctx: bifrostCtx, Config: cfg, Client: client}
+	s := &BifrostHTTPServer{Ctx: bifrostCtx, Config: cfg, Client: client, relays: relay.NewManager(nil, nil)}
 	running, cancel := context.WithCancel(ctx)
 	defer cancel()
 	s.endpointSweeperCancel = cancel
@@ -239,5 +254,7 @@ func TestRemoveGovernanceRestartsRelaySweeper(t *testing.T) {
 	require.NoError(t, s.RemovePlugin(ctx, governance.PluginName))
 
 	assert.ErrorIs(t, running.Err(), context.Canceled, "the sweeper holding the removed plugin is stopped")
+	assert.NotNil(t, s.endpointSweeperCancel, "a replacement sweeper is started")
+	assert.True(t, s.relays.HasJobLookup(), "the replacement sweeper wired the relay job lookup")
 	assert.Nil(t, s.endpointUsageReporter(), "and no reporter is left for a new one")
 }
