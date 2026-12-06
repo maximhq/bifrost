@@ -2779,11 +2779,6 @@ func TestPostMCPHookDropsArgumentsOfAnUnauthenticatedRefusal(t *testing.T) {
 			if !held && pendingValue.(*logstore.MCPToolLog).ArgumentsParsed == nil {
 				t.Fatal("arguments are captured in PreMCPHook, before governance has refused anything")
 			}
-			if tc.wantArgs && tc.virtualKey != "" {
-				// Governance resolved the key and stamped its decision before refusing the tool.
-				ctx.SetValue(schemas.BifrostContextKeyGovernanceVirtualKeyID, "vk-1")
-			}
-
 			_, _, err = plugin.PostMCPHook(ctx, nil, &schemas.BifrostError{
 				Type:       &tc.errType,
 				StatusCode: &tc.statusCode,

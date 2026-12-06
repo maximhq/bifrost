@@ -389680,7 +389680,7 @@
     },
     {
       "name": "450. A request refused with no caller accepted is logged without its content (unauthenticated-refusal-logs) [SERIAL]",
-      "description": "With enforce_auth_on_inference on, governance refuses a request it accepts no caller for: 401 virtual_key_required when nothing was presented, 401 access_not_found when a virtual key that matches nothing was. Governance refuses in its PreLLMHook, which runs after logging's, so logging had already captured the messages and wrote them to the log store with the refusal: anyone who could reach the gateway could store text of their choosing. The row is still written, as the record of the refusal, and now carries none of the request's content. [SERIAL]: the folder turns enforce_auth_on_inference on, which every other row depends on, so the harness runs it in its own pass, alone against the gateway. It reads the stored client config, sends it back with the setting on, sends the two refused chat requests under one fresh session id and one refused relay call (harness-relay-pricing, from the shared profile) under a fresh request id, restores and verifies the original setting, then reads the log rows: two error rows for the session and one Relay Logs row, none carrying the text the requests sent. No request reaches a provider or the relay upstream, and neither config PUT is sent unless this run read the stored config first. Run with FEATURE=\"unauthenticated-refusal-logs\".",
+      "description": "With enforce_auth_on_inference on, governance refuses a request it accepts no caller for: 401 virtual_key_required when nothing was presented, 401 access_not_found when a virtual key that matches nothing was. Governance refuses in its PreLLMHook, which runs after logging's, so logging had already captured the messages and wrote them to the log store with the refusal: anyone who could reach the gateway could store text of their choosing. The row is still written, as the record of the refusal, and now carries none of the request's content. [SERIAL]: the folder turns enforce_auth_on_inference on, which every other row depends on, so the harness runs it in its own pass, alone against the gateway. It reads the stored client config, sends it back with the setting on, sends the two refused chat requests under one fresh session id and one refused relay call (harness-relay-pricing, from the shared profile) under a fresh request id, restores and verifies the original setting, then reads the log rows: two error rows for the session and one Relay Logs row, none carrying the text the requests sent. No request reaches a provider or the relay upstream, neither config PUT is sent unless this run read the stored config first, and no probe is sent unless this run turned the setting on (it fails, naming that, instead). Run with FEATURE=\"unauthenticated-refusal-logs\".",
       "item": [
         {
           "name": "[EXPECT-200] openai unauthenticated-refusal-logs read current config",
@@ -389692,7 +389692,8 @@
                 "exec": [
                   "// Collection variables outlive a run in Postman: a snapshot left by an earlier run is not this gateway's config.",
                   "pm.collectionVariables.unset('unauthRefusalClientConfig');",
-                  "pm.collectionVariables.unset('unauthRefusalOriginal');"
+                  "pm.collectionVariables.unset('unauthRefusalOriginal');",
+                  "pm.collectionVariables.unset('unauthRefusalEnforced');"
                 ]
               }
             },
@@ -389765,7 +389766,8 @@
                 "exec": [
                   "pm.test('unauthenticated-refusal-logs: inference auth turned on', function () {",
                   "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
-                  "});"
+                  "});",
+                  "if (pm.response.code === 200) { pm.collectionVariables.set('unauthRefusalEnforced', '1'); }"
                 ]
               }
             }
@@ -389805,6 +389807,13 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
+                  "if (pm.collectionVariables.get('unauthRefusalEnforced') !== '1') {",
+                  "  pm.test('enforce_auth_on_inference was turned on by this run before the probe is sent', function () {",
+                  "    pm.expect.fail('enforce_auth_on_inference was not confirmed on in this run, so the probe was not sent: it could reach a provider or the relay upstream');",
+                  "  });",
+                  "  pm.execution.skipRequest();",
+                  "  return;",
+                  "}",
                   "// A fresh session per run: collection variables outlive a run in Postman, and a read that",
                   "// picked up an earlier run's rows would see 4, not 2.",
                   "pm.collectionVariables.set('unauthRefusalSession', 'harness-unauthenticated-refusal-logs-' + pm.variables.replaceIn('{{$guid}}'));"
@@ -389862,6 +389871,21 @@
         {
           "name": "[EXPECT-401] openai gpt-4o-mini with inference auth on, a chat request with a virtual key that matches nothing is refused - unauthenticated-refusal-logs",
           "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.collectionVariables.get('unauthRefusalEnforced') !== '1') {",
+                  "  pm.test('enforce_auth_on_inference was turned on by this run before the probe is sent', function () {",
+                  "    pm.expect.fail('enforce_auth_on_inference was not confirmed on in this run, so the probe was not sent: it could reach a provider or the relay upstream');",
+                  "  });",
+                  "  pm.execution.skipRequest();",
+                  "  return;",
+                  "}"
+                ]
+              }
+            },
             {
               "listen": "test",
               "script": {
@@ -389922,6 +389946,13 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
+                  "if (pm.collectionVariables.get('unauthRefusalEnforced') !== '1') {",
+                  "  pm.test('enforce_auth_on_inference was turned on by this run before the probe is sent', function () {",
+                  "    pm.expect.fail('enforce_auth_on_inference was not confirmed on in this run, so the probe was not sent: it could reach a provider or the relay upstream');",
+                  "  });",
+                  "  pm.execution.skipRequest();",
+                  "  return;",
+                  "}",
                   "pm.collectionVariables.set('unauthRefusalRelayId', 'harness-unauthenticated-refusal-logs-relay-' + pm.variables.replaceIn('{{$guid}}'));"
                 ]
               }

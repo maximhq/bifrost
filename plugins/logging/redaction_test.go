@@ -116,3 +116,46 @@ func TestAttachMCPLogRedactionDataSkipsUnavailableContent(t *testing.T) {
 
 	assert.Nil(t, entry.RedactionData)
 }
+
+// TestUnauthenticatedRefusalCarriesNoRedactionData: the mappings hold the original values a
+// guardrail replaced, so a row whose content is dropped because governance accepted no caller for
+// the request keeps none, on the insert path and on the reconcile onto an evicted partial. A
+// refusal of a caller governance did accept keeps them.
+func TestUnauthenticatedRefusalCarriesNoRedactionData(t *testing.T) {
+	refusal := func(statusCode int) *schemas.BifrostError {
+		return &schemas.BifrostError{StatusCode: &statusCode, ExtraFields: schemas.BifrostErrorExtraFields{ErrorType: schemas.ErrorTypePolicyAccessDenied}}
+	}
+	for _, tc := range []struct {
+		name       string
+		statusCode int
+		reconcile  bool
+		wantData   bool
+	}{
+		{name: "refused with no caller accepted", statusCode: 401},
+		{name: "refused with no caller accepted, reconciling onto a partial", statusCode: 401, reconcile: true},
+		{name: "an accepted caller refused", statusCode: 403, wantData: true},
+		{name: "an accepted caller refused, reconciling onto a partial", statusCode: 403, reconcile: true, wantData: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plugin := policyTestPlugin(t, nil, nil, false)
+			plugin.ctx = context.Background()
+			plugin.writeQueue = make(chan *writeQueueEntry, 1)
+			ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+			schemas.SetRedactionDataOnContext(ctx, schemas.RedactionData{
+				ReversibleMappings: schemas.RedactionMapsByPhase{Input: map[string]string{"EMAIL-1": "alex_rivera@gmail.com"}},
+			})
+			entry := &logstore.Log{ID: "req-refused", ErrorDetailsParsed: refusal(tc.statusCode)}
+
+			var queued *logstore.Log
+			if tc.reconcile {
+				plugin.persistCompletedEntry(ctx, entry, true)
+				queued = (<-plugin.writeQueue).logUpdate
+			} else {
+				plugin.storeOrEnqueueEntry(ctx, entry, nil)
+				queued = (<-plugin.writeQueue).log
+			}
+			require.NotNil(t, queued)
+			assert.Equal(t, tc.wantData, queued.RedactionData != nil)
+		})
+	}
+}

@@ -2963,7 +2963,8 @@ func (p *LoggerPlugin) persistCompletedEntry(ctx *schemas.BifrostContext, entry 
 	}
 	policy := p.resolveContentPolicy(ctx)
 	entry.ContentHidden = !policy.visible()
-	attachLogRedactionData(ctx, entry, policy.visible())
+	// The mappings hold the original values, so a refusal with no caller accepted keeps none.
+	attachLogRedactionData(ctx, entry, policy.visible() && !refusedUnauthenticated(entry.ErrorDetailsParsed))
 	p.enqueueLogUpdate(entry, p.makeReconcileCallback())
 }
 
@@ -3126,8 +3127,9 @@ func (p *LoggerPlugin) storeOrEnqueueEntry(ctx *schemas.BifrostContext, entry *l
 	entry.ContentHidden = !policy.visible()
 	// Redaction mappings exist to reveal redacted content on permitted UI
 	// reads; hidden entries serve no content back, so attach only when the
-	// content is actually visible.
-	attachLogRedactionData(ctx, entry, policy.visible())
+	// content is actually visible. They hold the original values, so a row whose
+	// content was dropped because no caller was accepted keeps none either.
+	attachLogRedactionData(ctx, entry, policy.visible() && !refusedUnauthenticated(entry.ErrorDetailsParsed))
 	// An output-monitor guardrail still evaluating the response holds the row at
 	// the writer hand-off (see holdForDeferredGuardrail).
 	entry.DeferredGuardrail, _ = schemas.DeferredGuardrailResultFromContext(ctx)
