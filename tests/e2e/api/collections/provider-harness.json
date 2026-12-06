@@ -321860,6 +321860,53 @@
       ]
     },
     {
+      "name": "448. Usage estimation opt-out rejects null (#10216 / PR #10297) [SERIAL]",
+      "description": "PUT /api/config accepts only booleans for disable_usage_estimation when supplied. Explicit null must not be interpreted as false and turn estimation back on.",
+      "item": [
+        {
+          "name": "448.1 [EXPECT-400] openai usage estimation opt-out rejects null on PUT /api/config - #10216",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('explicit null is not a valid usage estimation opt-out', function () {",
+                  "  var text = pm.response.text();",
+                  "  pm.expect(pm.response.code, 'failed: ' + text).to.eql(400);",
+                  "  pm.expect(text, 'failed: ' + text).to.include('disable_usage_estimation must be true or false');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"client_config\":{\"log_retention_days\":7,\"disable_usage_estimation\":null}}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/config",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
       "name": "326. Usage estimation tokenizer setting (usage-estimation-tokenizers) (PR #9657) [SERIAL]",
       "description": "client_config.usage_estimation_tokenizers lists the embedded tokenizer families (anthropic, deepseek, llama2, llama3, or all) a cancelled stream's usage is estimated with. These cases pin the PUT /api/config contract: an unknown family is refused with 400, names are stored trimmed, lowercased and de-duplicated, a save that a later check rejects (here an invalid mcp_code_mode_binding_level) stores nothing, a save that omits the field keeps the stored list, and an empty list clears it. The handler used to apply the new list to the running client before the later checks and the database write, so a request that returned 400 still switched families; it now applies nothing itself and the reload after a successful save hands the stored list to the client. The harness can only observe the stored list: which tokenizer the running client uses is covered by Go tests (TestUpdateConfig_UsageEstimationTokenizers, TestReloadClientConfigFromConfigStore_AppliesUsageEstimationTokenizers, TestUsageEstimationTokenizersFollowConfig). The folder reads the stored list first and restores it last; an interrupted run can leave anthropic and llama3 enabled. No provider calls; the openai keyword is a harness filter label. Run with FEATURE=usage-estimation-tokenizers.",
       "item": [
