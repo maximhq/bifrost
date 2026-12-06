@@ -365,13 +365,12 @@ func TestPreLLMHookBindsProviderObjectsToTheCreatingVirtualKey(t *testing.T) {
 
 // With client.enforce_vk_object_ownership turned off, every virtual key reaches every provider
 // object and lists come back whole, but creators are still recorded, so turning the setting back
-// on also binds what was created while it was off. Unset (nil) means on. The plugin reads the setting
-// through a pointer into the live client config, so a flip takes effect on the next request.
+// on also binds what was created while it was off. Unset means on. The plugin reads the setting on
+// every request, so a flip takes effect on the next one.
 func TestProviderObjectOwnershipFollowsTheClientSetting(t *testing.T) {
 	plugin, store := newProviderJobTestPlugin(t)
 	require.True(t, plugin.objectOwnershipEnforced(), "an unset setting enforces ownership")
-	enforced := false
-	plugin.objectOwnershipEnforcedFn = func() bool { return enforced }
+	saveClientSettings(t, plugin.live, configstore.ClientConfig{EnforceVKObjectOwnership: false})
 	other := "vk-someone-else"
 	for _, kind := range []string{configstoreTables.ProviderObjectKindFile, configstoreTables.ProviderObjectKindVideo, configstoreTables.ProviderObjectKindContainer, configstoreTables.ProviderObjectKindCachedContent} {
 		seedProviderObject(t, store, kind, "openai", kind+"-other", other)
@@ -426,7 +425,7 @@ func TestProviderObjectOwnershipFollowsTheClientSetting(t *testing.T) {
 	}
 
 	// Turning the setting on binds the objects, including the ones recorded while it was off.
-	enforced = true
+	saveClientSettings(t, plugin.live, configstore.ClientConfig{EnforceVKObjectOwnership: true})
 	_, shortCircuit, err = plugin.PreLLMHook(presentCtx(mcpTestVKValue), providerObjectRequests("file-other")[schemas.FileRetrieveRequest])
 	require.NoError(t, err)
 	require.NotNil(t, shortCircuit, "another key's object is refused once the setting is on")
@@ -1415,8 +1414,7 @@ func BenchmarkPreLLMHookProviderObjectChecks(b *testing.B) {
 	defer store.Close(context.Background())
 	plugin := newAccessTestPlugin(b, buildVKForMCPStamping(nil), nil)
 	plugin.configStore = store
-	enforced := false
-	plugin.objectOwnershipEnforcedFn = func() bool { return enforced }
+	saveClientSettings(b, plugin.live, configstore.ClientConfig{EnforceVKObjectOwnership: false})
 	text := "hello"
 	cases := map[string]func() *schemas.BifrostRequest{
 		"chat_no_references": func() *schemas.BifrostRequest {
@@ -1440,7 +1438,7 @@ func BenchmarkPreLLMHookProviderObjectChecks(b *testing.B) {
 		for _, name := range []string{"chat_no_references", "file_retrieve", "passthrough_no_references", "passthrough_responses_body"} {
 			build := cases[name]
 			b.Run(mode+"/"+name, func(b *testing.B) {
-				enforced = mode == "on"
+				saveClientSettings(b, plugin.live, configstore.ClientConfig{EnforceVKObjectOwnership: mode == "on"})
 				b.ReportAllocs()
 				for i := 0; i < b.N; i++ {
 					if _, _, err := plugin.PreLLMHook(presentCtx(mcpTestVKValue), build()); err != nil {

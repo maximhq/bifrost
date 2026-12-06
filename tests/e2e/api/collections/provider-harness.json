@@ -26,6 +26,10 @@
           "// Absent => harness baseline (compat config off). Lets the suite run once with compat off and once with compat on.",
           "var __compat = (pm.environment.get('compat') || pm.variables.get('compat') || '');",
           "if (__compat) { pm.request.headers.upsert({ key: 'x-bf-compat', value: String(__compat) }); }",
+          "// [COMPAT-SKIP] rows assert a wire value that compat may legitimately drop (e.g. seed missing from the catalog parameter list), so they only run without compat.",
+          "if (__compat && name.indexOf('[COMPAT-SKIP]') !== -1) {",
+          "  pm.execution.skipRequest();",
+          "}",
           "// Prompt-caching harness (Round 31): stable per-run nonce so write/read pairs share a cold-then-warm prefix.",
           "if (!pm.collectionVariables.get('pcNonce')) { pm.collectionVariables.set('pcNonce', String(Date.now())); }"
         ]
@@ -192632,6 +192636,579 @@
       ]
     },
     {
+      "name": "Async job submit: credential required when inference auth is enforced, result TTL bounded (async-submit-admission) [SERIAL]",
+      "description": "Wire-level pins for async job submits. [SERIAL]: the first rows change client config every other row depends on, so the harness runs this folder in its own pass, alone against the gateway. It reads the stored client config, sends the full config back with enforce_auth_on_inference on, and restores and verifies the original afterwards. Rows: (1) with inference auth on, a native async chat submit (POST /v1/async/chat/completions) that carries no credential answers 401 with an error body and no job id, where it used to answer 202 and fail the job later in the background; (2) the same submit through an SDK route (POST /openai/v1/responses with x-bf-async: true) answers 401 the same way; (3) with the original config back, a native async chat submit asking for a 100-year result TTL (x-bf-async-job-result-ttl: 3153600000) is accepted, and once the job completes its expires_at is at most 30 days (2592000 seconds) after completed_at. expires_at is only written when a job finishes, so the retrieve row waits for the job before it reads. Run with FEATURE=\"async-submit-admission\". The two result-TTL cases run with enforce_auth_on_inference turned off, so they submit and read the job without a credential whatever the profile's own setting is; the saved config is restored after them.",
+      "item": [
+        {
+          "name": "[EXPECT-200] openai async-submit-admission read current config",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.unset('asyncAdmissionClientConfig');",
+                  "pm.collectionVariables.unset('asyncAdmissionOriginal');",
+                  "pm.collectionVariables.unset('asyncAdmissionApplied');",
+                  "pm.collectionVariables.unset('asyncAdmissionTtlJobId');",
+                  "pm.test('async-submit-admission: read the stored client config', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var cc = pm.response.json().client_config;",
+                  "  pm.expect(cc, pm.response.text()).to.be.an('object');",
+                  "  // The folder sends this config back unchanged, and PUT /api/config refuses log_retention_days below 1.",
+                  "  // A row an older build left at 0 is reported here; the folder never writes a retention the profile did not have.",
+                  "  pm.expect(cc.log_retention_days >= 1, 'the saved log_retention_days is ' + cc.log_retention_days + ', which PUT /api/config refuses, so this folder cannot send the config back. Set log_retention_days to 1 or more on this profile and run again').to.equal(true);",
+                  "  pm.collectionVariables.set('asyncAdmissionClientConfig', JSON.stringify(cc));",
+                  "  pm.collectionVariables.set('asyncAdmissionOriginal', JSON.stringify({ enforce_auth_on_inference: cc.enforce_auth_on_inference === true }));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/config?from_db=true",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ],
+              "query": [
+                {
+                  "key": "from_db",
+                  "value": "true"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-200] openai async-submit-admission turn inference auth on",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var ready = pm.collectionVariables.get('asyncAdmissionClientConfig');",
+                  "pm.test('prerequisite: the stored client config was read - async-submit-admission', function () { pm.expect(ready, 'the read-config step did not save the client config, so this request is not sent').to.be.a('string').and.not.empty; });",
+                  "if (!ready && pm.execution && pm.execution.skipRequest) pm.execution.skipRequest();",
+                  "var cc = JSON.parse(pm.collectionVariables.get('asyncAdmissionClientConfig') || '{}');",
+                  "cc.enforce_auth_on_inference = true;",
+                  "pm.variables.set('asyncAdmissionBody', JSON.stringify({ client_config: cc }));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('async-submit-admission: inference auth turned on', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  pm.collectionVariables.set('asyncAdmissionApplied', 'on');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/config",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{asyncAdmissionBody}}"
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-401] openai/gpt-4o-mini native async chat submit without a credential is refused and returns no job (POST /v1/async/chat/completions) - async-submit-admission",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var applied = pm.collectionVariables.get('asyncAdmissionApplied');",
+                  "pm.test('prerequisite: inference auth was turned on - async-submit-admission', function () { pm.expect(applied, 'the setup step did not turn inference auth on, so this request is not sent').to.equal('on'); });",
+                  "if (applied !== 'on' && pm.execution && pm.execution.skipRequest) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Inference auth is on and the submit carries no virtual key, direct key or identity.",
+                  "// The submit itself must answer 401; a 202 here means a job was stored and left to fail in the background.",
+                  "var text = pm.response.text();",
+                  "var json = {}; try { json = pm.response.json() || {}; } catch (e) { json = {}; }",
+                  "pm.test('native async submit without a credential answers 401', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + text).to.equal(401);",
+                  "});",
+                  "pm.test('the reply is an error, not a job', function () {",
+                  "  pm.expect(json.error, 'no error object: ' + text).to.be.an('object');",
+                  "  pm.expect(json.error.message, 'no error message: ' + text).to.be.a('string').that.is.not.empty;",
+                  "  // The 401 must be the submit's own refusal. Another layer answering 401 first (dashboard auth says only \"Unauthorized\")",
+                  "  // would not show that the submit was checked before a job was stored.",
+                  "  pm.expect(json.error.message, 'the 401 is not the async submit refusal: ' + text).to.include('virtual key is required');",
+                  "  pm.expect(json.id, 'a job id was returned: ' + text).to.equal(undefined);",
+                  "  pm.expect(json.created_at, 'a job record was returned: ' + text).to.equal(undefined);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/async/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "async",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-4o-mini\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: ok\"\n    }\n  ],\n  \"max_tokens\": 3\n}"
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-401] openai/gpt-4o-mini SDK-route async responses submit without a credential is refused and returns no job (POST /openai/v1/responses with x-bf-async) - async-submit-admission",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var applied = pm.collectionVariables.get('asyncAdmissionApplied');",
+                  "pm.test('prerequisite: inference auth was turned on - async-submit-admission', function () { pm.expect(applied, 'the setup step did not turn inference auth on, so this request is not sent').to.equal('on'); });",
+                  "if (applied !== 'on' && pm.execution && pm.execution.skipRequest) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Same submit through the OpenAI SDK route: x-bf-async: true turns POST /openai/v1/responses into a job submit.",
+                  "// An accepted submit on this route answers 200 with the job id as the response id.",
+                  "var text = pm.response.text();",
+                  "var json = {}; try { json = pm.response.json() || {}; } catch (e) { json = {}; }",
+                  "pm.test('SDK-route async submit without a credential answers 401', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + text).to.equal(401);",
+                  "});",
+                  "pm.test('the reply is an error, not a job', function () {",
+                  "  pm.expect(json.error, 'no error object: ' + text).to.be.an('object');",
+                  "  // The 401 must be the submit's own refusal, not another layer's (dashboard auth says only \"Unauthorized\").",
+                  "  pm.expect(String(json.error.message || ''), 'the 401 is not the async submit refusal: ' + text).to.match(/authentication is required to create an async job|virtual key is required/);",
+                  "  pm.expect(json.id, 'a job id was returned: ' + text).to.equal(undefined);",
+                  "  pm.expect(json.status, 'a job status was returned: ' + text).to.equal(undefined);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-async",
+                "value": "true"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "responses"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-4o-mini\",\n  \"input\": \"Reply with the single word: ok\",\n  \"max_output_tokens\": 16\n}"
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-200] openai async-submit-admission turn inference auth off for the result TTL cases",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var ready = pm.collectionVariables.get('asyncAdmissionClientConfig');",
+                  "pm.test('prerequisite: the stored client config was read - async-submit-admission', function () { pm.expect(ready, 'the read-config step did not save the client config, so this request is not sent').to.be.a('string').and.not.empty; });",
+                  "if (!ready && pm.execution && pm.execution.skipRequest) pm.execution.skipRequest();",
+                  "var cc = JSON.parse(pm.collectionVariables.get('asyncAdmissionClientConfig') || '{}');",
+                  "cc.enforce_auth_on_inference = false;",
+                  "pm.variables.set('asyncAdmissionBody', JSON.stringify({ client_config: cc }));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('async-submit-admission: inference auth turned off for the result TTL cases', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  pm.collectionVariables.set('asyncAdmissionApplied', 'off');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/config",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{asyncAdmissionBody}}"
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-202] openai/gpt-4o-mini native async chat submit asking for a 100-year result TTL is accepted (x-bf-async-job-result-ttl: 3153600000) - async-submit-admission",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var applied = pm.collectionVariables.get('asyncAdmissionApplied');",
+                  "pm.test('prerequisite: inference auth was turned off for the result TTL cases - async-submit-admission', function () { pm.expect(applied, 'the setup step did not turn inference auth off, so this request is not sent').to.equal('off'); });",
+                  "if (applied !== 'off' && pm.execution && pm.execution.skipRequest) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var text = pm.response.text();",
+                  "var json = {}; try { json = pm.response.json() || {}; } catch (e) { json = {}; }",
+                  "pm.collectionVariables.set('asyncAdmissionTtlJobId', '');",
+                  "pm.test('async submit with an over-long result TTL is accepted', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + text).to.equal(202);",
+                  "});",
+                  "pm.test('returns an async job id', function () {",
+                  "  pm.expect(json.id, 'no job id: ' + text).to.be.a('string').that.is.not.empty;",
+                  "  pm.collectionVariables.set('asyncAdmissionTtlJobId', json.id);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-async-job-result-ttl",
+                "value": "3153600000"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/async/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "async",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-4o-mini\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: ok\"\n    }\n  ],\n  \"max_tokens\": 3\n}"
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-200] openai/gpt-4o-mini async chat retrieve: result expiry is at most 30 days after completion (GET /v1/async/chat/completions/{job_id}) - async-submit-admission",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// expires_at is written when the job finishes, and a retrieve answers 202 until then.",
+                  "// Wait for the job to leave pending/processing (up to 30 reads, one second apart) before the row's own read.",
+                  "// Only 202 (still pending) is retried. A transport error or any other status is recorded and fails the row.",
+                  "var jobId = pm.collectionVariables.get('asyncAdmissionTtlJobId');",
+                  "pm.test('prerequisite: the result TTL submit returned a job id - async-submit-admission', function () { pm.expect(pm.collectionVariables.get('asyncAdmissionTtlJobId'), 'the result TTL submit did not return a job id, so this request is not sent').to.be.a('string').and.not.empty; });",
+                  "if (!pm.collectionVariables.get('asyncAdmissionTtlJobId') && pm.execution && pm.execution.skipRequest) pm.execution.skipRequest();",
+                  "pm.collectionVariables.set('asyncAdmissionPollFailure', '');",
+                  "function waitForJob(attempt) {",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/v1/async/chat/completions/' + jobId, method: 'GET' }, function (err, res) {",
+                  "    if (err) { pm.collectionVariables.set('asyncAdmissionPollFailure', 'poll ' + (attempt + 1) + ' failed: ' + err); return; }",
+                  "    if (res.code === 200) { return; }",
+                  "    if (res.code !== 202) { pm.collectionVariables.set('asyncAdmissionPollFailure', 'poll ' + (attempt + 1) + ' answered ' + res.code + ': ' + res.text().slice(0, 300)); return; }",
+                  "    if (attempt < 30) { setTimeout(function () { waitForJob(attempt + 1); }, 1000); }",
+                  "  });",
+                  "}",
+                  "if (jobId) { waitForJob(0); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var text = pm.response.text();",
+                  "var json = {}; try { json = pm.response.json() || {}; } catch (e) { json = {}; }",
+                  "pm.test('the submit row produced a job id', function () {",
+                  "  pm.expect(pm.collectionVariables.get('asyncAdmissionTtlJobId'), 'no job id from the submit row').to.be.a('string').that.is.not.empty;",
+                  "});",
+                  "pm.test('every poll before this read answered 202 or 200', function () {",
+                  "  pm.expect(pm.collectionVariables.get('asyncAdmissionPollFailure') || '', 'failed: ' + pm.collectionVariables.get('asyncAdmissionPollFailure')).to.equal('');",
+                  "});",
+                  "pm.test('the job completed', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + text).to.equal(200);",
+                  "  pm.expect(json.status, 'job not completed: ' + text).to.equal('completed');",
+                  "});",
+                  "// 3153600000 seconds was asked for; the stored TTL is capped at 30 days (2592000 seconds), or at the",
+                  "// deployment's own async_job_result_ttl when that is set longer than 30 days.",
+                  "var storedDefault = 0; try { storedDefault = Number(JSON.parse(pm.collectionVariables.get('asyncAdmissionClientConfig') || '{}').async_job_result_ttl) || 0; } catch (e) { storedDefault = 0; }",
+                  "var ttlCeiling = Math.max(2592000, storedDefault);",
+                  "pm.test('expires_at is 30 days after completed_at, or the configured default when that is longer', function () {",
+                  "  pm.expect(json.completed_at, 'no completed_at: ' + text).to.be.a('string').that.is.not.empty;",
+                  "  pm.expect(json.expires_at, 'no expires_at: ' + text).to.be.a('string').that.is.not.empty;",
+                  "  var ttlSeconds = (Date.parse(json.expires_at) - Date.parse(json.completed_at)) / 1000;",
+                  "  pm.expect(ttlSeconds, 'expiry is not a readable time: ' + text).to.be.a('number');",
+                  "  pm.expect(ttlSeconds === ttlSeconds, 'expiry is not a readable time: ' + text).to.equal(true);",
+                  "  pm.expect(ttlSeconds, 'result expires before it completed: ' + text).to.be.above(0);",
+                  "  pm.expect(ttlSeconds, 'result TTL of ' + ttlSeconds + 's is above ' + ttlCeiling + 's: ' + text).to.be.at.most(ttlCeiling + 5);",
+                  "  pm.expect(ttlSeconds, 'result TTL of ' + ttlSeconds + 's is below the clamped ' + ttlCeiling + 's, so the requested TTL was not applied: ' + text).to.be.at.least(ttlCeiling - 5);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/v1/async/chat/completions/{{asyncAdmissionTtlJobId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "async",
+                "chat",
+                "completions",
+                "{{asyncAdmissionTtlJobId}}"
+              ]
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-200] openai async-submit-admission restore original config",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var ready = pm.collectionVariables.get('asyncAdmissionClientConfig');",
+                  "pm.test('prerequisite: the stored client config was read - async-submit-admission', function () { pm.expect(ready, 'the read-config step did not save the client config, so this request is not sent').to.be.a('string').and.not.empty; });",
+                  "if (!ready && pm.execution && pm.execution.skipRequest) pm.execution.skipRequest();",
+                  "var cc = JSON.parse(pm.collectionVariables.get('asyncAdmissionClientConfig') || '{}');",
+                  "pm.variables.set('asyncAdmissionBody', JSON.stringify({ client_config: cc }));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('async-submit-admission: original client config restored', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/config",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{asyncAdmissionBody}}"
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-200] openai async-submit-admission original config restored",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var ready = pm.collectionVariables.get('asyncAdmissionClientConfig');",
+                  "pm.test('prerequisite: the stored client config was read - async-submit-admission', function () { pm.expect(ready, 'the read-config step did not save the client config, so this request is not sent').to.be.a('string').and.not.empty; });",
+                  "if (!ready && pm.execution && pm.execution.skipRequest) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('async-submit-admission: enforce_auth_on_inference is back to what it was', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var cc = pm.response.json().client_config || {};",
+                  "  pm.expect({ enforce_auth_on_inference: cc.enforce_auth_on_inference === true }, pm.response.text()).to.eql(JSON.parse(pm.collectionVariables.get('asyncAdmissionOriginal') || '{}'));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/config?from_db=true",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ],
+              "query": [
+                {
+                  "key": "from_db",
+                  "value": "true"
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
       "name": "141. Gemini image + transcription ExtraParams survive fallback and retry attempts (#7826) (extra-params-fallback)",
       "description": "Issue #7826. The Gemini image and transcription converters (ToGeminiImageGenerationRequest, ToGeminiImageEditRequest, ToImagenImageGenerationRequest, ToImagenImageEditRequest, ToGeminiTranscriptionRequest in core/providers/gemini) assigned the Bifrost request's ExtraParams map to the outbound request and then deleted the keys they mapped into typed fields (safetySettings, cachedContent, labels; the Imagen parameter set). The map was shared, so the deletes also removed those keys from the Bifrost request. Converters run once per retry and once per fallback attempt on the same request (prepareFallbackRequest copies the struct shallowly, so the Params pointer and its map are shared), so from the second attempt on the request was sent without them. Both the gemini and vertex providers use these converters. #7138 fixed the same aliasing for chat and Responses.\n\nProduction path pinned here: POST /v1/images/generations and /v1/audio/transcriptions with a primary model that does not exist and a single valid fallback. Gemini 404s the primary after conversion already ran, Bifrost re-converts the same request for the fallback, and x-bf-send-back-raw-request echoes the fallback attempt's provider body in extra_fields.raw_request.\n\nCases: (1) gemini/gemini-2.5-flash-image: raw_request of the fallback attempt still carries safetySettings. (2) vertex/gemini-2.5-flash-image: same, plus labels. (3) [EXPECT-4XX] gemini/gemini-2.5-flash transcription with a bogus cached_content: multipart values are strings so cached_content is the only typed key reachable on this route; the fallback attempt must still carry it, which Gemini rejects. Red before the fix (200, the clip is transcribed without the cache ref), green after.\n\nThe two Imagen converters (ToImagenImageGenerationRequest / ToImagenImageEditRequest) are pinned by Go unit tests in core/providers/gemini/images_test.go only: the shared harness profile has no Imagen model.",
       "item": [
@@ -201101,6 +201678,319 @@
               }
             }
           ]
+        }
+      ]
+    },
+    {
+      "name": "383. Passthrough streamed completions report usage without the caller asking (passthrough-stream-usage) (PR #10439)",
+      "description": "A streamed chat or text completion reports its token usage only in a trailing chunk, and the upstream sends that chunk only when the request sets stream_options.include_usage. The typed routes always set it. The catch-all passthrough routes (/openai_passthrough and /azure_passthrough) now set it too on the body they send upstream, so a streamed call ends with the standard usage chunk and is metered even when the caller left the option out. These rows pin: a streamed OpenAI passthrough chat with no stream_options ends with a usage chunk before [DONE]; a caller that already set include_usage gets the same chunk; a streamed Azure deployment chat through /azure_passthrough with no stream_options ends with a usage chunk; and a non-streamed OpenAI passthrough chat is sent as written (the upstream refuses stream_options on a non-streamed request, so a 200 with no mention of it shows the body was left alone). Like folder 9, the requests carry no Authorization header: Bifrost supplies its configured key. A streamed text completion (/v1/completions) with no stream_options is covered too: the same rule fills in include_usage there. Every streaming case fails on an error frame, on a data line that is not valid JSON, and on any data after [DONE].",
+      "item": [
+        {
+          "name": "openai gpt-4o-mini /openai_passthrough/v1/chat/completions streamed with no stream_options ends with a usage chunk - passthrough-stream-usage - #10439",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// A streamed completion reports what it consumed only in a trailing chunk that carries a",
+                  "// usage object, sent before the [DONE] line. The passthrough route asks the upstream for that",
+                  "// chunk on every streamed chat or text completion, whatever the caller put in the body.",
+                  "var text = pm.response.text();",
+                  "pm.test('openai passthrough stream, no stream_options: status is 200', function () { pm.expect(pm.response.code, 'failed: ' + text).to.equal(200); });",
+                  "var frames = 0;",
+                  "var doneSeen = false;",
+                  "var usageBeforeDone = null;",
+                  "var usageAfterDone = false;",
+                  "var dataAfterDone = false;",
+                  "var errorFrame = null;",
+                  "var badFrames = 0;",
+                  "var generated = '';",
+                  "text.split(/\\r?\\n/).forEach(function (line) {",
+                  "  if (line.indexOf('data:') !== 0) { return; }",
+                  "  var data = line.slice(5).trim();",
+                  "  if (!data) { return; }",
+                  "  // [DONE] is the last data line of the stream: anything after it is a failure.",
+                  "  if (doneSeen) { dataAfterDone = true; }",
+                  "  if (data === '[DONE]') { doneSeen = true; return; }",
+                  "  var frame;",
+                  "  // A data line that is not JSON is corrupted completion data, not something to skip.",
+                  "  try { frame = JSON.parse(data); } catch (e) { badFrames += 1; return; }",
+                  "  frames += 1;",
+                  "  if (frame && frame.error && !errorFrame) { errorFrame = frame.error; }",
+                  "  // The text the model produced: delta.content on a chat stream, text on a text completion stream.",
+                  "  (frame && frame.choices || []).forEach(function (c) { generated += (c && c.delta && typeof c.delta.content === 'string' ? c.delta.content : '') + (c && typeof c.text === 'string' ? c.text : ''); });",
+                  "  if (frame && frame.usage && typeof frame.usage === 'object' && frame.usage.total_tokens > 0) {",
+                  "    if (doneSeen) { usageAfterDone = true; } else { usageBeforeDone = frame.usage; }",
+                  "  }",
+                  "});",
+                  "pm.test('openai passthrough stream, no stream_options: response is an SSE stream that ends with [DONE]', function () {",
+                  "  pm.expect(frames, 'no SSE data chunks: ' + text).to.be.above(0);",
+                  "  pm.expect(doneSeen, 'no [DONE] line: ' + text).to.be.true;",
+                  "  pm.expect(dataAfterDone, 'a data line arrived after [DONE]: ' + text).to.be.false;",
+                  "  pm.expect(errorFrame, 'the stream carried an error frame: ' + text).to.equal(null);",
+                  "  pm.expect(badFrames, badFrames + ' data line(s) were not valid JSON: ' + text).to.equal(0);",
+                  "  pm.expect(generated.length, 'the stream carried no generated text: ' + text).to.be.above(0);",
+                  "});",
+                  "pm.test('openai passthrough stream, no stream_options: a chunk carries usage.total_tokens above 0 before [DONE]', function () {",
+                  "  pm.expect(usageBeforeDone, 'no usage chunk before [DONE]: ' + text).to.be.an('object');",
+                  "  pm.expect(usageBeforeDone.total_tokens, 'usage: ' + JSON.stringify(usageBeforeDone)).to.be.above(0);",
+                  "  pm.expect(usageAfterDone, 'usage chunk arrived after [DONE]: ' + text).to.be.false;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gpt-4o-mini\",\n  \"stream\": true,\n  \"max_tokens\": 16,\n  \"messages\": [\n    { \"role\": \"user\", \"content\": \"Say hi.\" }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/openai_passthrough/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai_passthrough",
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "openai gpt-4o-mini /openai_passthrough/v1/chat/completions streamed with include_usage already set ends with a usage chunk - passthrough-stream-usage - #10439",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// A streamed completion reports what it consumed only in a trailing chunk that carries a",
+                  "// usage object, sent before the [DONE] line. The passthrough route asks the upstream for that",
+                  "// chunk on every streamed chat or text completion, whatever the caller put in the body.",
+                  "var text = pm.response.text();",
+                  "pm.test('openai passthrough stream, include_usage set by caller: status is 200', function () { pm.expect(pm.response.code, 'failed: ' + text).to.equal(200); });",
+                  "var frames = 0;",
+                  "var doneSeen = false;",
+                  "var usageBeforeDone = null;",
+                  "var usageAfterDone = false;",
+                  "var dataAfterDone = false;",
+                  "var errorFrame = null;",
+                  "var badFrames = 0;",
+                  "var generated = '';",
+                  "text.split(/\\r?\\n/).forEach(function (line) {",
+                  "  if (line.indexOf('data:') !== 0) { return; }",
+                  "  var data = line.slice(5).trim();",
+                  "  if (!data) { return; }",
+                  "  // [DONE] is the last data line of the stream: anything after it is a failure.",
+                  "  if (doneSeen) { dataAfterDone = true; }",
+                  "  if (data === '[DONE]') { doneSeen = true; return; }",
+                  "  var frame;",
+                  "  // A data line that is not JSON is corrupted completion data, not something to skip.",
+                  "  try { frame = JSON.parse(data); } catch (e) { badFrames += 1; return; }",
+                  "  frames += 1;",
+                  "  if (frame && frame.error && !errorFrame) { errorFrame = frame.error; }",
+                  "  // The text the model produced: delta.content on a chat stream, text on a text completion stream.",
+                  "  (frame && frame.choices || []).forEach(function (c) { generated += (c && c.delta && typeof c.delta.content === 'string' ? c.delta.content : '') + (c && typeof c.text === 'string' ? c.text : ''); });",
+                  "  if (frame && frame.usage && typeof frame.usage === 'object' && frame.usage.total_tokens > 0) {",
+                  "    if (doneSeen) { usageAfterDone = true; } else { usageBeforeDone = frame.usage; }",
+                  "  }",
+                  "});",
+                  "pm.test('openai passthrough stream, include_usage set by caller: response is an SSE stream that ends with [DONE]', function () {",
+                  "  pm.expect(frames, 'no SSE data chunks: ' + text).to.be.above(0);",
+                  "  pm.expect(doneSeen, 'no [DONE] line: ' + text).to.be.true;",
+                  "  pm.expect(dataAfterDone, 'a data line arrived after [DONE]: ' + text).to.be.false;",
+                  "  pm.expect(errorFrame, 'the stream carried an error frame: ' + text).to.equal(null);",
+                  "  pm.expect(badFrames, badFrames + ' data line(s) were not valid JSON: ' + text).to.equal(0);",
+                  "  pm.expect(generated.length, 'the stream carried no generated text: ' + text).to.be.above(0);",
+                  "});",
+                  "pm.test('openai passthrough stream, include_usage set by caller: a chunk carries usage.total_tokens above 0 before [DONE]', function () {",
+                  "  pm.expect(usageBeforeDone, 'no usage chunk before [DONE]: ' + text).to.be.an('object');",
+                  "  pm.expect(usageBeforeDone.total_tokens, 'usage: ' + JSON.stringify(usageBeforeDone)).to.be.above(0);",
+                  "  pm.expect(usageAfterDone, 'usage chunk arrived after [DONE]: ' + text).to.be.false;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gpt-4o-mini\",\n  \"stream\": true,\n  \"stream_options\": { \"include_usage\": true },\n  \"max_tokens\": 16,\n  \"messages\": [\n    { \"role\": \"user\", \"content\": \"Say hi.\" }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/openai_passthrough/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai_passthrough",
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "azure gpt-4o /azure_passthrough/openai/deployments/{deployment}/chat/completions streamed with no stream_options ends with a usage chunk - passthrough-stream-usage - #10439",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// A streamed completion reports what it consumed only in a trailing chunk that carries a",
+                  "// usage object, sent before the [DONE] line. The passthrough route asks the upstream for that",
+                  "// chunk on every streamed chat or text completion, whatever the caller put in the body.",
+                  "var text = pm.response.text();",
+                  "pm.test('azure passthrough stream, no stream_options: status is 200', function () { pm.expect(pm.response.code, 'failed: ' + text).to.equal(200); });",
+                  "var frames = 0;",
+                  "var doneSeen = false;",
+                  "var usageBeforeDone = null;",
+                  "var usageAfterDone = false;",
+                  "var dataAfterDone = false;",
+                  "var errorFrame = null;",
+                  "var badFrames = 0;",
+                  "var generated = '';",
+                  "text.split(/\\r?\\n/).forEach(function (line) {",
+                  "  if (line.indexOf('data:') !== 0) { return; }",
+                  "  var data = line.slice(5).trim();",
+                  "  if (!data) { return; }",
+                  "  // [DONE] is the last data line of the stream: anything after it is a failure.",
+                  "  if (doneSeen) { dataAfterDone = true; }",
+                  "  if (data === '[DONE]') { doneSeen = true; return; }",
+                  "  var frame;",
+                  "  // A data line that is not JSON is corrupted completion data, not something to skip.",
+                  "  try { frame = JSON.parse(data); } catch (e) { badFrames += 1; return; }",
+                  "  frames += 1;",
+                  "  if (frame && frame.error && !errorFrame) { errorFrame = frame.error; }",
+                  "  // The text the model produced: delta.content on a chat stream, text on a text completion stream.",
+                  "  (frame && frame.choices || []).forEach(function (c) { generated += (c && c.delta && typeof c.delta.content === 'string' ? c.delta.content : '') + (c && typeof c.text === 'string' ? c.text : ''); });",
+                  "  if (frame && frame.usage && typeof frame.usage === 'object' && frame.usage.total_tokens > 0) {",
+                  "    if (doneSeen) { usageAfterDone = true; } else { usageBeforeDone = frame.usage; }",
+                  "  }",
+                  "});",
+                  "pm.test('azure passthrough stream, no stream_options: response is an SSE stream that ends with [DONE]', function () {",
+                  "  pm.expect(frames, 'no SSE data chunks: ' + text).to.be.above(0);",
+                  "  pm.expect(doneSeen, 'no [DONE] line: ' + text).to.be.true;",
+                  "  pm.expect(dataAfterDone, 'a data line arrived after [DONE]: ' + text).to.be.false;",
+                  "  pm.expect(errorFrame, 'the stream carried an error frame: ' + text).to.equal(null);",
+                  "  pm.expect(badFrames, badFrames + ' data line(s) were not valid JSON: ' + text).to.equal(0);",
+                  "  pm.expect(generated.length, 'the stream carried no generated text: ' + text).to.be.above(0);",
+                  "});",
+                  "pm.test('azure passthrough stream, no stream_options: a chunk carries usage.total_tokens above 0 before [DONE]', function () {",
+                  "  pm.expect(usageBeforeDone, 'no usage chunk before [DONE]: ' + text).to.be.an('object');",
+                  "  pm.expect(usageBeforeDone.total_tokens, 'usage: ' + JSON.stringify(usageBeforeDone)).to.be.above(0);",
+                  "  pm.expect(usageAfterDone, 'usage chunk arrived after [DONE]: ' + text).to.be.false;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"stream\": true,\n  \"max_tokens\": 16,\n  \"messages\": [\n    { \"role\": \"user\", \"content\": \"Say hi.\" }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/azure_passthrough/openai/deployments/{{azureDeployment}}/chat/completions?api-version={{azureApiVersion}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "azure_passthrough",
+                "openai",
+                "deployments",
+                "{{azureDeployment}}",
+                "chat",
+                "completions"
+              ],
+              "query": [
+                {
+                  "key": "api-version",
+                  "value": "{{azureApiVersion}}"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "openai gpt-4o-mini /openai_passthrough/v1/chat/completions non-streamed with no stream_options is sent as written - passthrough-stream-usage - #10439",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// stream_options is only valid on a streamed request: the upstream answers a non-streamed",
+                  "// body that carries it with a 400 naming the field. A 200 with a normal completion and no",
+                  "// mention of the field shows the non-streamed body was sent as the caller wrote it.",
+                  "var text = pm.response.text();",
+                  "pm.test('openai passthrough non-streamed: status is 200', function () { pm.expect(pm.response.code, 'failed: ' + text).to.equal(200); });",
+                  "var j = null;",
+                  "try { j = JSON.parse(text); } catch (e) { j = null; }",
+                  "pm.test('openai passthrough non-streamed: body is a JSON chat completion', function () {",
+                  "  pm.expect(j, 'not JSON: ' + text).to.be.an('object');",
+                  "  pm.expect(j.choices, 'no choices: ' + text).to.be.an('array').that.is.not.empty;",
+                  "});",
+                  "pm.test('openai passthrough non-streamed: no error and no mention of stream_options', function () {",
+                  "  pm.expect(j && j.error, 'error returned: ' + text).to.not.exist;",
+                  "  pm.expect(text, 'failed: ' + text).to.not.include('stream_options');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gpt-4o-mini\",\n  \"max_tokens\": 16,\n  \"messages\": [\n    { \"role\": \"user\", \"content\": \"Say hi.\" }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/openai_passthrough/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai_passthrough",
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
         }
       ]
     },
@@ -355981,11 +356871,11 @@
       ]
     },
     {
-      "name": "386. Deleting an already deleted provider still succeeds (provider-repeat-delete)",
-      "description": "Pins DELETE /api/providers/{provider} for a provider that is already gone. The store reports ErrNotFound for the second delete, which the server and the handler must treat as done and answer 200, as the first delete does; only a delete that fails answers 500. The unit test mocks ErrNotFound at the handler, so this case covers the mapping from the store through the server.\n\nThe case creates a run-scoped keyless custom provider, deletes it twice and checks the provider list no longer names it. No inference request is sent. The case name carries openai only so the openai provider filter selects it. Run with FEATURE=\"provider-repeat-delete\".",
+      "name": "386. Deleting an already deleted provider answers 404 (provider-repeat-delete)",
+      "description": "Pins DELETE /api/providers/{provider} for a provider that is already gone. The store reports ErrNotFound for the second delete, which the handler answers 404 \"Provider not found\", changing nothing, as every delete of a row already gone does. The unit test mocks ErrNotFound at the handler, so this case covers the mapping from the store through the handler.\n\nThe case creates a run-scoped keyless custom provider, deletes it twice and checks the provider list no longer names it. No inference request is sent. The case name carries openai only so the openai provider filter selects it. Run with FEATURE=\"provider-repeat-delete\".",
       "item": [
         {
-          "name": "openai custom provider deleted twice answers 200 both times and is gone from the list - provider-repeat-delete",
+          "name": "openai custom provider deleted twice answers 200, then 404, and is gone from the list - provider-repeat-delete",
           "event": [
             {
               "listen": "prerequest",
@@ -356030,10 +356920,10 @@
                   "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
                   "});",
                   "mgmt('DELETE', '/api/providers/' + encodeURIComponent(provider), null, function (err, res) {",
-                  "  pm.test('the second delete answers 200 and names the provider', function () {",
+                  "  pm.test('the second delete answers 404 Provider not found', function () {",
                   "    pm.expect(err).to.equal(null);",
-                  "    pm.expect(res.code, res.text()).to.equal(200);",
-                  "    pm.expect((res.json() || {}).name, res.text()).to.equal(provider);",
+                  "    pm.expect(res.code, res.text()).to.equal(404);",
+                  "    pm.expect(((res.json() || {}).error || {}).message, res.text()).to.equal('Provider not found');",
                   "  });",
                   "  mgmt('GET', '/api/providers', null, function (err2, res2) {",
                   "    pm.test('the provider is gone from the list', function () {",
@@ -357273,6 +358163,254 @@
             }
           },
           "response": []
+        }
+      ]
+    },
+    {
+      "name": "439. Gemini chat completions seed reaches generationConfig (gemini seed) (PR #9275)",
+      "description": "A seed on a /v1/chat/completions request to Gemini was dropped by the converter, so output was never reproducible. The first two cases read the outgoing request through x-bf-send-back-raw-request and pin generationConfig.seed, including seed 0 (a falsy value that must not be omitted). The third pins that a seed outside the int32 range Gemini accepts is a 400 from the gateway, not a 5xx. The last one pins the same 400 for an extra_params seed on /v1/responses, which used to wrap around.",
+      "item": [
+        {
+          "name": "439.1 [COMPAT-SKIP] gemini/gemini-2.5-flash chat seed reaches generationConfig.seed (gemini seed)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gemini/gemini-2.5-flash\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply OK.\"\n    }\n  ],\n  \"max_tokens\": 16,\n  \"seed\": 42\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var __b = pm.response.json() || {};",
+                  "var rr = (__b.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "pm.test('raw_request captured', function () { pm.expect(rr, 'raw_request missing: ' + pm.response.text().slice(0, 400)).to.be.an('object'); });",
+                  "if (rr) {",
+                  "  var gc = rr.generationConfig || {};",
+                  "  pm.test('seed 42 is on the Gemini wire', function () {",
+                  "    pm.expect(gc.seed, JSON.stringify(rr).slice(0, 600)).to.equal(42);",
+                  "  });",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "439.2 [COMPAT-SKIP] gemini/gemini-2.5-flash chat seed 0 is kept in generationConfig.seed (gemini seed)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gemini/gemini-2.5-flash\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply OK.\"\n    }\n  ],\n  \"max_tokens\": 16,\n  \"seed\": 0\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var __b = pm.response.json() || {};",
+                  "var rr = (__b.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "pm.test('raw_request captured', function () { pm.expect(rr, 'raw_request missing: ' + pm.response.text().slice(0, 400)).to.be.an('object'); });",
+                  "if (rr) {",
+                  "  var gc = rr.generationConfig || {};",
+                  "  pm.test('seed 0 is on the Gemini wire', function () {",
+                  "    pm.expect(gc.seed, JSON.stringify(rr).slice(0, 600)).to.equal(0);",
+                  "  });",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "439.3 [COMPAT-SKIP] [EXPECT-400] gemini/gemini-2.5-flash chat seed above int32 is a client error (gemini seed)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gemini/gemini-2.5-flash\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply OK.\"\n    }\n  ],\n  \"max_tokens\": 16,\n  \"seed\": 2147483648\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('seed outside int32 is refused as a client error, not a 5xx', function () {",
+                  "  pm.expect(pm.response.code, 'want 400: ' + pm.response.text().slice(0, 400)).to.eql(400);",
+                  "  pm.expect(pm.response.text(), 'error should name the seed: ' + pm.response.text().slice(0, 400)).to.include('seed');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "439.4 [COMPAT-SKIP] vertex/gemini-2.5-flash chat seed reaches generationConfig.seed on the Vertex path (gemini seed)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/gemini-2.5-flash\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply OK.\"\n    }\n  ],\n  \"max_tokens\": 16,\n  \"seed\": 42\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var __b = pm.response.json() || {};",
+                  "var rr = (__b.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "pm.test('raw_request captured', function () { pm.expect(rr, 'raw_request missing: ' + pm.response.text().slice(0, 400)).to.be.an('object'); });",
+                  "if (rr) {",
+                  "  var gc = rr.generationConfig || {};",
+                  "  pm.test('seed 42 is on the Vertex Gemini wire', function () {",
+                  "    pm.expect(gc.seed, JSON.stringify(rr).slice(0, 600)).to.equal(42);",
+                  "  });",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "439.5 [EXPECT-400] gemini/gemini-2.5-flash responses seed above int32 is a client error (gemini seed)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gemini/gemini-2.5-flash\",\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply OK.\"\n    }\n  ],\n  \"max_output_tokens\": 16,\n  \"seed\": 2147483648\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('seed outside int32 is refused as a client error, not a 5xx', function () {",
+                  "  pm.expect(pm.response.code, 'want 400: ' + pm.response.text().slice(0, 400)).to.eql(400);",
+                  "  pm.expect(pm.response.text(), 'error should name the seed: ' + pm.response.text().slice(0, 400)).to.include('seed');",
+                  "});"
+                ]
+              }
+            }
+          ]
         }
       ]
     },
@@ -385687,6 +386825,173 @@
                 "v1",
                 "chat",
                 "completions"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "438. Compat keeps chat params on the provider-qualified lookup (PR #9382)",
+      "description": "The plain OpenAI gpt-4.1 chat row accepts seed; a narrower qualified image-generation row must not remove it. OpenRouter openai/gpt-6-luna (#9356) must keep tools under should_drop_params on /v1/chat/completions and /v1/responses.",
+      "item": [
+        {
+          "name": "openai/gpt-4.1 compat preserves chat seed - #9382",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('OpenAI chat succeeds', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "});",
+                  "pm.test('Compat preserves the seed in the upstream request', function () {",
+                  "  var raw = (pm.response.json().extra_fields || {}).raw_request;",
+                  "  var outgoing = typeof raw === 'string' ? JSON.parse(raw) : raw;",
+                  "  pm.expect(outgoing, 'upstream request payload missing').to.be.an('object');",
+                  "  pm.expect(outgoing.seed).to.equal(42);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-compat",
+                "value": "[\"should_drop_params\"]"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\": \"openai/gpt-4.1\", \"messages\": [{\"role\": \"user\", \"content\": \"Reply OK.\"}], \"seed\": 42, \"max_completion_tokens\": 16}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "openrouter/openai/gpt-6-luna compat keeps chat tools - #9356",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('OpenRouter chat succeeds', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "});",
+                  "pm.test('Compat keeps tools in the upstream request', function () {",
+                  "  var raw = (pm.response.json().extra_fields || {}).raw_request;",
+                  "  var outgoing = typeof raw === 'string' ? JSON.parse(raw) : raw;",
+                  "  pm.expect(outgoing, 'upstream request payload missing').to.be.an('object');",
+                  "  pm.expect(outgoing).to.have.property('tools');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-compat",
+                "value": "[\"should_drop_params\"]"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\": \"openrouter/openai/gpt-6-luna\", \"messages\": [{\"role\": \"user\", \"content\": \"Call get_weather for Paris.\"}], \"tools\": [{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get current weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"]}}}], \"tool_choice\": \"required\", \"max_completion_tokens\": 64}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "openrouter/openai/gpt-6-luna compat keeps responses tools - #9356",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('OpenRouter responses succeeds', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "});",
+                  "pm.test('Compat keeps tools in the upstream request', function () {",
+                  "  var raw = (pm.response.json().extra_fields || {}).raw_request;",
+                  "  var outgoing = typeof raw === 'string' ? JSON.parse(raw) : raw;",
+                  "  pm.expect(outgoing, 'upstream request payload missing').to.be.an('object');",
+                  "  pm.expect(outgoing).to.have.property('tools');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-compat",
+                "value": "[\"should_drop_params\"]"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\": \"openrouter/openai/gpt-6-luna\", \"input\": \"Call get_weather for Paris.\", \"tools\": [{\"type\": \"function\", \"name\": \"get_weather\", \"description\": \"Get current weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"]}}], \"tool_choice\": \"required\", \"max_output_tokens\": 64}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
               ]
             }
           }

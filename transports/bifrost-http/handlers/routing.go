@@ -42,7 +42,10 @@ var ErrRoutingPluginUnavailable = errors.New("routing plugin unavailable")
 type RoutingManager interface {
 	ReloadRoutingRule(ctx context.Context, id string, opts ...livestore.RefreshOption) error
 	RemoveRoutingRule(ctx context.Context, id string) error
-	ReloadComplexityAnalyzerConfig(ctx context.Context, config *complexity.AnalyzerConfig) error
+	// ReloadComplexityAnalyzerConfig re-reads the complexity settings record through
+	// lib.RefreshLiveStore (AdminRetry unless opts are given) and hands it to the routing plugin;
+	// a read that still fails keeps the previous record and returns a *lib.SavedNotAppliedError.
+	ReloadComplexityAnalyzerConfig(ctx context.Context, opts ...livestore.RefreshOption) error
 	// ValidateComplexityAnalyzerConfig checks runtime dependencies that static
 	// JSON validation cannot prove, such as an external VectorStore being
 	// configured for semantic.vector_store "vector_store" mode.
@@ -426,8 +429,9 @@ func (h *RoutingHandler) updateComplexityAnalyzerConfig(ctx *fasthttp.RequestCtx
 		return
 	}
 	rec := lib.RecordAuditChange(ctx, "complexity_analyzer_config.updated", "complexity_analyzer_config", "complexity_analyzer_config", "Complexity analyzer config", auditComplexityConfig(before), normalized)
-	if err := h.reloadComplexityAnalyzerConfig(ctx, normalized); err != nil {
-		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to reload complexity analyzer config in memory: %v, please restart bifrost to sync with the database", err))
+	if err := h.manager.ReloadComplexityAnalyzerConfig(ctx); err != nil {
+		logger.Warn("failed to reload complexity analyzer config: %v", err)
+		SendReloadFailure(ctx, "Complexity analyzer config updated")
 		return
 	}
 	rec.SetAfter(normalized)
@@ -459,8 +463,9 @@ func (h *RoutingHandler) resetComplexityAnalyzerConfig(ctx *fasthttp.RequestCtx)
 		return
 	}
 	rec := lib.RecordAuditChange(ctx, "complexity_analyzer_config.reset", "complexity_analyzer_config", "complexity_analyzer_config", "Complexity analyzer config", auditComplexityConfig(before), restored)
-	if err := h.reloadComplexityAnalyzerConfig(ctx, restored); err != nil {
-		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to reload complexity analyzer config in memory: %v, please restart bifrost to sync with the database", err))
+	if err := h.manager.ReloadComplexityAnalyzerConfig(ctx); err != nil {
+		logger.Warn("failed to reload complexity analyzer config: %v", err)
+		SendReloadFailure(ctx, "Complexity analyzer config reset")
 		return
 	}
 	rec.SetAfter(restored)
@@ -473,10 +478,6 @@ func auditComplexityConfig(cfg *complexity.AnalyzerConfig) any {
 		return nil
 	}
 	return cfg
-}
-
-func (h *RoutingHandler) reloadComplexityAnalyzerConfig(ctx context.Context, config *complexity.AnalyzerConfig) error {
-	return h.manager.ReloadComplexityAnalyzerConfig(ctx, config)
 }
 
 // getComplexitySemanticStatus returns the non-persisted readiness of semantic
@@ -913,13 +914,9 @@ func (h *RoutingHandler) deleteRoutingRule(ctx *fasthttp.RequestCtx) {
 			SendError(ctx, 404, "Routing rule not found")
 			return
 		}
-		SendError(ctx, 500, fmt.Sprintf("Failed to delete routing rule from database: %v", err))
+		logger.Error("failed to delete routing rule %s: %v", ruleID, err)
+		SendError(ctx, 500, "Failed to delete routing rule from database")
 		return
-	}
-
-	// Remove from in-memory store via manager callback (non-fatal: DB already updated)
-	if err := h.manager.RemoveRoutingRule(ctx, ruleID); err != nil {
-		logger.Error("failed to remove routing rule from memory: %v", err)
 	}
 
 	targetName := ruleID
@@ -929,6 +926,11 @@ func (h *RoutingHandler) deleteRoutingRule(ctx *fasthttp.RequestCtx) {
 		before = existing
 	}
 	lib.RecordAuditChange(ctx, "routing_rule.deleted", "routing_rule", ruleID, targetName, before, nil)
+	if err := h.manager.RemoveRoutingRule(ctx, ruleID); err != nil {
+		logger.Error("failed to remove routing rule %s from memory after its delete: %v", ruleID, err)
+		SendReloadFailure(ctx, "Routing rule deleted")
+		return
+	}
 	SendJSON(ctx, map[string]interface{}{
 		"message": "Routing rule deleted successfully",
 	})
