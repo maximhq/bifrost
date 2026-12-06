@@ -2211,6 +2211,9 @@ type ResponsesMessageContentBlock struct {
 	// simply never read it, so it drops itself on a cross-provider fallback.
 	MediaResolution *MediaResolution `json:"media_resolution,omitempty"`
 
+	// VideoMetadata carries Gemini's per-part Part.videoMetadata (clip range, frame rate) for a video block.
+	VideoMetadata *VideoMetadata `json:"video_metadata,omitempty"`
+
 	// PromptCacheBreakpoint marks an explicit prompt-cache breakpoint on this block (OpenAI gpt-5.6+).
 	PromptCacheBreakpoint *PromptCacheBreakpoint `json:"prompt_cache_breakpoint,omitempty"`
 
@@ -2259,6 +2262,14 @@ type Citations struct {
 type MediaResolution struct {
 	Level     string `json:"level,omitempty"`
 	NumTokens *int32 `json:"num_tokens,omitempty"`
+}
+
+// VideoMetadata clips or resamples an input video block (Gemini). Offsets are protobuf Duration
+// strings such as "60s" or "2.5s", forwarded verbatim; fps is in (0, 24].
+type VideoMetadata struct {
+	FPS         *float64 `json:"fps,omitempty"`
+	StartOffset *string  `json:"start_offset,omitempty"`
+	EndOffset   *string  `json:"end_offset,omitempty"`
 }
 type ResponsesInputMessageContentBlockImage struct {
 	ImageURL *string `json:"image_url,omitempty"`

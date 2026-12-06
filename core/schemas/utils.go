@@ -2068,6 +2068,20 @@ func deepCopyResponsesMessageContentBlock(original ResponsesMessageContentBlock)
 		copy.MediaResolution = copyMediaResolution
 	}
 
+	if vm := original.VideoMetadata; vm != nil {
+		copyVideoMetadata := &VideoMetadata{}
+		if vm.FPS != nil {
+			copyVideoMetadata.FPS = new(*vm.FPS)
+		}
+		if vm.StartOffset != nil {
+			copyVideoMetadata.StartOffset = new(*vm.StartOffset)
+		}
+		if vm.EndOffset != nil {
+			copyVideoMetadata.EndOffset = new(*vm.EndOffset)
+		}
+		copy.VideoMetadata = copyVideoMetadata
+	}
+
 	// The guard marker is replayed to Bedrock verbatim; copy the qualifiers slice so the
 	// two blocks never share backing storage.
 	if original.GuardContent != nil {
