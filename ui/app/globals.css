@@ -176,32 +176,33 @@
 :root {
 	color-scheme: light;
 	--radius: 0.5rem;
-	--color-cream-100: oklch(0.98 0 0);
-	--background: #f4f4f5;
-	--foreground: oklch(0.141 0.005 285.823);
-	--card: oklch(1 0 0);
-	--card-foreground: oklch(0.141 0.005 285.823);
-	--popover: oklch(1 0 0);
-	--popover-foreground: oklch(0.141 0.005 285.823);
-	--primary: oklch(0.5081 0.1049 165.61);
-	--primary-foreground: oklch(0.985 0 0);
-	--secondary: oklch(0.967 0.001 286.375);
-	--secondary-foreground: oklch(0.21 0.006 285.885);
-	--muted: oklch(0.967 0.001 286.375);
-	--muted-foreground: oklch(0.52 0.016 285.938);
-	--accent: oklch(0.967 0.001 286.375);
-	--accent-foreground: oklch(0.21 0.006 285.885);
-	--destructive: oklch(0.577 0.245 27.325);
+	--background: oklch(0.991 0 0); /* canvas */
+	--foreground: oklch(0.274 0.006 286.03); /* text */
+	--card: oklch(1 0 0); /* surface */
+	--card-foreground: oklch(0.274 0.006 286.03);
+	--popover: oklch(1 0 0); /* surfaceOverlay */
+	--popover-foreground: oklch(0.274 0.006 286.03);
+	--primary: oklch(0.46 0.308 267.39); /* accent, rgb(34, 2, 255) */
+	--primary-foreground: oklch(1 0 0); /* accentForeground */
+	--secondary: oklch(0.985 0 0);
+	--secondary-foreground: oklch(0.274 0.006 286.03);
+	--muted: oklch(0.985 0 0);
+	--muted-foreground: oklch(0.552 0.015 285.89);
+	--accent: oklch(0.967 0.001 286.38); /* accentSurface */
+	--accent-foreground: oklch(0.21 0.006 285.89); /* accentSurfaceForeground */
+	--destructive: oklch(0.577 0.215 27.33); /* error */
+	--destructive-foreground: oklch(1 0 0);
 	--border: oklch(0.92 0.004 286.32);
-	--input: oklch(0.92 0.004 286.32);
-	--ring: oklch(0.705 0.015 286.067);
+	--input: oklch(0.786 0.014 286.07);
+	--ring: oklch(0.46 0.308 267.39); /* focus */
 	/* Chart color system. Semantic: status only. Sequential: one hue, stepped
-	   lightness, for ordered series (seq = teal, ord = indigo percentiles).
+	   lightness, for ordered series (seq = teal, ord = violet percentiles).
 	   Categorical: six hues assigned by rank, then grey for "Other". Hues 0-70
-	   are reserved for status, so no category can look like an error. Info is
-	   the in-progress status (a check or a recovery under way); it shares the
-	   blue family with cat-1 and cat-5, so keep it to badges and state marks,
-	   not series that sit beside categorical ones. */
+	   are reserved for status, so no category can look like an error, and the
+	   accent hue (~264) is reserved for UI chrome, so no series uses it. Info
+	   is the in-progress status (a check or a recovery under way); it stays in
+	   the blue family next to cat-5, so keep it to badges and state marks, not
+	   series that sit beside categorical ones. */
 	--chart-success: oklch(0.63 0.11 182);
 	--chart-error: oklch(0.6 0.16 27);
 	--chart-warning: oklch(0.74 0.13 62);
@@ -222,11 +223,11 @@
 	--chart-token-input: oklch(0.48 0.115 200);
 	--chart-token-output: oklch(0.68 0.1 188);
 	--chart-token-cached: oklch(0.86 0.055 184);
-	--chart-ord-1: oklch(0.82 0.055 265);
-	--chart-ord-2: oklch(0.7 0.095 265);
-	--chart-ord-3: oklch(0.57 0.125 267);
-	--chart-ord-4: oklch(0.44 0.135 270);
-	--chart-cat-1: oklch(0.55 0.13 255);
+	--chart-ord-1: oklch(0.82 0.055 320);
+	--chart-ord-2: oklch(0.7 0.095 320);
+	--chart-ord-3: oklch(0.57 0.125 320);
+	--chart-ord-4: oklch(0.44 0.135 320);
+	--chart-cat-1: oklch(0.55 0.13 95);
 	--chart-cat-2: oklch(0.63 0.13 300);
 	--chart-cat-3: oklch(0.67 0.13 340);
 	--chart-cat-4: oklch(0.66 0.12 135);
@@ -234,37 +235,37 @@
 	--chart-cat-6: oklch(0.45 0.09 155);
 	--chart-cat-other: oklch(0.78 0.012 200);
 	--chart-track: oklch(0.965 0.004 195);
-	--sidebar: color-mix(in oklch, var(--color-cream-100) 20%, transparent);
-	--sidebar-foreground: oklch(0.141 0.005 285.823);
-	--sidebar-primary: oklch(0.21 0.006 285.885);
-	--sidebar-primary-foreground: oklch(0.985 0 0);
-	--sidebar-accent: oklch(0.94 0.001 286.375);
-	--sidebar-accent-foreground: oklch(0.21 0.006 285.885);
+	--sidebar: oklch(0.985 0 0);
+	--sidebar-foreground: oklch(0.274 0.006 286.03);
+	--sidebar-primary: oklch(0.46 0.308 267.39);
+	--sidebar-primary-foreground: oklch(1 0 0);
+	--sidebar-accent: oklch(0.967 0.001 286.38);
+	--sidebar-accent-foreground: oklch(0.274 0.006 286.03);
 	--sidebar-border: oklch(0.92 0.004 286.32);
-	--sidebar-ring: oklch(0.705 0.015 286.067);
+	--sidebar-ring: oklch(0.46 0.308 267.39);
 }
 
 .dark {
 	color-scheme: dark;
-	--color-ink-900: oklch(0.141 0.005 285.823);
-	--background: color-mix(in oklch, var(--color-ink-900) 20%, transparent);
-	--foreground: oklch(0.985 0 0);
-	--card: oklch(0.21 0.006 285.885);
-	--card-foreground: oklch(0.985 0 0);
-	--popover: oklch(0.21 0.006 285.885);
-	--popover-foreground: oklch(0.985 0 0);
-	--primary: oklch(0.92 0.004 286.32);
-	--primary-foreground: oklch(0.21 0.006 285.885);
-	--secondary: oklch(0.274 0.006 286.033);
-	--secondary-foreground: oklch(0.985 0 0);
-	--muted: oklch(0.274 0.006 286.033);
-	--muted-foreground: oklch(0.705 0.015 286.067);
-	--accent: oklch(0.274 0.006 286.033);
-	--accent-foreground: oklch(0.985 0 0);
-	--destructive: oklch(0.704 0.191 22.216);
-	--border: oklch(1 0 0 / 10%);
-	--input: oklch(1 0 0 / 15%);
-	--ring: oklch(0.552 0.016 285.938);
+	--background: oklch(0.145 0 0); /* canvas */
+	--foreground: oklch(0.97 0 0); /* text */
+	--card: oklch(0.178 0 0); /* surface */
+	--card-foreground: oklch(0.97 0 0);
+	--popover: oklch(0.178 0 0); /* surfaceOverlay */
+	--popover-foreground: oklch(0.97 0 0);
+	--primary: oklch(0.571 0.21 263.99); /* accent, #346bf1 */
+	--primary-foreground: oklch(1 0 0); /* accentForeground */
+	--secondary: oklch(0.178 0 0);
+	--secondary-foreground: oklch(0.97 0 0);
+	--muted: oklch(0.178 0 0);
+	--muted-foreground: oklch(0.603 0 0);
+	--accent: oklch(0.191 0 0); /* accentSurface */
+	--accent-foreground: oklch(0.97 0 0);
+	--destructive: oklch(0.655 0.221 23.47); /* error */
+	--destructive-foreground: oklch(1 0 0);
+	--border: oklch(0.213 0 0);
+	--input: oklch(0.301 0 0);
+	--ring: oklch(0.571 0.21 263.99); /* focus */
 	/* Same hues, lightness re-anchored: the teal ramp inverts so brightest is
 	   largest, and the two darkest categoricals lift. */
 	--chart-success: oklch(0.72 0.115 182);
@@ -284,26 +285,26 @@
 	--chart-token-input: oklch(0.8 0.085 186);
 	--chart-token-output: oklch(0.62 0.11 194);
 	--chart-token-cached: oklch(0.44 0.09 205);
-	--chart-ord-1: oklch(0.88 0.05 265);
-	--chart-ord-2: oklch(0.78 0.09 265);
-	--chart-ord-3: oklch(0.68 0.12 267);
-	--chart-ord-4: oklch(0.58 0.13 270);
-	--chart-cat-1: oklch(0.68 0.12 255);
+	--chart-ord-1: oklch(0.88 0.05 320);
+	--chart-ord-2: oklch(0.78 0.09 320);
+	--chart-ord-3: oklch(0.68 0.12 320);
+	--chart-ord-4: oklch(0.58 0.13 320);
+	--chart-cat-1: oklch(0.68 0.12 95);
 	--chart-cat-2: oklch(0.72 0.12 300);
 	--chart-cat-3: oklch(0.75 0.12 340);
 	--chart-cat-4: oklch(0.76 0.115 135);
 	--chart-cat-5: oklch(0.62 0.1 225);
 	--chart-cat-6: oklch(0.64 0.09 155);
 	--chart-cat-other: oklch(0.55 0.015 220);
-	--chart-track: oklch(0.29 0.012 220);
-	--sidebar: color-mix(in oklch, var(--color-ink-900) 20%, transparent);
-	--sidebar-foreground: oklch(0.985 0 0);
-	--sidebar-primary: oklch(0.488 0.243 264.376);
-	--sidebar-primary-foreground: oklch(0.985 0 0);
-	--sidebar-accent: oklch(0.274 0.006 286.033);
-	--sidebar-accent-foreground: oklch(0.985 0 0);
-	--sidebar-border: oklch(1 0 0 / 10%);
-	--sidebar-ring: oklch(0.552 0.016 285.938);
+	--chart-track: oklch(0.235 0 0);
+	--sidebar: oklch(0 0 0);
+	--sidebar-foreground: oklch(0.964 0.006 264.53);
+	--sidebar-primary: oklch(0.571 0.21 263.99);
+	--sidebar-primary-foreground: oklch(1 0 0);
+	--sidebar-accent: oklch(0.187 0 0); /* sidebarRowHover */
+	--sidebar-accent-foreground: oklch(0.97 0 0);
+	--sidebar-border: oklch(0.191 0 0);
+	--sidebar-ring: oklch(0.571 0.21 263.99);
 }
 
 @layer base {
