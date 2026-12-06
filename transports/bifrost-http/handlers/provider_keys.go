@@ -849,11 +849,18 @@ func (h *ProviderHandler) mergeUpdatedKey(oldRawKey, updateKey schemas.Key) (sch
 	}
 
 	if mergedKey.RapidMLXKeyConfig != nil {
+		incoming := &mergedKey.RapidMLXKeyConfig.URL
 		var stored *schemas.SecretVar
 		if oldRawKey.RapidMLXKeyConfig != nil {
 			stored = &oldRawKey.RapidMLXKeyConfig.URL
+			// Preserve the stored URL when an update echoes its redacted form.
+			if stored.IsSet() && !incoming.IsMaskedPlaceholder() && !incoming.Equals(stored) {
+				if incoming.Equals(&oldRawKey.RapidMLXKeyConfig.Redacted().URL) {
+					*incoming = *stored
+				}
+			}
 		}
-		if err := preserve(&mergedKey.RapidMLXKeyConfig.URL, stored, "rapidmlx_key_config.url"); err != nil {
+		if err := preserve(incoming, stored, "rapidmlx_key_config.url"); err != nil {
 			return schemas.Key{}, err
 		}
 	}
@@ -1044,15 +1051,14 @@ func validateProviderKeyServerURLsOnUpdate(key schemas.Key, previous *schemas.Ke
 		urls = append(urls, serverURL{"ollama_key_config.url", &c.URL})
 	}
 	if c := key.RapidMLXKeyConfig; c != nil {
+		raw := c.URL.GetValue()
+		parsedURL, err := url.Parse(raw)
+		if err != nil {
+			return fmt.Errorf("invalid rapidmlx_key_config.url")
+		}
 		unchanged := previous != nil && previous.RapidMLXKeyConfig != nil && c.URL.Equals(&previous.RapidMLXKeyConfig.URL)
-		if !unchanged {
-			parsedURL, err := url.Parse(c.URL.GetValue())
-			if err != nil {
-				return fmt.Errorf("invalid rapidmlx_key_config.url")
-			}
-			if parsedURL.User != nil || parsedURL.ForceQuery || parsedURL.RawQuery != "" || strings.Contains(c.URL.GetValue(), "#") {
-				return fmt.Errorf("rapidmlx_key_config.url must not contain userinfo, query, or fragment components; put credentials in the key value")
-			}
+		if !unchanged && (parsedURL.User != nil || parsedURL.ForceQuery || parsedURL.RawQuery != "" || strings.Contains(raw, "#")) {
+			return fmt.Errorf("rapidmlx_key_config.url must not contain userinfo, query, or fragment components; put credentials in the key value")
 		}
 		urls = append(urls, serverURL{"rapidmlx_key_config.url", &c.URL})
 	}

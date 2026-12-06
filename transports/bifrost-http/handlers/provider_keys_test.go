@@ -2357,20 +2357,44 @@ func TestRapidMLXKeyURLComponentsOnUpdate(t *testing.T) {
 	// The handler path: a weight-only body is decoded and merged onto the stored key.
 	h := &ProviderHandler{}
 	storedKey := schemas.Key{ID: "key-1", Weight: 1, RapidMLXKeyConfig: &schemas.RapidMLXKeyConfig{URL: *schemas.NewSecretVar(legacy)}}
-	for _, body := range []string{`{"id":"key-1","weight":2}`, `{"id":"key-1","weight":2,"rapidmlx_key_config":{"url":"http://localhost:9000/v1?x=1"}}`} {
-		update, err := decodeKeyUpdate([]byte(body), storedKey)
-		if err != nil {
-			t.Fatalf("decode %s: %v", body, err)
-		}
-		merged, err := h.mergeUpdatedKey(storedKey, update)
-		if err != nil {
-			t.Fatalf("merge %s: %v", body, err)
-		}
-		err = validateProviderKeyServerURLsOnUpdate(merged, &storedKey)
-		if wantErr := strings.Contains(body, "rapidmlx_key_config"); (err != nil) != wantErr {
-			t.Errorf("body %s: err = %v", body, err)
-		}
+	redacted, err := json.Marshal(storedKey.RapidMLXKeyConfig.Redacted())
+	if err != nil {
+		t.Fatal(err)
 	}
+	for _, tc := range []struct {
+		name    string
+		body    string
+		wantErr bool
+	}{
+		{"omitted URL", `{"id":"key-1","weight":2}`, false},
+		{"redacted URL echo", `{"id":"key-1","weight":2,"rapidmlx_key_config":` + string(redacted) + `}`, false},
+		{"changed URL with query", `{"id":"key-1","weight":2,"rapidmlx_key_config":{"url":"http://localhost:9000/v1?x=1"}}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			update, err := decodeKeyUpdate([]byte(tc.body), storedKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+			merged, err := h.mergeUpdatedKey(storedKey, update)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = validateProviderKeyServerURLsOnUpdate(merged, &storedKey)
+			if (err != nil) != tc.wantErr {
+				t.Errorf("validation error = %v, want error: %t", err, tc.wantErr)
+			}
+			if !tc.wantErr && (merged.Weight != 2 || merged.RapidMLXKeyConfig.URL.GetValue() != legacy) {
+				t.Error("merge must update the weight and preserve the stored URL")
+			}
+		})
+	}
+	t.Run("unchanged malformed URL", func(t *testing.T) {
+		t.Setenv("RAPID_MLX_MALFORMED_URL", "http://localhost:badport/v1?api_key=query-secret")
+		key := schemas.Key{RapidMLXKeyConfig: &schemas.RapidMLXKeyConfig{URL: *schemas.NewSecretVar("env.RAPID_MLX_MALFORMED_URL")}}
+		if err := validateProviderKeyServerURLsOnUpdate(key, &key); err == nil || err.Error() != "invalid rapidmlx_key_config.url" {
+			t.Errorf("error = %v, want invalid rapidmlx_key_config.url", err)
+		}
+	})
 	metadata := schemas.Key{RapidMLXKeyConfig: &schemas.RapidMLXKeyConfig{URL: *schemas.NewSecretVar("http://169.254.169.254/v1")}}
 	if err := validateProviderKeyServerURLsOnUpdate(metadata, &metadata); err == nil {
 		t.Fatal("destination check must apply to an unchanged URL")
