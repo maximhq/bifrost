@@ -48,8 +48,9 @@ type GithubCopilotSignInHandler struct {
 	endpoints githubSignInEndpoints
 }
 
-// NewGithubCopilotSignInHandler creates the sign-in handler.
-func NewGithubCopilotSignInHandler() *GithubCopilotSignInHandler {
+// NewGithubCopilotSignInHandler creates the sign-in handler. Nothing is required, so the error is
+// always nil.
+func NewGithubCopilotSignInHandler() (*GithubCopilotSignInHandler, error) {
 	return &GithubCopilotSignInHandler{
 		client: &http.Client{Timeout: githubSignInTimeout, Transport: network.DefaultTransport(network.ClientPurposeAPI)},
 		endpoints: githubSignInEndpoints{
@@ -57,7 +58,7 @@ func NewGithubCopilotSignInHandler() *GithubCopilotSignInHandler {
 			tokenURL:      githubAccessTokenURL,
 			userURL:       githubUserURL,
 		},
-	}
+	}, nil
 }
 
 // RegisterRoutes registers the sign-in routes.

@@ -301,7 +301,7 @@ export interface BulkRotateVirtualKeysResponse {
 	message: string;
 	virtual_keys: VirtualKey[];
 	errors?: Record<string, string>;
-	warnings?: Record<string, string>; // saved, but not loaded into memory
+	loaded?: Record<string, boolean>; // per rotated key: false when saved but not loaded into memory
 }
 
 export interface CreateTeamRequest {
@@ -376,6 +376,20 @@ export interface ResetUsageRequest {
 }
 
 // Query params
+/** Virtual key list sort columns. The budget_* and rate_limit_* values sort by usage the server resolves. */
+export type VirtualKeySortBy =
+	| "name"
+	| "budget_used"
+	| "budget_spent"
+	| "budget_limit"
+	| "rate_limit_used"
+	| "rate_limit_tokens"
+	| "rate_limit_requests"
+	| "rate_limit_token_limit"
+	| "rate_limit_request_limit"
+	| "created_at"
+	| "status";
+
 export interface GetVirtualKeysParams {
 	limit?: number;
 	offset?: number;
@@ -389,7 +403,7 @@ export interface GetVirtualKeysParams {
 	exclude_access_profile_managed_virtual?: boolean;
 	exclude_assigned_virtual_keys?: boolean;
 	for_user_assignment?: boolean;
-	sort_by?: "name" | "budget_spent" | "created_at" | "status";
+	sort_by?: VirtualKeySortBy;
 	order?: "asc" | "desc";
 	export?: boolean;
 	/** Exact-match metadata filters, sent as metadata_<key>=<value> and AND-ed server-side. */
@@ -410,6 +424,8 @@ export interface GetTeamsParams {
 	offset?: number;
 	search?: string;
 	customer_id?: string;
+	sort_by?: string;
+	order?: "asc" | "desc";
 }
 
 export interface GetTeamsResponse {
@@ -424,6 +440,8 @@ export interface GetCustomersParams {
 	limit?: number;
 	offset?: number;
 	search?: string;
+	sort_by?: string;
+	order?: "asc" | "desc";
 }
 
 export interface GetCustomersResponse {
