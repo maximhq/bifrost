@@ -128049,7 +128049,7 @@
           },
           "rate_limit": {
             "$ref": "#/components/schemas/UpdateRateLimitRequest",
-            "description": "Team rate limit. A rate limit with neither token_max_limit nor request_max_limit removes it."
+            "description": "Team rate limit. Send every cap the team keeps; a cap sent without its reset duration keeps its stored duration only when it already has one; a newly added cap needs its own. A rate limit with neither token_max_limit nor request_max_limit removes it, whatever exclude_cached_read_tokens says."
           },
           "calendar_aligned": {
             "type": "boolean",
@@ -128209,7 +128209,8 @@
             "description": "Deprecated single budget; use `budgets`."
           },
           "rate_limit": {
-            "$ref": "#/components/schemas/UpdateRateLimitRequest"
+            "$ref": "#/components/schemas/UpdateRateLimitRequest",
+            "description": "Customer rate limit. Send every cap the customer keeps; a cap sent without its reset duration keeps its stored duration only when it already has one; a newly added cap needs its own. A rate limit with neither token_max_limit nor request_max_limit removes it, whatever exclude_cached_read_tokens says."
           },
           "calendar_aligned": {
             "type": "boolean",
@@ -128731,7 +128732,7 @@
       },
       "UpdateRateLimitRequest": {
         "type": "object",
-        "description": "Update rate limit request",
+        "description": "Update rate limit request. The object states the caps the limit keeps: an update replaces them, so a cap left out is cleared. Send every cap to keep, each with its reset duration; team and customer updates keep the stored duration of a cap sent without one when that cap already has a stored duration; a newly added cap needs its own. For example, to set exclude_cached_read_tokens on a limit with only a token cap, send {\"token_max_limit\": 5000, \"token_reset_duration\": \"1h\", \"exclude_cached_read_tokens\": true}.",
         "properties": {
           "token_max_limit": {
             "type": "integer",
@@ -128749,7 +128750,7 @@
           },
           "exclude_cached_read_tokens": {
             "type": "boolean",
-            "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Omitted keeps the stored value; false clears it. Send it together with the caps: on team, customer and model config updates a rate limit object with no caps removes the limit, and on virtual key and provider governance updates one with no caps and no reset durations removes it, whatever this field says."
+            "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Omitted keeps the stored value; false clears it. Send it together with every cap the limit keeps: on team, customer and model config updates a rate limit object with no caps removes the limit, and on virtual key and provider governance updates one with no caps and no reset durations removes it, whatever this field says."
           }
         }
       },

@@ -290,7 +290,17 @@ cases send native `/bedrock` Converse, ConverseStream, InvokeModel and
 InvokeModelWithResponseStream (thinking on for both Invoke cases, so the provider calls
 InvokeModel and InvokeModelWithResponseStream upstream), re-read each stream's counters
 two seconds after it was counted to show it was charged once, and read the fixture's control port to show each
-case reached its own runtime API. The cap cases
+case reached its own runtime API. The set-through-the-API cases create a key through the
+governance API whose own limit leaves reads out and whose Anthropic provider limit names no
+flag, then update it twice: caps only on the key limit (the flag is kept) with the flag set on
+the provider limit, then an explicit `false` on the key limit with caps only on the provider
+limit. After each write they read each limit's flag from memory and check that one request is
+charged gross minus reads to each limit that leaves reads out and gross to the other; the key
+is deleted at the end. The new-provider-config cases, after the Bedrock call count, create a
+key with no provider configs and add a Bedrock provider config through an update whose rate
+limit names only `exclude_cached_read_tokens`: no limit is stored. A later update gives that
+config a cap without the flag, and one Converse request is charged the gross, cached reads
+included. The cap cases
 need unused caps, which each run of the target provides with its fresh gateway. The cases are skipped unless
 `cachedReadRateLimitFixture=1`. The fixture's handler is covered offline by
 `runners/lib/cached-read-rate-limit.test.mjs` (`make test-harness-runner-lib`).

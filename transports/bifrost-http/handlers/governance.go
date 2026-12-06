@@ -3100,8 +3100,11 @@ func (h *GovernanceHandler) updateVirtualKey(ctx *fasthttp.RequestCtx) {
 					}
 					// Provider-config governance is stored in the VK-scoped model config for this provider.
 					pName := string(providerName)
+					// A rate limit with no caps and no windows is a removal on an update, as for an
+					// existing config, so a new config never stores a limit with nothing to limit.
+					rlRemove := isRateLimitRemovalRequest(pc.RateLimit)
 					var pcRL *UpdateRateLimitRequest
-					if pc.RateLimit != nil {
+					if pc.RateLimit != nil && !rlRemove {
 						pcRL = rateLimitFromRequestFields(pc.RateLimit.TokenMaxLimit, pc.RateLimit.TokenResetDuration, pc.RateLimit.RequestMaxLimit, pc.RateLimit.RequestResetDuration, pc.RateLimit.ExcludeCachedReadTokens)
 					}
 					vkGovProviders = append(vkGovProviders, vkModelConfigDesired{
@@ -3109,6 +3112,7 @@ func (h *GovernanceHandler) updateVirtualKey(ctx *fasthttp.RequestCtx) {
 						budgetsProvided:       true,
 						budgets:               pc.Budgets,
 						rateLimitProvided:     pc.RateLimit != nil,
+						rateLimitRemove:       rlRemove,
 						rateLimit:             pcRL,
 						reconcileModelBudgets: pc.ModelBudgets != nil,
 					})
