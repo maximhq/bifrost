@@ -10,6 +10,9 @@ on:
       - ".github/workflows/**"
       - "**/go.mod"
       - "**/version"
+      - "transports/docker-entrypoint.sh"
+      - "transports/docker-entrypoint.test.sh"
+      - "deploy/**"
 
 permissions:
   contents: read
@@ -74,3 +77,18 @@ jobs:
 
       - name: Check apt HTTPS source rewriter
         run: bash ./.github/workflows/scripts/apt-sources-https.test.sh
+
+      - name: Check deploy template tag bump
+        run: bash ./.github/workflows/scripts/bump-deploy-image-tags.test.sh
+
+      - name: Check Docker entrypoint config bootstrap
+        run: bash ./transports/docker-entrypoint.test.sh
+
+      - name: Check the AWS one-click deploy script
+        run: bash ./deploy/aws/deploy.test.sh
+
+      - name: Check the GCP one-click deploy script
+        run: bash ./deploy/gcp/deploy.test.sh
+
+      - name: Check the Azure one-click deploy script
+        run: bash ./deploy/azure/deploy.test.sh

@@ -13,7 +13,9 @@ import (
 
 	"github.com/maximhq/bifrost/core/relay"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -58,7 +60,8 @@ func TestRelayGatewayHandlerRelays(t *testing.T) {
 		Auth:       schemas.RelayAuthConfig{Type: schemas.RelayAuthBearer},
 		Credential: &schemas.RelayCredential{Value: schemas.NewSecretVar("sk-endpoint")},
 	}))
-	router := NewRelayGatewayHandler(manager, nil, nil)
+	router, err := NewRelayGatewayHandler(manager, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), nil)
+	require.NoError(t, err)
 
 	var ctx fasthttp.RequestCtx
 	ctx.Request.SetRequestURI("/relay/tavily/search?q=1")
@@ -115,7 +118,8 @@ func TestRelayGatewayHeadersErrorsAndExtraHeaders(t *testing.T) {
 		Auth:       schemas.RelayAuthConfig{Type: schemas.RelayAuthBearer},
 		Credential: &schemas.RelayCredential{Value: schemas.NewSecretVar("sk-endpoint")},
 	}))
-	h := NewRelayGatewayHandler(manager, nil, nil)
+	h, err := NewRelayGatewayHandler(manager, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), nil)
+	require.NoError(t, err)
 
 	var ok fasthttp.RequestCtx
 	ok.Request.SetRequestURI("/relay/tavily/search")
@@ -187,7 +191,9 @@ func streamingRelay(t *testing.T, name, upstreamURL string) *RelayGatewayHandler
 		Credential: &schemas.RelayCredential{Value: schemas.NewSecretVar("sk-endpoint")},
 		Routes:     []schemas.RelayRouteConfig{{Method: "POST", Path: "/s", Stream: schemas.Ptr(true)}},
 	}))
-	return NewRelayGatewayHandler(manager, nil, nil)
+	h, err := NewRelayGatewayHandler(manager, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), nil)
+	require.NoError(t, err)
+	return h
 }
 
 // A relayed SSE stream carries the comment heartbeat a passthrough SSE stream carries while the
@@ -276,7 +282,7 @@ func TestRelayStreamSurvivesPanicOnItsGoroutines(t *testing.T) {
 	}))
 	defer upstream.Close()
 	h := streamingRelay(t, "boom", upstream.URL)
-	h.manager.SetPluginPipeline(func() relay.PluginPipeline { return panickingRelayPipeline{} }, func(relay.PluginPipeline) {})
+	h.runtime.SetPluginPipeline(func() relay.PluginPipeline { return panickingRelayPipeline{} }, func(relay.PluginPipeline) {})
 	base := serveRelayGatewayHTTP(t, h)
 	client := &http.Client{Timeout: 5 * time.Second}
 	resp, err := client.Post(base+"/relay/boom/s", "application/json", strings.NewReader(`{}`))
@@ -311,7 +317,8 @@ func BenchmarkRelayStreamForward(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	gateway := NewRelayGatewayHandler(manager, nil, nil)
+	gateway, err := NewRelayGatewayHandler(manager, libtest.WithSettings(b, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), nil)
+	require.NoError(b, err)
 	// Publishes the transport post-hook completer after the handler returns, as
 	// TransportInterceptorMiddleware does, so the stream does not wait out the bounded poll.
 	server := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
