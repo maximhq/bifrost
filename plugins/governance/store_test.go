@@ -18,6 +18,7 @@ import (
 	"github.com/maximhq/bifrost/framework/livestore/registry"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 // TestLocalGovernanceStore_GetGovernanceUsageDataExcludesUnrelatedState checks that the usage snapshot holds budgets and rate limits and nothing else.
@@ -3684,6 +3685,137 @@ func TestLaterBoundaryKeepsUnfoldedUsageWithoutReset(t *testing.T) {
 			require.Equal(t, want, liveRate.RequestCurrentUsage)
 			require.True(t, liveRate.TokenLastReset.Equal(boundary))
 			require.True(t, liveRate.RequestLastReset.Equal(boundary))
+		})
+	}
+}
+
+// buildWidget is a record of a test build's own kind, holding budgets and a rate limit through
+// owners with a Parent, as a build's own entities hold theirs.
+type buildWidget struct{ ID string }
+
+// buildWidgetRow is a test build's widget row: the rate limit it holds and its calendar flag.
+type buildWidgetRow struct {
+	ID              string  `gorm:"primaryKey;size:64"`
+	RateLimitID     *string `gorm:"size:64"`
+	CalendarAligned bool    `gorm:"not null"`
+}
+
+// TableName names the test build's widget table.
+func (buildWidgetRow) TableName() string { return "build_widgets" }
+
+// buildWidgetBudget is a row linking a test build's widget to a budget it holds.
+type buildWidgetBudget struct {
+	WidgetID string `gorm:"size:64;not null"`
+	BudgetID string `gorm:"size:64;not null"`
+}
+
+// TableName names the test build's widget budget table.
+func (buildWidgetBudget) TableName() string { return "build_widget_budgets" }
+
+// buildWidgetKind is the test build's kind.
+const buildWidgetKind livestore.Kind = "build_widget"
+
+// buildOwnerStore returns a governance store over a live store that knows the test build's widgets
+// as holders of budgets and rate limits, and the database both read.
+func buildOwnerStore(t *testing.T) (*LocalGovernanceStore, *livestore.Store, *gorm.DB) {
+	t.Helper()
+	ctx := context.Background()
+	configStore, err := newTestConfigStore(t)
+	require.NoError(t, err)
+	db := configStore.DB()
+	require.NoError(t, db.Migrator().CreateTable(&buildWidgetRow{}, &buildWidgetBudget{}))
+	live, err := livestore.New(livestore.LimitOwners(
+		[]registry.LimitOwner{{From: "build_widget_budgets l", Column: "l.budget_id", Joins: "JOIN build_widgets o ON o.id = l.widget_id", Calendar: "o.calendar_aligned", Parent: string(buildWidgetKind), HolderID: "o.id"}},
+		[]registry.LimitOwner{{From: "build_widgets o", Column: "o.rate_limit_id", Calendar: "o.calendar_aligned", Parent: string(buildWidgetKind), HolderID: "o.id"}},
+	))
+	require.NoError(t, err)
+	t.Cleanup(live.Close)
+	// widgets reads the widgets with these IDs, or every widget for nil.
+	widgets := func(ctx context.Context, db *gorm.DB, ids []string) ([]*buildWidget, error) {
+		q := db.WithContext(ctx).Model(&buildWidgetRow{}).Select("id").Order("id")
+		if ids != nil {
+			q = q.Where("id IN ?", ids)
+		}
+		var rows []*buildWidget
+		err := q.Scan(&rows).Error
+		return rows, err
+	}
+	_, err = live.Register(buildWidgetKind, []livestore.Kind{livestore.KindBudget, livestore.KindRateLimit}, livestore.Loader[buildWidget]{
+		ID: func(w *buildWidget) string { return w.ID },
+		Page: func(ctx context.Context, db *gorm.DB, after string, limit int) ([]*buildWidget, string, error) {
+			rows, err := widgets(ctx, db, nil)
+			return rows, "", err
+		},
+		ByID: func(ctx context.Context, db *gorm.DB, ids []string) ([]*buildWidget, error) {
+			return widgets(ctx, db, ids)
+		},
+	})
+	require.NoError(t, err)
+	require.NoError(t, live.LoadAll(ctx, db))
+	store, err := NewLocalGovernanceStore(ctx, NewMockLogger(), nil, live, nil)
+	require.NoError(t, err)
+	t.Cleanup(store.Close)
+	return store, live, db
+}
+
+// TestBuildOwnerCalendarSwitchAdoptsItsLimits checks that a holder a build adds switches its limits
+// onto the calendar grid as the registry's holders do: a widget turning its flag on, in the same
+// edit as a new budget duration or not, has its open windows moved onto this month's boundary when
+// its refresh brings the limits in aligned, with their usage kept; a widget first seen aligned, or
+// an aligned widget taking over limits another widget held unaligned, adopts nothing and keeps the
+// resets that are due.
+func TestBuildOwnerCalendarSwitchAdoptsItsLimits(t *testing.T) {
+	for name, tc := range map[string]struct {
+		firstDuration string // the budget's duration before the edit
+		firstAligned  bool   // whether the widget holding the limits is aligned when first seen
+		takenOver     bool   // whether the edit hands the limits to another, aligned widget
+		adopts        bool
+	}{
+		"switch on":                    {firstDuration: "1M", adopts: true},
+		"switch on with new duration":  {firstDuration: "1h", adopts: true},
+		"first seen aligned":           {firstDuration: "1M", firstAligned: true},
+		"taken over by an aligned one": {firstDuration: "1M", takenOver: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			store, live, db := buildOwnerStore(t)
+			monthStart, budget, rate := openWindow()
+			budget.ResetDuration = tc.firstDuration
+			require.NoError(t, db.Create(&budget).Error)
+			require.NoError(t, db.Create(&rate).Error)
+			require.NoError(t, db.Create(&[]buildWidgetRow{{ID: "w-1", RateLimitID: &rate.ID, CalendarAligned: tc.firstAligned}, {ID: "w-2", CalendarAligned: true}}).Error)
+			require.NoError(t, db.Create(&buildWidgetBudget{WidgetID: "w-1", BudgetID: budget.ID}).Error)
+			refs := []livestore.Ref{{Kind: buildWidgetKind, ID: "w-1"}, {Kind: buildWidgetKind, ID: "w-2"}}
+			require.NoError(t, live.Refresh(ctx, refs))
+			require.NotNil(t, store.LoadBudget(ctx, budget.ID), "the widget's budget is in memory")
+			require.NotNil(t, store.LoadRateLimit(ctx, rate.ID), "the widget's rate limit is in memory")
+
+			// The edit: a monthly budget, and the widget's flag on or the limits handed to the aligned widget.
+			require.NoError(t, db.Model(&configstoreTables.TableBudget{}).Where("id = ?", budget.ID).UpdateColumn("reset_duration", "1M").Error)
+			widget := func(id string) *gorm.DB { return db.Model(&buildWidgetRow{}).Where("id = ?", id) }
+			if tc.takenOver {
+				require.NoError(t, db.Model(&buildWidgetBudget{}).Where("budget_id = ?", budget.ID).UpdateColumn("widget_id", "w-2").Error)
+				require.NoError(t, widget("w-1").UpdateColumn("rate_limit_id", nil).Error)
+				require.NoError(t, widget("w-2").UpdateColumn("rate_limit_id", rate.ID).Error)
+			} else {
+				require.NoError(t, widget("w-1").UpdateColumn("calendar_aligned", true).Error)
+			}
+			require.NoError(t, live.Refresh(ctx, refs))
+			require.True(t, store.LoadBudget(ctx, budget.ID).IsCalendarAligned, "the budget arrives aligned")
+			require.True(t, store.LoadRateLimit(ctx, rate.ID).IsCalendarAligned, "the rate limit arrives aligned")
+
+			if !tc.adopts {
+				require.Len(t, store.ResetExpiredBudgetsInMemory(ctx, false, budget.ID), 1, "the due budget window resets")
+				require.Len(t, store.ResetExpiredRateLimitsInMemory(ctx, false, rate.ID), 1, "the due rate limit window resets")
+				return
+			}
+			require.Empty(t, store.ResetExpiredBudgetsInMemory(ctx, false, budget.ID))
+			require.Empty(t, store.ResetExpiredRateLimitsInMemory(ctx, false, rate.ID))
+			liveBudget, liveRate := store.LoadBudget(ctx, budget.ID), store.LoadRateLimit(ctx, rate.ID)
+			require.Equal(t, 7.0, liveBudget.CurrentUsage)
+			require.True(t, liveBudget.LastReset.Equal(monthStart), "the budget window moved onto %s, not %s", monthStart, liveBudget.LastReset)
+			require.Equal(t, int64(17), liveRate.TokenCurrentUsage)
+			require.True(t, liveRate.TokenLastReset.Equal(monthStart), "the rate limit window moved onto %s, not %s", monthStart, liveRate.TokenLastReset)
 		})
 	}
 }

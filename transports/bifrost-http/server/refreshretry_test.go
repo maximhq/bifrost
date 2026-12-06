@@ -28,13 +28,17 @@ import (
 // readFailures fails reads of a database: the next few, or every one while it is set to fail
 // them all.
 type readFailures struct {
-	left atomic.Int32 // reads still to fail; below zero, every read fails
+	left  atomic.Int32 // reads still to fail; below zero, every read fails
+	table string       // when set, only reads of this table fail
 }
 
 // install registers the failures on db's query callbacks.
 func (f *readFailures) install(t *testing.T, db *gorm.DB) {
 	t.Helper()
 	require.NoError(t, db.Callback().Query().Before("gorm:query").Register("test:read_failures", func(tx *gorm.DB) {
+		if f.table != "" && tx.Statement.Table != f.table {
+			return
+		}
 		for {
 			left := f.left.Load()
 			if left == 0 {
@@ -126,6 +130,57 @@ func TestVirtualMCPDefinitionReloadRetriesItsRead(t *testing.T) {
 			}
 			require.True(t, lib.IsSavedNotApplied(err), "the failed refresh is saved but not loaded, for the route to answer: %v", err)
 			require.Equal(t, "research", live.Name, "memory keeps the previous definition")
+		})
+	}
+}
+
+// TestVirtualKeyReloadRetriesItsModelConfigRead checks that the read of a key's scoped model configs,
+// which a key reload makes after the key's own read and before its refresh, retries a failed read,
+// so a read failing once still brings the edited key into memory, and that when every retry fails
+// the reload returns a saved but not loaded error and memory keeps the previous record.
+func TestVirtualKeyReloadRetriesItsModelConfigRead(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		failures int32
+	}{
+		{name: "a read failing once is retried", failures: 1},
+		{name: "reads failing past the retries keep the previous record", failures: -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, _ := governedServer(t)
+			ctx := context.Background()
+			store := server.Config.ConfigStore
+			storeTestVirtualKey(t, server, "vk-1", "app", "sk-bf-app")
+			require.NoError(t, store.CreateModelConfig(ctx, &configstoreTables.TableModelConfig{ID: "mc-1", ModelName: "gpt-4o", Scope: configstoreTables.ModelConfigScopeVirtualKey, ScopeID: schemas.Ptr("vk-1")}))
+			_, err := server.ReloadVirtualKey(ctx, "vk-1")
+			require.NoError(t, err)
+			before, ok := server.Config.LiveStore.Collections.VirtualKeys.Get("vk-1")
+			require.True(t, ok)
+			row, err := store.GetVirtualKey(ctx, "vk-1")
+			require.NoError(t, err)
+			row.Name = "app-v2"
+			require.NoError(t, store.UpdateVirtualKey(ctx, row))
+
+			reads := &readFailures{table: configstoreTables.TableModelConfig{}.TableName()}
+			reads.install(t, store.DB())
+			reads.left.Store(tc.failures)
+			readCtx := ctx
+			if tc.failures < 0 {
+				readCtx = shortDeadline(t)
+			}
+			_, err = server.ReloadVirtualKey(readCtx, "vk-1")
+			reads.left.Store(0)
+
+			after, ok := server.Config.LiveStore.Collections.VirtualKeys.Get("vk-1")
+			require.True(t, ok)
+			if tc.failures > 0 {
+				require.NoError(t, err, "the retry reads the model configs")
+				require.Equal(t, "app-v2", after.Name, "memory holds the edited key")
+				return
+			}
+			require.Error(t, err)
+			require.True(t, lib.IsSavedNotApplied(err), "the error says the write is saved: %v", err)
+			require.Same(t, before, after, "memory keeps the previous record")
 		})
 	}
 }
