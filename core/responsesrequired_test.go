@@ -372,3 +372,51 @@ func TestDispatchChat_ReplayRetriesKeepChatStoreDefault(t *testing.T) {
 		}
 	}
 }
+
+// A replay decides only for the request that was rejected: later requests on the
+// same context (agent mode reuses it across turns) are decided on their own, so a
+// turn the Responses API cannot carry, or one chat serves, stays on chat.
+func TestDispatchChat_ReplayDoesNotCarryToLaterRequests(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		t.Run(map[bool]string{false: "sync", true: "stream"}[stream], func(t *testing.T) {
+			provider := &chatRejectingProvider{stubProvider: stubProvider{key: schemas.OpenAI}, chatErr: badRequestError(responsesRequiredMessage)}
+			client := &Bifrost{logger: NewDefaultLogger(schemas.LogLevelError)}
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+
+			converted, bifrostErr := dispatchChatRequest(t, client, provider, ctx, toolReasoningChatRequest(), stream)
+			require.Nil(t, bifrostErr)
+			require.True(t, converted)
+			require.Len(t, provider.responsesReqs, 1)
+
+			withStop := toolReasoningChatRequest()
+			withStop.Params.Stop = []string{"END"}
+			named := toolReasoningChatRequest()
+			named.Input[0].Name = new("alice")
+			for _, req := range []*schemas.BifrostChatRequest{withStop, named} {
+				_, bifrostErr = dispatchChatRequest(t, client, provider, ctx, req, stream)
+				require.Same(t, provider.chatErr, bifrostErr, "a later turn the Responses API cannot carry keeps the provider's error")
+			}
+			plain := toolReasoningChatRequest()
+			plain.Params.Tools = nil
+			converted, bifrostErr = dispatchChatRequest(t, client, provider, ctx, plain, stream)
+			require.Nil(t, bifrostErr)
+			require.False(t, converted, "a later turn chat serves stays on chat")
+			require.Equal(t, 1, provider.servedChat)
+			require.Len(t, provider.responsesReqs, 1, "no later turn reached the Responses API")
+		})
+	}
+}
+
+// A replayed chat answer is backfilled from the request like every other chat
+// answer, so a Responses body without model or created_at still names the model.
+func TestDispatchChat_ReplayedResponseBackfillsFromRequest(t *testing.T) {
+	provider := &chatRejectingProvider{stubProvider: stubProvider{key: schemas.OpenAI}, chatErr: badRequestError(responsesRequiredMessage)}
+	client := &Bifrost{logger: NewDefaultLogger(schemas.LogLevelError)}
+	req := toolReasoningChatRequest()
+	resp, bifrostErr := client.dispatchChat(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), provider, &schemas.ProviderConfig{}, schemas.Key{}, req, req)
+	require.Nil(t, bifrostErr)
+	require.Equal(t, schemas.ResponsesRequest, resp.ExtraFields.ConvertedRequestType)
+	require.Equal(t, "gpt-6-luna", resp.Model)
+	require.Equal(t, "chat.completion", resp.Object)
+	require.NotZero(t, resp.Created)
+}
