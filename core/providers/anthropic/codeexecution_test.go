@@ -1,12 +1,16 @@
 package anthropic
 
 import (
+	"context"
+	"fmt"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
 
 	"testing"
 
+	"github.com/maximhq/bifrost/core/providers/openai"
 	schemas "github.com/maximhq/bifrost/core/schemas"
 
 	"github.com/bytedance/sonic"
@@ -933,5 +937,371 @@ func TestCodeExecution_ProgrammaticStreamRoundTrip(t *testing.T) {
 	}
 	if wsResultCaller != "srv_code" {
 		t.Errorf("web_search_tool_result caller = %q, want srv_code", wsResultCaller)
+	}
+}
+
+const (
+	deferredCodeExecTurnN = `{"role":"assistant","content":[
+{"type":"tool_use","id":"toolu_01Qn","name":"get_weather","input":{"city":"Berlin"}},
+{"type":"server_tool_use","id":"srvtoolu_01Ce","name":"code_execution","input":{"code":"await web_search()"}}]}`
+	deferredCodeExecTurnNPlus1 = `{"role":"assistant","content":[
+{"type":"code_execution_tool_result","tool_use_id":"srvtoolu_01Ce","content":{"type":"encrypted_code_execution_result","encrypted_stdout":"enc","stderr":"","return_code":0,"content":[]}},
+{"type":"text","text":"Found it."}]}`
+)
+
+// A code execution Anthropic deferred must replay as a bare server_tool_use, and its late
+// result must stay in the later turn.
+func TestCodeExecution_DeferredCallReplaysExactly(t *testing.T) {
+	body := `{"model":"claude-opus-5-5","max_tokens":1024,
+"tools":[{"type":"web_search_20260209","name":"web_search"},{"name":"get_weather","input_schema":{"type":"object"}}],
+"messages":[{"role":"user","content":"weather and news?"},` + deferredCodeExecTurnN + `,
+{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_01Qn","content":"sunny"}]}`
+	pending := []string{"user:text", "assistant:tool_use,server_tool_use", "user:tool_result"}
+	late := append(append([]string{}, pending...), "assistant:code_execution_tool_result,text", "user:text")
+
+	for name, tc := range map[string]struct {
+		body string
+		want []string
+	}{
+		"pending":     {body + `]}`, pending},
+		"late result": {body + `,` + deferredCodeExecTurnNPlus1 + `,{"role":"user","content":"thanks"}]}`, late},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var req AnthropicMessageRequest
+			if err := sonic.Unmarshal([]byte(tc.body), &req); err != nil {
+				t.Fatalf("unmarshal request: %v", err)
+			}
+			ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+			neutral := req.ToBifrostResponsesRequest(ctx)
+
+			// A /v1/responses client replays the items through JSON.
+			raw, err := sonic.Marshal(neutral.Input)
+			if err != nil {
+				t.Fatalf("marshal neutral: %v", err)
+			}
+			neutral.Input = nil
+			if err := sonic.Unmarshal(raw, &neutral.Input); err != nil {
+				t.Fatalf("unmarshal neutral: %v", err)
+			}
+
+			out, err := ToAnthropicResponsesRequest(ctx, neutral)
+			if err != nil {
+				t.Fatalf("ToAnthropicResponsesRequest: %v", err)
+			}
+			if got := webSearchTurns(out.Messages); strings.Join(got, " | ") != strings.Join(tc.want, " | ") {
+				t.Fatalf("turns = %v\nwant    %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// The non-streaming response must neither invent a result for a deferred call nor drop
+// the late one.
+func TestCodeExecution_DeferredCallOnResponse(t *testing.T) {
+	for turn, want := range map[string]string{
+		deferredCodeExecTurnN:      "tool_use,server_tool_use",
+		deferredCodeExecTurnNPlus1: "code_execution_tool_result,text",
+	} {
+		var resp AnthropicMessageResponse
+		body := `{"id":"msg_01","type":"message","model":"claude-opus-5-5",` + strings.TrimPrefix(turn, "{")
+		if err := sonic.Unmarshal([]byte(body), &resp); err != nil {
+			t.Fatalf("unmarshal response: %v", err)
+		}
+		ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+		back := ToAnthropicResponsesResponse(ctx, resp.ToBifrostResponsesResponse(ctx))
+		if got := strings.Join(webSearchBlockTypes(back.Content), ","); got != want {
+			t.Errorf("blocks = %s, want %s", got, want)
+		}
+	}
+}
+
+// Streamed, the deferred call must be closed without a result and the late result must
+// reach the client.
+func TestCodeExecutionStream_DeferredCallAndLateResult(t *testing.T) {
+	start := `{"type":"message_start","message":{"id":"msg_01","type":"message","role":"assistant","model":"claude-opus-5-5","content":[],"usage":{"input_tokens":5,"output_tokens":1}}}`
+	stop := `{"type":"message_stop"}`
+	turnN := []string{
+		start,
+		`{"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","id":"srvtoolu_01Ce","name":"code_execution","input":{}}}`,
+		`{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"code\":\"search()\"}"}}`,
+		`{"type":"content_block_stop","index":0}`,
+		`{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":20}}`,
+		stop,
+	}
+	turnNPlus1 := []string{
+		start,
+		`{"type":"content_block_start","index":0,"content_block":{"type":"code_execution_tool_result","tool_use_id":"srvtoolu_01Ce","content":{"type":"code_execution_result","stdout":"ok","stderr":"","return_code":0,"content":[]}}}`,
+		`{"type":"content_block_stop","index":0}`,
+		`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":20}}`,
+		stop,
+	}
+	for _, integration := range []string{"", "anthropic"} {
+		for _, passthrough := range []bool{false, true} {
+			done, events, completed := deferredSearchStream(t, integration, passthrough, turnN)
+			if got, want := strings.Join(webSearchStreamBlocks(t, events), " | "), `server_tool_use{"code":"search()"}`; got != want {
+				t.Fatalf("turn N blocks = %s, want %s", got, want)
+			}
+			if len(done) != 1 || !isCodeExecPendingCall(done[0]) || len(completed) != 1 || !isCodeExecPendingCall(&completed[0]) {
+				t.Fatalf("turn N done = %+v, completed = %+v, want one in_progress call in each", done, completed)
+			}
+
+			done, events, completed = deferredSearchStream(t, integration, passthrough, turnNPlus1)
+			if got, want := strings.Join(webSearchStreamBlocks(t, events), " | "), "code_execution_tool_result:srvtoolu_01Ce"; got != want {
+				t.Fatalf("turn N+1 blocks = %s, want %s", got, want)
+			}
+			if len(done) != 1 || !isCodeExecResultOnlyCall(done[0]) || len(completed) != 1 || !isCodeExecResultOnlyCall(&completed[0]) {
+				t.Fatalf("turn N+1 done = %+v, completed = %+v, want one result-only call in each", done, completed)
+			}
+		}
+	}
+}
+
+// Anthropic can leave several code executions unfinished at once (parallel calls beside a
+// client tool). Each one must be closed and kept, and each result must reach its own call.
+func TestCodeExecutionStream_SeveralUnfinishedCalls(t *testing.T) {
+	start := `{"type":"message_start","message":{"id":"msg_01","type":"message","role":"assistant","model":"claude-opus-5-5","content":[],"usage":{"input_tokens":5,"output_tokens":1}}}`
+	end := []string{`{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":20}}`, `{"type":"message_stop"}`}
+	call := func(index int, id, code string) []string {
+		return []string{
+			fmt.Sprintf(`{"type":"content_block_start","index":%d,"content_block":{"type":"server_tool_use","id":%q,"name":"code_execution","input":{}}}`, index, id),
+			fmt.Sprintf(`{"type":"content_block_delta","index":%d,"delta":{"type":"input_json_delta","partial_json":"{\"code\":\"%s\"}"}}`, index, code),
+			fmt.Sprintf(`{"type":"content_block_stop","index":%d}`, index),
+		}
+	}
+	result := func(index int, id, stdout string) []string {
+		return []string{
+			fmt.Sprintf(`{"type":"content_block_start","index":%d,"content_block":{"type":"code_execution_tool_result","tool_use_id":%q,"content":{"type":"code_execution_result","stdout":%q,"stderr":"","return_code":0,"content":[]}}}`, index, id, stdout),
+			fmt.Sprintf(`{"type":"content_block_stop","index":%d}`, index),
+		}
+	}
+	const useA, useB = `server_tool_use{"code":"a()"}`, `server_tool_use{"code":"b()"}`
+	const resA, resB = "code_execution_tool_result:srvtoolu_01A", "code_execution_tool_result:srvtoolu_01B"
+	calls := slices.Concat([]string{start}, call(0, "srvtoolu_01A", "a()"), call(1, "srvtoolu_01B", "b()"))
+
+	for name, tc := range map[string]struct {
+		events []string
+		blocks []string
+		// One entry per call, in output order: id, status and the result's stdout.
+		items []string
+	}{
+		"both deferred": {
+			events: slices.Concat(calls, end),
+			blocks: []string{useA, useB},
+			items:  []string{"srvtoolu_01A:in_progress:", "srvtoolu_01B:in_progress:"},
+		},
+		"both deferred, no message_delta": {
+			events: slices.Concat(calls, end[1:]),
+			blocks: []string{useA, useB},
+			items:  []string{"srvtoolu_01A:in_progress:", "srvtoolu_01B:in_progress:"},
+		},
+		"results in call order": {
+			events: slices.Concat(calls, result(2, "srvtoolu_01A", "outA"), result(3, "srvtoolu_01B", "outB"), end),
+			blocks: []string{useA, useB, resA, resB},
+			items:  []string{"srvtoolu_01A:completed:outA", "srvtoolu_01B:completed:outB"},
+		},
+		"only the first finishes": {
+			events: slices.Concat(calls, result(2, "srvtoolu_01A", "outA"), end),
+			blocks: []string{useA, useB, resA},
+			items:  []string{"srvtoolu_01A:completed:outA", "srvtoolu_01B:in_progress:"},
+		},
+		"late result beside a new unfinished call": {
+			events: slices.Concat([]string{start}, call(0, "srvtoolu_01B", "b()"), result(1, "srvtoolu_01A", "outA"), end),
+			blocks: []string{useB, resA},
+			items:  []string{"srvtoolu_01B:in_progress:", "srvtoolu_01A::outA"},
+		},
+		"two late results": {
+			events: slices.Concat([]string{start}, result(0, "srvtoolu_01A", "outA"), result(1, "srvtoolu_01B", "outB"), end),
+			blocks: []string{resA, resB},
+			items:  []string{"srvtoolu_01A::outA", "srvtoolu_01B::outB"},
+		},
+	} {
+		for _, integration := range []string{"", "anthropic"} {
+			for _, passthrough := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/%s/passthrough=%t", name, integration, passthrough), func(t *testing.T) {
+					done, events, completed := deferredSearchStream(t, integration, passthrough, tc.events)
+					describe := func(item *schemas.ResponsesMessage) string {
+						status, stdout := "", ""
+						if !isCodeExecResultOnlyCall(item) && item.Status != nil {
+							status = *item.Status
+						}
+						if ci := item.ResponsesCodeInterpreterToolCall; ci != nil {
+							for _, o := range ci.Outputs {
+								if o.ResponsesCodeInterpreterOutputLogs != nil {
+									stdout += o.Logs
+								}
+							}
+						}
+						return *item.ID + ":" + status + ":" + stdout
+					}
+					var closed, kept []string
+					for _, item := range done {
+						closed = append(closed, describe(item))
+					}
+					for i := range completed {
+						kept = append(kept, describe(&completed[i]))
+					}
+					if got, want := strings.Join(kept, " | "), strings.Join(tc.items, " | "); got != want {
+						t.Errorf("response.completed = %s\nwant                 %s", got, want)
+					}
+					// output_item.done follows completion order, not output order.
+					slices.Sort(closed)
+					if got, want := strings.Join(closed, " | "), strings.Join(slices.Sorted(slices.Values(tc.items)), " | "); got != want {
+						t.Errorf("output_item.done = %s\nwant               %s", got, want)
+					}
+					if got, want := strings.Join(webSearchStreamBlocks(t, events), " | "), strings.Join(tc.blocks, " | "); got != want {
+						t.Errorf("blocks = %s\nwant     %s", got, want)
+					}
+				})
+			}
+		}
+	}
+}
+
+// A client that sends the gateway's own output items back must get the same Anthropic
+// turns on every route: the neutral items of /v1/responses and the Go SDK, on both hosts
+// that run code execution, and the /openai/v1/responses shape, which has no Anthropic carry.
+func TestCodeExecution_DeferredCallPerRoute(t *testing.T) {
+	output := func(ctx *schemas.BifrostContext, turn string) *schemas.BifrostResponsesResponse {
+		var resp AnthropicMessageResponse
+		body := `{"id":"msg_01","type":"message","model":"claude-opus-5-5",` + strings.TrimPrefix(turn, "{")
+		if err := sonic.Unmarshal([]byte(body), &resp); err != nil {
+			t.Fatalf("unmarshal response: %v", err)
+		}
+		return resp.ToBifrostResponsesResponse(ctx)
+	}
+	message := func(role schemas.ResponsesMessageRoleType, text string) schemas.ResponsesMessage {
+		return schemas.ResponsesMessage{Role: &role, Content: &schemas.ResponsesMessageContent{ContentStr: &text}}
+	}
+	toolOutput := schemas.ResponsesMessage{
+		Type: schemas.Ptr(schemas.ResponsesMessageTypeFunctionCallOutput),
+		ResponsesToolMessage: &schemas.ResponsesToolMessage{
+			CallID: schemas.Ptr("toolu_01Qn"),
+			Output: &schemas.ResponsesToolMessageOutputStruct{ResponsesToolCallOutputStr: schemas.Ptr("sunny")},
+		},
+	}
+	pending := []string{"user:text", "assistant:tool_use,server_tool_use", "user:tool_result"}
+	late := append(append([]string{}, pending...), "assistant:code_execution_tool_result,text", "user:text")
+	check := func(t *testing.T, ctx *schemas.BifrostContext, req *schemas.BifrostResponsesRequest, want []string) {
+		t.Helper()
+		out, err := ToAnthropicResponsesRequest(ctx, req)
+		if err != nil {
+			t.Fatalf("ToAnthropicResponsesRequest: %v", err)
+		}
+		if got := webSearchTurns(out.Messages); strings.Join(got, " | ") != strings.Join(want, " | ") {
+			t.Fatalf("turns = %v\nwant    %v", got, want)
+		}
+	}
+
+	for _, provider := range []schemas.ModelProvider{schemas.Anthropic, schemas.Azure} {
+		t.Run("neutral items to "+string(provider), func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+			input := append([]schemas.ResponsesMessage{message(schemas.ResponsesInputMessageRoleUser, "weather and news?")},
+				output(ctx, deferredCodeExecTurnN).Output...)
+			input = append(input, toolOutput)
+			check(t, ctx, &schemas.BifrostResponsesRequest{Provider: provider, Model: "claude-opus-5-5", Input: input}, pending)
+
+			input = append(input, output(ctx, deferredCodeExecTurnNPlus1).Output...)
+			input = append(input, message(schemas.ResponsesInputMessageRoleUser, "thanks"))
+			check(t, ctx, &schemas.BifrostResponsesRequest{Provider: provider, Model: "claude-opus-5-5", Input: input}, late)
+		})
+	}
+
+	t.Run("openai route pending call", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+		input := append([]schemas.ResponsesMessage{message(schemas.ResponsesInputMessageRoleUser, "weather and news?")},
+			output(ctx, deferredCodeExecTurnN).WithDefaults().Output...)
+		input = append(input, toolOutput)
+		raw, err := sonic.Marshal(map[string]any{"model": "anthropic/claude-opus-5-5", "input": input})
+		if err != nil {
+			t.Fatalf("marshal request: %v", err)
+		}
+		if strings.Contains(string(raw), "code_execution_tool_name") {
+			t.Fatalf("the OpenAI-format output must not carry the Anthropic fields: %s", raw)
+		}
+		var req openai.OpenAIResponsesRequest
+		if err := sonic.Unmarshal(raw, &req); err != nil {
+			t.Fatalf("unmarshal request: %v", err)
+		}
+		check(t, ctx, req.ToBifrostResponsesRequest(ctx), pending)
+	})
+}
+
+// BenchmarkCodeExecutionRequestRoundTrip measures replaying a conversation through the
+// /anthropic/v1/messages request path: without code execution, with a finished call, with
+// a pending call, and with the pending call's result in the next assistant message.
+func BenchmarkCodeExecutionRequestRoundTrip(b *testing.B) {
+	const head = `{"model":"claude-opus-5-5","max_tokens":1024,
+"tools":[{"type":"web_search_20260209","name":"web_search"},{"name":"get_weather","input_schema":{"type":"object"}}],
+"messages":[{"role":"user","content":"weather and news?"},`
+	const result = `{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_01Qn","content":"sunny"}]}`
+	bodies := map[string]string{
+		"no code execution": head + `{"role":"assistant","content":[{"type":"tool_use","id":"toolu_01Qn","name":"get_weather","input":{"city":"Berlin"}}]},` + result + `]}`,
+		"finished": head + `{"role":"assistant","content":[{"type":"server_tool_use","id":"srvtoolu_01Ce","name":"code_execution","input":{"code":"print(1)"}},
+{"type":"code_execution_tool_result","tool_use_id":"srvtoolu_01Ce","content":{"type":"code_execution_result","stdout":"1","stderr":"","return_code":0,"content":[]}},
+{"type":"text","text":"Done."}]},{"role":"user","content":"thanks"}]}`,
+		"pending":   head + deferredCodeExecTurnN + `,` + result + `]}`,
+		"continued": head + deferredCodeExecTurnN + `,` + result + `,` + deferredCodeExecTurnNPlus1 + `,{"role":"user","content":"thanks"}]}`,
+	}
+	for _, name := range []string{"no code execution", "finished", "pending", "continued"} {
+		b.Run(name, func(b *testing.B) {
+			var req AnthropicMessageRequest
+			if err := sonic.Unmarshal([]byte(bodies[name]), &req); err != nil {
+				b.Fatal(err)
+			}
+			ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := ToAnthropicResponsesRequest(ctx, req.ToBifrostResponsesRequest(ctx)); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+// BenchmarkCodeExecutionStream measures a streamed turn through the provider converter and
+// back to Anthropic SSE: text only, a finished call, one or two pending calls, and a late result.
+func BenchmarkCodeExecutionStream(b *testing.B) {
+	start := deferredSearchTurnNEvents[0]
+	delta := `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":20}}`
+	stop := `{"type":"message_stop"}`
+	call := `{"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","id":"srvtoolu_01Ce","name":"code_execution","input":{}}}`
+	input := `{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"code\":\"search()\"}"}}`
+	end0 := `{"type":"content_block_stop","index":0}`
+	result := func(index string) string {
+		return `{"type":"content_block_start","index":` + index + `,"content_block":{"type":"code_execution_tool_result","tool_use_id":"srvtoolu_01Ce","content":{"type":"code_execution_result","stdout":"ok","stderr":"","return_code":0,"content":[]}}}`
+	}
+	streams := map[string][]string{
+		"no code execution": {start, `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
+			`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Found it."}}`, end0, delta, stop},
+		"finished":    {start, call, input, end0, result("1"), `{"type":"content_block_stop","index":1}`, delta, stop},
+		"pending":     {start, call, input, end0, delta, stop},
+		"late result": {start, result("0"), end0, delta, stop},
+		"two pending": {start, call, input, end0,
+			strings.NewReplacer(`"index":0`, `"index":1`, "srvtoolu_01Ce", "srvtoolu_01Cf").Replace(call),
+			strings.Replace(input, `"index":0`, `"index":1`, 1), `{"type":"content_block_stop","index":1}`, delta, stop},
+	}
+	for _, name := range []string{"no code execution", "finished", "pending", "late result", "two pending"} {
+		b.Run(name, func(b *testing.B) {
+			chunks := make([]AnthropicStreamEvent, len(streams[name]))
+			for i, raw := range streams[name] {
+				if err := sonic.Unmarshal([]byte(raw), &chunks[i]); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+				state := newAdvisorStreamState()
+				seq := 0
+				for i := range chunks {
+					responses, _, _ := chunks[i].ToBifrostResponsesStream(ctx, seq, state)
+					for _, r := range responses {
+						seq++
+						_ = ToAnthropicResponsesStreamResponse(ctx, r)
+					}
+				}
+			}
+		})
 	}
 }
