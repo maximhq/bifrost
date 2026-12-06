@@ -207,7 +207,8 @@ func (c contentPolicy) visible() bool { return c.storeContent && !c.hidden }
 //     store keeps the full payload. Requires an object-storage-backed log
 //     store; degrades to not-persisted otherwise.
 func (p *LoggerPlugin) resolveContentPolicy(ctx *schemas.BifrostContext) contentPolicy {
-	disabled := p.disableContentLogging != nil && *p.disableContentLogging
+	settings := p.live.Singletons.ClientSettings.Get()
+	disabled := settings.DisableContentLogging
 	if ctx != nil {
 		if adminDisabled, decided := schemas.ResolveAdminContentLogging(ctx); decided {
 			disabled = adminDisabled
@@ -221,7 +222,7 @@ func (p *LoggerPlugin) resolveContentPolicy(ctx *schemas.BifrostContext) content
 	if !disabled {
 		return contentPolicy{storeContent: true}
 	}
-	if p.retainContentInObjectStorage != nil && *p.retainContentInObjectStorage {
+	if settings.RetainContentInObjectStorage {
 		if p.objectStorageEnabled {
 			return contentPolicy{storeContent: true, hidden: true}
 		}
@@ -1332,14 +1333,13 @@ type LogDeleteCallback func(ctx context.Context, ids []string)
 // MCPToolLogCallback is a function that gets called when a new MCP tool log entry is created or updated
 type MCPToolLogCallback func(*logstore.MCPToolLog)
 
-// Config controls logging plugin behavior.
+// Config controls logging plugin behavior. Whether content is logged, whether disabled content is
+// kept in object storage and which headers are captured are client settings, which the plugin reads
+// from the live store on every request that needs them, so a change applies from the next request.
 type Config struct {
-	DisableContentLogging        *bool                  `json:"disable_content_logging"`
-	RetainContentInObjectStorage *bool                  `json:"retain_content_in_object_storage"` // Pointer to live config value; when true, content-disabled requests are offloaded to object storage as hidden instead of dropped
-	LoggingHeaders               *[]string              `json:"logging_headers"`                  // Pointer to live config slice; changes are reflected immediately without restart
-	Writer                       *logstore.WriterConfig `json:"writer,omitempty"`
-	ObjectStorageEnabled         bool                   `json:"-"`                 // Set by the server from the logstore config; required for retain_content_in_object_storage to take effect
-	CaptureClientIP              bool                   `json:"capture_client_ip"` // Set from logs_store.capture_client_ip; off leaves client_ip NULL
+	Writer               *logstore.WriterConfig `json:"writer,omitempty"`
+	ObjectStorageEnabled bool                   `json:"-"`                 // Set by the server from the logstore config; required for retain_content_in_object_storage to take effect
+	CaptureClientIP      bool                   `json:"capture_client_ip"` // Set from logs_store.capture_client_ip; off leaves client_ip NULL
 }
 
 func validateWriterConfig(config logstore.WriterConfig) error {
@@ -1385,80 +1385,86 @@ type compiledUserAgentMapping struct {
 
 // LoggerPlugin implements the schemas.LLMPlugin and schemas.MCPPlugin interfaces
 type LoggerPlugin struct {
-	ctx                          context.Context
-	store                        logstore.LogStore
-	batchStore                   jobaccounting.SweepStore // configstore-backed mutable batch coordination state (nil disables batch accounting)
-	disableContentLogging        *bool
-	retainContentInObjectStorage *bool     // Pointer to live config value; when true, content-disabled requests are stored hidden instead of dropped
-	objectStorageEnabled         bool      // Log store offloads payloads to object storage; required for retain_content_in_object_storage
-	captureClientIP              bool      // logs_store.capture_client_ip; off leaves client_ip NULL
-	retainWarnOnce               sync.Once // Warns once when retention is configured without object storage
-	loggingHeaders               *[]string // Pointer to live config slice for headers to capture in metadata
-	pricingManager               *modelcatalog.ModelCatalog
-	mcpCatalog                   *mcpcatalog.MCPCatalog // MCP catalog for tool cost calculation
-	mu                           sync.Mutex
-	done                         chan struct{}
-	cleanupOnce                  sync.Once // Ensures cleanup only runs once
-	wg                           sync.WaitGroup
-	logger                       schemas.Logger
-	logCallback                  LogCallback
-	logSubscribers               map[uint64]LogCallback
-	nextLogSubscriberID          uint64
-	logDeleteSubscribers         map[uint64]LogDeleteCallback
-	nextLogDeleteSubscriberID    uint64
-	batchUsageReporter           jobaccounting.UsageReporter
-	relayJobPoller               jobaccounting.RelayJobPoller // polls a relay job a caller's status check found finished
-	relaySettling                sync.Map                     // relay+job id -> struct{}: a settle from a status check is running
-	relaySettleSlotsOnce         sync.Once
-	relaySettleSlots             chan struct{}      // bounds concurrent settles from status checks
-	settlementTracer             schemas.Tracer     // tracer for settled batch/video cost spans; nil disables the bridge
-	mcpToolLogCallback           MCPToolLogCallback // Callback for MCP tool log entries
-	droppedRequests              atomic.Int64
-	droppedDuringMaintenance     atomic.Int64                   // Subset of droppedRequests dropped while the writer was paused for a logstore migration
-	writerPaused                 atomic.Bool                    // Set by batchWriter while it waits out another node's logstore migration
-	maintenanceCapSpent          atomic.Bool                    // batchWriter already paused maintenanceMaxPause for the current migration window
-	cleanupTicker                *time.Ticker                   // Ticker for cleaning up old processing logs
-	logMsgPool                   sync.Pool                      // Pool for reusing LogMessage structs
-	updateDataPool               sync.Pool                      // Pool for reusing UpdateLogData structs
-	pendingLogsEntries           sync.Map                       // Maps requestID -> *PendingLogData (PreLLMHook input data awaiting PostLLMHook)
-	evictedPartials              sync.Map                       // Maps requestID -> time.Time: partial rows persisted at eviction, awaiting reconcile in PostLLMHook
-	pendingClaimLocks            [pendingClaimShards]sync.Mutex // Striped by requestID; serializes eviction vs terminal PostLLMHook claiming a pending entry
-	pendingLogsToInject          sync.Map                       // Maps traceID -> *pendingInjectEntries (log entries to inject, supports multiple per trace)
-	pendingMCPLogsToInject       sync.Map                       // Maps mcpLogID -> *logstore.MCPToolLog (PreMCPHook input data awaiting PostMCPHook)
-	provisionalMCPArguments      sync.Map                       // Maps mcpLogID -> tool arguments captured before governance stamped the presented key or named project; attached in PostMCPHook only if content ends up visible
-	pendingAgentLogs             sync.Map                       // Maps request/operation key -> *logstore.AgentLog awaiting PostA2AHook
-	pendingEndpointLogs          sync.Map                       // Maps request id -> *pendingRelayLog awaiting PostRelayHook
-	evictedRelayPartials         sync.Map                       // Maps request id -> evictedRelayPartial: relay partial rows persisted at eviction, awaiting reconcile in PostRelayHook
-	pendingAgentLogsToInject     sync.Map                       // Maps traceID -> *pendingAgentInjectEntries (A2A request rows awaiting Inject latency backfill)
-	pendingRelayLogsToInject     sync.Map                       // Maps traceID -> *pendingRelayInjectEntries (Relay rows awaiting Inject latency backfill)
-	writerConfig                 logstore.WriterConfig          // Resolved async writer queue and batch settings
-	writeQueue                   chan *writeQueueEntry          // Buffered channel for batch write queue
-	closed                       atomic.Bool                    // Set during cleanup to prevent sends on closed writeQueue
-	deferredUsageSem             chan struct{}                  // Limits concurrent deferred usage DB updates
-	deferredUsageWatchSem        chan struct{}                  // Caps goroutines parked on a deferred-usage channel (see scheduleDeferredUsageUpdate)
-	heldGuardrailRows            sync.Map                       // Maps log ID -> *writeQueueEntry held until its output-monitor guardrail result lands (see holdForDeferredGuardrail)
-	droppedDeferredUsage         atomic.Int64                   // Deferred usage updates dropped because a semaphore was full
-	clusterNodeID                atomic.Value                   // Cluster node ID (string) for log attribution in clustered deployments
-	batchCtx                     context.Context                // Cancelled by Cleanup to stop the batchWriter goroutine before any further DB work
-	batchCancel                  context.CancelFunc             // Cancels batchCtx
-	batchSweeperCancel           context.CancelFunc             // Cancels the batch accounting sweeper, when enabled
-	videoSweeperCancel           context.CancelFunc             // Cancels the video accounting sweeper, when enabled
-	interactionSweeperCancel     context.CancelFunc             // Cancels the interaction accounting sweeper, when enabled
-	batchWriterDone              chan struct{}                  // Closed by batchWriter on exit; receiving from it transfers writeQueue ownership to Cleanup
-	recoveredBatch               []*writeQueueEntry             // batchWriter parks its in-memory batch here before exiting; safe to read after batchWriterDone closes (happens-before)
-	userAgentMappings            atomic.Value                   // []compiledUserAgentMapping, read from request hot paths
-	userAgentMappingMu           sync.Mutex                     // serializes user-agent mapping reloads so the newest read stores last
+	ctx                       context.Context
+	store                     logstore.LogStore
+	batchStore                jobaccounting.SweepStore // configstore-backed mutable batch coordination state (nil disables batch accounting)
+	live                      *livestore.Store         // holds the client settings the plugin reads
+	objectStorageEnabled      bool                     // Log store offloads payloads to object storage; required for retain_content_in_object_storage
+	captureClientIP           bool                     // logs_store.capture_client_ip; off leaves client_ip NULL
+	retainWarnOnce            sync.Once                // Warns once when retention is configured without object storage
+	pricingManager            *modelcatalog.ModelCatalog
+	mcpCatalog                *mcpcatalog.MCPCatalog // MCP catalog for tool cost calculation
+	mu                        sync.Mutex
+	done                      chan struct{}
+	cleanupOnce               sync.Once // Ensures cleanup only runs once
+	wg                        sync.WaitGroup
+	logger                    schemas.Logger
+	logCallback               LogCallback
+	logSubscribers            map[uint64]LogCallback
+	nextLogSubscriberID       uint64
+	logDeleteSubscribers      map[uint64]LogDeleteCallback
+	nextLogDeleteSubscriberID uint64
+	batchUsageReporter        jobaccounting.UsageReporter
+	relayJobPoller            jobaccounting.RelayJobPoller // polls a relay job a caller's status check found finished
+	relaySettling             sync.Map                     // relay+job id -> struct{}: a settle from a status check is running
+	relaySettleSlotsOnce      sync.Once
+	relaySettleSlots          chan struct{}      // bounds concurrent settles from status checks
+	settlementTracer          schemas.Tracer     // tracer for settled batch/video cost spans; nil disables the bridge
+	mcpToolLogCallback        MCPToolLogCallback // Callback for MCP tool log entries
+	droppedRequests           atomic.Int64
+	droppedDuringMaintenance  atomic.Int64                   // Subset of droppedRequests dropped while the writer was paused for a logstore migration
+	writerPaused              atomic.Bool                    // Set by batchWriter while it waits out another node's logstore migration
+	maintenanceCapSpent       atomic.Bool                    // batchWriter already paused maintenanceMaxPause for the current migration window
+	cleanupTicker             *time.Ticker                   // Ticker for cleaning up old processing logs
+	logMsgPool                sync.Pool                      // Pool for reusing LogMessage structs
+	updateDataPool            sync.Pool                      // Pool for reusing UpdateLogData structs
+	pendingLogsEntries        sync.Map                       // Maps requestID -> *PendingLogData (PreLLMHook input data awaiting PostLLMHook)
+	evictedPartials           sync.Map                       // Maps requestID -> time.Time: partial rows persisted at eviction, awaiting reconcile in PostLLMHook
+	pendingClaimLocks         [pendingClaimShards]sync.Mutex // Striped by requestID; serializes eviction vs terminal PostLLMHook claiming a pending entry
+	pendingLogsToInject       sync.Map                       // Maps traceID -> *pendingInjectEntries (log entries to inject, supports multiple per trace)
+	pendingMCPLogsToInject    sync.Map                       // Maps mcpLogID -> *logstore.MCPToolLog (PreMCPHook input data awaiting PostMCPHook)
+	provisionalMCPArguments   sync.Map                       // Maps mcpLogID -> tool arguments captured before governance stamped the presented key or named project; attached in PostMCPHook only if content ends up visible
+	pendingAgentLogs          sync.Map                       // Maps request/operation key -> *logstore.AgentLog awaiting PostA2AHook
+	pendingEndpointLogs       sync.Map                       // Maps request id -> *pendingRelayLog awaiting PostRelayHook
+	evictedRelayPartials      sync.Map                       // Maps request id -> evictedRelayPartial: relay partial rows persisted at eviction, awaiting reconcile in PostRelayHook
+	pendingAgentLogsToInject  sync.Map                       // Maps traceID -> *pendingAgentInjectEntries (A2A request rows awaiting Inject latency backfill)
+	pendingRelayLogsToInject  sync.Map                       // Maps traceID -> *pendingRelayInjectEntries (Relay rows awaiting Inject latency backfill)
+	writerConfig              logstore.WriterConfig          // Resolved async writer queue and batch settings
+	writeQueue                chan *writeQueueEntry          // Buffered channel for batch write queue
+	closed                    atomic.Bool                    // Set during cleanup to prevent sends on closed writeQueue
+	deferredUsageSem          chan struct{}                  // Limits concurrent deferred usage DB updates
+	deferredUsageWatchSem     chan struct{}                  // Caps goroutines parked on a deferred-usage channel (see scheduleDeferredUsageUpdate)
+	heldGuardrailRows         sync.Map                       // Maps log ID -> *writeQueueEntry held until its output-monitor guardrail result lands (see holdForDeferredGuardrail)
+	droppedDeferredUsage      atomic.Int64                   // Deferred usage updates dropped because a semaphore was full
+	clusterNodeID             atomic.Value                   // Cluster node ID (string) for log attribution in clustered deployments
+	batchCtx                  context.Context                // Cancelled by Cleanup to stop the batchWriter goroutine before any further DB work
+	batchCancel               context.CancelFunc             // Cancels batchCtx
+	batchSweeperCancel        context.CancelFunc             // Cancels the batch accounting sweeper, when enabled
+	videoSweeperCancel        context.CancelFunc             // Cancels the video accounting sweeper, when enabled
+	interactionSweeperCancel  context.CancelFunc             // Cancels the interaction accounting sweeper, when enabled
+	responseSweeperCancel     context.CancelFunc             // Cancels the background response accounting sweeper, when enabled
+	batchWriterDone           chan struct{}                  // Closed by batchWriter on exit; receiving from it transfers writeQueue ownership to Cleanup
+	recoveredBatch            []*writeQueueEntry             // batchWriter parks its in-memory batch here before exiting; safe to read after batchWriterDone closes (happens-before)
+	userAgentMappings         atomic.Value                   // []compiledUserAgentMapping, read from request hot paths
+	userAgentMappingMu        sync.Mutex                     // serializes user-agent mapping reloads so the newest read stores last
 }
 
 // Init creates new logger plugin with given log store. batchStore is the
 // configstore-backed coordination store for delayed batch accounting; it may be
-// nil, which disables batch accounting.
-func Init(ctx context.Context, config *Config, logger schemas.Logger, logsStore logstore.LogStore, batchStore jobaccounting.SweepStore, pricingManager *modelcatalog.ModelCatalog, mcpCatalog *mcpcatalog.MCPCatalog) (*LoggerPlugin, error) {
+// nil, which disables batch accounting. live is the live store the plugin reads the client settings
+// from; required.
+func Init(ctx context.Context, config *Config, logger schemas.Logger, logsStore logstore.LogStore, batchStore jobaccounting.SweepStore, live *livestore.Store, pricingManager *modelcatalog.ModelCatalog, mcpCatalog *mcpcatalog.MCPCatalog) (*LoggerPlugin, error) {
 	if config == nil {
 		return nil, fmt.Errorf("config is required")
 	}
 	if logsStore == nil {
 		return nil, fmt.Errorf("logs store cannot be nil")
+	}
+	if live == nil {
+		return nil, fmt.Errorf("logging plugin: %w", livestore.ErrNoLiveStore)
+	}
+	if live.Singletons.ClientSettings.Get() == nil {
+		return nil, fmt.Errorf("logging plugin: %w", livestore.ErrNoClientSettings)
 	}
 	if pricingManager == nil {
 		logger.Warn("logging plugin requires model catalog to calculate cost, all LLM cost calculations will be skipped.")
@@ -1481,25 +1487,23 @@ func Init(ctx context.Context, config *Config, logger schemas.Logger, logsStore 
 
 	batchCtx, batchCancel := context.WithCancel(ctx)
 	plugin := &LoggerPlugin{
-		ctx:                          ctx,
-		store:                        logsStore,
-		batchStore:                   batchStore,
-		pricingManager:               pricingManager,
-		mcpCatalog:                   mcpCatalog,
-		disableContentLogging:        config.DisableContentLogging,
-		retainContentInObjectStorage: config.RetainContentInObjectStorage,
-		objectStorageEnabled:         config.ObjectStorageEnabled,
-		captureClientIP:              config.CaptureClientIP,
-		loggingHeaders:               config.LoggingHeaders,
-		done:                         make(chan struct{}),
-		logger:                       logger,
-		writerConfig:                 writerConfig,
-		writeQueue:                   make(chan *writeQueueEntry, writerConfig.WriteQueueCapacity),
-		deferredUsageSem:             make(chan struct{}, writerConfig.DeferredUsageConcurrency),
-		deferredUsageWatchSem:        make(chan struct{}, maxDeferredUsageWatchers),
-		batchCtx:                     batchCtx,
-		batchCancel:                  batchCancel,
-		batchWriterDone:              make(chan struct{}),
+		ctx:                   ctx,
+		store:                 logsStore,
+		batchStore:            batchStore,
+		live:                  live,
+		pricingManager:        pricingManager,
+		mcpCatalog:            mcpCatalog,
+		objectStorageEnabled:  config.ObjectStorageEnabled,
+		captureClientIP:       config.CaptureClientIP,
+		done:                  make(chan struct{}),
+		logger:                logger,
+		writerConfig:          writerConfig,
+		writeQueue:            make(chan *writeQueueEntry, writerConfig.WriteQueueCapacity),
+		deferredUsageSem:      make(chan struct{}, writerConfig.DeferredUsageConcurrency),
+		deferredUsageWatchSem: make(chan struct{}, maxDeferredUsageWatchers),
+		batchCtx:              batchCtx,
+		batchCancel:           batchCancel,
+		batchWriterDone:       make(chan struct{}),
 		logMsgPool: sync.Pool{
 			New: func() any {
 				return &LogMessage{}
@@ -1816,6 +1820,9 @@ func (p *LoggerPlugin) StartBatchAccountingSweeper(fetcher jobaccounting.BatchRe
 	}
 	p.batchSweeperCancel = cancel
 	usageReporter := p.batchUsageReporter
+	// Counted under the lock: Cleanup sets closed and reaches wg.Wait() under the same
+	// lock, so the Add can never land behind the Wait.
+	p.wg.Add(1)
 	p.mu.Unlock()
 	claimedBy := p.batchRunnerID("batch-sweeper")
 	sweeper := jobaccounting.NewBatchSweeper(p.batchStore, p.store, p.pricingManager, fetcher, p, usageReporter, jobaccounting.SweeperConfig{
@@ -1824,7 +1831,6 @@ func (p *LoggerPlugin) StartBatchAccountingSweeper(fetcher jobaccounting.BatchRe
 		Leases:    leases,
 		Logger:    p.logger,
 	})
-	p.wg.Add(1)
 	go func() {
 		defer p.wg.Done()
 		sweeper.Run(ctx)
@@ -1860,6 +1866,9 @@ func (p *LoggerPlugin) StartVideoAccountingSweeper(retriever jobaccounting.Video
 	}
 	p.videoSweeperCancel = cancel
 	usageReporter := p.batchUsageReporter
+	// Counted under the lock: Cleanup sets closed and reaches wg.Wait() under the same
+	// lock, so the Add can never land behind the Wait.
+	p.wg.Add(1)
 	p.mu.Unlock()
 	sweeper := jobaccounting.NewVideoSweeper(p.batchStore, p.store, p.pricingManager, retriever, p, usageReporter, jobaccounting.SweeperConfig{
 		Interval:  interval,
@@ -1867,7 +1876,6 @@ func (p *LoggerPlugin) StartVideoAccountingSweeper(retriever jobaccounting.Video
 		Leases:    leases,
 		Logger:    p.logger,
 	})
-	p.wg.Add(1)
 	go func() {
 		defer p.wg.Done()
 		sweeper.Run(ctx)
@@ -1902,6 +1910,9 @@ func (p *LoggerPlugin) StartInteractionAccountingSweeper(poller jobaccounting.In
 	}
 	p.interactionSweeperCancel = cancel
 	usageReporter := p.batchUsageReporter
+	// Counted under the lock: Cleanup sets closed and reaches wg.Wait() under the same
+	// lock, so the Add can never land behind the Wait.
+	p.wg.Add(1)
 	p.mu.Unlock()
 	sweeper := jobaccounting.NewInteractionSweeper(p.batchStore, p.store, p.pricingManager, poller, p, usageReporter, jobaccounting.SweeperConfig{
 		Interval:  interval,
@@ -1909,7 +1920,50 @@ func (p *LoggerPlugin) StartInteractionAccountingSweeper(poller jobaccounting.In
 		Leases:    leases,
 		Logger:    p.logger,
 	})
+	go func() {
+		defer p.wg.Done()
+		sweeper.Run(ctx)
+	}()
+	return cancel
+}
+
+// StartResponseAccountingSweeper runs the background response sweeper, which settles the responses
+// no client polled to the end. It is its own sweeper for the same reason the other kinds are: it
+// reads through its own client, and each kind's rows are only ever handed to its own settler.
+func (p *LoggerPlugin) StartResponseAccountingSweeper(poller jobaccounting.ResponsePoller, interval time.Duration, leases *livestore.Table[string, jobaccounting.PollLease]) context.CancelFunc {
+	if poller == nil || p.store == nil || p.batchStore == nil || p.pricingManager == nil {
+		if p.logger != nil {
+			p.logger.Warn("response accounting sweeper not started: missing poller, store, job store, or pricing manager")
+		}
+		return func() {}
+	}
+	ctx, cancel := context.WithCancel(p.ctx)
+	p.mu.Lock()
+	// Same shutdown race as the batch sweeper: Cleanup sets closed and cancels under
+	// this lock before reaching wg.Wait().
+	if p.closed.Load() {
+		p.mu.Unlock()
+		cancel()
+		if p.logger != nil {
+			p.logger.Warn("response accounting sweeper not started: logging plugin is shutting down")
+		}
+		return func() {}
+	}
+	if p.responseSweeperCancel != nil {
+		p.responseSweeperCancel()
+	}
+	p.responseSweeperCancel = cancel
+	usageReporter := p.batchUsageReporter
+	// Counted under the lock: Cleanup sets closed and reaches wg.Wait() under the same
+	// lock, so the Add can never land behind the Wait.
 	p.wg.Add(1)
+	p.mu.Unlock()
+	sweeper := jobaccounting.NewResponseSweeper(p.batchStore, p.store, p.pricingManager, poller, p, usageReporter, jobaccounting.SweeperConfig{
+		Interval:  interval,
+		ClaimedBy: p.batchRunnerID("response-sweeper"),
+		Leases:    leases,
+		Logger:    p.logger,
+	})
 	go func() {
 		defer p.wg.Done()
 		sweeper.Run(ctx)
@@ -2004,16 +2058,14 @@ func (p *LoggerPlugin) captureLoggingHeaders(ctx *schemas.BifrostContext) map[st
 	var metadata map[string]any
 
 	// Check configured logging headers (supports wildcard patterns like "x-custom-*")
-	if p.loggingHeaders != nil {
-		for _, h := range *p.loggingHeaders {
-			pattern := strings.ToLower(strings.TrimSpace(h))
-			for hKey, hVal := range allHeaders {
-				if schemas.MatchHeaderPattern(hKey, pattern) {
-					if metadata == nil {
-						metadata = make(map[string]any)
-					}
-					metadata[hKey] = hVal
+	for _, h := range p.live.Singletons.ClientSettings.Get().LoggingHeaders {
+		pattern := strings.ToLower(strings.TrimSpace(h))
+		for hKey, hVal := range allHeaders {
+			if schemas.MatchHeaderPattern(hKey, pattern) {
+				if metadata == nil {
+					metadata = make(map[string]any)
 				}
+				metadata[hKey] = hVal
 			}
 		}
 	}
@@ -2762,6 +2814,13 @@ func (p *LoggerPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.
 			result.ResponsesStreamResponse.Response != nil && result.ResponsesStreamResponse.Response.ProviderJob != nil {
 			p.handleInteractionJob(ctx, entry, result)
 		}
+		// A streamed retrieve ends on the event that carries the stored response as it now stands.
+		// A response that carries a ProviderJob is an Interactions run, settled above.
+		if bifrostErr == nil && isFinalChunk && requestType == schemas.ResponsesRetrieveStreamRequest &&
+			result != nil && result.ResponsesStreamResponse != nil &&
+			(result.ResponsesStreamResponse.Response == nil || result.ResponsesStreamResponse.Response.ProviderJob == nil) {
+			p.handleResponseJob(ctx, entry, requestType, result.ResponsesStreamResponse.Response)
+		}
 		applyLargePayloadPreviewsToEntry(ctx, entry, contentLoggingEnabled)
 		if tracer != nil && traceID != "" {
 			tracer.CleanupStreamAccumulator(traceID)
@@ -2857,6 +2916,11 @@ func (p *LoggerPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.
 		(result.PassthroughResponse != nil && result.PassthroughResponse.ProviderJob != nil ||
 			result.ResponsesResponse != nil && result.ResponsesResponse.ProviderJob != nil) {
 		p.handleInteractionJob(ctx, entry, result)
+	}
+	// A response that carries a ProviderJob is an Interactions run, settled as an interaction above.
+	if bifrostErr == nil && result != nil && result.ResponsesResponse != nil && result.ResponsesResponse.ProviderJob == nil &&
+		isResponseJobRequestType(requestType) {
+		p.handleResponseJob(ctx, entry, requestType, result.ResponsesResponse)
 	}
 
 	// Pre-apply denormalized fields for WebSocket callback enrichment
@@ -2960,6 +3024,10 @@ func (p *LoggerPlugin) Cleanup() error {
 		if p.interactionSweeperCancel != nil {
 			p.interactionSweeperCancel()
 			p.interactionSweeperCancel = nil
+		}
+		if p.responseSweeperCancel != nil {
+			p.responseSweeperCancel()
+			p.responseSweeperCancel = nil
 		}
 		p.mu.Unlock()
 		// After closed is set, so no new row can be held behind this pass, and

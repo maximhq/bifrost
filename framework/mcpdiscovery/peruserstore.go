@@ -260,8 +260,9 @@ func (s *PerUserStore) EvictDiscovery(mode schemas.MCPAuthMode, identity, mcpCli
 }
 
 // EvictDiscoveriesByMCPClient reads one client's bindings again: its own
-// refresh re-reads them. Used when the client is removed, or every discovery
-// of it is.
+// refresh re-reads them. Used after a write that deleted the client's
+// bindings and kept the client; a removed client's bindings go with its
+// removal from the live store.
 func (s *PerUserStore) EvictDiscoveriesByMCPClient(mcpClientID string) {
 	if s == nil || s.configStore == nil || mcpClientID == "" {
 		return
@@ -270,8 +271,8 @@ func (s *PerUserStore) EvictDiscoveriesByMCPClient(mcpClientID string) {
 }
 
 // EvictDiscoveriesByVirtualKey reads every vk-mode binding of one virtual key
-// again, across clients: a deleted key's rows are gone, and a key that only
-// changed keeps its discoveries.
+// again, across clients, after the key changed: it keeps its discoveries. A
+// deleted key's bindings go with its removal from the live store.
 func (s *PerUserStore) EvictDiscoveriesByVirtualKey(virtualKeyID string) {
 	if s == nil || s.configStore == nil || virtualKeyID == "" {
 		return

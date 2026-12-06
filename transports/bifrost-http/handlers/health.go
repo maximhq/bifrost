@@ -15,14 +15,10 @@ type HealthHandler struct {
 	config *lib.Config
 }
 
-// NewHealthHandler creates a new health handler instance. config, with its client config, is
-// required.
+// NewHealthHandler creates a new health handler instance. config is required.
 func NewHealthHandler(config *lib.Config) (*HealthHandler, error) {
 	if config == nil {
 		return nil, MissingDependency("health", "config")
-	}
-	if config.ClientConfig == nil {
-		return nil, MissingDependency("health", "config.ClientConfig")
 	}
 	return &HealthHandler{
 		config: config,
@@ -37,7 +33,7 @@ func (h *HealthHandler) RegisterRoutes(r *router.Router, middlewares ...schemas.
 // getHealth handles GET /api/health - Get the health status of the server.
 func (h *HealthHandler) getHealth(ctx *fasthttp.RequestCtx) {
 	// If DB pings are disabled, just return OK
-	if h.config.ClientConfig.DisableDBPingsInHealth {
+	if h.config.ClientSettings().DisableDBPingsInHealth {
 		SendJSON(ctx, map[string]any{"status": "ok", "components": map[string]any{"db_pings": "disabled"}})
 		return
 	}
