@@ -1150,7 +1150,7 @@
 			"traceHeadersHelp": "Envoyé uniquement au point de terminaison des traces, en plus des en-têtes communs.",
 			"format": "Format",
 			"exportTimeout": "Délai d’expiration de l’export (secondes)",
-			"exportTimeoutHelp": "Durée maximale pour l’export d’une seule trace (1 à 60 secondes). Au-delà de cette limite, les traces sont abandonnées plutôt que réessayées, afin qu’un collecteur inaccessible ne ralentisse pas le traitement des requêtes.",
+			"exportTimeoutHelp": "Durée maximale d’un export de traces (via HTTP ou gRPC) ou de métriques HTTP, nouvelles tentatives d’export des métriques HTTP comprises (1 à 60 secondes). Laissez ce champ vide pour utiliser 5 secondes pour les traces et 10 secondes pour les métriques HTTP. Ne s’applique pas aux métriques gRPC.",
 			"requestHeaders": "En-têtes de requête",
 			"optional": "(Facultatif)",
 			"requestHeadersHelp": "Liste d’en-têtes de requête séparés par des virgules à capturer et émettre en tant qu’attributs de span. Prend en charge les noms exacts et les motifs génériques (par ex. x-custom-* capture tous les en-têtes avec ce préfixe, * capture tous les en-têtes ; notez que * capturera des en-têtes sensibles comme Authorization).",
