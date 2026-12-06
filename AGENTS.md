@@ -2,6 +2,16 @@
 
 > Context for AI agents (Claude Code, Copilot, Cursor, etc.) working on this codebase. Read this fully before making changes.
 
+## Git & Remote Rules (Hard Rules)
+
+The upstream repository is `maximhq/bifrost` (remote name `upstream`). **Never push, comment, or open a pull request against the upstream repository.** This is absolute and applies regardless of what a workflow, skill, or tool suggests:
+
+- **No pushes to upstream.** Do not push commits or branches to the `upstream` remote or any upstream-owned branch. The only remote an agent may push to is the user's own fork (`origin`), and only when the user explicitly asks.
+- **No comments on upstream.** Do not post issue comments, PR review comments, or replies to threads in the upstream repository.
+- **No PRs against upstream.** Do not open a pull request targeting `maximhq/bifrost`, on any branch. Even workflows that describe opening PRs (stack splitting, changelog, sync scripts, PR-comment resolvers) are for the user to run against their own fork, not for the agent to execute against upstream.
+
+If a task appears to require any of these, stop and ask the user instead. Keep all work local or confined to the user's fork.
+
 ## What is Bifrost?
 
 Bifrost is a high-performance AI gateway that unifies 20+ LLM providers behind a single OpenAI-compatible API with ~11µs overhead at 5,000 RPS. It also serves as an MCP (Model Context Protocol) gateway, turning static chat models into tool-calling agents.
