@@ -65573,6 +65573,10 @@
                                       ],
                                       "description": "Reset duration for a rate limit."
                                     },
+                                    "exclude_cached_read_tokens": {
+                                      "type": "boolean",
+                                      "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
+                                    },
                                     "token_current_usage": {
                                       "type": "number",
                                       "readOnly": true
@@ -65680,6 +65684,10 @@
                                   "1Y"
                                 ],
                                 "description": "Reset duration for a rate limit."
+                              },
+                              "exclude_cached_read_tokens": {
+                                "type": "boolean",
+                                "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
                               },
                               "token_current_usage": {
                                 "type": "number",
@@ -66068,6 +66076,10 @@
                               ],
                               "description": "Reset duration for a rate limit."
                             },
+                            "exclude_cached_read_tokens": {
+                              "type": "boolean",
+                              "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
+                            },
                             "token_current_usage": {
                               "type": "number",
                               "readOnly": true
@@ -66175,6 +66187,10 @@
                           "1Y"
                         ],
                         "description": "Reset duration for a rate limit."
+                      },
+                      "exclude_cached_read_tokens": {
+                        "type": "boolean",
+                        "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
                       },
                       "token_current_usage": {
                         "type": "number",
@@ -66538,6 +66554,10 @@
                                     ],
                                     "description": "Reset duration for a rate limit."
                                   },
+                                  "exclude_cached_read_tokens": {
+                                    "type": "boolean",
+                                    "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
+                                  },
                                   "token_current_usage": {
                                     "type": "number",
                                     "readOnly": true
@@ -66645,6 +66665,10 @@
                                 "1Y"
                               ],
                               "description": "Reset duration for a rate limit."
+                            },
+                            "exclude_cached_read_tokens": {
+                              "type": "boolean",
+                              "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
                             },
                             "token_current_usage": {
                               "type": "number",
@@ -67065,6 +67089,10 @@
                                     ],
                                     "description": "Reset duration for a rate limit."
                                   },
+                                  "exclude_cached_read_tokens": {
+                                    "type": "boolean",
+                                    "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
+                                  },
                                   "token_current_usage": {
                                     "type": "number",
                                     "readOnly": true
@@ -67172,6 +67200,10 @@
                                 "1Y"
                               ],
                               "description": "Reset duration for a rate limit."
+                            },
+                            "exclude_cached_read_tokens": {
+                              "type": "boolean",
+                              "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
                             },
                             "token_current_usage": {
                               "type": "number",
@@ -67588,6 +67620,10 @@
                               ],
                               "description": "Reset duration for a rate limit."
                             },
+                            "exclude_cached_read_tokens": {
+                              "type": "boolean",
+                              "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
+                            },
                             "token_current_usage": {
                               "type": "number",
                               "readOnly": true
@@ -67699,6 +67735,10 @@
                               "1Y"
                             ],
                             "description": "Reset duration for a rate limit."
+                          },
+                          "exclude_cached_read_tokens": {
+                            "type": "boolean",
+                            "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
                           },
                           "token_current_usage": {
                             "type": "number",
@@ -68074,6 +68114,10 @@
                                     ],
                                     "description": "Reset duration for a rate limit."
                                   },
+                                  "exclude_cached_read_tokens": {
+                                    "type": "boolean",
+                                    "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
+                                  },
                                   "token_current_usage": {
                                     "type": "number",
                                     "readOnly": true
@@ -68181,6 +68225,10 @@
                                 "1Y"
                               ],
                               "description": "Reset duration for a rate limit."
+                            },
+                            "exclude_cached_read_tokens": {
+                              "type": "boolean",
+                              "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
                             },
                             "token_current_usage": {
                               "type": "number",
@@ -68668,6 +68716,10 @@
                                     ],
                                     "description": "Reset duration for a rate limit."
                                   },
+                                  "exclude_cached_read_tokens": {
+                                    "type": "boolean",
+                                    "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
+                                  },
                                   "token_current_usage": {
                                     "type": "number",
                                     "readOnly": true
@@ -68775,6 +68827,10 @@
                                 "1Y"
                               ],
                               "description": "Reset duration for a rate limit."
+                            },
+                            "exclude_cached_read_tokens": {
+                              "type": "boolean",
+                              "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
                             },
                             "token_current_usage": {
                               "type": "number",
@@ -69185,6 +69241,10 @@
                                     ],
                                     "description": "Reset duration for a rate limit."
                                   },
+                                  "exclude_cached_read_tokens": {
+                                    "type": "boolean",
+                                    "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
+                                  },
                                   "token_current_usage": {
                                     "type": "number",
                                     "readOnly": true
@@ -69292,6 +69352,10 @@
                                 "1Y"
                               ],
                               "description": "Reset duration for a rate limit."
+                            },
+                            "exclude_cached_read_tokens": {
+                              "type": "boolean",
+                              "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
                             },
                             "token_current_usage": {
                               "type": "number",
@@ -69722,6 +69786,10 @@
                                     ],
                                     "description": "Reset duration for a rate limit."
                                   },
+                                  "exclude_cached_read_tokens": {
+                                    "type": "boolean",
+                                    "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
+                                  },
                                   "token_current_usage": {
                                     "type": "number",
                                     "readOnly": true
@@ -69829,6 +69897,10 @@
                                 "1Y"
                               ],
                               "description": "Reset duration for a rate limit."
+                            },
+                            "exclude_cached_read_tokens": {
+                              "type": "boolean",
+                              "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
                             },
                             "token_current_usage": {
                               "type": "number",
@@ -84370,6 +84442,10 @@
                                       ],
                                       "description": "Reset duration for a rate limit."
                                     },
+                                    "exclude_cached_read_tokens": {
+                                      "type": "boolean",
+                                      "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
+                                    },
                                     "token_current_usage": {
                                       "type": "number",
                                       "readOnly": true
@@ -84477,6 +84553,10 @@
                                   "1Y"
                                 ],
                                 "description": "Reset duration for a rate limit."
+                              },
+                              "exclude_cached_read_tokens": {
+                                "type": "boolean",
+                                "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
                               },
                               "token_current_usage": {
                                 "type": "number",
@@ -84868,6 +84948,10 @@
                               ],
                               "description": "Reset duration for a rate limit."
                             },
+                            "exclude_cached_read_tokens": {
+                              "type": "boolean",
+                              "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
+                            },
                             "token_current_usage": {
                               "type": "number",
                               "readOnly": true
@@ -84975,6 +85059,10 @@
                           "1Y"
                         ],
                         "description": "Reset duration for a rate limit."
+                      },
+                      "exclude_cached_read_tokens": {
+                        "type": "boolean",
+                        "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
                       },
                       "token_current_usage": {
                         "type": "number",
@@ -85338,6 +85426,10 @@
                                     ],
                                     "description": "Reset duration for a rate limit."
                                   },
+                                  "exclude_cached_read_tokens": {
+                                    "type": "boolean",
+                                    "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
+                                  },
                                   "token_current_usage": {
                                     "type": "number",
                                     "readOnly": true
@@ -85445,6 +85537,10 @@
                                 "1Y"
                               ],
                               "description": "Reset duration for a rate limit."
+                            },
+                            "exclude_cached_read_tokens": {
+                              "type": "boolean",
+                              "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
                             },
                             "token_current_usage": {
                               "type": "number",
@@ -85868,6 +85964,10 @@
                                     ],
                                     "description": "Reset duration for a rate limit."
                                   },
+                                  "exclude_cached_read_tokens": {
+                                    "type": "boolean",
+                                    "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
+                                  },
                                   "token_current_usage": {
                                     "type": "number",
                                     "readOnly": true
@@ -85975,6 +86075,10 @@
                                 "1Y"
                               ],
                               "description": "Reset duration for a rate limit."
+                            },
+                            "exclude_cached_read_tokens": {
+                              "type": "boolean",
+                              "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
                             },
                             "token_current_usage": {
                               "type": "number",
@@ -86394,6 +86498,10 @@
                               ],
                               "description": "Reset duration for a rate limit."
                             },
+                            "exclude_cached_read_tokens": {
+                              "type": "boolean",
+                              "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
+                            },
                             "token_current_usage": {
                               "type": "number",
                               "readOnly": true
@@ -86505,6 +86613,10 @@
                               "1Y"
                             ],
                             "description": "Reset duration for a rate limit."
+                          },
+                          "exclude_cached_read_tokens": {
+                            "type": "boolean",
+                            "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
                           },
                           "token_current_usage": {
                             "type": "number",
@@ -86880,6 +86992,10 @@
                                     ],
                                     "description": "Reset duration for a rate limit."
                                   },
+                                  "exclude_cached_read_tokens": {
+                                    "type": "boolean",
+                                    "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
+                                  },
                                   "token_current_usage": {
                                     "type": "number",
                                     "readOnly": true
@@ -86987,6 +87103,10 @@
                                 "1Y"
                               ],
                               "description": "Reset duration for a rate limit."
+                            },
+                            "exclude_cached_read_tokens": {
+                              "type": "boolean",
+                              "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
                             },
                             "token_current_usage": {
                               "type": "number",
@@ -87480,6 +87600,10 @@
                                     ],
                                     "description": "Reset duration for a rate limit."
                                   },
+                                  "exclude_cached_read_tokens": {
+                                    "type": "boolean",
+                                    "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
+                                  },
                                   "token_current_usage": {
                                     "type": "number",
                                     "readOnly": true
@@ -87587,6 +87711,10 @@
                                 "1Y"
                               ],
                               "description": "Reset duration for a rate limit."
+                            },
+                            "exclude_cached_read_tokens": {
+                              "type": "boolean",
+                              "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
                             },
                             "token_current_usage": {
                               "type": "number",
@@ -88000,6 +88128,10 @@
                                     ],
                                     "description": "Reset duration for a rate limit."
                                   },
+                                  "exclude_cached_read_tokens": {
+                                    "type": "boolean",
+                                    "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
+                                  },
                                   "token_current_usage": {
                                     "type": "number",
                                     "readOnly": true
@@ -88107,6 +88239,10 @@
                                 "1Y"
                               ],
                               "description": "Reset duration for a rate limit."
+                            },
+                            "exclude_cached_read_tokens": {
+                              "type": "boolean",
+                              "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
                             },
                             "token_current_usage": {
                               "type": "number",
@@ -88540,6 +88676,10 @@
                                     ],
                                     "description": "Reset duration for a rate limit."
                                   },
+                                  "exclude_cached_read_tokens": {
+                                    "type": "boolean",
+                                    "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
+                                  },
                                   "token_current_usage": {
                                     "type": "number",
                                     "readOnly": true
@@ -88647,6 +88787,10 @@
                                 "1Y"
                               ],
                               "description": "Reset duration for a rate limit."
+                            },
+                            "exclude_cached_read_tokens": {
+                              "type": "boolean",
+                              "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Cache writes always count. Omitted on an update keeps the stored value."
                             },
                             "token_current_usage": {
                               "type": "number",
@@ -162649,6 +162793,10 @@
             "type": "string",
             "format": "date-time"
           },
+          "exclude_cached_read_tokens": {
+            "type": "boolean",
+            "description": "Whether tokens the provider served from its prompt cache are left out of this limit's token count. Cache writes always count."
+          },
           "config_hash": {
             "type": [
               "string",
@@ -162995,6 +163143,10 @@
           },
           "request_reset_duration": {
             "type": "string"
+          },
+          "exclude_cached_read_tokens": {
+            "type": "boolean",
+            "description": "Leave tokens the provider served from its prompt cache out of this limit's token count: a request is charged its total tokens minus its cached read tokens. Cache writes always count. Defaults to false."
           }
         }
       },
@@ -163015,6 +163167,10 @@
           },
           "request_reset_duration": {
             "type": "string"
+          },
+          "exclude_cached_read_tokens": {
+            "type": "boolean",
+            "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Omitted keeps the stored value; false clears it."
           }
         }
       },

@@ -645,6 +645,9 @@ type CreateRateLimitRequest struct {
 	TokenResetDuration   *string `json:"token_reset_duration,omitempty"`   // e.g., "30s", "5m", "1h", "1d", "1w", "1M"
 	RequestMaxLimit      *int64  `json:"request_max_limit,omitempty"`      // Maximum requests allowed
 	RequestResetDuration *string `json:"request_reset_duration,omitempty"` // e.g., "30s", "5m", "1h", "1d", "1w", "1M"
+	// ExcludeCachedReadTokens leaves prompt cache reads out of the token count.
+	// A new rate limit counts cached reads when it is omitted.
+	ExcludeCachedReadTokens *bool `json:"exclude_cached_read_tokens,omitempty"`
 }
 
 // UpdateRateLimitRequest represents the request body for updating a rate limit using flexible approach
@@ -653,6 +656,9 @@ type UpdateRateLimitRequest struct {
 	TokenResetDuration   *string `json:"token_reset_duration,omitempty"`   // e.g., "30s", "5m", "1h", "1d", "1w", "1M"
 	RequestMaxLimit      *int64  `json:"request_max_limit,omitempty"`      // Maximum requests allowed
 	RequestResetDuration *string `json:"request_reset_duration,omitempty"` // e.g., "30s", "5m", "1h", "1d", "1w", "1M"
+	// ExcludeCachedReadTokens leaves prompt cache reads out of the token count.
+	// Omitted keeps the stored value, false clears it, and a rate limit created by the update counts cached reads.
+	ExcludeCachedReadTokens *bool `json:"exclude_cached_read_tokens,omitempty"`
 }
 
 // teamUpdateSetsOwnLimits reports whether this update would leave the team with a budget or a rate
@@ -915,6 +921,21 @@ func applyRateLimitUpdate(rateLimit *configstoreTables.TableRateLimit, req *Upda
 	} else if req.RequestResetDuration != nil {
 		rateLimit.RequestResetDuration = req.RequestResetDuration
 	}
+	applyExcludeCachedReadTokens(rateLimit, req.ExcludeCachedReadTokens)
+}
+
+// applyExcludeCachedReadTokens sets a stored rate limit's cached read flag when a request names
+// it; nil keeps the stored value.
+func applyExcludeCachedReadTokens(rateLimit *configstoreTables.TableRateLimit, exclude *bool) {
+	if exclude != nil {
+		rateLimit.ExcludeCachedReadTokens = *exclude
+	}
+}
+
+// excludeCachedReadTokensOrDefault returns the cached read flag a new rate limit takes: the
+// request's value, or false (cached reads count) when the request names none.
+func excludeCachedReadTokensOrDefault(exclude *bool) bool {
+	return exclude != nil && *exclude
 }
 
 func isRateLimitRemovalRequest(req *UpdateRateLimitRequest) bool {
@@ -1155,7 +1176,7 @@ type vkModelConfigDesired struct {
 	budgets           []CreateBudgetRequest
 	rateLimitProvided bool
 	rateLimitRemove   bool
-	rateLimit         *configstoreTables.TableRateLimit
+	rateLimit         *UpdateRateLimitRequest
 	// reconcileModelBudgets applies to a provider's "*" tier entry: when true the request's
 	// per-model budgets for this provider are authoritative and configs absent from them are
 	// pruned; when false (model_budgets omitted) existing per-model configs are left untouched.
@@ -1283,6 +1304,7 @@ func (h *GovernanceHandler) reconcileVKModelConfig(ctx context.Context, tx *gorm
 			rl.TokenResetDuration = d.rateLimit.TokenResetDuration
 			rl.RequestMaxLimit = d.rateLimit.RequestMaxLimit
 			rl.RequestResetDuration = d.rateLimit.RequestResetDuration
+			applyExcludeCachedReadTokens(&rl, d.rateLimit.ExcludeCachedReadTokens)
 			if err := validateRateLimit(&rl); err != nil {
 				return err
 			}
@@ -1303,6 +1325,7 @@ func (h *GovernanceHandler) reconcileVKModelConfig(ctx context.Context, tx *gorm
 					rl.TokenResetDuration = d.rateLimit.TokenResetDuration
 					rl.RequestMaxLimit = d.rateLimit.RequestMaxLimit
 					rl.RequestResetDuration = d.rateLimit.RequestResetDuration
+					applyExcludeCachedReadTokens(&rl, d.rateLimit.ExcludeCachedReadTokens)
 					if err := validateRateLimit(&rl); err != nil {
 						return err
 					}
@@ -1321,13 +1344,14 @@ func (h *GovernanceHandler) reconcileVKModelConfig(ctx context.Context, tx *gorm
 				}
 			}
 			rl := configstoreTables.TableRateLimit{
-				ID:                   uuid.NewString(),
-				TokenMaxLimit:        d.rateLimit.TokenMaxLimit,
-				TokenResetDuration:   d.rateLimit.TokenResetDuration,
-				RequestMaxLimit:      d.rateLimit.RequestMaxLimit,
-				RequestResetDuration: d.rateLimit.RequestResetDuration,
-				TokenLastReset:       time.Now(),
-				RequestLastReset:     time.Now(),
+				ID:                      uuid.NewString(),
+				TokenMaxLimit:           d.rateLimit.TokenMaxLimit,
+				TokenResetDuration:      d.rateLimit.TokenResetDuration,
+				RequestMaxLimit:         d.rateLimit.RequestMaxLimit,
+				RequestResetDuration:    d.rateLimit.RequestResetDuration,
+				ExcludeCachedReadTokens: excludeCachedReadTokensOrDefault(d.rateLimit.ExcludeCachedReadTokens),
+				TokenLastReset:          time.Now(),
+				RequestLastReset:        time.Now(),
 			}
 			if err := validateRateLimit(&rl); err != nil {
 				return err
@@ -1434,14 +1458,16 @@ func (h *GovernanceHandler) deleteVKModelConfig(ctx context.Context, tx *gorm.DB
 	return nil
 }
 
-// rateLimitFromRequestFields builds a transient TableRateLimit (limit/duration fields only)
-// for the VK governance sync, from the shared rate-limit request field shape.
-func rateLimitFromRequestFields(tokenMax *int64, tokenDur *string, reqMax *int64, reqDur *string) *configstoreTables.TableRateLimit {
-	return &configstoreTables.TableRateLimit{
-		TokenMaxLimit:        tokenMax,
-		TokenResetDuration:   tokenDur,
-		RequestMaxLimit:      reqMax,
-		RequestResetDuration: reqDur,
+// rateLimitFromRequestFields builds the transient rate limit settings the VK governance sync
+// applies, from the shared rate-limit request field shape. A nil exclude keeps a stored limit's
+// cached read flag and leaves a new one counting cached reads.
+func rateLimitFromRequestFields(tokenMax *int64, tokenDur *string, reqMax *int64, reqDur *string, exclude *bool) *UpdateRateLimitRequest {
+	return &UpdateRateLimitRequest{
+		TokenMaxLimit:           tokenMax,
+		TokenResetDuration:      tokenDur,
+		RequestMaxLimit:         reqMax,
+		RequestResetDuration:    reqDur,
+		ExcludeCachedReadTokens: exclude,
 	}
 }
 
@@ -1484,9 +1510,9 @@ func buildVKCreateModelBudgets(provider *string, providerName string, mbs []vkMo
 	}
 	out := make([]vkModelConfigDesired, 0, len(mbs))
 	for _, mb := range mbs {
-		var rl *configstoreTables.TableRateLimit
+		var rl *UpdateRateLimitRequest
 		if mb.RateLimit != nil {
-			rl = rateLimitFromRequestFields(mb.RateLimit.TokenMaxLimit, mb.RateLimit.TokenResetDuration, mb.RateLimit.RequestMaxLimit, mb.RateLimit.RequestResetDuration)
+			rl = rateLimitFromRequestFields(mb.RateLimit.TokenMaxLimit, mb.RateLimit.TokenResetDuration, mb.RateLimit.RequestMaxLimit, mb.RateLimit.RequestResetDuration, mb.RateLimit.ExcludeCachedReadTokens)
 		}
 		out = append(out, vkModelConfigDesired{
 			provider:          provider,
@@ -1514,12 +1540,12 @@ func buildVKUpdateModelBudgets(provider *string, providerName string, mbs []vkMo
 	out := make([]vkModelConfigDesired, 0, len(mbs))
 	for _, mb := range mbs {
 		rlRemove := false
-		var rl *configstoreTables.TableRateLimit
+		var rl *UpdateRateLimitRequest
 		if mb.RateLimit != nil {
 			if isRateLimitRemovalRequest(mb.RateLimit) {
 				rlRemove = true
 			} else {
-				rl = rateLimitFromRequestFields(mb.RateLimit.TokenMaxLimit, mb.RateLimit.TokenResetDuration, mb.RateLimit.RequestMaxLimit, mb.RateLimit.RequestResetDuration)
+				rl = rateLimitFromRequestFields(mb.RateLimit.TokenMaxLimit, mb.RateLimit.TokenResetDuration, mb.RateLimit.RequestMaxLimit, mb.RateLimit.RequestResetDuration, mb.RateLimit.ExcludeCachedReadTokens)
 			}
 		}
 		out = append(out, vkModelConfigDesired{
@@ -2488,9 +2514,9 @@ func (h *GovernanceHandler) createVirtualKey(ctx *fasthttp.RequestCtx) {
 				// Provider-config budgets/rate-limit are stored in the VK-scoped model config
 				// for this provider (written by syncVKGovernanceToModelConfigs).
 				providerNameStr := string(providerName)
-				var pcRateLimit *configstoreTables.TableRateLimit
+				var pcRateLimit *UpdateRateLimitRequest
 				if pc.RateLimit != nil {
-					pcRateLimit = rateLimitFromRequestFields(pc.RateLimit.TokenMaxLimit, pc.RateLimit.TokenResetDuration, pc.RateLimit.RequestMaxLimit, pc.RateLimit.RequestResetDuration)
+					pcRateLimit = rateLimitFromRequestFields(pc.RateLimit.TokenMaxLimit, pc.RateLimit.TokenResetDuration, pc.RateLimit.RequestMaxLimit, pc.RateLimit.RequestResetDuration, pc.RateLimit.ExcludeCachedReadTokens)
 				}
 				vkGovProviders = append(vkGovProviders, vkModelConfigDesired{
 					provider:              &providerNameStr,
@@ -2508,9 +2534,9 @@ func (h *GovernanceHandler) createVirtualKey(ctx *fasthttp.RequestCtx) {
 			}
 		}
 		// Fold VK top-level + per-provider governance into VK-scoped model configs.
-		var topRateLimit *configstoreTables.TableRateLimit
+		var topRateLimit *UpdateRateLimitRequest
 		if req.RateLimit != nil {
-			topRateLimit = rateLimitFromRequestFields(req.RateLimit.TokenMaxLimit, req.RateLimit.TokenResetDuration, req.RateLimit.RequestMaxLimit, req.RateLimit.RequestResetDuration)
+			topRateLimit = rateLimitFromRequestFields(req.RateLimit.TokenMaxLimit, req.RateLimit.TokenResetDuration, req.RateLimit.RequestMaxLimit, req.RateLimit.RequestResetDuration, req.RateLimit.ExcludeCachedReadTokens)
 		}
 		if err := h.syncVKGovernanceToModelConfigs(ctx, tx, &vk, vkModelConfigDesired{
 			budgetsProvided:   true,
@@ -3019,9 +3045,9 @@ func (h *GovernanceHandler) updateVirtualKey(ctx *fasthttp.RequestCtx) {
 					}
 					// Provider-config governance is stored in the VK-scoped model config for this provider.
 					pName := string(providerName)
-					var pcRL *configstoreTables.TableRateLimit
+					var pcRL *UpdateRateLimitRequest
 					if pc.RateLimit != nil {
-						pcRL = rateLimitFromRequestFields(pc.RateLimit.TokenMaxLimit, pc.RateLimit.TokenResetDuration, pc.RateLimit.RequestMaxLimit, pc.RateLimit.RequestResetDuration)
+						pcRL = rateLimitFromRequestFields(pc.RateLimit.TokenMaxLimit, pc.RateLimit.TokenResetDuration, pc.RateLimit.RequestMaxLimit, pc.RateLimit.RequestResetDuration, pc.RateLimit.ExcludeCachedReadTokens)
 					}
 					vkGovProviders = append(vkGovProviders, vkModelConfigDesired{
 						provider:              &pName,
@@ -3092,12 +3118,12 @@ func (h *GovernanceHandler) updateVirtualKey(ctx *fasthttp.RequestCtx) {
 					// leaves existing budgets unchanged; an explicit set reconciles them.
 					pName := string(providerName)
 					rlRemove := false
-					var pcRL *configstoreTables.TableRateLimit
+					var pcRL *UpdateRateLimitRequest
 					if pc.RateLimit != nil {
 						if isRateLimitRemovalRequest(pc.RateLimit) {
 							rlRemove = true
 						} else {
-							pcRL = rateLimitFromRequestFields(pc.RateLimit.TokenMaxLimit, pc.RateLimit.TokenResetDuration, pc.RateLimit.RequestMaxLimit, pc.RateLimit.RequestResetDuration)
+							pcRL = rateLimitFromRequestFields(pc.RateLimit.TokenMaxLimit, pc.RateLimit.TokenResetDuration, pc.RateLimit.RequestMaxLimit, pc.RateLimit.RequestResetDuration, pc.RateLimit.ExcludeCachedReadTokens)
 						}
 					}
 					vkGovProviders = append(vkGovProviders, vkModelConfigDesired{
@@ -3150,7 +3176,7 @@ func (h *GovernanceHandler) updateVirtualKey(ctx *fasthttp.RequestCtx) {
 			if isRateLimitRemovalRequest(req.RateLimit) {
 				top.rateLimitRemove = true
 			} else {
-				top.rateLimit = rateLimitFromRequestFields(req.RateLimit.TokenMaxLimit, req.RateLimit.TokenResetDuration, req.RateLimit.RequestMaxLimit, req.RateLimit.RequestResetDuration)
+				top.rateLimit = rateLimitFromRequestFields(req.RateLimit.TokenMaxLimit, req.RateLimit.TokenResetDuration, req.RateLimit.RequestMaxLimit, req.RateLimit.RequestResetDuration, req.RateLimit.ExcludeCachedReadTokens)
 			}
 		}
 		if err := h.syncVKGovernanceToModelConfigs(ctx, tx, vk, top, vkGovProviders, req.ProviderConfigs != nil, usageReset); err != nil {
@@ -3647,13 +3673,14 @@ func (h *GovernanceHandler) createTeam(ctx *fasthttp.RequestCtx) {
 		}
 		if req.RateLimit != nil {
 			rateLimit := configstoreTables.TableRateLimit{
-				ID:                   uuid.NewString(),
-				TokenMaxLimit:        req.RateLimit.TokenMaxLimit,
-				TokenResetDuration:   req.RateLimit.TokenResetDuration,
-				RequestMaxLimit:      req.RateLimit.RequestMaxLimit,
-				RequestResetDuration: req.RateLimit.RequestResetDuration,
-				TokenLastReset:       time.Now(),
-				RequestLastReset:     time.Now(),
+				ID:                      uuid.NewString(),
+				TokenMaxLimit:           req.RateLimit.TokenMaxLimit,
+				TokenResetDuration:      req.RateLimit.TokenResetDuration,
+				RequestMaxLimit:         req.RateLimit.RequestMaxLimit,
+				RequestResetDuration:    req.RateLimit.RequestResetDuration,
+				ExcludeCachedReadTokens: excludeCachedReadTokensOrDefault(req.RateLimit.ExcludeCachedReadTokens),
+				TokenLastReset:          time.Now(),
+				RequestLastReset:        time.Now(),
 			}
 			if err := h.configStore.CreateRateLimit(ctx, &rateLimit, tx); err != nil {
 				return err
@@ -3869,13 +3896,14 @@ func (h *GovernanceHandler) updateTeam(ctx *fasthttp.RequestCtx) {
 			} else {
 				// Create new rate limit
 				rateLimit := configstoreTables.TableRateLimit{
-					ID:                   uuid.NewString(),
-					TokenMaxLimit:        req.RateLimit.TokenMaxLimit,
-					TokenResetDuration:   req.RateLimit.TokenResetDuration,
-					RequestMaxLimit:      req.RateLimit.RequestMaxLimit,
-					RequestResetDuration: req.RateLimit.RequestResetDuration,
-					TokenLastReset:       time.Now(),
-					RequestLastReset:     time.Now(),
+					ID:                      uuid.NewString(),
+					TokenMaxLimit:           req.RateLimit.TokenMaxLimit,
+					TokenResetDuration:      req.RateLimit.TokenResetDuration,
+					RequestMaxLimit:         req.RateLimit.RequestMaxLimit,
+					RequestResetDuration:    req.RateLimit.RequestResetDuration,
+					ExcludeCachedReadTokens: excludeCachedReadTokensOrDefault(req.RateLimit.ExcludeCachedReadTokens),
+					TokenLastReset:          time.Now(),
+					RequestLastReset:        time.Now(),
 				}
 				if err := validateRateLimit(&rateLimit); err != nil {
 					return err
@@ -4111,13 +4139,14 @@ func (h *GovernanceHandler) createCustomer(ctx *fasthttp.RequestCtx) {
 		}
 		if req.RateLimit != nil {
 			rateLimit := configstoreTables.TableRateLimit{
-				ID:                   uuid.NewString(),
-				TokenMaxLimit:        req.RateLimit.TokenMaxLimit,
-				TokenResetDuration:   req.RateLimit.TokenResetDuration,
-				RequestMaxLimit:      req.RateLimit.RequestMaxLimit,
-				RequestResetDuration: req.RateLimit.RequestResetDuration,
-				TokenLastReset:       time.Now(),
-				RequestLastReset:     time.Now(),
+				ID:                      uuid.NewString(),
+				TokenMaxLimit:           req.RateLimit.TokenMaxLimit,
+				TokenResetDuration:      req.RateLimit.TokenResetDuration,
+				RequestMaxLimit:         req.RateLimit.RequestMaxLimit,
+				RequestResetDuration:    req.RateLimit.RequestResetDuration,
+				ExcludeCachedReadTokens: excludeCachedReadTokensOrDefault(req.RateLimit.ExcludeCachedReadTokens),
+				TokenLastReset:          time.Now(),
+				RequestLastReset:        time.Now(),
 			}
 			if err := h.configStore.CreateRateLimit(ctx, &rateLimit, tx); err != nil {
 				return err
@@ -4284,13 +4313,14 @@ func (h *GovernanceHandler) updateCustomer(ctx *fasthttp.RequestCtx) {
 			} else {
 				// Create new rate limit
 				rateLimit := configstoreTables.TableRateLimit{
-					ID:                   uuid.NewString(),
-					TokenMaxLimit:        req.RateLimit.TokenMaxLimit,
-					TokenResetDuration:   req.RateLimit.TokenResetDuration,
-					RequestMaxLimit:      req.RateLimit.RequestMaxLimit,
-					RequestResetDuration: req.RateLimit.RequestResetDuration,
-					TokenLastReset:       time.Now(),
-					RequestLastReset:     time.Now(),
+					ID:                      uuid.NewString(),
+					TokenMaxLimit:           req.RateLimit.TokenMaxLimit,
+					TokenResetDuration:      req.RateLimit.TokenResetDuration,
+					RequestMaxLimit:         req.RateLimit.RequestMaxLimit,
+					RequestResetDuration:    req.RateLimit.RequestResetDuration,
+					ExcludeCachedReadTokens: excludeCachedReadTokensOrDefault(req.RateLimit.ExcludeCachedReadTokens),
+					TokenLastReset:          time.Now(),
+					RequestLastReset:        time.Now(),
 				}
 				if err := validateRateLimit(&rateLimit); err != nil {
 					return err
@@ -4949,13 +4979,14 @@ func (h *GovernanceHandler) createModelConfig(ctx *fasthttp.RequestCtx) {
 		// Create rate limit if provided (mc references it via RateLimitID, so create first).
 		if req.RateLimit != nil {
 			rateLimit := configstoreTables.TableRateLimit{
-				ID:                   uuid.NewString(),
-				TokenMaxLimit:        req.RateLimit.TokenMaxLimit,
-				TokenResetDuration:   req.RateLimit.TokenResetDuration,
-				RequestMaxLimit:      req.RateLimit.RequestMaxLimit,
-				RequestResetDuration: req.RateLimit.RequestResetDuration,
-				TokenLastReset:       time.Now(),
-				RequestLastReset:     time.Now(),
+				ID:                      uuid.NewString(),
+				TokenMaxLimit:           req.RateLimit.TokenMaxLimit,
+				TokenResetDuration:      req.RateLimit.TokenResetDuration,
+				RequestMaxLimit:         req.RateLimit.RequestMaxLimit,
+				RequestResetDuration:    req.RateLimit.RequestResetDuration,
+				ExcludeCachedReadTokens: excludeCachedReadTokensOrDefault(req.RateLimit.ExcludeCachedReadTokens),
+				TokenLastReset:          time.Now(),
+				RequestLastReset:        time.Now(),
 			}
 			if err := validateRateLimit(&rateLimit); err != nil {
 				return err
@@ -5081,6 +5112,7 @@ func (h *GovernanceHandler) updateModelConfig(ctx *fasthttp.RequestCtx) {
 				rateLimit.TokenResetDuration = req.RateLimit.TokenResetDuration
 				rateLimit.RequestMaxLimit = req.RateLimit.RequestMaxLimit
 				rateLimit.RequestResetDuration = req.RateLimit.RequestResetDuration
+				applyExcludeCachedReadTokens(&rateLimit, req.RateLimit.ExcludeCachedReadTokens)
 				if err := validateRateLimit(&rateLimit); err != nil {
 					return err
 				}
@@ -5091,13 +5123,14 @@ func (h *GovernanceHandler) updateModelConfig(ctx *fasthttp.RequestCtx) {
 			} else {
 				// Create new rate limit
 				rateLimit := configstoreTables.TableRateLimit{
-					ID:                   uuid.NewString(),
-					TokenMaxLimit:        req.RateLimit.TokenMaxLimit,
-					TokenResetDuration:   req.RateLimit.TokenResetDuration,
-					RequestMaxLimit:      req.RateLimit.RequestMaxLimit,
-					RequestResetDuration: req.RateLimit.RequestResetDuration,
-					TokenLastReset:       time.Now(),
-					RequestLastReset:     time.Now(),
+					ID:                      uuid.NewString(),
+					TokenMaxLimit:           req.RateLimit.TokenMaxLimit,
+					TokenResetDuration:      req.RateLimit.TokenResetDuration,
+					RequestMaxLimit:         req.RateLimit.RequestMaxLimit,
+					RequestResetDuration:    req.RateLimit.RequestResetDuration,
+					ExcludeCachedReadTokens: excludeCachedReadTokensOrDefault(req.RateLimit.ExcludeCachedReadTokens),
+					TokenLastReset:          time.Now(),
+					RequestLastReset:        time.Now(),
 				}
 				if err := validateRateLimit(&rateLimit); err != nil {
 					return err
@@ -5359,6 +5392,7 @@ func (h *GovernanceHandler) updateProviderGovernance(ctx *fasthttp.RequestCtx) {
 				rateLimit.TokenResetDuration = req.RateLimit.TokenResetDuration
 				rateLimit.RequestMaxLimit = req.RateLimit.RequestMaxLimit
 				rateLimit.RequestResetDuration = req.RateLimit.RequestResetDuration
+				applyExcludeCachedReadTokens(&rateLimit, req.RateLimit.ExcludeCachedReadTokens)
 				if err := validateRateLimit(&rateLimit); err != nil {
 					return err
 				}
@@ -5368,13 +5402,14 @@ func (h *GovernanceHandler) updateProviderGovernance(ctx *fasthttp.RequestCtx) {
 				mc.RateLimit = &rateLimit
 			} else {
 				rateLimit := configstoreTables.TableRateLimit{
-					ID:                   uuid.NewString(),
-					TokenMaxLimit:        req.RateLimit.TokenMaxLimit,
-					TokenResetDuration:   req.RateLimit.TokenResetDuration,
-					RequestMaxLimit:      req.RateLimit.RequestMaxLimit,
-					RequestResetDuration: req.RateLimit.RequestResetDuration,
-					TokenLastReset:       time.Now(),
-					RequestLastReset:     time.Now(),
+					ID:                      uuid.NewString(),
+					TokenMaxLimit:           req.RateLimit.TokenMaxLimit,
+					TokenResetDuration:      req.RateLimit.TokenResetDuration,
+					RequestMaxLimit:         req.RateLimit.RequestMaxLimit,
+					RequestResetDuration:    req.RateLimit.RequestResetDuration,
+					ExcludeCachedReadTokens: excludeCachedReadTokensOrDefault(req.RateLimit.ExcludeCachedReadTokens),
+					TokenLastReset:          time.Now(),
+					RequestLastReset:        time.Now(),
 				}
 				if err := validateRateLimit(&rateLimit); err != nil {
 					return err
