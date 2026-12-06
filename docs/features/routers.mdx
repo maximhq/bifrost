@@ -430,8 +430,11 @@ Any decision model Bifrost serves natively can classify. In the dashboard, pick 
 | Ollama System One models | [`ollama`](/providers/supported-providers/ollama#6-decisions) | A pulled `nimble`, `tev1`, `clef`, `clef-flash`, or `laya` model, such as `tev1:0.8b` |
 | Microsoft-Decision-1 | [`azure`](/providers/supported-providers/azure#10-decisions) | `Microsoft-Decision-1` (dashboard default), aliased to your deployment |
 | Databricks decision models | [`databricks`](/providers/supported-providers/databricks#decisions) | `ai_decide` (dashboard default) or a System One model, such as `system.ai.openjev-qwen35-4b` |
+| Nadir complexity classifier | [`nadir`](/providers/supported-providers/nadir) | `auto` (fixed tier classifier) |
 | Laya | Your [custom provider](/providers/self-hosted-decision-models#laya) | `english`, `multilingual`, or `typed-decisions` |
 | Nimble | Your [custom provider](/providers/self-hosted-decision-models#nimble) | `nimble-latest` |
+
+Nadir uses a trained classifier for these three tiers. Editing the tier guidance leaves its classification unchanged.
 
 The question, rules, and tier guidance are the same for every model, but results differ:
 
