@@ -718,3 +718,32 @@ func TestToGeminiRequests_RootSchemaComposition(t *testing.T) {
 		requireSchema(t, chat(t, schemas.Gemini, "gemini-3.7-flash"), false)
 	})
 }
+
+func TestVertexChatRecursiveToolParameters(t *testing.T) {
+	const parameters = `{"type":"object","required":["filter"],"properties":{"filter":{"$ref":"#/$defs/Filter"}},"$defs":{"Filter":{"anyOf":[{"type":"string"},{"type":"object","additionalProperties":{"$ref":"#/$defs/Filter"}}]}}}`
+	for _, tc := range []struct {
+		provider schemas.ModelProvider
+		bounded  bool
+	}{{schemas.Vertex, true}, {schemas.Gemini, true}} {
+		t.Run(string(tc.provider), func(t *testing.T) {
+			var params schemas.ChatParameters
+			require.NoError(t, schemas.Unmarshal([]byte(`{"tools":[{"type":"function","function":{"name":"search_records","parameters":`+parameters+`}}]}`), &params))
+			req := &schemas.BifrostChatRequest{
+				Provider: tc.provider,
+				Model:    "gemini-4-carbon",
+				Input:    []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("find records")}}},
+				Params:   &params,
+			}
+			out, err := gemini.ToGeminiChatCompletionRequest(nil, req)
+			require.NoError(t, err)
+			wire := string(out.Tools[0].FunctionDeclarations[0].ParametersJSONSchema.(json.RawMessage))
+			if !tc.bounded {
+				assert.Contains(t, wire, `"$ref"`)
+				return
+			}
+			assert.NotContains(t, wire, `"$ref"`)
+			assert.JSONEq(t, `["filter"]`, gjson.Get(wire, "required").Raw)
+			assert.Equal(t, "string", gjson.Get(wire, "properties.filter.anyOf.1.additionalProperties.anyOf.0.type").String())
+		})
+	}
+}
