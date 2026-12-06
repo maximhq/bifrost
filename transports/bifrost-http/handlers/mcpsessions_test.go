@@ -1142,6 +1142,12 @@ func newConnectConfig(t *testing.T, clients ...*schemas.MCPClientConfig) (*lib.C
 	cfg, store := newSignInConfig(t)
 	createOAuthConfig(t, store, "alice-token")
 	for _, client := range clients {
+		if client.AuthType == schemas.MCPAuthTypePerUserHeaders {
+			// A headers client serves callers once an admin verified it and its tools were stored.
+			client.PerUserDiscovery = schemas.Ptr(false)
+			require.NoError(t, store.CreateMCPClientConfig(context.Background(), client, &schemas.MCPDiscovery{Tools: map[string]schemas.ChatTool{}}))
+			continue
+		}
 		createSignInClient(t, store, client, false)
 	}
 	libtest.MCPClients(t, cfg, clients...)

@@ -392,7 +392,7 @@ func TestRemovingAnMCPClientDropsItsToolsFromTheMCPServerWhenTheKeyRereadFails(t
 		ID: "docs-id", Name: "docs", ConnectionType: schemas.MCPConnectionTypeHTTP,
 		ConnectionString: schemas.NewSecretVar(ts.URL), AuthType: schemas.MCPAuthTypeNone, ToolsToExecute: schemas.WhiteList{"*"},
 	}
-	require.NoError(t, server.Config.ConfigStore.CreateMCPClientConfig(ctx, docs))
+	require.NoError(t, server.Config.ConfigStore.CreateMCPClientConfig(ctx, docs, nil))
 	require.NoError(t, server.Config.AddMCPClient(ctx, docs.ID))
 	storeTestVirtualKey(t, server, "vk-1", "app", "sk-bf-app")
 	row, err := server.Config.ConfigStore.GetMCPClientByID(ctx, docs.ID)
