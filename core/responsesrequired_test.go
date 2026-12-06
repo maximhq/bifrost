@@ -11,23 +11,43 @@ import (
 
 const responsesRequiredMessage = "Function tools with reasoning_effort are not supported for gpt-6-luna in /v1/chat/completions. To use function tools, use /v1/responses or set reasoning_effort to 'none'."
 
-// chatRejectingProvider fails every chat completion with chatErr and answers the
-// Responses API, recording what reached each endpoint.
+// azureResponsesRequiredMessage is the 400 Azure OpenAI returns on its v1 chat route
+// for the same shape: it names /v1/chat/completions like OpenAI does.
+const azureResponsesRequiredMessage = "Function tools with reasoning_effort are not supported for gpt-6-astra in /v1/chat/completions. To use function tools, use /v1/responses or set reasoning_effort to 'none'."
+
+// chatRejectingProvider fails a chat completion that carries function tools without
+// reasoning_effort "none" with chatErr, serves every other chat request, and answers
+// the Responses API, recording what reached each endpoint.
 type chatRejectingProvider struct {
 	stubProvider
 	chatErr       *schemas.BifrostError
 	chatCalls     int
+	servedChat    int
 	responsesReqs []*schemas.BifrostResponsesRequest
 }
 
-func (p *chatRejectingProvider) ChatCompletion(*schemas.BifrostContext, schemas.Key, *schemas.BifrostChatRequest) (*schemas.BifrostChatResponse, *schemas.BifrostError) {
+func (p *chatRejectingProvider) rejects(req *schemas.BifrostChatRequest) bool {
 	p.chatCalls++
-	return nil, p.chatErr
+	if req.Params == nil || len(req.Params.Tools) == 0 || (req.Params.Reasoning != nil && req.Params.Reasoning.Effort != nil && *req.Params.Reasoning.Effort == "none") {
+		p.servedChat++
+		return false
+	}
+	return true
 }
 
-func (p *chatRejectingProvider) ChatCompletionStream(*schemas.BifrostContext, schemas.PostHookRunner, func(context.Context), schemas.Key, *schemas.BifrostChatRequest) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
-	p.chatCalls++
-	return nil, p.chatErr
+func (p *chatRejectingProvider) ChatCompletion(_ *schemas.BifrostContext, _ schemas.Key, req *schemas.BifrostChatRequest) (*schemas.BifrostChatResponse, *schemas.BifrostError) {
+	if p.rejects(req) {
+		return nil, p.chatErr
+	}
+	answer := schemas.ChatMessage{Role: schemas.ChatMessageRoleAssistant, Content: &schemas.ChatMessageContent{ContentStr: new("12:00")}}
+	return &schemas.BifrostChatResponse{Choices: []schemas.BifrostResponseChoice{{ChatNonStreamResponseChoice: &schemas.ChatNonStreamResponseChoice{Message: &answer}}}}, nil
+}
+
+func (p *chatRejectingProvider) ChatCompletionStream(_ *schemas.BifrostContext, _ schemas.PostHookRunner, _ func(context.Context), _ schemas.Key, req *schemas.BifrostChatRequest) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+	if p.rejects(req) {
+		return nil, p.chatErr
+	}
+	return nil, nil
 }
 
 func (p *chatRejectingProvider) Responses(_ *schemas.BifrostContext, _ schemas.Key, req *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
@@ -84,45 +104,106 @@ func dispatchChatRequest(t *testing.T, client *Bifrost, provider schemas.Provide
 }
 
 // A chat request the provider rejects with "use /v1/responses" is replayed through
-// the Responses API with its tools and reasoning effort, and later chat requests for
-// the same provider and model go there directly.
+// the Responses API with its tools, reasoning effort and user, without being stored
+// unless the caller asked for it. Later chat requests of that shape for the same
+// provider and model go there directly; its other chat requests stay on chat.
 func TestDispatchChat_ReplaysThroughResponsesWhenProviderRequiresIt(t *testing.T) {
+	for _, tc := range []struct {
+		provider schemas.ModelProvider
+		message  string
+	}{{schemas.OpenAI, responsesRequiredMessage}, {schemas.Azure, azureResponsesRequiredMessage}} {
+		for _, stream := range []bool{false, true} {
+			t.Run(string(tc.provider)+"/"+map[bool]string{false: "sync", true: "stream"}[stream], func(t *testing.T) {
+				provider := &chatRejectingProvider{stubProvider: stubProvider{key: tc.provider}, chatErr: badRequestError(tc.message)}
+				client := &Bifrost{logger: NewDefaultLogger(schemas.LogLevelError)}
+				dispatch := func(req *schemas.BifrostChatRequest) (bool, *schemas.BifrostError) {
+					req.Provider = tc.provider
+					return dispatchChatRequest(t, client, provider, schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), req, stream)
+				}
+
+				withUser := toolReasoningChatRequest()
+				withUser.Params.User = new("u123")
+				converted, bifrostErr := dispatch(withUser)
+				require.Nil(t, bifrostErr)
+				require.True(t, converted, "the caller gets the Responses answer as chat")
+				require.Equal(t, 1, provider.chatCalls)
+				require.Len(t, provider.responsesReqs, 1)
+				params := provider.responsesReqs[0].Params
+				require.Len(t, params.Tools, 1)
+				require.Equal(t, "get_time", *params.Tools[0].Name)
+				require.NotNil(t, params.Reasoning)
+				require.Equal(t, "xhigh", *params.Reasoning.Effort)
+				require.NotNil(t, params.User, "the caller's user identifier survives the replay")
+				require.Equal(t, "u123", *params.User)
+				require.NotNil(t, params.Store, "the replay keeps the chat default of not storing")
+				require.False(t, *params.Store)
+				require.Nil(t, withUser.Params.Store, "the caller's request is not modified")
+
+				learnedWithUser := toolReasoningChatRequest()
+				learnedWithUser.Params.User = new("u123")
+				converted, bifrostErr = dispatch(learnedWithUser)
+				require.Nil(t, bifrostErr)
+				require.True(t, converted)
+				require.Equal(t, 1, provider.chatCalls, "a learned model skips the rejected chat call")
+				require.Len(t, provider.responsesReqs, 2)
+				params = provider.responsesReqs[1].Params
+				require.NotNil(t, params.User, "the learned path keeps the caller's user identifier")
+				require.Equal(t, "u123", *params.User)
+				require.NotNil(t, params.Store)
+				require.False(t, *params.Store, "the learned path keeps the chat default of not storing")
+
+				// An explicit store reaches the Responses API as sent.
+				stored := toolReasoningChatRequest()
+				stored.Params.Store = new(true)
+				converted, bifrostErr = dispatch(stored)
+				require.Nil(t, bifrostErr)
+				require.True(t, converted)
+				require.Len(t, provider.responsesReqs, 3)
+				require.True(t, *provider.responsesReqs[2].Params.Store)
+
+				// A parameter the Responses API cannot carry keeps the request on chat.
+				withStop := toolReasoningChatRequest()
+				withStop.Params.Stop = []string{"END"}
+				_, bifrostErr = dispatch(withStop)
+				require.Same(t, provider.chatErr, bifrostErr)
+				require.Equal(t, 2, provider.chatCalls)
+				require.Len(t, provider.responsesReqs, 3)
+			})
+		}
+	}
+}
+
+// Once a model is learned, only its chat requests with the rejected shape (function
+// tools without reasoning_effort "none") go through Responses; a request without
+// tools, or with reasoning turned off, stays on chat, which serves it.
+func TestDispatchChat_LearnedModelConvertsOnlyTheRejectedShape(t *testing.T) {
 	for _, stream := range []bool{false, true} {
 		t.Run(map[bool]string{false: "sync", true: "stream"}[stream], func(t *testing.T) {
 			provider := &chatRejectingProvider{stubProvider: stubProvider{key: schemas.OpenAI}, chatErr: badRequestError(responsesRequiredMessage)}
 			client := &Bifrost{logger: NewDefaultLogger(schemas.LogLevelError)}
+			client.learnResponsesOnlyChatModel(schemas.OpenAI, "gpt-6-luna")
+			dispatch := func(req *schemas.BifrostChatRequest) bool {
+				converted, bifrostErr := dispatchChatRequest(t, client, provider, schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), req, stream)
+				require.Nil(t, bifrostErr)
+				return converted
+			}
 
-			withUser := toolReasoningChatRequest()
-			withUser.Params.User = new("u123")
-			converted, bifrostErr := dispatchChatRequest(t, client, provider, schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), withUser, stream)
-			require.Nil(t, bifrostErr)
-			require.True(t, converted, "the caller gets the Responses answer as chat")
-			require.Equal(t, 1, provider.chatCalls)
-			require.Len(t, provider.responsesReqs, 1)
-			params := provider.responsesReqs[0].Params
-			require.Len(t, params.Tools, 1)
-			require.Equal(t, "get_time", *params.Tools[0].Name)
-			require.NotNil(t, params.Reasoning)
-			require.Equal(t, "xhigh", *params.Reasoning.Effort)
-			require.NotNil(t, params.User, "the caller's user identifier survives the replay")
-			require.Equal(t, "u123", *params.User)
+			plain := toolReasoningChatRequest()
+			plain.Params.Tools = nil
+			noReasoning := toolReasoningChatRequest()
+			noReasoning.Params.Reasoning.Effort = new("none")
+			for _, req := range []*schemas.BifrostChatRequest{plain, noReasoning} {
+				require.False(t, dispatch(req), "chat serves a request without the rejected shape")
+			}
+			require.Equal(t, 2, provider.servedChat)
+			require.Empty(t, provider.responsesReqs)
 
-			learnedWithUser := toolReasoningChatRequest()
-			learnedWithUser.Params.User = new("u123")
-			converted, bifrostErr = dispatchChatRequest(t, client, provider, schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), learnedWithUser, stream)
-			require.Nil(t, bifrostErr)
-			require.True(t, converted)
-			require.Equal(t, 1, provider.chatCalls, "a learned model skips the rejected chat call")
-			require.Len(t, provider.responsesReqs, 2)
-			require.NotNil(t, provider.responsesReqs[1].Params.User, "the learned path keeps the caller's user identifier")
-			require.Equal(t, "u123", *provider.responsesReqs[1].Params.User)
-
-			// A parameter the Responses API cannot carry keeps the request on chat.
-			withStop := toolReasoningChatRequest()
-			withStop.Params.Stop = []string{"END"}
-			_, bifrostErr = dispatchChatRequest(t, client, provider, schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), withStop, stream)
-			require.Same(t, provider.chatErr, bifrostErr)
-			require.Equal(t, 2, provider.chatCalls)
+			defaultEffort := toolReasoningChatRequest()
+			defaultEffort.Params.Reasoning = nil
+			for _, req := range []*schemas.BifrostChatRequest{toolReasoningChatRequest(), defaultEffort} {
+				require.True(t, dispatch(req), "the rejected shape goes straight to Responses")
+			}
+			require.Equal(t, 2, provider.chatCalls, "no chat call for the rejected shape")
 			require.Len(t, provider.responsesReqs, 2)
 		})
 	}

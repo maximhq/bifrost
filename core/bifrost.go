@@ -148,7 +148,7 @@ type Bifrost struct {
 	retiredWorkerWaits         sync.Map                              // provider old-worker cleanup wait groups (thread-safe), stores *sync.WaitGroup
 	providerLifecycleMu        sync.RWMutex                          // prevents provider updates from racing with shutdown cleanup waits
 	providerMutexes            sync.Map                              // mutexes for each provider to prevent concurrent updates (thread-safe)
-	responsesOnlyChatModels    sync.Map                              // provider+model pairs whose chat requests go through the Responses API, learned from provider 400s
+	responsesOnlyChatModels    sync.Map                              // provider+model pairs whose chat requests with function tools and reasoning go through the Responses API, learned from provider 400s; one entry per pair, shared by all keys, kept for the process lifetime
 	responsesOnlyChatLearned   atomic.Bool                           // set once responsesOnlyChatModels holds an entry; chat dispatch skips the lookup until then
 	channelMessagePool         sync.Pool                             // Pool for ChannelMessage objects, initial pool size is set in Init
 	responseChannelPool        sync.Pool                             // Pool for response channels, initial pool size is set in Init
@@ -9613,7 +9613,7 @@ func (bifrost *Bifrost) dispatchChat(ctx *schemas.BifrostContext, provider schem
 	if bifrostError := routeChatReasoningMode(ctx, provider, chatRequest); bifrostError != nil {
 		return nil, bifrostError
 	}
-	bifrost.routeLearnedChatViaResponses(ctx, provider, chatRequest)
+	chatRequest = bifrost.routeLearnedChatViaResponses(ctx, provider, chatRequest)
 	if changeType, ok := ctx.Value(schemas.BifrostContextKeyChangeRequestType).(schemas.RequestType); ok && changeType == schemas.ResponsesRequest {
 		responsesRequest := chatRequest.ToResponsesRequest()
 		if responsesRequest != nil {
@@ -9638,7 +9638,7 @@ func (bifrost *Bifrost) dispatchChat(ctx *schemas.BifrostContext, provider schem
 	chatCompletionResponse, bifrostError := provider.ChatCompletion(ctx, key, preparedRequest)
 	if bifrostError != nil {
 		if bifrost.replayChatViaResponses(ctx, provider, chatRequest, bifrostError) {
-			return bifrost.dispatchChat(ctx, provider, config, key, chatRequest, original)
+			return bifrost.dispatchChat(ctx, provider, config, key, keepChatStoreDefault(chatRequest), original)
 		}
 		return nil, bifrostError
 	}
@@ -9688,7 +9688,7 @@ func (bifrost *Bifrost) dispatchChatStream(ctx *schemas.BifrostContext, provider
 	if bifrostError := routeChatReasoningMode(ctx, provider, chatRequest); bifrostError != nil {
 		return nil, bifrostError
 	}
-	bifrost.routeLearnedChatViaResponses(ctx, provider, chatRequest)
+	chatRequest = bifrost.routeLearnedChatViaResponses(ctx, provider, chatRequest)
 	if changeType, ok := ctx.Value(schemas.BifrostContextKeyChangeRequestType).(schemas.RequestType); ok && changeType == schemas.ResponsesRequest {
 		responsesRequest := chatRequest.ToResponsesRequest()
 		if responsesRequest != nil {
@@ -9703,7 +9703,7 @@ func (bifrost *Bifrost) dispatchChatStream(ctx *schemas.BifrostContext, provider
 	preparedRequest := prepareChatRequest(ctx, config, provider.GetProviderKey(), chatRequest)
 	stream, bifrostError := provider.ChatCompletionStream(ctx, providerUtils.WrapChatCustomToolRestorePostHookRunner(postHookRunner, preparedRequest), postHookSpanFinalizer, key, preparedRequest)
 	if bifrostError != nil && bifrost.replayChatViaResponses(ctx, provider, chatRequest, bifrostError) {
-		return bifrost.dispatchChatStream(ctx, provider, config, key, chatRequest, postHookRunner, postHookSpanFinalizer)
+		return bifrost.dispatchChatStream(ctx, provider, config, key, keepChatStoreDefault(chatRequest), postHookRunner, postHookSpanFinalizer)
 	}
 	return stream, bifrostError
 }
