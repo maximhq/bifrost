@@ -1202,20 +1202,47 @@ func finalOwnsDelta(hold *commentaryHold, event *schemas.BifrostResponsesStreamR
 	return true
 }
 
+// heldStreamOutputParam marks a converted chunk whose text or logprobs were
+// withheld. The first-token check treats an empty chat delta as startup
+// metadata and leaves the attempt deadline armed. A non-empty ExtraParams map
+// counts as output for that check, and the map is not serialized, so the
+// withheld text stays off the chunk until the comparison releases it.
+const heldStreamOutputParam = "held_output"
+
 // takeChatDeltaText removes the converted delta's text and returns its logprobs.
+// A delta that carried text or logprobs still counts as output after they move
+// into the hold.
 func takeChatDeltaText(chunk *schemas.BifrostChatResponse) []schemas.ContentLogProb {
 	if chunk == nil || len(chunk.Choices) == 0 {
 		return nil
 	}
 	var lp []schemas.ContentLogProb
+	countsAsOutput := false
 	if probs := chunk.Choices[0].LogProbs; probs != nil {
 		lp = probs.Content
 		chunk.Choices[0].LogProbs = nil
+		countsAsOutput = true
 	}
 	if choice := chunk.Choices[0].ChatStreamResponseChoice; choice != nil && choice.Delta != nil {
+		if choice.Delta.Content != nil && *choice.Delta.Content != "" {
+			countsAsOutput = true
+		}
 		choice.Delta.Content = nil
 	}
+	if countsAsOutput {
+		noteHeldStreamOutput(chunk)
+	}
 	return lp
+}
+
+// noteHeldStreamOutput marks chunk as output for the converted-stream startup
+// check without putting the withheld text back. A map that is already set is
+// already output for that check.
+func noteHeldStreamOutput(chunk *schemas.BifrostChatResponse) {
+	if len(chunk.ExtraParams) > 0 {
+		return
+	}
+	chunk.ExtraParams = map[string]interface{}{heldStreamOutputParam: true}
 }
 
 func deliverCommentaryThenFinal(chunk *schemas.BifrostChatResponse, hold *commentaryHold) {

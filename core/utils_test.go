@@ -15,6 +15,8 @@ import (
 	"github.com/bytedance/sonic"
 	"github.com/maximhq/bifrost/core/network"
 	"github.com/maximhq/bifrost/core/providers/anthropic"
+	"github.com/maximhq/bifrost/core/providers/azure"
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1950,4 +1952,203 @@ func BenchmarkConvertResponsesStreamToChatFinalAnswerOnly(b *testing.B) {
 		phase  string
 		deltas []string
 	}{"final_answer", []string{"The", " answer", " is", " 4."}}))
+}
+
+// Withheld commentary text, and a final_answer prefix still being compared with
+// it, count as first-token output for the converted-stream startup check. The
+// text stays off the chunk until the comparison releases it. Startup events
+// that carry no text stay metadata, so a stream that never produces text still
+// misses its deadline.
+func TestHeldCommentaryCountsAsFirstTokenOutput(t *testing.T) {
+	upstream := &schemas.BifrostResponsesResponse{ID: schemas.Ptr("resp_held"), Model: "gpt-test", CreatedAt: 1760000000}
+	commentaryItem := &schemas.ResponsesMessage{
+		ID:    schemas.Ptr("msg_1"),
+		Type:  schemas.Ptr(schemas.ResponsesMessageTypeMessage),
+		Role:  schemas.Ptr(schemas.ResponsesInputMessageRoleAssistant),
+		Phase: schemas.Ptr("commentary"),
+	}
+	finalItem := &schemas.ResponsesMessage{
+		ID:    schemas.Ptr("msg_2"),
+		Type:  schemas.Ptr(schemas.ResponsesMessageTypeMessage),
+		Role:  schemas.Ptr(schemas.ResponsesInputMessageRoleAssistant),
+		Phase: schemas.Ptr("final_answer"),
+	}
+	commentaryDelta := &schemas.BifrostResponsesStreamResponse{
+		Type:        schemas.ResponsesStreamResponseTypeOutputTextDelta,
+		OutputIndex: schemas.Ptr(0),
+		ItemID:      schemas.Ptr("msg_1"),
+		Delta:       schemas.Ptr("Hello"),
+		LogProbs: []schemas.ResponsesOutputMessageContentTextLogProb{
+			{Token: "Hello", LogProb: -0.2, Bytes: []int{'H'}},
+		},
+	}
+	startup := []*schemas.BifrostResponsesStreamResponse{
+		{Type: schemas.ResponsesStreamResponseTypeCreated, Response: upstream},
+		{Type: schemas.ResponsesStreamResponseTypeInProgress, Response: upstream},
+		{Type: schemas.ResponsesStreamResponseTypeOutputItemAdded, OutputIndex: schemas.Ptr(0), Item: commentaryItem},
+		{Type: schemas.ResponsesStreamResponseTypeContentPartAdded, OutputIndex: schemas.Ptr(0), ItemID: schemas.Ptr("msg_1")},
+	}
+
+	convert := func(t *testing.T, events []*schemas.BifrostResponsesStreamResponse) []*schemas.BifrostChatResponse {
+		t.Helper()
+		var got []*schemas.BifrostChatResponse
+		runner := wrapConvertedStreamPostHookRunner(func(_ *schemas.BifrostContext, result *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+			require.NotNil(t, result)
+			require.NotNil(t, result.ChatResponse)
+			got = append(got, result.ChatResponse)
+			return result, bifrostErr
+		}, schemas.ResponsesRequest)
+		ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+		for _, event := range events {
+			runner(ctx, &schemas.BifrostResponse{ResponsesStreamResponse: event}, nil)
+		}
+		return got
+	}
+	assertWithheld := func(t *testing.T, chunk *schemas.BifrostChatResponse, hidden string) {
+		t.Helper()
+		chunkForCheck := &schemas.BifrostStreamChunk{BifrostChatResponse: chunk}
+		assert.False(t, azure.IsStreamPreamble(chunkForCheck), "withheld text must count as first-token output")
+		require.NotEmpty(t, chunk.Choices)
+		choice := chunk.Choices[0]
+		if choice.ChatStreamResponseChoice != nil && choice.Delta != nil && choice.Delta.Content != nil {
+			t.Fatalf("withheld text leaked onto the chunk: %q", *choice.Delta.Content)
+		}
+		assert.Nil(t, choice.LogProbs, "withheld logprobs must stay off the chunk")
+		encoded, err := sonic.Marshal(chunk)
+		require.NoError(t, err)
+		assert.NotContains(t, string(encoded), hidden, "withheld text must not be serialized")
+		withoutMark := *chunk
+		withoutMark.ExtraParams = nil
+		plain, err := sonic.Marshal(&withoutMark)
+		require.NoError(t, err)
+		assert.Equal(t, string(plain), string(encoded), "the output mark must not be serialized")
+	}
+
+	t.Run("commentary delta is output while its text stays held", func(t *testing.T) {
+		events := append(append([]*schemas.BifrostResponsesStreamResponse{}, startup...), commentaryDelta)
+		got := convert(t, events)
+		require.Len(t, got, len(events))
+		for i, event := range startup {
+			assert.True(t, azure.IsStreamPreamble(&schemas.BifrostStreamChunk{BifrostChatResponse: got[i]}),
+				"startup event %s must stay metadata", event.Type)
+		}
+		assertWithheld(t, got[len(startup)], "Hello")
+	})
+
+	t.Run("matching final_answer prefix is output while its text stays held", func(t *testing.T) {
+		events := append(append([]*schemas.BifrostResponsesStreamResponse{}, startup...),
+			commentaryDelta,
+			&schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeOutputItemAdded, OutputIndex: schemas.Ptr(1), Item: finalItem},
+			&schemas.BifrostResponsesStreamResponse{
+				Type:        schemas.ResponsesStreamResponseTypeOutputTextDelta,
+				OutputIndex: schemas.Ptr(1),
+				ItemID:      schemas.Ptr("msg_2"),
+				Delta:       schemas.Ptr("Hel"),
+				LogProbs: []schemas.ResponsesOutputMessageContentTextLogProb{
+					{Token: "Hel", LogProb: -0.4, Bytes: []int{'H'}},
+				},
+			},
+		)
+		got := convert(t, events)
+		require.Len(t, got, len(events))
+		assertWithheld(t, got[len(events)-1], "Hel")
+		// The commentary that opened the comparison is still held, not sent ahead of the prefix.
+		for _, chunk := range got {
+			for _, choice := range chunk.Choices {
+				if choice.ChatStreamResponseChoice != nil && choice.Delta != nil && choice.Delta.Content != nil {
+					t.Fatalf("comparison released text early: %q", *choice.Delta.Content)
+				}
+			}
+		}
+	})
+
+	t.Run("deadline disarms on withheld commentary without releasing it", func(t *testing.T) {
+		events := append(append([]*schemas.BifrostResponsesStreamResponse{}, startup...), commentaryDelta)
+		chunks := convert(t, events)
+		err := checkConvertedChunks(t, chunks, 300*time.Millisecond)
+		if err != nil {
+			t.Fatalf("withheld commentary must disarm the first-token deadline, got %v", err)
+		}
+	})
+
+	t.Run("startup events alone still miss the deadline", func(t *testing.T) {
+		chunks := convert(t, startup)
+		err := checkConvertedChunks(t, chunks, 200*time.Millisecond)
+		if err == nil || err.Error == nil || err.Error.Code == nil || *err.Error.Code != schemas.FirstTokenTimeoutErrorCode {
+			t.Fatalf("startup metadata must leave the deadline armed, got %v", err)
+		}
+	})
+
+	t.Run("stream end still flushes the held commentary", func(t *testing.T) {
+		events := append(append([]*schemas.BifrostResponsesStreamResponse{}, startup...),
+			commentaryDelta,
+			&schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeCompleted, Response: upstream},
+		)
+		got := convert(t, events)
+		var text string
+		for _, chunk := range got {
+			for _, choice := range chunk.Choices {
+				if choice.ChatStreamResponseChoice != nil && choice.Delta != nil && choice.Delta.Content != nil {
+					text += *choice.Delta.Content
+				}
+			}
+		}
+		assert.Equal(t, "Hello", text)
+	})
+
+	t.Run("error does not flush held commentary", func(t *testing.T) {
+		var released string
+		runner := wrapConvertedStreamPostHookRunner(func(_ *schemas.BifrostContext, result *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+			if result != nil && result.ChatResponse != nil {
+				for _, choice := range result.ChatResponse.Choices {
+					if choice.ChatStreamResponseChoice != nil && choice.Delta != nil && choice.Delta.Content != nil {
+						released += *choice.Delta.Content
+					}
+				}
+			}
+			return result, bifrostErr
+		}, schemas.ResponsesRequest)
+		ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+		for _, event := range append(append([]*schemas.BifrostResponsesStreamResponse{}, startup...), commentaryDelta) {
+			runner(ctx, &schemas.BifrostResponse{ResponsesStreamResponse: event}, nil)
+		}
+		streamErr := &schemas.BifrostError{Error: &schemas.ErrorField{Message: "truncated"}}
+		runner(ctx, nil, streamErr)
+		assert.Empty(t, released, "an error must drop held commentary")
+	})
+}
+
+// checkConvertedChunks runs the converted chat chunks through the same preamble
+// check a stream attempt uses, and returns that check's error.
+func checkConvertedChunks(t *testing.T, chunks []*schemas.BifrostChatResponse, deadline time.Duration) *schemas.BifrostError {
+	t.Helper()
+	source := make(chan *schemas.BifrostStreamChunk, len(chunks)+1)
+	for _, chunk := range chunks {
+		source <- &schemas.BifrostStreamChunk{BifrostChatResponse: chunk}
+	}
+	parent, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	abort := providerUtils.NewAttemptAbort(deadline)
+	defer abort.Disarm()
+	ctx := context.WithValue(parent, schemas.BifrostContextKeyStreamAttemptAbort, abort)
+	stream, drainDone, err := providerUtils.CheckStreamPreambleForError(ctx, t.Name(), source, azure.IsStreamPreamble)
+	close(source)
+	if stream != nil {
+		for chunk := range stream {
+			if chunk == nil || chunk.BifrostChatResponse == nil {
+				continue
+			}
+			for _, choice := range chunk.BifrostChatResponse.Choices {
+				if choice.ChatStreamResponseChoice != nil && choice.Delta != nil && choice.Delta.Content != nil && *choice.Delta.Content != "" {
+					t.Fatalf("first-token check forwarded withheld text %q", *choice.Delta.Content)
+				}
+			}
+		}
+	}
+	select {
+	case <-drainDone:
+	case <-parent.Done():
+		t.Fatal("preamble check did not finish")
+	}
+	return err
 }
