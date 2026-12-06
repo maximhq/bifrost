@@ -2,7 +2,7 @@ package lib
 
 import (
 	"context"
-	"fmt"
+	"reflect"
 
 	"github.com/maximhq/bifrost/framework"
 	"github.com/maximhq/bifrost/framework/configstore"
@@ -16,37 +16,42 @@ import (
 var defaultClientSettings = DefaultClientConfig
 
 // ClientSettings returns the client settings in effect, the MCP settings among them: the live
-// store's client settings record, read without a lock. Before the live store has loaded (the
-// early steps of LoadConfig, or a Config built by hand with its boot settings) it returns the
-// settings LoadConfig is assembling, and with neither, DefaultClientConfig. It never returns nil.
-// The value is shared by every reader and must not be changed; a write saves the row and
-// refreshes the record.
+// store's client settings record, read without a lock, or DefaultClientConfig when the store holds
+// none. While LoadConfig runs, before the live store loads, it returns the settings LoadConfig is
+// assembling instead. It never returns nil. The value is shared by every reader and must not be
+// changed; a write saves the row and the manager re-reads the record. A Config built without
+// LoadConfig needs a live store, as every reader of the store does.
 func (c *Config) ClientSettings() *configstore.ClientConfig {
-	if c.LiveStore != nil {
-		if rec := c.LiveStore.Singletons.ClientSettings.Get(); rec != nil {
-			return rec
+	if c.boot != nil {
+		if c.boot.client != nil {
+			return c.boot.client
 		}
+		return &defaultClientSettings
 	}
-	if c.boot != nil && c.boot.client != nil {
-		return c.boot.client
+	if rec := c.LiveStore.Singletons.ClientSettings.Get(); rec != nil {
+		return rec
 	}
 	return &defaultClientSettings
 }
 
 // FrameworkSettings returns the framework settings in effect: the pricing, model parameter, MCP
 // library and OpenAPI sources and their sync intervals, from the live store's framework settings
-// record (or, before it has loaded, the settings LoadConfig is assembling), with the defaults for
-// what it leaves unset. It builds a new value on each call, so it is for admin paths and
-// background workers, not the request path.
+// record (or, while LoadConfig runs before the store loads, the settings it is assembling), with the
+// defaults for what it leaves unset. It builds a new value on each call, so it is for admin paths
+// and background workers, not the request path.
 func (c *Config) FrameworkSettings() *framework.FrameworkConfig {
 	var rec *configstoreTables.TableFrameworkConfig
-	if c.LiveStore != nil {
+	if c.boot != nil {
+		rec = c.boot.framework
+	} else {
 		rec = c.LiveStore.Singletons.FrameworkSettings.Get()
 	}
-	if rec == nil && c.boot != nil {
-		rec = c.boot.framework
-	}
 	return &framework.FrameworkConfig{Pricing: pricingSettings(rec)}
+}
+
+// RunsFrameworkSettings reports whether the framework settings in effect are the ones rec stores.
+func (c *Config) RunsFrameworkSettings(rec *configstoreTables.TableFrameworkConfig) bool {
+	return reflect.DeepEqual(c.FrameworkSettings().Pricing, pricingSettings(rec))
 }
 
 // pricingSettings builds the pricing configuration rec stores, with the defaults for each source
@@ -83,48 +88,40 @@ func int64Or(v *int64, fallback int64) *int64 {
 }
 
 // GlobalProxyConfig returns the global proxy settings, nil when none is set: the live store's
-// proxy settings record, read without a lock, or before it has loaded the proxy LoadConfig is
-// assembling. The value is shared and must not be changed.
+// proxy settings record, read without a lock, or while LoadConfig runs before the store loads the
+// proxy it is assembling. The value is shared and must not be changed.
 func (c *Config) GlobalProxyConfig() *configstoreTables.GlobalProxyConfig {
-	if c.LiveStore != nil {
-		if rec := c.LiveStore.Singletons.ProxySettings.Get(); rec != nil {
-			return rec
-		}
-	}
 	if c.boot != nil {
 		return c.boot.proxy
 	}
-	return nil
+	return c.LiveStore.Singletons.ProxySettings.Get()
 }
 
 // AuthSettings returns the dashboard auth settings, nil when no admin credentials are stored: the
-// live store's auth settings record, or before it has loaded the auth settings LoadConfig is
-// assembling. The value is shared and must not be changed.
+// live store's auth settings record, or while LoadConfig runs before the store loads the auth
+// settings it is assembling. The value is shared and must not be changed.
 func (c *Config) AuthSettings() *configstore.AuthConfig {
-	if c.LiveStore != nil {
-		if rec := c.LiveStore.Singletons.AuthSettings.Get(); rec != nil {
-			return rec
+	if c.boot != nil {
+		if c.boot.governance == nil {
+			return nil
 		}
-	}
-	if c.boot != nil && c.boot.governance != nil {
 		return c.boot.governance.AuthConfig
 	}
-	return nil
+	return c.LiveStore.Singletons.AuthSettings.Get()
 }
 
 // ComplexitySettings returns the complexity analyzer settings, nil when none are stored, so the
-// analyzer runs on its built-in defaults: the live store's complexity settings record, or before
-// it has loaded the settings LoadConfig is assembling. The value is shared and must not be changed.
+// analyzer runs on its built-in defaults: the live store's complexity settings record, or while
+// LoadConfig runs before the store loads the settings it is assembling. The routing plugin starts
+// from it and is handed it again after every save. The value is shared and must not be changed.
 func (c *Config) ComplexitySettings() *configstore.ComplexityAnalyzerConfig {
-	if c.LiveStore != nil {
-		if rec := c.LiveStore.Singletons.ComplexitySettings.Get(); rec != nil {
-			return rec
+	if c.boot != nil {
+		if c.boot.governance == nil {
+			return nil
 		}
-	}
-	if c.boot != nil && c.boot.governance != nil {
 		return c.boot.governance.ComplexityAnalyzerConfig
 	}
-	return nil
+	return c.LiveStore.Singletons.ComplexitySettings.Get()
 }
 
 // settingsRef names the one record of a settings kind.
@@ -132,44 +129,53 @@ func settingsRef(kind livestore.Kind) livestore.Ref {
 	return livestore.Ref{Kind: kind, ID: livestore.SettingsID}
 }
 
-// RefreshClientSettings re-reads the client settings record from the database. A row that is
-// missing keeps the previous record and fails with a *livestore.MissingError: the client settings
-// row is written at boot and never deleted, so a missing one is a failed read, not a removal.
-func (c *Config) RefreshClientSettings(ctx context.Context) error {
-	return c.refreshSettings(ctx, livestore.KindClientSettings, livestore.RetryMissing(0, 0))
+// RefreshClientSettings re-reads the client settings record after its row was written, through
+// RefreshLiveStore: AdminRetry unless opts are given (a peer applying a change made elsewhere
+// passes DBLookupRetry). A read that still fails keeps the previous record and returns a
+// *SavedNotAppliedError, and so does a missing row: the client settings row is written at boot and
+// never deleted, so a missing one is a failed read, not a removal.
+func (c *Config) RefreshClientSettings(ctx context.Context, opts ...livestore.RefreshOption) error {
+	return c.refreshSettings(ctx, livestore.KindClientSettings, keepMissingRow(opts))
 }
 
-// RefreshFrameworkSettings re-reads the framework settings record from the database. As for the
-// client settings, a missing row keeps the previous record and fails.
-func (c *Config) RefreshFrameworkSettings(ctx context.Context) error {
-	return c.refreshSettings(ctx, livestore.KindFrameworkSettings, livestore.RetryMissing(0, 0))
+// RefreshFrameworkSettings re-reads the framework settings record after its row was written, as
+// RefreshClientSettings does. As for the client settings, a missing row keeps the previous record
+// and fails.
+func (c *Config) RefreshFrameworkSettings(ctx context.Context, opts ...livestore.RefreshOption) error {
+	return c.refreshSettings(ctx, livestore.KindFrameworkSettings, keepMissingRow(opts))
 }
 
-// RefreshGlobalProxySettings re-reads the global proxy settings record from the database; with no
-// proxy stored the record is removed, so the gateway runs without one.
-func (c *Config) RefreshGlobalProxySettings(ctx context.Context) error {
-	return c.refreshSettings(ctx, livestore.KindProxySettings)
+// RefreshGlobalProxySettings re-reads the global proxy settings record after its row was written,
+// as RefreshClientSettings does; with no proxy stored the record is removed, so the gateway runs
+// without one.
+func (c *Config) RefreshGlobalProxySettings(ctx context.Context, opts ...livestore.RefreshOption) error {
+	return c.refreshSettings(ctx, livestore.KindProxySettings, opts)
 }
 
-// RefreshAuthSettings re-reads the auth settings record from the database; with no credentials
-// stored the record is removed.
-func (c *Config) RefreshAuthSettings(ctx context.Context) error {
-	return c.refreshSettings(ctx, livestore.KindAuthSettings)
+// RefreshAuthSettings re-reads the auth settings record after its rows were written, as
+// RefreshClientSettings does; with no credentials stored the record is removed.
+func (c *Config) RefreshAuthSettings(ctx context.Context, opts ...livestore.RefreshOption) error {
+	return c.refreshSettings(ctx, livestore.KindAuthSettings, opts)
 }
 
-// RefreshComplexitySettings re-reads the complexity analyzer settings record from the database;
-// with nothing stored the record is removed.
-func (c *Config) RefreshComplexitySettings(ctx context.Context) error {
-	return c.refreshSettings(ctx, livestore.KindComplexitySettings)
+// RefreshComplexitySettings re-reads the complexity analyzer settings record after its rows were
+// written, as RefreshClientSettings does; with nothing stored the record is removed.
+func (c *Config) RefreshComplexitySettings(ctx context.Context, opts ...livestore.RefreshOption) error {
+	return c.refreshSettings(ctx, livestore.KindComplexitySettings, opts)
 }
 
-// refreshSettings re-reads the record of a settings kind with opts. A Config without a live store
-// has nothing to refresh, which is an error.
-func (c *Config) refreshSettings(ctx context.Context, kind livestore.Kind, opts ...livestore.RefreshOption) error {
-	if c.LiveStore == nil {
-		return fmt.Errorf("refresh %s: %w", kind, livestore.ErrNoLiveStore)
+// keepMissingRow returns opts, AdminRetry when there are none, for a refresh that keeps the record of
+// a row it does not find. Options that wait for the row, as DBLookupRetry's do, still apply.
+func keepMissingRow(opts []livestore.RefreshOption) []livestore.RefreshOption {
+	if len(opts) == 0 {
+		opts = AdminRetry()
 	}
-	return c.LiveStore.Refresh(ctx, []livestore.Ref{settingsRef(kind)}, opts...)
+	return append([]livestore.RefreshOption{livestore.RetryMissing(0, 0)}, opts...)
+}
+
+// refreshSettings re-reads the record of a settings kind through RefreshLiveStore with opts.
+func (c *Config) refreshSettings(ctx context.Context, kind livestore.Kind, opts []livestore.RefreshOption) error {
+	return RefreshLiveStore(ctx, c.LiveStore, []livestore.Ref{settingsRef(kind)}, opts...)
 }
 
 // settingsRecords returns the settings records a gateway without a config store loads: each

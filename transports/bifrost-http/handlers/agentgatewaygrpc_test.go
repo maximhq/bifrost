@@ -287,7 +287,7 @@ func TestAgentGatewayGRPCAuthenticate(t *testing.T) {
 
 // TestAgentGatewayGRPCRequiresExternalURL rejects unary and streaming traffic before routing or authentication.
 func TestAgentGatewayGRPCRequiresExternalURL(t *testing.T) {
-	s := &AgentGatewayGRPCServer{config: &lib.Config{}}
+	s := &AgentGatewayGRPCServer{config: libtest.WithSettings(t, &lib.Config{}, libtest.Settings{})}
 	called := false
 	_, err := s.unaryAuth(context.Background(), nil, &grpc.UnaryServerInfo{}, func(context.Context, any) (any, error) { called = true; return nil, nil })
 	require.Equal(t, codes.Unavailable, status.Code(err))

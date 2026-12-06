@@ -1469,7 +1469,7 @@ func TestHandleAuthorize_WildcardRefusesPrivateUseCallback(t *testing.T) {
 
 func TestUpdateConfig_RedirectPolicyWildcard(t *testing.T) {
 	_, _, cfg := newIssuanceHandler(t)
-	h := &ConfigHandler{store: cfg, manager: stubConfigManager{config: cfg}, pluginManager: noopPluginManager{}}
+	h := &ConfigHandler{store: cfg, manager: stubConfigManager{config: cfg}}
 
 	ctx := putConfigCtx(`{"client_config":{"log_retention_days":7,"oauth2_server_config":{"issuer_url":"https://bifrost.test","allowed_redirect_uris":["*"]}}}`)
 	h.updateConfig(ctx)
@@ -1508,7 +1508,7 @@ func TestUpdateConfig_RedirectPolicyRequiresAdmin(t *testing.T) {
 // must not snapshot the live config while another save publishes it.
 func TestUpdateConfig_ConcurrentSavesAreSerialized(t *testing.T) {
 	_, _, cfg := newIssuanceHandler(t)
-	h := &ConfigHandler{store: cfg, manager: stubConfigManager{config: cfg}, pluginManager: noopPluginManager{}}
+	h := &ConfigHandler{store: cfg, manager: stubConfigManager{config: cfg}}
 
 	var wg sync.WaitGroup
 	var mu sync.Mutex
@@ -1536,7 +1536,7 @@ func TestUpdateConfig_ConcurrentSavesAreSerialized(t *testing.T) {
 // authenticated save publishes a new allowlist while an OAuth flow step reads it.
 func TestUpdateConfig_RedirectPolicyPublishRacesNoReader(t *testing.T) {
 	_, _, cfg := newIssuanceHandler(t)
-	h := &ConfigHandler{store: cfg, manager: stubConfigManager{config: cfg}, pluginManager: noopPluginManager{}}
+	h := &ConfigHandler{store: cfg, manager: stubConfigManager{config: cfg}}
 
 	stop := make(chan struct{})
 	done := make(chan struct{})
