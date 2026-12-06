@@ -1666,3 +1666,104 @@ func TestMigrationRelayLogJobColumns_Postgres(t *testing.T) {
 	db.Exec(`DELETE FROM migrations WHERE id = 'relay_logs_add_job_debug_widen_job_status'`)
 	require.NoError(t, migrationRelayLogJobColumns(context.Background(), db, testLogger{}), "running it again is a no-op")
 }
+
+// TestMigrationWidenModelRouterIDColumns_Postgres runs the step on logs tables
+// shaped as before it and after it, each with the partial router index, a
+// filter view that selects every column of logs, as the team, customer and
+// business unit filter views do, and a filter view that names its columns.
+func TestMigrationWidenModelRouterIDColumns_Postgres(t *testing.T) {
+	db := trySetupPostgresDB(t)
+	if db == nil {
+		t.Skip("postgres not available")
+	}
+	const step = "logs_widen_model_router_id_columns"
+	setup := func(t *testing.T, width int) {
+		t.Helper()
+		drop := func() {
+			db.Exec("DROP MATERIALIZED VIEW IF EXISTS router_report")
+			db.Exec("DROP TABLE IF EXISTS logs CASCADE")
+			db.Exec("DROP TABLE IF EXISTS model_routing_suggestions CASCADE")
+		}
+		drop()
+		t.Cleanup(drop)
+		require.NoError(t, db.Exec(fmt.Sprintf(`CREATE TABLE logs (id VARCHAR(255) PRIMARY KEY, timestamp TIMESTAMP NOT NULL, team_id VARCHAR(255), model VARCHAR(255), model_router_id VARCHAR(%d))`, width)).Error)
+		require.NoError(t, db.Exec(`CREATE INDEX idx_logs_model_router_id ON logs(model_router_id) WHERE model_router_id IS NOT NULL`).Error)
+		require.NoError(t, db.Exec(`CREATE MATERIALIZED VIEW mv_filter_teams AS SELECT DISTINCT f.team_id AS id FROM (SELECT l.* FROM logs l) f`).Error)
+		require.NoError(t, db.Exec(`CREATE MATERIALIZED VIEW mv_filter_models AS SELECT DISTINCT model FROM logs`).Error)
+		require.NoError(t, db.Exec(fmt.Sprintf(`CREATE TABLE model_routing_suggestions (id VARCHAR(36) PRIMARY KEY, router_id VARCHAR(%d) NOT NULL)`, width)).Error)
+		db.Exec(`DELETE FROM migrations WHERE id = ?`, step)
+	}
+	// Each statement the step runs, in order.
+	var statements []string
+	require.NoError(t, db.Callback().Raw().After("gorm:raw").Register("test:capture_widen_statements", func(tx *gorm.DB) {
+		statements = append(statements, tx.Statement.SQL.String())
+	}))
+	t.Cleanup(func() { _ = db.Callback().Raw().Remove("test:capture_widen_statements") })
+	position := func(prefix string) int {
+		for i, sql := range statements {
+			if strings.HasPrefix(sql, prefix) {
+				return i
+			}
+		}
+		return -1
+	}
+	exists := func(kind, name string) bool {
+		var n int64
+		require.NoError(t, db.Raw(`SELECT COUNT(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+			WHERE n.nspname = current_schema() AND c.relname = ? AND c.relkind = ?`, name, kind).Scan(&n).Error)
+		return n > 0
+	}
+	width := func(table, column string) int64 {
+		var n int64
+		require.NoError(t, db.Raw(`SELECT character_maximum_length FROM information_schema.columns
+			WHERE table_schema = current_schema() AND table_name = ? AND column_name = ?`, table, column).Scan(&n).Error)
+		return n
+	}
+	long := strings.Repeat("r", 255)
+	insert := `INSERT INTO logs (id, timestamp, model_router_id) VALUES (?, NOW(), ?)`
+
+	t.Run("a column of 64 characters is widened once the index and views on it are gone", func(t *testing.T) {
+		setup(t, 64)
+		require.Error(t, db.Exec(insert, "before", long).Error, "varchar(64) refuses it before the migration")
+		statements = nil
+		require.NoError(t, migrationWidenModelRouterIDColumns(context.Background(), db, testLogger{}))
+
+		alter := position("ALTER TABLE logs ")
+		require.GreaterOrEqual(t, alter, 0, "logs is widened")
+		assert.Less(t, position("DROP INDEX IF EXISTS idx_logs_model_router_id"), alter, "the partial index is dropped before the widening, which would otherwise rebuild it under the lock")
+		assert.Less(t, position("DROP MATERIALIZED VIEW IF EXISTS mv_filter_teams"), alter, "the view reading the column is dropped before the widening, which it would otherwise block")
+		assert.False(t, exists("i", "idx_logs_model_router_id"))
+		assert.False(t, exists("m", "mv_filter_teams"), "the view upkeep makes it again after the migrations")
+		assert.True(t, exists("m", "mv_filter_models"), "a view that names its columns is kept")
+		assert.EqualValues(t, 255, width("logs", "model_router_id"))
+		assert.EqualValues(t, 255, width("model_routing_suggestions", "router_id"))
+		require.NoError(t, db.Exec(insert, "after", long).Error)
+		rebuilt := false
+		for _, idx := range performanceIndexes {
+			rebuilt = rebuilt || idx.name == "idx_logs_model_router_id"
+		}
+		assert.True(t, rebuilt, "the background index build makes the router index again")
+	})
+
+	t.Run("a column already 255 characters wide is left as it is", func(t *testing.T) {
+		setup(t, 255)
+		var before, after int64
+		require.NoError(t, db.Raw(`SELECT relfilenode FROM pg_class WHERE oid = to_regclass('idx_logs_model_router_id')`).Scan(&before).Error)
+		statements = nil
+		require.NoError(t, migrationWidenModelRouterIDColumns(context.Background(), db, testLogger{}))
+		require.NoError(t, db.Raw(`SELECT relfilenode FROM pg_class WHERE oid = to_regclass('idx_logs_model_router_id')`).Scan(&after).Error)
+		assert.Equal(t, before, after, "the index is kept, not rebuilt")
+		assert.True(t, exists("m", "mv_filter_teams"), "the view is kept")
+		assert.Negative(t, position("ALTER TABLE "), "nothing is altered")
+	})
+
+	t.Run("a view this store does not manage is left alone, and the step changes nothing", func(t *testing.T) {
+		setup(t, 64)
+		require.NoError(t, db.Exec(`CREATE MATERIALIZED VIEW router_report AS SELECT l.* FROM logs l`).Error)
+		require.Error(t, migrationWidenModelRouterIDColumns(context.Background(), db, testLogger{}), "Postgres refuses the widening while that view reads the column")
+		assert.True(t, exists("m", "router_report"))
+		assert.True(t, exists("m", "mv_filter_teams"), "the step's drops roll back with it")
+		assert.True(t, exists("i", "idx_logs_model_router_id"))
+		assert.EqualValues(t, 64, width("logs", "model_router_id"))
+	})
+}

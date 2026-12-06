@@ -137,6 +137,15 @@ func NewTestRules(ctx context.Context, dir string, logger schemas.Logger) (*Test
 	return &TestRules{Store: store, live: live, configStore: cs}, nil
 }
 
+// SetChainMaxDepth writes the client settings' routing chain max depth and refreshes them, as a
+// settings save does, so the next routing walk reads it.
+func (r *TestRules) SetChainMaxDepth(ctx context.Context, depth int) error {
+	if err := r.configStore.UpdateClientConfig(ctx, &configstore.ClientConfig{RoutingChainMaxDepth: depth}); err != nil {
+		return err
+	}
+	return r.live.Refresh(ctx, []livestore.Ref{{Kind: livestore.KindClientSettings, ID: livestore.SettingsID}})
+}
+
 // Put writes rule's row and its targets, replacing any earlier version, and refreshes it, as a save
 // does. It writes the rows directly, so it skips the checks the config store applies to API
 // writes.
