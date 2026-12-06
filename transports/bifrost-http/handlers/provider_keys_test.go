@@ -2339,6 +2339,44 @@ func TestRapidMLXKeyURLs(t *testing.T) {
 	}
 }
 
+func TestRapidMLXKeyURLComponentsOnUpdate(t *testing.T) {
+	legacy := "http://localhost:8000/v1?api_key=query-secret"
+	stored := schemas.Key{RapidMLXKeyConfig: &schemas.RapidMLXKeyConfig{URL: *schemas.NewSecretVar(legacy)}}
+	if err := validateProviderKeyServerURLsOnUpdate(stored, &stored); err != nil {
+		t.Fatalf("unchanged stored URL must stay editable: %v", err)
+	}
+	for _, changed := range []string{"http://localhost:8001/v1?api_key=other", "http://user:pw@localhost:8000/v1", "http://localhost:8000/v1#frag"} {
+		update := schemas.Key{RapidMLXKeyConfig: &schemas.RapidMLXKeyConfig{URL: *schemas.NewSecretVar(changed)}}
+		if err := validateProviderKeyServerURLsOnUpdate(update, &stored); err == nil {
+			t.Errorf("changed URL %s accepted", changed)
+		}
+	}
+	if err := validateProviderKeyServerURLsOnUpdate(stored, &schemas.Key{}); err == nil {
+		t.Fatal("URL newly added on update accepted")
+	}
+	// The handler path: a weight-only body is decoded and merged onto the stored key.
+	h := &ProviderHandler{}
+	storedKey := schemas.Key{ID: "key-1", Weight: 1, RapidMLXKeyConfig: &schemas.RapidMLXKeyConfig{URL: *schemas.NewSecretVar(legacy)}}
+	for _, body := range []string{`{"id":"key-1","weight":2}`, `{"id":"key-1","weight":2,"rapidmlx_key_config":{"url":"http://localhost:9000/v1?x=1"}}`} {
+		update, err := decodeKeyUpdate([]byte(body), storedKey)
+		if err != nil {
+			t.Fatalf("decode %s: %v", body, err)
+		}
+		merged, err := h.mergeUpdatedKey(storedKey, update)
+		if err != nil {
+			t.Fatalf("merge %s: %v", body, err)
+		}
+		err = validateProviderKeyServerURLsOnUpdate(merged, &storedKey)
+		if wantErr := strings.Contains(body, "rapidmlx_key_config"); (err != nil) != wantErr {
+			t.Errorf("body %s: err = %v", body, err)
+		}
+	}
+	metadata := schemas.Key{RapidMLXKeyConfig: &schemas.RapidMLXKeyConfig{URL: *schemas.NewSecretVar("http://169.254.169.254/v1")}}
+	if err := validateProviderKeyServerURLsOnUpdate(metadata, &metadata); err == nil {
+		t.Fatal("destination check must apply to an unchanged URL")
+	}
+}
+
 func TestRapidMLXProviderResponsesRedactURLCredentials(t *testing.T) {
 	SetLogger(&mockLogger{})
 	lib.SetLogger(&mockLogger{})

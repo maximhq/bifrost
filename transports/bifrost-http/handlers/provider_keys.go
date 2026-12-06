@@ -347,7 +347,7 @@ func (h *ProviderHandler) updateProviderKey(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	if err := validateProviderKeyServerURLs(mergedKey); err != nil {
+	if err := validateProviderKeyServerURLsOnUpdate(mergedKey, oldRawKey); err != nil {
 		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("Invalid key URL: %v", err))
 		return
 	}
@@ -1027,6 +1027,14 @@ func validateWeight(weight float64) error {
 // server on the local network is the documented setup. Unresolved references are skipped -
 // their presence is validateProviderKeyURL's job, and the dialer re-checks at connect time.
 func validateProviderKeyServerURLs(key schemas.Key) error {
+	return validateProviderKeyServerURLsOnUpdate(key, nil)
+}
+
+// validateProviderKeyServerURLsOnUpdate is validateProviderKeyServerURLs for an update of a stored
+// key: a Rapid-MLX URL equal to the stored one skips the userinfo/query/fragment check so an
+// unrelated edit (weight, models, ...) of a key stored before that rule still succeeds. A new or
+// changed URL is checked in full; the destination check applies either way.
+func validateProviderKeyServerURLsOnUpdate(key schemas.Key, previous *schemas.Key) error {
 	type serverURL struct {
 		name string
 		v    *schemas.SecretVar
@@ -1036,12 +1044,15 @@ func validateProviderKeyServerURLs(key schemas.Key) error {
 		urls = append(urls, serverURL{"ollama_key_config.url", &c.URL})
 	}
 	if c := key.RapidMLXKeyConfig; c != nil {
-		parsedURL, err := url.Parse(c.URL.GetValue())
-		if err != nil {
-			return fmt.Errorf("invalid rapidmlx_key_config.url")
-		}
-		if parsedURL.User != nil || parsedURL.ForceQuery || parsedURL.RawQuery != "" || strings.Contains(c.URL.GetValue(), "#") {
-			return fmt.Errorf("rapidmlx_key_config.url must not contain userinfo, query, or fragment components; put credentials in the key value")
+		unchanged := previous != nil && previous.RapidMLXKeyConfig != nil && c.URL.Equals(&previous.RapidMLXKeyConfig.URL)
+		if !unchanged {
+			parsedURL, err := url.Parse(c.URL.GetValue())
+			if err != nil {
+				return fmt.Errorf("invalid rapidmlx_key_config.url")
+			}
+			if parsedURL.User != nil || parsedURL.ForceQuery || parsedURL.RawQuery != "" || strings.Contains(c.URL.GetValue(), "#") {
+				return fmt.Errorf("rapidmlx_key_config.url must not contain userinfo, query, or fragment components; put credentials in the key value")
+			}
 		}
 		urls = append(urls, serverURL{"rapidmlx_key_config.url", &c.URL})
 	}
