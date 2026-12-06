@@ -97,8 +97,8 @@ Completions and Responses must return only the successful attempt's events and a
 terminal result.
 The cases are skipped unless `azureStreamPreambleFixture=1`.
 
-The same fixture and profile also serve folder `74.1 Chat->Responses streaming
-commentary phase (local fixture)`: the fixture answers `gpt-5.3-codex` on the
+The same fixture and profile also serve folder `447. Chat->Responses streaming
+commentary phase (local fixture) (#10755 / PR #10789)`: the fixture answers `gpt-5.3-codex` on the
 responses route with a phase `commentary` message followed by a phase
 `final_answer` message carrying the same text (or, with the
 `x-bf-eh-fixture-scenario: tool-call` header, a commentary message followed by a
@@ -109,7 +109,7 @@ reply content. Run them against the same fixture and gateway:
 
 ```bash
 newman run tests/e2e/api/collections/provider-harness.json \
-  --folder "74.1 Chat->Responses streaming commentary phase (local fixture)" \
+  --folder "447. Chat->Responses streaming commentary phase (local fixture) (#10755 / PR #10789)" \
   --env-var baseUrl=http://127.0.0.1:8790 \
   --env-var azureStreamPreambleFixture=1
 ```

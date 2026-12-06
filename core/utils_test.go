@@ -1291,11 +1291,17 @@ func TestWrapConvertedStreamPostHookRunner_ToolCallIndexes(t *testing.T) {
 	})
 }
 
-// A phase "commentary" message that a "final_answer" message repeats must reach
-// the chat stream once: Chat Completions cannot express phase, so writing both
-// items' text into one choice shows the client the same reply twice. Commentary
-// that a tool call, a phaseless message or the stream end follows keeps its text
-// as reply content, and a message without phase streams its deltas untouched.
+// A phase "commentary" message reaches the chat stream once when a following
+// phase "final_answer" starts with the whole commentary: that is a full repeat,
+// whether the final text ends there or continues past it. Chat Completions cannot
+// express phase, so writing both items' text into one choice would show the same
+// reply twice. When the final text diverges before the commentary is consumed,
+// the commentary is delivered first and the final text follows. A final_answer
+// that ends while it is still a proper prefix of the commentary is not a full
+// repeat, so the held commentary is delivered and the shorter final text is not
+// written again. Commentary that a tool call, a phaseless message or the stream
+// end follows keeps its text as reply content, and a message without phase
+// streams its deltas untouched.
 func TestWrapConvertedStreamPostHookRunnerCommentaryPhase(t *testing.T) {
 	messageItem := func(id, phase string) *schemas.ResponsesMessage {
 		item := &schemas.ResponsesMessage{
@@ -1352,6 +1358,15 @@ func TestWrapConvertedStreamPostHookRunnerCommentaryPhase(t *testing.T) {
 			events: append(append(
 				messageEvents(0, "msg_1", "commentary", "Hello", " world"),
 				messageEvents(1, "msg_2", "final_answer", "Hello", " world")...),
+				&schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeCompleted},
+			),
+			wantContent: "Hello world",
+		},
+		{
+			name: "commentary repeated by final_answer across unaligned deltas is sent once",
+			events: append(append(
+				messageEvents(0, "msg_1", "commentary", "Hel", "lo world"),
+				messageEvents(1, "msg_2", "final_answer", "Hello ", "world")...),
 				&schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeCompleted},
 			),
 			wantContent: "Hello world",
@@ -1479,11 +1494,110 @@ func TestWrapConvertedStreamPostHookRunnerCommentaryPhase(t *testing.T) {
 			}
 		}
 	})
+
+	contentAt := func(events []*schemas.BifrostResponsesStreamResponse) []*string {
+		contents := make([]*string, 0, len(events))
+		runner := wrapConvertedStreamPostHookRunner(func(_ *schemas.BifrostContext, result *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+			var content *string
+			if result != nil && result.ChatResponse != nil {
+				for _, choice := range result.ChatResponse.Choices {
+					if choice.ChatStreamResponseChoice != nil && choice.Delta != nil && choice.Delta.Content != nil {
+						content = choice.Delta.Content
+					}
+				}
+			}
+			contents = append(contents, content)
+			return result, bifrostErr
+		}, schemas.ResponsesRequest)
+		ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+		for _, event := range events {
+			runner(ctx, &schemas.BifrostResponse{ResponsesStreamResponse: event}, nil)
+		}
+		return contents
+	}
+	joined := func(contents []*string) string {
+		var b strings.Builder
+		for _, c := range contents {
+			if c != nil {
+				b.WriteString(*c)
+			}
+		}
+		return b.String()
+	}
+
+	t.Run("commentary different from final_answer is delivered before it", func(t *testing.T) {
+		events := append(append(
+			messageEvents(0, "msg_1", "commentary", "Let me look that up."),
+			messageEvents(1, "msg_2", "final_answer", "Paris.")...),
+			&schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeCompleted},
+		)
+		contents := contentAt(events)
+		assert.Equal(t, "Let me look that up.Paris.", joined(contents))
+		var first string
+		for _, c := range contents {
+			if c != nil {
+				first = *c
+				break
+			}
+		}
+		assert.True(t, strings.HasPrefix(first, "Let me look that up."), "commentary before final, first content %q", first)
+	})
+
+	// A final_answer that closes as a proper prefix never finished repeating the
+	// commentary, so the held commentary is what the client receives. The shorter
+	// final text is not written again: each of its bytes is the start of that
+	// commentary, and the rest of the commentary never arrived as final text.
+	t.Run("final_answer that ends as a prefix flushes the held commentary", func(t *testing.T) {
+		events := append(append(
+			messageEvents(0, "msg_1", "commentary", "Let me look that up."),
+			messageEvents(1, "msg_2", "final_answer", "Let me look")...),
+			&schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeCompleted},
+		)
+		assert.Equal(t, "Let me look that up.", joined(contentAt(events)))
+	})
+
+	t.Run("final_answer that diverges after a shared prefix delivers commentary first", func(t *testing.T) {
+		commentary := messageEvents(0, "msg_1", "commentary", "Let me look that up.")
+		final := messageEvents(1, "msg_2", "final_answer", "Let me ", "search.")
+		events := append(append(commentary, final...),
+			&schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeCompleted},
+		)
+		contents := contentAt(events)
+		base := len(commentary) + 2 // output_item.added, content_part.added, then the deltas
+		require.Equal(t, schemas.ResponsesStreamResponseTypeOutputTextDelta, events[base].Type)
+		require.NotNil(t, events[base].Delta)
+		require.Equal(t, "Let me ", *events[base].Delta)
+		assert.Nil(t, contents[base], "a delta that is still a prefix stays held")
+		require.NotNil(t, contents[base+1])
+		assert.Equal(t, "Let me look that up.Let me search.", *contents[base+1])
+	})
+
+	t.Run("commentary and final_answer compared across unaligned deltas", func(t *testing.T) {
+		commentary := messageEvents(0, "msg_1", "commentary", "abcde", "fghij")
+		final := messageEvents(1, "msg_2", "final_answer", "ab", "cdef", "ghX", "YZ")
+		events := append(append(commentary, final...),
+			&schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeCompleted},
+		)
+		contents := contentAt(events)
+		base := len(commentary) + 2
+		require.Equal(t, schemas.ResponsesStreamResponseTypeOutputTextDelta, events[base].Type)
+		require.NotNil(t, events[base].Delta)
+		require.Equal(t, "ab", *events[base].Delta)
+		assert.Nil(t, contents[base], "matching piece stays held when the delta boundary is not the text boundary")
+		assert.Nil(t, contents[base+1], "matching piece stays held when the delta boundary is not the text boundary")
+		require.NotNil(t, contents[base+2])
+		assert.Equal(t, "abcdefghijabcdefghX", *contents[base+2], "commentary is flushed before the diverging final text")
+		require.NotNil(t, contents[base+3])
+		assert.Equal(t, "YZ", *contents[base+3], "final deltas after the divergence stream live")
+		assert.Equal(t, "abcdefghijabcdefghXYZ", joined(contents))
+	})
 }
 
 // The commentary hold buffers each delta's text and must buffer its logprobs too,
-// restoring them on the chunk the text is flushed onto. A final_answer that drops
-// the commentary drops its logprobs with it.
+// restoring them on the chunk the text is flushed onto. A final_answer whose text
+// starts with the whole commentary drops those logprobs with the text, including
+// when the final text continues past it. A final_answer that diverges before the
+// commentary is consumed restores them ahead of the final text's own logprobs.
 func TestWrapConvertedStreamPostHookRunnerCommentaryKeepsLogProbs(t *testing.T) {
 	deltaEvent := func(outputIndex int, id, text, token string, logprob float64) *schemas.BifrostResponsesStreamResponse {
 		return &schemas.BifrostResponsesStreamResponse{
@@ -1584,6 +1698,176 @@ func TestWrapConvertedStreamPostHookRunnerCommentaryKeepsLogProbs(t *testing.T) 
 			runner(ctx, &schemas.BifrostResponse{ResponsesStreamResponse: event}, nil)
 		}
 		assert.False(t, sawHeldLogProbs, "the dropped commentary's logprobs must not reappear")
+	})
+
+	t.Run("different final_answer flushes commentary logprobs ahead of its own", func(t *testing.T) {
+		finalAdded := &schemas.BifrostResponsesStreamResponse{
+			Type:        schemas.ResponsesStreamResponseTypeOutputItemAdded,
+			OutputIndex: schemas.Ptr(1),
+			Item: &schemas.ResponsesMessage{
+				ID:    schemas.Ptr("msg_2"),
+				Type:  schemas.Ptr(schemas.ResponsesMessageTypeMessage),
+				Role:  schemas.Ptr(schemas.ResponsesInputMessageRoleAssistant),
+				Phase: schemas.Ptr("final_answer"),
+			},
+		}
+		events := []*schemas.BifrostResponsesStreamResponse{
+			commentaryAdded,
+			deltaEvent(0, "msg_1", "Look", "Look", -0.1),
+			finalAdded,
+			deltaEvent(1, "msg_2", "Paris", "Paris", -0.5),
+			{Type: schemas.ResponsesStreamResponseTypeCompleted},
+		}
+		var flushed *schemas.BifrostChatResponse
+		runner := wrapConvertedStreamPostHookRunner(func(_ *schemas.BifrostContext, result *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+			if result != nil && result.ChatResponse != nil {
+				for _, choice := range result.ChatResponse.Choices {
+					if choice.ChatStreamResponseChoice != nil && choice.Delta != nil && choice.Delta.Content != nil {
+						flushed = result.ChatResponse
+					}
+				}
+			}
+			return result, bifrostErr
+		}, schemas.ResponsesRequest)
+		ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+		for _, event := range events {
+			runner(ctx, &schemas.BifrostResponse{ResponsesStreamResponse: event}, nil)
+		}
+		require.NotNil(t, flushed)
+		require.NotNil(t, flushed.Choices[0].Delta.Content)
+		assert.Equal(t, "LookParis", *flushed.Choices[0].Delta.Content)
+		require.NotNil(t, flushed.Choices[0].LogProbs)
+		content := flushed.Choices[0].LogProbs.Content
+		require.Len(t, content, 2)
+		assert.Equal(t, "Look", content[0].Token)
+		assert.InDelta(t, -0.1, content[0].LogProb, 1e-9)
+		assert.Equal(t, "Paris", content[1].Token)
+		assert.InDelta(t, -0.5, content[1].LogProb, 1e-9)
+	})
+
+	// The shorter final text is not a full repeat, so its logprobs are dropped
+	// with it and the held commentary's logprobs are restored.
+	t.Run("prefix final_answer flushes the commentary logprobs", func(t *testing.T) {
+		finalAdded := &schemas.BifrostResponsesStreamResponse{
+			Type:        schemas.ResponsesStreamResponseTypeOutputItemAdded,
+			OutputIndex: schemas.Ptr(1),
+			Item: &schemas.ResponsesMessage{
+				ID:    schemas.Ptr("msg_2"),
+				Type:  schemas.Ptr(schemas.ResponsesMessageTypeMessage),
+				Role:  schemas.Ptr(schemas.ResponsesInputMessageRoleAssistant),
+				Phase: schemas.Ptr("final_answer"),
+			},
+		}
+		events := []*schemas.BifrostResponsesStreamResponse{
+			commentaryAdded,
+			deltaEvent(0, "msg_1", "Hello", "Hello", -0.1),
+			finalAdded,
+			deltaEvent(1, "msg_2", "Hell", "Hell", -0.3),
+			{Type: schemas.ResponsesStreamResponseTypeCompleted},
+		}
+		var tokens []string
+		var text string
+		runner := wrapConvertedStreamPostHookRunner(func(_ *schemas.BifrostContext, result *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+			if result != nil && result.ChatResponse != nil {
+				for _, choice := range result.ChatResponse.Choices {
+					if choice.ChatStreamResponseChoice != nil && choice.Delta != nil && choice.Delta.Content != nil {
+						text += *choice.Delta.Content
+					}
+					if choice.LogProbs != nil {
+						for _, lp := range choice.LogProbs.Content {
+							tokens = append(tokens, lp.Token)
+						}
+					}
+				}
+			}
+			return result, bifrostErr
+		}, schemas.ResponsesRequest)
+		ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+		for _, event := range events {
+			runner(ctx, &schemas.BifrostResponse{ResponsesStreamResponse: event}, nil)
+		}
+		assert.Equal(t, "Hello", text)
+		assert.Equal(t, []string{"Hello"}, tokens)
+	})
+
+	// A final_answer that starts with the whole commentary is a full repeat even
+	// when it continues past that text. The held commentary and its logprobs are
+	// dropped, and the final text gathered so far is written once on the chunk
+	// that passes the end of the commentary. Later final deltas stream live.
+	t.Run("final_answer that continues past the commentary is sent once", func(t *testing.T) {
+		finalAdded := &schemas.BifrostResponsesStreamResponse{
+			Type:        schemas.ResponsesStreamResponseTypeOutputItemAdded,
+			OutputIndex: schemas.Ptr(1),
+			Item: &schemas.ResponsesMessage{
+				ID:    schemas.Ptr("msg_2"),
+				Type:  schemas.Ptr(schemas.ResponsesMessageTypeMessage),
+				Role:  schemas.Ptr(schemas.ResponsesInputMessageRoleAssistant),
+				Phase: schemas.Ptr("final_answer"),
+			},
+		}
+		tests := []struct {
+			name       string
+			deltas     []string
+			wantPieces []string
+			wantTokens []string
+		}{
+			{
+				name:       "deltas split after the commentary",
+				deltas:     []string{"Hello", " world"},
+				wantPieces: []string{"Hello world"},
+				wantTokens: []string{"Hello", " world"},
+			},
+			{
+				name:       "one delta longer than the commentary",
+				deltas:     []string{"Hello world"},
+				wantPieces: []string{"Hello world"},
+				wantTokens: []string{"Hello world"},
+			},
+			{
+				name:       "delta boundary inside the commentary",
+				deltas:     []string{"He", "llo wor", "ld"},
+				wantPieces: []string{"Hello wor", "ld"},
+				wantTokens: []string{"He", "llo wor", "ld"},
+			},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				events := []*schemas.BifrostResponsesStreamResponse{
+					commentaryAdded,
+					deltaEvent(0, "msg_1", "Hello", "commentary", -0.1),
+					finalAdded,
+				}
+				for i, delta := range tt.deltas {
+					events = append(events, deltaEvent(1, "msg_2", delta, delta, -0.4-float64(i)*0.1))
+				}
+				events = append(events, &schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeCompleted})
+
+				var pieces []string
+				var tokens []string
+				runner := wrapConvertedStreamPostHookRunner(func(_ *schemas.BifrostContext, result *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+					if result != nil && result.ChatResponse != nil {
+						for _, choice := range result.ChatResponse.Choices {
+							if choice.ChatStreamResponseChoice != nil && choice.Delta != nil && choice.Delta.Content != nil {
+								pieces = append(pieces, *choice.Delta.Content)
+							}
+							if choice.LogProbs != nil {
+								for _, lp := range choice.LogProbs.Content {
+									tokens = append(tokens, lp.Token)
+								}
+							}
+						}
+					}
+					return result, bifrostErr
+				}, schemas.ResponsesRequest)
+				ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+				for _, event := range events {
+					runner(ctx, &schemas.BifrostResponse{ResponsesStreamResponse: event}, nil)
+				}
+				assert.Equal(t, "Hello world", strings.Join(pieces, ""), "chat stream content")
+				assert.Equal(t, tt.wantPieces, pieces, "final text is written once, then live")
+				assert.Equal(t, tt.wantTokens, tokens, "commentary logprobs are dropped")
+			})
+		}
 	})
 }
 
