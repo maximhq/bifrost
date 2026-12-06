@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
@@ -288,6 +289,58 @@ func TestApplyOverridesSkipsUnchangedOwnedRow(t *testing.T) {
 		[]configstoreTables.TableDatasheetOverride{row})
 	if created+updated+deleted+failures != 0 {
 		t.Fatalf("unchanged row was rewritten: %d %d %d %d", created, updated, deleted, failures)
+	}
+}
+
+// TestTriggerRunsSyncWithoutWaitingForInterval pins the on-demand path: after
+// the boot sync, a Trigger must run another sync at once even though the
+// periodic interval is a day away.
+func TestTriggerRunsSyncWithoutWaitingForInterval(t *testing.T) {
+	fetched := make(chan struct{}, 2)
+	p := testPlugin(&fakeCatalog{})
+	p.trigger = make(chan struct{}, 1)
+	p.fetch = func(context.Context, string) (modelsDevPayload, error) {
+		fetched <- struct{}{}
+		return modelsDevPayload{}, nil
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		p.run(ctx)
+	}()
+
+	waitFetch := func() {
+		t.Helper()
+		select {
+		case <-fetched:
+		case <-time.After(2 * time.Second):
+			t.Fatal("sync did not run")
+		}
+	}
+	waitFetch() // boot sync
+	p.Trigger()
+	waitFetch() // triggered sync
+
+	cancel()
+	<-done
+}
+
+// TestTriggerCoalescesAndIsSafeBeforeInit pins that Trigger never blocks: a
+// burst collapses into one pending sync, and a plugin whose run loop was never
+// started (nil channel) ignores it.
+func TestTriggerCoalescesAndIsSafeBeforeInit(t *testing.T) {
+	var unstarted Plugin
+	unstarted.Trigger()
+
+	p := testPlugin(nil)
+	p.trigger = make(chan struct{}, 1)
+	p.Trigger()
+	p.Trigger()
+	if got := len(p.trigger); got != 1 {
+		t.Fatalf("pending triggers = %d, want 1", got)
 	}
 }
 

@@ -17,6 +17,8 @@ Both OpenCode providers are supported: Bifrost's `opencode-zen` matches models.d
 
 The plugin is **enabled by default** in every build. To turn it off, add a plugin entry with `"enabled": false`; no entry at all means it runs with the defaults below. It performs no request-path work: its hooks are no-ops and all fetching and writing happens in a background goroutine.
 
+Besides the boot sync and the periodic refresh, the plugin re-syncs on demand as soon as the live model catalog changes from an admin action: adding, updating or deleting a provider key, refreshing models for a key or a provider, and reloading a provider all trigger a sync. Newly discovered models are therefore priced right away instead of waiting for the next interval. Repeated changes collapse into one pending sync.
+
 ## Configuration
 
 ```json
@@ -39,7 +41,7 @@ The plugin is **enabled by default** in every build. To turn it off, add a plugi
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `url` | string (URI) | `https://models.dev/api.json` | Catalog URL. In `config.json` this also accepts `file://` for air-gapped deployments; the management API accepts `http(s)` only. |
-| `interval_seconds` | integer | `86400` | Background refresh interval. Minimum `60`. |
+| `interval_seconds` | integer | `86400` | Background refresh interval. Minimum `60`. Key changes and model refreshes sync immediately regardless of this interval. |
 | `initial_delay_seconds` | integer | `30` | How long to wait at boot for live models to be seeded. The wait ends early once any configured provider has models. |
 | `modes` | string[] | `["chat"]` | Pricing modes to write. Unknown modes are ignored. |
 

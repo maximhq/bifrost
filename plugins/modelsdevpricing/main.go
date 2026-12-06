@@ -29,6 +29,10 @@ type Plugin struct {
 	lockManager *configstore.DistributedLockManager
 	fetch       func(context.Context, string) (modelsDevPayload, error)
 
+	// trigger asks the background worker to sync now. Capacity 1 coalesces a
+	// burst of model changes into one pending sync.
+	trigger chan struct{}
+
 	ctx    context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
@@ -62,6 +66,7 @@ func Init(ctx context.Context, cfg *Config, logger schemas.Logger, catalog Catal
 		store:       store,
 		lockManager: configstore.NewDistributedLockManager(store, logger, configstore.WithDefaultTTL(5*time.Minute)),
 		fetch:       fetchCatalog,
+		trigger:     make(chan struct{}, 1),
 		ctx:         pluginCtx,
 		cancel:      cancel,
 	}
@@ -75,6 +80,17 @@ func Init(ctx context.Context, cfg *Config, logger schemas.Logger, catalog Catal
 
 // GetName implements schemas.BasePlugin.
 func (p *Plugin) GetName() string { return PluginName }
+
+// Trigger asks the background worker to sync as soon as the sync in flight, if
+// any, finishes. It never blocks, so the request that added a key or refreshed
+// the models returns without waiting for the models.dev fetch, and repeated
+// calls before the worker picks the signal up collapse into one sync.
+func (p *Plugin) Trigger() {
+	select {
+	case p.trigger <- struct{}{}:
+	default:
+	}
+}
 
 // PreRequestHook is a no-op. It exists so core registers the plugin and calls
 // Cleanup on shutdown; no per-request work happens here.

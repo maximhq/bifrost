@@ -80,8 +80,9 @@ func (p *Plugin) waitForCatalog(ctx context.Context) {
 	}
 }
 
-// run drives the boot sync and the periodic refresh. Errors are logged and
-// never fatal: a catalog outage must not take down the gateway.
+// run drives the boot sync, the on-demand syncs Trigger asks for, and the
+// periodic refresh. Errors are logged and never fatal: a catalog outage must
+// not take down the gateway.
 func (p *Plugin) run(ctx context.Context) {
 	p.waitForCatalog(ctx)
 	p.syncOnce(ctx)
@@ -92,6 +93,8 @@ func (p *Plugin) run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			p.syncOnce(ctx)
+		case <-p.trigger:
 			p.syncOnce(ctx)
 		}
 	}
