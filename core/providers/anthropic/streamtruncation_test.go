@@ -793,6 +793,7 @@ func TestAnthropicChatStreamTerminalErrorClosesParkedBody(t *testing.T) {
 	}
 }
 
+
 // anthropicConnCounter tracks dialed and closed upstream TCP sockets, matching
 // the connCounter / countedConn pattern in core/providers/utils/streampoison_test.go.
 type anthropicConnCounter struct {

@@ -374,6 +374,7 @@ func TestWithoutDeferredToolsHonorsMemberDeferLoadingOverride(test *testing.T) {
 	assert.Len(test, tools[0].ResponsesToolNamespace.Tools, 3, "the shared namespace was mutated")
 }
 
+
 // TestPrepareResponsesClientToolSearchKeepsLoadedMembersOfDeferredDefaultNamespace pins a deferred
 // "functions" namespace whose member a search returned by its bare name: the member keeps the
 // request's current definition, and its unsearched sibling stays withheld.

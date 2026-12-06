@@ -1808,6 +1808,7 @@ func withoutEmptyRootRequired(params *schemas.ToolFunctionParameters) *schemas.T
 	return &cp
 }
 
+
 // boundGeminiInteractionsParameters bounds recursive maps in parameters that carry definitions.
 func boundGeminiInteractionsParameters(params *schemas.ToolFunctionParameters) (*schemas.ToolFunctionParameters, error) {
 	if params == nil || (params.Defs.Len() == 0 && params.Definitions.Len() == 0) {

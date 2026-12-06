@@ -580,6 +580,76 @@ func (gs *LocalGovernanceStore) keepUnresetRows(batch []budgetDumpRow, snapshot 
 	return kept
 }
 
+// SeedBudgetConfig is UpsertBudgetConfig for a config read from the database,
+// whose CurrentUsage is already persisted. When the budget is new, its usage and
+// a LastDB baseline equal to that usage are published together under the
+// baseline lock, so a dump or delta capture never sees the usage without its
+// baseline and counts it as an unsaved local delta.
+//
+// A budget already held keeps its usage, LastReset and baseline, exactly as
+// UpsertBudgetConfig keeps them: the held usage may include charges not yet
+// persisted, and the held baseline is what those charges count from.
+func (gs *LocalGovernanceStore) SeedBudgetConfig(ctx context.Context, budgetID string, config *configstoreTables.TableBudget) {
+	if config == nil {
+		return
+	}
+	gs.LastDBUsagesBudgetsMu.Lock()
+	defer gs.LastDBUsagesBudgetsMu.Unlock()
+	usage := config.CurrentUsage
+	if gs.UpsertBudgetConfig(ctx, budgetID, config, false) {
+		gs.LastDBUsagesBudgets[budgetID] = usage
+	}
+}
+
+// DeleteBudget deletes a budget from the local store. The entry goes under the
+// baseline lock, so a SeedBudgetConfig recreating the budget concurrently lands
+// either before the delete or after it, never with its baseline wiped.
+func (gs *LocalGovernanceStore) DeleteBudget(ctx context.Context, budgetID string) {
+	gs.LastDBUsagesBudgetsMu.Lock()
+	gs.budgets.Delete(budgetID)
+	// Clean up LastDB baselines so the gossip delta doesn't carry stale entries.
+	delete(gs.LastDBUsagesBudgets, budgetID)
+	// A dump holding this budget in an earlier snapshot must not resurrect its row.
+	gs.markBudgetResetLocked(budgetID)
+	gs.LastDBUsagesBudgetsMu.Unlock()
+}
+
+// SetBudgetDBBaseline records the DB-authoritative usage for a budget so that
+// gossip delta calculations (CurrentUsage - LastDBUsage) start from the correct
+// base. Must be called whenever a budget with non-zero usage is loaded into
+// memory outside of the initial loadFromDatabase path (e.g., a usage-carrying
+// access-profile copy that arrives under an ID this node has not seen).
+func (gs *LocalGovernanceStore) SetBudgetDBBaseline(budgetID string, currentUsage float64) {
+	gs.LastDBUsagesBudgetsMu.Lock()
+	gs.LastDBUsagesBudgets[budgetID] = currentUsage
+	gs.LastDBUsagesBudgetsMu.Unlock()
+}
+
+// markBudgetResetLocked records that a budget's in-memory usage was cleared, so a
+// dump that snapshotted the pre-reset value can recognise its row as stale.
+//
+// The caller must already hold LastDBUsagesBudgetsMu for writing. Every reset site
+// does, because clearing the gossip baseline and invalidating in-flight dumps are
+// the same event and must not be observable half-done.
+func (gs *LocalGovernanceStore) markBudgetResetLocked(budgetID string) {
+	if gs.budgetResetGens == nil {
+		gs.budgetResetGens = make(map[string]uint64)
+	}
+	gs.budgetResetGens[budgetID]++
+}
+
+// budgetResetGensSnapshot copies the current reset generations. A dump takes this
+// alongside its budget snapshot and re-compares before writing.
+func (gs *LocalGovernanceStore) budgetResetGensSnapshot() map[string]uint64 {
+	gs.LastDBUsagesBudgetsMu.RLock()
+	defer gs.LastDBUsagesBudgetsMu.RUnlock()
+	gens := make(map[string]uint64, len(gs.budgetResetGens))
+	for budgetID, gen := range gs.budgetResetGens {
+		gens[budgetID] = gen
+	}
+	return gens
+}
+
 // LoadRateLimit returns a copy of a rate limit as this store holds it: its settings with its live
 // token and request usage and last resets. Nil when the rate limit is not held. Changing the copy
 // changes nothing in the store.
@@ -590,6 +660,140 @@ func (gs *LocalGovernanceStore) LoadRateLimit(ctx context.Context, rateLimitID s
 	}
 	view := rateLimitView(settings, st)
 	return &view
+}
+
+// UpsertRateLimitConfig publishes a rate-limit config under rateLimitID,
+// preserving in-memory token and request counter state (TokenCurrentUsage /
+// TokenLastReset / RequestCurrentUsage / RequestLastReset) from any prior
+// snapshot. Same CAS-retry contract as UpsertBudgetConfig.
+//
+// adoptCalendar works as in UpsertBudgetConfig, with the token and request
+// windows adopting independently.
+//
+// It reports whether config's own usage was published, the way
+// UpsertBudgetConfig does.
+func (gs *LocalGovernanceStore) UpsertRateLimitConfig(ctx context.Context, rateLimitID string, config *configstoreTables.TableRateLimit, adoptCalendar bool) bool {
+	if config == nil {
+		return false
+	}
+	for {
+		raw, exists := gs.rateLimits.Load(rateLimitID)
+		if !exists {
+			if _, loaded := gs.rateLimits.LoadOrStore(rateLimitID, config); !loaded {
+				return true
+			}
+			continue
+		}
+		old, ok := raw.(*configstoreTables.TableRateLimit)
+		if !ok || old == nil {
+			gs.rateLimits.Store(rateLimitID, config)
+			return true
+		}
+		merged := *config
+		merged.TokenCurrentUsage = old.TokenCurrentUsage
+		merged.TokenLastReset = old.TokenLastReset
+		merged.RequestCurrentUsage = old.RequestCurrentUsage
+		merged.RequestLastReset = old.RequestLastReset
+		if adoptCalendar {
+			merged.AdoptCalendarAlignment(time.Now())
+		}
+		if gs.rateLimits.CompareAndSwap(rateLimitID, raw, &merged) {
+			return false
+		}
+	}
+}
+
+// SeedRateLimitConfig is SeedBudgetConfig for rate limits: a new rate limit
+// publishes its token and request usage together with matching LastDB
+// baselines under both baseline locks, and a rate limit already held keeps its
+// counters, LastResets and baselines.
+func (gs *LocalGovernanceStore) SeedRateLimitConfig(ctx context.Context, rateLimitID string, config *configstoreTables.TableRateLimit) {
+	if config == nil {
+		return
+	}
+	// Requests before tokens, the order every holder of both locks uses.
+	gs.LastDBUsagesRateLimitsRequestsMu.Lock()
+	defer gs.LastDBUsagesRateLimitsRequestsMu.Unlock()
+	gs.LastDBUsagesRateLimitsTokensMu.Lock()
+	defer gs.LastDBUsagesRateLimitsTokensMu.Unlock()
+	tokenUsage, requestUsage := config.TokenCurrentUsage, config.RequestCurrentUsage
+	if gs.UpsertRateLimitConfig(ctx, rateLimitID, config, false) {
+		gs.LastDBUsagesTokensRateLimits[rateLimitID] = tokenUsage
+		gs.LastDBUsagesRequestsRateLimits[rateLimitID] = requestUsage
+	}
+}
+
+// DeleteRateLimit deletes a rate limit from the local store. The entry goes
+// under the baseline locks, so a SeedRateLimitConfig recreating the rate limit
+// concurrently lands either before the delete or after it, never with its
+// baselines wiped.
+func (gs *LocalGovernanceStore) DeleteRateLimit(ctx context.Context, rateLimitID string) {
+	// Requests before tokens, the order every holder of both locks uses.
+	gs.LastDBUsagesRateLimitsRequestsMu.Lock()
+	defer gs.LastDBUsagesRateLimitsRequestsMu.Unlock()
+	gs.LastDBUsagesRateLimitsTokensMu.Lock()
+	defer gs.LastDBUsagesRateLimitsTokensMu.Unlock()
+	gs.rateLimits.Delete(rateLimitID)
+	// Clean up LastDB baselines so the gossip delta doesn't carry stale entries.
+	delete(gs.LastDBUsagesRequestsRateLimits, rateLimitID)
+	delete(gs.LastDBUsagesTokensRateLimits, rateLimitID)
+	// A dump holding this rate limit in an earlier snapshot must not resurrect its row.
+	gs.markRateLimitResetLocked(rateLimitID)
+}
+
+// markRateLimitResetLocked records that a rate limit's in-memory usage was
+// cleared, so a dump that snapshotted the pre-reset value can recognise its row
+// as stale. rateLimitResetGens is the rate-limit counterpart of budgetResetGens:
+// a reset of either dimension, or a delete, moves it. It is guarded by
+// LastDBUsagesRateLimitsTokensMu, which every rate-limit reset holds, so the
+// caller must hold that lock for writing.
+func (gs *LocalGovernanceStore) markRateLimitResetLocked(rateLimitID string) {
+	if gs.rateLimitResetGens == nil {
+		gs.rateLimitResetGens = make(map[string]uint64)
+	}
+	gs.rateLimitResetGens[rateLimitID]++
+}
+
+// rateLimitResetGensSnapshot copies the current rate-limit reset generations. A
+// dump takes this before its rate-limit snapshot and re-compares before writing.
+func (gs *LocalGovernanceStore) rateLimitResetGensSnapshot() map[string]uint64 {
+	gs.LastDBUsagesRateLimitsTokensMu.RLock()
+	defer gs.LastDBUsagesRateLimitsTokensMu.RUnlock()
+	gens := make(map[string]uint64, len(gs.rateLimitResetGens))
+	for rateLimitID, gen := range gs.rateLimitResetGens {
+		gens[rateLimitID] = gen
+	}
+	return gens
+}
+
+// keepUnresetRateLimitRows returns the rows of a dump batch whose rate limit has
+// not been reset or deleted since snapshot was taken. Like keepUnresetRows, the
+// dropped rows' current usage is still in memory and the next dump persists it.
+func (gs *LocalGovernanceStore) keepUnresetRateLimitRows(batch []rateLimitDumpRow, snapshot map[string]uint64) []rateLimitDumpRow {
+	gs.LastDBUsagesRateLimitsTokensMu.RLock()
+	defer gs.LastDBUsagesRateLimitsTokensMu.RUnlock()
+	kept := make([]rateLimitDumpRow, 0, len(batch))
+	for _, row := range batch {
+		if gs.rateLimitResetGens[row.ID] == snapshot[row.ID] {
+			kept = append(kept, row)
+		}
+	}
+	return kept
+}
+
+// SetRateLimitDBBaseline records the DB-authoritative usage for a rate limit so
+// that gossip delta calculations (TokenCurrentUsage - LastDBTokenUsage) start
+// from the correct base. Must be called whenever a rate limit with non-zero
+// usage is loaded into memory outside of the initial loadFromDatabase path
+// (e.g., a usage-carrying access-profile copy that arrives under an ID this node
+// has not seen).
+func (gs *LocalGovernanceStore) SetRateLimitDBBaseline(rateLimitID string, tokenUsage int64, requestUsage int64) {
+	gs.LastDBUsagesRateLimitsTokensMu.Lock()
+	gs.LastDBUsagesTokensRateLimits[rateLimitID] = tokenUsage
+	gs.LastDBUsagesRateLimitsTokensMu.Unlock()
+	gs.LastDBUsagesRateLimitsRequestsMu.Lock()
+	gs.LastDBUsagesRequestsRateLimits[rateLimitID] = requestUsage
+	gs.LastDBUsagesRateLimitsRequestsMu.Unlock()
 }
 
 // maxRequestTimeResetAttempts bounds how many times a Bump* usage loop defers
