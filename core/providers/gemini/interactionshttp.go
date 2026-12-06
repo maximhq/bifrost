@@ -133,6 +133,9 @@ func buildGeminiInteractionsBody(ctx *schemas.BifrostContext, request *schemas.B
 		if bifrostErr != nil {
 			return nil, bifrostErr
 		}
+		if request.Params != nil {
+			body = setRawServiceTier(ctx, body, request.Params.ServiceTier)
+		}
 		if !stream && providerUtils.GetJSONField(body, "stream").Bool() {
 			// A unary create reads one JSON object, so it must not ask for SSE.
 			unary, err := providerUtils.DeleteJSONField(body, "stream")

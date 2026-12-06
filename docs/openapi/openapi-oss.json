@@ -40027,6 +40027,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -40341,6 +40351,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -41095,6 +41115,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       },
@@ -41169,6 +41199,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -41236,6 +41276,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -41318,6 +41368,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       },
@@ -41383,6 +41443,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -41548,6 +41618,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       },
@@ -41643,6 +41723,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -41719,6 +41809,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -41820,6 +41920,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       },
@@ -41894,6 +42004,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -42126,6 +42246,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -42266,6 +42396,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -42468,6 +42608,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -42526,6 +42676,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -42807,6 +42967,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -43080,6 +43250,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -43245,6 +43425,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -43313,6 +43503,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -43368,6 +43568,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -43487,6 +43697,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -43568,6 +43788,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -43611,6 +43841,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       },
@@ -43620,7 +43860,7 @@
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Plugins:Create` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "Create a new plugin",
-        "description": "Creates a new plugin with the specified configuration.\nSetting `path` on a non-builtin plugin loads native code (a .so, via dlopen) into the\ngateway process and requires genuine admin authentication - it is refused with 403 if\ndashboard authentication is disabled or unconfigured, even though other management\nendpoints remain reachable in that state. Only `http`/`https` URLs are fetched for\nremote paths, and by default only ones resolving to a public address; private,\nloopback, link-local, and CGNAT addresses are additionally allowed if explicitly\nlisted in the deploy-time `server.plugin_download_private_allowlist` config. Local\nfilesystem paths are unaffected.\n",
+        "description": "Creates a new plugin with the specified configuration.\nThe built-in plugins Bifrost configures itself (`governance`, `routing`, `logging`,\n`prompts`, `compat` and `model-catalog-resolver`) cannot be created, changed or deleted through this API; a request\nnaming one is refused with 400.\nSetting `path` on a non-builtin plugin loads native code (a .so, via dlopen) into the\ngateway process and requires genuine admin authentication - it is refused with 403 if\ndashboard authentication is disabled or unconfigured, even though other management\nendpoints remain reachable in that state. Only `http`/`https` URLs are fetched for\nremote paths, and by default only ones resolving to a public address; private,\nloopback, link-local, and CGNAT addresses are additionally allowed if explicitly\nlisted in the deploy-time `server.plugin_download_private_allowlist` config. Local\nfilesystem paths are unaffected.\n",
         "tags": [
           "Plugins"
         ],
@@ -43694,6 +43934,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -43705,7 +43955,7 @@
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Plugins:View` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "List built-in plugin names",
-        "description": "Returns the canonical list of built-in plugin names available in this Bifrost build.\nUse this to discover which plugins can be enabled without supplying a custom binary.\n",
+        "description": "Returns the canonical list of built-in plugin names available in this Bifrost build.\nUse this to discover which plugins can be enabled without supplying a custom binary.\nOf these, `governance`, `routing`, `logging`, `prompts`, `compat` and `model-catalog-resolver` are configured by\nBifrost itself and cannot be created, changed or deleted through the plugins API.\n",
         "tags": [
           "Plugins"
         ],
@@ -43739,6 +43989,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -43872,6 +44132,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       },
@@ -43881,7 +44151,7 @@
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Plugins:Update` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "Update a plugin",
-        "description": "Updates a plugin's configuration. Will reload or stop the plugin based on enabled status.\nThe response `actualName` field shows the plugin name from GetName() (used as the map key),\nwhich may differ from the display name (`name`).\nSetting `path` on a non-builtin plugin loads native code (a .so, via dlopen) into the\ngateway process and requires genuine admin authentication - it is refused with 403 if\ndashboard authentication is disabled or unconfigured, even though other management\nendpoints remain reachable in that state. Only `http`/`https` URLs are fetched for\nremote paths, and by default only ones resolving to a public address; private,\nloopback, link-local, and CGNAT addresses are additionally allowed if explicitly\nlisted in the deploy-time `server.plugin_download_private_allowlist` config. Local\nfilesystem paths are unaffected.\n",
+        "description": "Updates a plugin's configuration. Will reload or stop the plugin based on enabled status.\nThe built-in plugins Bifrost configures itself (`governance`, `routing`, `logging`,\n`prompts`, `compat` and `model-catalog-resolver`) cannot be created, changed or deleted through this API; a request\nnaming one is refused with 400.\nThe response `actualName` field shows the plugin name from GetName() (used as the map key),\nwhich may differ from the display name (`name`).\nSetting `path` on a non-builtin plugin loads native code (a .so, via dlopen) into the\ngateway process and requires genuine admin authentication - it is refused with 403 if\ndashboard authentication is disabled or unconfigured, even though other management\nendpoints remain reachable in that state. Only `http`/`https` URLs are fetched for\nremote paths, and by default only ones resolving to a public address; private,\nloopback, link-local, and CGNAT addresses are additionally allowed if explicitly\nlisted in the deploy-time `server.plugin_download_private_allowlist` config. Local\nfilesystem paths are unaffected.\n",
         "tags": [
           "Plugins"
         ],
@@ -43966,6 +44236,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       },
@@ -43975,7 +44255,7 @@
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Plugins:Delete` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "Delete a plugin",
-        "description": "Removes a plugin from the configuration and stops it if running.\n",
+        "description": "Removes a plugin from the configuration and stops it if running.\nThe built-in plugins Bifrost configures itself (`governance`, `routing`, `logging`,\n`prompts`, `compat` and `model-catalog-resolver`) cannot be created, changed or deleted through this API; a request\nnaming one is refused with 400.\n",
         "tags": [
           "Plugins"
         ],
@@ -44031,6 +44311,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -44831,6 +45121,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -45489,6 +45789,10 @@
                               "resource": {
                                 "type": "string",
                                 "description": "Resource indicator (RFC 8707) sent on the token request. Omitted: the\nMCP server URL. Empty string: not sent.\n"
+                              },
+                              "audience": {
+                                "type": "string",
+                                "description": "audience parameter sent on the token request, for authorization\nservers that choose the API from it rather than from resource, such as\nAuth0 (the API Identifier). Empty: not sent.\n"
                               }
                             },
                             "allOf": [
@@ -46952,6 +47256,10 @@
                               "resource": {
                                 "type": "string",
                                 "description": "Resource indicator (RFC 8707) sent on the token request. Omitted: the\nMCP server URL. Empty string: not sent.\n"
+                              },
+                              "audience": {
+                                "type": "string",
+                                "description": "audience parameter sent on the token request, for authorization\nservers that choose the API from it rather than from resource, such as\nAuth0 (the API Identifier). Empty: not sent.\n"
                               }
                             },
                             "allOf": [
@@ -48426,6 +48734,10 @@
                               "resource": {
                                 "type": "string",
                                 "description": "Resource indicator (RFC 8707) sent on the token request. Omitted: the\nMCP server URL. Empty string: not sent.\n"
+                              },
+                              "audience": {
+                                "type": "string",
+                                "description": "audience parameter sent on the token request, for authorization\nservers that choose the API from it rather than from resource, such as\nAuth0 (the API Identifier). Empty: not sent.\n"
                               }
                             },
                             "allOf": [
@@ -49918,6 +50230,10 @@
                               "resource": {
                                 "type": "string",
                                 "description": "Resource indicator (RFC 8707) sent on the token request. Omitted: the\nMCP server URL. Empty string: not sent.\n"
+                              },
+                              "audience": {
+                                "type": "string",
+                                "description": "audience parameter sent on the token request, for authorization\nservers that choose the API from it rather than from resource, such as\nAuth0 (the API Identifier). Empty: not sent.\n"
                               }
                             },
                             "allOf": [
@@ -50843,6 +51159,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -51283,6 +51609,10 @@
                       "resource": {
                         "type": "string",
                         "description": "Resource indicator (RFC 8707) sent on the token request. Omitted: the\nMCP server URL. Empty string: not sent.\n"
+                      },
+                      "audience": {
+                        "type": "string",
+                        "description": "audience parameter sent on the token request, for authorization\nservers that choose the API from it rather than from resource, such as\nAuth0 (the API Identifier). Empty: not sent.\n"
                       }
                     },
                     "allOf": [
@@ -52175,6 +52505,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       },
@@ -52230,6 +52570,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -52304,6 +52654,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -52387,6 +52747,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -52479,6 +52849,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -52547,6 +52927,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -52844,6 +53234,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -52943,6 +53343,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -52998,6 +53408,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -53062,6 +53482,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -53214,6 +53644,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -53458,6 +53898,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -53528,6 +53978,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -53667,7 +54127,7 @@
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `MCPGateway:View` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "List MCP library servers",
-        "description": "Returns a paginated, searchable, filterable list of the MCP server library catalog,\nwith whether an MCP client already installs each entry. Multi-value filters accept a\ncomma-separated list and use OR semantics within a field. Returns an empty page when\nthe config store is disabled.\n",
+        "description": "Returns a paginated, searchable, filterable list of the MCP server library catalog,\nwith whether an MCP client already installs each entry. Multi-value filters accept a\ncomma-separated list and use OR semantics within a field.\n",
         "tags": [
           "MCP"
         ],
@@ -53946,6 +54406,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -54318,6 +54788,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -54530,6 +55010,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       },
@@ -54628,6 +55118,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -54704,6 +55204,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -54771,6 +55281,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -54955,6 +55475,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -55021,6 +55551,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -55095,6 +55635,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -55647,7 +56197,7 @@
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `VirtualKeys:View` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "List virtual keys",
-        "description": "Returns a list of all virtual keys with their configurations.\n\n**Pagination:** with none of `limit`, `offset`, `search`, `export`, `sort_by` or a\nfilter parameter, the response holds every virtual key, including each key's `value`.\nAny of those parameters switches to the paged path: one page of at most 100 keys,\n25 by default, ordered by `created_at` ascending unless `sort_by` says otherwise. A\n`limit` above 100 is clamped to 100 without an error, so `?limit=1000` returns the\noldest 100 keys. Read `limit` and `total_count` from the response and page with\n`offset` until `offset >= total_count`. `export=true` raises the cap to 10,000 keys\nper page and defaults `limit` to 10,000.\n\n**Metadata filters:** add one `metadata_<key>=<value>` query parameter per metadata\nkey to match, where `<key>` is the metadata key itself (for example\n`?metadata_cost_center=cc-42&metadata_environment=prod`). Only virtual keys whose\nmetadata has every given key set to exactly the given value are returned. A key that\nis not 1-256 characters of letters, digits, '.', '_' and '-' is rejected with a 400.\nThese parameters have dynamic names, so they are described here rather than declared\nas individual parameters.\n",
+        "description": "Returns a list of all virtual keys with their configurations.\n\n**Pagination:** with none of `limit`, `offset`, `search`, `export`, `sort_by` or a\nfilter parameter, the response holds every virtual key, including each key's `value` (see `redact_values`).\nAny of those parameters switches to the paged path: one page of at most 100 keys,\n25 by default, ordered by `created_at` ascending unless `sort_by` says otherwise. A\n`limit` above 100 is clamped to 100 without an error, so `?limit=1000` returns the\noldest 100 keys. Read `limit` and `total_count` from the response and page with\n`offset` until `offset >= total_count`. `export=true` raises the cap to 10,000 keys\nper page and defaults `limit` to 10,000.\n\n**Metadata filters:** add one `metadata_<key>=<value>` query parameter per metadata\nkey to match, where `<key>` is the metadata key itself (for example\n`?metadata_cost_center=cc-42&metadata_environment=prod`). Only virtual keys whose\nmetadata has every given key set to exactly the given value are returned. A key that\nis not 1-256 characters of letters, digits, '.', '_' and '-' is rejected with a 400.\nThese parameters have dynamic names, so they are described here rather than declared\nas individual parameters.\n",
         "tags": [
           "Governance"
         ],
@@ -55656,6 +56206,15 @@
             "name": "from_memory",
             "in": "query",
             "description": "If true, returns virtual keys from in-memory cache instead of database. Filtering, sorting and pagination parameters are not applied in this mode; combining it with user_id is rejected with a 400.",
+            "schema": {
+              "type": "boolean",
+              "default": false
+            }
+          },
+          {
+            "name": "redact_values",
+            "in": "query",
+            "description": "If true, each virtual key's `value` is masked to its first and last 4 characters (for example `sk-b************************1234`). Works with every other parameter, including `from_memory`.",
             "schema": {
               "type": "boolean",
               "default": false
@@ -55725,12 +56284,19 @@
           {
             "name": "sort_by",
             "in": "query",
-            "description": "Field to sort by",
+            "description": "Field to sort by. `budget_used` orders by the share of budget used on the key's fullest budget, against its limit plus any active override, then by amount spent. `budget_spent` orders by the most spent on any one budget, then by share used. `budget_limit` orders by the largest budget limit plus any active override, comparing amounts across reset windows as they are, then by amount spent. Both use the budgets the response shows, so a key governed by an access profile sorts by the profile's budgets, and keys with no budget come last in either order. `rate_limit_used` orders by the fuller of the token and request windows, `rate_limit_tokens` and `rate_limit_requests` by the tokens or requests used in the current window, and `rate_limit_token_limit` and `rate_limit_request_limit` by the largest token or request limit. They use the rate limit the response shows, and keys with nothing to compare come last.",
             "schema": {
               "type": "string",
               "enum": [
                 "name",
+                "budget_used",
                 "budget_spent",
+                "budget_limit",
+                "rate_limit_used",
+                "rate_limit_tokens",
+                "rate_limit_requests",
+                "rate_limit_token_limit",
+                "rate_limit_request_limit",
                 "created_at",
                 "status"
               ]
@@ -55823,6 +56389,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       },
@@ -55877,6 +56453,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -55966,6 +56552,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -55995,6 +56591,15 @@
             "name": "from_memory",
             "in": "query",
             "description": "If true, returns virtual key from in-memory cache instead of database",
+            "schema": {
+              "type": "boolean",
+              "default": false
+            }
+          },
+          {
+            "name": "redact_values",
+            "in": "query",
+            "description": "If true, each virtual key's `value` is masked to its first and last 4 characters (for example `sk-b************************1234`). Works with every other parameter, including `from_memory`.",
             "schema": {
               "type": "boolean",
               "default": false
@@ -56040,6 +56645,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -56129,6 +56744,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       },
@@ -56191,6 +56816,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -56246,6 +56881,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -56346,6 +56991,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       },
@@ -56410,6 +57065,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -56537,6 +57202,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -56548,7 +57223,7 @@
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Teams:View` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "List teams",
-        "description": "Returns a list of all teams.\n\n**Pagination:** without `limit`, `offset` or `search`, the response holds every\nteam. Any of the three switches to the paged path: one page of at most 100 teams,\n25 by default, ordered by `created_at` ascending. A `limit` above 100 is clamped\nto 100 without an error. Page with `offset` until `offset >= total_count`.\n",
+        "description": "Returns a list of all teams.\n\n**Pagination:** without `limit`, `offset`, `search` or `sort_by`, the response holds\nevery team. Any of the four switches to the paged path: one page of at most 100\nteams, 25 by default, ordered by `sort_by` when it is set and by `created_at`\nascending otherwise. A `limit` above 100 is clamped to 100 without an error. Page\nwith `offset` until `offset >= total_count`.\n",
         "tags": [
           "Governance"
         ],
@@ -56589,6 +57264,41 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "sort_by",
+            "in": "query",
+            "description": "Field to sort by. `member_count` and `customer_count` need Enterprise. `budget_used` is the fullest budget's share of its limit plus any active override, `budget_spent` the most spent on one budget, `budget_limit` the largest limit with any active override, `rate_limit_used` the fuller of the token and request windows, and `rate_limit_tokens` / `rate_limit_requests` the tokens or requests used, and `rate_limit_token_limit` / `rate_limit_request_limit` the largest token or request limit. Usage sorts compare an access profile's limits when one governs the team, and rows with nothing to compare come last in either order. Each row still shows the team's own budgets and rate limit.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "name",
+                "created_at",
+                "virtual_key_count",
+                "member_count",
+                "customer_count",
+                "budget_used",
+                "budget_spent",
+                "budget_limit",
+                "rate_limit_used",
+                "rate_limit_tokens",
+                "rate_limit_requests",
+                "rate_limit_token_limit",
+                "rate_limit_request_limit"
+              ]
+            }
+          },
+          {
+            "name": "order",
+            "in": "query",
+            "description": "Sort direction",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "asc",
+                "desc"
+              ]
+            }
           }
         ],
         "security": [
@@ -56610,8 +57320,28 @@
               }
             }
           },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -56673,6 +57403,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -56742,6 +57482,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -56831,6 +57581,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       },
@@ -56893,6 +57653,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -56904,7 +57674,7 @@
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Customers:View` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "List customers",
-        "description": "Returns a list of all customers.\n\n**Pagination:** without `limit`, `offset` or `search`, the response holds every\ncustomer. Any of the three switches to the paged path: one page of at most 100\ncustomers, 25 by default, ordered by `created_at` ascending. A `limit` above 100\nis clamped to 100 without an error. Page with `offset` until `offset >= total_count`.\n",
+        "description": "Returns a list of all customers.\n\n**Pagination:** without `limit`, `offset`, `search` or `sort_by`, the response holds\nevery customer. Any of the four switches to the paged path: one page of at most 100\ncustomers, 25 by default, ordered by `sort_by` when it is set and by `created_at`\nascending otherwise. A `limit` above 100 is clamped to 100 without an error. Page\nwith `offset` until `offset >= total_count`.\n",
         "tags": [
           "Governance"
         ],
@@ -56937,6 +57707,40 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "sort_by",
+            "in": "query",
+            "description": "Field to sort by. `budget_used` is the fullest budget's share of its limit plus any active override, `budget_spent` the most spent on one budget, `budget_limit` the largest limit with any active override, `rate_limit_used` the fuller of the token and request windows, and `rate_limit_tokens` / `rate_limit_requests` the tokens or requests used, and `rate_limit_token_limit` / `rate_limit_request_limit` the largest token or request limit. Usage sorts compare an access profile's limits when one governs the customer, and rows with nothing to compare come last in either order. Each row still shows the customer's own budgets and rate limit.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "name",
+                "created_at",
+                "team_count",
+                "virtual_key_count",
+                "budget_used",
+                "budget_spent",
+                "budget_limit",
+                "rate_limit_used",
+                "rate_limit_tokens",
+                "rate_limit_requests",
+                "rate_limit_token_limit",
+                "rate_limit_request_limit"
+              ]
+            }
+          },
+          {
+            "name": "order",
+            "in": "query",
+            "description": "Sort direction",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "asc",
+                "desc"
+              ]
+            }
           }
         ],
         "security": [
@@ -56958,8 +57762,28 @@
               }
             }
           },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -57021,6 +57845,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -57090,6 +57924,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -57179,6 +58023,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       },
@@ -57241,6 +58095,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -57284,6 +58148,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -57320,6 +58194,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -57434,6 +58318,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       },
@@ -57505,6 +58399,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -57567,6 +58471,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -57656,6 +58570,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       },
@@ -57718,6 +58642,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -57765,6 +58699,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -57856,6 +58800,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       },
@@ -57911,6 +58865,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -58032,6 +58996,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       },
@@ -58086,6 +59060,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -58177,6 +59161,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       },
@@ -58222,6 +59216,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -58407,6 +59411,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         },
         "x-bifrost-successor": "/api/governance/teams",
@@ -58475,6 +59489,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -58570,6 +59594,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         },
         "x-bifrost-successor": "/api/governance/teams/{team_id}",
@@ -58631,6 +59665,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -58810,6 +59854,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -59021,6 +60075,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -59165,6 +60229,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -59394,6 +60468,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       },
@@ -59460,6 +60544,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -59560,6 +60654,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       },
@@ -59634,6 +60738,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -59748,6 +60862,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       },
@@ -59819,6 +60943,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -59881,6 +61015,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -59980,6 +61124,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       },
@@ -60035,6 +61189,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -64914,6 +66078,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       },
@@ -64985,6 +66159,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -65015,6 +66199,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ModelRouterDefaults"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
                 }
               }
             }
@@ -65085,6 +66279,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -65173,6 +66377,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       },
@@ -65217,6 +66431,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -65281,6 +66505,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -65365,6 +66599,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -65501,6 +66745,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -66377,6 +67631,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         },
         "x-bifrost-successor": "/api/routing/rules",
@@ -66454,6 +67718,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         },
         "x-bifrost-successor": "/api/routing/rules",
@@ -66522,6 +67796,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -66627,6 +67911,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         },
         "x-bifrost-successor": "/api/routing/rules/{rule_id}",
@@ -66688,6 +67982,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -68947,6 +70251,38 @@
             }
           },
           {
+            "name": "guardrail_actions",
+            "in": "query",
+            "description": "Comma-separated list of guardrail match actions to filter by: `blocked`, `redacted` (content masked or rewritten), `detected` (flagged, request continued) or `monitored` (matched but not enforced). Several values are OR-ed together. guardrail_rule_ids, guardrail_profile_ids and guardrail_phases must hold on the same recorded match.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_rule_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail rule IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_profile_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail profile IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_phases",
+            "in": "query",
+            "description": "Comma-separated list of phases (input, output) a recorded guardrail match must be in",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "name": "metadata_<key>",
             "in": "query",
             "description": "Filter on custom log metadata. Replace <key> with the metadata key, for example `metadata_team=search`. Repeat with different keys to require all of them; the value must match exactly. Keys may use letters, digits, `.`, `_` and `-`, up to 256 characters; other keys are ignored. List the keys in use with `GET /api/logs/filterdata?dimensions=metadata_keys`.",
@@ -70426,6 +71762,38 @@
             }
           },
           {
+            "name": "guardrail_actions",
+            "in": "query",
+            "description": "Comma-separated list of guardrail match actions to filter by: `blocked`, `redacted` (content masked or rewritten), `detected` (flagged, request continued) or `monitored` (matched but not enforced). Several values are OR-ed together. guardrail_rule_ids, guardrail_profile_ids and guardrail_phases must hold on the same recorded match.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_rule_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail rule IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_profile_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail profile IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_phases",
+            "in": "query",
+            "description": "Comma-separated list of phases (input, output) a recorded guardrail match must be in",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "name": "metadata_<key>",
             "in": "query",
             "description": "Filter on custom log metadata. Replace <key> with the metadata key, for example `metadata_team=search`. Repeat with different keys to require all of them; the value must match exactly. Keys may use letters, digits, `.`, `_` and `-`, up to 256 characters; other keys are ignored. List the keys in use with `GET /api/logs/filterdata?dimensions=metadata_keys`.",
@@ -70833,6 +72201,38 @@
             "name": "guardrail_outcomes",
             "in": "query",
             "description": "Comma-separated list of guardrail outcomes to filter by. `blocked` matches requests a guardrail intervened on; `detected` matches detect-only guardrail matches. Several values are OR-ed together.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_actions",
+            "in": "query",
+            "description": "Comma-separated list of guardrail match actions to filter by: `blocked`, `redacted` (content masked or rewritten), `detected` (flagged, request continued) or `monitored` (matched but not enforced). Several values are OR-ed together. guardrail_rule_ids, guardrail_profile_ids and guardrail_phases must hold on the same recorded match.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_rule_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail rule IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_profile_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail profile IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_phases",
+            "in": "query",
+            "description": "Comma-separated list of phases (input, output) a recorded guardrail match must be in",
             "schema": {
               "type": "string"
             }
@@ -71273,6 +72673,38 @@
             }
           },
           {
+            "name": "guardrail_actions",
+            "in": "query",
+            "description": "Comma-separated list of guardrail match actions to filter by: `blocked`, `redacted` (content masked or rewritten), `detected` (flagged, request continued) or `monitored` (matched but not enforced). Several values are OR-ed together. guardrail_rule_ids, guardrail_profile_ids and guardrail_phases must hold on the same recorded match.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_rule_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail rule IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_profile_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail profile IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_phases",
+            "in": "query",
+            "description": "Comma-separated list of phases (input, output) a recorded guardrail match must be in",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "name": "metadata_<key>",
             "in": "query",
             "description": "Filter on custom log metadata. Replace <key> with the metadata key, for example `metadata_team=search`. Repeat with different keys to require all of them; the value must match exactly. Keys may use letters, digits, `.`, `_` and `-`, up to 256 characters; other keys are ignored. List the keys in use with `GET /api/logs/filterdata?dimensions=metadata_keys`.",
@@ -71708,6 +73140,38 @@
             }
           },
           {
+            "name": "guardrail_actions",
+            "in": "query",
+            "description": "Comma-separated list of guardrail match actions to filter by: `blocked`, `redacted` (content masked or rewritten), `detected` (flagged, request continued) or `monitored` (matched but not enforced). Several values are OR-ed together. guardrail_rule_ids, guardrail_profile_ids and guardrail_phases must hold on the same recorded match.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_rule_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail rule IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_profile_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail profile IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_phases",
+            "in": "query",
+            "description": "Comma-separated list of phases (input, output) a recorded guardrail match must be in",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "name": "metadata_<key>",
             "in": "query",
             "description": "Filter on custom log metadata. Replace <key> with the metadata key, for example `metadata_team=search`. Repeat with different keys to require all of them; the value must match exactly. Keys may use letters, digits, `.`, `_` and `-`, up to 256 characters; other keys are ignored. List the keys in use with `GET /api/logs/filterdata?dimensions=metadata_keys`.",
@@ -71827,7 +73291,7 @@
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Dashboard:View` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "Get model usage histogram",
-        "description": "Returns time-bucketed model usage with success/error breakdown.\n",
+        "description": "Returns time-bucketed model usage with success/error breakdown.\nSeries are keyed by wire model. With `group_by=model` they are keyed by\ncanonical model name, falling back to the wire model.\n",
         "tags": [
           "Logging"
         ],
@@ -72157,6 +73621,38 @@
             }
           },
           {
+            "name": "guardrail_actions",
+            "in": "query",
+            "description": "Comma-separated list of guardrail match actions to filter by: `blocked`, `redacted` (content masked or rewritten), `detected` (flagged, request continued) or `monitored` (matched but not enforced). Several values are OR-ed together. guardrail_rule_ids, guardrail_profile_ids and guardrail_phases must hold on the same recorded match.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_rule_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail rule IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_profile_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail profile IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_phases",
+            "in": "query",
+            "description": "Comma-separated list of phases (input, output) a recorded guardrail match must be in",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "name": "metadata_<key>",
             "in": "query",
             "description": "Filter on custom log metadata. Replace <key> with the metadata key, for example `metadata_team=search`. Repeat with different keys to require all of them; the value must match exactly. Keys may use letters, digits, `.`, `_` and `-`, up to 256 characters; other keys are ignored. List the keys in use with `GET /api/logs/filterdata?dimensions=metadata_keys`.",
@@ -72178,6 +73674,19 @@
             "description": "Exact lookup on a log ID (which is the request ID). Takes precedence over the time range — start_time/end_time/period are ignored when it is set. roots_only is ignored too, so an ID naming a fallback child returns that child rather than collapsing it into its root.",
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "name": "group_by",
+            "in": "query",
+            "description": "How models are grouped. `model_provider` is the default grouping.\n`model` merges usage across providers by canonical model name (from the\nkey alias config), falling back to the wire model.\n",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "model_provider",
+                "model"
+              ],
+              "default": "model_provider"
             }
           }
         ],
@@ -72603,6 +74112,38 @@
             "name": "guardrail_outcomes",
             "in": "query",
             "description": "Comma-separated list of guardrail outcomes to filter by. `blocked` matches requests a guardrail intervened on; `detected` matches detect-only guardrail matches. Several values are OR-ed together.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_actions",
+            "in": "query",
+            "description": "Comma-separated list of guardrail match actions to filter by: `blocked`, `redacted` (content masked or rewritten), `detected` (flagged, request continued) or `monitored` (matched but not enforced). Several values are OR-ed together. guardrail_rule_ids, guardrail_profile_ids and guardrail_phases must hold on the same recorded match.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_rule_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail rule IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_profile_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail profile IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_phases",
+            "in": "query",
+            "description": "Comma-separated list of phases (input, output) a recorded guardrail match must be in",
             "schema": {
               "type": "string"
             }
@@ -73063,6 +74604,38 @@
             }
           },
           {
+            "name": "guardrail_actions",
+            "in": "query",
+            "description": "Comma-separated list of guardrail match actions to filter by: `blocked`, `redacted` (content masked or rewritten), `detected` (flagged, request continued) or `monitored` (matched but not enforced). Several values are OR-ed together. guardrail_rule_ids, guardrail_profile_ids and guardrail_phases must hold on the same recorded match.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_rule_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail rule IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_profile_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail profile IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_phases",
+            "in": "query",
+            "description": "Comma-separated list of phases (input, output) a recorded guardrail match must be in",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "name": "metadata_<key>",
             "in": "query",
             "description": "Filter on custom log metadata. Replace <key> with the metadata key, for example `metadata_team=search`. Repeat with different keys to require all of them; the value must match exactly. Keys may use letters, digits, `.`, `_` and `-`, up to 256 characters; other keys are ignored. List the keys in use with `GET /api/logs/filterdata?dimensions=metadata_keys`.",
@@ -73497,6 +75070,38 @@
             "name": "guardrail_outcomes",
             "in": "query",
             "description": "Comma-separated list of guardrail outcomes to filter by. `blocked` matches requests a guardrail intervened on; `detected` matches detect-only guardrail matches. Several values are OR-ed together.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_actions",
+            "in": "query",
+            "description": "Comma-separated list of guardrail match actions to filter by: `blocked`, `redacted` (content masked or rewritten), `detected` (flagged, request continued) or `monitored` (matched but not enforced). Several values are OR-ed together. guardrail_rule_ids, guardrail_profile_ids and guardrail_phases must hold on the same recorded match.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_rule_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail rule IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_profile_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail profile IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_phases",
+            "in": "query",
+            "description": "Comma-separated list of phases (input, output) a recorded guardrail match must be in",
             "schema": {
               "type": "string"
             }
@@ -73948,6 +75553,38 @@
             "name": "guardrail_outcomes",
             "in": "query",
             "description": "Comma-separated list of guardrail outcomes to filter by. `blocked` matches requests a guardrail intervened on; `detected` matches detect-only guardrail matches. Several values are OR-ed together.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_actions",
+            "in": "query",
+            "description": "Comma-separated list of guardrail match actions to filter by: `blocked`, `redacted` (content masked or rewritten), `detected` (flagged, request continued) or `monitored` (matched but not enforced). Several values are OR-ed together. guardrail_rule_ids, guardrail_profile_ids and guardrail_phases must hold on the same recorded match.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_rule_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail rule IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_profile_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail profile IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_phases",
+            "in": "query",
+            "description": "Comma-separated list of phases (input, output) a recorded guardrail match must be in",
             "schema": {
               "type": "string"
             }
@@ -74428,6 +76065,38 @@
             }
           },
           {
+            "name": "guardrail_actions",
+            "in": "query",
+            "description": "Comma-separated list of guardrail match actions to filter by: `blocked`, `redacted` (content masked or rewritten), `detected` (flagged, request continued) or `monitored` (matched but not enforced). Several values are OR-ed together. guardrail_rule_ids, guardrail_profile_ids and guardrail_phases must hold on the same recorded match.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_rule_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail rule IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_profile_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail profile IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_phases",
+            "in": "query",
+            "description": "Comma-separated list of phases (input, output) a recorded guardrail match must be in",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "name": "metadata_<key>",
             "in": "query",
             "description": "Filter on custom log metadata. Replace <key> with the metadata key, for example `metadata_team=search`. Repeat with different keys to require all of them; the value must match exactly. Keys may use letters, digits, `.`, `_` and `-`, up to 256 characters; other keys are ignored. List the keys in use with `GET /api/logs/filterdata?dimensions=metadata_keys`.",
@@ -74896,6 +76565,38 @@
             "name": "guardrail_outcomes",
             "in": "query",
             "description": "Comma-separated list of guardrail outcomes to filter by. `blocked` matches requests a guardrail intervened on; `detected` matches detect-only guardrail matches. Several values are OR-ed together.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_actions",
+            "in": "query",
+            "description": "Comma-separated list of guardrail match actions to filter by: `blocked`, `redacted` (content masked or rewritten), `detected` (flagged, request continued) or `monitored` (matched but not enforced). Several values are OR-ed together. guardrail_rule_ids, guardrail_profile_ids and guardrail_phases must hold on the same recorded match.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_rule_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail rule IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_profile_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail profile IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_phases",
+            "in": "query",
+            "description": "Comma-separated list of phases (input, output) a recorded guardrail match must be in",
             "schema": {
               "type": "string"
             }
@@ -75380,6 +77081,38 @@
             "name": "guardrail_outcomes",
             "in": "query",
             "description": "Comma-separated list of guardrail outcomes to filter by. `blocked` matches requests a guardrail intervened on; `detected` matches detect-only guardrail matches. Several values are OR-ed together.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_actions",
+            "in": "query",
+            "description": "Comma-separated list of guardrail match actions to filter by: `blocked`, `redacted` (content masked or rewritten), `detected` (flagged, request continued) or `monitored` (matched but not enforced). Several values are OR-ed together. guardrail_rule_ids, guardrail_profile_ids and guardrail_phases must hold on the same recorded match.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_rule_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail rule IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_profile_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail profile IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_phases",
+            "in": "query",
+            "description": "Comma-separated list of phases (input, output) a recorded guardrail match must be in",
             "schema": {
               "type": "string"
             }
@@ -76028,6 +77761,38 @@
             }
           },
           {
+            "name": "guardrail_actions",
+            "in": "query",
+            "description": "Comma-separated list of guardrail match actions to filter by: `blocked`, `redacted` (content masked or rewritten), `detected` (flagged, request continued) or `monitored` (matched but not enforced). Several values are OR-ed together. guardrail_rule_ids, guardrail_profile_ids and guardrail_phases must hold on the same recorded match.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_rule_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail rule IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_profile_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail profile IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_phases",
+            "in": "query",
+            "description": "Comma-separated list of phases (input, output) a recorded guardrail match must be in",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "name": "metadata_<key>",
             "in": "query",
             "description": "Filter on custom log metadata. Replace <key> with the metadata key, for example `metadata_team=search`. Repeat with different keys to require all of them; the value must match exactly. Keys may use letters, digits, `.`, `_` and `-`, up to 256 characters; other keys are ignored. List the keys in use with `GET /api/logs/filterdata?dimensions=metadata_keys`.",
@@ -76460,6 +78225,38 @@
             }
           },
           {
+            "name": "guardrail_actions",
+            "in": "query",
+            "description": "Comma-separated list of guardrail match actions to filter by: `blocked`, `redacted` (content masked or rewritten), `detected` (flagged, request continued) or `monitored` (matched but not enforced). Several values are OR-ed together. guardrail_rule_ids, guardrail_profile_ids and guardrail_phases must hold on the same recorded match.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_rule_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail rule IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_profile_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail profile IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_phases",
+            "in": "query",
+            "description": "Comma-separated list of phases (input, output) a recorded guardrail match must be in",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "name": "metadata_<key>",
             "in": "query",
             "description": "Filter on custom log metadata. Replace <key> with the metadata key, for example `metadata_team=search`. Repeat with different keys to require all of them; the value must match exactly. Keys may use letters, digits, `.`, `_` and `-`, up to 256 characters; other keys are ignored. List the keys in use with `GET /api/logs/filterdata?dimensions=metadata_keys`.",
@@ -76578,7 +78375,7 @@
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Dashboard:View` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "Get model usage rankings",
-        "description": "Returns models ranked by usage with trend percentages versus the previous\ncomparable period. Accepts the same filter parameters as the histogram\nendpoints.\n",
+        "description": "Returns models ranked by usage with trend percentages versus the previous\ncomparable period. Accepts the same filter parameters as the histogram\nendpoints.\n\nBy default there is one row per wire model and provider. With\n`group_by=model` there is one row per canonical model name (falling back\nto the wire model); each row lists its `providers` and leaves `provider`\nempty.\n",
         "tags": [
           "Logging"
         ],
@@ -76908,6 +78705,38 @@
             }
           },
           {
+            "name": "guardrail_actions",
+            "in": "query",
+            "description": "Comma-separated list of guardrail match actions to filter by: `blocked`, `redacted` (content masked or rewritten), `detected` (flagged, request continued) or `monitored` (matched but not enforced). Several values are OR-ed together. guardrail_rule_ids, guardrail_profile_ids and guardrail_phases must hold on the same recorded match.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_rule_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail rule IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_profile_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail profile IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_phases",
+            "in": "query",
+            "description": "Comma-separated list of phases (input, output) a recorded guardrail match must be in",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "name": "metadata_<key>",
             "in": "query",
             "description": "Filter on custom log metadata. Replace <key> with the metadata key, for example `metadata_team=search`. Repeat with different keys to require all of them; the value must match exactly. Keys may use letters, digits, `.`, `_` and `-`, up to 256 characters; other keys are ignored. List the keys in use with `GET /api/logs/filterdata?dimensions=metadata_keys`.",
@@ -76949,6 +78778,19 @@
               "type": "boolean",
               "default": false
             }
+          },
+          {
+            "name": "group_by",
+            "in": "query",
+            "description": "How models are grouped. `model_provider` is the default grouping.\n`model` merges usage across providers by canonical model name (from the\nkey alias config), falling back to the wire model.\n",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "model_provider",
+                "model"
+              ],
+              "default": "model_provider"
+            }
           }
         ],
         "security": [
@@ -76974,10 +78816,23 @@
                             "description": "Aggregated stats for a single model over the query period",
                             "properties": {
                               "model": {
-                                "type": "string"
+                                "type": "string",
+                                "description": "Wire model, or the canonical model name when `group_by=model`"
+                              },
+                              "canonical_model_name": {
+                                "type": "string",
+                                "description": "Canonical model name from the key alias config, when set"
                               },
                               "provider": {
-                                "type": "string"
+                                "type": "string",
+                                "description": "Empty when `group_by=model`"
+                              },
+                              "providers": {
+                                "type": "array",
+                                "items": {
+                                  "type": "string"
+                                },
+                                "description": "Sorted providers that served this model; set only when `group_by=model`"
                               },
                               "total_requests": {
                                 "type": "integer",
@@ -77413,6 +79268,38 @@
             "name": "guardrail_outcomes",
             "in": "query",
             "description": "Comma-separated list of guardrail outcomes to filter by. `blocked` matches requests a guardrail intervened on; `detected` matches detect-only guardrail matches. Several values are OR-ed together.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_actions",
+            "in": "query",
+            "description": "Comma-separated list of guardrail match actions to filter by: `blocked`, `redacted` (content masked or rewritten), `detected` (flagged, request continued) or `monitored` (matched but not enforced). Several values are OR-ed together. guardrail_rule_ids, guardrail_profile_ids and guardrail_phases must hold on the same recorded match.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_rule_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail rule IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_profile_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail profile IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_phases",
+            "in": "query",
+            "description": "Comma-separated list of phases (input, output) a recorded guardrail match must be in",
             "schema": {
               "type": "string"
             }
@@ -77922,6 +79809,38 @@
             }
           },
           {
+            "name": "guardrail_actions",
+            "in": "query",
+            "description": "Comma-separated list of guardrail match actions to filter by: `blocked`, `redacted` (content masked or rewritten), `detected` (flagged, request continued) or `monitored` (matched but not enforced). Several values are OR-ed together. guardrail_rule_ids, guardrail_profile_ids and guardrail_phases must hold on the same recorded match.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_rule_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail rule IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_profile_ids",
+            "in": "query",
+            "description": "Comma-separated list of guardrail profile IDs a recorded guardrail match must name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "guardrail_phases",
+            "in": "query",
+            "description": "Comma-separated list of phases (input, output) a recorded guardrail match must be in",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "name": "llm_request_ids",
             "in": "query",
             "description": "Comma-separated list of LLM request IDs to filter by",
@@ -77994,6 +79913,19 @@
             "schema": {
               "type": "boolean",
               "default": false
+            }
+          },
+          {
+            "name": "group_by",
+            "in": "query",
+            "description": "How models are grouped. `model_provider` is the default grouping.\n`model` merges usage across providers by canonical model name (from the\nkey alias config), falling back to the wire model.\n",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "model_provider",
+                "model"
+              ],
+              "default": "model_provider"
             }
           }
         ],
@@ -78433,10 +80365,23 @@
                                     "description": "Aggregated stats for a single model over the query period",
                                     "properties": {
                                       "model": {
-                                        "type": "string"
+                                        "type": "string",
+                                        "description": "Wire model, or the canonical model name when `group_by=model`"
+                                      },
+                                      "canonical_model_name": {
+                                        "type": "string",
+                                        "description": "Canonical model name from the key alias config, when set"
                                       },
                                       "provider": {
-                                        "type": "string"
+                                        "type": "string",
+                                        "description": "Empty when `group_by=model`"
+                                      },
+                                      "providers": {
+                                        "type": "array",
+                                        "items": {
+                                          "type": "string"
+                                        },
+                                        "description": "Sorted providers that served this model; set only when `group_by=model`"
                                       },
                                       "total_requests": {
                                         "type": "integer",
@@ -79546,6 +81491,81 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/logs/app-icons": {
+      "get": {
+        "operationId": "listAppIcons",
+        "x-mint": {
+          "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Dashboard:View` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
+        },
+        "summary": "List custom app logos",
+        "description": "Returns the logo uploaded for each custom app label, without the\nmatching patterns, so dashboards can show logos to viewers who cannot\nread the mappings themselves.\n",
+        "tags": [
+          "Logging"
+        ],
+        "security": [
+          {
+            "ManagementBearerAuth": []
+          },
+          {
+            "BasicAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "icons"
+                  ],
+                  "properties": {
+                    "icons": {
+                      "type": "array",
+                      "description": "One logo per custom app label, taken from the oldest mapping that has one",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "app",
+                          "logo",
+                          "logo_mime"
+                        ],
+                        "properties": {
+                          "app": {
+                            "type": "string",
+                            "description": "App label the logo belongs to"
+                          },
+                          "logo": {
+                            "type": "string",
+                            "format": "byte",
+                            "description": "Base64-encoded logo image"
+                          },
+                          "logo_mime": {
+                            "type": "string",
+                            "description": "MIME type of `logo`, for example `image/png`"
+                          }
+                        }
+                      }
+                    }
+                  }
                 }
               }
             }
@@ -82042,6 +84062,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       },
@@ -82145,6 +84175,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -82232,6 +84272,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -82360,6 +84410,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       },
@@ -82414,6 +84474,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -82706,6 +84776,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -83021,6 +85101,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -83313,6 +85403,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -83636,6 +85736,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       },
@@ -83690,6 +85800,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -83806,6 +85926,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -83974,6 +86104,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -84097,6 +86237,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       },
@@ -84152,6 +86302,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -84271,6 +86431,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -84446,6 +86616,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -84565,6 +86745,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -84736,6 +86926,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       },
@@ -84791,6 +86991,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -84935,6 +87145,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -85091,6 +87311,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -85154,6 +87384,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -85208,6 +87448,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -85244,6 +87494,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -85305,6 +87565,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -85413,6 +87683,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       },
@@ -85467,6 +87747,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -85557,6 +87847,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       },
@@ -85639,6 +87939,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       },
@@ -85694,6 +88004,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -85820,6 +88140,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -85904,6 +88234,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -85943,6 +88283,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available, or the skills marketplace is disabled because `skills_external_client_url` is not set.",
             "content": {
               "application/json": {
                 "schema": {
@@ -85996,6 +88346,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available, or the skills marketplace is disabled because `skills_external_client_url` is not set.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         }
       }
@@ -86026,6 +88386,24 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available, or skills serving is busy (retry after the seconds in `Retry-After`).",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer"
+                },
+                "description": "Seconds to wait before retrying; sent when skills serving is busy."
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -86084,6 +88462,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -86151,6 +88539,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -86839,6 +89237,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -86900,6 +89308,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -86950,6 +89368,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -87033,6 +89461,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -87081,6 +89519,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -87140,6 +89588,16 @@
           },
           "500": {
             "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -87225,6 +89683,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Config store not available, or webhook delivery is not available.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -87298,7 +89766,7 @@
             }
           },
           "503": {
-            "description": "Logs store is not available.",
+            "description": "Config store not available, or logs store not available.",
             "content": {
               "application/json": {
                 "schema": {
@@ -87478,7 +89946,7 @@
             }
           },
           "503": {
-            "description": "Logs store is not available.",
+            "description": "Config store not available, or logs store not available.",
             "content": {
               "application/json": {
                 "schema": {
@@ -87550,6 +90018,16 @@
           },
           "409": {
             "description": "This delivery is already in flight.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Config store not available, or logs store not available.",
             "content": {
               "application/json": {
                 "schema": {
@@ -88979,6 +91457,16 @@
           "403": {
             "description": "Caller lacks `WarpSession` View (enterprise)"
           },
+          "409": {
+            "description": "Warp's settings name a virtual key (`virtual_key_id`) that no longer\nexists, and the caller has no identity of their own to use instead.\nAn administrator chooses another key in Warp's settings.\n",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
           "413": {
             "description": "Conversation exceeds the server's history limit",
             "content": {
@@ -89707,7 +92195,7 @@
       "post": {
         "operationId": "inspect_agent_post",
         "summary": "Inspect agent card",
-        "description": "Fetch and validate an upstream A2A v1 card without registering the agent. Returns interfaces, capabilities, skills, security requirements, and warnings. Discovery credentials are used only for this fetch.",
+        "description": "Fetch and validate an upstream A2A v1 card without registering the agent. Returns interfaces, capabilities, skills, security requirements, and warnings. Discovery credentials are used only for this fetch and are sent as submitted, so masked placeholders are never replaced with stored values. To refetch the card of a saved agent, use POST /api/agents/{name}/inspect.",
         "tags": [
           "Agent Gateway"
         ],
@@ -89783,6 +92271,109 @@
         },
         "x-mint": {
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `AgentGateway:Create` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
+        }
+      }
+    },
+    "/api/agents/{name}/inspect": {
+      "post": {
+        "operationId": "inspect_saved_agent_post",
+        "summary": "Inspect saved agent card",
+        "description": "Refetch and validate the upstream A2A v1 card of a saved agent without changing its registration. Takes the same body as POST /api/agents/inspect. A masked credential placeholder in discovery_auth, as returned by GET /api/agents/{name}, is replaced with the stored value before the fetch.",
+        "tags": [
+          "Agent Gateway"
+        ],
+        "security": [
+          {
+            "ManagementBearerAuth": []
+          },
+          {
+            "BasicAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentInspectResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized — missing or invalid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden — authenticated, but not permitted to perform this action",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AgentInspectRequest"
+              }
+            }
+          }
+        },
+        "x-mint": {
+          "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `AgentGateway:Update` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         }
       }
     },
@@ -101930,13 +104521,7 @@
         "additionalProperties": true,
         "properties": {
           "cyber": {
-            "type": "string",
-            "enum": [
-              "standard",
-              "daybreak_blue",
-              "daybreak_red"
-            ],
-            "description": "Cyber trusted-access program. Use the value OpenAI lists for the model."
+            "description": "Cyber trusted-access program. Known values are standard, daybreak_blue and daybreak_red; use the value OpenAI lists for the model. Any other value, including a non-string, is forwarded to OpenAI as sent, which validates it.\n"
           }
         }
       },
@@ -114481,6 +117066,30 @@
                 ],
                 "description": "Full HTTPS URL where you host Bifrost's Client ID Metadata Document, for upstream MCP servers that cannot reach Bifrost. Bifrost presents it as its client_id. Publish the document served at /api/oauth/client-metadata.json there unchanged: its client_id must equal this URL with the scheme and host lowercased and a default :443 port removed, the form Bifrost presents, and its redirect_uris keep Bifrost's callback under mcp_external_client_url. Unset, the document is served under mcp_external_client_url. Must have a path, and no query or fragment. Send null to clear it. Supports env var syntax (\"env.MY_VAR\").\n"
               },
+              "mcp_oauth_client_name": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 255,
+                "description": "Name Bifrost presents as its client_name to upstream MCP authorization servers, in its Client ID Metadata Document and in dynamic client registration. At most 255 bytes of UTF-8, with no control characters. Empty or null restores the default, \"Bifrost MCP Gateway\"; left out of an update, the stored value is kept. A dynamic registration keeps the name it was made with, and a copy of the document hosted at mcp_client_metadata_url must be published again after a change.\n"
+              },
+              "mcp_oauth_client_uri": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 512,
+                "description": "HTTPS URL of the page Bifrost presents as its client_uri to upstream MCP authorization servers. At most 512 bytes, with no userinfo or fragment. Empty or null restores the default: the Client ID Metadata Document uses mcp_external_client_url, or the URL the document was requested on when that is unset too, and dynamic client registration sends none. Left out of an update, the stored value is kept.\n"
+              },
+              "mcp_oauth_logo_uri": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 512,
+                "description": "HTTPS URL of the logo Bifrost presents as its logo_uri to upstream MCP authorization servers, which load it on their consent page. At most 512 bytes, with no userinfo or fragment. Empty or null restores the default, where none is sent; left out of an update, the stored value is kept.\n"
+              },
               "mcp_external_client_url": {
                 "oneOf": [
                   {
@@ -115421,6 +118030,30 @@
                   }
                 ],
                 "description": "Full HTTPS URL where you host Bifrost's Client ID Metadata Document, for upstream MCP servers that cannot reach Bifrost. Bifrost presents it as its client_id. Publish the document served at /api/oauth/client-metadata.json there unchanged: its client_id must equal this URL with the scheme and host lowercased and a default :443 port removed, the form Bifrost presents, and its redirect_uris keep Bifrost's callback under mcp_external_client_url. Unset, the document is served under mcp_external_client_url. Must have a path, and no query or fragment. Send null to clear it. Supports env var syntax (\"env.MY_VAR\").\n"
+              },
+              "mcp_oauth_client_name": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 255,
+                "description": "Name Bifrost presents as its client_name to upstream MCP authorization servers, in its Client ID Metadata Document and in dynamic client registration. At most 255 bytes of UTF-8, with no control characters. Empty or null restores the default, \"Bifrost MCP Gateway\"; left out of an update, the stored value is kept. A dynamic registration keeps the name it was made with, and a copy of the document hosted at mcp_client_metadata_url must be published again after a change.\n"
+              },
+              "mcp_oauth_client_uri": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 512,
+                "description": "HTTPS URL of the page Bifrost presents as its client_uri to upstream MCP authorization servers. At most 512 bytes, with no userinfo or fragment. Empty or null restores the default: the Client ID Metadata Document uses mcp_external_client_url, or the URL the document was requested on when that is unset too, and dynamic client registration sends none. Left out of an update, the stored value is kept.\n"
+              },
+              "mcp_oauth_logo_uri": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 512,
+                "description": "HTTPS URL of the logo Bifrost presents as its logo_uri to upstream MCP authorization servers, which load it on their consent page. At most 512 bytes, with no userinfo or fragment. Empty or null restores the default, where none is sent; left out of an update, the stored value is kept.\n"
               },
               "mcp_external_client_url": {
                 "oneOf": [
@@ -119603,6 +122236,13 @@
             "type": "boolean",
             "description": "Whether to use OpenAI-compatible endpoints for this key"
           },
+          "disable_content_logging": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "The provider key's own content-logging decision. Omit or null to inherit. The key sits in the credential tier with the virtual key and access profile, below the business unit, team and user, so any of those that decides outranks it; inside the tier, any that says true wins. Stamped when the key is selected; once a request has been sent on a key that says true, a retry onto another key does not turn content back on. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store.\n"
+          },
           "service_tier": {
             "type": "string",
             "nullable": true,
@@ -120827,6 +123467,10 @@
               "resource": {
                 "type": "string",
                 "description": "Resource indicator (RFC 8707) sent on the token request. Omitted: the\nMCP server URL. Empty string: not sent.\n"
+              },
+              "audience": {
+                "type": "string",
+                "description": "audience parameter sent on the token request, for authorization\nservers that choose the API from it rather than from resource, such as\nAuth0 (the API Identifier). Empty: not sent.\n"
               }
             },
             "allOf": [
@@ -123899,6 +126543,13 @@
             "type": "object",
             "additionalProperties": true
           },
+          "disable_content_logging": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "The team's own content-logging decision. Absent or null inherits. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. A team that says true keeps content off even for a virtual key set to false, and a team that says false keeps content on even for a key set to true. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store.\n"
+          },
           "config_hash": {
             "type": [
               "string",
@@ -123968,6 +126619,13 @@
           "customer_id": {
             "type": "string"
           },
+          "disable_content_logging": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Omit or set null to inherit. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. A team that says true keeps content off even for a virtual key set to false, and a team that says false keeps content on even for a key set to true. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store.\n"
+          },
           "budgets": {
             "type": "array",
             "description": "Budgets to create for this team; reset durations must be unique",
@@ -124009,6 +126667,13 @@
           "calendar_aligned": {
             "type": "boolean",
             "description": "Team-wide calendar alignment for budget and rate-limit resets. Omit to leave unchanged."
+          },
+          "disable_content_logging": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Tri-state. Omit to leave the current decision unchanged, null to clear it back to inheriting, true to force content off, false to force it on. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. A team that says true keeps content off even for a virtual key set to false, and a team that says false keeps content on even for a key set to true. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store.\n"
           },
           "reset_budget_usage": {
             "type": "boolean",
@@ -127574,6 +130239,13 @@
               "null"
             ],
             "default": false
+          },
+          "disable_content_logging": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "The provider key's own content-logging decision. Omit or null to inherit. The key sits in the credential tier with the virtual key and access profile, below the business unit, team and user, so any of those that decides outranks it; inside the tier, any that says true wins. Stamped when the key is selected; once a request has been sent on a key that says true, a retry onto another key does not turn content back on. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store.\n"
           },
           "created_at": {
             "type": "string",
@@ -131596,6 +134268,41 @@
                       ]
                     }
                   },
+                  "guardrail_actions": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "enum": [
+                        "blocked",
+                        "redacted",
+                        "detected",
+                        "monitored"
+                      ]
+                    },
+                    "description": "What a guardrail did on one recorded match; the guardrail rule, profile and phase filters must hold on that same match"
+                  },
+                  "guardrail_rule_ids": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "guardrail_profile_ids": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "guardrail_phases": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "enum": [
+                        "input",
+                        "output"
+                      ]
+                    }
+                  },
                   "error_types": {
                     "type": "array",
                     "items": {
@@ -133309,6 +136016,10 @@
             "type": "string",
             "description": "Which of the provider's configured keys the default model uses. A\nreference, not a credential, so it round-trips in the clear - there is\nnothing here worth redacting. Empty when the provider needs no key.\n"
           },
+          "virtual_key_id": {
+            "type": "string",
+            "description": "ID of the virtual key Warp's model calls present when the person asking\nhas no user identity of their own: the local admin, or a deployment\nwithout an identity provider. A reference, not the key. Absent when\nnone is set.\n"
+          },
           "additional_models": {
             "type": "array",
             "description": "The other models an operator has exposed. A chat request may name any of\nthem, or the default, by `provider` and `model`; nothing else is\naccepted. Omitted when only the default is configured.\n",
@@ -133490,6 +136201,10 @@
           "api_key_id": {
             "type": "string",
             "description": "Which of the provider's configured keys Warp should use. Empty is valid\nand common: a provider on a trusted network, or one using ambient IAM\ncredentials, needs no key at all.\n"
+          },
+          "virtual_key_id": {
+            "type": "string",
+            "description": "ID of a virtual key Warp's model calls present when the person asking\nhas no user identity of their own: the local admin, or a deployment\nwithout an identity provider. Needed for that caller while\n`enforce_auth_on_inference` is on; signed-in users are governed as\nthemselves and never use it. Omitted keeps the stored value, and `\"\"`\nclears it. A key that does not exist, or is inactive, is rejected with\n`400` when the value changes.\n"
           },
           "additional_models": {
             "type": "array",

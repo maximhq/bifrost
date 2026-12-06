@@ -98,6 +98,15 @@ func NewBedrockProvider(config *schemas.ProviderConfig, logger schemas.Logger) (
 		}
 	}
 
+	if logger != nil && !config.NetworkConfig.AllowPrivateNetwork {
+		providerName := providerUtils.GetProviderName(schemas.Bedrock, config.CustomProviderConfig)
+		var warned sync.Once
+		warnOnPrivateDial(transport, providerName, logger, &warned)
+		if realtimeTransport != transport {
+			warnOnPrivateDial(realtimeTransport, providerName, logger, &warned)
+		}
+	}
+
 	client := &http.Client{Transport: transport, Timeout: requestTimeout}
 	streamingClient := providerUtils.BuildStreamingHTTPClient(client)
 	realtimeClient := &http.Client{Transport: realtimeTransport}
@@ -147,6 +156,20 @@ func NewBedrockProvider(config *schemas.ProviderConfig, logger schemas.Logger) (
 		sendBackRawRequest:    config.SendBackRawRequest,
 		sendBackRawResponse:   config.SendBackRawResponse,
 	}, nil
+}
+
+func warnOnPrivateDial(transport *http.Transport, providerName schemas.ModelProvider, logger schemas.Logger, warned *sync.Once) {
+	dial := transport.DialContext
+	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := dial(ctx, network, addr)
+		var blocked *providerUtils.DialBlockedError
+		if errors.As(err, &blocked) && blocked.Reason == providerUtils.DialBlockedPrivate {
+			warned.Do(func() {
+				logger.Warn("%s: upstream dial blocked: %v", providerName, blocked)
+			})
+		}
+		return conn, err
+	}
 }
 
 // newBedrockHTTPTransport returns an independent transport; enabling HTTP/2 mutates it and its TLS config.
@@ -2117,6 +2140,9 @@ func (provider *BedrockProvider) ResponsesStream(ctx *schemas.BifrostContext, po
 					}
 				}
 
+				// The stop discriminator is in the event header, not the JSON payload. While the DSML
+				// filter holds text past the stop, the block stays open so the release lands in it.
+				streamEvent.ContentBlockStop = progress.lastEventType == "contentBlockStop" && !dsml.isHolding()
 				if streamEvent.Trace != nil {
 					streamTrace = streamEvent.Trace
 				}
@@ -4467,7 +4493,8 @@ func safeguardsSurviveStrip(ctx *schemas.BifrostContext, model string) bool {
 		caps.SupportsSafeguards(anthropic.DefaultSupportsSafeguards(schemas.Bedrock, caps.Model()))
 }
 
-// extraParamsHasSafeguards accepts opaque JSON and programmatic parameter values.
+// extraParamsHasSafeguards accepts opaque JSON and programmatic parameter values. Empty
+// JSON and a JSON null count as absent.
 func extraParamsHasSafeguards(extraParams map[string]interface{}) bool {
 	v, exists := extraParams["safeguards"]
 	if !exists || v == nil {
@@ -4475,12 +4502,17 @@ func extraParamsHasSafeguards(extraParams map[string]interface{}) bool {
 	}
 	switch val := v.(type) {
 	case json.RawMessage:
-		return len(val) > 0
+		return rawJSONPresent(val)
 	case []byte:
-		return len(val) > 0
+		return rawJSONPresent(val)
 	default:
 		return true
 	}
+}
+
+func rawJSONPresent(raw []byte) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
 }
 
 func chatUsesAnthropicInvokePath(ctx *schemas.BifrostContext, request *schemas.BifrostChatRequest) bool {
@@ -4866,11 +4898,11 @@ func (r *invokeEventStreamReader) ReadEvent() (string, []byte, error) {
 	}
 }
 
-// isTextBlockEvent reports whether ev starts, extends, or ends a text content block: a text delta, a
+// isTextBlockEvent reports whether ev starts, extends, or ends a text content block: a text or citation delta, a
 // non-tool block start, or the stop of a block already in textBlocks.
 func isTextBlockEvent(ev *BedrockStreamEvent, textBlocks map[int]struct{}) bool {
 	if ev.Delta != nil {
-		return ev.Delta.Text != nil
+		return ev.Delta.Text != nil || ev.Delta.Citation != nil // a citation belongs to its prose block
 	}
 	if ev.Start != nil {
 		return ev.Start.ToolUse == nil

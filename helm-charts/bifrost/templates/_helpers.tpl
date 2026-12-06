@@ -190,6 +190,63 @@ env.BIFROST_LOGS_POSTGRES_PASSWORD
 {{- end -}}
 {{- end -}}
 
+{{- /*
+  pgvector PostgreSQL helpers. When vectorStore.pgvector.external.enabled is true,
+  pgvector connects to that database; otherwise every helper falls back to the shared
+  bifrost.postgresql.* helpers, the database the config store uses.
+*/ -}}
+{{- define "bifrost.pgvector.host" -}}
+{{- if dig "pgvector" "external" "enabled" false .Values.vectorStore -}}
+{{- .Values.vectorStore.pgvector.external.host -}}
+{{- else -}}
+{{- include "bifrost.postgresql.host" . -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "bifrost.pgvector.port" -}}
+{{- if dig "pgvector" "external" "enabled" false .Values.vectorStore -}}
+{{- .Values.vectorStore.pgvector.external.port | default 5432 -}}
+{{- else -}}
+{{- include "bifrost.postgresql.port" . -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "bifrost.pgvector.database" -}}
+{{- if dig "pgvector" "external" "enabled" false .Values.vectorStore -}}
+{{- .Values.vectorStore.pgvector.external.database -}}
+{{- else -}}
+{{- include "bifrost.postgresql.database" . -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "bifrost.pgvector.username" -}}
+{{- if dig "pgvector" "external" "enabled" false .Values.vectorStore -}}
+{{- .Values.vectorStore.pgvector.external.user -}}
+{{- else -}}
+{{- include "bifrost.postgresql.username" . -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "bifrost.pgvector.password" -}}
+{{- if dig "pgvector" "external" "enabled" false .Values.vectorStore -}}
+{{- if .Values.vectorStore.pgvector.external.existingSecret -}}
+env.BIFROST_PGVECTOR_PASSWORD
+{{- else -}}
+{{- .Values.vectorStore.pgvector.external.password -}}
+{{- end -}}
+{{- else -}}
+{{- include "bifrost.postgresql.password" . -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "bifrost.pgvector.sslMode" -}}
+{{- if dig "pgvector" "external" "enabled" false .Values.vectorStore -}}
+{{- .Values.vectorStore.pgvector.external.sslMode | default "require" -}}
+{{- else -}}
+{{- include "bifrost.postgresql.sslMode" . -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "bifrost.weaviate.host" -}}
 {{- if .Values.vectorStore.weaviate.external.enabled }}
 {{- .Values.vectorStore.weaviate.external.host }}
@@ -523,6 +580,15 @@ false
 {{- end }}
 {{- if hasKey .Values.bifrost.client "mcpClientMetadataUrl" }}
 {{- $_ := set $client "mcp_client_metadata_url" .Values.bifrost.client.mcpClientMetadataUrl }}
+{{- end }}
+{{- if .Values.bifrost.client.mcpOAuthClientName }}
+{{- $_ := set $client "mcp_oauth_client_name" .Values.bifrost.client.mcpOAuthClientName }}
+{{- end }}
+{{- if .Values.bifrost.client.mcpOAuthClientUri }}
+{{- $_ := set $client "mcp_oauth_client_uri" .Values.bifrost.client.mcpOAuthClientUri }}
+{{- end }}
+{{- if .Values.bifrost.client.mcpOAuthLogoUri }}
+{{- $_ := set $client "mcp_oauth_logo_uri" .Values.bifrost.client.mcpOAuthLogoUri }}
 {{- end }}
 {{- if hasKey .Values.bifrost.client "bifrostUrl" }}
 {{- $_ := set $client "bifrost_url" .Values.bifrost.client.bifrostUrl }}
@@ -1043,10 +1109,12 @@ false
 {{- if .timeout }}{{- $_ := set $rule "timeout" .timeout }}{{- end }}
 {{- if hasKey . "send_all_conversation_turns" }}{{- $_ := set $rule "send_all_conversation_turns" .send_all_conversation_turns }}{{- end }}
 {{- if hasKey . "max_turns_to_send" }}{{- $_ := set $rule "max_turns_to_send" .max_turns_to_send }}{{- end }}
+{{- if .exclude_system_prompt }}{{- $_ := set $rule "exclude_system_prompt" .exclude_system_prompt }}{{- end }}
 {{- if .evaluation_mode }}{{- $_ := set $rule "evaluation_mode" .evaluation_mode }}{{- end }}
 {{- if hasKey . "stream_replay_event_interval_ms" }}{{- $_ := set $rule "stream_replay_event_interval_ms" .stream_replay_event_interval_ms }}{{- end }}
 {{- if .output_mode }}{{- $_ := set $rule "output_mode" .output_mode }}{{- end }}
 {{- if .input_timing }}{{- $_ := set $rule "input_timing" .input_timing }}{{- end }}
+{{- if .fail_closed }}{{- $_ := set $rule "fail_closed" .fail_closed }}{{- end }}
 {{- if .profile_execution_mode }}{{- $_ := set $rule "profile_execution_mode" .profile_execution_mode }}{{- end }}
 {{- if .provider_config_ids }}{{- $_ := set $rule "provider_config_ids" .provider_config_ids }}{{- end }}
 {{- $rules = append $rules $rule }}
@@ -1533,6 +1601,31 @@ false
 {{- end }}
 {{- end }}
 {{- $_ := set $vectorStore "config" $chromemConfig }}
+{{- else if eq .Values.vectorStore.type "pgvector" }}
+{{- /* pgvector opens its own pool, on its external database or on the chart's shared PostgreSQL */ -}}
+{{- /* dig and default dict: a release upgraded with --reuse-values has no vectorStore.pgvector block */ -}}
+{{- $pgv := .Values.vectorStore.pgvector | default dict }}
+{{- $pgvConfig := dict "host" (include "bifrost.pgvector.host" .) "port" (include "bifrost.pgvector.port" .) "db_name" (include "bifrost.pgvector.database" .) "user" (include "bifrost.pgvector.username" .) "password" (include "bifrost.pgvector.password" .) "ssl_mode" (include "bifrost.pgvector.sslMode" .) }}
+{{- $pgvPasswordCommand := "" }}
+{{- $pgvConnMaxLifetime := "" }}
+{{- if dig "external" "enabled" false $pgv }}
+{{- $pgvPasswordCommand = $pgv.external.passwordCommand }}
+{{- $pgvConnMaxLifetime = $pgv.external.connMaxLifetime }}
+{{- else if .Values.postgresql.external.enabled }}
+{{- $pgvPasswordCommand = .Values.postgresql.external.passwordCommand }}
+{{- $pgvConnMaxLifetime = .Values.postgresql.external.connMaxLifetime }}
+{{- end }}
+{{- if $pgvPasswordCommand }}
+{{- $_ := set $pgvConfig "password_command" $pgvPasswordCommand }}
+{{- $_ := unset $pgvConfig "password" }}
+{{- end }}
+{{- with $pgvConnMaxLifetime }}{{- $_ := set $pgvConfig "conn_max_lifetime" . }}{{- end }}
+{{- with $pgv.maxIdleConns }}{{- $_ := set $pgvConfig "max_idle_conns" (. | int) }}{{- end }}
+{{- with $pgv.maxOpenConns }}{{- $_ := set $pgvConfig "max_open_conns" (. | int) }}{{- end }}
+{{- with $pgv.connMaxIdleTime }}{{- $_ := set $pgvConfig "conn_max_idle_time" . }}{{- end }}
+{{- with $pgv.statementTimeout }}{{- $_ := set $pgvConfig "statement_timeout" (toString .) }}{{- end }}
+{{- with $pgv.idleInTransactionSessionTimeout }}{{- $_ := set $pgvConfig "idle_in_transaction_session_timeout" (toString .) }}{{- end }}
+{{- $_ := set $vectorStore "config" $pgvConfig }}
 {{- end }}
 {{- $_ := set $config "vector_store" $vectorStore }}
 {{- end }}
@@ -1661,6 +1754,7 @@ false
 {{- with $client.clientCredentials.assertionAudience }}{{- $_ := set $ccc "assertion_audience" . }}{{- end }}
 {{- with $client.clientCredentials.scopes }}{{- $_ := set $ccc "scopes" . }}{{- end }}
 {{- if hasKey $client.clientCredentials "resource" }}{{- $_ := set $ccc "resource" $client.clientCredentials.resource }}{{- end }}
+{{- with $client.clientCredentials.audience }}{{- $_ := set $ccc "audience" . }}{{- end }}
 {{- $_ := set $cc "client_credentials" $ccc }}
 {{- end }}
 {{- /* AWS SigV4 signing for auth_type "aws_sigv4": Bifrost signs with its own AWS identity, optionally assuming roleArn. */ -}}
@@ -2840,6 +2934,19 @@ Call this template at the beginning of deployment/stateful templates
 {{- if not .Values.vectorStore.qdrant.external.host }}
 {{- fail "ERROR: vectorStore.qdrant.external.host is required when using external Qdrant." }}
 {{- end }}
+{{- end }}
+{{- end }}
+
+{{/* Validate pgvector: its external database, or the chart's shared PostgreSQL it falls back to */}}
+{{- if and .Values.vectorStore.enabled (eq .Values.vectorStore.type "pgvector") }}
+{{- if dig "pgvector" "external" "enabled" false .Values.vectorStore }}
+{{- range $field := list "host" "user" "database" }}
+{{- if not (index $.Values.vectorStore.pgvector.external $field) }}
+{{- fail (printf "ERROR: vectorStore.pgvector.external.%s is required when using an external pgvector database." $field) }}
+{{- end }}
+{{- end }}
+{{- else if not (or .Values.postgresql.external.enabled (and (eq .Values.storage.mode "postgres") .Values.postgresql.enabled)) }}
+{{- fail "ERROR: vectorStore.type pgvector needs a PostgreSQL database. Set vectorStore.pgvector.external.enabled=true with its connection settings, or use the chart's PostgreSQL (postgresql.external.enabled=true, or storage.mode=postgres with postgresql.enabled=true)." }}
 {{- end }}
 {{- end }}
 

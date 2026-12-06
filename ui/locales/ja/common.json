@@ -191,8 +191,7 @@
 		"toggle": "サイドバーを切り替え"
 	},
 	"sheet": {
-		"collapse": "折りたたむ",
-		"expand": "展開"
+		"resizeHandle": "パネルのサイズを変更"
 	},
 	"tabs": {
 		"showMore_one": "さらに {{count}} 個のタブを表示",
@@ -291,6 +290,31 @@
 		"stopJob": "ジョブを停止",
 		"keep": "保持"
 	},
+	"listSort": {
+		"sortBy": "並べ替え",
+		"usedDesc": "使用率（高い順）",
+		"usedAsc": "使用率（低い順）",
+		"usedTag": "使用率",
+		"spentDesc": "支出額（高い順）",
+		"spentAsc": "支出額（低い順）",
+		"spentTag": "支出額",
+		"limitDesc": "予算上限（高い順）",
+		"limitAsc": "予算上限（低い順）",
+		"limitTag": "上限",
+		"tokensDesc": "使用トークン数（多い順）",
+		"tokensAsc": "使用トークン数（少ない順）",
+		"tokensTag": "トークン",
+		"requestsDesc": "使用リクエスト数（多い順）",
+		"requestsAsc": "使用リクエスト数（少ない順）",
+		"requestsTag": "リクエスト",
+		"tokenLimitDesc": "トークン上限（高い順）",
+		"tokenLimitAsc": "トークン上限（低い順）",
+		"tokenLimitTag": "トークン上限",
+		"requestLimitDesc": "リクエスト上限（高い順）",
+		"requestLimitAsc": "リクエスト上限（低い順）",
+		"requestLimitTag": "リクエスト上限",
+		"clear": "並べ替えを解除"
+	},
 	"tableColumns": {
 		"configAria": "列の設定",
 		"toggle": "列の表示切り替え",
@@ -303,6 +327,11 @@
 	},
 	"configSyncAlert": {
 		"message": "この設定は <code0>config.json</code0> から同期されています。今後 config.json が更新されると、UI での変更は上書きされます。config.json を初期設定のブートストラップにのみ使用している場合は、このアラートを無視して問題ありません。"
+	},
+	"configIssuesAlert": {
+		"title": "config.json の宣言の一部が適用されませんでした",
+		"badge": "設定の問題",
+		"hint": "宣言の残りは適用済みです。上の各項目は、参照先が存在するようになると自動的に消えます（例: 不足している MCP クライアントを登録したとき）。"
 	},
 	"breadcrumb": {
 		"label": "パンくずリスト",
@@ -664,6 +693,7 @@
 	},
 	"apiErrors": {
 		"networkUnreachable": "ネットワークエラー: サーバーに接続できません",
+		"savedNotApplied": "変更は保存されましたが、このサーバーにはまだ読み込まれていません。サーバーが読み込んだとき、またはサーバーが再起動したときに反映されます。",
 		"unexpected": "予期しないエラーが発生しました",
 		"requestTimeout": "リクエストがタイムアウトしました",
 		"network": "ネットワークエラー"

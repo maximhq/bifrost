@@ -1003,6 +1003,21 @@ func TestGeminiInteractionsStreamServerToolsAndCitations(t *testing.T) {
 
 // TestToGeminiInteractionsToolsComputerUse pins the computer use tool both ways: a Responses
 // computer tool is Interactions computer_use with its environment, and back.
+func TestToGeminiInteractionsToolsBoundRecursiveParameters(t *testing.T) {
+	const recursive = `{"type":"object","required":["filter"],"properties":{"filter":{"$ref":"#/$defs/Filter"}},"$defs":{"Filter":{"anyOf":[{"type":"string"},{"type":"object","additionalProperties":{"$ref":"#/$defs/Filter"}}]}}}`
+	var params schemas.ResponsesParameters
+	require.NoError(t, schemas.Unmarshal([]byte(`{"tools":[{"type":"function","name":"search_records","parameters":`+recursive+`}]}`), &params))
+	tools, err := toGeminiInteractionsTools(params.Tools)
+	require.NoError(t, err)
+	wire, err := providerUtils.MarshalSorted(tools[0].Parameters)
+	require.NoError(t, err)
+	assert.NotContains(t, string(wire), `"$ref"`)
+	assert.Equal(t, "string", gjson.GetBytes(wire, "properties.filter.anyOf.1.additionalProperties.anyOf.0.type").String())
+	original, err := providerUtils.MarshalSorted(params.Tools[0].ResponsesToolFunction.Parameters)
+	require.NoError(t, err)
+	assert.JSONEq(t, recursive, string(original))
+}
+
 func TestToGeminiInteractionsToolsComputerUse(t *testing.T) {
 	tools, err := toGeminiInteractionsTools([]schemas.ResponsesTool{{
 		Type:                            schemas.ResponsesToolTypeComputerUsePreview,
@@ -5332,4 +5347,21 @@ func TestToGeminiResponsesRequestLeavesContextAlone(t *testing.T) {
 	_, err := ToGeminiResponsesRequest(ctx, &schemas.BifrostResponsesRequest{Provider: schemas.Gemini, Model: "gemini-2.5-flash", Input: []schemas.ResponsesMessage{interactionsUserText("hi")}, Params: &schemas.ResponsesParameters{Tools: tools}})
 	require.NoError(t, err)
 	assert.Empty(t, geminiClientToolSearchFrom(ctx))
+}
+
+// TestBuildGeminiInteractionsBodyRawAppliesEnforcedServiceTier pins that the raw path applies an
+// account-enforced service_tier into the caller's body, matching generateContent raw behaviour.
+// Without this fix, a key-level tier is silently ignored for raw Interactions requests.
+func TestBuildGeminiInteractionsBodyRawAppliesEnforcedServiceTier(t *testing.T) {
+	flex := schemas.BifrostServiceTierFlex
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
+	req := &schemas.BifrostResponsesRequest{
+		Model:          "gemini-3.8-flash",
+		RawRequestBody: []byte(`{"model":"gemini/gemini-3.8-flash","input":"hi"}`),
+		Params:         &schemas.ResponsesParameters{ServiceTier: &flex},
+	}
+	body, bErr := buildGeminiInteractionsBody(ctx, req, false)
+	require.Nil(t, bErr)
+	assert.Equal(t, "flex", gjson.GetBytes(body, "service_tier").String(), "flex tier must be injected into the raw body")
 }

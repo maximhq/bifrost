@@ -43,6 +43,15 @@
           "use_for_batch_api": true
         },
         {
+          "id": "openai-key-nocontent",
+          "name": "OpenAI API Key (content logging off)",
+          "value": "env.OPENAI_API_KEY",
+          "weight": 1,
+          "models": ["bf-nocontent-gpt-4o-mini"],
+          "aliases": { "bf-nocontent-gpt-4o-mini": { "model_id": "gpt-4o-mini" } },
+          "disable_content_logging": true
+        },
+        {
           "name": "OpenAI Service Tier Key",
           "value": "env.OPENAI_API_KEY",
           "weight": 0,
@@ -264,6 +273,7 @@
             "minimaxai/minimax-m2-maas",
             "gemini-3.6-flash",
             "claude-fable-5-1",
+            "claude-fable-5-2",
             "gemini-3-pro-image",
             "gemini-3.7-flash",
             "gemini-3.1-flash-lite",
@@ -271,8 +281,15 @@
             "gemini-3.1-pro-preview",
             "gemini-3-flash-preview",
             "gemini-4-argon",
+            "gemini-4-carbon",
             "claude-opus-5-5",
-            "claude-sonnet-5-5"
+            "claude-sonnet-5-5",
+            "gpt-6-astra",
+            "gpt-6-sol",
+            "gpt-6-luna",
+            "gpt-6.1-sol",
+            "gpt-6.2-sol",
+            "gpt-6.2-astra"
           ]
         },
         {
@@ -289,6 +306,7 @@
             "moonshotai/kimi-k2-thinking-maas",
             "minimaxai/minimax-m2-maas",
             "claude-fable-5-1",
+            "claude-fable-5-2",
             "claude-opus-5-5",
             "claude-sonnet-5-5"
           ]
@@ -311,11 +329,29 @@
             "gemini-3.1-pro-preview",
             "gemini-3-flash-preview",
             "gemini-4-argon",
+            "gemini-4-carbon",
             "gemini-3.7-flash-tier-priority"
           ],
           "aliases": {
             "gemini-3.7-flash-tier-priority": { "model_id": "gemini-3.7-flash", "service_tier": "priority" }
           }
+        },
+        {
+          "name": "Vertex Global (OpenAI)",
+          "vertex_key_config": {
+            "project_id": "env.VERTEX_PROJECT_ID",
+            "region": "global",
+            "auth_credentials": "env.VERTEX_CREDENTIALS"
+          },
+          "weight": 1,
+          "models": [
+            "gpt-6-astra",
+            "gpt-6-sol",
+            "gpt-6-luna",
+            "gpt-6.1-sol",
+            "gpt-6.2-sol",
+            "gpt-6.2-astra"
+          ]
         }
       ],
       "network_config": {
@@ -638,6 +674,7 @@
               "gpt-5.6-luna": "gpt-5.6-luna",
               "claude-opus-5": "claude-opus-5",
               "claude-sonnet-5": "claude-sonnet-5",
+              "claude-sonnet-5-5": "claude-sonnet-5-5",
               "claude-opus-4-8": "claude-opus-4-8",
               "claude-opus-4-7": "claude-opus-4-7-1",
               "claude-opus-4-6": "claude-opus-4-6",
@@ -853,6 +890,10 @@
           "aliases": {
             "deepseek-v4-flash-anthropic": {
               "model_id": "deepseek-flash",
+              "use_anthropic_endpoints": true
+            },
+            "deepseek-v4-flash-served-anthropic": {
+              "model_id": "deepseek-v4-flash",
               "use_anthropic_endpoints": true
             },
             "deepseek-v4-pro-anthropic": {
@@ -1657,6 +1698,13 @@
         "virtual_key_id": "vk-harness-relay-budget"
       }
     ],
+    "teams": [
+      {
+        "id": "team-nocontent",
+        "name": "Test Team (content logging off)",
+        "disable_content_logging": true
+      }
+    ],
     "virtual_keys": [
       {
         "name": "Harness config.json budget key",
@@ -1888,6 +1936,22 @@
         "relay_grants": [
           {
             "relay_name": "harness-relay-pricing"
+          }
+        ]
+      },
+      {
+        "name": "Test Key (content logging on, team off)",
+        "id": "vk-test-teamoff",
+        "value": "sk-bf-test-key-teamoff",
+        "is_active": true,
+        "team_id": "team-nocontent",
+        "disable_content_logging": false,
+        "provider_configs": [
+          {
+            "provider": "openai",
+            "allowed_models": ["*"],
+            "key_ids": ["*"],
+            "weight": 1.0
           }
         ]
       }

@@ -1,12 +1,12 @@
 package schemas
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"math/rand/v2"
 	"net/url"
 	"regexp"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -914,6 +914,7 @@ func deepCopyChatContentBlock(original ChatContentBlock) ChatContentBlock {
 
 	if original.File != nil {
 		copyFile := ChatInputFile{}
+		copyFile.FileContent = bytes.Clone(original.File.FileContent)
 		if original.File.FileData != nil {
 			copyFileData := *original.File.FileData
 			copyFile.FileData = &copyFileData
@@ -1049,14 +1050,7 @@ func DeepCopyChatTool(original ChatTool) ChatTool {
 	}
 
 	if original.MCP != nil {
-		copyTool.MCP = &MCPToolMetadata{
-			Title:         original.MCP.Title,
-			Icons:         slices.Clone(original.MCP.Icons),
-			OutputSchema:  slices.Clone(original.MCP.OutputSchema),
-			Meta:          slices.Clone(original.MCP.Meta),
-			UIResourceURI: original.MCP.UIResourceURI,
-			Visibility:    slices.Clone(original.MCP.Visibility),
-		}
+		copyTool.MCP = original.MCP.Clone()
 	}
 
 	// Deep copy Custom if present
@@ -1253,7 +1247,7 @@ func DeepCopyToolFunctionParameters(original *ToolFunctionParameters) *ToolFunct
 		copyParams.Description = &copyParamDesc
 	}
 	if original.Required != nil {
-		copyParams.Required = append([]string(nil), original.Required...)
+		copyParams.Required = append(make([]string, 0, len(original.Required)), original.Required...)
 	}
 	if original.Properties != nil {
 		copyParams.Properties = deepCopyOrderedMap(original.Properties)
@@ -1998,6 +1992,85 @@ func deepCopyApplyPatchCall(original *ResponsesApplyPatchCall) *ResponsesApplyPa
 	return &copied
 }
 
+// DeepCopyResponsesOutputMessageContentTextAnnotation returns an annotation that shares no
+// pointer or slice with the original.
+func DeepCopyResponsesOutputMessageContentTextAnnotation(annotation ResponsesOutputMessageContentTextAnnotation) ResponsesOutputMessageContentTextAnnotation {
+	copyAnnotation := ResponsesOutputMessageContentTextAnnotation{
+		Type:          annotation.Type,
+		SourceContent: append([]string(nil), annotation.SourceContent...),
+	}
+	if annotation.Index != nil {
+		copyIndex := *annotation.Index
+		copyAnnotation.Index = &copyIndex
+	}
+	if annotation.FileID != nil {
+		copyFileID := *annotation.FileID
+		copyAnnotation.FileID = &copyFileID
+	}
+	if annotation.Text != nil {
+		copyText := *annotation.Text
+		copyAnnotation.Text = &copyText
+	}
+	if annotation.StartIndex != nil {
+		copyStartIndex := *annotation.StartIndex
+		copyAnnotation.StartIndex = &copyStartIndex
+	}
+	if annotation.EndIndex != nil {
+		copyEndIndex := *annotation.EndIndex
+		copyAnnotation.EndIndex = &copyEndIndex
+	}
+	if annotation.Filename != nil {
+		copyFilename := *annotation.Filename
+		copyAnnotation.Filename = &copyFilename
+	}
+	if annotation.Title != nil {
+		copyTitle := *annotation.Title
+		copyAnnotation.Title = &copyTitle
+	}
+	if annotation.URL != nil {
+		copyURL := *annotation.URL
+		copyAnnotation.URL = &copyURL
+	}
+	if annotation.ContainerID != nil {
+		copyContainerID := *annotation.ContainerID
+		copyAnnotation.ContainerID = &copyContainerID
+	}
+	// Deep copy Anthropic-specific annotation fields.
+	if annotation.StartCharIndex != nil {
+		copyStartCharIndex := *annotation.StartCharIndex
+		copyAnnotation.StartCharIndex = &copyStartCharIndex
+	}
+	if annotation.EndCharIndex != nil {
+		copyEndCharIndex := *annotation.EndCharIndex
+		copyAnnotation.EndCharIndex = &copyEndCharIndex
+	}
+	if annotation.StartPageNumber != nil {
+		copyStartPageNumber := *annotation.StartPageNumber
+		copyAnnotation.StartPageNumber = &copyStartPageNumber
+	}
+	if annotation.EndPageNumber != nil {
+		copyEndPageNumber := *annotation.EndPageNumber
+		copyAnnotation.EndPageNumber = &copyEndPageNumber
+	}
+	if annotation.StartBlockIndex != nil {
+		copyStartBlockIndex := *annotation.StartBlockIndex
+		copyAnnotation.StartBlockIndex = &copyStartBlockIndex
+	}
+	if annotation.EndBlockIndex != nil {
+		copyEndBlockIndex := *annotation.EndBlockIndex
+		copyAnnotation.EndBlockIndex = &copyEndBlockIndex
+	}
+	if annotation.Source != nil {
+		copySource := *annotation.Source
+		copyAnnotation.Source = &copySource
+	}
+	if annotation.EncryptedIndex != nil {
+		copyEncryptedIndex := *annotation.EncryptedIndex
+		copyAnnotation.EncryptedIndex = &copyEncryptedIndex
+	}
+	return copyAnnotation
+}
+
 // deepCopyResponsesMessageContentBlock creates a deep copy of a ResponsesMessageContentBlock
 func deepCopyResponsesMessageContentBlock(original ResponsesMessageContentBlock) ResponsesMessageContentBlock {
 	copy := ResponsesMessageContentBlock{
@@ -2103,6 +2176,7 @@ func deepCopyResponsesMessageContentBlock(original ResponsesMessageContentBlock)
 	// Deep copy ResponsesInputMessageContentBlockFile
 	if original.ResponsesInputMessageContentBlockFile != nil {
 		copyFile := &ResponsesInputMessageContentBlockFile{}
+		copyFile.FileContent = bytes.Clone(original.ResponsesInputMessageContentBlockFile.FileContent)
 		if original.ResponsesInputMessageContentBlockFile.FileData != nil {
 			copyFileData := *original.ResponsesInputMessageContentBlockFile.FileData
 			copyFile.FileData = &copyFileData
@@ -2140,79 +2214,7 @@ func deepCopyResponsesMessageContentBlock(original ResponsesMessageContentBlock)
 		if original.ResponsesOutputMessageContentText.Annotations != nil {
 			copyText.Annotations = make([]ResponsesOutputMessageContentTextAnnotation, len(original.ResponsesOutputMessageContentText.Annotations))
 			for i, annotation := range original.ResponsesOutputMessageContentText.Annotations {
-				copyAnnotation := ResponsesOutputMessageContentTextAnnotation{
-					Type: annotation.Type,
-				}
-				if annotation.Index != nil {
-					copyIndex := *annotation.Index
-					copyAnnotation.Index = &copyIndex
-				}
-				if annotation.FileID != nil {
-					copyFileID := *annotation.FileID
-					copyAnnotation.FileID = &copyFileID
-				}
-				if annotation.Text != nil {
-					copyText := *annotation.Text
-					copyAnnotation.Text = &copyText
-				}
-				if annotation.StartIndex != nil {
-					copyStartIndex := *annotation.StartIndex
-					copyAnnotation.StartIndex = &copyStartIndex
-				}
-				if annotation.EndIndex != nil {
-					copyEndIndex := *annotation.EndIndex
-					copyAnnotation.EndIndex = &copyEndIndex
-				}
-				if annotation.Filename != nil {
-					copyFilename := *annotation.Filename
-					copyAnnotation.Filename = &copyFilename
-				}
-				if annotation.Title != nil {
-					copyTitle := *annotation.Title
-					copyAnnotation.Title = &copyTitle
-				}
-				if annotation.URL != nil {
-					copyURL := *annotation.URL
-					copyAnnotation.URL = &copyURL
-				}
-				if annotation.ContainerID != nil {
-					copyContainerID := *annotation.ContainerID
-					copyAnnotation.ContainerID = &copyContainerID
-				}
-				// Deep copy Anthropic-specific annotation fields.
-				if annotation.StartCharIndex != nil {
-					copyStartCharIndex := *annotation.StartCharIndex
-					copyAnnotation.StartCharIndex = &copyStartCharIndex
-				}
-				if annotation.EndCharIndex != nil {
-					copyEndCharIndex := *annotation.EndCharIndex
-					copyAnnotation.EndCharIndex = &copyEndCharIndex
-				}
-				if annotation.StartPageNumber != nil {
-					copyStartPageNumber := *annotation.StartPageNumber
-					copyAnnotation.StartPageNumber = &copyStartPageNumber
-				}
-				if annotation.EndPageNumber != nil {
-					copyEndPageNumber := *annotation.EndPageNumber
-					copyAnnotation.EndPageNumber = &copyEndPageNumber
-				}
-				if annotation.StartBlockIndex != nil {
-					copyStartBlockIndex := *annotation.StartBlockIndex
-					copyAnnotation.StartBlockIndex = &copyStartBlockIndex
-				}
-				if annotation.EndBlockIndex != nil {
-					copyEndBlockIndex := *annotation.EndBlockIndex
-					copyAnnotation.EndBlockIndex = &copyEndBlockIndex
-				}
-				if annotation.Source != nil {
-					copySource := *annotation.Source
-					copyAnnotation.Source = &copySource
-				}
-				if annotation.EncryptedIndex != nil {
-					copyEncryptedIndex := *annotation.EncryptedIndex
-					copyAnnotation.EncryptedIndex = &copyEncryptedIndex
-				}
-				copyText.Annotations[i] = copyAnnotation
+				copyText.Annotations[i] = DeepCopyResponsesOutputMessageContentTextAnnotation(annotation)
 			}
 		}
 
@@ -2346,12 +2348,23 @@ func IsDeepSeekModel(model string) bool {
 // "kimina-prover", and this predicate gates a lossy schema rewrite, so a false
 // positive quietly degrades a model that was fine.
 func IsMoonshotModel(model string) bool {
-	for _, segment := range strings.FieldsFunc(strings.ToLower(model), func(r rune) bool {
-		return r == '/' || r == '.' || r == ':'
-	}) {
-		if segment == "moonshotai" || strings.HasPrefix(segment, "kimi-") {
+	for start := 0; start < len(model); {
+		for start < len(model) && (model[start] == '/' || model[start] == '.' || model[start] == ':') {
+			start++
+		}
+		if start >= len(model) {
+			break
+		}
+		end := start
+		for end < len(model) && model[end] != '/' && model[end] != '.' && model[end] != ':' {
+			end++
+		}
+		segment := model[start:end]
+		if (len(segment) == len("moonshotai") && strings.EqualFold(segment, "moonshotai")) ||
+			(len(segment) >= len("kimi-") && strings.EqualFold(segment[:len("kimi-")], "kimi-")) {
 			return true
 		}
+		start = end
 	}
 	return false
 }

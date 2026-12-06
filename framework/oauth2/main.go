@@ -22,6 +22,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/temptoken"
 	"golang.org/x/sync/singleflight"
 	"gorm.io/gorm"
@@ -85,6 +86,7 @@ type OAuth2Provider struct {
 
 	clientMetadataPaths  atomic.Pointer[clientMetadataPaths]                           // set once at startup; see SetClientMetadataDocumentPaths
 	hostedClientMetadata atomic.Pointer[func() string]                                 // see SetHostedClientMetadataDocumentURL
+	clientIdentity       atomic.Pointer[func() ClientIdentity]                         // see SetClientIdentity
 	credentialsRotated   atomic.Pointer[func(ctx context.Context, mcpClientID string)] // see SetCredentialsRotatedHook
 
 	// userTokens caches per-user access-token lookups keyed by
@@ -111,7 +113,7 @@ type OAuth2Provider struct {
 
 	// resourceEndpoints caches discovered upstream token endpoints for
 	// id_jag token-exchange clients, keyed by MCP client ID (one entry each).
-	resourceEndpoints sync.Map
+	resourceEndpoints *livestore.Table[string, *resourceEndpoint]
 
 	// idjagGrants holds the ID-JAG last issued per (user, MCP client) for
 	// re-presentation until it expires; bounded like userTokens. See idjagGrant.
@@ -123,22 +125,40 @@ type OAuth2Provider struct {
 	clientCredentialsOnce  sync.Once
 }
 
-// NewOAuth2Provider creates a new OAuth provider instance
-func NewOAuth2Provider(configStore configstore.ConfigStore, logger schemas.Logger) *OAuth2Provider {
+// NewOAuth2Provider creates an OAuth provider, with its token and ID-JAG caches in live, which is
+// required.
+func NewOAuth2Provider(configStore configstore.ConfigStore, live *livestore.Store, logger schemas.Logger) (*OAuth2Provider, error) {
+	if live == nil {
+		return nil, fmt.Errorf("oauth2: %w", livestore.ErrNoLiveStore)
+	}
 	if logger == nil {
 		logger = bifrost.NewDefaultLogger(schemas.LogLevelInfo)
 	}
 	SetLogger(logger)
-	refreshLocks := configstore.NewDistributedLockManager(configStore, logger,
-		configstore.WithRetryInterval(refreshLockRetryInterval),
-		configstore.WithMaxRetries(int(refreshAccessTokenTimeout/refreshLockRetryInterval)))
-	return &OAuth2Provider{
-		configStore:    configStore,
-		retryBaseDelay: time.Second,
-		refreshLocks:   refreshLocks,
-		userTokens:     newUserTokenCache(defaultUserTokenCacheCapacity),
-		idjagGrants:    newIDJAGGrantCache(defaultUserTokenCacheCapacity),
+	tokens, err := newUserTokenCache(live)
+	if err != nil {
+		return nil, err
 	}
+	grants, err := newIDJAGGrantCache(live)
+	if err != nil {
+		return nil, err
+	}
+	endpoints, err := live.NewTable[string, *resourceEndpoint](context.Background(), resourceEndpointsTable, livestore.KeyedBy(livestore.KindMCPClient), livestore.WithTTL(resourceEndpointTTL))
+	if err != nil {
+		return nil, err
+	}
+	p := &OAuth2Provider{configStore: configStore, retryBaseDelay: time.Second, userTokens: tokens, idjagGrants: grants, resourceEndpoints: endpoints}
+	if configStore != nil {
+		p.refreshLocks = configstore.NewDistributedLockManager(
+			configStore,
+			logger,
+			configstore.WithDefaultTTL(30*time.Second),
+			// Wait at most the full token-refresh budget so a replica that contends
+			// on an in-flight refresh does not give up before the holder finishes.
+			configstore.WithMaxRetries(int(refreshAccessTokenTimeout/configstore.DefaultRetryInterval)),
+		)
+	}
+	return p, nil
 }
 
 // SetTempTokenService installs the temp-token service used by
@@ -341,6 +361,13 @@ func (p *OAuth2Provider) refreshAccessTokenAcrossReplicas(tokenID string) error 
 	}
 	if seen == nil {
 		return fmt.Errorf("oauth token not found: %s", tokenID)
+	}
+	if p.refreshLocks == nil {
+		// No config store: no distributed deployment, so the in-process singleflight group
+		// is sufficient; skip the cross-replica lock.
+		refreshCtx, cancelRefresh := context.WithTimeout(ctx, refreshAccessTokenTimeout)
+		defer cancelRefresh()
+		return p.refreshAccessTokenLocked(refreshCtx, tokenID, seen.RefreshToken)
 	}
 	held, release, err := p.refreshLocks.Acquire(ctx, refreshLockKeyPrefix+tokenID)
 	if err != nil {
@@ -865,7 +892,7 @@ func (p *OAuth2Provider) InitiateOAuthFlow(ctx context.Context, config *schemas.
 		logger.Debug("client_id not provided, attempting dynamic client registration (RFC 7591)")
 
 		var err error
-		clientID, clientSecret, err = registerDynamicClient(ctx, *registrationURL, config.RedirectURI, scopes)
+		clientID, clientSecret, err = registerDynamicClient(ctx, *registrationURL, config.RedirectURI, scopes, p.ClientIdentity())
 		if err != nil {
 			return nil, fmt.Errorf("dynamic client registration failed: %w. Please provide client_id manually", err)
 		}
@@ -1914,7 +1941,7 @@ func (p *OAuth2Provider) ReregisterDynamicClient(ctx context.Context, oauthConfi
 	}
 
 	ctx = withRequirePublicTarget(ctx, p.requirePublicTargetFor(ctx, "", templateConfig))
-	clientID, clientSecret, err := registerDynamicClient(ctx, registrationURL, redirectURI, scopes)
+	clientID, clientSecret, err := registerDynamicClient(ctx, registrationURL, redirectURI, scopes, p.ClientIdentity())
 	if err != nil {
 		return "", "", false, fmt.Errorf("dynamic client registration failed: %w", err)
 	}
@@ -2210,6 +2237,34 @@ func (p *OAuth2Provider) SetHostedClientMetadataDocumentURL(hostedURL func() str
 		return
 	}
 	p.hostedClientMetadata.Store(&hostedURL)
+}
+
+// SetClientIdentity installs identity, which returns the admin's client_name, client_uri and logo_uri
+// overrides. nil removes it.
+func (p *OAuth2Provider) SetClientIdentity(identity func() ClientIdentity) {
+	if p == nil {
+		return
+	}
+	if identity == nil {
+		p.clientIdentity.Store(nil)
+		return
+	}
+	p.clientIdentity.Store(&identity)
+}
+
+// ClientIdentity returns how Bifrost presents itself to upstream authorization servers. Name is never
+// empty; URI and LogoURI are empty unless configured.
+func (p *OAuth2Provider) ClientIdentity() ClientIdentity {
+	var identity ClientIdentity
+	if p != nil {
+		if configured := p.clientIdentity.Load(); configured != nil {
+			identity = (*configured)()
+		}
+	}
+	if identity.Name == "" {
+		identity.Name = ClientName
+	}
+	return identity
 }
 
 // ClientMetadataDocumentURL returns Bifrost's Client ID Metadata Document URL for a sign-in presenting

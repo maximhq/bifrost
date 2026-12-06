@@ -191,8 +191,7 @@
 		"toggle": "Seitenleiste umschalten"
 	},
 	"sheet": {
-		"collapse": "Einklappen",
-		"expand": "Ausklappen"
+		"resizeHandle": "Panelgröße ändern"
 	},
 	"tabs": {
 		"showMore_one": "{{count}} weiteren Tab anzeigen",
@@ -291,6 +290,31 @@
 		"stopJob": "Job stoppen",
 		"keep": "Behalten"
 	},
+	"listSort": {
+		"sortBy": "Sortieren nach",
+		"usedDesc": "% genutzt, absteigend",
+		"usedAsc": "% genutzt, aufsteigend",
+		"usedTag": "% genutzt",
+		"spentDesc": "Ausgaben, absteigend",
+		"spentAsc": "Ausgaben, aufsteigend",
+		"spentTag": "Ausgaben",
+		"limitDesc": "Budgetlimit, absteigend",
+		"limitAsc": "Budgetlimit, aufsteigend",
+		"limitTag": "Limit",
+		"tokensDesc": "Tokens genutzt, absteigend",
+		"tokensAsc": "Tokens genutzt, aufsteigend",
+		"tokensTag": "Tokens",
+		"requestsDesc": "Anfragen genutzt, absteigend",
+		"requestsAsc": "Anfragen genutzt, aufsteigend",
+		"requestsTag": "Anfragen",
+		"tokenLimitDesc": "Token-Limit, absteigend",
+		"tokenLimitAsc": "Token-Limit, aufsteigend",
+		"tokenLimitTag": "Token-Limit",
+		"requestLimitDesc": "Anfragelimit, absteigend",
+		"requestLimitAsc": "Anfragelimit, aufsteigend",
+		"requestLimitTag": "Anfragelimit",
+		"clear": "Sortierung aufheben"
+	},
 	"tableColumns": {
 		"configAria": "Spaltenkonfiguration",
 		"toggle": "Spalten ein-/ausblenden",
@@ -303,6 +327,11 @@
 	},
 	"configSyncAlert": {
 		"message": "Diese Konfiguration wird aus <code0>config.json</code0> synchronisiert. Künftige Änderungen an config.json überschreiben Änderungen in der Oberfläche. Wenn Du config.json nur zum Bootstrappen der Anfangskonfiguration verwendest, kannst Du diesen Hinweis ignorieren."
+	},
+	"configIssuesAlert": {
+		"title": "Ein Teil der config.json-Deklaration wurde nicht angewendet",
+		"badge": "Konfigurationsprobleme",
+		"hint": "Der Rest der Deklaration ist angewendet. Jeder Eintrag oben verschwindet von selbst, sobald das Genannte existiert, zum Beispiel wenn der fehlende MCP-Client registriert wird."
 	},
 	"breadcrumb": {
 		"label": "Brotkrümelnavigation",
@@ -664,6 +693,7 @@
 	},
 	"apiErrors": {
 		"networkUnreachable": "Netzwerkfehler: Verbindung zum Server nicht möglich",
+		"savedNotApplied": "Ihre Änderung wurde gespeichert, aber dieser Server hat sie noch nicht geladen. Sie wird wirksam, sobald der Server sie lädt oder neu startet.",
 		"unexpected": "Ein unerwarteter Fehler ist aufgetreten",
 		"requestTimeout": "Zeitüberschreitung der Anfrage",
 		"network": "Netzwerkfehler"

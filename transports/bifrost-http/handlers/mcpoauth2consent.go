@@ -75,15 +75,22 @@ type OAuth2ConsentHandler struct {
 	clientMetadata   *oauth2ClientMetadataResolver // resolves CIMD client_ids
 }
 
-// NewOAuth2ConsentHandler creates a new consent handler. identityResolver may
-// be nil — the handler degrades gracefully to vk + session modes only.
-func NewOAuth2ConsentHandler(store *lib.Config, tempTokens *temptoken.Service, identityResolver OAuth2IdentityResolver) *OAuth2ConsentHandler {
+// NewOAuth2ConsentHandler creates a new consent handler. store (with its client config) is required.
+// tempTokens may be nil.
+// identityResolver may be nil; the handler then degrades gracefully to vk + session modes only.
+func NewOAuth2ConsentHandler(store *lib.Config, tempTokens *temptoken.Service, identityResolver OAuth2IdentityResolver) (*OAuth2ConsentHandler, error) {
+	if store == nil {
+		return nil, MissingDependency("oauth2 consent", "store")
+	}
+	if store.ClientConfig == nil {
+		return nil, MissingDependency("oauth2 consent", "store.ClientConfig")
+	}
 	return &OAuth2ConsentHandler{
 		store:            store,
 		tempTokens:       tempTokens,
 		identityResolver: identityResolver,
 		clientMetadata:   defaultClientMetadataResolver,
-	}
+	}, nil
 }
 
 // RegisterRoutes wires the two consent routes with the provided middlewares.
@@ -111,10 +118,6 @@ type loggedInUser struct {
 
 // GET /api/oauth2/consent/flows/{id}
 func (h *OAuth2ConsentHandler) flowDetail(ctx *fasthttp.RequestCtx) {
-	if h.store.ConfigStore == nil {
-		SendError(ctx, fasthttp.StatusServiceUnavailable, "config store unavailable")
-		return
-	}
 	flowID, ok := ctx.UserValue("id").(string)
 	if !ok || flowID == "" {
 		SendError(ctx, fasthttp.StatusBadRequest, "invalid flow id")
@@ -193,10 +196,6 @@ type consentFlowSubmitResponse struct {
 
 // PUT /api/oauth2/consent/flows/{id}
 func (h *OAuth2ConsentHandler) flowSubmit(ctx *fasthttp.RequestCtx) {
-	if h.store.ConfigStore == nil {
-		SendError(ctx, fasthttp.StatusServiceUnavailable, "config store unavailable")
-		return
-	}
 	flowID, ok := ctx.UserValue("id").(string)
 	if !ok || flowID == "" {
 		SendError(ctx, fasthttp.StatusBadRequest, "invalid flow id")
@@ -320,6 +319,7 @@ func (h *OAuth2ConsentHandler) flowSubmit(ctx *fasthttp.RequestCtx) {
 		SendJSON(ctx, consentFlowSubmitResponse{RedirectURL: clientGatewayDeviceApprovedURL(oauth2BrowserBaseURL(ctx, h.store))})
 		return
 	}
+	lib.RecordAuditChange(ctx, "oauth2_consent.granted", "oauth2_consent", flowID, req.ClientID, nil, consent)
 	redirectURL, err := buildRedirectURL(req.RedirectURI, map[string]string{
 		"code":  code,
 		"state": req.State,
@@ -330,7 +330,6 @@ func (h *OAuth2ConsentHandler) flowSubmit(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	lib.RecordAuditChange(ctx, "oauth2_consent.granted", "oauth2_consent", flowID, req.ClientID, nil, consent)
 	SendJSON(ctx, consentFlowSubmitResponse{RedirectURL: redirectURL})
 }
 

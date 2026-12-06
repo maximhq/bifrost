@@ -36,6 +36,11 @@ type ModelCapabilities struct {
 	SupportsComputerToolset         *bool `json:"supports_computer_toolset,omitempty"` // accepts the computer_toolset_20260801 client toolset; absent ⇒ name detection
 	SupportsMemoryTool              *bool `json:"supports_memory_tool,omitempty"`
 	SupportsToolSearch              *bool `json:"supports_tool_search,omitempty"`
+	SupportsComputerUse             *bool `json:"supports_computer_use,omitempty"`              // accepts OpenAI's hosted computer / computer_use_preview tool
+	SupportsFileSearch              *bool `json:"supports_file_search,omitempty"`               // accepts OpenAI's hosted file_search tool
+	SupportsImageGenTool            *bool `json:"supports_image_gen_tool,omitempty"`            // accepts OpenAI's hosted image_generation tool
+	SupportsApplyPatch              *bool `json:"supports_apply_patch,omitempty"`               // accepts OpenAI's apply_patch tool
+	SupportsProgrammaticToolCalling *bool `json:"supports_programmatic_tool_calling,omitempty"` // accepts OpenAI's programmatic_tool_calling tool
 	ToolNameMaxLength               *int  `json:"tool_name_max_length,omitempty"`     // longest tool name the wire accepts; absent falls back to the per-provider default in core/providers/utils (64 for OpenAI-compatible wires and Bedrock, 128 for Anthropic and Gemini)
 	SupportsNamespaceTools          *bool `json:"supports_namespace_tools,omitempty"` // accepts the OpenAI Responses `namespace` tool container on the wire; absent falls back to the per-provider default in core/providers/utils
 	SupportsFilesAPI                *bool `json:"supports_files_api,omitempty"`
@@ -62,6 +67,7 @@ type ModelCapabilities struct {
 	SupportsPromptCacheBreakpoint   *bool `json:"supports_prompt_cache_breakpoint,omitempty"` // accepts OpenAI prompt_cache_breakpoint + prompt_cache_options
 	SupportsReasoningContentBlocks  *bool `json:"supports_reasoning_content_blocks,omitempty"`
 	SupportsMultimodalToolOutput    *bool `json:"supports_multimodal_tool_output,omitempty"`
+	SupportsVision                  *bool `json:"supports_vision,omitempty"` // accepts image inputs in user content
 	SupportsResponseSchemaWithTools *bool `json:"supports_response_schema_with_tools,omitempty"`
 	SupportsNativeStructuredOutput  *bool `json:"supports_native_structured_output,omitempty"` // Bedrock Converse accepts outputConfig.textFormat; false ⇒ synthetic bf_so_* tool
 	SupportsForcedToolChoice        *bool `json:"supports_forced_tool_choice,omitempty"`       // false ⇒ tool_choice any/tool rejected (Fable 5.1+)

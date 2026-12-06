@@ -10,7 +10,9 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"net"
+	"net/http"
 	"net/url"
 	"regexp"
 	"slices"
@@ -135,30 +137,24 @@ func (m *MCPManager) GetClientForTool(ctx context.Context, toolName string) (*sc
 	if firstHyphen <= 0 {
 		return nil, nil
 	}
-	m.mu.RLock()
-	var match *schemas.MCPClientState
-	for _, client := range m.clientMap {
-		if client.ExecutionConfig == nil {
-			continue
-		}
-		name := client.ExecutionConfig.Name
-		if len(name) == firstHyphen && toolName[:firstHyphen] == name {
-			match = client
-			break
-		}
-		if len(name) > firstHyphen && len(toolName) > len(name) && toolName[len(name)] == '-' && strings.HasPrefix(toolName, name) &&
-			(match == nil || len(name) > len(match.ExecutionConfig.Name)) {
-			match = client
-		}
+	// The client is the one named by the text before the first hyphen; a name that skipped
+	// validation and holds a hyphen falls back to the longest name that, followed by the
+	// separator, starts the tool name. Each is one lookup by name, not a scan of every client.
+	config := m.configByName(toolName[:firstHyphen])
+	for i := strings.LastIndexByte(toolName, '-'); config == nil && i > firstHyphen; i = strings.LastIndexByte(toolName[:i], '-') {
+		config = m.configByName(toolName[:i])
 	}
+	if config == nil {
+		return nil, nil
+	}
+	m.mu.RLock()
 	var clientCopy *schemas.MCPClientState
-	if match != nil {
-		// Return a copy to prevent TOCTOU race conditions
-		snapshot := *match
-		clientCopy = &snapshot
+	if entry, ok := m.clientMap[config.ID]; ok {
+		// A copy, to prevent TOCTOU race conditions
+		clientCopy = m.snapshot(config.ID, entry)
 	}
 	m.mu.RUnlock()
-	if clientCopy == nil {
+	if clientCopy == nil || clientCopy.ExecutionConfig == nil {
 		return nil, nil
 	}
 	// Read outside m.mu: a per-user store may read through to a database.
@@ -207,13 +203,20 @@ func (m *MCPManager) resolveCallerDiscovery(ctx context.Context, withConnect, wi
 	m.logger.Debug("%s GetToolPerClient: Total clients in manager: %d, Filter: %v", MCPLogPrefix, len(m.clientMap), includeClients)
 
 	// Collect and sort client names for deterministic tool ordering
+	// A client the Account no longer serves is left out. Whether each client is withheld from
+	// callers is read here too, since it depends on the entry.
 	clientNames := make([]string, 0, len(m.clientMap))
 	clientsByName := make(map[string]*schemas.MCPClientState, len(m.clientMap))
-	for _, client := range m.clientMap {
-		name := client.ExecutionConfig.Name
+	withheldByName := make(map[string]bool, len(m.clientMap))
+	for id, entry := range m.clientMap {
+		snapshot := m.snapshot(id, entry)
+		if snapshot.ExecutionConfig == nil {
+			continue
+		}
+		name := snapshot.ExecutionConfig.Name
 		clientNames = append(clientNames, name)
-		snapshot := *client
-		clientsByName[name] = &snapshot
+		clientsByName[name] = snapshot
+		withheldByName[name] = withheldFromCallers(entry.State, m.awaitingVerification(id, entry), snapshot.ExecutionConfig)
 	}
 	m.mu.RUnlock()
 	slices.Sort(clientNames)
@@ -229,7 +232,7 @@ func (m *MCPManager) resolveCallerDiscovery(ctx context.Context, withConnect, wi
 		m.logger.Debug("%s Evaluating client %s (ID: %s) for tools", MCPLogPrefix, clientName, clientID)
 
 		// Skip intentionally disabled clients, and per-caller clients awaiting admin verification
-		if withheldFromCallers(client.State, client.ExecutionConfig) {
+		if withheldByName[clientName] {
 			m.logger.Debug("%s Skipping MCP client %s: disabled or awaiting admin verification", MCPLogPrefix, clientName)
 			continue
 		}
@@ -306,7 +309,7 @@ func (m *MCPManager) resolveCallerDiscovery(ctx context.Context, withConnect, wi
 			}
 		}
 
-		if offerConnect && discovery == nil && perUserDiscoveryOn(client.ExecutionConfig) && connectAccessible(ctx, client, m.logger) {
+		if offerConnect && discovery == nil && perUserDiscoveryOn(client.ExecutionConfig) && connectAccessible(ctx, client, withheldByName[clientName], m.logger) {
 			result.ConnectTools = append(result.ConnectTools, connectTool(client.ExecutionConfig))
 		}
 	}
@@ -321,23 +324,35 @@ func (m *MCPManager) resolveCallerDiscovery(ctx context.Context, withConnect, wi
 //   - clientName: Name of the client to get
 //
 // Returns:
-//   - *schemas.MCPClientState: Client state if found, nil otherwise
+//   - *schemas.MCPClientState: Client state if found, nil otherwise. A client the Account
+//     stops serving between the lookup by name and the snapshot is not found, as in
+//     GetClientForTool, so a returned state always has its ExecutionConfig.
 func (m *MCPManager) GetClientByName(clientName string) *schemas.MCPClientState {
+	config := m.configByName(clientName)
+	if config == nil {
+		return nil
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	m.logger.Debug("%s GetClientByName: Looking for client '%s' among %d clients", MCPLogPrefix, clientName, len(m.clientMap))
-	for _, client := range m.clientMap {
-		m.logger.Debug("%s Checking client with Name: %s, ID: %s", MCPLogPrefix, client.ExecutionConfig.Name, client.ExecutionConfig.ID)
-		if client.ExecutionConfig.Name == clientName {
-			// Return a copy to prevent TOCTOU race conditions
-			// The caller receives a snapshot of the client state at this point in time
-			m.logger.Debug("%s Found client '%s' with IsCodeModeClient=%v", MCPLogPrefix, clientName, client.ExecutionConfig.IsCodeModeClient)
-			clientCopy := *client
-			return &clientCopy
-		}
+	entry, ok := m.clientMap[config.ID]
+	if !ok {
+		return nil
 	}
-	m.logger.Debug("%s Client '%s' not found", MCPLogPrefix, clientName)
-	return nil
+	// A copy, to prevent TOCTOU race conditions: the caller receives a snapshot of the client
+	// state at this point in time.
+	state := m.snapshot(config.ID, entry)
+	if state.ExecutionConfig == nil {
+		return nil
+	}
+	return state
+}
+
+// configID is config's ID, or "" for a nil config.
+func configID(config *schemas.MCPClientConfig) string {
+	if config == nil {
+		return ""
+	}
+	return config.ID
 }
 
 // GetInjectedTool resolves a provider-injected tool by client name and unprefixed tool
@@ -351,16 +366,13 @@ func (m *MCPManager) GetClientByName(clientName string) *schemas.MCPClientState 
 func (m *MCPManager) GetInjectedTool(ctx context.Context, clientName, toolName string) (schemas.ChatTool, error) {
 	// Find the client under the lock, then read its tools outside it: a ctx-aware
 	// discovery store may read through to slower backing, which must not run under m.mu.
-	var config *schemas.MCPClientConfig
+	config := m.configByName(clientName)
 	var disabled bool
 	m.mu.RLock()
-	for _, client := range m.clientMap {
-		if client.ExecutionConfig == nil || client.ExecutionConfig.Name != clientName {
-			continue
-		}
-		config = client.ExecutionConfig
+	if client, ok := m.clientMap[configID(config)]; ok {
 		disabled = client.State == schemas.MCPConnectionStateDisabled
-		break
+	} else {
+		config = nil
 	}
 	m.mu.RUnlock()
 	if config == nil {
@@ -1010,6 +1022,166 @@ func upstreamContext(ctx context.Context, conn *client.Client, relayed mcp.Clien
 		return ctx, answerable, hasCaller
 	}
 	return client.WithRequestClientCapabilities(ctx, answerable), answerable, hasCaller
+}
+
+// clearParamHeaders removes any stale Mcp-Param-* headers from req.Header and
+// restores Request.Method to MethodToolsCall when it was cleared for a prior
+// modern-protocol attempt (so a legacy retry sends a clean tools/call request).
+func clearParamHeaders(req *mcp.CallToolRequest) {
+	if req.Request.Method == "" {
+		req.Request.Method = string(mcp.MethodToolsCall)
+	}
+	if len(req.Header) == 0 {
+		return
+	}
+	for name := range req.Header {
+		if strings.HasPrefix(strings.ToLower(name), "mcp-param-") {
+			delete(req.Header, name)
+		}
+	}
+}
+
+const (
+	maxSafeParamHeaderInt = 1<<53 - 1
+	minSafeParamHeaderInt = -(1<<53 - 1)
+)
+
+// ApplyParamHeaders attaches SEP-2243 Mcp-Param-* headers derived from tool's
+// validated x-mcp-header input schema bindings when conn speaks a modern protocol
+// revision (2026-07-28+). mcp-go's Client only mirrors those headers when the
+// same Client instance ran tools/list; per-call ephemeral connections, reconnects,
+// and discovery-cached tools skip tools/list on the executing Client.
+//
+// Request.Method is cleared when outbound headers are attached because mcp-go's
+// outboundHeader drops Request.Header whenever Request.Method is non-empty
+// (callToolOnce passes MethodToolsCall directly).
+func ApplyParamHeaders(conn *client.Client, req *mcp.CallToolRequest, tool *schemas.ChatTool) {
+	if conn == nil || req == nil || tool == nil {
+		return
+	}
+	// Check protocol version before any schema inspection so legacy connections
+	// pay only the cheap version check and header cleanup.
+	if !mcp.IsModernProtocol(conn.ProtocolVersion()) {
+		clearParamHeaders(req)
+		return
+	}
+	var bindings []mcp.ParamHeaderBinding
+	if tool.MCP != nil && tool.MCP.HasParamHeaders != nil {
+		if !*tool.MCP.HasParamHeaders {
+			clearParamHeaders(req)
+			return
+		}
+		bindings = tool.MCP.ParamHeaderBindings
+		if len(bindings) == 0 {
+			bindings = schemas.ExtractChatToolParamHeaderBindings(tool)
+		}
+	} else {
+		// Legacy persisted record where HasParamHeaders has not yet been backfilled.
+		bindings = schemas.ExtractChatToolParamHeaderBindings(tool)
+	}
+	if len(bindings) == 0 {
+		clearParamHeaders(req)
+		return
+	}
+	argsMap, ok := paramHeaderArgumentsMap(req.Params.Arguments)
+	if !ok {
+		clearParamHeaders(req)
+		return
+	}
+	clearParamHeaders(req)
+	attached := 0
+	for _, binding := range bindings {
+		rawVal, found := lookupParamHeaderValue(argsMap, binding.Path)
+		if !found || rawVal == nil {
+			continue
+		}
+		prim := normalizeParamHeaderPrimitive(rawVal)
+		if prim == nil {
+			continue
+		}
+		encoded, ok := mcp.EncodeHeaderValue(prim)
+		if !ok {
+			continue
+		}
+		if req.Header == nil {
+			req.Header = make(http.Header, len(bindings))
+		}
+		req.Header.Set(binding.HeaderName(), encoded)
+		attached++
+	}
+	if attached > 0 {
+		req.Request.Method = ""
+	}
+}
+
+func paramHeaderArgumentsMap(args any) (map[string]any, bool) {
+	if args == nil {
+		return nil, false
+	}
+	if m, ok := args.(map[string]any); ok {
+		return m, true
+	}
+	encoded, err := json.Marshal(args)
+	if err != nil {
+		return nil, false
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(encoded, &decoded); err != nil {
+		return nil, false
+	}
+	return decoded, true
+}
+
+func lookupParamHeaderValue(args map[string]any, path []string) (any, bool) {
+	if len(path) == 0 || len(args) == 0 {
+		return nil, false
+	}
+	cur := any(args)
+	for _, key := range path {
+		m, ok := cur.(map[string]any)
+		if !ok || m == nil {
+			return nil, false
+		}
+		cur, ok = m[key]
+		if !ok {
+			return nil, false
+		}
+	}
+	return cur, true
+}
+
+func normalizeParamHeaderPrimitive(value any) any {
+	switch v := value.(type) {
+	case string, bool, int64, int:
+		return v
+	case int32:
+		return int64(v)
+	case uint:
+		if v <= maxSafeParamHeaderInt {
+			return int64(v)
+		}
+		return nil
+	case uint64:
+		if v <= maxSafeParamHeaderInt {
+			return int64(v)
+		}
+		return nil
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) || v != math.Trunc(v) {
+			return nil
+		}
+		if v < minSafeParamHeaderInt || v > maxSafeParamHeaderInt {
+			return nil
+		}
+		return int64(v)
+	case json.Number:
+		if n, err := v.Int64(); err == nil && n >= minSafeParamHeaderInt && n <= maxSafeParamHeaderInt {
+			return n
+		}
+		return nil
+	default:
+		return nil
+	}
 }
 
 // CallUpstreamTool sends call on conn. With relay, a gateway caller gets an upstream's input_required
@@ -1724,8 +1896,15 @@ func fixBranchArraySchemas(branch map[string]any, logger schemas.Logger) {
 	}
 }
 
-// toolMetadata is the title, icons and output schema mcpTool declares, or nil when it declares none.
+// toolMetadata returns the title, icons, output schema and validated parameter-header bindings
+// mcpTool declares. It always records HasParamHeaders (false included) so modern tool calls
+// avoid re-walking unannotated schemas at runtime.
 func toolMetadata(mcpTool *mcp.Tool) *schemas.MCPToolMetadata {
+	if mcpTool == nil {
+		return nil
+	}
+	bindings := schemas.ExtractMCPParamHeaderBindings(mcpTool)
+	hasParamHeaders := len(bindings) > 0
 	outputSchema := mcpTool.RawOutputSchema
 	if outputSchema == nil && declaresOutputSchema(mcpTool.OutputSchema) {
 		outputSchema, _ = json.Marshal(mcpTool.OutputSchema)
@@ -1738,10 +1917,14 @@ func toolMetadata(mcpTool *mcp.Tool) *schemas.MCPToolMetadata {
 	if mcpTool.Meta != nil && (mcpTool.Meta.ProgressToken != nil || len(mcpTool.Meta.AdditionalFields) > 0) {
 		meta, _ = json.Marshal(mcpTool.Meta)
 	}
-	if mcpTool.Title == "" && len(mcpTool.Icons) == 0 && outputSchema == nil && meta == nil {
-		return nil
+	metadata := &schemas.MCPToolMetadata{
+		Title:               mcpTool.Title,
+		Icons:               mcpTool.Icons,
+		OutputSchema:        outputSchema,
+		Meta:                meta,
+		HasParamHeaders:     schemas.Ptr(hasParamHeaders),
+		ParamHeaderBindings: bindings,
 	}
-	metadata := &schemas.MCPToolMetadata{Title: mcpTool.Title, Icons: mcpTool.Icons, OutputSchema: outputSchema, Meta: meta}
 	if meta != nil {
 		metadata.UIResourceURI, metadata.Visibility = appsUIMeta(meta)
 	}

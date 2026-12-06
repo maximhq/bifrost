@@ -1019,6 +1019,8 @@ export const modelProviderKeySchema = z
 		oauth_key_config: oauthKeyConfigSchema.optional(),
 		anthropic_key_config: anthropicKeyConfigSchema.optional(),
 		use_for_batch_api: z.boolean().optional(),
+		// Tri-state: null/absent inherits, true forces content off, false forces it on.
+		disable_content_logging: z.boolean().nullable().optional(),
 		use_anthropic_endpoints: z.boolean().optional(),
 		use_openai_endpoints: z.boolean().optional(),
 		// null clears a stored tier: the key update API keeps every field the payload omits.
@@ -2356,6 +2358,7 @@ export const mcpClientUpdateSchema = z
 				signing_algorithm: z.string().optional(),
 				assertion_audience: z.string().optional(),
 				resource: z.string().optional(),
+				audience: z.string().optional(),
 				auth_mode: z.enum(["secret", "private_key"]).optional(),
 				scopes_text: z.string().optional(),
 				omit_resource: z.boolean().optional(),

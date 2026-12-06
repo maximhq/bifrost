@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bytedance/sonic"
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/internal/llmtests"
 	"github.com/maximhq/bifrost/core/providers/anthropic"
@@ -26,6 +27,288 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 )
+
+// Native ingress is covered by the HTTP integration tests; these cover the neutral SDK types.
+func TestDocumentCitationsRequestRoundTrip(t *testing.T) {
+	const chunks = `[{"type":"text","text":"Budget: $4.2M."},{"type":"text","text":"Audit: 3 March."}]`
+	for _, route := range []string{"responses", "chat"} {
+		t.Run(route, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			var req *schemas.BifrostResponsesRequest
+			switch route {
+			case "responses":
+				req = &schemas.BifrostResponsesRequest{}
+				require.NoError(t, json.Unmarshal([]byte(`{"provider":"bedrock","model":"global.anthropic.claude-haiku-5-5","input":[{"role":"user","content":[{"type":"input_file","filename":"pack","file_content":`+chunks+`,"citations":{"enabled":true}},{"type":"input_text","text":"Cite the budget."}]}]}`), req))
+			default:
+				file := `{"type":"file","file":{"filename":"pack","file_content":` + chunks + `},"citations":{"enabled":true}}`
+				var in schemas.BifrostChatRequest
+				require.NoError(t, json.Unmarshal([]byte(`{"provider":"bedrock","model":"global.anthropic.claude-haiku-5-5","input":[{"role":"user","content":[`+file+`,{"type":"text","text":"Cite the budget."}]}]}`), &in))
+				in.Params = &schemas.ChatParameters{MaxCompletionTokens: schemas.Ptr(128), Reasoning: &schemas.ChatReasoning{Effort: schemas.Ptr("none")}}
+				out, err := bedrock.ToBedrockChatCompletionRequest(ctx, &in)
+				require.NoError(t, err)
+				wire, err := providerUtils.MarshalSorted(out)
+				require.NoError(t, err)
+				assert.True(t, gjson.GetBytes(wire, "messages.0.content.0.document.citations.enabled").Bool(), "%s", wire)
+				assert.Equal(t, "Audit: 3 March.", gjson.GetBytes(wire, "messages.0.content.0.document.source.content.1.text").Str, "%s", wire)
+				req = in.ToResponsesRequest()
+			}
+			if req.Params == nil {
+				req.Params = &schemas.ResponsesParameters{}
+			}
+			req.Params.Reasoning = &schemas.ResponsesParametersReasoning{Effort: schemas.Ptr("none")}
+			req.Params.MaxOutputTokens = schemas.Ptr(128)
+			out, err := bedrock.ToBedrockResponsesRequest(ctx, req)
+			require.NoError(t, err)
+			wire, err := providerUtils.MarshalSorted(out)
+			require.NoError(t, err)
+			doc := gjson.GetBytes(wire, "messages.0.content.0.document")
+			assert.True(t, doc.Get("citations.enabled").Bool(), "%s", wire)
+			assert.Equal(t, "Budget: $4.2M.", doc.Get("source.content.0.text").Str, "%s", wire)
+			assert.Equal(t, "Audit: 3 March.", doc.Get("source.content.1.text").Str, "%s", wire)
+			assert.False(t, doc.Get("format").Exists(), "custom content must not inherit the PDF default: %s", wire)
+		})
+	}
+}
+
+func TestDocumentCitationsS3Ingress(t *testing.T) {
+	var in bedrock.BedrockConverseRequest
+	require.NoError(t, json.Unmarshal([]byte(`{"messages":[{"role":"user","content":[{"document":{"format":"pdf","name":"pack","source":{"s3Location":{"uri":"s3://bucket/key.pdf"}}}}]}]}`), &in))
+	in.ModelID = "us.amazon.nova-2-lite-v1:0"
+	req, err := in.ToBifrostResponsesRequest(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline))
+	require.NoError(t, err)
+	require.Equal(t, schemas.Ptr("s3://bucket/key.pdf"), req.Input[0].Content.ContentBlocks[0].FileURL)
+}
+
+func TestDocumentCitationsConfigIngressRoundTrip(t *testing.T) {
+	for _, config := range []string{"", `,"citations":{}`, `,"citations":{"enabled":false}`, `,"citations":{"enabled":true}`} {
+		var native bedrock.BedrockConverseRequest
+		require.NoError(t, json.Unmarshal([]byte(`{"messages":[{"role":"user","content":[{"document":{"format":"txt","name":"pack","source":{"text":"Budget: $4.2M."}`+config+`}},{"text":"Read the document."}]}]}`), &native))
+		native.ModelID = "global.anthropic.claude-haiku-5-5"
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		req, err := native.ToBifrostResponsesRequest(ctx)
+		require.NoError(t, err)
+		citations := req.Input[0].Content.ContentBlocks[0].Citations
+		if config == "" {
+			require.Nil(t, citations)
+			// An empty neutral config is equivalent to omission.
+			req.Input[0].Content.ContentBlocks[0].Citations = &schemas.Citations{}
+		} else {
+			require.NotNil(t, citations)
+			require.NotNil(t, citations.Enabled)
+			require.Equal(t, strings.Contains(config, "true"), *citations.Enabled)
+		}
+		out, err := bedrock.ToBedrockResponsesRequest(ctx, req)
+		require.NoError(t, err)
+		wire, err := providerUtils.MarshalSorted(out)
+		require.NoError(t, err)
+		got := gjson.GetBytes(wire, "messages.0.content.0.document.citations")
+		if config == "" {
+			require.False(t, got.Exists())
+		} else {
+			require.True(t, got.Get("enabled").Exists(), "explicit false must not disappear")
+			require.Equal(t, *citations.Enabled, got.Get("enabled").Bool())
+		}
+	}
+}
+
+func TestDocumentCitationsResponseRoundTrip(t *testing.T) {
+	for _, tc := range []struct {
+		location, kind, start, end string
+		first, last                int
+	}{
+		{"documentChunk", "content_block_location", "start_block_index", "end_block_index", 0, 1},
+		{"documentChar", "char_location", "start_char_index", "end_char_index", 0, 14},
+		{"documentPage", "page_location", "start_page_number", "end_page_number", 1, 2},
+	} {
+		t.Run(tc.location, func(t *testing.T) {
+			citation := fmt.Sprintf(`{"title":"pack","sourceContent":[{"text":"Budget: "},{"text":"$4.2M."}],"location":{"%s":{"documentIndex":0,"start":%d,"end":%d}}}`, tc.location, tc.first, tc.last)
+			var in bedrock.BedrockConverseResponse
+			require.NoError(t, sonic.Unmarshal([]byte(`{"output":{"message":{"role":"assistant","content":[{"citationsContent":{"content":[{"text":"The budget is $4.2M."}],"citations":[`+citation+`]}}]}},"stopReason":"end_turn"}`), &in))
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			resp, err := in.ToBifrostResponsesResponse(ctx)
+			require.NoError(t, err)
+			chat, err := in.ToBifrostChatResponse(ctx, "global.anthropic.claude-haiku-5-5")
+			require.NoError(t, err)
+			require.NotNil(t, chat.Choices[0].Message.Content.ContentStr)
+			require.Equal(t, "The budget is $4.2M.", *chat.Choices[0].Message.Content.ContentStr)
+			require.NotEmpty(t, resp.Output, "generated text in citationsContent was discarded")
+			block := resp.Output[0].Content.ContentBlocks[0]
+			require.Equal(t, "The budget is $4.2M.", *block.Text)
+			require.Len(t, block.Annotations, 1)
+			assert.Equal(t, tc.kind, block.Annotations[0].Type)
+			assert.Equal(t, "Budget: $4.2M.", *block.Annotations[0].Text)
+			native := anthropic.ToAnthropicResponsesResponse(ctx, resp)
+			wire, err := providerUtils.MarshalSorted(native)
+			require.NoError(t, err)
+			ann := gjson.GetBytes(wire, "content.0.citations.0")
+			assert.Equal(t, tc.kind, ann.Get("type").Str, "%s", wire)
+			assert.Equal(t, "pack", ann.Get("document_title").Str)
+			assert.True(t, ann.Get(tc.start).Exists(), "zero index lost: %s", wire)
+			assert.Equal(t, int64(tc.first), ann.Get(tc.start).Int())
+			assert.Equal(t, int64(tc.last), ann.Get(tc.end).Int())
+			out, err := bedrock.ToBedrockConverseResponse(resp)
+			require.NoError(t, err)
+			wire, err = providerUtils.MarshalSorted(out)
+			require.NoError(t, err)
+			nativeBlock := gjson.GetBytes(wire, "output.message.content.0.citationsContent")
+			assert.Equal(t, "The budget is $4.2M.", nativeBlock.Get("content.0.text").Str, "%s", wire)
+			assert.JSONEq(t, citation, nativeBlock.Get("citations.0").Raw)
+		})
+	}
+}
+
+func TestDocumentCitationsChatRejectsConflictingSources(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	req := &schemas.BifrostChatRequest{Model: "global.anthropic.claude-haiku-5-5", Input: []schemas.ChatMessage{{
+		Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentBlocks: []schemas.ChatContentBlock{{
+			Type:      schemas.ChatContentBlockTypeFile,
+			File:      &schemas.ChatInputFile{FileContent: json.RawMessage(`"Budget."`), FileData: schemas.Ptr("QnVkZ2V0Lg==")},
+			Citations: &schemas.Citations{Enabled: schemas.Ptr(true)},
+		}}},
+	}}}
+	_, err := bedrock.ToBedrockChatCompletionRequest(ctx, req)
+	bad, ok := providerUtils.AsBifrostBadRequestError(err)
+	require.True(t, ok, "got %v", err)
+	require.Equal(t, 400, *bad.StatusCode)
+	require.Contains(t, bad.Error.Message, "cannot be combined")
+}
+
+// An empty file_data beside file_content is no second source: it is ignored, as on the Anthropic path.
+func TestDocumentCitationsEmptyFileDataIsNotAConflict(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	req := &schemas.BifrostChatRequest{Model: "global.anthropic.claude-haiku-5-5", Input: []schemas.ChatMessage{{
+		Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentBlocks: []schemas.ChatContentBlock{{
+			Type:      schemas.ChatContentBlockTypeFile,
+			File:      &schemas.ChatInputFile{FileContent: json.RawMessage(`"Budget."`), FileData: schemas.Ptr(""), Filename: schemas.Ptr("pack")},
+			Citations: &schemas.Citations{Enabled: schemas.Ptr(true)},
+		}}},
+	}}}
+	out, err := bedrock.ToBedrockChatCompletionRequest(ctx, req)
+	require.NoError(t, err)
+	wire, err := providerUtils.MarshalSorted(out)
+	require.NoError(t, err)
+	assert.Equal(t, "Budget.", gjson.GetBytes(wire, "messages.0.content.#(document).document.source.content.0.text").Str, "%s", wire)
+}
+
+// A citationsContent block whose content carries no text adds no empty message: its citations
+// annotate the preceding text, like the content-less Nova web citations.
+func TestDocumentCitationsWithoutGeneratedTextAnnotatePrecedingText(t *testing.T) {
+	for name, content := range map[string]string{"no text field": `[{}]`, "empty text": `[{"text":""}]`, "empty fragments": `[{"text":""},{}]`} {
+		t.Run(name, func(t *testing.T) {
+			var in bedrock.BedrockConverseResponse
+			require.NoError(t, sonic.Unmarshal([]byte(`{"output":{"message":{"role":"assistant","content":[{"text":"The budget is $4.2M."},`+
+				`{"citationsContent":{"content":`+content+`,"citations":[{"title":"pack","sourceContent":[{"text":"Budget: $4.2M."}],"location":{"documentChunk":{"documentIndex":0,"start":0,"end":1}}}]}}]}},"stopReason":"end_turn"}`), &in))
+			resp, err := in.ToBifrostResponsesResponse(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline))
+			require.NoError(t, err)
+			require.Len(t, resp.Output, 1, "no empty text message may be added")
+			block := resp.Output[0].Content.ContentBlocks[0]
+			require.Equal(t, "The budget is $4.2M.", *block.Text)
+			require.Len(t, block.Annotations, 1)
+			assert.Equal(t, "content_block_location", block.Annotations[0].Type)
+		})
+	}
+}
+
+// A citation-only item (a stream that closed a block holding a citation and no text) keeps its
+// citations when the completed response is rendered as Converse.
+func TestDocumentCitationsCitationOnlyItemRendersAsConverse(t *testing.T) {
+	resp := &schemas.BifrostResponsesResponse{Output: []schemas.ResponsesMessage{{
+		Type: schemas.Ptr(schemas.ResponsesMessageTypeMessage), Role: schemas.Ptr(schemas.ResponsesInputMessageRoleAssistant),
+		Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{{
+			Type: schemas.ResponsesOutputMessageContentTypeText, Text: schemas.Ptr(""),
+			ResponsesOutputMessageContentText: &schemas.ResponsesOutputMessageContentText{Annotations: []schemas.ResponsesOutputMessageContentTextAnnotation{{
+				Type: "content_block_location", Index: schemas.Ptr(0), StartBlockIndex: schemas.Ptr(0), EndBlockIndex: schemas.Ptr(1),
+				Filename: schemas.Ptr("pack"), SourceContent: []string{"Budget: $4.2M."},
+			}}},
+		}}},
+	}}}
+	out, err := bedrock.ToBedrockConverseResponse(resp)
+	require.NoError(t, err)
+	wire, err := providerUtils.MarshalSorted(out)
+	require.NoError(t, err)
+	citation := gjson.GetBytes(wire, "output.message.content.#(citationsContent).citationsContent.citations.0")
+	require.True(t, citation.Exists(), "citation-only item lost its citations: %s", wire)
+	assert.Equal(t, int64(1), citation.Get("location.documentChunk.end").Int())
+	assert.Equal(t, "Budget: $4.2M.", citation.Get("sourceContent.0.text").Str)
+
+	// Converting the rendered Converse response back keeps the citation, though no text precedes it.
+	var back bedrock.BedrockConverseResponse
+	require.NoError(t, sonic.Unmarshal(wire, &back))
+	round, err := back.ToBifrostResponsesResponse(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline))
+	require.NoError(t, err)
+	require.Len(t, round.Output, 1, "%s", wire)
+	block := round.Output[0].Content.ContentBlocks[0]
+	require.Len(t, block.Annotations, 1, "citation-only block lost its citation on the way back")
+	assert.Equal(t, "content_block_location", block.Annotations[0].Type)
+	assert.Equal(t, "", *block.Text)
+}
+
+func TestDocumentCitationsPreserveLegacyWeb(t *testing.T) {
+	var in bedrock.BedrockConverseResponse
+	raw := `{"output":{"message":{"role":"assistant","content":[{"text":"Answer"},{"citationsContent":{"citations":[{"location":{"web":{"url":"https://example.com","domain":"example.com"}}}]}}]}},"stopReason":"end_turn"}`
+	require.NoError(t, json.Unmarshal([]byte(raw), &in))
+	resp, err := in.ToBifrostResponsesResponse(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline))
+	require.NoError(t, err)
+	require.Len(t, resp.Output[0].Content.ContentBlocks[0].Annotations, 1)
+	require.Equal(t, "url_citation", resp.Output[0].Content.ContentBlocks[0].Annotations[0].Type)
+	out, err := bedrock.ToBedrockConverseResponse(resp)
+	require.NoError(t, err)
+	wire, err := providerUtils.MarshalSorted(out)
+	require.NoError(t, err)
+	require.JSONEq(t, gjson.Get(raw, "output.message").Raw, gjson.GetBytes(wire, "output.message").Raw)
+
+	state := bedrock.NewBedrockResponsesStreamState()
+	start, bErr, _ := (&bedrock.BedrockStreamEvent{ContentBlockIndex: schemas.Ptr(0), Start: &bedrock.BedrockContentBlockStart{
+		ToolUse: &bedrock.BedrockToolUseStart{ToolUseID: "grounding", Name: string(bedrock.BedrockSystemToolNovaGrounding)},
+	}}).ToBifrostResponsesStream(0, state)
+	require.Nil(t, bErr)
+	events, bErr, _ := (&bedrock.BedrockStreamEvent{ContentBlockIndex: schemas.Ptr(0), Delta: &bedrock.BedrockContentBlockDelta{
+		Citation: &in.Output.Message.Content[1].CitationsContent.Citations[0],
+	}}).ToBifrostResponsesStream(len(start), state)
+	require.Nil(t, bErr)
+	require.Len(t, events, 1)
+	require.Equal(t, "url_citation", events[0].Annotation.Type)
+	final := bedrock.FinalizeBedrockStream(state, len(start)+len(events), &schemas.ResponsesResponseUsage{}, nil)
+	output := final[len(final)-1].Response.Output
+	require.Len(t, output, 1)
+	sources := output[0].Action.ResponsesWebSearchToolCallAction.Sources
+	require.Len(t, sources, 1)
+	require.Equal(t, "https://example.com", sources[0].URL)
+}
+
+func BenchmarkOrdinaryDocumentConversion(b *testing.B) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	req := &schemas.BifrostResponsesRequest{
+		Provider: schemas.Bedrock, Model: "global.anthropic.claude-haiku-5-5",
+		Input: []schemas.ResponsesMessage{{Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+			Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{{
+				Type:                                  schemas.ResponsesInputMessageContentBlockTypeFile,
+				ResponsesInputMessageContentBlockFile: &schemas.ResponsesInputMessageContentBlockFile{Filename: schemas.Ptr("pack.txt"), FileType: schemas.Ptr("text/plain"), FileData: schemas.Ptr("Budget: $4.2M.")},
+			}}},
+		}},
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := bedrock.ToBedrockResponsesRequest(ctx, req); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkDocumentCitationsNativeRequest(b *testing.B) {
+	var request bedrock.BedrockConverseRequest
+	if err := json.Unmarshal([]byte(`{"messages":[{"role":"user","content":[{"document":{"name":"pack","source":{"content":[{"text":"Budget: $4.2M."},{"text":"Audit: March."}]},"citations":{"enabled":true}}},{"text":"Cite it."}]}]}`), &request); err != nil {
+		b.Fatal(err)
+	}
+	request.ModelID = "global.anthropic.claude-haiku-5-5"
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := request.ToBifrostResponsesRequest(ctx); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
 
 func mustMarshalJSON(v interface{}) json.RawMessage {
 	b, err := json.Marshal(v)
@@ -4453,6 +4736,293 @@ func TestNovaReasoningEffortClamped(t *testing.T) {
 			cfgMap, ok := cfg.(map[string]any)
 			require.True(t, ok)
 			assert.Equal(t, want, cfgMap["maxReasoningEffort"], "effort %q should map to %q", in, want)
+		})
+	}
+}
+
+func TestConverseFlatReasoningEffort(t *testing.T) {
+	for _, tc := range []struct {
+		model, effort, want string
+	}{
+		{"global.moonshotai.kimi-k3.1", "minimal", "low"},
+		{"global.moonshotai.kimi-k3.1", "max", "max"},
+		{"global.moonshotai.Kimi-K3.1", "high", "high"},
+		{"global.zai.glm-5.3", "xhigh", "xhigh"},
+		{"global.zai.glm-5.3", "minimal", "low"},
+		{"global.zai.glm-5.3", "none", ""},
+		{"global.zai.glm-5.3", "", ""},
+		{"kimi-next", "none", "none"},
+		// Leave K2 Thinking effort out until its Bedrock support is verified.
+		{"moonshot.kimi-k2-thinking", "high", ""},
+		{"moonshot.Kimi-K2-Thinking", "high", ""},
+		{"moonshot.kimi-k2-thinking", "none", ""},
+		{"moonshot.kimi-k2-thinking", "", ""},
+		{"glm-next", "high", "high"},
+	} {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		t.Run("chat/"+tc.model+"/"+tc.effort, func(t *testing.T) {
+			req := converseEffortChatRequest(t, ctx, tc.model, tc.effort)
+			out, err := bedrock.ToBedrockChatCompletionRequest(ctx, req)
+			require.NoError(t, err)
+			assertConverseFlatReasoningEffort(t, out, tc.want)
+		})
+		t.Run("responses/"+tc.model+"/"+tc.effort, func(t *testing.T) {
+			req := converseEffortResponsesRequest(t, ctx, tc.model, tc.effort)
+			out, err := bedrock.ToBedrockResponsesRequest(ctx, req)
+			require.NoError(t, err)
+			assertConverseFlatReasoningEffort(t, out, tc.want)
+		})
+	}
+
+	t.Run("chat/reasoning without effort", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		req := converseEffortChatRequest(t, ctx, "global.zai.glm-5.3", "")
+		req.Params.Reasoning = &schemas.ChatReasoning{}
+		out, err := bedrock.ToBedrockChatCompletionRequest(ctx, req)
+		require.NoError(t, err)
+		assertConverseFlatReasoningEffort(t, out, "")
+	})
+
+	t.Run("responses/summary without effort", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		req := converseEffortResponsesRequest(t, ctx, "global.zai.glm-5.3", "")
+		req.Params.Reasoning = &schemas.ResponsesParametersReasoning{Summary: new("auto")}
+		out, err := bedrock.ToBedrockResponsesRequest(ctx, req)
+		require.NoError(t, err)
+		assertConverseFlatReasoningEffort(t, out, "")
+	})
+
+	t.Run("empty string effort omitted", func(t *testing.T) {
+		for _, model := range []string{"global.zai.glm-5.3", "global.moonshotai.kimi-k3.1"} {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			chatReq := converseEffortChatRequest(t, ctx, model, "")
+			chatReq.Params.Reasoning = &schemas.ChatReasoning{Effort: schemas.Ptr("")}
+			chatOut, err := bedrock.ToBedrockChatCompletionRequest(ctx, chatReq)
+			require.NoError(t, err)
+			assertConverseFlatReasoningEffort(t, chatOut, "")
+
+			responsesReq := converseEffortResponsesRequest(t, ctx, model, "")
+			responsesReq.Params.Reasoning = &schemas.ResponsesParametersReasoning{Effort: schemas.Ptr("")}
+			responsesOut, err := bedrock.ToBedrockResponsesRequest(ctx, responsesReq)
+			require.NoError(t, err)
+			assertConverseFlatReasoningEffort(t, responsesOut, "")
+		}
+	})
+
+	t.Run("datasheet supports_reasoning_disable overrides family default", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			model      string
+			canDisable bool
+			want       string
+		}{
+			{"glm allows none via datasheet", "global.zai.glm-5.3", true, "none"},
+			{"kimi forbids none via datasheet", "global.moonshotai.kimi-k3.1", false, ""},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				schemas.SetCapabilityResolver(func(_ schemas.ModelProvider, model string) *schemas.ModelCapabilities {
+					if model == tc.model {
+						return &schemas.ModelCapabilities{SupportsReasoningDisable: schemas.Ptr(tc.canDisable)}
+					}
+					return nil
+				})
+				t.Cleanup(func() { schemas.SetCapabilityResolver(nil) })
+
+				ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+				chatOut, err := bedrock.ToBedrockChatCompletionRequest(ctx, converseEffortChatRequest(t, ctx, tc.model, "none"))
+				require.NoError(t, err)
+				assertConverseFlatReasoningEffort(t, chatOut, tc.want)
+
+				responsesOut, err := bedrock.ToBedrockResponsesRequest(ctx, converseEffortResponsesRequest(t, ctx, tc.model, "none"))
+				require.NoError(t, err)
+				assertConverseFlatReasoningEffort(t, responsesOut, tc.want)
+			})
+		}
+	})
+
+	for _, tc := range []struct {
+		alias, model, wire, want string
+	}{
+		{"coding-model", "global.moonshotai.kimi-k3.1", "opaque-profile-id", "low"},
+		{"gpt-4o", "global.moonshotai.kimi-k3.1", "global.moonshotai.kimi-k3.1", "low"},
+		{"gpt-4o", "global.zai.glm-5.3", "global.zai.glm-5.3", "low"},
+		{"gpt-4o", "moonshot.kimi-k2-thinking", "opaque-profile-id", ""},
+	} {
+		t.Run("alias/"+tc.alias+"/"+tc.model, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			ctx.SetValue(schemas.BifrostContextKeyResolvedAlias, &schemas.ResolvedAlias{
+				Key: tc.alias,
+				Config: &schemas.AliasConfig{
+					ModelID: tc.wire, ModelName: &tc.model,
+				},
+			})
+			chat, err := bedrock.ToBedrockChatCompletionRequest(ctx, converseEffortChatRequest(t, ctx, tc.alias, "minimal"))
+			require.NoError(t, err)
+			assertConverseFlatReasoningEffort(t, chat, tc.want)
+			responses, err := bedrock.ToBedrockResponsesRequest(ctx, converseEffortResponsesRequest(t, ctx, tc.alias, "minimal"))
+			require.NoError(t, err)
+			assertConverseFlatReasoningEffort(t, responses, tc.want)
+		})
+	}
+
+	for _, model := range []struct {
+		name, budgetWant, noneWant string
+	}{
+		{"global.moonshotai.kimi-k3.1", "medium", "none"},
+		{"global.zai.glm-5.3", "medium", ""},
+		{"moonshot.kimi-k2-thinking", "", ""},
+	} {
+		for _, tc := range []struct {
+			name   string
+			effort *string
+			budget int
+			want   string
+		}{
+			{"budget only", nil, 2048, model.budgetWant},
+			{"none with budget", schemas.Ptr("none"), 2048, model.noneWant},
+			{"none with dynamic budget", schemas.Ptr("none"), -1, model.noneWant},
+			{"zero budget", nil, 0, model.noneWant},
+			{"none with zero budget", schemas.Ptr("none"), 0, model.noneWant},
+			{"high with zero budget", schemas.Ptr("high"), 0, model.noneWant},
+		} {
+			t.Run(model.name+"/"+tc.name, func(t *testing.T) {
+				ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+				chatReq := converseEffortChatRequest(t, ctx, model.name, "")
+				chatReq.Params.MaxCompletionTokens = new(4096)
+				chatReq.Params.Reasoning = &schemas.ChatReasoning{Effort: tc.effort, MaxTokens: &tc.budget}
+				chat, err := bedrock.ToBedrockChatCompletionRequest(ctx, chatReq)
+				require.NoError(t, err)
+				assertConverseFlatReasoningEffort(t, chat, tc.want)
+				responsesReq := converseEffortResponsesRequest(t, ctx, model.name, "")
+				responsesReq.Params.MaxOutputTokens = new(4096)
+				responsesReq.Params.Reasoning = &schemas.ResponsesParametersReasoning{Effort: tc.effort, MaxTokens: &tc.budget}
+				responses, err := bedrock.ToBedrockResponsesRequest(ctx, responsesReq)
+				require.NoError(t, err)
+				assertConverseFlatReasoningEffort(t, responses, tc.want)
+			})
+		}
+	}
+
+	t.Run("anthropic/messages", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		var req anthropic.AnthropicMessageRequest
+		require.NoError(t, json.Unmarshal([]byte(`{
+			"model":"bedrock/global.zai.glm-5.3","max_tokens":256,
+			"messages":[{"role":"user","content":"Say ok."}],"output_config":{"effort":"low"}
+		}`), &req))
+		out, err := bedrock.ToBedrockResponsesRequest(ctx, req.ToBifrostResponsesRequest(ctx))
+		require.NoError(t, err)
+		assertConverseFlatReasoningEffort(t, out, "low")
+	})
+
+	t.Run("native converse preserves flat effort", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		req := bedrock.BedrockConverseRequest{ModelID: "bedrock/global.zai.glm-5.3"}
+		require.NoError(t, json.Unmarshal([]byte(`{
+			"messages":[{"role":"user","content":[{"text":"Say ok."}]}],
+			"additionalModelRequestFields":{"reasoning_effort":"max"}
+		}`), &req))
+		neutral, err := req.ToBifrostResponsesRequest(ctx)
+		require.NoError(t, err)
+		out, err := bedrock.ToBedrockResponsesRequest(ctx, neutral)
+		require.NoError(t, err)
+		assertConverseFlatReasoningEffort(t, out, "max")
+	})
+}
+
+func assertConverseFlatReasoningEffort(t *testing.T, req *bedrock.BedrockConverseRequest, want string) {
+	t.Helper()
+	body, err := providerUtils.MarshalSorted(req)
+	require.NoError(t, err)
+	fields := gjson.GetBytes(body, "additionalModelRequestFields")
+	if want == "" {
+		assert.False(t, fields.Get("reasoning_effort").Exists(), "outbound body: %s", body)
+	} else {
+		effort := fields.Get("reasoning_effort")
+		assert.Equal(t, gjson.String, effort.Type, "outbound body: %s", body)
+		assert.Equal(t, want, effort.String(), "outbound body: %s", body)
+	}
+	assert.False(t, fields.Get("reasoning.effort").Exists(), "outbound body: %s", body)
+}
+
+func converseEffortChatRequest(tb testing.TB, ctx *schemas.BifrostContext, model, effort string) *schemas.BifrostChatRequest {
+	tb.Helper()
+	var req openai.OpenAIChatRequest
+	payload := `{"model":"bedrock/` + model + `","messages":[{"role":"user","content":"Say ok."}]`
+	if effort != "" {
+		payload += `,"reasoning_effort":"` + effort + `"`
+	}
+	require.NoError(tb, json.Unmarshal([]byte(payload+"}"), &req))
+	return req.ToBifrostChatRequest(ctx)
+}
+
+func converseEffortResponsesRequest(tb testing.TB, ctx *schemas.BifrostContext, model, effort string) *schemas.BifrostResponsesRequest {
+	tb.Helper()
+	var req openai.OpenAIResponsesRequest
+	payload := `{"model":"bedrock/` + model + `","input":"Say ok."`
+	if effort != "" {
+		payload += `,"reasoning":{"effort":"` + effort + `"}`
+	}
+	require.NoError(tb, json.Unmarshal([]byte(payload+"}"), &req))
+	return req.ToBifrostResponsesRequest(ctx)
+}
+
+func BenchmarkConverseReasoningEffort(b *testing.B) {
+	for _, tc := range []struct {
+		name, model, effort string
+		reasoningOnly       bool
+		budget              *int
+	}{
+		{"omitted", "global.zai.glm-5.3", "", false, nil},
+		{"existing", "openai.gpt-oss-120b-1:0", "high", false, nil},
+		{"flat", "global.zai.glm-5.3", "high", false, nil},
+		{"flat-none", "global.zai.glm-5.3", "none", false, nil},
+		{"openai-default", "global.openai.gpt-5.6-luna", "", true, nil},
+		{"grok-default", "us.xai.grok-4.6", "", true, nil},
+		{"flat-budget", "global.zai.glm-5.3", "", false, new(2048)},
+		{"flat-none-budget", "global.zai.glm-5.3", "none", false, new(2048)},
+		{"flat-zero-budget", "global.zai.glm-5.3", "", false, new(0)},
+		{"kimi", "global.moonshotai.kimi-k3.1", "high", false, nil},
+		{"kimi-thinking", "moonshot.kimi-k2-thinking", "high", false, nil},
+		{"kimi-thinking-budget", "moonshot.kimi-k2-thinking", "", false, new(2048)},
+	} {
+		b.Run("chat/"+tc.name, func(b *testing.B) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			req := converseEffortChatRequest(b, ctx, tc.model, tc.effort)
+			if tc.reasoningOnly {
+				req.Params.Reasoning = &schemas.ChatReasoning{}
+			}
+			if tc.budget != nil {
+				if req.Params.Reasoning == nil {
+					req.Params.Reasoning = &schemas.ChatReasoning{}
+				}
+				req.Params.Reasoning.MaxTokens = tc.budget
+				req.Params.MaxCompletionTokens = new(4096)
+			}
+			for b.Loop() {
+				if _, err := bedrock.ToBedrockChatCompletionRequest(ctx, req); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+		b.Run("responses/"+tc.name, func(b *testing.B) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			req := converseEffortResponsesRequest(b, ctx, tc.model, tc.effort)
+			if tc.reasoningOnly {
+				req.Params.Reasoning = &schemas.ResponsesParametersReasoning{Summary: new("auto")}
+			}
+			if tc.budget != nil {
+				if req.Params.Reasoning == nil {
+					req.Params.Reasoning = &schemas.ResponsesParametersReasoning{}
+				}
+				req.Params.Reasoning.MaxTokens = tc.budget
+				req.Params.MaxOutputTokens = new(4096)
+			}
+			for b.Loop() {
+				if _, err := bedrock.ToBedrockResponsesRequest(ctx, req); err != nil {
+					b.Fatal(err)
+				}
+			}
 		})
 	}
 }
@@ -9002,6 +9572,39 @@ func TestGuardTagSuffixValidation_ConversePath(t *testing.T) {
 // burst, and aborted on its idle watchdog. Claude Code sends no flag at all when
 // pointed at a gateway, so Bifrost must default it on for the models Claude Code
 // itself enables on Bedrock.
+func BenchmarkBedrockConverseChatRequest_EagerTools(b *testing.B) {
+	for _, toolset := range []bool{false, true} {
+		name := "no toolset"
+		if toolset {
+			name = "computer toolset"
+		}
+		b.Run(name, func(b *testing.B) {
+			req := &schemas.BifrostChatRequest{
+				Model:  "global.anthropic.claude-opus-5-5",
+				Input:  []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("write the file")}}},
+				Params: &schemas.ChatParameters{},
+			}
+			for _, toolName := range []string{"Read", "Write"} {
+				req.Params.Tools = append(req.Params.Tools, schemas.ChatTool{
+					Type:                schemas.ChatToolTypeFunction,
+					Function:            &schemas.ChatToolFunction{Name: toolName, Parameters: &schemas.ToolFunctionParameters{Type: "object"}},
+					EagerInputStreaming: schemas.Ptr(true),
+				})
+			}
+			if toolset {
+				req.Params.Tools = append(req.Params.Tools, schemas.ChatTool{Type: "computer_toolset_20260801"})
+			}
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+				if _, err := bedrock.ToBedrockChatCompletionRequest(ctx, req); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 func TestBedrockConverseFineGrainedToolStreaming(t *testing.T) {
 	const beta = "fine-grained-tool-streaming-2025-05-14"
 	params := func() *schemas.ToolFunctionParameters {
@@ -9018,6 +9621,7 @@ func TestBedrockConverseFineGrainedToolStreaming(t *testing.T) {
 		noTools    bool
 		clientBeta string
 		serverTool bool
+		toolset    string
 		wantBeta   bool
 	}{
 		{name: "opus 5 tool without flag gets the default", model: "global.anthropic.claude-opus-5", wantBeta: true},
@@ -9029,6 +9633,8 @@ func TestBedrockConverseFineGrainedToolStreaming(t *testing.T) {
 		{name: "no custom tools", model: "global.anthropic.claude-opus-5", noTools: true, wantBeta: false},
 		{name: "non-Anthropic model", model: "amazon.nova-pro-v1:0", eager: schemas.Ptr(true), wantBeta: false},
 		{name: "dedupes against server-tool betas", model: "global.anthropic.claude-opus-5", serverTool: true, wantBeta: true},
+		{name: "beside the computer toolset", model: "global.anthropic.claude-opus-5-5", eager: schemas.Ptr(true), toolset: "computer_toolset_20260801", wantBeta: false},
+		{name: "beside the browser toolset", model: "global.anthropic.claude-opus-5-5", eager: schemas.Ptr(true), toolset: "browser_toolset_20260801", wantBeta: false},
 	}
 
 	for _, tc := range cases {
@@ -9054,6 +9660,9 @@ func TestBedrockConverseFineGrainedToolStreaming(t *testing.T) {
 		}
 
 		t.Run(tc.name+"/responses", func(t *testing.T) {
+			if tc.toolset != "" {
+				t.Skip("a Responses request with a computer tool goes to InvokeModel, not Converse")
+			}
 			req := &schemas.BifrostResponsesRequest{
 				Model:  tc.model,
 				Input:  []schemas.ResponsesMessage{{Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("write the file")}}},
@@ -9089,9 +9698,17 @@ func TestBedrockConverseFineGrainedToolStreaming(t *testing.T) {
 			if tc.serverTool {
 				req.Params.Tools = append(req.Params.Tools, schemas.ChatTool{Type: "memory_20250818", Name: "memory"})
 			}
+			if tc.toolset != "" {
+				req.Params.Tools = append(req.Params.Tools, schemas.ChatTool{Type: schemas.ChatToolType(tc.toolset)})
+			}
 			bedrockReq, err := bedrock.ToBedrockChatCompletionRequest(newCtx(), req)
 			require.NoError(t, err)
 			assertBeta(t, bedrockReq.AdditionalModelRequestFields)
+			if tc.toolset != "" {
+				tunneled, err := json.Marshal(bedrockReq.AdditionalModelRequestFields)
+				require.NoError(t, err)
+				assert.Contains(t, string(tunneled), tc.toolset, "toolset was not tunneled")
+			}
 			if tc.serverTool {
 				raw, ok := bedrockReq.AdditionalModelRequestFields.Get("anthropic_beta")
 				require.True(t, ok)

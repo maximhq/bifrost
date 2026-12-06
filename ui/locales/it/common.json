@@ -191,8 +191,7 @@
 		"toggle": "Mostra/nascondi barra laterale"
 	},
 	"sheet": {
-		"collapse": "Comprimi",
-		"expand": "Espandi"
+		"resizeHandle": "Ridimensiona il pannello"
 	},
 	"tabs": {
 		"showMore_one": "Mostra {{count}} altra scheda",
@@ -291,6 +290,31 @@
 		"stopJob": "Interrompi attività",
 		"keep": "Mantieni"
 	},
+	"listSort": {
+		"sortBy": "Ordina per",
+		"usedDesc": "% usata, dalla più alta",
+		"usedAsc": "% usata, dalla più bassa",
+		"usedTag": "% usata",
+		"spentDesc": "Importo speso, dal più alto",
+		"spentAsc": "Importo speso, dal più basso",
+		"spentTag": "speso",
+		"limitDesc": "Limite di budget, dal più alto",
+		"limitAsc": "Limite di budget, dal più basso",
+		"limitTag": "limite",
+		"tokensDesc": "Token usati, dal più alto",
+		"tokensAsc": "Token usati, dal più basso",
+		"tokensTag": "token",
+		"requestsDesc": "Richieste usate, dal più alto",
+		"requestsAsc": "Richieste usate, dal più basso",
+		"requestsTag": "richieste",
+		"tokenLimitDesc": "Limite di token, dal più alto",
+		"tokenLimitAsc": "Limite di token, dal più basso",
+		"tokenLimitTag": "limite di token",
+		"requestLimitDesc": "Limite di richieste, dal più alto",
+		"requestLimitAsc": "Limite di richieste, dal più basso",
+		"requestLimitTag": "limite di richieste",
+		"clear": "Rimuovi ordinamento"
+	},
 	"tableColumns": {
 		"configAria": "Configurazione delle colonne",
 		"toggle": "Mostra/nascondi colonne",
@@ -303,6 +327,11 @@
 	},
 	"configSyncAlert": {
 		"message": "Questa configurazione è sincronizzata da <code0>config.json</code0>. Gli aggiornamenti futuri a config.json sovrascriveranno le modifiche apportate nell'interfaccia. Se usi config.json per inizializzare la configurazione, puoi ignorare questo avviso."
+	},
+	"configIssuesAlert": {
+		"title": "Parte della dichiarazione di config.json non è stata applicata",
+		"badge": "Problemi di configurazione",
+		"hint": "Il resto della dichiarazione è applicato. Ogni voce qui sopra scompare da sola quando ciò che nomina esiste, ad esempio quando il client MCP mancante viene registrato."
 	},
 	"breadcrumb": {
 		"label": "percorso di navigazione",
@@ -664,6 +693,7 @@
 	},
 	"apiErrors": {
 		"networkUnreachable": "Errore di rete: impossibile connettersi al server",
+		"savedNotApplied": "La modifica è stata salvata, ma questo server non l'ha ancora caricata. Avrà effetto quando il server la caricherà o al riavvio del server.",
 		"unexpected": "Si è verificato un errore imprevisto",
 		"requestTimeout": "Timeout della richiesta",
 		"network": "Errore di rete"

@@ -39,7 +39,7 @@ func TestMatchRedirectURI(t *testing.T) {
 func TestOAuth2IssuerURL(t *testing.T) {
 	t.Run("uses the configured issuer when set", func(t *testing.T) {
 		store := &mockOAuth2Store{}
-		cfg := newTestOAuth2Config(store, configtables.MCPServerAuthModeBoth, false)
+		cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeBoth, false)
 		assert.Equal(t, testIssuer, oauth2IssuerURL(&fasthttp.RequestCtx{}, cfg))
 	})
 
@@ -77,7 +77,7 @@ func TestOAuth2IssuerURL(t *testing.T) {
 // additional issuer whose hostname is the Host (case and default port ignored),
 // else the primary, so a forged Host never names an issuer of its own.
 func TestOAuth2IssuerURL_AdditionalIssuers(t *testing.T) {
-	cfg := withTunnelIssuer(newTestOAuth2Config(&mockOAuth2Store{}, configtables.MCPServerAuthModeOAuth, false))
+	cfg := withTunnelIssuer(newTestOAuth2Config(t, &mockOAuth2Store{}, configtables.MCPServerAuthModeOAuth, false))
 	cfg.ClientConfig.OAuth2ServerConfig.AdditionalIssuerURLs = append(cfg.ClientConfig.OAuth2ServerConfig.AdditionalIssuerURLs,
 		schemas.NewSecretVar("https://other.test/bifrost/"))
 	for host, want := range map[string]string{
@@ -97,19 +97,19 @@ func TestOAuth2IssuerURL_AdditionalIssuers(t *testing.T) {
 	assert.False(t, oauth2ResourceServed(hostCtx("bifrost.test"), cfg, "https://evil.test/mcp", testMCPResource))
 	assert.False(t, oauth2ResourceServed(hostCtx("bifrost.test"), cfg, testTunnelIssuer+"/gateway/claude-code", testMCPResource), "another resource path")
 
-	single := newTestOAuth2Config(&mockOAuth2Store{}, configtables.MCPServerAuthModeOAuth, false)
+	single := newTestOAuth2Config(t, &mockOAuth2Store{}, configtables.MCPServerAuthModeOAuth, false)
 	assert.Equal(t, testIssuer, oauth2IssuerURL(hostCtx("bifrost-tunnel.test"), single), "no additional issuers: always the primary")
 	assert.Equal(t, []string{testIssuer}, oauth2AcceptedIssuers(hostCtx("bifrost-tunnel.test"), single))
 }
 
 func TestOAuth2BrowserBaseURL(t *testing.T) {
 	t.Run("is the issuer when unset", func(t *testing.T) {
-		cfg := newTestOAuth2Config(&mockOAuth2Store{}, configtables.MCPServerAuthModeOAuth, false)
+		cfg := newTestOAuth2Config(t, &mockOAuth2Store{}, configtables.MCPServerAuthModeOAuth, false)
 		assert.Equal(t, testIssuer, oauth2BrowserBaseURL(&fasthttp.RequestCtx{}, cfg))
 	})
 
 	t.Run("is the configured value, without a trailing slash, whatever the request host", func(t *testing.T) {
-		cfg := newTestOAuth2Config(&mockOAuth2Store{}, configtables.MCPServerAuthModeOAuth, false)
+		cfg := newTestOAuth2Config(t, &mockOAuth2Store{}, configtables.MCPServerAuthModeOAuth, false)
 		cfg.ClientConfig.OAuth2ServerConfig.BrowserBaseURL = schemas.NewSecretVar(testBrowserBase + "/")
 		ctx := &fasthttp.RequestCtx{}
 		ctx.Request.Header.SetHost("evil.example")

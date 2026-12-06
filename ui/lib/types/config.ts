@@ -451,6 +451,8 @@ export interface ModelProviderKey {
 	weight: number;
 	enabled?: boolean;
 	use_for_batch_api?: boolean;
+	// The key's own content-logging decision: absent/null inherits, true forces content off, false forces it on.
+	disable_content_logging?: boolean | null;
 	use_anthropic_endpoints?: boolean;
 	use_openai_endpoints?: boolean;
 	service_tier?: ServiceTier | null;
@@ -990,6 +992,10 @@ export interface CoreConfig {
 	header_filter_config?: GlobalHeaderFilterConfig;
 	mcp_external_client_url?: SecretVar;
 	mcp_client_metadata_url?: SecretVar;
+	// How Bifrost names itself to upstream MCP authorization servers; empty uses the defaults.
+	mcp_oauth_client_name?: string;
+	mcp_oauth_client_uri?: string;
+	mcp_oauth_logo_uri?: string;
 	skills_external_client_url?: SecretVar;
 	a2a_external_client_url?: SecretVar;
 	a2a_store_raw_request_response?: boolean;
