@@ -639,6 +639,13 @@ const listAllModelsFallbackKey listModelsContextKey = "list-all-models-catalog-f
 // short-circuit after the pre-hooks, so the post-hooks narrow it and no provider call is made.
 const listAllModelsLastKnownKey listModelsContextKey = "list-all-models-last-known"
 
+// listAllModelsPollSupersededKey carries an *atomic.Bool on a ListAllModels first-page poll.
+// ListAllModels sets it before running a last-known pass for that poll under the poll's request
+// ID; from then on the pass owns that ID's plugin terminal, so an abandoned poll whose provider
+// reply arrives late does not run the post-hooks again (the logging plugin would rewrite the
+// pass's row with the abandoned reply).
+const listAllModelsPollSupersededKey listModelsContextKey = "list-all-models-poll-superseded"
+
 // isExpectedListModelsError reports whether a per-provider list failure is one the aggregate
 // stays silent about: the provider has no keys, does not support listing, or is blocked.
 func isExpectedListModelsError(err *schemas.BifrostError) bool {
@@ -691,6 +698,34 @@ func lastKnownListModels(providerKey schemas.ModelProvider, models []schemas.Mod
 	}
 }
 
+// keyStatusesWithoutRaw returns statuses whose nested errors no longer carry the raw request or
+// response the drop flags withhold from the client (a list-models fallback carries the whole poll
+// error there). It copies the slice and each changed error instead of editing them in place,
+// since the post-hooks that logged them may still hold the originals.
+func keyStatusesWithoutRaw(statuses []schemas.KeyStatus, dropReq, dropResp bool) []schemas.KeyStatus {
+	var out []schemas.KeyStatus
+	for i, ks := range statuses {
+		if ks.Error == nil || !(dropReq && ks.Error.ExtraFields.RawRequest != nil || dropResp && ks.Error.ExtraFields.RawResponse != nil) {
+			continue
+		}
+		if out == nil {
+			out = append([]schemas.KeyStatus(nil), statuses...)
+		}
+		errCopy := *ks.Error
+		if dropReq {
+			errCopy.ExtraFields.RawRequest = nil
+		}
+		if dropResp {
+			errCopy.ExtraFields.RawResponse = nil
+		}
+		out[i].Error = &errCopy
+	}
+	if out == nil {
+		return statuses
+	}
+	return out
+}
+
 // lastKnownListModelsShortCircuit answers a list-models request carrying listAllModelsLastKnownKey
 // with that listing in place of a provider call.
 func lastKnownListModelsShortCircuit(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) *schemas.LLMPluginShortCircuit {
@@ -710,12 +745,14 @@ func lastKnownListModelsShortCircuit(ctx *schemas.BifrostContext, req *schemas.B
 // admit it and the post-hooks narrow it to what the caller may see exactly as for a live poll;
 // the provider is not called again. The pass reuses the poll's request ID (like the poll's later
 // pages do), so plugins keyed on it, such as the logging plugin, record one list-models entry for
-// the provider instead of a second one next to the timed-out poll's.
-func (bifrost *Bifrost) listLastKnownModels(ctx *schemas.BifrostContext, requestID string, req *schemas.BifrostListModelsRequest, pollErr *schemas.BifrostError) *schemas.BifrostListModelsResponse {
+// the provider instead of a second one next to the timed-out poll's. It marks the poll superseded
+// first, so the abandoned poll's late reply does not reach the post-hooks under that ID.
+func (bifrost *Bifrost) listLastKnownModels(ctx *schemas.BifrostContext, requestID string, pollSuperseded *atomic.Bool, req *schemas.BifrostListModelsRequest, pollErr *schemas.BifrostError) *schemas.BifrostListModelsResponse {
 	models := bifrost.lastKnownModelsFromCatalog(req.Provider, req.Unfiltered)
 	if len(models) == 0 {
 		return nil
 	}
+	pollSuperseded.Store(true)
 	lastKnownCtx := schemas.NewBifrostContext(ctx, time.Now().Add(listAllModelsProviderTimeout))
 	defer lastKnownCtx.Cancel()
 	lastKnownCtx.SetValue(schemas.BifrostContextKeyRequestID, requestID)
@@ -846,6 +883,11 @@ func (bifrost *Bifrost) ListAllModels(ctx *schemas.BifrostContext, req *schemas.
 				pageCtx := schemas.NewBifrostContext(ctx, time.Now().Add(listAllModelsProviderTimeout))
 				pageCtx.SetValue(schemas.BifrostContextKeyRequestID, requestID)
 				pageCtx.SetValue(listAllModelsFallbackKey, true)
+				var pollSuperseded *atomic.Bool
+				if providerRequest.PageToken == "" {
+					pollSuperseded = new(atomic.Bool)
+					pageCtx.SetValue(listAllModelsPollSupersededKey, pollSuperseded)
+				}
 				response, bifrostErr := bifrost.ListModelsRequest(pageCtx, providerRequest)
 				pageCtx.Cancel()
 				if bifrostErr != nil {
@@ -857,7 +899,7 @@ func (bifrost *Bifrost) ListAllModels(ctx *schemas.BifrostContext, req *schemas.
 						// tryRequest still waits for it; a poll cut off by the page deadline gets
 						// that answer here instead.
 						if providerRequest.PageToken == "" {
-							if lastKnown := bifrost.listLastKnownModels(ctx, requestID, providerRequest, bifrostErr); lastKnown != nil {
+							if lastKnown := bifrost.listLastKnownModels(ctx, requestID, pollSuperseded, providerRequest, bifrostErr); lastKnown != nil {
 								providerModels = append(providerModels, lastKnown.Data...)
 								providerKeyStatuses = append(providerKeyStatuses, lastKnown.KeyStatuses...)
 								break
@@ -6825,6 +6867,9 @@ func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.Bif
 				if dropResp {
 					extraField.RawResponse = nil
 				}
+				if resp.ListModelsResponse != nil {
+					resp.ListModelsResponse.KeyStatuses = keyStatusesWithoutRaw(resp.ListModelsResponse.KeyStatuses, dropReq, dropResp)
+				}
 			}
 		}
 		return resp, nil
@@ -6858,6 +6903,7 @@ func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.Bif
 				if dropResp {
 					bifrostErrPtr.ExtraFields.RawResponse = nil
 				}
+				bifrostErrPtr.ExtraFields.KeyStatuses = keyStatusesWithoutRaw(bifrostErrPtr.ExtraFields.KeyStatuses, dropReq, dropResp)
 			}
 			if resp != nil {
 				extraField := resp.GetExtraFields()
@@ -6866,6 +6912,9 @@ func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.Bif
 				}
 				if dropResp {
 					extraField.RawResponse = nil
+				}
+				if resp.ListModelsResponse != nil {
+					resp.ListModelsResponse.KeyStatuses = keyStatusesWithoutRaw(resp.ListModelsResponse.KeyStatuses, dropReq, dropResp)
 				}
 			}
 		}
@@ -9122,6 +9171,9 @@ func (bifrost *Bifrost) sendWorkerError(req *ChannelMessage, bifrostError schema
 //   - The governance tracker additionally dedupes on RequestID+attempt.
 //   - A stream's error reaches here only when it never started, so no provider
 //     goroutine will end it; streamPostHooksRan skips one the worker already ended.
+//   - A ListAllModels poll superseded by a last-known pass under its request ID
+//     skips the post-hooks: the pass already ran them for that ID, and running
+//     them again would let the abandoned reply rewrite the pass's log row.
 func (bifrost *Bifrost) billAbandonedTerminal(req *ChannelMessage, result *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) {
 	if req == nil || req.Context == nil {
 		return
@@ -9130,7 +9182,7 @@ func (bifrost *Bifrost) billAbandonedTerminal(req *ChannelMessage, result *schem
 		if bifrostErr != nil && !req.streamPostHooksRan {
 			_, _ = bifrost.runStreamErrorPostHooks(req.Context, bifrostErr)
 		}
-	} else {
+	} else if superseded, _ := req.Context.Value(listAllModelsPollSupersededKey).(*atomic.Bool); superseded == nil || !superseded.Load() {
 		pipeline := bifrost.getPluginPipeline()
 		defer bifrost.releasePluginPipeline(pipeline)
 		pluginCount := len(*bifrost.llmPlugins.Load())

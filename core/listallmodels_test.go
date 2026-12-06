@@ -2,9 +2,11 @@ package bifrost
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -590,10 +592,19 @@ func TestListAllModelsServesLastKnownModelsWhenPollTimesOut(t *testing.T) {
 }
 
 // listModelsRequestIDRecorder records the request ID every list-models pre-hook sees per
-// provider, the key the logging plugin writes its row under.
+// provider, the key the logging plugin writes its row under, and what each post-hook saw.
 type listModelsRequestIDRecorder struct {
-	mu  sync.Mutex
-	ids map[schemas.ModelProvider][]string
+	mu    sync.Mutex
+	ids   map[schemas.ModelProvider][]string
+	posts []listModelsPost
+}
+
+// listModelsPost is one list-models post-hook call: the request ID, the listed model IDs (nil
+// for an error), and whether a key status error still carried a raw response.
+type listModelsPost struct {
+	requestID  string
+	models     []string
+	rawInError bool
 }
 
 func (p *listModelsRequestIDRecorder) GetName() string { return "list-models-request-id-recorder" }
@@ -611,6 +622,23 @@ func (p *listModelsRequestIDRecorder) PreLLMHook(ctx *schemas.BifrostContext, re
 	return req, nil, nil
 }
 func (p *listModelsRequestIDRecorder) PostLLMHook(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+	post := listModelsPost{}
+	post.requestID, _ = ctx.Value(schemas.BifrostContextKeyRequestID).(string)
+	var statuses []schemas.KeyStatus
+	if resp != nil && resp.ListModelsResponse != nil {
+		post.models = modelIDs(resp.ListModelsResponse)
+		statuses = resp.ListModelsResponse.KeyStatuses
+	} else if bifrostErr != nil {
+		statuses = bifrostErr.ExtraFields.KeyStatuses
+	}
+	for _, ks := range statuses {
+		if ks.Error != nil && ks.Error.ExtraFields.RawResponse != nil {
+			post.rawInError = true
+		}
+	}
+	p.mu.Lock()
+	p.posts = append(p.posts, post)
+	p.mu.Unlock()
 	return resp, bifrostErr, nil
 }
 
@@ -688,5 +716,127 @@ func TestListModelsRequestDoesNotServeLastKnownModels(t *testing.T) {
 	resp, bfErr := client.ListModelsRequest(ctx, &schemas.BifrostListModelsRequest{Provider: schemas.Groq})
 	if bfErr == nil {
 		t.Fatalf("expected the poll error from a single-provider list call; got %v", modelIDs(resp))
+	}
+}
+
+// An abandoned poll whose provider answers after the last-known pass has run must not reach the
+// post-hooks again under the shared request ID: the logging plugin would rewrite the pass's row
+// with the late reply.
+func TestListAllModelsLateReplyAfterLastKnownPassSkipsPostHooks(t *testing.T) {
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	lateSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-release
+		openAIStyleModelsHandler("late-model")(w, r)
+	}))
+	t.Cleanup(func() {
+		releaseOnce.Do(func() { close(release) })
+		lateSrv.Close()
+	})
+
+	account := NewMockAccount()
+	account.AddProviderWithBaseURL(schemas.Groq, 1, 10, lateSrv.URL)
+	account.SetKeysForProvider(schemas.Groq, wildcardKey(schemas.Groq))
+	tuneProviderForTest(t, account, schemas.Groq)
+
+	oldTimeout := listAllModelsProviderTimeout
+	listAllModelsProviderTimeout = 400 * time.Millisecond
+	t.Cleanup(func() { listAllModelsProviderTimeout = oldTimeout })
+
+	recorder := &listModelsRequestIDRecorder{ids: map[schemas.ModelProvider][]string{}}
+	client, initErr := Init(context.Background(), schemas.BifrostConfig{
+		Account:      account,
+		Logger:       NewNoOpLogger(),
+		ModelCatalog: &staticListerCatalog{modelsByProvider: map[schemas.ModelProvider][]string{schemas.Groq: {"llama-3.3-70b-versatile"}}},
+		LLMPlugins:   []schemas.LLMPlugin{recorder},
+	})
+	if initErr != nil {
+		t.Fatalf("Init failed: %v", initErr)
+	}
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	defer ctx.Cancel()
+	resp, bfErr := client.ListAllModels(ctx, &schemas.BifrostListModelsRequest{})
+	if bfErr != nil {
+		t.Fatalf("ListAllModels returned error: %s", bfErr.GetErrorString())
+	}
+	if !containsModelID(resp, "groq/llama-3.3-70b-versatile") {
+		t.Fatalf("last-known models for the timed-out provider missing from aggregate; got %v", modelIDs(resp))
+	}
+
+	// The provider answers the abandoned poll now; Shutdown waits for its worker to settle it.
+	releaseOnce.Do(func() { close(release) })
+	client.Shutdown()
+
+	recorder.mu.Lock()
+	posts := append([]listModelsPost(nil), recorder.posts...)
+	recorder.mu.Unlock()
+	if len(posts) != 1 {
+		t.Fatalf("want one list-models post-hook (the last-known pass); got %+v", posts)
+	}
+	for _, id := range posts[0].models {
+		if id == "groq/late-model" {
+			t.Fatalf("the abandoned poll's late reply reached the post-hooks: %+v", posts)
+		}
+	}
+}
+
+// A last-known listing carries the failed poll's error in its key statuses. When raw capture is
+// on only for storage, that nested error's raw response must not reach the client either.
+func TestListAllModelsLastKnownKeyStatusDropsRawFromClient(t *testing.T) {
+	failingSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"error":{"message":"upstream exploded","type":"server_error"}}`))
+	}))
+	t.Cleanup(failingSrv.Close)
+
+	account := NewMockAccount()
+	account.AddProviderWithBaseURL(schemas.Groq, 1, 10, failingSrv.URL)
+	account.SetKeysForProvider(schemas.Groq, wildcardKey(schemas.Groq))
+	tuneProviderForTest(t, account, schemas.Groq)
+	account.configs[schemas.Groq].StoreRawRequestResponse = true
+
+	recorder := &listModelsRequestIDRecorder{ids: map[schemas.ModelProvider][]string{}}
+	client, initErr := Init(context.Background(), schemas.BifrostConfig{
+		Account:      account,
+		Logger:       NewNoOpLogger(),
+		ModelCatalog: &staticListerCatalog{modelsByProvider: map[schemas.ModelProvider][]string{schemas.Groq: {"llama-3.3-70b-versatile"}}},
+		LLMPlugins:   []schemas.LLMPlugin{recorder},
+	})
+	if initErr != nil {
+		t.Fatalf("Init failed: %v", initErr)
+	}
+	t.Cleanup(client.Shutdown)
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	defer ctx.Cancel()
+	resp, bfErr := client.ListAllModels(ctx, &schemas.BifrostListModelsRequest{})
+	if bfErr != nil {
+		t.Fatalf("ListAllModels returned error: %s", bfErr.GetErrorString())
+	}
+	if !containsModelID(resp, "groq/llama-3.3-70b-versatile") {
+		t.Fatalf("last-known models for the failed provider missing from aggregate; got %v", modelIDs(resp))
+	}
+
+	recorder.mu.Lock()
+	posts := append([]listModelsPost(nil), recorder.posts...)
+	recorder.mu.Unlock()
+	captured := false
+	for _, post := range posts {
+		captured = captured || post.rawInError
+	}
+	if !captured {
+		t.Fatalf("the post-hooks saw no raw response on the poll error, so the test proves nothing; got %+v", posts)
+	}
+
+	body, err := json.Marshal(resp)
+	if err != nil {
+		t.Fatalf("marshal aggregate: %v", err)
+	}
+	for _, field := range []string{`"raw_response"`, `"raw_request"`} {
+		if strings.Contains(string(body), field) {
+			t.Fatalf("aggregate sent %s to the client with store-only raw capture: %s", field, body)
+		}
 	}
 }
