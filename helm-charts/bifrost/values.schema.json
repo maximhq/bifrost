@@ -1092,6 +1092,21 @@
               ],
               "description": "Full HTTPS URL where you host Bifrost's Client ID Metadata Document, for upstream MCP servers that cannot reach Bifrost. Publish the document Bifrost serves at /api/oauth/client-metadata.json there unchanged. Unset, the document is served under mcpExternalClientUrl. Supports env var and vault references. Maps to client.mcp_client_metadata_url."
             },
+            "mcpOAuthClientName": {
+              "type": "string",
+              "maxLength": 255,
+              "description": "Name Bifrost presents as its client_name to upstream MCP authorization servers, in its Client ID Metadata Document and in dynamic client registration. At most 255 bytes of UTF-8, with no control characters. Unset, it is \"Bifrost MCP Gateway\". Maps to client.mcp_oauth_client_name."
+            },
+            "mcpOAuthClientUri": {
+              "type": "string",
+              "maxLength": 512,
+              "description": "HTTPS URL of the page Bifrost presents as its client_uri to upstream MCP authorization servers. At most 512 bytes, with no userinfo or fragment. Unset, the Client ID Metadata Document uses mcpExternalClientUrl and dynamic client registration sends none. Maps to client.mcp_oauth_client_uri."
+            },
+            "mcpOAuthLogoUri": {
+              "type": "string",
+              "maxLength": 512,
+              "description": "HTTPS URL of the logo Bifrost presents as its logo_uri to upstream MCP authorization servers, which load it on their consent page. At most 512 bytes, with no userinfo or fragment. Unset, none is sent. Maps to client.mcp_oauth_logo_uri."
+            },
             "bifrostUrl": {
               "anyOf": [
                 {
@@ -4015,6 +4030,7 @@
                         "$ref": "#/$defs/scim_attribute_project_mappings"
                       },
                       "bulkSyncInterval": { "$ref": "#/$defs/scim_bulk_sync_interval" },
+                      "minSessionDuration": { "$ref": "#/$defs/scim_min_session_duration" },
                       "authProxy": { "$ref": "#/$defs/scim_auth_proxy" },
                       "claimScimAttributes": { "$ref": "#/$defs/scim_claim_attributes" },
                       "provisioningToken": { "$ref": "#/$defs/scim_provisioning_token" }
@@ -4108,6 +4124,7 @@
                         "$ref": "#/$defs/scim_attribute_project_mappings"
                       },
                       "bulkSyncInterval": { "$ref": "#/$defs/scim_bulk_sync_interval" },
+                      "minSessionDuration": { "$ref": "#/$defs/scim_min_session_duration" },
                       "authProxy": { "$ref": "#/$defs/scim_auth_proxy" },
                       "claimScimAttributes": { "$ref": "#/$defs/scim_claim_attributes" },
                       "provisioningToken": { "$ref": "#/$defs/scim_provisioning_token" }
@@ -4190,6 +4207,7 @@
                         "$ref": "#/$defs/scim_attribute_project_mappings"
                       },
                       "bulkSyncInterval": { "$ref": "#/$defs/scim_bulk_sync_interval" },
+                      "minSessionDuration": { "$ref": "#/$defs/scim_min_session_duration" },
                       "authProxy": { "$ref": "#/$defs/scim_auth_proxy" },
                       "claimScimAttributes": { "$ref": "#/$defs/scim_claim_attributes" }
                     },
@@ -4270,6 +4288,7 @@
                         "$ref": "#/$defs/scim_attribute_project_mappings"
                       },
                       "bulkSyncInterval": { "$ref": "#/$defs/scim_bulk_sync_interval" },
+                      "minSessionDuration": { "$ref": "#/$defs/scim_min_session_duration" },
                       "authProxy": { "$ref": "#/$defs/scim_auth_proxy" },
                       "claimScimAttributes": { "$ref": "#/$defs/scim_claim_attributes" }
                     },
@@ -4365,6 +4384,7 @@
                         "$ref": "#/$defs/scim_attribute_project_mappings"
                       },
                       "bulkSyncInterval": { "$ref": "#/$defs/scim_bulk_sync_interval" },
+                      "minSessionDuration": { "$ref": "#/$defs/scim_min_session_duration" },
                       "authProxy": { "$ref": "#/$defs/scim_auth_proxy" },
                       "claimScimAttributes": { "$ref": "#/$defs/scim_claim_attributes" }
                     },
@@ -4477,6 +4497,7 @@
                         "$ref": "#/$defs/scim_attribute_project_mappings"
                       },
                       "bulkSyncInterval": { "$ref": "#/$defs/scim_bulk_sync_interval" },
+                      "minSessionDuration": { "$ref": "#/$defs/scim_min_session_duration" },
                       "authProxy": { "$ref": "#/$defs/scim_auth_proxy" },
                       "claimScimAttributes": { "$ref": "#/$defs/scim_claim_attributes" },
                       "provisioningToken": { "$ref": "#/$defs/scim_provisioning_token" }
@@ -4568,6 +4589,7 @@
                         "$ref": "#/$defs/scim_attribute_project_mappings"
                       },
                       "bulkSyncInterval": { "$ref": "#/$defs/scim_bulk_sync_interval" },
+                      "minSessionDuration": { "$ref": "#/$defs/scim_min_session_duration" },
                       "authProxy": { "$ref": "#/$defs/scim_auth_proxy" },
                       "claimScimAttributes": { "$ref": "#/$defs/scim_claim_attributes" },
                       "provisioningToken": { "$ref": "#/$defs/scim_provisioning_token" }
@@ -6949,7 +6971,8 @@
         },
         "type": {
           "type": "string",
-          "enum": ["none", "weaviate", "redis", "qdrant", "pinecone", "chromem"]
+          "enum": ["none", "weaviate", "redis", "qdrant", "pinecone", "chromem", "pgvector"],
+          "description": "Vector store backend. pgvector keeps vectors in a PostgreSQL database with the pgvector extension 0.8.0 or later (vectorStore.pgvector.external, or the chart's PostgreSQL by default); the default bundled postgres:16-alpine image does not include the extension."
         },
         "weaviate": {
           "type": "object",
@@ -7404,6 +7427,60 @@
               "description": "Gzip-compress persisted documents (only used when path is set)"
             }
           }
+        },
+        "pgvector": {
+          "type": "object",
+          "description": "pgvector configuration. pgvector opens its own connection pool, on vectorStore.pgvector.external when enabled and otherwise on the chart's PostgreSQL (postgresql.external, or the bundled one when storage.mode is postgres). Renders into vector_store.config in config.json.",
+          "properties": {
+            "external": {
+              "type": "object",
+              "description": "A separate PostgreSQL database for vectors. When enabled is false, pgvector uses the chart's PostgreSQL.",
+              "properties": {
+                "enabled": {"type": "boolean"},
+                "host": {"type": "string"},
+                "port": {
+                  "description": "PostgreSQL port. Accepts an integer (e.g. 5432) or an env.VAR_NAME string for environment-variable substitution.",
+                  "anyOf": [{"type": "integer", "minimum": 1, "maximum": 65535}, {"type": "string"}]
+                },
+                "user": {"type": "string"},
+                "password": {"type": "string"},
+                "database": {"type": "string"},
+                "sslMode": {"type": "string", "enum": ["disable", "allow", "prefer", "require", "verify-ca", "verify-full"]},
+                "existingSecret": {"type": "string", "description": "Kubernetes secret holding the password; takes precedence over password"},
+                "passwordKey": {"type": "string"},
+                "passwordCommand": {
+                  "type": "object",
+                  "description": "Command executed by Bifrost to produce the PostgreSQL password on stdout. The result is cached for cache_ttl and shared across new physical connections",
+                  "properties": {
+                    "command": {"type": "string", "minLength": 1, "pattern": "^\\S+$"},
+                    "args": {"type": "array", "items": {"type": "string"}},
+                    "timeout": {"type": "string", "pattern": "^[1-9][0-9]*(ns|us|\u00b5s|ms|s|m|h)$"},
+                    "cache_ttl": {"type": "string", "description": "How long a resolved password is reused across new physical connections (default 60s). Keep below the credential's validity window.", "pattern": "^[1-9][0-9]*(ns|us|\u00b5s|ms|s|m|h)$"}
+                  },
+                  "required": ["command"],
+                  "additionalProperties": false
+                },
+                "connMaxLifetime": {"type": "string", "description": "Maximum lifetime of a physical connection (Go duration string)", "pattern": "^[1-9][0-9]*(ns|us|\u00b5s|ms|s|m|h)$"}
+              },
+              "allOf": [
+                {"if": {"properties": {"enabled": {"const": true}}, "required": ["enabled"]}, "then": {"required": ["host", "user", "database"]}},
+                {
+                  "if": {"required": ["passwordCommand"]},
+                  "then": {
+                    "properties": {
+                      "password": {"const": "", "description": "Must be empty when passwordCommand is set: the password is produced by the command instead."},
+                      "existingSecret": {"const": "", "description": "Must be empty when passwordCommand is set: the password is produced by the command instead."}
+                    }
+                  }
+                }
+              ]
+            },
+            "maxIdleConns": {"type": "integer", "minimum": 0, "description": "Maximum idle connections in pgvector's pool (default 5). 0 also means the default, so it is left out of the rendered config."},
+            "maxOpenConns": {"type": "integer", "minimum": 2, "description": "Maximum open connections in pgvector's pool (default 50); adds to the config and logs stores' pools"},
+            "connMaxIdleTime": {"type": "string", "description": "How long an idle connection is kept before being closed (Go duration string, default 5m)", "pattern": "^[1-9][0-9]*(ns|us|\u00b5s|ms|s|m|h)$"},
+            "statementTimeout": {"type": "string", "description": "Server-side statement_timeout on every pgvector connection (Go duration string, default 120s); \"0\" leaves the server default", "pattern": "^(0|[-+]?([0-9]+(\\.[0-9]+)?(ns|us|\u00b5s|ms|s|m|h))+)$"},
+            "idleInTransactionSessionTimeout": {"type": "string", "description": "Server-side idle_in_transaction_session_timeout on every pgvector connection (Go duration string, default 120s); \"0\" leaves the server default", "pattern": "^(0|[-+]?([0-9]+(\\.[0-9]+)?(ns|us|\u00b5s|ms|s|m|h))+)$"}
+          }
         }
       }
     },
@@ -7502,7 +7579,7 @@
       "type": "object",
       "description": "Phrase suggestions for the semantic router: a sample of the vectors the semantic classifier computes is kept under each request's log ID so suggestions can cluster real traffic. Request text stays in the logs.",
       "properties": {
-        "enabled": {"type": "boolean", "description": "Capture a sample of classified requests for phrase suggestions; default false. Captured requests are kept in Bifrost's vector store, which must be a shared one (Weaviate, Qdrant, Redis or Pinecone): with Chromem, or no vector store, nothing is captured and suggestion runs are refused."},
+        "enabled": {"type": "boolean", "description": "Capture a sample of classified requests for phrase suggestions; default false. Captured requests are kept in Bifrost's vector store, which must be a shared one (Weaviate, Qdrant, Redis, Pinecone or pgvector): with Chromem, or no vector store, nothing is captured and suggestion runs are refused."},
         "sample_rate": {"type": "number", "exclusiveMinimum": 0, "maximum": 1, "description": "Share of classified requests captured; default 0.1."},
         "lookback_days": {"type": "integer", "minimum": 1, "maximum": 90, "description": "Days of captured traffic suggestions draw on, and how long captured vectors are kept (never longer than the logs); default 7."},
         "schedule": {
@@ -10215,6 +10292,10 @@
             "resource": {
               "type": "string",
               "description": "Resource indicator (RFC 8707) sent on the token request. Omitted: the MCP server URL. Empty string: not sent, for authorization servers that reject it. Renders into resource."
+            },
+            "audience": {
+              "type": "string",
+              "description": "audience parameter sent on the token request, for authorization servers such as Auth0 that choose the API from it (the API Identifier). Empty (default): not sent. Renders into audience."
             }
           },
           "required": ["clientId"],
@@ -11894,6 +11975,12 @@
       "pattern": "^([0-9]+d|([0-9]+(\\.[0-9]+)?(h|m|s))+)$",
       "default": "24h",
       "description": "How often the directory reconcile lists the IdP's users through its admin API and deprovisions the ones it no longer returns, as whole days or h/m/s pairs (e.g. '12h', '1h30m', '7d'). Must be between 1h and 30d. Defaults to 24h. Inert when SCIM provisioning is enabled or the provider has no directory API access (e.g. Okta without apiToken)."
+    },
+    "scim_min_session_duration": {
+      "type": "string",
+      "pattern": "^([0-9]+d|([0-9]+(\\.[0-9]+)?(h|m|s))+)$",
+      "default": "30m",
+      "description": "Shortest lifetime of a Bifrost SSO session before it is re-checked with the IdP, as whole days or h/m/s pairs (e.g. '30m', '8h', '1d'). A session lasts the longer of this and the IdP token's expiry. Must be between 5m and 7d. Defaults to 30m. Longer values mean fewer IdP calls, but role changes and IdP-side disables take longer to reach signed-in users. Applies whether or not SCIM provisioning is enabled."
     },
     "scim_attribute_business_unit_mappings": {
       "type": "array",

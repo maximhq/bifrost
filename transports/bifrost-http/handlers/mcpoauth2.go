@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/fasthttp/router"
-	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
@@ -22,23 +21,35 @@ import (
 
 // OAuth2Handler manages HTTP requests for OAuth2 operations
 type OAuthHandler struct {
-	client        *bifrost.Bifrost
 	store         *lib.Config
 	oauthProvider *oauth2.OAuth2Provider
-	mcpManager    MCPManager // discovers with a caller's new token; nil skips that
+	manager       MCPManager // discovers with a caller's new token
 }
 
-// NewOAuthHandler creates a new OAuth handler instance
-func NewOAuthHandler(oauthProvider *oauth2.OAuth2Provider, client *bifrost.Bifrost, store *lib.Config, mcpManager MCPManager) *OAuthHandler {
+// NewOAuthHandler creates a new OAuth handler instance. oauthProvider, store (with its per-user
+// discovery store) and manager are required.
+func NewOAuthHandler(oauthProvider *oauth2.OAuth2Provider, store *lib.Config, manager MCPManager) (*OAuthHandler, error) {
+	if oauthProvider == nil {
+		return nil, MissingDependency("oauth", "oauthProvider")
+	}
+	if store == nil {
+		return nil, MissingDependency("oauth", "store")
+	}
+	if store.MCPPerUserDiscoveryStore == nil {
+		return nil, MissingDependency("oauth", "store.MCPPerUserDiscoveryStore")
+	}
+	if manager == nil {
+		return nil, MissingDependency("oauth", "manager")
+	}
 	// A metadata-document client_id follows the base these paths are served under.
 	oauthProvider.SetClientMetadataDocumentPaths(oauthCallbackPath, oauthClientMetadataPath)
 	oauthProvider.SetHostedClientMetadataDocumentURL(store.GetMCPClientMetadataURL)
+	oauthProvider.SetClientIdentity(store.GetMCPOAuthClientIdentity)
 	return &OAuthHandler{
-		client:        client,
 		store:         store,
 		oauthProvider: oauthProvider,
-		mcpManager:    mcpManager,
-	}
+		manager:       manager,
+	}, nil
 }
 
 // RegisterRoutes registers all OAuth-related routes
@@ -60,17 +71,25 @@ const (
 func (h *OAuthHandler) handleClientMetadataDocument(ctx *fasthttp.RequestCtx) {
 	base := lib.BuildBaseURL(ctx, h.store.GetMCPExternalClientURL())
 	redirectURI := base + oauthCallbackPath
+	identity := h.oauthProvider.ClientIdentity()
+	if identity.URI == "" {
+		identity.URI = base
+	}
 	ctx.Response.Header.Set("Cache-Control", "public, max-age=3600")
-	SendJSON(ctx, map[string]any{
+	doc := map[string]any{
 		"client_id":                  h.oauthProvider.ClientMetadataDocumentURL(redirectURI),
-		"client_name":                oauth2.ClientName,
-		"client_uri":                 base,
+		"client_name":                identity.Name,
+		"client_uri":                 identity.URI,
 		"redirect_uris":              []string{redirectURI},
 		"grant_types":                []string{"authorization_code", "refresh_token"},
 		"response_types":             []string{"code"},
 		"token_endpoint_auth_method": "none",
 		"application_type":           oauth2.ApplicationTypeFor(redirectURI),
-	})
+	}
+	if identity.LogoURI != "" {
+		doc["logo_uri"] = identity.LogoURI
+	}
+	SendJSON(ctx, doc)
 }
 
 // handleOAuthCallback handles the upstream OAuth provider callback. Performs
@@ -162,8 +181,8 @@ func (h *OAuthHandler) handleOAuthCallback(ctx *fasthttp.RequestCtx) {
 // earlier discovery is dropped, and connecting once the client is verified
 // discovers with the new token.
 func (h *OAuthHandler) discoverAfterOAuthSignIn(parent context.Context, completion *schemas.UserOAuthCompletion) string {
-	store := perUserDiscoveryStore(h.store)
-	if completion == nil || store == nil || h.mcpManager == nil || h.store.ConfigStore == nil {
+	store := h.store.MCPPerUserDiscoveryStore
+	if completion == nil || h.store.ConfigStore == nil {
 		return ""
 	}
 	ctx, cancel := context.WithTimeout(parent, signInDiscoveryTimeout)
@@ -192,7 +211,7 @@ func (h *OAuthHandler) discoverAfterOAuthSignIn(parent context.Context, completi
 		dropSignInDiscovery(parent, store, config, mode, identity)
 		return config.Name
 	}
-	discovery, err := h.mcpManager.VerifyPerUserOAuthConnection(ctx, config, accessToken)
+	discovery, err := h.manager.VerifyPerUserOAuthConnection(ctx, config, accessToken)
 	if err != nil {
 		logger.Warn("[oauth] failed to discover the tools of MCP client %s after a per-user sign-in: %v", config.Name, err)
 		dropSignInDiscovery(parent, store, config, mode, identity)
@@ -257,7 +276,7 @@ func (h *OAuthHandler) redirectCallbackFailure(ctx *fasthttp.RequestCtx, state, 
 // its MCP client. A failed lookup is logged and returns no origin, which keeps
 // the default page.
 func (h *OAuthHandler) flowOrigin(ctx context.Context, state string) (origin, mcpClientID string) {
-	if state == "" || h.store == nil || h.store.ConfigStore == nil {
+	if state == "" || h.store.ConfigStore == nil {
 		return "", ""
 	}
 	flow, err := h.store.ConfigStore.GetOauthUserSessionByState(ctx, state)
@@ -442,7 +461,7 @@ func (h *OAuthHandler) revokeOAuthConfig(ctx *fasthttp.RequestCtx) {
 	configID := ctx.UserValue("id").(string)
 
 	var before map[string]any
-	if h.store != nil && h.store.ConfigStore != nil {
+	if h.store.ConfigStore != nil {
 		cfg, err := h.store.ConfigStore.GetOauthConfigByID(ctx, configID)
 		if err != nil {
 			SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to load OAuth config: %v", err))

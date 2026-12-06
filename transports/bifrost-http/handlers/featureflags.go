@@ -21,12 +21,15 @@ type FeatureFlagsHandler struct {
 	configStore configstore.ConfigStore
 }
 
-// NewFeatureFlagsHandler wires the handler to its dependencies. Both must
-// be non-nil at server boot; the handler intentionally does not lazily
-// resolve them because feature flag state is needed during request
-// dispatch and a missing store would cause silent off-by-default behavior.
-func NewFeatureFlagsHandler(store *featureflags.Store, configStore configstore.ConfigStore) *FeatureFlagsHandler {
-	return &FeatureFlagsHandler{store: store, configStore: configStore}
+// NewFeatureFlagsHandler wires the handler to its dependencies. store is required; the handler
+// intentionally does not lazily resolve it because feature flag state is needed during request
+// dispatch and a missing store would cause silent off-by-default behavior. configStore is nil when
+// the config store is disabled; the routes then answer 503 from RequireConfigStoreMiddleware.
+func NewFeatureFlagsHandler(store *featureflags.Store, configStore configstore.ConfigStore) (*FeatureFlagsHandler, error) {
+	if store == nil {
+		return nil, MissingDependency("feature flags", "store")
+	}
+	return &FeatureFlagsHandler{store: store, configStore: configStore}, nil
 }
 
 // RegisterRoutes mounts the feature flag endpoints. Only GET and PUT are
