@@ -248,6 +248,7 @@ type BifrostHTTPServer struct {
 	relays                 *relay.Manager
 	RelaysHandler          *handlers.RelaysHandler
 	endpointSweeperCancel  context.CancelFunc
+	endpointSweeperDone    chan struct{}
 	endpointSweeperMu      sync.Mutex // serializes sweeper restarts from concurrent plugin reloads
 	agentGatewayGRPCServer *handlers.AgentGatewayGRPCServer
 }
@@ -2772,8 +2773,18 @@ func (s *BifrostHTTPServer) RemovePlugin(ctx context.Context, displayName string
 		_, isObservability = plugin.(schemas.ObservabilityPlugin)
 	}
 
+	// Stop and drain the relay sweeper before unregistering governance so an
+	// in-flight sweep cannot report against a closed governance store.
+	isGovernance := s.Ctx != nil && name == s.getGovernancePluginName()
+	if isGovernance {
+		s.stopEndpointJobSweeper()
+	}
+
 	// 1. Unregister from config
 	if err := s.Config.UnregisterPlugin(name); err != nil {
+		if isGovernance {
+			s.startEndpointJobSweeper(s.endpointUsageReporter())
+		}
 		return err
 	}
 
@@ -2783,7 +2794,7 @@ func (s *BifrostHTTPServer) RemovePlugin(ctx context.Context, displayName string
 	}
 
 	// The relay sweeper holds the governance reporter, so it restarts without the removed plugin.
-	if s.Ctx != nil && name == s.getGovernancePluginName() {
+	if isGovernance {
 		s.startEndpointJobSweeper(s.endpointUsageReporter())
 	}
 
