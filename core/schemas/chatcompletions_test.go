@@ -976,3 +976,23 @@ func TestChatAssistantMessageFoldDoesNotMutateCaller(t *testing.T) {
 // "present but empty" (pointer to "") — a plain string field cannot express the difference,
 // and the whole point of several cases below is that the two are not the same thing.
 func strPtr(s string) *string { return &s }
+
+// TestChatToolRoundTripPreservesExplicitEmptyRequired checks that an explicit
+// required: [] survives decode and re-encode on the /v1/chat/completions ingress.
+func TestChatToolRoundTripPreservesExplicitEmptyRequired(t *testing.T) {
+	in := `{"type":"function","function":{"name":"run_tests","parameters":{"type":"object","properties":{},"required":[],"additionalProperties":false},"strict":true}}`
+	var tool ChatTool
+	if err := Unmarshal([]byte(in), &tool); err != nil {
+		t.Fatal(err)
+	}
+	if tool.Function == nil || tool.Function.Parameters == nil || tool.Function.Parameters.Required == nil {
+		t.Fatal("decode must keep an explicit [] distinct from an absent required")
+	}
+	out, err := MarshalSorted(tool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(out) != in {
+		t.Fatalf("got  %s\nwant %s", out, in)
+	}
+}

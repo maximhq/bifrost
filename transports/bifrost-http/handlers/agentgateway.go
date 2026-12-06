@@ -77,9 +77,10 @@ type AgentGatewayVirtualKeyValidator interface {
 type AgentManager interface {
 	CreateAgentRegistration(ctx context.Context, req agent.CreateRequest) (schemas.AgentRegistrationView, error)
 	UpdateAgentRegistration(ctx context.Context, name string, req agent.UpdateRequest) (schemas.AgentRegistrationView, error)
-	// DeleteAgentRegistration deletes a registration. When the delete is saved but an in-memory
-	// follow-up fails, it returns a *lib.SavedNotAppliedError, which the handler answers
-	// as a saved delete whose memory is stale.
+	// DeleteAgentRegistration deletes a registration, then drops the agent's record; the records
+	// that held a grant of the agent are re-read with it. When the delete is saved but memory cannot
+	// follow, it returns a *lib.SavedNotAppliedError, which the handler answers as a saved delete
+	// whose memory is stale.
 	DeleteAgentRegistration(ctx context.Context, name string) error
 }
 
@@ -180,6 +181,7 @@ func (h *AgentGatewayHandler) RegisterManagementRoutes(r *router.Router, middlew
 	r.DELETE("/api/agents/push-configs/{agent}/{task}/{config}", lib.ChainMiddlewares(h.deletePushConfig, middlewares...))
 	r.POST("/api/agents", lib.ChainMiddlewares(h.create, middlewares...))
 	r.POST("/api/agents/inspect", lib.ChainMiddlewares(h.inspect, middlewares...))
+	r.POST("/api/agents/{name}/inspect", lib.ChainMiddlewares(h.inspect, middlewares...))
 	r.GET("/api/agents", lib.ChainMiddlewares(h.list, middlewares...))
 	r.GET("/api/agents/{name}", lib.ChainMiddlewares(h.get, middlewares...))
 	r.PUT("/api/agents/{name}", lib.ChainMiddlewares(h.update, middlewares...))
@@ -360,6 +362,9 @@ func (h *AgentGatewayHandler) create(ctx *fasthttp.RequestCtx) {
 	SendJSON(ctx, view)
 }
 
+// inspect fetches an agent card without registering it. On
+// /api/agents/{name}/inspect it refetches that saved agent's card with its stored
+// credentials in place of the masked placeholders the management API returns.
 func (h *AgentGatewayHandler) inspect(ctx *fasthttp.RequestCtx) {
 	var req agent.InspectRequest
 	if err := json.Unmarshal(ctx.PostBody(), &req); err != nil {
@@ -373,8 +378,14 @@ func (h *AgentGatewayHandler) inspect(ctx *fasthttp.RequestCtx) {
 	defer cancel()
 	bypassed, _ := ctx.UserValue(schemas.BifrostContextKeyAuthBypassed).(bool)
 	workCtx = agent.WithPublicTargetsOnly(workCtx, bypassed)
-	result, err := h.runtime.Inspect(workCtx, req)
+	result, err := h.runtime.Inspect(workCtx, pathName(ctx), req)
 	if err != nil {
+		// A missing agent is a 404, and a failed agent lookup is a generic 500
+		// that carries no store details.
+		if errors.Is(err, configstore.ErrNotFound) || errors.Is(err, agent.ErrNotFound) || errors.Is(err, agent.ErrRegistrationLookup) {
+			h.managementError(ctx, err)
+			return
+		}
 		var blocked *network.PrivateTargetNotAllowedError
 		if errors.As(err, &blocked) || errors.Is(err, agent.ErrInvalidRegistration) {
 			sendAgentGatewayError(ctx, fasthttp.StatusBadRequest, err.Error())
@@ -469,8 +480,7 @@ func (h *AgentGatewayHandler) delete(ctx *fasthttp.RequestCtx) {
 	name := pathName(ctx)
 	workCtx, cancel := RequestWorkContext(ctx, RequestWorkTimeout)
 	defer cancel()
-	// Read the grants before deleting so the virtual keys whose cascade-deleted
-	// rows just disappeared stop carrying a stale grant for this agent name.
+	// The registration is read for the audit snapshot.
 	previous, err := h.runtime.Get(workCtx, name)
 	if err != nil {
 		h.managementError(ctx, err)
@@ -482,12 +492,8 @@ func (h *AgentGatewayHandler) delete(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	lib.RecordAuditChange(ctx, "agent.deleted", "agent", name, name, auditAgentRegistration(&previous), nil)
-	refreshErr := h.refreshAgent(workCtx, name, true)
-	// The keys are reloaded even when the agent's own refresh failed: a retried delete finds no
-	// registration, so it would never reach the keys the agent was granted to.
-	reloadErr := reloadGrantingVirtualKeys(workCtx, h.governanceManager, previous.VirtualKeyIDs)
-	if err := errors.Join(refreshErr, reloadErr, saveErr); err != nil {
-		logger.Error("failed to reload in-memory state after deleting agent %s: %v", name, err)
+	if saveErr != nil {
+		logger.Error("failed to reload in-memory state after deleting agent %s: %v", name, saveErr)
 		SendReloadFailure(ctx, "Agent deleted")
 		return
 	}

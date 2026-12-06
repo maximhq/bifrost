@@ -5441,6 +5441,7 @@ func (s *expiryCleanupTestStore) GetVirtualKey(_ context.Context, id string) (*c
 	return &copied, nil
 }
 
+// DeleteVirtualKey deletes the key and records it.
 func (s *expiryCleanupTestStore) DeleteVirtualKey(_ context.Context, id string, _ ...*gorm.DB) error {
 	if _, ok := s.keys[id]; !ok {
 		return configstore.ErrNotFound
@@ -5450,6 +5451,8 @@ func (s *expiryCleanupTestStore) DeleteVirtualKey(_ context.Context, id string, 
 	return nil
 }
 
+// DeleteExpiredVirtualKey deletes and records the key when it is expired and eligible, and returns a
+// nil row otherwise.
 func (s *expiryCleanupTestStore) DeleteExpiredVirtualKey(_ context.Context, id string, now time.Time, includeUnset bool) (*configstoreTables.TableVirtualKey, error) {
 	vk, ok := s.keys[id]
 	if !ok {
@@ -5474,6 +5477,7 @@ type expiryCleanupTestManager struct {
 	removed []string
 }
 
+// RemoveVirtualKey records the removed key.
 func (m *expiryCleanupTestManager) RemoveVirtualKey(_ context.Context, id string) error {
 	m.removed = append(m.removed, id)
 	return nil

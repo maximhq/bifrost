@@ -913,13 +913,9 @@ func (h *RoutingHandler) deleteRoutingRule(ctx *fasthttp.RequestCtx) {
 			SendError(ctx, 404, "Routing rule not found")
 			return
 		}
-		SendError(ctx, 500, fmt.Sprintf("Failed to delete routing rule from database: %v", err))
+		logger.Error("failed to delete routing rule %s: %v", ruleID, err)
+		SendError(ctx, 500, "Failed to delete routing rule from database")
 		return
-	}
-
-	// Remove from in-memory store via manager callback (non-fatal: DB already updated)
-	if err := h.manager.RemoveRoutingRule(ctx, ruleID); err != nil {
-		logger.Error("failed to remove routing rule from memory: %v", err)
 	}
 
 	targetName := ruleID
@@ -929,6 +925,11 @@ func (h *RoutingHandler) deleteRoutingRule(ctx *fasthttp.RequestCtx) {
 		before = existing
 	}
 	lib.RecordAuditChange(ctx, "routing_rule.deleted", "routing_rule", ruleID, targetName, before, nil)
+	if err := h.manager.RemoveRoutingRule(ctx, ruleID); err != nil {
+		logger.Error("failed to remove routing rule %s from memory after its delete: %v", ruleID, err)
+		SendReloadFailure(ctx, "Routing rule deleted")
+		return
+	}
 	SendJSON(ctx, map[string]interface{}{
 		"message": "Routing rule deleted successfully",
 	})

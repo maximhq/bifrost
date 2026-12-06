@@ -55,6 +55,11 @@ type GovernanceManager interface {
 	// without it that switch clears the usage of every window that opened before
 	// the current boundary.
 	AdoptCalendarAlignmentInMemory(ctx context.Context, owner BudgetUsageResetOwner, budgetIDs []string, rateLimitIDs []string) error
+	// RemoveVirtualKey, RemoveTeam, RemoveCustomer, RemoveModelConfig and RemoveVirtualMCP make memory
+	// follow a delete the handler committed: the deleted record is dropped without reading its row,
+	// and the live store follows its links in the same refresh, removing the records it owns and
+	// re-reading the records that named it; the caches bound to the record are evicted on every exit.
+	// A failure means memory did not follow the saved delete.
 	RemoveVirtualKey(ctx context.Context, id string) error
 	ReloadTeam(ctx context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableTeam, error)
 	RemoveTeam(ctx context.Context, id string) error
@@ -216,6 +221,24 @@ func lookupManagedByResolver(scope string) (ManagedByResolver, bool) {
 // tracked OUTSIDE the VK's own budget rows
 type ExternalQuotaBudgetResolver func(ctx context.Context, vk *configstoreTables.TableVirtualKey) (*ExternalQuotaBudgetResult, error)
 
+// ExternalGovernance is the budgets and effective rate limit that govern a key or an entity from
+// elsewhere, such as an access profile.
+type ExternalGovernance struct {
+	Budgets   []configstoreTables.TableBudget
+	RateLimit *configstoreTables.TableRateLimit
+}
+
+// ExternalGovernanceBatchResolver is ExternalQuotaBudgetResolver's budgets and rate limit for many
+// keys at once. The map holds an entry for every key governed from elsewhere; keys absent from it
+// keep their own.
+type ExternalGovernanceBatchResolver func(ctx context.Context, vks []*configstoreTables.TableVirtualKey) (map[string]ExternalGovernance, error)
+
+// ExternalEntityGovernanceResolver returns, keyed by entity id, the governance of the given teams,
+// customers or business units that comes from elsewhere (enterprise: the entity access profile a
+// list row shows in place of the entity's own limits). Entities absent from the map keep their own.
+// kind is "team", "customer" or "business_unit".
+type ExternalEntityGovernanceResolver func(ctx context.Context, kind string, ids []string) (map[string]ExternalGovernance, error)
+
 // VirtualKeyAssigneeResolver returns the user each of the given virtual keys is
 // assigned to, keyed by virtual key ID. Keys with no assignee are simply absent
 // from the map. Batched rather than per-key because the list endpoint resolves a
@@ -279,6 +302,12 @@ type GovernanceHandler struct {
 	// but whose usage lives outside the VK's own budget rows (enterprise
 	// access-profile-managed VKs). Injected at construction; nil on OSS builds.
 	externalQuotaBudgetResolver ExternalQuotaBudgetResolver
+	// externalGovernanceBatchResolver, when non-nil, answers externalQuotaBudgetResolver for a whole
+	// key list; the usage sorts use it. Nil on OSS builds.
+	externalGovernanceBatchResolver ExternalGovernanceBatchResolver
+	// externalEntityGovernanceResolver, when non-nil, supplies the entity profile limits the team and
+	// customer usage sorts order by. Nil on OSS builds.
+	externalEntityGovernanceResolver ExternalEntityGovernanceResolver
 	// virtualKeyAssigneeResolver, when non-nil, supplies the user each VK is
 	// assigned to (enterprise: the enterprise_virtual_key_users link). Injected at
 	// construction; nil on OSS builds, which have no user directory.
@@ -2039,6 +2068,9 @@ func (h *GovernanceHandler) getVirtualKeys(ctx *fasthttp.RequestCtx) {
 		// assigned_user would read as "assigned to nobody" rather than "unknown".
 		h.applyAssignees(ctx, hydratedVKs)
 		h.applyBusinessUnits(ctx, hydratedVKs)
+		if redactValuesRequested(ctx) {
+			maskVirtualKeyValues(hydratedVKs)
+		}
 		SendJSON(ctx, map[string]interface{}{
 			"virtual_keys": hydratedVKs,
 			"count":        len(hydratedVKs),
@@ -2114,7 +2146,13 @@ func (h *GovernanceHandler) getVirtualKeys(ctx *fasthttp.RequestCtx) {
 		} else if params.Offset < 0 {
 			params.Offset = 0
 		}
-		virtualKeys, totalCount, err := h.configStore.GetVirtualKeysPaginated(ctx, params)
+		var virtualKeys []configstoreTables.TableVirtualKey
+		var totalCount int64
+		if IsUsageSort(params.SortBy) {
+			virtualKeys, totalCount, err = h.getVirtualKeysSortedByUsage(ctx, params)
+		} else {
+			virtualKeys, totalCount, err = h.configStore.GetVirtualKeysPaginated(ctx, params)
+		}
 		if err != nil {
 			logger.Error("failed to retrieve virtual keys: %v", err)
 			SendError(ctx, 500, "Failed to retrieve virtual keys")
@@ -2131,6 +2169,9 @@ func (h *GovernanceHandler) getVirtualKeys(ctx *fasthttp.RequestCtx) {
 		}
 		h.applyAssignees(ctx, virtualKeyPtrs(virtualKeys))
 		h.applyBusinessUnits(ctx, virtualKeyPtrs(virtualKeys))
+		if redactValuesRequested(ctx) {
+			maskVirtualKeyValues(virtualKeyPtrs(virtualKeys))
+		}
 		SendJSON(ctx, map[string]interface{}{
 			"virtual_keys": virtualKeys,
 			"count":        len(virtualKeys),
@@ -2158,6 +2199,9 @@ func (h *GovernanceHandler) getVirtualKeys(ctx *fasthttp.RequestCtx) {
 	}
 	h.applyAssignees(ctx, virtualKeyPtrs(virtualKeys))
 	h.applyBusinessUnits(ctx, virtualKeyPtrs(virtualKeys))
+	if redactValuesRequested(ctx) {
+		maskVirtualKeyValues(virtualKeyPtrs(virtualKeys))
+	}
 	SendJSON(ctx, map[string]interface{}{
 		"virtual_keys": virtualKeys,
 		"count":        len(virtualKeys),
@@ -2165,6 +2209,18 @@ func (h *GovernanceHandler) getVirtualKeys(ctx *fasthttp.RequestCtx) {
 		"limit":        len(virtualKeys),
 		"offset":       0,
 	})
+}
+
+// redactValuesRequested reports whether the request sets redact_values=true.
+func redactValuesRequested(ctx *fasthttp.RequestCtx) bool {
+	return string(ctx.QueryArgs().Peek("redact_values")) == "true"
+}
+
+// maskVirtualKeyValues masks each key's value, keeping the first and last 4 characters.
+func maskVirtualKeyValues(vks []*configstoreTables.TableVirtualKey) {
+	for _, vk := range vks {
+		vk.Value = *vk.Value.Redacted()
+	}
 }
 
 // parseVirtualKeyMetadataFilters collects metadata_<key>=<value> query parameters, the same
@@ -2569,6 +2625,9 @@ func (h *GovernanceHandler) getVirtualKey(ctx *fasthttp.RequestCtx) {
 				h.applyExternalBudgets(ctx, &clone)
 				h.applyAssignees(ctx, []*configstoreTables.TableVirtualKey{&clone})
 				h.applyBusinessUnits(ctx, []*configstoreTables.TableVirtualKey{&clone})
+				if redactValuesRequested(ctx) {
+					maskVirtualKeyValues([]*configstoreTables.TableVirtualKey{&clone})
+				}
 				SendJSON(ctx, map[string]interface{}{
 					"virtual_key": &clone,
 				})
@@ -2602,6 +2661,9 @@ func (h *GovernanceHandler) getVirtualKey(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
+	if redactValuesRequested(ctx) {
+		maskVirtualKeyValues([]*configstoreTables.TableVirtualKey{vk})
+	}
 	SendJSON(ctx, map[string]interface{}{
 		"virtual_key":     vk,
 		"virtual_mcp_ids": vmcpIDs,
@@ -3452,15 +3514,14 @@ func (h *GovernanceHandler) deleteVirtualKey(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, 500, "Failed to delete virtual key")
 		return
 	}
-	// Removing key from in-memory store. RemoveVirtualKey also evicts the
-	// VK's cached OAuth access tokens and header credentials internally,
-	// covering the rows the database delete above cascaded over.
-	err = h.manager.RemoveVirtualKey(ctx, vk.ID)
-	if err != nil {
-		// But we ignore this error because its not
-		logger.Error("failed to remove virtual key: %v", err)
-	}
 	lib.RecordAuditChange(ctx, "virtual_key.deleted", "virtual_key", vk.ID, vk.Name, auditVirtualKey(vk), nil)
+	// RemoveVirtualKey also evicts the key's cached OAuth access tokens and header credentials,
+	// covering the rows the database delete above cascaded over.
+	if err := h.manager.RemoveVirtualKey(ctx, vk.ID); err != nil {
+		logger.Error("failed to remove virtual key %s from memory after its delete: %v", vk.ID, err)
+		SendReloadFailure(ctx, "Virtual key deleted")
+		return
+	}
 	SendJSON(ctx, map[string]interface{}{
 		"message": "Virtual key deleted successfully",
 	})
@@ -3476,17 +3537,32 @@ func (h *GovernanceHandler) getTeams(ctx *fasthttp.RequestCtx) {
 	limitStr := string(ctx.QueryArgs().Peek("limit"))
 	offsetStr := string(ctx.QueryArgs().Peek("offset"))
 	search := string(ctx.QueryArgs().Peek("search"))
+	sortBy, desc, ok := ListSortParams(ctx, "order", teamSortValues...)
+	if !ok {
+		return
+	}
 
-	if limitStr != "" || offsetStr != "" || search != "" {
+	if limitStr != "" || offsetStr != "" || search != "" || sortBy != "" {
 		limit, _ := strconv.Atoi(limitStr)
 		offset, _ := strconv.Atoi(offsetStr)
 		limit, offset = ClampPaginationParams(limit, offset)
-		teams, totalCount, err := h.configStore.GetTeamsPaginated(ctx, configstore.TeamsQueryParams{
-			Limit:      limit,
-			Offset:     offset,
-			Search:     search,
-			CustomerID: customerID,
-		})
+		fetch := func(offset, limit int) ([]configstoreTables.TableTeam, int64, error) {
+			return h.configStore.GetTeamsPaginated(ctx, configstore.TeamsQueryParams{
+				Limit:      limit,
+				Offset:     offset,
+				Search:     search,
+				CustomerID: customerID,
+			})
+		}
+		var teams []configstoreTables.TableTeam
+		var totalCount int64
+		var err error
+		if sortBy == "" {
+			teams, totalCount, err = fetch(offset, limit)
+		} else if teams, totalCount, err = LoadAllPages(fetch); err == nil {
+			h.sortTeams(ctx, teams, sortBy, desc)
+			teams = PageOf(teams, offset, limit)
+		}
 		if err != nil {
 			logger.Error("failed to retrieve teams: %v", err)
 			SendError(ctx, 500, fmt.Sprintf("Failed to retrieve teams: %v", err))
@@ -3892,11 +3968,13 @@ func (h *GovernanceHandler) deleteTeam(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, 500, "Failed to delete team")
 		return
 	}
-	// The row goes first: removing the team re-reads the keys under it, which then no longer name it.
-	if err := h.manager.RemoveTeam(ctx, team.ID); err != nil {
-		logger.Error("failed to remove team: %v", err)
-	}
 	lib.RecordAuditChange(ctx, "team.deleted", "team", team.ID, team.Name, auditTeam(team), nil)
+	// The row goes first: the keys the delete cleared the team from are re-read, and no longer name it.
+	if err := h.manager.RemoveTeam(ctx, team.ID); err != nil {
+		logger.Error("failed to remove team %s from memory after its delete: %v", team.ID, err)
+		SendReloadFailure(ctx, "Team deleted")
+		return
+	}
 	SendJSON(ctx, map[string]interface{}{
 		"message": "Team deleted successfully",
 	})
@@ -3909,16 +3987,31 @@ func (h *GovernanceHandler) getCustomers(ctx *fasthttp.RequestCtx) {
 	limitStr := string(ctx.QueryArgs().Peek("limit"))
 	offsetStr := string(ctx.QueryArgs().Peek("offset"))
 	search := string(ctx.QueryArgs().Peek("search"))
+	sortBy, desc, ok := ListSortParams(ctx, "order", customerSortValues...)
+	if !ok {
+		return
+	}
 
-	if limitStr != "" || offsetStr != "" || search != "" {
+	if limitStr != "" || offsetStr != "" || search != "" || sortBy != "" {
 		limit, _ := strconv.Atoi(limitStr)
 		offset, _ := strconv.Atoi(offsetStr)
 		limit, offset = ClampPaginationParams(limit, offset)
-		customers, totalCount, err := h.configStore.GetCustomersPaginated(ctx, configstore.CustomersQueryParams{
-			Limit:  limit,
-			Offset: offset,
-			Search: search,
-		})
+		fetch := func(offset, limit int) ([]configstoreTables.TableCustomer, int64, error) {
+			return h.configStore.GetCustomersPaginated(ctx, configstore.CustomersQueryParams{
+				Limit:  limit,
+				Offset: offset,
+				Search: search,
+			})
+		}
+		var customers []configstoreTables.TableCustomer
+		var totalCount int64
+		var err error
+		if sortBy == "" {
+			customers, totalCount, err = fetch(offset, limit)
+		} else if customers, totalCount, err = LoadAllPages(fetch); err == nil {
+			h.sortCustomers(ctx, customers, sortBy, desc)
+			customers = PageOf(customers, offset, limit)
+		}
 		if err != nil {
 			logger.Error("failed to retrieve customers: %v", err)
 			SendError(ctx, 500, "failed to retrieve customers")
@@ -4281,12 +4374,14 @@ func (h *GovernanceHandler) deleteCustomer(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, 500, "Failed to delete customer")
 		return
 	}
-	// The row goes first: removing the customer re-reads the keys and teams under it, which then no
+	lib.RecordAuditChange(ctx, "customer.deleted", "customer", customer.ID, customer.Name, auditCustomer(customer), nil)
+	// The row goes first: the keys and teams the delete cleared the customer from are re-read, and no
 	// longer name it.
 	if err := h.manager.RemoveCustomer(ctx, customer.ID); err != nil {
-		logger.Error("failed to remove customer: %v", err)
+		logger.Error("failed to remove customer %s from memory after its delete: %v", customer.ID, err)
+		SendReloadFailure(ctx, "Customer deleted")
+		return
 	}
-	lib.RecordAuditChange(ctx, "customer.deleted", "customer", customer.ID, customer.Name, auditCustomer(customer), nil)
 	SendJSON(ctx, map[string]interface{}{
 		"message": "Customer deleted successfully",
 	})
@@ -5071,12 +5166,12 @@ func (h *GovernanceHandler) deleteModelConfig(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, 500, "Failed to delete model config")
 		return
 	}
-	// Remove model config from in-memory store
-	if err := h.manager.RemoveModelConfig(ctx, mcID); err != nil {
-		logger.Error("failed to remove model config from memory: %v", err)
-		// Continue anyway, the config is deleted from DB
-	}
 	lib.RecordAuditChange(ctx, "model_config.deleted", "model_config", mc.ID, mc.ModelName, mc, nil)
+	if err := h.manager.RemoveModelConfig(ctx, mcID); err != nil {
+		logger.Error("failed to remove model config %s from memory after its delete: %v", mcID, err)
+		SendReloadFailure(ctx, "Model config deleted")
+		return
+	}
 	SendJSON(ctx, map[string]interface{}{
 		"message": "Model config deleted successfully",
 	})
@@ -5360,6 +5455,8 @@ func (h *GovernanceHandler) updateProviderGovernance(ctx *fasthttp.RequestCtx) {
 	if deleted {
 		if err := h.manager.RemoveModelConfig(ctx, mc.ID); err != nil {
 			logger.Error("failed to remove provider governance from memory: %v", err)
+			SendReloadFailure(ctx, "Provider governance updated")
+			return
 		}
 	} else if len(mc.Budgets) > 0 || mc.RateLimitID != nil {
 		reloaded, err := h.manager.ReloadModelConfig(ctx, mc.ID)
@@ -5411,9 +5508,8 @@ func (h *GovernanceHandler) deleteProviderGovernance(ctx *fasthttp.RequestCtx) {
 	}
 	mc, err := h.configStore.GetModelConfig(ctx, configstoreTables.ModelConfigScopeGlobal, nil, configstoreTables.ModelConfigAllModels, &providerName)
 	if err != nil {
-		if err == configstore.ErrNotFound {
-			// No provider-level governance to remove — treat as success (idempotent).
-			SendJSON(ctx, map[string]interface{}{"message": "Provider governance deleted successfully"})
+		if errors.Is(err, configstore.ErrNotFound) {
+			SendError(ctx, 404, "Provider governance not found")
 			return
 		}
 		logger.Error("failed to load provider governance: %v", err)
@@ -5422,18 +5518,24 @@ func (h *GovernanceHandler) deleteProviderGovernance(ctx *fasthttp.RequestCtx) {
 	}
 	// DeleteModelConfig cascades to the owned budget/rate-limit rows.
 	if err := h.configStore.DeleteModelConfig(ctx, mc.ID); err != nil {
+		if errors.Is(err, configstore.ErrNotFound) {
+			SendError(ctx, 404, "Provider governance not found")
+			return
+		}
 		logger.Error("failed to delete provider governance: %v", err)
 		SendError(ctx, 500, "Failed to delete provider governance")
 		return
-	}
-	if err := h.manager.RemoveModelConfig(ctx, mc.ID); err != nil {
-		logger.Error("failed to remove provider governance from memory: %v", err)
 	}
 	var before any
 	if r, ok := modelConfigToProviderGovernance(mc); ok {
 		before = r
 	}
 	lib.RecordAuditChange(ctx, "provider_governance.deleted", "provider_governance", providerName, providerName, before, nil)
+	if err := h.manager.RemoveModelConfig(ctx, mc.ID); err != nil {
+		logger.Error("failed to remove provider governance from memory: %v", err)
+		SendReloadFailure(ctx, "Provider governance deleted")
+		return
+	}
 	SendJSON(ctx, map[string]interface{}{
 		"message": "Provider governance deleted successfully",
 	})
@@ -5789,6 +5891,8 @@ func (h *GovernanceHandler) updatePricingOverride(ctx *fasthttp.RequestCtx) {
 	})
 }
 
+// deletePricingOverride handles DELETE /api/governance/pricing-overrides/{id}: it deletes the
+// override, then drops it from memory.
 func (h *GovernanceHandler) deletePricingOverride(ctx *fasthttp.RequestCtx) {
 	id := ctx.UserValue("id").(string)
 	existing, _ := h.configStore.GetPricingOverrideByID(ctx, id)
@@ -5801,10 +5905,6 @@ func (h *GovernanceHandler) deletePricingOverride(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusInternalServerError, "Failed to delete pricing override")
 		return
 	}
-
-	if err := h.manager.DeletePricingOverride(ctx, id); err != nil {
-		logger.Warn("failed to delete pricing override from memory: %v", err)
-	}
 	targetName := id
 	var before any
 	if existing != nil {
@@ -5812,6 +5912,11 @@ func (h *GovernanceHandler) deletePricingOverride(ctx *fasthttp.RequestCtx) {
 		before = existing
 	}
 	lib.RecordAuditChange(ctx, "pricing_override.deleted", "pricing_override", id, targetName, before, nil)
+	if err := h.manager.DeletePricingOverride(ctx, id); err != nil {
+		logger.Error("failed to delete pricing override %s from memory after its delete: %v", id, err)
+		SendReloadFailure(ctx, "Pricing override deleted")
+		return
+	}
 	SendJSON(ctx, map[string]interface{}{
 		"message": "Pricing override deleted successfully",
 	})
