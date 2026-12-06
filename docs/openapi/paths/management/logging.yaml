@@ -1012,6 +1012,8 @@ logs-histogram-models:
     summary: Get model usage histogram
     description: |
       Returns time-bucketed model usage with success/error breakdown.
+      Series are keyed by wire model. With `group_by=model` they are keyed by
+      canonical model name, falling back to the wire model.
     tags:
       - Logging
     parameters:
@@ -1061,6 +1063,7 @@ logs-histogram-models:
       - $ref: "#/_histogram-parameters/metadata_key"
       - $ref: "#/_histogram-parameters/content_search"
       - $ref: "#/_histogram-parameters/request_id"
+      - $ref: "#/_ranking-parameters/group_by"
     security:
       - ManagementBearerAuth: []
       - BasicAuth: []
@@ -1619,6 +1622,38 @@ logs-user-agent-mappings:
       "500":
         $ref: "../../openapi.yaml#/components/responses/InternalError"
 
+logs-app-icons:
+  get:
+    operationId: listAppIcons
+    x-mint:
+      content: |
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `Dashboard:View` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: List custom app logos
+    description: |
+      Returns the logo uploaded for each custom app label, without the
+      matching patterns, so dashboards can show logos to viewers who cannot
+      read the mappings themselves.
+    tags:
+      - Logging
+    security:
+      - ManagementBearerAuth: []
+      - BasicAuth: []
+    responses:
+      "200":
+        description: Successful response
+        content:
+          application/json:
+            schema:
+              $ref: "../../schemas/management/logging.yaml#/AppIconList"
+      "500":
+        $ref: "../../openapi.yaml#/components/responses/InternalError"
+
 logs-user-agent-mappings-by-id:
   put:
     operationId: updateUserAgentMapping
@@ -2038,6 +2073,17 @@ _ranking-parameters:
     schema:
       type: boolean
       default: false
+  group_by:
+    name: group_by
+    in: query
+    description: |
+      How models are grouped. `model_provider` is the default grouping.
+      `model` merges usage across providers by canonical model name (from the
+      key alias config), falling back to the wire model.
+    schema:
+      type: string
+      enum: [model_provider, model]
+      default: model_provider
 
 # Shared MCP tool log filter parameters
 _mcp-filter-parameters:
@@ -2743,6 +2789,11 @@ logs-rankings:
       Returns models ranked by usage with trend percentages versus the previous
       comparable period. Accepts the same filter parameters as the histogram
       endpoints.
+
+      By default there is one row per wire model and provider. With
+      `group_by=model` there is one row per canonical model name (falling back
+      to the wire model); each row lists its `providers` and leaves `provider`
+      empty.
     tags:
       - Logging
     parameters:
@@ -2794,6 +2845,7 @@ logs-rankings:
       - $ref: "#/_histogram-parameters/request_id"
       - $ref: "#/_ranking-parameters/limit"
       - $ref: "#/_ranking-parameters/all"
+      - $ref: "#/_ranking-parameters/group_by"
     security:
       - ManagementBearerAuth: []
     responses:
@@ -3053,6 +3105,7 @@ logs-dashboard:
           type: string
       - $ref: "#/_ranking-parameters/limit"
       - $ref: "#/_ranking-parameters/all"
+      - $ref: "#/_ranking-parameters/group_by"
     security:
       - ManagementBearerAuth: []
       - BasicAuth: []

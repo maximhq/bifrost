@@ -91,10 +91,7 @@ func (h *ProviderHandler) listNewestModels(ctx *fasthttp.RequestCtx) {
 // models, newest cached creation time first; ties keep catalog order. It fails
 // when the provider's keys cannot be read for the key filter.
 func (h *ProviderHandler) newestModelsForProvider(ctx context.Context, provider schemas.ModelProvider, query modelListQuery, limit int) ([]NewestModel, error) {
-	var created map[string]int64
-	if h.config != nil {
-		created = h.config.ModelCatalog.GetModelCreatedTimes(provider, query.Unfiltered)
-	}
+	created := h.config.ModelCatalog.GetModelCreatedTimes(provider, query.Unfiltered)
 	listed, err := h.listManagementModelsForProvider(ctx, provider, query)
 	if err != nil {
 		return nil, err
