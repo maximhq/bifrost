@@ -389677,6 +389677,70 @@
           }
         }
       ]
+    },
+    {
+      "name": "455. Rerank results from a Voyage-style data array (voyage rerank data) (provider error fixture) (#10769)",
+      "description": "Local fixture regression, no live provider calls. Voyage's rerank API returns the ranked list under `data` instead of `results`, and the OpenAI-compatible rerank converter only read `results`, so a custom OpenAI-compatible provider pointed at it returned an empty result list although the upstream call succeeded. The `voyage_fixture` custom provider in `provider_config/provider-error-fixture.config.json` points at `runners/provider-error-fixture.mjs`, whose `/v1/rerank` answers `upstream-rerank-voyage` in Voyage's shape. Run the fixture and a gateway on that config as described for folder 154, with `providerErrorFixture=1`.",
+      "item": [
+        {
+          "name": "455.1 voyage_fixture/upstream-rerank-voyage OpenAI-compatible /v1/rerank reads results from a Voyage-style data array (voyage rerank data) - #10769",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('providerErrorFixture') !== '1') {",
+                  "  pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"455.1 voyage_fixture/upstream-rerank-voyage OpenAI-compatible /v1/rerank reads results from a Voyage-style data array (voyage rerank data) - #10769 succeeds\", function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var body = pm.response.json();",
+                  "pm.test('the data array becomes the rerank results, highest score first (#10769)', function () {",
+                  "  pm.expect(body.results, 'results missing: ' + pm.response.text()).to.be.an('array').with.lengthOf(2);",
+                  "  pm.expect(body.results[0].index, 'top result: ' + JSON.stringify(body.results[0])).to.equal(1);",
+                  "  pm.expect(body.results[0].relevance_score, 'top score: ' + JSON.stringify(body.results[0])).to.be.closeTo(0.9, 1e-9);",
+                  "  pm.expect(body.results[1].index, 'second result: ' + JSON.stringify(body.results[1])).to.equal(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"voyage_fixture/upstream-rerank-voyage\",\n  \"query\": \"What is Bifrost?\",\n  \"documents\": [\n    \"doc A\",\n    \"doc B\"\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/rerank",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "rerank"
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }
