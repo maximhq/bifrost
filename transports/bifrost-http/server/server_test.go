@@ -541,6 +541,7 @@ func TestAgentGatewayRoutesRegisteredAfterStartupInitialization(t *testing.T) {
 	store := &agentGatewayRouteStore{}
 	s := &BifrostHTTPServer{
 		Config: &lib.Config{
+			LiveStore:   liveStoreForTest(t),
 			ConfigStore: store,
 			// Protocol routes answer 503 until a public A2A URL is configured.
 			ClientConfig: &configstore.ClientConfig{A2AExternalClientURL: schemas.NewSecretVar("https://bifrost.example.com")},
