@@ -385694,7 +385694,7 @@
       ]
     },
     {
-      "name": "418. Virtual key model listing pages past pages it filters to empty (list-models-vk-paging) (PR #10275)",
+      "name": "447. Virtual key model listing pages past pages it filters to empty (list-models-vk-paging) (PR #10275)",
       "description": "The unscoped GET /v1/models walks each provider's listing 1,000 rows a page, and governance filters every page to the models the virtual key allows after the provider has paginated it. The walk used to stop at the first page that came back empty, so a key whose allowed models sit past row 1,000 got an empty or truncated listing, although the page still carried a next_page_token. The case walks the provider-scoped huggingface listing (the largest catalog in the integration profile, as in folder 262), creates a virtual key whose huggingface allowlist names only the last model of that listing, lists the unscoped /v1/models with the key, and asserts the listing is exactly that model. It fails on a gateway that stops at an empty filtered page and passes with PR #10275.",
       "item": [
         {
