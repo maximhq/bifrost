@@ -9,12 +9,11 @@ import (
 	"sort"
 	"strings"
 
-	starlarkjson "github.com/canonical/starlark/lib/json"
-	starlarkmath "github.com/canonical/starlark/lib/math"
 	"github.com/canonical/starlark/starlark"
 	"github.com/canonical/starlark/starlarkstruct"
 	"github.com/canonical/starlark/syntax"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/core/starlarkrt"
 )
 
 // sandboxLimitsKey holds an execution's resolved limits as a thread local, so
@@ -22,12 +21,8 @@ import (
 const sandboxLimitsKey = "bifrost.codemode.limits"
 
 // sandboxModules are predeclared in every execution: json lets a script parse a result that
-// arrives as a string, math covers arithmetic the builtins lack. Every function in both is
-// declared CPU-, memory- and time-safe, so the thread's safety requirement admits them.
-var sandboxModules = starlark.StringDict{
-	"json": starlarkjson.Module,
-	"math": starlarkmath.Module,
-}
+// arrives as a string, math covers arithmetic the builtins lack.
+var sandboxModules = starlarkrt.Modules
 
 // sandboxLimits returns the limits of the execution running on thread, or the
 // defaults for a thread that was not started by runSandbox.
@@ -52,19 +47,23 @@ func sandboxFailure(message string) ExecutionResult {
 type sandboxToolCaller func(context.Context, string, string, map[string]interface{}, func(string)) (interface{}, error)
 
 func newSandboxThread(ctx context.Context, limits schemas.MCPCodeModeLimits) *starlark.Thread {
-	thread := &starlark.Thread{Name: "codemode"}
+	thread := starlarkrt.NewThread("codemode", int64(limits.MaxSteps), int64(limits.MaxMemoryBytes))
 	thread.SetParentContext(ctx)
 	thread.SetLocal(sandboxLimitsKey, limits)
-	thread.SetMaxSteps(int64(limits.MaxSteps))
-	thread.SetMaxAllocs(int64(limits.MaxMemoryBytes))
-	thread.RequireSafety(starlark.CPUSafe | starlark.MemSafe | starlark.TimeSafe)
 	return thread
 }
 
 // runSandbox evaluates in-process under limits, which must already have defaults applied. Interpreter operations and Go conversions at
 // tool boundaries share a budget. This is cooperative accounting, not an
-// OS-enforced process memory limit.
-func runSandbox(ctx context.Context, limits schemas.MCPCodeModeLimits, code string, bindings map[string][]string, call sandboxToolCaller) ExecutionResult {
+// OS-enforced process memory limit. A panic raised while the script runs, such as an
+// interpreter fault when the memory budget runs out mid-call, ends the execution with a
+// runtime error instead of reaching the caller's goroutine.
+func runSandbox(ctx context.Context, limits schemas.MCPCodeModeLimits, code string, bindings map[string][]string, call sandboxToolCaller) (result ExecutionResult) {
+	defer func() {
+		if r := recover(); r != nil {
+			result = sandboxFailure("code mode execution aborted: interpreter fault")
+		}
+	}()
 	if len(code) > limits.MaxSourceBytes {
 		return sandboxFailure("code exceeds source limit")
 	}
@@ -112,7 +111,7 @@ func runSandbox(ctx context.Context, limits schemas.MCPCodeModeLimits, code stri
 				return sandboxFailure(err.Error())
 			}
 			name := getCanonicalToolName(client, tool)
-			fn := starlark.NewBuiltinWithSafety(name, starlark.CPUSafe|starlark.MemSafe|starlark.TimeSafe,
+			fn := starlark.NewBuiltinWithSafety(name, starlarkrt.Safety,
 				func(thread *starlark.Thread, _ *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
 					calls++
 					if calls > limits.MaxToolCalls {
@@ -187,7 +186,7 @@ func runSandbox(ctx context.Context, limits schemas.MCPCodeModeLimits, code stri
 	if err == nil {
 		err = thread.AddSteps(starlark.SafeInt(0))
 	}
-	result := ExecutionResult{Result: value, Logs: logs, Environment: ExecutionEnvironment{ServerKeys: servers}}
+	result = ExecutionResult{Result: value, Logs: logs, Environment: ExecutionEnvironment{ServerKeys: servers}}
 	if err != nil {
 		if errors.Is(err, starlark.ErrSafety) {
 			err = fmt.Errorf("code mode resource limit: %w", err)
@@ -215,35 +214,7 @@ const maxTracebackFrames = 6
 
 // withTraceback renders a runtime error with the script lines that led to it, in the Python
 // traceback layout models know. The last line is the error's own message, unchanged, so hints
-// keyed on it still apply. Errors raised before the script runs (syntax errors, undefined
-// names) already carry their position and come back as they are.
+// keyed on it still apply.
 func withTraceback(err error) string {
-	var evalErr *starlark.EvalError
-	if !errors.As(err, &evalErr) {
-		return err.Error()
-	}
-	frames := evalErr.CallStack
-	// A builtin on top (fail, a tool call) has no script position, and the message names it.
-	if n := len(frames); n > 0 && frames[n-1].Pos.Filename() == "<builtin>" {
-		frames = frames[:n-1]
-	}
-	if len(frames) == 0 {
-		return err.Error()
-	}
-	var sb strings.Builder
-	sb.WriteString("Traceback (most recent call last):\n")
-	writeFrame := func(frame starlark.CallFrame) {
-		fmt.Fprintf(&sb, "  %s: in %s\n", frame.Pos, frame.Name)
-	}
-	if len(frames) > maxTracebackFrames {
-		writeFrame(frames[0])
-		fmt.Fprintf(&sb, "  ... %d more frames ...\n", len(frames)-maxTracebackFrames)
-		frames = frames[len(frames)-(maxTracebackFrames-1):]
-	}
-	for _, frame := range frames {
-		writeFrame(frame)
-	}
-	sb.WriteString("Error: ")
-	sb.WriteString(err.Error())
-	return sb.String()
+	return starlarkrt.Traceback(err, maxTracebackFrames)
 }
