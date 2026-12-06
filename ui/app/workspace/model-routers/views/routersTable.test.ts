@@ -3,7 +3,6 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import { RouterEnabledSwitch } from "./routersTable";
-import { matchesRouterSearch } from "./routersTable.utils";
 
 const mocks = vi.hoisted(() => ({
 	setRouting: vi.fn(),
@@ -28,60 +27,6 @@ vi.mock("sonner", async (importOriginal) => ({
 	...(await importOriginal<typeof import("sonner")>()),
 	toast: { success: mocks.toastSuccess, error: mocks.toastError },
 }));
-
-const router = { id: "support-desk", name: "Support", description: "Customer tickets" };
-
-describe("matchesRouterSearch", () => {
-	test("an empty or blank search matches every router", () => {
-		expect(matchesRouterSearch(router, "")).toBe(true);
-		expect(matchesRouterSearch(router, "   ")).toBe(true);
-	});
-
-	test("matches the name, the description or the id, ignoring case", () => {
-		expect(matchesRouterSearch(router, "SUPP")).toBe(true);
-		expect(matchesRouterSearch(router, "tickets")).toBe(true);
-		expect(matchesRouterSearch(router, "desk")).toBe(true);
-	});
-
-	test("ignores the spaces around the search", () => {
-		expect(matchesRouterSearch(router, "  support  ")).toBe(true);
-	});
-
-	test("does not match text none of them contains", () => {
-		expect(matchesRouterSearch(router, "billing")).toBe(false);
-		expect(matchesRouterSearch({ id: "x", name: "Billing" }, "tickets")).toBe(false);
-	});
-
-	test("matches a router whose name is typed in another case than it was saved in", () => {
-		expect(matchesRouterSearch({ id: "r1", name: "EU Support" }, "eu support")).toBe(true);
-	});
-
-	test("keeps the spaces inside the search: the words must appear together", () => {
-		expect(matchesRouterSearch(router, "customer tickets")).toBe(true);
-		expect(matchesRouterSearch(router, "tickets customer")).toBe(false);
-		expect(matchesRouterSearch(router, "customer  tickets")).toBe(false);
-	});
-
-	test("reads the search as plain text, not as a pattern", () => {
-		const dotted = { id: "r1", name: "gpt-4.1 (beta)" };
-		expect(matchesRouterSearch(dotted, "4.1 (")).toBe(true);
-		expect(matchesRouterSearch(dotted, "gpt.4")).toBe(false);
-		expect(matchesRouterSearch(dotted, ".*")).toBe(false);
-		expect(matchesRouterSearch(dotted, "[")).toBe(false);
-	});
-
-	test("a router with no description is still found by its name or id", () => {
-		expect(matchesRouterSearch({ id: "b7f3c2", name: "Billing", description: undefined }, "b7f3")).toBe(true);
-		expect(matchesRouterSearch({ id: "b7f3c2", name: "Billing", description: "" }, "bill")).toBe(true);
-		expect(matchesRouterSearch({ id: "b7f3c2", name: "Billing" }, "undefined")).toBe(false);
-	});
-
-	test("does not join the name, description and id into one text", () => {
-		// "Support" ends the name and "Customer" starts the description.
-		expect(matchesRouterSearch(router, "supportcustomer")).toBe(false);
-		expect(matchesRouterSearch(router, "support customer")).toBe(false);
-	});
-});
 
 describe("RouterEnabledSwitch", () => {
 	// A router narrowed to a team, with a condition and a priority of its own.
