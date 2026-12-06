@@ -5,6 +5,8 @@ import { appReducer, pluginReducer, providerReducer } from "./slices";
 import { middleware as enterpriseMiddleware, reducers as enterpriseReducers, type EnterpriseState } from "@enterprise/lib/store/slices";
 // Importing enterprise APIs triggers their self-injection into baseApi
 import "@enterprise/lib/store/apis";
+// Edition registrations fill the OSS runtime registries before first render.
+import "@enterprise/lib/registrations/index";
 
 export const store = configureStore({
 	reducer: {

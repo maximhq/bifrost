@@ -30,9 +30,11 @@ const ts = require("typescript");
 // I18N_CHECK_ROOT points the scan at a fixture tree; scripts/i18nCheck.test.ts uses it.
 const UI_ROOT = process.env.I18N_CHECK_ROOT ?? path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 // Enterprise catalogs arrive through the app/enterprise symlink and are checked on their own.
-const LOCALE_ROOTS = [path.join(UI_ROOT, "locales"), path.join(UI_ROOT, "app", "enterprise", "locales")].filter((dir) =>
-	fs.existsSync(dir),
-);
+const LOCALE_ROOTS = [
+	path.join(UI_ROOT, "locales"),
+	path.join(UI_ROOT, "app", "enterprise", "locales"),
+	path.join(UI_ROOT, "app", "twsl", "locales"),
+].filter((dir) => fs.existsSync(dir));
 const SOURCE_LANG = "en";
 // Every root must cover every language the app ships, so a root with no `ja` directory is reported, not skipped.
 const SUPPORTED_LANGS = fs

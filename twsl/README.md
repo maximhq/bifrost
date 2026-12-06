@@ -15,6 +15,10 @@ feature that needs the edition server, a private route, a table, a migration
 or auth wiring lives here. `plugins/cliproxyapi` is one such feature: it serves
 CLIProxyAPI management routes from governance state: `boot.New` registers its
 plugin factory and `boot.Edition.RegisterRoutes` installs its endpoints.
+`plugins/circuitbreaker` watches provider response headers and reroutes a
+provider/model pair to its fallback while its circuit is open. Its seed
+policies come from the `circuit_breaker` section of `twsl.json`; the admin API
+then owns the document in the edition's config-store table.
 
 Rules:
 

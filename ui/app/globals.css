@@ -9,6 +9,8 @@
    source: rooted at the link, it resolves to whichever checkout (or worktree) the link points at.
    The fixed path covers setups without the link. */
 @source "./enterprise/**/*.tsx";
+/* app/twsl is a real directory (the injected edition); @source makes the intent explicit. */
+@source "./twsl/**/*.tsx";
 @source "../../../bifrost-enterprise/enterprise-ui/**/*.tsx";
 
 @custom-variant dark (&:is(.dark *));
