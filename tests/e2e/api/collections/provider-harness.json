@@ -385770,7 +385770,8 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "var callId = pm.collectionVariables.get('deferredCodeExecCallId') || 'missing';",
+                  "var callId = pm.collectionVariables.get('deferredCodeExecCallId');",
+                  "if (!callId || !pm.collectionVariables.get('deferredCodeExecContent')) { pm.execution.skipRequest(); return; }",
                   "pm.request.body.raw = JSON.stringify({",
                   "  model: 'anthropic/claude-opus-5-5',",
                   "  max_tokens: 2048,",
@@ -385843,7 +385844,8 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "var callId = pm.collectionVariables.get('deferredCodeExecCallId') || 'missing';",
+                  "var callId = pm.collectionVariables.get('deferredCodeExecCallId');",
+                  "if (!callId || !pm.collectionVariables.get('deferredCodeExecContent') || !pm.collectionVariables.get('deferredCodeExecContent2')) { pm.execution.skipRequest(); return; }",
                   "pm.request.body.raw = JSON.stringify({",
                   "  model: 'anthropic/claude-opus-5-5',",
                   "  max_tokens: 2048,",
@@ -386291,7 +386293,8 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "var callId = pm.collectionVariables.get('deferredCodeExecAzureCallId') || 'missing';",
+                  "var callId = pm.collectionVariables.get('deferredCodeExecAzureCallId');",
+                  "if (!callId || !pm.collectionVariables.get('deferredCodeExecAzureContent')) { pm.execution.skipRequest(); return; }",
                   "pm.request.body.raw = JSON.stringify({",
                   "  model: 'azure/claude-opus-5',",
                   "  max_tokens: 2048,",
