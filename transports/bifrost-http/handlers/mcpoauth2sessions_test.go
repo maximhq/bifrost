@@ -16,7 +16,9 @@ import (
 func newSessionsHandler(t testing.TB, store *mockOAuth2Store) *OAuth2SessionsHandler {
 	t.Helper()
 	SetLogger(&mockLogger{})
-	return NewOAuth2SessionsHandler(newTestOAuth2Config(t, store, configtables.MCPServerAuthModeBoth, false))
+	h, err := NewOAuth2SessionsHandler(newTestOAuth2Config(t, store, configtables.MCPServerAuthModeBoth, false))
+	require.NoError(t, err)
+	return h
 }
 
 func TestListSessions(t *testing.T) {

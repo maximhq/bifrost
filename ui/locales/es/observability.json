@@ -143,6 +143,10 @@
 			"noData": "No hay datos de uso{{dimension}}disponibles para este período de tiempo.",
 			"attributedTooltipShort": "Atribuido - una solicitud cuenta hacia cada{{dimension}}que pertenece, por lo que esto puede exceder el recuento de solicitud real.",
 			"attributedTooltipLong": "Una solicitud cuenta con cada{{dimension}}que pertenece, por lo que esto puede exceder el recuento total de solicitud.",
+			"groupBy": "Agrupar por",
+			"groupByModel": "Modelo",
+			"groupByModelProvider": "Modelo + proveedor",
+			"servedBy": "Servido por {{providers}}",
 			"newBadge": "nuevo",
 			"requestsCount_one": "{{formattedCount}} solicitud",
 			"requestsCount_other": "{{formattedCount}} solicitudes"

@@ -290,6 +290,31 @@
 		"stopJob": "작업 중지",
 		"keep": "유지"
 	},
+	"listSort": {
+		"sortBy": "정렬 기준",
+		"usedDesc": "사용률 높은 순",
+		"usedAsc": "사용률 낮은 순",
+		"usedTag": "사용률",
+		"spentDesc": "지출액 높은 순",
+		"spentAsc": "지출액 낮은 순",
+		"spentTag": "지출액",
+		"limitDesc": "예산 한도 높은 순",
+		"limitAsc": "예산 한도 낮은 순",
+		"limitTag": "한도",
+		"tokensDesc": "사용 토큰 많은 순",
+		"tokensAsc": "사용 토큰 적은 순",
+		"tokensTag": "토큰",
+		"requestsDesc": "사용 요청 많은 순",
+		"requestsAsc": "사용 요청 적은 순",
+		"requestsTag": "요청",
+		"tokenLimitDesc": "토큰 한도 높은 순",
+		"tokenLimitAsc": "토큰 한도 낮은 순",
+		"tokenLimitTag": "토큰 한도",
+		"requestLimitDesc": "요청 한도 높은 순",
+		"requestLimitAsc": "요청 한도 낮은 순",
+		"requestLimitTag": "요청 한도",
+		"clear": "정렬 해제"
+	},
 	"tableColumns": {
 		"configAria": "열 구성",
 		"toggle": "열 표시 전환",
@@ -668,6 +693,7 @@
 	},
 	"apiErrors": {
 		"networkUnreachable": "네트워크 오류: 서버에 연결할 수 없어요",
+		"savedNotApplied": "변경 사항이 저장되었지만 이 서버에 아직 로드되지 않았어요. 서버가 로드하거나 서버가 재시작되면 적용돼요.",
 		"unexpected": "예기치 않은 오류가 발생했어요",
 		"requestTimeout": "요청 시간이 초과됐어요",
 		"network": "네트워크 오류"
