@@ -143,6 +143,10 @@
 			"noData": "Keine {{dimension}}-Nutzungsdaten für diesen Zeitraum verfügbar.",
 			"attributedTooltipShort": "Zugeordnet – eine Anfrage wird für jedes {{dimension}} gezählt, zu dem sie gehört, daher kann dies die tatsächliche Anzahl der Anfragen überschreiten.",
 			"attributedTooltipLong": "Eine Anfrage wird für jedes {{dimension}} gezählt, zu dem sie gehört, daher kann dies die Gesamtzahl der Anfragen überschreiten.",
+			"groupBy": "Gruppieren nach",
+			"groupByModel": "Modell",
+			"groupByModelProvider": "Modell + Anbieter",
+			"servedBy": "Bereitgestellt von {{providers}}",
 			"newBadge": "neu",
 			"requestsCount_one": "{{formattedCount}} Anfrage",
 			"requestsCount_other": "{{formattedCount}} Anfragen"
@@ -521,7 +525,6 @@
 				"allowed": "Erlaubt",
 				"blocked": "Blockiert",
 				"redacted": "Geschwärzt",
-				"transformed": "Transformiert",
 				"monitored": "Überwacht",
 				"detected": "Erkannt"
 			},
@@ -577,11 +580,9 @@
 			"toolTypeCount_other": "{{type}} · {{count}} Tools",
 			"guardrailHints": {
 				"blocked": "Die Regel hat die Anfrage gestoppt.",
-				"redacted": "Die Regel hat den übereinstimmenden Inhalt entfernt und die Anfrage wurde fortgesetzt.",
-				"transformed": "Die Regel hat den übereinstimmenden Inhalt umgeschrieben und die Anfrage wurde fortgesetzt.",
+				"redacted": "Die Regel hat den übereinstimmenden Inhalt maskiert oder umgeschrieben und die Anfrage wurde fortgesetzt.",
 				"monitoredWouldBlock": "Die Regel überwacht nur: Sie hätte dies blockiert, die Anfrage wurde aber unverändert fortgesetzt.",
 				"monitoredWouldRedact": "Die Regel überwacht nur: Sie hätte dies geschwärzt, die Anfrage wurde aber unverändert fortgesetzt.",
-				"monitoredWouldTransform": "Die Regel überwacht nur: Sie hätte dies umgewandelt, die Anfrage wurde aber unverändert fortgesetzt.",
 				"monitored": "Die Regel überwacht nur: Die Anfrage wurde unverändert fortgesetzt.",
 				"detected": "Die Regel hat die Anfrage markiert und sie unverändert fortgesetzt."
 			},
@@ -797,6 +798,7 @@
 			"toastExported_other": "{{count}} Protokolle exportiert",
 			"toastFailed": "Export fehlgeschlagen: {{error}}",
 			"summary": {
+				"jobId": "Job-ID: {{value}}",
 				"search": "Suche „{{value}}“",
 				"request": "Anfrage „{{value}}“",
 				"providers": "Anbieter ({{total}})",
@@ -823,6 +825,21 @@
 		"batchMixedModel": "gemischt"
 	},
 	"relayLogs": {
+		"jobReasons": {
+			"relay_job_row_missing": "Die Abrechnungszeile wurde vor der Belastung gelöscht",
+			"relay_job_relay_deleted": "Das Relay wurde gelöscht oder konnte nicht geladen werden, bevor der Job fertig war",
+			"relay_job_no_usage": "Die letzte Antwort enthielt keine Nutzung",
+			"relay_job_rejected": "Der Upstream hat die Job-ID abgelehnt",
+			"relay_job_access_denied": "Der Upstream hat den Zugriff verweigert",
+			"relay_job_gone": "Der Upstream kennt den Job nicht mehr",
+			"relay_job_timeout": "Vor dem Timeout nicht fertig",
+			"relay_job_params": "Job-Einstellungen nicht lesbar"
+		},
+		"jobOutcome": {
+			"unpriced": "Ohne Preis",
+			"failed": "Fehlgeschlagen",
+			"succeeded": "Erfolgreich"
+		},
 		"fields": {
 			"relay": "Relay",
 			"kind": "Art",
@@ -841,7 +858,11 @@
 			"no": "Nein"
 		},
 		"columns": {
-			"jobBadge": "JOB",
+			"startsJob": "Startet Job {{id}}",
+			"jobUntracked": "Job nicht verfolgt",
+			"jobUnpriced": "Ohne Preis: {{reason}}",
+			"jobFailed": "Fehlgeschlagen: {{status}}",
+			"jobBadge": "Job",
 			"noRoute": "Keine Route",
 			"route": "Route {{route}}",
 			"settled": "Abgerechnet: {{status}}",
@@ -881,6 +902,14 @@
 			"perRequest": "{{value}}/Anfrage"
 		},
 		"detail": {
+			"jobStatusStat": "Job-Status",
+			"jobNotSettled": "Noch nicht abgerechnet",
+			"jobSettlementFailed": "Die Abrechnung konnte nicht geprüft werden.",
+			"jobSettlement": "Job-Abrechnung",
+			"jobUntracked": "Job nicht verfolgt",
+			"costUnpriced": "ohne Preis",
+			"unpricedBody": "Bifrost konnte diesen Job nicht bepreisen. Seine Kosten sind unbekannt, und der Job selbst wurde nicht belastet. Der Startaufruf behielt seine eigene Belastung.",
+			"unpricedTitle": "Job ohne Preis",
 			"loadingDetails": "Relay-Protokolldetails werden geladen",
 			"notFound": "Relay-Protokoll nicht gefunden",
 			"loadFailed": "Dieses Relay-Protokoll konnte nicht geladen werden.",
@@ -911,6 +940,11 @@
 			"tokensNotPricedValue": "{{input}} ein / {{output}} aus",
 			"matchedRoute": "Zugeordnete Route",
 			"parentLog": "Übergeordnetes Protokoll",
+			"jobLastStatus": "Letzter Job-Status",
+			"jobLastHttpStatus": "HTTP-Status der letzten Abfrage",
+			"jobSettledAt": "Abgerechnet am",
+			"jobSettledBy": "Abgerechnet durch Statusabfrage",
+			"jobLastError": "Warum ohne Preis beendet",
 			"responseBodyPreview": "Antwortinhalt (Vorschau)",
 			"filterByValue": "Relay-Aufrufe mit diesem Wert anzeigen",
 			"queryParameters": "Query-Parameter",
@@ -920,6 +954,7 @@
 			"contentHidden": "Die Inhaltsprotokollierung wurde für diese Anfrage deaktiviert."
 		},
 		"filters": {
+			"unpriced": "Jobs ohne Preis",
 			"reset": "Zurücksetzen",
 			"searchRelays": "Relays suchen",
 			"searchMethods": "Methoden suchen",

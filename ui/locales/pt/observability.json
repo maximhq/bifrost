@@ -143,6 +143,10 @@
 			"noData": "Sem dados de utilização de {{dimension}} disponíveis para este período.",
 			"attributedTooltipShort": "Atribuído — um pedido conta para cada {{dimension}} a que pertence, pelo que isto pode exceder a contagem real de pedidos.",
 			"attributedTooltipLong": "Um pedido conta para cada {{dimension}} a que pertence, pelo que isto pode exceder a contagem total de pedidos.",
+			"groupBy": "Agrupar por",
+			"groupByModel": "Modelo",
+			"groupByModelProvider": "Modelo + provedor",
+			"servedBy": "Servido por {{providers}}",
 			"newBadge": "novo",
 			"requestsCount_one": "{{formattedCount}} solicitação",
 			"requestsCount_other": "{{formattedCount}} solicitações"
@@ -521,7 +525,6 @@
 				"allowed": "Permitido",
 				"blocked": "Bloqueado",
 				"redacted": "Ocultado",
-				"transformed": "Transformado",
 				"monitored": "Monitorizado",
 				"detected": "Detetado"
 			},
@@ -577,11 +580,9 @@
 			"toolTypeCount_other": "{{type}} · {{count}} ferramentas",
 			"guardrailHints": {
 				"blocked": "A regra interrompeu o pedido.",
-				"redacted": "A regra removeu o conteúdo correspondente e o pedido prosseguiu.",
-				"transformed": "A regra reescreveu o conteúdo correspondente e o pedido prosseguiu.",
+				"redacted": "A regra mascarou ou reescreveu o conteúdo correspondente e o pedido prosseguiu.",
 				"monitoredWouldBlock": "A regra apenas monitoriza: teria bloqueado isto, mas o pedido prosseguiu sem alterações.",
 				"monitoredWouldRedact": "A regra apenas monitoriza: teria ocultado isto, mas o pedido prosseguiu sem alterações.",
-				"monitoredWouldTransform": "A regra apenas monitoriza: teria transformado isto, mas o pedido prosseguiu sem alterações.",
 				"monitored": "A regra apenas monitoriza: o pedido prosseguiu sem alterações.",
 				"detected": "A regra sinalizou o pedido e deixou-o prosseguir sem alterações."
 			},
@@ -797,6 +798,7 @@
 			"toastExported_other": "{{count}} logs exportados",
 			"toastFailed": "Falha na exportação: {{error}}",
 			"summary": {
+				"jobId": "ID da tarefa: {{value}}",
 				"search": "pesquisa \"{{value}}\"",
 				"request": "solicitação \"{{value}}\"",
 				"providers": "provedores ({{total}})",
@@ -823,6 +825,21 @@
 		"batchMixedModel": "misto"
 	},
 	"relayLogs": {
+		"jobReasons": {
+			"relay_job_row_missing": "A linha de liquidação foi excluída antes da cobrança",
+			"relay_job_relay_deleted": "O relay foi excluído ou não pôde ser carregado antes de o job terminar",
+			"relay_job_no_usage": "A resposta final não tinha uso para cobrar",
+			"relay_job_rejected": "O upstream recusou o id da tarefa",
+			"relay_job_access_denied": "O upstream negou acesso à tarefa",
+			"relay_job_gone": "O upstream não reconhece mais a tarefa",
+			"relay_job_timeout": "Não terminou antes do tempo limite",
+			"relay_job_params": "Não foi possível ler as configurações da tarefa"
+		},
+		"jobOutcome": {
+			"unpriced": "Sem preço",
+			"failed": "Falhou",
+			"succeeded": "Concluído"
+		},
 		"fields": {
 			"relay": "Relay",
 			"kind": "Tipo",
@@ -841,7 +858,11 @@
 			"no": "Não"
 		},
 		"columns": {
-			"jobBadge": "TAREFA",
+			"startsJob": "Inicia a tarefa {{id}}",
+			"jobUntracked": "Job não rastreado",
+			"jobUnpriced": "Sem preço: {{reason}}",
+			"jobFailed": "Falhou: {{status}}",
+			"jobBadge": "Tarefa",
 			"noRoute": "Sem rota",
 			"route": "Rota {{route}}",
 			"settled": "Liquidada: {{status}}",
@@ -881,6 +902,14 @@
 			"perRequest": "{{value}}/pedido"
 		},
 		"detail": {
+			"jobStatusStat": "Status da tarefa",
+			"jobNotSettled": "Ainda não liquidado",
+			"jobSettlementFailed": "Não foi possível verificar a liquidação.",
+			"jobSettlement": "Liquidação da tarefa",
+			"jobUntracked": "Job não rastreado",
+			"costUnpriced": "sem preço",
+			"unpricedBody": "O Bifrost não conseguiu precificar esta tarefa, então o custo é desconhecido e a tarefa não foi cobrada. A chamada de início manteve sua própria cobrança.",
+			"unpricedTitle": "Tarefa sem preço",
 			"loadingDetails": "A carregar detalhes do registo de relay",
 			"notFound": "Registo de relay não encontrado",
 			"loadFailed": "Não foi possível carregar este registo de relay.",
@@ -911,6 +940,11 @@
 			"tokensNotPricedValue": "{{input}} entrada / {{output}} saída",
 			"matchedRoute": "Rota correspondida",
 			"parentLog": "Registo principal",
+			"jobLastStatus": "Último status da tarefa",
+			"jobLastHttpStatus": "Status HTTP da última consulta",
+			"jobSettledAt": "Liquidado em",
+			"jobSettledBy": "Liquidado pela verificação de status",
+			"jobLastError": "Por que terminou sem preço",
 			"responseBodyPreview": "Corpo da resposta (pré-visualização)",
 			"filterByValue": "Mostrar chamadas de relay com este valor",
 			"queryParameters": "Parâmetros de consulta",
@@ -920,6 +954,7 @@
 			"contentHidden": "O registo de conteúdo foi desativado para este pedido."
 		},
 		"filters": {
+			"unpriced": "Tarefas sem preço",
 			"reset": "Repor",
 			"searchRelays": "Pesquisar relays",
 			"searchMethods": "Pesquisar métodos",

@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,10 +11,12 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
 	"net/url"
 	"os"
 	"os/exec"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -23,6 +26,8 @@ import (
 
 	mcpgo "github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
+	"github.com/maximhq/bifrost/core/mcp/credstore"
+	"github.com/maximhq/bifrost/core/mcp/utils"
 	"github.com/maximhq/bifrost/core/network"
 	"github.com/maximhq/bifrost/core/network/proxytest"
 	"github.com/maximhq/bifrost/core/schemas"
@@ -125,13 +130,15 @@ func TestAcquireClientConn_DropsTheDiscoveryOfACallerWhoMustSignInAgain(t *testi
 
 	t.Run("client without per_user_discovery", func(t *testing.T) {
 		upstream, _ := buildConnectUpstream(t, "search")
-		m, _, notes := newConnectTestManager(t, &connectCredStore{}, upstream.URL, schemas.MCPConfig{})
+		m, _, perUserNotes := newConnectTestManager(t, &connectCredStore{}, upstream.URL, schemas.MCPConfig{})
+		notes := *perUserNotes
 		notes.PerUserDiscovery = schemas.Ptr(false)
-		require.NoError(t, m.discoveryStore.SetDiscovery(context.Background(), notes, discoveryOf("notes", "search")))
+		putClient(m, &schemas.MCPClientState{Name: notes.Name, ExecutionConfig: &notes, State: schemas.MCPConnectionStateHealthy})
+		require.NoError(t, m.discoveryStore.SetDiscovery(context.Background(), &notes, discoveryOf("notes", "search")))
 
 		_, bErr := m.ExecuteChatTool(userContext("alice"), connectToolCall("notes-search"))
 		require.NotNil(t, bErr)
-		assert.NotNil(t, m.discoveryStore.GetDiscovery(context.Background(), notes), "one caller's sign-in prompt leaves the shared tools alone")
+		assert.NotNil(t, m.discoveryStore.GetDiscovery(context.Background(), &notes), "one caller's sign-in prompt leaves the shared tools alone")
 	})
 }
 
@@ -143,6 +150,26 @@ func TestAcquireClientConn_DropsTheDiscoveryOfACallerWhoMustSignInAgain(t *testi
 // caller to sign in again, a refreshed token is used at once, and anything
 // else surfaces the upstream's rejection. A credential with nothing to refresh
 // is not dialed again.
+// TestRefreshesOnConnectRejection: a per-call connection rejected with 401 is
+// refreshed and redialed only for auth types with a credential a refresh can
+// replace, client_credentials included (a new token is minted) and aws_sigv4
+// (the AWS credentials are fetched again).
+func TestRefreshesOnConnectRejection(t *testing.T) {
+	store := credstore.NewCredStore(nil, nil, nil)
+	for authType, want := range map[schemas.MCPAuthType]bool{
+		schemas.MCPAuthTypeOauth:             true,
+		schemas.MCPAuthTypePerUserOauth:      true,
+		schemas.MCPAuthTypeTokenExchange:     true,
+		schemas.MCPAuthTypeClientCredentials: true,
+		schemas.MCPAuthTypeAWSSigV4:          true,
+		schemas.MCPAuthTypeHeaders:           false,
+		schemas.MCPAuthTypePerUserHeaders:    false,
+	} {
+		config := &schemas.MCPClientConfig{AuthType: authType, ConnectionType: schemas.MCPConnectionTypeHTTP}
+		assert.Equal(t, want, refreshesOnConnectRejection(store, config), "auth type %s", authType)
+	}
+}
+
 func TestAcquireClientConn_ATokenTheUpstreamRejectsIsRefreshedOnce(t *testing.T) {
 	grantEnded := func(tokens map[string]string, identity string) error {
 		delete(tokens, identity)
@@ -168,9 +195,11 @@ func TestAcquireClientConn_ATokenTheUpstreamRejectsIsRefreshedOnce(t *testing.T)
 	t.Run("a tool call after the grant ended asks the caller to sign in", func(t *testing.T) {
 		upstream, _, _ := buildConnectUpstreamAccepting(t, []string{}, "search")
 		creds := &connectCredStore{tokens: map[string]string{"alice": "alice-old"}, refresh: grantEnded}
-		m, _, notes := newConnectTestManager(t, creds, upstream.URL, schemas.MCPConfig{})
+		m, _, perUserNotes := newConnectTestManager(t, creds, upstream.URL, schemas.MCPConfig{})
+		notes := *perUserNotes
 		notes.PerUserDiscovery = schemas.Ptr(false)
-		require.NoError(t, m.discoveryStore.SetDiscovery(context.Background(), notes, discoveryOf("notes", "search")))
+		putClient(m, &schemas.MCPClientState{Name: notes.Name, ExecutionConfig: &notes, State: schemas.MCPConnectionStateHealthy})
+		require.NoError(t, m.discoveryStore.SetDiscovery(context.Background(), &notes, discoveryOf("notes", "search")))
 
 		_, bErr := m.ExecuteChatTool(userContext("alice"), connectToolCall("notes-search"))
 		require.NotNil(t, bErr)
@@ -208,8 +237,10 @@ func TestAcquireClientConn_ATokenTheUpstreamRejectsIsRefreshedOnce(t *testing.T)
 	t.Run("a credential with nothing to refresh is not dialed again", func(t *testing.T) {
 		upstream, _, rejected := buildConnectUpstreamAccepting(t, []string{}, "search")
 		creds := &connectCredStore{tokens: map[string]string{"alice": "alice-key"}}
-		m, _, notes := newConnectTestManager(t, creds, upstream.URL, schemas.MCPConfig{})
+		m, _, perUserOAuthNotes := newConnectTestManager(t, creds, upstream.URL, schemas.MCPConfig{})
+		notes := *perUserOAuthNotes
 		notes.AuthType = schemas.MCPAuthTypePerUserHeaders
+		putClient(m, &schemas.MCPClientState{Name: notes.Name, ExecutionConfig: &notes, State: schemas.MCPConnectionStateHealthy})
 
 		_, bErr := m.ExecuteChatTool(userContext("alice"), connectToolCall("notes-connect"))
 		require.NotNil(t, bErr)
@@ -238,18 +269,16 @@ func TestAcquireClientConn_ATokenTheUpstreamRejectsIsRefreshedOnce(t *testing.T)
 // Authorization header) must be torn down and the entry flipped to
 // needs_reauth, without attempting a new dial.
 func TestCloseAndMarkNeedsReauth_ClosesLiveConnectionAndFlipsState(t *testing.T) {
-	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, expiredOAuthCredStore{}, nil, nil)
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), expiredOAuthCredStore{}, nil, nil)
 	config := newSharedOAuthClientConfig("client-rotated")
 
 	cancelCalled := false
-	m.mu.Lock()
-	m.clientMap[config.ID] = &schemas.MCPClientState{
+	putClient(m, &schemas.MCPClientState{
 		Name:            config.Name,
 		ExecutionConfig: config,
 		State:           schemas.MCPConnectionStateHealthy,
 		CancelFunc:      func() { cancelCalled = true },
-	}
-	m.mu.Unlock()
+	})
 
 	require.NoError(t, m.CloseAndMarkNeedsReauth("client-rotated"))
 
@@ -273,7 +302,7 @@ func TestCloseAndMarkNeedsReauth_ClosesLiveConnectionAndFlipsState(t *testing.T)
 // CloseAndMarkNeedsReauth) has no admin-API call site of its own for a
 // caller to observe the change through otherwise.
 func TestFailConnectAttempt_NeedsReauthTransition_FiresStateChangeCallback(t *testing.T) {
-	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, expiredOAuthCredStore{}, nil, nil)
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), expiredOAuthCredStore{}, nil, nil)
 	config := newSharedOAuthClientConfig("client-fail-reauth")
 
 	type call struct {
@@ -285,14 +314,11 @@ func TestFailConnectAttempt_NeedsReauthTransition_FiresStateChangeCallback(t *te
 		calls = append(calls, call{clientID, name, oldState, newState})
 	})
 
-	entry := &schemas.MCPClientState{
+	entry := putClient(m, &schemas.MCPClientState{
 		Name:            config.Name,
 		ExecutionConfig: config,
 		State:           schemas.MCPConnectionStateUnstable,
-	}
-	m.mu.Lock()
-	m.clientMap[config.ID] = entry
-	m.mu.Unlock()
+	})
 
 	m.failConnectAttempt(entry, config, nil, nil, nil, nil, true, errors.New("oauth2 token expired"))
 
@@ -312,7 +338,7 @@ func TestFailConnectAttempt_NeedsReauthTransition_FiresStateChangeCallback(t *te
 // callback is a pure transition signal — reclassifying a client that's
 // already Unstable as Unstable again must not fire it.
 func TestFailConnectAttempt_NoStateChange_DoesNotFireCallback(t *testing.T) {
-	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, expiredOAuthCredStore{}, nil, nil)
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), expiredOAuthCredStore{}, nil, nil)
 	config := newSharedOAuthClientConfig("client-no-change")
 
 	fired := false
@@ -320,14 +346,11 @@ func TestFailConnectAttempt_NoStateChange_DoesNotFireCallback(t *testing.T) {
 		fired = true
 	})
 
-	entry := &schemas.MCPClientState{
+	entry := putClient(m, &schemas.MCPClientState{
 		Name:            config.Name,
 		ExecutionConfig: config,
 		State:           schemas.MCPConnectionStateUnstable,
-	}
-	m.mu.Lock()
-	m.clientMap[config.ID] = entry
-	m.mu.Unlock()
+	})
 
 	m.failConnectAttempt(entry, config, nil, nil, nil, nil, false, errors.New("connection refused"))
 
@@ -336,7 +359,7 @@ func TestFailConnectAttempt_NoStateChange_DoesNotFireCallback(t *testing.T) {
 
 // TestCloseAndMarkNeedsReauth_MissingClient_Errors covers the not-found path.
 func TestCloseAndMarkNeedsReauth_MissingClient_Errors(t *testing.T) {
-	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, expiredOAuthCredStore{}, nil, nil)
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), expiredOAuthCredStore{}, nil, nil)
 	require.Error(t, m.CloseAndMarkNeedsReauth("does-not-exist"))
 }
 
@@ -350,16 +373,14 @@ func TestCloseAndMarkNeedsReauth_PerUserAuth_ReturnsNotApplicable(t *testing.T) 
 	// whose RequiresPerCallConnection actually varies by auth type — unlike
 	// expiredOAuthCredStore (used by the other tests here), which hardcodes
 	// false regardless of AuthType.
-	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, nil, nil, nil)
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, nil, nil)
 	config := &schemas.MCPClientConfig{ID: "client-per-user", Name: "per-user-client", AuthType: schemas.MCPAuthTypePerUserOauth}
 
-	m.mu.Lock()
-	m.clientMap[config.ID] = &schemas.MCPClientState{
+	putClient(m, &schemas.MCPClientState{
 		Name:            config.Name,
 		ExecutionConfig: config,
 		State:           schemas.MCPConnectionStateHealthy,
-	}
-	m.mu.Unlock()
+	})
 
 	err := m.CloseAndMarkNeedsReauth(config.ID)
 	require.Error(t, err)
@@ -373,16 +394,14 @@ func TestCloseAndMarkNeedsReauth_PerUserAuth_ReturnsNotApplicable(t *testing.T) 
 // disable: DisableClient's state is authoritative and must not be
 // resurrected into needs_reauth by a rotation that started before it.
 func TestCloseAndMarkNeedsReauth_Disabled_IsNoOp(t *testing.T) {
-	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, expiredOAuthCredStore{}, nil, nil)
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), expiredOAuthCredStore{}, nil, nil)
 	config := newSharedOAuthClientConfig("client-disabled")
 
-	m.mu.Lock()
-	m.clientMap[config.ID] = &schemas.MCPClientState{
+	putClient(m, &schemas.MCPClientState{
 		Name:            config.Name,
 		ExecutionConfig: config,
 		State:           schemas.MCPConnectionStateDisabled,
-	}
-	m.mu.Unlock()
+	})
 
 	require.NoError(t, m.CloseAndMarkNeedsReauth("client-disabled"))
 
@@ -393,26 +412,24 @@ func TestCloseAndMarkNeedsReauth_Disabled_IsNoOp(t *testing.T) {
 }
 
 // TestEnableClient_GuardLostLeavesDisabledUntouched pins the ordering
-// CodeRabbit flagged: EnableClient must acquire the exclusive per-client
-// operation guard (beginExclusiveClientOp) before flipping
-// ExecutionConfig.Disabled, not after. Flipping it first and only then
+// CodeRabbit flagged: an update that enables a client must acquire the
+// exclusive per-client operation guard (beginExclusiveClientOp) before it
+// touches the entry, not after. Taking the enabled record first and only then
 // losing the guard to a concurrent operation (e.g. ReconnectClient) would
 // leave the entry looking enabled to that other caller's connectToMCPClient
 // call while State is still Disabled, letting it dial the entry out from
-// under this failed EnableClient — which then returns "already in progress"
-// even though the client was actually just connected by the race winner.
+// under this failed enable, which then returns "already in progress" even
+// though the client was actually just connected by the race winner.
 func TestEnableClient_GuardLostLeavesDisabledUntouched(t *testing.T) {
-	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, expiredOAuthCredStore{}, nil, nil)
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), expiredOAuthCredStore{}, nil, nil)
 	config := newSharedOAuthClientConfig("client-enable-race")
 	config.Disabled = true
 
-	m.mu.Lock()
-	m.clientMap[config.ID] = &schemas.MCPClientState{
+	putClient(m, &schemas.MCPClientState{
 		Name:            config.Name,
 		ExecutionConfig: config,
 		State:           schemas.MCPConnectionStateDisabled,
-	}
-	m.mu.Unlock()
+	})
 
 	// Simulate a concurrent operation (e.g. ReconnectClient) already holding
 	// the exclusive guard for this client when EnableClient is called.
@@ -420,12 +437,15 @@ func TestEnableClient_GuardLostLeavesDisabledUntouched(t *testing.T) {
 	require.True(t, ok)
 	defer finish(nil)
 
-	err := m.EnableClient(config.ID)
+	err := editClient(m, config.ID, func(c *schemas.MCPClientConfig) { c.Disabled = false })
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "already in progress")
 
-	state, _ := snapshotClientState(m, config.ID)
-	assert.True(t, state.ExecutionConfig.Disabled, "a failed EnableClient (guard already held elsewhere) must not have flipped Disabled — otherwise a concurrent connectToMCPClient could dial the still-Disabled-State entry")
+	m.mu.RLock()
+	state := *m.clientMap[config.ID]
+	m.mu.RUnlock()
+	assert.Same(t, config, state.dialed, "a failed enable (guard already held elsewhere) must not have taken the enabled record")
+	assert.True(t, state.dialed.Disabled)
 	assert.Equal(t, schemas.MCPConnectionStateDisabled, state.State)
 }
 
@@ -444,7 +464,7 @@ func TestUpdateClientCredentials_PerCallShared_Healthy_RefreshesToolsSynchronous
 	// whose RequiresPerCallConnection actually ANDs auth type with
 	// NeedsSessionStickiness (unlike expiredOAuthCredStore, used elsewhere
 	// in this file, which hardcodes false regardless of either).
-	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, nil, nil, nil)
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, nil, nil)
 	config := &schemas.MCPClientConfig{
 		ID:               "client-shared-percall-refresh",
 		Name:             "shared-percall-client-refresh",
@@ -455,19 +475,152 @@ func TestUpdateClientCredentials_PerCallShared_Healthy_RefreshesToolsSynchronous
 		// NeedsSessionStickiness left nil on purpose: the default value.
 	}
 
-	m.mu.Lock()
-	m.clientMap[config.ID] = &schemas.MCPClientState{
+	putClient(m, &schemas.MCPClientState{
 		Name:            config.Name,
 		ExecutionConfig: config,
 		State:           schemas.MCPConnectionStateHealthy,
-	}
-	m.mu.Unlock()
+	})
 
-	err := m.UpdateClientCredentials(config.ID, config)
+	err := m.UpdateClientCredentials(config.ID)
 	require.NoError(t, err, "a per-call shared client's credential update must succeed by refreshing tools, not report not-applicable")
 
 	state, _ := snapshotClientState(m, config.ID)
 	assert.Contains(t, state.ToolMap, "shared-percall-client-refresh-echo", "tools must be refreshed synchronously, not deferred to the periodic checker")
+}
+
+// TestAcquireClientConn_AWSSigV4RejectionRefreshesOnce: a per-call aws_sigv4
+// connection the upstream refuses on connect has its cached credentials dropped
+// and is dialed once more, which succeeds here; a second refusal is reported.
+func TestAcquireClientConn_AWSSigV4RejectionRefreshesOnce(t *testing.T) {
+	inner, _ := buildAdminDiscoveryHTTPServer(t)
+	target, _ := url.Parse(inner.URL)
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	// While refusals remain, the handshake (discovery probe and initialize) is
+	// refused as AWS refuses a bad signature; each refused initialize is one dial.
+	var refusals, refusalsLeft atomic.Int32
+	front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		handshake := bytes.Contains(body, []byte(`"method":"initialize"`)) || bytes.Contains(body, []byte(`"method":"server/discover"`))
+		if handshake && refusalsLeft.Load() > 0 {
+			if bytes.Contains(body, []byte(`"method":"initialize"`)) {
+				refusalsLeft.Add(-1)
+				refusals.Add(1)
+			}
+			http.Error(w, "The security token included in the request is expired", http.StatusForbidden)
+			return
+		}
+		proxy.ServeHTTP(w, r)
+	}))
+	t.Cleanup(front.Close)
+	dir := t.TempDir()
+	for k, v := range map[string]string{
+		"AWS_ACCESS_KEY_ID": "AKIATEST", "AWS_SECRET_ACCESS_KEY": "secret", "AWS_SESSION_TOKEN": "", "AWS_PROFILE": "",
+		"AWS_CONFIG_FILE": dir + "/config", "AWS_SHARED_CREDENTIALS_FILE": dir + "/credentials", "AWS_EC2_METADATA_DISABLED": "true",
+	} {
+		t.Setenv(k, v)
+	}
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, nil, nil, nil, nil)
+	state := &schemas.MCPClientState{Name: "gateway", State: schemas.MCPConnectionStateHealthy, ExecutionConfig: &schemas.MCPClientConfig{
+		ID: "client-sigv4-refresh", Name: "gateway", AuthType: schemas.MCPAuthTypeAWSSigV4, ConnectionType: schemas.MCPConnectionTypeHTTP,
+		ConnectionString: schemas.NewSecretVar(front.URL), AWSSigV4: &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("us-mcp-test-7")},
+	}}
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+
+	refusalsLeft.Store(1)
+	conn, release, err := m.AcquireClientConn(ctx, state)
+	require.NoError(t, err, "the redial after the refusal must succeed")
+	require.NotNil(t, conn)
+	release()
+	assert.Equal(t, int32(1), refusals.Load())
+
+	refusalsLeft.Store(2)
+	_, _, err = m.AcquireClientConn(ctx, state)
+	var rejected *utils.AWSSigV4RejectedError
+	require.ErrorAs(t, err, &rejected, "a second refusal is reported, not retried again")
+	assert.Equal(t, int32(3), refusals.Load(), "one refresh per connection, never a loop")
+}
+
+// TestUpdateClientCredentials_StickyAWSSigV4_ReconnectsWithNewBlock: on a
+// persistent aws_sigv4 connection, a credential update merges the new block and
+// redials with it, so the requests that follow are signed for the new region.
+func TestUpdateClientCredentials_StickyAWSSigV4_ReconnectsWithNewBlock(t *testing.T) {
+	ts, rec := buildAdminDiscoveryHTTPServer(t)
+	dir := t.TempDir()
+	for k, v := range map[string]string{
+		"AWS_ACCESS_KEY_ID": "AKIATEST", "AWS_SECRET_ACCESS_KEY": "secret", "AWS_SESSION_TOKEN": "", "AWS_PROFILE": "",
+		"AWS_CONFIG_FILE": dir + "/config", "AWS_SHARED_CREDENTIALS_FILE": dir + "/credentials", "AWS_EC2_METADATA_DISABLED": "true",
+	} {
+		t.Setenv(k, v)
+	}
+	config := &schemas.MCPClientConfig{
+		ID: "client-sticky-sigv4", Name: "sticky_sigv4", AuthType: schemas.MCPAuthTypeAWSSigV4, ConnectionType: schemas.MCPConnectionTypeHTTP,
+		ConnectionString: schemas.NewSecretVar(ts.URL), NeedsSessionStickiness: schemas.Ptr(true), ToolsToExecute: schemas.WhiteList{"*"},
+		AWSSigV4: &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("us-mcp-test-8")},
+	}
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(config), nil, &MockLogger{}, nil)
+	require.NoError(t, m.AddClient(context.Background(), config.ID))
+	t.Cleanup(func() { _ = m.RemoveClient(config.ID) })
+	// signedSince reports whether a request recorded after the first n was signed for region; the old
+	// connection may still send a request or two while the new one is dialed.
+	signedSince := func(n int, region string) bool {
+		auth := rec.headerValues("Authorization")
+		return slices.ContainsFunc(auth[min(n, len(auth)):], func(v string) bool { return strings.Contains(v, "/"+region+"/") })
+	}
+	require.True(t, signedSince(0, "us-mcp-test-8"), "the first connection is signed for the configured region")
+
+	before := len(rec.headerValues("Authorization"))
+	updated := *config
+	updated.AWSSigV4 = &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("us-mcp-test-9")}
+	accountOf(m).set(&updated)
+	require.NoError(t, m.UpdateClientCredentials(config.ID))
+	assert.True(t, signedSince(before, "us-mcp-test-9"), "the redial is signed for the new region")
+	m.mu.RLock()
+	assert.Equal(t, "us-mcp-test-9", m.clientMap[config.ID].dialed.AWSSigV4.Region.GetValue())
+	m.mu.RUnlock()
+}
+
+// TestUpdateClientCredentials_PerCallAWSSigV4_InstallsBlock: a credential update
+// on a per-call aws_sigv4 client installs the new signing block once discovery
+// with it succeeds, as the sticky branch does; a failed discovery keeps the old one.
+func TestUpdateClientCredentials_PerCallAWSSigV4_InstallsBlock(t *testing.T) {
+	ts, _ := buildAdminDiscoveryHTTPServer(t)
+	dir := t.TempDir()
+	for k, v := range map[string]string{
+		"AWS_ACCESS_KEY_ID": "AKIATEST", "AWS_SECRET_ACCESS_KEY": "secret", "AWS_SESSION_TOKEN": "", "AWS_PROFILE": "",
+		"AWS_CONFIG_FILE": dir + "/config", "AWS_SHARED_CREDENTIALS_FILE": dir + "/credentials", "AWS_EC2_METADATA_DISABLED": "true",
+	} {
+		t.Setenv(k, v)
+	}
+	block := func(region string) *schemas.MCPAWSSigV4Config {
+		return &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar(region)}
+	}
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, nil, nil, nil, nil)
+	config := &schemas.MCPClientConfig{
+		ID:               "client-percall-sigv4",
+		Name:             "percall-sigv4",
+		AuthType:         schemas.MCPAuthTypeAWSSigV4,
+		ConnectionType:   schemas.MCPConnectionTypeHTTP,
+		ConnectionString: schemas.NewSecretVar(ts.URL),
+		AWSSigV4:         block("us-mcp-test-4"),
+	}
+	putClient(m, &schemas.MCPClientState{Name: config.Name, ExecutionConfig: config, State: schemas.MCPConnectionStateHealthy})
+	region := func() string {
+		m.mu.RLock()
+		defer m.mu.RUnlock()
+		return m.clientMap[config.ID].dialed.AWSSigV4.Region.GetValue()
+	}
+
+	require.NoError(t, editClientCredentials(m, config.ID, func(c *schemas.MCPClientConfig) {
+		c.AWSSigV4 = block("us-mcp-test-5")
+	}))
+	assert.Equal(t, "us-mcp-test-5", region(), "the new block is installed once discovery with it succeeds")
+
+	require.Error(t, editClientCredentials(m, config.ID, func(c *schemas.MCPClientConfig) {
+		c.ConnectionString = schemas.NewSecretVar("http://127.0.0.1:1/mcp")
+		c.AWSSigV4 = block("us-mcp-test-6")
+	}))
+	assert.Equal(t, "us-mcp-test-5", region(), "a failed discovery keeps the installed block")
 }
 
 // TestSetClientDiscovery_ReplacesStaleTools pins SetClientDiscovery' replace
@@ -478,19 +631,17 @@ func TestUpdateClientCredentials_PerCallShared_Healthy_RefreshesToolsSynchronous
 // from the passed-in set via the tools-change callback, had already dropped
 // them.
 func TestSetClientDiscovery_ReplacesStaleTools(t *testing.T) {
-	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, nil, nil, nil)
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, nil, nil)
 	config := &schemas.MCPClientConfig{ID: "client-replace-tools", Name: "replace-tools-client"}
 
-	m.mu.Lock()
-	m.clientMap[config.ID] = &schemas.MCPClientState{
+	putClient(m, &schemas.MCPClientState{
 		Name:            config.Name,
 		ExecutionConfig: config,
 		State:           schemas.MCPConnectionStateHealthy,
-	}
+	})
 	m.discoveryStore.SetDiscovery(context.Background(), config, &schemas.MCPDiscovery{
 		Tools: map[string]schemas.ChatTool{"replace-tools-client-removed": {}},
 	})
-	m.mu.Unlock()
 
 	m.SetClientDiscovery(config.ID, &schemas.MCPDiscovery{Tools: map[string]schemas.ChatTool{"replace-tools-client-kept": {}}})
 
@@ -507,7 +658,7 @@ func TestSetClientDiscovery_ReplacesStaleTools(t *testing.T) {
 // afterwards. No OAuth provider is configured here, so resolving the shared
 // credential for discovery fails deterministically.
 func TestUpdateClientCredentials_PerCallSharedOAuth_DiscoveryFailureFailsUpdate(t *testing.T) {
-	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, nil, nil, nil)
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, nil, nil)
 	config := &schemas.MCPClientConfig{
 		ID:             "client-shared-percall",
 		Name:           "shared-percall-client",
@@ -516,15 +667,13 @@ func TestUpdateClientCredentials_PerCallSharedOAuth_DiscoveryFailureFailsUpdate(
 		// NeedsSessionStickiness left nil on purpose: the default value.
 	}
 
-	m.mu.Lock()
-	m.clientMap[config.ID] = &schemas.MCPClientState{
+	putClient(m, &schemas.MCPClientState{
 		Name:            config.Name,
 		ExecutionConfig: config,
 		State:           schemas.MCPConnectionStateHealthy,
-	}
-	m.mu.Unlock()
+	})
 
-	err := m.UpdateClientCredentials(config.ID, config)
+	err := m.UpdateClientCredentials(config.ID)
 	require.Error(t, err)
 	assert.False(t, errors.Is(err, schemas.ErrMCPReconnectNotApplicable), "a failed tool refresh is a real failure, not the not-applicable no-op")
 	assert.Contains(t, err.Error(), "tool discovery")
@@ -536,7 +685,7 @@ func TestUpdateClientCredentials_PerCallSharedOAuth_DiscoveryFailureFailsUpdate(
 // credential (the admin-verify paths own that flow and re-discover
 // themselves), so there is genuinely nothing to refresh.
 func TestUpdateClientCredentials_PerCallPerUser_ReturnsReconnectNotApplicable(t *testing.T) {
-	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, nil, nil, nil)
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, nil, nil)
 	config := &schemas.MCPClientConfig{
 		ID:             "client-per-user-creds",
 		Name:           "per-user-creds-client",
@@ -544,15 +693,13 @@ func TestUpdateClientCredentials_PerCallPerUser_ReturnsReconnectNotApplicable(t 
 		ConnectionType: schemas.MCPConnectionTypeHTTP,
 	}
 
-	m.mu.Lock()
-	m.clientMap[config.ID] = &schemas.MCPClientState{
+	putClient(m, &schemas.MCPClientState{
 		Name:            config.Name,
 		ExecutionConfig: config,
 		State:           schemas.MCPConnectionStateHealthy,
-	}
-	m.mu.Unlock()
+	})
 
-	err := m.UpdateClientCredentials(config.ID, config)
+	err := m.UpdateClientCredentials(config.ID)
 	require.Error(t, err)
 	assert.True(t, errors.Is(err, schemas.ErrMCPReconnectNotApplicable))
 }
@@ -563,7 +710,7 @@ func TestUpdateClientCredentials_PerCallPerUser_ReturnsReconnectNotApplicable(t 
 // credential is picked up when the client is re-enabled, which runs its own
 // discovery) rather than get resurrected by a credential update.
 func TestUpdateClientCredentials_PerCallShared_Disabled_SkipsRefresh(t *testing.T) {
-	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, nil, nil, nil)
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, nil, nil)
 	config := &schemas.MCPClientConfig{
 		ID:             "client-shared-percall-disabled",
 		Name:           "shared-percall-client-disabled",
@@ -571,15 +718,13 @@ func TestUpdateClientCredentials_PerCallShared_Disabled_SkipsRefresh(t *testing.
 		ConnectionType: schemas.MCPConnectionTypeHTTP,
 	}
 
-	m.mu.Lock()
-	m.clientMap[config.ID] = &schemas.MCPClientState{
+	putClient(m, &schemas.MCPClientState{
 		Name:            config.Name,
 		ExecutionConfig: config,
 		State:           schemas.MCPConnectionStateDisabled,
-	}
-	m.mu.Unlock()
+	})
 
-	err := m.UpdateClientCredentials(config.ID, config)
+	err := m.UpdateClientCredentials(config.ID)
 	require.Error(t, err)
 	assert.True(t, errors.Is(err, schemas.ErrMCPReconnectNotApplicable))
 
@@ -600,7 +745,7 @@ func TestUpdateClientCredentials_PerCallShared_Disabled_SkipsRefresh(t *testing.
 // provider is configured here, so the first discovery fails and the client
 // leaves pending_verification as Unstable, with that failure recorded.
 func TestUpdateClientCredentials_PerCallSharedOAuth_PendingVerification_LeavesThatState(t *testing.T) {
-	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, nil, nil, nil)
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, nil, nil)
 	config := &schemas.MCPClientConfig{
 		ID:             "client-pending-percall",
 		Name:           "pending-percall-client",
@@ -608,15 +753,13 @@ func TestUpdateClientCredentials_PerCallSharedOAuth_PendingVerification_LeavesTh
 		ConnectionType: schemas.MCPConnectionTypeHTTP,
 	}
 
-	m.mu.Lock()
-	m.clientMap[config.ID] = &schemas.MCPClientState{
+	putClient(m, &schemas.MCPClientState{
 		Name:            config.Name,
 		ExecutionConfig: config,
 		State:           schemas.MCPConnectionStatePendingVerification,
-	}
-	m.mu.Unlock()
+	})
 
-	err := m.UpdateClientCredentials(config.ID, config)
+	err := m.UpdateClientCredentials(config.ID)
 	require.NoError(t, err, "the first connection out of pending_verification must succeed, not report not-applicable")
 
 	m.mu.RLock()
@@ -642,7 +785,7 @@ func TestUpdateClientCredentials_PerCallSharedOAuth_PendingVerification_LeavesTh
 	// provider is configured here, so resolving the credential for that
 	// discovery fails, and the failure must surface as a real error (not
 	// the sentinel).
-	err = m.UpdateClientCredentials(config.ID, config)
+	err = m.UpdateClientCredentials(config.ID)
 	require.Error(t, err)
 	assert.False(t, errors.Is(err, schemas.ErrMCPReconnectNotApplicable))
 	assert.Contains(t, err.Error(), "tool discovery")
@@ -659,7 +802,7 @@ func TestUpdateClientCredentials_PerCallSharedOAuth_PendingVerification_LeavesTh
 func TestUpdateClientCredentials_PerCallSharedType_PendingVerification_DiscoversToolsSynchronously(t *testing.T) {
 	ts, _ := buildAdminDiscoveryHTTPServer(t)
 
-	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, nil, nil, nil)
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, nil, nil)
 	config := &schemas.MCPClientConfig{
 		ID:               "client-pending-percall-sync",
 		Name:             "pending-percall-client-sync",
@@ -669,15 +812,13 @@ func TestUpdateClientCredentials_PerCallSharedType_PendingVerification_Discovers
 		Headers:          map[string]schemas.SecretVar{"Authorization": *schemas.NewSecretVar("Bearer shared-update-token")},
 	}
 
-	m.mu.Lock()
-	m.clientMap[config.ID] = &schemas.MCPClientState{
+	putClient(m, &schemas.MCPClientState{
 		Name:            config.Name,
 		ExecutionConfig: config,
 		State:           schemas.MCPConnectionStatePendingVerification,
-	}
-	m.mu.Unlock()
+	})
 
-	err := m.UpdateClientCredentials(config.ID, config)
+	err := m.UpdateClientCredentials(config.ID)
 	require.NoError(t, err)
 
 	state, _ := snapshotClientState(m, config.ID)
@@ -695,7 +836,7 @@ func TestUpdateClientCredentials_PerCallSharedType_PendingVerification_FailedFir
 	}))
 	t.Cleanup(ts.Close)
 
-	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, nil, &MockLogger{}, nil)
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
 	t.Cleanup(func() { _ = m.Cleanup() })
 	config := &schemas.MCPClientConfig{
 		ID:               "client-pending-percall-failed",
@@ -706,15 +847,13 @@ func TestUpdateClientCredentials_PerCallSharedType_PendingVerification_FailedFir
 		Headers:          map[string]schemas.SecretVar{"Authorization": *schemas.NewSecretVar("Bearer BAD")},
 	}
 
-	m.mu.Lock()
-	m.clientMap[config.ID] = &schemas.MCPClientState{
+	putClient(m, &schemas.MCPClientState{
 		Name:            config.Name,
 		ExecutionConfig: config,
 		State:           schemas.MCPConnectionStatePendingVerification,
-	}
-	m.mu.Unlock()
+	})
 
-	require.NoError(t, m.UpdateClientCredentials(config.ID, config))
+	require.NoError(t, m.UpdateClientCredentials(config.ID))
 
 	m.mu.RLock()
 	state := *m.clientMap[config.ID]
@@ -734,7 +873,7 @@ func TestUpdateClientCredentials_PerCallSharedType_PendingVerification_FailedFir
 // needs_session_stickiness nil/false. The sentinel was always correct; only
 // the message text was misleading for this case.
 func TestReconnectClient_PerCallSharedOAuth_ReturnsReconnectNotApplicable(t *testing.T) {
-	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, nil, nil, nil)
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, nil, nil)
 	config := &schemas.MCPClientConfig{
 		ID:             "client-shared-percall-reconnect",
 		Name:           "shared-percall-client-reconnect",
@@ -743,13 +882,11 @@ func TestReconnectClient_PerCallSharedOAuth_ReturnsReconnectNotApplicable(t *tes
 		// NeedsSessionStickiness left nil on purpose: the default value.
 	}
 
-	m.mu.Lock()
-	m.clientMap[config.ID] = &schemas.MCPClientState{
+	putClient(m, &schemas.MCPClientState{
 		Name:            config.Name,
 		ExecutionConfig: config,
 		State:           schemas.MCPConnectionStateHealthy,
-	}
-	m.mu.Unlock()
+	})
 
 	err := m.ReconnectClient(config.ID)
 	require.Error(t, err)
@@ -760,7 +897,7 @@ func TestReconnectClient_PerCallSharedOAuth_ReturnsReconnectNotApplicable(t *tes
 // TestCloseAndMarkNeedsReauth_PerCallSharedOAuth_ReturnsReconnectNotApplicable
 // is the CloseAndMarkNeedsReauth counterpart of the same message-wording fix.
 func TestCloseAndMarkNeedsReauth_PerCallSharedOAuth_ReturnsReconnectNotApplicable(t *testing.T) {
-	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, nil, nil, nil)
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, nil, nil)
 	config := &schemas.MCPClientConfig{
 		ID:             "client-shared-percall-close",
 		Name:           "shared-percall-client-close",
@@ -768,13 +905,11 @@ func TestCloseAndMarkNeedsReauth_PerCallSharedOAuth_ReturnsReconnectNotApplicabl
 		ConnectionType: schemas.MCPConnectionTypeHTTP,
 	}
 
-	m.mu.Lock()
-	m.clientMap[config.ID] = &schemas.MCPClientState{
+	putClient(m, &schemas.MCPClientState{
 		Name:            config.Name,
 		ExecutionConfig: config,
 		State:           schemas.MCPConnectionStateHealthy,
-	}
-	m.mu.Unlock()
+	})
 
 	err := m.CloseAndMarkNeedsReauth(config.ID)
 	require.Error(t, err)
@@ -796,6 +931,107 @@ func TestBuildTLSHTTPClientNeverFallsBackToUnguardedDefault(t *testing.T) {
 		require.True(t, ok)
 		require.NotNil(t, transport.DialContext)
 	}
+}
+
+// withStaticAWSEnv points the default AWS credential chain at environment keys only.
+func withStaticAWSEnv(t *testing.T) {
+	t.Helper()
+	dir := t.TempDir()
+	for k, v := range map[string]string{
+		"AWS_ACCESS_KEY_ID":                  "AKIDMCPTEST",
+		"AWS_SECRET_ACCESS_KEY":              "secret",
+		"AWS_SESSION_TOKEN":                  "",
+		"AWS_PROFILE":                        "",
+		"AWS_ROLE_ARN":                       "",
+		"AWS_WEB_IDENTITY_TOKEN_FILE":        "",
+		"AWS_CONFIG_FILE":                    dir + "/config",
+		"AWS_SHARED_CREDENTIALS_FILE":        dir + "/credentials",
+		"AWS_EC2_METADATA_DISABLED":          "true",
+		"AWS_CONTAINER_CREDENTIALS_FULL_URI": "",
+	} {
+		t.Setenv(k, v)
+	}
+}
+
+// authorizationSeenBy sends one request through httpClient and returns the
+// Authorization header the server received.
+func authorizationSeenBy(t *testing.T, httpClient *http.Client) string {
+	t.Helper()
+	got := make(chan string, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got <- r.Header.Get("Authorization")
+	}))
+	t.Cleanup(server.Close)
+	resp, err := httpClient.Post(server.URL+"/mcp", "application/json", strings.NewReader(`{}`))
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	return <-got
+}
+
+// TestBuildTLSHTTPClient_SignsOnlyAWSSigV4Clients: an aws_sigv4 client's requests
+// are SigV4-signed for its region and service; every other auth type's client is
+// unchanged, and an aws_sigv4 client with no block is refused rather than left
+// to send unsigned requests.
+func TestBuildTLSHTTPClient_SignsOnlyAWSSigV4Clients(t *testing.T) {
+	withStaticAWSEnv(t)
+	m := &MCPManager{logger: defaultLogger}
+
+	signed, err := m.buildTLSHTTPClient(&schemas.MCPClientConfig{
+		Name: "gateway", AuthType: schemas.MCPAuthTypeAWSSigV4,
+		AWSSigV4: &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("us-mcp-test-1"), Service: "execute-api"},
+	})
+	require.NoError(t, err)
+	auth := authorizationSeenBy(t, signed)
+	assert.True(t, strings.HasPrefix(auth, "AWS4-HMAC-SHA256 Credential=AKIDMCPTEST/"), auth)
+	assert.Contains(t, auth, "/us-mcp-test-1/execute-api/aws4_request")
+
+	for _, authType := range []schemas.MCPAuthType{schemas.MCPAuthTypeNone, schemas.MCPAuthTypeHeaders, schemas.MCPAuthTypeClientCredentials} {
+		// A stray block on another auth type is ignored, never signed with.
+		plain, err := m.buildTLSHTTPClient(&schemas.MCPClientConfig{AuthType: authType, AWSSigV4: &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("us-east-1")}})
+		require.NoError(t, err)
+		_, isPlain := plain.Transport.(*http.Transport)
+		assert.True(t, isPlain, "auth type %s must not sign", authType)
+		assert.Empty(t, authorizationSeenBy(t, plain))
+	}
+
+	_, err = m.buildTLSHTTPClient(&schemas.MCPClientConfig{Name: "gateway", AuthType: schemas.MCPAuthTypeAWSSigV4})
+	require.ErrorContains(t, err, "aws_sigv4 is required for aws_sigv4 auth type in client 'gateway'")
+}
+
+// TestCreateOpenAPIConnection_AWSSigV4SpecFetchUnsigned: an openapi aws_sigv4
+// client signs its upstream API calls, but the spec URL gets the unsigned client,
+// so Bifrost's AWS identity never reaches a host that only serves the document.
+func TestCreateOpenAPIConnection_AWSSigV4SpecFetchUnsigned(t *testing.T) {
+	withStaticAWSEnv(t)
+	var deps atomic.Pointer[schemas.InProcessServerDeps]
+	factory := func(_ context.Context, _ *schemas.MCPClientConfig, d schemas.InProcessServerDeps) (*server.MCPServer, error) {
+		deps.Store(&d)
+		return server.NewMCPServer("stub-openapi", "1.0.0"), nil
+	}
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{InProcessServerFactory: factory}, nil, nil, &MockLogger{}, nil)
+
+	config := &schemas.MCPClientConfig{
+		ID: "api", Name: "api_gateway", ConnectionType: schemas.MCPConnectionTypeOpenAPI,
+		AuthType:      schemas.MCPAuthTypeAWSSigV4,
+		AWSSigV4:      &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("us-mcp-test-2"), Service: "execute-api"},
+		OpenAPIConfig: &schemas.MCPOpenAPIConfig{Spec: "{}"},
+	}
+	conn, _, err := m.createOpenAPIConnection(context.Background(), config, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	got := deps.Load()
+	require.NotNil(t, got)
+	assert.Contains(t, authorizationSeenBy(t, got.HTTPClient), "/us-mcp-test-2/execute-api/aws4_request")
+	require.NotNil(t, got.SpecHTTPClient)
+	assert.Empty(t, authorizationSeenBy(t, got.SpecHTTPClient))
+
+	// Without signing, the spec and the API share one client.
+	config.AuthType, config.AWSSigV4 = schemas.MCPAuthTypeHeaders, nil
+	conn, _, err = m.createOpenAPIConnection(context.Background(), config, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	got = deps.Load()
+	assert.Same(t, got.HTTPClient, got.SpecHTTPClient)
 }
 
 // TestBuildTLSHTTPClientBlocksLinkLocal proves the dial-time guard refuses
@@ -1189,31 +1425,30 @@ func TestMCPProxySelectorRequirePublicTargetRefusesPrivateLiteral(t *testing.T) 
 }
 
 // SetClientDiscovery carries the instructions from the same handshake that found the tools,
-// and records them on the config so a per-call client can restore them after a restart.
+// and hands them to the discovery callback, which persists them so a per-call client can
+// restore them after a restart.
 func TestSetClientDiscoveryRecordsInstructionsForRestart(t *testing.T) {
-	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, nil, &MockLogger{}, nil)
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
 	config := &schemas.MCPClientConfig{ID: "per-call", Name: "per-call", ToolsToExecute: []string{"*"}}
-	m.mu.Lock()
-	m.clientMap[config.ID] = &schemas.MCPClientState{Name: config.Name, ExecutionConfig: config}
-	m.mu.Unlock()
+	putClient(m, &schemas.MCPClientState{Name: config.Name, ExecutionConfig: config})
+	var persisted []string
+	m.SetDiscoveryChangeCallback(func(_, _ string, discovery *schemas.MCPDiscovery) {
+		persisted = append(persisted, discovery.Instructions)
+	})
 
 	m.SetClientDiscovery(config.ID, &schemas.MCPDiscovery{Tools: map[string]schemas.ChatTool{"t": {Type: "function"}}, Instructions: "Use me carefully."})
 
 	assert.Equal(t, "Use me carefully.", m.discoveryStore.GetDiscovery(context.Background(), config).GetInstructions())
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	assert.Equal(t, "Use me carefully.", m.clientMap[config.ID].ExecutionConfig.DiscoveredInstructions)
+	assert.Equal(t, []string{"Use me carefully."}, persisted, "the instructions are handed over for persisting with the tools")
 }
 
 // Instructions ride the change hash, so a server that rewrote only its instructions still
 // counts as a change. Without this the callback never fires and the new text is never
 // persisted or re-served.
 func TestInstructionsOnlyChangeStillFiresToolsChangeCallback(t *testing.T) {
-	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, nil, &MockLogger{}, nil)
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
 	config := &schemas.MCPClientConfig{ID: "c", Name: "c"}
-	m.mu.Lock()
-	m.clientMap[config.ID] = &schemas.MCPClientState{Name: config.Name, ExecutionConfig: config}
-	m.mu.Unlock()
+	putClient(m, &schemas.MCPClientState{Name: config.Name, ExecutionConfig: config})
 
 	var seen []string
 	m.SetDiscoveryChangeCallback(func(_, _ string, discovery *schemas.MCPDiscovery) {
@@ -1231,12 +1466,10 @@ func TestInstructionsOnlyChangeStillFiresToolsChangeCallback(t *testing.T) {
 // A tools-only refresh (tools/list over a live connection) learns nothing about
 // instructions and must not clear the installed value.
 func TestWriteBackDiscoveredToolsKeepsInstructionsWhenNotRediscovered(t *testing.T) {
-	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, nil, &MockLogger{}, nil)
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
 	config := &schemas.MCPClientConfig{ID: "c", Name: "c"}
-	m.mu.Lock()
-	m.clientMap[config.ID] = &schemas.MCPClientState{Name: config.Name, ExecutionConfig: config}
+	putClient(m, &schemas.MCPClientState{Name: config.Name, ExecutionConfig: config})
 	m.discoveryStore.SetDiscovery(context.Background(), config, &schemas.MCPDiscovery{Instructions: "keep me"})
-	m.mu.Unlock()
 
 	require.True(t, m.writeBackDiscovery(config.ID, 0, &schemas.MCPDiscovery{Tools: map[string]schemas.ChatTool{"a": {Type: "function"}}}, false))
 
@@ -1249,7 +1482,7 @@ func TestWriteBackDiscoveredToolsKeepsInstructionsWhenNotRediscovered(t *testing
 // with its tools straight away, as it does the tools, instead of waiting for the checker's next
 // discovery to bring them back. Covers the disabled-at-boot restore that EnableClient resumes.
 func TestAddClient_DisabledPerCallRestore_ServesPersistedInstructionsOnEnable(t *testing.T) {
-	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, nil, &MockLogger{}, nil)
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
 	defer m.checkerManager.StopAll()
 	lookup := schemas.ChatTool{Type: "function", Function: &schemas.ChatToolFunction{Name: "verifiedrestored-lookup"}}
 	config := newVerifiedClientConfig("restored", schemas.MCPAuthTypePerUserHeaders,
@@ -1259,11 +1492,11 @@ func TestAddClient_DisabledPerCallRestore_ServesPersistedInstructionsOnEnable(t 
 	config.DiscoveredInstructions = "Restored rule."
 	config.Disabled = true
 
-	require.NoError(t, m.AddClient(context.Background(), config))
+	require.NoError(t, addClient(context.Background(), m, config))
 	assert.Equal(t, "Restored rule.", m.discoveryStore.GetDiscovery(context.Background(), config).GetInstructions(),
 		"the restore must bring back the instructions persisted with the tools")
 
-	require.NoError(t, m.EnableClient(config.ID))
+	require.NoError(t, editClient(m, config.ID, func(c *schemas.MCPClientConfig) { c.Disabled = false }))
 	assert.Equal(t, []schemas.MCPServerInstructions{{ClientName: config.Name, Instructions: "Restored rule."}},
 		m.GetCallerDiscovery(context.Background(), true).Instructions)
 }
@@ -1271,7 +1504,7 @@ func TestAddClient_DisabledPerCallRestore_ServesPersistedInstructionsOnEnable(t 
 // The pending_verification restore in UpdateClientCredentials installs the persisted
 // instructions alongside the persisted tools, mirroring AddClient's own restore.
 func TestUpdateClientCredentials_PendingVerificationRestore_InstallsPersistedInstructions(t *testing.T) {
-	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, nil, &MockLogger{}, nil)
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
 	defer m.checkerManager.StopAll()
 	config := &schemas.MCPClientConfig{
 		ID:                     "client-pending-restore",
@@ -1282,15 +1515,13 @@ func TestUpdateClientCredentials_PendingVerificationRestore_InstallsPersistedIns
 		DiscoveredTools:        map[string]schemas.ChatTool{"pendingrestore-echo": {Type: "function"}},
 		DiscoveredInstructions: "Pending rule.",
 	}
-	m.mu.Lock()
-	m.clientMap[config.ID] = &schemas.MCPClientState{
+	putClient(m, &schemas.MCPClientState{
 		Name:            config.Name,
 		ExecutionConfig: config,
 		State:           schemas.MCPConnectionStatePendingVerification,
-	}
-	m.mu.Unlock()
+	})
 
-	require.NoError(t, m.UpdateClientCredentials(config.ID, config))
+	require.NoError(t, m.UpdateClientCredentials(config.ID))
 
 	got := m.discoveryStore.GetDiscovery(context.Background(), config)
 	assert.Contains(t, got.GetTools(), "pendingrestore-echo")
@@ -1550,7 +1781,7 @@ func openAPIToolNames(t *testing.T, m *MCPManager, id string) []string {
 // user who declares connection_type openapi learns what to wire rather than
 // seeing a generic connect failure.
 func TestCreateOpenAPIConnection_RequiresFactory(t *testing.T) {
-	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, nil, &MockLogger{}, nil)
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
 	_, _, err := m.createOpenAPIConnection(context.Background(), newOpenAPITestConfig("nofactory", "echo"), nil)
 	require.ErrorContains(t, err, "InProcessServerFactory")
 
@@ -1566,10 +1797,10 @@ func TestCreateOpenAPIConnection_RequiresFactory(t *testing.T) {
 // shared credential and the caller's allow-listed extras (and nothing else).
 func TestAddClient_OpenAPI_SynthesizesServerAndLayersHeaders(t *testing.T) {
 	stub := &stubOpenAPIFactory{}
-	m := NewMCPManager(context.Background(), schemas.MCPConfig{InProcessServerFactory: stub.factory()}, nil, &MockLogger{}, nil)
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{InProcessServerFactory: stub.factory()}, newTestAccount(), nil, &MockLogger{}, nil)
 	config := newOpenAPITestConfig("petstore", "listPets, getPet")
 
-	require.NoError(t, m.AddClient(context.Background(), config))
+	require.NoError(t, addClient(context.Background(), m, config))
 	t.Cleanup(func() { _ = m.RemoveClient(config.ID) })
 
 	assert.Equal(t, int32(1), stub.calls.Load(), "factory builds the server exactly once per connect")
@@ -1610,9 +1841,9 @@ func TestAddClient_OpenAPI_SynthesizesServerAndLayersHeaders(t *testing.T) {
 // untouched (or omits it, PATCH-style) must not.
 func TestUpdateClient_OpenAPI_SpecChangeRebuildsServer(t *testing.T) {
 	stub := &stubOpenAPIFactory{}
-	m := NewMCPManager(context.Background(), schemas.MCPConfig{InProcessServerFactory: stub.factory()}, nil, &MockLogger{}, nil)
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{InProcessServerFactory: stub.factory()}, newTestAccount(), nil, &MockLogger{}, nil)
 	config := newOpenAPITestConfig("petstore", "listPets")
-	require.NoError(t, m.AddClient(context.Background(), config))
+	require.NoError(t, addClient(context.Background(), m, config))
 	t.Cleanup(func() { _ = m.RemoveClient(config.ID) })
 
 	var toolsChanges atomic.Int32
@@ -1622,23 +1853,22 @@ func TestUpdateClient_OpenAPI_SpecChangeRebuildsServer(t *testing.T) {
 	genBefore := m.clientMap[config.ID].ConnGeneration
 	m.mu.RUnlock()
 
-	// Omitting openapi_config keeps the stored one: no rebuild.
-	unchanged := newOpenAPITestConfig("petstore", "")
-	unchanged.OpenAPIConfig = nil
-	unchanged.ToolExecutionTimeout = 5 * time.Second
-	require.NoError(t, m.UpdateClient(config.ID, unchanged))
-	assert.Equal(t, int32(1), stub.calls.Load(), "an update without openapi_config must not rebuild")
+	// An edit that leaves openapi_config as stored: no rebuild.
+	require.NoError(t, editClient(m, config.ID, func(c *schemas.MCPClientConfig) { c.ToolExecutionTimeout = 5 * time.Second }))
+	assert.Equal(t, int32(1), stub.calls.Load(), "an update that leaves openapi_config as it was must not rebuild")
 	m.mu.RLock()
-	assert.Equal(t, "listPets", m.clientMap[config.ID].ExecutionConfig.OpenAPIConfig.Spec, "stored openapi_config carried forward")
-	assert.Equal(t, 5*time.Second, m.clientMap[config.ID].ExecutionConfig.ToolExecutionTimeout)
+	assert.Equal(t, "listPets", m.clientMap[config.ID].dialed.OpenAPIConfig.Spec, "stored openapi_config carried forward")
+	assert.Equal(t, 5*time.Second, m.clientMap[config.ID].dialed.ToolExecutionTimeout)
 	m.mu.RUnlock()
 
 	// Same spec sent again: still no rebuild.
-	require.NoError(t, m.UpdateClient(config.ID, newOpenAPITestConfig("petstore", "listPets")))
+	accountOf(m).set(newOpenAPITestConfig("petstore", "listPets"))
+	require.NoError(t, m.UpdateClient(config.ID))
 	assert.Equal(t, int32(1), stub.calls.Load(), "an identical openapi_config must not rebuild")
 
 	// Changed spec: rebuild, fresh generation, new tool set.
-	require.NoError(t, m.UpdateClient(config.ID, newOpenAPITestConfig("petstore", "listPets, createPet")))
+	accountOf(m).set(newOpenAPITestConfig("petstore", "listPets, createPet"))
+	require.NoError(t, m.UpdateClient(config.ID))
 	assert.Equal(t, int32(2), stub.calls.Load(), "a changed spec rebuilds the server")
 	assert.Equal(t, []string{"petstore-createPet", "petstore-listPets"}, openAPIToolNames(t, m, config.ID))
 	m.mu.RLock()
@@ -1651,7 +1881,8 @@ func TestUpdateClient_OpenAPI_SpecChangeRebuildsServer(t *testing.T) {
 	// reports the failure to the caller. The spec error is permanent, so it must
 	// not sit through the connect retry schedule (~31s) before surfacing.
 	start := time.Now()
-	err := m.UpdateClient(config.ID, newOpenAPITestConfig("petstore", "fail"))
+	accountOf(m).set(newOpenAPITestConfig("petstore", "fail"))
+	err := m.UpdateClient(config.ID)
 	require.ErrorIs(t, err, ErrMCPSharedConnectFailedAfterUpdate)
 	// The connect plugin gate flattens the dial error into a BifrostError, so the
 	// sentinel is not in the chain here; the message and the timing are the pins.
@@ -1668,9 +1899,9 @@ func TestUpdateClient_OpenAPI_SpecChangeRebuildsServer(t *testing.T) {
 // afterwards, leaving the client disconnected with the bad config saved.
 func TestUpdateClient_OpenAPI_RejectsInvalidReplacementConfig(t *testing.T) {
 	stub := &stubOpenAPIFactory{}
-	m := NewMCPManager(context.Background(), schemas.MCPConfig{InProcessServerFactory: stub.factory()}, nil, &MockLogger{}, nil)
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{InProcessServerFactory: stub.factory()}, newTestAccount(), nil, &MockLogger{}, nil)
 	config := newOpenAPITestConfig("petstore", "listPets")
-	require.NoError(t, m.AddClient(context.Background(), config))
+	require.NoError(t, addClient(context.Background(), m, config))
 	t.Cleanup(func() { _ = m.RemoveClient(config.ID) })
 
 	relative := "/v1"
@@ -1681,124 +1912,120 @@ func TestUpdateClient_OpenAPI_RejectsInvalidReplacementConfig(t *testing.T) {
 	} {
 		update := newOpenAPITestConfig("petstore", "")
 		update.OpenAPIConfig = cfg
-		require.Error(t, m.UpdateClient(config.ID, update), name)
+		accountOf(m).set(update)
+		require.Error(t, m.UpdateClient(config.ID), name)
 	}
 	assert.Equal(t, int32(1), stub.calls.Load(), "an invalid replacement must not rebuild the server")
 	m.mu.RLock()
 	assert.Equal(t, schemas.MCPConnectionStateHealthy, m.clientMap[config.ID].State)
-	assert.Equal(t, "listPets", m.clientMap[config.ID].ExecutionConfig.OpenAPIConfig.Spec, "the stored config is kept")
+	assert.Equal(t, "listPets", m.clientMap[config.ID].dialed.OpenAPIConfig.Spec, "the stored config is kept")
 	m.mu.RUnlock()
 }
 
-// TestUpdateClient_OpenAPI_ConfigMutatedInPlaceStillRebuilds: the manager keeps
-// its own copy of openapi_config, so a caller that edits the struct it passed
-// earlier and sends it again still triggers a rebuild.
+// TestUpdateClient_OpenAPI_ConfigMutatedInPlaceStillRebuilds: the manager
+// compares a new record against the record its entry was built from, and
+// never writes into either, so each edited openapi_config stored as a changed
+// copy triggers a rebuild and the earlier records stay as they were.
 func TestUpdateClient_OpenAPI_ConfigMutatedInPlaceStillRebuilds(t *testing.T) {
 	stub := &stubOpenAPIFactory{}
-	m := NewMCPManager(context.Background(), schemas.MCPConfig{InProcessServerFactory: stub.factory()}, nil, &MockLogger{}, nil)
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{InProcessServerFactory: stub.factory()}, newTestAccount(), nil, &MockLogger{}, nil)
 	config := newOpenAPITestConfig("petstore", "listPets")
-	require.NoError(t, m.AddClient(context.Background(), config))
+	require.NoError(t, addClient(context.Background(), m, config))
 	t.Cleanup(func() { _ = m.RemoveClient(config.ID) })
 
-	config.OpenAPIConfig.Spec = "listPets, createPet"
-	require.NoError(t, m.UpdateClient(config.ID, config))
-	assert.Equal(t, int32(2), stub.calls.Load(), "a spec edited on the struct passed to AddClient must rebuild")
+	require.NoError(t, editClient(m, config.ID, func(c *schemas.MCPClientConfig) {
+		c.OpenAPIConfig = &schemas.MCPOpenAPIConfig{Spec: "listPets, createPet"}
+	}))
+	assert.Equal(t, int32(2), stub.calls.Load(), "a spec edited from the record passed to AddClient must rebuild")
 
-	config.OpenAPIConfig.Spec = "listPets, createPet, deletePet"
-	require.NoError(t, m.UpdateClient(config.ID, config))
-	assert.Equal(t, int32(3), stub.calls.Load(), "a spec edited on the struct passed to UpdateClient must rebuild")
+	require.NoError(t, editClient(m, config.ID, func(c *schemas.MCPClientConfig) {
+		c.OpenAPIConfig = &schemas.MCPOpenAPIConfig{Spec: "listPets, createPet, deletePet"}
+	}))
+	assert.Equal(t, int32(3), stub.calls.Load(), "a spec edited from the record passed to UpdateClient must rebuild")
 	assert.Equal(t, []string{"petstore-createPet", "petstore-deletePet", "petstore-listPets"}, openAPIToolNames(t, m, config.ID))
+	assert.Equal(t, "listPets", config.OpenAPIConfig.Spec, "the record the client was added with is not written into")
 }
 
 // TestUpdateClient_OpenAPI_ConnectionInputsMutatedInPlaceRebuild: headers,
 // the extras allow-list and TLS settings are baked into the synthesized
-// server, so the manager keeps its own copies; editing the caller's values in
-// place and sending them again must still rebuild.
+// server, so an edit to any of them, stored as a changed copy of the record,
+// must rebuild.
 func TestUpdateClient_OpenAPI_ConnectionInputsMutatedInPlaceRebuild(t *testing.T) {
 	stub := &stubOpenAPIFactory{}
-	m := NewMCPManager(context.Background(), schemas.MCPConfig{InProcessServerFactory: stub.factory()}, nil, &MockLogger{}, nil)
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{InProcessServerFactory: stub.factory()}, newTestAccount(), nil, &MockLogger{}, nil)
 	config := newOpenAPITestConfig("petstore", "listPets")
-	require.NoError(t, m.AddClient(context.Background(), config))
+	require.NoError(t, addClient(context.Background(), m, config))
 	t.Cleanup(func() { _ = m.RemoveClient(config.ID) })
 
-	config.Headers["X-Static"] = *schemas.NewSecretVar("edited")
-	require.NoError(t, m.UpdateClient(config.ID, config))
-	assert.Equal(t, int32(2), stub.calls.Load(), "a header edited on the map passed to AddClient must rebuild")
+	require.NoError(t, editClient(m, config.ID, func(c *schemas.MCPClientConfig) {
+		c.Headers = maps.Clone(c.Headers)
+		c.Headers["X-Static"] = *schemas.NewSecretVar("edited")
+	}))
+	assert.Equal(t, int32(2), stub.calls.Load(), "a header edited from the map passed to AddClient must rebuild")
 
-	config.AllowedExtraHeaders[0] = "X-Other"
-	require.NoError(t, m.UpdateClient(config.ID, config))
-	assert.Equal(t, int32(3), stub.calls.Load(), "an allow-list edited in place must rebuild")
+	require.NoError(t, editClient(m, config.ID, func(c *schemas.MCPClientConfig) { c.AllowedExtraHeaders = schemas.WhiteList{"X-Other"} }))
+	assert.Equal(t, int32(3), stub.calls.Load(), "an edited allow-list must rebuild")
 
-	config.TLSConfig = &schemas.MCPTLSConfig{}
-	require.NoError(t, m.UpdateClient(config.ID, config))
+	require.NoError(t, editClient(m, config.ID, func(c *schemas.MCPClientConfig) { c.TLSConfig = &schemas.MCPTLSConfig{} }))
 	assert.Equal(t, int32(4), stub.calls.Load(), "adding TLS settings rebuilds")
-	config.TLSConfig.InsecureSkipVerify = true
-	require.NoError(t, m.UpdateClient(config.ID, config))
-	assert.Equal(t, int32(5), stub.calls.Load(), "TLS settings edited on the struct passed to UpdateClient must rebuild")
+	require.NoError(t, editClient(m, config.ID, func(c *schemas.MCPClientConfig) { c.TLSConfig = &schemas.MCPTLSConfig{InsecureSkipVerify: true} }))
+	assert.Equal(t, int32(5), stub.calls.Load(), "edited TLS settings must rebuild")
 }
 
 // TestUpdateClient_RequirePublicTargetOnlyTightens: an update can turn the
 // public-target restriction on (an unauthenticated caller changed where the
-// client connects) but never off.
+// client connects) but never off. The store keeps the flag once set, so a
+// later edit's record still carries it, and the client stays restricted.
 func TestUpdateClient_RequirePublicTargetOnlyTightens(t *testing.T) {
 	stub := &stubOpenAPIFactory{}
-	m := NewMCPManager(context.Background(), schemas.MCPConfig{InProcessServerFactory: stub.factory()}, nil, &MockLogger{}, nil)
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{InProcessServerFactory: stub.factory()}, newTestAccount(), nil, &MockLogger{}, nil)
 	config := newOpenAPITestConfig("petstore", "listPets")
-	require.NoError(t, m.AddClient(context.Background(), config))
+	require.NoError(t, addClient(context.Background(), m, config))
 	t.Cleanup(func() { _ = m.RemoveClient(config.ID) })
 
 	tightened := newOpenAPITestConfig("petstore", "listPets")
 	tightened.RequirePublicTarget = true
-	require.NoError(t, m.UpdateClient(config.ID, tightened))
+	accountOf(m).set(tightened)
+	require.NoError(t, m.UpdateClient(config.ID))
 	m.mu.RLock()
-	assert.True(t, m.clientMap[config.ID].ExecutionConfig.RequirePublicTarget, "an update may turn the restriction on")
+	assert.True(t, m.clientMap[config.ID].dialed.RequirePublicTarget, "an update may turn the restriction on")
 	m.mu.RUnlock()
 	assert.Equal(t, int32(2), stub.calls.Load(), "turning it on rebuilds the server, so its HTTP client gets the strict dialer")
 
-	require.NoError(t, m.UpdateClient(config.ID, newOpenAPITestConfig("petstore", "listPets")))
+	// An edit that does not touch the flag, as the store serves it afterwards.
+	require.NoError(t, editClient(m, config.ID, func(c *schemas.MCPClientConfig) { c.ToolExecutionTimeout = 5 * time.Second }))
 	m.mu.RLock()
-	assert.True(t, m.clientMap[config.ID].ExecutionConfig.RequirePublicTarget, "an update never turns it off")
+	assert.True(t, m.clientMap[config.ID].dialed.RequirePublicTarget, "an update never turns it off")
 	m.mu.RUnlock()
 }
 
-// TestUpdateClient_KeepsPerUserDiscovery: UpdateClient rebuilds the config
-// field by field, so a field on neither list is reset by every edit. The flag
-// comes from the update when the update sets it, and is kept when it leaves it
-// unset, the same rule the store applies.
+// TestUpdateClient_KeepsPerUserDiscovery: an edit keeps per_user_discovery as
+// its record carries it. The flag stays on through an ordinary edit, and an
+// edit can turn it off. Keeping the flag when an update leaves it unset is the
+// store's rule: the record it serves afterwards still carries the flag.
 func TestUpdateClient_KeepsPerUserDiscovery(t *testing.T) {
-	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, nil, &MockLogger{}, nil)
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
 	defer m.checkerManager.StopAll()
 
 	config := newVerifiedClientConfig("client", schemas.MCPAuthTypePerUserHeaders, map[string]schemas.ChatTool{})
 	config.PerUserHeaderKeys = []string{"x-api-key"}
 	config.PerUserDiscovery = schemas.Ptr(true)
-	m.mu.Lock()
-	m.clientMap[config.ID] = &schemas.MCPClientState{
+	putClient(m, &schemas.MCPClientState{
 		Name:            config.Name,
 		ExecutionConfig: config,
 		State:           schemas.MCPConnectionStateHealthy,
 		ConnectionInfo:  &schemas.MCPClientConnectionInfo{Type: config.ConnectionType},
-	}
-	m.mu.Unlock()
+	})
 	perUserDiscovery := func() *bool {
 		m.mu.RLock()
 		defer m.mu.RUnlock()
-		return m.clientMap[config.ID].ExecutionConfig.PerUserDiscovery
+		return m.clientMap[config.ID].dialed.PerUserDiscovery
 	}
 
-	edit := *config
-	edit.ToolExecutionTimeout = 45 * time.Second
-	require.NoError(t, m.UpdateClient(config.ID, &edit))
+	require.NoError(t, editClient(m, config.ID, func(c *schemas.MCPClientConfig) { c.ToolExecutionTimeout = 45 * time.Second }))
 	assert.Equal(t, schemas.Ptr(true), perUserDiscovery(), "an edit that carries the flag keeps it on")
 
-	unset := *config
-	unset.PerUserDiscovery = nil
-	require.NoError(t, m.UpdateClient(config.ID, &unset))
-	assert.Equal(t, schemas.Ptr(true), perUserDiscovery(), "an edit that leaves the flag unset keeps the stored value")
-
-	off := *config
-	off.PerUserDiscovery = schemas.Ptr(false)
-	require.NoError(t, m.UpdateClient(config.ID, &off))
+	require.NoError(t, editClient(m, config.ID, func(c *schemas.MCPClientConfig) { c.PerUserDiscovery = schemas.Ptr(false) }))
 	assert.Equal(t, schemas.Ptr(false), perUserDiscovery(), "an edit can turn the flag off")
 }
 
@@ -1808,41 +2035,38 @@ func TestUpdateClient_KeepsPerUserDiscovery(t *testing.T) {
 // tools come from its document. The client keeps its config.
 func TestUpdateClient_RefusesPerUserDiscoveryWhereItCannotApply(t *testing.T) {
 	t.Run("shared auth type", func(t *testing.T) {
-		m := NewMCPManager(context.Background(), schemas.MCPConfig{}, nil, &MockLogger{}, nil)
+		m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
 		defer m.checkerManager.StopAll()
 		config := newVerifiedClientConfig("client", schemas.MCPAuthTypeHeaders, map[string]schemas.ChatTool{})
-		m.mu.Lock()
-		m.clientMap[config.ID] = &schemas.MCPClientState{Name: config.Name, ExecutionConfig: config, State: schemas.MCPConnectionStateHealthy}
-		m.mu.Unlock()
+		putClient(m, &schemas.MCPClientState{Name: config.Name, ExecutionConfig: config, State: schemas.MCPConnectionStateHealthy})
 
-		on := *config
-		on.PerUserDiscovery = schemas.Ptr(true)
-		err := m.UpdateClient(config.ID, &on)
+		err := editClient(m, config.ID, func(c *schemas.MCPClientConfig) { c.PerUserDiscovery = schemas.Ptr(true) })
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "per_user_discovery is only valid for per-user auth types")
 		m.mu.RLock()
-		assert.Same(t, config, m.clientMap[config.ID].ExecutionConfig, "the refused update leaves the client's config as it was")
+		assert.Same(t, config, m.clientMap[config.ID].dialed, "the refused update leaves the client's config as it was")
 		m.mu.RUnlock()
 	})
 
 	t.Run("openapi client", func(t *testing.T) {
 		stub := &stubOpenAPIFactory{}
-		m := NewMCPManager(context.Background(), schemas.MCPConfig{InProcessServerFactory: stub.factory()}, nil, &MockLogger{}, nil)
+		m := NewMCPManager(context.Background(), schemas.MCPConfig{InProcessServerFactory: stub.factory()}, newTestAccount(), nil, &MockLogger{}, nil)
 		config := newOpenAPITestConfig("petstore", "listPets")
 		config.AuthType = schemas.MCPAuthTypePerUserHeaders
 		config.PerUserHeaderKeys = []string{"x-api-key"}
-		require.NoError(t, m.AddClient(context.Background(), config))
+		require.NoError(t, addClient(context.Background(), m, config))
 		t.Cleanup(func() { _ = m.RemoveClient(config.ID) })
 
 		on := newOpenAPITestConfig("petstore", "listPets")
 		on.AuthType = schemas.MCPAuthTypePerUserHeaders
 		on.PerUserHeaderKeys = []string{"x-api-key"}
 		on.PerUserDiscovery = schemas.Ptr(true)
-		err := m.UpdateClient(config.ID, on)
+		accountOf(m).set(on)
+		err := m.UpdateClient(config.ID)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "per_user_discovery does not apply to openapi clients")
 		m.mu.RLock()
-		assert.False(t, perUserDiscoveryOn(m.clientMap[config.ID].ExecutionConfig))
+		assert.False(t, perUserDiscoveryOn(m.clientMap[config.ID].dialed))
 		m.mu.RUnlock()
 	})
 }
@@ -1852,12 +2076,12 @@ func TestUpdateClient_RefusesPerUserDiscoveryWhereItCannotApply(t *testing.T) {
 // rather than only swapping the prefix on the old names.
 func TestUpdateClient_OpenAPI_RenameRebuildsServer(t *testing.T) {
 	stub := &stubOpenAPIFactory{}
-	m := NewMCPManager(context.Background(), schemas.MCPConfig{InProcessServerFactory: stub.factory()}, nil, &MockLogger{}, nil)
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{InProcessServerFactory: stub.factory()}, newTestAccount(), nil, &MockLogger{}, nil)
 	config := newOpenAPITestConfig("petstore", "listPets")
-	require.NoError(t, m.AddClient(context.Background(), config))
+	require.NoError(t, addClient(context.Background(), m, config))
 	t.Cleanup(func() { _ = m.RemoveClient(config.ID) })
 
-	require.NoError(t, m.UpdateClient(config.ID, newOpenAPITestConfig("zoo", "listPets")))
+	require.NoError(t, editClient(m, config.ID, func(c *schemas.MCPClientConfig) { c.Name = "zoo" }))
 	assert.Equal(t, int32(2), stub.calls.Load(), "a rename must rebuild the synthesized server")
 	assert.Equal(t, []string{"zoo-listPets"}, openAPIToolNames(t, m, config.ID))
 }
@@ -1886,50 +2110,110 @@ func callOpenAPIStubTool(t *testing.T, m *MCPManager, toolName string) string {
 // Otherwise the saved edit never reaches the upstream.
 func TestUpdateClient_OpenAPI_HeaderEditRebuildsServer(t *testing.T) {
 	stub := &stubOpenAPIFactory{}
-	m := NewMCPManager(context.Background(), schemas.MCPConfig{InProcessServerFactory: stub.factory()}, nil, &MockLogger{}, nil)
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{InProcessServerFactory: stub.factory()}, newTestAccount(), nil, &MockLogger{}, nil)
 	config := newOpenAPITestConfig("petstore", "listPets")
-	require.NoError(t, m.AddClient(context.Background(), config))
+	require.NoError(t, addClient(context.Background(), m, config))
 	t.Cleanup(func() { _ = m.RemoveClient(config.ID) })
 	require.Contains(t, callOpenAPIStubTool(t, m, "petstore-listPets"), "X-Static=static-value;")
 
 	edited := newOpenAPITestConfig("petstore", "listPets")
 	edited.Headers["X-Static"] = *schemas.NewSecretVar("edited-value")
-	require.NoError(t, m.UpdateClient(config.ID, edited))
+	accountOf(m).set(edited)
+	require.NoError(t, m.UpdateClient(config.ID))
 	assert.Equal(t, int32(2), stub.calls.Load(), "a static header edit rebuilds the server")
 	assert.Contains(t, callOpenAPIStubTool(t, m, "petstore-listPets"), "X-Static=edited-value;", "the edited header reaches the upstream")
 
 	allowList := newOpenAPITestConfig("petstore", "listPets")
 	allowList.Headers["X-Static"] = *schemas.NewSecretVar("edited-value")
 	allowList.AllowedExtraHeaders = schemas.WhiteList{"X-Trace", "X-Other"}
-	require.NoError(t, m.UpdateClient(config.ID, allowList))
+	accountOf(m).set(allowList)
+	require.NoError(t, m.UpdateClient(config.ID))
 	assert.Equal(t, int32(3), stub.calls.Load(), "an allowed_extra_headers edit rebuilds the server")
 
 	// Same headers again: no rebuild.
-	require.NoError(t, m.UpdateClient(config.ID, allowList))
+	require.NoError(t, m.UpdateClient(config.ID))
 	assert.Equal(t, int32(3), stub.calls.Load(), "an update with unchanged headers must not rebuild")
+}
+
+// TestUpdateClient_OpenAPI_AWSSigV4EditRebuildsServer: the guarded HTTP client
+// signs with the aws_sigv4 block it was built from, so changing only the block
+// through UpdateClient rebuilds the server; resending it unchanged does not.
+func TestUpdateClient_OpenAPI_AWSSigV4EditRebuildsServer(t *testing.T) {
+	stub := &stubOpenAPIFactory{}
+	signed := func(region string) *schemas.MCPClientConfig {
+		config := newOpenAPITestConfig("petstore", "listPets")
+		config.AuthType = schemas.MCPAuthTypeAWSSigV4
+		config.Headers = nil
+		config.AWSSigV4 = &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar(region), Service: "execute-api"}
+		return config
+	}
+	config := signed("us-east-1")
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{InProcessServerFactory: stub.factory()}, newTestAccount(config), nil, &MockLogger{}, nil)
+	require.NoError(t, m.AddClient(context.Background(), config.ID))
+	t.Cleanup(func() { _ = m.RemoveClient(config.ID) })
+
+	accountOf(m).set(signed("us-west-2"))
+	require.NoError(t, m.UpdateClient(config.ID))
+	assert.Equal(t, int32(2), stub.calls.Load(), "a region change rebuilds the server")
+	require.NoError(t, m.UpdateClient(config.ID))
+	assert.Equal(t, int32(2), stub.calls.Load(), "an unchanged block must not rebuild")
+}
+
+// TestUpdateClient_AWSSigV4BlockValidated: an update must keep a valid signing
+// block on an aws_sigv4 client, so it cannot sign for a service outside the
+// allowlist, drop the block, or configure a header the signer sets.
+func TestUpdateClient_AWSSigV4BlockValidated(t *testing.T) {
+	stub := &stubOpenAPIFactory{}
+	signed := func(block *schemas.MCPAWSSigV4Config) *schemas.MCPClientConfig {
+		config := newOpenAPITestConfig("petstore", "listPets")
+		config.AuthType = schemas.MCPAuthTypeAWSSigV4
+		config.Headers = nil
+		config.AWSSigV4 = block
+		return config
+	}
+	config := signed(&schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("us-east-1"), Service: "execute-api"})
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{InProcessServerFactory: stub.factory()}, newTestAccount(config), nil, &MockLogger{}, nil)
+	require.NoError(t, m.AddClient(context.Background(), config.ID))
+	t.Cleanup(func() { _ = m.RemoveClient(config.ID) })
+
+	accountOf(m).set(signed(&schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("us-east-1"), Service: "s3"}))
+	assert.ErrorContains(t, m.UpdateClient(config.ID), "aws_sigv4.service must be one of")
+	accountOf(m).set(signed(nil))
+	assert.ErrorContains(t, m.UpdateClient(config.ID), "aws_sigv4 is required")
+	withHeader := signed(&schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("us-east-1"), Service: "execute-api"})
+	withHeader.Headers = map[string]schemas.SecretVar{"X-Amz-Date": *schemas.NewSecretVar("x")}
+	accountOf(m).set(withHeader)
+	assert.ErrorContains(t, m.UpdateClient(config.ID), "is set by the SigV4 signer")
+	accountOf(m).set(signed(&schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("nowhere"), Service: "execute-api"}))
+	assert.ErrorContains(t, m.UpdateClientCredentials(config.ID), "aws_sigv4.region must be an AWS region")
+
+	m.mu.RLock()
+	assert.Equal(t, "execute-api", m.clientMap[config.ID].dialed.AWSSigV4.Service, "a refused update leaves the stored block")
+	m.mu.RUnlock()
 }
 
 // TestUpdateClient_OpenAPI_DisabledClientDefersRebuild: connectToMCPClient
 // refuses a disabled client, so a spec edit saved while the client is disabled
-// must not dial. The new config is stored and EnableClient builds from it.
+// must not dial. The entry takes the new record and enabling builds from it.
 func TestUpdateClient_OpenAPI_DisabledClientDefersRebuild(t *testing.T) {
 	stub := &stubOpenAPIFactory{}
-	m := NewMCPManager(context.Background(), schemas.MCPConfig{InProcessServerFactory: stub.factory()}, nil, &MockLogger{}, nil)
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{InProcessServerFactory: stub.factory()}, newTestAccount(), nil, &MockLogger{}, nil)
 	config := newOpenAPITestConfig("petstore", "listPets")
-	require.NoError(t, m.AddClient(context.Background(), config))
+	require.NoError(t, addClient(context.Background(), m, config))
 	t.Cleanup(func() { _ = m.RemoveClient(config.ID) })
-	require.NoError(t, m.DisableClient(config.ID))
+	require.NoError(t, editClient(m, config.ID, func(c *schemas.MCPClientConfig) { c.Disabled = true }))
 
 	edited := newOpenAPITestConfig("petstore", "listPets, createPet")
 	edited.Disabled = true
-	require.NoError(t, m.UpdateClient(config.ID, edited), "editing a disabled client's spec must save without dialing")
+	accountOf(m).set(edited)
+	require.NoError(t, m.UpdateClient(config.ID), "editing a disabled client's spec must save without dialing")
 	assert.Equal(t, int32(1), stub.calls.Load(), "no rebuild while disabled")
 	m.mu.RLock()
 	assert.Equal(t, schemas.MCPConnectionStateDisabled, m.clientMap[config.ID].State)
-	assert.Equal(t, "listPets, createPet", m.clientMap[config.ID].ExecutionConfig.OpenAPIConfig.Spec, "the new spec is stored")
+	assert.Equal(t, "listPets, createPet", m.clientMap[config.ID].dialed.OpenAPIConfig.Spec, "the new spec is stored")
 	m.mu.RUnlock()
 
-	require.NoError(t, m.EnableClient(config.ID))
+	require.NoError(t, editClient(m, config.ID, func(c *schemas.MCPClientConfig) { c.Disabled = false }))
 	assert.Equal(t, int32(2), stub.calls.Load(), "enable builds the server from the stored spec")
 	assert.Equal(t, []string{"petstore-createPet", "petstore-listPets"}, openAPIToolNames(t, m, config.ID))
 }
@@ -1963,7 +2247,7 @@ func (p *headerRewritingPipeline) RunMCPPostConnectionHooks(_ *schemas.BifrostCo
 // STDIO command, and an empty one is refused like an empty configured command. mcp-go starts no
 // process for it and leaves stdout nil, and its reader goroutine then panics on it.
 func TestCreateSTDIOConnection_RefusesAnEmptyCommandFromAHook(t *testing.T) {
-	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, nil, &MockLogger{}, nil)
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
 	config := &schemas.MCPClientConfig{
 		ID: "stdio-hooked", Name: "stdio_hooked", ConnectionType: schemas.MCPConnectionTypeSTDIO,
 		StdioConfig: &schemas.MCPStdioConfig{Command: "echo"},
@@ -1987,9 +2271,9 @@ func TestConnect_OpenAPI_PluginAdjustedHeadersReachUpstream(t *testing.T) {
 		InProcessServerFactory: stub.factory(),
 		PluginPipelineProvider: func() interface{} { return pipeline },
 		ReleasePluginPipeline:  func(interface{}) {},
-	}, nil, &MockLogger{}, nil)
+	}, newTestAccount(), nil, &MockLogger{}, nil)
 	config := newOpenAPITestConfig("petstore", "listPets")
-	require.NoError(t, m.AddClient(context.Background(), config))
+	require.NoError(t, addClient(context.Background(), m, config))
 	t.Cleanup(func() { _ = m.RemoveClient(config.ID) })
 
 	got := callOpenAPIStubTool(t, m, "petstore-listPets")
@@ -2003,9 +2287,9 @@ func TestConnect_OpenAPI_PluginAdjustedHeadersReachUpstream(t *testing.T) {
 // remote content changed shows its new operations without a reconnect.
 func TestRefreshClientTools_OpenAPI_RebuildsServer(t *testing.T) {
 	stub := &stubOpenAPIFactory{}
-	m := NewMCPManager(context.Background(), schemas.MCPConfig{InProcessServerFactory: stub.factory()}, nil, &MockLogger{}, nil)
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{InProcessServerFactory: stub.factory()}, newTestAccount(), nil, &MockLogger{}, nil)
 	config := newOpenAPITestConfig("petstore", "listPets")
-	require.NoError(t, m.AddClient(context.Background(), config))
+	require.NoError(t, addClient(context.Background(), m, config))
 	t.Cleanup(func() { _ = m.RemoveClient(config.ID) })
 
 	changed := "listPets, createPet"
@@ -2023,7 +2307,7 @@ func TestRefreshClientTools_OpenAPI_RebuildsServer(t *testing.T) {
 func TestRefreshClientTools_PerUserHeadersDiscoversWithTheAdminCredential(t *testing.T) {
 	ts, rec := buildAdminDiscoveryHTTPServer(t)
 	cred := &fakeAdminCredStore{headers: http.Header{"X-Api-Key": []string{"admin-key-1"}}}
-	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, cred, &MockLogger{}, nil)
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), cred, &MockLogger{}, nil)
 	config := &schemas.MCPClientConfig{
 		ID:                "client-refresh",
 		Name:              "headers_client",
@@ -2034,7 +2318,7 @@ func TestRefreshClientTools_PerUserHeadersDiscoversWithTheAdminCredential(t *tes
 		ToolsToExecute:    schemas.WhiteList{"*"},
 		DiscoveredTools:   map[string]schemas.ChatTool{}, // verified at create
 	}
-	require.NoError(t, m.AddClient(context.Background(), config))
+	require.NoError(t, addClient(context.Background(), m, config))
 	t.Cleanup(func() { _ = m.RemoveClient(config.ID) })
 	before := cred.callCount()
 
@@ -2055,9 +2339,9 @@ func TestRefreshClientTools_PerUserHeadersDiscoversWithTheAdminCredential(t *tes
 // rather than dial with a config that operation is about to replace.
 func TestRefreshClientTools_OpenAPI_RespectsExclusiveOp(t *testing.T) {
 	stub := &stubOpenAPIFactory{}
-	m := NewMCPManager(context.Background(), schemas.MCPConfig{InProcessServerFactory: stub.factory()}, nil, &MockLogger{}, nil)
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{InProcessServerFactory: stub.factory()}, newTestAccount(), nil, &MockLogger{}, nil)
 	config := newOpenAPITestConfig("petstore", "listPets")
-	require.NoError(t, m.AddClient(context.Background(), config))
+	require.NoError(t, addClient(context.Background(), m, config))
 	t.Cleanup(func() { _ = m.RemoveClient(config.ID) })
 
 	finish, ok := m.beginExclusiveClientOp(config.ID) // an in-flight update
@@ -2079,15 +2363,15 @@ func TestRefreshClientTools_OpenAPI_RespectsExclusiveOp(t *testing.T) {
 // flattened inside the synthesized handler.
 func TestAcquireClientConn_OpenAPIPerUserHeaders_PreflightsCredential(t *testing.T) {
 	stub := &stubOpenAPIFactory{}
-	m := NewMCPManager(context.Background(), schemas.MCPConfig{InProcessServerFactory: stub.factory()}, nil, &MockLogger{}, nil)
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{InProcessServerFactory: stub.factory()}, newTestAccount(), nil, &MockLogger{}, nil)
 	config := newOpenAPITestConfig("peruser", "listPets")
 	config.AuthType = schemas.MCPAuthTypePerUserHeaders
 	config.PerUserHeaderKeys = []string{"X-User-Token"}
-	require.NoError(t, m.AddClient(context.Background(), config))
+	require.NoError(t, addClient(context.Background(), m, config))
 	t.Cleanup(func() { _ = m.RemoveClient(config.ID) })
 
 	m.mu.RLock()
-	state := m.clientMap[config.ID]
+	state := m.snapshot(config.ID, m.clientMap[config.ID])
 	m.mu.RUnlock()
 	require.Equal(t, schemas.MCPConnectionStateHealthy, state.State, "openapi clients never park in pending_verification")
 	require.NotNil(t, state.Conn)
@@ -2150,7 +2434,7 @@ func TestOpenAPIConfigChanged(t *testing.T) {
 // resolution without a request BifrostContext (connect-time probes) builds a
 // fallback context, and repeated calls must not accumulate goroutines.
 func TestOpenAPIHeaderResolver_NoRequestContextLeaksNoGoroutines(t *testing.T) {
-	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, nil, &MockLogger{}, nil)
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
 	resolve := m.openAPIHeaderResolver(newOpenAPITestConfig("petstore", "listPets"), map[string]string{"X-Static": "v"})
 	before := runtime.NumGoroutine()
 	for i := 0; i < 1000; i++ {
@@ -2281,11 +2565,12 @@ func TestConnectToMCPClient_ProtocolVersionMatrix(t *testing.T) {
 	}
 	for _, u := range upstreams {
 		t.Run(u.name+"/"+u.version, func(t *testing.T) {
-			m := NewMCPManager(context.Background(), schemas.MCPConfig{}, nil, &MockLogger{}, nil)
+			m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
 			config := u.config(t)
 			config.ID = "matrix-" + u.name + "-" + u.version
 			config.Name = "matrix"
 			config.ToolsToExecute = []string{"*"}
+			accountOf(m).set(config)
 			require.NoError(t, m.connectToMCPClient(context.Background(), config))
 			t.Cleanup(func() { _ = m.RemoveClient(config.ID) })
 
@@ -2376,7 +2661,7 @@ func TestPerCallConnection_WireCostPerToolCall(t *testing.T) {
 			ts.Start()
 			t.Cleanup(ts.Close)
 
-			m := NewMCPManager(context.Background(), schemas.MCPConfig{}, nil, &MockLogger{}, nil)
+			m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
 			// Shared headers auth with stickiness unset: the default per-call client.
 			config := &schemas.MCPClientConfig{
 				ID:               "percall-" + version,
@@ -2386,7 +2671,7 @@ func TestPerCallConnection_WireCostPerToolCall(t *testing.T) {
 				ConnectionString: schemas.NewSecretVar(ts.URL),
 				ToolsToExecute:   []string{"*"},
 			}
-			require.NoError(t, m.AddClient(context.Background(), config))
+			require.NoError(t, addClient(context.Background(), m, config))
 			t.Cleanup(func() { _ = m.RemoveClient(config.ID) })
 			state, ok := snapshotClientState(m, config.ID)
 			require.True(t, ok)
@@ -2433,7 +2718,7 @@ func TestPerCallConnection_UpstreamChangesProtocolVersion(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { (*current.Load()).ServeHTTP(w, r) }))
 	t.Cleanup(ts.Close)
 
-	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, nil, &MockLogger{}, nil)
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
 	config := &schemas.MCPClientConfig{
 		ID:               "percall-upgrade",
 		Name:             "matrix",
@@ -2442,7 +2727,7 @@ func TestPerCallConnection_UpstreamChangesProtocolVersion(t *testing.T) {
 		ConnectionString: schemas.NewSecretVar(ts.URL),
 		ToolsToExecute:   []string{"*"},
 	}
-	require.NoError(t, m.AddClient(context.Background(), config))
+	require.NoError(t, addClient(context.Background(), m, config))
 	t.Cleanup(func() { _ = m.RemoveClient(config.ID) })
 	call := func() {
 		t.Helper()
@@ -2492,11 +2777,9 @@ func TestPerCallConnection_UpstreamChangesProtocolVersion(t *testing.T) {
 // Per-call state is reused while the settings its HTTP client depends on stay put, rebuilt when they
 // change, and dropped with the client.
 func TestPerCallConnFor_Lifecycle(t *testing.T) {
-	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, nil, &MockLogger{}, nil)
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
 	config := &schemas.MCPClientConfig{ID: "percall-lifecycle", Name: "c", ConnectionType: schemas.MCPConnectionTypeHTTP}
-	m.mu.Lock()
-	m.clientMap[config.ID] = &schemas.MCPClientState{Name: config.Name, ExecutionConfig: config}
-	m.mu.Unlock()
+	putClient(m, &schemas.MCPClientState{Name: config.Name, ExecutionConfig: config})
 
 	first, err := m.perCallConnFor(config)
 	require.NoError(t, err)
@@ -2513,14 +2796,39 @@ func TestPerCallConnFor_Lifecycle(t *testing.T) {
 	assert.False(t, ok, "removing the client drops its per-call state")
 }
 
+// TestPerCallConnFor_AWSSigV4ChangeRebuilds: the signer lives in the per-call HTTP client, so an
+// edited aws_sigv4 block, or a switch to or from aws_sigv4, builds a new one; an equal block reuses it.
+func TestPerCallConnFor_AWSSigV4ChangeRebuilds(t *testing.T) {
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, nil, nil, &MockLogger{}, nil)
+	sigv4 := func(region string) *schemas.MCPClientConfig {
+		return &schemas.MCPClientConfig{ID: "percall-sigv4", Name: "gateway", ConnectionType: schemas.MCPConnectionTypeHTTP,
+			AuthType: schemas.MCPAuthTypeAWSSigV4, AWSSigV4: &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar(region)}}
+	}
+	putClient(m, &schemas.MCPClientState{Name: "gateway", ExecutionConfig: sigv4("us-east-1")})
+
+	first, err := m.perCallConnFor(sigv4("us-east-1"))
+	require.NoError(t, err)
+	again, err := m.perCallConnFor(sigv4("us-east-1"))
+	require.NoError(t, err)
+	assert.Same(t, first, again, "an equal aws_sigv4 block reuses the signing client")
+
+	moved, err := m.perCallConnFor(sigv4("us-west-2"))
+	require.NoError(t, err)
+	assert.NotSame(t, first, moved, "a new region builds a signer for it")
+
+	unsigned := sigv4("us-west-2")
+	unsigned.AuthType, unsigned.AWSSigV4 = schemas.MCPAuthTypeHeaders, nil
+	plain, err := m.perCallConnFor(unsigned)
+	require.NoError(t, err)
+	assert.NotSame(t, moved, plain, "leaving aws_sigv4 drops the signer")
+}
+
 // A call that took its client discovery before RemoveClient and builds per-call state afterwards must
 // not cache it again: nothing would ever drop that entry. The call itself still gets its connection.
 func TestPerCallConnFor_RemovedClientIsNotRecached(t *testing.T) {
-	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, nil, &MockLogger{}, nil)
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
 	config := &schemas.MCPClientConfig{ID: "percall-removed", Name: "c", ConnectionType: schemas.MCPConnectionTypeHTTP}
-	m.mu.Lock()
-	m.clientMap[config.ID] = &schemas.MCPClientState{Name: config.Name, ExecutionConfig: config}
-	m.mu.Unlock()
+	putClient(m, &schemas.MCPClientState{Name: config.Name, ExecutionConfig: config})
 	require.NoError(t, m.RemoveClient(config.ID))
 
 	// The paused call resumes with its pre-removal discovery.
@@ -2537,7 +2845,7 @@ func BenchmarkExecuteChatTool_HTTPUpstream(b *testing.B) {
 	for _, version := range []string{mcpgo.ProtocolVersion20251125, mcpgo.ProtocolVersion20260728} {
 		b.Run(version, func(b *testing.B) {
 			url := startHTTPUpstreamProcess(b, version)
-			m := NewMCPManager(context.Background(), schemas.MCPConfig{}, nil, &MockLogger{}, nil)
+			m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
 			config := &schemas.MCPClientConfig{
 				ID:               "bench-" + version,
 				Name:             "matrix",
@@ -2545,6 +2853,7 @@ func BenchmarkExecuteChatTool_HTTPUpstream(b *testing.B) {
 				ConnectionString: schemas.NewSecretVar(url),
 				ToolsToExecute:   []string{"*"},
 			}
+			accountOf(m).set(config)
 			require.NoError(b, m.connectToMCPClient(context.Background(), config))
 			b.Cleanup(func() { _ = m.RemoveClient(config.ID) })
 			call := &schemas.ChatAssistantMessageToolCall{
@@ -2568,7 +2877,7 @@ func BenchmarkExecuteChatTool_PerCallHTTPUpstream(b *testing.B) {
 	for _, version := range []string{mcpgo.ProtocolVersion20251125, mcpgo.ProtocolVersion20260728} {
 		b.Run(version, func(b *testing.B) {
 			url := startHTTPUpstreamProcess(b, version)
-			m := NewMCPManager(context.Background(), schemas.MCPConfig{}, nil, &MockLogger{}, nil)
+			m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
 			config := &schemas.MCPClientConfig{
 				ID:               "bench-percall-" + version,
 				Name:             "matrix",
@@ -2577,7 +2886,7 @@ func BenchmarkExecuteChatTool_PerCallHTTPUpstream(b *testing.B) {
 				ConnectionString: schemas.NewSecretVar(url),
 				ToolsToExecute:   []string{"*"},
 			}
-			require.NoError(b, m.AddClient(context.Background(), config))
+			require.NoError(b, addClient(context.Background(), m, config))
 			b.Cleanup(func() { _ = m.RemoveClient(config.ID) })
 			call := &schemas.ChatAssistantMessageToolCall{
 				ID:       schemas.Ptr("call"),
@@ -2591,4 +2900,152 @@ func BenchmarkExecuteChatTool_PerCallHTTPUpstream(b *testing.B) {
 			}
 		})
 	}
+}
+
+// TestPerCallConnection_SendsParamHeadersAtModernProtocol verifies that tools/call over an
+// ephemeral per-call HTTP connection mirrors x-mcp-header annotated parameters into Mcp-Param-*
+// headers at protocol version 2026-07-28, and omits them on legacy protocol revisions (#10557).
+func TestPerCallConnection_SendsParamHeadersAtModernProtocol(t *testing.T) {
+	newAnnotatedUpstream := func() *server.MCPServer {
+		upstream := server.NewMCPServer("annotated-upstream", "1.0.0", server.WithToolCapabilities(true))
+		tool := mcpgo.NewTool("execute_action")
+		tool.InputSchema = mcpgo.ToolInputSchema{
+			Type: "object",
+			Properties: map[string]any{
+				"action": map[string]any{
+					"type":         "string",
+					"x-mcp-header": "Action",
+				},
+				"params": map[string]any{
+					"type": "object",
+				},
+			},
+			Required: []string{"action"},
+		}
+		upstream.AddTool(tool, func(_ context.Context, req mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
+			action, _ := req.GetArguments()["action"].(string)
+			return mcpgo.NewToolResultText(action), nil
+		})
+		return upstream
+	}
+
+	cases := []struct {
+		name           string
+		serverOpts     []server.StreamableHTTPOption
+		wantHeader     string
+		wantHeaderSent bool
+	}{
+		{
+			name:           "modern 2026-07-28 sends Mcp-Param-Action",
+			wantHeader:     "project.list",
+			wantHeaderSent: true,
+		},
+		{
+			name:           "legacy 2025-11-25 omits Mcp-Param-Action",
+			serverOpts:     []server.StreamableHTTPOption{server.WithStreamableHTTPProtocolVersions(mcpgo.ProtocolVersion20251125)},
+			wantHeaderSent: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var seenCallHeaders []http.Header
+			handler := server.NewStreamableHTTPServer(newAnnotatedUpstream(), tc.serverOpts...)
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, _ := io.ReadAll(r.Body)
+				r.Body = io.NopCloser(strings.NewReader(string(body)))
+				if strings.Contains(string(body), `"tools/call"`) {
+					mu.Lock()
+					seenCallHeaders = append(seenCallHeaders, r.Header.Clone())
+					mu.Unlock()
+				}
+				handler.ServeHTTP(w, r)
+			}))
+			t.Cleanup(ts.Close)
+
+			m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
+			cfg := &schemas.MCPClientConfig{
+				ID:               "percall-param-headers",
+				Name:             "gitlab",
+				AuthType:         schemas.MCPAuthTypeHeaders,
+				ConnectionType:   schemas.MCPConnectionTypeHTTP,
+				ConnectionString: schemas.NewSecretVar(ts.URL),
+				ToolsToExecute:   []string{"*"},
+			}
+			require.NoError(t, addClient(context.Background(), m, cfg))
+			t.Cleanup(func() { _ = m.RemoveClient(cfg.ID) })
+
+			msg, bErr := m.ExecuteChatTool(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), &schemas.ChatAssistantMessageToolCall{
+				ID:       schemas.Ptr("call-1"),
+				Function: schemas.ChatAssistantMessageToolCallFunction{Name: schemas.Ptr("gitlab-execute_action"), Arguments: `{"action":"project.list","params":{}}`},
+			})
+			require.Nil(t, bErr)
+			require.NotNil(t, msg)
+			require.Equal(t, "project.list", *msg.Content.ContentStr)
+
+			mu.Lock()
+			defer mu.Unlock()
+			require.Len(t, seenCallHeaders, 1)
+			if tc.wantHeaderSent {
+				assert.Equal(t, tc.wantHeader, seenCallHeaders[0].Get("Mcp-Param-Action"))
+			} else {
+				assert.Empty(t, seenCallHeaders[0].Values("Mcp-Param-Action"))
+			}
+		})
+	}
+}
+
+// TestGetClients_ListsAClientTheAccountDroppedWithItsRecord: a caller may drop a client from its
+// Account before removing it from the manager. Until it does, the list still carries the client
+// with the record it was built from, never without a configuration, so the caller finds it by ID
+// and removes it.
+func TestGetClients_ListsAClientTheAccountDroppedWithItsRecord(t *testing.T) {
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
+	t.Cleanup(func() { m.checkerManager.StopAll() })
+
+	config := newRefreshConfig("client-dropped", "dropped", "http://127.0.0.1:0/mcp", false)
+	putClient(m, &schemas.MCPClientState{
+		Name:            config.Name,
+		ExecutionConfig: config,
+		State:           schemas.MCPConnectionStateHealthy,
+		ConnectionInfo:  &schemas.MCPClientConnectionInfo{Type: config.ConnectionType},
+	})
+	accountOf(m).remove(config.ID)
+
+	listed := map[string]schemas.MCPClientState{}
+	for _, state := range m.GetClients() {
+		require.NotNil(t, state.ExecutionConfig, "a listed client always has a configuration")
+		listed[state.ExecutionConfig.ID] = state
+	}
+	require.Contains(t, listed, config.ID, "the client is still listed while the manager holds it")
+	assert.Same(t, config, listed[config.ID].ExecutionConfig, "with the record it was built from")
+
+	require.NoError(t, m.RemoveClient(config.ID))
+	for _, state := range m.GetClients() {
+		assert.NotEqual(t, config.ID, state.ExecutionConfig.ID, "and removing it by that ID tears it down")
+	}
+}
+
+// TestAddClientRefusesTheInternalClientName checks that no other client may take the name of
+// Bifrost's internal client, as before: its tools are prefixed with that name, so a second client
+// holding it would take over their resolution. The new client's own record is already in the
+// Account when it is added, which must not let the name through.
+func TestAddClientRefusesTheInternalClientName(t *testing.T) {
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
+	t.Cleanup(func() { _ = m.Cleanup() })
+
+	err := addClient(context.Background(), m, &schemas.MCPClientConfig{
+		ID:               "user-client",
+		Name:             BifrostMCPClientKey,
+		ConnectionType:   schemas.MCPConnectionTypeHTTP,
+		ConnectionString: schemas.NewSecretVar("https://example.invalid/mcp"),
+		Disabled:         true,
+	})
+	require.ErrorContains(t, err, fmt.Sprintf("MCP client with name '%s' already exists", BifrostMCPClientKey))
+
+	m.mu.RLock()
+	_, added := m.clientMap["user-client"]
+	m.mu.RUnlock()
+	assert.False(t, added, "the refused client is not added")
 }

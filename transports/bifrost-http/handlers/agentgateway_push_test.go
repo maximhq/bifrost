@@ -153,7 +153,8 @@ func TestAgentGatewayPushIngressRoute(t *testing.T) {
 	_, err = manager.Create(context.Background(), agent.CreateRequest{Name: "push-fixture", CredentialOrigins: []string{"http://unused"}, AgentCardURL: upstream.URL + a2asrv.WellKnownAgentCardPath})
 	require.NoError(t, err)
 
-	h := NewAgentGatewayHandler(manager, nil, &lib.Config{ClientConfig: &configstore.ClientConfig{A2AExternalClientURL: schemas.NewSecretVar("http://gateway")}}, nil)
+	h, err := NewAgentGatewayHandler(manager, localAgentManager{runtime: manager}, &lib.Config{LiveStore: liveStoreForTest(t), ClientConfig: &configstore.ClientConfig{A2AExternalClientURL: schemas.NewSecretVar("http://gateway")}}, pricingOverrideTestGovernanceManager{})
+	require.NoError(t, err)
 	r := router.New()
 	// Registered without the Agent Gateway authentication middleware, exactly
 	// as the server wires it: the per-config token is the only credential.

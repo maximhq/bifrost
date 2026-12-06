@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"strconv"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/maximhq/bifrost/core/schemas"
 	cstables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/modelcatalog"
 )
 
@@ -24,19 +26,22 @@ const (
 )
 
 type SweeperConfig struct {
-	Interval   time.Duration
-	Limit      int
-	ClaimedBy  string
-	Provider   schemas.ModelProvider
-	Scopes     *modelcatalog.PricingLookupScopes
-	KVStore    schemas.KVStore
+	Interval  time.Duration
+	Limit     int
+	ClaimedBy string
+	Provider  schemas.ModelProvider
+	Scopes    *modelcatalog.PricingLookupScopes
+	// Leases is the table this sweeper's poll leases live in, named by PollLeaseTable for its
+	// kind, with keys under PollLeaseKeyPrefix, so one sweeper polls a job at a time.
+	// Nil polls without a lease.
+	Leases     *livestore.Table[string, PollLease]
 	KVLeaseTTL time.Duration
 	Logger     schemas.Logger
 }
 
 type Sweeper struct {
 	store         SweepStore
-	logStore      AggregateLogStore
+	recorder      LogsRecorder
 	pricing       PricingManager
 	settler       Settler
 	emitter       AggregateLogEmitter
@@ -45,6 +50,10 @@ type Sweeper struct {
 }
 
 func NewSweeper(store SweepStore, logStore AggregateLogStore, pricing PricingManager, settler Settler, emitter AggregateLogEmitter, usageReporter UsageReporter, config SweeperConfig) *Sweeper {
+	return newSweeper(store, llmLogsRecorder{logStore: logStore, pricing: pricing}, pricing, settler, emitter, usageReporter, config)
+}
+
+func newSweeper(store SweepStore, recorder LogsRecorder, pricing PricingManager, settler Settler, emitter AggregateLogEmitter, usageReporter UsageReporter, config SweeperConfig) *Sweeper {
 	if config.Interval <= 0 {
 		config.Interval = defaultSweepInterval
 	}
@@ -64,7 +73,7 @@ func NewSweeper(store SweepStore, logStore AggregateLogStore, pricing PricingMan
 	}
 	return &Sweeper{
 		store:         store,
-		logStore:      logStore,
+		recorder:      recorder,
 		pricing:       pricing,
 		settler:       settler,
 		emitter:       emitter,
@@ -77,6 +86,19 @@ func NewSweeper(store SweepStore, logStore AggregateLogStore, pricing PricingMan
 // sharing the same database. Random rather than PID-based: sweepers on different
 // hosts can share a PID, and this value is what keeps their claims apart. Exported
 // so a kind can build its own runner-id prefix.
+// processID tells this process apart when no cluster node id is set: stable across reloads, new on
+// a restart, whose claims are recovered through the staleness path.
+var processID = newInstanceID()
+
+// RunnerID is a worker's claim identity: prefix plus the cluster node id, or this process's id. Every
+// job kind's workers use it, so claims name the kind and stay apart across replicas.
+func RunnerID(prefix, nodeID string) string {
+	if nodeID != "" {
+		return prefix + ":" + nodeID
+	}
+	return prefix + ":" + processID
+}
+
 func newInstanceID() string {
 	var b [8]byte
 	if _, err := rand.Read(b[:]); err != nil {
@@ -103,7 +125,7 @@ func (s *Sweeper) Run(ctx context.Context) {
 }
 
 func (s *Sweeper) SweepOnce(ctx context.Context) {
-	if s == nil || s.store == nil || s.logStore == nil || s.pricing == nil || s.settler == nil {
+	if s == nil || s.store == nil || s.recorder == nil || !s.recorder.Ready() || s.settler == nil {
 		return
 	}
 	now := time.Now().UTC()
@@ -170,7 +192,7 @@ func (s *Sweeper) sweepJob(ctx context.Context, job *cstables.TableProviderJob, 
 }
 
 func (s *Sweeper) settle(ctx context.Context, job *cstables.TableProviderJob, poll *PollResult, now time.Time) {
-	if _, err := AccountJob(ctx, s.store, s.logStore, s.pricing, s.settler, JobRequest{
+	if _, err := accountJob(ctx, s.store, s.recorder, s.pricing, s.settler, JobRequest{
 		Provider:      schemas.ModelProvider(job.Provider),
 		ProviderJobID: job.JobID,
 		FallbackModel: job.Model,
@@ -182,7 +204,10 @@ func (s *Sweeper) settle(ctx context.Context, job *cstables.TableProviderJob, po
 		Scopes:        s.config.Scopes,
 		Now:           now,
 	}); err != nil {
-		s.warn("%s accounting sweeper accounting failed provider=%s job=%s job_id=%s: %v", s.settler.Kind(), job.Provider, job.JobID, job.ID, err)
+		// A relay job waiting for its start call's log row is expected, not a failure.
+		if !errors.Is(err, ErrRelayStartRowPending) {
+			s.warn("%s accounting sweeper accounting failed provider=%s job=%s job_id=%s: %v", s.settler.Kind(), job.Provider, job.JobID, job.ID, err)
+		}
 		// Settlement failures were the one retry path with no budget: next_check_at
 		// stayed in the past and poll_attempts never moved, so every sweep re-did the
 		// entire settlement and re-failed, forever. Reschedule like any other retry so
@@ -192,8 +217,11 @@ func (s *Sweeper) settle(ctx context.Context, job *cstables.TableProviderJob, po
 }
 
 func (s *Sweeper) reschedule(ctx context.Context, job *cstables.TableProviderJob, now time.Time) {
-	job.PollAttempts++
-	if job.PollAttempts >= MaxPollAttempts {
+	_, ownSchedule := s.settler.(PollScheduler)
+	if !ownSchedule {
+		job.PollAttempts++
+	}
+	if !ownSchedule && job.PollAttempts >= MaxPollAttempts {
 		s.markTerminalAsUnpriceable(ctx, job, UnpriceableReasonMaxPollAttempts)
 		return
 	}
@@ -221,37 +249,54 @@ func (s *Sweeper) markTerminalAsUnpriceable(ctx context.Context, job *cstables.T
 	}
 }
 
+// PollLease is what a sweeper writes to hold a job's poll for the lease TTL. Nothing reads it
+// back; its presence is what keeps other sweepers off the job.
+type PollLease struct {
+	ClaimedBy string `json:"claimed_by"`
+	JobID     string `json:"job_id"`
+}
+
+// PollLeaseTable is the name of the table a sweeper of kind keeps its poll leases in.
+func PollLeaseTable(kind ProviderJobKind) string {
+	return "job_accounting_" + string(kind) + "_poll_leases"
+}
+
+// PollLeaseKeyPrefix is the prefix of every lease key a sweeper of kind writes. Batch keeps its
+// historical prefix, so a lease an earlier version wrote still holds.
+func PollLeaseKeyPrefix(kind ProviderJobKind) string {
+	if kind == ProviderJobKindBatch {
+		return "batch-accounting:poll:"
+	}
+	return string(kind) + ":poll:"
+}
+
+// acquireProviderPollLease claims job's poll for this sweeper, reporting whether it holds it.
+// The error is always nil; the table always answers.
 func (s *Sweeper) acquireProviderPollLease(job *cstables.TableProviderJob) (bool, error) {
-	if s.config.KVStore == nil {
+	if s.config.Leases == nil {
 		return true, nil
 	}
-	value := map[string]string{
-		"claimed_by": s.config.ClaimedBy,
-		"job_id":     job.ID,
-	}
-	return s.config.KVStore.SetNXWithTTL(s.pollLeaseKey(job), value, s.config.KVLeaseTTL)
+	lease := PollLease{ClaimedBy: s.config.ClaimedBy, JobID: job.ID}
+	return s.config.Leases.PutIfAbsent(s.pollLeaseKey(job), lease, s.config.KVLeaseTTL), nil
 }
 
+// deletePollLease releases job's poll lease.
 func (s *Sweeper) deletePollLease(job *cstables.TableProviderJob) {
-	if s.config.KVStore == nil {
+	if s.config.Leases == nil {
 		return
 	}
-	if _, err := s.config.KVStore.Delete(s.pollLeaseKey(job)); err != nil {
-		s.warn("%s accounting sweeper failed to release poll lease provider=%s job=%s job_id=%s: %v", s.settler.Kind(), job.Provider, job.JobID, job.ID, err)
-	}
+	s.config.Leases.Delete(s.pollLeaseKey(job))
 }
 
-// pollLeaseKey keeps the batch kind's historical key prefix so a rolling deploy
-// does not let an old and a new node poll the same batch concurrently.
+// pollLeaseKey is job's lease key, under its kind's table name.
 func (s *Sweeper) pollLeaseKey(job *cstables.TableProviderJob) string {
-	prefix := string(s.settler.Kind())
-	if s.settler.Kind() == ProviderJobKindBatch {
-		prefix = "batch-accounting"
-	}
-	return fmt.Sprintf("%s:poll:%s:%s", prefix, job.Provider, job.JobID)
+	return PollLeaseKeyPrefix(s.settler.Kind()) + job.Provider + ":" + job.JobID
 }
 
 func (s *Sweeper) nextCheckAt(job *cstables.TableProviderJob, now time.Time) time.Time {
+	if scheduler, ok := s.settler.(PollScheduler); ok {
+		return scheduler.NextPollAt(job, time.Now().UTC())
+	}
 	delay := s.settler.Backoff(job.PollAttempts, s.config.Interval)
 	if delay < s.config.Interval {
 		delay = s.config.Interval
