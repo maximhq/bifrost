@@ -79,3 +79,4 @@
   </Warning>
 - chore: brotli 1.2.8 and dependency updates
 - chore: upgraded Go to 1.27.4
+- feat: mcp - optional `StderrHandler` callback for stdio stderr observability [@justinfx](https://github.com/justinfx)
