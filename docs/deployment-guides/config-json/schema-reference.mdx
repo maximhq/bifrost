@@ -32,7 +32,7 @@ This page is a concise reference for every top-level key in `config.json`. Click
 | `circuit_breaker_config` | object | Circuit breaker policies that move traffic from a primary provider and model to a fallback *(enterprise only)* | [Circuit Breaker](/enterprise/circuit-breaker) |
 | `config_store` | object | Configuration database backend - SQLite, PostgreSQL, or disabled (file-only mode) | [Storage](/deployment-guides/config-json/storage#config_store) |
 | `logs_store` | object | Request/response log database - SQLite, PostgreSQL, ClickHouse + optional S3/GCS offload | [Storage](/deployment-guides/config-json/storage#logs_store) |
-| `vector_store` | object | Vector database for semantic cache - Weaviate, Redis, Qdrant, Pinecone, Valkey | [Storage](/deployment-guides/config-json/storage#vector_store) |
+| `vector_store` | object | Vector database for semantic cache - Weaviate, Redis, Valkey, Qdrant, Pinecone, pgvector, Chromem | [Storage](/deployment-guides/config-json/storage#vector_store) |
 | `plugins` | array | Opt-in plugins: `semantic_cache`, `otel`, `maxim`, `datadog`, custom | [Plugins](/deployment-guides/config-json/plugins) |
 | `framework` | object | Model pricing catalog URL and sync interval | [Framework](#framework) |
 | `datasheet_overrides` | array | Edits to the synced model datasheet (limits, capabilities, base prices) and custom models, re-applied after every sync | [Datasheet Editor](/providers/datasheet-editor) |
@@ -118,6 +118,9 @@ Controls the worker pool, logging pipeline, security, and SDK shims. All fields 
 | `routing_chain_max_depth` | integer | `10` | Max routing rule chain evaluation depth |
 | `mcp_external_client_url` | string \| EnvVar | - | Public base URL used as `redirect_uri` against upstream MCP OAuth providers; supports `"env.MY_VAR"` |
 | `mcp_client_metadata_url` | string \| EnvVar | - | Full HTTPS URL where you host Bifrost's client metadata document for upstream MCP servers that cannot reach Bifrost; when unset, Bifrost serves it itself. Supports `"env.MY_VAR"` |
+| `mcp_oauth_client_name` | string | `Bifrost MCP Gateway` | Name upstream MCP servers show for Bifrost on their consent screens; at most 255 bytes |
+| `mcp_oauth_client_uri` | string | - | HTTPS URL of the website shown with that name; when unset, Bifrost's own public URL is used |
+| `mcp_oauth_logo_uri` | string | - | HTTPS URL of the logo shown with that name; when unset, no logo is sent |
 | `a2a_private_allowlist` | array of strings | `[]` | Private hosts, IPs, or CIDRs permitted for Agent Gateway card, OAuth, and runtime connections; link-local and metadata addresses stay blocked |
 | `a2a_external_client_url` | string or secret reference | - | Public base URL required for Agent Gateway protocol operations; management remains available when unset |
 | `skills_external_client_url` | string or secret reference | - | Public base URL required for skills marketplace registration and serving; skill management and downloads remain available when unset |
@@ -384,7 +387,7 @@ Storage backends. Each has `enabled` (boolean), `type` (string), and `config` (o
 |-------|-------|
 | `config_store` | `"sqlite"`, `"postgres"` |
 | `logs_store` | `"sqlite"`, `"postgres"`, `"clickhouse"` (+ optional `object_storage` for LLM and MCP logs) |
-| `vector_store` | `"weaviate"`, `"redis"`, `"qdrant"`, `"pinecone"` (`"redis"` also covers Valkey-compatible endpoints) |
+| `vector_store` | `"weaviate"`, `"redis"`, `"qdrant"`, `"pinecone"`, `"pgvector"`, `"chromem"` (`"redis"` also covers Valkey-compatible endpoints) |
 
 Full documentation: [Storage](/deployment-guides/config-json/storage).
 

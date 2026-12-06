@@ -69,8 +69,11 @@ When Bifrost acts as an OAuth client to upstream MCP servers, the `redirect_uri`
 |-------|------|---------|-------------|
 | `mcp_external_client_url` | string or EnvVar | - | Public base URL Bifrost uses as the `redirect_uri` against upstream MCP servers |
 | `mcp_client_metadata_url` | string or EnvVar | - | Full HTTPS URL where you host Bifrost's client metadata document, when upstream MCP servers cannot reach Bifrost. See [hosting the document yourself](/mcp/auth/oauth#hosting-the-document-yourself) |
+| `mcp_oauth_client_name` | string | `Bifrost MCP Gateway` | Name upstream MCP servers show for Bifrost on their consent screens. See [client name, website and logo](/mcp/auth/oauth#client-name-website-and-logo) |
+| `mcp_oauth_client_uri` | string | - | HTTPS URL of the website shown next to that name. When unset, Bifrost's own public URL is used |
+| `mcp_oauth_logo_uri` | string | - | HTTPS URL of the logo shown next to that name. When unset, no logo is sent |
 
-This field supports env var syntax (`"env.MY_VAR"`). When unset, it falls back to the incoming `Host` header.
+`mcp_external_client_url` supports env var syntax (`"env.MY_VAR"`). When unset, it falls back to the incoming `Host` header. The name, website and logo are plain strings.
 
 ### The client role
 

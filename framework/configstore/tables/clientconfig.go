@@ -91,7 +91,10 @@ type TableClientConfig struct {
 	RoutingChainMaxDepth                    int                            `gorm:"default:10" json:"routing_chain_max_depth"`                          // Maximum depth for routing rule chain evaluation (default: 10)
 	MCPExternalClientURL                    string                         `gorm:"type:varchar(512)" json:"mcp_external_client_url,omitempty"`         // Public base URL used as redirect_uri when Bifrost acts as an OAuth client to upstream MCP servers
 	MCPClientMetadataURL                    string                         `gorm:"type:varchar(512)" json:"mcp_client_metadata_url,omitempty"`         // Where Bifrost's Client ID Metadata Document is hosted, when not under mcp_external_client_url
-	SkillsExternalClientURL                 string                         `gorm:"type:varchar(512)" json:"skills_external_client_url,omitempty"`      // Public base URL for Skills Repository marketplaces; empty disables marketplace serving
+	MCPOAuthClientName                      string                         `gorm:"column:mcp_oauth_client_name;type:varchar(255)" json:"mcp_oauth_client_name,omitempty"`
+	MCPOAuthClientURI                       string                         `gorm:"column:mcp_oauth_client_uri;type:varchar(512)" json:"mcp_oauth_client_uri,omitempty"`
+	MCPOAuthLogoURI                         string                         `gorm:"column:mcp_oauth_logo_uri;type:varchar(512)" json:"mcp_oauth_logo_uri,omitempty"`
+	SkillsExternalClientURL                 string                         `gorm:"type:varchar(512)" json:"skills_external_client_url,omitempty"` // Public base URL for Skills Repository marketplaces; empty disables marketplace serving
 	A2AStoreRawRequestResponse              bool                           `gorm:"column:a2a_store_raw_request_response;default:false" json:"a2a_store_raw_request_response"`
 	A2AExternalClientURL                    string                         `gorm:"type:varchar(512)" json:"a2a_external_client_url,omitempty"`      // Public base URL used for Agent Gateway push-notification callback URLs and served agent card URLs
 	WhitelistedRoutesJSON                   string                         `gorm:"type:text" json:"-"`                                              // JSON serialized []string

@@ -40,6 +40,23 @@ const parseOpenAPIMaxSpecMB = (value: string): number | null => {
 	return Number.isInteger(num) && num >= 0 && num <= MAX_OPENAPI_SPEC_MB ? num : null;
 };
 
+const utf8Length = (value: string) => new TextEncoder().encode(value).length;
+
+// Mirrors the server's rule for mcp_oauth_client_name: at most 255 bytes, no control characters.
+const isValidOAuthClientName = (value: string) => utf8Length(value) <= 255 && !/\p{Cc}/u.test(value);
+
+// Mirrors the server's rule for mcp_oauth_client_uri and mcp_oauth_logo_uri; empty means unset.
+const isValidOAuthClientLink = (value: string) => {
+	if (!value) return true;
+	if (utf8Length(value) > 512 || value.includes("#")) return false;
+	try {
+		const url = new URL(value);
+		return url.protocol === "https:" && url.hostname !== "" && !url.username && !url.password;
+	} catch {
+		return false;
+	}
+};
+
 export default function MCPView() {
 	const { t } = useTranslation("config");
 	const hasSettingsUpdateAccess = useRbac(RbacResource.Settings, RbacOperation.Update);
@@ -120,6 +137,9 @@ export default function MCPView() {
 			!stringListEquals(localConfig.mcp_oauth_private_allowlist, config.mcp_oauth_private_allowlist) ||
 			clientURLChanged ||
 			clientMetadataURLChanged ||
+			(localConfig.mcp_oauth_client_name ?? "") !== (config.mcp_oauth_client_name ?? "") ||
+			(localConfig.mcp_oauth_client_uri ?? "") !== (config.mcp_oauth_client_uri ?? "") ||
+			(localConfig.mcp_oauth_logo_uri ?? "") !== (config.mcp_oauth_logo_uri ?? "") ||
 			(localConfig.mcp_server_auth_mode ?? "headers") !== (config.mcp_server_auth_mode ?? "headers") ||
 			(localConfig.oauth2_server_config?.auth_code_ttl ?? 300) !== (config.oauth2_server_config?.auth_code_ttl ?? 300) ||
 			(localConfig.oauth2_server_config?.access_token_ttl ?? 600) !== (config.oauth2_server_config?.access_token_ttl ?? 600) ||
@@ -337,6 +357,20 @@ export default function MCPView() {
 
 			if (oauthModeActive && !isSecretVarSet(localConfig.oauth2_server_config?.issuer_url)) {
 				toast.error(t("mcpSettings.toastIssuerUrlRequired"));
+				return;
+			}
+
+			// The server trims these before checking them.
+			if (!isValidOAuthClientName((localConfig.mcp_oauth_client_name ?? "").trim())) {
+				toast.error(t("mcpSettings.toastOauthClientNameInvalid"));
+				return;
+			}
+
+			if (
+				!isValidOAuthClientLink((localConfig.mcp_oauth_client_uri ?? "").trim()) ||
+				!isValidOAuthClientLink((localConfig.mcp_oauth_logo_uri ?? "").trim())
+			) {
+				toast.error(t("mcpSettings.toastOauthClientLinkInvalid"));
 				return;
 			}
 
@@ -728,18 +762,75 @@ export default function MCPView() {
 									disabled={!hasSettingsUpdateAccess}
 								/>
 							</div>
+							{/* Name, website and logo Bifrost presents to upstream MCP authorization servers */}
+							<div className="mt-4 space-y-4 border-t pt-4">
+								<div className="space-y-0.5">
+									<p className="text-sm font-medium">{t("mcpSettings.clientIdentity")}</p>
+									<p className="text-muted-foreground text-sm">{t("mcpSettings.clientIdentityHelp")}</p>
+								</div>
+								<div className="space-y-2">
+									<label htmlFor="mcp-oauth-client-name" className="block text-sm font-medium">
+										{t("mcpSettings.oauthClientName")}
+									</label>
+									<Input
+										id="mcp-oauth-client-name"
+										data-testid="mcp-oauth-client-name-input"
+										placeholder="Bifrost MCP Gateway" // i18n-ignore: the default client name, a product name
+										maxLength={255}
+										value={localConfig.mcp_oauth_client_name ?? ""}
+										onChange={(e) => setLocalConfig((prev) => ({ ...prev, mcp_oauth_client_name: e.target.value }))}
+										disabled={!hasSettingsUpdateAccess}
+									/>
+								</div>
+								<div className="space-y-2">
+									<label htmlFor="mcp-oauth-client-uri" className="block text-sm font-medium">
+										{t("mcpSettings.oauthClientUri")}
+									</label>
+									<Input
+										id="mcp-oauth-client-uri"
+										data-testid="mcp-oauth-client-uri-input"
+										type="url"
+										placeholder="https://www.example.com" // i18n-ignore: a URL example, not prose
+										maxLength={512}
+										value={localConfig.mcp_oauth_client_uri ?? ""}
+										onChange={(e) => setLocalConfig((prev) => ({ ...prev, mcp_oauth_client_uri: e.target.value }))}
+										disabled={!hasSettingsUpdateAccess}
+									/>
+								</div>
+								<div className="space-y-2">
+									<label htmlFor="mcp-oauth-logo-uri" className="block text-sm font-medium">
+										{t("mcpSettings.oauthLogoUri")}
+									</label>
+									<Input
+										id="mcp-oauth-logo-uri"
+										data-testid="mcp-oauth-logo-uri-input"
+										type="url"
+										placeholder="https://www.example.com/logo.png" // i18n-ignore: a URL example, not prose
+										maxLength={512}
+										value={localConfig.mcp_oauth_logo_uri ?? ""}
+										onChange={(e) => setLocalConfig((prev) => ({ ...prev, mcp_oauth_logo_uri: e.target.value }))}
+										disabled={!hasSettingsUpdateAccess}
+									/>
+								</div>
+							</div>
 							{/* Protocol version Bifrost's own /mcp serves */}
-							<div className="mt-4 space-y-2 border-t pt-4">
-								<label htmlFor="mcp-server-max-protocol-version" className="text-sm font-medium">
-									{t("mcpSettings.serverMaxProtocolVersion")}
-								</label>
-								<p className="text-muted-foreground text-sm">{t("mcpSettings.serverMaxProtocolVersionHelp")}</p>
+							<div className="mt-4 flex items-center justify-between space-x-2 border-t pt-4">
+								<div className="space-y-0.5">
+									<label htmlFor="mcp-server-max-protocol-version" className="text-sm font-medium">
+										{t("mcpSettings.serverMaxProtocolVersion")}
+									</label>
+									<p className="text-muted-foreground text-sm">{t("mcpSettings.serverMaxProtocolVersionHelp")}</p>
+								</div>
 								<Select
 									value={localConfig.mcp_server_max_protocol_version || "auto"}
 									onValueChange={(value) => setLocalConfig((prev) => ({ ...prev, mcp_server_max_protocol_version: value }))}
 									disabled={!hasSettingsUpdateAccess}
 								>
-									<SelectTrigger id="mcp-server-max-protocol-version" data-testid="mcp-server-max-protocol-version-select" className="w-40">
+									<SelectTrigger
+										id="mcp-server-max-protocol-version"
+										data-testid="mcp-server-max-protocol-version-select"
+										className="w-40 shrink-0"
+									>
 										<SelectValue />
 									</SelectTrigger>
 									<SelectContent>
@@ -753,31 +844,35 @@ export default function MCPView() {
 							</div>
 							{/* MCP Server Auth Mode */}
 							<div className="mt-4 space-y-2 border-t pt-4">
-								<label htmlFor="mcp-server-auth-mode" className="text-sm font-medium">
-									{t("mcpSettings.authMode")}
-								</label>
-								<p className="text-muted-foreground text-sm">
-									<Trans
-										t={t}
-										i18nKey="mcpSettings.authModeHelp"
-										components={{ code0: <code className="text-xs" />, b1: <b />, b2: <b />, b3: <b /> }}
-									/>
-								</p>
-								<Select
-									value={localConfig.mcp_server_auth_mode ?? "headers"}
-									onValueChange={handleAuthModeChange}
-									disabled={!hasSettingsUpdateAccess}
-								>
-									<SelectTrigger id="mcp-server-auth-mode" data-testid="mcp-server-auth-mode-select" className="w-40">
-										<SelectValue />
-									</SelectTrigger>
-									<SelectContent>
-										<SelectItem value="headers">{t("mcpSettings.headers")}</SelectItem>
-										<SelectItem value="both">{t("mcpSettings.both")}</SelectItem>
-										{/* i18n-ignore: protocol name */}
-										<SelectItem value="oauth">OAuth</SelectItem>
-									</SelectContent>
-								</Select>
+								<div className="flex items-center justify-between space-x-2">
+									<div className="space-y-0.5">
+										<label htmlFor="mcp-server-auth-mode" className="text-sm font-medium">
+											{t("mcpSettings.authMode")}
+										</label>
+										<p className="text-muted-foreground text-sm">
+											<Trans
+												t={t}
+												i18nKey="mcpSettings.authModeHelp"
+												components={{ code0: <code className="text-xs" />, b1: <b />, b2: <b />, b3: <b /> }}
+											/>
+										</p>
+									</div>
+									<Select
+										value={localConfig.mcp_server_auth_mode ?? "headers"}
+										onValueChange={handleAuthModeChange}
+										disabled={!hasSettingsUpdateAccess}
+									>
+										<SelectTrigger id="mcp-server-auth-mode" data-testid="mcp-server-auth-mode-select" className="w-40 shrink-0">
+											<SelectValue />
+										</SelectTrigger>
+										<SelectContent>
+											<SelectItem value="headers">{t("mcpSettings.headers")}</SelectItem>
+											<SelectItem value="both">{t("mcpSettings.both")}</SelectItem>
+											{/* i18n-ignore: protocol name */}
+											<SelectItem value="oauth">OAuth</SelectItem>
+										</SelectContent>
+									</Select>
+								</div>
 								{/* oauth: VK/header access disabled */}
 								{localConfig.mcp_server_auth_mode === "oauth" && (
 									<Alert variant="warning">
@@ -850,40 +945,42 @@ export default function MCPView() {
 									</div>
 
 									{/* Token TTLs */}
-									<div className="flex gap-6">
-										<div className="space-y-1.5">
+									<div className="flex items-center justify-between space-x-2">
+										<div className="space-y-0.5">
 											<label htmlFor="oauth2-auth-code-ttl" className="text-sm font-medium">
 												{t("mcpSettings.authCodeTtl")}
 											</label>
-											<p className="text-muted-foreground text-xs">{t("mcpSettings.authCodeTtlHelp")}</p>
-											<Input
-												id="oauth2-auth-code-ttl"
-												data-testid="oauth2-auth-code-ttl-input"
-												type="number"
-												className="w-28"
-												min="1"
-												max="900"
-												value={localValues.oauth2_auth_code_ttl}
-												onChange={(e) => handleAuthCodeTTLChange(e.target.value)}
-												disabled={!hasSettingsUpdateAccess}
-											/>
+											<p className="text-muted-foreground text-sm">{t("mcpSettings.authCodeTtlHelp")}</p>
 										</div>
-										<div className="space-y-1.5">
+										<Input
+											id="oauth2-auth-code-ttl"
+											data-testid="oauth2-auth-code-ttl-input"
+											type="number"
+											className="w-28 shrink-0"
+											min="1"
+											max="900"
+											value={localValues.oauth2_auth_code_ttl}
+											onChange={(e) => handleAuthCodeTTLChange(e.target.value)}
+											disabled={!hasSettingsUpdateAccess}
+										/>
+									</div>
+									<div className="flex items-center justify-between space-x-2">
+										<div className="space-y-0.5">
 											<label htmlFor="oauth2-access-token-ttl" className="text-sm font-medium">
 												{t("mcpSettings.accessTokenTtl")}
 											</label>
-											<p className="text-muted-foreground text-xs">{t("mcpSettings.accessTokenTtlHelp")}</p>
-											<Input
-												id="oauth2-access-token-ttl"
-												data-testid="oauth2-access-token-ttl-input"
-												type="number"
-												className="w-28"
-												min="60"
-												value={localValues.oauth2_access_token_ttl}
-												onChange={(e) => handleAccessTokenTTLChange(e.target.value)}
-												disabled={!hasSettingsUpdateAccess}
-											/>
+											<p className="text-muted-foreground text-sm">{t("mcpSettings.accessTokenTtlHelp")}</p>
 										</div>
+										<Input
+											id="oauth2-access-token-ttl"
+											data-testid="oauth2-access-token-ttl-input"
+											type="number"
+											className="w-28 shrink-0"
+											min="60"
+											value={localValues.oauth2_access_token_ttl}
+											onChange={(e) => handleAccessTokenTTLChange(e.target.value)}
+											disabled={!hasSettingsUpdateAccess}
+										/>
 									</div>
 
 									{/* Allowed redirect URIs */}

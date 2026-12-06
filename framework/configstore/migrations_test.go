@@ -4758,6 +4758,33 @@ func TestMigrationAddVirtualKeyDisableContentLoggingColumn(t *testing.T) {
 	assert.Equal(t, storedOff.ConfigHash, recomputed, "the stored hash must match what synchronization recomputes")
 }
 
+func TestNormalizeVirtualKeyIsActive(t *testing.T) {
+	const id = "normalize_virtual_key_is_active"
+	step := configstoreMigrationSteps[migrationStepIndex(t, id)]
+	dbs := []namedDB{{"sqlite", setupTestDB(t)}}
+	if pg := trySetupPostgresSchemaStore(t, "vk_active_"+strconv.FormatInt(time.Now().UnixNano(), 10)); pg != nil {
+		dbs = append(dbs, namedDB{"postgres", pg.DB()})
+	}
+	for _, backend := range dbs {
+		t.Run(backend.name, func(t *testing.T) {
+			db := backend.db
+			require.NoError(t, db.Exec("CREATE TABLE governance_virtual_keys (id TEXT PRIMARY KEY, is_active BOOLEAN)").Error)
+			require.NoError(t, db.Exec("INSERT INTO governance_virtual_keys VALUES ('active', TRUE), ('disabled', FALSE), ('legacy', NULL)").Error)
+			require.NoError(t, step.run(context.Background(), db, testMigrationLogger))
+
+			var rows []struct{ IsActive *bool }
+			require.NoError(t, db.Table("governance_virtual_keys").Order("id").Find(&rows).Error)
+			require.Len(t, rows, 3)
+			assert.Equal(t, schemas.Ptr(true), rows[0].IsActive)
+			assert.Equal(t, schemas.Ptr(false), rows[1].IsActive)
+			assert.Equal(t, schemas.Ptr(true), rows[2].IsActive)
+			var applied int64
+			require.NoError(t, db.Table("migrations").Where("id = ?", id).Count(&applied).Error)
+			assert.EqualValues(t, 1, applied)
+		})
+	}
+}
+
 // TestMigrationAddVirtualKeyMetadataColumn pins the metadata column: the migration adds it and is
 // idempotent, a key without metadata reads back with none, and the config hash only moves when the
 // key has metadata, so every pre-existing key keeps the hash synchronization already stored for it.
@@ -5619,6 +5646,24 @@ func TestMigrationAddMCPClientMetadataURLColumns(t *testing.T) {
 	var marked *bool
 	require.NoError(t, db.Table("oauth_configs").Select("client_metadata_document").Where("id = ?", "existing").Scan(&marked).Error)
 	assert.True(t, marked == nil || !*marked, "an existing config stays unmarked")
+}
+
+// TestMigrationAddClientConfigMCPOAuthClientIdentityColumns adds the three columns, leaves an existing row
+// empty, and is a no-op on a re-run.
+func TestMigrationAddClientConfigMCPOAuthClientIdentityColumns(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	require.NoError(t, err)
+	require.NoError(t, db.Exec("CREATE TABLE config_client (id INTEGER PRIMARY KEY)").Error)
+	require.NoError(t, db.Exec("INSERT INTO config_client (id) VALUES (1)").Error)
+	for range 2 {
+		require.NoError(t, migrationAddClientConfigMCPOAuthClientIdentityColumns(context.Background(), db, testMigrationLogger))
+	}
+	for _, column := range []string{"mcp_oauth_client_name", "mcp_oauth_client_uri", "mcp_oauth_logo_uri"} {
+		require.True(t, db.Migrator().HasColumn(&tables.TableClientConfig{}, column), column)
+		var value *string
+		require.NoError(t, db.Table("config_client").Select(column).Where("id = ?", 1).Scan(&value).Error)
+		assert.True(t, value == nil || *value == "", "an existing row keeps the default %s", column)
+	}
 }
 
 // TestMigrationAddMCPClientMetadataURLColumnsBoundsLockWait pins that on postgres the migration gives up on

@@ -16,6 +16,7 @@ import (
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -97,13 +98,7 @@ func newSignInConfig(t *testing.T) (*lib.Config, configstore.ConfigStore) {
 	SetLogger(&mockLogger{})
 	store := newRealOAuth2Store(t)
 	logger := bifrost.NewDefaultLogger(schemas.LogLevelError)
-	return &lib.Config{
-		ConfigStore:              store,
-		ClientConfig:             &configstore.ClientConfig{},
-		OAuthProvider:            newTestOAuthProvider(t, store, logger),
-		MCPHeadersProvider:       newTestHeadersProvider(t, store, logger),
-		MCPPerUserDiscoveryStore: newTestPerUserDiscovery(t, store, logger),
-	}, store
+	return libtest.WithSettings(t, &lib.Config{ConfigStore: store, OAuthProvider: newTestOAuthProvider(t, store, logger), MCPHeadersProvider: newTestHeadersProvider(t, store, logger), MCPPerUserDiscoveryStore: newTestPerUserDiscovery(t, store, logger)}, libtest.Settings{Client: &configstore.ClientConfig{}}), store
 }
 
 // failingDiscoveryWrites is a config store whose per-user discovery writes fail.
@@ -184,6 +179,24 @@ func newOAuthSignIn(t *testing.T, perUser bool) (*lib.Config, configstore.Config
 	return cfg, store, client
 }
 
+// newSignInOAuthHandler builds the OAuth handler a sign-in calls back into, failing the test on an
+// error.
+func newSignInOAuthHandler(t *testing.T, cfg *lib.Config, manager MCPManager) *OAuthHandler {
+	t.Helper()
+	h, err := NewOAuthHandler(cfg.OAuthProvider, cfg, manager)
+	require.NoError(t, err)
+	return h
+}
+
+// newSignInHeadersHandler builds the per-user headers handler a sign-in submits to, failing the
+// test on an error.
+func newSignInHeadersHandler(t *testing.T, cfg *lib.Config, manager MCPManager) *MCPPerUserHeadersHandler {
+	t.Helper()
+	h, err := NewMCPPerUserHeadersHandler(manager, cfg, nil)
+	require.NoError(t, err)
+	return h
+}
+
 // callOAuthCallback completes the flow under state and returns where the browser
 // is redirected.
 func callOAuthCallback(t *testing.T, h *OAuthHandler, state string) string {
@@ -220,7 +233,7 @@ func TestOAuthCallback_StoresTheCallersDiscoveryBeforeRedirecting(t *testing.T) 
 	cfg, store, client := newOAuthSignIn(t, true)
 	manager := &signInMCPManager{}
 
-	location := callOAuthCallback(t, NewOAuthHandler(cfg.OAuthProvider, nil, cfg, manager), "state-1")
+	location := callOAuthCallback(t, newSignInOAuthHandler(t, cfg, manager), "state-1")
 
 	row := storedDiscovery(store, schemas.MCPAuthModeUser, "alice", client.ID)
 	require.NotNil(t, row, "sign-in leaves the caller with a discovery, without a connect call")
@@ -252,7 +265,7 @@ func TestOAuthCallback_RedirectsSayingTheToolsArePendingWhenDiscoveryFails(t *te
 				failDiscoveryWrites(t, cfg, store)
 			}
 
-			location := callOAuthCallback(t, NewOAuthHandler(cfg.OAuthProvider, nil, cfg, tc.manager), "state-1")
+			location := callOAuthCallback(t, newSignInOAuthHandler(t, cfg, tc.manager), "state-1")
 
 			assert.Contains(t, location, "/workspace/mcp-sessions/auth-success?tools=pending&client=notes")
 			assert.NotContains(t, location, "unavailable", "the error stays out of the URL")
@@ -269,7 +282,7 @@ func TestOAuthCallback_DiscoversNothingForAClientWithoutPerUserDiscovery(t *test
 	cfg, store, client := newOAuthSignIn(t, false)
 	manager := &signInMCPManager{}
 
-	location := callOAuthCallback(t, NewOAuthHandler(cfg.OAuthProvider, nil, cfg, manager), "state-1")
+	location := callOAuthCallback(t, newSignInOAuthHandler(t, cfg, manager), "state-1")
 
 	assert.Empty(t, manager.tokens, "a shared client dials nothing after sign-in")
 	assert.Nil(t, storedDiscovery(store, schemas.MCPAuthModeUser, "alice", client.ID))
@@ -285,7 +298,7 @@ func TestOAuthCallback_StoresNothingWhenTheTokenIsRevokedDuringDiscovery(t *test
 		cfg.OAuthProvider.EvictUserTokenByID(token.ID)
 	}}
 
-	location := callOAuthCallback(t, NewOAuthHandler(cfg.OAuthProvider, nil, cfg, manager), "state-1")
+	location := callOAuthCallback(t, newSignInOAuthHandler(t, cfg, manager), "state-1")
 
 	assert.Len(t, manager.tokens, 1)
 	assert.Nil(t, storedDiscovery(store, schemas.MCPAuthModeUser, "alice", client.ID), "a revoke that lands while discovery runs is not undone")
@@ -310,7 +323,7 @@ func TestOAuthCallback_DiscoversNothingWhileTheClientAwaitsAdminVerification(t *
 	awaitAdminVerification(t, store, client.ID)
 	manager := &signInMCPManager{}
 
-	location := callOAuthCallback(t, NewOAuthHandler(cfg.OAuthProvider, nil, cfg, manager), "state-1")
+	location := callOAuthCallback(t, newSignInOAuthHandler(t, cfg, manager), "state-1")
 
 	assert.Empty(t, manager.tokens, "nothing is dialed for a client awaiting its admin verification")
 	assert.Nil(t, storedDiscovery(store, schemas.MCPAuthModeUser, "alice", client.ID), "the earlier sign-in's discovery is dropped")
@@ -373,7 +386,7 @@ func TestHeadersSubmit_KeepsTheVerificationAsTheCallersDiscovery(t *testing.T) {
 	createHeadersFlow(t, store, &tables.TableMCPPerUserHeaderFlow{ID: "flow-1", MCPClientID: client.ID, FlowMode: string(schemas.MCPAuthModeUser), UserID: schemas.Ptr("alice")})
 	manager := &signInMCPManager{}
 
-	body := submitHeaders(t, NewMCPPerUserHeadersHandler(manager, nil, cfg, nil), "flow-1", "alice")
+	body := submitHeaders(t, newSignInHeadersHandler(t, cfg, manager), "flow-1", "alice")
 
 	row := storedDiscovery(store, schemas.MCPAuthModeUser, "alice", client.ID)
 	require.NotNil(t, row, "the verification submit already ran becomes the caller's discovery")
@@ -395,7 +408,7 @@ func TestHeadersSubmit_ReportsADiscoveryItCouldNotStore(t *testing.T) {
 	failDiscoveryWrites(t, cfg, store)
 	createHeadersFlow(t, store, &tables.TableMCPPerUserHeaderFlow{ID: "flow-1", MCPClientID: client.ID, FlowMode: string(schemas.MCPAuthModeUser), UserID: schemas.Ptr("alice")})
 
-	body := submitHeaders(t, NewMCPPerUserHeadersHandler(&signInMCPManager{}, nil, cfg, nil), "flow-1", "alice")
+	body := submitHeaders(t, newSignInHeadersHandler(t, cfg, &signInMCPManager{}), "flow-1", "alice")
 
 	assert.Equal(t, "success", body["status"])
 	assert.Contains(t, body["discovery_error"], "disk full")
@@ -418,7 +431,7 @@ func TestHeadersSubmit_StoresNoDiscoveryWhileTheClientAwaitsAdminVerification(t 
 	awaitAdminVerification(t, store, client.ID)
 	createHeadersFlow(t, store, &tables.TableMCPPerUserHeaderFlow{ID: "flow-1", MCPClientID: client.ID, FlowMode: string(schemas.MCPAuthModeUser), UserID: schemas.Ptr("alice")})
 
-	body := submitHeaders(t, NewMCPPerUserHeadersHandler(&signInMCPManager{}, nil, cfg, nil), "flow-1", "alice")
+	body := submitHeaders(t, newSignInHeadersHandler(t, cfg, &signInMCPManager{}), "flow-1", "alice")
 
 	assert.Equal(t, "success", body["status"])
 	assert.NotContains(t, body, "discovery_error")
@@ -435,7 +448,7 @@ func TestHeadersSubmit_StoresAVirtualKeysDiscoveryUnderTheKey(t *testing.T) {
 	require.NoError(t, store.CreateVirtualKey(context.Background(), &tables.TableVirtualKey{ID: "vk-1", Name: "vk-1", Value: *schemas.NewSecretVar("sk-bf-vk-1"), IsActive: schemas.Ptr(true)}))
 	createHeadersFlow(t, store, &tables.TableMCPPerUserHeaderFlow{ID: "flow-1", MCPClientID: client.ID, FlowMode: string(schemas.MCPAuthModeVK), VirtualKeyID: schemas.Ptr("vk-1")})
 
-	submitHeaders(t, NewMCPPerUserHeadersHandler(&signInMCPManager{}, nil, cfg, nil), "flow-1", "bob")
+	submitHeaders(t, newSignInHeadersHandler(t, cfg, &signInMCPManager{}), "flow-1", "bob")
 
 	assert.NotNil(t, storedDiscovery(store, schemas.MCPAuthModeVK, "vk-1", client.ID), "stored under the key the credential belongs to")
 	assert.Nil(t, storedDiscovery(store, schemas.MCPAuthModeUser, "bob", client.ID), "never under the dashboard user who submitted it")
@@ -447,7 +460,7 @@ func TestHeadersSubmit_StoresNoDiscoveryForAClientWithoutPerUserDiscovery(t *tes
 	createSignInClient(t, store, client, false)
 	createHeadersFlow(t, store, &tables.TableMCPPerUserHeaderFlow{ID: "flow-1", MCPClientID: client.ID, FlowMode: string(schemas.MCPAuthModeUser), UserID: schemas.Ptr("alice")})
 
-	body := submitHeaders(t, NewMCPPerUserHeadersHandler(&signInMCPManager{}, nil, cfg, nil), "flow-1", "alice")
+	body := submitHeaders(t, newSignInHeadersHandler(t, cfg, &signInMCPManager{}), "flow-1", "alice")
 	assert.Nil(t, storedDiscovery(store, schemas.MCPAuthModeUser, "alice", client.ID))
 	assert.NotContains(t, body, "discovery_error")
 }

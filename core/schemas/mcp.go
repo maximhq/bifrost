@@ -5,6 +5,7 @@ package schemas
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -940,6 +941,7 @@ type MCPClientCredentialsConfig struct {
 	AssertionAudience string     `json:"assertion_audience,omitempty"` // aud of the client assertion; empty: token_url
 	Scopes            []string   `json:"scopes,omitempty"`
 	Resource          *string    `json:"resource,omitempty"` // RFC 8707 resource indicator; nil: the server URL, "": omitted
+	Audience          string     `json:"audience,omitempty"` // non-standard audience parameter (Auth0); empty: not sent
 }
 
 // ClientAuth returns how Bifrost authenticates at the token endpoint.
@@ -1038,7 +1040,7 @@ func (c *MCPClientCredentialsConfig) Equal(o *MCPClientCredentialsConfig) bool {
 	return c.TokenURL == o.TokenURL && c.ClientID.Equals(o.ClientID) && c.ClientSecret.Equals(o.ClientSecret) &&
 		c.AuthMethod == o.AuthMethod && c.PrivateKey.Equals(o.PrivateKey) && c.KeyID == o.KeyID &&
 		c.SigningAlgorithm == o.SigningAlgorithm && c.AssertionAudience == o.AssertionAudience &&
-		slices.Equal(c.Scopes, o.Scopes) && resource(c.Resource) == resource(o.Resource)
+		slices.Equal(c.Scopes, o.Scopes) && resource(c.Resource) == resource(o.Resource) && c.Audience == o.Audience
 }
 
 // TargetChangedFrom reports whether c sends the credential somewhere other than
@@ -2012,12 +2014,14 @@ type MCPClientTool struct {
 // MCPToolMetadata is what an MCP tool declares besides its function definition and annotations.
 // Bifrost-internal: never sent to providers.
 type MCPToolMetadata struct {
-	Title         string          `json:"title,omitempty"`
-	Icons         []mcp.Icon      `json:"icons,omitempty"`
-	OutputSchema  json.RawMessage `json:"output_schema,omitempty"`
-	Meta          json.RawMessage `json:"meta,omitempty"`            // the tool's _meta, as sent
-	UIResourceURI string          `json:"ui_resource_uri,omitempty"` // MCP Apps: ui:// resource rendering the tool
-	Visibility    []string        `json:"visibility,omitempty"`      // MCP Apps: empty means model and app
+	Title               string                   `json:"title,omitempty"`
+	Icons               []mcp.Icon               `json:"icons,omitempty"`
+	OutputSchema        json.RawMessage          `json:"output_schema,omitempty"`
+	Meta                json.RawMessage          `json:"meta,omitempty"`                  // the tool's _meta, as sent
+	UIResourceURI       string                   `json:"ui_resource_uri,omitempty"`       // MCP Apps: ui:// resource rendering the tool
+	Visibility          []string                 `json:"visibility,omitempty"`            // MCP Apps: empty means model and app
+	HasParamHeaders     *bool                    `json:"has_param_headers,omitempty"`     // true when validated x-mcp-header bindings exist; false when discovery checked and found none; nil when unchecked (legacy record)
+	ParamHeaderBindings []mcp.ParamHeaderBinding `json:"param_header_bindings,omitempty"` // Validated x-mcp-header bindings extracted once at discovery
 }
 
 // MCP Apps (SEP-1865) extension id, resource mime type and _meta.ui.visibility values.
@@ -2039,6 +2043,38 @@ func (m *MCPToolMetadata) ModelVisible() bool {
 // AppVisible reports whether an MCP App may call the tool.
 func (m *MCPToolMetadata) AppVisible() bool {
 	return m == nil || len(m.Visibility) == 0 || slices.Contains(m.Visibility, MCPToolVisibilityApp)
+}
+
+// Clone returns an independent deep copy of m, or nil when m is nil.
+func (m *MCPToolMetadata) Clone() *MCPToolMetadata {
+	if m == nil {
+		return nil
+	}
+	var hasParamHeaders *bool
+	if m.HasParamHeaders != nil {
+		v := *m.HasParamHeaders
+		hasParamHeaders = &v
+	}
+	var bindings []mcp.ParamHeaderBinding
+	if len(m.ParamHeaderBindings) > 0 {
+		bindings = make([]mcp.ParamHeaderBinding, len(m.ParamHeaderBindings))
+		for i, b := range m.ParamHeaderBindings {
+			bindings[i] = mcp.ParamHeaderBinding{
+				Path:   slices.Clone(b.Path),
+				Header: b.Header,
+			}
+		}
+	}
+	return &MCPToolMetadata{
+		Title:               m.Title,
+		Icons:               slices.Clone(m.Icons),
+		OutputSchema:        slices.Clone(m.OutputSchema),
+		Meta:                slices.Clone(m.Meta),
+		UIResourceURI:       m.UIResourceURI,
+		Visibility:          slices.Clone(m.Visibility),
+		HasParamHeaders:     hasParamHeaders,
+		ParamHeaderBindings: bindings,
+	}
 }
 
 // MCPToolDetails is a discovered tool's annotations and metadata, persisted beside the tool because
@@ -2067,8 +2103,197 @@ func ToolDetails(tools map[string]ChatTool) map[string]MCPToolDetails {
 func ApplyToolDetails(tools map[string]ChatTool, details map[string]MCPToolDetails) {
 	for name, detail := range details {
 		if tool, ok := tools[name]; ok {
-			tool.Annotations, tool.MCP = detail.Annotations, detail.Metadata
+			meta := detail.Metadata
+			if meta != nil && (meta.HasParamHeaders == nil || (*meta.HasParamHeaders && len(meta.ParamHeaderBindings) == 0)) {
+				metaCopy := *meta
+				bindings := ExtractChatToolParamHeaderBindings(&tool)
+				metaCopy.HasParamHeaders = Ptr(len(bindings) > 0)
+				metaCopy.ParamHeaderBindings = bindings
+				meta = &metaCopy
+			}
+			tool.Annotations, tool.MCP = detail.Annotations, meta
 			tools[name] = tool
 		}
 	}
+}
+
+// ToolHasMCPHeader reports whether tool's input schema declares a non-empty
+// x-mcp-header annotation without copying maps or marshaling JSON.
+func ToolHasMCPHeader(tool *ChatTool) bool {
+	if tool == nil || tool.Function == nil || tool.Function.Parameters == nil {
+		return false
+	}
+	return OrderedMapHasMCPHeader(tool.Function.Parameters.Properties)
+}
+
+// MapHasMCPHeader reports whether props or any nested schema object inside it
+// declares a non-empty x-mcp-header binding without copying maps or marshaling JSON.
+func MapHasMCPHeader(props map[string]any) bool {
+	for _, prop := range props {
+		if valueHasMCPHeader(prop) {
+			return true
+		}
+	}
+	return false
+}
+
+// OrderedMapHasMCPHeader reports whether om or any nested schema object inside it
+// declares a non-empty x-mcp-header binding without copying maps or marshaling JSON.
+func OrderedMapHasMCPHeader(om *OrderedMap) bool {
+	if om == nil || om.Len() == 0 {
+		return false
+	}
+	found := false
+	om.Range(func(k string, v interface{}) bool {
+		if k == "x-mcp-header" {
+			if headerName, ok := v.(string); ok && strings.TrimSpace(headerName) != "" {
+				found = true
+				return false
+			}
+		}
+		if valueHasMCPHeader(v) {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+// ExtractMCPParamHeaderBindings extracts and validates SEP-2243 x-mcp-header bindings
+// from mcpTool's input schema. Returns nil when no valid bindings are declared.
+func ExtractMCPParamHeaderBindings(mcpTool *mcp.Tool) []mcp.ParamHeaderBinding {
+	if mcpTool == nil || !MapHasMCPHeader(mcpTool.InputSchema.Properties) {
+		return nil
+	}
+	return extractValidatedParamHeaderBindings(mcpTool.Name, mcpTool.InputSchema.Type, mcpTool.InputSchema.Properties)
+}
+
+// ExtractChatToolParamHeaderBindings extracts and validates SEP-2243 x-mcp-header bindings
+// from tool's input schema. Returns nil when no valid bindings are declared.
+func ExtractChatToolParamHeaderBindings(tool *ChatTool) []mcp.ParamHeaderBinding {
+	if !ToolHasMCPHeader(tool) {
+		return nil
+	}
+	name := ""
+	if tool.Function != nil {
+		name = tool.Function.Name
+	}
+	return extractValidatedParamHeaderBindings(name, tool.Function.Parameters.Type, tool.Function.Parameters.Properties.ToMap())
+}
+
+func extractValidatedParamHeaderBindings(toolName, schemaType string, rawProps map[string]any) []mcp.ParamHeaderBinding {
+	props := sanitizeParamHeaderProperties(rawProps)
+	if len(props) == 0 {
+		return nil
+	}
+	tmpTool := &mcp.Tool{
+		Name: toolName,
+		InputSchema: mcp.ToolInputSchema{
+			Type:       schemaType,
+			Properties: props,
+		},
+	}
+	if err := mcp.ValidateParamHeaderAnnotations(tmpTool); err != nil {
+		return nil
+	}
+	bindings := mcp.ExtractParamHeaderBindings(tmpTool)
+	if len(bindings) == 0 {
+		return nil
+	}
+	slices.SortFunc(bindings, func(a, b mcp.ParamHeaderBinding) int {
+		if c := cmp.Compare(strings.ToLower(a.Header), strings.ToLower(b.Header)); c != 0 {
+			return c
+		}
+		return slices.Compare(a.Path, b.Path)
+	})
+	return bindings
+}
+
+func sanitizeParamHeaderProperties(props map[string]any) map[string]any {
+	sanitized := make(map[string]any, len(props))
+	for key, val := range props {
+		if clean, keep := sanitizeParamHeaderSchema(val); keep {
+			sanitized[key] = clean
+		}
+	}
+	return sanitized
+}
+
+func sanitizeParamHeaderSchema(schema any) (any, bool) {
+	switch typed := schema.(type) {
+	case bool:
+		return nil, false
+	case *OrderedMap:
+		if typed == nil {
+			return nil, false
+		}
+		return sanitizeParamHeaderSchemaMap(typed.ToMap()), true
+	case OrderedMap:
+		return sanitizeParamHeaderSchemaMap(typed.ToMap()), true
+	case map[string]any:
+		return sanitizeParamHeaderSchemaMap(typed), true
+	default:
+		return schema, true
+	}
+}
+
+func sanitizeParamHeaderSchemaMap(schema map[string]any) map[string]any {
+	copyMap := make(map[string]any, len(schema))
+	for key, val := range schema {
+		if key == "properties" {
+			switch props := val.(type) {
+			case map[string]any:
+				copyMap[key] = sanitizeParamHeaderProperties(props)
+			case *OrderedMap:
+				if props != nil {
+					copyMap[key] = sanitizeParamHeaderProperties(props.ToMap())
+				}
+			case OrderedMap:
+				copyMap[key] = sanitizeParamHeaderProperties(props.ToMap())
+			default:
+				copyMap[key] = val
+			}
+			continue
+		}
+		copyMap[key] = val
+	}
+	return copyMap
+}
+
+func valueHasMCPHeader(v any) bool {
+	switch typed := v.(type) {
+	case map[string]any:
+		if headerName, ok := typed["x-mcp-header"].(string); ok && strings.TrimSpace(headerName) != "" {
+			return true
+		}
+		for _, nested := range typed {
+			if valueHasMCPHeader(nested) {
+				return true
+			}
+		}
+	case *OrderedMap:
+		return OrderedMapHasMCPHeader(typed)
+	case OrderedMap:
+		return OrderedMapHasMCPHeader(&typed)
+	case []any:
+		for _, item := range typed {
+			if valueHasMCPHeader(item) {
+				return true
+			}
+		}
+	case []OrderedMap:
+		for i := range typed {
+			if OrderedMapHasMCPHeader(&typed[i]) {
+				return true
+			}
+		}
+	case []map[string]any:
+		for _, item := range typed {
+			if valueHasMCPHeader(item) {
+				return true
+			}
+		}
+	}
+	return false
 }
