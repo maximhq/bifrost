@@ -606,6 +606,25 @@ func TestChatMessageThinkingContentBlocksBecomeReasoningDetails(t *testing.T) {
 		}
 	})
 
+	for name, block := range map[string]string{
+		"missing data":    `{"type":"redacted_thinking"}`,
+		"empty data":      `{"type":"redacted_thinking","data":""}`,
+		"non-string data": `{"type":"redacted_thinking","data":42}`,
+	} {
+		t.Run("redacted_thinking with "+name+" stays in content", func(t *testing.T) {
+			var msg ChatMessage
+			if err := Unmarshal([]byte(`{"role":"assistant","content":[`+block+`]}`), &msg); err != nil {
+				t.Fatalf("unmarshal: %v", err)
+			}
+			if msg.Content == nil || len(msg.Content.ContentBlocks) != 1 || msg.Content.ContentBlocks[0].Type != ChatContentBlockTypeRedactedThinking {
+				t.Fatalf("block should stay in content, got %+v", msg.Content)
+			}
+			if msg.ChatAssistantMessage != nil && msg.ChatAssistantMessage.ReasoningDetails != nil {
+				t.Fatalf("no reasoning detail expected, got %+v", msg.ChatAssistantMessage.ReasoningDetails)
+			}
+		})
+	}
+
 	t.Run("content holding only thinking becomes null", func(t *testing.T) {
 		var msg ChatMessage
 		err := Unmarshal([]byte(`{"role":"assistant","content":[{"type":"thinking","thinking":"t","signature":"s"}],

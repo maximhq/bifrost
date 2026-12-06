@@ -1563,7 +1563,10 @@ func thinkingBlockReasoning(blockType ChatContentBlockType, data []byte) *ChatRe
 	case ChatContentBlockTypeThinking:
 		return &ChatReasoningDetails{Type: BifrostReasoningDetailsTypeText, Text: field("thinking"), Signature: field("signature")}
 	case ChatContentBlockTypeRedactedThinking:
-		return &ChatReasoningDetails{Type: BifrostReasoningDetailsTypeEncrypted, Data: field("data")}
+		// Without a payload the block stays in content, where providers reject it.
+		if data := field("data"); data != nil && *data != "" {
+			return &ChatReasoningDetails{Type: BifrostReasoningDetailsTypeEncrypted, Data: data}
+		}
 	}
 	return nil
 }
