@@ -694,6 +694,8 @@ func validateToolChoicePin(rawPin string, sentTools []schemas.ChatTool) error {
 		name := tool.Name
 		if tool.Function != nil && tool.Function.Name != "" {
 			name = tool.Function.Name
+		} else if tool.Custom != nil && tool.Custom.Name != "" {
+			name = tool.Custom.Name
 		}
 		if name == "" {
 			name = bedrockServerToolNameForType(string(tool.Type))
@@ -4368,6 +4370,17 @@ func convertToolChoice(toolChoice schemas.ChatToolChoice) *BedrockToolChoice {
 			name := ""
 			if toolChoice.ChatToolChoiceStruct.Function != nil {
 				name = toolChoice.ChatToolChoiceStruct.Function.Name
+			}
+			if name != "" {
+				return &BedrockToolChoice{
+					Tool: &BedrockToolChoiceTool{Name: name},
+				}
+			}
+			return nil
+		case schemas.ChatToolChoiceTypeCustom:
+			name := ""
+			if toolChoice.ChatToolChoiceStruct.Custom != nil {
+				name = toolChoice.ChatToolChoiceStruct.Custom.Name
 			}
 			if name != "" {
 				return &BedrockToolChoice{

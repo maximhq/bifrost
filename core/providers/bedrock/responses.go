@@ -2177,7 +2177,8 @@ func (request *BedrockConverseRequest) ToBifrostResponsesRequest(ctx *schemas.Bi
 				}
 				bifrostReq.Params.Tools = append(bifrostReq.Params.Tools, toolSearch)
 			} else if tool.SystemTool != nil {
-				// Nova system tools: nova_grounding → web_search, nova_code_interpreter → code_interpreter
+				// Nova system tools: nova_grounding → web_search, nova_code_interpreter → code_interpreter.
+				// Preserve the submitted system-tool name so pin validation matches it.
 				var toolType schemas.ResponsesToolType
 				switch tool.SystemTool.Name {
 				case BedrockSystemToolNovaGrounding:
@@ -2187,7 +2188,11 @@ func (request *BedrockConverseRequest) ToBifrostResponsesRequest(ctx *schemas.Bi
 				default:
 					continue
 				}
-				bifrostReq.Params.Tools = append(bifrostReq.Params.Tools, schemas.ResponsesTool{Type: toolType})
+				name := string(tool.SystemTool.Name)
+				bifrostReq.Params.Tools = append(bifrostReq.Params.Tools, schemas.ResponsesTool{
+					Type: toolType,
+					Name: &name,
+				})
 			} else if tool.CachePoint != nil && !schemas.IsNovaModelFamily(ctx, bifrostReq.Model) {
 				// add cache control to last tool in tools array
 				if len(bifrostReq.Params.Tools) > 0 {
@@ -3519,8 +3524,8 @@ func convertResponsesToolChoice(toolChoice schemas.ResponsesToolChoice) *Bedrock
 	// Check if it's a struct choice
 	if toolChoice.ResponsesToolChoiceStruct != nil {
 		switch toolChoice.ResponsesToolChoiceStruct.Type {
-		case schemas.ResponsesToolChoiceTypeFunction:
-			// Extract the actual function name from the struct
+		case schemas.ResponsesToolChoiceTypeFunction, schemas.ResponsesToolChoiceTypeCustom:
+			// Extract the actual function/custom tool name from the struct
 			if toolChoice.ResponsesToolChoiceStruct.Name != nil && *toolChoice.ResponsesToolChoiceStruct.Name != "" {
 				return &BedrockToolChoice{
 					Tool: &BedrockToolChoiceTool{

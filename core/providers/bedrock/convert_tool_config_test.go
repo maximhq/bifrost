@@ -2741,3 +2741,269 @@ func TestBedrockToolSpecPreservesExplicitEmptyRequired(t *testing.T) {
 		assertRequired(t, req)
 	})
 }
+
+func TestBedrockConverseIngress_NovaSystemToolPins(t *testing.T) {
+	runIngress := func(t *testing.T, systemTool, pinName string, stream bool) (*BedrockConverseRequest, error) {
+		t.Helper()
+		body := fmt.Sprintf(`{
+			"messages": [{"role": "user", "content": [{"text": "Search for today's news"}]}],
+			"toolConfig": {
+				"tools": [{"systemTool": {"name": %q}}],
+				"toolChoice": {"tool": {"name": %q}}
+			},
+			"inferenceConfig": {"maxTokens": 500}
+		}`, systemTool, pinName)
+		var converseReq BedrockConverseRequest
+		if err := json.Unmarshal([]byte(body), &converseReq); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		converseReq.ModelID = "bedrock/amazon.nova-2-lite-v1:0"
+		converseReq.Stream = stream
+
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		bifrostReq, err := converseReq.ToBifrostResponsesRequest(ctx)
+		if err != nil {
+			t.Fatalf("ingress: %v", err)
+		}
+		bifrostReq.Provider = schemas.Bedrock
+		return ToBedrockResponsesRequest(ctx, bifrostReq)
+	}
+
+	t.Run("nova_grounding", func(t *testing.T) {
+		req, err := runIngress(t, string(BedrockSystemToolNovaGrounding), string(BedrockSystemToolNovaGrounding), false)
+		if err != nil {
+			t.Fatalf("expected nova_grounding system-tool pin to succeed, got %v", err)
+		}
+		if req.ToolConfig == nil || len(req.ToolConfig.Tools) != 1 || req.ToolConfig.Tools[0].SystemTool == nil || req.ToolConfig.Tools[0].SystemTool.Name != BedrockSystemToolNovaGrounding {
+			t.Fatalf("expected nova_grounding systemTool in output, got %+v", req.ToolConfig)
+		}
+	})
+
+	t.Run("nova_code_interpreter", func(t *testing.T) {
+		req, err := runIngress(t, string(BedrockSystemToolNovaCodeInterpreter), string(BedrockSystemToolNovaCodeInterpreter), false)
+		if err != nil {
+			t.Fatalf("expected nova_code_interpreter system-tool pin to succeed, got %v", err)
+		}
+		if req.ToolConfig == nil || len(req.ToolConfig.Tools) != 1 || req.ToolConfig.Tools[0].SystemTool == nil || req.ToolConfig.Tools[0].SystemTool.Name != BedrockSystemToolNovaCodeInterpreter {
+			t.Fatalf("expected nova_code_interpreter systemTool in output, got %+v", req.ToolConfig)
+		}
+	})
+
+	t.Run("nova_grounding_converse_stream", func(t *testing.T) {
+		req, err := runIngress(t, string(BedrockSystemToolNovaGrounding), string(BedrockSystemToolNovaGrounding), true)
+		if err != nil {
+			t.Fatalf("expected nova_grounding system-tool pin on converse-stream to succeed, got %v", err)
+		}
+		if req.ToolConfig == nil || len(req.ToolConfig.Tools) != 1 || req.ToolConfig.Tools[0].SystemTool == nil || req.ToolConfig.Tools[0].SystemTool.Name != BedrockSystemToolNovaGrounding {
+			t.Fatalf("expected nova_grounding systemTool in output, got %+v", req.ToolConfig)
+		}
+	})
+
+	t.Run("unknown_pin_with_nova_grounding_rejected", func(t *testing.T) {
+		_, err := runIngress(t, string(BedrockSystemToolNovaGrounding), "nonexistent_tool", false)
+		if err == nil {
+			t.Fatalf("expected error for unknown tool_choice pin, got nil")
+		}
+		if _, ok := providerUtils.AsBifrostBadRequestError(err); !ok {
+			t.Errorf("expected a 400 invalid-request error, got %v", err)
+		}
+		if !strings.Contains(err.Error(), "nonexistent_tool") || !strings.Contains(err.Error(), "is not defined in tools") {
+			t.Errorf("expected error to name the unknown tool, got %v", err)
+		}
+	})
+}
+
+func TestConvertToolConfigFromFiltered_CustomPin(t *testing.T) {
+	model := "global.anthropic.claude-sonnet-4-6"
+	caps := schemas.ResolveModelCaps(schemas.Bedrock, model)
+
+	t.Run("unknown_pin_rejected", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		params := &schemas.ChatParameters{
+			Tools: []schemas.ChatTool{
+				{
+					Type:   schemas.ChatToolTypeCustom,
+					Custom: &schemas.ChatToolCustom{Name: "lookup"},
+				},
+			},
+			ToolChoice: &schemas.ChatToolChoice{
+				ChatToolChoiceStruct: &schemas.ChatToolChoiceStruct{
+					Type:   schemas.ChatToolChoiceTypeCustom,
+					Custom: &schemas.ChatToolChoiceCustom{Name: "lookupp"},
+				},
+			},
+		}
+		_, _, err := convertToolConfigFromFiltered(ctx, model, caps, params, params.Tools)
+		if err == nil {
+			t.Fatalf("expected error for unknown custom tool_choice pin, got nil")
+		}
+		if _, ok := providerUtils.AsBifrostBadRequestError(err); !ok {
+			t.Errorf("expected a 400 invalid-request error, got %v", err)
+		}
+		if !strings.Contains(err.Error(), "lookupp") || !strings.Contains(err.Error(), "is not defined in tools") {
+			t.Errorf("expected error to name the unknown tool, got %v", err)
+		}
+	})
+
+	t.Run("valid_pin_preserved", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		params := &schemas.ChatParameters{
+			Tools: []schemas.ChatTool{
+				{
+					Type:     schemas.ChatToolTypeFunction,
+					Function: &schemas.ChatToolFunction{Name: "lookup", Parameters: &schemas.ToolFunctionParameters{Type: "object"}},
+				},
+			},
+			ToolChoice: &schemas.ChatToolChoice{
+				ChatToolChoiceStruct: &schemas.ChatToolChoiceStruct{
+					Type:   schemas.ChatToolChoiceTypeCustom,
+					Custom: &schemas.ChatToolChoiceCustom{Name: "lookup"},
+				},
+			},
+		}
+		toolConfig, _, err := convertToolConfigFromFiltered(ctx, model, caps, params, params.Tools)
+		if err != nil {
+			t.Fatalf("expected no error for valid custom pin, got %v", err)
+		}
+		if toolConfig == nil || toolConfig.ToolChoice == nil || toolConfig.ToolChoice.Tool == nil {
+			t.Fatalf("expected tool_choice to pin lookup, got %+v", toolConfig)
+		}
+		if toolConfig.ToolChoice.Tool.Name != "lookup" {
+			t.Errorf("expected ToolChoice.Tool.Name=lookup, got %q", toolConfig.ToolChoice.Tool.Name)
+		}
+	})
+
+	t.Run("stripped_server_tool_silent_drop", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		params := &schemas.ChatParameters{
+			Tools: []schemas.ChatTool{
+				{
+					Type:     schemas.ChatToolTypeFunction,
+					Function: &schemas.ChatToolFunction{Name: "get_weather", Parameters: &schemas.ToolFunctionParameters{Type: "object"}},
+				},
+				{Type: schemas.ChatToolType("web_search_20260209"), Name: "web_search"},
+			},
+			ToolChoice: &schemas.ChatToolChoice{
+				ChatToolChoiceStruct: &schemas.ChatToolChoiceStruct{
+					Type:   schemas.ChatToolChoiceTypeCustom,
+					Custom: &schemas.ChatToolChoiceCustom{Name: "web_search"},
+				},
+			},
+		}
+		filtered := []schemas.ChatTool{params.Tools[0]}
+		toolConfig, _, err := convertToolConfigFromFiltered(ctx, model, caps, params, filtered)
+		if err != nil {
+			t.Fatalf("expected no error for pinned-but-stripped tool, got %v", err)
+		}
+		if toolConfig == nil {
+			t.Fatalf("expected ToolConfig, got nil")
+		}
+		if toolConfig.ToolChoice != nil {
+			t.Errorf("expected silent drop of the stripped custom pin, got ToolChoice=%+v", toolConfig.ToolChoice)
+		}
+	})
+}
+
+func TestToBedrockResponsesRequest_CustomPin(t *testing.T) {
+	model := "global.anthropic.claude-sonnet-4-6"
+
+	t.Run("unknown_pin_rejected", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		req := &schemas.BifrostResponsesRequest{
+			Provider: schemas.Bedrock,
+			Model:    model,
+			Input:    []schemas.ResponsesMessage{glmUserMessage("Run lookup")},
+			Params: &schemas.ResponsesParameters{
+				Tools: []schemas.ResponsesTool{
+					{
+						Type:                schemas.ResponsesToolTypeCustom,
+						Name:                schemas.Ptr("lookup"),
+						ResponsesToolCustom: &schemas.ResponsesToolCustom{},
+					},
+				},
+				ToolChoice: &schemas.ResponsesToolChoice{
+					ResponsesToolChoiceStruct: &schemas.ResponsesToolChoiceStruct{
+						Type: schemas.ResponsesToolChoiceTypeCustom,
+						Name: schemas.Ptr("lookupp"),
+					},
+				},
+			},
+		}
+		_, err := ToBedrockResponsesRequest(ctx, req)
+		if err == nil {
+			t.Fatalf("expected error for unknown custom tool_choice pin, got nil")
+		}
+		if _, ok := providerUtils.AsBifrostBadRequestError(err); !ok {
+			t.Errorf("expected a 400 invalid-request error, got %v", err)
+		}
+		if !strings.Contains(err.Error(), "lookupp") || !strings.Contains(err.Error(), "is not defined in tools") {
+			t.Errorf("expected error to name the unknown tool, got %v", err)
+		}
+	})
+
+	t.Run("valid_pin_preserved", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		req := &schemas.BifrostResponsesRequest{
+			Provider: schemas.Bedrock,
+			Model:    model,
+			Input:    []schemas.ResponsesMessage{glmUserMessage("Run lookup")},
+			Params: &schemas.ResponsesParameters{
+				Tools: []schemas.ResponsesTool{
+					{
+						Type:                  schemas.ResponsesToolTypeFunction,
+						Name:                  schemas.Ptr("lookup"),
+						ResponsesToolFunction: &schemas.ResponsesToolFunction{Parameters: &schemas.ToolFunctionParameters{Type: "object"}},
+					},
+				},
+				ToolChoice: &schemas.ResponsesToolChoice{
+					ResponsesToolChoiceStruct: &schemas.ResponsesToolChoiceStruct{
+						Type: schemas.ResponsesToolChoiceTypeCustom,
+						Name: schemas.Ptr("lookup"),
+					},
+				},
+			},
+		}
+		bedrockReq, err := ToBedrockResponsesRequest(ctx, req)
+		if err != nil {
+			t.Fatalf("expected no error for valid custom pin, got %v", err)
+		}
+		if bedrockReq.ToolConfig == nil || bedrockReq.ToolConfig.ToolChoice == nil || bedrockReq.ToolConfig.ToolChoice.Tool == nil {
+			t.Fatalf("expected tool_choice to pin lookup, got %+v", bedrockReq.ToolConfig)
+		}
+		if bedrockReq.ToolConfig.ToolChoice.Tool.Name != "lookup" {
+			t.Errorf("expected ToolChoice.Tool.Name=lookup, got %q", bedrockReq.ToolConfig.ToolChoice.Tool.Name)
+		}
+	})
+
+	t.Run("stripped_server_tool_silent_drop", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		req := &schemas.BifrostResponsesRequest{
+			Provider: schemas.Bedrock,
+			Model:    model,
+			Input:    []schemas.ResponsesMessage{glmUserMessage("Search")},
+			Params: &schemas.ResponsesParameters{
+				Tools: []schemas.ResponsesTool{
+					{
+						Type:                  schemas.ResponsesToolTypeFunction,
+						Name:                  schemas.Ptr("get_weather"),
+						ResponsesToolFunction: &schemas.ResponsesToolFunction{Parameters: &schemas.ToolFunctionParameters{Type: "object"}},
+					},
+					{Type: schemas.ResponsesToolType("web_search_20260209"), Name: schemas.Ptr("web_search")},
+				},
+				ToolChoice: &schemas.ResponsesToolChoice{
+					ResponsesToolChoiceStruct: &schemas.ResponsesToolChoiceStruct{
+						Type: schemas.ResponsesToolChoiceTypeCustom,
+						Name: schemas.Ptr("web_search"),
+					},
+				},
+			},
+		}
+		bedrockReq, err := ToBedrockResponsesRequest(ctx, req)
+		if err != nil {
+			t.Fatalf("expected no error for pinned-but-stripped tool, got %v", err)
+		}
+		if bedrockReq.ToolConfig != nil && bedrockReq.ToolConfig.ToolChoice != nil {
+			t.Errorf("expected silent drop of the stripped custom pin, got ToolChoice=%+v", bedrockReq.ToolConfig.ToolChoice)
+		}
+	})
+}

@@ -385671,6 +385671,138 @@
               ]
             }
           }
+        },
+        {
+          "name": "[EXPECT-400] Bedrock Chat Completions unknown custom tool_choice pin - pin names tool never sent - #9797",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Regression for #9797/#9811: a custom tool_choice pin naming a tool the client",
+                  "// never sent must be rejected with 400 before any provider dispatch.",
+                  "pm.test('unknown custom tool_choice pin rejected with 400', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(400);",
+                  "  pm.expect(pm.response.text(), 'failed: ' + pm.response.text()).to.include('lookupp');",
+                  "  pm.expect(pm.response.text(), 'failed: ' + pm.response.text()).to.include('is not defined in tools');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.anthropic.claude-sonnet-4-6\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Run lookup\"\n    }\n  ],\n  \"tools\": [\n    {\n      \"type\": \"custom\",\n      \"custom\": {\n        \"name\": \"lookup\"\n      }\n    }\n  ],\n  \"tool_choice\": {\n    \"type\": \"custom\",\n    \"custom\": {\n      \"name\": \"lookupp\"\n    }\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-400] Bedrock Responses unknown custom tool_choice pin - pin names tool never sent - #9797",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Regression for #9797/#9811: a custom tool_choice pin naming a tool the client",
+                  "// never sent must be rejected with 400 before any provider dispatch.",
+                  "pm.test('unknown custom tool_choice pin rejected with 400', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(400);",
+                  "  pm.expect(pm.response.text(), 'failed: ' + pm.response.text()).to.include('lookupp');",
+                  "  pm.expect(pm.response.text(), 'failed: ' + pm.response.text()).to.include('is not defined in tools');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.anthropic.claude-sonnet-4-6\",\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Run lookup\"\n    }\n  ],\n  \"tools\": [\n    {\n      \"type\": \"custom\",\n      \"name\": \"lookup\"\n    }\n  ],\n  \"tool_choice\": {\n    \"type\": \"custom\",\n    \"name\": \"lookupp\"\n  },\n  \"max_output_tokens\": 500\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-400] Bedrock Converse unknown tool_choice pin with systemTool - pin names tool never sent - #9797",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Regression for #9797/#9811: a tool_choice pin naming a tool the client never",
+                  "// sent must still be rejected with 400 when a Nova systemTool is present.",
+                  "pm.test('unknown tool_choice pin with systemTool rejected with 400', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(400);",
+                  "  pm.expect(pm.response.text(), 'failed: ' + pm.response.text()).to.include('nonexistent_tool');",
+                  "  pm.expect(pm.response.text(), 'failed: ' + pm.response.text()).to.include('is not defined in tools');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"text\": \"Search for news\"\n        }\n      ]\n    }\n  ],\n  \"toolConfig\": {\n    \"tools\": [\n      {\n        \"systemTool\": {\n          \"name\": \"nova_grounding\"\n        }\n      }\n    ],\n    \"toolChoice\": {\n      \"tool\": {\n        \"name\": \"nonexistent_tool\"\n      }\n    }\n  },\n  \"inferenceConfig\": {\n    \"maxTokens\": 500\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/bedrock/model/{{bedrockModel}}/converse",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "bedrock",
+                "model",
+                "{{bedrockModel}}",
+                "converse"
+              ]
+            }
+          }
         }
       ]
     }
