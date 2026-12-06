@@ -893,6 +893,13 @@ await test("push and default dispatch runs stay off the tests-only path", () => 
   }
 });
 
+await test("tests_only applies the same exclusions as --skip-core-test", () => {
+  const jobs = releasePipelineJobs();
+  assert.ok(jobs.get("check-skip").block.includes("skip-core-test: ${{ steps.tests_only.outputs.tests-only == 'true' && 'true' || steps.check.outputs.skip-core-test }}"));
+  const excluded = [...jobs].filter(([, job]) => job.cond.includes("needs.check-skip.outputs.skip-core-test != 'true'"));
+  assert.deepStrictEqual(excluded.map(([name]) => name).sort(), ["test-core", "test-core-integrations", "test-proxy-e2e"]);
+});
+
 // Every test job is gated on a module's needs-release flag, so tests-only must force all of them on,
 // and otherwise pass detect-all-changes.sh's value through untouched.
 await test("tests-only forces every module's test selection on and leaves it unchanged otherwise", () => {
