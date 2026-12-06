@@ -1755,6 +1755,24 @@ func (tc *GenerationConfigThinkingConfig) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// MarshalJSON preserves an explicit false for IncludeThoughts when includeThoughtsSet is true.
+func (tc GenerationConfigThinkingConfig) MarshalJSON() ([]byte, error) {
+	type Alias struct {
+		IncludeThoughts *bool   `json:"includeThoughts,omitempty"`
+		ThinkingBudget  *int32  `json:"thinkingBudget,omitempty"`
+		ThinkingLevel   *string `json:"thinkingLevel,omitempty"`
+	}
+	aux := Alias{
+		ThinkingBudget: tc.ThinkingBudget,
+		ThinkingLevel:  tc.ThinkingLevel,
+	}
+	if tc.IncludeThoughts || tc.includeThoughtsSet {
+		v := tc.IncludeThoughts
+		aux.IncludeThoughts = &v
+	}
+	return sonic.Marshal(aux)
+}
+
 type GeminiBatchEmbeddingRequest struct {
 	Model       string                   `json:"-"` // populated from URL path by Bifrost; not part of wire format
 	Requests    []GeminiEmbeddingRequest `json:"requests,omitempty"`

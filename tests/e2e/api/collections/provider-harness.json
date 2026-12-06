@@ -385737,7 +385737,7 @@
               "raw": "{\n  \"contents\": [\n    {\n      \"role\": \"user\",\n      \"parts\": [\n        {\n          \"text\": \"What is 17 * 23?\"\n        }\n      ]\n    }\n  ],\n  \"generationConfig\": {\n    \"thinkingConfig\": {\n      \"thinkingLevel\": \"LOW\",\n      \"includeThoughts\": false\n    }\n  }\n}"
             },
             "url": {
-              "raw": "{{baseUrl}}/genai/v1beta/models/{{vertexModel}}:generateContent",
+              "raw": "{{baseUrl}}/genai/v1beta/models/vertex/{{vertexModel}}:generateContent",
               "host": [
                 "{{baseUrl}}"
               ],
@@ -385745,6 +385745,7 @@
                 "genai",
                 "v1beta",
                 "models",
+                "vertex",
                 "{{vertexModel}}:generateContent"
               ]
             }
