@@ -4739,3 +4739,30 @@ func BenchmarkBuildAnthropicThinkingRequestBody(b *testing.B) {
 		}
 	})
 }
+
+func TestBuildAnthropicResponsesRequestBody_CustomBaseProviderRawPassthrough(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+	ctx.SetValue(schemas.BifrostContextKeyBaseProviderType, schemas.Anthropic)
+	ctx.SetValue(schemas.BifrostContextKeyUserAgent, "claude-code/2.1.333")
+
+	raw := []byte(`{"model":"glm-5","max_tokens":32000,"thinking":{"type":"adaptive"},"output_config":{"effort":"high"},"messages":[{"role":"user","content":"hello"}]}`)
+	req := &schemas.BifrostResponsesRequest{
+		Provider:       "my-anthropic-proxy",
+		Model:          "glm-5",
+		RawRequestBody: raw,
+		Input:          makeSimpleInput("hello"),
+	}
+	out, bifrostErr := BuildAnthropicResponsesRequestBody(ctx, req, AnthropicRequestBuildConfig{
+		Provider: "my-anthropic-proxy",
+		Model:    "glm-5",
+	})
+	if bifrostErr != nil {
+		t.Fatalf("unexpected error: %+v", bifrostErr)
+	}
+	if got := gjson.GetBytes(out, "thinking.type").String(); got != "adaptive" {
+		t.Fatalf("thinking.type = %q, want adaptive", got)
+	}
+	if got := gjson.GetBytes(out, "output_config.effort").String(); got != "high" {
+		t.Fatalf("output_config.effort = %q, want high", got)
+	}
+}
