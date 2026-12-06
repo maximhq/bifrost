@@ -222,6 +222,15 @@ func (p removableGovernancePlugin) Cleanup() error {
 func (removableGovernancePlugin) ReportRelayUsage(context.Context, jobaccounting.RelayUsageReport) error {
 	return nil
 }
+func (removableGovernancePlugin) PreRequestHook(*schemas.BifrostContext, *schemas.BifrostRequest) error {
+	return nil
+}
+func (removableGovernancePlugin) PreLLMHook(_ *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+	return req, nil, nil
+}
+func (removableGovernancePlugin) PostLLMHook(_ *schemas.BifrostContext, resp *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+	return resp, err, nil
+}
 
 // Removing governance must drain the active relay sweeper before Cleanup runs
 // and leave no reporter for the restarted sweeper.
@@ -230,13 +239,25 @@ func TestRemoveGovernanceRestartsRelaySweeper(t *testing.T) {
 	logger = noopTestLogger{}
 	defer func() { logger = prevLogger }()
 	ctx := context.Background()
+	done := make(chan struct{})
 	var cleanedUp atomic.Bool
-	cfg := &lib.Config{LiveStore: liveStoreForTest(t)}
-	cfg.BasePlugins.Store(&[]schemas.BasePlugin{removableGovernancePlugin{onCleanup: func() {
+	var drainedBeforeCleanup atomic.Bool
+	govPlugin := removableGovernancePlugin{onCleanup: func() {
 		cleanedUp.Store(true)
-	}}})
+		select {
+		case <-done:
+			drainedBeforeCleanup.Store(true)
+		default:
+		}
+	}}
+	cfg := &lib.Config{LiveStore: liveStoreForTest(t)}
+	cfg.BasePlugins.Store(&[]schemas.BasePlugin{govPlugin})
 	cfg.UpdatePluginOverallStatus(governance.PluginName, governance.PluginName, schemas.PluginStatusActive, nil, nil)
-	client, err := bifrost.Init(ctx, schemas.BifrostConfig{Account: lib.NewBaseAccount(cfg), Logger: bifrost.NewDefaultLogger(schemas.LogLevelError)})
+	client, err := bifrost.Init(ctx, schemas.BifrostConfig{
+		Account:    lib.NewBaseAccount(cfg),
+		LLMPlugins: []schemas.LLMPlugin{govPlugin},
+		Logger:     bifrost.NewDefaultLogger(schemas.LogLevelError),
+	})
 	require.NoError(t, err)
 	defer client.Shutdown()
 	bifrostCtx := schemas.NewBifrostContext(ctx, schemas.NoDeadline)
@@ -244,11 +265,8 @@ func TestRemoveGovernanceRestartsRelaySweeper(t *testing.T) {
 	s := &BifrostHTTPServer{Ctx: bifrostCtx, Config: cfg, Client: client}
 	running, cancel := context.WithCancel(ctx)
 	defer cancel()
-	done := make(chan struct{})
-	var cleanupRanBeforeDrain atomic.Bool
 	go func() {
 		<-running.Done()
-		cleanupRanBeforeDrain.Store(cleanedUp.Load())
 		close(done)
 	}()
 	s.endpointSweeperCancel = cancel
@@ -258,6 +276,7 @@ func TestRemoveGovernanceRestartsRelaySweeper(t *testing.T) {
 	require.NoError(t, s.RemovePlugin(ctx, governance.PluginName))
 
 	assert.ErrorIs(t, running.Err(), context.Canceled, "the sweeper holding the removed plugin is stopped")
-	assert.False(t, cleanupRanBeforeDrain.Load(), "sweeper must drain before governance Cleanup runs")
+	assert.True(t, cleanedUp.Load(), "governance Cleanup must run during removal")
+	assert.True(t, drainedBeforeCleanup.Load(), "sweeper must finish draining before governance Cleanup runs")
 	assert.Nil(t, s.endpointUsageReporter(), "and no reporter is left for a new one")
 }
