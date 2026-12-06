@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/require"
@@ -24,6 +25,19 @@ type chatRejectingProvider struct {
 	chatCalls     int
 	servedChat    int
 	responsesReqs []*schemas.BifrostResponsesRequest
+	// responsesFailures makes the first Responses calls fail with a 503.
+	responsesFailures int
+}
+
+// failResponses records a Responses request and reports the 503 it fails with
+// while responsesFailures lasts.
+func (p *chatRejectingProvider) failResponses(req *schemas.BifrostResponsesRequest) *schemas.BifrostError {
+	p.responsesReqs = append(p.responsesReqs, req)
+	if p.responsesFailures == 0 {
+		return nil
+	}
+	p.responsesFailures--
+	return &schemas.BifrostError{StatusCode: new(http.StatusServiceUnavailable), Error: &schemas.ErrorField{Message: "upstream unavailable"}}
 }
 
 func (p *chatRejectingProvider) rejects(req *schemas.BifrostChatRequest) bool {
@@ -51,13 +65,17 @@ func (p *chatRejectingProvider) ChatCompletionStream(_ *schemas.BifrostContext, 
 }
 
 func (p *chatRejectingProvider) Responses(_ *schemas.BifrostContext, _ schemas.Key, req *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
-	p.responsesReqs = append(p.responsesReqs, req)
+	if bifrostErr := p.failResponses(req); bifrostErr != nil {
+		return nil, bifrostErr
+	}
 	answer := schemas.ChatMessage{Role: schemas.ChatMessageRoleAssistant, Content: &schemas.ChatMessageContent{ContentStr: new("12:00")}}
 	return &schemas.BifrostResponsesResponse{Status: new(schemas.ResponsesResponseStatusCompleted), Output: answer.ToResponsesMessages()}, nil
 }
 
 func (p *chatRejectingProvider) ResponsesStream(ctx *schemas.BifrostContext, runner schemas.PostHookRunner, _ func(context.Context), _ schemas.Key, req *schemas.BifrostResponsesRequest) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
-	p.responsesReqs = append(p.responsesReqs, req)
+	if bifrostErr := p.failResponses(req); bifrostErr != nil {
+		return nil, bifrostErr
+	}
 	runner(ctx, &schemas.BifrostResponse{ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeOutputTextDelta, Delta: new("12:00")}}, nil)
 	return nil, nil
 }
@@ -226,6 +244,9 @@ func TestDispatchChat_KeepsProviderErrorWhenReplayDoesNotApply(t *testing.T) {
 			ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
 		}},
 		{name: "provider without a native Responses API", provider: schemas.Groq, message: responsesRequiredMessage},
+		{name: "named message", provider: schemas.OpenAI, message: responsesRequiredMessage, prepare: func(_ *schemas.BifrostContext, req *schemas.BifrostChatRequest) {
+			req.Input[0].Name = new("alice")
+		}},
 	}
 	for _, tc := range cases {
 		for _, stream := range []bool{false, true} {
@@ -310,4 +331,44 @@ func BenchmarkDispatchChat(b *testing.B) {
 			}
 		}
 	})
+}
+
+// A replayed request whose Responses attempt fails and is retried sends store=false
+// on every Responses attempt when the caller left store unset, and the caller's
+// store when it was set. The custom tool case is a request the learned routing does
+// not match, so the retry relies on the replay's marker alone.
+func TestDispatchChat_ReplayRetriesKeepChatStoreDefault(t *testing.T) {
+	functionTool := toolReasoningChatRequest
+	customTool := func() *schemas.BifrostChatRequest {
+		req := toolReasoningChatRequest()
+		req.Params.Tools = []schemas.ChatTool{{Type: schemas.ChatToolTypeCustom, Custom: &schemas.ChatToolCustom{Name: "apply_patch"}}}
+		return req
+	}
+	for _, stream := range []bool{false, true} {
+		for name, build := range map[string]func() *schemas.BifrostChatRequest{"function tool": functionTool, "custom tool": customTool} {
+			for _, store := range []*bool{nil, new(true)} {
+				t.Run(map[bool]string{false: "sync/", true: "stream/"}[stream]+name+map[bool]string{false: "/store unset", true: "/store set"}[store != nil], func(t *testing.T) {
+					provider := &chatRejectingProvider{stubProvider: stubProvider{key: schemas.OpenAI}, chatErr: badRequestError(responsesRequiredMessage), responsesFailures: 1}
+					client := &Bifrost{logger: NewDefaultLogger(schemas.LogLevelError)}
+					ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+					ctx.SetValue(schemas.BifrostContextKeyTracer, &schemas.NoOpTracer{})
+					req := build()
+					req.Params.Store = store
+					handler := func(schemas.Key) (bool, *schemas.BifrostError) {
+						return dispatchChatRequest(t, client, provider, ctx, req, stream)
+					}
+
+					converted, bifrostErr := executeRequestWithRetries(ctx, createTestConfig(1, time.Millisecond, time.Millisecond), handler, nil, schemas.ChatCompletionRequest, schemas.OpenAI, req.Model, nil, client.logger)
+					require.Nil(t, bifrostErr)
+					require.True(t, converted, "the retried Responses attempt answers the caller")
+					require.Len(t, provider.responsesReqs, 2, "the 503 Responses attempt is retried")
+					for i, sent := range provider.responsesReqs {
+						require.NotNil(t, sent.Params.Store, "Responses attempt %d", i)
+						require.Equal(t, store != nil, *sent.Params.Store, "Responses attempt %d", i)
+					}
+					require.Equal(t, store, req.Params.Store, "the caller's request is not modified")
+				})
+			}
+		}
+	}
 }

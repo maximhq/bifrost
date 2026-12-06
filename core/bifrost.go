@@ -9613,10 +9613,11 @@ func (bifrost *Bifrost) dispatchChat(ctx *schemas.BifrostContext, provider schem
 	if bifrostError := routeChatReasoningMode(ctx, provider, chatRequest); bifrostError != nil {
 		return nil, bifrostError
 	}
-	chatRequest = bifrost.routeLearnedChatViaResponses(ctx, provider, chatRequest)
+	bifrost.routeLearnedChatViaResponses(ctx, provider, chatRequest)
 	if changeType, ok := ctx.Value(schemas.BifrostContextKeyChangeRequestType).(schemas.RequestType); ok && changeType == schemas.ResponsesRequest {
 		responsesRequest := chatRequest.ToResponsesRequest()
 		if responsesRequest != nil {
+			applyChatStoreDefault(ctx, provider, chatRequest, responsesRequest)
 			responsesRequest, bifrostError := prepareResponsesRequest(ctx, config, provider, key, responsesRequest)
 			if bifrostError != nil {
 				return nil, bifrostError
@@ -9638,7 +9639,7 @@ func (bifrost *Bifrost) dispatchChat(ctx *schemas.BifrostContext, provider schem
 	chatCompletionResponse, bifrostError := provider.ChatCompletion(ctx, key, preparedRequest)
 	if bifrostError != nil {
 		if bifrost.replayChatViaResponses(ctx, provider, chatRequest, bifrostError) {
-			return bifrost.dispatchChat(ctx, provider, config, key, keepChatStoreDefault(chatRequest), original)
+			return bifrost.dispatchChat(ctx, provider, config, key, chatRequest, original)
 		}
 		return nil, bifrostError
 	}
@@ -9688,10 +9689,11 @@ func (bifrost *Bifrost) dispatchChatStream(ctx *schemas.BifrostContext, provider
 	if bifrostError := routeChatReasoningMode(ctx, provider, chatRequest); bifrostError != nil {
 		return nil, bifrostError
 	}
-	chatRequest = bifrost.routeLearnedChatViaResponses(ctx, provider, chatRequest)
+	bifrost.routeLearnedChatViaResponses(ctx, provider, chatRequest)
 	if changeType, ok := ctx.Value(schemas.BifrostContextKeyChangeRequestType).(schemas.RequestType); ok && changeType == schemas.ResponsesRequest {
 		responsesRequest := chatRequest.ToResponsesRequest()
 		if responsesRequest != nil {
+			applyChatStoreDefault(ctx, provider, chatRequest, responsesRequest)
 			responsesRequest, bifrostError := prepareResponsesRequest(ctx, config, provider, key, responsesRequest)
 			if bifrostError != nil {
 				return nil, bifrostError
@@ -9703,7 +9705,7 @@ func (bifrost *Bifrost) dispatchChatStream(ctx *schemas.BifrostContext, provider
 	preparedRequest := prepareChatRequest(ctx, config, provider.GetProviderKey(), chatRequest)
 	stream, bifrostError := provider.ChatCompletionStream(ctx, providerUtils.WrapChatCustomToolRestorePostHookRunner(postHookRunner, preparedRequest), postHookSpanFinalizer, key, preparedRequest)
 	if bifrostError != nil && bifrost.replayChatViaResponses(ctx, provider, chatRequest, bifrostError) {
-		return bifrost.dispatchChatStream(ctx, provider, config, key, keepChatStoreDefault(chatRequest), postHookRunner, postHookSpanFinalizer)
+		return bifrost.dispatchChatStream(ctx, provider, config, key, chatRequest, postHookRunner, postHookSpanFinalizer)
 	}
 	return stream, bifrostError
 }

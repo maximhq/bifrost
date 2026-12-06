@@ -27,6 +27,12 @@ type responsesOnlyChatModel struct {
 	model    string
 }
 
+// chatViaResponsesContextKey holds the responsesOnlyChatModel a request was
+// automatically sent to the Responses API for (replay or learned routing). The
+// marker stays on the context for the request's retries, so every Responses
+// attempt for it gets the chat store default (see applyChatStoreDefault).
+type chatViaResponsesContextKey struct{}
+
 // isResponsesRequiredError reports whether a Chat Completions failure is the
 // provider telling the caller to send the request to /v1/responses instead.
 func isResponsesRequiredError(err *schemas.BifrostError) bool {
@@ -38,13 +44,18 @@ func isResponsesRequiredError(err *schemas.BifrostError) bool {
 
 // chatServableViaResponses reports whether the Responses conversion keeps what the
 // caller asked for: the provider serves Responses natively, the request is not a
-// raw body sent byte for byte, and it sets no chat parameter the Responses API
-// lacks (the same guard routeChatReasoningMode applies).
+// raw body sent byte for byte, no message carries a participant name, and it sets
+// no chat parameter the Responses API lacks (the same parameter guard
+// routeChatReasoningMode applies).
 func chatServableViaResponses(ctx *schemas.BifrostContext, provider schemas.Provider, req *schemas.BifrostChatRequest) bool {
 	if !schemas.ChatReasoningModeRequiresResponses(schemas.ResolveBaseProvider(ctx, provider.GetProviderKey())) {
 		return false
 	}
 	if useRawBody, _ := ctx.Value(schemas.BifrostContextKeyUseRawRequestBody).(bool); useRawBody {
+		return false
+	}
+	// The Responses input has no participant name, so a named message would lose it.
+	if slices.ContainsFunc(req.Input, func(message schemas.ChatMessage) bool { return message.Name != nil }) {
 		return false
 	}
 	return req.Params == nil || len(chatParamsWithoutResponsesEquivalent(req.Params)) == 0
@@ -61,38 +72,42 @@ func chatHasFunctionToolsWithReasoning(p *schemas.ChatParameters) bool {
 	return p.Reasoning == nil || p.Reasoning.Effort == nil || *p.Reasoning.Effort != schemas.ReasoningEffortNone
 }
 
-// keepChatStoreDefault returns req with store set to false when the caller left it
-// unset: Chat Completions does not store a request by default while the Responses
-// API does, so a converted request keeps the chat default. An explicit store is
-// kept as sent.
-func keepChatStoreDefault(req *schemas.BifrostChatRequest) *schemas.BifrostChatRequest {
-	if req.Params != nil && req.Params.Store != nil {
-		return req
+// markChatViaResponses marks a chat request for the automatic Responses conversion.
+func markChatViaResponses(ctx *schemas.BifrostContext, provider schemas.Provider, req *schemas.BifrostChatRequest) {
+	ctx.SetValue(schemas.BifrostContextKeyChangeRequestType, schemas.ResponsesRequest)
+	ctx.SetValue(chatViaResponsesContextKey{}, responsesOnlyChatModel{provider.GetProviderKey(), req.Model})
+}
+
+// applyChatStoreDefault sets store to false on a Responses request converted from
+// chatReq when markChatViaResponses sent it there for this provider and model and
+// the caller left store unset: Chat Completions does not store a request by
+// default while the Responses API does. Every Responses attempt of an automatic
+// conversion passes through here, retries included; an explicit store is kept as
+// sent, and conversions other code asked for are left alone.
+func applyChatStoreDefault(ctx *schemas.BifrostContext, provider schemas.Provider, chatReq *schemas.BifrostChatRequest, responsesReq *schemas.BifrostResponsesRequest) {
+	if marked, _ := ctx.Value(chatViaResponsesContextKey{}).(responsesOnlyChatModel); marked != (responsesOnlyChatModel{provider.GetProviderKey(), chatReq.Model}) {
+		return
 	}
-	converted := *req
-	var params schemas.ChatParameters
-	if req.Params != nil {
-		params = *req.Params
+	if chatReq.Params != nil && chatReq.Params.Store != nil {
+		return
 	}
-	params.Store = schemas.Ptr(false)
-	converted.Params = &params
-	return &converted
+	if responsesReq.Params == nil {
+		responsesReq.Params = &schemas.ResponsesParameters{}
+	}
+	responsesReq.Params.Store = schemas.Ptr(false)
 }
 
 // routeLearnedChatViaResponses marks a chat request for the Responses conversion
 // when an earlier request proved its provider and model reject its shape on Chat
-// Completions, and returns the request to send (see keepChatStoreDefault). Other
-// requests for the model stay on chat unchanged. Until a first model is learned it
-// only reads a flag, so most deployments never pay the lookup.
-func (bifrost *Bifrost) routeLearnedChatViaResponses(ctx *schemas.BifrostContext, provider schemas.Provider, req *schemas.BifrostChatRequest) *schemas.BifrostChatRequest {
+// Completions. Other requests for the model stay on chat. Until a first model is
+// learned it only reads a flag, so most deployments never pay the lookup.
+func (bifrost *Bifrost) routeLearnedChatViaResponses(ctx *schemas.BifrostContext, provider schemas.Provider, req *schemas.BifrostChatRequest) {
 	if !bifrost.responsesOnlyChatLearned.Load() || !chatHasFunctionToolsWithReasoning(req.Params) {
-		return req
+		return
 	}
-	if _, learned := bifrost.responsesOnlyChatModels.Load(responsesOnlyChatModel{provider.GetProviderKey(), req.Model}); !learned || !chatServableViaResponses(ctx, provider, req) {
-		return req
+	if _, learned := bifrost.responsesOnlyChatModels.Load(responsesOnlyChatModel{provider.GetProviderKey(), req.Model}); learned && chatServableViaResponses(ctx, provider, req) {
+		markChatViaResponses(ctx, provider, req)
 	}
-	ctx.SetValue(schemas.BifrostContextKeyChangeRequestType, schemas.ResponsesRequest)
-	return keepChatStoreDefault(req)
 }
 
 // learnResponsesOnlyChatModel remembers a provider and model whose chat requests
@@ -107,14 +122,13 @@ func (bifrost *Bifrost) learnResponsesOnlyChatModel(provider schemas.ModelProvid
 // replayChatViaResponses reports whether a failed chat request is replayed through
 // the Responses API: the provider answered that it needs /v1/responses and the
 // conversion keeps what the caller asked for. It marks the request for the
-// conversion and remembers the provider and model for later requests; the caller
-// replays keepChatStoreDefault(req). Otherwise the caller gets the provider's error
-// unchanged.
+// conversion and remembers the provider and model for later requests. Otherwise
+// the caller gets the provider's error unchanged.
 func (bifrost *Bifrost) replayChatViaResponses(ctx *schemas.BifrostContext, provider schemas.Provider, req *schemas.BifrostChatRequest, err *schemas.BifrostError) bool {
 	if !isResponsesRequiredError(err) || !chatServableViaResponses(ctx, provider, req) {
 		return false
 	}
 	bifrost.learnResponsesOnlyChatModel(provider.GetProviderKey(), req.Model)
-	ctx.SetValue(schemas.BifrostContextKeyChangeRequestType, schemas.ResponsesRequest)
+	markChatViaResponses(ctx, provider, req)
 	return true
 }
