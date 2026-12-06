@@ -2746,11 +2746,14 @@ func loadMCPConfig(ctx context.Context, config *Config, configData *ConfigData) 
 			if stored == nil && matchByID && c.ID != "" {
 				stored = storedByID[c.ID]
 			}
-			effectiveAuth, serverURL, requirePublic := c.AuthType, c.ConnectionString, c.RequirePublicTarget
+			effectiveAuth, serverURL, requirePublic, tlsConfig := c.AuthType, c.ConnectionString, c.RequirePublicTarget, c.TLSConfig
 			if stored != nil {
 				effectiveAuth = cmp.Or(stored.AuthType, schemas.MCPAuthTypeHeaders)
 				serverURL = stored.ConnectionString
 				requirePublic = requirePublic || stored.RequirePublicTarget
+				if tlsConfig == nil {
+					tlsConfig = stored.TLSConfig
+				}
 			}
 			keepsStoredBlock := c.ClientCredentials == nil && stored != nil && stored.ClientCredentials != nil
 			// A declared credential whose reference resolves to nothing would replace a
@@ -2762,7 +2765,7 @@ func loadMCPConfig(ctx context.Context, config *Config, configData *ConfigData) 
 			}
 			if effectiveAuth == schemas.MCPAuthTypeClientCredentials && !keepsStoredBlock {
 				resolveCtx, cancel := context.WithTimeout(ctx, mcpClientCredentialsLoadTimeout)
-				resolved, err := oauth2.PrepareClientCredentials(resolveCtx, strings.TrimSpace(serverURL.GetValue()), requirePublic, c.ClientCredentials)
+				resolved, err := oauth2.PrepareClientCredentials(resolveCtx, strings.TrimSpace(serverURL.GetValue()), requirePublic, c.ClientCredentials, tlsConfig)
 				cancel()
 				if err != nil {
 					logger.Error("skipping MCP client config %q from config file: %v; an existing client keeps its stored configuration", c.Name, err)
