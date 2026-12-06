@@ -90,6 +90,7 @@ type Managers interface {
 	handlers.ProviderManager
 	handlers.RelayManager
 	handlers.RoutingManager
+	handlers.UserAgentMappingReloader
 	handlers.WebhookEndpointManager
 }
 
@@ -193,6 +194,12 @@ type BifrostHTTPServer struct {
 	// access-profile-managed VKs). Optional; wired at server init when available,
 	// otherwise left nil so the quota endpoint reads the VK's own budget rows.
 	ExternalQuotaBudgetResolver handlers.ExternalQuotaBudgetResolver
+	// ExternalGovernanceBatchResolver answers ExternalQuotaBudgetResolver for many keys at once,
+	// for the key list's usage sorts. Optional; nil on OSS builds.
+	ExternalGovernanceBatchResolver handlers.ExternalGovernanceBatchResolver
+	// ExternalEntityGovernanceResolver supplies the entity access profile limits the team and
+	// customer usage sorts order by. Optional; nil on OSS builds.
+	ExternalEntityGovernanceResolver handlers.ExternalEntityGovernanceResolver
 	// VirtualKeyAssigneeResolver supplies the user each VK is assigned to, batched
 	// per page. Optional; wired at server init when available, otherwise left nil
 	// so the VK read paths report no assignee (OSS has no user directory).
@@ -510,6 +517,24 @@ func governancePluginNameFromContext(ctx context.Context) string {
 		}
 	}
 	return governance.PluginName
+}
+
+type userAgentMappingReloadable interface {
+	ReloadUserAgentMappings(ctx context.Context) error
+}
+
+// ReloadUserAgentMappings re-reads custom User-Agent mappings into the logging plugin's matcher; no-op without the plugin.
+func (s *BifrostHTTPServer) ReloadUserAgentMappings(ctx context.Context) error {
+	plugin, err := lib.FindPluginAs[schemas.BasePlugin](s.Config, logging.PluginName)
+	if err != nil || plugin == nil {
+		return nil
+	}
+	reloader, ok := plugin.(userAgentMappingReloadable)
+	if !ok {
+		logger.Warn("plugin %s does not support user agent mapping reload", logging.PluginName)
+		return nil
+	}
+	return reloader.ReloadUserAgentMappings(ctx)
 }
 
 // RefreshPrompts brings the named prompts, with their versions, into memory after a write, or drops
@@ -3078,7 +3103,7 @@ func (s *BifrostHTTPServer) RegisterAPIRoutes(ctx context.Context, managers Mana
 	loggerPlugin, _ := lib.FindPluginAs[*logging.LoggerPlugin](s.Config, logging.PluginName)
 	var govLogManager logging.LogManager
 	if loggerPlugin != nil {
-		if h, ok := CreateHandler(handlers.NewLoggingHandler(loggerPlugin.GetPluginLogManager(), s, s.Config)); ok {
+		if h, ok := CreateHandler(handlers.NewLoggingHandler(loggerPlugin.GetPluginLogManager(), s, managers, s.Config)); ok {
 			loggingHandler = h
 			if resolverProvider, ok := managers.(LogRedactionMappingResolverProvider); ok {
 				h.SetLogRedactionMappingResolver(resolverProvider.GetLogRedactionMappingResolver())
@@ -3104,6 +3129,8 @@ func (s *BifrostHTTPServer) RegisterAPIRoutes(ctx context.Context, managers Mana
 	if governancePlugin != nil {
 		if h, ok := CreateHandler(handlers.NewGovernanceHandler(managers, s.Config.ConfigStore, govLogManager, s.ExternalQuotaBudgetResolver, s.VirtualKeyAssigneeResolver, s.VirtualKeyBusinessUnitResolver)); ok {
 			s.GovernanceHandler = h
+			h.SetExternalGovernanceBatchResolver(s.ExternalGovernanceBatchResolver)
+			h.SetExternalEntityGovernanceResolver(s.ExternalEntityGovernanceResolver)
 			// Register the expired-key cleanup job before the dispatcher starts, since
 			// any node may claim it.
 			if s.SidekiqRunner != nil && s.Config != nil && s.Config.ConfigStore != nil {

@@ -4660,6 +4660,77 @@ func TestToAnthropicResponsesRequest_AllowedTools(t *testing.T) {
 	}
 }
 
+func TestAnthropicResponsesItemIDsFitOpenAIReplay(t *testing.T) {
+	messageID := "msg_" + strings.Repeat("a", 57)
+	seen := map[string]bool{}
+	for _, kind := range []string{"item", "reasoning"} {
+		for _, index := range []int{0, 1, 100} {
+			id := anthropicResponsesItemID(&messageID, kind, index)
+			if len(id) > 64 || seen[id] || id != anthropicResponsesItemID(&messageID, kind, index) {
+				t.Fatalf("expected a bounded, stable, distinct %s ID, got %q", kind, id)
+			}
+			seen[id] = true
+		}
+	}
+	short := "msg_01"
+	if got := anthropicResponsesItemID(&short, "item", 0); got != "msg_msg_01_item_0" {
+		t.Fatalf("short ID changed: %q", got)
+	}
+}
+
+func BenchmarkAnthropicResponsesItemID(b *testing.B) {
+	for _, id := range []string{"msg_01", "msg_" + strings.Repeat("a", 57)} {
+		b.Run(fmt.Sprintf("length_%d", len(id)), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				anthropicResponsesItemID(&id, "item", 0)
+			}
+		})
+	}
+}
+
+func TestAnthropicLongMessageIDStaysStableAcrossStreamEvents(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	state := AcquireAnthropicResponsesStreamState()
+	defer ReleaseAnthropicResponsesStreamState(state)
+	messageID := "msg_" + strings.Repeat("a", 57)
+	frames := []string{
+		`{"type":"message_start","message":{"id":"` + messageID + `","role":"assistant","model":"claude-sonnet-4-6","content":[],"usage":{"input_tokens":20,"output_tokens":1}}}`,
+		`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
+		`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello"}}`,
+		`{"type":"content_block_stop","index":0}`,
+		`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":4}}`,
+		`{"type":"message_stop"}`,
+	}
+	want := anthropicResponsesItemID(&messageID, "item", 0)
+	var added, delta, done bool
+	sequence := 0
+	for _, frame := range frames {
+		var chunk AnthropicStreamEvent
+		if err := sonic.Unmarshal([]byte(frame), &chunk); err != nil {
+			t.Fatal(err)
+		}
+		events, err, _ := chunk.ToBifrostResponsesStream(ctx, sequence, state)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sequence += len(events)
+		for _, event := range events {
+			switch event.Type {
+			case schemas.ResponsesStreamResponseTypeOutputItemAdded:
+				added = event.Item != nil && event.Item.ID != nil && *event.Item.ID == want
+			case schemas.ResponsesStreamResponseTypeOutputTextDelta:
+				delta = event.ItemID != nil && *event.ItemID == want
+			case schemas.ResponsesStreamResponseTypeOutputItemDone:
+				done = event.Item != nil && event.Item.ID != nil && *event.Item.ID == want
+			}
+		}
+	}
+	if !added || !delta || !done {
+		t.Fatalf("expected the same bounded ID in added, delta, and done events, got %t, %t, %t", added, delta, done)
+	}
+}
+
 // TestUserMessageBetweenParallelToolResultsFollowsTheResults checks a Responses input where a user message
 // sits between the outputs of one assistant turn's parallel tool calls (a client that attaches a file read by
 // the first call). Anthropic requires every tool_use of a turn to be answered in the very next user message,
@@ -4850,5 +4921,46 @@ func BenchmarkToAnthropicResponsesRequest_ToolResultLookahead(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+// TestToAnthropicResponsesRequest_PreservesExplicitEmptyRequired checks that an
+// explicit required: [] reaches Anthropic on the /v1/responses route.
+func TestToAnthropicResponsesRequest_PreservesExplicitEmptyRequired(t *testing.T) {
+	var params schemas.ToolFunctionParameters
+	if err := schemas.Unmarshal([]byte(`{"type":"object","properties":{},"required":[],"additionalProperties":false}`), &params); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+	defer cancel()
+	result, err := ToAnthropicResponsesRequest(ctx, &schemas.BifrostResponsesRequest{
+		Provider: schemas.Anthropic,
+		Model:    "claude-sonnet-4-20250514",
+		Input: []schemas.ResponsesMessage{{
+			Type:    schemas.Ptr(schemas.ResponsesMessageTypeMessage),
+			Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+			Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("Take a screenshot.")},
+		}},
+		Params: &schemas.ResponsesParameters{
+			Tools: []schemas.ResponsesTool{{
+				Type:                  schemas.ResponsesToolTypeFunction,
+				Name:                  schemas.Ptr("take_screenshot"),
+				ResponsesToolFunction: &schemas.ResponsesToolFunction{Parameters: &params, Strict: schemas.Ptr(true)},
+			}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Tools) != 1 {
+		t.Fatalf("tools = %d, want 1", len(result.Tools))
+	}
+	out, err := schemas.MarshalSorted(result.Tools[0].InputSchema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(out), `"required":[]`) {
+		t.Fatalf("input_schema lost required: []: %s", out)
 	}
 }
