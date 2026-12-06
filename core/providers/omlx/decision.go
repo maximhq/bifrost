@@ -68,8 +68,11 @@ func toOmlxDecisionRequest(request *schemas.BifrostDecisionRequest) (*omlxDecisi
 
 // splitOmlxInlineImages returns the input with its inline image parts removed
 // and the removed parts' image URLs, in input order. A message whose parts were
-// all inline images is dropped unless it carries tool-call or tool-output
-// evidence, which lives outside the content parts; a message whose content
+// all inline images is dropped unless it is a tool-call or tool-output item —
+// one declaring a tool item type, or carrying CallID or Output — whose evidence
+// lives outside the content parts. A plain message is not kept for its type:
+// "message" and "reasoning" items whose parts end up empty are dropped, so an
+// image-only input collapses to the placeholder state. A message whose content
 // parts were nil or empty is kept as it is. Once no message remains, an
 // images-only input reads as the empty input. An image part with neither an ID
 // nor an image URL is not an inline image and stays, to be rejected by the
@@ -113,11 +116,24 @@ func splitOmlxInlineImages(input schemas.DecisionInput) (schemas.DecisionInput, 
 
 // hasOmlxToolEvidence reports whether the message is a tool call or tool output
 // item: its payload lives in these fields rather than in the content parts, so
-// an image lift that empties its parts does not make it evidence-free.
+// an image lift that empties its parts does not make it evidence-free. Only the
+// tool item types count — a plain message carrying type "message" or
+// "reasoning", or a bare ID/Name/Arguments/Input/Status, is not tool evidence.
 func hasOmlxToolEvidence(message schemas.DecisionInputMessage) bool {
-	return message.Type != nil || message.ID != nil || message.CallID != nil ||
-		message.Output != nil || message.Name != nil || message.Arguments != nil ||
-		message.Input != nil || message.Status != nil
+	if message.CallID != nil || message.Output != nil {
+		return true
+	}
+	if message.Type == nil {
+		return false
+	}
+	switch *message.Type {
+	case schemas.DecisionInputItemTypeFunctionCall,
+		schemas.DecisionInputItemTypeFunctionCallOutput,
+		schemas.DecisionInputItemTypeCustomToolCall,
+		schemas.DecisionInputItemTypeCustomToolCallOutput:
+		return true
+	}
+	return false
 }
 
 // isOmlxInlineImage reports whether the part is an image sent as evidence

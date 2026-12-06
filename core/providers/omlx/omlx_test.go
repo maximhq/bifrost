@@ -979,6 +979,91 @@ func TestOmlxDecision_InlineImageLiftingKeepsToolOutputEvidence(t *testing.T) {
 	}())
 }
 
+// Tool evidence means the tool item types and the tool payload fields, nothing
+// else: a plain message that happens to carry type "message" or "reasoning", or
+// a Name, is not tool evidence, so an image-only one collapses when its parts
+// are lifted and the input reads as images-only. A message declaring a tool
+// item type, or carrying CallID or Output, stays with its parts emptied.
+func TestOmlxDecision_ToolEvidenceLimitedToToolItems(t *testing.T) {
+	t.Parallel()
+	var mu sync.Mutex
+	var bodies [][]byte
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		bodies = append(bodies, body)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, omlxDecisionResponseBody)
+	}))
+	defer server.Close()
+
+	provider := newTestOmlxProvider(t, server.URL)
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+
+	imageOnly := func(url string, decorate func(m *schemas.DecisionInputMessage)) schemas.DecisionInputMessage {
+		message := schemas.DecisionInputMessage{Role: "user", Content: schemas.DecisionInputContent{Parts: []schemas.DecisionInputPart{
+			{Type: schemas.DecisionInputPartTypeImage, ImageURL: schemas.Ptr(url)},
+		}}}
+		decorate(&message)
+		return message
+	}
+	cases := []struct {
+		name        string
+		message     schemas.DecisionInputMessage
+		wantState   string // "" = the state must be a message array, not the placeholder
+		wantInState string // for kept messages
+	}{
+		{"typed plain message is not tool evidence",
+			imageOnly("data:image/png;base64,FFFF", func(m *schemas.DecisionInputMessage) {
+				m.Type = schemas.Ptr(schemas.DecisionInputItemTypeMessage)
+			}), "(see image)", ""},
+		{"typed reasoning message is not tool evidence",
+			imageOnly("data:image/png;base64,GGGG", func(m *schemas.DecisionInputMessage) {
+				m.Type = schemas.Ptr("reasoning")
+			}), "(see image)", ""},
+		{"a name alone is not tool evidence",
+			imageOnly("data:image/png;base64,HHHH", func(m *schemas.DecisionInputMessage) {
+				m.Name = schemas.Ptr("writer")
+			}), "(see image)", ""},
+		{"a function_call item stays",
+			imageOnly("data:image/png;base64,IIII", func(m *schemas.DecisionInputMessage) {
+				m.Type = schemas.Ptr(schemas.DecisionInputItemTypeFunctionCall)
+				m.ID = schemas.Ptr("item_1")
+				m.Name = schemas.Ptr("lookup")
+				m.Arguments = schemas.Ptr("{}")
+			}), "", "item_1"},
+		{"a custom_tool_call_output item stays",
+			imageOnly("data:image/png;base64,JJJJ", func(m *schemas.DecisionInputMessage) {
+				m.Type = schemas.Ptr(schemas.DecisionInputItemTypeCustomToolCallOutput)
+				m.CallID = schemas.Ptr("call_9")
+				m.Output = &schemas.DecisionInputContent{Text: schemas.Ptr("four pixels")}
+			}), "", "call_9"},
+	}
+
+	for _, tc := range cases {
+		request := newOmlxDecisionRequest(schemas.DecisionInput{Messages: []schemas.DecisionInputMessage{tc.message}})
+		_, bifrostErr := provider.Decision(ctx, omlxTestKey(server.URL), request)
+		require.Nil(t, bifrostErr, tc.name)
+		require.Len(t, request.Input.Messages[0].Content.Parts, 1, "%s: the conversion must not mutate the caller's input", tc.name)
+
+		mu.Lock()
+		body := bodies[len(bodies)-1]
+		mu.Unlock()
+		var decoded map[string]interface{}
+		require.NoError(t, json.Unmarshal(body, &decoded))
+		require.Equal(t, []interface{}{*tc.message.Content.Parts[0].ImageURL}, decoded["images"], tc.name+": the inline image URL goes to the images field")
+		if tc.wantState != "" {
+			require.Equal(t, tc.wantState, decoded["state"], tc.name+": an image-only plain message collapses to the placeholder state")
+			continue
+		}
+		stateJSON, err := json.Marshal(decoded["state"])
+		require.NoError(t, err)
+		require.Contains(t, string(stateJSON), tc.wantInState, tc.name+": the tool item stays in the state")
+		require.NotContains(t, string(stateJSON), "input_image", tc.name+": its lifted image leaves the state")
+	}
+}
+
 // An image part sent under an ID is a Typesafe asset, not an inline image: it
 // keeps the assets shape through this provider and adds no images field.
 func TestOmlxDecision_AssetPartsKeepTypesafeShape(t *testing.T) {
