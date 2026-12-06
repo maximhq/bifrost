@@ -384398,6 +384398,62 @@
       ]
     },
     {
+      "name": "457. Chat-to-Responses default instructions (#10709)",
+      "item": [
+        {
+          "name": "457.1 openai GPT-4o-mini Chat-to-Responses emits configured instructions - #10709",
+          "request": {
+            "method": "POST",
+            "header": [
+              {"key": "Content-Type", "value": "application/json"},
+              {"key": "x-bf-compat", "value": "[\"convert_chat_to_responses\"]"},
+              {"key": "x-bf-send-back-raw-request", "value": "true"}
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"openai_chat_instructions/gpt-4o-mini\",\"messages\":[{\"role\":\"developer\",\"content\":\"Keep replies brief.\"},{\"role\":\"user\",\"content\":\"Reply with OK.\"}],\"max_completion_tokens\":32}"
+            },
+            "url": "{{baseUrl}}/v1/chat/completions"
+          },
+          "event": [{"listen": "test", "script": {"type": "text/javascript", "exec": [
+            "pm.test('The configured instructions reach the Responses wire with the developer message intact', function () {",
+            "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+            "  var raw = pm.response.json().extra_fields.raw_request;",
+            "  if (typeof raw === 'string') raw = JSON.parse(raw);",
+            "  pm.expect(raw.instructions).to.equal('Follow the conversation instructions.');",
+            "  pm.expect(raw.input[0].role).to.equal('developer');",
+            "  pm.expect(JSON.stringify(raw.input[0].content)).to.include('Keep replies brief.');",
+            "});"
+          ]}}]
+        },
+        {
+          "name": "457.2 openai GPT-4o-mini Chat-to-Responses honors explicit instructions - #10709",
+          "request": {
+            "method": "POST",
+            "header": [
+              {"key": "Content-Type", "value": "application/json"},
+              {"key": "x-bf-compat", "value": "[\"convert_chat_to_responses\"]"},
+              {"key": "x-bf-send-back-raw-request", "value": "true"},
+              {"key": "x-bf-passthrough-extra-params", "value": "true"}
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"openai_chat_instructions/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with OK.\"}],\"instructions\":\"Give a short answer.\",\"max_completion_tokens\":32}"
+            },
+            "url": "{{baseUrl}}/v1/chat/completions"
+          },
+          "event": [{"listen": "test", "script": {"type": "text/javascript", "exec": [
+            "pm.test('Explicit instructions reach the Responses wire', function () {",
+            "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+            "  var raw = pm.response.json().extra_fields.raw_request;",
+            "  if (typeof raw === 'string') raw = JSON.parse(raw);",
+            "  pm.expect(raw.instructions).to.equal('Give a short answer.');",
+            "});"
+          ]}}]
+        }
+      ]
+    },
+    {
       "name": "408. OpenRouter Key-scoped discovery (#9655)",
       "description": "OpenRouter model discovery must not append models from supplemental catalogs outside the authenticated user catalog. Local fixture: node tests/e2e/api/runners/openrouter-model-discovery-fixture.mjs 18955. Use an isolated Bifrost with only OpenRouter, network_config.base_url=http://127.0.0.1:18955, key value openrouter-discovery-fixture, models=[\"*\"], and client.enforce_auth_on_inference=false. Set openrouterDiscoveryFixture=1 for this folder. Both authenticated main and user catalogs contain only openai/fixture-allowed; the supplemental embeddings catalog contains qwen/fixture-restricted-embedding. The specified-provider, aggregate, and OpenAI-compatible routes must return only the permitted model.",
       "event": [

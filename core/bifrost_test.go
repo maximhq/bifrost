@@ -10359,6 +10359,141 @@ func TestDispatchResponses_CustomToolsAsFunctionsByDefault(t *testing.T) {
 	}
 }
 
+func TestChatToResponsesDefaultInstructions(t *testing.T) {
+	type request struct {
+		path string
+		body []byte
+	}
+	requests := make(chan request, 1)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		requests <- request{r.URL.Path, body}
+		response := `{"id":"resp_fixture","object":"response","created_at":1,"model":"gpt-6.2-sol","status":"completed","output":[{"type":"message","id":"msg_fixture","role":"assistant","status":"completed","content":[{"type":"output_text","text":"OK","annotations":[]}]}],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}`
+		if gjson.GetBytes(body, "stream").Bool() {
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprintf(w, "event: response.created\ndata: {\"type\":\"response.created\",\"response\":%s}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":%s}\n\n", response, response)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, response)
+	}))
+	t.Cleanup(upstream.Close)
+
+	const configured = "Follow the conversation instructions."
+	const custom schemas.ModelProvider = "codex-fixture"
+	account := NewMockAccount()
+	for _, provider := range []schemas.ModelProvider{schemas.OpenAI, custom} {
+		account.AddProviderWithBaseURL(provider, 1, 10, upstream.URL)
+		account.configs[provider].NetworkConfig.AllowPrivateNetwork = true
+		account.SetKeysForProvider(provider, []schemas.Key{{ID: "key-" + string(provider), Value: *schemas.NewSecretVar("fixture-key"), Models: schemas.WhiteList{"*"}, Weight: 1}})
+	}
+	account.SetCustomProviderConfig(custom, &schemas.CustomProviderConfig{BaseProviderType: schemas.OpenAI})
+	require.NoError(t, json.Unmarshal([]byte(`{"chat_to_responses_default_instructions":"`+configured+`"}`), &account.configs[custom].OpenAIConfig))
+	client, err := Init(context.Background(), schemas.BifrostConfig{Account: account, Logger: NewNoOpLogger()})
+	require.NoError(t, err)
+	t.Cleanup(client.Shutdown)
+
+	for _, tc := range []struct {
+		name, want     string
+		provider       schemas.ModelProvider
+		explicit       *string
+		stream, native bool
+	}{
+		{name: "converted chat", want: configured, provider: custom},
+		{name: "converted chat stream", want: configured, provider: custom, stream: true},
+		{name: "blank caller instructions", want: configured, provider: custom, explicit: schemas.Ptr(" \n")},
+		{name: "explicit caller instructions", want: "Keep replies brief.", provider: custom, explicit: schemas.Ptr("Keep replies brief.")},
+		{name: "provider without a default", provider: schemas.OpenAI},
+		{name: "native Responses", provider: custom, native: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(5*time.Second))
+			defer ctx.Cancel()
+			chat := &schemas.BifrostChatRequest{Provider: tc.provider, Model: "gpt-6.2-sol", Input: []schemas.ChatMessage{
+				{Role: schemas.ChatMessageRoleDeveloper, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("Preserve this message.")}},
+				{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("Hello.")}},
+			}}
+			if tc.explicit != nil {
+				ctx.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, true)
+				chat.Params = &schemas.ChatParameters{ExtraParams: map[string]interface{}{"instructions": *tc.explicit, "background": false}}
+			}
+			checkError := func(err *schemas.BifrostError) {
+				if err != nil {
+					t.Fatalf("request failed: %+v", err.Error)
+				}
+			}
+			if tc.native {
+				_, bifrostErr := client.ResponsesRequest(ctx, chat.ToResponsesRequest())
+				checkError(bifrostErr)
+			} else {
+				ctx.SetValue(schemas.BifrostContextKeyChangeRequestType, schemas.ResponsesRequest)
+				if tc.stream {
+					stream, bifrostErr := client.ChatCompletionStreamRequest(ctx, chat)
+					checkError(bifrostErr)
+					for chunk := range stream {
+						require.Nil(t, chunk.BifrostError)
+					}
+				} else {
+					_, bifrostErr := client.ChatCompletionRequest(ctx, chat)
+					checkError(bifrostErr)
+				}
+			}
+			var wire request
+			select {
+			case wire = <-requests:
+			case <-ctx.Done():
+				t.Fatal("no upstream request was captured")
+			}
+			require.Equal(t, "/v1/responses", wire.path)
+			instructions := gjson.GetBytes(wire.body, "instructions")
+			if tc.want == "" {
+				require.False(t, instructions.Exists())
+			} else {
+				require.Equal(t, tc.want, instructions.String())
+			}
+			require.Equal(t, "developer", gjson.GetBytes(wire.body, "input.0.role").String())
+			require.Contains(t, gjson.GetBytes(wire.body, "input.0.content").Raw, "Preserve this message.")
+			if tc.explicit != nil {
+				require.True(t, gjson.GetBytes(wire.body, "background").Exists())
+				require.Equal(t, *tc.explicit, chat.Params.ExtraParams["instructions"])
+			}
+		})
+	}
+}
+
+func BenchmarkChatToResponsesDefaultInstructions(b *testing.B) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	defer ctx.Cancel()
+	chat := &schemas.BifrostChatRequest{
+		Model:  "gpt-6.2-sol",
+		Input:  []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("Hello.")}}},
+		Params: &schemas.ChatParameters{},
+	}
+	config := &schemas.ProviderConfig{OpenAIConfig: &schemas.OpenAIConfig{ChatToResponsesDefaultInstructions: "Follow the conversation instructions."}}
+	b.Run("conversion_baseline", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			chat.ToResponsesRequest()
+		}
+	})
+	b.Run("default_disabled", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			chatToResponsesRequest(ctx, nil, chat)
+		}
+	})
+	b.Run("default_enabled", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			chatToResponsesRequest(ctx, config, chat)
+		}
+	})
+}
+
 // A stored response created with a rewritten custom tool is restored on GET /v1/responses/{id},
 // plain and streamed, with no prepared request to carry the names.
 func TestResponsesRetrieve_RestoresCustomToolCalls(t *testing.T) {
