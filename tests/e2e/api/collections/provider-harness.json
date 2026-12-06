@@ -373288,8 +373288,8 @@
       ]
     },
     {
-      "name": "418. Cohere chat stream reports cached tokens (PR #8672) (cohere stream cached tokens)",
-      "description": "The Cohere chat completion stream built its final usage from message-end without usage.cached_tokens, so prompt_tokens_details.cached_read_tokens was never set on a stream, while the non-streaming chat conversion and both Responses conversions mapped it. The [write] row sends a long prefix that carries a per-run nonce so the first request is cold; the [read] row repeats it after a short pause and pins that the final streamed usage reports cached_read_tokens > 0. Whether a repeat hits Cohere's cache is up to Cohere: a cold read fails the row rather than passing silently.",
+      "name": "442. Cohere chat stream reports cached tokens (PR #8672) (cohere stream cached tokens)",
+      "description": "The Cohere chat completion stream built its final usage from message-end without usage.cached_tokens, so prompt_tokens_details.cached_read_tokens was never set on a stream, while the non-streaming chat conversion and both Responses conversions mapped it. The [write] row sends a long prefix that carries a per-run nonce so the first request is cold; the [read] row repeats it after a short pause and, with x-bf-send-back-raw-response, checks that the final streamed usage.prompt_tokens_details.cached_read_tokens equals delta.usage.cached_tokens on Cohere's raw message-end whenever Cohere reports a hit. Cache hits are best effort: when Cohere reports no cached tokens the row passes and logs that the cache was cold.",
       "item": [
         {
           "name": "cohere/command-a-03-2025 /v1/chat/completions stream cached tokens [write] - cohere stream cached tokens",
@@ -373367,19 +373367,30 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "var usage = null;",
+                  "var usage = null, rawEnd = null;",
                   "(pm.response.text() || '').split('\\n').forEach(function (l) {",
                   "  l = l.trim(); if (l.indexOf('data:') !== 0) { return; }",
                   "  var s = l.slice(5).trim(); if (!s || s === '[DONE]') { return; }",
                   "  var o; try { o = JSON.parse(s); } catch (e) { return; }",
                   "  if (o.usage) { usage = o.usage; }",
+                  "  var raw = o.extra_fields && o.extra_fields.raw_response;",
+                  "  if (typeof raw === 'string') { try { raw = JSON.parse(raw); } catch (e) { raw = null; } }",
+                  "  if (raw && raw.type === 'message-end') { rawEnd = raw; }",
                   "});",
-                  "pm.test('cohere stream read: cached_read_tokens > 0 in the final usage', function () {",
+                  "pm.test('cohere stream read: final usage and raw message-end present', function () {",
                   "  pm.expect(pm.response.code, 'request failed: ' + pm.response.text().slice(0, 400)).to.be.below(400);",
                   "  pm.expect(usage, 'streamed usage').to.be.an('object');",
-                  "  var d = usage.prompt_tokens_details || {};",
-                  "  pm.expect(d.cached_read_tokens || 0, 'cached_read_tokens missing from streamed usage: ' + JSON.stringify(usage)).to.be.above(0);",
-                  "});"
+                  "  pm.expect(rawEnd, 'raw Cohere message-end not found in extra_fields.raw_response').to.be.an('object');",
+                  "});",
+                  "var rawCached = (rawEnd && rawEnd.delta && rawEnd.delta.usage && rawEnd.delta.usage.cached_tokens) || 0;",
+                  "if (rawCached > 0) {",
+                  "  pm.test('cohere stream read: cached_read_tokens equals Cohere message-end cached_tokens', function () {",
+                  "    var d = (usage && usage.prompt_tokens_details) || {};",
+                  "    pm.expect(d.cached_read_tokens, 'Cohere reported cached_tokens=' + rawCached + ' but streamed usage is ' + JSON.stringify(usage)).to.equal(rawCached);",
+                  "  });",
+                  "} else {",
+                  "  console.log('[cohere stream cached tokens] cache cold: Cohere reported no cached_tokens on message-end, cached_read_tokens not checked');",
+                  "}"
                 ]
               }
             }
@@ -373390,6 +373401,10 @@
               {
                 "key": "Content-Type",
                 "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-response",
+                "value": "true"
               }
             ],
             "body": {
