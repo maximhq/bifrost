@@ -3,6 +3,7 @@
 package ollama
 
 import (
+	"bytes"
 	"context"
 	"net/http"
 	"strings"
@@ -170,6 +171,14 @@ func (provider *OllamaProvider) listNativeModelsByKey(ctx *schemas.BifrostContex
 		return nil, providerUtils.SetErrorLatency(providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseDecode, err), latency), false
 	}
 
+	if bytes.HasPrefix(bytes.TrimSpace(body), []byte("{")) {
+		modelsField := gjson.GetBytes(body, "models")
+		if (!modelsField.Exists() || !modelsField.IsArray()) && gjson.ValidBytes(body) {
+			operationErr := providerUtils.NewBifrostOperationError("ollama native model catalog response is missing the models array", nil)
+			return nil, providerUtils.SetErrorLatency(operationErr, latency), true
+		}
+	}
+
 	sendBackRawRequest := providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest)
 	sendBackRawResponse := providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse)
 
@@ -177,12 +186,6 @@ func (provider *OllamaProvider) listNativeModelsByKey(ctx *schemas.BifrostContex
 	rawRequest, rawResponse, bifrostErr := providerUtils.HandleProviderResponse(body, &ollamaResponse, nil, sendBackRawRequest, sendBackRawResponse)
 	if bifrostErr != nil {
 		return nil, providerUtils.SetErrorLatency(bifrostErr, latency), false
-	}
-
-	modelsField := gjson.GetBytes(body, "models")
-	if !modelsField.Exists() || !modelsField.IsArray() {
-		operationErr := providerUtils.NewBifrostOperationError("ollama native model catalog response is missing the models array", nil)
-		return nil, providerUtils.SetErrorLatency(operationErr, latency), true
 	}
 
 	response := ollamaResponse.ToBifrostListModelsResponse(provider.GetProviderKey(), key.Models, key.BlacklistedModels, key.Aliases, request.Unfiltered)

@@ -314,10 +314,11 @@ func TestOllamaListModelsFallsBackWhenNativeCatalogIsUnsupported(t *testing.T) {
 		status int
 		body   string
 	}{
-		"method not allowed":     {status: http.StatusMethodNotAllowed, body: `{"error":"method not allowed"}`},
-		"not implemented":        {status: http.StatusNotImplemented, body: `{"error":"not implemented"}`},
-		"object without models":  {status: http.StatusOK, body: `{"object":"list"}`},
-		"models is not an array": {status: http.StatusOK, body: `{"models":null}`},
+		"method not allowed":    {status: http.StatusMethodNotAllowed, body: `{"error":"method not allowed"}`},
+		"not implemented":       {status: http.StatusNotImplemented, body: `{"error":"not implemented"}`},
+		"object without models": {status: http.StatusOK, body: `{"object":"list"}`},
+		"models is null":        {status: http.StatusOK, body: `{"models":null}`},
+		"models is an object":   {status: http.StatusOK, body: `{"models":{"qwen3.8:27b":{}}}`},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var mu sync.Mutex
@@ -355,6 +356,35 @@ func TestOllamaListModelsFallsBackWhenNativeCatalogIsUnsupported(t *testing.T) {
 			}, gotRequests)
 		})
 	}
+}
+
+func TestOllamaListModelsKeepsMalformedNativeJSONAsError(t *testing.T) {
+	t.Parallel()
+	var mu sync.Mutex
+	var requests []ollamaListModelsRequestLog
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		listModelsRequestLog(&requests, &mu, r)
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/tags" {
+			_, _ = fmt.Fprint(w, `{"models":`)
+			return
+		}
+		_, _ = fmt.Fprint(w, ollamaOpenAIModelsResponseBody)
+	}))
+	defer server.Close()
+
+	provider := newOllamaListModelsProvider(t, server.URL)
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	_, bifrostErr := provider.ListModels(ctx, []schemas.Key{ollamaListModelsKey()}, &schemas.BifrostListModelsRequest{
+		Provider:   schemas.Ollama,
+		Unfiltered: true,
+	})
+	require.NotNil(t, bifrostErr)
+
+	mu.Lock()
+	gotRequests := append([]ollamaListModelsRequestLog(nil), requests...)
+	mu.Unlock()
+	require.Equal(t, []ollamaListModelsRequestLog{{Path: "/api/tags", Auth: "Bearer ollama-token", Extra: "present"}}, gotRequests)
 }
 
 func TestOllamaListModelsKeepsNativeEmptyCatalog(t *testing.T) {
