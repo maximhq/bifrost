@@ -1,4 +1,5 @@
 import { expect, test } from '../../core/fixtures/base.fixture'
+import type { Request } from '@playwright/test'
 import {
   createDecisionAnalyzerConfig,
   createModelsListing,
@@ -14,11 +15,17 @@ import {
 // provider's catalog is listed, the picker must use a model from that catalog.
 test.describe('Custom oMLX decision model selection', () => {
   let catalogModels: string[] = []
-  let modelQueries: URLSearchParams[] = []
+  // Every /api/models provider param seen, recorded before any route filtering,
+  // so a query for the wrong provider is visible at assert time.
+  let modelRequestProviders: (string | null)[] = []
 
   test.beforeEach(async ({ page }) => {
     catalogModels = []
-    modelQueries = []
+    modelRequestProviders = []
+    page.on('request', (request: Request) => {
+      const url = new URL(request.url())
+      if (url.pathname === '/api/models') modelRequestProviders.push(url.searchParams.get('provider'))
+    })
     await page.route(
       (url) => url.pathname === '/api/routing/complexity-analyzer-config',
       async (route) => {
@@ -44,7 +51,6 @@ test.describe('Custom oMLX decision model selection', () => {
       async (route) => {
         const params = new URL(route.request().url()).searchParams
         if (params.get('provider') !== NIMBLE_OMLX_PROVIDER) return route.continue()
-        modelQueries.push(params)
         const listing = createModelsListing(catalogModels) as { models: { name: string; provider: string }[]; total: number }
         await route.fulfill({ json: listing })
       },
@@ -73,12 +79,20 @@ test.describe('Custom oMLX decision model selection', () => {
     catalogModels = NIMBLE_OMLX_CATALOG_MODELS
     await decisionModelsPage.goto()
     await decisionModelsPage.openDecisionSheet()
+    // Only the requests the switch itself causes must target the picked
+    // provider; opening the sheet may query the preconfigured one.
+    const requestsBeforeSwitch = modelRequestProviders.length
     await decisionModelsPage.selectProvider(NIMBLE_OMLX_PROVIDER)
+    const switchRequests = () => modelRequestProviders.slice(requestsBeforeSwitch)
 
     // The empty default is replaced by the provider's own first listed model.
     await expect(decisionModelsPage.modelSelect).toContainText(NIMBLE_OMLX_CATALOG_MODELS[0])
-    await expect.poll(() => modelQueries.length).toBeGreaterThan(0)
-    expect(modelQueries.every((params) => params.get('provider') === NIMBLE_OMLX_PROVIDER)).toBe(true)
+    // The catalog was actually requested with the selected provider, and with
+    // no other provider, even though the mock only answers this one.
+    await expect
+      .poll(() => switchRequests().filter((provider) => provider === NIMBLE_OMLX_PROVIDER).length)
+      .toBeGreaterThan(0)
+    expect(switchRequests().every((provider) => provider === NIMBLE_OMLX_PROVIDER)).toBe(true)
 
     // The catalog models are offered for an explicit choice as well.
     await decisionModelsPage.openModelList()
