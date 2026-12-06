@@ -92,7 +92,9 @@ func TestDispatchChat_ReplaysThroughResponsesWhenProviderRequiresIt(t *testing.T
 			provider := &chatRejectingProvider{stubProvider: stubProvider{key: schemas.OpenAI}, chatErr: badRequestError(responsesRequiredMessage)}
 			client := &Bifrost{logger: NewDefaultLogger(schemas.LogLevelError)}
 
-			converted, bifrostErr := dispatchChatRequest(t, client, provider, schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), toolReasoningChatRequest(), stream)
+			withUser := toolReasoningChatRequest()
+			withUser.Params.User = new("u123")
+			converted, bifrostErr := dispatchChatRequest(t, client, provider, schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), withUser, stream)
 			require.Nil(t, bifrostErr)
 			require.True(t, converted, "the caller gets the Responses answer as chat")
 			require.Equal(t, 1, provider.chatCalls)
@@ -102,12 +104,18 @@ func TestDispatchChat_ReplaysThroughResponsesWhenProviderRequiresIt(t *testing.T
 			require.Equal(t, "get_time", *params.Tools[0].Name)
 			require.NotNil(t, params.Reasoning)
 			require.Equal(t, "xhigh", *params.Reasoning.Effort)
+			require.NotNil(t, params.User, "the caller's user identifier survives the replay")
+			require.Equal(t, "u123", *params.User)
 
-			converted, bifrostErr = dispatchChatRequest(t, client, provider, schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), toolReasoningChatRequest(), stream)
+			learnedWithUser := toolReasoningChatRequest()
+			learnedWithUser.Params.User = new("u123")
+			converted, bifrostErr = dispatchChatRequest(t, client, provider, schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), learnedWithUser, stream)
 			require.Nil(t, bifrostErr)
 			require.True(t, converted)
 			require.Equal(t, 1, provider.chatCalls, "a learned model skips the rejected chat call")
 			require.Len(t, provider.responsesReqs, 2)
+			require.NotNil(t, provider.responsesReqs[1].Params.User, "the learned path keeps the caller's user identifier")
+			require.Equal(t, "u123", *provider.responsesReqs[1].Params.User)
 
 			// A parameter the Responses API cannot carry keeps the request on chat.
 			withStop := toolReasoningChatRequest()
