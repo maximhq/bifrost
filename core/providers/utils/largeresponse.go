@@ -38,15 +38,8 @@ func (r *LargeResponseReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// Close drains any unconsumed body stream and releases the underlying fasthttp
-// response back to the pool. Draining prevents "whitespace in header" errors on
-// connection reuse when the client disconnects before the full response is consumed
-// (see: fasthttp#1743).
-//
-// When the body was already fully consumed through the Reader chain (consumed == true),
-// the drain is skipped. For identity-encoded responses (no Content-Length), the body
-// stream is a fasthttp closeReader that blocks until the TCP connection closes — which
-// can take minutes if the upstream server keeps the connection alive.
+// Close releases the response. An unread body gets a small, bounded drain for
+// connection reuse. A connection that exceeds the drain budget is discarded.
 func (r *LargeResponseReader) Close() error {
 	if r == nil || r.Resp == nil {
 		return nil
@@ -66,10 +59,14 @@ func (r *LargeResponseReader) Close() error {
 		}
 	}
 	if !r.consumed {
-		if bodyStream := r.Resp.BodyStream(); bodyStream != nil {
-			_, _ = io.Copy(io.Discard, bodyStream)
-			if closer, ok := bodyStream.(io.Closer); ok {
-				_ = closer.Close()
+		// Only a closeable stream can be interrupted if its read stalls.
+		switch bodyStream := r.Resp.BodyStream().(type) {
+		case streamCloserWithError, io.Closer:
+			if abandoned, _ := drainResponseBody(r.ctx, bodyStream); abandoned {
+				// The drain already closed this custom stream. Releasing the
+				// response would invoke its close callback a second time.
+				r.Resp = nil
+				return nil
 			}
 		}
 	}
@@ -448,7 +445,10 @@ func ParseOpenAIUsageFromBytes(data []byte) *schemas.BifrostLLMUsage {
 func responseBodyIdleTimeout(ctx *schemas.BifrostContext, stream io.Reader) time.Duration {
 	if body, ok := stream.(*streamBody); ok {
 		if ctx != nil {
-			body.conn.idleTimeout = streamIdleTimeout(ctx, body.conn.idleTimeout)
+			if timeout := streamIdleTimeout(ctx, body.conn.idleTimeout); timeout != body.conn.idleTimeout {
+				body.conn.idleTimeout = timeout
+				body.conn.idleDeadline = time.Time{}
+			}
 		}
 		return body.conn.idleTimeout
 	}

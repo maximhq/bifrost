@@ -614,23 +614,39 @@ func TestVertexOpenAIPublisherResponsesLifecycle(t *testing.T) {
 	})
 }
 
-func TestVertexOpenAIPublisherRetrievePreservesErrorBodyFailure(t *testing.T) {
-	provider, key := vertexOpenAIEndpointTestProvider(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Length", "20")
-		w.WriteHeader(http.StatusUnauthorized)
-		_, _ = io.WriteString(w, "partial")
-	}))
-	provider.client.StreamResponseBody = true
-	key.VertexKeyConfig.Region = *schemas.NewSecretVar("global")
-	ctx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
-	_, got := provider.ResponsesRetrieve(ctx, key, &schemas.BifrostResponsesRetrieveRequest{
-		Provider: schemas.Vertex, ResponseID: "resp_1",
-	})
-	if got == nil || got.Error == nil || got.EffectiveHTTPStatus() != http.StatusUnauthorized || !errors.Is(got.Error.Error, io.ErrUnexpectedEOF) {
-		t.Fatalf("expected HTTP 401 with the body read error, got %+v", got)
-	}
-	if _, cached := provider.tokenSources.Load(getClientKey(vertexCredentialIdentity(key))); cached {
-		t.Fatal("HTTP 401 must also evict the cached credentials")
+func TestVertexOpenAIPublisherPreservesErrorBodyFailure(t *testing.T) {
+	for _, operation := range []string{"retrieve", "compact"} {
+		t.Run(operation, func(t *testing.T) {
+			provider, key := vertexOpenAIEndpointTestProvider(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Length", "20")
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = io.WriteString(w, "partial")
+			}))
+			provider.client.StreamResponseBody = true
+			key.VertexKeyConfig.Region = *schemas.NewSecretVar("global")
+			ctx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+			ctx.SetValue(schemas.BifrostContextKeyLargeResponseThreshold, int64(1))
+			var got *schemas.BifrostError
+			switch operation {
+			case "retrieve":
+				_, got = provider.ResponsesRetrieve(ctx, key, &schemas.BifrostResponsesRetrieveRequest{Provider: schemas.Vertex, ResponseID: "resp_1"})
+			case "compact":
+				_, got = provider.Compaction(ctx, key, &schemas.BifrostCompactionRequest{
+					Provider: schemas.Vertex,
+					Model:    "gpt-6.2-sol",
+					Input: []schemas.ResponsesMessage{{
+						Role:    new(schemas.ResponsesInputMessageRoleUser),
+						Content: &schemas.ResponsesMessageContent{ContentStr: new("hi")},
+					}},
+				})
+			}
+			if got == nil || got.Error == nil || got.EffectiveHTTPStatus() != http.StatusUnauthorized || !errors.Is(got.Error.Error, io.ErrUnexpectedEOF) {
+				t.Fatalf("expected HTTP 401 with the body read error, got %+v", got)
+			}
+			if _, cached := provider.tokenSources.Load(getClientKey(vertexCredentialIdentity(key))); cached {
+				t.Fatal("HTTP 401 must also evict the cached credentials")
+			}
+		})
 	}
 }
 
@@ -870,12 +886,20 @@ func TestVertexEndpointErrorBodyFailureEvictsCredentials(t *testing.T) {
 							w.WriteHeader(status)
 							w.(http.Flusher).Flush()
 							if failure == "idle" {
-								<-release
+								select {
+								case <-release:
+								case <-r.Context().Done():
+								}
 							} else {
 								_, _ = io.WriteString(w, "invalid error body")
 							}
 						}))
-						t.Cleanup(func() { close(release) })
+						releasePeer := sync.OnceFunc(func() { close(release) })
+						t.Cleanup(releasePeer)
+						if failure == "idle" {
+							watchdog := time.AfterFunc(4*time.Second, releasePeer)
+							t.Cleanup(func() { watchdog.Stop() })
+						}
 						ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 						t.Cleanup(ctx.Cancel)
 						ctx.SetValue(schemas.BifrostContextKeyStreamIdleTimeout, 100*time.Millisecond)

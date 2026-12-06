@@ -247,7 +247,7 @@ func (t *contextTransport) RoundTrip(hc *fasthttp.HostClient, req *fasthttp.Requ
 	}
 
 	// Pass the watcher to the body. The unary entry points detach successful
-	// bodies at handoff. Each socket read gets its own idle bound.
+	// bodies at handoff. The socket enforces the idle budget while reading the body.
 	if err = conn.SetDeadline(time.Time{}); err != nil {
 		br.Reset(nil) // do not retain the request context in the reader pool
 		hc.ReleaseReader(br)
@@ -414,14 +414,15 @@ func (c *chunkedBody) Read(p []byte) (int, error) {
 }
 
 // streamConn bounds each network read after headers, rather than each decoded
-// body Read: a chunk or gzip header may require several socket reads, and every
-// successful read must renew the idle budget. Header and body share one buffered
-// reader, so enabling this cannot discard bytes read ahead with the headers.
+// body Read. Burst reads share a deadline, with up to a quarter-window of slack
+// so every read still gets at least the full idle timeout. Header and body share
+// one buffered reader, preserving bytes read ahead with the headers.
 type streamConn struct {
 	net.Conn
-	ctx         context.Context
-	idleTimeout time.Duration
-	readingBody bool
+	ctx          context.Context
+	idleTimeout  time.Duration
+	idleDeadline time.Time // unclamped socket deadline, including the refresh interval
+	readingBody  bool
 }
 
 func (c *streamConn) Read(p []byte) (int, error) {
@@ -431,9 +432,16 @@ func (c *streamConn) Read(p []byte) (int, error) {
 	if err := c.ctx.Err(); err != nil {
 		return 0, err
 	}
-	deadline := deadlineFor(c.idleTimeout, c.ctx)
-	if err := c.Conn.SetReadDeadline(deadline); err != nil {
-		return 0, err
+	if time.Until(c.idleDeadline) <= c.idleTimeout {
+		idleDeadline := time.Now().Add(c.idleTimeout).Add(c.idleTimeout / 4)
+		deadline := idleDeadline
+		if ctxDeadline, ok := c.ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+			deadline = ctxDeadline
+		}
+		if err := c.Conn.SetReadDeadline(deadline); err != nil {
+			return 0, err
+		}
+		c.idleDeadline = idleDeadline
 	}
 	n, err := c.Conn.Read(p)
 	if err == nil {
@@ -441,7 +449,7 @@ func (c *streamConn) Read(p []byte) (int, error) {
 	}
 	var timeoutErr interface{ Timeout() bool }
 	if errors.As(err, &timeoutErr) && timeoutErr.Timeout() {
-		if ctxDeadline, ok := c.ctx.Deadline(); ok && deadline.Equal(ctxDeadline) {
+		if ctxDeadline, ok := c.ctx.Deadline(); ok && !ctxDeadline.After(c.idleDeadline) {
 			return n, context.DeadlineExceeded
 		}
 		return n, ErrStreamIdleTimeout
@@ -488,6 +496,7 @@ func finishUnaryRequest(resp *fasthttp.Response, err error) error {
 	}
 	body.watcher = nil
 	body.conn.ctx = context.Background()
+	body.conn.idleDeadline = time.Time{}
 	return nil
 }
 

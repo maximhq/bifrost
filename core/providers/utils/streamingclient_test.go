@@ -85,8 +85,7 @@ func TestBuildStreamingClient_BaseUnchanged(t *testing.T) {
 
 func TestProviderBodyIdleTimeoutPreservesBufferedUnaryBudget(t *testing.T) {
 	base := &fasthttp.Client{ReadTimeout: 30 * time.Second}
-	ConfigureDialer(base, true)
-	ConfigureTLS(base, schemas.NetworkConfig{StreamIdleTimeoutInSeconds: 1}, nil)
+	ConfigureProviderDialer(base, schemas.NetworkConfig{AllowPrivateNetwork: true, StreamIdleTimeoutInSeconds: 1})
 	if base.StreamResponseBody || base.ReadTimeout != 30*time.Second {
 		t.Fatal("buffered unary request budget changed")
 	}
@@ -639,6 +638,80 @@ func TestMakeRequestWithContext_UnaryBodySurvivesHandlerCancel(t *testing.T) {
 	}
 }
 
+func TestLargeUnaryCloseSkipsUninterruptibleReader(t *testing.T) {
+	resp := fasthttp.AcquireResponse()
+	resp.SetBodyStream(prefetchReadFunc(func([]byte) (int, error) {
+		t.Error("Close read from a stream it cannot interrupt")
+		return 0, io.EOF
+	}), -1)
+	reader := &LargeResponseReader{Resp: resp}
+	if err := reader.Close(); err != nil || reader.Resp != nil {
+		t.Fatalf("Close returned %v, retained response %t", err, reader.Resp != nil)
+	}
+}
+
+func TestLargeUnaryCloseBoundsUnreadBody(t *testing.T) {
+	for _, mode := range []string{"trickle", "byte_cap", "handler_cancelled"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				defer waitForFastHTTPClientCleaner()
+				conn, peer := net.Pipe()
+				defer conn.Close()
+				defer peer.Close()
+				go func() {
+					defer peer.Close()
+					if !readRequest(bufio.NewReader(peer)) {
+						return
+					}
+					_, err := io.WriteString(peer, "HTTP/1.1 200 OK\r\nContent-Length: 1048576\r\n\r\nx")
+					payload := []byte("x")
+					if mode == "byte_cap" {
+						payload = make([]byte, maxStreamDrainBytes)
+					}
+					for i := 0; i < 32 && err == nil; i++ {
+						time.Sleep(20 * time.Millisecond)
+						_, err = peer.Write(payload)
+					}
+				}()
+				ctx, resp, put := largeResponseRequestWithTimeouts(t, "http://scripted/large", func(string) (net.Conn, error) { return conn, nil }, time.Second, 0)
+				defer put()
+				defer ctx.Cancel()
+				ctx.SetValue(schemas.BifrostContextKeyLargePayloadPrefetchSize, 1)
+				raw := resp.BodyStream().(*streamBody)
+				_, large, err := FinalizeResponseWithLargeDetection(ctx, resp, nil)
+				if err != nil || !large {
+					fasthttp.ReleaseResponse(resp)
+					t.Fatalf("expected a large unary handoff, got large=%t err=%v", large, err)
+				}
+				reader := ctx.Value(schemas.BifrostContextKeyLargeResponseReader).(*LargeResponseReader)
+				const limit = 1 << 20
+				remaining := &io.LimitedReader{R: raw.reader, N: limit}
+				raw.reader = remaining
+				var discarded bool
+				release := raw.release
+				raw.release = func(discard bool) { discarded = discard; release(discard) }
+				if mode == "handler_cancelled" {
+					ctx.Cancel()
+				}
+				start := time.Now()
+				if err := reader.Close(); err != nil {
+					t.Fatal(err)
+				}
+				elapsed, drained := time.Since(start), limit-remaining.N
+				if !discarded || elapsed > defaultStreamDrainTimeout || drained > maxStreamDrainBytes {
+					t.Fatalf("early Close: discarded=%t, elapsed=%v, drained=%d", discarded, elapsed, drained)
+				}
+				if mode == "trickle" && (drained == 0 || elapsed != defaultStreamDrainTimeout) {
+					t.Fatalf("trickling drain: read %d bytes in %v", drained, elapsed)
+				}
+				if mode == "byte_cap" && drained != maxStreamDrainBytes {
+					t.Fatalf("byte-limited drain read %d bytes", drained)
+				}
+			})
+		})
+	}
+}
+
 // stallingLargeServer advertises a large Content-Length, writes prelude bytes,
 // flushes, then holds the connection open without writing anything else until
 // the test ends. It models an upstream that stalls mid-body on a unary
@@ -678,8 +751,7 @@ func largeResponseRequest(t *testing.T, srv *httptest.Server, idle time.Duration
 func largeResponseRequestWithTimeouts(t *testing.T, uri string, dial fasthttp.DialFunc, override time.Duration, providerSeconds int) (*schemas.BifrostContext, *fasthttp.Response, func()) {
 	t.Helper()
 	base := &fasthttp.Client{Dial: dial, ReadTimeout: 5 * time.Second, WriteTimeout: 5 * time.Second}
-	ConfigureDialer(base, true)
-	ConfigureTLS(base, schemas.NetworkConfig{StreamIdleTimeoutInSeconds: providerSeconds}, nil)
+	ConfigureProviderDialer(base, schemas.NetworkConfig{AllowPrivateNetwork: true, StreamIdleTimeoutInSeconds: providerSeconds})
 
 	req := fasthttp.AcquireRequest()
 	resp := fasthttp.AcquireResponse()
@@ -819,15 +891,21 @@ func TestLargeResponseConfiguredIdleTimeout(t *testing.T) {
 				if large != (phase == "after_handoff") || !errors.Is(cause, ErrStreamIdleTimeout) {
 					t.Fatalf("large=%t cause=%v, want the configured body idle timeout during %s", large, cause, phase)
 				}
-				if elapsed := time.Since(started); elapsed != budget {
-					t.Errorf("%s timed out after %v, want %v", phase, elapsed, budget)
+				// The decoded timer uses the exact budget. The socket can share
+				// an armed deadline across a quarter-window of successful reads.
+				wantElapsed := budget
+				if phase == "gzip_header" {
+					wantElapsed += budget / 4
+				}
+				if elapsed := time.Since(started); elapsed != wantElapsed {
+					t.Errorf("%s timed out after %v, want %v", phase, elapsed, wantElapsed)
 				}
 				if phase == "decoded_prefetch" {
 					if ctx.Value(schemas.BifrostContextKeyConnectionClosed) != true {
 						t.Fatal("decoded idle timer did not close the stalled read")
 					}
-				} else if !probe.setAt.Equal(started) || !probe.deadline.Equal(started.Add(budget)) {
-					t.Errorf("%s socket deadline armed at %v for %v, want %v for %v", phase, probe.setAt, probe.deadline, started, started.Add(budget))
+				} else if !probe.setAt.Equal(started) || !probe.deadline.Equal(started.Add(budget+budget/4)) {
+					t.Errorf("%s socket deadline armed at %v for %v, want %v for %v", phase, probe.setAt, probe.deadline, started, started.Add(budget+budget/4))
 				}
 			}
 			t.Run(phase+"/"+override.String(), func(t *testing.T) { synctest.Test(t, run) })
@@ -1678,8 +1756,14 @@ func TestContextTransport_StreamBodyLifecycle(t *testing.T) {
 				// cancellation for idle. The peer remains blocked throughout.
 				select {
 				case <-done:
-					if trigger == "idle" && time.Since(stalledAt) != idleTimeout {
-						t.Errorf("idle read lasted %v, want %v", time.Since(stalledAt), idleTimeout)
+					if trigger == "idle" {
+						want := idleTimeout
+						if !cleanup {
+							want += idleTimeout / 4
+						}
+						if elapsed := time.Since(stalledAt); elapsed != want {
+							t.Errorf("idle read lasted %v, want %v", elapsed, want)
+						}
 					}
 					if cleanup {
 						if calls := releaseCalls.Load(); calls != 1 || !discarded.Load() {
@@ -1731,6 +1815,28 @@ func TestStreamBodyClassifiesArmedIdleDeadline(t *testing.T) {
 		var buf [1]byte
 		if _, err := body.Read(buf[:]); !errors.Is(err, ErrStreamIdleTimeout) {
 			t.Fatalf("body read error = %v, want the earlier idle timeout", err)
+		}
+	})
+}
+
+func TestStreamConnCoalescesReadDeadlines(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const idle = 100 * time.Millisecond
+		wire := &recordingReadDeadlineConn{Conn: successfulReadConn{}}
+		conn := &streamConn{Conn: wire, ctx: context.Background(), readingBody: true, idleTimeout: idle}
+		var buf [1]byte
+		for i := 0; i < 100; i++ {
+			if _, err := conn.Read(buf[:]); err != nil {
+				t.Fatal(err)
+			}
+			remaining := time.Until(wire.deadline)
+			if remaining < idle || remaining > idle+idle/4 {
+				t.Fatalf("read %d: remaining idle budget = %v", i, remaining)
+			}
+			time.Sleep(time.Millisecond)
+		}
+		if wire.writes != 4 {
+			t.Fatalf("100 reads over one idle window installed %d deadlines, want 4", wire.writes)
 		}
 	})
 }
@@ -2297,9 +2403,11 @@ type recordingReadDeadlineConn struct {
 	net.Conn
 	setAt    time.Time
 	deadline time.Time
+	writes   int
 }
 
 func (c *recordingReadDeadlineConn) SetReadDeadline(d time.Time) error {
+	c.writes++
 	c.setAt = time.Now()
 	c.deadline = d
 	return c.Conn.SetReadDeadline(d)

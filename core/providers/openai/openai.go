@@ -62,7 +62,7 @@ func NewOpenAIProvider(config *schemas.ProviderConfig, logger schemas.Logger) *O
 
 	// Configure proxy and retry policy
 	client = providerUtils.ConfigureProxy(client, config.ProxyConfig, logger)
-	client = providerUtils.ConfigureDialer(client, config.NetworkConfig.AllowPrivateNetwork)
+	client = providerUtils.ConfigureProviderDialer(client, config.NetworkConfig)
 	client = providerUtils.ConfigureTLS(client, config.NetworkConfig, logger)
 	streamingClient := providerUtils.BuildStreamingClient(client)
 	// Set default BaseURL if not provided
@@ -5515,7 +5515,7 @@ func HandleOpenAICompactionRequest(
 	ctx.SetValue(schemas.BifrostContextKeyProviderResponseHeaders, providerResponseHeaders)
 
 	if resp.StatusCode() != fasthttp.StatusOK {
-		if readErr := providerUtils.MaterializeStreamErrorBody(ctx, resp); readErr != nil {
+		if readErr := materializeErrorBody(ctx, resp, customErrorConverter); readErr != nil {
 			return nil, providerUtils.EnrichError(ctx, readErr, jsonData, nil, sendBackRawRequest, sendBackRawResponse, latency)
 		}
 		logger.Debug("error from %s provider with status %d", providerName, resp.StatusCode())

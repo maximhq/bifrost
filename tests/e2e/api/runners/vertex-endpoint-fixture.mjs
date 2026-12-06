@@ -82,6 +82,21 @@ const proxy = createInterceptProxy({
 	},
 	// The path decides the body shape.
 	respond: (req, body) => {
+		if (bodyLifecycle && req.url.endsWith("/publishers/openai/v1/responses/compact")) {
+			const input = JSON.parse(body);
+			const content = input.input?.[0]?.content;
+			const prompt = typeof content === "string" ? content : content?.[0]?.text;
+			if (req.headers.authorization !== "Bearer fixture-access-token" || input.model !== "gpt-6.2-sol") {
+				return { status: 400, body: JSON.stringify({ error: { message: "publisher compaction requires OAuth and the publisher model" } }) };
+			}
+			if (prompt === "body-lifecycle-auth-401") {
+				return { status: 401, headers: { "Content-Encoding": "gzip", "Retry-After": "7" }, body: "invalid gzip header" };
+			}
+			if (prompt === "hi") {
+				return { status: 200, body: JSON.stringify({ id: "cmp_fixture", object: "response.compaction", created_at: 1, output: [{ type: "message", role: "user", content: [{ type: "input_text", text: "hello" }] }] }) };
+			}
+			return { status: 400, body: JSON.stringify({ error: { message: "unexpected compaction input" } }) };
+		}
 		if (/\/endpoints\/(2222222222|3333333333)(:|\/)/.test(req.url)) {
 			const input = JSON.parse(body);
 			const model = req.url.includes("2222222222") ? "1234567890" : "claude-custom";
