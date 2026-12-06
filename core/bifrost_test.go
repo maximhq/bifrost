@@ -12612,6 +12612,22 @@ func TestEnableAnthropicPassthroughForCustomBaseProvider(t *testing.T) {
 			t.Fatal("expected UseRawRequestBody=false for non-anthropic base provider")
 		}
 	})
+
+	t.Run("skips legacy text completion requests", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ctx.SetValue(schemas.BifrostContextKeyUserAgent, "claude-code/1.0")
+		textReq := &schemas.BifrostRequest{
+			TextCompletionRequest: &schemas.BifrostTextCompletionRequest{
+				Model:          "glm-5",
+				RawRequestBody: []byte(`{"model":"glm-5"}`),
+			},
+		}
+
+		enableAnthropicPassthroughForCustomBaseProvider(ctx, schemas.Anthropic, customAnthropicCfg, textReq)
+		if got, _ := ctx.Value(schemas.BifrostContextKeyUseRawRequestBody).(bool); got {
+			t.Fatal("expected UseRawRequestBody=false for legacy text completion request")
+		}
+	})
 }
 
 func BenchmarkEnableAnthropicPassthroughForCustomBaseProvider(b *testing.B) {

@@ -8325,8 +8325,7 @@ func enableAnthropicPassthroughForCustomBaseProvider(ctx *schemas.BifrostContext
 		return
 	}
 	hasRawBody := (req.ResponsesRequest != nil && len(req.ResponsesRequest.RawRequestBody) > 0) ||
-		(req.ChatRequest != nil && len(req.ChatRequest.RawRequestBody) > 0) ||
-		(req.TextCompletionRequest != nil && len(req.TextCompletionRequest.RawRequestBody) > 0)
+		(req.ChatRequest != nil && len(req.ChatRequest.RawRequestBody) > 0)
 	if !hasRawBody {
 		return
 	}
