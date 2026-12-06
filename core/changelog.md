@@ -80,7 +80,7 @@
   Behaviour change for Go SDK users passing a `nil` `*schemas.BifrostContext`: nil-context requests no longer inherit values from `bifrost.ctx` or the `Init` parent context (`BifrostContextKeyVirtualKey`, `BifrostContextKeyAPIKeyName`, `BifrostContextKeyAPIKeyID`, `BifrostContextKeyAvailableProviders`, or custom plugin keys). Pass an explicit `*schemas.BifrostContext` when sharing key selection, governance, or custom values across calls.
   </Warning>
 - fix: code mode - `readToolFile` and `getToolDocs` accept the callable form `server.tool`, a leading `/` or `./`, a `Servers/` prefix in any case, a `.py` extension and a trailing `()`; dotted MCP client names are never split, an unknown server returns the server names instead of every tool file, and `getToolDocs` returns not-found for a tool path into another server (thanks [@Xytronix](https://github.com/Xytronix)!)
-- fix: mcp - cleanup cancels pending MCP connections and discovery, including per-list discovery timeouts, and keeps recovery from restarting clients afterwards (thanks [@Xytronix](https://github.com/Xytronix)!)
+- fix: mcp - cleanup cancels the manager's pending MCP connections and discovery, including per-list discovery timeouts, and keeps recovery from restarting clients afterwards; a caller's per-user discovery still runs on that caller's context (thanks [@Xytronix](https://github.com/Xytronix)!)
 - chore: brotli 1.2.8 and dependency updates
 - chore: upgraded Go to 1.27.4
 - fix: cohere - chat completion streams report cached prompt tokens in usage.prompt_tokens_details.cached_read_tokens (#8672)
