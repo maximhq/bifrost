@@ -327,7 +327,7 @@ function expandScenario(sc) {
     name: sc.title,
     description: sc.description,
     item: [...items, { name: "Cleanup", item: [cleanupItem] }],
-    event: events(folderPrerequest([]), null),
+    event: events(folderPrerequest(sc.requires || []), null),
   };
 }
 
@@ -509,14 +509,15 @@ const GLOBAL_SCENARIOS = [
   },
   // A list-models upstream that never answers is cut off by the aggregate's
   // per-page deadline (10s) before its worker can fall back to the catalog.
-  // 192.0.2.1 (TEST-NET-1) is never routed, so the connect hangs instead of
-  // failing fast, which is what separates this from list-models-failing above.
-  // The listing must take at least the page deadline, so a host where that
-  // address fails fast fails the step instead of passing through the worker's
-  // fallback, and must answer well before the provider's own 15s request
-  // timeout, so a listing that waited on that timeout instead of the page
-  // deadline fails too. That timeout bounds the hung discovery, so cleanup
-  // does not wait on it.
+  // The runner serves {{silent_upstream_url}} from runners/lib/silent-upstream.mjs,
+  // a loopback listener that accepts and never responds, so the hang does not
+  // depend on how the host's network treats an unrouted address; the scenario
+  // is skipped when that variable is unset. The page deadline is a fixed 10s,
+  // so proving the deadline path costs that long. The listing must take at
+  // least the page deadline, so a poll that failed fast instead fails the step,
+  // and must answer well before the provider's own 15s request timeout, so a
+  // listing that waited on that timeout instead of the page deadline fails too.
+  // That timeout bounds the hung discovery, so cleanup does not wait on it.
   // GET /v1/models with no provider must still list the key's allowed model for
   // this provider and report a list_models_failed key status for it.
   {
@@ -526,8 +527,9 @@ const GLOBAL_SCENARIOS = [
       "A provider whose base_url never answers is cut off by the aggregate /v1/models page deadline; the " +
       "aggregate still lists the models its keys allow, with a list_models_failed key status for the provider.",
     provider: PROVIDERS[0],
+    requires: ["silent_upstream_url"],
     steps: [
-      { type: "addProvider", baseUrl: "http://192.0.2.1:81", requestTimeoutSeconds: 15, keys: [key({ id: "k1", models: [PROVIDERS[0].modelA] })] },
+      { type: "addProvider", baseUrl: "{{silent_upstream_url}}", requestTimeoutSeconds: 15, keys: [key({ id: "k1", models: [PROVIDERS[0].modelA] })] },
       { type: "assertModels", subset: [PROVIDERS[0].modelA], waitSeconds: 2, label: "catalog holds the key allow-list" },
       { type: "assertListAllModels", subset: [PROVIDERS[0].modelA], failedStatus: true, minResponseMs: 9500, maxResponseMs: 13000, label: "aggregate keeps last-known models and reports the failed poll" },
       { type: "cleanup" },

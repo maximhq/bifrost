@@ -11279,7 +11279,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"provider\":\"catwiring-list-models-timeout-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false},\"network_config\":{\"base_url\":\"http://192.0.2.1:81\",\"default_request_timeout_in_seconds\":15}}"
+              "raw": "{\"provider\":\"catwiring-list-models-timeout-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false},\"network_config\":{\"base_url\":\"{{silent_upstream_url}}\",\"default_request_timeout_in_seconds\":15}}"
             }
           }
         },
@@ -11523,7 +11523,7 @@
           "script": {
             "type": "text/javascript",
             "exec": [
-              "var required = [];",
+              "var required = [\"silent_upstream_url\"];",
               "for (var i = 0; i < required.length; i++) {",
               "  var v = required[i];",
               "  if (!pm.variables.get(v) && !pm.environment.get(v)) {",
