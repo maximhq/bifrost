@@ -29,7 +29,7 @@ type AnthropicRouter struct {
 }
 
 // createAnthropicCompleteRouteConfig creates a route configuration for the `/v1/complete` endpoint.
-func createAnthropicCompleteRouteConfig(pathPrefix string) RouteConfig {
+func createAnthropicCompleteRouteConfig(pathPrefix string, handlerStore lib.HandlerStore) RouteConfig {
 	return RouteConfig{
 		Type:   RouteConfigTypeAnthropic,
 		Path:   pathPrefix + "/v1/complete",
@@ -59,7 +59,9 @@ func createAnthropicCompleteRouteConfig(pathPrefix string) RouteConfig {
 		ErrorConverter: func(ctx *schemas.BifrostContext, err *schemas.BifrostError) interface{} {
 			return anthropic.ToAnthropicChatCompletionError(err)
 		},
-		PreCallback: checkAnthropicPassthrough,
+		PreCallback: func(ctx *fasthttp.RequestCtx, bifrostCtx *schemas.BifrostContext, req interface{}) error {
+			return checkAnthropicPassthroughWithStore(ctx, bifrostCtx, req, handlerStore)
+		},
 	}
 }
 
@@ -120,6 +122,10 @@ func anthropicRefuseThreadContinue(ctx *fasthttp.RequestCtx, bifrostCtx *schemas
 
 // createAnthropicMessagesRouteConfig creates a route configuration for the `/v1/messages` endpoint.
 func createAnthropicMessagesRouteConfig(pathPrefix string, logger schemas.Logger) []RouteConfig {
+	return createAnthropicMessagesRouteConfigWithStore(pathPrefix, nil, logger)
+}
+
+func createAnthropicMessagesRouteConfigWithStore(pathPrefix string, handlerStore lib.HandlerStore, logger schemas.Logger) []RouteConfig {
 	var routes []RouteConfig
 	for _, path := range []string{
 		"/v1/messages",
@@ -253,7 +259,9 @@ func createAnthropicMessagesRouteConfig(pathPrefix string, logger schemas.Logger
 				// next stream to sweep it.
 				Cleanup: anthropic.ReleaseStreamPromptUsage,
 			},
-			PreCallback:  checkAnthropicPassthrough,
+			PreCallback: func(ctx *fasthttp.RequestCtx, bifrostCtx *schemas.BifrostContext, req interface{}) error {
+				return checkAnthropicPassthroughWithStore(ctx, bifrostCtx, req, handlerStore)
+			},
 			ShortCircuit: anthropicRefuseThreadContinue,
 		})
 	}
@@ -262,9 +270,15 @@ func createAnthropicMessagesRouteConfig(pathPrefix string, logger schemas.Logger
 
 // CreateAnthropicRouteConfigs creates route configurations for Anthropic endpoints.
 func CreateAnthropicRouteConfigs(pathPrefix string, logger schemas.Logger) []RouteConfig {
+	return CreateAnthropicRouteConfigsWithStore(pathPrefix, nil, logger)
+}
+
+// CreateAnthropicRouteConfigsWithStore creates route configurations for Anthropic endpoints
+// with access to handlerStore so custom providers backed by anthropic can be detected at ingress.
+func CreateAnthropicRouteConfigsWithStore(pathPrefix string, handlerStore lib.HandlerStore, logger schemas.Logger) []RouteConfig {
 	return append([]RouteConfig{
-		createAnthropicCompleteRouteConfig(pathPrefix),
-	}, createAnthropicMessagesRouteConfig(pathPrefix, logger)...)
+		createAnthropicCompleteRouteConfig(pathPrefix, handlerStore),
+	}, createAnthropicMessagesRouteConfigWithStore(pathPrefix, handlerStore, logger)...)
 }
 
 // passthroughSafeHeaders is a whitelist of headers that are safe to pass through
@@ -412,6 +426,10 @@ func hydrateAnthropicRequestFromLargePayloadMetadata(bifrostCtx *schemas.Bifrost
 // Alongside the required auth, path, and raw-response settings, it registers an
 // Anthropic-owned text rewriter so raw request bytes cannot bypass runtime redaction.
 func checkAnthropicPassthrough(ctx *fasthttp.RequestCtx, bifrostCtx *schemas.BifrostContext, req any) error {
+	return checkAnthropicPassthroughWithStore(ctx, bifrostCtx, req, nil)
+}
+
+func checkAnthropicPassthroughWithStore(ctx *fasthttp.RequestCtx, bifrostCtx *schemas.BifrostContext, req any, handlerStore lib.HandlerStore) error {
 	hydrateAnthropicRequestFromLargePayloadMetadata(bifrostCtx, req)
 
 	var provider schemas.ModelProvider
@@ -427,6 +445,20 @@ func checkAnthropicPassthrough(ctx *fasthttp.RequestCtx, bifrostCtx *schemas.Bif
 
 	headers := extractHeadersFromRequest(ctx)
 	schemas.ExtractAndSetUserAgentFromHeaders(headers, bifrostCtx)
+
+	if bifrostCtx != nil && handlerStore != nil {
+		lookupProvider := provider
+		if lookupProvider == "" {
+			if prefix, _, ok := strings.Cut(model, "/"); ok && prefix != "" {
+				lookupProvider = schemas.ModelProvider(prefix)
+			}
+		}
+		if lookupProvider != "" {
+			if base, _, ok := handlerStore.GetCustomProviderPassthrough(lookupProvider); ok && base == schemas.Anthropic {
+				bifrostCtx.SetValue(schemas.BifrostContextKeyBaseProviderType, schemas.Anthropic)
+			}
+		}
+	}
 
 	// Check if anthropic oauth headers are present
 	if shouldUsePassthrough(bifrostCtx, provider, model, "") {
@@ -691,6 +723,11 @@ func mustConvertInPassthrough(resp *schemas.BifrostResponsesStreamResponse) bool
 // sniffing names: an alias labelled "claude-opus" may well point at an OpenAI model, and passing an
 // OpenAI Responses body back to an Anthropic client yields a malformed (HTTP 200) response.
 func isClaudeModel(ctx *schemas.BifrostContext, model, alias, provider string) bool {
+	if ctx != nil {
+		if base, ok := ctx.Value(schemas.BifrostContextKeyBaseProviderType).(schemas.ModelProvider); ok && base == schemas.Anthropic {
+			return true
+		}
+	}
 	switch provider {
 	case string(schemas.Anthropic):
 		return true
@@ -771,7 +808,9 @@ func CreateAnthropicCountTokensRouteConfigs(pathPrefix string, handlerStore lib.
 			ErrorConverter: func(ctx *schemas.BifrostContext, err *schemas.BifrostError) interface{} {
 				return anthropic.ToAnthropicChatCompletionError(err)
 			},
-			PreCallback: checkAnthropicPassthrough,
+			PreCallback: func(ctx *fasthttp.RequestCtx, bifrostCtx *schemas.BifrostContext, req interface{}) error {
+			return checkAnthropicPassthroughWithStore(ctx, bifrostCtx, req, handlerStore)
+		},
 		},
 	}
 }
@@ -1431,7 +1470,7 @@ func CreateAnthropicFilesRouteConfigs(pathPrefix string, handlerStore lib.Handle
 
 // NewAnthropicRouter creates a new AnthropicRouter with the given bifrost client.
 func NewAnthropicRouter(client *bifrost.Bifrost, handlerStore lib.HandlerStore, accessResolver AccessResolver, logger schemas.Logger) *AnthropicRouter {
-	routes := CreateAnthropicRouteConfigs("/anthropic", logger)
+	routes := CreateAnthropicRouteConfigsWithStore("/anthropic", handlerStore, logger)
 	routes = append(routes, CreateAnthropicListModelsRouteConfigs("/anthropic", handlerStore)...)
 	routes = append(routes, CreateAnthropicCountTokensRouteConfigs("/anthropic", handlerStore)...)
 	routes = append(routes, CreateAnthropicBatchRouteConfigs("/anthropic", handlerStore)...)

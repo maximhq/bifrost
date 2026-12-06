@@ -993,7 +993,8 @@ func (g *GenericRouter) createHandler(route RouteConfig) fasthttp.RequestHandler
 			bifrostReq.ResponsesRequest.GatewaySafeguardReview = true
 			bifrostReq.ResponsesRequest.GatewaySafeguardLog = config.review.log.subscribe
 		}
-		if sendRawRequestBody, ok := (*bifrostCtx).Value(schemas.BifrostContextKeyUseRawRequestBody).(bool); ok && sendRawRequestBody {
+		if sendRawRequestBody, ok := (*bifrostCtx).Value(schemas.BifrostContextKeyUseRawRequestBody).(bool); (ok && sendRawRequestBody) ||
+			(!ok && config.Type == RouteConfigTypeAnthropic && anthropic.IsClaudeCodeRequest(bifrostCtx)) {
 			bifrostReq.SetRawRequestBody(rawBodyForRequest(ctx, rawBody))
 		}
 

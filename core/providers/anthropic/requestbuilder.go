@@ -204,7 +204,7 @@ func BuildAnthropicResponsesRequestBody(ctx *schemas.BifrostContext, request *sc
 	var jsonBody []byte
 	var err error
 
-	if useRawBody, ok := ctx.Value(schemas.BifrostContextKeyUseRawRequestBody).(bool); ok && useRawBody {
+	if shouldUseRawAnthropicBody(ctx, request.GetRawRequestBody()) {
 		jsonBody = request.GetRawRequestBody()
 
 		// Server-side thread state is bound to the account that created it, and
@@ -620,7 +620,7 @@ func BuildAnthropicChatRequestBody(ctx *schemas.BifrostContext, request *schemas
 	var jsonBody []byte
 	var err error
 
-	if useRawBody, ok := ctx.Value(schemas.BifrostContextKeyUseRawRequestBody).(bool); ok && useRawBody {
+	if shouldUseRawAnthropicBody(ctx, request.GetRawRequestBody()) {
 		jsonBody = request.GetRawRequestBody()
 
 		if cfg.Model != "" {
@@ -1046,4 +1046,20 @@ func addBetaHeadersForMergedExtraParams(ctx *schemas.BifrostContext, jsonBody []
 		return
 	}
 	_ = AddMissingBetaHeadersToContextFromRawBody(ctx, probeBody, provider)
+}
+
+// shouldUseRawAnthropicBody reports whether the request should forward its raw JSON body
+// verbatim: either explicitly enabled at ingress, or targeting a custom provider with
+// base_provider_type: anthropic on a Claude Code request (when not explicitly disabled).
+func shouldUseRawAnthropicBody(ctx *schemas.BifrostContext, rawBody []byte) bool {
+	if ctx == nil {
+		return false
+	}
+	if useRawBody, ok := ctx.Value(schemas.BifrostContextKeyUseRawRequestBody).(bool); ok {
+		return useRawBody
+	}
+	if base, ok := ctx.Value(schemas.BifrostContextKeyBaseProviderType).(schemas.ModelProvider); ok && base == schemas.Anthropic {
+		return IsClaudeCodeRequest(ctx) && len(rawBody) > 0
+	}
+	return false
 }
