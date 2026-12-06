@@ -573,7 +573,18 @@ func (m *commitPointTestManager) ReloadVirtualKey(ctx context.Context, id string
 	return vk, err
 }
 
-func (m *commitPointTestManager) RemoveVirtualKey(context.Context, string) error { return nil }
+// RemoveVirtualKey does nothing.
+func (m *commitPointTestManager) RemoveVirtualKey(context.Context, string) error {
+	return nil
+}
+
+// RemoveModelConfig fails when fail names it.
+func (m *commitPointTestManager) RemoveModelConfig(context.Context, string) error {
+	if m.fail == "RemoveModelConfig" {
+		return errCommitPointInjected
+	}
+	return nil
+}
 
 func (m *commitPointTestManager) ReloadTeam(ctx context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableTeam, error) {
 	if m.fail == "ReloadTeam" {
@@ -921,6 +932,31 @@ func TestCommitPoint_ProviderGovernanceRecordedWhenUsageResetFails(t *testing.T)
 	}
 }
 
+// TestCommitPoint_ProviderGovernanceRemovalAnswersSavedNotLoadedWhenMemoryFails checks a provider
+// governance update that removes every limit, which deletes the provider's model config, records
+// the change and answers the saved-but-not-loaded 500 when the model config cannot leave memory.
+func TestCommitPoint_ProviderGovernanceRemovalAnswersSavedNotLoadedWhenMemoryFails(t *testing.T) {
+	h, manager, store := newCommitPointGovernanceHandler(t)
+	if err := store.AddProvider(context.Background(), schemas.OpenAI, configstore.ProviderConfig{}); err != nil {
+		t.Fatalf("add provider: %v", err)
+	}
+	seed := newTestRequestCtx(`{"budgets":[{"max_limit":10,"reset_duration":"1d"}]}`)
+	seed.SetUserValue("provider_name", "openai")
+	h.updateProviderGovernance(seed)
+	requireStatus(t, seed, fasthttp.StatusOK)
+
+	manager.fail = "RemoveModelConfig"
+	ctx := newTestRequestCtx(`{"budgets":[]}`)
+	ctx.SetUserValue("provider_name", "openai")
+	h.updateProviderGovernance(ctx)
+
+	requireSavedNotLoaded(t, ctx, "Provider governance updated")
+	requireSingleAuditChange(t, ctx, "provider_governance.updated")
+	if _, err := store.GetModelConfig(context.Background(), configstoreTables.ModelConfigScopeGlobal, nil, configstoreTables.ModelConfigAllModels, schemas.Ptr("openai")); !errors.Is(err, configstore.ErrNotFound) {
+		t.Fatalf("model config read err = %v, want it deleted", err)
+	}
+}
+
 // TestCommitPoint_ProviderGovernanceAnswersSavedNotLoadedWhenReloadFails checks a provider
 // governance save whose in-memory reload fails records the change and answers the
 // saved-but-not-loaded 500, instead of answering success with memory behind the database.
@@ -1126,28 +1162,48 @@ func TestCommitPoint_ProviderKeyUpdateRecordedWhenReadBackFails(t *testing.T) {
 
 func TestCommitPoint_DeleteProvider(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		removeErr error
-		status    int
-		recorded  bool
+		name       string
+		gone       bool  // the row is deleted elsewhere first
+		failDelete bool  // the database delete fails
+		removeErr  error // the memory step after the commit fails
+		status     int
+		recorded   bool
 	}{
-		{"success", nil, fasthttp.StatusOK, true},
-		{"already deleted", lib.ErrNotFound, fasthttp.StatusOK, false},
-		{"nothing deleted", errors.New("client refused the removal"), fasthttp.StatusInternalServerError, false},
-		{"deleted, cleanup failed", &lib.SavedNotAppliedError{Err: errors.New("pricing manager not found")}, fasthttp.StatusInternalServerError, true},
+		{name: "success", status: fasthttp.StatusOK, recorded: true},
+		{name: "already deleted", gone: true, status: fasthttp.StatusNotFound},
+		{name: "nothing deleted", failDelete: true, status: fasthttp.StatusInternalServerError},
+		{name: "deleted, cleanup failed", removeErr: &lib.SavedNotAppliedError{Err: errors.New("governance plugin not found")}, status: fasthttp.StatusInternalServerError, recorded: true},
+		{name: "deleted, memory did not follow", removeErr: errCommitPointInjected, status: fasthttp.StatusInternalServerError, recorded: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			SetLogger(&mockLogger{})
-			h := &ProviderHandler{
-				config:  libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: {}}, nil),
-				manager: &mockProviderManager{remove: func(context.Context, schemas.ModelProvider) error { return tc.removeErr }},
+			cfg := libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: {}}, nil)
+			if tc.gone {
+				if err := cfg.ConfigStore.DeleteProvider(context.Background(), schemas.OpenAI); err != nil {
+					t.Fatalf("delete elsewhere: %v", err)
+				}
 			}
-			ctx := &fasthttp.RequestCtx{}
+			cfg.ConfigStore = &providerDeleteFailStore{ConfigStore: cfg.ConfigStore, failDelete: tc.failDelete}
+			removed := 0
+			h := &ProviderHandler{
+				config: cfg,
+				manager: &mockProviderManager{remove: func(context.Context, schemas.ModelProvider) error {
+					removed++
+					return tc.removeErr
+				}},
+			}
+			ctx := newTestRequestCtx("")
 			ctx.Request.Header.SetMethod(fasthttp.MethodDelete)
 			ctx.SetUserValue("provider", string(schemas.OpenAI))
 			h.deleteProvider(ctx)
 
 			requireStatus(t, ctx, tc.status)
+			if tc.removeErr != nil {
+				requireSavedNotLoaded(t, ctx, "Provider deleted")
+			}
+			if tc.recorded != (removed == 1) {
+				t.Fatalf("manager calls = %d, want one exactly when the delete committed", removed)
+			}
 			changes := liveAuditChanges(ctx)
 			requireRecordedOrNone(t, changes, tc.recorded, "provider.deleted")
 		})
@@ -1383,6 +1439,8 @@ type providerDeleteFailStore struct {
 	deleteErr  error
 }
 
+// DeleteProvider fails before the delete when failDelete is set, and otherwise deletes through the
+// store and then reports deleteErr.
 func (s *providerDeleteFailStore) DeleteProvider(ctx context.Context, provider schemas.ModelProvider, tx ...*gorm.DB) error {
 	if s.failDelete {
 		return errCommitPointInjected
