@@ -13,6 +13,7 @@ import (
 	"github.com/maximhq/bifrost/core/providers/openai"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -1190,4 +1191,51 @@ func TestAnthropicMessagesStreamDeclaresItsCleanup(t *testing.T) {
 			"route %s: a stream that closes without a terminal frame has no other release point", route.Path)
 	}
 	require.NotZero(t, streaming, "expected at least one streaming Anthropic messages route")
+}
+
+type customAnthropicPassthroughStore struct {
+	lib.HandlerStore
+	base schemas.ModelProvider
+}
+
+func (s customAnthropicPassthroughStore) GetCustomProviderPassthrough(provider schemas.ModelProvider) (schemas.ModelProvider, bool, bool) {
+	if provider == "my-anthropic-proxy" {
+		return s.base, false, true
+	}
+	return "", false, false
+}
+
+func TestIsClaudeModel_CustomBaseProviderType(t *testing.T) {
+	ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+	defer cancel()
+	ctx.SetValue(schemas.BifrostContextKeyBaseProviderType, schemas.Anthropic)
+
+	if !isClaudeModel(ctx, "glm-5", "", "my-anthropic-proxy") {
+		t.Fatal("expected isClaudeModel=true for non-Claude model when base provider type is anthropic")
+	}
+}
+
+func TestCheckAnthropicPassthroughWithStore_CustomAnthropicProvider(t *testing.T) {
+	reqCtx := &fasthttp.RequestCtx{}
+	reqCtx.Request.Header.SetMethod(fasthttp.MethodPost)
+	reqCtx.Request.Header.Set("user-agent", "claude-code/1.0")
+	reqCtx.Request.Header.Set("x-api-key", "sk-ant-test")
+
+	bifrostCtx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+	defer cancel()
+
+	req := &anthropic.AnthropicMessageRequest{
+		Model:     "my-anthropic-proxy/glm-5",
+		MaxTokens: 1024,
+	}
+
+	store := customAnthropicPassthroughStore{base: schemas.Anthropic}
+	require.NoError(t, checkAnthropicPassthroughWithStore(reqCtx, bifrostCtx, req, store))
+
+	useRaw, _ := bifrostCtx.Value(schemas.BifrostContextKeyUseRawRequestBody).(bool)
+	require.True(t, useRaw, "expected UseRawRequestBody=true for custom anthropic provider with non-Claude model")
+	sendRawResp, _ := bifrostCtx.Value(schemas.BifrostContextKeySendBackRawResponse).(bool)
+	require.True(t, sendRawResp, "expected SendBackRawResponse=true")
+	skipKey, _ := bifrostCtx.Value(schemas.BifrostContextKeySkipKeySelection).(bool)
+	require.False(t, skipKey, "custom provider must not skip key selection")
 }
