@@ -421,6 +421,16 @@ build: build-ui ## Build bifrost-http binary (BUILD_TAGS adds Go build tags; the
 		$(MAKE) _build-with-docker TARGET_OS=$$TARGET_OS TARGET_ARCH=$$TARGET_ARCH $(if $(DYNAMIC),DYNAMIC=$(DYNAMIC)); \
 	fi
 
+build-twsl: ## Build the twsl edition server (run make setup-workspace first)
+	@if [ ! -f go.work ]; then \
+		$(ECHO) "$(YELLOW)go.work missing: run 'make setup-workspace' first so the edition builds against this checkout.$(NC)"; \
+		exit 1; \
+	fi
+	@$(ECHO) "$(GREEN)Building twsl edition server...$(NC)"
+	@mkdir -p ./tmp
+	@cd twsl && go build -ldflags "-w -s -X main.Version=v$(VERSION)-twsl" -o ../tmp/bifrost-http-twsl ./cmd/bifrost-http
+	@$(ECHO) "$(GREEN)Built: tmp/bifrost-http-twsl$(NC)"
+
 build-cli: ## Build bifrost CLI binary
 	@$(ECHO) "$(GREEN)Building bifrost CLI...$(NC)"
 	@mkdir -p ./tmp
@@ -1919,6 +1929,13 @@ setup-workspace: ## Set up Go workspace with all local modules for development
 		if [ -d "$$plugin_dir" ] && [ -f "$$plugin_dir/go.mod" ]; then \
 			$(ECHO) "  Adding plugin: $$(basename $$plugin_dir)"; \
 			go work use "$$plugin_dir"; \
+		fi; \
+	done
+	@$(ECHO) "$(YELLOW)Adding edition modules...$(NC)"
+	@for edition_dir in ./twsl ./twsl-plugins; do \
+		if [ -d "$$edition_dir" ] && [ -f "$$edition_dir/go.mod" ]; then \
+			$(ECHO) "  Adding edition module: $$edition_dir"; \
+			go work use "$$edition_dir"; \
 		fi; \
 	done
 	@$(ECHO) "$(YELLOW)Adding test command modules...$(NC)"
