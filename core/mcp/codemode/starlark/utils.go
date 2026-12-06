@@ -275,7 +275,6 @@ func generatePythonErrorHints(errorMessage string, serverKeys []string) []string
 			hints = append(hints, fmt.Sprintf("Variable '%s' is not defined.", undefinedVar))
 			hints = append(hints, "Note: Each executeToolCode call runs in a fresh scope — no variables persist between calls.")
 			if len(serverKeys) > 0 {
-				hints = append(hints, fmt.Sprintf("Available server keys: %s", strings.Join(serverKeys, ", ")))
 				hints = append(hints, "Access tools using: server_name.tool_name(param=\"value\")")
 			}
 		}
@@ -287,15 +286,9 @@ func generatePythonErrorHints(errorMessage string, serverKeys []string) []string
 	} else if strings.Contains(errorMessage, "not callable") {
 		hints = append(hints, "You're trying to call something that is not a function.")
 		hints = append(hints, "Ensure you're using the correct tool name.")
-		if len(serverKeys) > 0 {
-			hints = append(hints, fmt.Sprintf("Available server keys: %s", strings.Join(serverKeys, ", ")))
-		}
 		hints = append(hints, "Use readToolFile to see available tools for a server.")
 	} else {
 		hints = append(hints, "Check the error message above for details.")
-		if len(serverKeys) > 0 {
-			hints = append(hints, fmt.Sprintf("Available server keys: %s", strings.Join(serverKeys, ", ")))
-		}
 		hints = append(hints, "Use: result = server_name.tool_name(param=\"value\")")
 		hints = append(hints, "Access dict values with brackets: result[\"key\"]")
 	}

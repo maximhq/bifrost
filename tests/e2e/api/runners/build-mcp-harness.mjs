@@ -2849,11 +2849,13 @@ const fencedReply = (lang) => A.custom(`content is one \`\`\`${lang} fence`, [
   `pm.expect(c.indexOf(${lit("```" + lang + "\n")}), 'body: ' + pm.response.text()).to.equal(0);`,
   "pm.expect(c.slice(-4)).to.equal('\\n```');",
 ]);
-// A failed executeToolCode run ends with one "Available servers:" line naming the bound servers.
-const serversFooter = () => A.custom("content ends with a one-line \"Available servers:\" footer naming cm", [
+// A failed executeToolCode run ends with one "Available servers:" line naming the bound servers,
+// and no hint repeats that list.
+const serversFooter = () => A.custom("content ends with a one-line \"Available servers:\" footer naming cm, the only server list in the reply", [
   "var c = pm.response.json().content;",
   "pm.expect(c, 'body: ' + pm.response.text()).to.not.include('Environment:');",
   "pm.expect(c).to.match(/\\n\\nAvailable servers: [^\\n]*\\bcm\\b[^\\n]*$/);",
+  "pm.expect(c.match(/Available server/g)).to.have.lengthOf(1);",
 ]);
 const callsEmpty = (id, server) => mockGet(id, server, `${server} received no tool call`, [A.custom("calls is empty", ["pm.expect(pm.response.json().counters.calls, 'body: ' + pm.response.text()).to.eql({});"])]);
 const ECHO_CALL = toolCall("alpha-echo", { text: "hi" });
@@ -2952,7 +2954,17 @@ const INF51 = folder("INF-51 readToolFile success and slicing", `Setup: ${CM_TEX
     "pm.expect(lines[0], 'body: ' + pm.response.text()).to.equal('```python');",
     "pm.expect(lines[lines.length - 1]).to.equal('```');",
     "pm.expect(lines[1]).to.equal('# Total lines: ' + (lines.length - 2) + ' (complete)');",
-  ]), contentHas("# cm server tools")], { extraTests: ["pm.collectionVariables.set('inf51_line2', pm.response.json().content.split('\\n')[2]);"] }),
+  ]), contentHas("# cm server tools")], { extraTests: [
+    "var full = pm.response.json().content.split('\\n');",
+    "pm.collectionVariables.set('inf51_line2', full[2]);",
+    "pm.collectionVariables.set('inf51_line3', full[3]);",
+    "pm.collectionVariables.set('inf51_total', String(full.length - 2));",
+  ] }),
+  meta("INF-51", "readToolFile servers/cm.pyi lines 1 to 3", "readToolFile", { fileName: "servers/cm.pyi", startLine: 1, endLine: 3 }, [A.status(200), noIsError(), A.custom("line 1 is \"# Lines 1-3 of N\", not the (complete) header, followed by lines 2 and 3 of the full read", [
+    "var c = pm.response.json().content;",
+    "pm.expect(c, 'body: ' + pm.response.text()).to.not.include('(complete)');",
+    "pm.expect(c).to.equal('```python\\n# Lines 1-3 of ' + pm.collectionVariables.get('inf51_total') + '\\n' + pm.collectionVariables.get('inf51_line2') + '\\n' + pm.collectionVariables.get('inf51_line3') + '\\n```');",
+  ])]),
   meta("INF-51", "readToolFile servers/cm.pyi lines 2 to 2", "readToolFile", { fileName: "servers/cm.pyi", startLine: 2, endLine: 2 }, [A.status(200), A.custom("content is exactly line 2 of the full read", [
     "var c = pm.response.json().content;",
     "pm.expect(c, 'body: ' + pm.response.text()).to.be.a('string').and.not.equal('');",
@@ -3032,6 +3044,8 @@ const INF53 = folder("INF-53 executeToolCode reply shapes", `Setup: ${CM_TEXT}.`
   code("INF-53", "a dict result", "result = {\"b\": [1, 2], \"a\": \"x\"}", [A.status(200), noIsError(), contentEquals("Execution completed successfully.\nReturn value: {\"a\":\"x\",\"b\":[1,2]}")]),
   code("INF-53", "x = 1", "x = 1", [A.status(200), isError(), contentHas("Execution completed but produced no data"), serversFooter()]),
   code("INF-53", "fail('stop')", "fail('stop')", [A.status(200), isError(), contentHas("stop"), serversFooter()]),
+  code("INF-53", "result = 1 // 0", "result = 1 // 0", [A.status(200), isError(), contentHas("division by zero"), serversFooter()]),
+  code("INF-53", "result = foo", "result = foo", [A.status(200), isError(), contentHas("Variable 'foo' is not defined."), serversFooter()]),
   cmTeardown("INF-53"),
 ]);
 

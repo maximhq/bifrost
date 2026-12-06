@@ -3420,6 +3420,25 @@ func TestReadToolFileKeepsBlankLines(t *testing.T) {
 	}
 }
 
+// A slice that includes line 1 must not carry the "(complete)" header: the
+// tool description tells the caller to stop paginating on that header.
+func TestReadToolFileSliceFromLineOneNamesItsRange(t *testing.T) {
+	mode := newGithubCodeMode(map[string]string{"a_tool": "First.", "b_tool": "Second.", "c_tool": "Third."})
+	read := func(args map[string]interface{}) []string {
+		args["fileName"] = "servers/github.pyi"
+		return strings.Split(unfence(t, replyText(t)(mode.handleReadToolFile(context.Background(), outputToolCall(t, "readToolFile", args))), "python"), "\n")
+	}
+	full := read(map[string]interface{}{})
+	if len(full) <= 3 {
+		t.Fatalf("expected more than 3 lines, got:\n%s", strings.Join(full, "\n"))
+	}
+	got := read(map[string]interface{}{"startLine": 1, "endLine": 3})
+	want := append([]string{fmt.Sprintf("# Lines 1-3 of %d", len(full))}, full[1:3]...)
+	if !slices.Equal(got, want) {
+		t.Fatalf("lines 1-3 = %q, want %q", got, want)
+	}
+}
+
 // BenchmarkCodeModeDiscoveryReplies measures the successful listToolFiles,
 // readToolFile and getToolDocs replies for a 40-tool server.
 func BenchmarkCodeModeDiscoveryReplies(b *testing.B) {
@@ -3469,6 +3488,13 @@ func TestExecuteToolCodeOutputIsCompact(t *testing.T) {
 	failed := replyText(t)(mode.handleExecuteToolCode(ctx, outputToolCall(t, "executeToolCode", map[string]interface{}{"code": "fail(\"stop\")"})))
 	if strings.Contains(failed, "Environment:") || !strings.HasSuffix(failed, "\n\nAvailable servers: github") {
 		t.Fatalf("expected a one-line server footer, got:\n%s", failed)
+	}
+	// The footer names the servers, so no hint repeats the list.
+	for _, code := range []string{"result = 1 // 0", "result = foo"} {
+		reply := replyText(t)(mode.handleExecuteToolCode(ctx, outputToolCall(t, "executeToolCode", map[string]interface{}{"code": code})))
+		if strings.Count(reply, "github") != 1 || !strings.HasSuffix(reply, "\n\nAvailable servers: github") {
+			t.Fatalf("%s: expected the server list once, in the footer, got:\n%s", code, reply)
+		}
 	}
 
 	bare := NewStarlarkCodeMode(nil, nil)

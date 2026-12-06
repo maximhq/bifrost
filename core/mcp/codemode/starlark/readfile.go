@@ -220,6 +220,12 @@ func (s *StarlarkCodeMode) handleReadToolFile(ctx context.Context, toolCall sche
 
 		// Slice lines (convert to 0-based indexing)
 		selectedLines := lines[start-1 : end]
+		if start == 1 {
+			// The "(complete)" header would tell the caller to stop paginating
+			// although only part of the file was returned, so a slice that
+			// includes line 1 names its range instead.
+			selectedLines = append([]string{fmt.Sprintf("# Lines %d-%d of %d", start, end, totalLines)}, selectedLines[1:]...)
+		}
 		fileContent = strings.Join(selectedLines, "\n")
 	}
 
