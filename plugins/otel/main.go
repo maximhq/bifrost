@@ -104,7 +104,7 @@ type Profile struct {
 	Insecure       bool               `json:"insecure"` // Skip TLS when true; ignored if TLSCACert is set. Defaults to true when omitted.
 
 	// ExportTimeout bounds a single trace export, in seconds (default 5, max 60). When set,
-	// it also bounds a single HTTP metrics export, which otherwise defaults to 10 seconds.
+	// it also bounds an HTTP metrics export including retries, which otherwise has 10 seconds.
 	// For traces it is the only deadline on the export: the caller passes context.Background(),
 	// and a gRPC export otherwise has no timeout at all, so an endpoint that completes
 	// a TCP handshake but never replies would block forever.

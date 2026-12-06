@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -804,6 +805,44 @@ func TestHTTPMetricsExporterHonoursEndpointScheme(t *testing.T) {
 	})
 }
 
+func TestHTTPMetricsForceFlushBoundsRetryWait(t *testing.T) {
+	t.Setenv("OTEL_METRIC_EXPORT_TIMEOUT", "30000")
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if hits.Add(1) == 1 {
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.Header().Set("Retry-After", "10")
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	plugin, err := Init(context.Background(), &Config{Profiles: []*Profile{{
+		Enabled: true, Protocol: ProtocolHTTP, MetricsEnabled: true,
+		MetricsEndpoint: schemas.NewSecretVar(srv.URL + "/v1/metrics"),
+		ExportTimeout:   1, MetricsPushInterval: 300,
+	}}}, testLogger{}, nil, "")
+	if err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	t.Cleanup(func() { _ = plugin.Cleanup() })
+
+	// A caller with a longer deadline still gets the profile's export budget.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	start := time.Now()
+	err = plugin.GetMetricsExporter().provider.ForceFlush(ctx)
+	if err == nil || !strings.Contains(err.Error(), "retry-able request failure") {
+		t.Errorf("ForceFlush returned %v, want the initial retryable error when the export deadline expires", err)
+	}
+	if elapsed := time.Since(start); elapsed < 750*time.Millisecond || elapsed >= 3*time.Second {
+		t.Errorf("ForceFlush took %v, want it to end near export_timeout (1s)", elapsed)
+	}
+	if got := hits.Load(); got != 1 {
+		t.Errorf("collector received %d attempts, want only the initial attempt", got)
+	}
+}
+
 func TestMetricsExportRefusesRedirects(t *testing.T) {
 	for _, code := range redirectCodes {
 		t.Run(strconv.Itoa(code), func(t *testing.T) {
@@ -820,8 +859,9 @@ func TestMetricsExportRefusesRedirects(t *testing.T) {
 	}
 }
 
-// export_timeout bounded only trace export; the HTTP metrics client kept a fixed 10s.
 func TestHTTPMetricsExportTimeout(t *testing.T) {
+	t.Setenv("OTEL_EXPORTER_OTLP_TIMEOUT", "2000")
+	t.Setenv("OTEL_EXPORTER_OTLP_METRICS_TIMEOUT", "3000")
 	for _, tc := range []struct {
 		name    string
 		timeout time.Duration

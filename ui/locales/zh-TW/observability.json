@@ -1141,7 +1141,7 @@
 			"traceHeadersHelp": "僅傳送到 trace 端點，併疊加通用 Headers。",
 			"format": "格式",
 			"exportTimeout": "匯出超時（秒）",
-			"exportTimeoutHelp": "單次 trace 匯出的最長時間（1-60 秒）。超時後丟棄而非重試，以免不可達的 collector 拖慢請求處理。",
+			"exportTimeoutHelp": "單次追蹤匯出或 HTTP 指標匯出的最長時間（1–60 秒，包含 HTTP 指標的重試）。留空時，追蹤使用 5 秒，HTTP 指標使用 10 秒。不適用於 gRPC 指標。",
 			"requestHeaders": "請求頭",
 			"optional": "（可選）",
 			"requestHeadersHelp": "要捕獲並作為 span 屬性發出的請求頭，逗號分隔。支援精確名稱和通配模式（例如 x-custom-* 捕獲該字首的全部請求頭，* 捕獲全部請求頭；注意 * 會捕獲 Authorization 等敏感請求頭）。",

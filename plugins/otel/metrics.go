@@ -16,6 +16,7 @@ import (
 	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp"
 	"go.opentelemetry.io/otel/metric"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"go.opentelemetry.io/otel/sdk/resource"
 	semconv "go.opentelemetry.io/otel/semconv/v1.40.0"
 	"google.golang.org/grpc"
@@ -32,8 +33,7 @@ type MetricsConfig struct {
 	TLSCACert    string
 	Insecure     bool // Skip TLS when true; ignored if TLSCACert is set
 	PushInterval int  // in seconds
-	// ExportTimeout bounds a single HTTP export; zero means defaultMetricsExportTimeout.
-	// gRPC export ignores it.
+	// ExportTimeout bounds an HTTP metrics export including retries; zero uses the default.
 	ExportTimeout time.Duration
 }
 
@@ -247,10 +247,12 @@ func NewMetricsExporter(ctx context.Context, config *MetricsConfig) (*MetricsExp
 
 	// Create exporter based on protocol
 	var exporter sdkmetric.Exporter
+	readerOpts := []sdkmetric.PeriodicReaderOption{sdkmetric.WithInterval(time.Duration(config.PushInterval) * time.Second)}
 	if config.Protocol == ProtocolGRPC {
 		exporter, err = createGRPCExporter(ctx, config)
 	} else {
 		exporter, err = createHTTPExporter(ctx, config)
+		readerOpts = append(readerOpts, sdkmetric.WithTimeout(httpMetricsExportTimeout(config)))
 	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to create exporter: %w", err)
@@ -259,12 +261,7 @@ func NewMetricsExporter(ctx context.Context, config *MetricsConfig) (*MetricsExp
 	// Create meter provider with periodic reader
 	provider := sdkmetric.NewMeterProvider(
 		sdkmetric.WithResource(res),
-		sdkmetric.WithReader(
-			sdkmetric.NewPeriodicReader(
-				exporter,
-				sdkmetric.WithInterval(time.Duration(config.PushInterval)*time.Second),
-			),
-		),
+		sdkmetric.WithReader(sdkmetric.NewPeriodicReader(exporter, readerOpts...)),
 	)
 
 	// Set as global provider
@@ -291,6 +288,29 @@ func NewMetricsExporter(ctx context.Context, config *MetricsConfig) (*MetricsExp
 // It matches the OTLP SDK default, which stops applying once WithHTTPClient supplies the client.
 const defaultMetricsExportTimeout = 10 * time.Second
 
+func httpMetricsExportTimeout(config *MetricsConfig) time.Duration {
+	if config.ExportTimeout > 0 {
+		return config.ExportTimeout
+	}
+	return defaultMetricsExportTimeout
+}
+
+// boundedHTTPMetricsExporter caps direct exports and shutdown flushes even when
+// the reader is not supplying the export deadline. Client.Timeout only caps an attempt.
+type boundedHTTPMetricsExporter struct {
+	sdkmetric.Exporter
+	timeout time.Duration
+}
+
+func (e boundedHTTPMetricsExporter) Export(ctx context.Context, data *metricdata.ResourceMetrics) error {
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= e.timeout {
+		return e.Exporter.Export(ctx, data)
+	}
+	ctx, cancel := context.WithTimeout(ctx, e.timeout)
+	defer cancel()
+	return e.Exporter.Export(ctx, data)
+}
+
 func createHTTPExporter(ctx context.Context, config *MetricsConfig) (sdkmetric.Exporter, error) {
 	client, err := newMetricsHTTPClient(config)
 	if err != nil {
@@ -305,7 +325,11 @@ func createHTTPExporter(ctx context.Context, config *MetricsConfig) (sdkmetric.E
 		opts = append(opts, otlpmetrichttp.WithHeaders(config.Headers))
 	}
 
-	return otlpmetrichttp.New(ctx, opts...)
+	exporter, err := otlpmetrichttp.New(ctx, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return boundedHTTPMetricsExporter{Exporter: exporter, timeout: client.Timeout}, nil
 }
 
 func newMetricsHTTPClient(config *MetricsConfig) (*http.Client, error) {
@@ -323,11 +347,7 @@ func newMetricsHTTPClient(config *MetricsConfig) (*http.Client, error) {
 		transport.TLSClientConfig = tlsConfig
 	}
 
-	timeout := config.ExportTimeout
-	if timeout <= 0 {
-		timeout = defaultMetricsExportTimeout
-	}
-	return newExportClient(transport, timeout), nil
+	return newExportClient(transport, httpMetricsExportTimeout(config)), nil
 }
 
 func createGRPCExporter(ctx context.Context, config *MetricsConfig) (sdkmetric.Exporter, error) {
