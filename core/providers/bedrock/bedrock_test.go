@@ -10623,3 +10623,38 @@ func BenchmarkToBifrostResponsesRequestToolResult(b *testing.B) {
 		})
 	}
 }
+
+func TestToBedrockChatCompletionRequest_Sonnet55DropsForcedToolChoice(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	req := &schemas.BifrostChatRequest{
+		Model: "ca.anthropic.claude-sonnet-5-5",
+		Input: []schemas.ChatMessage{
+			{
+				Role: schemas.ChatMessageRoleUser,
+				Content: &schemas.ChatMessageContent{
+					ContentStr: schemas.Ptr("Get the weather in Paris."),
+				},
+			},
+		},
+		Params: &schemas.ChatParameters{
+			Tools: []schemas.ChatTool{
+				{
+					Type: schemas.ChatToolTypeFunction,
+					Function: &schemas.ChatToolFunction{
+						Name:        "get_weather",
+						Description: schemas.Ptr("Get current weather"),
+					},
+				},
+			},
+			ToolChoice: &schemas.ChatToolChoice{
+				ChatToolChoiceStr: schemas.Ptr("any"),
+			},
+		},
+	}
+
+	out, err := bedrock.ToBedrockChatCompletionRequest(ctx, req)
+	require.NoError(t, err)
+	require.NotNil(t, out.ToolConfig, "tools should still be present on ToolConfig")
+	require.Len(t, out.ToolConfig.Tools, 1)
+	assert.Nil(t, out.ToolConfig.ToolChoice, "forced tool_choice must be dropped for ca.anthropic.claude-sonnet-5-5")
+}

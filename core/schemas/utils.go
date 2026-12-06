@@ -2708,6 +2708,9 @@ func IsOpus55Plus(model string) bool {
 
 // IsSonnet55Plus checks if the model is Claude Sonnet 5.5, matching the
 // Bedrock/Vertex/date-suffixed forms.
+//
+// Sonnet 5.5 doesn't support forced tool use: tool_choice any/tool return a 400
+// (https://platform.claude.com/docs/en/models/sonnet-5-5/whats-new-sonnet-5-5).
 func IsSonnet55Plus(model string) bool {
 	m := strings.ToLower(model)
 	return strings.Contains(m, "sonnet-5-5") || strings.Contains(m, "sonnet-5.5")
@@ -2735,6 +2738,8 @@ func DefaultSupportsDecisions(model string) bool {
 
 // DefaultSupportsForcedToolChoice is the name-based fallback for
 // ModelCaps.SupportsForcedToolChoice, used when the datasheet says nothing.
+// Excludes Fable 5.1, Opus 5.5+, and Sonnet 5.5+ because forced tool use
+// (tool_choice "any"/"tool") returns a 400 on those models.
 func DefaultSupportsForcedToolChoice(model string) bool {
 	return !IsFable51(model) && !IsOpus55Plus(model) && !IsSonnet55Plus(model)
 }

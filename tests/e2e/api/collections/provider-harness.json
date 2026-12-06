@@ -386997,6 +386997,52 @@
           }
         }
       ]
+    },
+    {
+      "name": "447. Bedrock Converse ca.anthropic.claude-sonnet-5-5 drops forced toolChoice (#10805)",
+      "item": [
+        {
+          "name": "bedrock/ca.anthropic.claude-sonnet-5-5 Converse (toolChoice any)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Bedrock Converse succeeds', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"messages\": [{\"role\":\"user\",\"content\":[{\"text\":\"What is the weather in Paris?\"}]}],\n  \"toolConfig\": {\"tools\":[{\"toolSpec\":{\"name\":\"get_weather\",\"description\":\"Get weather\",\"inputSchema\":{\"json\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}}}],\"toolChoice\":{\"any\":{}}}\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/bedrock/model/ca.anthropic.claude-sonnet-5-5/converse",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "bedrock",
+                "model",
+                "ca.anthropic.claude-sonnet-5-5",
+                "converse"
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }
