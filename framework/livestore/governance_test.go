@@ -443,6 +443,41 @@ func TestUnreadableModelRouterFailsTheLoadAndKeepsItsRecordOnRefresh(t *testing.
 	require.Same(t, fine, kept, "a refresh that cannot read the row keeps the record")
 }
 
+// TestModelRoutersAreFoundByTheRoutingRulesTheyWereMadeFrom checks that a router is found by each
+// routing rule its meta names, in ID order when several routers name one rule, that a router not
+// made from a rule is found by none, and that a removed router leaves the index.
+func TestModelRoutersAreFoundByTheRoutingRulesTheyWereMadeFrom(t *testing.T) {
+	ctx := context.Background()
+	cs := governanceDB(t)
+	for _, r := range []configstore.ModelRouter{
+		{ID: "tier-simple", Name: "Simple tier", Mode: tables.ModelRouterModeConditional, Meta: &tables.ModelRouterMeta{RoutingRuleIDs: []string{"tier-simple", "tier-medium"}}},
+		{ID: "promo", Name: "Promo", Mode: tables.ModelRouterModeConditional, Meta: &tables.ModelRouterMeta{RoutingRuleIDs: []string{"promo"}}},
+		{ID: "promo-2", Name: "Promo (2)", Mode: tables.ModelRouterModeConditional, Meta: &tables.ModelRouterMeta{RoutingRuleIDs: []string{"promo"}}},
+		{ID: "support", Name: "Support desk", Mode: tables.ModelRouterModeConditional},
+	} {
+		require.NoError(t, cs.CreateModelRouter(ctx, &r))
+	}
+	s := loadedGovernance(t, cs.DB())
+	ids := func(rule string) []string {
+		var out []string
+		for _, r := range s.Collections.ModelRouters.List(registry.ModelRouterByRoutingRule, rule) {
+			out = append(out, r.Router.ID)
+		}
+		return out
+	}
+
+	require.Equal(t, []string{"tier-simple"}, ids("tier-medium"), "a merged rule names the router it went into")
+	require.Equal(t, []string{"promo", "promo-2"}, ids("promo"), "a split rule names every piece, in ID order")
+	first, ok := s.Collections.ModelRouters.GetBy(registry.ModelRouterByRoutingRule, "promo")
+	require.True(t, ok)
+	require.Equal(t, "promo", first.Router.ID, "the lowest ID first")
+	require.Empty(t, ids("support"), "a router not made from a rule is found by no rule")
+
+	require.NoError(t, cs.DeleteModelRouter(ctx, "promo"))
+	require.NoError(t, s.Refresh(ctx, []Ref{{Kind: KindModelRouter, ID: "promo"}}))
+	require.Equal(t, []string{"promo-2"}, ids("promo"), "a removed router leaves the index")
+}
+
 // TestPromptVersionsAreFoundByNumberAndLatest checks that prompt versions load with their messages,
 // are found by prompt and number and as their prompt's latest, follow a refresh of the whole kind,
 // and go with their prompt.

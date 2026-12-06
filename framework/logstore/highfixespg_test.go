@@ -136,6 +136,28 @@ func TestHighFixesPGRankingNameFallbackWalksIndexPerID(t *testing.T) {
 	assert.Contains(t, plan, "idx_logs_selected_key_ts", "the lookup must walk the (selected_key_id, timestamp) composite; plan:\n%s", plan)
 }
 
+// TestHighFixesPGRouterRankingNamesSkipLogsWalk pins that the model router
+// ranking never walks logs for a name: its id is the ModelRouterOrRuleID
+// expression, which no index serves, so the walk would read logs newest-first
+// until each id's newest row. The handler names every router that still exists
+// from its config, so a name the filter view cannot give is left unset.
+func TestHighFixesPGRouterRankingNamesSkipLogsWalk(t *testing.T) {
+	store, db := setupPerfTestDB(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	require.NoError(t, db.Exec(`
+		INSERT INTO logs (id, timestamp, object_type, provider, model, status, created_at, model_router_id, model_router_name)
+		VALUES ('mr-1', ?, 'chat_completion', 'openai', 'gpt-4o', 'success', ?, 'router-1', 'Router one')
+	`, now, now).Error)
+
+	capture := hfCaptureQueries(t, db)
+	names := store.resolveRankingNames(ctx, ModelRouterOrRuleID, ModelRouterOrRuleName, []string{"router-1"})
+	assert.Empty(t, names, "a router's name is not read from logs")
+	for _, st := range capture.snapshot() {
+		assert.NotContains(t, st.sql, "LATERAL", "no per-id walk of logs for router names: %s", st.sql)
+	}
+}
+
 // hfInsertNamedLogWithKey writes one logs row carrying a provider key id and name.
 func hfInsertNamedLogWithKey(t *testing.T, db *gorm.DB, id string, ts time.Time, keyID, keyName string) {
 	t.Helper()
