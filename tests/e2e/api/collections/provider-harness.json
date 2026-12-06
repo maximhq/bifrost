@@ -384236,6 +384236,213 @@
       ]
     },
     {
+      "name": "399. Vertex error-body credential eviction (vertex body lifecycle) [SERIAL]",
+      "description": "Local OAuth/TLS fixture regression for #8283 / PR #8284. Start vertex-endpoint-fixture.mjs with --body-lifecycle --app-dir <dir>, start the gateway using that directory, and pass its harness-environment.json. The opt-in enables streamed unary responses. The cases run serially because they share a token counter. Each case receives 401/403 with invalid gzip, then makes a valid request and asserts exactly one new OAuth exchange. Without the converter callback the status/cause still pass but no token is fetched. Covers chat and Responses on custom endpoints and compaction on the OpenAI publisher. No paid provider traffic; no persistent resources are created.",
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "if (pm.variables.get('vertexBodyLifecycleFixture') !== '1') pm.execution.skipRequest();"
+            ]
+          }
+        },
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "var expected = Number(pm.info.requestName.match(/\\[EXPECT-(\\d+)\\]/)[1]);",
+              "pm.test('the upstream auth status and read cause survive', function () {",
+              "  pm.expect(pm.response.code, pm.response.text()).to.equal(expected);",
+              "  pm.expect(pm.response.text()).to.include('gzip: invalid header');",
+              "});",
+              "var counterUrl = pm.variables.get('vertexOAuthCounterUrl') || 'http://127.0.0.1:8792/__tokens';",
+              "pm.sendRequest(counterUrl, function (err, before) {",
+              "  pm.test('OAuth counter is reachable', function () { pm.expect(err, String(err)).to.equal(null); pm.expect(before.code).to.equal(200); });",
+              "  if (err || !before || before.code !== 200) return;",
+              "  var count = before.json().data[0].requests;",
+              "  var headers = { 'Content-Type': 'application/json', 'x-bf-api-key': pm.request.headers.get('x-bf-api-key') };",
+              "  var followUp = JSON.parse(pm.variables.replaceIn(pm.request.body.raw));",
+              "  if ('stream' in followUp) followUp.stream = false;",
+              "  if (followUp.messages) followUp.messages[0].content = 'hi'; else followUp.input = 'hi';",
+              "  pm.sendRequest({ url: pm.variables.replaceIn(pm.request.url.toString()), method: 'POST', header: headers, body: { mode: 'raw', raw: JSON.stringify(followUp) } }, function (followErr, follow) {",
+              "    pm.test('the next request succeeds after the auth rejection', function () {",
+              "      pm.expect(followErr, String(followErr)).to.equal(null);",
+              "      pm.expect(follow.code, follow.text()).to.equal(200);",
+              "      pm.expect(follow.text()).to.include('hello');",
+              "    });",
+              "    pm.sendRequest(counterUrl, function (counterErr, after) {",
+              "      pm.test('the rejected token source was rebuilt exactly once', function () {",
+              "        pm.expect(counterErr, String(counterErr)).to.equal(null);",
+              "        pm.expect(after.code).to.equal(200);",
+              "        pm.expect(after.json().data[0].requests).to.equal(count + 1);",
+              "      });",
+              "    });",
+              "  });",
+              "});"
+            ]
+          }
+        }
+      ],
+      "item": [
+        {
+          "name": "399.1 Vertex rawPredict chat/completions unary credential reload after unreadable auth error (vertex body lifecycle) [EXPECT-401] - #8283",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-api-key",
+                "value": "vertex-us-central1"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"{{vertexRawPredictModel}}\",\n  \"stream\": false,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"body-lifecycle-auth-401\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "399.2 Vertex chat endpoint chat/completions stream credential reload after unreadable auth error (vertex body lifecycle) [EXPECT-403] - #8283",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-api-key",
+                "value": "vertex-us-central1"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"{{vertexChatEndpointModel}}\",\n  \"stream\": true,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"body-lifecycle-auth-403\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "399.3 Vertex rawPredict responses unary credential reload after unreadable auth error (vertex body lifecycle) [EXPECT-403] - #8283",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-api-key",
+                "value": "vertex-us-central1"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"{{vertexRawPredictModel}}\",\n  \"stream\": false,\n  \"input\": \"body-lifecycle-auth-403\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "399.4 Vertex chat endpoint responses stream credential reload after unreadable auth error (vertex body lifecycle) [EXPECT-401] - #8283",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-api-key",
+                "value": "vertex-us-central1"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"{{vertexChatEndpointModel}}\",\n  \"stream\": true,\n  \"input\": \"body-lifecycle-auth-401\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "399.5 Vertex OpenAI publisher compaction reloads credentials after an unreadable auth error (vertex body lifecycle) [EXPECT-401] - #8283",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-api-key",
+                "value": "vertex-global"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/gpt-6.2-sol\",\n  \"input\": \"body-lifecycle-auth-401\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses/compact",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses",
+                "compact"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
       "name": "408. OpenRouter Key-scoped discovery (#9655)",
       "description": "OpenRouter model discovery must not append models from supplemental catalogs outside the authenticated user catalog. Local fixture: node tests/e2e/api/runners/openrouter-model-discovery-fixture.mjs 18955. Use an isolated Bifrost with only OpenRouter, network_config.base_url=http://127.0.0.1:18955, key value openrouter-discovery-fixture, models=[\"*\"], and client.enforce_auth_on_inference=false. Set openrouterDiscoveryFixture=1 for this folder. Both authenticated main and user catalogs contain only openai/fixture-allowed; the supplemental embeddings catalog contains qwen/fixture-restricted-embedding. The specified-provider, aggregate, and OpenAI-compatible routes must return only the permitted model.",
       "event": [
@@ -385370,281 +385577,6 @@
       ]
     },
     {
-      "name": "446. Tool schemas keep an explicit required: [] (empty required array) (#6404)",
-      "description": "A zero-argument tool schema sent with \"required\": [] lost the array when Bifrost re-encoded the request, because ToolFunctionParameters.Required was tagged omitempty and DeepCopyToolFunctionParameters turned an empty slice into nil. OpenAI-compatible strict validators (OpenAI, Bedrock Mantle) then reject the tool with \"required is required to be supplied\". Cases 1-2 pin the strict OpenAI routes. Cases 3-4 pin that the now-preserved required: [] is accepted by Anthropic on /v1/responses and by Bedrock Converse on /v1/chat/completions, the two non-OpenAI wire formats that serialize the schema verbatim. Case 5 pins the route where #6404 was reported: strict /v1/responses on Bedrock Mantle (openai.gpt-5.6-sol), asserting required: [] in the outbound raw_request.",
-      "item": [
-        {
-          "name": "446.1 openai/gpt-4o-mini responses strict (empty required array) - #6404",
-          "request": {
-            "method": "POST",
-            "header": [
-              {
-                "key": "Content-Type",
-                "value": "application/json"
-              }
-            ],
-            "body": {
-              "mode": "raw",
-              "raw": "{\n  \"model\": \"openai/gpt-4o-mini\",\n  \"input\": \"Call get_current_time. It takes no arguments.\",\n  \"max_output_tokens\": 256,\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"name\": \"get_current_time\",\n      \"description\": \"Return the current time.\",\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": {},\n        \"required\": [],\n        \"additionalProperties\": false\n      },\n      \"strict\": true\n    }\n  ],\n  \"tool_choice\": {\n    \"type\": \"function\",\n    \"name\": \"get_current_time\"\n  }\n}"
-            },
-            "url": {
-              "raw": "{{baseUrl}}/v1/responses",
-              "host": [
-                "{{baseUrl}}"
-              ],
-              "path": [
-                "v1",
-                "responses"
-              ]
-            }
-          },
-          "event": [
-            {
-              "listen": "test",
-              "script": {
-                "type": "text/javascript",
-                "exec": [
-                  "var name = '446.1';",
-                  "var raw = pm.response.text() || '';",
-                  "pm.test(name + ' the zero-argument tool schema with required: [] is accepted', function () {",
-                  "  pm.expect(pm.response.code, 'failed: ' + raw).to.be.below(400);",
-                  "});",
-                  "var j = {}; try { j = pm.response.json(); } catch (e) { pm.expect.fail(name + ' response was not JSON: ' + raw.slice(0, 300)); }",
-                  "var calls = (j.output || []).filter(function (o) { return o && o.type === 'function_call'; }).map(function (o) { return { name: o.name, args: o.arguments }; });",
-                  "pm.test(name + ' the forced tool is called with an empty arguments object', function () {",
-                  "  pm.expect(calls.length, 'no tool call in response: ' + raw.slice(0, 500)).to.be.above(0);",
-                  "  pm.expect(calls[0].name).to.eql('get_current_time');",
-                  "  pm.expect(calls[0].args, 'missing function arguments: ' + raw.slice(0, 500)).to.be.a('string').and.not.empty;",
-                  "  var args = JSON.parse(calls[0].args);",
-                  "  pm.expect(args !== null && typeof args === 'object' && !Array.isArray(args), 'expected an arguments object: ' + calls[0].args).to.be.true;",
-                  "  pm.expect(Object.keys(args), 'expected empty arguments: ' + calls[0].args).to.have.length(0);",
-                  "});"
-                ]
-              }
-            }
-          ]
-        },
-        {
-          "name": "446.2 openai/gpt-4o-mini chat strict (empty required array) - #6404",
-          "request": {
-            "method": "POST",
-            "header": [
-              {
-                "key": "Content-Type",
-                "value": "application/json"
-              }
-            ],
-            "body": {
-              "mode": "raw",
-              "raw": "{\n  \"model\": \"openai/gpt-4o-mini\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Call get_current_time. It takes no arguments.\"\n    }\n  ],\n  \"max_tokens\": 256,\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"function\": {\n        \"name\": \"get_current_time\",\n        \"description\": \"Return the current time.\",\n        \"parameters\": {\n          \"type\": \"object\",\n          \"properties\": {},\n          \"required\": [],\n          \"additionalProperties\": false\n        },\n        \"strict\": true\n      }\n    }\n  ],\n  \"tool_choice\": {\n    \"type\": \"function\",\n    \"function\": {\n      \"name\": \"get_current_time\"\n    }\n  }\n}"
-            },
-            "url": {
-              "raw": "{{baseUrl}}/v1/chat/completions",
-              "host": [
-                "{{baseUrl}}"
-              ],
-              "path": [
-                "v1",
-                "chat",
-                "completions"
-              ]
-            }
-          },
-          "event": [
-            {
-              "listen": "test",
-              "script": {
-                "type": "text/javascript",
-                "exec": [
-                  "var name = '446.2';",
-                  "var raw = pm.response.text() || '';",
-                  "pm.test(name + ' the zero-argument tool schema with required: [] is accepted', function () {",
-                  "  pm.expect(pm.response.code, 'failed: ' + raw).to.be.below(400);",
-                  "});",
-                  "var j = {}; try { j = pm.response.json(); } catch (e) { pm.expect.fail(name + ' response was not JSON: ' + raw.slice(0, 300)); }",
-                  "var calls = ((((j.choices || [])[0] || {}).message || {}).tool_calls || []).map(function (c) { return { name: (c.function || {}).name, args: (c.function || {}).arguments }; });",
-                  "pm.test(name + ' the forced tool is called with an empty arguments object', function () {",
-                  "  pm.expect(calls.length, 'no tool call in response: ' + raw.slice(0, 500)).to.be.above(0);",
-                  "  pm.expect(calls[0].name).to.eql('get_current_time');",
-                  "  pm.expect(calls[0].args, 'missing function arguments: ' + raw.slice(0, 500)).to.be.a('string').and.not.empty;",
-                  "  var args = JSON.parse(calls[0].args);",
-                  "  pm.expect(args !== null && typeof args === 'object' && !Array.isArray(args), 'expected an arguments object: ' + calls[0].args).to.be.true;",
-                  "  pm.expect(Object.keys(args), 'expected empty arguments: ' + calls[0].args).to.have.length(0);",
-                  "});"
-                ]
-              }
-            }
-          ]
-        },
-        {
-          "name": "446.3 anthropic/claude-haiku-4-5 responses (empty required array) - #6404",
-          "request": {
-            "method": "POST",
-            "header": [
-              {
-                "key": "Content-Type",
-                "value": "application/json"
-              }
-            ],
-            "body": {
-              "mode": "raw",
-              "raw": "{\n  \"model\": \"anthropic/claude-haiku-4-5\",\n  \"input\": \"Call get_current_time. It takes no arguments.\",\n  \"max_output_tokens\": 256,\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"name\": \"get_current_time\",\n      \"description\": \"Return the current time.\",\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": {},\n        \"required\": [],\n        \"additionalProperties\": false\n      }\n    }\n  ],\n  \"tool_choice\": {\n    \"type\": \"function\",\n    \"name\": \"get_current_time\"\n  }\n}"
-            },
-            "url": {
-              "raw": "{{baseUrl}}/v1/responses",
-              "host": [
-                "{{baseUrl}}"
-              ],
-              "path": [
-                "v1",
-                "responses"
-              ]
-            }
-          },
-          "event": [
-            {
-              "listen": "test",
-              "script": {
-                "type": "text/javascript",
-                "exec": [
-                  "var name = '446.3';",
-                  "var raw = pm.response.text() || '';",
-                  "pm.test(name + ' the zero-argument tool schema with required: [] is accepted', function () {",
-                  "  pm.expect(pm.response.code, 'failed: ' + raw).to.be.below(400);",
-                  "});",
-                  "var j = {}; try { j = pm.response.json(); } catch (e) { pm.expect.fail(name + ' response was not JSON: ' + raw.slice(0, 300)); }",
-                  "var calls = (j.output || []).filter(function (o) { return o && o.type === 'function_call'; }).map(function (o) { return { name: o.name, args: o.arguments }; });",
-                  "pm.test(name + ' the forced tool is called with an empty arguments object', function () {",
-                  "  pm.expect(calls.length, 'no tool call in response: ' + raw.slice(0, 500)).to.be.above(0);",
-                  "  pm.expect(calls[0].name).to.eql('get_current_time');",
-                  "  pm.expect(calls[0].args, 'missing function arguments: ' + raw.slice(0, 500)).to.be.a('string').and.not.empty;",
-                  "  var args = JSON.parse(calls[0].args);",
-                  "  pm.expect(args !== null && typeof args === 'object' && !Array.isArray(args), 'expected an arguments object: ' + calls[0].args).to.be.true;",
-                  "  pm.expect(Object.keys(args), 'expected empty arguments: ' + calls[0].args).to.have.length(0);",
-                  "});"
-                ]
-              }
-            }
-          ]
-        },
-        {
-          "name": "446.4 bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0 chat (empty required array) - #6404",
-          "request": {
-            "method": "POST",
-            "header": [
-              {
-                "key": "Content-Type",
-                "value": "application/json"
-              }
-            ],
-            "body": {
-              "mode": "raw",
-              "raw": "{\n  \"model\": \"bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Call get_current_time. It takes no arguments.\"\n    }\n  ],\n  \"max_tokens\": 256,\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"function\": {\n        \"name\": \"get_current_time\",\n        \"description\": \"Return the current time.\",\n        \"parameters\": {\n          \"type\": \"object\",\n          \"properties\": {},\n          \"required\": [],\n          \"additionalProperties\": false\n        }\n      }\n    }\n  ],\n  \"tool_choice\": {\n    \"type\": \"function\",\n    \"function\": {\n      \"name\": \"get_current_time\"\n    }\n  }\n}"
-            },
-            "url": {
-              "raw": "{{baseUrl}}/v1/chat/completions",
-              "host": [
-                "{{baseUrl}}"
-              ],
-              "path": [
-                "v1",
-                "chat",
-                "completions"
-              ]
-            }
-          },
-          "event": [
-            {
-              "listen": "test",
-              "script": {
-                "type": "text/javascript",
-                "exec": [
-                  "var name = '446.4';",
-                  "var raw = pm.response.text() || '';",
-                  "pm.test(name + ' the zero-argument tool schema with required: [] is accepted', function () {",
-                  "  pm.expect(pm.response.code, 'failed: ' + raw).to.be.below(400);",
-                  "});",
-                  "var j = {}; try { j = pm.response.json(); } catch (e) { pm.expect.fail(name + ' response was not JSON: ' + raw.slice(0, 300)); }",
-                  "var calls = ((((j.choices || [])[0] || {}).message || {}).tool_calls || []).map(function (c) { return { name: (c.function || {}).name, args: (c.function || {}).arguments }; });",
-                  "pm.test(name + ' the forced tool is called with an empty arguments object', function () {",
-                  "  pm.expect(calls.length, 'no tool call in response: ' + raw.slice(0, 500)).to.be.above(0);",
-                  "  pm.expect(calls[0].name).to.eql('get_current_time');",
-                  "  pm.expect(calls[0].args, 'missing function arguments: ' + raw.slice(0, 500)).to.be.a('string').and.not.empty;",
-                  "  var args = JSON.parse(calls[0].args);",
-                  "  pm.expect(args !== null && typeof args === 'object' && !Array.isArray(args), 'expected an arguments object: ' + calls[0].args).to.be.true;",
-                  "  pm.expect(Object.keys(args), 'expected empty arguments: ' + calls[0].args).to.have.length(0);",
-                  "});"
-                ]
-              }
-            }
-          ]
-        },
-        {
-          "name": "446.5 bedrock_mantle/openai.gpt-5.6-sol responses strict (empty required array) - #6404",
-          "request": {
-            "method": "POST",
-            "header": [
-              {
-                "key": "Content-Type",
-                "value": "application/json"
-              },
-              {
-                "key": "x-bf-send-back-raw-request",
-                "value": "true"
-              }
-            ],
-            "body": {
-              "mode": "raw",
-              "raw": "{\n  \"model\": \"bedrock_mantle/openai.gpt-5.6-sol\",\n  \"input\": \"Call get_current_time. It takes no arguments.\",\n  \"max_output_tokens\": 512,\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"name\": \"get_current_time\",\n      \"description\": \"Return the current time.\",\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": {},\n        \"required\": [],\n        \"additionalProperties\": false\n      },\n      \"strict\": true\n    }\n  ],\n  \"tool_choice\": {\n    \"type\": \"function\",\n    \"name\": \"get_current_time\"\n  }\n}"
-            },
-            "url": {
-              "raw": "{{baseUrl}}/v1/responses",
-              "host": [
-                "{{baseUrl}}"
-              ],
-              "path": [
-                "v1",
-                "responses"
-              ]
-            }
-          },
-          "event": [
-            {
-              "listen": "test",
-              "script": {
-                "type": "text/javascript",
-                "exec": [
-                  "var name = '446.5';",
-                  "var raw = pm.response.text() || '';",
-                  "pm.test(name + ' the zero-argument tool schema with required: [] is accepted', function () {",
-                  "  pm.expect(pm.response.code, 'failed: ' + raw).to.be.below(400);",
-                  "});",
-                  "var j = {}; try { j = pm.response.json(); } catch (e) { pm.expect.fail(name + ' response was not JSON: ' + raw.slice(0, 300)); }",
-                  "var rr = (j.extra_fields || {}).raw_request;",
-                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
-                  "pm.test(name + ' required: [] reaches Bedrock Mantle', function () {",
-                  "  pm.expect(rr, 'raw_request missing - x-bf-send-back-raw-request not honored: ' + raw.slice(0, 300)).to.be.an('object');",
-                  "  var fn = (rr.tools || []).filter(function (t) { return t.name === 'get_current_time'; })[0];",
-                  "  pm.expect(fn, 'get_current_time missing from outbound tools: ' + JSON.stringify(rr).slice(0, 600)).to.be.an('object');",
-                  "  pm.expect(fn.parameters.required, 'required dropped before the provider: ' + JSON.stringify(fn)).to.be.an('array').that.is.empty;",
-                  "});",
-                  "var calls = (j.output || []).filter(function (o) { return o && o.type === 'function_call'; }).map(function (o) { return { name: o.name, args: o.arguments }; });",
-                  "pm.test(name + ' the forced tool is called with an empty arguments object', function () {",
-                  "  pm.expect(calls.length, 'no tool call in response: ' + raw.slice(0, 500)).to.be.above(0);",
-                  "  pm.expect(calls[0].name).to.eql('get_current_time');",
-                  "  pm.expect(calls[0].args, 'missing function arguments: ' + raw.slice(0, 500)).to.be.a('string').and.not.empty;",
-                  "  var args = JSON.parse(calls[0].args);",
-                  "  pm.expect(args !== null && typeof args === 'object' && !Array.isArray(args), 'expected an arguments object: ' + calls[0].args).to.be.true;",
-                  "  pm.expect(Object.keys(args), 'expected empty arguments: ' + calls[0].args).to.have.length(0);",
-                  "});"
-                ]
-              }
-            }
-          ]
-        }
-      ]
-    },
-    {
       "name": "444. Stream body lifecycle (stream-body-lifecycle) (#8283 / PR #8284)",
       "description": "Response headers do not end socket ownership. The local provider-error-fixture holds an error body, a gzip header, or the HTTP body after an in-band SSE error open for five seconds. With a one-second stream idle timeout, every gateway response must finish before that fixture fallback: 504 for error materialization, the existing 500 stream-read error for gzip initialization, and a 200 SSE response preserving the in-band upstream error for cleanup drain. Each case creates and deletes its own unique keyless custom OpenAI provider; no paid provider is called. Start node tests/e2e/api/runners/provider-error-fixture.mjs and set providerErrorFixture=1 in the Newman environment to run FEATURE=stream-body-lifecycle. Set providerErrorFixtureUrl if the fixture is served somewhere other than http://127.0.0.1:8791. The large-unary case needs a gateway that enables large-response handoff below 2 MiB. The fixture config sets a 1 MiB threshold for gateways with the large-payload hook. The test checks an upstream-only usage field that the buffered response drops. Mid-read cancellation, explicit deadlines, first-token aborts and connection reuse are covered by the local Go regression tests. Four rejection cases additionally pin 401 and 403 auth statuses, 429 with Retry-After seconds, and a truncated gzip 503 with retry-after-ms after failed error-body reads; the 403 case enters through the OpenAI SDK route. The ordinary read failure remains a provider rejection with its original cause.",
       "event": [
@@ -386083,59 +386015,217 @@
       ]
     },
     {
-      "name": "399. Vertex error-body credential eviction (vertex body lifecycle) [SERIAL]",
-      "description": "Local OAuth/TLS fixture regression for #8283 / PR #8284. Start vertex-endpoint-fixture.mjs with --body-lifecycle --app-dir <dir>, start the gateway using that directory, and pass its harness-environment.json. The opt-in enables streamed unary responses. The cases run serially because they share a token counter. Each case receives 401/403 with invalid gzip, then makes a valid request and asserts exactly one new OAuth exchange. Without the converter callback the status/cause still pass but no token is fetched. Covers chat and Responses on custom endpoints and compaction on the OpenAI publisher. No paid provider traffic; no persistent resources are created.",
-      "event": [
-        {
-          "listen": "prerequest",
-          "script": {
-            "type": "text/javascript",
-            "exec": [
-              "if (pm.variables.get('vertexBodyLifecycleFixture') !== '1') pm.execution.skipRequest();"
-            ]
-          }
-        },
-        {
-          "listen": "test",
-          "script": {
-            "type": "text/javascript",
-            "exec": [
-              "var expected = Number(pm.info.requestName.match(/\\[EXPECT-(\\d+)\\]/)[1]);",
-              "pm.test('the upstream auth status and read cause survive', function () {",
-              "  pm.expect(pm.response.code, pm.response.text()).to.equal(expected);",
-              "  pm.expect(pm.response.text()).to.include('gzip: invalid header');",
-              "});",
-              "var counterUrl = pm.variables.get('vertexOAuthCounterUrl') || 'http://127.0.0.1:8792/__tokens';",
-              "pm.sendRequest(counterUrl, function (err, before) {",
-              "  pm.test('OAuth counter is reachable', function () { pm.expect(err, String(err)).to.equal(null); pm.expect(before.code).to.equal(200); });",
-              "  if (err || !before || before.code !== 200) return;",
-              "  var count = before.json().data[0].requests;",
-              "  var headers = { 'Content-Type': 'application/json', 'x-bf-api-key': pm.request.headers.get('x-bf-api-key') };",
-              "  var followUp = JSON.parse(pm.variables.replaceIn(pm.request.body.raw));",
-              "  if ('stream' in followUp) followUp.stream = false;",
-              "  if (followUp.messages) followUp.messages[0].content = 'hi'; else followUp.input = 'hi';",
-              "  pm.sendRequest({ url: pm.variables.replaceIn(pm.request.url.toString()), method: 'POST', header: headers, body: { mode: 'raw', raw: JSON.stringify(followUp) } }, function (followErr, follow) {",
-              "    pm.test('the next request succeeds after the auth rejection', function () {",
-              "      pm.expect(followErr, String(followErr)).to.equal(null);",
-              "      pm.expect(follow.code, follow.text()).to.equal(200);",
-              "      pm.expect(follow.text()).to.include('hello');",
-              "    });",
-              "    pm.sendRequest(counterUrl, function (counterErr, after) {",
-              "      pm.test('the rejected token source was rebuilt exactly once', function () {",
-              "        pm.expect(counterErr, String(counterErr)).to.equal(null);",
-              "        pm.expect(after.code).to.equal(200);",
-              "        pm.expect(after.json().data[0].requests).to.equal(count + 1);",
-              "      });",
-              "    });",
-              "  });",
-              "});"
-            ]
-          }
-        }
-      ],
+      "name": "446. Tool schemas keep an explicit required: [] (empty required array) (#6404)",
+      "description": "A zero-argument tool schema sent with \"required\": [] lost the array when Bifrost re-encoded the request, because ToolFunctionParameters.Required was tagged omitempty and DeepCopyToolFunctionParameters turned an empty slice into nil. OpenAI-compatible strict validators (OpenAI, Bedrock Mantle) then reject the tool with \"required is required to be supplied\". Cases 1-2 pin the strict OpenAI routes. Cases 3-4 pin that the now-preserved required: [] is accepted by Anthropic on /v1/responses and by Bedrock Converse on /v1/chat/completions, the two non-OpenAI wire formats that serialize the schema verbatim. Case 5 pins the route where #6404 was reported: strict /v1/responses on Bedrock Mantle (openai.gpt-5.6-sol), asserting required: [] in the outbound raw_request.",
       "item": [
         {
-          "name": "399.1 Vertex rawPredict chat/completions unary credential reload after unreadable auth error (vertex body lifecycle) [EXPECT-401] - #8283",
+          "name": "446.1 openai/gpt-4o-mini responses strict (empty required array) - #6404",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-4o-mini\",\n  \"input\": \"Call get_current_time. It takes no arguments.\",\n  \"max_output_tokens\": 256,\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"name\": \"get_current_time\",\n      \"description\": \"Return the current time.\",\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": {},\n        \"required\": [],\n        \"additionalProperties\": false\n      },\n      \"strict\": true\n    }\n  ],\n  \"tool_choice\": {\n    \"type\": \"function\",\n    \"name\": \"get_current_time\"\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var name = '446.1';",
+                  "var raw = pm.response.text() || '';",
+                  "pm.test(name + ' the zero-argument tool schema with required: [] is accepted', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + raw).to.be.below(400);",
+                  "});",
+                  "var j = {}; try { j = pm.response.json(); } catch (e) { pm.expect.fail(name + ' response was not JSON: ' + raw.slice(0, 300)); }",
+                  "var calls = (j.output || []).filter(function (o) { return o && o.type === 'function_call'; }).map(function (o) { return { name: o.name, args: o.arguments }; });",
+                  "pm.test(name + ' the forced tool is called with an empty arguments object', function () {",
+                  "  pm.expect(calls.length, 'no tool call in response: ' + raw.slice(0, 500)).to.be.above(0);",
+                  "  pm.expect(calls[0].name).to.eql('get_current_time');",
+                  "  pm.expect(calls[0].args, 'missing function arguments: ' + raw.slice(0, 500)).to.be.a('string').and.not.empty;",
+                  "  var args = JSON.parse(calls[0].args);",
+                  "  pm.expect(args !== null && typeof args === 'object' && !Array.isArray(args), 'expected an arguments object: ' + calls[0].args).to.be.true;",
+                  "  pm.expect(Object.keys(args), 'expected empty arguments: ' + calls[0].args).to.have.length(0);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "446.2 openai/gpt-4o-mini chat strict (empty required array) - #6404",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-4o-mini\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Call get_current_time. It takes no arguments.\"\n    }\n  ],\n  \"max_tokens\": 256,\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"function\": {\n        \"name\": \"get_current_time\",\n        \"description\": \"Return the current time.\",\n        \"parameters\": {\n          \"type\": \"object\",\n          \"properties\": {},\n          \"required\": [],\n          \"additionalProperties\": false\n        },\n        \"strict\": true\n      }\n    }\n  ],\n  \"tool_choice\": {\n    \"type\": \"function\",\n    \"function\": {\n      \"name\": \"get_current_time\"\n    }\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var name = '446.2';",
+                  "var raw = pm.response.text() || '';",
+                  "pm.test(name + ' the zero-argument tool schema with required: [] is accepted', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + raw).to.be.below(400);",
+                  "});",
+                  "var j = {}; try { j = pm.response.json(); } catch (e) { pm.expect.fail(name + ' response was not JSON: ' + raw.slice(0, 300)); }",
+                  "var calls = ((((j.choices || [])[0] || {}).message || {}).tool_calls || []).map(function (c) { return { name: (c.function || {}).name, args: (c.function || {}).arguments }; });",
+                  "pm.test(name + ' the forced tool is called with an empty arguments object', function () {",
+                  "  pm.expect(calls.length, 'no tool call in response: ' + raw.slice(0, 500)).to.be.above(0);",
+                  "  pm.expect(calls[0].name).to.eql('get_current_time');",
+                  "  pm.expect(calls[0].args, 'missing function arguments: ' + raw.slice(0, 500)).to.be.a('string').and.not.empty;",
+                  "  var args = JSON.parse(calls[0].args);",
+                  "  pm.expect(args !== null && typeof args === 'object' && !Array.isArray(args), 'expected an arguments object: ' + calls[0].args).to.be.true;",
+                  "  pm.expect(Object.keys(args), 'expected empty arguments: ' + calls[0].args).to.have.length(0);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "446.3 anthropic/claude-haiku-4-5 responses (empty required array) - #6404",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"anthropic/claude-haiku-4-5\",\n  \"input\": \"Call get_current_time. It takes no arguments.\",\n  \"max_output_tokens\": 256,\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"name\": \"get_current_time\",\n      \"description\": \"Return the current time.\",\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": {},\n        \"required\": [],\n        \"additionalProperties\": false\n      }\n    }\n  ],\n  \"tool_choice\": {\n    \"type\": \"function\",\n    \"name\": \"get_current_time\"\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var name = '446.3';",
+                  "var raw = pm.response.text() || '';",
+                  "pm.test(name + ' the zero-argument tool schema with required: [] is accepted', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + raw).to.be.below(400);",
+                  "});",
+                  "var j = {}; try { j = pm.response.json(); } catch (e) { pm.expect.fail(name + ' response was not JSON: ' + raw.slice(0, 300)); }",
+                  "var calls = (j.output || []).filter(function (o) { return o && o.type === 'function_call'; }).map(function (o) { return { name: o.name, args: o.arguments }; });",
+                  "pm.test(name + ' the forced tool is called with an empty arguments object', function () {",
+                  "  pm.expect(calls.length, 'no tool call in response: ' + raw.slice(0, 500)).to.be.above(0);",
+                  "  pm.expect(calls[0].name).to.eql('get_current_time');",
+                  "  pm.expect(calls[0].args, 'missing function arguments: ' + raw.slice(0, 500)).to.be.a('string').and.not.empty;",
+                  "  var args = JSON.parse(calls[0].args);",
+                  "  pm.expect(args !== null && typeof args === 'object' && !Array.isArray(args), 'expected an arguments object: ' + calls[0].args).to.be.true;",
+                  "  pm.expect(Object.keys(args), 'expected empty arguments: ' + calls[0].args).to.have.length(0);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "446.4 bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0 chat (empty required array) - #6404",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Call get_current_time. It takes no arguments.\"\n    }\n  ],\n  \"max_tokens\": 256,\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"function\": {\n        \"name\": \"get_current_time\",\n        \"description\": \"Return the current time.\",\n        \"parameters\": {\n          \"type\": \"object\",\n          \"properties\": {},\n          \"required\": [],\n          \"additionalProperties\": false\n        }\n      }\n    }\n  ],\n  \"tool_choice\": {\n    \"type\": \"function\",\n    \"function\": {\n      \"name\": \"get_current_time\"\n    }\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var name = '446.4';",
+                  "var raw = pm.response.text() || '';",
+                  "pm.test(name + ' the zero-argument tool schema with required: [] is accepted', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + raw).to.be.below(400);",
+                  "});",
+                  "var j = {}; try { j = pm.response.json(); } catch (e) { pm.expect.fail(name + ' response was not JSON: ' + raw.slice(0, 300)); }",
+                  "var calls = ((((j.choices || [])[0] || {}).message || {}).tool_calls || []).map(function (c) { return { name: (c.function || {}).name, args: (c.function || {}).arguments }; });",
+                  "pm.test(name + ' the forced tool is called with an empty arguments object', function () {",
+                  "  pm.expect(calls.length, 'no tool call in response: ' + raw.slice(0, 500)).to.be.above(0);",
+                  "  pm.expect(calls[0].name).to.eql('get_current_time');",
+                  "  pm.expect(calls[0].args, 'missing function arguments: ' + raw.slice(0, 500)).to.be.a('string').and.not.empty;",
+                  "  var args = JSON.parse(calls[0].args);",
+                  "  pm.expect(args !== null && typeof args === 'object' && !Array.isArray(args), 'expected an arguments object: ' + calls[0].args).to.be.true;",
+                  "  pm.expect(Object.keys(args), 'expected empty arguments: ' + calls[0].args).to.have.length(0);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "446.5 bedrock_mantle/openai.gpt-5.6-sol responses strict (empty required array) - #6404",
           "request": {
             "method": "POST",
             "header": [
@@ -386144,13 +386234,109 @@
                 "value": "application/json"
               },
               {
-                "key": "x-bf-api-key",
-                "value": "vertex-us-central1"
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
               }
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"model\": \"{{vertexRawPredictModel}}\",\n  \"stream\": false,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"body-lifecycle-auth-401\"\n    }\n  ]\n}"
+              "raw": "{\n  \"model\": \"bedrock_mantle/openai.gpt-5.6-sol\",\n  \"input\": \"Call get_current_time. It takes no arguments.\",\n  \"max_output_tokens\": 512,\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"name\": \"get_current_time\",\n      \"description\": \"Return the current time.\",\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": {},\n        \"required\": [],\n        \"additionalProperties\": false\n      },\n      \"strict\": true\n    }\n  ],\n  \"tool_choice\": {\n    \"type\": \"function\",\n    \"name\": \"get_current_time\"\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var name = '446.5';",
+                  "var raw = pm.response.text() || '';",
+                  "pm.test(name + ' the zero-argument tool schema with required: [] is accepted', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + raw).to.be.below(400);",
+                  "});",
+                  "var j = {}; try { j = pm.response.json(); } catch (e) { pm.expect.fail(name + ' response was not JSON: ' + raw.slice(0, 300)); }",
+                  "var rr = (j.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "pm.test(name + ' required: [] reaches Bedrock Mantle', function () {",
+                  "  pm.expect(rr, 'raw_request missing - x-bf-send-back-raw-request not honored: ' + raw.slice(0, 300)).to.be.an('object');",
+                  "  var fn = (rr.tools || []).filter(function (t) { return t.name === 'get_current_time'; })[0];",
+                  "  pm.expect(fn, 'get_current_time missing from outbound tools: ' + JSON.stringify(rr).slice(0, 600)).to.be.an('object');",
+                  "  pm.expect(fn.parameters.required, 'required dropped before the provider: ' + JSON.stringify(fn)).to.be.an('array').that.is.empty;",
+                  "});",
+                  "var calls = (j.output || []).filter(function (o) { return o && o.type === 'function_call'; }).map(function (o) { return { name: o.name, args: o.arguments }; });",
+                  "pm.test(name + ' the forced tool is called with an empty arguments object', function () {",
+                  "  pm.expect(calls.length, 'no tool call in response: ' + raw.slice(0, 500)).to.be.above(0);",
+                  "  pm.expect(calls[0].name).to.eql('get_current_time');",
+                  "  pm.expect(calls[0].args, 'missing function arguments: ' + raw.slice(0, 500)).to.be.a('string').and.not.empty;",
+                  "  var args = JSON.parse(calls[0].args);",
+                  "  pm.expect(args !== null && typeof args === 'object' && !Array.isArray(args), 'expected an arguments object: ' + calls[0].args).to.be.true;",
+                  "  pm.expect(Object.keys(args), 'expected empty arguments: ' + calls[0].args).to.have.length(0);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "442. Cohere chat stream reports cached tokens (PR #8672) (cohere stream cached tokens)",
+      "description": "The Cohere chat completion stream built its final usage from message-end without usage.cached_tokens, so prompt_tokens_details.cached_read_tokens was never set on a stream, while the non-streaming chat conversion and both Responses conversions mapped it. The [write] row sends a long prefix that carries a per-run nonce so the first request is cold; the [read] row repeats it after a short pause and, with x-bf-send-back-raw-response, checks that the final streamed usage.prompt_tokens_details.cached_read_tokens equals delta.usage.cached_tokens on Cohere's raw message-end whenever Cohere reports a hit. Cache hits are best effort: when Cohere reports no cached tokens the row passes and logs that the cache was cold.",
+      "item": [
+        {
+          "name": "cohere/command-a-03-2025 /v1/chat/completions stream cached tokens [write] - cohere stream cached tokens",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.set('cohereCacheNonce8672', String(Date.now()) + Math.floor(Math.random() * 1e6));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var usage = null;",
+                  "(pm.response.text() || '').split('\\n').forEach(function (l) {",
+                  "  l = l.trim(); if (l.indexOf('data:') !== 0) { return; }",
+                  "  var s = l.slice(5).trim(); if (!s || s === '[DONE]') { return; }",
+                  "  var o; try { o = JSON.parse(s); } catch (e) { return; }",
+                  "  if (o.usage) { usage = o.usage; }",
+                  "});",
+                  "pm.test('cohere stream write: usage present in the stream', function () {",
+                  "  pm.expect(pm.response.code, 'request failed: ' + pm.response.text().slice(0, 400)).to.be.below(400);",
+                  "  pm.expect(usage, 'streamed usage').to.be.an('object');",
+                  "  pm.expect(usage.prompt_tokens, 'prompt_tokens').to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"cohere/command-a-03-2025\",\"max_tokens\":16,\"stream\":true,\"stream_options\":{\"include_usage\":true},\"messages\":[{\"role\":\"system\",\"content\":\"[cohere-stream-cache {{cohereCacheNonce8672}}] The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens.\"},{\"role\":\"user\",\"content\":\"Answer in one short word: is the sky blue?\"}]}"
             },
             "url": {
               "raw": "{{baseUrl}}/v1/chat/completions",
@@ -386166,7 +386352,51 @@
           }
         },
         {
-          "name": "399.2 Vertex chat endpoint chat/completions stream credential reload after unreadable auth error (vertex body lifecycle) [EXPECT-403] - #8283",
+          "name": "cohere/command-a-03-2025 /v1/chat/completions stream cached tokens [read] - cohere stream cached tokens",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Give Cohere's prompt cache time to propagate from the [write] row.",
+                  "var __t = Date.now(); while (Date.now() - __t < 2000) { /* busy-wait ~2s */ }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var usage = null, rawEnd = null;",
+                  "(pm.response.text() || '').split('\\n').forEach(function (l) {",
+                  "  l = l.trim(); if (l.indexOf('data:') !== 0) { return; }",
+                  "  var s = l.slice(5).trim(); if (!s || s === '[DONE]') { return; }",
+                  "  var o; try { o = JSON.parse(s); } catch (e) { return; }",
+                  "  if (o.usage) { usage = o.usage; }",
+                  "  var raw = o.extra_fields && o.extra_fields.raw_response;",
+                  "  if (typeof raw === 'string') { try { raw = JSON.parse(raw); } catch (e) { raw = null; } }",
+                  "  if (raw && raw.type === 'message-end') { rawEnd = raw; }",
+                  "});",
+                  "pm.test('cohere stream read: final usage and raw message-end present', function () {",
+                  "  pm.expect(pm.response.code, 'request failed: ' + pm.response.text().slice(0, 400)).to.be.below(400);",
+                  "  pm.expect(usage, 'streamed usage').to.be.an('object');",
+                  "  pm.expect(rawEnd, 'raw Cohere message-end not found in extra_fields.raw_response').to.be.an('object');",
+                  "});",
+                  "var rawCached = (rawEnd && rawEnd.delta && rawEnd.delta.usage && rawEnd.delta.usage.cached_tokens) || 0;",
+                  "if (rawCached > 0) {",
+                  "  pm.test('cohere stream read: cached_read_tokens equals Cohere message-end cached_tokens', function () {",
+                  "    var d = (usage && usage.prompt_tokens_details) || {};",
+                  "    pm.expect(d.cached_read_tokens, 'Cohere reported cached_tokens=' + rawCached + ' but streamed usage is ' + JSON.stringify(usage)).to.equal(rawCached);",
+                  "  });",
+                  "} else {",
+                  "  console.log('[cohere stream cached tokens] cache cold: Cohere reported no cached_tokens on message-end, cached_read_tokens not checked');",
+                  "}"
+                ]
+              }
+            }
+          ],
           "request": {
             "method": "POST",
             "header": [
@@ -386175,13 +386405,13 @@
                 "value": "application/json"
               },
               {
-                "key": "x-bf-api-key",
-                "value": "vertex-us-central1"
+                "key": "x-bf-send-back-raw-response",
+                "value": "true"
               }
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"model\": \"{{vertexChatEndpointModel}}\",\n  \"stream\": true,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"body-lifecycle-auth-403\"\n    }\n  ]\n}"
+              "raw": "{\"model\":\"cohere/command-a-03-2025\",\"max_tokens\":16,\"stream\":true,\"stream_options\":{\"include_usage\":true},\"messages\":[{\"role\":\"system\",\"content\":\"[cohere-stream-cache {{cohereCacheNonce8672}}] The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens. The quick brown fox jumps over the lazy dog while the harness counts cached prompt tokens.\"},{\"role\":\"user\",\"content\":\"Answer in one short word: is the sky blue?\"}]}"
             },
             "url": {
               "raw": "{{baseUrl}}/v1/chat/completions",
@@ -386192,97 +386422,6 @@
                 "v1",
                 "chat",
                 "completions"
-              ]
-            }
-          }
-        },
-        {
-          "name": "399.3 Vertex rawPredict responses unary credential reload after unreadable auth error (vertex body lifecycle) [EXPECT-403] - #8283",
-          "request": {
-            "method": "POST",
-            "header": [
-              {
-                "key": "Content-Type",
-                "value": "application/json"
-              },
-              {
-                "key": "x-bf-api-key",
-                "value": "vertex-us-central1"
-              }
-            ],
-            "body": {
-              "mode": "raw",
-              "raw": "{\n  \"model\": \"{{vertexRawPredictModel}}\",\n  \"stream\": false,\n  \"input\": \"body-lifecycle-auth-403\"\n}"
-            },
-            "url": {
-              "raw": "{{baseUrl}}/v1/responses",
-              "host": [
-                "{{baseUrl}}"
-              ],
-              "path": [
-                "v1",
-                "responses"
-              ]
-            }
-          }
-        },
-        {
-          "name": "399.4 Vertex chat endpoint responses stream credential reload after unreadable auth error (vertex body lifecycle) [EXPECT-401] - #8283",
-          "request": {
-            "method": "POST",
-            "header": [
-              {
-                "key": "Content-Type",
-                "value": "application/json"
-              },
-              {
-                "key": "x-bf-api-key",
-                "value": "vertex-us-central1"
-              }
-            ],
-            "body": {
-              "mode": "raw",
-              "raw": "{\n  \"model\": \"{{vertexChatEndpointModel}}\",\n  \"stream\": true,\n  \"input\": \"body-lifecycle-auth-401\"\n}"
-            },
-            "url": {
-              "raw": "{{baseUrl}}/v1/responses",
-              "host": [
-                "{{baseUrl}}"
-              ],
-              "path": [
-                "v1",
-                "responses"
-              ]
-            }
-          }
-        },
-        {
-          "name": "399.5 Vertex OpenAI publisher compaction reloads credentials after an unreadable auth error (vertex body lifecycle) [EXPECT-401] - #8283",
-          "request": {
-            "method": "POST",
-            "header": [
-              {
-                "key": "Content-Type",
-                "value": "application/json"
-              },
-              {
-                "key": "x-bf-api-key",
-                "value": "vertex-global"
-              }
-            ],
-            "body": {
-              "mode": "raw",
-              "raw": "{\n  \"model\": \"vertex/gpt-6.2-sol\",\n  \"input\": \"body-lifecycle-auth-401\"\n}"
-            },
-            "url": {
-              "raw": "{{baseUrl}}/v1/responses/compact",
-              "host": [
-                "{{baseUrl}}"
-              ],
-              "path": [
-                "v1",
-                "responses",
-                "compact"
               ]
             }
           }
