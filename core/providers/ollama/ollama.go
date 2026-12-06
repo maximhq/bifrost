@@ -171,7 +171,7 @@ func (provider *OllamaProvider) listNativeModelsByKey(ctx *schemas.BifrostContex
 		return nil, providerUtils.SetErrorLatency(providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseDecode, err), latency), false
 	}
 
-	trimmedBody := bytes.TrimSpace(body)
+	trimmedBody := bytes.Trim(body, " \t\r\n")
 	missingModelsArray := bytes.Equal(trimmedBody, []byte("null"))
 	if !missingModelsArray && bytes.HasPrefix(trimmedBody, []byte("{")) {
 		modelsField := gjson.GetBytes(body, "models")
