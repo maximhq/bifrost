@@ -2,6 +2,16 @@ import { expect, test } from '../../core/fixtures/base.fixture'
 import type { VirtualKeysPage } from './pages/virtual-keys.page'
 import { createVirtualKeyData } from './virtual-keys.data'
 import { expectListLoadError } from '../../core/utils/test-helpers'
+import { virtualKeysApi } from '../../core/actions/api'
+import {
+  clickSortHeader,
+  deleteEach,
+  expectRowOrder,
+  openSortMenu,
+  pickUsageSort,
+  rowNames,
+  withCleanup,
+} from '../../core/utils/sort-helpers'
 
 async function skipIfConfigStoreMissing(virtualKeysPage: VirtualKeysPage): Promise<void> {
   const missingConfigStore = await virtualKeysPage.page
@@ -53,6 +63,129 @@ test.describe('Virtual Keys Table', () => {
       return
     }
     await expect(virtualKeysPage.emptyState).toBeVisible({ timeout: 10000 })
+  })
+
+  test('sorts by name, budget and rate limit', async ({ page, request }) => {
+    // Created b, a, c: b has no limits, a a $50 budget and 5000 tokens, c a $10 budget and 1000 tokens. Budget
+    // usage only grows with traffic, so the usage menus are checked for the request they send, the
+    // header tag, and keys without the limit staying last.
+    const prefix = `E2E VK Sort ${Date.now()}`
+    const path = '/api/governance/virtual-keys'
+    const names = (...suffixes: string[]) => suffixes.map((s) => `${prefix} ${s}`)
+    const ids: string[] = []
+    const createKey = async (data: unknown) => {
+      const created = (await virtualKeysApi.create(request, data)) as { virtual_key: { id: string } }
+      ids.push(created.virtual_key.id)
+    }
+    await withCleanup(async () => {
+      await createKey({ name: `${prefix} b`, is_active: true })
+      await createKey({
+        name: `${prefix} a`,
+        is_active: true,
+        budgets: [{ max_limit: 50, reset_duration: '1M' }],
+        rate_limit: { token_max_limit: 5000, token_reset_duration: '1h' },
+      })
+      await createKey({
+        name: `${prefix} c`,
+        is_active: true,
+        budgets: [{ max_limit: 10, reset_duration: '1M' }],
+        rate_limit: { token_max_limit: 1000, token_reset_duration: '1h' },
+      })
+      await page.goto(`/workspace/governance/virtual-keys?search=${encodeURIComponent(prefix)}`)
+      await expectRowOrder(page, 'vk-row-', prefix, names('b', 'a', 'c'))
+
+      expect((await clickSortHeader(page, 'vk-sort-name', path, 'name', 'asc')).ok()).toBe(true)
+      await expectRowOrder(page, 'vk-row-', prefix, names('a', 'b', 'c'))
+      await clickSortHeader(page, 'vk-sort-name', path, 'name', 'desc')
+      await expectRowOrder(page, 'vk-row-', prefix, names('c', 'b', 'a'))
+
+      for (const direction of ['desc', 'asc'] as const) {
+        const res = await pickUsageSort(page, 'vk-sort-budget', path, 'budget_used', direction)
+        expect(res.ok()).toBe(true)
+        expect(new URL(res.url()).searchParams.get('order')).toBe(direction)
+        await expect(page.getByTestId('vk-sort-budget')).toContainText('% used')
+        await expect.poll(async () => (await rowNames(page, 'vk-row-', prefix)).at(-1)).toBe(`${prefix} b`)
+      }
+
+      expect((await pickUsageSort(page, 'vk-sort-budget', path, 'budget_spent', 'desc')).ok()).toBe(true)
+      await expect(page.getByTestId('vk-sort-budget')).toContainText('spent')
+
+      expect((await pickUsageSort(page, 'vk-sort-budget', path, 'budget_limit', 'desc')).ok()).toBe(true)
+      await expect(page.getByTestId('vk-sort-budget')).toContainText('limit')
+      await expectRowOrder(page, 'vk-row-', prefix, names('a', 'c', 'b'))
+
+      // From a, c, b: the token limits (c 1000, a 5000) reverse the first two.
+      expect((await pickUsageSort(page, 'vk-sort-rate-limit', path, 'rate_limit_token_limit', 'asc')).ok()).toBe(true)
+      await expect(page.getByTestId('vk-sort-rate-limit')).toContainText('token limit')
+      await expectRowOrder(page, 'vk-row-', prefix, names('c', 'a', 'b'))
+
+      // Back to the default order, b first, so the token usage sort has to move b to the end.
+      await openSortMenu(page, 'vk-sort-rate-limit')
+      await page.getByTestId('vk-sort-rate-limit-clear').click()
+      await expect(page).not.toHaveURL(/sort_by=/)
+      await expectRowOrder(page, 'vk-row-', prefix, names('b', 'a', 'c'))
+
+      expect((await pickUsageSort(page, 'vk-sort-rate-limit', path, 'rate_limit_tokens', 'desc')).ok()).toBe(true)
+      await expect.poll(async () => (await rowNames(page, 'vk-row-', prefix)).at(-1)).toBe(`${prefix} b`)
+
+      await openSortMenu(page, 'vk-sort-rate-limit')
+      await page.getByTestId('vk-sort-rate-limit-clear').click()
+      await expect(page).not.toHaveURL(/sort_by=/)
+    }, () => deleteEach('virtual key', ids, (id) => virtualKeysApi.delete(request, id)))
+  })
+
+  test('a sort menu closed by mouse returns focus without a ring, and with one after a key press', async ({ page, request }) => {
+    const name = `E2E VK Sort Focus ${Date.now()}`
+    const created = (await virtualKeysApi.create(request, { name, is_active: true })) as { virtual_key: { id: string } }
+    const header = page.getByTestId('vk-sort-budget')
+    const headerFocus = () =>
+      header.evaluate((el) => ({ focused: document.activeElement === el, ring: el.matches(':focus-visible') }))
+    await withCleanup(async () => {
+      await page.goto(`/workspace/governance/virtual-keys?search=${encodeURIComponent(name)}`)
+      await expect(page.getByTestId(`vk-row-${name}`)).toBeVisible()
+
+      // Opened by mouse, closed by clicking outside: focus returns to the header, without a ring.
+      await openSortMenu(page, 'vk-sort-budget')
+      await page.mouse.click(5, 5)
+      await expect(page.getByRole('menu')).toHaveCount(0)
+      await expect.poll(headerFocus).toEqual({ focused: true, ring: false })
+
+      // Opened by mouse, then used from the keyboard: Escape returns focus to the header with its ring.
+      await openSortMenu(page, 'vk-sort-budget')
+      await page.keyboard.press('ArrowDown')
+      await page.keyboard.press('Escape')
+      await expect(page.getByRole('menu')).toHaveCount(0)
+      await expect.poll(headerFocus).toEqual({ focused: true, ring: true })
+
+      // Opened by keyboard: the ring stays when it closes.
+      await page.keyboard.press('Enter')
+      await expect(page.getByRole('menu')).toBeVisible()
+      await page.keyboard.press('Escape')
+      await expect(page.getByRole('menu')).toHaveCount(0)
+      await expect.poll(headerFocus).toEqual({ focused: true, ring: true })
+    }, () => deleteEach('virtual key', [created.virtual_key.id], (id) => virtualKeysApi.delete(request, id)))
+  })
+
+  test('a budget tooltip over the header does not swallow the header click', async ({ page, request }) => {
+    // The first row's budget tooltip opens above its cell, over the Budget header. A click on the
+    // header there must reach the header, not the tooltip and through it the row's sheet.
+    const name = `E2E VK Tooltip ${Date.now()}`
+    const created = (await virtualKeysApi.create(request, {
+      name,
+      is_active: true,
+      budgets: [{ max_limit: 50, reset_duration: '1M' }],
+    })) as { virtual_key: { id: string } }
+    await withCleanup(async () => {
+      await page.goto(`/workspace/governance/virtual-keys?search=${encodeURIComponent(name)}`)
+      await page.getByTestId(`vk-row-${name}`).getByText('$50.00').hover()
+      await expect(page.locator('[data-slot="tooltip-content"]').first()).toBeVisible()
+      const box = (await page.getByTestId('vk-sort-budget').boundingBox())!
+      await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2, { steps: 10 })
+      await page.mouse.down()
+      await page.mouse.up()
+      await expect(page.getByRole('menu')).toBeVisible()
+      await expect(page).not.toHaveURL(/selected_vk=/)
+    }, () => deleteEach('virtual key', [created.virtual_key.id], (id) => virtualKeysApi.delete(request, id)))
   })
 
   test('should show the load error instead of the empty state when virtual keys fail to load', async ({ page }) => {
