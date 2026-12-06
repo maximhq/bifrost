@@ -10148,6 +10148,16 @@
               }
             }
           },
+          "401": {
+            "description": "Unauthorized — missing or invalid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "Internal server error",
             "content": {
@@ -10211,6 +10221,16 @@
           },
           "400": {
             "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized — missing or invalid credentials",
             "content": {
               "application/json": {
                 "schema": {
@@ -10290,6 +10310,16 @@
               }
             }
           },
+          "401": {
+            "description": "Unauthorized — missing or invalid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "Internal server error",
             "content": {
@@ -10353,6 +10383,16 @@
           },
           "400": {
             "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized — missing or invalid credentials",
             "content": {
               "application/json": {
                 "schema": {
@@ -10432,6 +10472,16 @@
               }
             }
           },
+          "401": {
+            "description": "Unauthorized — missing or invalid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "Internal server error",
             "content": {
@@ -10495,6 +10545,16 @@
           },
           "400": {
             "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized — missing or invalid credentials",
             "content": {
               "application/json": {
                 "schema": {
@@ -10717,6 +10777,16 @@
           },
           "400": {
             "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized — missing or invalid credentials",
             "content": {
               "application/json": {
                 "schema": {
@@ -11163,6 +11233,16 @@
               }
             }
           },
+          "401": {
+            "description": "Unauthorized — missing or invalid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "Internal server error",
             "content": {
@@ -11281,6 +11361,16 @@
           },
           "400": {
             "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized — missing or invalid credentials",
             "content": {
               "application/json": {
                 "schema": {
@@ -11882,6 +11972,16 @@
               }
             }
           },
+          "401": {
+            "description": "Unauthorized — missing or invalid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "Internal server error",
             "content": {
@@ -12416,7 +12516,7 @@
               "type": "integer",
               "default": 3600
             },
-            "description": "Override the default result TTL in seconds. Results expire after this duration from completion time."
+            "description": "Override the default result TTL in seconds. Results expire after this duration from completion time. The value is capped at 2592000 (30 days), or at the configured default `client.async_job_result_ttl` when that is longer. A larger value is clamped to the cap; the request is not rejected."
           }
         ],
         "requestBody": {
@@ -12682,6 +12782,16 @@
           },
           "400": {
             "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized — missing or invalid credentials",
             "content": {
               "application/json": {
                 "schema": {
@@ -13693,7 +13803,7 @@
               "type": "integer",
               "default": 3600
             },
-            "description": "Override the default result TTL in seconds. Results expire after this duration from completion time."
+            "description": "Override the default result TTL in seconds. Results expire after this duration from completion time. The value is capped at 2592000 (30 days), or at the configured default `client.async_job_result_ttl` when that is longer. A larger value is clamped to the cap; the request is not rejected."
           }
         ],
         "requestBody": {
@@ -14540,6 +14650,16 @@
           },
           "400": {
             "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized — missing or invalid credentials",
             "content": {
               "application/json": {
                 "schema": {
@@ -22341,7 +22461,7 @@
               "type": "integer",
               "default": 3600
             },
-            "description": "Override the default result TTL in seconds. Results expire after this duration from completion time."
+            "description": "Override the default result TTL in seconds. Results expire after this duration from completion time. The value is capped at 2592000 (30 days), or at the configured default `client.async_job_result_ttl` when that is longer. A larger value is clamped to the cap; the request is not rejected."
           }
         ],
         "requestBody": {
@@ -22470,6 +22590,35 @@
           },
           "400": {
             "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "type": {
+                      "type": "string",
+                      "default": "error"
+                    },
+                    "error": {
+                      "type": "object",
+                      "properties": {
+                        "type": {
+                          "type": "string",
+                          "description": "Error type (e.g., invalid_request_error, api_error)"
+                        },
+                        "message": {
+                          "type": "string",
+                          "description": "Error message"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized. When `enforce_auth_on_inference` is on, a request without a credential\nis refused, including an async submit sent with `x-bf-async: true`.\n",
             "content": {
               "application/json": {
                 "schema": {
@@ -43970,6 +44119,522 @@
         }
       }
     },
+    "/v0/management/auth-files": {
+      "get": {
+        "operationId": "listCliproxyAuthFiles",
+        "summary": "List credentials (v0 alias)",
+        "description": "v0 alias of `GET /v8/management/credentials` for stock T3 Code, which hardcodes\n`/v0/management` URLs. Response shape and data source are identical.\n",
+        "tags": [
+          "CLIProxyAPI"
+        ],
+        "security": [
+          {
+            "ManagementBearerAuth": []
+          },
+          {
+            "BasicAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "files"
+                  ],
+                  "properties": {
+                    "files": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/CliproxyCredential"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v0/management/auth-files/models": {
+      "get": {
+        "operationId": "listCliproxyAuthFileModels",
+        "summary": "List models available to a credential (v0 alias)",
+        "description": "v0 alias of `GET /v8/management/credentials/models`.\n",
+        "tags": [
+          "CLIProxyAPI"
+        ],
+        "security": [
+          {
+            "ManagementBearerAuth": []
+          },
+          {
+            "BasicAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "name",
+            "in": "query",
+            "required": true,
+            "description": "Virtual key ID",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "models"
+                  ],
+                  "properties": {
+                    "models": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "id"
+                        ],
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Missing credential id"
+          },
+          "404": {
+            "description": "Credential not found"
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v0/management/api-call": {
+      "post": {
+        "operationId": "cliproxyV0APICall",
+        "summary": "Rebuild an upstream quota probe (v0 alias)",
+        "description": "v0 alias of `POST /v8/management/requests/api-call`, with the same request and\nresponse shapes and the same URL restrictions.\n",
+        "tags": [
+          "CLIProxyAPI"
+        ],
+        "security": [
+          {
+            "ManagementBearerAuth": []
+          },
+          {
+            "BasicAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CliproxyAPICallRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CliproxyAPICallResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request or unsupported upstream URL"
+          },
+          "404": {
+            "description": "Credential not found"
+          },
+          "501": {
+            "description": "Unsupported reset-credit probe",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v0/management/reset-quota": {
+      "post": {
+        "operationId": "resetCliproxyV0Quota",
+        "summary": "Clear credential cooldown (v0 alias)",
+        "description": "v0 alias of `POST /v8/management/routing/cooldown/reset`. Validates the key, then\nanswers 501: OSS Bifrost has no persisted cooldown state to clear.\n",
+        "tags": [
+          "CLIProxyAPI"
+        ],
+        "security": [
+          {
+            "ManagementBearerAuth": []
+          },
+          {
+            "BasicAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "auth_index"
+                ],
+                "properties": {
+                  "auth_index": {
+                    "type": "string",
+                    "description": "Virtual key ID"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "501": {
+            "description": "Unsupported operation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request body"
+          },
+          "404": {
+            "description": "Credential not found"
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v8/management/credentials": {
+      "get": {
+        "operationId": "listCliproxyCredentials",
+        "summary": "List credentials",
+        "description": "Returns Bifrost virtual keys in the shape CLIProxyAPI uses for `GET /v8/management/credentials`.\nVirtual key secrets are never included. Requires the `cliproxyapi` plugin to be enabled.\n",
+        "tags": [
+          "CLIProxyAPI"
+        ],
+        "security": [
+          {
+            "ManagementBearerAuth": []
+          },
+          {
+            "BasicAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "files"
+                  ],
+                  "properties": {
+                    "files": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/CliproxyCredential"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v8/management/credentials/models": {
+      "get": {
+        "operationId": "listCliproxyCredentialModels",
+        "summary": "List models available to a credential",
+        "description": "Reshapes the models a Bifrost virtual key may use into CLIProxyAPI's per-credential model response.\n",
+        "tags": [
+          "CLIProxyAPI"
+        ],
+        "security": [
+          {
+            "ManagementBearerAuth": []
+          },
+          {
+            "BasicAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "name",
+            "in": "query",
+            "required": true,
+            "description": "Virtual key ID",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "models"
+                  ],
+                  "properties": {
+                    "models": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "id"
+                        ],
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Missing credential id"
+          },
+          "404": {
+            "description": "Credential not found"
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v8/management/requests/api-call": {
+      "post": {
+        "operationId": "cliproxyAPICall",
+        "summary": "Rebuild an upstream quota probe from Bifrost usage",
+        "description": "Accepts the three quota probe URLs T3 Code sends through CLIProxyAPI and returns the same\nresponse shapes, with values read from the virtual key's budgets and rate limits. Other URLs\nand upstream writes are rejected; this endpoint never forwards credentials to a remote host.\n",
+        "tags": [
+          "CLIProxyAPI"
+        ],
+        "security": [
+          {
+            "ManagementBearerAuth": []
+          },
+          {
+            "BasicAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CliproxyAPICallRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CliproxyAPICallResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request or unsupported upstream URL"
+          },
+          "404": {
+            "description": "Credential not found"
+          },
+          "501": {
+            "description": "Unsupported reset-credit probe",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v8/management/routing/cooldown/reset": {
+      "post": {
+        "operationId": "resetCliproxyCooldown",
+        "summary": "Clear credential cooldown",
+        "description": "Validates a virtual key, then answers 501: OSS Bifrost has no persisted per-key cooldown\nstate, so there is nothing to clear. Enterprise adaptive-routing holds are cleared through\n`/api/adaptive-routing/conditions/clear` instead.\n",
+        "tags": [
+          "CLIProxyAPI"
+        ],
+        "security": [
+          {
+            "ManagementBearerAuth": []
+          },
+          {
+            "BasicAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "auth_index"
+                ],
+                "properties": {
+                  "auth_index": {
+                    "type": "string",
+                    "description": "Virtual key ID"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "501": {
+            "description": "Unsupported operation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request body"
+          },
+          "404": {
+            "description": "Credential not found"
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/providers": {
       "get": {
         "operationId": "listProviders",
@@ -56650,7 +57315,7 @@
                     },
                     "authorize_url": {
                       "type": "string",
-                      "description": "`oauth` only: the provider's authorize URL for the browser to open"
+                      "description": "`oauth` only: Bifrost's authentication page for the flow. The browser that opens it is sent on to the provider and is the one the callback accepts."
                     },
                     "required_header_keys": {
                       "type": "array",
@@ -134575,7 +135240,7 @@
         "name": "x-bf-async-job-result-ttl",
         "in": "header",
         "required": false,
-        "description": "Time-to-live in seconds for the job result after completion. Defaults to 3600 (1 hour).\nAfter expiry, the job result is automatically cleaned up.\n",
+        "description": "Time-to-live in seconds for the job result after completion. Defaults to 3600 (1 hour).\nAfter expiry, the job result is automatically cleaned up.\nThe value is capped at 2592000 (30 days). If the configured default\n`client.async_job_result_ttl` is longer than 30 days, that default is the cap instead.\nA larger value is clamped to the cap; the request is not rejected.\n",
         "schema": {
           "type": "integer",
           "default": 3600
@@ -156095,6 +156760,32 @@
                 "default": false,
                 "description": "Send each request's prompt_cache_key to Gemini models as session_id. Vertex routes requests with the same session ID to one replica, so they reuse its implicit cache. Enable only if Google has turned on session routing for this key's project."
               },
+              "batch_gcs_config": {
+                "type": "object",
+                "description": "Cloud Storage buckets this key serves for Vertex file and batch operations. A key that lists buckets serves only those buckets, and only objects inside an entry's prefix when one is set. A key that lists none accepts whichever bucket the request names.",
+                "properties": {
+                  "buckets": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "bucket_name": {
+                          "type": "string"
+                        },
+                        "prefix": {
+                          "type": "string",
+                          "description": "GCS object name prefix. Names a folder, so \"jobs\" and \"jobs/\" both mean objects under \"jobs/\"."
+                        }
+                      },
+                      "required": [
+                        "bucket_name"
+                      ],
+                      "additionalProperties": false
+                    }
+                  }
+                },
+                "additionalProperties": false
+              },
               "aws_workload_identity": {
                 "type": "object",
                 "description": "GCP Workload Identity Federation from the workload's AWS identity (EKS IRSA / Pod Identity, ECS task role, EC2 instance profile, AWS_* env vars). Takes precedence over auth_credentials; the two must not be combined. aws_role_arn is redacted in GET responses; the other fields are identifiers and are returned in clear.",
@@ -161661,6 +162352,146 @@
                   ]
                 }
               }
+            }
+          }
+        }
+      },
+      "CliproxyCredential": {
+        "type": "object",
+        "required": [
+          "id",
+          "auth_index",
+          "name",
+          "provider",
+          "status",
+          "disabled",
+          "source"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "auth_index": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "provider": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "ready",
+              "disabled",
+              "unavailable"
+            ]
+          },
+          "status_message": {
+            "type": "string"
+          },
+          "disabled": {
+            "type": "boolean"
+          },
+          "unavailable": {
+            "type": "boolean"
+          },
+          "source": {
+            "type": "string",
+            "example": "bifrost"
+          },
+          "email": {
+            "type": "string"
+          },
+          "models": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "CliproxyAPICallRequest": {
+        "type": "object",
+        "required": [
+          "auth_index",
+          "url"
+        ],
+        "properties": {
+          "auth_index": {
+            "type": "string",
+            "description": "Virtual key ID whose budgets and rate limits supply the quota values"
+          },
+          "method": {
+            "type": "string",
+            "enum": [
+              "GET"
+            ]
+          },
+          "url": {
+            "type": "string",
+            "description": "One of the three quota probe URLs T3 Code sends through CLIProxyAPI"
+          },
+          "header": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "data": {
+            "type": "string",
+            "description": "Not supported; upstream writes are rejected"
+          }
+        }
+      },
+      "CliproxyAPICallResponse": {
+        "type": "object",
+        "required": [
+          "status_code",
+          "body"
+        ],
+        "properties": {
+          "status_code": {
+            "type": "integer",
+            "example": 200
+          },
+          "header": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "body": {
+            "type": "string",
+            "description": "JSON-encoded upstream quota response, as CLIProxyAPI returns it"
+          }
+        }
+      },
+      "CliproxyCooldownResetResponse": {
+        "type": "object",
+        "required": [
+          "status",
+          "auth_index"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "example": "ok"
+          },
+          "auth_index": {
+            "type": "string"
+          },
+          "models": {
+            "type": "array",
+            "items": {
+              "type": "string"
             }
           }
         }

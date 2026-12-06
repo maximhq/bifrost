@@ -1,0 +1,84 @@
+CliproxyCredential:
+  type: object
+  required: [id, auth_index, name, provider, status, disabled, source]
+  properties:
+    id:
+      type: string
+    auth_index:
+      type: string
+    name:
+      type: string
+    provider:
+      type: string
+    label:
+      type: string
+    status:
+      type: string
+      enum: [ready, disabled, unavailable]
+    status_message:
+      type: string
+    disabled:
+      type: boolean
+    unavailable:
+      type: boolean
+    source:
+      type: string
+      example: bifrost
+    email:
+      type: string
+    models:
+      type: array
+      items:
+        type: string
+
+CliproxyAPICallRequest:
+  type: object
+  required: [auth_index, url]
+  properties:
+    auth_index:
+      type: string
+      description: Virtual key ID whose budgets and rate limits supply the quota values
+    method:
+      type: string
+      enum: [GET]
+    url:
+      type: string
+      description: One of the three quota probe URLs T3 Code sends through CLIProxyAPI
+    header:
+      type: object
+      additionalProperties:
+        type: string
+    data:
+      type: string
+      description: Not supported; upstream writes are rejected
+
+CliproxyAPICallResponse:
+  type: object
+  required: [status_code, body]
+  properties:
+    status_code:
+      type: integer
+      example: 200
+    header:
+      type: object
+      additionalProperties:
+        type: array
+        items:
+          type: string
+    body:
+      type: string
+      description: JSON-encoded upstream quota response, as CLIProxyAPI returns it
+
+CliproxyCooldownResetResponse:
+  type: object
+  required: [status, auth_index]
+  properties:
+    status:
+      type: string
+      example: ok
+    auth_index:
+      type: string
+    models:
+      type: array
+      items:
+        type: string

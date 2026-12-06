@@ -1,0 +1,54 @@
+---
+title: "CLIProxyAPI Management Adapter (twsl edition)"
+description: "Serve CLIProxyAPI v0/v8 management routes from Bifrost governance data in the twsl edition"
+icon: "plug"
+---
+
+The `cliproxyapi` adapter is a **twsl edition feature**, not an OSS built-in. It lives under `twsl/` in the edition module, is registered as a compiled-in plugin factory from `twsl/boot/registrations.go`, and adds its routes through the edition composition root. OSS builds with `GOWORK=off` do not include it.
+
+It rebuilds the CLIProxyAPI management endpoints that T3 Code calls from Bifrost's own governance state. A virtual key is represented as a credential; budgets and rate limits supply the quota windows.
+
+## Enablement
+
+`twsl/boot.New` registers the adapter as a compiled-in edition plugin:
+
+```go
+e.register(cliproxyapi.PluginName, cliproxyapi.New, schemas.PluginPlacementPostBuiltin, 10)
+```
+
+It is default-on when no config entry exists, but a gateway without a config store has no governance state to serve and skips it. To disable it in an edition deployment:
+
+```json
+{
+  "plugins": [
+    { "name": "cliproxyapi", "enabled": false }
+  ]
+}
+```
+
+## Routes
+
+Internal route names stay under `v1`; both wire formats are served:
+
+| Internal route | Method | v8 path | v0 alias |
+| --- | --- | --- | --- |
+| `v1.credentials` | `GET` | `/v8/management/credentials` | `/v0/management/auth-files` (`v1.authFiles`) |
+| `v1.credentialModels` | `GET` | `/v8/management/credentials/models?name=<id>` | `/v0/management/auth-files/models` (`v1.authFileModels`) |
+| `v1.apiCall` | `POST` | `/v8/management/requests/api-call` | `/v0/management/api-call` (`v1.legacyAPICall`) |
+| `v1.cooldownReset` | `POST` | `/v8/management/routing/cooldown/reset` | `/v0/management/reset-quota` (`v1.resetQuota`) |
+
+The edition's `twsl/cmd/bifrost-http/main.go` passes `WithAfterPlugins(edition.AfterPlugins)` and `WithRouteRegistrar(edition.RegisterRoutes)` to `BootstrapWith`. The first installs the adapter into the plugin pipeline; the second registers `twsl/handlers.CliproxyAPIHandler` on the edition router with the management middleware chain. A path already owned by the transport is left alone, so an edition cannot shadow a built-in route. Routes are registered once at boot.
+
+## Data mapping
+
+- Credentials come from virtual keys; IDs, names, provider allow-lists and status are mapped, secrets are never returned.
+- Models come from the model catalog narrowed by each provider config's allow/deny lists.
+- `api-call` recognizes the three quota probes T3 Code sends (Codex `wham/usage`, Claude `api/oauth/usage`, Grok `cli-chat-proxy.grok.com/v1/billing`) and returns their shapes with values derived from budgets/rate limits. Other URLs and upstream writes are rejected with `400`.
+- Reset credit probes and cooldown reset answer `501` with an explicit unsupported message; OSS Bifrost has no persisted cooldown or banked credits to clear. Enterprise adaptive-routing holds use `/api/adaptive-routing/conditions/clear`.
+
+## Limits
+
+- `email` is present only when a virtual key has an assigned user.
+- `auth_index` is synthetic (the virtual key ID), not CPA's runtime credential index.
+- A key with no budgets or rate limits returns zeroed windows.
+- Other v8 management surfaces are not adapted.

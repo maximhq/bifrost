@@ -815,6 +815,22 @@ paths:
     $ref: "./paths/management/session.yaml#/setup"
 
   # Providers
+  /v0/management/auth-files:
+    $ref: "./paths/management/cliproxyapi.yaml#/cliproxy-auth-files"
+  /v0/management/auth-files/models:
+    $ref: "./paths/management/cliproxyapi.yaml#/cliproxy-auth-file-models"
+  /v0/management/api-call:
+    $ref: "./paths/management/cliproxyapi.yaml#/cliproxy-v0-api-call"
+  /v0/management/reset-quota:
+    $ref: "./paths/management/cliproxyapi.yaml#/cliproxy-v0-reset-quota"
+  /v8/management/credentials:
+    $ref: "./paths/management/cliproxyapi.yaml#/cliproxy-credentials"
+  /v8/management/credentials/models:
+    $ref: "./paths/management/cliproxyapi.yaml#/cliproxy-credential-models"
+  /v8/management/requests/api-call:
+    $ref: "./paths/management/cliproxyapi.yaml#/cliproxy-api-call"
+  /v8/management/routing/cooldown/reset:
+    $ref: "./paths/management/cliproxyapi.yaml#/cliproxy-cooldown-reset"
   /api/providers:
     $ref: "./paths/management/providers.yaml#/providers"
   /api/providers/{provider}:
@@ -2355,6 +2371,14 @@ components:
       $ref: "./schemas/management/governance.yaml#/ListVirtualKeysResponse"
     VirtualKeyQuotaResponse:
       $ref: "./schemas/management/governance.yaml#/VirtualKeyQuotaResponse"
+    CliproxyCredential:
+      $ref: "./schemas/management/cliproxyapi.yaml#/CliproxyCredential"
+    CliproxyAPICallRequest:
+      $ref: "./schemas/management/cliproxyapi.yaml#/CliproxyAPICallRequest"
+    CliproxyAPICallResponse:
+      $ref: "./schemas/management/cliproxyapi.yaml#/CliproxyAPICallResponse"
+    CliproxyCooldownResetResponse:
+      $ref: "./schemas/management/cliproxyapi.yaml#/CliproxyCooldownResetResponse"
     CreateVirtualKeyRequest:
       $ref: "./schemas/management/governance.yaml#/CreateVirtualKeyRequest"
     UpdateVirtualKeyRequest:

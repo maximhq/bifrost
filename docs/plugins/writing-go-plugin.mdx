@@ -1271,6 +1271,23 @@ PostHook called
 
 ## Advanced Plugin Patterns
 
+### Registering HTTP Routes (edition plugins)
+
+Plugins do not register routes. A downstream edition registers a route registrar from its composition root:
+
+```go
+err := server.BootstrapWith(ctx,
+    server.WithRouteRegistrar(func(r *router.Router, middlewares ...schemas.BifrostHTTPMiddleware) {
+        handler, _ := myhandlers.NewStatusHandler(plugin)
+        handler.RegisterRoutes(r, middlewares...)
+    }),
+)
+```
+
+The transport calls registrars once at boot, after its own API and inference routes. Routes receive the management middleware chain (session/Bearer auth, OSS setup lock), and a path already owned by the transport is left alone. Paths are root-relative, and a route change requires a restart. See [CLIProxyAPI Management Adapter](/plugins/cliproxyapi) for a complete edition example.
+
+Edition plugins are compiled into the edition binary and registered on its `boot.Edition` with `e.register(name, factory, placement, order)`; `WithAfterPlugins(edition.AfterPlugins)` installs them into the OSS plugin pipeline without changing the OSS name-to-constructor switch.
+
 ### Stateful Plugins
 
 For plugins that need to maintain state across requests:

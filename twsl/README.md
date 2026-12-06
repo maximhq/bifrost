@@ -12,7 +12,9 @@ The thin edition layer over the OSS Bifrost server.
 
 Pure plugins live in the sibling [`twsl-plugins`](../twsl-plugins) module. A
 feature that needs the edition server, a private route, a table, a migration
-or auth wiring lives here.
+or auth wiring lives here. `plugins/cliproxyapi` is one such feature: it serves
+CLIProxyAPI management routes from governance state: `boot.New` registers its
+plugin factory and `boot.Edition.RegisterRoutes` installs its endpoints.
 
 Rules:
 

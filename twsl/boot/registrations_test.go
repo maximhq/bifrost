@@ -9,6 +9,7 @@ import (
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	bifrostServer "github.com/maximhq/bifrost/transports/v2/bifrost-http/server"
 	twslconfig "github.com/twsl/bifrost/twsl/config"
+	cliproxyapi "github.com/twsl/bifrost/twsl/plugins/cliproxyapi"
 )
 
 type testPlugin struct{ name string }
@@ -43,7 +44,7 @@ func TestAfterPluginsInstallsAndOrders(t *testing.T) {
 
 func TestAfterPluginsWithoutPluginsIsNoop(t *testing.T) {
 	s := &bifrostServer.BifrostHTTPServer{Config: &lib.Config{}}
-	if err := New(nil).AfterPlugins(context.Background(), s); err != nil {
+	if err := (&Edition{}).AfterPlugins(context.Background(), s); err != nil {
 		t.Fatal(err)
 	}
 	if plugins := s.Config.BasePlugins.Load(); plugins != nil {
@@ -51,9 +52,16 @@ func TestAfterPluginsWithoutPluginsIsNoop(t *testing.T) {
 	}
 }
 
+func TestNewRegistersCliproxyAPIAdapter(t *testing.T) {
+	e := New(nil)
+	if len(e.plugins) != 1 || e.plugins[0].name != cliproxyapi.PluginName {
+		t.Fatalf("plugins = %+v, want the cliproxyapi adapter", e.plugins)
+	}
+}
+
 func TestAfterPluginsPropagatesFactoryError(t *testing.T) {
 	s := &bifrostServer.BifrostHTTPServer{Config: &lib.Config{}}
-	e := New(nil)
+	e := &Edition{}
 	e.register("broken", func(context.Context, *lib.Config, *twslconfig.Config) (schemas.BasePlugin, error) {
 		return nil, errors.New("boom")
 	}, schemas.PluginPlacementPostBuiltin, 1)

@@ -5,7 +5,9 @@ go 1.27.4
 require (
 	github.com/fasthttp/router v1.5.4
 	github.com/maximhq/bifrost/core v1.18.0
+	github.com/maximhq/bifrost/framework v1.15.0
 	github.com/maximhq/bifrost/transports/v2 v2.8.0
+	github.com/valyala/fasthttp v1.74.0
 	go.uber.org/automaxprocs v1.6.0
 )
 
@@ -131,7 +133,6 @@ require (
 	github.com/mattn/go-colorable v0.1.14 // indirect
 	github.com/mattn/go-isatty v0.0.24 // indirect
 	github.com/mattn/go-sqlite3 v1.14.32 // indirect
-	github.com/maximhq/bifrost/framework v1.15.0 // indirect
 	github.com/maximhq/bifrost/plugins/compat v0.5.9 // indirect
 	github.com/maximhq/bifrost/plugins/governance v1.12.5 // indirect
 	github.com/maximhq/bifrost/plugins/logging v1.13.1 // indirect
@@ -200,7 +201,6 @@ require (
 	github.com/twitchyliquid64/golang-asm v0.15.1 // indirect
 	github.com/twpayne/go-geom v1.6.1 // indirect
 	github.com/valyala/bytebufferpool v1.0.0 // indirect
-	github.com/valyala/fasthttp v1.74.0 // indirect
 	github.com/weaviate/weaviate v1.38.0 // indirect
 	github.com/weaviate/weaviate-go-client/v5 v5.7.1 // indirect
 	github.com/wlynxg/anet v0.0.5 // indirect

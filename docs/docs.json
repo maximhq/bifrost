@@ -288,7 +288,8 @@
                   "plugins/writing-wasm-plugin"
                 ]
               },
-              "plugins/migration-guide"
+              "plugins/migration-guide",
+              "plugins/cliproxyapi"
             ]
           },
           {
