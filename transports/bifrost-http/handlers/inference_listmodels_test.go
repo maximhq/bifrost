@@ -492,6 +492,40 @@ func BenchmarkElevenlabsScribeDiscovery(b *testing.B) {
 	}
 }
 
+// BenchmarkListModelsAuthGuard runs GET /v1/models through the handler: an anonymous listing with
+// auth off (the fan-out), an anonymous listing with auth on (refused by the guard) and a keyed
+// listing with auth on (the guard's predicate, then the fan-out).
+func BenchmarkListModelsAuthGuard(b *testing.B) {
+	vk := scribeVirtualKey("bench", schemas.WhiteList{"*"}, nil, true)
+	open, _, _ := newElevenlabsScribeHandlerWithClient(b, []schemas.Key{scribeProviderKey()}, []configtables.TableVirtualKey{vk}, &configstore.ClientConfig{}, bifrost.NewNoOpLogger())
+	enforced, _, _ := newElevenlabsScribeHandlerWithClient(b, []schemas.Key{scribeProviderKey()}, []configtables.TableVirtualKey{vk}, &configstore.ClientConfig{EnforceAuthOnInference: true}, bifrost.NewNoOpLogger())
+	for _, tc := range []struct {
+		name    string
+		handler *CompletionHandler
+		vk      string
+		status  int
+	}{
+		{name: "auth-off-anonymous", handler: open, status: fasthttp.StatusOK},
+		{name: "auth-on-anonymous", handler: enforced, status: fasthttp.StatusUnauthorized},
+		{name: "auth-on-keyed", handler: enforced, vk: vk.Value.GetValue(), status: fasthttp.StatusOK},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				ctx := &fasthttp.RequestCtx{}
+				ctx.Request.SetRequestURI("/v1/models")
+				if tc.vk != "" {
+					ctx.Request.Header.Set("x-bf-vk", tc.vk)
+				}
+				tc.handler.listModels(ctx)
+				if ctx.Response.StatusCode() != tc.status {
+					b.Fatalf("status %d, want %d: %s", ctx.Response.StatusCode(), tc.status, ctx.Response.Body())
+				}
+			}
+		})
+	}
+}
+
 // The listing hands the narrowing to whoever can answer what the request may reach, so the
 // providers it publishes are the ones that answer grants.
 func TestApplyListModelsProviderFilterDelegatesToTheModelsManager(t *testing.T) {
