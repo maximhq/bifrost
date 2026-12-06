@@ -27,11 +27,20 @@ type responsesOnlyChatModel struct {
 	model    string
 }
 
-// chatViaResponsesContextKey holds the chat request object a provider's 400 was
-// replayed through the Responses API for. Retries of that request reuse the same
-// object and keep the conversion; any other request on the same context (a later
-// agent turn) is a different object and is decided on its own.
+// chatViaResponsesContextKey holds the chatReplay a provider's 400 was replayed
+// through the Responses API for. Retries of that request reuse the same object and
+// keep the conversion; any other request on the same context (a later agent turn)
+// is a different object and is decided on its own.
 type chatViaResponsesContextKey struct{}
+
+// chatReplay names the chat request object a replay was made for and the provider
+// and model it was rejected on. A retry that resolves the same object to another
+// model (key rotation to a key with a different alias) no longer matches, so that
+// attempt is decided like any other request.
+type chatReplay struct {
+	request *schemas.BifrostChatRequest
+	target  responsesOnlyChatModel
+}
 
 // isResponsesRequiredError reports whether a Chat Completions failure is the
 // provider telling the caller to send the request to /v1/responses instead.
@@ -89,13 +98,14 @@ func applyChatStoreDefault(chatReq *schemas.BifrostChatRequest, responsesReq *sc
 // chatViaResponses reports whether core itself sends a chat request through the
 // Responses API, deciding for each dispatch: request is the object the caller
 // dispatched (retries reuse it) and prepared is what goes on the wire. It holds
-// when an earlier attempt of this request was replayed (see replayChatViaResponses)
+// when an earlier attempt of this request was replayed on the same provider and
+// model (see replayChatViaResponses)
 // or when an earlier request proved its provider and model reject its shape on
 // Chat Completions; other requests for the model stay on chat. Until a first model
 // is learned it reads one context value and a flag, so most deployments never pay
 // the lookup.
 func (bifrost *Bifrost) chatViaResponses(ctx *schemas.BifrostContext, provider schemas.Provider, request, prepared *schemas.BifrostChatRequest) bool {
-	if replayed, _ := ctx.Value(chatViaResponsesContextKey{}).(*schemas.BifrostChatRequest); replayed != nil && replayed == request {
+	if replayed, ok := ctx.Value(chatViaResponsesContextKey{}).(chatReplay); ok && replayed.request == request && replayed.target == (responsesOnlyChatModel{provider.GetProviderKey(), prepared.Model}) {
 		return true
 	}
 	if !bifrost.responsesOnlyChatLearned.Load() || !chatHasFunctionToolsWithReasoning(prepared.Params) {
@@ -117,7 +127,8 @@ func (bifrost *Bifrost) learnResponsesOnlyChatModel(provider schemas.ModelProvid
 // replayChatViaResponses reports whether a failed chat request is replayed through
 // the Responses API: the provider answered that it needs /v1/responses and the
 // conversion keeps what the caller asked for (prepared is what went on the wire).
-// It records request on the context so the replay and its retries convert, and
+// It records request with its provider and model on the context so the replay and
+// its retries on that model convert, and
 // remembers the provider and model for later requests. Otherwise the caller gets
 // the provider's error unchanged.
 func (bifrost *Bifrost) replayChatViaResponses(ctx *schemas.BifrostContext, provider schemas.Provider, request, prepared *schemas.BifrostChatRequest, err *schemas.BifrostError) bool {
@@ -125,6 +136,6 @@ func (bifrost *Bifrost) replayChatViaResponses(ctx *schemas.BifrostContext, prov
 		return false
 	}
 	bifrost.learnResponsesOnlyChatModel(provider.GetProviderKey(), prepared.Model)
-	ctx.SetValue(chatViaResponsesContextKey{}, request)
+	ctx.SetValue(chatViaResponsesContextKey{}, chatReplay{request, responsesOnlyChatModel{provider.GetProviderKey(), prepared.Model}})
 	return true
 }

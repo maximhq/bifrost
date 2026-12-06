@@ -420,3 +420,34 @@ func TestDispatchChat_ReplayedResponseBackfillsFromRequest(t *testing.T) {
 	require.Equal(t, "chat.completion", resp.Object)
 	require.NotZero(t, resp.Created)
 }
+
+// A retry that resolves the replayed request to another model (a key rotation to a
+// key with a different alias) is decided like any other request: it goes to chat
+// first instead of being forced through Responses for a model nothing was learned for.
+func TestDispatchChat_ReplayDoesNotCoverARetryOnAnotherModel(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		t.Run(map[bool]string{false: "sync", true: "stream"}[stream], func(t *testing.T) {
+			provider := &chatRejectingProvider{stubProvider: stubProvider{key: schemas.OpenAI}, chatErr: badRequestError(responsesRequiredMessage)}
+			client := &Bifrost{logger: NewDefaultLogger(schemas.LogLevelError)}
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			req := toolReasoningChatRequest()
+
+			converted, bifrostErr := dispatchChatRequest(t, client, provider, ctx, req, stream)
+			require.Nil(t, bifrostErr)
+			require.True(t, converted)
+			require.Equal(t, 1, provider.chatCalls)
+
+			// Same model: the retry stays on the replay without a chat call.
+			converted, bifrostErr = dispatchChatRequest(t, client, provider, ctx, req, stream)
+			require.Nil(t, bifrostErr)
+			require.True(t, converted)
+			require.Equal(t, 1, provider.chatCalls)
+
+			// What BifrostRequest.SetModel does on a rotation: the same object, another model.
+			(&schemas.BifrostRequest{ChatRequest: req}).SetModel("gpt-6-luna-eu")
+			_, bifrostErr = dispatchChatRequest(t, client, provider, ctx, req, stream)
+			require.Nil(t, bifrostErr)
+			require.Equal(t, 2, provider.chatCalls, "the rotated model is tried on chat first")
+		})
+	}
+}
