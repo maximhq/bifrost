@@ -3055,7 +3055,7 @@ const INF57 = folder("INF-57 Nested call transport failure", `Setup: ${CM_TEXT};
   cmTeardown("INF-57"),
 ]);
 
-const INF59 = folder("INF-59 Per-client timeout inside code mode", `Setup: ${CM_TEXT}, tool_execution_timeout 1; the global tool execution timeout stays 30s; cm then answers every tools/call after 5s. Then the client's timeout is raised to 10 and the global lowered to 2: the script's own deadline still ends the nested call.`, [
+const INF59 = folder("INF-59 Per-client timeout inside code mode", `Setup: ${CM_TEXT}, tool_execution_timeout 1; the global tool execution timeout stays at its 180s default; cm then answers every tools/call after 5s. Then the client's timeout is raised to 10 and the global lowered to 2: the script's own deadline still ends the nested call.`, [
   ...cmSetup("INF-59", ["echo", "add"], { tool_execution_timeout: 1 }),
   mockPost("INF-59", "cm", "faults", "setup: cm answers every tools/call after 5s", { faults: { latency: "5s", methods: ["tools/call"] } }),
   code("INF-59", "call cm.echo", "r = cm.echo(text='hi')\nresult = r", [A.status(200), isError(), contentHas("timed out after 1s"), responseTime(null, 4000)]),
@@ -3860,7 +3860,7 @@ const CONN09 = folder("CONN-09 Protocol errors and 5xx", "Setup: alpha (echo_too
   deleteClient("CONN-09", "conn09-c"),
 ]);
 
-const CONN10 = folder("CONN-10 Tool execution timeout", "Setup: alpha (echo_tool, add_tool); HTTP clients on alpha, auth none, per call, tools_to_execute [\"*\"]: conn10o with tool_execution_timeout 2s, then conn10d with the default timeout (180s). alpha's faults are scoped to tools/call: latency 5s for the override, latency 35s for the default, which the old 30s default cut off.", [
+const CONN10 = folder("CONN-10 Tool execution timeout", "Setup: alpha (echo_tool, add_tool); HTTP clients on alpha, auth none, per call, tools_to_execute [\"*\"]: conn10o with tool_execution_timeout 2s, then conn10d with the default timeout (180s), then conn10c, a code-mode client with the default timeout. alpha's faults are scoped to tools/call: latency 5s for the override, latency 35s for the default, which the old 30s default cut off, both for a direct call and for a code mode script, whose whole run the global timeout bounds.", [
   ...freshServer("CONN-10", "alpha", ["echo_tool", "add_tool"]),
   createClient("CONN-10", httpClient("conn10-o", "conn10o", "alpha", { tool_execution_timeout: 2, tools_to_execute: ["*"] }), "setup: create conn10o with a 2s tool timeout"),
   mockPost("CONN-10", "alpha", "faults", "setup: alpha answers tools/call after 5s", { faults: { latency: "5s", methods: ["tools/call"] } }),
@@ -3868,8 +3868,11 @@ const CONN10 = folder("CONN-10 Tool execution timeout", "Setup: alpha (echo_tool
   createClient("CONN-10", httpClient("conn10-d", "conn10d", "alpha", { tools_to_execute: ["*"] }), "setup: create conn10d with the default tool timeout"),
   mockPost("CONN-10", "alpha", "faults", "setup: alpha answers tools/call after 35s", { faults: { latency: "35s", methods: ["tools/call"] } }),
   execTool("CONN-10", "execute with the default timeout past 30s", "conn10d-echo_tool", [A.status(200), contentEquals("echo_tool:{\"text\":\"hi\"}"), noIsError(), responseTime(34000, 60000)]),
+  createClient("CONN-10", httpClient("conn10-c", "conn10c", "alpha", { tools_to_execute: ["*"], is_code_mode_client: true }), "setup: register conn10c as a code-mode client with the default tool timeout"),
+  code("CONN-10", "executeToolCode calls conn10c.echo_tool with the default timeout past 30s", "result = conn10c.echo_tool(text='hi')",
+    [A.status(200), contentEquals(`Execution completed successfully.\nReturn value: ${lit("echo_tool:{\"text\":\"hi\"}")}`), noIsError(), responseTime(34000, 60000)]),
   mockPost("CONN-10", "alpha", "faults/clear", "teardown: clear alpha's faults"),
-  deleteClient("CONN-10", "conn10-o"), deleteClient("CONN-10", "conn10-d"),
+  deleteClient("CONN-10", "conn10-o"), deleteClient("CONN-10", "conn10-d"), deleteClient("CONN-10", "conn10-c"),
 ]);
 
 // waitForMock polls a fleet server's state, 250ms apart for up to about 10s, until cond (ES5 on the state s) holds.
