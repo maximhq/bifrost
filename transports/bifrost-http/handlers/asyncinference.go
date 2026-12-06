@@ -51,8 +51,7 @@ func RegisterAsyncRequestTypeMiddleware(next fasthttp.RequestHandler) fasthttp.R
 	}
 }
 
-// NewAsyncHandler creates a new AsyncHandler. client and config, with its client config, are
-// required.
+// NewAsyncHandler creates a new AsyncHandler. client and config are required.
 // If the async job executor is not available (e.g., LogsStore or governance plugin not configured),
 // the handler is created with a nil executor and RegisterRoutes will skip async route registration.
 func NewAsyncHandler(client *bifrost.Bifrost, config *lib.Config) (*AsyncHandler, error) {
@@ -61,9 +60,6 @@ func NewAsyncHandler(client *bifrost.Bifrost, config *lib.Config) (*AsyncHandler
 	}
 	if config == nil {
 		return nil, MissingDependency("async", "config")
-	}
-	if config.ClientConfig == nil {
-		return nil, MissingDependency("async", "config.ClientConfig")
 	}
 	return &AsyncHandler{
 		client:       client,
@@ -130,7 +126,7 @@ func (h *AsyncHandler) asyncTextCompletion(ctx *fasthttp.RequestCtx) {
 	}
 	defer cancel()
 
-	resultTTL := getResultTTLFromHeaderWithDefault(ctx, h.config.ClientConfig.AsyncJobResultTTL)
+	resultTTL := getResultTTLFromHeaderWithDefault(ctx, h.config.ClientSettings().AsyncJobResultTTL)
 
 	job, err := h.executor.SubmitJob(
 		bifrostCtx,
@@ -167,7 +163,7 @@ func (h *AsyncHandler) asyncChatCompletion(ctx *fasthttp.RequestCtx) {
 	}
 	defer cancel()
 
-	resultTTL := getResultTTLFromHeaderWithDefault(ctx, h.config.ClientConfig.AsyncJobResultTTL)
+	resultTTL := getResultTTLFromHeaderWithDefault(ctx, h.config.ClientSettings().AsyncJobResultTTL)
 
 	job, err := h.executor.SubmitJob(
 		bifrostCtx,
@@ -204,7 +200,7 @@ func (h *AsyncHandler) asyncResponses(ctx *fasthttp.RequestCtx) {
 	}
 	defer cancel()
 
-	resultTTL := getResultTTLFromHeaderWithDefault(ctx, h.config.ClientConfig.AsyncJobResultTTL)
+	resultTTL := getResultTTLFromHeaderWithDefault(ctx, h.config.ClientSettings().AsyncJobResultTTL)
 
 	job, err := h.executor.SubmitJob(
 		bifrostCtx,
@@ -237,7 +233,7 @@ func (h *AsyncHandler) asyncEmbeddings(ctx *fasthttp.RequestCtx) {
 	}
 	defer cancel()
 
-	resultTTL := getResultTTLFromHeaderWithDefault(ctx, h.config.ClientConfig.AsyncJobResultTTL)
+	resultTTL := getResultTTLFromHeaderWithDefault(ctx, h.config.ClientSettings().AsyncJobResultTTL)
 
 	job, err := h.executor.SubmitJob(
 		bifrostCtx,
@@ -274,7 +270,7 @@ func (h *AsyncHandler) asyncSpeech(ctx *fasthttp.RequestCtx) {
 	}
 	defer cancel()
 
-	resultTTL := getResultTTLFromHeaderWithDefault(ctx, h.config.ClientConfig.AsyncJobResultTTL)
+	resultTTL := getResultTTLFromHeaderWithDefault(ctx, h.config.ClientSettings().AsyncJobResultTTL)
 
 	job, err := h.executor.SubmitJob(
 		bifrostCtx,
@@ -311,7 +307,7 @@ func (h *AsyncHandler) asyncTranscription(ctx *fasthttp.RequestCtx) {
 	}
 	defer cancel()
 
-	resultTTL := getResultTTLFromHeaderWithDefault(ctx, h.config.ClientConfig.AsyncJobResultTTL)
+	resultTTL := getResultTTLFromHeaderWithDefault(ctx, h.config.ClientSettings().AsyncJobResultTTL)
 
 	job, err := h.executor.SubmitJob(
 		bifrostCtx,
@@ -348,7 +344,7 @@ func (h *AsyncHandler) asyncImageGeneration(ctx *fasthttp.RequestCtx) {
 	}
 	defer cancel()
 
-	resultTTL := getResultTTLFromHeaderWithDefault(ctx, h.config.ClientConfig.AsyncJobResultTTL)
+	resultTTL := getResultTTLFromHeaderWithDefault(ctx, h.config.ClientSettings().AsyncJobResultTTL)
 
 	job, err := h.executor.SubmitJob(
 		bifrostCtx,
@@ -385,7 +381,7 @@ func (h *AsyncHandler) asyncImageEdit(ctx *fasthttp.RequestCtx) {
 	}
 	defer cancel()
 
-	resultTTL := getResultTTLFromHeaderWithDefault(ctx, h.config.ClientConfig.AsyncJobResultTTL)
+	resultTTL := getResultTTLFromHeaderWithDefault(ctx, h.config.ClientSettings().AsyncJobResultTTL)
 
 	job, err := h.executor.SubmitJob(
 		bifrostCtx,
@@ -420,7 +416,7 @@ func (h *AsyncHandler) asyncImageVariation(ctx *fasthttp.RequestCtx) {
 	}
 	defer cancel()
 
-	resultTTL := getResultTTLFromHeaderWithDefault(ctx, h.config.ClientConfig.AsyncJobResultTTL)
+	resultTTL := getResultTTLFromHeaderWithDefault(ctx, h.config.ClientSettings().AsyncJobResultTTL)
 
 	job, err := h.executor.SubmitJob(
 		bifrostCtx,
@@ -452,7 +448,7 @@ func (h *AsyncHandler) asyncRerank(ctx *fasthttp.RequestCtx) {
 	}
 	defer cancel()
 
-	resultTTL := getResultTTLFromHeaderWithDefault(ctx, h.config.ClientConfig.AsyncJobResultTTL)
+	resultTTL := getResultTTLFromHeaderWithDefault(ctx, h.config.ClientSettings().AsyncJobResultTTL)
 
 	job, err := h.executor.SubmitJob(
 		bifrostCtx,
@@ -484,7 +480,7 @@ func (h *AsyncHandler) asyncOCR(ctx *fasthttp.RequestCtx) {
 	}
 	defer cancel()
 
-	resultTTL := getResultTTLFromHeaderWithDefault(ctx, h.config.ClientConfig.AsyncJobResultTTL)
+	resultTTL := getResultTTLFromHeaderWithDefault(ctx, h.config.ClientSettings().AsyncJobResultTTL)
 
 	job, err := h.executor.SubmitJob(
 		bifrostCtx,

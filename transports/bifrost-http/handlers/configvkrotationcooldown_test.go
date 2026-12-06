@@ -12,25 +12,57 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configtables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 )
 
-// stubConfigManager is a no-op ConfigManager for exercising updateConfig's
-// persistence path without a live runtime behind it.
-type stubConfigManager struct{}
+// stubConfigManager is a ConfigManager for exercising updateConfig's persistence
+// path without a live runtime behind it. With a config, its reloads re-read the
+// client and framework settings records, as the server's do, so memory follows a
+// save; without one they do nothing.
+type stubConfigManager struct{ config *lib.Config }
 
+// UpdateAuthConfig does nothing.
 func (stubConfigManager) UpdateAuthConfig(context.Context, *configstore.AuthConfig) error { return nil }
-func (stubConfigManager) ValidateSetupToken(string) bool                                  { return true }
-func (stubConfigManager) ValidateConfiguredSetupToken(string) bool                        { return false }
-func (stubConfigManager) ReloadClientConfigFromConfigStore(context.Context) error         { return nil }
-func (stubConfigManager) UpdateSyncConfig(context.Context) error                          { return nil }
-func (stubConfigManager) ForceReloadPricing(context.Context) error                        { return nil }
-func (stubConfigManager) UpdateDropExcessRequests(context.Context, bool)                  {}
+
+// ValidateSetupToken accepts every token.
+func (stubConfigManager) ValidateSetupToken(string) bool { return true }
+
+// ValidateConfiguredSetupToken accepts no token.
+func (stubConfigManager) ValidateConfiguredSetupToken(string) bool { return false }
+
+// ReloadClientConfigFromConfigStore re-reads the client settings record when the stub has a config.
+func (m stubConfigManager) ReloadClientConfigFromConfigStore(ctx context.Context) error {
+	if m.config == nil {
+		return nil
+	}
+	return m.config.RefreshClientSettings(ctx)
+}
+
+// UpdateSyncConfig re-reads the framework settings record when the stub has a config.
+func (m stubConfigManager) UpdateSyncConfig(ctx context.Context) error {
+	if m.config == nil {
+		return nil
+	}
+	return m.config.RefreshFrameworkSettings(ctx)
+}
+
+// ForceReloadPricing does nothing.
+func (stubConfigManager) ForceReloadPricing(context.Context) error { return nil }
+
+// UpdateDropExcessRequests does nothing.
+func (stubConfigManager) UpdateDropExcessRequests(context.Context, bool) {}
+
+// UpdateMCPToolManagerConfig does nothing.
 func (stubConfigManager) UpdateMCPToolManagerConfig(context.Context, int, int, string, bool, int, int, *schemas.MCPCodeModeLimits) error {
 	return nil
 }
+
+// ReloadProxyConfig does nothing.
 func (stubConfigManager) ReloadProxyConfig(context.Context, *configtables.GlobalProxyConfig) error {
 	return nil
 }
+
+// ReloadHeaderFilterConfig does nothing.
 func (stubConfigManager) ReloadHeaderFilterConfig(context.Context, *configtables.GlobalHeaderFilterConfig) error {
 	return nil
 }
@@ -43,7 +75,7 @@ func TestUpdateConfig_PersistsVKRotationCooldown(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := newRealOAuth2Store(t)
 	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
-	h := &ConfigHandler{store: cfg, manager: stubConfigManager{}, pluginManager: noopPluginManager{}}
+	h := &ConfigHandler{store: cfg, manager: stubConfigManager{config: cfg}, pluginManager: noopPluginManager{}}
 
 	save := func(t *testing.T, cooldownJSON string) {
 		t.Helper()
@@ -57,7 +89,7 @@ func TestUpdateConfig_PersistsVKRotationCooldown(t *testing.T) {
 		persisted, err := store.GetClientConfig(bgCtx())
 		require.NoError(t, err)
 		assert.Equal(t, 5*time.Minute, persisted.VKRotationCooldown.D(), "vk_rotation_cooldown must survive a config save")
-		assert.Equal(t, 5*time.Minute, cfg.ClientConfig.VKRotationCooldown.D(), "in-memory client config must carry the new cooldown")
+		assert.Equal(t, 5*time.Minute, cfg.ClientSettings().VKRotationCooldown.D(), "in-memory client config must carry the new cooldown")
 	})
 
 	t.Run("zero clears a previously stored cooldown", func(t *testing.T) {
@@ -68,7 +100,7 @@ func TestUpdateConfig_PersistsVKRotationCooldown(t *testing.T) {
 		persisted, err := store.GetClientConfig(bgCtx())
 		require.NoError(t, err)
 		assert.Equal(t, time.Duration(0), persisted.VKRotationCooldown.D(), "clearing the cooldown must persist 0")
-		assert.Equal(t, time.Duration(0), cfg.ClientConfig.VKRotationCooldown.D())
+		assert.Equal(t, time.Duration(0), cfg.ClientSettings().VKRotationCooldown.D())
 	})
 
 	// An empty duration string is what a cleared UI field or a config file with
@@ -80,7 +112,7 @@ func TestUpdateConfig_PersistsVKRotationCooldown(t *testing.T) {
 		persisted, err := store.GetClientConfig(bgCtx())
 		require.NoError(t, err)
 		assert.Equal(t, time.Duration(0), persisted.VKRotationCooldown.D(), "an empty cooldown must persist 0")
-		assert.Equal(t, time.Duration(0), cfg.ClientConfig.VKRotationCooldown.D())
+		assert.Equal(t, time.Duration(0), cfg.ClientSettings().VKRotationCooldown.D())
 	})
 }
 
@@ -90,7 +122,7 @@ func TestUpdateConfig_MCPMaxProtocolVersion(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := newRealOAuth2Store(t)
 	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
-	h := &ConfigHandler{store: cfg, manager: stubConfigManager{}, pluginManager: noopPluginManager{}}
+	h := &ConfigHandler{store: cfg, manager: stubConfigManager{config: cfg}, pluginManager: noopPluginManager{}}
 	save := func(t *testing.T, body string) int {
 		t.Helper()
 		ctx := putConfigCtx(`{"client_config":{` + body + `"log_retention_days":7}}`)
@@ -160,9 +192,11 @@ type tokenizerRecorder struct {
 	applied [][]string
 }
 
-func (r *tokenizerRecorder) ReloadClientConfigFromConfigStore(context.Context) error {
+// ReloadClientConfigFromConfigStore records the stored tokenizer families, then re-reads the client
+// settings record as the stub does.
+func (r *tokenizerRecorder) ReloadClientConfigFromConfigStore(ctx context.Context) error {
 	r.applied = append(r.applied, r.stored())
-	return nil
+	return r.stubConfigManager.ReloadClientConfigFromConfigStore(ctx)
 }
 
 // PUT /api/config sets usage_estimation_tokenizers: names are normalized and persisted, and
@@ -172,7 +206,7 @@ func TestUpdateConfig_UsageEstimationTokenizers(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := newRealOAuth2Store(t)
 	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
-	recorder := &tokenizerRecorder{}
+	recorder := &tokenizerRecorder{stubConfigManager: stubConfigManager{config: cfg}}
 	h := &ConfigHandler{store: cfg, manager: recorder, pluginManager: noopPluginManager{}}
 	recorder.stored = func() []string {
 		persisted, err := store.GetClientConfig(bgCtx())
@@ -194,7 +228,7 @@ func TestUpdateConfig_UsageEstimationTokenizers(t *testing.T) {
 
 	require.Equal(t, fasthttp.StatusOK, save(t, `"usage_estimation_tokenizers":[" Anthropic ","llama3","anthropic"],`))
 	assert.Equal(t, []string{"anthropic", "llama3"}, stored(t))
-	assert.Equal(t, []string{"anthropic", "llama3"}, cfg.ClientConfig.UsageEstimationTokenizers)
+	assert.Equal(t, []string{"anthropic", "llama3"}, cfg.ClientSettings().UsageEstimationTokenizers)
 	require.Len(t, recorder.applied, 1)
 	assert.Equal(t, []string{"anthropic", "llama3"}, recorder.applied[0])
 

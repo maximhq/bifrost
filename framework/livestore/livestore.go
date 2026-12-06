@@ -65,6 +65,9 @@ var (
 	// ErrNoLiveStore is what a component that needs the live store wraps when it is given none,
 	// so every such refusal reads the same and can be matched with errors.Is.
 	ErrNoLiveStore = errors.New("live store is required")
+	// ErrNoClientSettings is what a component that reads the client settings on every request wraps
+	// when it is given a live store that holds none, so it fails when it is built.
+	ErrNoClientSettings = errors.New("the live store holds no client settings")
 )
 
 // UniqueConflictError reports a write refused because it would leave more than one record under
@@ -245,13 +248,15 @@ func Rec[T any](c *Collection[T], v *T) Record {
 
 // Store owns every collection and table, and the one write path for configuration records.
 // Collections holds the typed collection of each config store table; a build that registers
-// collections of its own keeps their handles beside it. Views holds the tables the store derives
-// from those collections for every component.
+// collections of its own keeps their handles beside it. Singletons holds the kinds stored as one
+// value, the settings. Views holds the tables the store derives from those collections for every
+// component.
 //
 // tablesMu is separate from mu, which a publish holds while subscribers run, so a table call made
 // from a subscriber can never wait on its own publish.
 type Store struct {
 	Collections *Collections
+	Singletons  *Singletons
 	Views       *Views
 
 	mu       sync.Mutex  // the kind registry, and one publish at a time

@@ -118,6 +118,17 @@ reviews:
         - Store.Collections holds config-store collections only; flag methods added to it that merge records or hide state.
         - Store.Views holds tables derived from collections that several packages read, rebuilt by a subscriber once per
           publish; a table only one component uses stays with that component.
+        - Settings (client with the MCP settings, framework, global proxy, auth, complexity analyzer) are live-store
+          records read through their lib.Config accessor (ClientSettings, FrameworkSettings, GlobalProxyConfig,
+          AuthSettings, ComplexitySettings), or, in a plugin, framework package or handler given the live store, from
+          its singleton (live.Singletons.ClientSettings.Get()). Flag a new plain settings field on lib.Config, a settings
+          value read on the request path any other way (a collection Get, a config store read), a write that changes a
+          value either one returned, and a plugin config, framework package or handler that takes a pointer into settings
+          or a reader function. A singleton's Get returns nil when nothing is stored. Everything that reads one checks for
+          nil: a plugin, handler or other component once, when it is built, returning an error
+          (livestore.ErrNoClientSettings for the client settings); one built before the store loads, or that runs without
+          the setting, on each read. Flag a component that does neither, and do not ask for a check on each read of one
+          that refuses nil when it is built.
         - Records hold only what their loader fills: flag a record type reused with fields its loader never sets, and
           settings and provider keys merged back into one value (functions that need keys take them as a parameter).
         - UniqueIndex only where the database also keeps the key unique.
@@ -194,7 +205,7 @@ reviews:
           domain's manager not named manager, or a field holding a core or framework runtime not named runtime;
         - a New...Handler constructor in transports/bifrost-http/handlers without an error result, one that accepts a
           required dependency (its manager, governanceManager, store, config or client, or a field of one its routes
-          need in every mode, such as config.LiveStore, config.ClientConfig, the OAuth provider or the per-user
+          need in every mode, such as config.LiveStore, the OAuth provider or the per-user
           discovery store) as nil instead of refusing it with handlers.MissingDependency (which wraps
           handlers.ErrMissingDependency and names the handler and the parameter), and a server site that does not build the
           handler through server.CreateHandler with its wiring and route registration in the same if-block (it logs

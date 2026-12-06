@@ -25,6 +25,7 @@ import (
 	"github.com/maximhq/bifrost/framework/warp"
 	loggingplugin "github.com/maximhq/bifrost/plugins/logging"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 	"gorm.io/gorm"
@@ -368,7 +369,7 @@ func (m *topicFilterLogManager) GetStats(_ context.Context, filters *logstore.Se
 // checks the topic filter reaches the store from both.
 func TestLogsRoutesCarryTheTopicFilter(t *testing.T) {
 	mgr := &topicFilterLogManager{}
-	h := &LoggingHandler{logManager: mgr, redactedKeysResolver: noRedactedKeys{}, config: &lib.Config{ClientConfig: &configstore.ClientConfig{}}}
+	h := &LoggingHandler{logManager: mgr, redactedKeysResolver: noRedactedKeys{}, config: libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}})}
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.QueryArgs().Set("topic_ids", "topic-a,topic-b")
@@ -390,7 +391,7 @@ func TestLogsRoutesCarryTheTopicFilter(t *testing.T) {
 // rows, stats and histograms to every topic.
 func TestLogsRoutesRejectTopicIDsNamingNoTopic(t *testing.T) {
 	mgr := &topicFilterLogManager{}
-	h := &LoggingHandler{logManager: mgr, redactedKeysResolver: noRedactedKeys{}, config: &lib.Config{ClientConfig: &configstore.ClientConfig{}}}
+	h := &LoggingHandler{logManager: mgr, redactedKeysResolver: noRedactedKeys{}, config: libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}})}
 	routes := map[string]fasthttp.RequestHandler{
 		"GET /api/logs":           h.getLogs,
 		"GET /api/logs/stats":     h.getLogsStats,
@@ -940,7 +941,7 @@ func TestRecalculateCostRoutesRefuseWithoutConfigStore(t *testing.T) {
 	SetLogger(&mockLogger{})
 
 	store := newFakeSidekiqStore()
-	h := &LoggingHandler{logManager: &dashboardLogManager{}, config: &lib.Config{ClientConfig: &configstore.ClientConfig{}}}
+	h := &LoggingHandler{logManager: &dashboardLogManager{}, config: libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}})}
 	h.SetSidekiqBackend(sidekiq.New(store, &mockLogger{}, 1, ""), store)
 	r := router.New()
 	h.RegisterRoutes(r)
@@ -1804,9 +1805,9 @@ func (m *dashboardLogManager) GetAvailableMCPUserAgents(ctx context.Context, _ i
 }
 
 // loggingTestConfig is the configuration a logging handler built in a test reads: a client config
-// with every setting off, a live store, and no database stores.
+// with every setting off, held by the live store, and no database stores.
 func loggingTestConfig(t testing.TB) *lib.Config {
-	return &lib.Config{ClientConfig: &configstore.ClientConfig{}, LiveStore: liveStoreForTest(t)}
+	return libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}})
 }
 
 // noRedactedKeys is the redaction lookup for a listing that names no keys, which is what an empty
@@ -2350,7 +2351,7 @@ func TestSearchLogs(t *testing.T) {
 	search := &recordingLogSearch{result: warp.SemanticSearchResult{Rows: []warp.SemanticSearchRow{{Score: 0.71}}, Returned: 1, Threshold: 0.3}}
 	h := &LoggingHandler{
 		logManager: &dashboardLogManager{},
-		config:     &lib.Config{ClientConfig: &configstore.ClientConfig{HiddenRequestTypes: []string{"embedding"}}},
+		config:     libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{HiddenRequestTypes: []string{"embedding"}}}),
 	}
 	r := router.New()
 	h.RegisterRoutes(r)
@@ -2405,7 +2406,7 @@ func TestSearchLogs(t *testing.T) {
 // a bad request reads the same whether or not Warp is on.
 func TestSearchLogsRefusesBadRequestsBeforeSearching(t *testing.T) {
 	SetLogger(&mockLogger{})
-	h := &LoggingHandler{logManager: &dashboardLogManager{}, config: &lib.Config{ClientConfig: &configstore.ClientConfig{}}}
+	h := &LoggingHandler{logManager: &dashboardLogManager{}, config: libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}})}
 	r := router.New()
 	h.RegisterRoutes(r)
 	get := func(path string) *fasthttp.RequestCtx {
@@ -2499,7 +2500,7 @@ func TestSearchLogsRefusesBadRequestsBeforeSearching(t *testing.T) {
 // fake, so embedding and vector latency are left out.
 func BenchmarkSearchLogs(b *testing.B) {
 	SetLogger(&mockLogger{})
-	h := &LoggingHandler{logManager: &dashboardLogManager{}, config: &lib.Config{ClientConfig: &configstore.ClientConfig{}}}
+	h := &LoggingHandler{logManager: &dashboardLogManager{}, config: libtest.WithSettings(b, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}})}
 	h.SetLogSearch(&recordingLogSearch{result: warp.SemanticSearchResult{Rows: []warp.SemanticSearchRow{{Score: 0.71}}, Returned: 1, Threshold: 0.3}})
 	var req fasthttp.Request
 	req.SetRequestURI("/api/logs/search?query=refund+requests&query=money+back&providers=openai&max_cost=0.5&start_time=2026-10-01T00:00:00Z&limit=7")

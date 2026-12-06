@@ -47,7 +47,13 @@ var heldTables = map[string]livestore.Kind{
 	"governance_budgets":                          livestore.KindBudget,
 	"governance_rate_limits":                      livestore.KindRateLimit,
 	"mcp_per_user_discoveries":                    livestore.KindMCPUserDiscovery,
+	"config_client":                               livestore.KindClientSettings,
+	"framework_configs":                           livestore.KindFrameworkSettings,
 }
+
+// keyValueKinds are the kinds read from key-value rows of governance_config, which holds rows of
+// several kinds; none of those rows names another row.
+var keyValueKinds = []livestore.Kind{livestore.KindProxySettings, livestore.KindAuthSettings, livestore.KindComplexitySettings}
 
 // unkeyedReferences are the reference columns the schema gives no foreign key: names and scope IDs.
 var unkeyedReferences = []reference{
@@ -115,7 +121,8 @@ func foreignKeys(t *testing.T, db *gorm.DB) []reference {
 // TestEveryReferenceIsALink checks that every column of a held row naming another row, through a
 // foreign key or a name or scope ID, is a live-store link between the two kinds, so removing the
 // target reaches the records naming it, or is listed in unlinkedReferences with why it needs none.
-// Every collection kind must have a table in heldTables, so a new kind's references are checked.
+// Every collection kind must have a table in heldTables, or be read from key-value rows and listed
+// in keyValueKinds, so a new kind's references are checked.
 func TestEveryReferenceIsALink(t *testing.T) {
 	ctx := context.Background()
 	cs, err := configstore.NewConfigStore(ctx, &configstore.Config{
@@ -129,6 +136,9 @@ func TestEveryReferenceIsALink(t *testing.T) {
 
 	held := map[livestore.Kind]bool{}
 	for _, kind := range heldTables {
+		held[kind] = true
+	}
+	for _, kind := range keyValueKinds {
 		held[kind] = true
 	}
 	for _, s := range live.Snapshot(1) {
