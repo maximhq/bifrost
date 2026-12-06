@@ -342,18 +342,19 @@ reviews:
         harness cases", skill .claude/skills/routing-harness/SKILL.md).
 
         Review only behaviour the PR adds or changes, and only when it changes how a request is routed in a way a client can
-        observe (routing rules, model routers and the complexity router, the model catalog and key aliases, a model named
+        observe (model routers, conditional and classifier, the model catalog and key aliases, a model named
         without a provider, virtual key provider configs and governance load balancing, key selection and key pins, direct
         keys, session affinity, fallbacks and retries, extra_fields.routing_info, the x-bifrost-routing-info-* headers, the
         routing log trail). Check that the PR adds or updates scenarios in tests/e2e/api/runners/build-routing-wiring.mjs
-        (and build-model-catalog-wiring.mjs for catalog reads) covering what the skill's section 3 lists for that kind of
-        change:
-        - Routing rule: a match and a no-match for each CEL input it reads; each scope that can hold it and the order between
-          scopes; priority; each target shape (provider and model, model only, a key pin, weights, a first-token cutoff);
-          its fallbacks replacing the caller's, one the virtual key refuses and one whose provider was deleted; chains;
-          created, edited, disabled and deleted between requests; an invalid CEL refused with 400.
-        - Model router or complexity router: each classifier picking each tier and its fallback chain; tier targets and
-          fallbacks; a router after a rule; complexity_tier in a rule; the request types that classify.
+        (build-model-catalog-wiring.mjs for catalog reads, build-model-router-wiring.mjs for model routers) covering what
+        the skill's section 3 lists for that kind of change:
+        - Conditional router: a match and a no-match for each CEL input it reads; each scope that can hold it and the order
+          between scopes; priority; each target shape (provider and model, either alone, neither, a key pin, weights, a
+          first-token cutoff); its fallbacks replacing the caller's, one the virtual key refuses and one whose provider was
+          deleted; chains; created, edited, disabled and deleted between requests; an invalid CEL refused with 400.
+        - Classifier router: each classifier picking each tier; a request it cannot classify and a tier with no model, kept
+          or passed on; tier targets and fallbacks; a classifier router after a chained one; session tiers; the request
+          types that classify.
         - Catalog and aliases: provider and key mutations reaching /api/models and /api/models/details and the next route;
           exact, case-insensitive and regex aliases; a bare model resolved through the catalog, with its inferred fallbacks.
         - Virtual key routing: weighted, zero and allow-list-only configs; allowed and blacklisted models; a candidate that
