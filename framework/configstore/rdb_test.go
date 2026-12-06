@@ -7901,3 +7901,4 @@ func TestUsageResetEpochConfigUpdatesPreserveRuntime(t *testing.T) {
 	require.Equal(t, epoch-1, loadedRate.RequestUsageResetEpoch)
 	require.Equal(t, 7.0, loadedBudget.CurrentUsage)
 }
+}

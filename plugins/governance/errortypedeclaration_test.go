@@ -59,6 +59,9 @@ func TestEveryRefusalDeclaresAnErrorType(t *testing.T) {
 func TestCredentialRequiredRefusalDeclaresAnErrorType(t *testing.T) {
 	plugin := newAccessTestPlugin(t, buildVKForMCPStamping([]string{"read_file"}), nil)
 	saveClientSettings(t, plugin.live, configstore.ClientConfig{EnforceAuthOnInference: true})
+	plugin.cfgMutex.Lock()
+	plugin.isVkMandatory = new(true)
+	plugin.cfgMutex.Unlock()
 
 	_, bifrostErr := plugin.Evaluate(emptyCtx(), &EvaluationRequest{
 		RequestType: schemas.ChatCompletionRequest,

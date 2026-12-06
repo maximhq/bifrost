@@ -3056,6 +3056,7 @@ func TestPerCallConnection_SendsParamHeadersAtModernProtocol(t *testing.T) {
 			t.Cleanup(ts.Close)
 
 			m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
+			m := NewMCPManager(context.Background(), schemas.MCPConfig{}, nil, &MockLogger{}, nil)
 			cfg := &schemas.MCPClientConfig{
 				ID:               "percall-param-headers",
 				Name:             "gitlab",
@@ -3065,6 +3066,7 @@ func TestPerCallConnection_SendsParamHeadersAtModernProtocol(t *testing.T) {
 				ToolsToExecute:   []string{"*"},
 			}
 			require.NoError(t, addClient(context.Background(), m, cfg))
+			require.NoError(t, m.AddClient(context.Background(), cfg))
 			t.Cleanup(func() { _ = m.RemoveClient(cfg.ID) })
 
 			msg, bErr := m.ExecuteChatTool(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), &schemas.ChatAssistantMessageToolCall{

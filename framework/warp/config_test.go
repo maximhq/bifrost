@@ -876,6 +876,7 @@ func TestWarpVirtualKeyIsConfigurable(t *testing.T) {
 	}}
 	store := &recordingStore{}
 	service := serviceForTest(t, nil, WithConfigStore(store), WithVectorStore(newFakeWarpVectorStore()), WithGovernanceReader(governance))
+	service := NewService(nil, WithConfigStore(store), WithVectorStore(newFakeWarpVectorStore()), WithGovernanceReader(governance))
 
 	view, err := service.SaveConfig(context.Background(), inputFromJSON(t, `{`+base+`}`))
 	require.NoError(t, err)
