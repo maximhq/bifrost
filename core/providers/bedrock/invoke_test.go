@@ -1528,6 +1528,70 @@ func TestInvokeAnthropicResponsesStream_RetryableException_ChunkIsRetryable(t *t
 	}
 }
 
+// An InvokeModel error response carries the Bedrock exception type only in the
+// X-Amzn-Errortype header (the body is a bare {"message":...}). Both the buffered
+// and the streaming invoke paths must surface that type so ToBedrockError writes it
+// as __type, the same way the Converse path does, instead of InternalServerError.
+func TestInvokeAnthropicResponses_ErrorResponseKeepsExceptionType(t *testing.T) {
+	const message = "Unexpected value(s) for the `anthropic-beta` header."
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Amzn-Errortype", "ValidationException:http://internal.amazon.com/coral/com.amazon.bedrock/")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"message":"` + message + `"}`))
+	}))
+	defer ts.Close()
+	provider := newTestProviderWithServer(t, ts)
+	addr := strings.TrimPrefix(ts.URL, "https://")
+	testClient := &fasthttp.Client{
+		Dial:                   func(string) (net.Conn, error) { return net.Dial("tcp", addr) },
+		TLSConfig:              &tls.Config{InsecureSkipVerify: true},
+		DisablePathNormalizing: true,
+		ReadTimeout:            5 * time.Second,
+		WriteTimeout:           5 * time.Second,
+	}
+	provider.mantleClient = testClient
+	provider.mantleStreamingClient = testClient
+
+	newInvokeRequest := func() (*schemas.BifrostContext, *schemas.BifrostResponsesRequest) {
+		ctx := testBedrockCtx()
+		ctx.SetValue(BedrockContextKeyAnthropicInvokeIngress, true)
+		role := schemas.ResponsesInputMessageRoleUser
+		text := "Say hi."
+		return ctx, &schemas.BifrostResponsesRequest{
+			Provider: schemas.Bedrock,
+			Model:    "us.anthropic.claude-sonnet-4-5",
+			Input:    []schemas.ResponsesMessage{{Role: &role, Content: &schemas.ResponsesMessageContent{ContentStr: &text}}},
+			Params: &schemas.ResponsesParameters{
+				MaxOutputTokens: schemas.Ptr(4096),
+				Reasoning:       &schemas.ResponsesParametersReasoning{Effort: schemas.Ptr("high")},
+			},
+		}
+	}
+	assertValidationException := func(t *testing.T, bifrostErr *schemas.BifrostError) {
+		t.Helper()
+		require.NotNil(t, bifrostErr)
+		require.NotNil(t, bifrostErr.StatusCode)
+		assert.Equal(t, http.StatusBadRequest, *bifrostErr.StatusCode)
+		bedrockErr := ToBedrockError(bifrostErr)
+		assert.Equal(t, "ValidationException", bedrockErr.Type)
+		assert.Equal(t, message, bedrockErr.Message)
+	}
+
+	t.Run("invoke", func(t *testing.T) {
+		ctx, req := newInvokeRequest()
+		require.True(t, responsesUsesAnthropicInvokePath(ctx, req))
+		_, bifrostErr := provider.Responses(ctx, testBedrockKey(), req)
+		assertValidationException(t, bifrostErr)
+	})
+	t.Run("invoke-with-response-stream", func(t *testing.T) {
+		ctx, req := newInvokeRequest()
+		streamChan, bifrostErr := provider.ResponsesStream(ctx, noopPostHookRunner, nil, testBedrockKey(), req)
+		require.Nil(t, streamChan)
+		assertValidationException(t, bifrostErr)
+	})
+}
+
 // Tool search is the second InvokeModel-only feature on Bedrock: "On Amazon
 // Bedrock, server-side tool search is available only through the InvokeModel
 // API, not the Converse API."
