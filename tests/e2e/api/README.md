@@ -264,7 +264,7 @@ make run-provider-harness-test PROVIDER=openai FEATURE="zero provider cost" BASE
 
 ## Responses stream ending with [DONE]
 
-Folder 416 pins that a Responses stream that ends with `[DONE]` and no terminal event
+Folder 447 pins that a Responses stream that ends with `[DONE]` and no terminal event
 (`response.completed`, `response.incomplete`, `response.failed` or `error`) is reported as
 truncated, on create (`POST /v1/responses`) and on retrieve (`GET /v1/responses/{id}?stream=true`).
 The fixture model `upstream-responses-done-only` and response id `resp_fixture_done_only` stream

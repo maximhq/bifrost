@@ -28,10 +28,6 @@ func (stubConfigManager) UpdateDropExcessRequests(context.Context, bool)        
 func (stubConfigManager) UpdateMCPToolManagerConfig(context.Context, int, int, string, bool, int, int, *schemas.MCPCodeModeLimits) error {
 	return nil
 }
-func (stubConfigManager) ReloadPlugin(context.Context, string, *string, any, *schemas.PluginPlacement, *int) error {
-	return nil
-}
-func (stubConfigManager) RemovePlugin(context.Context, string) error { return nil }
 func (stubConfigManager) ReloadProxyConfig(context.Context, *configtables.GlobalProxyConfig) error {
 	return nil
 }
@@ -47,7 +43,7 @@ func TestUpdateConfig_PersistsVKRotationCooldown(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := newRealOAuth2Store(t)
 	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
-	h := &ConfigHandler{store: cfg, configManager: stubConfigManager{}}
+	h := &ConfigHandler{store: cfg, manager: stubConfigManager{}, pluginManager: noopPluginManager{}}
 
 	save := func(t *testing.T, cooldownJSON string) {
 		t.Helper()
@@ -94,7 +90,7 @@ func TestUpdateConfig_MCPMaxProtocolVersion(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := newRealOAuth2Store(t)
 	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
-	h := &ConfigHandler{store: cfg, configManager: stubConfigManager{}}
+	h := &ConfigHandler{store: cfg, manager: stubConfigManager{}, pluginManager: noopPluginManager{}}
 	save := func(t *testing.T, body string) int {
 		t.Helper()
 		ctx := putConfigCtx(`{"client_config":{` + body + `"log_retention_days":7}}`)
@@ -138,7 +134,7 @@ func TestUpdateConfig_MCPMaxProtocolVersion(t *testing.T) {
 
 	// A refused cap changes nothing live: drop_excess_requests in the same request is not applied.
 	recorder := &dropExcessRecorder{}
-	h.configManager = recorder
+	h.manager = recorder
 	require.Equal(t, fasthttp.StatusBadRequest, save(t, `"drop_excess_requests":true,"mcp_server_max_protocol_version":"latest",`))
 	assert.Empty(t, recorder.applied, "drop_excess_requests was applied before the cap was refused")
 	persisted, err := store.GetClientConfig(bgCtx())
@@ -177,7 +173,7 @@ func TestUpdateConfig_UsageEstimationTokenizers(t *testing.T) {
 	store := newRealOAuth2Store(t)
 	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
 	recorder := &tokenizerRecorder{}
-	h := &ConfigHandler{store: cfg, configManager: recorder}
+	h := &ConfigHandler{store: cfg, manager: recorder, pluginManager: noopPluginManager{}}
 	recorder.stored = func() []string {
 		persisted, err := store.GetClientConfig(bgCtx())
 		require.NoError(t, err)
