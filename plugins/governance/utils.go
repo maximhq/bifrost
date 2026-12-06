@@ -183,7 +183,8 @@ func (p *GovernancePlugin) filterPassthroughModelList(ctx *schemas.BifrostContex
 // Headers are compared case-insensitively (both sides lowercased).
 // Returns a BifrostError with status 400 if any required headers are missing, or nil if all present.
 func (p *GovernancePlugin) validateRequiredHeaders(ctx *schemas.BifrostContext) *schemas.BifrostError {
-	if p.requiredHeaders == nil || len(*p.requiredHeaders) == 0 {
+	required := p.live.Singletons.ClientSettings.Get().RequiredHeaders
+	if len(required) == 0 {
 		return nil
 	}
 	headers, _ := ctx.Value(schemas.BifrostContextKeyRequestHeaders).(map[string]string)
@@ -191,7 +192,7 @@ func (p *GovernancePlugin) validateRequiredHeaders(ctx *schemas.BifrostContext) 
 		headers = map[string]string{}
 	}
 	var missing []string
-	for _, h := range *p.requiredHeaders {
+	for _, h := range required {
 		if _, ok := headers[strings.ToLower(h)]; !ok {
 			missing = append(missing, h)
 		}
@@ -470,10 +471,9 @@ func MCPClientsAllowedByDefault(live *livestore.Store) map[string]string {
 }
 
 // objectOwnershipEnforced reports whether provider objects are restricted to the virtual key
-// that created them (client.enforce_vk_object_ownership). It is on unless configured off. The
-// transport's getter reads under the same lock config saves hold, so a save never races a request.
+// that created them (client.enforce_vk_object_ownership). It is on unless configured off.
 func (p *GovernancePlugin) objectOwnershipEnforced() bool {
-	return p.objectOwnershipEnforcedFn == nil || p.objectOwnershipEnforcedFn()
+	return p.live.Singletons.ClientSettings.Get().EnforceVKObjectOwnership
 }
 
 // candidateExclusionReason is what a routing log says about a candidate governance would not fund.

@@ -294,6 +294,9 @@ type ExternalQuotaBudgetResult struct {
 type GovernanceHandler struct {
 	configStore configstore.ConfigStore
 	manager     GovernanceManager
+	// live holds the client settings, read for the rotation cooldown and the expired-key cleanup
+	// default.
+	live *livestore.Store
 	// logManager sources actual per-model usage (from request logs) for the quota
 	// endpoint's model_usage breakdown. Optional: nil when the logging plugin is
 	// not enabled, in which case the breakdown is simply omitted.
@@ -353,12 +356,19 @@ type GovernanceRouteOverrides struct {
 // read paths use it to name each key's owning business unit.
 // configStore is nil when the config store is disabled; the handler's routes then answer 503
 // from RequireConfigStoreMiddleware.
+// live is the live store the client settings are read from and is required.
 // Side effect: with a config store, ensures the default virtual_key scope-name resolver is
 // registered against it, so resolveModelConfigScopeName can render VK names for OSS-only
 // builds without further wiring.
-func NewGovernanceHandler(manager GovernanceManager, configStore configstore.ConfigStore, logManager logging.LogManager, externalQuotaBudgetResolver ExternalQuotaBudgetResolver, virtualKeyAssigneeResolver VirtualKeyAssigneeResolver, virtualKeyBusinessUnitResolver VirtualKeyBusinessUnitResolver) (*GovernanceHandler, error) {
+func NewGovernanceHandler(manager GovernanceManager, configStore configstore.ConfigStore, live *livestore.Store, logManager logging.LogManager, externalQuotaBudgetResolver ExternalQuotaBudgetResolver, virtualKeyAssigneeResolver VirtualKeyAssigneeResolver, virtualKeyBusinessUnitResolver VirtualKeyBusinessUnitResolver) (*GovernanceHandler, error) {
 	if manager == nil {
 		return nil, MissingDependency("governance", "manager")
+	}
+	if live == nil {
+		return nil, MissingDependency("governance", "live")
+	}
+	if live.Singletons.ClientSettings.Get() == nil {
+		return nil, fmt.Errorf("governance handler: %w", livestore.ErrNoClientSettings)
 	}
 	if configStore != nil {
 		RegisterScopeNameResolver(configstoreTables.ModelConfigScopeVirtualKey, func(ctx context.Context, scopeID string) (string, bool) {
@@ -388,6 +398,7 @@ func NewGovernanceHandler(manager GovernanceManager, configStore configstore.Con
 	return &GovernanceHandler{
 		manager:                     manager,
 		configStore:                 configStore,
+		live:                        live,
 		logManager:                  logManager,
 		externalQuotaBudgetResolver: externalQuotaBudgetResolver,
 		virtualKeyAssigneeResolver:  virtualKeyAssigneeResolver,
@@ -3374,7 +3385,11 @@ func (h *GovernanceHandler) updateVirtualKey(ctx *fasthttp.RequestCtx) {
 // rotateVirtualKeyByID rotates one virtual key through the shared
 // VirtualKeyRotator so the endpoints and background producers stay identical.
 func (h *GovernanceHandler) rotateVirtualKeyByID(ctx context.Context, vkID string) (*configstoreTables.TableVirtualKey, error) {
-	return NewVirtualKeyRotator(h.configStore, h.manager).RotateVirtualKey(ctx, vkID)
+	rotator, err := NewVirtualKeyRotator(h.configStore, h.manager, h.live)
+	if err != nil {
+		return nil, err
+	}
+	return rotator.RotateVirtualKey(ctx, vkID)
 }
 
 // recordVirtualKeyRotated records a rotation without either key value.

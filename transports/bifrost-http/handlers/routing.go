@@ -42,7 +42,10 @@ var ErrRoutingPluginUnavailable = errors.New("routing plugin unavailable")
 type RoutingManager interface {
 	ReloadRoutingRule(ctx context.Context, id string, opts ...livestore.RefreshOption) error
 	RemoveRoutingRule(ctx context.Context, id string) error
-	ReloadComplexityAnalyzerConfig(ctx context.Context, config *complexity.AnalyzerConfig) error
+	// ReloadComplexityAnalyzerConfig re-reads the complexity settings record through
+	// lib.RefreshLiveStore (AdminRetry unless opts are given) and hands it to the routing plugin;
+	// a read that still fails keeps the previous record and returns a *lib.SavedNotAppliedError.
+	ReloadComplexityAnalyzerConfig(ctx context.Context, opts ...livestore.RefreshOption) error
 	// ValidateComplexityAnalyzerConfig checks runtime dependencies that static
 	// JSON validation cannot prove, such as an external VectorStore being
 	// configured for semantic.vector_store "vector_store" mode.
@@ -426,8 +429,9 @@ func (h *RoutingHandler) updateComplexityAnalyzerConfig(ctx *fasthttp.RequestCtx
 		return
 	}
 	rec := lib.RecordAuditChange(ctx, "complexity_analyzer_config.updated", "complexity_analyzer_config", "complexity_analyzer_config", "Complexity analyzer config", auditComplexityConfig(before), normalized)
-	if err := h.reloadComplexityAnalyzerConfig(ctx, normalized); err != nil {
-		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to reload complexity analyzer config in memory: %v, please restart bifrost to sync with the database", err))
+	if err := h.manager.ReloadComplexityAnalyzerConfig(ctx); err != nil {
+		logger.Warn("failed to reload complexity analyzer config: %v", err)
+		SendReloadFailure(ctx, "Complexity analyzer config updated")
 		return
 	}
 	rec.SetAfter(normalized)
@@ -459,8 +463,9 @@ func (h *RoutingHandler) resetComplexityAnalyzerConfig(ctx *fasthttp.RequestCtx)
 		return
 	}
 	rec := lib.RecordAuditChange(ctx, "complexity_analyzer_config.reset", "complexity_analyzer_config", "complexity_analyzer_config", "Complexity analyzer config", auditComplexityConfig(before), restored)
-	if err := h.reloadComplexityAnalyzerConfig(ctx, restored); err != nil {
-		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to reload complexity analyzer config in memory: %v, please restart bifrost to sync with the database", err))
+	if err := h.manager.ReloadComplexityAnalyzerConfig(ctx); err != nil {
+		logger.Warn("failed to reload complexity analyzer config: %v", err)
+		SendReloadFailure(ctx, "Complexity analyzer config reset")
 		return
 	}
 	rec.SetAfter(restored)
@@ -473,10 +478,6 @@ func auditComplexityConfig(cfg *complexity.AnalyzerConfig) any {
 		return nil
 	}
 	return cfg
-}
-
-func (h *RoutingHandler) reloadComplexityAnalyzerConfig(ctx context.Context, config *complexity.AnalyzerConfig) error {
-	return h.manager.ReloadComplexityAnalyzerConfig(ctx, config)
 }
 
 // getComplexitySemanticStatus returns the non-persisted readiness of semantic

@@ -30,16 +30,21 @@ import (
 	"gorm.io/gorm"
 )
 
-// withProviders loads providers, each with its keys from keys (which may be nil), into a new live
-// store on c, the way file-only boot does, and returns c. It suits tests and benchmarks that only
-// read providers; a write needs a database (providerStore).
+// withProviders loads providers, each with its keys from keys (which may be nil), and the settings
+// c's boot struct holds into a new live store on c, the way file-only boot does, and returns c. It
+// suits tests and benchmarks that only read providers and settings; a write needs a database
+// (providerStore).
 func withProviders(t testing.TB, c *Config, providers map[schemas.ModelProvider]configstore.ProviderConfig, keys map[schemas.ModelProvider][]schemas.Key) *Config {
 	t.Helper()
 	live, err := livestore.New()
 	require.NoError(t, err)
 	t.Cleanup(live.Close)
 	require.NoError(t, c.AttachLiveStore(live))
-	require.NoError(t, live.LoadRecords(context.Background(), (&bootConfig{providers: providers, providerKeys: keys}).records(live)))
+	records := (&bootConfig{providers: providers, providerKeys: keys}).records(live)
+	if c.boot != nil {
+		records = append(records, c.boot.settingsRecords(live)...)
+	}
+	require.NoError(t, live.LoadRecords(context.Background(), records))
 	return c
 }
 

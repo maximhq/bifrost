@@ -29,17 +29,13 @@ type WebRTCLiveHandler struct {
 	gateway *liveGateway
 }
 
-// NewWebRTCLiveHandler creates a new GPT Live WebRTC handler. client and config, with its client
-// config, are required.
+// NewWebRTCLiveHandler creates a new GPT Live WebRTC handler. client and config are required.
 func NewWebRTCLiveHandler(client *bifrost.Bifrost, config *lib.Config) (*WebRTCLiveHandler, error) {
 	if client == nil {
 		return nil, MissingDependency("webrtc live", "client")
 	}
 	if config == nil {
 		return nil, MissingDependency("webrtc live", "config")
-	}
-	if config.ClientConfig == nil {
-		return nil, MissingDependency("webrtc live", "config.ClientConfig")
 	}
 	return &WebRTCLiveHandler{gateway: &liveGateway{client: client, config: config, handlerStore: config}}, nil
 }
