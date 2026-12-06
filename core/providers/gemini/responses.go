@@ -3353,6 +3353,7 @@ func convertGeminiContentsToResponsesMessages(contents []Content) []schemas.Resp
 							block = convertGeminiFileDataToContentBlock(p.FileData)
 						}
 						applyGeminiPartMediaResolution(block, p.MediaResolution)
+						applyGeminiPartVideoMetadata(block, p.VideoMetadata)
 						if block != nil {
 							blocks = append(blocks, *block)
 						}
@@ -3424,6 +3425,7 @@ func convertGeminiContentsToResponsesMessages(contents []Content) []schemas.Resp
 				// Handle inline data (images, audio, files)
 				block := convertGeminiInlineDataToContentBlock(part.InlineData)
 				applyGeminiPartMediaResolution(block, part.MediaResolution)
+				applyGeminiPartVideoMetadata(block, part.VideoMetadata)
 				if block != nil {
 					msg := schemas.ResponsesMessage{
 						Role: role,
@@ -3439,6 +3441,7 @@ func convertGeminiContentsToResponsesMessages(contents []Content) []schemas.Resp
 				// Handle file data (URI-based)
 				block := convertGeminiFileDataToContentBlock(part.FileData)
 				applyGeminiPartMediaResolution(block, part.MediaResolution)
+				applyGeminiPartVideoMetadata(block, part.VideoMetadata)
 				if block != nil {
 					msg := schemas.ResponsesMessage{
 						Role: role,
@@ -3476,6 +3479,17 @@ func applyGeminiPartMediaResolution(block *schemas.ResponsesMessageContentBlock,
 	block.MediaResolution = &schemas.MediaResolution{Level: mr.Level}
 	if mr.NumTokens != nil {
 		block.MediaResolution.NumTokens = new(*mr.NumTokens)
+	}
+}
+
+// applyGeminiPartVideoMetadata copies a media part's videoMetadata onto the content block it became.
+func applyGeminiPartVideoMetadata(block *schemas.ResponsesMessageContentBlock, vm *VideoMetadata) {
+	if block == nil || vm == nil {
+		return
+	}
+	block.VideoMetadata = &schemas.VideoMetadata{StartOffset: vm.StartOffset.stringForm(), EndOffset: vm.EndOffset.stringForm()}
+	if vm.FPS != nil {
+		block.VideoMetadata.FPS = new(*vm.FPS)
 	}
 }
 
@@ -5768,6 +5782,18 @@ func convertContentBlockToGeminiPart(block schemas.ResponsesMessageContentBlock,
 		part.MediaResolution = &PartMediaResolution{Level: block.MediaResolution.Level}
 		if n := block.MediaResolution.NumTokens; n != nil {
 			part.MediaResolution.NumTokens = new(*n)
+		}
+	}
+	if vm := block.VideoMetadata; vm != nil && (part.InlineData != nil || part.FileData != nil) {
+		part.VideoMetadata = &VideoMetadata{}
+		if vm.FPS != nil {
+			part.VideoMetadata.FPS = new(*vm.FPS)
+		}
+		if vm.StartOffset != nil {
+			part.VideoMetadata.StartOffset = &GeminiDuration{Text: *vm.StartOffset}
+		}
+		if vm.EndOffset != nil {
+			part.VideoMetadata.EndOffset = &GeminiDuration{Text: *vm.EndOffset}
 		}
 	}
 

@@ -3187,6 +3187,55 @@ func TestOpenAIResponsesRequest_MarshalJSON_StripsMediaResolution(t *testing.T) 
 	}
 }
 
+// Gemini's per-part video_metadata rides on the same shared block as media_resolution, so a
+// /genai video request that falls back to OpenAI must have it stripped for the same reason.
+func TestOpenAIResponsesRequest_MarshalJSON_StripsVideoMetadata(t *testing.T) {
+	messageType := schemas.ResponsesMessageTypeMessage
+	role := schemas.ResponsesInputMessageRoleUser
+	fileURL := "https://www.youtube.com/watch?v=abc123"
+	callID := "call_1"
+	videoBlock := func() schemas.ResponsesMessageContentBlock {
+		return schemas.ResponsesMessageContentBlock{
+			Type:                                  schemas.ResponsesInputMessageContentBlockTypeFile,
+			ResponsesInputMessageContentBlockFile: &schemas.ResponsesInputMessageContentBlockFile{FileURL: &fileURL},
+			VideoMetadata:                         &schemas.VideoMetadata{StartOffset: new("2s"), EndOffset: new("12s")},
+		}
+	}
+
+	input := OpenAIResponsesRequestInput{
+		OpenAIResponsesRequestInputArray: []schemas.ResponsesMessage{
+			{
+				Type:    &messageType,
+				Role:    &role,
+				Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{videoBlock()}},
+			},
+			{
+				Type: schemas.Ptr(schemas.ResponsesMessageTypeFunctionCallOutput),
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{
+					CallID: &callID,
+					Output: &schemas.ResponsesToolMessageOutputStruct{
+						ResponsesFunctionToolCallOutputBlocks: []schemas.ResponsesMessageContentBlock{videoBlock()},
+					},
+				},
+			},
+		},
+	}
+
+	data, err := input.MarshalJSON()
+	if err != nil {
+		t.Fatalf("MarshalJSON returned error: %v", err)
+	}
+	if strings.Contains(string(data), "video_metadata") {
+		t.Errorf("video_metadata must not reach OpenAI's wire, got: %s", string(data))
+	}
+	if !strings.Contains(string(data), fileURL) {
+		t.Errorf("stripping video_metadata must not drop the file itself, got: %s", string(data))
+	}
+	if input.OpenAIResponsesRequestInputArray[0].Content.ContentBlocks[0].VideoMetadata == nil {
+		t.Error("sanitization must not mutate the caller's request")
+	}
+}
+
 // TestToOpenAIResponsesRequest_ForwardsOpenAIToolFields pins that async,
 // output_schema and tunnel_id reach the OpenAI wire unchanged.
 func TestToOpenAIResponsesRequest_ForwardsOpenAIToolFields(t *testing.T) {

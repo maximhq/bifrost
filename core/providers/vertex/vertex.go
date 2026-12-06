@@ -59,6 +59,9 @@ const defaultCredentialsCacheKey = "__default_credentials__"
 // with "gs".
 var geminiImageURLSchemes = []string{"http", "https", "gs"}
 
+// vertexYouTubeHosts are the hosts whose URLs Vertex Gemini reads itself as a fileUri.
+var vertexYouTubeHosts = map[string]bool{"youtube.com": true, "www.youtube.com": true, "m.youtube.com": true, "youtu.be": true}
+
 // urlSourceDisposition says what to do with one URL-sourced image or document
 // before it is handed to a Vertex converter. The right answer is a function of
 // both the scheme and the target model family, not the scheme alone -- see
@@ -89,6 +92,9 @@ const (
 // URL_REJECTED-REJECTED_FC_TOO_MANY_PENDING" after ~59s each: the server-side crawler is
 // undocumented best-effort and saturates. Inlining costs a download but is deterministic.
 //
+// YouTube -- forwarded for Gemini/Gemma. Vertex documents a YouTube video URL as a fileUri it
+// reads itself, and downloading one yields only the watch page, never the video.
+//
 // gs:// -- forwarded for Gemini/Gemma as fileData.fileUri. This is the documented form, it
 // resolves under the caller's own project IAM with no crawler involved, and it sidesteps
 // the 25 MiB inline cap, which is what makes multi-hundred-MB video inputs viable at all.
@@ -114,6 +120,9 @@ func classifyURLSource(rawURL string, isAnthropicFamily bool) urlSourceDispositi
 	}
 	switch parsed.Scheme {
 	case "http", "https":
+		if !isAnthropicFamily && vertexYouTubeHosts[strings.ToLower(parsed.Hostname())] {
+			return urlSourceForward
+		}
 		return urlSourceFetchHTTP
 	case "data":
 		return urlSourceForward

@@ -2,6 +2,7 @@
 package gemini
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -2179,9 +2180,65 @@ type VideoMetadata struct {
 	// default value will be 1.0. The FPS range is (0.0, 24.0].
 	FPS *float64 `json:"fps,omitempty"`
 	// Optional. The end offset of the video.
-	EndOffset time.Duration `json:"endOffset,omitempty"`
+	EndOffset *GeminiDuration `json:"endOffset,omitempty"`
 	// Optional. The start offset of the video.
-	StartOffset time.Duration `json:"startOffset,omitempty"`
+	StartOffset *GeminiDuration `json:"startOffset,omitempty"`
+}
+
+// GeminiDuration is a protobuf Duration in whichever JSON form the caller sent, re-emitted unchanged.
+type GeminiDuration struct {
+	Text   string                // "60s" form, as Google's SDKs send it
+	Object *GeminiDurationObject // {"seconds":60,"nanos":0} form, also accepted by the Gemini API and Vertex
+}
+
+// GeminiDurationObject is the object form of a protobuf Duration.
+type GeminiDurationObject struct {
+	Seconds *int64 `json:"seconds,omitempty"`
+	Nanos   *int32 `json:"nanos,omitempty"`
+}
+
+// UnmarshalJSON accepts both the string and the object form of a protobuf Duration.
+func (d *GeminiDuration) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) > 0 && trimmed[0] == '"' {
+		return sonic.Unmarshal(trimmed, &d.Text)
+	}
+	d.Object = &GeminiDurationObject{}
+	return sonic.Unmarshal(trimmed, d.Object)
+}
+
+// MarshalJSON emits the Duration in the form it was received.
+func (d GeminiDuration) MarshalJSON() ([]byte, error) {
+	if d.Object != nil {
+		return providerUtils.MarshalSorted(d.Object)
+	}
+	return sonic.Marshal(d.Text)
+}
+
+// stringForm returns the Duration as a "2.5s" string; the object form converts exactly via nanoseconds.
+func (d *GeminiDuration) stringForm() *string {
+	if d == nil {
+		return nil
+	}
+	if d.Object == nil {
+		return new(d.Text)
+	}
+	var total int64
+	if d.Object.Seconds != nil {
+		total = *d.Object.Seconds * int64(time.Second)
+	}
+	if d.Object.Nanos != nil {
+		total += int64(*d.Object.Nanos)
+	}
+	sign := ""
+	if total < 0 {
+		sign, total = "-", -total
+	}
+	whole := strconv.FormatInt(total/int64(time.Second), 10)
+	if frac := total % int64(time.Second); frac != 0 {
+		whole += "." + strings.TrimRight(fmt.Sprintf("%09d", frac), "0")
+	}
+	return new(sign + whole + "s")
 }
 
 // CodeExecutionResult represents the result of executing the [ExecutableCode]. Only generated when using the [CodeExecution]
