@@ -852,6 +852,40 @@ test.describe("LLM Logs", () => {
     });
   });
 
+  test.describe("Initial Empty State", () => {
+    test("should render and copy the SDK examples with a current Claude model", async ({ page, context }) => {
+      await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+      // Other specs leave logs behind, so the no-logs response is mocked here.
+      await page.route((url) => url.pathname === "/api/logs", async (route) => {
+        if (route.request().method() !== "GET") return route.continue();
+        await route.fulfill({ json: {
+          logs: [],
+          has_logs: false,
+          pagination: { limit: 50, offset: 0, sort_by: "timestamp", order: "desc" },
+          stats: { total_requests: 0, success_rate: 0, user_facing_success_rate: 0, average_latency: 0, total_tokens: 0, total_cost: 0 },
+        } });
+      });
+      await page.goto("/workspace/logs");
+
+      for (const { tab, expected } of [
+        { tab: "OpenAI SDK", expected: "anthropic/claude-sonnet-5-5" },
+        { tab: "Anthropic SDK", expected: 'model="claude-sonnet-5-5"' },
+        { tab: "Anthropic SDK", expected: 'model: "claude-sonnet-5-5"' },
+      ]) {
+        await page.getByRole("tab", { name: tab }).click();
+        const panel = page.getByRole("tabpanel");
+        if (expected.startsWith("model:")) {
+          await panel.getByRole("combobox", { name: "Code language" }).click();
+          await page.getByRole("option", { name: "TypeScript" }).click();
+        }
+        await expect(panel.locator(".view-lines")).toContainText("claude-sonnet-5-5");
+        await panel.getByRole("button", { name: "Copy code" }).click();
+        await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toContain(expected);
+        expect(await page.evaluate(() => navigator.clipboard.readText())).not.toContain("claude-3");
+      }
+    });
+  });
+
   test.describe("Advanced Filtering", () => {
     // The topics dimension is Warp's own list, so it is mocked here: what the
     // browser has to show is that a topic the server offered can be picked by
