@@ -10028,7 +10028,7 @@ func isCodeExecPendingCall(msg *schemas.ResponsesMessage) bool {
 	if tm.CallID != nil {
 		id = tm.CallID
 	}
-	return id != nil && strings.HasPrefix(*id, "srvtoolu_")
+	return id != nil && strings.HasPrefix(*id, anthropicServerToolUseIDPrefix)
 }
 
 // attachAnthropicCodeExecutionResult finds the most recent code_interpreter_call
