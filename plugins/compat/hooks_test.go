@@ -1,6 +1,7 @@
 package compat
 
 import (
+	"encoding/json"
 	"fmt"
 	"slices"
 	"sync"
@@ -509,5 +510,72 @@ func BenchmarkPreLLMHookDropParams(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+// TestPluginDropParamsIgnoresMismatchedModeAndProvider guards that a
+// provider-qualified row for another mode (e.g. image_generation) or another
+// provider does not narrow chat parameters like tools.
+func TestPluginDropParamsIgnoresMismatchedModeAndProvider(t *testing.T) {
+	ds := testDatasheet(t, nil)
+	ds.ApplyModelParametersForTest(map[string]json.RawMessage{
+		"openrouter/google/gemini-2.5-flash-image": json.RawMessage(`{"provider":"openrouter","mode":"image_generation","supports_temperature":true}`),
+		"litellm/openai/gpt-4o":                    json.RawMessage(`{"provider":"litellm","mode":"chat","supports_temperature":true}`),
+	})
+	p, err := Init(Config{ShouldDropParams: true}, bifrost.NewNoOpLogger(), catalogWithDatasheetForTest(t, ds))
+	if err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+
+	for _, model := range []string{"openrouter/google/gemini-2.5-flash-image", "litellm/openai/gpt-4o"} {
+		t.Run(model, func(t *testing.T) {
+			ctx := newTestContext()
+			req := &schemas.BifrostRequest{
+				RequestType: schemas.ChatCompletionRequest,
+				ChatRequest: &schemas.BifrostChatRequest{
+					Provider: schemas.OpenRouter,
+					Model:    model,
+					Params: &schemas.ChatParameters{
+						Tools: []schemas.ChatTool{{Type: schemas.ChatToolTypeFunction}},
+					},
+				},
+			}
+			out, _, err := p.PreLLMHook(ctx, req)
+			if err != nil {
+				t.Fatalf("PreLLMHook: %v", err)
+			}
+			if len(out.ChatRequest.Params.Tools) != 1 {
+				t.Fatalf("tools were stripped (%d left), want preserved", len(out.ChatRequest.Params.Tools))
+			}
+		})
+	}
+}
+
+// TestPluginReasoningRoutingIgnoresMismatchedMode guards that
+// markReasoningWithToolsForResponses does not convert a chat request to
+// Responses when the only matching qualified row has a non-chat mode.
+func TestPluginReasoningRoutingIgnoresMismatchedMode(t *testing.T) {
+	ds := testDatasheet(t, nil)
+	ds.ApplyModelParametersForTest(map[string]json.RawMessage{
+		"openrouter/google/gemini-2.5-flash-image": json.RawMessage(`{"provider":"openrouter","mode":"image_generation","model_parameters":[{"id":"reasoning_effort"}]}`),
+	})
+	p, err := Init(Config{ForceReasoningOnlyModelsToResponses: true}, bifrost.NewNoOpLogger(), catalogWithDatasheetForTest(t, ds))
+	if err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	ctx := newTestContext()
+	req := &schemas.BifrostRequest{
+		RequestType: schemas.ChatCompletionRequest,
+		ChatRequest: &schemas.BifrostChatRequest{
+			Provider: schemas.OpenRouter,
+			Model:    "openrouter/google/gemini-2.5-flash-image",
+			Params:   &schemas.ChatParameters{},
+		},
+	}
+	if _, _, err := p.PreLLMHook(ctx, req); err != nil {
+		t.Fatalf("PreLLMHook: %v", err)
+	}
+	if got := ctx.Value(schemas.BifrostContextKeyChangeRequestType); got != nil {
+		t.Fatalf("BifrostContextKeyChangeRequestType = %v, want nil", got)
 	}
 }
