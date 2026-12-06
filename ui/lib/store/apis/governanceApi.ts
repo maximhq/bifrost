@@ -135,7 +135,7 @@ export const governanceApi = baseApi.injectEndpoints({
 			invalidatesTags: ["VirtualKeys", "ModelConfigs"],
 		}),
 
-		rotateVirtualKey: builder.mutation<{ message: string; virtual_key: VirtualKey }, string>({
+		rotateVirtualKey: builder.mutation<{ message: string; loaded: boolean; virtual_key: VirtualKey }, string>({
 			query: (vkId) => ({
 				url: `/governance/virtual-keys/${vkId}/rotate`,
 				method: "POST",
@@ -186,6 +186,8 @@ export const governanceApi = baseApi.injectEndpoints({
 					...(params?.offset !== undefined && { offset: params.offset }),
 					...(params?.search && { search: params.search }),
 					...(params?.customer_id && { customer_id: params.customer_id }),
+					...(params?.sort_by && { sort_by: params.sort_by }),
+					...(params?.order && { order: params.order }),
 				},
 			}),
 			providesTags: ["Teams"],
@@ -295,6 +297,8 @@ export const governanceApi = baseApi.injectEndpoints({
 					...(params?.limit && { limit: params.limit }),
 					...(params?.offset !== undefined && { offset: params.offset }),
 					...(params?.search && { search: params.search }),
+					...(params?.sort_by && { sort_by: params.sort_by }),
+					...(params?.order && { order: params.order }),
 				},
 			}),
 			providesTags: ["Customers"],

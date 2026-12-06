@@ -50,6 +50,9 @@ export const ModelFamilyValues: ModelFamily[] = [
 	"titan",
 ];
 
+// ServiceTier matching the request-side values of Go's schemas.BifrostServiceTier.
+export type ServiceTier = "auto" | "default" | "flex" | "priority" | "fast" | "ultrafast";
+
 // AliasConfig matching Go's schemas.AliasConfig.
 // Go embeds AzureAliasCfg/VertexAliasCfg/BedrockAliasCfg/ReplicateAliasCfg as
 // pointer structs which flatten on the wire — sub-config fields live at the
@@ -82,6 +85,7 @@ export interface AliasConfig {
 	deployment_url?: SecretVar;
 	use_anthropic_endpoints?: boolean;
 	use_openai_endpoints?: boolean;
+	service_tier?: ServiceTier;
 }
 
 export interface VertexEndpoint {
@@ -447,8 +451,11 @@ export interface ModelProviderKey {
 	weight: number;
 	enabled?: boolean;
 	use_for_batch_api?: boolean;
+	// The key's own content-logging decision: absent/null inherits, true forces content off, false forces it on.
+	disable_content_logging?: boolean | null;
 	use_anthropic_endpoints?: boolean;
 	use_openai_endpoints?: boolean;
+	service_tier?: ServiceTier | null;
 	aliases?: Record<string, AliasConfig>;
 	azure_key_config?: AzureKeyConfig;
 	vertex_key_config?: VertexKeyConfig;
@@ -985,12 +992,18 @@ export interface CoreConfig {
 	header_filter_config?: GlobalHeaderFilterConfig;
 	mcp_external_client_url?: SecretVar;
 	mcp_client_metadata_url?: SecretVar;
+	// How Bifrost names itself to upstream MCP authorization servers; empty uses the defaults.
+	mcp_oauth_client_name?: string;
+	mcp_oauth_client_uri?: string;
+	mcp_oauth_logo_uri?: string;
 	skills_external_client_url?: SecretVar;
 	a2a_external_client_url?: SecretVar;
 	a2a_store_raw_request_response?: boolean;
 	mcp_server_auth_mode?: "headers" | "both" | "oauth";
 	oauth2_server_config?: {
 		issuer_url?: SecretVar;
+		browser_base_url?: SecretVar; // where browsers sign in when MCP clients use another hostname; unset means issuer_url
+		additional_issuer_urls?: SecretVar[]; // further issuers, each picked by the request's hostname
 		auth_code_ttl?: number;
 		access_token_ttl?: number;
 		allowed_redirect_uris?: string[];

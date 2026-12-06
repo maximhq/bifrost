@@ -46,13 +46,8 @@ var vertexLocationsPathRe = regexp.MustCompile(`/locations/[^/]+`)
 
 var vertexProjectsPathRe = regexp.MustCompile(`/projects/[^/]+`)
 
-// vertexBodyProjectsRe matches projects/{project} in body JSON values,
-// where the path may appear as "projects/X (after a JSON quote) or /projects/X (mid-path).
-var vertexBodyProjectsRe = regexp.MustCompile(`(["/])projects/[^/"]+`)
-
-// vertexShortModelRe matches short-form model names like "models/X" in JSON bodies
-// that need expanding to the full Vertex resource path.
-var vertexShortModelRe = regexp.MustCompile(`"(models/[^/"]+)"`)
+// vertexBodyProjectsRe matches projects/{project} inside one resource-name string, at its start or after a "/".
+var vertexBodyProjectsRe = regexp.MustCompile(`(^|/)projects/[^/]+`)
 
 // defaultCredentialsCacheKey is the sentinel pool key used when AuthCredentials
 // is empty and we fall back to google.FindDefaultCredentials.
@@ -992,6 +987,10 @@ func (provider *VertexProvider) ChatCompletion(ctx *schemas.BifrostContext, key 
 			return nil, providerUtils.EnrichError(ctx, bifrostErr, jsonBody, responseBody, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
 		}
 
+		if malformedErr := geminiResponse.MalformedOutputError(); malformedErr != nil {
+			return nil, providerUtils.EnrichError(ctx, malformedErr, jsonBody, responseBody, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
+		}
+
 		response := geminiResponse.ToBifrostChatResponse()
 		response.ExtraFields.Latency = latency.Milliseconds()
 		response.ExtraFields.ProviderResponseHeaders = providerUtils.ExtractProviderResponseHeaders(resp)
@@ -1307,6 +1306,9 @@ func (provider *VertexProvider) Responses(ctx *schemas.BifrostContext, key schem
 	if err := provider.inlineDocumentURLsResponses(ctx, key, request); err != nil {
 		return nil, providerUtils.NewBifrostOperationError("failed to inline document URLs for vertex", err)
 	}
+	if useVertexInteractions(ctx, request) {
+		return provider.interactionsResponses(ctx, key, request)
+	}
 	if schemas.IsAnthropicModelFamily(ctx, request.Model) {
 		jsonBody, bifrostErr := anthropic.BuildAnthropicResponsesRequestBody(ctx, request, anthropic.AnthropicRequestBuildConfig{
 			Provider:                  schemas.Vertex,
@@ -1430,6 +1432,7 @@ func (provider *VertexProvider) Responses(ctx *schemas.BifrostContext, key schem
 
 		return response, nil
 	} else if schemas.IsGeminiModelFamily(ctx, request.Model) || schemas.IsAllDigitsASCII(request.Model) || schemas.IsGemmaModelFamily(ctx, request.Model) {
+		gemini.RecordGeminiClientToolSearch(ctx, request)
 		jsonBody, bifrostErr := providerUtils.CheckContextAndGetRequestBody(
 			ctx,
 			request,
@@ -1571,7 +1574,12 @@ func (provider *VertexProvider) Responses(ctx *schemas.BifrostContext, key schem
 			return nil, providerUtils.EnrichError(ctx, bifrostErr, jsonBody, responseBody, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
 		}
 
+		if malformedErr := geminiResponse.MalformedOutputError(); malformedErr != nil {
+			return nil, providerUtils.EnrichError(ctx, malformedErr, jsonBody, responseBody, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
+		}
+
 		response := geminiResponse.ToResponsesBifrostResponsesResponse()
+		gemini.MarkGeminiClientToolSearchCalls(ctx, response)
 		response.ExtraFields.Latency = latency.Milliseconds()
 		response.ExtraFields.ProviderResponseHeaders = providerUtils.ExtractProviderResponseHeaders(resp)
 
@@ -1585,6 +1593,8 @@ func (provider *VertexProvider) Responses(ctx *schemas.BifrostContext, key schem
 		}
 
 		return response, nil
+	} else if isOpenAIPublisherModel(ctx, request.Model) {
+		return provider.openAIPublisherResponses(ctx, key, request)
 	} else {
 		chatResponse, err := provider.ChatCompletion(ctx, key, request.ToChatRequest())
 		if err != nil {
@@ -1608,6 +1618,9 @@ func (provider *VertexProvider) ResponsesStream(ctx *schemas.BifrostContext, pos
 	// Claude, which accepts base64 sources only. See classifyURLSource.
 	if err := provider.inlineDocumentURLsResponses(ctx, key, request); err != nil {
 		return nil, providerUtils.NewBifrostOperationError("failed to inline document URLs for vertex", err)
+	}
+	if useVertexInteractions(ctx, request) {
+		return provider.interactionsResponsesStream(ctx, postHookRunner, postHookSpanFinalizer, key, request)
 	}
 	if schemas.IsAnthropicModelFamily(ctx, request.Model) {
 		region := resolveVertexRegion(ctx, key)
@@ -1685,6 +1698,7 @@ func (provider *VertexProvider) ResponsesStream(ctx *schemas.BifrostContext, pos
 		}
 
 		// Use Gemini-style streaming for Gemini models
+		gemini.RecordGeminiClientToolSearch(ctx, request)
 		jsonData, bifrostErr := providerUtils.CheckContextAndGetRequestBody(
 			ctx,
 			request,
@@ -1780,6 +1794,8 @@ func (provider *VertexProvider) ResponsesStream(ctx *schemas.BifrostContext, pos
 			provider.logger,
 			postHookSpanFinalizer,
 		)
+	} else if isOpenAIPublisherModel(ctx, request.Model) {
+		return provider.openAIPublisherResponsesStream(ctx, postHookRunner, postHookSpanFinalizer, key, request)
 	} else {
 		ctx.SetValue(schemas.BifrostContextKeyIsResponsesToChatCompletionFallback, true)
 		return provider.ChatCompletionStream(
@@ -1807,15 +1823,20 @@ func (provider *VertexProvider) Embedding(ctx *schemas.BifrostContext, key schem
 	}
 
 	isGeminiEmbedding2Request := isVertexGeminiEmbeddingModel(request.Model)
+	isGeminiBatchEmbedRequest := isGeminiEmbedding2Request && len(request.Input) > 1
 	isNativeMultimodalRequest := isVertexNativeMultimodalEmbeddingModel(request.Model)
 
 	// Branch before the call so each converter keeps its concrete body type.
 	var jsonBody []byte
 	var bifrostErr *schemas.BifrostError
 	switch {
+	case isGeminiBatchEmbedRequest:
+		jsonBody, bifrostErr = providerUtils.CheckContextAndGetRequestBody(ctx, request, func() (*VertexGeminiBatchEmbeddingRequest, error) {
+			return ToVertexGeminiBatchEmbeddingRequest(ctx, request)
+		})
 	case isGeminiEmbedding2Request:
 		jsonBody, bifrostErr = providerUtils.CheckContextAndGetRequestBody(ctx, request, func() (*VertexGeminiEmbeddingRequest, error) {
-			return ToVertexGeminiEmbeddingRequest(request)
+			return ToVertexGeminiEmbeddingRequest(ctx, request)
 		})
 	case isNativeMultimodalRequest:
 		jsonBody, bifrostErr = providerUtils.CheckContextAndGetRequestBody(ctx, request, func() (*VertexEmbeddingRequest, error) {
@@ -1841,9 +1862,12 @@ func (provider *VertexProvider) Embedding(ctx *schemas.BifrostContext, key schem
 		return nil, providerUtils.NewConfigurationError("project number is not set for fine-tuned models")
 	}
 
-	// Gemini embedding models use :embedContent; all others (text + native multimodal) use :predict.
+	// Gemini embedding models use :embedContent for single embeddings and
+	// :batchEmbedContents for several inputs, all others use :predict.
 	endpointSuffix := ":predict"
-	if isGeminiEmbedding2Request {
+	if isGeminiBatchEmbedRequest {
+		endpointSuffix = ":batchEmbedContents"
+	} else if isGeminiEmbedding2Request {
 		endpointSuffix = ":embedContent"
 	}
 	completeURL := getCompleteURLForGeminiEndpoint(request.Model, region, projectID, projectNumber, endpointSuffix)
@@ -4901,8 +4925,11 @@ func (provider *VertexProvider) ModelRetrieve(ctx *schemas.BifrostContext, key s
 	return nil, providerUtils.NewUnsupportedOperationError(schemas.ModelRetrieveRequest, provider.GetProviderKey())
 }
 
-// Compaction is not supported by the Vertex provider.
+// Compaction is served for openai publisher models only; Gemini and Claude have no compact endpoint on Vertex.
 func (provider *VertexProvider) Compaction(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostCompactionRequest) (*schemas.BifrostCompactionResponse, *schemas.BifrostError) {
+	if request != nil && isOpenAIPublisherModel(ctx, request.Model) {
+		return provider.openAIPublisherCompaction(ctx, key, request)
+	}
 	return nil, providerUtils.NewUnsupportedOperationError(schemas.CompactionRequest, provider.GetProviderKey())
 }
 
@@ -4952,6 +4979,18 @@ func (provider *VertexProvider) ContainerFileDelete(_ *schemas.BifrostContext, _
 }
 
 func (provider *VertexProvider) Passthrough(
+	ctx *schemas.BifrostContext,
+	key schemas.Key,
+	req *schemas.BifrostPassthroughRequest,
+) (*schemas.BifrostPassthroughResponse, *schemas.BifrostError) {
+	// A stored run created through an alias lives where the alias sent it, which a read of it does not name.
+	if resp, bifrostErr, ok := provider.pollInteraction(ctx, key, req); ok {
+		return resp, bifrostErr
+	}
+	return provider.passthroughOnce(ctx, key, req)
+}
+
+func (provider *VertexProvider) passthroughOnce(
 	ctx *schemas.BifrostContext,
 	key schemas.Key,
 	req *schemas.BifrostPassthroughRequest,

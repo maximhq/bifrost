@@ -53,7 +53,7 @@ LogEntry:
       type: array
       items:
         type: string
-      description: Routing engines that acted on this request (governance, routing-rule, loadbalancing, model-catalog, circuit-breaker, session-affinity, core). core records fallback transitions; loadbalancing and circuit-breaker appear only in Bifrost Enterprise.
+      description: Routing engines that acted on this request (governance, routing-rule, loadbalancing, model-catalog, circuit-breaker, session-affinity, core). core records fallback transitions; loadbalancing and circuit-breaker appear only in Bifrost Enterprise. Returned only by GET /api/logs/{id}; GET /api/logs leaves it out.
     tool_call_names:
       type: array
       items:
@@ -69,10 +69,11 @@ LogEntry:
     model_router_id:
       type: string
       nullable: true
-      description: The model router that took the request; omitted when none did.
+      description: The model router that took the request; omitted when none did. Returned only by GET /api/logs/{id}; GET /api/logs leaves it out.
     model_router_name:
       type: string
       nullable: true
+      description: Returned only by GET /api/logs/{id}; GET /api/logs leaves it out.
     complexity_tier:
       type: string
       enum: ["SIMPLE", "MEDIUM", "COMPLEX", "REASONING"]
@@ -81,7 +82,7 @@ LogEntry:
     complexity_mechanism:
       type: [string, 'null']
       enum: [semantic, decision, llm, session, skipped, null]
-      description: How the effective complexity tier was determined. decision means the configured decision model supplied the tier; session means retained session state supplied it; skipped means classification was demanded but produced no tier.
+      description: How the effective complexity tier was determined. decision means the configured decision model supplied the tier; session means retained session state supplied it; skipped means classification was demanded but produced no tier. Returned only by GET /api/logs/{id}; GET /api/logs leaves it out.
     complexity_score:
       type: number
       description: Similarity score of the nearest reference phrase behind the tier. Absent for decision-model, LLM, session, and skipped decisions.
@@ -199,6 +200,7 @@ LogEntry:
     cache_debug:
       type: object
       additionalProperties: true
+      description: Semantic cache result for the request. Returned only by GET /api/logs/{id}; GET /api/logs leaves it out.
     metadata:
       type: object
       additionalProperties: true
@@ -242,7 +244,7 @@ LogEntry:
     video_generation_input:
       type: object
       additionalProperties: true
-      description: Video generation request input
+      description: Video generation request input. Returned only by GET /api/logs/{id}; GET /api/logs leaves it out.
     video_generation_output:
       type: object
       additionalProperties: true
@@ -721,6 +723,25 @@ SearchFilters:
       items:
         type: string
         enum: [blocked, detected]
+    guardrail_actions:
+      type: array
+      items:
+        type: string
+        enum: [blocked, redacted, detected, monitored]
+      description: What a guardrail did on one recorded match; the guardrail rule, profile and phase filters must hold on that same match
+    guardrail_rule_ids:
+      type: array
+      items:
+        type: string
+    guardrail_profile_ids:
+      type: array
+      items:
+        type: string
+    guardrail_phases:
+      type: array
+      items:
+        type: string
+        enum: [input, output]
     error_types:
       type: array
       items:
@@ -1491,8 +1512,18 @@ ModelRankingEntry:
   properties:
     model:
       type: string
+      description: Wire model, or the canonical model name when `group_by=model`
+    canonical_model_name:
+      type: string
+      description: Canonical model name from the key alias config, when set
     provider:
       type: string
+      description: Empty when `group_by=model`
+    providers:
+      type: array
+      items:
+        type: string
+      description: Sorted providers that served this model; set only when `group_by=model`
     total_requests:
       type: integer
       format: int64
@@ -1964,6 +1995,32 @@ UserAgentMappingList:
       description: Every mapping, active or not, oldest first
       items:
         $ref: '#/UserAgentMapping'
+
+AppIconList:
+  type: object
+  required:
+    - icons
+  properties:
+    icons:
+      type: array
+      description: One logo per custom app label, taken from the oldest mapping that has one
+      items:
+        type: object
+        required:
+          - app
+          - logo
+          - logo_mime
+        properties:
+          app:
+            type: string
+            description: App label the logo belongs to
+          logo:
+            type: string
+            format: byte
+            description: Base64-encoded logo image
+          logo_mime:
+            type: string
+            description: MIME type of `logo`, for example `image/png`
 
 RequestTrace:
   type: object

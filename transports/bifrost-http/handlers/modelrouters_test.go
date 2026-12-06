@@ -16,6 +16,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/plugins/routing/complexity"
 	"github.com/maximhq/bifrost/plugins/routing/complexity/suggest"
 	"gorm.io/gorm"
@@ -32,13 +33,13 @@ type modelRouterManagerFake struct {
 }
 
 // ReloadModelRouterTargets records a targets reload.
-func (m *modelRouterManagerFake) ReloadModelRouterTargets(_ context.Context, id string) error {
+func (m *modelRouterManagerFake) ReloadModelRouterTargets(_ context.Context, id string, opts ...livestore.RefreshOption) error {
 	m.reloadedTargets = append(m.reloadedTargets, id)
 	return m.serveErr
 }
 
 // ReloadModelRouter records a router reload.
-func (m *modelRouterManagerFake) ReloadModelRouter(_ context.Context, id string) error {
+func (m *modelRouterManagerFake) ReloadModelRouter(_ context.Context, id string, opts ...livestore.RefreshOption) error {
 	m.reloadedRouters = append(m.reloadedRouters, id)
 	return m.serveErr
 }
@@ -50,7 +51,7 @@ func (m *modelRouterManagerFake) RemoveModelRouter(_ context.Context, id string)
 }
 
 // ReloadModelRouterRouting records a routing reload.
-func (m *modelRouterManagerFake) ReloadModelRouterRouting(_ context.Context, id string) error {
+func (m *modelRouterManagerFake) ReloadModelRouterRouting(_ context.Context, id string, opts ...livestore.RefreshOption) error {
 	m.reloadedRouting = append(m.reloadedRouting, id)
 	return m.serveErr
 }
@@ -82,7 +83,7 @@ func modelRouterHandler(t *testing.T) (*RoutingHandler, *modelRouterManagerFake,
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
 	manager := &modelRouterManagerFake{}
-	return &RoutingHandler{configStore: store, routingManager: manager}, manager, store
+	return &RoutingHandler{configStore: store, manager: manager}, manager, store
 }
 
 // call runs a handler with a body and path parameters and returns the status
@@ -896,8 +897,10 @@ func TestModelRouterRoutingClearsConditionAndKeepsStoredOnRefusal(t *testing.T) 
 }
 
 // TestModelRouterReloadFailures pins what a write answers when it was saved but
-// the manager could not serve it: 500 with a hint to restart, and the store
-// keeps the write, so the saved state and the served state differ until then.
+// the manager could not serve it: the saved-but-not-loaded 500, which names the
+// change and carries no error text, and the store keeps the write, so the saved
+// state and the served state differ until then. A delete still answers its own
+// way.
 func TestModelRouterReloadFailures(t *testing.T) {
 	h, manager, store := modelRouterHandler(t)
 	modelRouterOK(t, h.createModelRouter, routerBody("support", "Support"), nil)
@@ -918,9 +921,10 @@ func TestModelRouterReloadFailures(t *testing.T) {
 		handler fasthttp.RequestHandler
 		body    string
 		params  map[string]string
+		saved   string // the change the saved-but-not-loaded answer names
 		stored  func(t *testing.T)
 	}{
-		{"create", h.createModelRouter, routerBody("late", "Late"), nil, func(t *testing.T) {
+		{"create", h.createModelRouter, routerBody("late", "Late"), nil, "Model router created", func(t *testing.T) {
 			late := read(t, "late")
 			assert.Equal(t, "Late", late.Name, "the router is stored")
 			assert.Equal(t, &configstore.ModelRouterRouting{Scope: "global", Priority: 1}, late.Routing)
@@ -928,21 +932,21 @@ func TestModelRouterReloadFailures(t *testing.T) {
 			status, _ := call(t, h.createModelRouter, routerBody("late", "Late"), nil)
 			assert.Equal(t, fasthttp.StatusConflict, status, "sending the create again is refused: the first one was stored")
 		}},
-		{"update", h.updateModelRouter, `{"name":"Renamed"}`, support, func(t *testing.T) {
+		{"update", h.updateModelRouter, `{"name":"Renamed"}`, support, "Model router updated", func(t *testing.T) {
 			assert.Equal(t, "Renamed", read(t, "support").Name, "the new name is stored")
 		}},
-		{"targets", h.setModelRouterTargets, `{"targets":[{"tier":"SIMPLE","provider":"openai","model":"gpt-4o-mini","weight":1}]}`, support, func(t *testing.T) {
+		{"targets", h.setModelRouterTargets, `{"targets":[{"tier":"SIMPLE","provider":"openai","model":"gpt-4o-mini","weight":1}]}`, support, "Model router targets updated", func(t *testing.T) {
 			assert.Len(t, read(t, "support").Targets, 1, "the new targets are stored")
 			assert.Equal(t, []string{"support"}, manager.reloadedTargets)
 		}},
-		{"routing", h.setModelRouterRouting, `{"enabled":true,"priority":5}`, support, func(t *testing.T) {
+		{"routing", h.setModelRouterRouting, `{"enabled":true,"priority":5}`, support, "Model router routing updated", func(t *testing.T) {
 			assert.Equal(t, &configstore.ModelRouterRouting{Enabled: true, Scope: "global", Priority: 5}, read(t, "support").Routing, "the new routing is stored")
 			assert.Equal(t, []string{"support"}, manager.reloadedRouting)
 		}},
-		{"reset", h.resetModelRouter, "", support, func(t *testing.T) {
+		{"reset", h.resetModelRouter, "", support, "Model router reset", func(t *testing.T) {
 			assert.Equal(t, builtIn.Normalized().Keywords, read(t, "support").Keywords, "the built-in phrases are stored")
 		}},
-		{"delete", h.deleteModelRouter, "", support, func(t *testing.T) {
+		{"delete", h.deleteModelRouter, "", support, "Model router deleted", func(t *testing.T) {
 			_, err := store.GetModelRouter(context.Background(), "support")
 			assert.ErrorIs(t, err, configstore.ErrNotFound, "the router is deleted")
 			assert.Equal(t, []string{"support"}, manager.removedRouters)
@@ -953,8 +957,8 @@ func TestModelRouterReloadFailures(t *testing.T) {
 			status, body := call(t, step.handler, step.body, step.params)
 			assert.Equal(t, fasthttp.StatusInternalServerError, status, "%v", body)
 			message := modelRouterErrorMessage(body)
-			assert.Contains(t, message, "plugin is restarting", "the answer says why the router is not served")
-			assert.Contains(t, message, "please restart bifrost to sync with the database")
+			assert.Equal(t, step.saved+" in database but failed to reload in-memory state", message)
+			assert.NotContains(t, message, "plugin is restarting", "the answer carries no error text")
 			step.stored(t)
 		})
 	}
@@ -1124,7 +1128,7 @@ func (routerHidingStore) GetModelRouter(context.Context, string) (*configstore.M
 // route added later is covered too.
 func TestModelRouterRoutesRefuseARouterTheStoreHides(t *testing.T) {
 	SetLogger(&mockLogger{})
-	h := &RoutingHandler{configStore: routerHidingStore{}, routingManager: &suggestionManagerFake{}}
+	h := &RoutingHandler{configStore: routerHidingStore{}, manager: &suggestionManagerFake{}}
 	r := router.New()
 	h.RegisterRoutes(r)
 	params := strings.NewReplacer("{router_id}", "hidden", "{suggestion_id}", "s-1", "{run_id}", "run-1")
@@ -1185,6 +1189,142 @@ func TestVisibleModelRouterFailsClosed(t *testing.T) {
 			code, _ := call(t, handler, "", map[string]string{"router_id": "support"})
 			assert.Equal(t, tc.wantCode, code)
 			assert.Equal(t, tc.wantHandler, reached, "handler reached")
+		})
+	}
+}
+
+// readBackFailingRouterStore commits router writes, then fails the first failReadBacks reads of a
+// router with readBackErr, counting every read made after a write.
+type readBackFailingRouterStore struct {
+	configstore.ConfigStore
+	readBackErr   error
+	failReadBacks int
+	written       bool
+	readBacks     int
+}
+
+// CreateModelRouter commits the router and arms the failing read-back.
+func (s *readBackFailingRouterStore) CreateModelRouter(ctx context.Context, router *configstore.ModelRouter, tx ...*gorm.DB) error {
+	err := s.ConfigStore.CreateModelRouter(ctx, router, tx...)
+	s.written = err == nil
+	return err
+}
+
+// UpdateModelRouter commits the router and arms the failing read-back.
+func (s *readBackFailingRouterStore) UpdateModelRouter(ctx context.Context, router *configstore.ModelRouter, tx ...*gorm.DB) error {
+	err := s.ConfigStore.UpdateModelRouter(ctx, router, tx...)
+	s.written = err == nil
+	return err
+}
+
+// EditModelRouter commits the edit and arms the failing read-back.
+func (s *readBackFailingRouterStore) EditModelRouter(ctx context.Context, id string, edit func(*configstore.ModelRouter) (bool, error)) (*configstore.ModelRouter, error) {
+	router, err := s.ConfigStore.EditModelRouter(ctx, id, edit)
+	s.written = err == nil
+	return router, err
+}
+
+// ResetModelRouter commits the reset and arms the failing read-back.
+func (s *readBackFailingRouterStore) ResetModelRouter(ctx context.Context, id string, defaults *configstore.ComplexityAnalyzerConfig) (*configstore.ModelRouter, error) {
+	router, err := s.ConfigStore.ResetModelRouter(ctx, id, defaults)
+	s.written = err == nil
+	return router, err
+}
+
+// SetModelRouterTargets commits the targets and arms the failing read-back.
+func (s *readBackFailingRouterStore) SetModelRouterTargets(ctx context.Context, routerID string, targets []tables.TableModelRouterTarget, tx ...*gorm.DB) error {
+	err := s.ConfigStore.SetModelRouterTargets(ctx, routerID, targets, tx...)
+	s.written = err == nil
+	return err
+}
+
+// SetModelRouterRouting commits the routing and arms the failing read-back.
+func (s *readBackFailingRouterStore) SetModelRouterRouting(ctx context.Context, routerID string, routing configstore.ModelRouterRouting, tx ...*gorm.DB) error {
+	err := s.ConfigStore.SetModelRouterRouting(ctx, routerID, routing, tx...)
+	s.written = err == nil
+	return err
+}
+
+// GetModelRouter fails the first failReadBacks reads made after a write and serves every other.
+func (s *readBackFailingRouterStore) GetModelRouter(ctx context.Context, id string) (*configstore.ModelRouter, error) {
+	if s.written {
+		s.readBacks++
+		if s.readBacks <= s.failReadBacks {
+			return nil, s.readBackErr
+		}
+	}
+	return s.ConfigStore.GetModelRouter(ctx, id)
+}
+
+// modelRouterWriteRoute is a router write that reads the router back to answer, with the change it
+// records.
+type modelRouterWriteRoute struct {
+	event   string
+	handler func(*RoutingHandler) fasthttp.RequestHandler
+	body    string
+	params  map[string]string
+}
+
+// modelRouterWriteRoutes lists every router write that reads the router back to answer.
+var modelRouterWriteRoutes = []modelRouterWriteRoute{
+	{"model_router.created", func(h *RoutingHandler) fasthttp.RequestHandler { return h.createModelRouter }, routerBody("late", "Late"), nil},
+	{"model_router.updated", func(h *RoutingHandler) fasthttp.RequestHandler { return h.updateModelRouter }, `{"name":"Renamed"}`, modelRouterPath("support")},
+	{"model_router.targets_updated", func(h *RoutingHandler) fasthttp.RequestHandler { return h.setModelRouterTargets }, `{"targets":[{"tier":"SIMPLE","provider":"openai","model":"gpt-4o-mini","weight":1}]}`, modelRouterPath("support")},
+	{"model_router.routing_updated", func(h *RoutingHandler) fasthttp.RequestHandler { return h.setModelRouterRouting }, `{"enabled":true,"priority":5}`, modelRouterPath("support")},
+	{"model_router.reset", func(h *RoutingHandler) fasthttp.RequestHandler { return h.resetModelRouter }, "", modelRouterPath("support")},
+	{"model_router.phrases_added", func(h *RoutingHandler) fasthttp.RequestHandler { return h.addModelRouterPhrases }, `{"phrases":{"SIMPLE":["track my parcel"]}}`, modelRouterPath("support")},
+}
+
+// supportRouterWithFailingReadBack builds a routing handler holding the router "support" whose
+// read-backs after a write fail the first failReadBacks times with readBackErr.
+func supportRouterWithFailingReadBack(t *testing.T, readBackErr error, failReadBacks int) (*RoutingHandler, *readBackFailingRouterStore) {
+	t.Helper()
+	h, _, store := modelRouterHandler(t)
+	modelRouterOK(t, h.createModelRouter, routerBody("support", "Support"), nil)
+	failing := &readBackFailingRouterStore{ConfigStore: store, readBackErr: readBackErr, failReadBacks: failReadBacks}
+	h.configStore = failing
+	return h, failing
+}
+
+// TestModelRouterWritesAnswerARouterGoneOrUnreadableOnReadBackAsAReadDoes checks every router write
+// whose read-back finds the router gone or stored in a form this version cannot read: it answers
+// 404 or 409 after one read, as reading the router does, and records the write's change.
+func TestModelRouterWritesAnswerARouterGoneOrUnreadableOnReadBackAsAReadDoes(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		err    error
+		status int
+	}{
+		{"gone", configstore.ErrNotFound, fasthttp.StatusNotFound},
+		{"unreadable", fmt.Errorf("%w: model router %q simple phrases", configstore.ErrConfigUnreadable, "support"), fasthttp.StatusConflict},
+	} {
+		for _, route := range modelRouterWriteRoutes {
+			t.Run(tc.name+"/"+route.event, func(t *testing.T) {
+				h, failing := supportRouterWithFailingReadBack(t, tc.err, 100)
+				ctx := runWithParams(route.handler(h), route.body, route.params)
+				requireStatus(t, ctx, tc.status)
+				if failing.readBacks != 1 {
+					t.Fatalf("read the router back %d times, want once", failing.readBacks)
+				}
+				if changes := liveAuditChanges(ctx); len(changes) != 1 || changes[0].EventName != route.event {
+					t.Fatalf("want one %s change, got %+v", route.event, changes)
+				}
+			})
+		}
+	}
+}
+
+// TestModelRouterWritesRetryAReadBackThatFails checks every router write whose read-back fails once:
+// the read is made again and the write answers the router as saved.
+func TestModelRouterWritesRetryAReadBackThatFails(t *testing.T) {
+	for _, route := range modelRouterWriteRoutes {
+		t.Run(route.event, func(t *testing.T) {
+			h, failing := supportRouterWithFailingReadBack(t, errors.New("connection reset"), 1)
+			ctx := runWithParams(route.handler(h), route.body, route.params)
+			requireStatus(t, ctx, fasthttp.StatusOK)
+			if failing.readBacks != 2 {
+				t.Fatalf("read the router back %d times, want twice", failing.readBacks)
+			}
 		})
 	}
 }

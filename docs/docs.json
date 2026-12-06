@@ -223,6 +223,8 @@
                   "mcp/auth/per-user-headers",
                   "mcp/auth/oauth",
                   "mcp/auth/per-user-oauth",
+                  "mcp/auth/client-credentials",
+                  "mcp/auth/aws-sigv4",
                   "mcp/auth/token-exchange",
                   "mcp/auth/cross-app-access"
                 ]
@@ -266,6 +268,7 @@
               "relays/configuration",
               "relays/routes",
               "relays/pricing",
+              "relays/async-jobs",
               "relays/troubleshooting"
             ]
           },
@@ -581,7 +584,8 @@
                 "icon": "diamond",
                 "pages": [
                   "integrations/genai-sdk/overview",
-                  "integrations/genai-sdk/files-and-batch"
+                  "integrations/genai-sdk/files-and-batch",
+                  "integrations/genai-sdk/interactions"
                 ]
               },
               {
@@ -725,7 +729,8 @@
               "integrations/vector-databases/weaviate",
               "integrations/vector-databases/redis",
               "integrations/vector-databases/qdrant",
-              "integrations/vector-databases/pinecone"
+              "integrations/vector-databases/pinecone",
+              "integrations/vector-databases/pgvector"
             ]
           }
         ]
@@ -1351,8 +1356,10 @@
                   "POST /api/mcp/client/{id}/verify-headers",
                   "POST /api/mcp/client/{id}/verify-exchange",
                   "GET /api/mcp/sessions",
+                  "POST /api/mcp/sessions/connect",
                   "DELETE /api/mcp/sessions/{id}",
                   "POST /api/mcp/sessions/{id}/reauth",
+                  "POST /api/mcp/sessions/{id}/refresh",
                   "GET /api/mcp/per-user-headers/flows/{id}",
                   "PUT /api/mcp/per-user-headers/flows/{id}",
                   "DELETE /api/mcp/per-user-headers/credential/{id}"
@@ -1392,6 +1399,7 @@
                   "PUT /api/agents/{name}",
                   "DELETE /api/agents/{name}",
                   "POST /api/agents/inspect",
+                  "POST /api/agents/{name}/inspect",
                   "GET /api/agents/push-configs",
                   "DELETE /api/agents/push-configs/{agent}/{task}/{config}",
                   "GET /api/agents/history",
@@ -1777,7 +1785,9 @@
                   "POST /api/governance/projects/{project_id}/members",
                   "PUT /api/governance/projects/{project_id}/members/{member_id}",
                   "DELETE /api/governance/projects/{project_id}/members/{member_id}",
-                  "GET /api/governance/users/{user_id}/projects"
+                  "GET /api/governance/users/{user_id}/projects",
+                  "GET /api/scim/providers/{name}/attribute-mappings/project",
+                  "PUT /api/scim/providers/{name}/attribute-mappings/project"
                 ]
               },
               {
@@ -1878,6 +1888,22 @@
                   "GET /api/routing/model-routers/{router_id}/status",
                   "POST /api/routing/model-routers/{router_id}/status/retry",
                   "POST /api/routing/model-routers/{router_id}/classify"
+                ]
+              },
+              {
+                "group": "Phrase Suggestions",
+                "expanded": false,
+                "pages": [
+                  "GET /api/routing/model-routers/{router_id}/suggestions",
+                  "GET /api/routing/model-routers/{router_id}/suggestions/{suggestion_id}",
+                  "PUT /api/routing/model-routers/{router_id}/suggestions/{suggestion_id}/status",
+                  "GET /api/routing/model-routers/{router_id}/suggestions/runs",
+                  "POST /api/routing/model-routers/{router_id}/suggestions/runs",
+                  "GET /api/routing/model-routers/{router_id}/suggestions/runs/estimate",
+                  "POST /api/routing/model-routers/{router_id}/suggestions/runs/{run_id}/cancel",
+                  "POST /api/routing/model-routers/{router_id}/suggestions/test",
+                  "POST /api/routing/model-routers/{router_id}/suggestions/impact",
+                  "POST /api/routing/model-routers/{router_id}/phrases"
                 ]
               },
               {
@@ -2097,8 +2123,16 @@
             "item": "Open Source",
             "icon": "rocket",
             "pages": [
-              "changelogs/v2.5.1",
-              "changelogs/v2.5.0",
+              "changelogs/v2.8.0",
+              {
+                "group": "November 2026",
+                "pages": [
+                  "changelogs/v2.7.0",
+                  "changelogs/v2.6.0",
+                  "changelogs/v2.5.1",
+                  "changelogs/v2.5.0"
+                ]
+              },
               {
                 "group": "October 2026",
                 "pages": [
@@ -2339,9 +2373,17 @@
             "item": "Enterprise",
             "icon": "building",
             "pages": [
-              "changelogs/ent-v2.5.2",
-              "changelogs/ent-v2.5.1",
-              "changelogs/ent-v2.5.0",
+              "changelogs/ent-v2.8.0",
+              {
+                "group": "November 2026",
+                "pages": [
+                  "changelogs/ent-v2.7.0",
+                  "changelogs/ent-v2.6.0",
+                  "changelogs/ent-v2.5.2",
+                  "changelogs/ent-v2.5.1",
+                  "changelogs/ent-v2.5.0"
+                ]
+              },
               {
                 "group": "October 2026",
                 "pages": [
@@ -2456,8 +2498,14 @@
             "item": "Edge",
             "icon": "grip",
             "pages": [
-              "changelogs/edge-v1.0.2",
-              "changelogs/edge-v1.0.1",
+              "changelogs/edge-v1.1.0",
+              {
+                "group": "November 2026",
+                "pages": [
+                  "changelogs/edge-v1.0.2",
+                  "changelogs/edge-v1.0.1"
+                ]
+              },
               {
                 "group": "October 2026",
                 "pages": [
@@ -2527,6 +2575,9 @@
             "item": "Helm",
             "icon": "box",
             "pages": [
+              "changelogs/helm-v2.1.52",
+              "changelogs/helm-v2.1.51",
+              "changelogs/helm-v2.1.50",
               "changelogs/helm-v2.1.49",
               "changelogs/helm-v2.1.48",
               "changelogs/helm-v2.1.47",

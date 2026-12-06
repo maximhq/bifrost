@@ -53,6 +53,23 @@ func SecurityHeadersMiddleware() schemas.BifrostHTTPMiddleware {
 	}
 }
 
+// RequireConfigStoreMiddleware answers 503 on a configuration route when the config store is
+// disabled (store is nil). Configuration then comes only from config.json and changes only on a
+// restart, so every configuration route, reads included, refuses here instead of checking the
+// store itself. The store is fixed at boot, so the choice is made once, when the route is
+// registered. It goes after the auth middlewares, so an unauthenticated caller is refused before
+// it learns whether the store is enabled.
+func RequireConfigStoreMiddleware(store configstore.ConfigStore) schemas.BifrostHTTPMiddleware {
+	return func(next fasthttp.RequestHandler) fasthttp.RequestHandler {
+		if store != nil {
+			return next
+		}
+		return func(ctx *fasthttp.RequestCtx) {
+			SendError(ctx, fasthttp.StatusServiceUnavailable, "config store not available")
+		}
+	}
+}
+
 // applySecurityHeaders sets the security headers. RecoveryMiddleware re-applies
 // them after resetting a panicked response.
 func applySecurityHeaders(ctx *fasthttp.RequestCtx) {
@@ -189,6 +206,30 @@ func drainRequestBodyStream(ctx *fasthttp.RequestCtx) bool {
 	return err == nil
 }
 
+// streamedRequestBodyPool reuses buffers when RequestBodyMiddleware materializes
+// known-length streamed request bodies instead of calling Request.Body() directly.
+var streamedRequestBodyPool = sync.Pool{
+	New: func() any { return new(bytes.Buffer) },
+}
+
+// initialStreamedBodyReserve bounds the upfront bytes.Buffer.Grow reservation
+// before reading a known-length streamed request body. fasthttp dispatches
+// streamed handlers after pre-reading at most 8 KiB, so capping the initial
+// reservation prevents a client declaring a huge Content-Length and stalling
+// from forcing a multi-megabyte allocation before bytes arrive; larger bodies
+// grow incrementally as BodyWriteTo reads chunks from the stream.
+const initialStreamedBodyReserve = 8 << 10
+
+// releaseStreamedBodyBuffer resets and returns buf to streamedRequestBodyPool unless
+// its capacity exceeds poolLimit.
+func releaseStreamedBodyBuffer(buf *bytes.Buffer, poolLimit int) {
+	if poolLimit != lib.BodyBufferPoolLimitDisabled && buf.Cap() > poolLimit {
+		return
+	}
+	buf.Reset()
+	streamedRequestBodyPool.Put(buf)
+}
+
 // RequestBodyMiddleware enforces the request body limit and decides which bodies stay streamed
 // when the server streams request bodies (fasthttp StreamRequestBody, which the gateway turns on
 // so multipart uploads are not buffered). On a server that does not stream it does nothing.
@@ -213,6 +254,11 @@ func drainRequestBodyStream(ctx *fasthttp.RequestCtx) bool {
 // drained; the response closes the connection, as the buffering server's 413 did.
 func RequestBodyMiddleware(config *lib.Config) schemas.BifrostHTTPMiddleware {
 	limit := requestBodyCap(config)
+	var serverCfg *lib.ServerConfig
+	if config != nil {
+		serverCfg = config.ServerConfig
+	}
+	poolLimit := lib.ResolveBodyBufferPoolLimit(serverCfg, limit)
 	tooLarge := lib.RequestErrorHandler(limit>>20, func(format string, args ...any) {
 		if logger != nil {
 			logger.Warn(format, args...)
@@ -252,12 +298,33 @@ func RequestBodyMiddleware(config *lib.Config) schemas.BifrostHTTPMiddleware {
 					return
 				}
 				ctx.Request.SetBodyRaw(body)
-			} else if body := ctx.Request.Body(); len(body) != contentLength {
-				// Body() reads the stream into the pooled body buffer; a short read means
-				// the connection failed mid-body.
-				SendError(ctx, fasthttp.StatusBadRequest, "failed to read request body: incomplete body")
-				ctx.SetConnectionClose()
-				return
+			} else {
+				// Materialize via BodyWriteTo into a pooled buffer instead of calling Request.Body()
+				// on an active stream (which logs a fasthttp warning and masks read errors), then
+				// hand ownership of the buffer slice to ctx.Request so handlers/streams may retain
+				// Request.Body() slices after next(ctx) returns.
+				buf := streamedRequestBodyPool.Get().(*bytes.Buffer)
+				buf.Reset()
+				buf.Grow(min(contentLength, initialStreamedBodyReserve))
+				if err := ctx.Request.BodyWriteTo(buf); err != nil {
+					releaseStreamedBodyBuffer(buf, poolLimit)
+					SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("failed to read request body: %v", err))
+					ctx.SetConnectionClose()
+					return
+				}
+				if buf.Len() != contentLength {
+					releaseStreamedBodyBuffer(buf, poolLimit)
+					SendError(ctx, fasthttp.StatusBadRequest, "failed to read request body: incomplete body")
+					ctx.SetConnectionClose()
+					return
+				}
+				body := buf.Bytes()
+				if body == nil {
+					body = []byte{}
+				}
+				old := ctx.Request.SwapBody(body)
+				*buf = *bytes.NewBuffer(old[:0])
+				releaseStreamedBodyBuffer(buf, poolLimit)
 			}
 			next(ctx)
 		}
@@ -382,9 +449,9 @@ func InferenceOuterMiddlewares(tm *TracingMiddleware, cors *CorsMiddleware) []sc
 	return []schemas.BifrostHTTPMiddleware{tm.Middleware(), RecoveryMiddleware(cors)}
 }
 
-// corsMiddlewareConfig is an immutable snapshot of the CORS-relevant client config.
-// The slices are cloned at construction so a hot reload mutating the source
-// ClientConfig in place cannot race with in-flight requests reading these fields.
+// corsMiddlewareConfig is an immutable snapshot of the CORS-relevant client settings,
+// rebuilt by UpdateConfig when they are reloaded. The slices are cloned at construction,
+// so the snapshot never aliases the shared record.
 type corsMiddlewareConfig struct {
 	dumpErrorsInConsoleLogs bool
 	allowedOrigins          []string
@@ -410,17 +477,18 @@ func corsAllowHeaders(configured []string) string {
 	return strings.Join(headers, ", ")
 }
 
-// newCorsMiddlewareConfig builds an immutable snapshot from the live config,
-// cloning the slices so the snapshot never aliases the shared ClientConfig.
+// newCorsMiddlewareConfig builds an immutable snapshot from the client settings,
+// cloning the slices so the snapshot never aliases the shared record.
 func newCorsMiddlewareConfig(config *lib.Config) *corsMiddlewareConfig {
-	if config == nil || config.ClientConfig == nil {
+	if config == nil {
 		return nil
 	}
+	cc := config.ClientSettings()
 	return &corsMiddlewareConfig{
-		dumpErrorsInConsoleLogs: config.ClientConfig.DumpErrorsInConsoleLogs,
-		allowedOrigins:          slices.Clone(config.ClientConfig.AllowedOrigins),
-		allowedHeaders:          slices.Clone(config.ClientConfig.AllowedHeaders),
-		allowHeaders:            corsAllowHeaders(config.ClientConfig.AllowedHeaders),
+		dumpErrorsInConsoleLogs: cc.DumpErrorsInConsoleLogs,
+		allowedOrigins:          slices.Clone(cc.AllowedOrigins),
+		allowedHeaders:          slices.Clone(cc.AllowedHeaders),
+		allowHeaders:            corsAllowHeaders(cc.AllowedHeaders),
 	}
 }
 
@@ -599,8 +667,8 @@ const (
 
 // requestBodyCap is the configured request body cap in bytes, 100 MiB when unset.
 func requestBodyCap(config *lib.Config) int {
-	if config != nil && config.ClientConfig != nil && config.ClientConfig.MaxRequestBodySizeMB > 0 {
-		return config.ClientConfig.MaxRequestBodySizeMB * 1024 * 1024
+	if config != nil && config.ClientSettings().MaxRequestBodySizeMB > 0 {
+		return config.ClientSettings().MaxRequestBodySizeMB * 1024 * 1024
 	}
 	return 100 * 1024 * 1024
 }
@@ -1436,9 +1504,25 @@ func fasthttpToHTTPRequest(ctx *fasthttp.RequestCtx, req *schemas.HTTPRequest) {
 	req.Method = string(ctx.Method())
 	req.Path = string(ctx.Request.URI().PathOriginal())
 
-	// Copy headers
+	// Copy headers, collecting repeated values so each combined string is built once.
+	var extraHeaderValues map[string][]string
 	for key, value := range ctx.Request.Header.All() {
-		req.Headers[string(key)] = string(value)
+		keyStr := string(key)
+		if _, ok := req.Headers[keyStr]; ok {
+			if extraHeaderValues == nil {
+				extraHeaderValues = make(map[string][]string)
+			}
+			extraValues, repeated := extraHeaderValues[keyStr]
+			if !repeated {
+				req.MarkHeaderCombined(keyStr)
+			}
+			extraHeaderValues[keyStr] = append(extraValues, string(value))
+			continue
+		}
+		req.Headers[keyStr] = string(value)
+	}
+	for key, values := range extraHeaderValues {
+		req.Headers[key] += ", " + strings.Join(values, ", ")
 	}
 
 	// Copy query params
@@ -1558,6 +1642,11 @@ func applyHTTPRequestToCtx(ctx *fasthttp.RequestCtx, req *schemas.HTTPRequest) b
 	bodyMode := pluginRequestBodyMode(ctx)
 	// Apply headers
 	for key, value := range req.Headers {
+		// Set replaces only the first ordinary header value. Remove all original values
+		// only when conversion combined them into a single plugin-visible value.
+		if req.HeaderWasCombined(key) {
+			ctx.Request.Header.Del(key)
+		}
 		ctx.Request.Header.Set(key, value)
 	}
 	// Apply query params
@@ -1770,14 +1859,19 @@ type AuthMiddleware struct {
 	setupToken     atomic.Pointer[string] // the configured setup token, kept for the life of the process
 }
 
-// InitAuthMiddleware initializes the auth middleware. The tempTokens service
+// InitAuthMiddleware initializes the auth middleware. clientSettings is the client settings in
+// effect (lib.Config.ClientSettings); the whitelisted routes, allowed origins and temp-token
+// setting start from it, and each client settings reload updates them. The tempTokens service
 // is optional and still gated by client config — when nil or disabled, the
 // temp-token fallback path is skipped. configuredSetupToken is the operator-
 // provisioned bootstrap token resolved from config.json/env (see
 // lib.resolveSetupToken); pass "" when the operator hasn't configured one.
-func InitAuthMiddleware(store configstore.ConfigStore, wsTicketStore *WSTicketStore, tempTokensService *temptoken.Service, configuredSetupToken string) (*AuthMiddleware, error) {
+func InitAuthMiddleware(store configstore.ConfigStore, clientSettings *configstore.ClientConfig, wsTicketStore *WSTicketStore, tempTokensService *temptoken.Service, configuredSetupToken string) (*AuthMiddleware, error) {
 	if store == nil {
 		return nil, fmt.Errorf("store is not present")
+	}
+	if clientSettings == nil {
+		return nil, fmt.Errorf("client settings are not present")
 	}
 	authConfig, err := store.GetAuthConfig(context.Background())
 	if err != nil {
@@ -1816,17 +1910,9 @@ func InitAuthMiddleware(store configstore.ConfigStore, wsTicketStore *WSTicketSt
 		}
 	}
 
-	// Load whitelisted routes from client config
-	clientConfig, err := store.GetClientConfig(context.Background())
-	if err == nil && clientConfig != nil {
-		am.whitelistedRoutes.Store(&clientConfig.WhitelistedRoutes)
-		am.allowedOrigins.Store(&clientConfig.AllowedOrigins)
-		am.tempTokensEnabled.Store(clientConfig.MCPEnableTempTokenAuth)
-	} else {
-		emptyRoutes := []string{}
-		am.whitelistedRoutes.Store(&emptyRoutes)
-		am.tempTokensEnabled.Store(false)
-	}
+	am.UpdateWhitelistedRoutes(clientSettings.WhitelistedRoutes)
+	am.UpdateAllowedOrigins(clientSettings.AllowedOrigins)
+	am.UpdateTempTokenAuthEnabled(clientSettings.MCPEnableTempTokenAuth)
 
 	return am, nil
 }
