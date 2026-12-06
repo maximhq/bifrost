@@ -61,6 +61,22 @@ func (s *BifrostHTTPServer) InitializeRelays(ctx context.Context, managers Manag
 	s.startEndpointJobSweeper(s.endpointUsageReporter())
 }
 
+// stopEndpointJobSweeper cancels the active relay sweeper and waits for it to drain.
+func (s *BifrostHTTPServer) stopEndpointJobSweeper() {
+	s.endpointSweeperMu.Lock()
+	cancel := s.endpointSweeperCancel
+	done := s.endpointSweeperDone
+	s.endpointSweeperCancel = nil
+	s.endpointSweeperDone = nil
+	s.endpointSweeperMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		<-done
+	}
+}
+
 // startEndpointJobSweeper (re)starts the sweeper that settles async jobs relay
 // routes started. It runs on every reload so the reporter tracks the live governance plugin.
 // It ticks every 10s, so a job's interval_seconds below 30 is honoured; each tick is one indexed
@@ -71,6 +87,10 @@ func (s *BifrostHTTPServer) startEndpointJobSweeper(reporter jobaccounting.Relay
 	if s.endpointSweeperCancel != nil {
 		s.endpointSweeperCancel()
 		s.endpointSweeperCancel = nil
+	}
+	if s.endpointSweeperDone != nil {
+		<-s.endpointSweeperDone
+		s.endpointSweeperDone = nil
 	}
 	if s.relays == nil || s.Config == nil {
 		return
@@ -117,10 +137,15 @@ func (s *BifrostHTTPServer) startEndpointJobSweeper(reporter jobaccounting.Relay
 		base = s.Ctx
 	}
 	sweepCtx, cancel := context.WithCancel(base)
+	done := make(chan struct{})
 	s.endpointSweeperCancel = cancel
+	s.endpointSweeperDone = done
 	config := jobaccounting.SweeperConfig{Interval: 10 * time.Second, Logger: logger, ClaimedBy: jobaccounting.RunnerID("relay-sweeper", nodeID)}
 	sweeper := jobaccounting.NewRelayJobSweeper(store, s.relays, s.Config.LogsStore, reporter, emitter, config)
-	go sweeper.Run(sweepCtx)
+	go func() {
+		defer close(done)
+		sweeper.Run(sweepCtx)
+	}()
 }
 
 // rebuildRelays recompiles every endpoint after the global proxy changes, through the
