@@ -377,6 +377,7 @@ reviews:
         For logstore/configstore changes, check migration behavior, duration serialization, and map-copy race prevention.
         When migrations are added or changed, verify they avoid deadlocks on large tables and create indexes concurrently.
         If a migration cannot be rolled back, explicitly flag it as non-rollbackable.
+        Live-store links: a record type that names another kind's record links to it where the kind registers (`ChildOf`/`ChildIDsOf` for owned children a parent's refresh re-reads, `References`/`ReferencesByIndex` for records a parent's removal must follow). Flag a new record field naming another kind's record with no link, and engine code in framework/livestore (outside registry.go and the registry package) that names a specific kind.
     - path: "transports/**"
       instructions: |
         Treat transports/config.schema.json as the source of truth for config fields.

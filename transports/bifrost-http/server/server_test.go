@@ -1637,6 +1637,14 @@ func TestProviderRegistration_ConcurrentCreateWaitsForRollback(t *testing.T) {
 	require.Equal(t, 200, result[0], result[1])
 	assert.True(t, schemas.IsKnownProvider(string(fixture.provider)), "the rollback unregistered the second create's prefix")
 
+	// The rollback deleted the provider, and with it the key's provider config naming it, as every
+	// provider delete does, and memory followed; the key is granted the provider again for the request.
+	ctx := context.Background()
+	require.NoError(t, fixture.server.Config.ConfigStore.CreateVirtualKeyProviderConfig(ctx, &configstoreTables.TableVirtualKeyProviderConfig{
+		VirtualKeyID: "registration-vk", Provider: string(fixture.provider), AllowedModels: schemas.WhiteList{"*"}, AllowAllKeys: true, Weight: schemas.Ptr(0.0),
+	}))
+	require.NoError(t, fixture.server.Config.LiveStore.Refresh(ctx, []livestore.Ref{{Kind: livestore.KindVirtualKey, ID: "registration-vk"}}))
+
 	status, body = providerRegistrationHTTPRequest(t, httpClient, "POST", baseURL+"/v1/chat/completions", fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"Hi"}]}`, string(fixture.provider)+"/registration-model"), "sk-bf-registration")
 	require.Equal(t, 200, status, body)
 	assert.Zero(t, fixture.otherCalls.Load(), "the second create's provider lost its prefix")
