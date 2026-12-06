@@ -3302,6 +3302,101 @@ func TestResponsesPassthroughConnectionResetEndsWithGenericFailure(t *testing.T)
 	assert.NotContains(t, body, "connection reset")
 }
 
+// TestAnthropicPassthroughStreamCutOffEndsWithoutTerminatingChunk covers an Anthropic Messages
+// stream whose upstream stops before message_stop, by closing or by resetting the connection. The
+// events that arrived are relayed and the client response then ends without its terminating chunk,
+// so the client sees the cut instead of a complete stream. A stream that reaches message_stop still
+// ends with the terminating chunk.
+func TestAnthropicPassthroughStreamCutOffEndsWithoutTerminatingChunk(t *testing.T) {
+	const start = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-x\",\"content\":[],\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}}\n\n"
+	const delta = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n"
+	const stop = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+	cases := []struct {
+		name     string
+		upstream func(conn net.Conn)
+		complete bool
+	}{
+		{"closed", func(conn net.Conn) {
+			writeChunk(conn, start)
+			writeChunk(conn, delta)
+		}, false},
+		{"reset", func(conn net.Conn) {
+			writeChunk(conn, start)
+			writeChunk(conn, delta)
+			time.Sleep(100 * time.Millisecond)
+			if tcp, ok := conn.(*net.TCPConn); ok {
+				_ = tcp.SetLinger(0)
+			}
+		}, false},
+		{"complete", func(conn net.Conn) {
+			writeChunk(conn, start)
+			writeChunk(conn, delta)
+			writeChunk(conn, stop)
+			_, _ = io.WriteString(conn, "0\r\n\r\n")
+		}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			defer ln.Close()
+			go func() {
+				conn, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				defer conn.Close()
+				_, _ = http.ReadRequest(bufio.NewReader(conn))
+				_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n")
+				tc.upstream(conn)
+			}()
+
+			client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+				Account: passthroughTestAccount{baseURL: "http://" + ln.Addr().String()},
+				Logger:  bifrost.NewNoOpLogger(),
+			})
+			require.NoError(t, err)
+			defer client.Shutdown()
+			g := NewGenericRouter(client, &mockHandlerStore{}, nil, nil, nil, bifrost.NewNoOpLogger())
+
+			var ctx fasthttp.RequestCtx
+			bifrostCtx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+			g.handlePassthroughStream(&ctx, bifrostCtx, cancel, schemas.Anthropic, &schemas.BifrostPassthroughRequest{
+				Method:      "POST",
+				Path:        "/v1/messages",
+				Body:        []byte(`{"model":"claude-x","max_tokens":8,"stream":true,"messages":[{"role":"user","content":"hi"}]}`),
+				SafeHeaders: map[string]string{"content-type": "application/json"},
+			})
+			require.Equal(t, 200, ctx.Response.StatusCode())
+
+			// Write the response the way the server puts it on the wire.
+			var wire bytes.Buffer
+			written := make(chan error, 1)
+			go func() {
+				w := bufio.NewWriter(&wire)
+				err := ctx.Response.Write(w)
+				_ = w.Flush()
+				written <- err
+			}()
+			var writeErr error
+			select {
+			case writeErr = <-written:
+			case <-time.After(10 * time.Second):
+				t.Fatal("timed out writing the relayed stream")
+			}
+			body := wire.String()
+			require.Contains(t, body, `"text":"partial"`, "events before the cut are relayed")
+			if tc.complete {
+				require.NoError(t, writeErr)
+				require.True(t, strings.HasSuffix(body, "\r\n0\r\n\r\n"), "a complete stream ends with the terminating chunk: %q", body)
+				return
+			}
+			require.Error(t, writeErr, "a cut stream must fail the response write, not finish it")
+			require.False(t, strings.HasSuffix(body, "\r\n0\r\n\r\n"), "a cut stream must not end with the terminating chunk: %q", body)
+		})
+	}
+}
+
 // BenchmarkResponsesFrameRelay measures the per-chunk cost the gated Responses passthrough pays for
 // whole-frame forwarding: one text delta frame per read, the common shape of a streamed turn.
 func BenchmarkResponsesFrameRelay(b *testing.B) {

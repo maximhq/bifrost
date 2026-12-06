@@ -2,10 +2,12 @@ package anthropic
 
 import (
 	"strings"
+	"unsafe"
 
 	"github.com/bytedance/sonic"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/tidwall/gjson"
 )
 
 // ClassifyPassthroughPath maps an Anthropic passthrough path to the Bifrost request type it
@@ -46,6 +48,20 @@ func ExtractAnthropicPassthroughUsage(path string, reqBody, body []byte) *schema
 func HasAnthropicPassthroughUsage(event []byte) bool {
 	return providerUtils.GetJSONField(event, "usage").Exists() ||
 		providerUtils.GetJSONField(event, "message.usage").Exists()
+}
+
+// completesAnthropicMessagesStream reports whether a Messages stream event is the stream's last:
+// a complete message_stop, or a complete error event, after which Anthropic sends nothing more.
+// type is the first key of every event, so the lookup stops there, and reading it in place keeps it
+// allocation-free. Only those terminal events are then checked to be whole JSON, so one cut off
+// after its type does not end the stream as complete.
+func completesAnthropicMessagesStream(event []byte) bool {
+	data := unsafe.String(unsafe.SliceData(event), len(event))
+	switch gjson.Get(data, "type").Str {
+	case "message_stop", "error":
+		return gjson.Valid(data)
+	}
+	return false
 }
 
 // ExtractAnthropicMessagesUsage parses usage from a non-streaming Messages response body.
