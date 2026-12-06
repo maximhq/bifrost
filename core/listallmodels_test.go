@@ -597,6 +597,8 @@ type listModelsRequestIDRecorder struct {
 	mu    sync.Mutex
 	ids   map[schemas.ModelProvider][]string
 	posts []listModelsPost
+	// postSeen, when set, receives one value per post-hook call.
+	postSeen chan struct{}
 }
 
 // listModelsPost is one list-models post-hook call: the request ID, the listed model IDs (nil
@@ -639,6 +641,9 @@ func (p *listModelsRequestIDRecorder) PostLLMHook(ctx *schemas.BifrostContext, r
 	p.mu.Lock()
 	p.posts = append(p.posts, post)
 	p.mu.Unlock()
+	if p.postSeen != nil {
+		p.postSeen <- struct{}{}
+	}
 	return resp, bifrostErr, nil
 }
 
@@ -838,5 +843,72 @@ func TestListAllModelsLastKnownKeyStatusDropsRawFromClient(t *testing.T) {
 		if strings.Contains(string(body), field) {
 			t.Fatalf("aggregate sent %s to the client with store-only raw capture: %s", field, body)
 		}
+	}
+}
+
+// When the abandoned poll's reply reaches its terminal between the page deadline and the
+// ownership decision, the poll keeps its terminal: the aggregate uses the poll's own outcome, the
+// last-known pass does not run, and the request ID sees one pre-hook/post-hook pair.
+func TestListAllModelsPollReplyAtDeadlineWinsOverLastKnownPass(t *testing.T) {
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	lateSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-release
+		openAIStyleModelsHandler("late-model")(w, r)
+	}))
+	t.Cleanup(func() {
+		releaseOnce.Do(func() { close(release) })
+		lateSrv.Close()
+	})
+
+	account := NewMockAccount()
+	account.AddProviderWithBaseURL(schemas.OpenAI, 1, 10, lateSrv.URL)
+	account.SetKeysForProvider(schemas.OpenAI, wildcardKey(schemas.OpenAI))
+	tuneProviderForTest(t, account, schemas.OpenAI)
+
+	oldTimeout := listAllModelsProviderTimeout
+	listAllModelsProviderTimeout = 400 * time.Millisecond
+	t.Cleanup(func() { listAllModelsProviderTimeout = oldTimeout })
+
+	recorder := &listModelsRequestIDRecorder{ids: map[schemas.ModelProvider][]string{}, postSeen: make(chan struct{}, 4)}
+	// Hold the aggregate between the deadline and the ownership decision until the abandoned
+	// poll's reply has run its post-hooks.
+	listAllModelsBeforeSettle = func() {
+		releaseOnce.Do(func() { close(release) })
+		select {
+		case <-recorder.postSeen:
+		case <-time.After(5 * time.Second):
+			t.Error("the abandoned poll's reply never reached its post-hooks")
+		}
+	}
+	t.Cleanup(func() { listAllModelsBeforeSettle = nil })
+
+	client, initErr := Init(context.Background(), schemas.BifrostConfig{
+		Account:      account,
+		Logger:       NewNoOpLogger(),
+		ModelCatalog: &staticListerCatalog{modelsByProvider: map[schemas.ModelProvider][]string{schemas.OpenAI: {"catalog-model"}}},
+		LLMPlugins:   []schemas.LLMPlugin{recorder},
+	})
+	if initErr != nil {
+		t.Fatalf("Init failed: %v", initErr)
+	}
+	t.Cleanup(client.Shutdown)
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	defer ctx.Cancel()
+	resp, bfErr := client.ListAllModels(ctx, &schemas.BifrostListModelsRequest{})
+	if bfErr != nil {
+		t.Fatalf("ListAllModels returned error: %s", bfErr.GetErrorString())
+	}
+
+	recorder.mu.Lock()
+	ids := append([]string(nil), recorder.ids[schemas.OpenAI]...)
+	posts := append([]listModelsPost(nil), recorder.posts...)
+	recorder.mu.Unlock()
+	if len(ids) != 1 || len(posts) != 1 {
+		t.Fatalf("want only the poll's own pre-hook and post-hook; got pre-hook IDs %v, post-hooks %+v", ids, posts)
+	}
+	if len(posts[0].models) == 0 || !containsModelID(resp, posts[0].models[0]) {
+		t.Fatalf("aggregate does not carry the poll's own outcome %v; got %v", posts[0].models, modelIDs(resp))
 	}
 }
