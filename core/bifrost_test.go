@@ -12496,3 +12496,141 @@ func TestResolveRawAdvisorToolAliases_NoMatchDoesNotAllocatePerTool(t *testing.T
 		t.Fatalf("no-match allocations grew with the tools array: %.0f allocs for 1 tool, %.0f for 200", one, many)
 	}
 }
+
+func TestEnableAnthropicPassthroughForCustomBaseProvider(t *testing.T) {
+	customAnthropicCfg := &schemas.ProviderConfig{
+		CustomProviderConfig: &schemas.CustomProviderConfig{
+			BaseProviderType: schemas.Anthropic,
+		},
+	}
+	newReqWithRaw := func() *schemas.BifrostRequest {
+		return &schemas.BifrostRequest{
+			ResponsesRequest: &schemas.BifrostResponsesRequest{
+				Model:          "glm-5",
+				RawRequestBody: []byte(`{"model":"glm-5"}`),
+			},
+		}
+	}
+
+	t.Run("enables passthrough for unprefixed model on custom anthropic base provider", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ctx.SetValue(schemas.BifrostContextKeyUserAgent, "claude-code/1.0")
+
+		enableAnthropicPassthroughForCustomBaseProvider(ctx, schemas.Anthropic, customAnthropicCfg, newReqWithRaw())
+		applyRawCaptureSignals(ctx, customAnthropicCfg)
+
+		if got, _ := ctx.Value(schemas.BifrostContextKeyUseRawRequestBody).(bool); !got {
+			t.Fatal("expected UseRawRequestBody=true")
+		}
+		if got, _ := ctx.Value(schemas.BifrostContextKeySendBackRawResponse).(bool); !got {
+			t.Fatal("expected SendBackRawResponse=true")
+		}
+		if got, _ := ctx.Value(schemas.BifrostContextKeyPassthroughOverridesPresent).(bool); !got {
+			t.Fatal("expected PassthroughOverridesPresent=true")
+		}
+		if got, _ := ctx.Value(schemas.BifrostContextKeyCaptureRawResponse).(bool); !got {
+			t.Fatal("expected CaptureRawResponse=true")
+		}
+	})
+
+	t.Run("preserves explicit UseRawRequestBody false opt-out", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ctx.SetValue(schemas.BifrostContextKeyUserAgent, "claude-code/1.0")
+		ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, false)
+
+		enableAnthropicPassthroughForCustomBaseProvider(ctx, schemas.Anthropic, customAnthropicCfg, newReqWithRaw())
+
+		if got, _ := ctx.Value(schemas.BifrostContextKeyUseRawRequestBody).(bool); got {
+			t.Fatal("expected UseRawRequestBody to stay false")
+		}
+	})
+
+	t.Run("preserves explicit SendBackRawResponse false opt-out", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ctx.SetValue(schemas.BifrostContextKeyUserAgent, "claude-code/1.0")
+		ctx.SetValue(schemas.BifrostContextKeySendBackRawResponse, false)
+
+		enableAnthropicPassthroughForCustomBaseProvider(ctx, schemas.Anthropic, customAnthropicCfg, newReqWithRaw())
+		applyRawCaptureSignals(ctx, customAnthropicCfg)
+
+		if got, _ := ctx.Value(schemas.BifrostContextKeyUseRawRequestBody).(bool); !got {
+			t.Fatal("expected UseRawRequestBody=true")
+		}
+		if got, _ := ctx.Value(schemas.BifrostContextKeySendBackRawResponse).(bool); got {
+			t.Fatal("expected explicit SendBackRawResponse=false to be preserved")
+		}
+		if got, _ := ctx.Value(schemas.BifrostContextKeyCaptureRawResponse).(bool); got {
+			t.Fatal("expected CaptureRawResponse=false when SendBackRawResponse=false")
+		}
+	})
+
+	t.Run("skips when prompt plugin selected a prompt", func(t *testing.T) {
+		for _, key := range []schemas.BifrostContextKey{
+			schemas.BifrostContextKeySelectedPromptID,
+			schemas.BifrostContextKeySelectedPromptVersion,
+		} {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			ctx.SetValue(schemas.BifrostContextKeyUserAgent, "claude-code/1.0")
+			ctx.SetValue(key, "prompt-1")
+
+			enableAnthropicPassthroughForCustomBaseProvider(ctx, schemas.Anthropic, customAnthropicCfg, newReqWithRaw())
+			if got, _ := ctx.Value(schemas.BifrostContextKeyUseRawRequestBody).(bool); got {
+				t.Fatalf("expected UseRawRequestBody=false when %s is set", key)
+			}
+		}
+	})
+
+	t.Run("skips when MCP added tools or injected instructions", func(t *testing.T) {
+		ctxTools := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ctxTools.SetValue(schemas.BifrostContextKeyUserAgent, "claude-code/1.0")
+		ctxTools.SetValue(schemas.BifrostContextKeyMCPAddedTools, []string{"mcp-tool"})
+
+		enableAnthropicPassthroughForCustomBaseProvider(ctxTools, schemas.Anthropic, customAnthropicCfg, newReqWithRaw())
+		if got, _ := ctxTools.Value(schemas.BifrostContextKeyUseRawRequestBody).(bool); got {
+			t.Fatal("expected UseRawRequestBody=false when MCP added tools")
+		}
+
+		ctxInstr := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ctxInstr.SetValue(schemas.BifrostContextKeyUserAgent, "claude-code/1.0")
+		ctxInstr.SetValue(schemas.BifrostContextKeyMCPInstructionsInjected, true)
+
+		enableAnthropicPassthroughForCustomBaseProvider(ctxInstr, schemas.Anthropic, customAnthropicCfg, newReqWithRaw())
+		if got, _ := ctxInstr.Value(schemas.BifrostContextKeyUseRawRequestBody).(bool); got {
+			t.Fatal("expected UseRawRequestBody=false when MCP injected instructions")
+		}
+	})
+
+	t.Run("skips for non-anthropic custom base provider", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ctx.SetValue(schemas.BifrostContextKeyUserAgent, "claude-code/1.0")
+		openAICfg := &schemas.ProviderConfig{
+			CustomProviderConfig: &schemas.CustomProviderConfig{BaseProviderType: schemas.OpenAI},
+		}
+
+		enableAnthropicPassthroughForCustomBaseProvider(ctx, schemas.OpenAI, openAICfg, newReqWithRaw())
+		if got, _ := ctx.Value(schemas.BifrostContextKeyUseRawRequestBody).(bool); got {
+			t.Fatal("expected UseRawRequestBody=false for non-anthropic base provider")
+		}
+	})
+}
+
+func BenchmarkEnableAnthropicPassthroughForCustomBaseProvider(b *testing.B) {
+	cfg := &schemas.ProviderConfig{
+		CustomProviderConfig: &schemas.CustomProviderConfig{
+			BaseProviderType: schemas.Anthropic,
+		},
+	}
+	req := &schemas.BifrostRequest{
+		ResponsesRequest: &schemas.BifrostResponsesRequest{
+			Model:          "glm-5",
+			RawRequestBody: []byte(`{"model":"glm-5"}`),
+		},
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ctx.SetValue(schemas.BifrostContextKeyUserAgent, "claude-code/1.0")
+		enableAnthropicPassthroughForCustomBaseProvider(ctx, schemas.Anthropic, cfg, req)
+	}
+}

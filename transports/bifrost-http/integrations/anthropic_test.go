@@ -1239,3 +1239,50 @@ func TestCheckAnthropicPassthroughWithStore_CustomAnthropicProvider(t *testing.T
 	skipKey, _ := bifrostCtx.Value(schemas.BifrostContextKeySkipKeySelection).(bool)
 	require.False(t, skipKey, "custom provider must not skip key selection")
 }
+
+func TestShouldRetainAnthropicRawBody(t *testing.T) {
+	t.Run("retains when UseRawRequestBody is explicitly true", func(t *testing.T) {
+		ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+		defer cancel()
+		ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
+
+		require.True(t, shouldRetainAnthropicRawBody(ctx, RouteConfigTypeOpenAI, nil))
+	})
+
+	t.Run("drops when UseRawRequestBody is explicitly false even for Claude Code", func(t *testing.T) {
+		ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+		defer cancel()
+		ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, false)
+		ctx.SetValue(schemas.BifrostContextKeyUserAgent, "claude-code/1.0")
+
+		require.False(t, shouldRetainAnthropicRawBody(ctx, RouteConfigTypeAnthropic, nil))
+	})
+
+	t.Run("retains for unset UseRawRequestBody on Claude Code Anthropic route without prompt header", func(t *testing.T) {
+		ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+		defer cancel()
+		ctx.SetValue(schemas.BifrostContextKeyUserAgent, "claude-code/1.0")
+
+		require.True(t, shouldRetainAnthropicRawBody(ctx, RouteConfigTypeAnthropic, nil))
+	})
+
+	t.Run("drops when x-bf-prompt-id header is present and UseRawRequestBody is unset", func(t *testing.T) {
+		ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+		defer cancel()
+		ctx.SetValue(schemas.BifrostContextKeyUserAgent, "claude-code/1.0")
+
+		require.False(t, shouldRetainAnthropicRawBody(ctx, RouteConfigTypeAnthropic, []byte("prompt-123")))
+	})
+
+	t.Run("drops on non-anthropic route or non-claude-code user agent when unset", func(t *testing.T) {
+		ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+		defer cancel()
+		ctx.SetValue(schemas.BifrostContextKeyUserAgent, "claude-code/1.0")
+		require.False(t, shouldRetainAnthropicRawBody(ctx, RouteConfigTypeOpenAI, nil))
+
+		ctxOther, cancelOther := schemas.NewBifrostContextWithCancel(context.Background())
+		defer cancelOther()
+		ctxOther.SetValue(schemas.BifrostContextKeyUserAgent, "curl/8.0")
+		require.False(t, shouldRetainAnthropicRawBody(ctxOther, RouteConfigTypeAnthropic, nil))
+	})
+}

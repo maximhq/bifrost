@@ -405,6 +405,13 @@ func rawBodyForRequest(ctx *fasthttp.RequestCtx, rawBody []byte) []byte {
 	return bytes.Clone(rawBody)
 }
 
+func shouldRetainAnthropicRawBody(bifrostCtx *schemas.BifrostContext, routeType RouteConfigType, promptIDHeader []byte) bool {
+	if sendRawRequestBody, ok := bifrostCtx.Value(schemas.BifrostContextKeyUseRawRequestBody).(bool); ok {
+		return sendRawRequestBody
+	}
+	return routeType == RouteConfigTypeAnthropic && anthropic.IsClaudeCodeRequest(bifrostCtx) && len(promptIDHeader) == 0
+}
+
 func parseJSONRequestBody(rawBody []byte, req interface{}) error {
 	if len(rawBody) == 0 {
 		return nil
@@ -993,8 +1000,7 @@ func (g *GenericRouter) createHandler(route RouteConfig) fasthttp.RequestHandler
 			bifrostReq.ResponsesRequest.GatewaySafeguardReview = true
 			bifrostReq.ResponsesRequest.GatewaySafeguardLog = config.review.log.subscribe
 		}
-		if sendRawRequestBody, ok := (*bifrostCtx).Value(schemas.BifrostContextKeyUseRawRequestBody).(bool); (ok && sendRawRequestBody) ||
-			(!ok && config.Type == RouteConfigTypeAnthropic && anthropic.IsClaudeCodeRequest(bifrostCtx) && len(ctx.Request.Header.Peek("x-bf-prompt-id")) == 0) {
+		if shouldRetainAnthropicRawBody(bifrostCtx, config.Type, ctx.Request.Header.Peek("x-bf-prompt-id")) {
 			bifrostReq.SetRawRequestBody(rawBodyForRequest(ctx, rawBody))
 		}
 

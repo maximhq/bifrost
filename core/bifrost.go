@@ -8314,6 +8314,42 @@ func clearAnthropicPassthroughForUnsupportedStructuredOutput(ctx *schemas.Bifros
 	ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, false)
 }
 
+// enableAnthropicPassthroughForCustomBaseProvider enables raw Anthropic passthrough for
+// custom providers backed by Anthropic on Claude Code requests when no explicit override
+// was set, unless a prompt plugin or MCP tool/instruction injection mutated the typed request.
+func enableAnthropicPassthroughForCustomBaseProvider(ctx *schemas.BifrostContext, baseProvider schemas.ModelProvider, config *schemas.ProviderConfig, req *schemas.BifrostRequest) {
+	if baseProvider != schemas.Anthropic || config == nil || config.CustomProviderConfig == nil {
+		return
+	}
+	if _, set := ctx.Value(schemas.BifrostContextKeyUseRawRequestBody).(bool); set {
+		return
+	}
+	hasRawBody := (req.ResponsesRequest != nil && len(req.ResponsesRequest.RawRequestBody) > 0) ||
+		(req.ChatRequest != nil && len(req.ChatRequest.RawRequestBody) > 0) ||
+		(req.TextCompletionRequest != nil && len(req.TextCompletionRequest.RawRequestBody) > 0)
+	if !hasRawBody {
+		return
+	}
+	ua, ok := ctx.Value(schemas.BifrostContextKeyUserAgent).(string)
+	if !ok || !schemas.ClaudeCLI.Matches(ua) {
+		return
+	}
+	if ctx.Value(schemas.BifrostContextKeySelectedPromptID) != nil || ctx.Value(schemas.BifrostContextKeySelectedPromptVersion) != nil {
+		return
+	}
+	if mcpTools, _ := ctx.Value(schemas.BifrostContextKeyMCPAddedTools).([]string); len(mcpTools) > 0 {
+		return
+	}
+	if mcpInstr, _ := ctx.Value(schemas.BifrostContextKeyMCPInstructionsInjected).(bool); mcpInstr {
+		return
+	}
+	ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
+	if _, sendBackSet := ctx.Value(schemas.BifrostContextKeySendBackRawResponse).(bool); !sendBackSet {
+		ctx.SetValue(schemas.BifrostContextKeySendBackRawResponse, true)
+	}
+	ctx.SetValue(schemas.BifrostContextKeyPassthroughOverridesPresent, true)
+}
+
 // applyRawCaptureSignals writes this attempt's raw-payload capture signals, merging provider
 // config with any per-request context overrides. Call it after
 // clearAnthropicPassthroughForNonNativeProvider: that helper can drop the passthrough overrides
@@ -8458,22 +8494,8 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 		req.Context.SetValue(schemas.BifrostContextKeyBaseProviderType, baseProvider)
 		// Enable raw Anthropic passthrough for custom providers backed by anthropic
 		// on Claude Code requests before injected-tool / structured-output guards run,
-		// unless a prompt plugin selected a prompt (which mutates typed Input only).
-		if baseProvider == schemas.Anthropic && config.CustomProviderConfig != nil {
-			if _, set := req.Context.Value(schemas.BifrostContextKeyUseRawRequestBody).(bool); !set {
-				hasRawBody := (req.ResponsesRequest != nil && len(req.ResponsesRequest.RawRequestBody) > 0) ||
-					(req.ChatRequest != nil && len(req.ChatRequest.RawRequestBody) > 0) ||
-					(req.TextCompletionRequest != nil && len(req.TextCompletionRequest.RawRequestBody) > 0)
-				if ua, ok := req.Context.Value(schemas.BifrostContextKeyUserAgent).(string); ok && schemas.ClaudeCLI.Matches(ua) &&
-					hasRawBody &&
-					req.Context.Value(schemas.BifrostContextKeySelectedPromptID) == nil &&
-					req.Context.Value(schemas.BifrostContextKeySelectedPromptVersion) == nil {
-					req.Context.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
-					req.Context.SetValue(schemas.BifrostContextKeySendBackRawResponse, true)
-					req.Context.SetValue(schemas.BifrostContextKeyPassthroughOverridesPresent, true)
-				}
-			}
-		}
+		// unless a prompt plugin or MCP injection mutated the typed request.
+		enableAnthropicPassthroughForCustomBaseProvider(req.Context, baseProvider, config, &req.BifrostRequest)
 		// Re-stamped per attempt so a fallback cannot inherit the previous provider's opt-in.
 		if config.CustomProviderConfig != nil && config.CustomProviderConfig.DoesNotSendDoneMarker {
 			req.Context.SetValue(schemas.BifrostContextKeyDoesNotSendDoneMarker, true)
