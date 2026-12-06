@@ -140,7 +140,7 @@ func (baseAccount *BaseAccount) GetConfigForProvider(providerKey schemas.ModelPr
 	} else {
 		providerConfig.NetworkConfig = schemas.DefaultNetworkConfig
 	}
-	inherited, ok, err := inheritGlobalProxy(providerConfig.ProxyConfig, baseAccount.config.GetGlobalProxyConfig())
+	inherited, ok, err := inheritGlobalProxy(providerConfig.ProxyConfig, baseAccount.config.GlobalProxyConfig())
 	if err != nil {
 		return nil, fmt.Errorf("provider %s: %w", providerKey, err)
 	}

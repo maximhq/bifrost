@@ -97,14 +97,9 @@ func (ep *clientGatewayEndpoint) telemetryIdentity(ctx *fasthttp.RequestCtx) *cl
 	return id
 }
 
-// telemetryConfig returns this gateway's telemetry block under the read lock.
+// telemetryConfig returns this gateway's telemetry block from the client settings.
 func (ep *clientGatewayEndpoint) telemetryConfig() *configtables.ClientGatewayTelemetryConfig {
-	ep.store.Mu.RLock()
-	defer ep.store.Mu.RUnlock()
-	if ep.store.ClientConfig == nil {
-		return nil
-	}
-	return ep.profile.Telemetry(ep.store.ClientConfig.OAuth2ServerConfig)
+	return ep.profile.Telemetry(ep.store.ClientSettings().OAuth2ServerConfig)
 }
 
 // --- POST {prefix}/v1/{metrics,logs,traces} ---

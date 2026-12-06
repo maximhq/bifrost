@@ -31,11 +31,6 @@ const (
 	readRetries   = 5
 	readRetryWait = 2 * time.Second
 
-	// writeRetryBudget bounds how long a binding this store wrote is re-read
-	// after a failed read before the write reports that memory could not
-	// follow, as the HTTP layer's admin retry does.
-	writeRetryBudget = 5 * time.Second
-
 	// prefixedTTL is how long a discovery prefixed with a client's name is
 	// kept after it was built, so copies no caller is served any more age out.
 	prefixedTTL = 10 * time.Minute
@@ -179,7 +174,7 @@ func (s *PerUserStore) SetDiscovery(ctx context.Context, client *schemas.MCPClie
 	if err := s.configStore.UpsertMCPPerUserDiscovery(ctx, row); err != nil {
 		return fmt.Errorf("failed to store the per-user discovery of MCP client %s: %w", client.Name, err)
 	}
-	if err := s.live.Refresh(ctx, []livestore.Ref{s.ref(mode, identity, client.ID, false)}, livestore.RetryErrorsWithin(writeRetryBudget, readRetryWait)); err != nil {
+	if err := s.live.Refresh(ctx, []livestore.Ref{s.ref(mode, identity, client.ID, false)}, livestore.RetryErrorsWithin(livestore.DefaultWriteRetryBudget, livestore.DefaultWriteRetryWait)); err != nil {
 		return fmt.Errorf("the per-user discovery of MCP client %s was saved but not reloaded: %w", client.Name, err)
 	}
 	s.written(ctx, mode, identity, client.ID)
@@ -265,8 +260,9 @@ func (s *PerUserStore) EvictDiscovery(mode schemas.MCPAuthMode, identity, mcpCli
 }
 
 // EvictDiscoveriesByMCPClient reads one client's bindings again: its own
-// refresh re-reads them. Used when the client is removed, or every discovery
-// of it is.
+// refresh re-reads them. Used after a write that deleted the client's
+// bindings and kept the client; a removed client's bindings go with its
+// removal from the live store.
 func (s *PerUserStore) EvictDiscoveriesByMCPClient(mcpClientID string) {
 	if s == nil || s.configStore == nil || mcpClientID == "" {
 		return
@@ -275,8 +271,8 @@ func (s *PerUserStore) EvictDiscoveriesByMCPClient(mcpClientID string) {
 }
 
 // EvictDiscoveriesByVirtualKey reads every vk-mode binding of one virtual key
-// again, across clients: a deleted key's rows are gone, and a key that only
-// changed keeps its discoveries.
+// again, across clients, after the key changed: it keeps its discoveries. A
+// deleted key's bindings go with its removal from the live store.
 func (s *PerUserStore) EvictDiscoveriesByVirtualKey(virtualKeyID string) {
 	if s == nil || s.configStore == nil || virtualKeyID == "" {
 		return

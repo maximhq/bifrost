@@ -640,7 +640,12 @@ func HandleOpenAITextCompletionStreaming(
 
 	// Use streaming-aware client when large payload optimization is active — ensures
 	// MaxResponseBodySize > 0 so ErrBodyTooLarge triggers StreamBody for Content-Length responses.
+	// When PrepareResponseStreaming returns a one-shot per-request client clone, close the
+	// socket at EOS instead of returning an idle connection to a pool nothing reuses.
 	activeClient := providerUtils.PrepareResponseStreaming(ctx, client, resp)
+	if activeClient != client {
+		req.SetConnectionClose()
+	}
 
 	startTime := time.Now()
 	// Make the request
@@ -786,7 +791,7 @@ func HandleOpenAITextCompletionStreaming(
 					if usage.TotalTokens == 0 {
 						logger.Warn("provider %s ended the stream on heartbeats after finish_reason without sending usage; token counts and cost are unavailable for this request", providerName)
 					}
-				} else {
+				} else if !providerUtils.SSEStreamEndedOnMarker(sseReader) {
 					// The body is fully consumed, so the deferred release must not drain it again.
 					ctx.SetValue(schemas.BifrostContextKeyStreamBodyExhausted, true)
 				}
@@ -1480,7 +1485,12 @@ func HandleOpenAIChatCompletionStreaming(
 
 	// Use streaming-aware client when large payload optimization is active — ensures
 	// MaxResponseBodySize > 0 so ErrBodyTooLarge triggers StreamBody for Content-Length responses.
+	// When PrepareResponseStreaming returns a one-shot per-request client clone, close the
+	// socket at EOS instead of returning an idle connection to a pool nothing reuses.
 	activeClient := providerUtils.PrepareResponseStreaming(ctx, client, resp)
+	if activeClient != client {
+		req.SetConnectionClose()
+	}
 
 	startTime := time.Now()
 	// Make the request
@@ -1678,7 +1688,7 @@ func HandleOpenAIChatCompletionStreaming(
 					if usage.TotalTokens == 0 {
 						logger.Warn("provider %s ended the stream on heartbeats after finish_reason without sending usage; token counts and cost are unavailable for this request", providerName)
 					}
-				} else {
+				} else if !providerUtils.SSEStreamEndedOnMarker(sseReader) {
 					// The body is fully consumed, so the deferred release must not drain it again.
 					ctx.SetValue(schemas.BifrostContextKeyStreamBodyExhausted, true)
 				}
@@ -2415,7 +2425,12 @@ func HandleOpenAIResponsesStreaming(
 
 	// Use streaming-aware client when large payload optimization is active — ensures
 	// MaxResponseBodySize > 0 so ErrBodyTooLarge triggers StreamBody for Content-Length responses.
+	// When PrepareResponseStreaming returns a one-shot per-request client clone, close the
+	// socket at EOS instead of returning an idle connection to a pool nothing reuses.
 	activeClient := providerUtils.PrepareResponseStreaming(ctx, client, resp)
+	if activeClient != client {
+		req.SetConnectionClose()
+	}
 
 	startTime := time.Now()
 	// Make the request
@@ -3074,7 +3089,12 @@ func HandleOpenAISpeechStreamRequest(
 
 	// Use streaming-aware client when large payload optimization is active — ensures
 	// MaxResponseBodySize > 0 so ErrBodyTooLarge triggers StreamBody for Content-Length responses.
+	// When PrepareResponseStreaming returns a one-shot per-request client clone, close the
+	// socket at EOS instead of returning an idle connection to a pool nothing reuses.
 	activeClient := providerUtils.PrepareResponseStreaming(ctx, client, resp)
+	if activeClient != client {
+		req.SetConnectionClose()
+	}
 
 	startTime := time.Now()
 	// Make the request
@@ -4146,7 +4166,12 @@ func HandleOpenAIImageGenerationStreaming(
 
 	// Use streaming-aware client when large payload optimization is active — ensures
 	// MaxResponseBodySize > 0 so ErrBodyTooLarge triggers StreamBody for Content-Length responses.
+	// When PrepareResponseStreaming returns a one-shot per-request client clone, close the
+	// socket at EOS instead of returning an idle connection to a pool nothing reuses.
 	activeClient := providerUtils.PrepareResponseStreaming(ctx, client, resp)
+	if activeClient != client {
+		req.SetConnectionClose()
+	}
 
 	startTime := time.Now()
 	// Make the request
@@ -5383,11 +5408,13 @@ func (provider *OpenAIProvider) Compaction(ctx *schemas.BifrostContext, key sche
 		providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest),
 		providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse),
 		provider.GetProviderKey(),
+		nil,
 		provider.logger,
 	)
 }
 
 // HandleOpenAICompactionRequest handles a compaction request to OpenAI's /v1/responses/compact endpoint.
+// customErrorConverter parses a non-200 reply; nil uses ParseOpenAIError.
 func HandleOpenAICompactionRequest(
 	ctx *schemas.BifrostContext,
 	client *fasthttp.Client,
@@ -5398,6 +5425,7 @@ func HandleOpenAICompactionRequest(
 	sendBackRawRequest bool,
 	sendBackRawResponse bool,
 	providerName schemas.ModelProvider,
+	customErrorConverter ErrorConverter,
 	logger schemas.Logger,
 ) (*schemas.BifrostCompactionResponse, *schemas.BifrostError) {
 	req := fasthttp.AcquireRequest()
@@ -5461,6 +5489,9 @@ func HandleOpenAICompactionRequest(
 	if resp.StatusCode() != fasthttp.StatusOK {
 		providerUtils.MaterializeStreamErrorBody(ctx, resp)
 		logger.Debug("error from %s provider with status %d", providerName, resp.StatusCode())
+		if customErrorConverter != nil {
+			return nil, providerUtils.EnrichError(ctx, customErrorConverter(resp), jsonData, nil, sendBackRawRequest, sendBackRawResponse, latency)
+		}
 		return nil, providerUtils.EnrichError(ctx, ParseOpenAIError(resp), jsonData, nil, sendBackRawRequest, sendBackRawResponse, latency)
 	}
 
@@ -8750,6 +8781,28 @@ func (provider *OpenAIProvider) buildPassthroughURL(req *schemas.BifrostPassthro
 	return providerUtils.BuildPassthroughURL(baseURL, "/v1"+path, req.RawQuery)
 }
 
+// withPassthroughStreamUsage returns the request to send upstream for a streamed passthrough
+// call. When EnsurePassthroughStreamUsage changes the body, the result is a copy carrying the new
+// body, so the caller's request (reused across retries and fallbacks) is left as it was.
+func withPassthroughStreamUsage(req *schemas.BifrostPassthroughRequest) *schemas.BifrostPassthroughRequest {
+	if req == nil || req.BodySource != nil || len(req.Body) == 0 {
+		return req
+	}
+	body := EnsurePassthroughStreamUsage(req.Method, req.Path, req.Body)
+	if bytes.Equal(body, req.Body) {
+		return req
+	}
+	upstream := *req
+	upstream.Body = body
+	return &upstream
+}
+
+// WithPassthroughStreamUsage is withPassthroughStreamUsage for providers that speak the OpenAI
+// wire format on their own passthrough route.
+func WithPassthroughStreamUsage(req *schemas.BifrostPassthroughRequest) *schemas.BifrostPassthroughRequest {
+	return withPassthroughStreamUsage(req)
+}
+
 func (provider *OpenAIProvider) PassthroughStream(
 	ctx *schemas.BifrostContext,
 	postHookRunner schemas.PostHookRunner,
@@ -8792,6 +8845,7 @@ func (provider *OpenAIProvider) PassthroughStream(
 		fasthttpReq.Header.Set("Authorization", "Bearer "+key.Value.GetValue())
 	}
 
+	req = withPassthroughStreamUsage(req)
 	if err := providerUtils.SetPassthroughRequestBody(fasthttpReq, req); err != nil {
 		return nil, providerUtils.NewBifrostOperationError(err.Error(), err)
 	}

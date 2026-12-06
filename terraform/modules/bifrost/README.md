@@ -42,7 +42,13 @@ module "bifrost" {
 
 ## Provider Configuration
 
-You only need to configure the Terraform providers for the cloud you are deploying to. Unused cloud modules are skipped automatically (`count = 0`).
+Unused cloud modules create nothing (`count = 0`), but Terraform still configures every provider referenced in the tree during `plan`. Through this root module a plan needs credentials for AWS, Google, and Azure at once: the `aws` provider wants a credential chain, `google` wants Application Default Credentials, and `azurerm` wants an `az login` or service principal. The `kubernetes` provider is lenient and needs nothing until a cluster resource is used.
+
+If you only have one cloud's credentials, call that cloud's platform module directly (`./aws`, `./gcp`, `./azure`, `./kubernetes`) and pass it the resolved `config_json`; `examples/aws-ecs-postgres` and `examples/gcp-cloud-run-postgres` do exactly that.
+
+The root module declares its own `azurerm` provider block (`features {}` plus `skip_provider_registration`) so that AWS, GCP and Kubernetes callers need no Azure configuration. Terraform treats that block as a separate provider configuration: an `azurerm` block in your own root module, including its `subscription_id`, does not configure it. Through the root module, select the Azure subscription with the environment (`ARM_SUBSCRIPTION_ID`, or `az account set`) and keep `azurerm` within `>= 3.0, < 5.0`. To pass a fully configured `azurerm` provider, call `./azure` directly.
+
+The blocks below show the provider each cloud needs for its own resources.
 
 **AWS (ECS / EKS):**
 
@@ -98,6 +104,25 @@ provider "kubernetes" {
 
 Invalid combinations (e.g. `cloud_provider = "aws"` with `service = "gke"`) are rejected at plan time with a clear error message.
 
+### Managed database and generated secrets
+
+`aws/ecs`, `gcp/cloud-run` and `azure/aci` can provision their own PostgreSQL 16 and runtime secrets, which is what the one-click AWS, GCP and Azure buttons use:
+
+| Variable | Default | Effect |
+|----------|---------|--------|
+| `create_database` | `false` | AWS: RDS PostgreSQL 16 in the service VPC, reachable only from the service security group. GCP: Cloud SQL PostgreSQL 16 mounted into Cloud Run over the Cloud SQL connector at `/cloudsql`. Azure: PostgreSQL Flexible Server 16 with TLS required, admitting Azure-internal addresses only. Both stores are pointed at it through `PG_HOST`, `PG_PORT`, `PG_USER`, `PG_PASSWORD`, `PG_DATABASE`, and `PG_SSL_MODE` env references unless `config_store` or `logs_store` is set explicitly or already present in the base config. |
+| `database_name`, `database_user` | `bifrost` | Database and application user; the password is generated and stored in Secrets Manager or Secret Manager. |
+| `database_instance_class` | `db.t4g.small` / `db-custom-1-3840` / `B_Standard_B1ms` | RDS instance class, Cloud SQL tier or Flexible Server SKU. |
+| `database_storage_gb` | `20` | Disk size. Azure raises values below its 32 GB minimum. |
+| `database_deletion_protection` | `false` | Protect the database from `terraform destroy` (Azure uses a `CanNotDelete` lock). Switch it back off and apply before destroying. |
+| `database_skip_final_snapshot` | `true` | AWS only. Set `false` to keep a final RDS snapshot named `<name_prefix>-db-final` on destroy; independent of deletion protection. |
+| `generate_secrets` | `false` | Generate `BIFROST_ENCRYPTION_KEY` and `BIFROST_SETUP_TOKEN`, store them in the cloud secret manager (secure environment variables on ACI), inject them into the container, and reference them from `config.json`. Explicit `encryption_key` or `setup_token` values, and values already present in the base config, win. |
+| `key_vault_network_default_action` | `Deny` | Azure only. `Allow` lets a Terraform runner outside the service subnet (Azure Cloud Shell) write the config secret. |
+| `image_registry_credentials` | `[]` | Azure Container Instances only. Pull credentials (`server`, `username`, `password`) for a private Enterprise image; each entry becomes an `image_registry_credential` block. |
+| `setup_token` | `null` | Bootstrap token for the first admin account, written to `config.json` as `setup_token`. |
+
+Setting either flag on another target fails at plan time. The generated setup token is exposed through the `setup_token` output.
+
 > **Preview:** these targets have maintained Terraform implementations and mocked plan tests, but are not continuously deployed to live cloud accounts. Validate the generated plan, networking, IAM, persistence, and rollback in a non-production account before adoption.
 
 ## Configuration Merging
@@ -146,6 +171,8 @@ For `scim_config` with `provider = "okta"`, set `config.issuerUrl`, `config.clie
 | `service_url`      | URL to access the deployed Bifrost service       |
 | `health_check_url` | URL to the `/health` endpoint                    |
 | `config_json`      | Resolved configuration JSON (sensitive, for debugging) |
+| `setup_token`      | Generated first-admin token when `generate_secrets` is true (sensitive) |
+| `database_endpoint` | RDS `host:port`, Cloud SQL connection name or Flexible Server FQDN when `create_database` is true |
 
 ## Testing
 
@@ -171,7 +198,12 @@ Test files are in `tests/` and cover all 7 deployment targets:
 | `azure_aks.tftest.hcl`      | AKS: cluster, HPA, ingress, resource groups        |
 | `azure_aci.tftest.hcl`      | ACI: compute, resource groups, VNets               |
 | `kubernetes.tftest.hcl`     | Generic K8s: storage class, ingress, annotations   |
+| `network_inputs.tftest.hcl` | GCP/Azure: existing VPC and subnets must pair      |
+| `aws_database.tftest.hcl`   | RDS: final snapshot independent of deletion protection |
+| `aws_load_balancer.tftest.hcl` | ECS: ALB security group admits allowed_cidr, tasks admit only the ALB |
+| `azure_database.tftest.hcl` | Flexible Server: version, storage tiers, firewall marker, delete lock, Key Vault ACL |
+| `azure_aci_container.tftest.hcl` | ACI: managed env and secure env on the container, registry credentials |
 
 ## Examples
 
-See the [`examples/`](../../examples/) directory for complete deployment examples for each cloud provider and service combination.
+See the [`examples/`](../../examples/) directory for complete deployment examples for each cloud provider and service combination. [`aws-ecs-postgres`](../../examples/aws-ecs-postgres/), [`gcp-cloud-run-postgres`](../../examples/gcp-cloud-run-postgres/) and [`azure-aci-postgres`](../../examples/azure-aci-postgres/) are the one-click stacks driven by `deploy/aws/deploy.sh`, `deploy/gcp/deploy.sh` and `deploy/azure/deploy.sh`.
