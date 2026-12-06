@@ -199,6 +199,21 @@ func TestRealOAuthClientCompletesTheFlow(t *testing.T) {
 	if st.Counters.Register != 1 || st.Counters.TokenCode != 1 || len(st.Clients) != 1 || st.Clients[0].AuthMethod != "none" {
 		t.Errorf("expected one public client registered and one code exchanged, got %+v / %+v", st.Counters, st.Clients)
 	}
+	if st.Clients[0].ClientName != "chaosmock-test" {
+		t.Errorf("expected the registered client_name to be recorded, got %+v", st.Clients[0])
+	}
+
+	// client_uri and logo_uri are recorded when a registration sends them.
+	resp, err := http.Post(fleet.URL()+"/s/alpha/as/register", "application/json",
+		strings.NewReader(`{"client_name":"Acme","client_uri":"https://acme.example.test","logo_uri":"https://acme.example.test/logo.png","redirect_uris":["`+testRedirect+`"]}`))
+	if err != nil {
+		t.Fatalf("register failed: %v", err)
+	}
+	resp.Body.Close()
+	branded := srv.State().OAuth.Clients[1]
+	if branded.ClientName != "Acme" || branded.ClientURI != "https://acme.example.test" || branded.LogoURI != "https://acme.example.test/logo.png" {
+		t.Errorf("expected the registration's name, client_uri and logo_uri to be recorded, got %+v", branded)
+	}
 }
 
 func TestProtectedResourceChallengesAndPublishesMetadata(t *testing.T) {

@@ -1151,7 +1151,7 @@ export default function VirtualKeySheet({ virtualKey, defaultOwner, onSave, onCa
 		try {
 			const result = await rotateVirtualKey(virtualKey.id).unwrap();
 			const graceUntil = result.virtual_key?.previous_value_expires_at;
-			if (result.warning) {
+			if (result.loaded === false) {
 				toast.warning(t("virtualKeys.rotatedNotLoaded"));
 			} else {
 				toast.success(

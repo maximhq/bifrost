@@ -600,6 +600,7 @@ Turn on **Session-aware routing** to keep an agent conversation on a stable tier
 - **What is stored**: only the tier, under a hashed session ID. No prompts, scores, or history.
 - **Session ID**: `x-bf-session-id`, or for recognized agents their own header: `x-codex-turn-metadata.session_id` (Codex) or `x-claude-code-session-id` (Claude Code). Requests without one are classified on their own.
 - **Continuations**: a turn with no new user text can reuse the session tier, but never sets or raises it. Codex background work (`prewarm`, `compaction`, `memory`) skips session state.
+- **Claude Code side requests**: with `CLAUDE_CODE_GATEWAY_HINT_HEADERS=1`, Claude Code labels each request with `x-claude-code-request-class`. Requests labelled `compaction` or `auxiliary` never set or raise a tier, whether session-aware routing is on or off, so a turn's tool calls stay on the turn's tier. A compaction, or an `auxiliary` request that carries the conversation's tools (such as a prompt suggestion), follows the agent's current tier so it can reuse the conversation's prompt cache. An `auxiliary` request without tools (such as a session title or an auto mode classifier check) is classified on its own text.
 
 <Note>
 Session-aware routing keeps the **tier** stable, not the provider, key, or prompt-cache entry. To keep a session on one provider and key, use [Session Affinity](/providers/session-affinity) alongside it.
@@ -658,7 +659,7 @@ A decision-model or LLM router, or one that falls back to them, makes one billed
 A semantic router is only as good as its [reference phrases](#reference-phrases). Phrase suggestions write those phrases for you from your own traffic. A run groups the router's recent requests by similarity, finds the groups the router handles badly today, and proposes phrases and a tier for each. Nothing reaches live routing until you add the phrases.
 
 - **Semantic only.** Suggestions need `semantic` as the router's primary classifier. Switching a router to another classifier turns them off.
-- **A shared vector store.** Sampled requests are kept in the top-level `vector_store`: Weaviate, Qdrant, Redis, or Pinecone. With Chromem, or no vector store, nothing is sampled and runs are refused.
+- **A shared vector store.** Sampled requests are kept in the top-level `vector_store`: Weaviate, Qdrant, Redis, Pinecone, or pgvector. With Chromem, or no vector store, nothing is sampled and runs are refused.
 - **Logged request content.** Suggestion examples, the phrase-writing model, and the impact replay all read request text from the logs. Only the vector and routing details are kept in the vector store.
 - **A chat model** to write the phrases, and optionally a model to decide each suggestion's tier.
 

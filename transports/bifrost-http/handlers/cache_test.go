@@ -44,8 +44,13 @@ func newCacheCtx(userKey, userVal string) *fasthttp.RequestCtx {
 
 // newCacheHandler builds a CacheHandler whose resolver always returns the
 // given fake — mimics a steady-state "plugin loaded" environment.
-func newCacheHandler(clearer CacheClearer) *CacheHandler {
-	return NewCacheHandler(func() CacheClearer { return clearer })
+func newCacheHandler(t *testing.T, clearer CacheClearer) *CacheHandler {
+	t.Helper()
+	h, err := NewCacheHandler(func() CacheClearer { return clearer })
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h
 }
 
 // -----------------------------------------------------------------------------
@@ -54,7 +59,7 @@ func newCacheHandler(clearer CacheClearer) *CacheHandler {
 
 func TestClearCache_OK(t *testing.T) {
 	clearer := &fakeCacheClearer{}
-	h := newCacheHandler(clearer)
+	h := newCacheHandler(t, clearer)
 
 	ctx := newCacheCtx("cacheId", "abc-123")
 	h.clearCache(ctx)
@@ -69,7 +74,7 @@ func TestClearCache_OK(t *testing.T) {
 
 func TestClearCache_RejectsEmptyID(t *testing.T) {
 	clearer := &fakeCacheClearer{}
-	h := newCacheHandler(clearer)
+	h := newCacheHandler(t, clearer)
 
 	ctx := newCacheCtx("cacheId", "")
 	h.clearCache(ctx)
@@ -84,7 +89,7 @@ func TestClearCache_RejectsEmptyID(t *testing.T) {
 
 func TestClearCache_MissingUserValue(t *testing.T) {
 	clearer := &fakeCacheClearer{}
-	h := newCacheHandler(clearer)
+	h := newCacheHandler(t, clearer)
 
 	// No user value set at all (simulates a routing misconfiguration).
 	ctx := &fasthttp.RequestCtx{}
@@ -99,7 +104,7 @@ func TestClearCache_PluginErrorReturns500(t *testing.T) {
 	clearer := &fakeCacheClearer{
 		clearByID: func(string) error { return errors.New("store unavailable") },
 	}
-	h := newCacheHandler(clearer)
+	h := newCacheHandler(t, clearer)
 
 	ctx := newCacheCtx("cacheId", "abc-123")
 	h.clearCache(ctx)
@@ -116,7 +121,10 @@ func TestClearCache_PluginErrorReturns500(t *testing.T) {
 // would 405 (route absent) or panic on a nil pointer when the plugin
 // wasn't loaded at boot. The new resolver-based handler must return 400.
 func TestClearCache_PluginNotLoaded(t *testing.T) {
-	h := NewCacheHandler(func() CacheClearer { return nil })
+	h, err := NewCacheHandler(func() CacheClearer { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	ctx := newCacheCtx("cacheId", "abc-123")
 	h.clearCache(ctx)
@@ -135,7 +143,7 @@ func TestClearCache_PluginNotLoaded(t *testing.T) {
 
 func TestClearCacheByKey_OK(t *testing.T) {
 	clearer := &fakeCacheClearer{}
-	h := newCacheHandler(clearer)
+	h := newCacheHandler(t, clearer)
 
 	ctx := newCacheCtx("cacheKey", "session-42")
 	h.clearCacheByKey(ctx)
@@ -153,7 +161,7 @@ func TestClearCacheByKey_OK(t *testing.T) {
 func TestClearCacheByKey_DecodesThePathKey(t *testing.T) {
 	clearer := &fakeCacheClearer{}
 	r := router.New()
-	newCacheHandler(clearer).RegisterRoutes(r)
+	newCacheHandler(t, clearer).RegisterRoutes(r)
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.SetMethod(fasthttp.MethodDelete)
@@ -170,7 +178,7 @@ func TestClearCacheByKey_DecodesThePathKey(t *testing.T) {
 
 func TestClearCacheByKey_RejectsAnInvalidEncoding(t *testing.T) {
 	clearer := &fakeCacheClearer{}
-	h := newCacheHandler(clearer)
+	h := newCacheHandler(t, clearer)
 
 	ctx := newCacheCtx("cacheKey", "bad%zzkey")
 	h.clearCacheByKey(ctx)
@@ -187,7 +195,7 @@ func TestClearCacheByKey_PluginErrorReturns500(t *testing.T) {
 	clearer := &fakeCacheClearer{
 		clearByKey: func(string) error { return errors.New("vector store down") },
 	}
-	h := newCacheHandler(clearer)
+	h := newCacheHandler(t, clearer)
 
 	ctx := newCacheCtx("cacheKey", "session-42")
 	h.clearCacheByKey(ctx)
@@ -198,7 +206,10 @@ func TestClearCacheByKey_PluginErrorReturns500(t *testing.T) {
 }
 
 func TestClearCacheByKey_PluginNotLoaded(t *testing.T) {
-	h := NewCacheHandler(func() CacheClearer { return nil })
+	h, err := NewCacheHandler(func() CacheClearer { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	ctx := newCacheCtx("cacheKey", "session-42")
 	h.clearCacheByKey(ctx)
