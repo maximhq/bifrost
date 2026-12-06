@@ -66,6 +66,21 @@ const PROVIDERS = {
   // config on it is a 400 at POST /api/providers). The scenarios use it only behind a bad
   // key, so its default base URL answers 401 and no BASETEN_API_KEY is ever read.
   baseten: { base: "baseten", standardOnly: true, env: "BASETEN_API_KEY", model: "gpt-4o-mini" },
+  // vLLM raises the extra-params passthrough flag on its own chat attempts (core/providers/
+  // vllm/vllm.go sets it before every OpenAI-compatible-path request), and a vLLM engine accepts
+  // provider-native fields an OpenAI endpoint would reject with a 400. It serves the passthrough
+  // opt-in steps of the fallback-scoping scenarios. It is standard-only — not a SupportedBaseProviders
+  // base type — so it carries the fixed global name "vllm" and no custom_provider_config. Its key
+  // points at the live engine (vllm_key_config.url, required), and model_name matches the model the
+  // scenarios request so key selection picks the key (core/bifrost.go).
+  vllm: {
+    base: "vllm",
+    standardOnly: true,
+    keyConfig: {
+      value: "env.VLLM_API_KEY",
+      vllm_key_config: { url: "env.VLLM_BASE_URL", model_name: "gpt-4o-mini" },
+    },
+  },
   // Vertex is config-heavy and standard-only (no custom_provider_config). Its key
   // carries a vertex_key_config (project/region/credentials via env.) instead of a
   // value. region "global" serves the cross-region Claude models.
@@ -1479,13 +1494,14 @@ const SCENARIOS = [
     id: "passthrough-scoping-unary-fallbacks",
     title: "A provider-raised passthrough flag stops at its own attempt; the caller's survives the chain (unary)",
     description:
-      "Baseten — a standard provider, so the scenario uses the server's global one — raises the extra-params passthrough flag for its own chat attempt and fails on its bad key; the ordered fallback chain ends at an OpenAI-backed provider whose upstream body is read from extra_fields.raw_request (x-bf-send-back-raw-request). " +
-      "The caller sends a provider-native field no neutral schema models (harness_top_k). With no x-bf-passthrough-extra-params header, what the fallback encodes against is the caller's value (false): harness_top_k must NOT be merged into the body the serving fallback receives, even though the raiser set the flag for its own attempt. " +
-      "With the header, the caller's true must survive every attempt: harness_top_k=40 is merged into the same body. On the /openai drop-in route a top-level unknown field is not an opt-in — that route lifts only a nested extra_params, and only when the header is set — so the no-header step there expects absence and the opt-in step nests the field under extra_params with the header. routing_info marks the served attempt as a fallback of the raiser, and the chain's own log rows pin the order. " +
-      "Red before the fix: the no-header step sees harness_top_k merged, because a fallback ran with whatever flag the provider raised for itself.",
+      "Baseten — a standard provider, so the scenario uses the server's global one — raises the extra-params passthrough flag for its own chat attempt and fails on its bad key. The chain then serves from the engine each direction needs: the no-header controls fall back to a custom OpenAI-backed provider, and the opt-in steps fall back to vLLM — the local engine that accepts provider-native fields, so an expected merge cannot be preempted by an upstream 400 before the capture is read. Every step reads the served attempt's body from extra_fields.raw_request (x-bf-send-back-raw-request). " +
+      "The caller sends a provider-native field no neutral schema models (harness_top_k). With no x-bf-passthrough-extra-params header, what the fallback encodes against is the caller's value (false): harness_top_k must NOT be merged into the body the OpenAI-backed fallback receives, even though the raiser set the flag for its own attempt. " +
+      "With the header, the caller's true must survive every attempt: harness_top_k=40 is merged into the body the vLLM-backed fallback serves. On the /openai drop-in route a top-level unknown field is not an opt-in — that route lifts only a nested extra_params, and only when the header is set — so the no-header step there expects absence on the OpenAI-backed fallback and the opt-in step nests the field under extra_params with the header on the vLLM-backed fallback. routing_info marks the served attempt as a fallback of the raiser, and the chain's own log row pins the order. " +
+      "The chain proves the flag is per-attempt in BOTH directions: the raiser's raise never reaches the OpenAI-backed attempt, and the caller's true reaches the vLLM-backed one. Red before the fix: the no-header step sees harness_top_k merged, because a fallback ran with whatever flag the provider raised for itself.",
     steps: [
       { type: "addProvider", ref: "self", providerType: "baseten", keys: [key({ id: "kbad1", models: ["*"], badKey: true })] },
       { type: "addProvider", ref: "c", providerType: "openai", keys: [key({ id: "kgood", models: ["*"] })] },
+      { type: "addProvider", ref: "v", providerType: "vllm", keys: [key({ id: "kserve", models: ["*"] })] },
       {
         type: "route", model: MODEL_B, routeRef: "self", useVk: false, requestId: true,
         rawFields: { harness_top_k: 40 }, rawRequest: true,
@@ -1493,18 +1509,18 @@ const SCENARIOS = [
         expectStatus: 200, expectProviderOneOf: ["c"], expectIsFallback: true,
         expectPrimaryProviderRef: "self", expectPrimaryModel: MODEL_B,
         expectUpstreamAbsent: ["harness_top_k"],
-        label: "/v1: the raiser fails; the serving fallback's body carries no harness_top_k (no caller opt-in)",
+        label: "/v1: the raiser fails; the OpenAI-backed fallback's body carries no harness_top_k (no caller opt-in)",
       },
-      { type: "assertFallbackRow", providerRef: "c", fallbackIndex: 1, expectStatus: "success", model: MODEL_B, waitSeconds: 2, label: "/v1: the OpenAI-backed fallback served (fallback_index 1)" },
       {
-        type: "route", model: MODEL_B, routeRef: "self", useVk: false,
+        type: "route", model: MODEL_B, routeRef: "self", useVk: false, requestId: true,
         rawFields: { harness_top_k: 40 }, rawRequest: true, passthrough: true,
-        fallbacks: [{ providerRef: "c", model: MODEL_B }],
-        expectStatus: 200, expectProviderOneOf: ["c"], expectIsFallback: true,
+        fallbacks: [{ providerRef: "v", model: MODEL_B }],
+        expectStatus: 200, expectProviderOneOf: ["v"], expectIsFallback: true,
         expectPrimaryProviderRef: "self", expectPrimaryModel: MODEL_B,
         expectUpstreamParam: { name: "harness_top_k", equals: 40 },
-        label: "/v1: with the caller's header, harness_top_k=40 is merged into the serving fallback's body",
+        label: "/v1: with the caller's header, harness_top_k=40 is merged into the vLLM-backed serving fallback's body",
       },
+      { type: "assertFallbackRow", providerRef: "v", fallbackIndex: 1, expectStatus: "success", model: MODEL_B, waitSeconds: 2, label: "/v1: the vLLM-backed fallback served (fallback_index 1)" },
       {
         type: "route", endpoint: "openai", model: MODEL_B, routeRef: "self", useVk: false,
         rawFields: { harness_top_k: 40 }, rawRequest: true,
@@ -1512,16 +1528,16 @@ const SCENARIOS = [
         expectStatus: 200, expectProviderOneOf: ["c"], expectIsFallback: true,
         expectPrimaryProviderRef: "self", expectPrimaryModel: MODEL_B,
         expectUpstreamAbsent: ["harness_top_k"],
-        label: "/openai: without the header a top-level unknown field is no opt-in; the serving fallback's body carries no harness_top_k",
+        label: "/openai: without the header a top-level unknown field is no opt-in; the OpenAI-backed fallback's body carries no harness_top_k",
       },
       {
         type: "route", endpoint: "openai", model: MODEL_B, routeRef: "self", useVk: false,
         rawFields: { extra_params: { harness_top_k: 40 } }, rawRequest: true, passthrough: true,
-        fallbacks: [{ providerRef: "c", model: MODEL_B }],
-        expectStatus: 200, expectProviderOneOf: ["c"], expectIsFallback: true,
+        fallbacks: [{ providerRef: "v", model: MODEL_B }],
+        expectStatus: 200, expectProviderOneOf: ["v"], expectIsFallback: true,
         expectPrimaryProviderRef: "self", expectPrimaryModel: MODEL_B,
         expectUpstreamParam: { name: "harness_top_k", equals: 40 },
-        label: "/openai: with the caller's header and an explicit extra_params opt-in, harness_top_k=40 is merged into the serving fallback's body",
+        label: "/openai: with the caller's header and an explicit extra_params opt-in, harness_top_k=40 is merged into the vLLM-backed serving fallback's body",
       },
       { type: "cleanup" },
     ],
@@ -1530,42 +1546,43 @@ const SCENARIOS = [
     id: "passthrough-scoping-stream-fallbacks",
     title: "A provider-raised passthrough flag stops at its own attempt; the caller's survives the chain (stream)",
     description:
-      "The same raiser → OpenAI-backed chain as the unary case, on the streaming dispatch: the served stream attaches extra_fields.raw_request to its final SSE frame, every positive step pins the serving provider on the routing-info provider header, and the fallback's own log row pins the chain. " +
-      "With no caller header, harness_top_k must not be merged into the body the serving fallback receives — on /v1 and on /openai alike, where a top-level unknown field is not an opt-in at all. With the header it must, and on /openai the opt-in is explicit: the field nested under extra_params. " +
-      "Red before the fix: the no-header step sees harness_top_k merged — handleStreamRequest's fallback loop ran on with the flag the last provider raised.",
+      "The same raiser chain as the unary case, on the streaming dispatch: no-header controls fall back to a custom OpenAI-backed provider and opt-in steps to vLLM — the local engine that accepts provider-native fields, so an expected merge cannot be preempted by an upstream 400 before the capture is read. The served stream attaches extra_fields.raw_request to its final SSE frame, every positive step pins the serving provider on the routing-info provider header, and the fallback's own log row pins the chain. " +
+      "With no caller header, harness_top_k must not be merged into the body the OpenAI-backed fallback receives — on /v1 and on /openai alike, where a top-level unknown field is not an opt-in at all. With the header it must be merged into the body the vLLM-backed fallback serves, and on /openai the opt-in is explicit: the field nested under extra_params. " +
+      "The chain proves the flag is per-attempt in BOTH directions: the raiser's raise never reaches the OpenAI-backed attempt, and the caller's true reaches the vLLM-backed one. Red before the fix: the no-header step sees harness_top_k merged — handleStreamRequest's fallback loop ran on with the flag the last provider raised.",
     steps: [
       { type: "addProvider", ref: "self", providerType: "baseten", keys: [key({ id: "kbad1", models: ["*"], badKey: true })] },
       { type: "addProvider", ref: "c", providerType: "openai", keys: [key({ id: "kgood", models: ["*"] })] },
+      { type: "addProvider", ref: "v", providerType: "vllm", keys: [key({ id: "kserve", models: ["*"] })] },
       {
         type: "route", model: MODEL_B, routeRef: "self", useVk: false, requestId: true, stream: true,
         rawFields: { harness_top_k: 40 }, rawRequest: true,
         fallbacks: [{ providerRef: "c", model: MODEL_B }],
         expectStatus: 200, expectUpstreamAbsent: ["harness_top_k"],
-        label: "/v1 stream: the raiser fails; the serving fallback's body carries no harness_top_k (no caller opt-in)",
+        label: "/v1 stream: the raiser fails; the OpenAI-backed fallback's body carries no harness_top_k (no caller opt-in)",
       },
-      { type: "assertFallbackRow", providerRef: "c", fallbackIndex: 1, expectStatus: "success", model: MODEL_B, waitSeconds: 2, label: "/v1 stream: the OpenAI-backed fallback served (fallback_index 1)" },
       {
-        type: "route", model: MODEL_B, routeRef: "self", useVk: false, stream: true,
+        type: "route", model: MODEL_B, routeRef: "self", useVk: false, requestId: true, stream: true,
         rawFields: { harness_top_k: 40 }, rawRequest: true, passthrough: true,
-        fallbacks: [{ providerRef: "c", model: MODEL_B }],
-        expectStatus: 200, expectHeaderProviderRef: "c",
+        fallbacks: [{ providerRef: "v", model: MODEL_B }],
+        expectStatus: 200, expectHeaderProviderRef: "v",
         expectUpstreamParam: { name: "harness_top_k", equals: 40 },
-        label: "/v1 stream: with the caller's header, harness_top_k=40 is merged into the serving fallback's body",
+        label: "/v1 stream: with the caller's header, harness_top_k=40 is merged into the vLLM-backed serving fallback's body",
       },
+      { type: "assertFallbackRow", providerRef: "v", fallbackIndex: 1, expectStatus: "success", model: MODEL_B, waitSeconds: 2, label: "/v1 stream: the vLLM-backed fallback served (fallback_index 1)" },
       {
         type: "route", endpoint: "openai", model: MODEL_B, routeRef: "self", useVk: false, stream: true,
         rawFields: { harness_top_k: 40 }, rawRequest: true,
         fallbacks: [{ providerRef: "c", model: MODEL_B }],
         expectStatus: 200, expectUpstreamAbsent: ["harness_top_k"],
-        label: "/openai stream: without the header a top-level unknown field is no opt-in; the serving fallback's body carries no harness_top_k",
+        label: "/openai stream: without the header a top-level unknown field is no opt-in; the OpenAI-backed fallback's body carries no harness_top_k",
       },
       {
         type: "route", endpoint: "openai", model: MODEL_B, routeRef: "self", useVk: false, stream: true,
         rawFields: { extra_params: { harness_top_k: 40 } }, rawRequest: true, passthrough: true,
-        fallbacks: [{ providerRef: "c", model: MODEL_B }],
-        expectStatus: 200, expectHeaderProviderRef: "c",
+        fallbacks: [{ providerRef: "v", model: MODEL_B }],
+        expectStatus: 200, expectHeaderProviderRef: "v",
         expectUpstreamParam: { name: "harness_top_k", equals: 40 },
-        label: "/openai stream: with the caller's header and an explicit extra_params opt-in, harness_top_k=40 is merged into the serving fallback's body",
+        label: "/openai stream: with the caller's header and an explicit extra_params opt-in, harness_top_k=40 is merged into the vLLM-backed serving fallback's body",
       },
       { type: "cleanup" },
     ],

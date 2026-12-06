@@ -1209,12 +1209,12 @@ const passthroughUnaryCheck = routingWiringRequests().find((item) => listenScrip
 assert.ok(passthroughUnaryCheck, "no routing-wiring unary check that reads extra_fields.raw_request");
 const passthroughUnarySrc = assertNowBody(listenScript(passthroughUnaryCheck, "test"));
 
-function passthroughUnaryBody(rawRequest) {
+function passthroughUnaryBody(rawRequest, provider = "catwiring-rt-passthrough-scoping-unary-fallbacks-c-run7") {
   return {
     choices: [{ index: 0, message: { role: "assistant", content: "ok" } }],
     extra_fields: {
       routing_info: {
-        provider: "catwiring-rt-passthrough-scoping-unary-fallbacks-c-run7",
+        provider,
         is_fallback: true,
         primary_provider: "baseten",
         primary_model: "gpt-4o-mini",
@@ -1247,7 +1247,8 @@ assert.ok(passthroughPresentCheck, "no routing-wiring check that requires the me
 const passthroughPresentSrc = assertNowBody(listenScript(passthroughPresentCheck, "test"));
 
 function runPassthroughPresent(rawRequest) {
-  const body = passthroughUnaryBody(rawRequest);
+  // The merged-param checks ride the opt-in steps, whose serving fallback is the global vLLM provider.
+  const body = passthroughUnaryBody(rawRequest, "vllm");
   const pm = {
     response: { code: 200, json: () => body, text: () => JSON.stringify(body) },
     variables: { get: () => "run7", replaceIn: (v) => v.split("{{run_id}}").join("run7") },
