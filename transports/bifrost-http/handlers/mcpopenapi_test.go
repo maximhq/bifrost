@@ -60,7 +60,7 @@ type openAPIRecordingManager struct {
 	updateErr   error // when set, UpdateMCPClient fails with it and records nothing
 }
 
-func (m *openAPIRecordingManager) UpdateMCPClientCredentials(_ context.Context, _ string, c *schemas.MCPClientConfig) error {
+func (m *openAPIRecordingManager) UpdateMCPClientCredentials(_ context.Context, _ string, c *schemas.MCPClientConfig, _ ...livestore.RefreshOption) error {
 	m.reconnected = append(m.reconnected, c)
 	return nil
 }
@@ -81,13 +81,13 @@ func (m *openAPIRecordingManager) RefreshMCPClientTools(_ context.Context, id st
 }
 
 // AddMCPClient records the client and loads its row, as the server does once the runtime has it.
-func (m *openAPIRecordingManager) AddMCPClient(ctx context.Context, c *schemas.MCPClientConfig) error {
+func (m *openAPIRecordingManager) AddMCPClient(ctx context.Context, c *schemas.MCPClientConfig, opts ...livestore.RefreshOption) error {
 	m.added = append(m.added, c)
 	return m.loadRow(ctx, c.ID)
 }
 
 // UpdateMCPClient records the edit and loads the client's row, or fails with updateErr when set.
-func (m *openAPIRecordingManager) UpdateMCPClient(ctx context.Context, id string, c *schemas.MCPClientConfig) error {
+func (m *openAPIRecordingManager) UpdateMCPClient(ctx context.Context, id string, c *schemas.MCPClientConfig, opts ...livestore.RefreshOption) error {
 	if m.updateErr != nil {
 		return m.updateErr
 	}
@@ -117,8 +117,11 @@ func newOpenAPITestHandler(t *testing.T) (*MCPHandler, *openAPIRecordingManager)
 		ClientConfig: &configstore.ClientConfig{},
 		MCPConfig:    &schemas.MCPConfig{},
 	})
+	store.OAuthProvider = newTestOAuthProvider(t, store.ConfigStore, &mockLogger{})
+	store.MCPHeadersProvider = newTestHeadersProvider(t, store.ConfigStore, &mockLogger{})
+	store.MCPPerUserDiscoveryStore = newTestPerUserDiscovery(t, store.ConfigStore, &mockLogger{})
 	mgr := &openAPIRecordingManager{live: store.LiveStore}
-	h := &MCPHandler{store: store, mcpManager: mgr}
+	h := &MCPHandler{store: store, manager: mgr, governanceManager: pricingOverrideTestGovernanceManager{}}
 	return h, mgr
 }
 
@@ -787,7 +790,8 @@ func TestFlowSubmit_OpenAPIPerUserHeadersSavesWithoutMCPHandshake(t *testing.T) 
 	}
 	require.NoError(t, h.store.ConfigStore.CreateMCPPerUserHeaderFlow(context.Background(), flow))
 
-	headersHandler := NewMCPPerUserHeadersHandler(mgr, nil, h.store, nil)
+	headersHandler, err := NewMCPPerUserHeadersHandler(mgr, h.store, nil)
+	require.NoError(t, err)
 	status, respBody := doMCPRequest(t, headersHandler.flowSubmit, fasthttp.MethodPost, `{"headers":{"x-user-token":"abc"}}`, flow.ID, false)
 	require.Equal(t, fasthttp.StatusOK, status, respBody)
 	cred, err := h.store.MCPHeadersProvider.GetCredentialByMode(context.Background(), schemas.MCPAuthModeSession, "session-1", client.ID)
@@ -810,11 +814,12 @@ func TestFlowSubmit_ExpiredFlowIsGone(t *testing.T) {
 	}
 	require.NoError(t, h.store.ConfigStore.CreateMCPPerUserHeaderFlow(context.Background(), flow))
 
-	headersHandler := NewMCPPerUserHeadersHandler(mgr, nil, h.store, nil)
+	headersHandler, err := NewMCPPerUserHeadersHandler(mgr, h.store, nil)
+	require.NoError(t, err)
 	status, respBody := doMCPRequest(t, headersHandler.flowSubmit, fasthttp.MethodPost, `{"headers":{"x-user-token":"abc"}}`, flow.ID, false)
 	assert.Equal(t, fasthttp.StatusGone, status, respBody)
 	assert.Contains(t, respBody, "Headers submission flow has expired; restart from the API error link")
-	_, err := h.store.MCPHeadersProvider.GetCredentialByMode(context.Background(), schemas.MCPAuthModeSession, "session-1", client.ID)
+	_, err = h.store.MCPHeadersProvider.GetCredentialByMode(context.Background(), schemas.MCPAuthModeSession, "session-1", client.ID)
 	assert.ErrorContains(t, err, "credential not found", "nothing is saved for an expired flow")
 }
 

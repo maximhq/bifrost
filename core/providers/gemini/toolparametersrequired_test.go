@@ -34,7 +34,7 @@ func TestGeminiToolParametersOmitEmptyRequired(t *testing.T) {
 			chatTools, err := convertBifrostToolsToGemini([]schemas.ChatTool{{
 				Type:     schemas.ChatToolTypeFunction,
 				Function: &schemas.ChatToolFunction{Name: "get_time", Parameters: &params},
-			}}, false)
+			}}, false, true)
 			require.NoError(t, err)
 			require.Len(t, chatTools, 1)
 			require.Len(t, chatTools[0].FunctionDeclarations, 1)

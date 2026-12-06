@@ -212,12 +212,16 @@ func (h *ProviderHandler) createProviderKey(ctx *fasthttp.RequestCtx) {
 			SendError(ctx, fasthttp.StatusConflict, "API key names must be unique across providers. Choose a different name")
 			return
 		}
+		if lib.IsSavedNotApplied(err) {
+			SendReloadFailure(ctx, "Provider key created")
+			return
+		}
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to create provider key: %v", err))
 		return
 	}
 
 	if providerConfig.CustomProviderConfig == nil || !providerConfig.CustomProviderConfig.IsKeyLess {
-		if err := h.modelsManager.OnKeyAdded(ctx, provider, key); err != nil {
+		if err := h.manager.OnKeyAdded(ctx, provider, key); err != nil {
 			logger.Warn("Catalog refresh failed for provider %s after key create: %v", provider, err)
 		}
 	}
@@ -225,9 +229,10 @@ func (h *ProviderHandler) createProviderKey(ctx *fasthttp.RequestCtx) {
 
 	written := configstore.RedactedKey(key)
 	rec := lib.RecordAuditChange(ctx, "provider_key.created", "provider_key", written.ID, written.Name, nil, written)
-	redactedKey, err := h.redactedKeyOf(ctx, provider, key.ID)
+	redactedKey, err := h.readBackKey(ctx, provider, key.ID)
 	if err != nil {
-		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to get created provider key: %v", err))
+		logger.Error("failed to read back created provider key %s: %v", key.ID, err)
+		sendReadBackFailure(ctx, err, "Provider key created", func(error) { sendProviderKeyNotFound(ctx) })
 		return
 	}
 
@@ -366,12 +371,16 @@ func (h *ProviderHandler) updateProviderKey(ctx *fasthttp.RequestCtx) {
 			SendError(ctx, fasthttp.StatusConflict, "API key names must be unique across providers. Choose a different name")
 			return
 		}
+		if lib.IsSavedNotApplied(err) {
+			SendReloadFailure(ctx, "Provider key updated")
+			return
+		}
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to update provider key: %v", err))
 		return
 	}
 
 	if providerConfig.CustomProviderConfig == nil || !providerConfig.CustomProviderConfig.IsKeyLess {
-		if err := h.modelsManager.OnKeyUpdated(ctx, provider, mergedKey); err != nil {
+		if err := h.manager.OnKeyUpdated(ctx, provider, mergedKey); err != nil {
 			logger.Warn("Catalog refresh failed for provider %s after key update: %v", provider, err)
 		}
 	}
@@ -379,9 +388,10 @@ func (h *ProviderHandler) updateProviderKey(ctx *fasthttp.RequestCtx) {
 
 	written := configstore.RedactedKey(mergedKey)
 	rec := lib.RecordAuditChange(ctx, "provider_key.updated", "provider_key", keyID, written.Name, before, written)
-	redactedKey, err := h.redactedKeyOf(ctx, provider, keyID)
+	redactedKey, err := h.readBackKey(ctx, provider, keyID)
 	if err != nil {
-		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to get updated provider key: %v", err))
+		logger.Error("failed to read back updated provider key %s: %v", keyID, err)
+		sendReadBackFailure(ctx, err, "Provider key updated", func(error) { sendProviderKeyNotFound(ctx) })
 		return
 	}
 
@@ -432,7 +442,7 @@ func (h *ProviderHandler) deleteProviderKey(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	if err := h.modelsManager.OnKeyDeleted(ctx, provider, keyID); err != nil {
+	if err := h.manager.OnKeyDeleted(ctx, provider, keyID); err != nil {
 		logger.Warn("Catalog refresh failed for provider %s after key delete: %v", provider, err)
 	}
 	h.rearmComplexitySemanticClassifier(provider)
@@ -456,7 +466,7 @@ func (h *ProviderHandler) refreshProviderModels(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	if err := h.modelsManager.RefreshLiveModelsForAllKeys(ctx, provider); err != nil {
+	if err := h.manager.RefreshLiveModelsForAllKeys(ctx, provider); err != nil {
 		if errors.Is(err, ErrRefreshInProgress) {
 			SendError(ctx, fasthttp.StatusConflict, err.Error())
 			return
@@ -503,7 +513,7 @@ func (h *ProviderHandler) refreshProviderKeyModels(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	if err := h.modelsManager.RefreshLiveModelsForKey(ctx, provider, keyID); err != nil {
+	if err := h.manager.RefreshLiveModelsForKey(ctx, provider, keyID); err != nil {
 		if errors.Is(err, ErrRefreshInProgress) {
 			SendError(ctx, fasthttp.StatusConflict, err.Error())
 			return
@@ -545,6 +555,26 @@ func (h *ProviderHandler) providerKeys(ctx context.Context, provider schemas.Mod
 		return *list, nil
 	}
 	return nil, nil
+}
+
+// readBackKey reads a key back after its write committed, as redactedKeyOf does, retrying a failed
+// read within the request's deadline or the write budget, as a reload retries its re-read. A key
+// no longer found is not read again: it is returned as configstore.ErrNotFound, which
+// sendReadBackFailure answers with sendProviderKeyNotFound.
+func (h *ProviderHandler) readBackKey(ctx context.Context, provider schemas.ModelProvider, keyID string) (schemas.Key, error) {
+	return lib.ReadDBRowWithRetries(ctx, func(readCtx context.Context) (schemas.Key, error) {
+		key, err := h.redactedKeyOf(readCtx, provider, keyID)
+		if errors.Is(err, lib.ErrNotFound) {
+			return key, configstore.ErrNotFound
+		}
+		return key, err
+	})
+}
+
+// sendProviderKeyNotFound answers a request whose provider has no key with the requested ID, as
+// every key route answers it.
+func sendProviderKeyNotFound(ctx *fasthttp.RequestCtx) {
+	SendError(ctx, fasthttp.StatusNotFound, fmt.Sprintf("Provider key not found: %v", lib.ErrNotFound))
 }
 
 // redactedKeyOf reads a provider's key with this ID as the keys API shows it, from the database
