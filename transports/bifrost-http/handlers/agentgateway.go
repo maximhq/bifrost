@@ -77,9 +77,10 @@ type AgentGatewayVirtualKeyValidator interface {
 type AgentManager interface {
 	CreateAgentRegistration(ctx context.Context, req agent.CreateRequest) (schemas.AgentRegistrationView, error)
 	UpdateAgentRegistration(ctx context.Context, name string, req agent.UpdateRequest) (schemas.AgentRegistrationView, error)
-	// DeleteAgentRegistration deletes a registration. When the delete is saved but an in-memory
-	// follow-up fails, it returns a *lib.SavedNotAppliedError, which the handler answers
-	// as a saved delete whose memory is stale.
+	// DeleteAgentRegistration deletes a registration, then drops the agent's record; the records
+	// that held a grant of the agent are re-read with it. When the delete is saved but memory cannot
+	// follow, it returns a *lib.SavedNotAppliedError, which the handler answers as a saved delete
+	// whose memory is stale.
 	DeleteAgentRegistration(ctx context.Context, name string) error
 }
 
@@ -162,12 +163,7 @@ func (h *AgentGatewayHandler) refreshAgent(ctx context.Context, name string, rem
 func AgentGatewayAuthPolicy(config *lib.Config) schemas.AgentGatewayAuthPolicy {
 	return schemas.AgentGatewayAuthPolicy{
 		EnforceAuthentication: func() bool {
-			if config == nil {
-				return false
-			}
-			config.Mu.RLock()
-			defer config.Mu.RUnlock()
-			return config.ClientConfig != nil && config.ClientConfig.EnforceAuthOnInference
+			return config != nil && config.ClientSettings().EnforceAuthOnInference
 		},
 	}
 }
@@ -479,8 +475,7 @@ func (h *AgentGatewayHandler) delete(ctx *fasthttp.RequestCtx) {
 	name := pathName(ctx)
 	workCtx, cancel := RequestWorkContext(ctx, RequestWorkTimeout)
 	defer cancel()
-	// Read the grants before deleting so the virtual keys whose cascade-deleted
-	// rows just disappeared stop carrying a stale grant for this agent name.
+	// The registration is read for the audit snapshot.
 	previous, err := h.runtime.Get(workCtx, name)
 	if err != nil {
 		h.managementError(ctx, err)
@@ -492,12 +487,8 @@ func (h *AgentGatewayHandler) delete(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	lib.RecordAuditChange(ctx, "agent.deleted", "agent", name, name, auditAgentRegistration(&previous), nil)
-	refreshErr := h.refreshAgent(workCtx, name, true)
-	// The keys are reloaded even when the agent's own refresh failed: a retried delete finds no
-	// registration, so it would never reach the keys the agent was granted to.
-	reloadErr := reloadGrantingVirtualKeys(workCtx, h.governanceManager, previous.VirtualKeyIDs)
-	if err := errors.Join(refreshErr, reloadErr, saveErr); err != nil {
-		logger.Error("failed to reload in-memory state after deleting agent %s: %v", name, err)
+	if saveErr != nil {
+		logger.Error("failed to reload in-memory state after deleting agent %s: %v", name, saveErr)
 		SendReloadFailure(ctx, "Agent deleted")
 		return
 	}
@@ -1110,9 +1101,7 @@ func AgentGatewayAuthenticationMiddleware(config *lib.Config, validator AgentGat
 				binding = agentBindingREST
 			}
 
-			config.Mu.RLock()
-			enforceAuth := config.ClientConfig != nil && config.ClientConfig.EnforceAuthOnInference
-			config.Mu.RUnlock()
+			enforceAuth := config.ClientSettings().EnforceAuthOnInference
 
 			rawVirtualKey, source := lib.ResolveVirtualKeyFromHeaders(ctx)
 			userID, _ := ctx.UserValue(schemas.BifrostContextKeyUserID).(string)

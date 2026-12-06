@@ -4494,13 +4494,6 @@ func (bifrost *Bifrost) GetDropExcessRequests() bool {
 	return bifrost.dropExcessRequests.Load()
 }
 
-// UpdateDropExcessRequests updates the DropExcessRequests setting at runtime.
-// This allows for hot-reloading of this configuration value.
-func (bifrost *Bifrost) UpdateDropExcessRequests(value bool) {
-	bifrost.dropExcessRequests.Store(value)
-	bifrost.logger.Info("drop_excess_requests updated to: %v", value)
-}
-
 // UpdateUsageEstimationTokenizers sets, at runtime, the embedded tokenizer
 // vocabularies a cancelled stream's usage is estimated with.
 func (bifrost *Bifrost) UpdateUsageEstimationTokenizers(families []string) {

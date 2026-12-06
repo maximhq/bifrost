@@ -36,6 +36,7 @@ import (
 	"github.com/maximhq/bifrost/framework/temptoken"
 	"github.com/maximhq/bifrost/framework/tracing"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/stretchr/testify/assert"
 	"github.com/valyala/fasthttp"
 	"github.com/valyala/fasthttp/fasthttputil"
@@ -57,11 +58,9 @@ func (m *mockLogger) LogHTTPRequest(level schemas.LogLevel, msg string) schemas.
 
 // TestCorsMiddleware_LocalhostOrigins tests that localhost origins are always allowed
 func TestCorsMiddleware_LocalhostOrigins(t *testing.T) {
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{
-			AllowedOrigins: []string{},
-		},
-	}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{
+		AllowedOrigins: []string{},
+	}})
 
 	SetLogger(&mockLogger{})
 
@@ -118,7 +117,7 @@ func TestCorsMiddleware_LocalhostOrigins(t *testing.T) {
 // response header that Access-Control-Expose-Headers does not list.
 func TestCorsMiddleware_ExposesBifrostResponseHeaders(t *testing.T) {
 	SetLogger(&mockLogger{})
-	config := &lib.Config{ClientConfig: &configstore.ClientConfig{AllowedOrigins: []string{"https://app.example.com"}}}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{AllowedOrigins: []string{"https://app.example.com"}}})
 	handler := NewCorsMiddleware(config).Middleware()(func(ctx *fasthttp.RequestCtx) {})
 
 	for _, origin := range []string{"https://app.example.com", "http://localhost:3000"} {
@@ -148,11 +147,9 @@ func TestCorsMiddleware_ExposesBifrostResponseHeaders(t *testing.T) {
 // TestCorsMiddleware_ConfiguredOrigins tests that configured allowed origins work
 func TestCorsMiddleware_ConfiguredOrigins(t *testing.T) {
 	allowedOrigin := "https://example.com"
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{
-			AllowedOrigins: []string{allowedOrigin},
-		},
-	}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{
+		AllowedOrigins: []string{allowedOrigin},
+	}})
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.Set("Origin", allowedOrigin)
@@ -179,11 +176,9 @@ func TestCorsMiddleware_ConfiguredOrigins(t *testing.T) {
 
 // TestCorsMiddleware_NonAllowedOrigins tests that non-allowed origins don't get CORS headers
 func TestCorsMiddleware_NonAllowedOrigins(t *testing.T) {
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{
-			AllowedOrigins: []string{"https://allowed.com"},
-		},
-	}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{
+		AllowedOrigins: []string{"https://allowed.com"},
+	}})
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.Set("Origin", "https://malicious.com")
@@ -217,7 +212,7 @@ func TestCorsMiddleware_PreflightAllowsSetupTokenHeader(t *testing.T) {
 	SetLogger(&mockLogger{})
 	for _, origins := range [][]string{{"*"}, {"https://dash.example.com"}} {
 		t.Run(strings.Join(origins, ","), func(t *testing.T) {
-			config := &lib.Config{ClientConfig: &configstore.ClientConfig{AllowedOrigins: origins}}
+			config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{AllowedOrigins: origins}})
 			for _, origin := range []string{"http://localhost:3000", "https://dash.example.com"} {
 				ctx := &fasthttp.RequestCtx{}
 				ctx.Request.Header.SetMethod("OPTIONS")
@@ -243,7 +238,7 @@ func TestCorsMiddleware_PreflightAllowsMCPTransportHeaders(t *testing.T) {
 	requested := []string{"content-type", "mcp-protocol-version", "mcp-session-id", "mcp-method", "mcp-name", "last-event-id", "mcp-param-region"}
 	for _, origins := range [][]string{{"*"}, {"https://inspector.example.com"}} {
 		t.Run(strings.Join(origins, ","), func(t *testing.T) {
-			config := &lib.Config{ClientConfig: &configstore.ClientConfig{AllowedOrigins: origins}}
+			config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{AllowedOrigins: origins}})
 			for _, origin := range []string{"http://localhost:6274", "https://inspector.example.com"} {
 				ctx := &fasthttp.RequestCtx{}
 				ctx.Request.Header.SetMethod("OPTIONS")
@@ -263,11 +258,9 @@ func TestCorsMiddleware_PreflightAllowsMCPTransportHeaders(t *testing.T) {
 }
 
 func TestCorsMiddleware_PreflightAllowedOrigin(t *testing.T) {
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{
-			AllowedOrigins: []string{"https://example.com"},
-		},
-	}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{
+		AllowedOrigins: []string{"https://example.com"},
+	}})
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.SetMethod("OPTIONS")
@@ -300,11 +293,9 @@ func TestCorsMiddleware_PreflightAllowedOrigin(t *testing.T) {
 
 // TestCorsMiddleware_PreflightNonAllowedOrigin tests OPTIONS preflight requests for non-allowed origins
 func TestCorsMiddleware_PreflightNonAllowedOrigin(t *testing.T) {
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{
-			AllowedOrigins: []string{"https://allowed.com"},
-		},
-	}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{
+		AllowedOrigins: []string{"https://allowed.com"},
+	}})
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.SetMethod("OPTIONS")
@@ -337,11 +328,9 @@ func TestCorsMiddleware_PreflightNonAllowedOrigin(t *testing.T) {
 
 // TestCorsMiddleware_PreflightLocalhost tests OPTIONS preflight requests for localhost
 func TestCorsMiddleware_PreflightLocalhost(t *testing.T) {
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{
-			AllowedOrigins: []string{},
-		},
-	}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{
+		AllowedOrigins: []string{},
+	}})
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.SetMethod("OPTIONS")
@@ -374,11 +363,9 @@ func TestCorsMiddleware_PreflightLocalhost(t *testing.T) {
 
 // TestCorsMiddleware_NoOriginHeader tests behavior when no Origin header is present
 func TestCorsMiddleware_NoOriginHeader(t *testing.T) {
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{
-			AllowedOrigins: []string{},
-		},
-	}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{
+		AllowedOrigins: []string{},
+	}})
 
 	ctx := &fasthttp.RequestCtx{}
 	// No Origin header set
@@ -531,7 +518,7 @@ func TestRecoveryMiddleware_RecoversFromPanic(t *testing.T) {
 		_ = values[10] // out-of-bounds access, mirrors an unguarded slice index in request-derived parsing
 	}
 
-	wrapped := RecoveryMiddleware(newRecoveryTestCors())(handler)
+	wrapped := RecoveryMiddleware(newRecoveryTestCors(t))(handler)
 
 	func() {
 		defer func() {
@@ -556,7 +543,7 @@ func TestRecoveryMiddleware_DoesNotLogPanicValue(t *testing.T) {
 	defer SetLogger(&mockLogger{})
 
 	secretPanic := func(*fasthttp.RequestCtx) { panic(errors.New("upstream rejected key sk-secret-123")) }
-	RecoveryMiddleware(newRecoveryTestCors())(secretPanic)(&fasthttp.RequestCtx{})
+	RecoveryMiddleware(newRecoveryTestCors(t))(secretPanic)(&fasthttp.RequestCtx{})
 
 	if len(capLogger.errors) != 1 {
 		t.Fatalf("error logs = %d, want 1", len(capLogger.errors))
@@ -573,7 +560,7 @@ func TestRecoveryMiddleware_DoesNotLogPanicValue(t *testing.T) {
 		idx := 10
 		_ = values[idx]
 	}
-	RecoveryMiddleware(newRecoveryTestCors())(runtimePanic)(&fasthttp.RequestCtx{})
+	RecoveryMiddleware(newRecoveryTestCors(t))(runtimePanic)(&fasthttp.RequestCtx{})
 
 	if len(capLogger.errors) != 2 {
 		t.Fatalf("error logs = %d, want 2", len(capLogger.errors))
@@ -652,7 +639,7 @@ func TestRecoveryMiddleware_PassesThroughNormalRequests(t *testing.T) {
 		ctx.SetStatusCode(fasthttp.StatusOK)
 	}
 
-	wrapped := RecoveryMiddleware(newRecoveryTestCors())(handler)
+	wrapped := RecoveryMiddleware(newRecoveryTestCors(t))(handler)
 	wrapped(ctx)
 
 	if !handlerCalled {
@@ -665,8 +652,8 @@ func TestRecoveryMiddleware_PassesThroughNormalRequests(t *testing.T) {
 
 // newRecoveryTestCors returns a CorsMiddleware with default config (localhost
 // origins allowed) for RecoveryMiddleware tests.
-func newRecoveryTestCors() *CorsMiddleware {
-	return NewCorsMiddleware(&lib.Config{ClientConfig: &configstore.ClientConfig{}})
+func newRecoveryTestCors(t testing.TB) *CorsMiddleware {
+	return NewCorsMiddleware(libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}))
 }
 
 // TestRecoveryMiddleware_KeepsOuterHeadersAndLogsStatus runs a panic through the
@@ -678,12 +665,12 @@ func TestRecoveryMiddleware_KeepsOuterHeadersAndLogsStatus(t *testing.T) {
 	SetLogger(capLogger)
 	defer SetLogger(&mockLogger{})
 
-	cors := newRecoveryTestCors()
+	cors := newRecoveryTestCors(t)
 	panicking := func(ctx *fasthttp.RequestCtx) {
 		ctx.Response.Header.Set("X-Handler-Partial", "stale")
 		panic("boom")
 	}
-	handler := ServerRootHandler(cors, &lib.Config{ClientConfig: &configstore.ClientConfig{}}, panicking)
+	handler := ServerRootHandler(cors, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), panicking)
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.SetRequestURI("/v1/chat/completions")
@@ -730,9 +717,9 @@ func TestRecoveryMiddleware_TracingRecordsPanicAsError(t *testing.T) {
 	tm.SetObservabilityPlugins([]schemas.ObservabilityPlugin{plugin}, nil)
 
 	panicking := func(*fasthttp.RequestCtx) { panic("boom") }
-	cors := newRecoveryTestCors()
+	cors := newRecoveryTestCors(t)
 	route := lib.ChainMiddlewares(panicking, InferenceOuterMiddlewares(tm, cors)...)
-	handler := ServerRootHandler(cors, &lib.Config{ClientConfig: &configstore.ClientConfig{}}, route)
+	handler := ServerRootHandler(cors, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), route)
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.SetRequestURI("/v1/chat/completions")
@@ -2323,12 +2310,10 @@ func uniqueHTTPBenchmarkHeaders(count int) [][2]string {
 func TestCorsMiddleware_DefaultHeaders(t *testing.T) {
 	SetLogger(&mockLogger{})
 
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{
-			AllowedOrigins: []string{"https://example.com"},
-			AllowedHeaders: []string{}, // No custom headers
-		},
-	}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{
+		AllowedOrigins: []string{"https://example.com"},
+		AllowedHeaders: []string{}, // No custom headers
+	}})
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.Set("Origin", "https://example.com")
@@ -2359,12 +2344,10 @@ func TestCorsMiddleware_DefaultHeaders(t *testing.T) {
 func TestCorsMiddleware_WildcardHeaders_NonCredentialed(t *testing.T) {
 	SetLogger(&mockLogger{})
 
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{
-			AllowedOrigins: []string{"*"},
-			AllowedHeaders: []string{"*"},
-		},
-	}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{
+		AllowedOrigins: []string{"*"},
+		AllowedHeaders: []string{"*"},
+	}})
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.Set("Origin", "https://example.com")
@@ -2395,12 +2378,10 @@ func TestCorsMiddleware_WildcardHeaders_NonCredentialed(t *testing.T) {
 // authorize the Authorization request header, so it must be listed explicitly.
 func TestCorsMiddleware_WildcardHeaders_NonCredentialedPreflightAllowsAuthorization(t *testing.T) {
 	SetLogger(&mockLogger{})
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{
-			AllowedOrigins: []string{"*"},
-			AllowedHeaders: []string{"*"},
-		},
-	}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{
+		AllowedOrigins: []string{"*"},
+		AllowedHeaders: []string{"*"},
+	}})
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.SetMethod(fasthttp.MethodOptions)
 	ctx.Request.Header.Set("Origin", "https://inspector.example.com")
@@ -2426,12 +2407,10 @@ func TestCorsMiddleware_WildcardHeaders_NonCredentialedPreflightAllowsAuthorizat
 func TestCorsMiddleware_WildcardHeaders_CredentialedPreflight(t *testing.T) {
 	SetLogger(&mockLogger{})
 
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{
-			AllowedOrigins: []string{"https://example.com"},
-			AllowedHeaders: []string{"*"},
-		},
-	}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{
+		AllowedOrigins: []string{"https://example.com"},
+		AllowedHeaders: []string{"*"},
+	}})
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.SetMethod("OPTIONS")
@@ -2464,12 +2443,10 @@ func TestCorsMiddleware_WildcardHeaders_CredentialedPreflight(t *testing.T) {
 func TestCorsMiddleware_WildcardHeaders_CredentialedNonPreflight(t *testing.T) {
 	SetLogger(&mockLogger{})
 
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{
-			AllowedOrigins: []string{"https://example.com"},
-			AllowedHeaders: []string{"*"},
-		},
-	}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{
+		AllowedOrigins: []string{"https://example.com"},
+		AllowedHeaders: []string{"*"},
+	}})
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.Set("Origin", "https://example.com")
@@ -2504,12 +2481,10 @@ func TestCorsMiddleware_WildcardHeaders_CredentialedNonPreflight(t *testing.T) {
 func TestCorsMiddleware_CustomHeaders(t *testing.T) {
 	SetLogger(&mockLogger{})
 
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{
-			AllowedOrigins: []string{"https://example.com"},
-			AllowedHeaders: []string{"X-Custom-Header", "X-Another-Header"},
-		},
-	}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{
+		AllowedOrigins: []string{"https://example.com"},
+		AllowedHeaders: []string{"X-Custom-Header", "X-Another-Header"},
+	}})
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.Set("Origin", "https://example.com")
@@ -2549,13 +2524,11 @@ func TestCorsMiddleware_CustomHeaders(t *testing.T) {
 func TestCorsMiddleware_DuplicateHeaders(t *testing.T) {
 	SetLogger(&mockLogger{})
 
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{
-			AllowedOrigins: []string{"https://example.com"},
-			// Include a header that's already in defaults
-			AllowedHeaders: []string{"Content-Type", "X-Custom-Header"},
-		},
-	}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{
+		AllowedOrigins: []string{"https://example.com"},
+		// Include a header that's already in defaults
+		AllowedHeaders: []string{"Content-Type", "X-Custom-Header"},
+	}})
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.Set("Origin", "https://example.com")
@@ -2592,12 +2565,10 @@ func TestCorsMiddleware_DuplicateHeaders(t *testing.T) {
 func TestCorsMiddleware_CustomHeadersWithLocalhost(t *testing.T) {
 	SetLogger(&mockLogger{})
 
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{
-			AllowedOrigins: []string{},
-			AllowedHeaders: []string{"X-Development-Header"},
-		},
-	}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{
+		AllowedOrigins: []string{},
+		AllowedHeaders: []string{"X-Development-Header"},
+	}})
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.Set("Origin", "http://localhost:3000")
@@ -2626,12 +2597,10 @@ func TestCorsMiddleware_CustomHeadersWithLocalhost(t *testing.T) {
 func TestCorsMiddleware_CustomHeadersNotSetForNonAllowedOrigin(t *testing.T) {
 	SetLogger(&mockLogger{})
 
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{
-			AllowedOrigins: []string{"https://allowed.com"},
-			AllowedHeaders: []string{"X-Custom-Header"},
-		},
-	}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{
+		AllowedOrigins: []string{"https://allowed.com"},
+		AllowedHeaders: []string{"X-Custom-Header"},
+	}})
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.Set("Origin", "https://malicious.com")
@@ -2777,11 +2746,9 @@ func TestFasthttpToHTTPRequest_PathParams(t *testing.T) {
 }
 
 func TestRequestDecompressionMiddleware_SupportedEncodings(t *testing.T) {
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{
-			MaxRequestBodySizeMB: 10,
-		},
-	}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{
+		MaxRequestBodySizeMB: 10,
+	}})
 
 	plainBody := []byte(`{"model":"openai/gpt-4o-mini","messages":[{"role":"user","content":"hello"}]}`)
 	testCases := []struct {
@@ -2833,11 +2800,9 @@ func TestRequestDecompressionMiddleware_SupportedEncodings(t *testing.T) {
 }
 
 func TestRequestDecompressionMiddleware_InvalidCompressedBody(t *testing.T) {
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{
-			MaxRequestBodySizeMB: 10,
-		},
-	}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{
+		MaxRequestBodySizeMB: 10,
+	}})
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.SetMethod("POST")
@@ -2869,11 +2834,9 @@ func TestRequestDecompressionMiddleware_InvalidCompressedBody(t *testing.T) {
 }
 
 func TestRequestDecompressionMiddleware_UnsupportedEncoding(t *testing.T) {
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{
-			MaxRequestBodySizeMB: 10,
-		},
-	}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{
+		MaxRequestBodySizeMB: 10,
+	}})
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.SetMethod("POST")
@@ -2911,11 +2874,9 @@ func TestRequestDecompressionMiddleware_UnsupportedEncoding(t *testing.T) {
 }
 
 func TestRequestDecompressionMiddleware_DecompressedSizeLimit(t *testing.T) {
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{
-			MaxRequestBodySizeMB: 1,
-		},
-	}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{
+		MaxRequestBodySizeMB: 1,
+	}})
 
 	plainBody := bytes.Repeat([]byte("a"), (1024*1024)+10)
 	compressedBody, err := gzipCompress(plainBody)
@@ -2961,11 +2922,9 @@ func TestRequestDecompressionMiddleware_DecompressedSizeLimit(t *testing.T) {
 // OUTPUT via io.LimitedReader, which never sees a byte here. The request must
 // be rejected, not merely produce a small/empty body.
 func TestRequestDecompressionMiddleware_ZstdOversizedWindowRejected(t *testing.T) {
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{
-			MaxRequestBodySizeMB: 100,
-		},
-	}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{
+		MaxRequestBodySizeMB: 100,
+	}})
 
 	// zstd magic (28 b5 2f fd) + Frame_Header_Descriptor (00) +
 	// Window_Descriptor (98 -> 512 MiB window) + empty last raw block (01 00 00).
@@ -2995,11 +2954,9 @@ func TestRequestDecompressionMiddleware_ZstdOversizedWindowRejected(t *testing.T
 }
 
 func TestRequestDecompressionMiddleware_EmptyBodyWithContentEncoding(t *testing.T) {
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{
-			MaxRequestBodySizeMB: 10,
-		},
-	}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{
+		MaxRequestBodySizeMB: 10,
+	}})
 
 	encodings := []string{"gzip", "deflate", "br", "zstd"}
 	for _, enc := range encodings {
@@ -3030,11 +2987,9 @@ func TestRequestDecompressionMiddleware_EmptyBodyWithContentEncoding(t *testing.
 }
 
 func TestRequestDecompressionMiddleware_NoContentEncoding(t *testing.T) {
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{
-			MaxRequestBodySizeMB: 10,
-		},
-	}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{
+		MaxRequestBodySizeMB: 10,
+	}})
 
 	originalBody := []byte(`{"model":"openai/gpt-4o-mini","messages":[{"role":"user","content":"hello"}]}`)
 
@@ -3060,11 +3015,9 @@ func TestRequestDecompressionMiddleware_NoContentEncoding(t *testing.T) {
 }
 
 func TestRequestDecompressionMiddleware_ExactSizeLimit(t *testing.T) {
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{
-			MaxRequestBodySizeMB: 1,
-		},
-	}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{
+		MaxRequestBodySizeMB: 1,
+	}})
 
 	plainBody := bytes.Repeat([]byte("a"), 1024*1024) // exactly 1 MB
 	compressedBody, err := gzipCompress(plainBody)
@@ -3139,7 +3092,7 @@ func runDecompression(t *testing.T, config *lib.Config, encoding string, compres
 // heap. A body may grow to at most 100 times its compressed size, with a 1 MiB floor so small
 // bodies are never refused, and never past the cap. Bodies within those bounds are untouched.
 func TestRequestDecompressionMiddleware_ExpansionBound(t *testing.T) {
-	config := &lib.Config{ClientConfig: &configstore.ClientConfig{MaxRequestBodySizeMB: 100}}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{MaxRequestBodySizeMB: 100}})
 
 	// A compressed length whose expansion would overflow int is still allowed the cap, not wrapped
 	// to a negative product and clamped to the floor. On a 32-bit build that is a 22 MiB body.
@@ -3200,7 +3153,7 @@ func TestRequestDecompressionMiddleware_ExpansionBound(t *testing.T) {
 // cap for the life of the request, and a request that cannot be charged is answered 503 rather
 // than given another buffer.
 func TestRequestDecompressionMiddleware_InFlightBudget(t *testing.T) {
-	config := &lib.Config{ClientConfig: &configstore.ClientConfig{MaxRequestBodySizeMB: 1}}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{MaxRequestBodySizeMB: 1}})
 	compressed, err := gzipCompress(make([]byte, 1024*1024))
 	if err != nil {
 		t.Fatal(err)
@@ -3285,7 +3238,7 @@ func sdkLikeJSONBody(t testing.TB, inflatedLen int) []byte {
 // charged for what the bodies really inflate to, not for that allowance, or the fifth concurrent
 // request is answered 503 while the process holds a fraction of the budget.
 func TestRequestDecompressionMiddleware_ConcurrentMultiMBGzipNotRefused(t *testing.T) {
-	config := &lib.Config{ClientConfig: &configstore.ClientConfig{MaxRequestBodySizeMB: 10}}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{MaxRequestBodySizeMB: 10}})
 	plain := sdkLikeJSONBody(t, 2*1024*1024)
 	compressed, err := gzipCompress(plain)
 	if err != nil {
@@ -3322,7 +3275,7 @@ func TestRequestDecompressionMiddleware_ConcurrentMultiMBGzipNotRefused(t *testi
 		case ctx := <-results:
 			close(release)
 			t.Fatalf("after %d of %d concurrent %d-byte gzip bodies (%d bytes inflated each, %d MiB cap) were admitted, one was refused with %d: %s",
-				i, concurrent, len(compressed), len(plain), config.ClientConfig.MaxRequestBodySizeMB, ctx.Response.StatusCode(), ctx.Response.Body())
+				i, concurrent, len(compressed), len(plain), config.ClientSettings().MaxRequestBodySizeMB, ctx.Response.StatusCode(), ctx.Response.Body())
 		case <-time.After(10 * time.Second):
 			close(release)
 			t.Fatalf("only %d of %d concurrent requests reached the handler", i, concurrent)
@@ -3340,7 +3293,7 @@ func TestRequestDecompressionMiddleware_ConcurrentMultiMBGzipNotRefused(t *testi
 // fails part way, past the expansion bound or on a corrupt stream, gives back whatever budget it
 // had charged: afterwards requests that need the whole budget at once are all admitted.
 func TestRequestDecompressionMiddleware_BudgetReleasedOnFailedDecode(t *testing.T) {
-	config := &lib.Config{ClientConfig: &configstore.ClientConfig{MaxRequestBodySizeMB: 1}}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{MaxRequestBodySizeMB: 1}})
 	full, err := gzipCompress(make([]byte, 1024*1024))
 	if err != nil {
 		t.Fatal(err)
@@ -3442,11 +3395,9 @@ func TestShouldStreamDecompress(t *testing.T) {
 }
 
 func TestRequestDecompressionMiddleware_StreamingPath_ChunkedGzip(t *testing.T) {
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{
-			MaxRequestBodySizeMB: 100,
-		},
-	}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{
+		MaxRequestBodySizeMB: 100,
+	}})
 
 	plainBody := []byte(`{"model":"openai/gpt-4o-mini","messages":[{"role":"user","content":"hello"}]}`)
 	compressedBody, err := gzipCompress(plainBody)
@@ -3656,7 +3607,7 @@ func TestServeStreamingRequestTearsDownServer(t *testing.T) {
 // streaming threshold. The other streaming-path tests set a bytes.Reader as the stream, which
 // fasthttp does not release, so they never saw it.
 func TestRequestDecompressionMiddleware_StreamingPath_RealRequestStream(t *testing.T) {
-	config := &lib.Config{ClientConfig: &configstore.ClientConfig{MaxRequestBodySizeMB: 100}}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{MaxRequestBodySizeMB: 100}})
 	raw := make([]byte, 9<<20)
 	if _, err := cryptoRand.Read(raw); err != nil {
 		t.Fatal(err)
@@ -3698,7 +3649,7 @@ func TestRequestDecompressionMiddleware_StreamingPath_RealRequestStream(t *testi
 // the compressed bytes into memory.
 func TestRequestDecompressionMiddleware_StreamingPath_CompressedOverLimit(t *testing.T) {
 	const limitMB = 1
-	config := &lib.Config{ClientConfig: &configstore.ClientConfig{MaxRequestBodySizeMB: limitMB}}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{MaxRequestBodySizeMB: limitMB}})
 	config.StreamingDecompressThreshold = 1024
 	raw := make([]byte, 2<<20)
 	if _, err := cryptoRand.Read(raw); err != nil {
@@ -3730,7 +3681,7 @@ func TestRequestDecompressionMiddleware_StreamingPath_CompressedOverLimit(t *tes
 // is refused from its Content-Length without being read, so on a kept-alive connection its bytes
 // would be parsed as the next request.
 func TestRequestDecompressionMiddleware_StreamingPath_OverLimitClosesConnection(t *testing.T) {
-	config := &lib.Config{ClientConfig: &configstore.ClientConfig{MaxRequestBodySizeMB: 1}}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{MaxRequestBodySizeMB: 1}})
 	config.StreamingDecompressThreshold = 1024
 	raw := make([]byte, 2<<20)
 	if _, err := cryptoRand.Read(raw); err != nil {
@@ -3761,11 +3712,9 @@ func TestRequestDecompressionMiddleware_StreamingPath_OverLimitClosesConnection(
 }
 
 func TestRequestDecompressionMiddleware_StreamingPath_AllEncodings(t *testing.T) {
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{
-			MaxRequestBodySizeMB: 100,
-		},
-	}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{
+		MaxRequestBodySizeMB: 100,
+	}})
 
 	plainBody := []byte(`{"model":"openai/gpt-4o-mini","messages":[{"role":"user","content":"hello"}]}`)
 	testCases := []struct {
@@ -3821,11 +3770,9 @@ func TestRequestDecompressionMiddleware_StreamingPath_AllEncodings(t *testing.T)
 // the body, while an unreleased one still can.
 func TestRequestDecompressionMiddleware_StreamingPath_ReleasedOnPanic(t *testing.T) {
 	SetLogger(&mockLogger{})
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{
-			MaxRequestBodySizeMB: 100,
-		},
-	}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{
+		MaxRequestBodySizeMB: 100,
+	}})
 
 	plainBody := []byte(`{"model":"openai/gpt-4o-mini","messages":[{"role":"user","content":"hello"}]}`)
 	compressedBody, err := zstdCompress(plainBody)
@@ -3844,7 +3791,7 @@ func TestRequestDecompressionMiddleware_StreamingPath_ReleasedOnPanic(t *testing
 		decoder = ctx.RequestBodyStream()
 		panic("boom")
 	}
-	RecoveryMiddleware(newRecoveryTestCors())(RequestDecompressionMiddleware(config)(panicking))(ctx)
+	RecoveryMiddleware(newRecoveryTestCors(t))(RequestDecompressionMiddleware(config)(panicking))(ctx)
 
 	if ctx.Response.StatusCode() != fasthttp.StatusInternalServerError {
 		t.Fatalf("status = %d, want %d", ctx.Response.StatusCode(), fasthttp.StatusInternalServerError)
@@ -3858,11 +3805,9 @@ func TestRequestDecompressionMiddleware_StreamingPath_ReleasedOnPanic(t *testing
 }
 
 func TestRequestDecompressionMiddleware_StreamingPath_InvalidBody(t *testing.T) {
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{
-			MaxRequestBodySizeMB: 100,
-		},
-	}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{
+		MaxRequestBodySizeMB: 100,
+	}})
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.SetMethod("POST")
@@ -3887,11 +3832,9 @@ func TestRequestDecompressionMiddleware_StreamingPath_InvalidBody(t *testing.T) 
 }
 
 func TestRequestDecompressionMiddleware_StreamingPath_UnsupportedEncoding(t *testing.T) {
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{
-			MaxRequestBodySizeMB: 100,
-		},
-	}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{
+		MaxRequestBodySizeMB: 100,
+	}})
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.SetMethod("POST")
@@ -3915,11 +3858,9 @@ func TestRequestDecompressionMiddleware_StreamingPath_UnsupportedEncoding(t *tes
 }
 
 func TestRequestDecompressionMiddleware_BufferedPath_SmallGzip(t *testing.T) {
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{
-			MaxRequestBodySizeMB: 10,
-		},
-	}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{
+		MaxRequestBodySizeMB: 10,
+	}})
 
 	plainBody := []byte(`{"model":"openai/gpt-4o-mini","messages":[{"role":"user","content":"hello"}]}`)
 	compressedBody, err := gzipCompress(plainBody)
@@ -3955,11 +3896,9 @@ func TestRequestDecompressionMiddleware_BufferedPath_SmallGzip(t *testing.T) {
 }
 
 func TestRequestDecompressionMiddleware_StreamingPath_LargeGzip(t *testing.T) {
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{
-			MaxRequestBodySizeMB: 100,
-		},
-	}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{
+		MaxRequestBodySizeMB: 100,
+	}})
 
 	// Random bytes are incompressible — compressed size ≈ input size + gzip overhead.
 	bodySize := int(schemas.DefaultLargePayloadRequestThresholdBytes) + 1024*1024
@@ -4391,11 +4330,9 @@ func TestTracingMiddleware_AccessLogIncludesRequestID(t *testing.T) {
 	SetLogger(logger)
 	defer SetLogger(&mockLogger{})
 
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{
-			AllowedOrigins: []string{},
-		},
-	}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{
+		AllowedOrigins: []string{},
+	}})
 	cors := NewCorsMiddleware(config).Middleware()
 
 	store := tracing.NewTraceStore(5*time.Minute, nil)
@@ -5783,7 +5720,7 @@ func TestTracingMiddleware_RootSpanDropsQueryAndNormalizes(t *testing.T) {
 func TestAuthMiddleware_ConfiguredSetupToken_OutlivesFirstAdmin(t *testing.T) {
 	SetLogger(&mockLogger{})
 	const token = "test-setup-token"
-	am, err := InitAuthMiddleware(newRealOAuth2Store(t), nil, nil, token)
+	am, err := InitAuthMiddleware(newRealOAuth2Store(t), &configstore.ClientConfig{}, nil, nil, token)
 	if err != nil {
 		t.Fatalf("InitAuthMiddleware: %v", err)
 	}
@@ -5812,7 +5749,7 @@ func TestAuthMiddleware_ConfiguredSetupToken_OutlivesFirstAdmin(t *testing.T) {
 		t.Error("an admin account must not make every token match the configured one")
 	}
 
-	none, err := InitAuthMiddleware(newRealOAuth2Store(t), nil, nil, "")
+	none, err := InitAuthMiddleware(newRealOAuth2Store(t), &configstore.ClientConfig{}, nil, nil, "")
 	if err != nil {
 		t.Fatalf("InitAuthMiddleware: %v", err)
 	}
@@ -5827,11 +5764,9 @@ func TestAuthMiddleware_ConfiguredSetupToken_OutlivesFirstAdmin(t *testing.T) {
 var zstdWindow512MiBFrame = []byte{0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x98, 0x01, 0x00, 0x00}
 
 func TestRequestDecompressionMiddleware_ZstdDeclaredWindowBeyondLimitRejected(t *testing.T) {
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{
-			MaxRequestBodySizeMB: 100,
-		},
-	}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{
+		MaxRequestBodySizeMB: 100,
+	}})
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.SetMethod("POST")
@@ -5868,11 +5803,9 @@ func TestRequestDecompressionMiddleware_ZstdDeclaredWindowBeyondLimitRejected(t 
 }
 
 func TestRequestDecompressionMiddleware_StreamingPath_DecompressedSizeLimit(t *testing.T) {
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{
-			MaxRequestBodySizeMB: 1,
-		},
-	}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{
+		MaxRequestBodySizeMB: 1,
+	}})
 
 	// 4 MiB of zeros gzips to a few KiB: a small wire body that expands well past the 1 MB cap.
 	plainBody := make([]byte, 4<<20)
@@ -5902,11 +5835,9 @@ func TestRequestDecompressionMiddleware_StreamingPath_DecompressedSizeLimit(t *t
 }
 
 func TestRequestDecompressionMiddleware_StreamingPath_ZstdDeclaredWindowBounded(t *testing.T) {
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{
-			MaxRequestBodySizeMB: 100,
-		},
-	}
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{
+		MaxRequestBodySizeMB: 100,
+	}})
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.SetMethod("POST")
@@ -5954,7 +5885,7 @@ func TestLimitedBodyReader_ExactLimitPassesOneByteOverFails(t *testing.T) {
 
 func TestRecoveryMiddleware_PanicBecomesInternalServerErrorAndServerKeepsServing(t *testing.T) {
 	SetLogger(&mockLogger{})
-	handler := RecoveryMiddleware(newRecoveryTestCors())(func(ctx *fasthttp.RequestCtx) {
+	handler := RecoveryMiddleware(newRecoveryTestCors(t))(func(ctx *fasthttp.RequestCtx) {
 		if string(ctx.Path()) == "/panic" {
 			var pc *[]byte
 			_ = (*pc)[:1] // nil dereference: the kind of runtime panic a parser raises
@@ -6188,7 +6119,7 @@ func BenchmarkAuthBypassedMiddlewareOriginCheck(b *testing.B) {
 // (decompressed under the expansion bound and the in-flight budget), plus a 10 MiB SDK-like body
 // (about 1.5 MiB gzipped) and 1 MiB of zeros (about 1 KiB gzipped, the high-ratio extreme).
 func BenchmarkRequestDecompressionMiddleware(b *testing.B) {
-	config := &lib.Config{ClientConfig: &configstore.ClientConfig{MaxRequestBodySizeMB: 100}}
+	config := libtest.WithSettings(b, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{MaxRequestBodySizeMB: 100}})
 	handler := RequestDecompressionMiddleware(config)(func(*fasthttp.RequestCtx) {})
 	body := []byte(`{"model":"gpt-4o","messages":[{"role":"user","content":"` + strings.Repeat("hello world ", 340) + `"}]}`)
 	compressed, err := gzipCompress(body)
@@ -6238,7 +6169,7 @@ func BenchmarkRequestDecompressionMiddleware(b *testing.B) {
 // share of requests refused for budget; the body inflates to a tenth of the 100 MiB cap, so a
 // budget of four times the cap should refuse none of them below about 40 concurrent.
 func BenchmarkRequestDecompressionMiddlewareParallel(b *testing.B) {
-	config := &lib.Config{ClientConfig: &configstore.ClientConfig{MaxRequestBodySizeMB: 100}}
+	config := libtest.WithSettings(b, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{MaxRequestBodySizeMB: 100}})
 	compressed, err := gzipCompress(sdkLikeJSONBody(b, 10*1024*1024))
 	if err != nil {
 		b.Fatal(err)
@@ -6426,7 +6357,7 @@ func TestCorsMiddleware_MCPParamHeadersAreBounded(t *testing.T) {
 	}
 
 	SetLogger(&mockLogger{})
-	handler := NewCorsMiddleware(&lib.Config{ClientConfig: &configstore.ClientConfig{AllowedOrigins: []string{"https://app.example.com"}}}).Middleware()(func(ctx *fasthttp.RequestCtx) {})
+	handler := NewCorsMiddleware(libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{AllowedOrigins: []string{"https://app.example.com"}}})).Middleware()(func(ctx *fasthttp.RequestCtx) {})
 	var ctx fasthttp.RequestCtx
 	ctx.Request.Header.SetMethod(fasthttp.MethodOptions)
 	ctx.Request.Header.Set("Origin", "https://evil.example.com")
@@ -6441,7 +6372,7 @@ func TestCorsMiddleware_MCPParamHeadersAreBounded(t *testing.T) {
 // pays, and on an MCP client's preflight.
 func BenchmarkCorsMiddleware(b *testing.B) {
 	SetLogger(&mockLogger{})
-	handler := NewCorsMiddleware(&lib.Config{ClientConfig: &configstore.ClientConfig{AllowedOrigins: []string{"*"}}}).Middleware()(func(ctx *fasthttp.RequestCtx) {})
+	handler := NewCorsMiddleware(libtest.WithSettings(b, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{AllowedOrigins: []string{"*"}}})).Middleware()(func(ctx *fasthttp.RequestCtx) {})
 	cases := []struct {
 		name    string
 		method  string
@@ -6469,8 +6400,8 @@ func BenchmarkCorsMiddleware(b *testing.B) {
 }
 
 // basePathTestConfig returns a minimal Config with server.base_path set.
-func basePathTestConfig(basePath string) *lib.Config {
-	return &lib.Config{ClientConfig: &configstore.ClientConfig{}, ServerConfig: &lib.ServerConfig{BasePath: basePath}}
+func basePathTestConfig(t testing.TB, basePath string) *lib.Config {
+	return libtest.WithSettings(t, &lib.Config{ServerConfig: &lib.ServerConfig{BasePath: basePath}}, libtest.Settings{Client: &configstore.ClientConfig{}})
 }
 
 // TestBasePathMiddleware_StripsPrefix pins the URI rewrite: the prefix is removed
@@ -6540,7 +6471,7 @@ func TestServerRootHandler_BasePathRouting(t *testing.T) {
 	r.GET("/api/session/is-auth-enabled", record)
 	r.GET("/{filepath:*}", func(ctx *fasthttp.RequestCtx) { hitPath = "ui:" + string(ctx.Path()) })
 
-	handler := ServerRootHandler(newRecoveryTestCors(), basePathTestConfig("/bifrost"), r.Handler)
+	handler := ServerRootHandler(newRecoveryTestCors(t), basePathTestConfig(t, "/bifrost"), r.Handler)
 	for uri, want := range map[string]string{
 		"/bifrost/api/session/is-auth-enabled": "/api/session/is-auth-enabled",
 		"/api/session/is-auth-enabled":         "/api/session/is-auth-enabled",
@@ -6611,7 +6542,7 @@ func TestBasePathMiddleware_RedirectsKeepPrefix(t *testing.T) {
 			ctx.SetStatusCode(fasthttp.StatusFound)
 		}
 	})
-	handler := ServerRootHandler(newRecoveryTestCors(), basePathTestConfig("/bifrost"), r.Handler)
+	handler := ServerRootHandler(newRecoveryTestCors(t), basePathTestConfig(t, "/bifrost"), r.Handler)
 
 	cases := []struct {
 		method, uri string
@@ -6653,11 +6584,11 @@ func TestBasePathMiddleware_RedirectsKeepPrefix(t *testing.T) {
 func TestServerRootHandler_NoBasePathNotWired(t *testing.T) {
 	SetLogger(&mockLogger{})
 	for _, config := range []*lib.Config{
-		basePathTestConfig(""),
-		{ClientConfig: &configstore.ClientConfig{}},
+		basePathTestConfig(t, ""),
+		libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}),
 	} {
 		var gotPath string
-		handler := ServerRootHandler(newRecoveryTestCors(), config, func(ctx *fasthttp.RequestCtx) { gotPath = string(ctx.Path()) })
+		handler := ServerRootHandler(newRecoveryTestCors(t), config, func(ctx *fasthttp.RequestCtx) { gotPath = string(ctx.Path()) })
 		ctx := &fasthttp.RequestCtx{}
 		ctx.Request.SetRequestURI("/bifrost/api/logs")
 		handler(ctx)
@@ -6672,7 +6603,7 @@ func TestBasePathRootHandler(t *testing.T) {
 	var gotPath string
 	next := func(ctx *fasthttp.RequestCtx) { gotPath = string(ctx.Request.URI().PathOriginal()) }
 
-	handler := BasePathRootHandler(basePathTestConfig("/bifrost"), next)
+	handler := BasePathRootHandler(basePathTestConfig(t, "/bifrost"), next)
 	for uri, want := range map[string]string{
 		"/bifrost/api/logs":         "/api/logs",
 		"/api/logs":                 "/api/logs",
@@ -6687,7 +6618,7 @@ func TestBasePathRootHandler(t *testing.T) {
 		assert.Equal(t, want, gotPath, uri)
 	}
 
-	for _, config := range []*lib.Config{nil, {}, basePathTestConfig("")} {
+	for _, config := range []*lib.Config{nil, {}, basePathTestConfig(t, "")} {
 		handler := BasePathRootHandler(config, next)
 		assert.Equal(t, reflect.ValueOf(next).Pointer(), reflect.ValueOf(handler).Pointer(), "no base path: next is returned as is")
 	}
