@@ -108,9 +108,7 @@ func (h *MCPServerHandler) SetTokenValidator(validator MCPTokenValidator) {
 func (h *MCPServerHandler) VerifyBifrostToken(ctx *fasthttp.RequestCtx, rawToken, audience string) (*MCPTokenClaims, error) {
 	// Never verify against an issuer derived from the request Host header, which
 	// the caller controls: with none pinned, no token is accepted.
-	h.config.Mu.RLock()
-	oauthCfg := h.config.ClientConfig.OAuth2ServerConfig
-	h.config.Mu.RUnlock()
+	oauthCfg := h.config.ClientSettings().OAuth2ServerConfig
 	if oauthCfg == nil || strings.TrimSpace(oauthCfg.IssuerURL.GetValue()) == "" {
 		return nil, fmt.Errorf("issuer_url is not set")
 	}
@@ -143,9 +141,6 @@ func NewMCPServerHandler(ctx context.Context, config *lib.Config, toolExecutor M
 	if toolExecutor == nil {
 		return nil, MissingDependency("mcp server", "toolExecutor")
 	}
-	if config.ClientConfig == nil {
-		return nil, MissingDependency("mcp server", "config.ClientConfig")
-	}
 	if config.LiveStore == nil {
 		return nil, MissingDependency("mcp server", "config.LiveStore")
 	}
@@ -160,7 +155,7 @@ func NewMCPServerHandler(ctx context.Context, config *lib.Config, toolExecutor M
 	handler.served, _ = toolExecutor.(MCPResourcesAndPromptsServer)
 	handler.mcpServer = handler.buildServer()
 	handler.transport = newMCPTransport(handler.mcpServer)
-	handler.UpdateServerMaxProtocolVersion(config.ClientConfig.MCPServerMaxProtocolVersion)
+	handler.UpdateServerMaxProtocolVersion(config.ClientSettings().MCPServerMaxProtocolVersion)
 	if err := handler.SyncMCPServer(ctx); err != nil {
 		return nil, fmt.Errorf("failed to sync all MCP servers: %w", err)
 	}
@@ -170,7 +165,7 @@ func NewMCPServerHandler(ctx context.Context, config *lib.Config, toolExecutor M
 	// request need not pay the load. This is the single startup warm path for both
 	// OSS and enterprise. Best-effort — the verify path lazily loads it on a miss —
 	// but a failure is logged since a persistent one means OAuth cannot work.
-	if config.ClientConfig.IsMCPOAuthDiscoveryEnabled() {
+	if config.ClientSettings().IsMCPOAuthDiscoveryEnabled() {
 		if _, err := handler.config.GetOAuth2SigningKey(ctx); err != nil {
 			logger.Warn("mcp: failed to warm oauth2 signing key: %v", err)
 		}
@@ -995,20 +990,18 @@ func (h *MCPServerHandler) refuseOrigin(ctx *fasthttp.RequestCtx) bool {
 // originAllowed guards /mcp against DNS rebinding. Without auth, "*" and same-origin do not count
 // (a rebound page is same-origin); with auth, allowed_origins applies as configured.
 func (h *MCPServerHandler) originAllowed(origin string) bool {
-	h.config.Mu.RLock()
-	enforceAuth, allowed := h.config.ClientConfig.EnforceAuthOnInference, h.config.ClientConfig.AllowedOrigins
-	h.config.Mu.RUnlock()
+	cc := h.config.ClientSettings()
+	enforceAuth, allowed := cc.EnforceAuthOnInference, cc.AllowedOrigins
 	if enforceAuth {
 		return IsOriginAllowed(origin, allowed)
 	}
 	return originExplicitlyAllowed(origin, allowed)
 }
 
-// authSettings reads the two settings admission depends on under the config lock.
+// authSettings reads the two settings admission depends on, from one client settings record.
 func (h *MCPServerHandler) authSettings() (enforceAuth bool, authMode tables.MCPServerAuthMode) {
-	h.config.Mu.RLock()
-	defer h.config.Mu.RUnlock()
-	return h.config.ClientConfig.EnforceAuthOnInference, h.config.ClientConfig.MCPServerAuthMode
+	cc := h.config.ClientSettings()
+	return cc.EnforceAuthOnInference, cc.MCPServerAuthMode
 }
 
 // discoveryEnabled reports whether Bifrost-issued OAuth tokens are accepted on /mcp, which is also
