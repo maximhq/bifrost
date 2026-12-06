@@ -12419,13 +12419,17 @@ func migrationAddVirtualKeyExpiresAtColumn(ctx context.Context, db *gorm.DB, log
 }
 
 func migrationNormalizeVirtualKeyIsActive(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	const migrationName = "normalize_virtual_key_is_active"
 	return RunSingleMigration(ctx, nil, db, logger, &migrator.Migration{
-		ID: "normalize_virtual_key_is_active",
+		ID: migrationName,
 		Migrate: func(tx *gorm.DB) error {
 			if err := setMigrationLockTimeout(tx); err != nil {
 				return err
 			}
 			return tx.Exec("UPDATE governance_virtual_keys SET is_active = TRUE WHERE is_active IS NULL").Error
+		},
+		Rollback: func(*gorm.DB) error {
+			return fmt.Errorf("%s is non-rollbackable: repaired NULLs cannot be distinguished from keys that were already active", migrationName)
 		},
 	})
 }
