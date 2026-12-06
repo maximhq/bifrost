@@ -7,7 +7,6 @@ import (
 	"math/rand/v2"
 	"net/url"
 	"regexp"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1051,14 +1050,7 @@ func DeepCopyChatTool(original ChatTool) ChatTool {
 	}
 
 	if original.MCP != nil {
-		copyTool.MCP = &MCPToolMetadata{
-			Title:         original.MCP.Title,
-			Icons:         slices.Clone(original.MCP.Icons),
-			OutputSchema:  slices.Clone(original.MCP.OutputSchema),
-			Meta:          slices.Clone(original.MCP.Meta),
-			UIResourceURI: original.MCP.UIResourceURI,
-			Visibility:    slices.Clone(original.MCP.Visibility),
-		}
+		copyTool.MCP = original.MCP.Clone()
 	}
 
 	// Deep copy Custom if present
@@ -1255,7 +1247,7 @@ func DeepCopyToolFunctionParameters(original *ToolFunctionParameters) *ToolFunct
 		copyParams.Description = &copyParamDesc
 	}
 	if original.Required != nil {
-		copyParams.Required = append([]string(nil), original.Required...)
+		copyParams.Required = append(make([]string, 0, len(original.Required)), original.Required...)
 	}
 	if original.Properties != nil {
 		copyParams.Properties = deepCopyOrderedMap(original.Properties)
@@ -2356,12 +2348,23 @@ func IsDeepSeekModel(model string) bool {
 // "kimina-prover", and this predicate gates a lossy schema rewrite, so a false
 // positive quietly degrades a model that was fine.
 func IsMoonshotModel(model string) bool {
-	for _, segment := range strings.FieldsFunc(strings.ToLower(model), func(r rune) bool {
-		return r == '/' || r == '.' || r == ':'
-	}) {
-		if segment == "moonshotai" || strings.HasPrefix(segment, "kimi-") {
+	for start := 0; start < len(model); {
+		for start < len(model) && (model[start] == '/' || model[start] == '.' || model[start] == ':') {
+			start++
+		}
+		if start >= len(model) {
+			break
+		}
+		end := start
+		for end < len(model) && model[end] != '/' && model[end] != '.' && model[end] != ':' {
+			end++
+		}
+		segment := model[start:end]
+		if (len(segment) == len("moonshotai") && strings.EqualFold(segment, "moonshotai")) ||
+			(len(segment) >= len("kimi-") && strings.EqualFold(segment[:len("kimi-")], "kimi-")) {
 			return true
 		}
+		start = end
 	}
 	return false
 }

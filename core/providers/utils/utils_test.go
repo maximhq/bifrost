@@ -3368,7 +3368,7 @@ func TestResolveToolNameLimit_RowBelowHashFloorKeepsDefault(t *testing.T) {
 func TestNamespaceToolAlias_TinyLimitNeverPanicsOrExceeds(t *testing.T) {
 	for _, max := range []int{1, 5, 8, 9, 10} {
 		limit := ToolNameLimit{MaxLength: max, unsafe: toolNameUnsafeStrict}
-		got := namespaceToolAlias("mcp__"+strings.Repeat("long_", 12), "read_repository_file_contents_v2", limit)
+		got := NamespaceToolAlias("mcp__"+strings.Repeat("long_", 12), "read_repository_file_contents_v2", limit)
 		if got == "" || len(got) > max {
 			t.Errorf("limit %d: alias %q (len %d) must be non-empty and within the limit", max, got, len(got))
 		}
@@ -3390,7 +3390,7 @@ func TestNamespaceToolAlias_HashedFormStartsWithLetter(t *testing.T) {
 		}
 		for _, max := range []int{64, 128, 12, 10, 9, 1} {
 			limit := ToolNameLimit{MaxLength: max, unsafe: toolNameUnsafeStrict}
-			got := namespaceToolAlias(namespace, function, limit)
+			got := NamespaceToolAlias(namespace, function, limit)
 			if len(namespace)+len(namespaceToolSeparator)+len(function) <= max {
 				continue
 			}
@@ -3465,6 +3465,21 @@ func TestHandleProviderAPIErrorRootMessage(t *testing.T) {
 		{
 			name:            "blank root message is ignored",
 			body:            `{"message":"   "}`,
+			expectedMessage: "",
+		},
+		{
+			name:            "FastAPI flat string detail",
+			body:            `{"detail":"Error: 400 - Bad Request - context length exceeded"}`,
+			expectedMessage: "Error: 400 - Bad Request - context length exceeded",
+		},
+		{
+			name:            "blank root message falls back to detail",
+			body:            `{"message":"   ","detail":"  downstream timeout  "}`,
+			expectedMessage: "downstream timeout",
+		},
+		{
+			name:            "non-string detail is ignored",
+			body:            `{"detail":[{"loc":["body"],"msg":"field required"}]}`,
 			expectedMessage: "",
 		},
 	}
@@ -4812,5 +4827,26 @@ func BenchmarkProcessAndSendResponseFinalChunk(b *testing.B) {
 		ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
 		ProcessAndSendResponse(ctx, runner, resp, ch, nil)
 		<-ch
+	}
+}
+
+// BenchmarkRootErrorMessage measures root-level "message" / "detail" extraction from
+// parsed error bodies along the provider error handling path.
+func BenchmarkRootErrorMessage(b *testing.B) {
+	cases := []struct {
+		name string
+		raw  interface{}
+	}{
+		{"Message", map[string]interface{}{"message": "rate limit exceeded"}},
+		{"Detail", map[string]interface{}{"detail": "Error: 400 - Bad Request - context length exceeded"}},
+		{"NestedError", map[string]interface{}{"error": map[string]interface{}{"message": "bad request"}}},
+	}
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = rootErrorMessage(tc.raw)
+			}
+		})
 	}
 }

@@ -36,7 +36,7 @@ func newestTestHandler(t testing.TB) *ProviderHandler {
 			schemas.OpenAI:  {{ID: "key-a"}},
 			schemas.Mistral: {{ID: "key-m"}},
 		}),
-		modelsManager: &mockModelsManager{filtered: map[schemas.ModelProvider][]string{
+		manager: &mockProviderManager{filtered: map[schemas.ModelProvider][]string{
 			schemas.OpenAI:  {"synthetic-old", "synthetic-new", "synthetic-mid", "synthetic-untimed"},
 			schemas.Mistral: {"synthetic-a"},
 		}},
@@ -97,7 +97,7 @@ func TestListNewestModelsUnfilteredReadsUnfilteredTimes(t *testing.T) {
 		{ID: "openai/synthetic-new", Created: schemas.Ptr(int64(300))},
 		{ID: "openai/synthetic-hidden", Created: schemas.Ptr(int64(500))},
 	}})
-	h.modelsManager.(*mockModelsManager).unfiltered = map[schemas.ModelProvider][]string{
+	h.manager.(*mockProviderManager).unfiltered = map[schemas.ModelProvider][]string{
 		schemas.OpenAI: {"synthetic-new", "synthetic-hidden"},
 	}
 	status, models := callNewestModels(t, h, "providers=openai&unfiltered=true&limit=1")
@@ -133,8 +133,8 @@ func BenchmarkListNewestModels(b *testing.B) {
 		keys[provider] = []schemas.Key{{ID: keyID}}
 	}
 	h := &ProviderHandler{
-		config:        libtest.FileOnly(b, &lib.Config{ClientConfig: &configstore.ClientConfig{}, ModelCatalog: catalog}, configs, keys),
-		modelsManager: &mockModelsManager{filtered: filtered},
+		config:  libtest.FileOnly(b, &lib.Config{ClientConfig: &configstore.ClientConfig{}, ModelCatalog: catalog}, configs, keys),
+		manager: &mockProviderManager{filtered: filtered},
 	}
 	ctx := &fasthttp.RequestCtx{}
 	b.ReportAllocs()

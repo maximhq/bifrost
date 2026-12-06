@@ -1512,8 +1512,18 @@ ModelRankingEntry:
   properties:
     model:
       type: string
+      description: Wire model, or the canonical model name when `group_by=model`
+    canonical_model_name:
+      type: string
+      description: Canonical model name from the key alias config, when set
     provider:
       type: string
+      description: Empty when `group_by=model`
+    providers:
+      type: array
+      items:
+        type: string
+      description: Sorted providers that served this model; set only when `group_by=model`
     total_requests:
       type: integer
       format: int64
@@ -1985,6 +1995,32 @@ UserAgentMappingList:
       description: Every mapping, active or not, oldest first
       items:
         $ref: '#/UserAgentMapping'
+
+AppIconList:
+  type: object
+  required:
+    - icons
+  properties:
+    icons:
+      type: array
+      description: One logo per custom app label, taken from the oldest mapping that has one
+      items:
+        type: object
+        required:
+          - app
+          - logo
+          - logo_mime
+        properties:
+          app:
+            type: string
+            description: App label the logo belongs to
+          logo:
+            type: string
+            format: byte
+            description: Base64-encoded logo image
+          logo_mime:
+            type: string
+            description: MIME type of `logo`, for example `image/png`
 
 RequestTrace:
   type: object

@@ -49,11 +49,17 @@ type OAuth2IssuanceHandler struct {
 	clientMetadata *oauth2ClientMetadataResolver // resolves Client ID Metadata Document client_ids
 }
 
-// NewOAuth2IssuanceHandler creates a new issuance handler. identityResolver may
-// be nil — the VK-refresh cutoff degrades to a no-op, consistent with the
-// consent handler offering vk when no resolver is present.
-func NewOAuth2IssuanceHandler(store *lib.Config, tempTokens *temptoken.Service, identityResolver OAuth2IdentityResolver) *OAuth2IssuanceHandler {
-	return &OAuth2IssuanceHandler{store: store, tempTokens: tempTokens, identityResolver: identityResolver, clientMetadata: defaultClientMetadataResolver}
+// NewOAuth2IssuanceHandler creates a new issuance handler. store (with its client config) is
+// required. tempTokens may be nil. identityResolver may be nil; the VK-refresh cutoff then degrades
+// to a no-op, consistent with the consent handler offering vk when no resolver is present.
+func NewOAuth2IssuanceHandler(store *lib.Config, tempTokens *temptoken.Service, identityResolver OAuth2IdentityResolver) (*OAuth2IssuanceHandler, error) {
+	if store == nil {
+		return nil, MissingDependency("oauth2 issuance", "store")
+	}
+	if store.ClientConfig == nil {
+		return nil, MissingDependency("oauth2 issuance", "store.ClientConfig")
+	}
+	return &OAuth2IssuanceHandler{store: store, tempTokens: tempTokens, identityResolver: identityResolver, clientMetadata: defaultClientMetadataResolver}, nil
 }
 
 // Bounds on the client-controlled free-text fields of the issuance endpoints.
