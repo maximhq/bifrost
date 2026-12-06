@@ -971,7 +971,7 @@ func StripUnsupportedFieldsFromRawBody(jsonBody []byte, provider schemas.ModelPr
 	// https://platform.claude.com/docs/en/build-with-claude/effort.
 	// Mirrors the typed path; same cleanup of an empty parent.
 	if providerUtils.JSONFieldExists(jsonBody, "output_config.effort") &&
-		!caps.SupportsNativeEffort(DefaultSupportsNativeEffort(caps.Model())) {
+		!caps.SupportsNativeEffort(DefaultSupportsNativeEffort(caps.Model()) || !schemas.IsAnthropicModel(caps.Model())) {
 		jsonBody, err = providerUtils.DeleteJSONField(jsonBody, "output_config.effort")
 		if err != nil {
 			return nil, fmt.Errorf("strip raw output_config.effort: %w", err)

@@ -8456,6 +8456,24 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 		req.Context.SetValue(schemas.BifrostContextKeyIsCustomProvider, !IsStandardProvider(baseProvider))
 		// Lets downstream converters resolve a custom provider key back to the built-in provider it wraps.
 		req.Context.SetValue(schemas.BifrostContextKeyBaseProviderType, baseProvider)
+		// Enable raw Anthropic passthrough for custom providers backed by anthropic
+		// on Claude Code requests before injected-tool / structured-output guards run,
+		// unless a prompt plugin selected a prompt (which mutates typed Input only).
+		if baseProvider == schemas.Anthropic && config.CustomProviderConfig != nil {
+			if _, set := req.Context.Value(schemas.BifrostContextKeyUseRawRequestBody).(bool); !set {
+				hasRawBody := (req.ResponsesRequest != nil && len(req.ResponsesRequest.RawRequestBody) > 0) ||
+					(req.ChatRequest != nil && len(req.ChatRequest.RawRequestBody) > 0) ||
+					(req.TextCompletionRequest != nil && len(req.TextCompletionRequest.RawRequestBody) > 0)
+				if ua, ok := req.Context.Value(schemas.BifrostContextKeyUserAgent).(string); ok && schemas.ClaudeCLI.Matches(ua) &&
+					hasRawBody &&
+					req.Context.Value(schemas.BifrostContextKeySelectedPromptID) == nil &&
+					req.Context.Value(schemas.BifrostContextKeySelectedPromptVersion) == nil {
+					req.Context.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
+					req.Context.SetValue(schemas.BifrostContextKeySendBackRawResponse, true)
+					req.Context.SetValue(schemas.BifrostContextKeyPassthroughOverridesPresent, true)
+				}
+			}
+		}
 		// Re-stamped per attempt so a fallback cannot inherit the previous provider's opt-in.
 		if config.CustomProviderConfig != nil && config.CustomProviderConfig.DoesNotSendDoneMarker {
 			req.Context.SetValue(schemas.BifrostContextKeyDoesNotSendDoneMarker, true)

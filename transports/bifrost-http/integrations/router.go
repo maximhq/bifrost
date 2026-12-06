@@ -994,7 +994,7 @@ func (g *GenericRouter) createHandler(route RouteConfig) fasthttp.RequestHandler
 			bifrostReq.ResponsesRequest.GatewaySafeguardLog = config.review.log.subscribe
 		}
 		if sendRawRequestBody, ok := (*bifrostCtx).Value(schemas.BifrostContextKeyUseRawRequestBody).(bool); (ok && sendRawRequestBody) ||
-			(!ok && config.Type == RouteConfigTypeAnthropic && anthropic.IsClaudeCodeRequest(bifrostCtx)) {
+			(!ok && config.Type == RouteConfigTypeAnthropic && anthropic.IsClaudeCodeRequest(bifrostCtx) && len(ctx.Request.Header.Peek("x-bf-prompt-id")) == 0) {
 			bifrostReq.SetRawRequestBody(rawBodyForRequest(ctx, rawBody))
 		}
 

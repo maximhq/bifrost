@@ -4970,7 +4970,7 @@ func BenchmarkBuildAnthropicThinkingRequestBody(b *testing.B) {
 func TestBuildAnthropicResponsesRequestBody_CustomBaseProviderRawPassthrough(t *testing.T) {
 	ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
 	ctx.SetValue(schemas.BifrostContextKeyBaseProviderType, schemas.Anthropic)
-	ctx.SetValue(schemas.BifrostContextKeyUserAgent, "claude-code/2.1.333")
+	ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
 
 	raw := []byte(`{"model":"glm-5","max_tokens":32000,"thinking":{"type":"adaptive"},"output_config":{"effort":"high"},"messages":[{"role":"user","content":"hello"}]}`)
 	req := &schemas.BifrostResponsesRequest{
@@ -4979,8 +4979,9 @@ func TestBuildAnthropicResponsesRequestBody_CustomBaseProviderRawPassthrough(t *
 		RawRequestBody: raw,
 		Input:          makeSimpleInput("hello"),
 	}
+	// Production passes base provider (schemas.Anthropic) to BuildAnthropicResponsesRequestBody.
 	out, bifrostErr := BuildAnthropicResponsesRequestBody(ctx, req, AnthropicRequestBuildConfig{
-		Provider: "my-anthropic-proxy",
+		Provider: schemas.Anthropic,
 		Model:    "glm-5",
 	})
 	if bifrostErr != nil {
