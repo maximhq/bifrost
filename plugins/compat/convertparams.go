@@ -52,13 +52,13 @@ func (p *CompatPlugin) convertUnsupportedParamValues(req *schemas.BifrostRequest
 
 // supportedParameters returns the catalog allowlist for the model a key alias
 // names, falling back to the requested name when that model has no list.
-func (p *CompatPlugin) supportedParameters(provider schemas.ModelProvider, model string) []string {
+func (p *CompatPlugin) supportedParameters(provider schemas.ModelProvider, model string, requestType schemas.RequestType) []string {
 	if canonical := p.canonicalModel(provider, model); canonical != model {
-		if params := p.modelCatalog.GetSupportedParameters(canonical); params != nil {
+		if params := p.modelCatalog.GetSupportedParametersForRequest(provider, canonical, requestType); params != nil {
 			return params
 		}
 	}
-	return p.modelCatalog.GetSupportedParameters(model)
+	return p.modelCatalog.GetSupportedParametersForRequest(provider, model, requestType)
 }
 
 // canonicalModel resolves a key alias to the model it names, so capability

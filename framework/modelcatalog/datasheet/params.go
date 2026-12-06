@@ -230,6 +230,7 @@ func (s *Store) applyModelParameters(paramsData map[string]json.RawMessage) int 
 	paramsData, overrideOnly := s.withParamsEntryOverrides(paramsData)
 	newResponseTypes := make(map[string][]string, len(paramsData))
 	newParamsIndex := make(map[string][]string, len(paramsData))
+	newParamsByProviderMode := make(map[string][]string, len(paramsData))
 	newModelKeys := make([]string, 0, len(paramsData))
 	applied := 0
 
@@ -284,6 +285,21 @@ func (s *Store) applyModelParameters(paramsData map[string]json.RawMessage) int 
 
 		if supported := extractSupportedParams(&caps); len(supported) > 0 {
 			newParamsIndex[model] = supported
+			rowProvider := ""
+			if provider := gjson.GetBytes(rawData, "provider"); provider.Exists() {
+				rowProvider = normalizeProvider(provider.String())
+			}
+			rowMode := ""
+			if caps.Mode != nil {
+				rowMode = strings.TrimSpace(*caps.Mode)
+			}
+			newParamsByProviderMode[makeKeyNormalized(model, rowProvider, rowMode)] = supported
+			if !strings.Contains(model, "/") && rowProvider != "" {
+				bareKey := makeKeyNormalized(model, "", rowMode)
+				if _, exists := newParamsByProviderMode[bareKey]; !exists {
+					newParamsByProviderMode[bareKey] = supported
+				}
+			}
 		}
 
 	}
@@ -305,6 +321,7 @@ func (s *Store) applyModelParameters(paramsData map[string]json.RawMessage) int 
 	s.mu.Lock()
 	fillTable(s.supportedResponseTypes, newResponseTypes)
 	fillTable(s.supportedParams, newParamsIndex)
+	fillTable(s.supportedParamsByProviderMode, newParamsByProviderMode)
 	fillTable(s.paramsOverrideOnly, overrideOnly)
 	s.modelParameterKeys.store(newModelKeys)
 	s.mu.Unlock()

@@ -86,6 +86,10 @@ func (mc *ModelCatalog) GetSupportedParameters(model string) []string {
 	return mc.datasheet.GetSupportedParameters(model)
 }
 
+func (mc *ModelCatalog) GetSupportedParametersForRequest(provider schemas.ModelProvider, model string, requestType schemas.RequestType) []string {
+	return mc.datasheet.GetSupportedParametersForRequest(provider, model, requestType)
+}
+
 // ResolveModelParameters reads the model-parameters row for model, resolving
 // provider-qualified or bare aliases to the datasheet's stored key (exact →
 // provider-prefix-stripped → base model → provider-qualified variants).

@@ -185,7 +185,7 @@ func (p *CompatPlugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.Bifr
 	if ((shouldDropParamsOverrideEnabled && shouldDropParamsOverride) || p.config.ShouldDropParams) && p.modelCatalog != nil {
 		provider, model, _ := modifiedReq.GetRequestFields()
 		if model != "" {
-			supportedParams := p.supportedParameters(provider, model)
+			supportedParams := p.supportedParameters(provider, model, modifiedReq.RequestType)
 			if supportedParams == nil {
 				ctx.Log(schemas.LogLevelDebug, fmt.Sprintf("model catalog has no supported-parameter list for model %s, no params dropped", model))
 			} else {
@@ -326,7 +326,7 @@ func (p *CompatPlugin) markReasoningWithToolsForResponses(ctx *schemas.BifrostCo
 		return
 	}
 	provider, model := req.ChatRequest.Provider, req.ChatRequest.Model
-	supported := p.supportedParameters(provider, model)
+	supported := p.supportedParameters(provider, model, req.RequestType)
 	// reasoning_with_tool_calls is listed unless the datasheet sets it explicitly false.
 	if supported == nil || !slices.Contains(supported, "reasoning") || slices.Contains(supported, "reasoning_with_tool_calls") {
 		return

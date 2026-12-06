@@ -64,8 +64,9 @@ type Store struct {
 	baseModelIndex         *livestore.Table[string, string]                              // model → canonical base name
 	modelKeys              *livestore.Table[string, []string]                            // model|provider| → its pricing keys, sorted
 	familyKeys             *livestore.Table[string, string]                              // EncodeKey(base model, provider) → key a family lookup picks
-	supportedResponseTypes *livestore.Table[string, []string]                            // model → [chat_completion, responses, …]
-	supportedParams        *livestore.Table[string, []string]                            // model → [temperature, top_p, …]
+	supportedResponseTypes        *livestore.Table[string, []string] // model → [chat_completion, responses, …]
+	supportedParams               *livestore.Table[string, []string] // model → [temperature, top_p, …]
+	supportedParamsByProviderMode *livestore.Table[string, []string] // makeKeyNormalized(model, provider, mode) → [temperature, top_p, …]
 	modelParameterKeys     slot[[]string]                                                // usable parameter rows, including empty allowlists
 	modelParamsSyncMu      sync.Mutex                                                    // serialize DB snapshot, write, and publication
 
@@ -379,6 +380,68 @@ func (s *Store) GetSupportedParameters(model string) []string {
 	return out
 }
 
+// GetSupportedParametersForRequest returns the supported parameter allowlist for
+// (provider, model, requestType). Qualified model names use a row only when its
+// provider and mode match the request, falling back to a matching bare-model
+// row or nil when no compatible row exists.
+func (s *Store) GetSupportedParametersForRequest(provider schemas.ModelProvider, model string, requestType schemas.RequestType) []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	if s.supportedParamsByProviderMode.Len() == 0 {
+		params, ok := s.supportedParams.Get(model)
+		if !ok {
+			return nil
+		}
+		out := make([]string, len(params))
+		copy(out, params)
+		return out
+	}
+
+	reqProvider := strings.ToLower(normalizeProvider(string(provider)))
+	reqMode := normalizeRequestType(requestType)
+
+	candidates := []string{model}
+	for rest := model; ; {
+		idx := strings.IndexByte(rest, '/')
+		if idx < 0 || idx+1 >= len(rest) {
+			break
+		}
+		rest = rest[idx+1:]
+		candidates = append(candidates, rest)
+	}
+
+	lookup := func(candidate, prov, mode string) ([]string, bool) {
+		params, ok := s.supportedParamsByProviderMode.Get(makeKeyNormalized(candidate, prov, mode))
+		if !ok {
+			return nil, false
+		}
+		out := make([]string, len(params))
+		copy(out, params)
+		return out, true
+	}
+
+	for _, candidate := range candidates {
+		if reqProvider != "" {
+			if params, ok := lookup(candidate, reqProvider, reqMode); ok {
+				return params
+			}
+		}
+		if params, ok := lookup(candidate, "", reqMode); ok {
+			return params
+		}
+		if reqProvider != "" {
+			if params, ok := lookup(candidate, reqProvider, ""); ok {
+				return params
+			}
+		}
+		if params, ok := lookup(candidate, "", ""); ok {
+			return params
+		}
+	}
+	return nil
+}
+
 // IsTextCompletionSupported checks whether a model has a text_completion
 // pricing entry — used by litellmcompat to decide whether to convert text
 // completion requests into chat completion requests.
@@ -523,6 +586,12 @@ func (s *Store) SetSupportedParamsForTest(params map[string][]string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	fillTable(s.supportedParams, params)
+}
+
+// ApplyModelParametersForTest applies raw model-parameters rows directly in
+// tests outside datasheet without running a file or HTTP sync.
+func (s *Store) ApplyModelParametersForTest(params map[string]json.RawMessage) {
+	s.applyModelParameters(params)
 }
 
 // SetPricingRowsForTest replaces pricingData with rows and rebuilds the derived

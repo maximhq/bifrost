@@ -29,6 +29,7 @@ const (
 	tableIgnoreProviderCost = "model_catalog_datasheet_ignore_provider_cost"
 	tableResponseTypes      = "model_catalog_datasheet_response_types"
 	tableParams             = "model_catalog_datasheet_params"
+	tableParamsByProviderMode = "model_catalog_datasheet_params_by_provider_mode"
 	tableProviderModels     = "model_catalog_datasheet_provider_models"
 	tableDeprecatedModels   = "model_catalog_datasheet_deprecated_models"
 	tableParameterKeys      = "model_catalog_datasheet_parameter_keys"
@@ -100,6 +101,9 @@ func (s *Store) createTables(live *livestore.Store) error {
 		return err
 	}
 	if s.supportedParams, err = live.NewTable[string, []string](context.Background(), tableParams); err != nil {
+		return err
+	}
+	if s.supportedParamsByProviderMode, err = live.NewTable[string, []string](context.Background(), tableParamsByProviderMode); err != nil {
 		return err
 	}
 	if s.modelParameterKeys, err = newSlot[[]string](live, tableParameterKeys); err != nil {

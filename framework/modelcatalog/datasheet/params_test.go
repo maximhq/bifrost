@@ -507,3 +507,45 @@ func TestApplyModelParameters_TextCompletionBackfillMatchesAnyCase(t *testing.T)
 		t.Fatal("expected text_completion to be backfilled from the GPT-3.5-Turbo-Instruct pricing row")
 	}
 }
+
+func TestGetSupportedParametersForRequest_ProviderAndMode(t *testing.T) {
+	s := testStore(t, nil)
+	s.applyModelParameters(map[string]json.RawMessage{
+		"openrouter/openai/gpt-4o": json.RawMessage(`{"provider":"openrouter","mode":"chat","model_parameters":[{"id":"temperature"},{"id":"tools"}]}`),
+		"openrouter/google/img":    json.RawMessage(`{"provider":"openrouter","mode":"image_generation","model_parameters":[{"id":"temperature"}]}`),
+		"litellm/openai/gpt-4o":    json.RawMessage(`{"provider":"litellm","mode":"chat","model_parameters":[{"id":"temperature"}]}`),
+		"gpt-4o":                   json.RawMessage(`{"provider":"openai","mode":"chat","model_parameters":[{"id":"temperature"},{"id":"top_p"}]}`),
+	})
+
+	t.Run("matching provider and mode uses qualified row", func(t *testing.T) {
+		got := s.GetSupportedParametersForRequest(schemas.OpenRouter, "openrouter/openai/gpt-4o", schemas.ChatCompletionRequest)
+		if !slices.Contains(got, "tools") || slices.Contains(got, "top_p") {
+			t.Fatalf("got %v, want openrouter/openai/gpt-4o row without top_p", got)
+		}
+	})
+
+	t.Run("mismatched mode on qualified row does not match chat", func(t *testing.T) {
+		got := s.GetSupportedParametersForRequest(schemas.OpenRouter, "openrouter/google/img", schemas.ChatCompletionRequest)
+		if got != nil {
+			t.Fatalf("got %v, want nil when only image_generation row exists", got)
+		}
+	})
+
+	t.Run("mismatched provider on qualified row falls back to bare chat row", func(t *testing.T) {
+		got := s.GetSupportedParametersForRequest(schemas.OpenRouter, "litellm/openai/gpt-4o", schemas.ChatCompletionRequest)
+		if !slices.Contains(got, "top_p") {
+			t.Fatalf("got %v, want fallback to bare gpt-4o row with top_p", got)
+		}
+	})
+
+	t.Run("mismatched provider without bare row returns nil", func(t *testing.T) {
+		s2 := testStore(t, nil)
+		s2.applyModelParameters(map[string]json.RawMessage{
+			"litellm/openai/only-litellm": json.RawMessage(`{"provider":"litellm","mode":"chat","supports_temperature":true}`),
+		})
+		got := s2.GetSupportedParametersForRequest(schemas.OpenRouter, "litellm/openai/only-litellm", schemas.ChatCompletionRequest)
+		if got != nil {
+			t.Fatalf("got %v, want nil when provider does not match and no bare row exists", got)
+		}
+	})
+}
