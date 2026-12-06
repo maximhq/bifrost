@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 import http from "node:http";
+import zlib from "node:zlib";
 
 const baseURL = (process.env.BIFROST_E2E_BASE_URL || process.env.BIFROST_BASE_URL || "http://localhost:8080").replace(/\/+$/, "");
 const adminAuthHeader = process.env.BIFROST_E2E_AUTH_HEADER || "";
@@ -10,6 +11,7 @@ const providerName = `otel-e2e-${process.pid}-${Date.now()}`;
 const modelName = "hello-world";
 const requestedModel = `${providerName}/${modelName}`;
 const requestID = `otel-e2e-request-${process.pid}-${Date.now()}`;
+const requestIDValue = Buffer.concat([Buffer.from([0x0a, Buffer.byteLength(requestID)]), Buffer.from(requestID)]);
 const errorRequestID = `otel-e2e-error-${process.pid}-${Date.now()}`;
 const streamErrorRequestID = `otel-e2e-stream-error-${process.pid}-${Date.now()}`;
 const responsesRefusalRequestID = `otel-e2e-responses-refusal-${process.pid}-${Date.now()}`;
@@ -79,7 +81,12 @@ function createOtelReceiver() {
 				body,
 			});
 			res.writeHead(200, { "content-type": "application/x-protobuf" });
-			res.end("");
+			if (body.includes(requestIDValue)) {
+				// ExportTraceServiceResponse.partial_success.rejected_spans = 1.
+				res.end(Buffer.from([0x0a, 0x02, 0x08, 0x01]));
+			} else {
+				res.end("");
+			}
 			return;
 		}
 		if (req.method === "POST" && req.url === "/v1/metrics") {
@@ -493,6 +500,128 @@ async function assertOtelReceived() {
 	assertBufferContainsNone("OTEL trace export", entry.body, ["hello world"]);
 }
 
+function readProtoVarint(buf, offset) {
+	let result = 0n;
+	let shift = 0n;
+	let pos = offset;
+	while (pos < buf.length) {
+		const byte = buf[pos++];
+		result |= BigInt(byte & 0x7f) << shift;
+		if ((byte & 0x80) === 0) {
+			return { value: result, next: pos };
+		}
+		shift += 7n;
+		if (shift > 70n) {
+			throw new Error("protobuf varint overflow");
+		}
+	}
+	throw new Error("truncated protobuf varint");
+}
+
+function forEachProtoField(buf, fn) {
+	let pos = 0;
+	while (pos < buf.length) {
+		const { value: tag, next } = readProtoVarint(buf, pos);
+		pos = next;
+		const fieldNumber = Number(tag >> 3n);
+		const wireType = Number(tag & 7n);
+		if (wireType === 0) {
+			const { value, next: after } = readProtoVarint(buf, pos);
+			pos = after;
+			fn(fieldNumber, wireType, value);
+		} else if (wireType === 1) {
+			if (pos + 8 > buf.length) throw new Error("truncated fixed64");
+			fn(fieldNumber, wireType, buf.subarray(pos, pos + 8));
+			pos += 8;
+		} else if (wireType === 2) {
+			const { value: lenBig, next: afterLen } = readProtoVarint(buf, pos);
+			const len = Number(lenBig);
+			if (afterLen + len > buf.length) throw new Error("truncated bytes field");
+			fn(fieldNumber, wireType, buf.subarray(afterLen, afterLen + len));
+			pos = afterLen + len;
+		} else if (wireType === 5) {
+			if (pos + 4 > buf.length) throw new Error("truncated fixed32");
+			fn(fieldNumber, wireType, buf.subarray(pos, pos + 4));
+			pos += 4;
+		} else {
+			throw new Error(`unsupported protobuf wire type ${wireType}`);
+		}
+	}
+}
+
+function decodeOtelKeyValue(buf) {
+	let key = "";
+	let value;
+	forEachProtoField(buf, (field, wireType, data) => {
+		if (field === 1 && wireType === 2) {
+			key = data.toString("utf8");
+		} else if (field === 2 && wireType === 2) {
+			forEachProtoField(data, (vField, vWire, vData) => {
+				if (vField === 1 && vWire === 2) value = vData.toString("utf8");
+				else if (vField === 2 && vWire === 0) value = vData !== 0n;
+				else if (vField === 3 && vWire === 0) value = BigInt.asIntN(64, vData);
+			});
+		}
+	});
+	return { key, value };
+}
+
+function decodeOtelNumberDataPoint(buf) {
+	let asInt = null;
+	const attributes = new Map();
+	forEachProtoField(buf, (field, wireType, data) => {
+		if (field === 6 && wireType === 1) {
+			asInt = data.readBigInt64LE(0);
+		} else if (field === 7 && wireType === 2) {
+			const kv = decodeOtelKeyValue(data);
+			attributes.set(kv.key, kv.value);
+		}
+	});
+	return { asInt, attributes };
+}
+
+function decodeOtelSumMetrics(body) {
+	const metrics = new Map();
+	forEachProtoField(body, (rmField, rmWire, rmBuf) => {
+		if (rmField !== 1 || rmWire !== 2) return;
+		forEachProtoField(rmBuf, (smField, smWire, smBuf) => {
+			if (smField !== 2 || smWire !== 2) return;
+			forEachProtoField(smBuf, (mField, mWire, mBuf) => {
+				if (mField !== 2 || mWire !== 2) return;
+				let name = "";
+				const points = [];
+				forEachProtoField(mBuf, (field, wireType, data) => {
+					if (field === 1 && wireType === 2) {
+						name = data.toString("utf8");
+					} else if (field === 7 && wireType === 2) {
+						forEachProtoField(data, (sField, sWire, sData) => {
+							if (sField === 1 && sWire === 2) {
+								points.push(decodeOtelNumberDataPoint(sData));
+							}
+						});
+					}
+				});
+				if (name && points.length > 0) {
+					const existing = metrics.get(name) || [];
+					existing.push(...points);
+					metrics.set(name, existing);
+				}
+			});
+		});
+	});
+	return metrics;
+}
+
+function hasOtelCounterPoint(metrics, metricName, expectedValue, expectedProfileIndex) {
+	const points = metrics.get(metricName);
+	if (!points || points.length === 0) return false;
+	return points.some(
+		(point) =>
+			point.asInt === expectedValue &&
+			point.attributes.get("bifrost.otel.profile_index") === expectedProfileIndex,
+	);
+}
+
 async function assertOtelMetricsReceived() {
 	const entry = await poll("OTEL metrics receiver", 30000, () => state.otelMetricRequests.find((item) => item.bytes > 0));
 	assertBufferContainsAll("OTEL metrics export", entry.body, [
@@ -886,6 +1015,16 @@ async function main() {
 
 		await assertOtelReceived();
 		await assertOtelMetricsReceived();
+		await poll("OTEL trace rejection metrics", 12000, () =>
+			state.otelMetricRequests.some(({ body, headers }) => {
+				const payload = headers["content-encoding"] === "gzip" ? zlib.gunzipSync(body) : body;
+				const decoded = decodeOtelSumMetrics(payload);
+				return (
+					hasOtelCounterPoint(decoded, "bifrost_otel_trace_rejected_spans_total", 1n, 0n) &&
+					hasOtelCounterPoint(decoded, "bifrost_otel_trace_partial_exports_total", 1n, 0n)
+				);
+			}),
+		);
 		const metrics = await assertPrometheusScrape();
 		const log = await assertLoggingTrace();
 		assertMetricsMatchLogs(metrics, log);
@@ -916,6 +1055,11 @@ async function main() {
 		await assertOtelResponsesFinishReason();
 		// 7, not 6: the abandoned request reaches the upstream before the client aborts.
 		assertMockProviderRequest(7);
+		const acknowledged = state.otelTraceRequests.filter(({ body }) => body.includes(requestIDValue));
+		if (acknowledged.length !== 1) {
+			throw new Error(`expected one partially acknowledged trace export, got ${acknowledged.length}`);
+		}
+		console.log("  Partial trace acknowledgement emitted both OTel rejection counters without a retry.");
 
 		console.log(`  OTEL trace exports received: ${state.otelTraceRequests.length}`);
 		console.log(`  OTEL metric exports received: ${state.otelMetricRequests.length}`);
