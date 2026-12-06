@@ -51,16 +51,26 @@ func RegisterAsyncRequestTypeMiddleware(next fasthttp.RequestHandler) fasthttp.R
 	}
 }
 
-// NewAsyncHandler creates a new AsyncHandler.
+// NewAsyncHandler creates a new AsyncHandler. client and config, with its client config, are
+// required.
 // If the async job executor is not available (e.g., LogsStore or governance plugin not configured),
 // the handler is created with a nil executor and RegisterRoutes will skip async route registration.
-func NewAsyncHandler(client *bifrost.Bifrost, config *lib.Config) *AsyncHandler {
+func NewAsyncHandler(client *bifrost.Bifrost, config *lib.Config) (*AsyncHandler, error) {
+	if client == nil {
+		return nil, MissingDependency("async", "client")
+	}
+	if config == nil {
+		return nil, MissingDependency("async", "config")
+	}
+	if config.ClientConfig == nil {
+		return nil, MissingDependency("async", "config.ClientConfig")
+	}
 	return &AsyncHandler{
 		client:       client,
 		executor:     config.GetAsyncJobExecutor(),
 		handlerStore: config,
 		config:       config,
-	}
+	}, nil
 }
 
 // RegisterRoutes registers async job endpoints.

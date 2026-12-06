@@ -679,7 +679,7 @@ func TestConvertResponsesToolsToGemini_FunctionWithoutSchema(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			tools, err := convertResponsesToolsToGemini([]schemas.ResponsesTool{tt.tool}, false, schemas.Gemini, "gemini-2.5-pro")
+			tools, err := convertResponsesToolsToGemini([]schemas.ResponsesTool{tt.tool}, false, schemas.Gemini, "gemini-2.5-pro", false)
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
@@ -798,7 +798,7 @@ func TestConvertResponsesToolsToGeminiCodeExecution(t *testing.T) {
 				Type:                         schemas.ResponsesToolTypeCodeInterpreter,
 				ResponsesToolCodeInterpreter: &schemas.ResponsesToolCodeInterpreter{},
 			},
-		}, false, schemas.Gemini, "gemini-2.5-flash")
+		}, false, schemas.Gemini, "gemini-2.5-flash", false)
 		if err != nil {
 			t.Fatalf("convertResponsesToolsToGemini error: %v", err)
 		}
@@ -820,7 +820,7 @@ func TestConvertResponsesToolsToGeminiCodeExecution(t *testing.T) {
 				Name:                  schemas.Ptr("get_weather"),
 				ResponsesToolFunction: &schemas.ResponsesToolFunction{},
 			},
-		}, false, schemas.Gemini, "gemini-2.5-flash")
+		}, false, schemas.Gemini, "gemini-2.5-flash", false)
 		if err != nil {
 			t.Fatalf("convertResponsesToolsToGemini error: %v", err)
 		}
@@ -1702,6 +1702,127 @@ func TestGeminiResponsesStreamFunctionCallArgumentsDoneShape(t *testing.T) {
 			}
 		}
 	})
+}
+
+// geminiSignedFunctionCallFixture is one candidate holding a signed function call with argsLen
+// bytes of argument text and an unsigned one after it.
+func geminiSignedFunctionCallFixture(sig []byte, argsLen int) (*GenerateContentResponse, []string) {
+	args := []string{`{"content":"` + strings.Repeat("x", argsLen) + `"}`, `{"path":"/tmp/probe.txt"}`}
+	return &GenerateContentResponse{ModelVersion: "gemini-3-flash-preview", Candidates: []*Candidate{{
+		Content: &Content{Role: "model", Parts: []*Part{
+			{FunctionCall: &FunctionCall{ID: "call_a", Name: "write_file", Args: json.RawMessage(args[0])}, ThoughtSignature: sig},
+			{FunctionCall: &FunctionCall{ID: "call_b", Name: "read_file", Args: json.RawMessage(args[1])}},
+		}},
+		FinishReason: FinishReasonStop,
+	}}}, args
+}
+
+// Gemini returns each functionCall whole, so the Responses stream carries its arguments in a
+// single function_call_arguments.delta. Every event of the item names it by an fc_ item id;
+// the thought signature rides only on call_id, so the size of each event does not grow with
+// the signature, and replaying the call_id still hands Gemini the signature.
+func TestGeminiResponsesStreamFunctionCallSingleDeltaAndShortItemID(t *testing.T) {
+	sig := bytes.Repeat([]byte{0xA5}, 45*1024)
+	signedCallID := "call_a" + thoughtSignatureSeparator + base64.RawURLEncoding.EncodeToString(sig)
+	resp, wantArgs := geminiSignedFunctionCallFixture(sig, 40*1024)
+	state := &GeminiResponsesStreamState{}
+	state.flush()
+	events, bErr := resp.ToBifrostResponsesStream(0, state)
+	require.Nil(t, bErr)
+
+	itemIDs := map[int]string{}
+	var order []int
+	deltas := map[int][]string{}
+	var doneItems []*schemas.ResponsesMessage
+	var deltaBytes int
+	for _, ev := range events {
+		if ev.OutputIndex == nil {
+			continue
+		}
+		idx := *ev.OutputIndex
+		switch ev.Type {
+		case schemas.ResponsesStreamResponseTypeOutputItemAdded:
+			if ev.Item == nil || ev.Item.Type == nil || *ev.Item.Type != schemas.ResponsesMessageTypeFunctionCall {
+				continue
+			}
+			require.NotNil(t, ev.Item.ID)
+			itemIDs[idx] = *ev.Item.ID
+			order = append(order, idx)
+		case schemas.ResponsesStreamResponseTypeFunctionCallArgumentsDelta:
+			require.NotNil(t, ev.Delta)
+			deltas[idx] = append(deltas[idx], *ev.Delta)
+			wire, err := schemas.Marshal(ev)
+			require.NoError(t, err)
+			deltaBytes += len(wire)
+		case schemas.ResponsesStreamResponseTypeOutputItemDone:
+			if ev.Item != nil && ev.Item.Type != nil && *ev.Item.Type == schemas.ResponsesMessageTypeFunctionCall {
+				doneItems = append(doneItems, ev.Item)
+			}
+		}
+		if id, ok := itemIDs[idx]; ok {
+			require.NotNil(t, ev.ItemID, "%s carries no item_id", ev.Type)
+			assert.Equal(t, id, *ev.ItemID, "%s item_id differs from its output_item.added", ev.Type)
+		}
+	}
+
+	require.Len(t, itemIDs, 2)
+	for idx, id := range itemIDs {
+		assert.True(t, strings.HasPrefix(id, "fc_"), "item id %.40q… is not an fc_ id", id)
+		assert.LessOrEqual(t, len(id), 64, "item id is %d bytes", len(id))
+		assert.False(t, strings.Contains(id, thoughtSignatureSeparator), "item id %.40q… carries the thought signature", id)
+		assert.Equal(t, 1, len(deltas[idx]), "output %d: want the whole arguments in one delta", idx)
+	}
+	assert.Less(t, deltaBytes, 2*len(wantArgs[0]), "delta events total %d bytes for %d bytes of arguments", deltaBytes, len(wantArgs[0]))
+
+	require.Len(t, doneItems, 2)
+	for i, wantCallID := range []string{signedCallID, "call_b"} {
+		tm := doneItems[i].ResponsesToolMessage
+		require.NotNil(t, tm)
+		require.NotNil(t, tm.CallID)
+		require.NotNil(t, tm.Arguments)
+		assert.Equal(t, wantCallID, *tm.CallID)
+		assert.Equal(t, wantArgs[i], *tm.Arguments)
+		assert.Equal(t, wantArgs[i], strings.Join(deltas[order[i]], ""))
+	}
+
+	// Replaying the streamed items sends the signature back on its functionCall part.
+	input := make([]schemas.ResponsesMessage, 0, len(doneItems))
+	for _, item := range doneItems {
+		input = append(input, *item)
+	}
+	out, err := ToGeminiResponsesRequest(nil, &schemas.BifrostResponsesRequest{Provider: schemas.Gemini, Model: "gemini-3-flash-preview", Input: input})
+	require.NoError(t, err)
+	var calls []*Part
+	for _, content := range out.Contents {
+		for _, p := range content.Parts {
+			if p.FunctionCall != nil {
+				calls = append(calls, p)
+			}
+		}
+	}
+	require.Len(t, calls, 2)
+	assert.Equal(t, sig, calls[0].ThoughtSignature)
+}
+
+// BenchmarkGeminiResponsesStreamFunctionCall measures converting a candidate with a signed
+// function call (2 KiB signature, 4 KiB arguments) and an unsigned one into Responses stream
+// events and marshaling them as the transport does.
+func BenchmarkGeminiResponsesStreamFunctionCall(b *testing.B) {
+	resp, _ := geminiSignedFunctionCallFixture(bytes.Repeat([]byte{0xA5}, 2048), 4096)
+	state := &GeminiResponsesStreamState{}
+	b.ReportAllocs()
+	for b.Loop() {
+		state.flush()
+		events, bErr := resp.ToBifrostResponsesStream(0, state)
+		if bErr != nil {
+			b.Fatal(bErr)
+		}
+		for _, ev := range events {
+			if _, err := schemas.Marshal(ev); err != nil {
+				b.Fatal(err)
+			}
+		}
+	}
 }
 
 // A native tool decoded from a request re-emits its ingress bytes, so an edit to a typed
@@ -2829,4 +2950,91 @@ func TestMalformedOutputFailsResponsesStream(t *testing.T) {
 		assert.Nil(t, err, "text already reached the client, so the stream must close rather than fail")
 		assert.NotEmpty(t, events)
 	})
+}
+
+func TestConvertResponsesMessagesToGeminiContents_RolelessItemsGetRole(t *testing.T) {
+	messages := []schemas.ResponsesMessage{
+		{
+			Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+			Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("spawn a subagent")},
+		},
+		{
+			Type: schemas.Ptr(schemas.ResponsesMessageTypeFunctionCall),
+			ResponsesToolMessage: &schemas.ResponsesToolMessage{
+				CallID:    schemas.Ptr("call_1"),
+				Name:      schemas.Ptr("spawn_agent"),
+				Arguments: schemas.Ptr(`{}`),
+			},
+		},
+		{
+			Type: schemas.Ptr(schemas.ResponsesMessageTypeFunctionCallOutput),
+			ResponsesToolMessage: &schemas.ResponsesToolMessage{
+				CallID: schemas.Ptr("call_1"),
+				Output: &schemas.ResponsesToolMessageOutputStruct{ResponsesToolCallOutputStr: schemas.Ptr("agent started")},
+			},
+		},
+		{
+			Type: schemas.Ptr(schemas.ResponsesMessageType("agent_message")),
+			Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{
+				{Type: schemas.ResponsesInputMessageContentBlockTypeText, Text: schemas.Ptr("found 3 TODOs")},
+			}},
+		},
+	}
+
+	contents, _, err := convertResponsesMessagesToGeminiContents(messages, "gemini-2.5-pro", schemas.Vertex)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	wantRoles := []string{"user", "model", "user", "user"}
+	if len(contents) != len(wantRoles) {
+		t.Fatalf("got %d contents, want %d", len(contents), len(wantRoles))
+	}
+	for i, c := range contents {
+		if c.Role != wantRoles[i] {
+			t.Errorf("contents[%d].Role = %q, want %q", i, c.Role, wantRoles[i])
+		}
+	}
+	if got := contents[3].Parts[0].Text; got != "found 3 TODOs" {
+		t.Errorf("agent_message text = %q, want %q", got, "found 3 TODOs")
+	}
+}
+
+const vertexRecursiveToolParameters = `{"type":"object","required":["filter"],"properties":{"filter":{"$ref":"#/$defs/Filter"}},"$defs":{"Filter":{"anyOf":[{"type":"string"},{"type":"object","additionalProperties":{"$ref":"#/$defs/Filter"}}]}}}`
+
+func TestVertexResponsesRecursiveToolParameters(t *testing.T) {
+	for _, provider := range []schemas.ModelProvider{schemas.Vertex, schemas.Gemini} {
+		t.Run(string(provider), func(t *testing.T) {
+			var params schemas.ResponsesParameters
+			require.NoError(t, schemas.Unmarshal([]byte(`{"tools":[{"type":"function","name":"search_records","parameters":`+vertexRecursiveToolParameters+`}]}`), &params))
+			req := &schemas.BifrostResponsesRequest{Provider: provider, Model: "gemini-4-carbon", Params: &params}
+			out, err := ToGeminiResponsesRequest(nil, req)
+			require.NoError(t, err)
+			wire := out.Tools[0].FunctionDeclarations[0].ParametersJSONSchema.(json.RawMessage)
+			assert.NotContains(t, string(wire), `"$ref"`)
+			assert.JSONEq(t, `["filter"]`, gjson.GetBytes(wire, "required").Raw)
+			assert.Equal(t, "string", gjson.GetBytes(wire, "properties.filter.anyOf.1.additionalProperties.anyOf.0.type").String())
+			original, err := providerUtils.MarshalSorted(params.Tools[0].ResponsesToolFunction.Parameters)
+			require.NoError(t, err)
+			assert.JSONEq(t, vertexRecursiveToolParameters, string(original))
+		})
+	}
+}
+
+func BenchmarkVertexResponsesToolParameters(b *testing.B) {
+	for _, tc := range []struct{ name, schema string }{
+		{"plain", `{"type":"object","properties":{"filter":{"type":"string"}}}`},
+		{"recursive", vertexRecursiveToolParameters},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			var params schemas.ResponsesParameters
+			require.NoError(b, schemas.Unmarshal([]byte(`{"tools":[{"type":"function","name":"search_records","parameters":`+tc.schema+`}]}`), &params))
+			req := &schemas.BifrostResponsesRequest{Provider: schemas.Vertex, Model: "gemini-4-carbon", Params: &params}
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := ToGeminiResponsesRequest(nil, req); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }

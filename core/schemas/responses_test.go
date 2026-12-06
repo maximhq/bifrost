@@ -954,6 +954,40 @@ func TestResponsesMessageSurfacesToolSearchIdentity(t *testing.T) {
 	assert.False(t, hosted.IsClientToolSearchItem())
 }
 
+// A Gemini tool search item carries the signature Google issued as encrypted_content. A client
+// replaying it sends the item back verbatim, so the verbatim decode must surface the signature
+// for the Gemini converter to send back, and the bytes must still round-trip unchanged. An item
+// Bifrost builds with only a signature must not gain a null reasoning summary.
+func TestResponsesMessageSurfacesToolSearchSignature(t *testing.T) {
+	for _, raw := range []string{
+		`{"type":"tool_search_call","id":"ts_1","call_id":"ts_1","execution":"server","status":"completed","arguments":{"function_names":["f"]},"encrypted_content":"sig_call"}`,
+		`{"type":"tool_search_output","call_id":"ts_1","execution":"server","status":"completed","tools":[{"type":"function","name":"f"}],"encrypted_content":"sig_result"}`,
+	} {
+		var msg ResponsesMessage
+		require.NoError(t, Unmarshal([]byte(raw), &msg))
+		require.NotNil(t, msg.ResponsesReasoning, raw)
+		assert.Equal(t, gjson.Get(raw, "encrypted_content").String(), *msg.ResponsesReasoning.EncryptedContent)
+		encoded, err := MarshalSorted(msg)
+		require.NoError(t, err)
+		assert.Equal(t, raw, string(encoded))
+	}
+
+	var plain ResponsesMessage
+	require.NoError(t, Unmarshal([]byte(`{"type":"tool_search_call","id":"tsc_1","execution":"server","arguments":{}}`), &plain))
+	assert.Nil(t, plain.ResponsesReasoning, "an item without a signature gains no reasoning")
+
+	built := ResponsesMessage{
+		Type:                  Ptr(ResponsesMessageTypeToolSearchOutput),
+		ToolSearchOutputTools: json.RawMessage(`[{"type":"function","name":"f"}]`),
+		ResponsesToolMessage:  &ResponsesToolMessage{CallID: Ptr("ts_1"), Execution: Ptr("server")},
+		ResponsesReasoning:    &ResponsesReasoning{EncryptedContent: Ptr("sig")},
+	}
+	encoded, err := MarshalSorted(built)
+	require.NoError(t, err)
+	assert.False(t, gjson.GetBytes(encoded, "summary").Exists(), string(encoded))
+	assert.Equal(t, "sig", gjson.GetBytes(encoded, "encrypted_content").String())
+}
+
 // An Anthropic tool_search_call replayed through /v1/responses (Bifrost's own output
 // echoed back) surfaces its name and tool_references, so the Anthropic rebuild keeps
 // the search variant and the discovered tools; the bytes still round-trip unchanged.
@@ -997,6 +1031,17 @@ func TestClientToolSearchFunctionName(t *testing.T) {
 		}
 		return tool
 	}
+	withDeferLoading := func(tool ResponsesTool, deferred bool) ResponsesTool {
+		tool.DeferLoading = Ptr(deferred)
+		return tool
+	}
+	namespace := func(deferLoading *bool, members ...ResponsesTool) ResponsesTool {
+		return ResponsesTool{Type: ResponsesToolTypeNamespace, Name: Ptr("mcp__demo"), DeferLoading: deferLoading,
+			ResponsesToolNamespace: &ResponsesToolNamespace{Tools: members}}
+	}
+	defaultNamespace := func(deferLoading *bool, members ...ResponsesTool) ResponsesTool {
+		return ResponsesTool{Type: ResponsesToolTypeNamespace, Name: Ptr("functions"), DeferLoading: deferLoading, ResponsesToolNamespace: &ResponsesToolNamespace{Tools: members}}
+	}
 	referenceHistory := []ResponsesMessage{
 		{Type: Ptr(ResponsesMessageTypeFunctionCall), ResponsesToolMessage: &ResponsesToolMessage{CallID: Ptr("c1"), Name: Ptr("find_tools")}},
 		{Type: Ptr(ResponsesMessageTypeFunctionCallOutput), ResponsesToolMessage: &ResponsesToolMessage{CallID: Ptr("c1"), Output: &ResponsesToolMessageOutputStruct{
@@ -1015,6 +1060,18 @@ func TestClientToolSearchFunctionName(t *testing.T) {
 		{"nothing deferred", []ResponsesTool{function("tool_search", false), function("get_weather", false)}, nil, ""},
 		{"deferred search name is not the search", []ResponsesTool{function("tool_search", true)}, nil, ""},
 		{"no search function", []ResponsesTool{function("lookup", false), function("get_weather", true)}, nil, ""},
+		// Deferral inside a namespace counts the same way: the member's own defer_loading
+		// when set, otherwise the namespace's.
+		{"deferred namespace", []ResponsesTool{function("ToolSearch", false), namespace(Ptr(true), function("get_weather", false))}, nil, "ToolSearch"},
+		{"deferred member of an eager namespace", []ResponsesTool{function("ToolSearch", false), namespace(nil, function("get_weather", true))}, nil, "ToolSearch"},
+		// The default namespace is the top level under another spelling (Codex and
+		// UnwrapDefaultNamespaceTools treat functions.ToolSearch and ToolSearch alike).
+		{"search in the default namespace", []ResponsesTool{defaultNamespace(nil, function("ToolSearch", false)), namespace(Ptr(true), function("get_weather", false))}, nil, "ToolSearch"},
+		{"deferred search in the default namespace is not the search", []ResponsesTool{defaultNamespace(nil, function("ToolSearch", true)), namespace(Ptr(true), function("get_weather", false))}, nil, ""},
+		{"eager member of a deferred namespace", []ResponsesTool{function("ToolSearch", false), namespace(Ptr(true), withDeferLoading(function("get_weather", false), false))}, nil, ""},
+		// A default-namespace member inherits the namespace's defer_loading like any other.
+		{"search inheriting deferral from the default namespace is not the search", []ResponsesTool{defaultNamespace(Ptr(true), function("ToolSearch", false)), namespace(Ptr(true), function("get_weather", false))}, nil, ""},
+		{"eager search in a deferred default namespace", []ResponsesTool{defaultNamespace(Ptr(true), withDeferLoading(function("ToolSearch", false), false)), namespace(Ptr(true), function("get_weather", false))}, nil, "ToolSearch"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			assert.Equal(t, tc.want, ClientToolSearchFunctionName(tc.tools, tc.input))

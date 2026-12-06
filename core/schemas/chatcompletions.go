@@ -653,7 +653,7 @@ type ToolFunctionParameters struct {
 	Type                 string                      `json:"type"`                           // Type of the parameters
 	Description          *string                     `json:"description,omitempty"`          // Description of the parameters
 	Properties           *OrderedMap                 `json:"properties"`                     // Parameter properties - always include even if empty (required by JSON Schema and some providers like OpenAI)
-	Required             []string                    `json:"required,omitempty"`             // Required parameter names
+	Required             []string                    `json:"required,omitzero"`              // Required parameter names; nil is omitted, [] is kept for strict zero-argument tools
 	AdditionalProperties *AdditionalPropertiesStruct `json:"additionalProperties,omitempty"` // Whether to allow additional properties
 	Enum                 []string                    `json:"enum,omitempty"`                 // Enum values for the parameters
 
@@ -701,12 +701,24 @@ func (t ToolFunctionParameters) MarshalJSON() ([]byte, error) {
 	if t.explicitEmptyObject && !t.hasDefinedSchemaFields() {
 		return []byte("{}"), nil
 	}
+	type Alias ToolFunctionParameters
+	// An empty properties beside a root oneOf/anyOf/allOf constrains nothing and reads
+	// as "no parameters" to some models (Gemini 3 calls the tool with {}), so omit it.
+	if (len(t.OneOf) > 0 || len(t.AnyOf) > 0 || len(t.AllOf) > 0) && (t.Properties == nil || t.Properties.Len() == 0) {
+		data, err := MarshalSorted(struct {
+			Alias
+			Properties *OrderedMap `json:"properties,omitempty"`
+		}{Alias: Alias(t)})
+		if err != nil {
+			return nil, err
+		}
+		return t.keyOrder.Apply(data)
+	}
 	if t.Properties == nil {
 		// Initialize with an empty map (not nil values) so it marshals to {} instead of null
 		// Required by OpenAI and JSON Schema spec
 		t.Properties = &OrderedMap{values: make(map[string]interface{})}
 	}
-	type Alias ToolFunctionParameters
 	data, err := MarshalSorted(Alias(t))
 	if err != nil {
 		return nil, err
@@ -2381,7 +2393,7 @@ type BifrostCost struct {
 	OutputCostDetails     *OutputCostDetails     `json:"output_cost_details,omitempty"`
 	AdditionalCost        float64                `json:"additional_cost,omitempty"`
 	AdditionalCostDetails *AdditionalCostDetails `json:"additional_cost_details,omitempty"`
-	TotalCost             float64                `json:"total_cost,omitempty"`
+	TotalCost             float64                `json:"total_cost"`
 }
 
 // MergeBifrostLLMUsage returns a usage value containing the sum of base and add.

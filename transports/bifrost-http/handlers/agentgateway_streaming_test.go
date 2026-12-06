@@ -101,7 +101,7 @@ func TestAgentGatewaySSEStreamsIncrementallyOverFastHTTPRoute(t *testing.T) {
 	mux.Handle("/rpc", a2asrv.NewJSONRPCHandler(upstreamHandler))
 
 	store := &agentAuthStore{}
-	config := &lib.Config{ClientConfig: &configstore.ClientConfig{A2AExternalClientURL: schemas.NewSecretVar("http://gateway"), EnforceAuthOnInference: false}}
+	config := &lib.Config{LiveStore: liveStoreForTest(t), ClientConfig: &configstore.ClientConfig{A2AExternalClientURL: schemas.NewSecretVar("http://gateway"), EnforceAuthOnInference: false}}
 	manager, err := agent.NewManager(context.Background(), store, nil, "http://gateway", http.DefaultClient, agent.ManagerConfig{PrivateAllowlistProvider: func() []string { return []string{"127.0.0.1"} }, AuthPolicy: AgentGatewayAuthPolicy(config)})
 	require.NoError(t, err)
 	closeManager := sync.OnceFunc(manager.Close)
@@ -109,7 +109,8 @@ func TestAgentGatewaySSEStreamsIncrementallyOverFastHTTPRoute(t *testing.T) {
 	_, err = manager.Create(context.Background(), agent.CreateRequest{Name: "stream-fixture", AgentCardURL: upstream.URL + a2asrv.WellKnownAgentCardPath})
 	require.NoError(t, err)
 
-	h := NewAgentGatewayHandler(manager, nil, config, nil)
+	h, err := NewAgentGatewayHandler(manager, localAgentManager{runtime: manager}, config, pricingOverrideTestGovernanceManager{})
+	require.NoError(t, err)
 	r := router.New()
 	h.RegisterProtocolRoutes(r, AgentGatewayAuthenticationMiddleware(config, &agentAuthCache{store: store}, nil))
 	server := &fasthttp.Server{Handler: r.Handler}
