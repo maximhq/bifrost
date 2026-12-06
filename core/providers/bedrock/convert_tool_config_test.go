@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/maximhq/bifrost/core/providers/anthropic"
+	"github.com/maximhq/bifrost/core/providers/openai"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 )
@@ -2811,6 +2812,76 @@ func TestBedrockConverseIngress_NovaSystemToolPins(t *testing.T) {
 			t.Errorf("expected error to name the unknown tool, got %v", err)
 		}
 	})
+}
+
+func TestBedrockConverseIngress_NovaSystemTools_OpenAIRouteStripsName(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		systemTool     BedrockSystemToolType
+		wantOpenAIType string
+	}{
+		{
+			name:           "nova_grounding",
+			systemTool:     BedrockSystemToolNovaGrounding,
+			wantOpenAIType: string(schemas.ResponsesToolTypeWebSearch),
+		},
+		{
+			name:           "nova_code_interpreter",
+			systemTool:     BedrockSystemToolNovaCodeInterpreter,
+			wantOpenAIType: string(schemas.ResponsesToolTypeCodeInterpreter),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := fmt.Sprintf(`{
+				"messages": [{"role": "user", "content": [{"text": "Search for today's news"}]}],
+				"toolConfig": {
+					"tools": [{"systemTool": {"name": %q}}],
+					"toolChoice": {"tool": {"name": %q}}
+				},
+				"inferenceConfig": {"maxTokens": 500}
+			}`, tc.systemTool, tc.systemTool)
+			var converseReq BedrockConverseRequest
+			if err := json.Unmarshal([]byte(body), &converseReq); err != nil {
+				t.Fatalf("decode: %v", err)
+			}
+			converseReq.ModelID = "openai/gpt-4o"
+
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			bifrostReq, err := converseReq.ToBifrostResponsesRequest(ctx)
+			if err != nil {
+				t.Fatalf("ingress: %v", err)
+			}
+			bifrostReq.Provider = schemas.OpenAI
+			bifrostReq.Model = "gpt-4o"
+
+			openAIReq := openai.ToOpenAIResponsesRequest(ctx, bifrostReq)
+			if openAIReq == nil {
+				t.Fatal("expected non-nil OpenAIResponsesRequest")
+			}
+			raw, err := openAIReq.MarshalJSON()
+			if err != nil {
+				t.Fatalf("marshal: %v", err)
+			}
+			var decoded struct {
+				Tools []map[string]any `json:"tools"`
+			}
+			if err := json.Unmarshal(raw, &decoded); err != nil {
+				t.Fatalf("unmarshal marshaled OpenAI request: %v", err)
+			}
+			if len(decoded.Tools) != 1 {
+				t.Fatalf("expected 1 tool in OpenAI payload, got %d (%s)", len(decoded.Tools), string(raw))
+			}
+			if decoded.Tools[0]["type"] != tc.wantOpenAIType {
+				t.Errorf("expected tool type %q, got %v", tc.wantOpenAIType, decoded.Tools[0]["type"])
+			}
+			if _, hasName := decoded.Tools[0]["name"]; hasName {
+				t.Errorf("expected no top-level name on OpenAI %s tool, got %v (raw=%s)", tc.wantOpenAIType, decoded.Tools[0]["name"], string(raw))
+			}
+			if bifrostReq.Params.Tools[0].Name == nil || *bifrostReq.Params.Tools[0].Name != string(tc.systemTool) {
+				t.Errorf("expected caller's bifrostReq tool Name %q to remain unmutated, got %v", tc.systemTool, bifrostReq.Params.Tools[0].Name)
+			}
+		})
+	}
 }
 
 func TestConvertToolConfigFromFiltered_CustomPin(t *testing.T) {
