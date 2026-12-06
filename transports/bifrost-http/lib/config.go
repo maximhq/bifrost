@@ -4827,6 +4827,11 @@ func mergeGovernanceConfig(ctx context.Context, config *Config, configData *Conf
 						configData.Governance.VirtualKeys[i].Metadata = existingVirtualKey.Metadata
 					}
 					virtualKeysToUpdate = append(virtualKeysToUpdate, configData.Governance.VirtualKeys[i])
+					// The queued write resolves an omitted state under the row lock.
+					// Use the current snapshot for the in-memory config.
+					if newVirtualKey.IsActive == nil {
+						configData.Governance.VirtualKeys[i].IsActive = schemas.Ptr(existingVirtualKey.IsActiveValue())
+					}
 					governanceConfig.VirtualKeys[j] = configData.Governance.VirtualKeys[i]
 				} else {
 					logger.Debug("config hash matches for virtual key %s, keeping DB config", newVirtualKey.ID)
@@ -4836,6 +4841,9 @@ func mergeGovernanceConfig(ctx context.Context, config *Config, configData *Conf
 		}
 		if !found {
 			configData.Governance.VirtualKeys[i].ConfigHash = fileVKHash
+			if newVirtualKey.IsActive == nil {
+				configData.Governance.VirtualKeys[i].IsActive = schemas.Ptr(true)
+			}
 			if configData.Governance.VirtualKeys[i].ID == "" {
 				configData.Governance.VirtualKeys[i].ID = uuid.NewString()
 			}

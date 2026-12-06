@@ -252,6 +252,11 @@ func tableKeyFromSchemaKey(provider tables.TableProvider, key schemas.Key) (tabl
 			return tables.TableKey{}, err
 		}
 		dbKey.VertexAWSWorkloadIdentityJSON = wif
+		batchGCS, err := tables.MarshalVertexBatchGCSConfigJSON(key.VertexKeyConfig.BatchGCSConfig)
+		if err != nil {
+			return tables.TableKey{}, err
+		}
+		dbKey.VertexBatchGCSConfigJSON = batchGCS
 	}
 
 	if key.BedrockKeyConfig != nil {
@@ -931,6 +936,11 @@ func (s *RDBConfigStore) UpdateProvidersConfig(ctx context.Context, providers ma
 					return err
 				}
 				dbKey.VertexAWSWorkloadIdentityJSON = wif
+				batchGCS, err := tables.MarshalVertexBatchGCSConfigJSON(key.VertexKeyConfig.BatchGCSConfig)
+				if err != nil {
+					return err
+				}
+				dbKey.VertexBatchGCSConfigJSON = batchGCS
 			}
 
 			// Handle Bedrock config
@@ -4366,6 +4376,10 @@ func (s *RDBConfigStore) UpdateVirtualKey(ctx context.Context, virtualKey *table
 		}
 	} else {
 		virtualKey.ID = existing.ID
+		// An omitted state preserves the effective state of the locked row.
+		if virtualKey.IsActive == nil {
+			virtualKey.IsActive = schemas.Ptr(existing.IsActiveValue())
+		}
 		// Rotation grace-period state travels with the row: unless the caller is
 		// itself performing a rotation (RotatedAt set), preserve the stored
 		// previous-value fields so a plain update cannot wipe an in-flight grace

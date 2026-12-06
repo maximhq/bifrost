@@ -4758,6 +4758,33 @@ func TestMigrationAddVirtualKeyDisableContentLoggingColumn(t *testing.T) {
 	assert.Equal(t, storedOff.ConfigHash, recomputed, "the stored hash must match what synchronization recomputes")
 }
 
+func TestNormalizeVirtualKeyIsActive(t *testing.T) {
+	const id = "normalize_virtual_key_is_active"
+	step := configstoreMigrationSteps[migrationStepIndex(t, id)]
+	dbs := []namedDB{{"sqlite", setupTestDB(t)}}
+	if pg := trySetupPostgresSchemaStore(t, "vk_active_"+strconv.FormatInt(time.Now().UnixNano(), 10)); pg != nil {
+		dbs = append(dbs, namedDB{"postgres", pg.DB()})
+	}
+	for _, backend := range dbs {
+		t.Run(backend.name, func(t *testing.T) {
+			db := backend.db
+			require.NoError(t, db.Exec("CREATE TABLE governance_virtual_keys (id TEXT PRIMARY KEY, is_active BOOLEAN)").Error)
+			require.NoError(t, db.Exec("INSERT INTO governance_virtual_keys VALUES ('active', TRUE), ('disabled', FALSE), ('legacy', NULL)").Error)
+			require.NoError(t, step.run(context.Background(), db, testMigrationLogger))
+
+			var rows []struct{ IsActive *bool }
+			require.NoError(t, db.Table("governance_virtual_keys").Order("id").Find(&rows).Error)
+			require.Len(t, rows, 3)
+			assert.Equal(t, schemas.Ptr(true), rows[0].IsActive)
+			assert.Equal(t, schemas.Ptr(false), rows[1].IsActive)
+			assert.Equal(t, schemas.Ptr(true), rows[2].IsActive)
+			var applied int64
+			require.NoError(t, db.Table("migrations").Where("id = ?", id).Count(&applied).Error)
+			assert.EqualValues(t, 1, applied)
+		})
+	}
+}
+
 // TestMigrationAddVirtualKeyMetadataColumn pins the metadata column: the migration adds it and is
 // idempotent, a key without metadata reads back with none, and the config hash only moves when the
 // key has metadata, so every pre-existing key keeps the hash synchronization already stored for it.

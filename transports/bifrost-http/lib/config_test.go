@@ -392,6 +392,7 @@ import (
 	"github.com/maximhq/bifrost/framework/modelcatalog"
 	"github.com/maximhq/bifrost/framework/oauth2"
 	"github.com/maximhq/bifrost/framework/objectstore"
+	"github.com/maximhq/bifrost/framework/postgresconn"
 	"github.com/maximhq/bifrost/framework/vectorstore"
 	"github.com/maximhq/bifrost/plugins/governance"
 	otelPlugin "github.com/maximhq/bifrost/plugins/otel"
@@ -10606,6 +10607,96 @@ func TestSQLite_VirtualKey_HashMismatch_FileSync(t *testing.T) {
 	if memVK == nil || memVK.Metadata["cost_center"] != "cc-42" {
 		t.Errorf("Expected API-set metadata to survive the sync in memory, got %+v", memVK)
 	}
+}
+
+func TestVirtualKeyConfigSyncOmittedIsActive(t *testing.T) {
+	initTestLogger()
+	ctx := context.Background()
+	tempDir := createTempDir(t)
+	id := uuid.NewString()
+	expiry := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
+	data := makeConfigDataWithVirtualKeysAndDir(nil, []tables.TableVirtualKey{{
+		ID: id, Name: "key-" + id, Value: *schemas.NewSecretVar("sk-bf-" + id), ExpiresAt: &expiry,
+	}}, tempDir)
+	if port := os.Getenv("BIFROST_REPRO_POSTGRES_PORT"); port != "" {
+		storage := &configstore.PostgresConfig{
+			Host: schemas.NewSecretVar("127.0.0.1"), Port: schemas.NewSecretVar(port),
+			User: schemas.NewSecretVar("bifrost"), Password: schemas.NewSecretVar("bifrost_password"),
+			DBName: schemas.NewSecretVar("bifrost"), SSLMode: schemas.NewSecretVar("disable"),
+		}
+		schema := "vk_sync_" + strings.ReplaceAll(id, "-", "")
+		// Pin both the migration and runtime pools to this test schema.
+		t.Setenv("PGOPTIONS", "-c search_path="+schema)
+		db, err := postgresconn.Open(postgresconn.BuildDSN(storage), storage, nil)
+		require.NoError(t, err)
+		pool, err := db.DB()
+		require.NoError(t, err)
+		t.Cleanup(func() { assert.NoError(t, pool.Close()) })
+		require.NoError(t, db.Exec("CREATE SCHEMA "+schema).Error)
+		t.Cleanup(func() { assert.NoError(t, db.Exec("DROP SCHEMA "+schema+" CASCADE").Error) })
+		var currentSchema string
+		require.NoError(t, db.Raw("SELECT current_schema()").Scan(&currentSchema).Error)
+		require.Equal(t, schema, currentSchema)
+		data.ConfigStoreConfig = &configstore.Config{
+			Enabled: true, Type: configstore.ConfigStoreTypePostgres, Config: storage,
+		}
+	}
+	withConfig := func(check func(*Config)) {
+		t.Helper()
+		createConfigFile(t, tempDir, data)
+		cfg, err := LoadConfig(ctx, tempDir)
+		require.NoError(t, err)
+		defer cfg.Close(ctx)
+		check(cfg)
+	}
+	withConfig(func(cfg *Config) {
+		vk := verifyVirtualKeyInDB(t, cfg.ConfigStore, id)
+		require.Equal(t, schemas.Ptr(true), vk.IsActive)
+		vk.IsActive = schemas.Ptr(false)
+		require.NoError(t, cfg.ConfigStore.UpdateVirtualKey(ctx, vk))
+	})
+
+	expiry = expiry.Add(time.Hour)
+	withConfig(func(cfg *Config) {
+		vk := verifyVirtualKeyInDB(t, cfg.ConfigStore, id)
+		require.NotNil(t, vk.ExpiresAt)
+		assert.True(t, vk.ExpiresAt.Equal(expiry))
+		assert.Equal(t, schemas.Ptr(false), vk.IsActive)
+		live, found := cfg.LiveStore.Collections.VirtualKeys.Get(id)
+		require.True(t, found)
+		assert.False(t, live.Active)
+	})
+}
+
+func TestVirtualKeyConfigSyncPreservesDisableAfterRead(t *testing.T) {
+	initTestLogger()
+	ctx := context.Background()
+	dir := createTempDir(t)
+	data := makeConfigDataWithVirtualKeysAndDir(nil, []tables.TableVirtualKey{{
+		ID: "vk-9810", Name: "key-9810", Value: *schemas.NewSecretVar("sk-bf-vk-9810"),
+	}}, dir)
+	createConfigFile(t, dir, data)
+	cfg, err := LoadConfig(ctx, dir)
+	require.NoError(t, err)
+	defer cfg.Close(ctx)
+
+	snapshot, err := cfg.ConfigStore.GetGovernanceConfig(ctx)
+	require.NoError(t, err)
+	require.Len(t, snapshot.VirtualKeys, 1)
+	// A legacy NULL in the boot snapshot has an effective value of true.
+	snapshot.VirtualKeys[0].IsActive = nil
+	key := snapshot.VirtualKeys[0]
+	// The dashboard commits a disable after config sync reads its snapshot.
+	key.IsActive = schemas.Ptr(false)
+	require.NoError(t, cfg.ConfigStore.UpdateVirtualKey(ctx, &key))
+	data.Governance.VirtualKeys[0].Description = "changed in the file"
+	cfg.GovernanceConfig = snapshot
+	mergeGovernanceConfig(ctx, cfg, data, snapshot)
+
+	assert.Equal(t, schemas.Ptr(true), cfg.GovernanceConfig.VirtualKeys[0].IsActive)
+	updated := verifyVirtualKeyInDB(t, cfg.ConfigStore, key.ID)
+	assert.Equal(t, "changed in the file", updated.Description)
+	assert.Equal(t, schemas.Ptr(false), updated.IsActive)
 }
 
 // TestSQLite_VirtualKey_DBOnlyVK_Preserved tests that VK added via DB is preserved on reload

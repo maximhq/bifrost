@@ -15123,6 +15123,343 @@
       ]
     },
     {
+      "name": "Vertex file and batch operations follow the key bucket list (vertex-bucket-list) [SERIAL]",
+      "description": "A Vertex key that lists buckets in vertex_key_config.batch_gcs_config serves file and batch operations for those buckets only, and inside a bucket's prefix when one is set. The Cloud Storage request carries the key's own Google credentials, so the list is what ties an operation to the buckets the key was set up for. The folder adds one key to the vertex provider, limited to gs://bifrost-harness-listed/uploads/, with placeholder credentials and a model list no request names, so inference never selects it. Each case pins that key with x-bf-api-key-id, so no other vertex key can serve the request, and nothing reaches Google: the refusal is decided before a token is requested. Cases: retrieve from an unlisted bucket, content from the listed bucket outside its prefix, a sibling folder that only shares the prefix's spelling (uploads-archive), and delete in an unlisted bucket all answer 403 naming batch_gcs_config. The last step deletes the key. Keys that list no buckets are unaffected; folder 11b covers them. No provider spend, no Google call.",
+      "item": [
+        {
+          "name": "[EXPECT-200] vertex bucket list setup: add a key limited to one bucket and prefix - vertex bucket list",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.unset('vertexBucketListKeyId');",
+                  "// Key names are unique on the gateway, so each run names its own key: a second run, or a key an interrupted run left behind, cannot make this create fail with 409.",
+                  "pm.collectionVariables.set('vertexBucketListKeyName', 'gcs-bucket-list-harness-' + Date.now() + '-' + Math.floor(Math.random() * 1e9));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('key create exact response status - vertex bucket list', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "// The id is saved before anything else is checked, so the cleanup step still deletes the key when a later check fails.",
+                  "var createdKey = {}; try { createdKey = pm.response.json() || {}; } catch (e) { createdKey = {}; }",
+                  "if (createdKey.id) { pm.collectionVariables.set('vertexBucketListKeyId', createdKey.id); }",
+                  "pm.test('the key has an id - vertex bucket list', function () {",
+                  "  pm.expect(createdKey.id, 'failed: ' + pm.response.text()).to.be.a('string').and.not.empty;",
+                  "});",
+                  "pm.test('the key keeps its bucket list - vertex bucket list', function () {",
+                  "  var buckets = (((createdKey.vertex_key_config || {}).batch_gcs_config || {}).buckets) || [];",
+                  "  pm.expect(buckets.length, 'failed: ' + pm.response.text()).to.equal(1);",
+                  "  pm.expect(buckets[0].bucket_name, 'failed: ' + pm.response.text()).to.equal('bifrost-harness-listed');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/providers/vertex/keys",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\": \"{{vertexBucketListKeyName}}\", \"weight\": 1, \"models\": [\"gcs-bucket-list-harness-unused\"], \"vertex_key_config\": {\"project_id\": \"harness-project\", \"region\": \"us-central1\", \"auth_credentials\": \"harness-placeholder-credentials\", \"batch_gcs_config\": {\"buckets\": [{\"bucket_name\": \"bifrost-harness-listed\", \"prefix\": \"uploads/\"}]}}}"
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-403] vertex file retrieve from a bucket the key does not list - vertex bucket list",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var ready = pm.collectionVariables.get('vertexBucketListKeyId');",
+                  "pm.test('prerequisite vertexBucketListKeyId exists - vertex bucket list', function () { pm.expect(ready, 'the setup step did not create the key').to.be.a('string').and.not.empty; });",
+                  "if (!ready && pm.execution && pm.execution.skipRequest) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('retrieve from an unlisted bucket exact response status - vertex bucket list', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(403);",
+                  "});",
+                  "pm.test('retrieve from an unlisted bucket is refused by the key bucket list, before any Google call - vertex bucket list', function () {",
+                  "  pm.expect(pm.response.text(), 'failed: ' + pm.response.text()).to.include('batch_gcs_config');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-api-key-id",
+                "value": "{{vertexBucketListKeyId}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/files/gs%3A%2F%2Fbifrost-harness-unlisted%2Fuploads%2Fa.jsonl?provider=vertex",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "files",
+                "gs%3A%2F%2Fbifrost-harness-unlisted%2Fuploads%2Fa.jsonl"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "vertex"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-403] vertex file content from the listed bucket outside its prefix - vertex bucket list",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var ready = pm.collectionVariables.get('vertexBucketListKeyId');",
+                  "pm.test('prerequisite vertexBucketListKeyId exists - vertex bucket list', function () { pm.expect(ready, 'the setup step did not create the key').to.be.a('string').and.not.empty; });",
+                  "if (!ready && pm.execution && pm.execution.skipRequest) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('content outside the prefix exact response status - vertex bucket list', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(403);",
+                  "});",
+                  "pm.test('content outside the prefix is refused by the key bucket list, before any Google call - vertex bucket list', function () {",
+                  "  pm.expect(pm.response.text(), 'failed: ' + pm.response.text()).to.include('batch_gcs_config');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-api-key-id",
+                "value": "{{vertexBucketListKeyId}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/files/gs%3A%2F%2Fbifrost-harness-listed%2Fprivate%2Fa.jsonl/content?provider=vertex",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "files",
+                "gs%3A%2F%2Fbifrost-harness-listed%2Fprivate%2Fa.jsonl",
+                "content"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "vertex"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-403] vertex file retrieve from a folder that only shares the prefix spelling - vertex bucket list",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var ready = pm.collectionVariables.get('vertexBucketListKeyId');",
+                  "pm.test('prerequisite vertexBucketListKeyId exists - vertex bucket list', function () { pm.expect(ready, 'the setup step did not create the key').to.be.a('string').and.not.empty; });",
+                  "if (!ready && pm.execution && pm.execution.skipRequest) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('retrieve from uploads-archive exact response status - vertex bucket list', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(403);",
+                  "});",
+                  "pm.test('retrieve from uploads-archive is refused by the key bucket list, before any Google call - vertex bucket list', function () {",
+                  "  pm.expect(pm.response.text(), 'failed: ' + pm.response.text()).to.include('batch_gcs_config');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-api-key-id",
+                "value": "{{vertexBucketListKeyId}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/files/gs%3A%2F%2Fbifrost-harness-listed%2Fuploads-archive%2Fa.jsonl?provider=vertex",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "files",
+                "gs%3A%2F%2Fbifrost-harness-listed%2Fuploads-archive%2Fa.jsonl"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "vertex"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-403] vertex file delete in a bucket the key does not list - vertex bucket list",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var ready = pm.collectionVariables.get('vertexBucketListKeyId');",
+                  "pm.test('prerequisite vertexBucketListKeyId exists - vertex bucket list', function () { pm.expect(ready, 'the setup step did not create the key').to.be.a('string').and.not.empty; });",
+                  "if (!ready && pm.execution && pm.execution.skipRequest) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('delete in an unlisted bucket exact response status - vertex bucket list', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(403);",
+                  "});",
+                  "pm.test('delete in an unlisted bucket is refused by the key bucket list, before any Google call - vertex bucket list', function () {",
+                  "  pm.expect(pm.response.text(), 'failed: ' + pm.response.text()).to.include('batch_gcs_config');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-api-key-id",
+                "value": "{{vertexBucketListKeyId}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/files/gs%3A%2F%2Fbifrost-harness-unlisted%2Fuploads%2Fa.jsonl?provider=vertex",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "files",
+                "gs%3A%2F%2Fbifrost-harness-unlisted%2Fuploads%2Fa.jsonl"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "vertex"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-200] vertex bucket list cleanup: delete the key - vertex bucket list",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var ready = pm.collectionVariables.get('vertexBucketListKeyId');",
+                  "pm.test('prerequisite vertexBucketListKeyId exists - vertex bucket list', function () { pm.expect(ready, 'the setup step did not create the key').to.be.a('string').and.not.empty; });",
+                  "if (!ready && pm.execution && pm.execution.skipRequest) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('key delete exact response status - vertex bucket list', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "pm.collectionVariables.unset('vertexBucketListKeyId');"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/providers/vertex/keys/{{vertexBucketListKeyId}}"
+          }
+        }
+      ]
+    },
+    {
       "name": "11c. Vertex Batches (/openai + native passthrough)",
       "description": "Vertex batch prediction is GCS-backed. CRUD (create/list/retrieve/cancel) runs via the OpenAI drop-in (/openai/v1/batches, routed by provider=vertex); the base64 batch ids round-trip through every endpoint. The last two rows exercise the native genai surface raw passthrough: a verbatim Vertex BatchPredictionJob body POSTed to .../batchPredictionJobs is forwarded as-is and the native job resource is returned. All [PREVIEW]-tagged: needs a gateway Vertex provider key + a GCS bucket, plus vertexProject/vertexLocation for the native rows. Set vertexGcsBucket, vertexProject and run with --env-var include_preview=1.",
       "item": [
@@ -164526,6 +164863,422 @@
       ]
     },
     {
+      "name": "Bedrock file and batch operations follow the key bucket list (bedrock-bucket-list) [SERIAL]",
+      "description": "A Bedrock key that lists buckets in bedrock_key_config.batch_s3_config serves file and batch operations for those buckets only, and inside a bucket's prefix when one is set. The S3 request is signed with the key's own AWS credentials, so the list is what ties an operation to the buckets the key was set up for. The folder creates its own Bedrock-backed provider (bedrock-bucket-list-harness) with one key limited to s3://bifrost-harness-listed/jobs/ and placeholder credentials, so no other key can serve the request and nothing reaches AWS: the refusal is decided before a request is signed. Cases: retrieve from an unlisted bucket, content from the listed bucket outside its prefix, a sibling folder that only shares the prefix's spelling (jobs-archive), and delete in an unlisted bucket all answer 403 naming batch_s3_config. A batch create is refused the same way for an output in an unlisted bucket, an output in the listed bucket outside its prefix, and an input in an unlisted bucket; the role and model in those requests are placeholders, because the refusal comes before anything is sent to AWS. The last step deletes the provider. Step 1 reads the provider list and deletes a provider left by an interrupted run when one is there. Keys that list no buckets are unaffected; folder 102 covers them. No provider spend, no AWS call.",
+      "item": [
+        {
+          "name": "bedrock bucket list setup: remove a provider left by an earlier run - bedrock bucket list",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// The provider list always answers 200, so this row needs no status tag. A provider left by an",
+                  "// interrupted run is deleted here; any answer but 200 to that delete fails the row.",
+                  "var text = pm.response.text();",
+                  "var providers = []; try { providers = (pm.response.json() || {}).providers || []; } catch (e) { providers = []; }",
+                  "var stale = providers.filter(function (p) { return p && p.name === 'bedrock-bucket-list-harness'; });",
+                  "pm.test('provider list read - bedrock bucket list', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + text).to.equal(200);",
+                  "});",
+                  "if (stale.length > 0) {",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/providers/bedrock-bucket-list-harness', method: 'DELETE', header: { 'Content-Type': 'application/json' } }, function (err, res) {",
+                  "    pm.test('stale provider removed - bedrock bucket list', function () {",
+                  "      pm.expect(err, 'failed: ' + err).to.equal(null);",
+                  "      pm.expect(res.code, 'failed: ' + res.text()).to.equal(200);",
+                  "    });",
+                  "  });",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/providers"
+          }
+        },
+        {
+          "name": "[EXPECT-200] bedrock bucket list setup: create the Bedrock-backed provider - bedrock bucket list",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('provider create exact response status - bedrock bucket list', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/providers",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"provider\": \"bedrock-bucket-list-harness\", \"custom_provider_config\": {\"base_provider_type\": \"bedrock\", \"is_key_less\": false}}"
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-200] bedrock bucket list setup: add a key limited to one bucket and prefix - bedrock bucket list",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('key create exact response status - bedrock bucket list', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "pm.test('the key keeps its bucket list - bedrock bucket list', function () {",
+                  "  var buckets = ((((pm.response.json() || {}).bedrock_key_config || {}).batch_s3_config || {}).buckets) || [];",
+                  "  pm.expect(buckets.length, 'failed: ' + pm.response.text()).to.equal(1);",
+                  "  pm.expect(buckets[0].bucket_name, 'failed: ' + pm.response.text()).to.equal('bifrost-harness-listed');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/providers/bedrock-bucket-list-harness/keys",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\": \"bucket-list-key\", \"value\": \"\", \"models\": [\"*\"], \"weight\": 1, \"bedrock_key_config\": {\"access_key\": \"AKIAHARNESSPLACEHOLDER\", \"secret_key\": \"harness-placeholder-secret\", \"region\": \"us-east-1\", \"batch_s3_config\": {\"buckets\": [{\"bucket_name\": \"bifrost-harness-listed\", \"prefix\": \"jobs/\"}]}}}"
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-403] bedrock file retrieve from a bucket the key does not list - bedrock bucket list",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('retrieve from an unlisted bucket exact response status - bedrock bucket list', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(403);",
+                  "});",
+                  "pm.test('retrieve from an unlisted bucket is refused by the key bucket list, before any AWS call - bedrock bucket list', function () {",
+                  "  pm.expect(pm.response.text(), 'failed: ' + pm.response.text()).to.include('batch_s3_config');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/files/s3%3A%2F%2Fbifrost-harness-unlisted%2Fjobs%2Fa.jsonl?provider=bedrock-bucket-list-harness",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "files",
+                "s3%3A%2F%2Fbifrost-harness-unlisted%2Fjobs%2Fa.jsonl"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "bedrock-bucket-list-harness"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-403] bedrock file content from the listed bucket outside its prefix - bedrock bucket list",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('content outside the prefix exact response status - bedrock bucket list', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(403);",
+                  "});",
+                  "pm.test('content outside the prefix is refused by the key bucket list, before any AWS call - bedrock bucket list', function () {",
+                  "  pm.expect(pm.response.text(), 'failed: ' + pm.response.text()).to.include('batch_s3_config');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/files/s3%3A%2F%2Fbifrost-harness-listed%2Fprivate%2Fa.jsonl/content?provider=bedrock-bucket-list-harness",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "files",
+                "s3%3A%2F%2Fbifrost-harness-listed%2Fprivate%2Fa.jsonl",
+                "content"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "bedrock-bucket-list-harness"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-403] bedrock file retrieve from a folder that only shares the prefix spelling - bedrock bucket list",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('retrieve from jobs-archive exact response status - bedrock bucket list', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(403);",
+                  "});",
+                  "pm.test('retrieve from jobs-archive is refused by the key bucket list, before any AWS call - bedrock bucket list', function () {",
+                  "  pm.expect(pm.response.text(), 'failed: ' + pm.response.text()).to.include('batch_s3_config');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/files/s3%3A%2F%2Fbifrost-harness-listed%2Fjobs-archive%2Fa.jsonl?provider=bedrock-bucket-list-harness",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "files",
+                "s3%3A%2F%2Fbifrost-harness-listed%2Fjobs-archive%2Fa.jsonl"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "bedrock-bucket-list-harness"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-403] bedrock file delete in a bucket the key does not list - bedrock bucket list",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('delete in an unlisted bucket exact response status - bedrock bucket list', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(403);",
+                  "});",
+                  "pm.test('delete in an unlisted bucket is refused by the key bucket list, before any AWS call - bedrock bucket list', function () {",
+                  "  pm.expect(pm.response.text(), 'failed: ' + pm.response.text()).to.include('batch_s3_config');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/files/s3%3A%2F%2Fbifrost-harness-unlisted%2Fjobs%2Fa.jsonl?provider=bedrock-bucket-list-harness",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "files",
+                "s3%3A%2F%2Fbifrost-harness-unlisted%2Fjobs%2Fa.jsonl"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "bedrock-bucket-list-harness"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-403] bedrock batch create with its output in a bucket the key does not list - bedrock bucket list",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('batch output in an unlisted bucket exact response status - bedrock bucket list', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(403);",
+                  "});",
+                  "pm.test('batch output in an unlisted bucket is refused by the key bucket list, before any AWS call - bedrock bucket list', function () {",
+                  "  pm.expect(pm.response.text(), 'failed: ' + pm.response.text()).to.include('batch_s3_config');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/v1/batches",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock-bucket-list-harness/anthropic.claude-3-haiku-20240307-v1:0\",\n  \"input_file_id\": \"s3://bifrost-harness-listed/jobs/in.jsonl\",\n  \"role_arn\": \"arn:aws:iam::123456789012:role/bifrost-harness-placeholder\",\n  \"output_s3_uri\": \"s3://bifrost-harness-unlisted/jobs/out/\"\n}"
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-403] bedrock batch create with its output in the listed bucket outside its prefix - bedrock bucket list",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('batch output outside the prefix exact response status - bedrock bucket list', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(403);",
+                  "});",
+                  "pm.test('batch output outside the prefix is refused by the key bucket list, before any AWS call - bedrock bucket list', function () {",
+                  "  pm.expect(pm.response.text(), 'failed: ' + pm.response.text()).to.include('batch_s3_config');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/v1/batches",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock-bucket-list-harness/anthropic.claude-3-haiku-20240307-v1:0\",\n  \"input_file_id\": \"s3://bifrost-harness-listed/jobs/in.jsonl\",\n  \"role_arn\": \"arn:aws:iam::123456789012:role/bifrost-harness-placeholder\",\n  \"output_s3_uri\": \"s3://bifrost-harness-listed/private/out/\"\n}"
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-403] bedrock batch create with its input in a bucket the key does not list - bedrock bucket list",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('batch input in an unlisted bucket exact response status - bedrock bucket list', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(403);",
+                  "});",
+                  "pm.test('batch input in an unlisted bucket is refused by the key bucket list, before any AWS call - bedrock bucket list', function () {",
+                  "  pm.expect(pm.response.text(), 'failed: ' + pm.response.text()).to.include('batch_s3_config');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/v1/batches",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock-bucket-list-harness/anthropic.claude-3-haiku-20240307-v1:0\",\n  \"input_file_id\": \"s3://bifrost-harness-unlisted/jobs/in.jsonl\",\n  \"role_arn\": \"arn:aws:iam::123456789012:role/bifrost-harness-placeholder\",\n  \"output_s3_uri\": \"s3://bifrost-harness-listed/jobs/out/\"\n}"
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-200] bedrock bucket list cleanup: delete the provider - bedrock bucket list",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('provider delete exact response status - bedrock bucket list', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/providers/bedrock-bucket-list-harness"
+          }
+        }
+      ]
+    },
+    {
       "name": "103. Stream chunks carry only delta - no message object or empty reasoning noise (#7294) (stream-chunk-shape)",
       "description": "Issue #7294: with a DeepSeek-shaped OpenAI-compatible upstream (ModelScope), every streamed /v1/chat/completions chunk carried a full `message` object next to `delta` plus empty reasoning, reasoning_content, and reasoning_details fields on content-phase chunks. Bifrost passed the message object through (BifrostResponseChoice decodes both embedded shapes) and amplified the empty reasoning noise (UnmarshalJSON folded \"\" into a non-nil Reasoning, synthesized an empty details entry, and MarshalJSON re-emitted both spellings). Reasoning-aware clients rendered a fresh \"[Thinking 0.0s]\" block between every piece of the answer. Fixed by normalizing empty reasoning to absent in the schema unmarshalers and dropping the non-stream choice shape whenever a delta is present in the OpenAI-family stream loop. 103.1 pins the chunk shape on the plain OpenAI path; 103.2 pins it on a reasoning-emitting model and additionally asserts real (non-empty) reasoning deltas still stream, guarding against over-pruning.",
       "item": [
@@ -205456,6 +206209,124 @@
       ]
     },
     {
+      "name": "MCP OAuth client registration limit per address (register-limit) [SERIAL]",
+      "description": "Pins the per-address limit on POST /oauth2/register (RFC 7591 dynamic client registration is open by design, and every accepted registration is a stored row). One address may make 60 valid registration attempts per hour; the next is answered 429 temporarily_unavailable with Retry-After and no client_id. Case 1 sends 60 registrations from its pre-request script, each of which must answer 201 or 429 (earlier folders in the same run register from the same address, so some of the allowance may already be spent), then sends one more and expects 429. Case 2 sends a body with no redirect_uris and expects 400: validation runs before the count, so a malformed request is told what is wrong even from an address that is past the limit. This folder uses up the address's allowance for the hour, so it sits after the last folder that registers a client, and a second run against the same server inside that hour gets 429 in those earlier folders; restart the server between runs. Needs mcp_server_auth_mode oauth or both, which the harness profile sets. The case names carry the mcp keyword so PROVIDER=mcp runs keep them, like the other MCP OAuth rows. No provider spend.",
+      "item": [
+        {
+          "name": "[EXPECT-429] mcp oauth2 register past 60 registrations from one address - register limit",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var unexpected = [];",
+                  "var sent = 0;",
+                  "function next() {",
+                  "  if (sent >= 60) {",
+                  "    pm.collectionVariables.set('registerLimitUnexpected', unexpected.join('; '));",
+                  "    return;",
+                  "  }",
+                  "  sent++;",
+                  "  pm.sendRequest({",
+                  "    url: pm.variables.get('baseUrl') + '/oauth2/register',",
+                  "    method: 'POST',",
+                  "    header: { 'Content-Type': 'application/json' },",
+                  "    body: { mode: 'raw', raw: '{\"client_name\": \"register-limit harness\", \"redirect_uris\": [\"http://127.0.0.1:1234/cb\"]}' }",
+                  "  }, function (err, res) {",
+                  "    if (err) {",
+                  "      unexpected.push('request ' + sent + ': ' + err);",
+                  "    } else if (res.code !== 201 && res.code !== 429) {",
+                  "      unexpected.push('request ' + sent + ': ' + res.code + ' ' + res.text());",
+                  "    }",
+                  "    next();",
+                  "  });",
+                  "}",
+                  "pm.collectionVariables.unset('registerLimitUnexpected');",
+                  "next();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('the 60 registrations before the limit answered 201 or 429 - register limit', function () {",
+                  "  pm.expect(pm.collectionVariables.get('registerLimitUnexpected'), 'failed: ' + pm.collectionVariables.get('registerLimitUnexpected')).to.equal('');",
+                  "});",
+                  "pm.test('registration past the limit exact response status - register limit', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(429);",
+                  "});",
+                  "pm.test('registration past the limit says when to retry and issues no client - register limit', function () {",
+                  "  var body = pm.response.json();",
+                  "  pm.expect(body.error, 'failed: ' + pm.response.text()).to.equal('temporarily_unavailable');",
+                  "  pm.expect(body.client_id, 'failed: ' + pm.response.text()).to.equal(undefined);",
+                  "  pm.expect(Number(pm.response.headers.get('Retry-After')), 'failed: Retry-After ' + pm.response.headers.get('Retry-After')).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/oauth2/register",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"client_name\": \"register-limit harness\", \"redirect_uris\": [\"http://127.0.0.1:1234/cb\"]}"
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-400] mcp oauth2 register with no redirect_uris is still told what is wrong past the limit - register limit",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('malformed registration past the limit exact response status - register limit', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(400);",
+                  "});",
+                  "pm.test('malformed registration is refused for its content, not for the limit - register limit', function () {",
+                  "  var body = pm.response.json();",
+                  "  pm.expect(body.error, 'failed: ' + pm.response.text()).to.equal('invalid_redirect_uri');",
+                  "  pm.expect(body.error_description, 'failed: ' + pm.response.text()).to.include('redirect_uris');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/oauth2/register",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"client_name\": \"register-limit harness\"}"
+            }
+          }
+        }
+      ]
+    },
+    {
       "name": "Code mode execution budget",
       "description": "Requires the default Starlark code-mode implementation. Exercises local computations only, with no upstream provider requests.",
       "item": [
@@ -205657,6 +206528,361 @@
             "body": {
               "mode": "raw",
               "raw": "{\n  \"id\": \"code-mode-budget-try-except-hint\",\n  \"type\": \"function\",\n  \"function\": {\n    \"name\": \"executeToolCode\",\n    \"arguments\": \"{\\\"code\\\": \\\"try:\\\\n    x = 1\\\\nexcept:\\\\n    x = 0\\\"}\"\n  }\n}"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "Browser origins on inference routes while no credential is required (open-inference-origin) [SERIAL]",
+      "description": "With enforce_auth_on_inference off the gateway answers anyone who can route to it. A web page open in a browser on that network has the same position, and allowed_origins of \"*\" would let any site call the gateway from the visitor's browser. So while no credential is required, a request carrying an Origin header reaches an inference route only from the gateway's own origin, a localhost origin, or an origin the operator listed by name; the bare \"*\" does not count. The folder saves the client config, turns enforce_auth_on_inference off with allowed_origins [\"*\"], and calls GET /v1/models (no provider spend): another site's origin is refused with 403 and a message naming the setting; the same call with no Origin header (an SDK, CLI or server) and with a localhost origin is not refused. It then restores the saved config and checks both settings are back. Deployments that require a credential are unaffected and are covered by the existing CORS folders. The rule is the same for every provider; the case names carry the openai keyword so a PROVIDER=openai run keeps the folder, like the other gateway-level rows.",
+      "item": [
+        {
+          "name": "openai setup: read current config and save enforce_auth_on_inference and allowed_origins - open-inference-origin",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.unset('openInferenceOriginClientConfig');",
+                  "pm.collectionVariables.unset('openInferenceOriginOriginal');",
+                  "pm.collectionVariables.unset('openInferenceOriginApplied');",
+                  "pm.test('open-inference-origin: read the stored client config', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var cc = pm.response.json().client_config;",
+                  "  pm.expect(cc, pm.response.text()).to.be.an('object');",
+                  "  // The folder sends this config back unchanged, and PUT /api/config refuses log_retention_days below 1.",
+                  "  // A row an older build left at 0 is reported here; the folder never writes a retention the profile did not have.",
+                  "  pm.expect(cc.log_retention_days >= 1, 'the saved log_retention_days is ' + cc.log_retention_days + ', which PUT /api/config refuses, so this folder cannot send the config back. Set log_retention_days to 1 or more on this profile and run again').to.equal(true);",
+                  "  pm.collectionVariables.set('openInferenceOriginClientConfig', JSON.stringify(cc));",
+                  "  pm.collectionVariables.set('openInferenceOriginOriginal', JSON.stringify({ enforce_auth_on_inference: cc.enforce_auth_on_inference === true, allowed_origins: cc.allowed_origins || [] }));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/config?from_db=true",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ],
+              "query": [
+                {
+                  "key": "from_db",
+                  "value": "true"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "openai setup: turn inference auth off and allow every origin - open-inference-origin",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var ready = pm.collectionVariables.get('openInferenceOriginClientConfig');",
+                  "pm.test('prerequisite: the stored client config was read - open-inference-origin', function () { pm.expect(ready, 'the read-config step did not save the client config, so this request is not sent').to.be.a('string').and.not.empty; });",
+                  "if (!ready && pm.execution && pm.execution.skipRequest) pm.execution.skipRequest();",
+                  "var cc = JSON.parse(pm.collectionVariables.get('openInferenceOriginClientConfig') || '{}');",
+                  "cc.enforce_auth_on_inference = false;",
+                  "cc.allowed_origins = ['*'];",
+                  "pm.variables.set('openInferenceOriginBody', JSON.stringify({ client_config: cc }));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('open-inference-origin: inference auth off and allowed_origins set to the wildcard', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  pm.collectionVariables.set('openInferenceOriginApplied', 'yes');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/config",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{openInferenceOriginBody}}"
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-403] openai list models from another site's origin is refused while no credential is required - open-inference-origin",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var applied = pm.collectionVariables.get('openInferenceOriginApplied');",
+                  "pm.test('prerequisite: setup turned inference auth off and allowed every origin - open-inference-origin', function () { pm.expect(applied, 'the setup step did not apply the origin config, so this request is not sent').to.equal('yes'); });",
+                  "if (applied !== 'yes' && pm.execution && pm.execution.skipRequest) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('another site exact response status - open-inference-origin', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(403);",
+                  "});",
+                  "pm.test('another site is told why and how to allow the origin - open-inference-origin', function () {",
+                  "  pm.expect(pm.response.text(), 'failed: ' + pm.response.text()).to.include('enforce_auth_on_inference is off');",
+                  "  pm.expect(pm.response.text(), 'failed: ' + pm.response.text()).to.include('allowed_origins');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Origin",
+                "value": "https://bifrost-harness-other-site.example"
+              }
+            ],
+            "url": "{{baseUrl}}/v1/models"
+          }
+        },
+        {
+          "name": "[EXPECT-200] openai list models with no Origin header is unaffected - open-inference-origin",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var applied = pm.collectionVariables.get('openInferenceOriginApplied');",
+                  "pm.test('prerequisite: setup turned inference auth off and allowed every origin - open-inference-origin', function () { pm.expect(applied, 'the setup step did not apply the origin config, so this request is not sent').to.equal('yes'); });",
+                  "if (applied !== 'yes' && pm.execution && pm.execution.skipRequest) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('a request with no Origin header is not refused by the origin rule - open-inference-origin', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "  pm.expect(pm.response.text(), 'failed: ' + pm.response.text()).to.not.include('enforce_auth_on_inference is off');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/v1/models"
+          }
+        },
+        {
+          "name": "[EXPECT-200] openai list models from a localhost origin is allowed - open-inference-origin",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var applied = pm.collectionVariables.get('openInferenceOriginApplied');",
+                  "pm.test('prerequisite: setup turned inference auth off and allowed every origin - open-inference-origin', function () { pm.expect(applied, 'the setup step did not apply the origin config, so this request is not sent').to.equal('yes'); });",
+                  "if (applied !== 'yes' && pm.execution && pm.execution.skipRequest) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('a localhost origin is not refused by the origin rule - open-inference-origin', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "  pm.expect(pm.response.text(), 'failed: ' + pm.response.text()).to.not.include('enforce_auth_on_inference is off');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Origin",
+                "value": "http://localhost:3000"
+              }
+            ],
+            "url": "{{baseUrl}}/v1/models"
+          }
+        },
+        {
+          "name": "openai cleanup: restore the original config - open-inference-origin",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var ready = pm.collectionVariables.get('openInferenceOriginClientConfig');",
+                  "pm.test('prerequisite: the stored client config was read - open-inference-origin', function () { pm.expect(ready, 'the read-config step did not save the client config, so this request is not sent').to.be.a('string').and.not.empty; });",
+                  "if (!ready && pm.execution && pm.execution.skipRequest) pm.execution.skipRequest();",
+                  "var cc = JSON.parse(pm.collectionVariables.get('openInferenceOriginClientConfig') || '{}');",
+                  "pm.variables.set('openInferenceOriginBody', JSON.stringify({ client_config: cc }));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('open-inference-origin: original client config restored', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/config",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{openInferenceOriginBody}}"
+            }
+          }
+        },
+        {
+          "name": "openai cleanup: enforce_auth_on_inference and allowed_origins are back to what they were - open-inference-origin",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var ready = pm.collectionVariables.get('openInferenceOriginClientConfig');",
+                  "pm.test('prerequisite: the stored client config was read - open-inference-origin', function () { pm.expect(ready, 'the read-config step did not save the client config, so this request is not sent').to.be.a('string').and.not.empty; });",
+                  "if (!ready && pm.execution && pm.execution.skipRequest) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('open-inference-origin: enforce_auth_on_inference and allowed_origins are back to what they were', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var cc = pm.response.json().client_config || {};",
+                  "  pm.expect({ enforce_auth_on_inference: cc.enforce_auth_on_inference === true, allowed_origins: cc.allowed_origins || [] }, pm.response.text()).to.eql(JSON.parse(pm.collectionVariables.get('openInferenceOriginOriginal') || '{}'));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/config?from_db=true",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ],
+              "query": [
+                {
+                  "key": "from_db",
+                  "value": "true"
+                }
+              ]
             }
           }
         }
@@ -304781,6 +306007,599 @@
               }
             }
           ]
+        }
+      ]
+    },
+    {
+      "name": "Relay calls need a caller credential when inference auth is enforced (relay-caller-credential) [SERIAL]",
+      "description": "Wire-level pins for which credentials admit a relay call (/relay/{name}/{path}) when client.enforce_auth_on_inference is on. A relay call runs on the credential stored on the relay; a caller's direct provider key (x-bf-direct-key: true plus a bearer value) is never used for it, so it does not say who is calling. With inference auth on, a relay call is admitted only with a virtual key or an authenticated identity. [SERIAL]: the rows change client config every other row depends on, so the harness runs this folder in its own pass, alone against the gateway. It reads the stored client config, creates a run-scoped virtual key granted harness-relay-pricing, sends the full config back with enforce_auth_on_inference and allow_direct_keys on, and afterwards restores and verifies the original config and deletes the key. Rows: (1) a relay call carrying only a direct key answers 401 virtual_key_required and never reaches the upstream, where it used to be forwarded; (2) the same call with the granted virtual key answers 200 on the relay's own credential; (3) a relay call with no credential at all answers 401 virtual_key_required, as before. The rows name no provider, so no provider fork selects them. The relay is harness-relay-pricing from the shared profile (tests/integrations/python/config.json), which points at the local upstream fixture tests/e2e/api/runners/relay-upstream-fixture.mjs on 127.0.0.1:8783; make run-provider-harness-test starts it before the gateway and no third-party API is called. Each relay request mints its own id and sends it as ?tag=, which the fixture counts. Run with FEATURE=\"relay-caller-credential\".",
+      "item": [
+        {
+          "name": "setup: read current config and save enforce_auth_on_inference and allow_direct_keys - relay-caller-credential",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.unset('relayCallerCredClientConfig');",
+                  "pm.collectionVariables.unset('relayCallerCredOriginal');",
+                  "pm.collectionVariables.unset('relayCallerCredApplied');",
+                  "pm.test('relay-caller-credential: read the stored client config', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var cc = pm.response.json().client_config;",
+                  "  pm.expect(cc, pm.response.text()).to.be.an('object');",
+                  "  // The folder sends this config back unchanged, and PUT /api/config refuses log_retention_days below 1.",
+                  "  // A row an older build left at 0 is reported here; the folder never writes a retention the profile did not have.",
+                  "  pm.expect(cc.log_retention_days >= 1, 'the saved log_retention_days is ' + cc.log_retention_days + ', which PUT /api/config refuses, so this folder cannot send the config back. Set log_retention_days to 1 or more on this profile and run again').to.equal(true);",
+                  "  pm.collectionVariables.set('relayCallerCredClientConfig', JSON.stringify(cc));",
+                  "  pm.collectionVariables.set('relayCallerCredOriginal', JSON.stringify({ allow_direct_keys: cc.allow_direct_keys === true, enforce_auth_on_inference: cc.enforce_auth_on_inference === true }));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/config?from_db=true",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ],
+              "query": [
+                {
+                  "key": "from_db",
+                  "value": "true"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "setup: create a run-scoped virtual key granted harness-relay-pricing - relay-caller-credential",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var text = pm.response.text();",
+                  "pm.collectionVariables.set('relayCallerCredVkId', '');",
+                  "pm.collectionVariables.set('relayCallerCredVkValue', '');",
+                  "pm.test('granted key created: HTTP 200', function () { pm.expect(pm.response.code, 'expected 200, got: ' + text).to.eql(200); });",
+                  "var body = {}; try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "var vk = body.virtual_key || {};",
+                  "var value = (vk.value && typeof vk.value === 'object') ? vk.value.value : vk.value;",
+                  "pm.test('the key has an id and a value', function () {",
+                  "  pm.expect(vk.id, text).to.be.a('string').and.not.empty;",
+                  "  pm.expect(value, text).to.be.a('string').and.not.empty;",
+                  "});",
+                  "pm.collectionVariables.set('relayCallerCredVkId', vk.id || '');",
+                  "pm.collectionVariables.set('relayCallerCredVkValue', value || '');"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/governance/virtual-keys",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "governance",
+                "virtual-keys"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"name\": \"harness-relay-caller-credential-{{$timestamp}}\",\n  \"is_active\": true,\n  \"relay_grants\": [\n    {\n      \"relay_name\": \"harness-relay-pricing\"\n    }\n  ]\n}"
+            }
+          }
+        },
+        {
+          "name": "setup: turn inference auth and direct keys on - relay-caller-credential",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var ready = pm.collectionVariables.get('relayCallerCredClientConfig');",
+                  "pm.test('prerequisite: the stored client config was read - relay-caller-credential', function () { pm.expect(ready, 'the read-config step did not save the client config, so this request is not sent').to.be.a('string').and.not.empty; });",
+                  "if (!ready && pm.execution && pm.execution.skipRequest) pm.execution.skipRequest();",
+                  "var cc = JSON.parse(pm.collectionVariables.get('relayCallerCredClientConfig') || '{}');",
+                  "cc.allow_direct_keys = true;",
+                  "cc.enforce_auth_on_inference = true;",
+                  "pm.variables.set('relayCallerCredBody', JSON.stringify({ client_config: cc }));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('relay-caller-credential: inference auth and direct keys both on', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  pm.collectionVariables.set('relayCallerCredApplied', 'on');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/config",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{relayCallerCredBody}}"
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-401] a relay call carrying only a direct key is refused with virtual_key_required and the upstream is never called - relay-caller-credential",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var applied = pm.collectionVariables.get('relayCallerCredApplied');",
+                  "pm.test('prerequisite: inference auth and direct keys were turned on - relay-caller-credential', function () { pm.expect(applied, 'the setup step did not turn inference auth and direct keys on, so this request is not sent').to.equal('on'); });",
+                  "if (applied !== 'on' && pm.execution && pm.execution.skipRequest) pm.execution.skipRequest();",
+                  "// A fresh id per request: sent as x-request-id (the Relay Logs row id) and as ?tag= (the upstream fixture's hit counter).",
+                  "pm.variables.set('relayReqId', 'relay-' + Date.now() + '-' + Math.floor(Math.random() * 1e6) + '-c1');"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Inference auth and direct keys are both on. The call carries x-bf-direct-key: true and a bearer value, and no virtual key.",
+                  "// A relay runs on its own stored credential, so the direct key admits nothing here; a 200 means the call was forwarded.",
+                  "var UPSTREAM = pm.variables.get('relayUpstreamUrl') || 'http://127.0.0.1:8783';",
+                  "var ID = pm.variables.get('relayReqId');",
+                  "// How many requests carrying this case's tag reached the local upstream fixture.",
+                  "function upstreamHits(cb) {",
+                  "  pm.sendRequest({ url: UPSTREAM + '/__relay/hits?tag=' + encodeURIComponent(ID), method: 'GET' }, function (err, res) {",
+                  "    var ok = !err && res && res.code === 200;",
+                  "    pm.test('the relay upstream fixture answers on ' + UPSTREAM, function () {",
+                  "      pm.expect(ok, 'start it with: node tests/e2e/api/runners/relay-upstream-fixture.mjs (' + (err ? String(err) : res.code) + ')').to.be.true;",
+                  "    });",
+                  "    cb(ok ? res.json().hits : -1);",
+                  "  });",
+                  "}",
+                  "var text = pm.response.text();",
+                  "var j = {}; try { j = pm.response.json() || {}; } catch (e) { j = {}; }",
+                  "pm.test('direct key only: HTTP 401', function () { pm.expect(pm.response.code, 'expected 401, got: ' + text).to.eql(401); });",
+                  "pm.test('direct key only: refusal type virtual_key_required with a message', function () {",
+                  "  pm.expect(j.type, text).to.eql('virtual_key_required');",
+                  "  pm.expect(j.error && j.error.message, text).to.be.a('string').and.include('is required');",
+                  "});",
+                  "upstreamHits(function (n) {",
+                  "  pm.test('direct key only: the upstream was never called', function () { pm.expect(n, 'upstream hits for ' + ID).to.eql(0); });",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-request-id",
+                "value": "{{relayReqId}}"
+              },
+              {
+                "key": "x-bf-direct-key",
+                "value": "true"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer not-a-real-provider-key"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/relay/harness-relay-pricing/v1/echo?tag={{relayReqId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "relay",
+                "harness-relay-pricing",
+                "v1",
+                "echo"
+              ],
+              "query": [
+                {
+                  "key": "tag",
+                  "value": "{{relayReqId}}"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"probe\": true\n}"
+            }
+          }
+        },
+        {
+          "name": "a relay call with the granted virtual key is relayed on the relay credential - relay-caller-credential",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var applied = pm.collectionVariables.get('relayCallerCredApplied');",
+                  "pm.test('prerequisite: inference auth and direct keys were turned on - relay-caller-credential', function () { pm.expect(applied, 'the setup step did not turn inference auth and direct keys on, so this request is not sent').to.equal('on'); });",
+                  "if (applied !== 'on' && pm.execution && pm.execution.skipRequest) pm.execution.skipRequest();",
+                  "// A fresh id per request: sent as x-request-id (the Relay Logs row id) and as ?tag= (the upstream fixture's hit counter).",
+                  "pm.variables.set('relayReqId', 'relay-' + Date.now() + '-' + Math.floor(Math.random() * 1e6) + '-c2');"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var UPSTREAM = pm.variables.get('relayUpstreamUrl') || 'http://127.0.0.1:8783';",
+                  "var ID = pm.variables.get('relayReqId');",
+                  "// How many requests carrying this case's tag reached the local upstream fixture.",
+                  "function upstreamHits(cb) {",
+                  "  pm.sendRequest({ url: UPSTREAM + '/__relay/hits?tag=' + encodeURIComponent(ID), method: 'GET' }, function (err, res) {",
+                  "    var ok = !err && res && res.code === 200;",
+                  "    pm.test('the relay upstream fixture answers on ' + UPSTREAM, function () {",
+                  "      pm.expect(ok, 'start it with: node tests/e2e/api/runners/relay-upstream-fixture.mjs (' + (err ? String(err) : res.code) + ')').to.be.true;",
+                  "    });",
+                  "    cb(ok ? res.json().hits : -1);",
+                  "  });",
+                  "}",
+                  "var text = pm.response.text();",
+                  "pm.test('the setup row produced a virtual key', function () {",
+                  "  pm.expect(pm.collectionVariables.get('relayCallerCredVkValue'), 'no key value from the setup row').to.be.a('string').that.is.not.empty;",
+                  "});",
+                  "pm.test('granted key: HTTP 200', function () { pm.expect(pm.response.code, 'expected 200, got: ' + text).to.eql(200); });",
+                  "var j = {}; try { j = pm.response.json() || {}; } catch (e) { j = {}; }",
+                  "var h = j.headers || {};",
+                  "pm.test('granted key: the upstream got the relay credential and the request', function () {",
+                  "  pm.expect(h.authorization, text).to.eql('Bearer sk-harness-relay-upstream');",
+                  "  pm.expect(j.method + ' ' + j.path, text).to.eql('POST /v1/echo');",
+                  "});",
+                  "upstreamHits(function (n) {",
+                  "  pm.test('granted key: the upstream was called once', function () { pm.expect(n, 'upstream hits for ' + ID).to.eql(1); });",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-request-id",
+                "value": "{{relayReqId}}"
+              },
+              {
+                "key": "x-bf-vk",
+                "value": "{{relayCallerCredVkValue}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/relay/harness-relay-pricing/v1/echo?tag={{relayReqId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "relay",
+                "harness-relay-pricing",
+                "v1",
+                "echo"
+              ],
+              "query": [
+                {
+                  "key": "tag",
+                  "value": "{{relayReqId}}"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"probe\": true\n}"
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-401] a relay call with no credential at all is refused with virtual_key_required and the upstream is never called - relay-caller-credential",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var applied = pm.collectionVariables.get('relayCallerCredApplied');",
+                  "pm.test('prerequisite: inference auth and direct keys were turned on - relay-caller-credential', function () { pm.expect(applied, 'the setup step did not turn inference auth and direct keys on, so this request is not sent').to.equal('on'); });",
+                  "if (applied !== 'on' && pm.execution && pm.execution.skipRequest) pm.execution.skipRequest();",
+                  "// A fresh id per request: sent as x-request-id (the Relay Logs row id) and as ?tag= (the upstream fixture's hit counter).",
+                  "pm.variables.set('relayReqId', 'relay-' + Date.now() + '-' + Math.floor(Math.random() * 1e6) + '-c3');"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Unchanged behavior: with inference auth on, a relay call that carries nothing is refused.",
+                  "var UPSTREAM = pm.variables.get('relayUpstreamUrl') || 'http://127.0.0.1:8783';",
+                  "var ID = pm.variables.get('relayReqId');",
+                  "// How many requests carrying this case's tag reached the local upstream fixture.",
+                  "function upstreamHits(cb) {",
+                  "  pm.sendRequest({ url: UPSTREAM + '/__relay/hits?tag=' + encodeURIComponent(ID), method: 'GET' }, function (err, res) {",
+                  "    var ok = !err && res && res.code === 200;",
+                  "    pm.test('the relay upstream fixture answers on ' + UPSTREAM, function () {",
+                  "      pm.expect(ok, 'start it with: node tests/e2e/api/runners/relay-upstream-fixture.mjs (' + (err ? String(err) : res.code) + ')').to.be.true;",
+                  "    });",
+                  "    cb(ok ? res.json().hits : -1);",
+                  "  });",
+                  "}",
+                  "var text = pm.response.text();",
+                  "var j = {}; try { j = pm.response.json() || {}; } catch (e) { j = {}; }",
+                  "pm.test('no credential: HTTP 401', function () { pm.expect(pm.response.code, 'expected 401, got: ' + text).to.eql(401); });",
+                  "pm.test('no credential: refusal type virtual_key_required with a message', function () {",
+                  "  pm.expect(j.type, text).to.eql('virtual_key_required');",
+                  "  pm.expect(j.error && j.error.message, text).to.be.a('string').and.include('is required');",
+                  "});",
+                  "upstreamHits(function (n) {",
+                  "  pm.test('no credential: the upstream was never called', function () { pm.expect(n, 'upstream hits for ' + ID).to.eql(0); });",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-request-id",
+                "value": "{{relayReqId}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/relay/harness-relay-pricing/v1/echo?tag={{relayReqId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "relay",
+                "harness-relay-pricing",
+                "v1",
+                "echo"
+              ],
+              "query": [
+                {
+                  "key": "tag",
+                  "value": "{{relayReqId}}"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"probe\": true\n}"
+            }
+          }
+        },
+        {
+          "name": "cleanup: restore the original config - relay-caller-credential",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var ready = pm.collectionVariables.get('relayCallerCredClientConfig');",
+                  "pm.test('prerequisite: the stored client config was read - relay-caller-credential', function () { pm.expect(ready, 'the read-config step did not save the client config, so this request is not sent').to.be.a('string').and.not.empty; });",
+                  "if (!ready && pm.execution && pm.execution.skipRequest) pm.execution.skipRequest();",
+                  "var cc = JSON.parse(pm.collectionVariables.get('relayCallerCredClientConfig') || '{}');",
+                  "pm.variables.set('relayCallerCredBody', JSON.stringify({ client_config: cc }));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('relay-caller-credential: original client config restored', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/config",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{relayCallerCredBody}}"
+            }
+          }
+        },
+        {
+          "name": "cleanup: enforce_auth_on_inference and allow_direct_keys are back to what they were - relay-caller-credential",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var ready = pm.collectionVariables.get('relayCallerCredClientConfig');",
+                  "pm.test('prerequisite: the stored client config was read - relay-caller-credential', function () { pm.expect(ready, 'the read-config step did not save the client config, so this request is not sent').to.be.a('string').and.not.empty; });",
+                  "if (!ready && pm.execution && pm.execution.skipRequest) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('relay-caller-credential: allow_direct_keys and enforce_auth_on_inference are back to what they were', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var cc = pm.response.json().client_config || {};",
+                  "  pm.expect({ allow_direct_keys: cc.allow_direct_keys === true, enforce_auth_on_inference: cc.enforce_auth_on_inference === true }, pm.response.text()).to.eql(JSON.parse(pm.collectionVariables.get('relayCallerCredOriginal') || '{}'));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/config?from_db=true",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ],
+              "query": [
+                {
+                  "key": "from_db",
+                  "value": "true"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "cleanup: delete the run-scoped virtual key - relay-caller-credential",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('prerequisite: the setup row created the virtual key - relay-caller-credential', function () { pm.expect(pm.collectionVariables.get('relayCallerCredVkId'), 'the setup row did not create a virtual key, so this request is not sent').to.be.a('string').and.not.empty; });",
+                  "if (!pm.collectionVariables.get('relayCallerCredVkId') && pm.execution && pm.execution.skipRequest) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('granted key deleted: HTTP 200', function () { pm.expect(pm.response.code, 'expected 200, got: ' + pm.response.text()).to.eql(200); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/governance/virtual-keys/{{relayCallerCredVkId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "governance",
+                "virtual-keys",
+                "{{relayCallerCredVkId}}"
+              ]
+            }
+          }
         }
       ]
     },
