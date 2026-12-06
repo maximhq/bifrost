@@ -1146,7 +1146,7 @@
 			"traceHeadersHelp": "Enviado apenas para o endpoint de rastreamento, além dos cabeçalhos comuns.",
 			"format": "Formato",
 			"exportTimeout": "Tempo- limite de exportação (segundos)",
-			"exportTimeoutHelp": "Tempo máximo para exportar traces ou métricas via HTTP, incluindo novas tentativas de exportar métricas HTTP (1–60 segundos). Deixe em branco para usar 5 segundos para traces e 10 segundos para métricas HTTP. Não se aplica a métricas gRPC.",
+			"exportTimeoutHelp": "Tempo máximo para exportar traces (via HTTP ou gRPC) ou métricas HTTP, incluindo novas tentativas de exportar métricas HTTP (1–60 segundos). Deixe em branco para usar 5 segundos para traces e 10 segundos para métricas HTTP. Não se aplica a métricas gRPC.",
 			"requestHeaders": "Cabeçalhos de Pedido",
 			"optional": "(Opcional)",
 			"requestHeadersHelp": "Lista separada por vírgulas de cabeçalhos de requisição para capturar e emitir como atributos de span. Suporta nomes exatos e padrões wildcard (por exemplo, x-custom-* captura todos os cabeçalhos com esse prefixo, * captura todos os cabeçalhos; note que * capturará cabeçalhos sensíveis como a Autorização).",

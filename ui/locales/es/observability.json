@@ -1146,7 +1146,7 @@
 			"traceHeadersHelp": "Se envía sólo al punto final de traza, además de los encabezados comunes.",
 			"format": "Formato",
 			"exportTimeout": "Tiempo de exportación (segundos)",
-			"exportTimeoutHelp": "Tiempo máximo para exportar trazas o métricas por HTTP, incluidos los reintentos de métricas por HTTP (1–60 segundos). Deja el campo en blanco para usar 5 segundos para las trazas y 10 segundos para las métricas por HTTP. No se aplica a las métricas por gRPC.",
+			"exportTimeoutHelp": "Tiempo máximo para exportar trazas (por HTTP o gRPC) o métricas por HTTP, incluidos los reintentos de métricas por HTTP (1–60 segundos). Deja el campo en blanco para usar 5 segundos para las trazas y 10 segundos para las métricas por HTTP. No se aplica a las métricas por gRPC.",
 			"requestHeaders": "Solicitud de encabezados",
 			"optional": "(Opcional)",
 			"requestHeadersHelp": "Lista separada de encabezados de solicitud para capturar y emitir como atributos de lapso. Admite nombres exactos y patrones de comodín (por ejemplo, x-custom-* captura todos los encabezados con ese prefijo, * captura todos los encabezados; note que * capturará encabezados sensibles como la autorización).",

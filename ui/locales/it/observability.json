@@ -1146,7 +1146,7 @@
 			"traceHeadersHelp": "Inviate solo all'endpoint delle tracce, oltre alle intestazioni comuni.",
 			"format": "Formato",
 			"exportTimeout": "Timeout di esportazione (secondi)",
-			"exportTimeoutHelp": "Durata massima per un’esportazione di tracce o di metriche via HTTP, inclusi i tentativi successivi per le metriche HTTP (1–60 secondi). Lascia il campo vuoto per usare 5 secondi per le tracce e 10 secondi per le metriche HTTP. Non si applica alle metriche gRPC.",
+			"exportTimeoutHelp": "Durata massima per un’esportazione di tracce (HTTP o gRPC) o di metriche HTTP, inclusi i tentativi successivi per le metriche HTTP (1–60 secondi). Lascia il campo vuoto per usare 5 secondi per le tracce e 10 secondi per le metriche HTTP. Non si applica alle metriche gRPC.",
 			"requestHeaders": "Intestazioni di richiesta",
 			"optional": "(Facoltativo)",
 			"requestHeadersHelp": "Elenco separato da virgole di intestazioni di richiesta da acquisire ed emettere come attributi dello span. Supporta nomi esatti e pattern con caratteri jolly (ad es. x-custom-* acquisisce tutte le intestazioni con quel prefisso, * acquisisce tutte le intestazioni; nota che * acquisirà intestazioni sensibili come Authorization).",
