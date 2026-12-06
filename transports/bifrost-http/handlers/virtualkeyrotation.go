@@ -97,7 +97,13 @@ func (r *VirtualKeyRotator) RotateVirtualKey(ctx context.Context, vkID string) (
 	}
 	preloadedVk, err := r.governanceManager.ReloadVirtualKey(ctx, vk.ID)
 	if err != nil {
-		stored := rotatedKeyWithRelations(rotated, vk)
+		// Memory did not follow the write, so the answer comes from the database: the key read
+		// again after the commit, with its relations as they are stored now. Only if that read
+		// fails too is the answer put together from the row the rotation stored.
+		stored, readErr := r.configStore.GetVirtualKey(ctx, vk.ID)
+		if readErr != nil || stored == nil {
+			stored = rotatedKeyWithRelations(rotated, vk)
+		}
 		hydrateVKGovernanceFromStore(ctx, r.configStore, stored)
 		return stored, &lib.SavedNotAppliedError{Err: fmt.Errorf("virtual key rotated in database but failed to reload in-memory state: %w", err)}
 	}
@@ -105,8 +111,8 @@ func (r *VirtualKeyRotator) RotateVirtualKey(ctx context.Context, vkID string) (
 	return preloadedVk, nil
 }
 
-// rotatedKeyWithRelations is the answer when memory could not be reloaded: the row as the
-// rotation stored it, so a column another request changed since the first read is not
+// rotatedKeyWithRelations is the answer when memory could not be reloaded and the key could not
+// be read again either: the row as the rotation stored it, so a column another request changed since the first read is not
 // answered from that read, with the relations and resolver-filled fields of the first
 // read, which the store's row does not carry.
 func rotatedKeyWithRelations(rotated, read *configstoreTables.TableVirtualKey) *configstoreTables.TableVirtualKey {
