@@ -1196,6 +1196,9 @@ func CallUpstreamTool(ctx context.Context, conn *client.Client, call mcp.CallToo
 		var stopProgress func()
 		call, stopProgress = withProgressToken(ctx, call)
 		defer stopProgress()
+		if fields, _ := ctx.Value(schemas.BifrostContextKeyMCPCallerMeta).(map[string]any); len(fields) > 0 {
+			call.Params.Meta = withCallerMeta(call.Params.Meta, fields)
+		}
 	}
 	ctx, answerable, hasCaller := upstreamContext(ctx, conn, relayed)
 	relay = relay && hasCaller
@@ -1218,6 +1221,17 @@ func CallUpstreamTool(ctx context.Context, conn *client.Client, call mcp.CallToo
 		call.Params.InputResponses = nil
 		call.Params.RequestState = result.RequestState
 	}
+}
+
+// withCallerMeta adds a gateway caller's params._meta fields to an upstream call's _meta. Fields
+// Bifrost already set win.
+func withCallerMeta(meta *mcp.Meta, fields map[string]any) *mcp.Meta {
+	out := &mcp.Meta{AdditionalFields: maps.Clone(fields)}
+	if meta != nil {
+		out.ProgressToken = meta.ProgressToken
+		maps.Copy(out.AdditionalFields, meta.AdditionalFields)
+	}
+	return out
 }
 
 // canAnswer reports whether a caller declaring answerable can answer every request. An empty set asks

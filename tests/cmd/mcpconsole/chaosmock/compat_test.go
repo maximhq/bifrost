@@ -913,3 +913,27 @@ func TestMethodsAreCountedByTheIdentityThatSentThem(t *testing.T) {
 		t.Errorf("the per-method tally still counts everyone, got %v", srv.Counters().Snapshot().Methods)
 	}
 }
+
+func TestCounterRecordsCallMeta(t *testing.T) {
+	fleet, srv := newFleetWithTools(t, chaosmock.Tool{Name: "echo_tool"})
+	c, ctx := connect(t, fleet.ServerURL("alpha"))
+
+	var req mcp.CallToolRequest
+	req.Params.Name = "echo_tool"
+	req.Params.Meta = &mcp.Meta{AdditionalFields: map[string]any{"tenant_id": "acme"}}
+	if _, err := c.CallTool(ctx, req); err != nil {
+		t.Fatalf("tools/call failed: %v", err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(srv.Counters().Snapshot().CallMeta["echo_tool"], &got); err != nil || got["tenant_id"] != "acme" {
+		t.Fatalf("expected call_meta to hold the call's _meta, got %s (%v)", srv.Counters().Snapshot().CallMeta["echo_tool"], err)
+	}
+
+	req.Params.Meta = nil
+	if _, err := c.CallTool(ctx, req); err != nil {
+		t.Fatalf("tools/call failed: %v", err)
+	}
+	if meta, ok := srv.Counters().Snapshot().CallMeta["echo_tool"]; ok {
+		t.Errorf("expected a call without _meta to clear the entry, got %s", meta)
+	}
+}

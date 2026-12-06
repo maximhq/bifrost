@@ -546,6 +546,11 @@ func (s *Server) handleToolsCall(req *request, identity string, f Faults, header
 	}
 
 	s.counters.call(tool.Name, identity)
+	var raw struct {
+		Meta json.RawMessage `json:"_meta"`
+	}
+	_ = json.Unmarshal(req.Params, &raw) // already decoded above, so it cannot fail here
+	s.counters.callMeta(tool.Name, raw.Meta)
 
 	// A per-tool fault has already replaced the server-wide set in f (see
 	// Server.callFaults), so one broken tool on an otherwise healthy server

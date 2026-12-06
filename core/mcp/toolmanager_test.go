@@ -1938,3 +1938,83 @@ func TestGetToolPerClient_AppOnlyToolsOfPerUserClients(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "only callable from an MCP App")
 }
+
+// A gateway caller's params._meta reaches the upstream on tools/call.
+func TestExecuteTool_ForwardsGatewayCallerMeta(t *testing.T) {
+	var seen atomic.Pointer[mcpgo.Meta]
+	s := server.NewMCPServer("meta-upstream", "1.0.0", server.WithToolCapabilities(true))
+	s.AddTool(mcpgo.NewTool("echo"), func(_ context.Context, req mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
+		seen.Store(req.Params.Meta)
+		return mcpgo.NewToolResultText("ok"), nil
+	})
+	ts := httptest.NewServer(server.NewStreamableHTTPServer(s))
+	t.Cleanup(ts.Close)
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
+	t.Cleanup(func() { _ = m.Cleanup() })
+	config := &schemas.MCPClientConfig{
+		ID: "meta-relay", Name: "upstream", ConnectionType: schemas.MCPConnectionTypeHTTP,
+		ConnectionString: schemas.NewSecretVar(ts.URL), ToolsToExecute: []string{"*"},
+	}
+	accountOf(m).set(config)
+	require.NoError(t, m.connectToMCPClient(context.Background(), config))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	t.Cleanup(cancel)
+	bfCtx := schemas.NewBifrostContext(ctx, schemas.NoDeadline)
+	bfCtx.SetValue(schemas.BifrostContextKeyMCPCallerMeta, map[string]any{"tenant_id": "acme", "traceparent": "00-abc-01"})
+	name := "upstream-echo"
+	_, bErr := m.ExecuteChatTool(bfCtx, &schemas.ChatAssistantMessageToolCall{
+		Function: schemas.ChatAssistantMessageToolCallFunction{Name: &name, Arguments: "{}"},
+	})
+	require.Nil(t, bErr)
+	require.NotNil(t, seen.Load(), "the upstream must receive _meta")
+	assert.Equal(t, "acme", seen.Load().AdditionalFields["tenant_id"])
+	assert.Equal(t, "00-abc-01", seen.Load().AdditionalFields["traceparent"])
+}
+
+// Fields Bifrost sets on the upstream call's _meta win over the caller's.
+func TestWithCallerMeta_BifrostFieldsWin(t *testing.T) {
+	own := &mcpgo.Meta{ProgressToken: "bifrost-token", AdditionalFields: map[string]any{"trace": "bifrost"}}
+	got := withCallerMeta(own, map[string]any{"trace": "caller", "tenant_id": "acme"})
+	assert.Equal(t, "bifrost-token", got.ProgressToken)
+	assert.Equal(t, map[string]any{"trace": "bifrost", "tenant_id": "acme"}, got.AdditionalFields)
+	assert.Equal(t, map[string]any{"trace": "bifrost"}, own.AdditionalFields, "the call's own _meta is not modified")
+}
+
+// BenchmarkCallUpstreamTool measures one relayed tools/call to an in-process upstream with and without
+// caller _meta.
+func BenchmarkCallUpstreamTool(b *testing.B) {
+	s := server.NewMCPServer("bench-upstream", "1.0.0", server.WithToolCapabilities(true))
+	s.AddTool(mcpgo.NewTool("echo"), func(context.Context, mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
+		return mcpgo.NewToolResultText("ok"), nil
+	})
+	ts := httptest.NewServer(server.NewStreamableHTTPServer(s))
+	defer ts.Close()
+	conn, err := client.NewStreamableHttpClient(ts.URL)
+	require.NoError(b, err)
+	defer conn.Close()
+	ctx := context.Background()
+	require.NoError(b, conn.Start(ctx))
+	_, err = conn.Initialize(ctx, mcpgo.InitializeRequest{})
+	require.NoError(b, err)
+
+	for _, bc := range []struct {
+		name string
+		meta map[string]any
+	}{{"no_caller_meta", nil}, {"caller_meta", map[string]any{"tenant_id": "acme", "traceparent": "00-abc-01"}}} {
+		b.Run(bc.name, func(b *testing.B) {
+			callCtx := ctx
+			if bc.meta != nil {
+				callCtx = context.WithValue(ctx, schemas.BifrostContextKeyMCPCallerMeta, bc.meta)
+			}
+			call := mcpgo.CallToolRequest{Request: mcpgo.Request{Method: string(mcpgo.MethodToolsCall)}, Params: mcpgo.CallToolParams{Name: "echo"}}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if _, err := CallUpstreamTool(callCtx, conn, call, true); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}

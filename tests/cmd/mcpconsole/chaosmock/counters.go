@@ -1,6 +1,8 @@
 package chaosmock
 
 import (
+	"encoding/json"
+	"maps"
 	"sort"
 	"sync"
 )
@@ -51,6 +53,9 @@ type CountersSnapshot struct {
 	// sent it, identity first, so a test can prove which credential a
 	// discovery used. Requests from no identity are only in Methods.
 	MethodsByIdentity map[string]map[string]int64 `json:"methods_by_identity"`
+	// CallMeta holds the params._meta of the last tools/call each resolved tool received, verbatim,
+	// so a test can prove which request metadata a client forwarded. A call without _meta clears it.
+	CallMeta map[string]json.RawMessage `json:"call_meta"`
 }
 
 // TotalCalls sums Calls across every tool.
@@ -94,6 +99,7 @@ func newSnapshot() CountersSnapshot {
 		SessionRequests:   map[string]int64{},
 		MethodsByIdentity: map[string]map[string]int64{},
 		Handshakes:        []Handshake{},
+		CallMeta:          map[string]json.RawMessage{},
 	}
 }
 
@@ -166,6 +172,17 @@ func (c *Counters) call(tool, identity string) {
 	c.mu.Unlock()
 }
 
+// callMeta records the params._meta of the last call to tool; a call without one deletes it.
+func (c *Counters) callMeta(tool string, meta json.RawMessage) {
+	c.mu.Lock()
+	if len(meta) == 0 {
+		delete(c.d.CallMeta, tool)
+	} else {
+		c.d.CallMeta[tool] = append(json.RawMessage(nil), meta...)
+	}
+	c.mu.Unlock()
+}
+
 // progressCall counts one call to tool that was sent progress.
 func (c *Counters) progressCall(tool string) {
 	c.mu.Lock()
@@ -210,6 +227,7 @@ func (c *Counters) Snapshot() CountersSnapshot {
 	out.Methods = copyCounts(c.d.Methods)
 	out.SessionRequests = copyCounts(c.d.SessionRequests)
 	out.Handshakes = append([]Handshake{}, c.d.Handshakes...)
+	out.CallMeta = maps.Clone(c.d.CallMeta)
 	out.MethodsByIdentity = make(map[string]map[string]int64, len(c.d.MethodsByIdentity))
 	for identity, methods := range c.d.MethodsByIdentity {
 		out.MethodsByIdentity[identity] = copyCounts(methods)

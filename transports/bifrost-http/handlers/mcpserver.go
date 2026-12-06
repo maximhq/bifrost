@@ -506,6 +506,7 @@ func (h *MCPServerHandler) runTool(ctx context.Context, toolName string, declare
 	// Execute the tool via tool executor
 	ctx = withInputResumption(withCallerCapabilities(ctx), request.Params.MultiRoundTripParams)
 	ctx = withProgressRelay(ctx, request.Params.Meta)
+	ctx = withCallerMeta(ctx, request.Params.Meta)
 	toolMessage, err := h.toolExecutor.ExecuteChatMCPTool(ctx, &toolCall)
 	if err != nil {
 		logger.Debug("[mcp-server] tool handler error tool=%q error=%s", toolName, bifrost.GetErrorMessage(err))

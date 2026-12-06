@@ -2993,3 +2993,51 @@ func TestSyncMCPServerOnANilHandlerDoesNothing(t *testing.T) {
 		t.Fatalf("SyncMCPServer on a nil handler = %v, want nil", err)
 	}
 }
+
+// metaRecordingToolManager records the caller _meta the gateway hands core.
+type metaRecordingToolManager struct {
+	echoToolManager
+	meta atomic.Pointer[map[string]any]
+}
+
+func (m *metaRecordingToolManager) ExecuteChatMCPTool(ctx context.Context, call *schemas.ChatAssistantMessageToolCall) (*schemas.ChatMessage, *schemas.BifrostError) {
+	meta, _ := ctx.Value(schemas.BifrostContextKeyMCPCallerMeta).(map[string]any)
+	m.meta.Store(&meta)
+	return m.echoToolManager.ExecuteChatMCPTool(ctx, call)
+}
+
+// A caller's tools/call params._meta reaches core, minus the keys that describe the caller's own hop.
+func TestMCPGateway_ForwardsCallerMeta(t *testing.T) {
+	for _, version := range []string{mcp.ProtocolVersion20250618, mcp.ProtocolVersion20260728} {
+		t.Run(version, func(t *testing.T) {
+			tm := &metaRecordingToolManager{echoToolManager: echoToolManager{fakeInstructionsToolManager{}}}
+			h, err := NewMCPServerHandler(context.Background(), &lib.Config{LiveStore: liveStoreForTest(t), ClientConfig: &configstore.ClientConfig{}}, tm, nil, nil)
+			require.NoError(t, err)
+			baseURL := startGateway(t, h)
+
+			ctx := context.Background()
+			tr, err := transport.NewStreamableHTTP(baseURL + "/mcp")
+			require.NoError(t, err)
+			c := client.NewClient(tr, client.WithProtocolVersion(version))
+			require.NoError(t, c.Start(ctx))
+			t.Cleanup(func() { _ = c.Close() })
+			init := mcp.InitializeRequest{}
+			init.Params.ProtocolVersion = version
+			_, err = c.Initialize(ctx, init)
+			require.NoError(t, err)
+
+			call := mcp.CallToolRequest{}
+			call.Params.Name = "gw-echo"
+			call.Params.Arguments = map[string]any{"msg": "hi"}
+			call.Params.Meta = &mcp.Meta{ProgressToken: "p1", AdditionalFields: map[string]any{
+				"tenant_id":                        "acme",
+				"io.modelcontextprotocol/logLevel": "debug",
+			}}
+			_, err = c.CallTool(ctx, call)
+			require.NoError(t, err)
+
+			require.NotNil(t, tm.meta.Load())
+			assert.Equal(t, map[string]any{"tenant_id": "acme"}, *tm.meta.Load())
+		})
+	}
+}

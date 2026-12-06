@@ -524,6 +524,7 @@ something other than one call (`methods`, `init_fail`, `bad_version`,
 | `methods` | every JSON-RPC request received, counted as it arrives, before any fault, credential or session check can answer it. A call answered with an injected status, a 401 or a 404 still counts, so retries are countable. Unimplemented methods count too, so a surprise surfaces. |
 | `methods_by_identity` | the same count split by the identity that sent each request, identity first (`{"alice":{"tools/list":1}}`), so a test can prove which credential a discovery used. A request from no identity is only in `methods`. |
 | `faulted` | how many responses were injected failures rather than real ones |
+| `call_meta` | the `params._meta` of the last `tools/call` each resolved tool received, verbatim (`{"echo_tool":{"tenant_id":"acme"}}`), so a test can prove which request metadata a client forwarded and which it held back. A later call without `_meta` removes the tool's entry. |
 | `handshakes` | every `initialize` and `server/discover` the server answered, in order, with the version the client `requested` and the one it was answered with (`negotiated`), which is how a client's version cap is checked |
 
 **Connection counts are not the HTTP reconnect signal.** Every mcp-go streamable
