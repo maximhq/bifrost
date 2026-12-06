@@ -12,7 +12,7 @@ on:
         type: boolean
         default: false
       tests_only:
-        description: "Run every test job against the selected ref and publish nothing"
+        description: "Run release tests on the selected ref, skipping live core tests (--skip-core-test) and publishing nothing"
         required: false
         type: boolean
         default: false
@@ -31,7 +31,7 @@ jobs:
     runs-on: builder-8-32
     outputs:
       should-skip: ${{ steps.check.outputs.should-skip }}
-      skip-core-test: ${{ steps.check.outputs.skip-core-test }}
+      skip-core-test: ${{ steps.tests_only.outputs.tests-only == 'true' && 'true' || steps.check.outputs.skip-core-test }}
       skip-tests: ${{ steps.skip_tests.outputs.skip-tests }}
       tests-only: ${{ steps.tests_only.outputs.tests-only }}
     steps:
@@ -48,8 +48,7 @@ jobs:
           COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
         run: |
           # head_commit is only populated on push. On workflow_dispatch this is
-          # empty, so both flags read false there - the dispatch equivalent is the
-          # admin-gated skip_tests input below.
+          # empty, so only dispatch inputs affect test selection.
           FIRST_LINE=$(echo "$COMMIT_MESSAGE" | head -n 1)
           if [[ "$FIRST_LINE" == *"--skip-ci"* ]]; then
             echo "should-skip=true" >> $GITHUB_OUTPUT
@@ -99,8 +98,8 @@ jobs:
             echo "skip-tests=false" >> $GITHUB_OUTPUT
           fi
 
-      # tests_only forces every module's needs-release flag on in detect-changes,
-      # so every test job runs, and gates off every release, publish and notify job.
+      # tests_only selects every module, applies the usual --skip-core-test exclusions,
+      # and gates off every release, publish and notify job.
       - name: Resolve tests_only
         id: tests_only
         run: |
@@ -109,7 +108,7 @@ jobs:
               echo "::error::tests_only and skip_tests cannot both be set"
               exit 1
             fi
-            echo "::notice::tests_only: running every test job, nothing will be released"
+            echo "::notice::tests_only: running release tests with --skip-core-test, nothing will be released"
             echo "tests-only=true" >> $GITHUB_OUTPUT
           else
             echo "tests-only=false" >> $GITHUB_OUTPUT

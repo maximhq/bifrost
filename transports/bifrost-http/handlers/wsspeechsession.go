@@ -48,14 +48,18 @@ type WSSpeechSessionHandler struct {
 	sessions *bfws.SessionManager
 }
 
-// NewWSSpeechSessionHandler creates a new speech session WebSocket handler.
-func NewWSSpeechSessionHandler(client *bifrost.Bifrost, config *lib.Config, pool *bfws.Pool) *WSSpeechSessionHandler {
+// NewWSSpeechSessionHandler creates a new speech session WebSocket handler. client, config and
+// pool are required.
+func NewWSSpeechSessionHandler(client *bifrost.Bifrost, config *lib.Config, pool *bfws.Pool) (*WSSpeechSessionHandler, error) {
+	if err := requireWSDependencies("ws speech session", client, config, pool); err != nil {
+		return nil, err
+	}
 	return &WSSpeechSessionHandler{
 		client:   client,
 		config:   config,
 		pool:     pool,
 		sessions: bfws.NewSessionManager(config.WebSocketConfig.MaxConnections),
-	}
+	}, nil
 }
 
 // RegisterRoutes registers the speech session endpoint.

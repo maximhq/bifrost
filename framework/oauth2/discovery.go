@@ -794,9 +794,14 @@ type DynamicClientRegistrationResponse struct {
 // the provider checks the authorize request against. Matching an earlier
 // registration's URI is only correct while the external URL has not changed
 // since; see ReregisterDynamicClient.
-func registerDynamicClient(ctx context.Context, registrationURL, redirectURI string, scopes []string) (clientID, clientSecret *schemas.SecretVar, err error) {
+func registerDynamicClient(ctx context.Context, registrationURL, redirectURI string, scopes []string, identity ClientIdentity) (clientID, clientSecret *schemas.SecretVar, err error) {
+	if identity.Name == "" {
+		identity.Name = ClientName
+	}
 	regReq := &DynamicClientRegistrationRequest{
-		ClientName:              ClientName,
+		ClientName:              identity.Name,
+		ClientURI:               identity.URI,
+		LogoURI:                 identity.LogoURI,
 		RedirectURIs:            []string{redirectURI},
 		GrantTypes:              []string{"authorization_code", "refresh_token"},
 		ResponseTypes:           []string{"code"},
@@ -830,8 +835,16 @@ func registerDynamicClient(ctx context.Context, registrationURL, redirectURI str
 		nil
 }
 
-// ClientName is Bifrost's client_name in DCR and its Client ID Metadata Document.
+// ClientName is Bifrost's default client_name in DCR and its Client ID Metadata Document.
 const ClientName = "Bifrost MCP Gateway"
+
+// ClientIdentity is how Bifrost presents itself to upstream authorization servers, in DCR and its
+// Client ID Metadata Document. Empty fields use the defaults.
+type ClientIdentity struct {
+	Name    string // client_name
+	URI     string // client_uri
+	LogoURI string // logo_uri
+}
 
 // IsClientMetadataURL reports whether clientID is a Client ID Metadata Document URL.
 func IsClientMetadataURL(clientID string) bool {
