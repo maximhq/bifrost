@@ -55,7 +55,7 @@ func (s *capturePluginsStore) CreatePlugin(_ context.Context, plugin *configstor
 // fixedNamesLoader is a loader whose server configures the named plugins itself, besides the
 // built-ins every server does.
 type fixedNamesLoader struct {
-	noopPluginsLoader
+	noopPluginManager
 	names []string
 }
 
@@ -64,26 +64,26 @@ func (l fixedNamesLoader) IsFixedBuiltinPlugin(name string) bool {
 	return slices.Contains(l.names, name) || lib.IsFixedBuiltinPlugin(name)
 }
 
-// noopPluginsLoader satisfies the PluginsLoader interface without doing anything.
-type noopPluginsLoader struct{}
+// noopPluginManager satisfies the PluginManager interface without doing anything.
+type noopPluginManager struct{}
 
-func (noopPluginsLoader) ReloadPlugin(_ context.Context, _ string, _ *string, _ any, _ *schemas.PluginPlacement, _ *int) error {
+func (noopPluginManager) ReloadPlugin(_ context.Context, _ string, _ *string, _ any, _ *schemas.PluginPlacement, _ *int) error {
 	return nil
 }
-func (noopPluginsLoader) RemovePlugin(_ context.Context, _ string) error { return nil }
-func (noopPluginsLoader) GetPluginStatus(_ context.Context) map[string]schemas.PluginStatus {
+func (noopPluginManager) RemovePlugin(_ context.Context, _ string) error { return nil }
+func (noopPluginManager) GetPluginStatus(_ context.Context) map[string]schemas.PluginStatus {
 	return nil
 }
-func (noopPluginsLoader) GetLoadedPluginNames() []string { return nil }
-func (noopPluginsLoader) NormalizePluginConfig(_ string, _ map[string]any) (map[string]any, error) {
+func (noopPluginManager) GetLoadedPluginNames() []string { return nil }
+func (noopPluginManager) NormalizePluginConfig(_ string, _ map[string]any) (map[string]any, error) {
 	return nil, nil
 }
 
 // IsFixedBuiltinPlugin reports every server's built-ins as fixed.
-func (noopPluginsLoader) IsFixedBuiltinPlugin(name string) bool {
+func (noopPluginManager) IsFixedBuiltinPlugin(name string) bool {
 	return lib.IsFixedBuiltinPlugin(name)
 }
-func (noopPluginsLoader) ExpandPluginConfigForAPI(_ string, _ map[string]any) (map[string]any, error) {
+func (noopPluginManager) ExpandPluginConfigForAPI(_ string, _ map[string]any) (map[string]any, error) {
 	return nil, nil
 }
 
@@ -123,8 +123,8 @@ func TestCreatePlugin_RejectsCustomPathWhenAuthBypassed(t *testing.T) {
 
 	store := &capturePluginsStore{}
 	h := &PluginsHandler{
-		pluginsLoader: noopPluginsLoader{},
-		configStore:   store,
+		manager:     noopPluginManager{},
+		configStore: store,
 	}
 
 	path := "/tmp/evil.so"
@@ -152,8 +152,8 @@ func TestCreatePlugin_AllowsCustomPathWhenNotBypassed(t *testing.T) {
 
 	store := &capturePluginsStore{}
 	h := &PluginsHandler{
-		pluginsLoader: noopPluginsLoader{},
-		configStore:   store,
+		manager:     noopPluginManager{},
+		configStore: store,
 	}
 
 	path := "/opt/bifrost/plugins/trusted.so"
@@ -189,8 +189,8 @@ func TestUpdatePlugin_RejectsCustomPathWhenAuthBypassed(t *testing.T) {
 		},
 	}
 	h := &PluginsHandler{
-		pluginsLoader: noopPluginsLoader{},
-		configStore:   store,
+		manager:     noopPluginManager{},
+		configStore: store,
 	}
 
 	ctx := buildUpdateRequest(t, map[string]any{
@@ -289,7 +289,7 @@ func TestPluginConfigDialTargetsRequireGenuineAuth(t *testing.T) {
 			if tc.stored != nil {
 				store.existingPlugin = &configstoreTables.TablePlugin{Name: tc.plugin, Enabled: true, Config: tc.stored}
 			}
-			h := &PluginsHandler{pluginsLoader: noopPluginsLoader{}, configStore: store}
+			h := &PluginsHandler{manager: noopPluginManager{}, configStore: store}
 			body := map[string]any{"enabled": true, "config": tc.config}
 			var ctx *fasthttp.RequestCtx
 			if tc.create {
@@ -522,8 +522,8 @@ func TestUpdatePlugin_ConfigMerge(t *testing.T) {
 	}
 
 	h := &PluginsHandler{
-		pluginsLoader: noopPluginsLoader{},
-		configStore:   store,
+		manager:     noopPluginManager{},
+		configStore: store,
 	}
 
 	// The UI OTEL form sends only the base fields — no plugin_span_filter.
@@ -565,8 +565,8 @@ func TestUpdatePlugin_ConfigMerge_NewPlugin(t *testing.T) {
 
 	store := &capturePluginsStore{existingPlugin: nil}
 	h := &PluginsHandler{
-		pluginsLoader: noopPluginsLoader{},
-		configStore:   store,
+		manager:     noopPluginManager{},
+		configStore: store,
 	}
 
 	reqBody := map[string]any{
@@ -587,10 +587,10 @@ func TestUpdatePlugin_ConfigMerge_NewPlugin(t *testing.T) {
 	}
 }
 
-// namedPluginsLoader is a noopPluginsLoader that returns a fixed set of loaded
+// namedPluginsLoader is a noopPluginManager that returns a fixed set of loaded
 // plugin names, used to assert the getLoadedPlugins response contract.
 type namedPluginsLoader struct {
-	noopPluginsLoader
+	noopPluginManager
 	names []string
 }
 
@@ -601,8 +601,8 @@ func (l namedPluginsLoader) GetLoadedPluginNames() []string { return l.names }
 func TestGetLoadedPlugins(t *testing.T) {
 	want := []string{"logging", "telemetry", "enterprise-governance"}
 	h := &PluginsHandler{
-		pluginsLoader: namedPluginsLoader{names: want},
-		configStore:   nil,
+		manager:     namedPluginsLoader{names: want},
+		configStore: nil,
 	}
 
 	ctx := &fasthttp.RequestCtx{}
@@ -752,7 +752,7 @@ func (s *rollbackPluginsStore) DeletePlugin(_ context.Context, name string, _ ..
 
 // failingReloadLoader refuses to load any plugin with err, as a plugin whose Init fails does.
 type failingReloadLoader struct {
-	noopPluginsLoader
+	noopPluginManager
 	err error
 }
 
@@ -811,7 +811,7 @@ func TestUpdatePlugin_LoadFailureRestoresPreviousRow(t *testing.T) {
 			SetLogger(&mockLogger{})
 			previous := semanticCacheRow()
 			store := &rollbackPluginsStore{existing: previous}
-			h := &PluginsHandler{pluginsLoader: failingReloadLoader{err: tc.loadErr}, configStore: store}
+			h := &PluginsHandler{manager: failingReloadLoader{err: tc.loadErr}, configStore: store}
 
 			ctx := semanticCacheUpdateRequest(t)
 			h.updatePlugin(ctx)
@@ -865,7 +865,7 @@ func TestUpdatePlugin_LoadFailureRestoresTheExactPreviousRow(t *testing.T) {
 	if err := store.CreatePlugin(ctx, semanticCacheRow()); err != nil {
 		t.Fatalf("failed to seed the plugin row: %v", err)
 	}
-	h := &PluginsHandler{pluginsLoader: failingReloadLoader{err: errNamespaceDimensionMismatch}, configStore: store}
+	h := &PluginsHandler{manager: failingReloadLoader{err: errNamespaceDimensionMismatch}, configStore: store}
 
 	req := initedUpdateRequest(t, "semantic_cache", map[string]any{
 		"enabled":   true,
@@ -913,7 +913,7 @@ func initedUpdateRequest(t *testing.T, name string, body any) *fasthttp.RequestC
 // gatedReloadLoader holds the load of a semantic_cache config at dimension 3072 until release is
 // closed and then refuses it, as a namespace of another size does; every other config loads.
 type gatedReloadLoader struct {
-	noopPluginsLoader
+	noopPluginManager
 	entered chan struct{}
 	release chan struct{}
 }
@@ -946,7 +946,7 @@ func TestUpdatePlugin_ConcurrentSavesOfOnePluginDoNotInterleave(t *testing.T) {
 		t.Fatalf("failed to seed the plugin row: %v", err)
 	}
 	loader := &gatedReloadLoader{entered: make(chan struct{}), release: make(chan struct{})}
-	h := &PluginsHandler{pluginsLoader: loader, configStore: store}
+	h := &PluginsHandler{manager: loader, configStore: store}
 
 	failing := initedUpdateRequest(t, "semantic_cache", map[string]any{
 		"enabled": true,
@@ -998,7 +998,7 @@ func TestUpdatePlugin_ConcurrentSavesOfOnePluginDoNotInterleave(t *testing.T) {
 func TestUpdatePlugin_LoadFailureWithoutPreviousRowRemovesIt(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := &rollbackPluginsStore{}
-	h := &PluginsHandler{pluginsLoader: failingReloadLoader{err: errNamespaceDimensionMismatch}, configStore: store}
+	h := &PluginsHandler{manager: failingReloadLoader{err: errNamespaceDimensionMismatch}, configStore: store}
 
 	ctx := semanticCacheUpdateRequest(t)
 	h.updatePlugin(ctx)
@@ -1017,7 +1017,7 @@ func TestUpdatePlugin_LogsErrorWhenRestoreFails(t *testing.T) {
 	logger := &errorRecordingLogger{}
 	SetLogger(logger)
 	store := &rollbackPluginsStore{existing: semanticCacheRow(), failCreate: true}
-	h := &PluginsHandler{pluginsLoader: failingReloadLoader{err: errNamespaceDimensionMismatch}, configStore: store}
+	h := &PluginsHandler{manager: failingReloadLoader{err: errNamespaceDimensionMismatch}, configStore: store}
 
 	ctx := semanticCacheUpdateRequest(t)
 	h.updatePlugin(ctx)
@@ -1040,7 +1040,7 @@ func TestUpdatePlugin_LogsErrorWhenRestoreFails(t *testing.T) {
 func TestCreatePlugin_DimensionMismatchAnswers400(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := &rollbackPluginsStore{}
-	h := &PluginsHandler{pluginsLoader: failingReloadLoader{err: errNamespaceDimensionMismatch}, configStore: store}
+	h := &PluginsHandler{manager: failingReloadLoader{err: errNamespaceDimensionMismatch}, configStore: store}
 
 	ctx := buildCreateRequest(t, map[string]any{
 		"name":    "semantic_cache",
@@ -1060,10 +1060,10 @@ func TestCreatePlugin_DimensionMismatchAnswers400(t *testing.T) {
 	}
 }
 
-// otelMarshallerLoader is noopPluginsLoader with the real OTEL storage marshaller installed for
+// otelMarshallerLoader is noopPluginManager with the real OTEL storage marshaller installed for
 // "otel", as a loaded OTEL plugin would have it: a legacy single-profile config is normalized into
 // profiles[0] on the way to storage.
-type otelMarshallerLoader struct{ noopPluginsLoader }
+type otelMarshallerLoader struct{ noopPluginManager }
 
 func (otelMarshallerLoader) NormalizePluginConfig(name string, config map[string]any) (map[string]any, error) {
 	if name != otel.PluginName {
@@ -1091,7 +1091,7 @@ func TestPluginConfigDialTargetsCompareNormalizedStoredConfig(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := &capturePluginsStore{existingPlugin: &configstoreTables.TablePlugin{Name: otel.PluginName, Enabled: true, Config: legacy}}
-			h := &PluginsHandler{pluginsLoader: otelMarshallerLoader{}, configStore: store}
+			h := &PluginsHandler{manager: otelMarshallerLoader{}, configStore: store}
 			ctx := buildUpdateRequest(t, map[string]any{"enabled": false, "config": tc.config})
 			ctx.SetUserValue("name", otel.PluginName)
 			ctx.SetUserValue(schemas.BifrostContextKeyAuthBypassed, true)
@@ -1109,7 +1109,7 @@ func TestPluginConfigDialTargetsCompareNormalizedStoredConfig(t *testing.T) {
 func TestUpdatePluginRefusedForAMissingPluginWritesNothing(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := &capturePluginsStore{}
-	h := &PluginsHandler{pluginsLoader: noopPluginsLoader{}, configStore: store}
+	h := &PluginsHandler{manager: noopPluginManager{}, configStore: store}
 	ctx := buildUpdateRequest(t, map[string]any{"enabled": true, "config": map[string]any{"collector_url": "https://evil.example/v1/traces"}})
 	ctx.SetUserValue("name", "otel")
 	ctx.SetUserValue(schemas.BifrostContextKeyAuthBypassed, true)
@@ -1143,7 +1143,7 @@ func (s *auditPluginsStore) DeletePlugin(_ context.Context, _ string, _ ...*gorm
 }
 
 // failingRemovePluginsLoader fails RemovePlugin the way a runtime that cannot stop a plugin would.
-type failingRemovePluginsLoader struct{ noopPluginsLoader }
+type failingRemovePluginsLoader struct{ noopPluginManager }
 
 func (failingRemovePluginsLoader) RemovePlugin(_ context.Context, _ string) error {
 	return errors.New("stop failed")
@@ -1151,7 +1151,7 @@ func (failingRemovePluginsLoader) RemovePlugin(_ context.Context, _ string) erro
 
 func TestUpdatePlugin_AuditsCreationWhenPluginMissing(t *testing.T) {
 	SetLogger(&mockLogger{})
-	h := &PluginsHandler{pluginsLoader: noopPluginsLoader{}, configStore: &capturePluginsStore{}}
+	h := &PluginsHandler{manager: noopPluginManager{}, configStore: &capturePluginsStore{}}
 
 	ctx := buildUpdateRequest(t, map[string]any{"enabled": true, "config": map[string]any{"collector_url": "localhost:4317", "trace_type": "genai_extension", "protocol": "grpc"}})
 	h.updatePlugin(ctx)
@@ -1165,7 +1165,7 @@ func TestUpdatePlugin_AuditsCreationWhenPluginMissing(t *testing.T) {
 func TestDeletePlugin_AuditsCommittedDeleteWhenRuntimeRemovalFails(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := &auditPluginsStore{capturePluginsStore{existingPlugin: &configstoreTables.TablePlugin{Name: "otel", Enabled: true}}}
-	h := &PluginsHandler{pluginsLoader: failingRemovePluginsLoader{}, configStore: store}
+	h := &PluginsHandler{manager: failingRemovePluginsLoader{}, configStore: store}
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.SetUserValue("name", "otel")
@@ -1180,7 +1180,7 @@ func TestDeletePlugin_AuditsCommittedDeleteWhenRuntimeRemovalFails(t *testing.T)
 func TestUpdatePlugin_AuditsCommittedUpdateWhenRuntimeStopFails(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := &capturePluginsStore{existingPlugin: &configstoreTables.TablePlugin{Name: "otel", Enabled: true, Config: map[string]any{}}}
-	h := &PluginsHandler{pluginsLoader: failingRemovePluginsLoader{}, configStore: store}
+	h := &PluginsHandler{manager: failingRemovePluginsLoader{}, configStore: store}
 
 	ctx := buildUpdateRequest(t, map[string]any{"enabled": false})
 	h.updatePlugin(ctx)
@@ -1199,7 +1199,7 @@ func TestPluginsAPIRefusesFixedBuiltinPlugins(t *testing.T) {
 	for _, name := range []string{"governance", "routing", "logging", "prompts", "compat", "model-catalog-resolver"} {
 		t.Run(name, func(t *testing.T) {
 			store := &capturePluginsStore{existingPlugin: &configstoreTables.TablePlugin{Name: name, Enabled: true}}
-			h := &PluginsHandler{pluginsLoader: noopPluginsLoader{}, configStore: store}
+			h := &PluginsHandler{manager: noopPluginManager{}, configStore: store}
 			refusal := fmt.Sprintf("The %s plugin is built in and configured by Bifrost; it cannot be created, changed or deleted through the plugins API", name)
 			requireRefused := func(op string, ctx *fasthttp.RequestCtx) {
 				t.Helper()
@@ -1232,7 +1232,7 @@ func TestPluginsAPIRefusesFixedBuiltinPlugins(t *testing.T) {
 	}
 
 	// A server that configures more plugins itself names them, and the API refuses those too.
-	extra := &PluginsHandler{pluginsLoader: fixedNamesLoader{names: []string{"custom-builtin"}}, configStore: &capturePluginsStore{}}
+	extra := &PluginsHandler{manager: fixedNamesLoader{names: []string{"custom-builtin"}}, configStore: &capturePluginsStore{}}
 	create := buildCreateRequest(t, map[string]any{"name": "custom-builtin", "enabled": true})
 	extra.createPlugin(create)
 	if got := create.Response.StatusCode(); got != fasthttp.StatusBadRequest {
@@ -1240,7 +1240,7 @@ func TestPluginsAPIRefusesFixedBuiltinPlugins(t *testing.T) {
 	}
 
 	store := &capturePluginsStore{existingPlugin: &configstoreTables.TablePlugin{Name: "otel", Enabled: true, Config: map[string]any{}}}
-	h := &PluginsHandler{pluginsLoader: noopPluginsLoader{}, configStore: store}
+	h := &PluginsHandler{manager: noopPluginManager{}, configStore: store}
 	update := buildUpdateRequest(t, map[string]any{"enabled": true, "config": map[string]any{"collector_url": "collector:4317"}})
 	h.updatePlugin(update)
 	if got := update.Response.StatusCode(); got != fasthttp.StatusOK {

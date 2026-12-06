@@ -199,6 +199,16 @@ func RetryErrorsWithin(budget, wait time.Duration) RefreshOption {
 	}
 }
 
+// DefaultWriteRetryBudget and DefaultWriteRetryWait are the RetryErrorsWithin bounds a writer uses
+// to re-read the rows it just made: a failed read is retried DefaultWriteRetryWait apart until the
+// context's deadline or, when it has none, for DefaultWriteRetryBudget, the first read and up to
+// two retries. That rides out a dropped connection, a failover or a lock timeout while the caller
+// still gets an answer within seconds.
+const (
+	DefaultWriteRetryBudget = 5 * time.Second
+	DefaultWriteRetryWait   = 2 * time.Second
+)
+
 // retryError reports whether a read that failed on attempt (0 for the first read) is read again:
 // while RetryErrors' count lasts or, with RetryErrorsWithin, when a read after the wait would
 // start before the limit.
