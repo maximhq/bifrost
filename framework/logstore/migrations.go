@@ -359,6 +359,7 @@ var logstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"logs_add_model_routing_columns"}, run: migrationAddModelRoutingColumns},
 	{IDs: []string{"logs_tune_retention_autovacuum"}, run: migrationTuneRetentionAutovacuum},
 	{IDs: []string{"relay_logs_add_job_debug_widen_job_status"}, run: migrationRelayLogJobColumns},
+	{IDs: []string{"logs_sqlite_usage_events_v1"}, run: migrationSQLiteUsageEvents},
 }
 
 // areThereAnyPendingMigrations returns true if there are any pending migrations to be applied.

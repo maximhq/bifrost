@@ -2,6 +2,7 @@ package logstore
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -430,4 +431,84 @@ func BenchmarkSQLiteLogInsert(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
+}
+
+func TestSQLiteUsageEventsDurableProjection(t *testing.T) {
+	ctx := context.Background()
+	path := t.TempDir() + "/usage.db"
+	open := func() (*RDBLogStore, func()) {
+		t.Helper()
+		store, err := newSqliteLogStore(ctx, &SQLiteConfig{Path: path}, testLogger{})
+		require.NoError(t, err)
+		sqlDB, err := store.db.DB()
+		require.NoError(t, err)
+		return store, func() { require.NoError(t, sqlDB.Close()) }
+	}
+	store, closeDB := open()
+	base := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	log := func(id, status string, cost *float64) *Log {
+		vk := "vk-a"
+		return &Log{ID: id, Timestamp: base, CreatedAt: base, Object: "chat_completion", Provider: "openai", Model: "m", VirtualKeyID: &vk, SelectedKeyID: "key-a", Status: status, Cost: cost, PromptTokens: 4, CompletionTokens: 2, TotalTokens: 6}
+	}
+	get := func(id string) *UsageEvent {
+		t.Helper()
+		event, err := store.GetUsageEvent(ctx, id)
+		require.NoError(t, err)
+		return event
+	}
+	require.NoError(t, store.Create(ctx, log("pending", "processing", nil)))
+	_, err := store.GetUsageEvent(ctx, "pending")
+	require.ErrorIs(t, err, ErrNotFound)
+	zero := 0.0
+	require.NoError(t, store.Update(ctx, "pending", map[string]any{"status": "success", "cost": zero}))
+	require.Equal(t, &zero, get("pending").Cost)
+	require.Equal(t, 6, get("pending").TotalTokens)
+	require.Equal(t, "vk-a", *get("pending").VirtualKeyID)
+	require.Equal(t, "key-a", *get("pending").SelectedKeyID)
+	require.NoError(t, store.Create(ctx, log("cancelled", "cancelled", nil)))
+	require.Equal(t, "cancelled", get("cancelled").Status)
+	require.NoError(t, store.BatchCreateIfNotExists(ctx, []*Log{log("batch", "error", nil), log("pending", "error", nil)}))
+	require.Nil(t, get("batch").Cost)
+	require.Equal(t, "success", get("pending").Status)
+	require.NoError(t, store.BatchUpdate(ctx, []*Log{{ID: "batch", Status: "success", Provider: "anthropic", Model: "new"}}))
+	require.Equal(t, "anthropic", get("batch").Provider)
+	require.NoError(t, store.BulkUpdateCost(ctx, map[string]CostUpdate{"batch": {Total: 1.25, Input: 1, Output: .25}}))
+	require.Equal(t, 1.25, *get("batch").Cost)
+	require.Equal(t, 1.0, get("batch").InputCost)
+	NewLogsCleaner(store, CleanerConfig{RetentionDays: 7}, testLogger{}).cleanupOldLogs(ctx)
+	_, err = store.FindByID(ctx, "batch")
+	require.Error(t, err)
+	require.Equal(t, "anthropic", get("batch").Provider)
+	err = store.db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(log("rolled-back", "success", nil)).Error; err != nil {
+			return err
+		}
+		return errors.New("rollback")
+	})
+	require.EqualError(t, err, "rollback")
+	_, err = store.GetUsageEvent(ctx, "rolled-back")
+	require.ErrorIs(t, err, ErrNotFound)
+	closeDB()
+	store, closeDB = open()
+	defer closeDB()
+	require.Equal(t, 1.25, *get("batch").Cost)
+	require.NoError(t, store.db.Exec("DROP TRIGGER logs_usage_events_insert").Error)
+	require.NoError(t, store.db.Exec("DROP TRIGGER logs_usage_events_update").Error)
+	require.NoError(t, store.Create(ctx, log("legacy", "success", nil)))
+	_, err = store.GetUsageEvent(ctx, "legacy")
+	require.ErrorIs(t, err, ErrNotFound)
+	require.NoError(t, store.db.Exec("DELETE FROM migrations WHERE id = ?", "logs_sqlite_usage_events_v1").Error)
+	require.NoError(t, migrationSQLiteUsageEvents(ctx, store.db, testLogger{}))
+	require.Nil(t, get("legacy").Cost)
+	require.Equal(t, "m", get("legacy").Model)
+	require.NoError(t, migrationSQLiteUsageEvents(ctx, store.db, testLogger{}))
+	var count int64
+	require.NoError(t, store.db.Table("usage_events").Where("log_id = ?", "legacy").Count(&count).Error)
+	require.EqualValues(t, 1, count)
+	require.NoError(t, store.CreateIfNotExists(ctx, log("single", "error", nil)))
+	require.NoError(t, store.CreateIfNotExists(ctx, log("single", "success", &zero)))
+	require.Equal(t, "error", get("single").Status)
+	require.Nil(t, get("single").Cost)
+	require.NoError(t, store.Update(ctx, "single", map[string]any{"status": "success", "cost": zero}))
+	require.Equal(t, &zero, get("single").Cost)
 }
