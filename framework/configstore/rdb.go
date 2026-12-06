@@ -11476,19 +11476,6 @@ func (s *RDBConfigStore) DeleteMCPPerUserDiscovery(ctx context.Context, mode sch
 	return nil
 }
 
-// DeleteMCPPerUserDiscoveriesByClient removes every caller's discovery for one
-// client: the client was deleted, changed auth type, or had per-user discovery
-// turned off.
-func (s *RDBConfigStore) DeleteMCPPerUserDiscoveriesByClient(ctx context.Context, mcpClientID string) error {
-	if strings.TrimSpace(mcpClientID) == "" {
-		return nil
-	}
-	if err := s.DB().WithContext(ctx).Where("mcp_client_id = ?", mcpClientID).Delete(&tables.TableMCPPerUserDiscovery{}).Error; err != nil {
-		return fmt.Errorf("failed to delete mcp per-user discoveries for client %s: %w", mcpClientID, err)
-	}
-	return nil
-}
-
 // A caller's discovery lives only as long as the credential it was made with is
 // usable. The helpers below delete discoveries inside the transaction that
 // deletes or invalidates their credentials, so the two never disagree.
