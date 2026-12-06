@@ -140,6 +140,10 @@ reviews:
           settings save starts is not a step of the save: its failure is logged and the next sync retries it.
         - Records hold only what their loader fills: flag a record type reused with fields its loader never sets, and
           settings and provider keys merged back into one value (functions that need keys take them as a parameter).
+          Flag a snapshot or adapter that builds table-typed views filling only some columns from records (hand out
+          the records, as GovernanceSnapshot does, or the one value the reader needs, as VirtualKeyID does), a
+          hand-copied row converter beside the loader's (use configstore.MCPClientConfigFromTable and its peers), and
+          a new record type whose godoc does not say what its loader fills.
         - Discovered MCP data travels as schemas.MCPDiscovery: flag a field added to schemas.MCPClientConfig or to a
           live-store record for what discovering a client found (tools, instructions, resources, resource templates,
           prompts), and code that copies a discovery onto a config to carry it. A create passes it to

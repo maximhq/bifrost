@@ -2041,49 +2041,16 @@ func (s *RDBConfigStore) GetMCPClientByID(ctx context.Context, id string) (*tabl
 	return &mcpClient, nil
 }
 
-// GetMCPClientConfigByID retrieves an MCP client by ID and converts it to a schemas.MCPClientConfig.
+// GetMCPClientConfigByID retrieves an MCP client's stored row by its client ID and converts it with
+// MCPClientConfigFromTable, the converter the live-store loader uses, so it carries every field
+// that converter fills.
 func (s *RDBConfigStore) GetMCPClientConfigByID(ctx context.Context, id string) (*schemas.MCPClientConfig, error) {
 	dbClient, err := s.GetMCPClientByID(ctx, id)
 	if err != nil {
 		return nil, err
 	}
-	return &schemas.MCPClientConfig{
-		ID:                     dbClient.ClientID,
-		Name:                   dbClient.Name,
-		EndpointSlug:           dbClient.EndpointSlug,
-		IsCodeModeClient:       dbClient.IsCodeModeClient,
-		ServerTypeOnSlug:       dbClient.ServerTypeOnSlug,
-		ConnectionType:         schemas.MCPConnectionType(dbClient.ConnectionType),
-		ConnectionString:       dbClient.ConnectionString,
-		StdioConfig:            dbClient.StdioConfig,
-		TLSConfig:              dbClient.TLSConfig,
-		AuthType:               schemas.MCPAuthType(dbClient.AuthType),
-		OauthConfigID:          dbClient.OauthConfigID,
-		ToolsToExecute:         dbClient.ToolsToExecute,
-		ToolsToAutoExecute:     dbClient.ToolsToAutoExecute,
-		PromptsToExpose:        dbClient.PromptsToExpose,
-		ResourcesToExpose:      dbClient.ResourcesToExpose,
-		Headers:                dbClient.Headers,
-		AllowedExtraHeaders:    dbClient.AllowedExtraHeaders,
-		IsPingAvailable:        dbClient.IsPingAvailable,
-		NeedsSessionStickiness: dbClient.NeedsSessionStickiness,
-		RequirePublicTarget:    dbClient.RequirePublicTarget,
-		PerUserDiscovery:       dbClient.PerUserDiscovery,
-		PendingVerification:    dbClient.AwaitsAdminVerification(),
-		ToolSyncInterval:       time.Duration(dbClient.ToolSyncInterval) * time.Second,
-		MaxProtocolVersion:     dbClient.MaxProtocolVersion,
-		ToolExecutionTimeout:   time.Duration(dbClient.ToolExecutionTimeout) * time.Second,
-		MaxInstructionsLength:  dbClient.MaxInstructionsLength,
-		AllowByDefault:         dbClient.AllowByDefault,
-		Disabled:               dbClient.Disabled,
-		ToolPricing:            dbClient.ToolPricing,
-		PerUserHeaderKeys:      dbClient.PerUserHeaderKeys,
-		TokenExchange:          dbClient.TokenExchange,
-		ClientCredentials:      dbClient.ClientCredentials,
-		AWSSigV4:               dbClient.AWSSigV4,
-		PendingOAuthConfig:     dbClient.PendingOAuthConfig,
-		OpenAPIConfig:          dbClient.OpenAPIConfig,
-	}, nil
+	config := MCPClientConfigFromTable(dbClient)
+	return &config, nil
 }
 
 // GetMCPClientByName retrieves an MCP client by name from the database.

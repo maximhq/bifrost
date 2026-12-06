@@ -1308,8 +1308,8 @@ func setKeyConfig(catalog *modelcatalog.ModelCatalog, provider schemas.ModelProv
 }
 
 // GetGovernanceData returns the governance snapshot the from_memory admin reads serve: every key,
-// team, customer and model config row as the config store holds it, with live budget and rate-limit
-// usage, plus what the governance store adds. It is nil, which those reads answer with 500, when
+// team, customer and model config row as the config store holds it, with the live budget and
+// rate-limit usage the governance store holds. It is nil, which those reads answer with 500, when
 // the governance plugin is not loaded, there is no config store or a row read fails: a listing
 // served from memory shows the database's rows or nothing, never the governance store's records,
 // which lack columns the rows carry.
@@ -1318,33 +1318,32 @@ func (s *BifrostHTTPServer) GetGovernanceData(ctx context.Context) *governance.G
 	if err != nil || s.Config.ConfigStore == nil {
 		return nil
 	}
-	data := governancePlugin.GetGovernanceStore().GetGovernanceData(ctx)
-	if data == nil {
+	snapshot := governancePlugin.GetGovernanceStore().GetGovernanceData(ctx)
+	if snapshot == nil {
 		return nil
 	}
-	rows, err := governance.GovernanceDataFromRows(ctx, s.Config.ConfigStore, data.Budgets, data.RateLimits)
+	rows, err := governance.GovernanceDataFromRows(ctx, s.Config.ConfigStore, snapshot.Budgets, snapshot.RateLimits)
 	if err != nil {
 		logger.Error("failed to read governance rows for the governance snapshot: %v", err)
 		return nil
 	}
-	rows.Users = data.Users
 	return rows
 }
 
-// GetVirtualKey answers the async job executor's key lookups: it resolves a presented key value
-// the way governance resolves it for a request, rotation grace period included. The executor
-// only ties a job to the key that submitted it, so the row carries the key's ID and name and
-// nothing else. It reports false when the governance plugin is not loaded or the key is unknown.
-func (s *BifrostHTTPServer) GetVirtualKey(ctx context.Context, value string) (*tables.TableVirtualKey, bool) {
+// VirtualKeyID answers the async job executor's key lookups: it returns the ID of the loaded key
+// whose value, or previous value during a rotation's grace period, is value, resolving it the way
+// governance resolves a key presented on a request. It reports false when the governance plugin is
+// not loaded or no loaded key has the value.
+func (s *BifrostHTTPServer) VirtualKeyID(ctx context.Context, value string) (string, bool) {
 	governancePlugin, err := lib.FindPluginAs[governance.BaseGovernancePlugin](s.Config, s.getGovernancePluginName())
 	if err != nil || governancePlugin == nil {
-		return nil, false
+		return "", false
 	}
 	vk, ok := governancePlugin.GetGovernanceStore().GetVirtualKey(ctx, value)
 	if !ok || vk == nil {
-		return nil, false
+		return "", false
 	}
-	return &tables.TableVirtualKey{ID: vk.ID, Name: vk.Name}, true
+	return vk.ID, true
 }
 
 // getRoutingPlugin safely retrieves the routing plugin, or an error.
