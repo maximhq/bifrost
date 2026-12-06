@@ -128372,6 +128372,10 @@
             "type": "string",
             "format": "date-time"
           },
+          "exclude_cached_read_tokens": {
+            "type": "boolean",
+            "description": "Whether tokens the provider served from its prompt cache are left out of this limit's token count. Cache writes always count."
+          },
           "config_hash": {
             "type": [
               "string",
@@ -128718,6 +128722,10 @@
           },
           "request_reset_duration": {
             "type": "string"
+          },
+          "exclude_cached_read_tokens": {
+            "type": "boolean",
+            "description": "Leave tokens the provider served from its prompt cache out of this limit's token count: a request is charged its total tokens minus its cached read tokens. Cache writes always count. Defaults to false."
           }
         }
       },
@@ -128738,6 +128746,10 @@
           },
           "request_reset_duration": {
             "type": "string"
+          },
+          "exclude_cached_read_tokens": {
+            "type": "boolean",
+            "description": "Leave tokens the provider served from its prompt cache out of this limit's token count. Omitted keeps the stored value; false clears it. Send it together with the caps: on team, customer and model config updates a rate limit object with no caps removes the limit, and on virtual key and provider governance updates one with no caps and no reset durations removes it, whatever this field says."
           }
         }
       },

@@ -1555,6 +1555,72 @@ func TestUpdateRateLimitPreservesRuntimeCounters(t *testing.T) {
 		result.RequestLastReset.UTC(), requestLastReset)
 }
 
+// TestUpdateRateLimitKeepsTheStoredCachedReadFlagOnlyWhenAsked: an update marked to keep the
+// stored exclude_cached_read_tokens takes the flag from the row it reads, whatever the struct
+// carries, while an unmarked update (a full row, as a config.json reload passes) writes the value
+// it carries, true or false.
+func TestUpdateRateLimitKeepsTheStoredCachedReadFlagOnlyWhenAsked(t *testing.T) {
+	store := setupRDBTestStore(t)
+	ctx := context.Background()
+	tokenMax, window := int64(1000), "1h"
+	require.NoError(t, store.CreateRateLimit(ctx, &tables.TableRateLimit{
+		ID: "rate-limit-keep-flag", TokenMaxLimit: &tokenMax, TokenResetDuration: &window, ExcludeCachedReadTokens: true,
+	}))
+	stored := func() bool {
+		t.Helper()
+		result, err := store.GetRateLimit(ctx, "rate-limit-keep-flag")
+		require.NoError(t, err)
+		return result.ExcludeCachedReadTokens
+	}
+
+	newMax := int64(2000)
+	update := &tables.TableRateLimit{ID: "rate-limit-keep-flag", TokenMaxLimit: &newMax, TokenResetDuration: &window, KeepStoredExcludeCachedReadTokens: true}
+	require.NoError(t, store.UpdateRateLimit(ctx, update))
+	assert.True(t, stored(), "a marked update keeps the stored flag over the false it carries")
+	assert.True(t, update.ExcludeCachedReadTokens, "the caller's row is left holding what was saved")
+
+	require.NoError(t, store.UpdateRateLimit(ctx, &tables.TableRateLimit{ID: "rate-limit-keep-flag", TokenMaxLimit: &newMax, TokenResetDuration: &window}))
+	assert.False(t, stored(), "an unmarked update writes the false it carries")
+
+	require.NoError(t, store.UpdateRateLimit(ctx, &tables.TableRateLimit{ID: "rate-limit-keep-flag", TokenMaxLimit: &newMax, TokenResetDuration: &window, ExcludeCachedReadTokens: true}))
+	assert.True(t, stored(), "an unmarked update writes the true it carries")
+}
+
+// TestKeepStoredCachedReadFlagMarkStaysOutOfJSONHashAndDatabase: the mark that asks an update to
+// keep the stored exclude_cached_read_tokens is request state only. A JSON answer or config.json
+// never carries it, a body naming it cannot set it, the config hash is the same with it on or off,
+// the table has no column for it, and a row read back never has it set.
+func TestKeepStoredCachedReadFlagMarkStaysOutOfJSONHashAndDatabase(t *testing.T) {
+	tokenMax, window := int64(1000), "1h"
+	marked := tables.TableRateLimit{ID: "rate-limit-mark", TokenMaxLimit: &tokenMax, TokenResetDuration: &window, KeepStoredExcludeCachedReadTokens: true}
+
+	encoded, err := json.Marshal(marked)
+	require.NoError(t, err)
+	assert.NotContains(t, strings.ToLower(string(encoded)), "keep", "the JSON of a marked row: %s", encoded)
+
+	var decoded tables.TableRateLimit
+	require.NoError(t, json.Unmarshal([]byte(`{"id":"rate-limit-mark","KeepStoredExcludeCachedReadTokens":true,"keep_stored_exclude_cached_read_tokens":true}`), &decoded))
+	assert.False(t, decoded.KeepStoredExcludeCachedReadTokens, "a body cannot set the mark")
+
+	unmarked := marked
+	unmarked.KeepStoredExcludeCachedReadTokens = false
+	markedHash, err := GenerateRateLimitHash(marked)
+	require.NoError(t, err)
+	unmarkedHash, err := GenerateRateLimitHash(unmarked)
+	require.NoError(t, err)
+	assert.Equal(t, unmarkedHash, markedHash, "the mark is not part of the config hash")
+
+	store := setupRDBTestStore(t)
+	ctx := context.Background()
+	require.NoError(t, store.CreateRateLimit(ctx, &marked))
+	assert.False(t, store.DB().Migrator().HasColumn(&tables.TableRateLimit{}, "keep_stored_exclude_cached_read_tokens"), "no column holds the mark")
+	assert.False(t, store.DB().Migrator().HasColumn(&tables.TableRateLimit{}, "KeepStoredExcludeCachedReadTokens"), "no column holds the mark")
+	require.NoError(t, store.UpdateRateLimit(ctx, &tables.TableRateLimit{ID: "rate-limit-mark", TokenMaxLimit: &tokenMax, TokenResetDuration: &window, KeepStoredExcludeCachedReadTokens: true}))
+	read, err := store.GetRateLimit(ctx, "rate-limit-mark")
+	require.NoError(t, err)
+	assert.False(t, read.KeepStoredExcludeCachedReadTokens, "a row read back is unmarked")
+}
+
 // =============================================================================
 // Virtual Key Tests
 // =============================================================================

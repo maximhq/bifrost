@@ -6523,3 +6523,467 @@ func TestRelayGrantRowsFollowAllowedModels(t *testing.T) {
 	_, err = relayGrantRows(nil, []relayGrantBody{{RelayName: "x"}, {RelayName: "x"}})
 	assert.Error(t, err, "a relay given twice in relay_grants is refused")
 }
+
+// rateLimitFlagTestGovernanceManager answers the reloads the virtual key, team and customer handlers
+// make from the store, so rate limit round trips run against a real config store without a plugin.
+type rateLimitFlagTestGovernanceManager struct {
+	budgetOverrideTestGovernanceManager
+}
+
+// ReloadTeam returns the persisted team.
+func (m *rateLimitFlagTestGovernanceManager) ReloadTeam(ctx context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableTeam, error) {
+	return m.store.GetTeam(ctx, id)
+}
+
+// ReloadCustomer returns the persisted customer.
+func (m *rateLimitFlagTestGovernanceManager) ReloadCustomer(ctx context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableCustomer, error) {
+	return m.store.GetCustomer(ctx, id)
+}
+
+// ModelConfigIndexKey indexes a config by its canonical name, as the governance store does.
+func (m *rateLimitFlagTestGovernanceManager) ModelConfigIndexKey(model string, provider *string) string {
+	return governance.CanonicalModelConfigName(model, provider)
+}
+
+// ReloadModelConfig returns the persisted model config.
+func (m *rateLimitFlagTestGovernanceManager) ReloadModelConfig(ctx context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableModelConfig, error) {
+	return m.store.GetModelConfigByID(ctx, id)
+}
+
+// ResetBudgetUsageInMemory has nothing in memory to reset in these tests.
+func (m *rateLimitFlagTestGovernanceManager) ResetBudgetUsageInMemory(context.Context, BudgetUsageResetOwner, []string) error {
+	return nil
+}
+
+// AdoptCalendarAlignmentInMemory has nothing in memory to align in these tests.
+func (m *rateLimitFlagTestGovernanceManager) AdoptCalendarAlignmentInMemory(context.Context, BudgetUsageResetOwner, []string, []string) error {
+	return nil
+}
+
+// rateLimitFlagOwner is one place a rate limit is set through the API: how to create it with a given
+// rate limit body, how to update it, how to read its stored rate limit back, and how to read the rate
+// limit object a client gets from the owner's GET route (nil when the answer carries none).
+type rateLimitFlagOwner struct {
+	create func(t *testing.T, rateLimit string) string
+	update func(t *testing.T, id, rateLimit string)
+	stored func(t *testing.T, id string) *configstoreTables.TableRateLimit
+	read   func(t *testing.T, id string) map[string]any
+}
+
+// rateLimitFlagOwners lists every route that saves a rate limit: the virtual key, a virtual key's
+// provider config and per-model budget, a team, a customer, a model config and a provider's governance.
+func rateLimitFlagOwners(t *testing.T) map[string]rateLimitFlagOwner {
+	return rateLimitFlagOwnersWith(t, nil)
+}
+
+// rateLimitFlagOwnersWith is rateLimitFlagOwners on a store wrap returns, when wrap is not nil, so a
+// test can put a step in front of a store method the routes call.
+func rateLimitFlagOwnersWith(t *testing.T, wrap func(configstore.ConfigStore) configstore.ConfigStore) map[string]rateLimitFlagOwner {
+	SetLogger(&mockLogger{})
+	store := setupPricingOverrideHandlerStore(t)
+	if wrap != nil {
+		store = wrap(store)
+	}
+	manager := &rateLimitFlagTestGovernanceManager{budgetOverrideTestGovernanceManager{store: store}}
+	handler := &GovernanceHandler{configStore: store, manager: manager}
+	ctx := context.Background()
+	require.NoError(t, store.AddProvider(ctx, schemas.OpenAI, configstore.ProviderConfig{}))
+	call := func(t *testing.T, run func(*fasthttp.RequestCtx), body string, values map[string]string) []byte {
+		t.Helper()
+		rc := newTestRequestCtx(body)
+		for k, v := range values {
+			rc.SetUserValue(k, v)
+		}
+		run(rc)
+		require.Equal(t, fasthttp.StatusOK, rc.Response.StatusCode(), "body=%s resp=%s", body, rc.Response.Body())
+		return rc.Response.Body()
+	}
+	idOf := func(t *testing.T, body []byte, key string) string {
+		t.Helper()
+		var resp map[string]json.RawMessage
+		require.NoError(t, json.Unmarshal(body, &resp))
+		var owner struct {
+			ID string `json:"id"`
+		}
+		require.NoError(t, json.Unmarshal(resp[key], &owner), "resp=%s", body)
+		require.NotEmpty(t, owner.ID, "resp=%s", body)
+		return owner.ID
+	}
+	// answer decodes a GET answer into plain JSON values, as a client sees it.
+	answer := func(t *testing.T, body []byte) map[string]any {
+		t.Helper()
+		var resp map[string]any
+		require.NoError(t, json.Unmarshal(body, &resp), "resp=%s", body)
+		return resp
+	}
+	// object walks a decoded answer along keys and returns the JSON object found there, or nil.
+	object := func(t *testing.T, value any, keys ...string) map[string]any {
+		t.Helper()
+		for _, key := range keys {
+			obj, ok := value.(map[string]any)
+			if !ok {
+				return nil
+			}
+			value = obj[key]
+		}
+		obj, _ := value.(map[string]any)
+		return obj
+	}
+	// first returns the first element of a JSON array, or nil.
+	first := func(value any) any {
+		list, _ := value.([]any)
+		if len(list) == 0 {
+			return nil
+		}
+		return list[0]
+	}
+	readVirtualKey := func(t *testing.T, id string) map[string]any {
+		t.Helper()
+		return object(t, answer(t, call(t, handler.getVirtualKey, "", map[string]string{"vk_id": id})), "virtual_key")
+	}
+	name := func(prefix string) string { return fmt.Sprintf("%s-%d", prefix, time.Now().UnixNano()) }
+	// Provider governance is one row per provider, so each create takes a provider of its own.
+	providerGovernanceProviders := []schemas.ModelProvider{schemas.Anthropic, schemas.Gemini, schemas.Mistral, schemas.Groq, schemas.Cohere, schemas.Bedrock, schemas.Vertex, schemas.Ollama}
+	return map[string]rateLimitFlagOwner{
+		"virtual key": {
+			create: func(t *testing.T, rl string) string {
+				return idOf(t, call(t, handler.createVirtualKey, fmt.Sprintf(`{"name":%q,"rate_limit":%s}`, name("vk"), rl), nil), "virtual_key")
+			},
+			update: func(t *testing.T, id, rl string) {
+				call(t, handler.updateVirtualKey, fmt.Sprintf(`{"rate_limit":%s}`, rl), map[string]string{"vk_id": id})
+			},
+			stored: func(t *testing.T, id string) *configstoreTables.TableRateLimit {
+				return vkScopedRateLimit(t, store, id, nil)
+			},
+			read: func(t *testing.T, id string) map[string]any {
+				return object(t, readVirtualKey(t, id), "rate_limit")
+			},
+		},
+		"virtual key provider config": {
+			create: func(t *testing.T, rl string) string {
+				return idOf(t, call(t, handler.createVirtualKey, fmt.Sprintf(`{"name":%q,"provider_configs":[{"provider":"openai","allowed_models":["*"],"rate_limit":%s}]}`, name("vk-pc"), rl), nil), "virtual_key")
+			},
+			update: func(t *testing.T, id, rl string) {
+				vk, err := store.GetVirtualKey(ctx, id)
+				require.NoError(t, err)
+				require.Len(t, vk.ProviderConfigs, 1)
+				call(t, handler.updateVirtualKey, fmt.Sprintf(`{"provider_configs":[{"id":%d,"provider":"openai","allowed_models":["*"],"rate_limit":%s}]}`, vk.ProviderConfigs[0].ID, rl), map[string]string{"vk_id": id})
+			},
+			stored: func(t *testing.T, id string) *configstoreTables.TableRateLimit {
+				provider := "openai"
+				return vkScopedRateLimit(t, store, id, &provider)
+			},
+			read: func(t *testing.T, id string) map[string]any {
+				return object(t, first(readVirtualKey(t, id)["provider_configs"]), "rate_limit")
+			},
+		},
+		"team": {
+			create: func(t *testing.T, rl string) string {
+				return idOf(t, call(t, handler.createTeam, fmt.Sprintf(`{"name":%q,"rate_limit":%s}`, name("team"), rl), nil), "team")
+			},
+			update: func(t *testing.T, id, rl string) {
+				call(t, handler.updateTeam, fmt.Sprintf(`{"rate_limit":%s}`, rl), map[string]string{"team_id": id})
+			},
+			stored: func(t *testing.T, id string) *configstoreTables.TableRateLimit {
+				team, err := store.GetTeam(ctx, id)
+				require.NoError(t, err)
+				return team.RateLimit
+			},
+			read: func(t *testing.T, id string) map[string]any {
+				return object(t, answer(t, call(t, handler.getTeam, "", map[string]string{"team_id": id})), "team", "rate_limit")
+			},
+		},
+		"customer": {
+			create: func(t *testing.T, rl string) string {
+				return idOf(t, call(t, handler.createCustomer, fmt.Sprintf(`{"name":%q,"rate_limit":%s}`, name("customer"), rl), nil), "customer")
+			},
+			update: func(t *testing.T, id, rl string) {
+				call(t, handler.updateCustomer, fmt.Sprintf(`{"rate_limit":%s}`, rl), map[string]string{"customer_id": id})
+			},
+			stored: func(t *testing.T, id string) *configstoreTables.TableRateLimit {
+				customer, err := store.GetCustomer(ctx, id)
+				require.NoError(t, err)
+				return customer.RateLimit
+			},
+			read: func(t *testing.T, id string) map[string]any {
+				return object(t, answer(t, call(t, handler.getCustomer, "", map[string]string{"customer_id": id})), "customer", "rate_limit")
+			},
+		},
+		"virtual key model budget": {
+			create: func(t *testing.T, rl string) string {
+				return idOf(t, call(t, handler.createVirtualKey, fmt.Sprintf(`{"name":%q,"provider_configs":[{"provider":"openai","allowed_models":["*"],"model_budgets":[{"model_name":"gpt-4o","rate_limit":%s}]}]}`, name("vk-mb"), rl), nil), "virtual_key")
+			},
+			update: func(t *testing.T, id, rl string) {
+				vk, err := store.GetVirtualKey(ctx, id)
+				require.NoError(t, err)
+				require.Len(t, vk.ProviderConfigs, 1)
+				call(t, handler.updateVirtualKey, fmt.Sprintf(`{"provider_configs":[{"id":%d,"provider":"openai","allowed_models":["*"],"model_budgets":[{"model_name":"gpt-4o","rate_limit":%s}]}]}`, vk.ProviderConfigs[0].ID, rl), map[string]string{"vk_id": id})
+			},
+			stored: func(t *testing.T, id string) *configstoreTables.TableRateLimit {
+				return vkModelRateLimit(t, store, id, "openai", "gpt-4o")
+			},
+			read: func(t *testing.T, id string) map[string]any {
+				pc := object(t, first(readVirtualKey(t, id)["provider_configs"]))
+				budgets, _ := pc["model_budgets"].([]any)
+				for _, b := range budgets {
+					if budget, _ := b.(map[string]any); budget["model_name"] == "gpt-4o" {
+						return object(t, budget, "rate_limit")
+					}
+				}
+				return nil
+			},
+		},
+		"model config": {
+			create: func(t *testing.T, rl string) string {
+				return idOf(t, call(t, handler.createModelConfig, fmt.Sprintf(`{"model_name":%q,"rate_limit":%s}`, name("model"), rl), nil), "model_config")
+			},
+			update: func(t *testing.T, id, rl string) {
+				call(t, handler.updateModelConfig, fmt.Sprintf(`{"rate_limit":%s}`, rl), map[string]string{"mc_id": id})
+			},
+			stored: func(t *testing.T, id string) *configstoreTables.TableRateLimit {
+				mc, err := store.GetModelConfigByID(ctx, id)
+				require.NoError(t, err)
+				return storedRateLimitOf(t, store, mc.RateLimitID)
+			},
+			read: func(t *testing.T, id string) map[string]any {
+				return object(t, answer(t, call(t, handler.getModelConfig, "", map[string]string{"mc_id": id})), "model_config", "rate_limit")
+			},
+		},
+		"provider governance": {
+			create: func(t *testing.T, rl string) string {
+				provider := providerGovernanceProviders[0]
+				providerGovernanceProviders = providerGovernanceProviders[1:]
+				require.NoError(t, store.AddProvider(ctx, provider, configstore.ProviderConfig{}))
+				call(t, handler.updateProviderGovernance, fmt.Sprintf(`{"rate_limit":%s}`, rl), map[string]string{"provider_name": string(provider)})
+				return string(provider)
+			},
+			update: func(t *testing.T, id, rl string) {
+				call(t, handler.updateProviderGovernance, fmt.Sprintf(`{"rate_limit":%s}`, rl), map[string]string{"provider_name": id})
+			},
+			stored: func(t *testing.T, id string) *configstoreTables.TableRateLimit {
+				mc, err := store.GetModelConfig(ctx, configstoreTables.ModelConfigScopeGlobal, nil, configstoreTables.ModelConfigAllModels, &id)
+				require.NoError(t, err)
+				return storedRateLimitOf(t, store, mc.RateLimitID)
+			},
+			read: func(t *testing.T, id string) map[string]any {
+				providers, _ := answer(t, call(t, handler.getProviderGovernance, "", nil))["providers"].([]any)
+				for _, p := range providers {
+					if entry, _ := p.(map[string]any); entry["provider"] == id {
+						return object(t, entry, "rate_limit")
+					}
+				}
+				return nil
+			},
+		},
+	}
+}
+
+// storedRateLimitOf reads the rate limit a model config names, or nil when it names none.
+func storedRateLimitOf(t *testing.T, store configstore.ConfigStore, id *string) *configstoreTables.TableRateLimit {
+	t.Helper()
+	if id == nil {
+		return nil
+	}
+	rl, err := store.GetRateLimit(context.Background(), *id)
+	require.NoError(t, err)
+	return rl
+}
+
+// vkModelRateLimit returns the rate limit stored on a virtual key's per-model config for one model of
+// one provider.
+func vkModelRateLimit(t *testing.T, store configstore.ConfigStore, vkID, provider, model string) *configstoreTables.TableRateLimit {
+	t.Helper()
+	configs, err := store.GetModelConfigsByScopeAndScopeIDs(context.Background(), configstoreTables.ModelConfigScopeVirtualKey, []string{vkID})
+	require.NoError(t, err)
+	for _, mc := range configs {
+		if mc.ModelName == model && mc.Provider != nil && *mc.Provider == provider {
+			return storedRateLimitOf(t, store, mc.RateLimitID)
+		}
+	}
+	t.Fatalf("no key-scoped config for %s/%s on %s", provider, model, vkID)
+	return nil
+}
+
+// vkScopedRateLimit returns the rate limit a virtual key's governance is stored on: the key-scoped
+// all-models config for its own limit (provider nil) or for one of its provider configs.
+func vkScopedRateLimit(t *testing.T, store configstore.ConfigStore, vkID string, provider *string) *configstoreTables.TableRateLimit {
+	t.Helper()
+	configs, err := store.GetModelConfigsByScopeAndScopeIDs(context.Background(), configstoreTables.ModelConfigScopeVirtualKey, []string{vkID})
+	require.NoError(t, err)
+	for _, mc := range configs {
+		if mc.ModelName != configstoreTables.ModelConfigAllModels || (mc.Provider == nil) != (provider == nil) || (provider != nil && *mc.Provider != *provider) {
+			continue
+		}
+		require.NotNil(t, mc.RateLimitID, "the config names its rate limit")
+		rl, err := store.GetRateLimit(context.Background(), *mc.RateLimitID)
+		require.NoError(t, err)
+		return rl
+	}
+	t.Fatalf("no key-scoped all-models config for provider %v on %s", provider, vkID)
+	return nil
+}
+
+// storedExcludeCachedReads reads whether the stored rate limit leaves cached reads out.
+func storedExcludeCachedReads(t *testing.T, rl *configstoreTables.TableRateLimit) bool {
+	t.Helper()
+	require.NotNil(t, rl, "the rate limit is stored")
+	return rl.ExcludeCachedReadTokens
+}
+
+// answeredExcludeCachedReads reads exclude_cached_read_tokens from the rate limit object an owner's
+// GET route answers: the object must be there and carry the field as a JSON boolean.
+func answeredExcludeCachedReads(t *testing.T, owner rateLimitFlagOwner, id string) bool {
+	t.Helper()
+	rl := owner.read(t, id)
+	require.NotNil(t, rl, "the GET answer carries the rate limit")
+	value, ok := rl["exclude_cached_read_tokens"]
+	require.True(t, ok, "the GET answer names exclude_cached_read_tokens: %v", rl)
+	flag, ok := value.(bool)
+	require.True(t, ok, "exclude_cached_read_tokens is a boolean: %v", value)
+	return flag
+}
+
+// TestRateLimitCapsRoundTripWithoutTheCachedReadFlag pins how a rate limit is saved today on every
+// owner: a limit created without the flag stores its caps and does not leave cached reads out, and an
+// update of its caps stores the new caps.
+func TestRateLimitCapsRoundTripWithoutTheCachedReadFlag(t *testing.T) {
+	for name, owner := range rateLimitFlagOwners(t) {
+		t.Run(name, func(t *testing.T) {
+			id := owner.create(t, `{"token_max_limit":5000,"token_reset_duration":"1h"}`)
+			rl := owner.stored(t, id)
+			require.NotNil(t, rl)
+			require.NotNil(t, rl.TokenMaxLimit)
+			assert.Equal(t, int64(5000), *rl.TokenMaxLimit)
+			assert.False(t, storedExcludeCachedReads(t, rl), "cached reads count by default")
+
+			owner.update(t, id, `{"token_max_limit":9000,"token_reset_duration":"1h"}`)
+			rl = owner.stored(t, id)
+			require.NotNil(t, rl.TokenMaxLimit)
+			assert.Equal(t, int64(9000), *rl.TokenMaxLimit)
+			assert.False(t, storedExcludeCachedReads(t, rl))
+		})
+	}
+}
+
+// TestRateLimitExcludeCachedReadTokensRoundTrip: a rate limit created with exclude_cached_read_tokens
+// stores it, an update that omits the flag keeps it, an explicit false clears it and an explicit true
+// sets it again, on every owner, and the owner's GET route answers the flag as stored at each step.
+func TestRateLimitExcludeCachedReadTokensRoundTrip(t *testing.T) {
+	for name, owner := range rateLimitFlagOwners(t) {
+		t.Run(name, func(t *testing.T) {
+			id := owner.create(t, `{"token_max_limit":5000,"token_reset_duration":"1h","exclude_cached_read_tokens":true}`)
+			assert.True(t, storedExcludeCachedReads(t, owner.stored(t, id)), "create stores the flag")
+			assert.True(t, answeredExcludeCachedReads(t, owner, id), "the GET answer shows the flag after create")
+
+			owner.update(t, id, `{"token_max_limit":9000,"token_reset_duration":"1h"}`)
+			rl := owner.stored(t, id)
+			require.NotNil(t, rl.TokenMaxLimit)
+			assert.Equal(t, int64(9000), *rl.TokenMaxLimit)
+			assert.True(t, storedExcludeCachedReads(t, rl), "an update that omits the flag keeps it")
+			assert.True(t, answeredExcludeCachedReads(t, owner, id), "the GET answer shows the flag kept")
+
+			owner.update(t, id, `{"token_max_limit":9000,"token_reset_duration":"1h","exclude_cached_read_tokens":false}`)
+			assert.False(t, storedExcludeCachedReads(t, owner.stored(t, id)), "an explicit false clears it")
+			assert.False(t, answeredExcludeCachedReads(t, owner, id), "the GET answer shows the flag cleared")
+
+			owner.update(t, id, `{"token_max_limit":9000,"token_reset_duration":"1h","exclude_cached_read_tokens":true}`)
+			assert.True(t, storedExcludeCachedReads(t, owner.stored(t, id)), "an explicit true sets it again")
+			assert.True(t, answeredExcludeCachedReads(t, owner, id), "the GET answer shows the flag set again")
+		})
+	}
+}
+
+// racingRateLimitStore runs race once, inside the next rate limit update's transaction and before
+// the update reads the row: a save that lands after a route read the limit and before it saves.
+type racingRateLimitStore struct {
+	configstore.ConfigStore
+	race func(tx *gorm.DB, rateLimitID string)
+}
+
+// UpdateRateLimit runs the pending race, if any, then the store's update.
+func (s *racingRateLimitStore) UpdateRateLimit(ctx context.Context, rateLimit *configstoreTables.TableRateLimit, tx ...*gorm.DB) error {
+	if race := s.race; race != nil && len(tx) > 0 {
+		s.race = nil
+		race(tx[0], rateLimit.ID)
+	}
+	return s.ConfigStore.UpdateRateLimit(ctx, rateLimit, tx...)
+}
+
+// TestRateLimitUpdateThatOmitsTheFlagKeepsAFlagSavedAfterItsRead: on every route, an update that
+// changes only the caps, whose save runs after another save set exclude_cached_read_tokens and
+// counted usage on the same limit, stores its caps and keeps that flag and that usage; an
+// explicit false still clears the flag.
+func TestRateLimitUpdateThatOmitsTheFlagKeepsAFlagSavedAfterItsRead(t *testing.T) {
+	racing := &racingRateLimitStore{}
+	owners := rateLimitFlagOwnersWith(t, func(store configstore.ConfigStore) configstore.ConfigStore {
+		racing.ConfigStore = store
+		return racing
+	})
+	for name, owner := range owners {
+		t.Run(name, func(t *testing.T) {
+			id := owner.create(t, `{"token_max_limit":5000,"token_reset_duration":"1h"}`)
+			raced := false
+			racing.race = func(tx *gorm.DB, rateLimitID string) {
+				raced = true
+				require.NoError(t, tx.Model(&configstoreTables.TableRateLimit{}).Where("id = ?", rateLimitID).
+					Updates(map[string]any{"exclude_cached_read_tokens": true, "token_current_usage": 77}).Error)
+			}
+			owner.update(t, id, `{"token_max_limit":9000,"token_reset_duration":"1h"}`)
+			require.True(t, raced, "the update saved the limit through UpdateRateLimit")
+			rl := owner.stored(t, id)
+			require.NotNil(t, rl)
+			require.NotNil(t, rl.TokenMaxLimit)
+			assert.Equal(t, int64(9000), *rl.TokenMaxLimit, "the update's caps are stored")
+			assert.True(t, storedExcludeCachedReads(t, rl), "the flag saved after the update read the limit survives")
+			assert.Equal(t, int64(77), rl.TokenCurrentUsage, "the usage counted in between survives")
+
+			owner.update(t, id, `{"token_max_limit":9000,"token_reset_duration":"1h","exclude_cached_read_tokens":false}`)
+			assert.False(t, storedExcludeCachedReads(t, owner.stored(t, id)), "an explicit false clears the flag")
+		})
+	}
+}
+
+// TestRateLimitExcludeCachedReadTokensWithoutATokenCap: a request-only limit keeps the flag it is
+// created with, and an update naming the flag but no cap is a removal on routes where absent caps
+// remove the limit.
+func TestRateLimitExcludeCachedReadTokensWithoutATokenCap(t *testing.T) {
+	owners := rateLimitFlagOwners(t)
+	for _, name := range []string{"team", "customer"} {
+		owner := owners[name]
+		t.Run(name, func(t *testing.T) {
+			id := owner.create(t, `{"request_max_limit":10,"request_reset_duration":"1h","exclude_cached_read_tokens":true}`)
+			rl := owner.stored(t, id)
+			require.NotNil(t, rl)
+			assert.Nil(t, rl.TokenMaxLimit)
+			assert.True(t, storedExcludeCachedReads(t, rl), "a request-only limit keeps the flag")
+
+			owner.update(t, id, `{"exclude_cached_read_tokens":false}`)
+			assert.Nil(t, owner.stored(t, id), "a body with no cap removes the limit")
+		})
+	}
+}
+
+// TestRequestOnlyRateLimitRoundTripsWithoutTheCachedReadFlag pins a request-only limit sent by a
+// client that knows nothing of cached reads, on every owner: it stores its request cap and no token
+// cap, counts cached reads, and an update of its request cap stores the new cap the same way.
+func TestRequestOnlyRateLimitRoundTripsWithoutTheCachedReadFlag(t *testing.T) {
+	for name, owner := range rateLimitFlagOwners(t) {
+		t.Run(name, func(t *testing.T) {
+			id := owner.create(t, `{"request_max_limit":10,"request_reset_duration":"1h"}`)
+			rl := owner.stored(t, id)
+			require.NotNil(t, rl)
+			assert.Nil(t, rl.TokenMaxLimit)
+			require.NotNil(t, rl.RequestMaxLimit)
+			assert.Equal(t, int64(10), *rl.RequestMaxLimit)
+			assert.False(t, storedExcludeCachedReads(t, rl), "cached reads count by default")
+
+			owner.update(t, id, `{"request_max_limit":20,"request_reset_duration":"1h"}`)
+			rl = owner.stored(t, id)
+			require.NotNil(t, rl)
+			assert.Nil(t, rl.TokenMaxLimit)
+			require.NotNil(t, rl.RequestMaxLimit)
+			assert.Equal(t, int64(20), *rl.RequestMaxLimit)
+			assert.False(t, storedExcludeCachedReads(t, rl))
+		})
+	}
+}
