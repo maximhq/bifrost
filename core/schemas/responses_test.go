@@ -1701,6 +1701,37 @@ func TestDeepCopyResponsesMessagePreservesMediaResolution(t *testing.T) {
 	}
 }
 
+func TestDeepCopyResponsesMessagePreservesVideoMetadata(t *testing.T) {
+	messageType := ResponsesMessageTypeMessage
+	role := ResponsesInputMessageRoleUser
+	fileURL := "https://www.youtube.com/watch?v=abc123"
+
+	original := ResponsesMessage{
+		Type: &messageType,
+		Role: &role,
+		Content: &ResponsesMessageContent{
+			ContentBlocks: []ResponsesMessageContentBlock{{
+				Type:                                  ResponsesInputMessageContentBlockTypeFile,
+				ResponsesInputMessageContentBlockFile: &ResponsesInputMessageContentBlockFile{FileURL: &fileURL},
+				VideoMetadata:                         &VideoMetadata{FPS: new(2.0), StartOffset: new("2s"), EndOffset: new("12s")},
+			}},
+		},
+	}
+
+	copied := DeepCopyResponsesMessage(original)
+	got := copied.Content.ContentBlocks[0].VideoMetadata
+	want := original.Content.ContentBlocks[0].VideoMetadata
+	if got == nil {
+		t.Fatal("deep copy dropped the video metadata")
+	}
+	if got == want || got.FPS == want.FPS || got.StartOffset == want.StartOffset || got.EndOffset == want.EndOffset {
+		t.Error("copy aliases the original video metadata")
+	}
+	if got.FPS == nil || *got.FPS != 2 || got.StartOffset == nil || *got.StartOffset != "2s" || got.EndOffset == nil || *got.EndOffset != "12s" {
+		t.Fatalf("video metadata = %+v, want fps 2, 2s..12s", got)
+	}
+}
+
 // TestResponsesWebSearchSourceRoundTrip pins web_search_call action sources
 // through a decode -> re-encode cycle. OpenAI's hosted web search can return
 // specialized API sources ({"type":"api","name":"oai-weather"}) that carry a
@@ -2923,6 +2954,37 @@ func TestAccessPrograms_PreservesUnknownMembers(t *testing.T) {
 			}
 			if string(out) != tc.want {
 				t.Errorf("access_programs = %s, want %s", out, tc.want)
+			}
+		})
+	}
+}
+
+// BenchmarkDeepCopyResponsesMessage measures copying a message with a file block, without and with
+// video_metadata, as retries and fallbacks do.
+func BenchmarkDeepCopyResponsesMessage(b *testing.B) {
+	build := func(vm *VideoMetadata) ResponsesMessage {
+		fileURL := "https://example.com/clip.mp4"
+		return ResponsesMessage{
+			Type: new(ResponsesMessageTypeMessage),
+			Role: new(ResponsesInputMessageRoleUser),
+			Content: &ResponsesMessageContent{ContentBlocks: []ResponsesMessageContentBlock{{
+				Type:                                  ResponsesInputMessageContentBlockTypeFile,
+				ResponsesInputMessageContentBlockFile: &ResponsesInputMessageContentBlockFile{FileURL: &fileURL},
+				VideoMetadata:                         vm,
+			}}},
+		}
+	}
+	for _, c := range []struct {
+		name string
+		msg  ResponsesMessage
+	}{
+		{"file_block", build(nil)},
+		{"video_metadata", build(&VideoMetadata{FPS: new(2.0), StartOffset: new("2s"), EndOffset: new("12s")})},
+	} {
+		b.Run(c.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = DeepCopyResponsesMessage(c.msg)
 			}
 		})
 	}

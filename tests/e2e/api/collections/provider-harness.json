@@ -372312,6 +372312,998 @@
           }
         }
       ]
+    },
+    {
+      "name": "435. YouTube video input with videoMetadata on /genai and /v1/responses (youtube videometadata)",
+      "description": "Regression for a customer report on POST /genai/v1beta/models/{model}:generateContent with a YouTube fileData part, plus the neutral video_metadata carrier it needed.\n\nThree bugs, one request shape:\n1. videoMetadata offsets were time.Duration, so the protobuf Duration \"60s\" failed to decode: /genai answered 400 \"Invalid JSON\" on every provider. Offsets are now a GeminiDuration union (the \"60s\" string or the {\"seconds\":60} object); a direct probe on 2026-12-06 confirmed Gemini API and Vertex both accept and honor both forms identically.\n2. Vertex downloaded every https URL, so a YouTube watch URL failed with 500 \"failed to inline document URLs for vertex\". YouTube hosts are now forwarded as fileData.fileUri for Gemini-family models, which Vertex reads itself.\n3. Even once decoded, videoMetadata had no carrier on the Bifrost Responses block, so /genai -> Bifrost -> Gemini dropped the clip range. It now rides as video_metadata {fps, start_offset, end_offset} next to media_resolution (LiteLLM uses the same name and keys); the object offset form is converted to the equivalent string. OpenAI strips it like media_resolution.\n\nThe only external signal that the clip reached Google is the prompt token count, so each route records the full 19s video and asserts the 2s..12s clip bills fewer prompt tokens; the object-form case must equal the string-form count exactly. 435.2 and 435.5 are the reported request shape (mimeType video/*). 435.7 pins the Vertex streaming path, which has its own URL-inlining call site. 435.8-435.11 pin the neutral video_metadata field on /v1/responses for both backends.\n\n435.12-435.15 pin a YouTube link sent without a type: Vertex rejects a typeless fileData (400 \"empty mimeType parameter in fileData\"), so Bifrost sends video/mp4, as LiteLLM does. Each untyped request must bill exactly what the explicit video/mp4 request did on its route; chat has no baseline, so 435.15 only checks the video was read.\n\n435.16 pins that video_metadata sent to an OpenAI model is stripped before OpenAI sees it, since OpenAI rejects unknown parameters with a 400.\n\nNot covered: /v1/chat/completions has no per-part carrier for Gemini media fields (media_resolution has none either), so video_metadata is not offered there.",
+      "item": [
+        {
+          "name": "435.1 gemini-2.5-flash YouTube full video - record prompt tokens (gemini /genai) (youtube videometadata)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('gemini youtube full: 2xx', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.be.below(400);",
+                  "});",
+                  "pm.test('gemini youtube full: no gateway decode or inline error', function () {",
+                  "  var t = pm.response.text();",
+                  "  pm.expect(t, 'videoMetadata failed to decode at the gateway').to.not.include('Invalid JSON');",
+                  "  pm.expect(t, 'gateway tried to download the YouTube URL').to.not.include('failed to inline document URLs');",
+                  "});",
+                  "var body = {};",
+                  "try { body = pm.response.json(); } catch (e) {}",
+                  "var tokens = body.usageMetadata && body.usageMetadata.promptTokenCount;",
+                  "pm.test('response reports prompt tokens', function () {",
+                  "  pm.expect(tokens, 'prompt token count missing: ' + pm.response.text().slice(0, 800)).to.be.a('number');",
+                  "});",
+                  "pm.test('the video was read, not only the text prompt', function () {",
+                  "  pm.expect(tokens, 'prompt tokens=' + tokens + '; any video bills hundreds, a text-only prompt under 20').to.be.above(300);",
+                  "});",
+                  "pm.collectionVariables.set('genaiYoutubeFullTokens', tokens);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"contents\": [\n    {\n      \"role\": \"user\",\n      \"parts\": [\n        {\n          \"fileData\": {\n            \"fileUri\": \"https://www.youtube.com/watch?v=jNQXAC9IVRw\",\n            \"mimeType\": \"video/mp4\"\n          }\n        },\n        {\n          \"text\": \"Describe this clip in one sentence.\"\n        }\n      ]\n    }\n  ],\n  \"generationConfig\": {\n    \"maxOutputTokens\": 1024\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/genai/v1beta/models/gemini-2.5-flash:generateContent",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "genai",
+                "v1beta",
+                "models",
+                "gemini-2.5-flash:generateContent"
+              ]
+            }
+          }
+        },
+        {
+          "name": "435.2 gemini-2.5-flash YouTube videoMetadata 2s..12s clips the video, reported request shape (gemini /genai) (youtube videometadata)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('gemini youtube clip: 2xx', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.be.below(400);",
+                  "});",
+                  "pm.test('gemini youtube clip: no gateway decode or inline error', function () {",
+                  "  var t = pm.response.text();",
+                  "  pm.expect(t, 'videoMetadata failed to decode at the gateway').to.not.include('Invalid JSON');",
+                  "  pm.expect(t, 'gateway tried to download the YouTube URL').to.not.include('failed to inline document URLs');",
+                  "});",
+                  "var body = {};",
+                  "try { body = pm.response.json(); } catch (e) {}",
+                  "var tokens = body.usageMetadata && body.usageMetadata.promptTokenCount;",
+                  "pm.test('response reports prompt tokens', function () {",
+                  "  pm.expect(tokens, 'prompt token count missing: ' + pm.response.text().slice(0, 800)).to.be.a('number');",
+                  "});",
+                  "pm.test('the video was read, not only the text prompt', function () {",
+                  "  pm.expect(tokens, 'prompt tokens=' + tokens + '; any video bills hundreds, a text-only prompt under 20').to.be.above(300);",
+                  "});",
+                  "var full = Number(pm.collectionVariables.get('genaiYoutubeFullTokens'));",
+                  "pm.test('videoMetadata honored: clipped prompt tokens below the full video', function () {",
+                  "  pm.expect(tokens, 'clipped=' + tokens + ' full=' + full + '; equal counts mean videoMetadata was dropped').to.be.below(full);",
+                  "});",
+                  "pm.collectionVariables.set('genaiYoutubeClipTokens', tokens);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-harness-baseline",
+                "value": "{{genaiYoutubeFullTokens}}"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"contents\": [\n    {\n      \"role\": \"user\",\n      \"parts\": [\n        {\n          \"fileData\": {\n            \"fileUri\": \"https://www.youtube.com/watch?v=jNQXAC9IVRw\",\n            \"mimeType\": \"video/*\"\n          },\n          \"videoMetadata\": {\n            \"startOffset\": \"2s\",\n            \"endOffset\": \"12s\"\n          }\n        },\n        {\n          \"text\": \"Describe this clip in one sentence.\"\n        }\n      ]\n    }\n  ],\n  \"generationConfig\": {\n    \"maxOutputTokens\": 1024\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/genai/v1beta/models/gemini-2.5-flash:generateContent",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "genai",
+                "v1beta",
+                "models",
+                "gemini-2.5-flash:generateContent"
+              ]
+            }
+          }
+        },
+        {
+          "name": "435.3 gemini-2.5-flash YouTube videoMetadata object offsets clip like strings (gemini /genai) (youtube videometadata)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('gemini youtube object offsets: 2xx', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.be.below(400);",
+                  "});",
+                  "pm.test('gemini youtube object offsets: no gateway decode or inline error', function () {",
+                  "  var t = pm.response.text();",
+                  "  pm.expect(t, 'videoMetadata failed to decode at the gateway').to.not.include('Invalid JSON');",
+                  "  pm.expect(t, 'gateway tried to download the YouTube URL').to.not.include('failed to inline document URLs');",
+                  "});",
+                  "var body = {};",
+                  "try { body = pm.response.json(); } catch (e) {}",
+                  "var tokens = body.usageMetadata && body.usageMetadata.promptTokenCount;",
+                  "pm.test('response reports prompt tokens', function () {",
+                  "  pm.expect(tokens, 'prompt token count missing: ' + pm.response.text().slice(0, 800)).to.be.a('number');",
+                  "});",
+                  "pm.test('the video was read, not only the text prompt', function () {",
+                  "  pm.expect(tokens, 'prompt tokens=' + tokens + '; any video bills hundreds, a text-only prompt under 20').to.be.above(300);",
+                  "});",
+                  "var clip = Number(pm.collectionVariables.get('genaiYoutubeClipTokens'));",
+                  "pm.test('object-form offsets clip exactly like the string form', function () {",
+                  "  pm.expect(tokens, 'object=' + tokens + ' string=' + clip).to.equal(clip);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-harness-baseline",
+                "value": "{{genaiYoutubeClipTokens}}"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"contents\": [\n    {\n      \"role\": \"user\",\n      \"parts\": [\n        {\n          \"fileData\": {\n            \"fileUri\": \"https://www.youtube.com/watch?v=jNQXAC9IVRw\",\n            \"mimeType\": \"video/mp4\"\n          },\n          \"videoMetadata\": {\n            \"startOffset\": {\n              \"seconds\": 2\n            },\n            \"endOffset\": {\n              \"seconds\": 12\n            }\n          }\n        },\n        {\n          \"text\": \"Describe this clip in one sentence.\"\n        }\n      ]\n    }\n  ],\n  \"generationConfig\": {\n    \"maxOutputTokens\": 1024\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/genai/v1beta/models/gemini-2.5-flash:generateContent",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "genai",
+                "v1beta",
+                "models",
+                "gemini-2.5-flash:generateContent"
+              ]
+            }
+          }
+        },
+        {
+          "name": "435.4 vertex/gemini-2.5-flash YouTube full video is forwarded, not downloaded - record prompt tokens (vertex /genai) (youtube videometadata)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex youtube full: 2xx', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.be.below(400);",
+                  "});",
+                  "pm.test('vertex youtube full: no gateway decode or inline error', function () {",
+                  "  var t = pm.response.text();",
+                  "  pm.expect(t, 'videoMetadata failed to decode at the gateway').to.not.include('Invalid JSON');",
+                  "  pm.expect(t, 'gateway tried to download the YouTube URL').to.not.include('failed to inline document URLs');",
+                  "});",
+                  "var body = {};",
+                  "try { body = pm.response.json(); } catch (e) {}",
+                  "var tokens = body.usageMetadata && body.usageMetadata.promptTokenCount;",
+                  "pm.test('response reports prompt tokens', function () {",
+                  "  pm.expect(tokens, 'prompt token count missing: ' + pm.response.text().slice(0, 800)).to.be.a('number');",
+                  "});",
+                  "pm.test('the video was read, not only the text prompt', function () {",
+                  "  pm.expect(tokens, 'prompt tokens=' + tokens + '; any video bills hundreds, a text-only prompt under 20').to.be.above(300);",
+                  "});",
+                  "pm.collectionVariables.set('vertexYoutubeFullTokens', tokens);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"contents\": [\n    {\n      \"role\": \"user\",\n      \"parts\": [\n        {\n          \"fileData\": {\n            \"fileUri\": \"https://www.youtube.com/watch?v=jNQXAC9IVRw\",\n            \"mimeType\": \"video/mp4\"\n          }\n        },\n        {\n          \"text\": \"Describe this clip in one sentence.\"\n        }\n      ]\n    }\n  ],\n  \"generationConfig\": {\n    \"maxOutputTokens\": 1024\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/genai/v1beta/models/vertex/gemini-2.5-flash:generateContent",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "genai",
+                "v1beta",
+                "models",
+                "vertex",
+                "gemini-2.5-flash:generateContent"
+              ]
+            }
+          }
+        },
+        {
+          "name": "435.5 vertex/gemini-2.5-flash YouTube videoMetadata 2s..12s clips the video, reported request shape (vertex /genai) (youtube videometadata)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex youtube clip: 2xx', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.be.below(400);",
+                  "});",
+                  "pm.test('vertex youtube clip: no gateway decode or inline error', function () {",
+                  "  var t = pm.response.text();",
+                  "  pm.expect(t, 'videoMetadata failed to decode at the gateway').to.not.include('Invalid JSON');",
+                  "  pm.expect(t, 'gateway tried to download the YouTube URL').to.not.include('failed to inline document URLs');",
+                  "});",
+                  "var body = {};",
+                  "try { body = pm.response.json(); } catch (e) {}",
+                  "var tokens = body.usageMetadata && body.usageMetadata.promptTokenCount;",
+                  "pm.test('response reports prompt tokens', function () {",
+                  "  pm.expect(tokens, 'prompt token count missing: ' + pm.response.text().slice(0, 800)).to.be.a('number');",
+                  "});",
+                  "pm.test('the video was read, not only the text prompt', function () {",
+                  "  pm.expect(tokens, 'prompt tokens=' + tokens + '; any video bills hundreds, a text-only prompt under 20').to.be.above(300);",
+                  "});",
+                  "var full = Number(pm.collectionVariables.get('vertexYoutubeFullTokens'));",
+                  "pm.test('videoMetadata honored: clipped prompt tokens below the full video', function () {",
+                  "  pm.expect(tokens, 'clipped=' + tokens + ' full=' + full + '; equal counts mean videoMetadata was dropped').to.be.below(full);",
+                  "});",
+                  "pm.collectionVariables.set('vertexYoutubeClipTokens', tokens);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-harness-baseline",
+                "value": "{{vertexYoutubeFullTokens}}"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"contents\": [\n    {\n      \"role\": \"user\",\n      \"parts\": [\n        {\n          \"fileData\": {\n            \"fileUri\": \"https://www.youtube.com/watch?v=jNQXAC9IVRw\",\n            \"mimeType\": \"video/*\"\n          },\n          \"videoMetadata\": {\n            \"startOffset\": \"2s\",\n            \"endOffset\": \"12s\"\n          }\n        },\n        {\n          \"text\": \"Describe this clip in one sentence.\"\n        }\n      ]\n    }\n  ],\n  \"generationConfig\": {\n    \"maxOutputTokens\": 1024\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/genai/v1beta/models/vertex/gemini-2.5-flash:generateContent",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "genai",
+                "v1beta",
+                "models",
+                "vertex",
+                "gemini-2.5-flash:generateContent"
+              ]
+            }
+          }
+        },
+        {
+          "name": "435.6 vertex/gemini-2.5-flash YouTube videoMetadata object offsets clip like strings (vertex /genai) (youtube videometadata)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex youtube object offsets: 2xx', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.be.below(400);",
+                  "});",
+                  "pm.test('vertex youtube object offsets: no gateway decode or inline error', function () {",
+                  "  var t = pm.response.text();",
+                  "  pm.expect(t, 'videoMetadata failed to decode at the gateway').to.not.include('Invalid JSON');",
+                  "  pm.expect(t, 'gateway tried to download the YouTube URL').to.not.include('failed to inline document URLs');",
+                  "});",
+                  "var body = {};",
+                  "try { body = pm.response.json(); } catch (e) {}",
+                  "var tokens = body.usageMetadata && body.usageMetadata.promptTokenCount;",
+                  "pm.test('response reports prompt tokens', function () {",
+                  "  pm.expect(tokens, 'prompt token count missing: ' + pm.response.text().slice(0, 800)).to.be.a('number');",
+                  "});",
+                  "pm.test('the video was read, not only the text prompt', function () {",
+                  "  pm.expect(tokens, 'prompt tokens=' + tokens + '; any video bills hundreds, a text-only prompt under 20').to.be.above(300);",
+                  "});",
+                  "var clip = Number(pm.collectionVariables.get('vertexYoutubeClipTokens'));",
+                  "pm.test('object-form offsets clip exactly like the string form', function () {",
+                  "  pm.expect(tokens, 'object=' + tokens + ' string=' + clip).to.equal(clip);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-harness-baseline",
+                "value": "{{vertexYoutubeClipTokens}}"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"contents\": [\n    {\n      \"role\": \"user\",\n      \"parts\": [\n        {\n          \"fileData\": {\n            \"fileUri\": \"https://www.youtube.com/watch?v=jNQXAC9IVRw\",\n            \"mimeType\": \"video/mp4\"\n          },\n          \"videoMetadata\": {\n            \"startOffset\": {\n              \"seconds\": 2\n            },\n            \"endOffset\": {\n              \"seconds\": 12\n            }\n          }\n        },\n        {\n          \"text\": \"Describe this clip in one sentence.\"\n        }\n      ]\n    }\n  ],\n  \"generationConfig\": {\n    \"maxOutputTokens\": 1024\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/genai/v1beta/models/vertex/gemini-2.5-flash:generateContent",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "genai",
+                "v1beta",
+                "models",
+                "vertex",
+                "gemini-2.5-flash:generateContent"
+              ]
+            }
+          }
+        },
+        {
+          "name": "435.7 vertex/gemini-2.5-flash YouTube videoMetadata clips the streamed video (vertex /genai SSE) (youtube videometadata)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex youtube clip stream: 2xx', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.be.below(400);",
+                  "});",
+                  "pm.test('vertex youtube clip stream: no gateway decode or inline error', function () {",
+                  "  var t = pm.response.text();",
+                  "  pm.expect(t, 'videoMetadata failed to decode at the gateway').to.not.include('Invalid JSON');",
+                  "  pm.expect(t, 'gateway tried to download the YouTube URL').to.not.include('failed to inline document URLs');",
+                  "});",
+                  "var raw = pm.response.text();",
+                  "var text = '';",
+                  "var tokens = null;",
+                  "var finished = false;",
+                  "var streamErrors = [];",
+                  "raw.split('\\n').forEach(function (line) {",
+                  "  var t = line.trim();",
+                  "  if (t.indexOf('event:') === 0 && t.slice(6).trim() === 'error') { streamErrors.push(t); return; }",
+                  "  if (t.indexOf('data:') !== 0) { return; }",
+                  "  var payload = t.slice(5).trim();",
+                  "  if (!payload || payload === '[DONE]') { return; }",
+                  "  var c;",
+                  "  try { c = JSON.parse(payload); } catch (e) { return; }",
+                  "  if (c.error) { streamErrors.push(payload.slice(0, 400)); return; }",
+                  "  var cand = (c.candidates || [])[0] || {};",
+                  "  if (cand.finishReason) { finished = true; }",
+                  "  var parts = (cand.content || {}).parts || [];",
+                  "  parts.forEach(function (p) { if (!p.thought && p.text) { text += p.text; } });",
+                  "  if (c.usageMetadata && typeof c.usageMetadata.promptTokenCount === 'number') { tokens = c.usageMetadata.promptTokenCount; }",
+                  "});",
+                  "pm.test('vertex youtube clip stream: stream carried no error frame', function () {",
+                  "  pm.expect(streamErrors, 'the stream reported an error after it started: ' + streamErrors.join(' | ')).to.be.empty;",
+                  "});",
+                  "pm.test('vertex youtube clip stream: stream finished with a finishReason', function () {",
+                  "  pm.expect(finished, 'no chunk carried finishReason, so the stream was cut short: ' + raw.slice(-800)).to.equal(true);",
+                  "});",
+                  "pm.test('vertex youtube clip stream: model answered about the video', function () {",
+                  "  pm.expect(text, 'no answer text in the stream: ' + raw.slice(0, 800)).to.not.be.empty;",
+                  "});",
+                  "pm.test('vertex youtube clip stream: stream reports prompt tokens', function () {",
+                  "  pm.expect(tokens, 'no usageMetadata.promptTokenCount in the stream: ' + raw.slice(-800)).to.be.a('number');",
+                  "});",
+                  "pm.test('the video was read, not only the text prompt', function () {",
+                  "  pm.expect(tokens, 'prompt tokens=' + tokens + '; any video bills hundreds, a text-only prompt under 20').to.be.above(300);",
+                  "});",
+                  "var full = Number(pm.collectionVariables.get('vertexYoutubeFullTokens'));",
+                  "pm.test('videoMetadata honored: clipped prompt tokens below the full video', function () {",
+                  "  pm.expect(tokens, 'clipped=' + tokens + ' full=' + full + '; equal counts mean videoMetadata was dropped').to.be.below(full);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-harness-baseline",
+                "value": "{{vertexYoutubeFullTokens}}"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"contents\": [\n    {\n      \"role\": \"user\",\n      \"parts\": [\n        {\n          \"fileData\": {\n            \"fileUri\": \"https://www.youtube.com/watch?v=jNQXAC9IVRw\",\n            \"mimeType\": \"video/mp4\"\n          },\n          \"videoMetadata\": {\n            \"startOffset\": \"2s\",\n            \"endOffset\": \"12s\"\n          }\n        },\n        {\n          \"text\": \"Describe this clip in one sentence.\"\n        }\n      ]\n    }\n  ],\n  \"generationConfig\": {\n    \"maxOutputTokens\": 1024\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/genai/v1beta/models/vertex/gemini-2.5-flash:streamGenerateContent?alt=sse",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "genai",
+                "v1beta",
+                "models",
+                "vertex",
+                "gemini-2.5-flash:streamGenerateContent"
+              ],
+              "query": [
+                {
+                  "key": "alt",
+                  "value": "sse"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "435.8 gemini/gemini-2.5-flash YouTube input_file full video - record input tokens (gemini /v1/responses) (youtube videometadata)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('responses gemini youtube full: 2xx', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.be.below(400);",
+                  "});",
+                  "pm.test('responses gemini youtube full: no gateway decode or inline error', function () {",
+                  "  var t = pm.response.text();",
+                  "  pm.expect(t, 'videoMetadata failed to decode at the gateway').to.not.include('Invalid JSON');",
+                  "  pm.expect(t, 'gateway tried to download the YouTube URL').to.not.include('failed to inline document URLs');",
+                  "});",
+                  "var body = {};",
+                  "try { body = pm.response.json(); } catch (e) {}",
+                  "var tokens = body.usage && body.usage.input_tokens;",
+                  "pm.test('response reports prompt tokens', function () {",
+                  "  pm.expect(tokens, 'prompt token count missing: ' + pm.response.text().slice(0, 800)).to.be.a('number');",
+                  "});",
+                  "pm.test('the video was read, not only the text prompt', function () {",
+                  "  pm.expect(tokens, 'prompt tokens=' + tokens + '; any video bills hundreds, a text-only prompt under 20').to.be.above(300);",
+                  "});",
+                  "pm.collectionVariables.set('responsesGeminiYoutubeFullTokens', tokens);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gemini/gemini-2.5-flash\",\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_file\",\n          \"file_url\": \"https://www.youtube.com/watch?v=jNQXAC9IVRw\",\n          \"file_type\": \"video/mp4\"\n        },\n        {\n          \"type\": \"input_text\",\n          \"text\": \"Describe this clip in one sentence.\"\n        }\n      ]\n    }\n  ],\n  \"max_output_tokens\": 1024\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "435.9 gemini/gemini-2.5-flash YouTube input_file video_metadata clips the video (gemini /v1/responses) (youtube videometadata)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('responses gemini youtube clip: 2xx', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.be.below(400);",
+                  "});",
+                  "pm.test('responses gemini youtube clip: no gateway decode or inline error', function () {",
+                  "  var t = pm.response.text();",
+                  "  pm.expect(t, 'videoMetadata failed to decode at the gateway').to.not.include('Invalid JSON');",
+                  "  pm.expect(t, 'gateway tried to download the YouTube URL').to.not.include('failed to inline document URLs');",
+                  "});",
+                  "var body = {};",
+                  "try { body = pm.response.json(); } catch (e) {}",
+                  "var tokens = body.usage && body.usage.input_tokens;",
+                  "pm.test('response reports prompt tokens', function () {",
+                  "  pm.expect(tokens, 'prompt token count missing: ' + pm.response.text().slice(0, 800)).to.be.a('number');",
+                  "});",
+                  "pm.test('the video was read, not only the text prompt', function () {",
+                  "  pm.expect(tokens, 'prompt tokens=' + tokens + '; any video bills hundreds, a text-only prompt under 20').to.be.above(300);",
+                  "});",
+                  "var full = Number(pm.collectionVariables.get('responsesGeminiYoutubeFullTokens'));",
+                  "pm.test('videoMetadata honored: clipped prompt tokens below the full video', function () {",
+                  "  pm.expect(tokens, 'clipped=' + tokens + ' full=' + full + '; equal counts mean videoMetadata was dropped').to.be.below(full);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-harness-baseline",
+                "value": "{{responsesGeminiYoutubeFullTokens}}"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gemini/gemini-2.5-flash\",\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_file\",\n          \"file_url\": \"https://www.youtube.com/watch?v=jNQXAC9IVRw\",\n          \"file_type\": \"video/mp4\",\n          \"video_metadata\": {\n            \"start_offset\": \"2s\",\n            \"end_offset\": \"12s\"\n          }\n        },\n        {\n          \"type\": \"input_text\",\n          \"text\": \"Describe this clip in one sentence.\"\n        }\n      ]\n    }\n  ],\n  \"max_output_tokens\": 1024\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "435.10 vertex/gemini-2.5-flash YouTube input_file full video - record input tokens (vertex /v1/responses) (youtube videometadata)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('responses vertex youtube full: 2xx', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.be.below(400);",
+                  "});",
+                  "pm.test('responses vertex youtube full: no gateway decode or inline error', function () {",
+                  "  var t = pm.response.text();",
+                  "  pm.expect(t, 'videoMetadata failed to decode at the gateway').to.not.include('Invalid JSON');",
+                  "  pm.expect(t, 'gateway tried to download the YouTube URL').to.not.include('failed to inline document URLs');",
+                  "});",
+                  "var body = {};",
+                  "try { body = pm.response.json(); } catch (e) {}",
+                  "var tokens = body.usage && body.usage.input_tokens;",
+                  "pm.test('response reports prompt tokens', function () {",
+                  "  pm.expect(tokens, 'prompt token count missing: ' + pm.response.text().slice(0, 800)).to.be.a('number');",
+                  "});",
+                  "pm.test('the video was read, not only the text prompt', function () {",
+                  "  pm.expect(tokens, 'prompt tokens=' + tokens + '; any video bills hundreds, a text-only prompt under 20').to.be.above(300);",
+                  "});",
+                  "pm.collectionVariables.set('responsesVertexYoutubeFullTokens', tokens);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/gemini-2.5-flash\",\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_file\",\n          \"file_url\": \"https://www.youtube.com/watch?v=jNQXAC9IVRw\",\n          \"file_type\": \"video/mp4\"\n        },\n        {\n          \"type\": \"input_text\",\n          \"text\": \"Describe this clip in one sentence.\"\n        }\n      ]\n    }\n  ],\n  \"max_output_tokens\": 1024\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "435.11 vertex/gemini-2.5-flash YouTube input_file video_metadata clips the video (vertex /v1/responses) (youtube videometadata)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('responses vertex youtube clip: 2xx', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.be.below(400);",
+                  "});",
+                  "pm.test('responses vertex youtube clip: no gateway decode or inline error', function () {",
+                  "  var t = pm.response.text();",
+                  "  pm.expect(t, 'videoMetadata failed to decode at the gateway').to.not.include('Invalid JSON');",
+                  "  pm.expect(t, 'gateway tried to download the YouTube URL').to.not.include('failed to inline document URLs');",
+                  "});",
+                  "var body = {};",
+                  "try { body = pm.response.json(); } catch (e) {}",
+                  "var tokens = body.usage && body.usage.input_tokens;",
+                  "pm.test('response reports prompt tokens', function () {",
+                  "  pm.expect(tokens, 'prompt token count missing: ' + pm.response.text().slice(0, 800)).to.be.a('number');",
+                  "});",
+                  "pm.test('the video was read, not only the text prompt', function () {",
+                  "  pm.expect(tokens, 'prompt tokens=' + tokens + '; any video bills hundreds, a text-only prompt under 20').to.be.above(300);",
+                  "});",
+                  "var full = Number(pm.collectionVariables.get('responsesVertexYoutubeFullTokens'));",
+                  "pm.test('videoMetadata honored: clipped prompt tokens below the full video', function () {",
+                  "  pm.expect(tokens, 'clipped=' + tokens + ' full=' + full + '; equal counts mean videoMetadata was dropped').to.be.below(full);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-harness-baseline",
+                "value": "{{responsesVertexYoutubeFullTokens}}"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/gemini-2.5-flash\",\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_file\",\n          \"file_url\": \"https://www.youtube.com/watch?v=jNQXAC9IVRw\",\n          \"file_type\": \"video/mp4\",\n          \"video_metadata\": {\n            \"start_offset\": \"2s\",\n            \"end_offset\": \"12s\"\n          }\n        },\n        {\n          \"type\": \"input_text\",\n          \"text\": \"Describe this clip in one sentence.\"\n        }\n      ]\n    }\n  ],\n  \"max_output_tokens\": 1024\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "435.12 vertex/gemini-2.5-flash YouTube fileData without mimeType is sent as video/mp4 (vertex /genai) (youtube videometadata)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex youtube untyped: 2xx', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.be.below(400);",
+                  "});",
+                  "pm.test('vertex youtube untyped: YouTube link reached Google with a type', function () {",
+                  "  var t = pm.response.text();",
+                  "  pm.expect(t, 'Vertex rejected a typeless fileData').to.not.include('empty mimeType');",
+                  "  pm.expect(t, 'gateway tried to download the YouTube URL').to.not.include('failed to inline document URLs');",
+                  "});",
+                  "var body = {};",
+                  "try { body = pm.response.json(); } catch (e) {}",
+                  "var tokens = body.usageMetadata && body.usageMetadata.promptTokenCount;",
+                  "pm.test('response reports prompt tokens', function () {",
+                  "  pm.expect(tokens, 'prompt token count missing: ' + pm.response.text().slice(0, 800)).to.be.a('number');",
+                  "});",
+                  "pm.test('the video was read, not only the text prompt', function () {",
+                  "  pm.expect(tokens, 'prompt tokens=' + tokens + '; any video bills hundreds, a text-only prompt under 20').to.be.above(300);",
+                  "});",
+                  "var full = Number(pm.collectionVariables.get('vertexYoutubeFullTokens'));",
+                  "pm.test('read as the same video as the explicit video/mp4 request', function () {",
+                  "  pm.expect(tokens, 'untyped=' + tokens + ' typed=' + full).to.equal(full);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-harness-baseline",
+                "value": "{{vertexYoutubeFullTokens}}"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"contents\": [\n    {\n      \"role\": \"user\",\n      \"parts\": [\n        {\n          \"fileData\": {\n            \"fileUri\": \"https://www.youtube.com/watch?v=jNQXAC9IVRw\"\n          }\n        },\n        {\n          \"text\": \"Describe this clip in one sentence.\"\n        }\n      ]\n    }\n  ],\n  \"generationConfig\": {\n    \"maxOutputTokens\": 1024\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/genai/v1beta/models/vertex/gemini-2.5-flash:generateContent",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "genai",
+                "v1beta",
+                "models",
+                "vertex",
+                "gemini-2.5-flash:generateContent"
+              ]
+            }
+          }
+        },
+        {
+          "name": "435.13 gemini-2.5-flash YouTube fileData without mimeType still accepted with the video/mp4 default (gemini /genai) (youtube videometadata)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('gemini youtube untyped: 2xx', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.be.below(400);",
+                  "});",
+                  "pm.test('gemini youtube untyped: YouTube link reached Google with a type', function () {",
+                  "  var t = pm.response.text();",
+                  "  pm.expect(t, 'Vertex rejected a typeless fileData').to.not.include('empty mimeType');",
+                  "  pm.expect(t, 'gateway tried to download the YouTube URL').to.not.include('failed to inline document URLs');",
+                  "});",
+                  "var body = {};",
+                  "try { body = pm.response.json(); } catch (e) {}",
+                  "var tokens = body.usageMetadata && body.usageMetadata.promptTokenCount;",
+                  "pm.test('response reports prompt tokens', function () {",
+                  "  pm.expect(tokens, 'prompt token count missing: ' + pm.response.text().slice(0, 800)).to.be.a('number');",
+                  "});",
+                  "pm.test('the video was read, not only the text prompt', function () {",
+                  "  pm.expect(tokens, 'prompt tokens=' + tokens + '; any video bills hundreds, a text-only prompt under 20').to.be.above(300);",
+                  "});",
+                  "var full = Number(pm.collectionVariables.get('genaiYoutubeFullTokens'));",
+                  "pm.test('read as the same video as the explicit video/mp4 request', function () {",
+                  "  pm.expect(tokens, 'untyped=' + tokens + ' typed=' + full).to.equal(full);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-harness-baseline",
+                "value": "{{genaiYoutubeFullTokens}}"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"contents\": [\n    {\n      \"role\": \"user\",\n      \"parts\": [\n        {\n          \"fileData\": {\n            \"fileUri\": \"https://www.youtube.com/watch?v=jNQXAC9IVRw\"\n          }\n        },\n        {\n          \"text\": \"Describe this clip in one sentence.\"\n        }\n      ]\n    }\n  ],\n  \"generationConfig\": {\n    \"maxOutputTokens\": 1024\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/genai/v1beta/models/gemini-2.5-flash:generateContent",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "genai",
+                "v1beta",
+                "models",
+                "gemini-2.5-flash:generateContent"
+              ]
+            }
+          }
+        },
+        {
+          "name": "435.14 vertex/gemini-2.5-flash YouTube input_file without file_type is sent as video/mp4 (vertex /v1/responses) (youtube videometadata)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('responses vertex youtube untyped: 2xx', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.be.below(400);",
+                  "});",
+                  "pm.test('responses vertex youtube untyped: YouTube link reached Google with a type', function () {",
+                  "  var t = pm.response.text();",
+                  "  pm.expect(t, 'Vertex rejected a typeless fileData').to.not.include('empty mimeType');",
+                  "  pm.expect(t, 'gateway tried to download the YouTube URL').to.not.include('failed to inline document URLs');",
+                  "});",
+                  "var body = {};",
+                  "try { body = pm.response.json(); } catch (e) {}",
+                  "var tokens = body.usage && body.usage.input_tokens;",
+                  "pm.test('response reports prompt tokens', function () {",
+                  "  pm.expect(tokens, 'prompt token count missing: ' + pm.response.text().slice(0, 800)).to.be.a('number');",
+                  "});",
+                  "pm.test('the video was read, not only the text prompt', function () {",
+                  "  pm.expect(tokens, 'prompt tokens=' + tokens + '; any video bills hundreds, a text-only prompt under 20').to.be.above(300);",
+                  "});",
+                  "var full = Number(pm.collectionVariables.get('responsesVertexYoutubeFullTokens'));",
+                  "pm.test('read as the same video as the explicit video/mp4 request', function () {",
+                  "  pm.expect(tokens, 'untyped=' + tokens + ' typed=' + full).to.equal(full);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-harness-baseline",
+                "value": "{{responsesVertexYoutubeFullTokens}}"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/gemini-2.5-flash\",\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_file\",\n          \"file_url\": \"https://www.youtube.com/watch?v=jNQXAC9IVRw\"\n        },\n        {\n          \"type\": \"input_text\",\n          \"text\": \"Describe this clip in one sentence.\"\n        }\n      ]\n    }\n  ],\n  \"max_output_tokens\": 1024\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "435.15 vertex/gemini-2.5-flash YouTube file block without file_type is sent as video/mp4 (vertex /v1/chat/completions) (youtube videometadata)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('chat vertex youtube untyped: 2xx', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.be.below(400);",
+                  "});",
+                  "pm.test('chat vertex youtube untyped: YouTube link reached Google with a type', function () {",
+                  "  var t = pm.response.text();",
+                  "  pm.expect(t, 'Vertex rejected a typeless fileData').to.not.include('empty mimeType');",
+                  "  pm.expect(t, 'gateway tried to download the YouTube URL').to.not.include('failed to inline document URLs');",
+                  "});",
+                  "var body = {};",
+                  "try { body = pm.response.json(); } catch (e) {}",
+                  "var tokens = body.usage && body.usage.prompt_tokens;",
+                  "pm.test('response reports prompt tokens', function () {",
+                  "  pm.expect(tokens, 'prompt token count missing: ' + pm.response.text().slice(0, 800)).to.be.a('number');",
+                  "});",
+                  "pm.test('the video was read, not only the text prompt', function () {",
+                  "  pm.expect(tokens, 'prompt tokens=' + tokens + '; any video bills hundreds, a text-only prompt under 20').to.be.above(300);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/gemini-2.5-flash\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"file\",\n          \"file\": {\n            \"file_url\": \"https://www.youtube.com/watch?v=jNQXAC9IVRw\"\n          }\n        },\n        {\n          \"type\": \"text\",\n          \"text\": \"Describe this clip in one sentence.\"\n        }\n      ]\n    }\n  ],\n  \"max_tokens\": 1024\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "435.16 openai/gpt-4o-mini input_text carrying video_metadata is stripped before OpenAI (openai /v1/responses) (youtube videometadata)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('openai video_metadata stripped: 2xx', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.be.below(400);",
+                  "});",
+                  "pm.test('openai video_metadata stripped: OpenAI never saw the Gemini-only field', function () {",
+                  "  var t = pm.response.text();",
+                  "  pm.expect(t, 'video_metadata leaked to OpenAI').to.not.include('video_metadata');",
+                  "  pm.expect(t, 'OpenAI rejected an unknown parameter').to.not.include('Unknown parameter');",
+                  "});",
+                  "pm.test('openai video_metadata stripped: model answered', function () {",
+                  "  var b = {};",
+                  "  try { b = pm.response.json(); } catch (e) {}",
+                  "  pm.expect(b.output, 'no output: ' + pm.response.text().slice(0, 800)).to.be.an('array').that.is.not.empty;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-4o-mini\",\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"Reply with the single word: ok.\",\n          \"video_metadata\": {\n            \"start_offset\": \"2s\",\n            \"end_offset\": \"12s\"\n          }\n        }\n      ]\n    }\n  ],\n  \"max_output_tokens\": 16\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }
