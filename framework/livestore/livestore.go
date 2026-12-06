@@ -274,7 +274,7 @@ type Store struct {
 	tablesMu sync.RWMutex // guards tables, states and caches; see Store
 	tables   map[string]tableHandle
 	states   map[Kind][]tableHandle
-	caches   []string // the names of the caches, whose two tables Snapshot reports as one
+	caches   []cacheHandle // every cache; its two tables are also in tables, as internal ones
 
 	recordLocks [recordLockStripes]sync.Mutex
 
@@ -1594,6 +1594,14 @@ type tableHandle interface {
 	clear()
 	deleteKey(id string)
 	stats(z *sizer, sample int) StructureStats
+}
+
+// cacheHandle is what the store holds of a cache: its name, under which Snapshot reports its two
+// tables as one, and its label eviction, which Store.DeleteByLabel calls so the cache's generation
+// and index move with what it removes.
+type cacheHandle interface {
+	cacheName() string
+	EvictByLabel(label string) int
 }
 
 // sharedID returns the copy of id that the record of kind with that ID holds, or id when the store
