@@ -648,6 +648,7 @@ type ConfigStore interface {
 	// Datasheet overrides: user edits re-applied on top of every datasheet sync
 	GetDatasheetOverrides(ctx context.Context) ([]tables.TableDatasheetOverride, error)
 	GetDatasheetOverrideByID(ctx context.Context, id string) (*tables.TableDatasheetOverride, error)
+	GetDatasheetOverrideByTarget(ctx context.Context, provider, model, mode string, tx ...*gorm.DB) (*tables.TableDatasheetOverride, error)
 	UpsertDatasheetOverride(ctx context.Context, override *tables.TableDatasheetOverride, tx ...*gorm.DB) error
 	DeleteDatasheetOverride(ctx context.Context, id string, tx ...*gorm.DB) error
 
@@ -828,6 +829,9 @@ type ConfigStore interface {
 	// RecordOAuthFlowIssuer writes only a flow's expected issuer, while the flow is still pending with
 	// state; it reports whether the row matched.
 	RecordOAuthFlowIssuer(ctx context.Context, id, state, issuer string, issParameterSupported bool) (bool, error)
+	// RecordOAuthFlowBrowserBinding writes only the hash that ties a per-user flow to the browser
+	// that started it, while the flow is still pending with state; it reports whether the row matched.
+	RecordOAuthFlowBrowserBinding(ctx context.Context, id, state, bindingHash string) (bool, error)
 
 	// Per-user OAuth token CRUD. These operate on the same TableMCPOauthToken /
 	// oauth_tokens rows as the shared-token methods above, scoped to
@@ -1013,7 +1017,6 @@ type ConfigStore interface {
 	GetMCPPerUserDiscoverySummaries(ctx context.Context, bindings []MCPPerUserDiscoveryBinding) (map[MCPPerUserDiscoveryBinding]tables.TableMCPPerUserDiscovery, error)
 	UpsertMCPPerUserDiscovery(ctx context.Context, discovery *tables.TableMCPPerUserDiscovery) error
 	DeleteMCPPerUserDiscovery(ctx context.Context, mode schemas.MCPAuthMode, identity, mcpClientID string) error
-	DeleteMCPPerUserDiscoveriesByClient(ctx context.Context, mcpClientID string) error
 
 	// Per-user-headers submission flow CRUD. Mirrors the OAuth user-session
 	// surface — the resolver creates a pending flow row when the inline-401

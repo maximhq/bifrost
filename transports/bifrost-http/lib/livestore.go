@@ -105,26 +105,6 @@ func loadLiveStore(ctx context.Context, config *Config) error {
 	return nil
 }
 
-// moveGovernanceContentToBoot moves the governance entity lists loadGovernanceConfig assembled
-// into the boot struct, where every config.json content kind waits for the live store, leaving
-// Config.GovernanceConfig its settings (auth, the complexity analyzer). From here on governance
-// and the admin API read the live store and the database, never these lists, and loadLiveStore
-// drops them with the boot struct.
-func (c *Config) moveGovernanceContentToBoot() {
-	g := c.GovernanceConfig
-	if g == nil || c.boot == nil {
-		return
-	}
-	c.boot.governance = &configstore.GovernanceConfig{
-		VirtualKeys: g.VirtualKeys, Teams: g.Teams, Customers: g.Customers,
-		Budgets: g.Budgets, RateLimits: g.RateLimits, ModelConfigs: g.ModelConfigs, Providers: g.Providers,
-		RoutingRules: g.RoutingRules, PricingOverrides: g.PricingOverrides,
-	}
-	g.VirtualKeys, g.Teams, g.Customers = nil, nil, nil
-	g.Budgets, g.RateLimits, g.ModelConfigs, g.Providers = nil, nil, nil, nil
-	g.RoutingRules, g.PricingOverrides = nil, nil
-}
-
 // oauth2SigningKeyCache names the cache holding the OAuth2 signing key, and
 // oauth2SigningKeyCacheKey is its one entry's key. The key is one config-store row, which by the
 // live store's rule would be a collection; it is a cache only because the gateway has always read
@@ -142,7 +122,8 @@ const (
 // or model discovery, and a provider written elsewhere routes once its refresh returns. Provider
 // keys are served from live.Views.ProviderKeyLists, which the store itself keeps current. Call it
 // once per live store, before live loads, so the configured providers are registered at boot too; a
-// test that builds its own live store calls it the same way. It fails when live is nil or already
+// test that builds its own live store calls it the same way. The compiled header matcher follows
+// the client settings record (see followClientSettings). It fails when live is nil or already
 // holds these tables.
 func (c *Config) AttachLiveStore(live *livestore.Store) error {
 	if live == nil {
@@ -174,23 +155,29 @@ func (c *Config) AttachLiveStore(live *livestore.Store) error {
 	live.Collections.MCPClients.Subscribe(func(context.Context, []livestore.Change[registry.MCPClient]) {
 		c.rebuildMCPHeaderAllowlist()
 	})
+	c.followClientSettings(live)
 	c.rebuildMCPHeaderAllowlist()
 	return nil
 }
 
-// bootConfig is the one place config.json content waits between the section loaders and the live
-// store. Settings (client, server, websocket, framework, auth, proxy and the rest) stay on Config;
-// everything config.json declares that becomes live-store data has a field here, and only here.
+// bootConfig is the one place config.json content and settings wait between the section loaders
+// and the live store. Everything config.json declares that becomes live-store data has a field
+// here, and only here: content kinds, and the settings kinds (client, framework, proxy, auth and
+// the complexity analyzer), which become one live-store record each. Settings read only at boot
+// and never written by the API (server, websocket) stay on Config.
 //
 // The rule every section loader follows:
 //  1. Parse and validate its section into its field below (merged with the config store's rows,
 //     where the loader merges).
-//  2. With a config store, sync that content into the database.
+//  2. With a config store, sync that content into the database, so the row a settings kind's
+//     loader reads holds what boot settled on.
 //  3. Never write a live-store collection: loadLiveStore is the one place collections are filled,
 //     with LoadAll from the database when there is a config store, and otherwise with LoadRecords
 //     from the records this struct builds (records). It then drops the struct, so nothing reads it
-//     after boot. Boot steps that run before the load read their content here. Live-store tables
-//     are filled by their owners instead (initFeatureFlags, loadDatasheetOverridesFromFile).
+//     after boot. Boot steps that run before the load read their content here, and the settings
+//     accessors (ClientSettings and the rest) return these fields until the records are loaded.
+//     Live-store tables are filled by their owners instead (initFeatureFlags,
+//     loadDatasheetOverridesFromFile).
 //
 // It exists only while LoadConfig runs: a loader called outside it (a test, or a later reload)
 // leaves it alone. Each field says what fills it and whether a gateway without a config store
@@ -207,10 +194,20 @@ type bootConfig struct {
 	mcpClients []*schemas.MCPClientConfig
 	// virtualMCPs is config.json's virtual MCPs, set by loadMCPConfig. Skipped without a config store.
 	virtualMCPs []schemas.VirtualMCPConfig
+	// client is loadClientConfig's client settings, the MCP settings among them, as written to the
+	// client config row. The client settings record without a config store.
+	client *configstore.ClientConfig
+	// framework is initFrameworkConfig's framework settings, as written to the framework config
+	// row. The framework settings record without a config store.
+	framework *configstoreTables.TableFrameworkConfig
+	// proxy is the global proxy in effect after loadGlobalProxyConfig and loadProxyConfig: the
+	// stored one, or config.json's once applied. The proxy settings record without a config store.
+	proxy *configstoreTables.GlobalProxyConfig
 	// governance is loadGovernanceConfig's entity lists (keys, teams, customers, budgets, rate
-	// limits, model configs, provider governance, routing rules and pricing overrides); its
-	// settings stay on Config.GovernanceConfig. Loaded without a config store, routing rules
-	// excepted: those need one.
+	// limits, model configs, provider governance, routing rules and pricing overrides) and its
+	// settings: the auth settings loadAuthConfig settles on and the complexity analyzer settings.
+	// The lists are loaded without a config store, routing rules excepted: those need one; the
+	// two settings become the auth and complexity settings records without a config store.
 	governance *configstore.GovernanceConfig
 	// webhooks is config.json's webhook endpoints, set by loadWebhooksConfig. Skipped without a
 	// config store.
@@ -232,13 +229,14 @@ type bootConfig struct {
 }
 
 // records builds the live store records a gateway without a config store loads, from b: the
-// providers with their keys and the governance lists. Every other content kind is skipped in that
-// mode, as its loader has always skipped it: MCP clients and virtual MCPs (loadMCPConfig warns that
-// the MCP manager will not be initialized), webhooks, agents, relays, model routers and routing
-// rules. Datasheet overrides and feature flags are tables their owners fill in both modes. Loading
-// a skipped kind in this mode means adding its records here and dropping its loader's early return.
+// providers with their keys, the governance lists and the settings records. Every other content
+// kind is skipped in that mode, as its loader has always skipped it: MCP clients and virtual MCPs
+// (loadMCPConfig warns that the MCP manager will not be initialized), webhooks, agents, relays,
+// model routers and routing rules. Datasheet overrides and feature flags are tables their owners
+// fill in both modes. Loading a skipped kind in this mode means adding its records here and
+// dropping its loader's early return.
 func (b *bootConfig) records(live *livestore.Store) []livestore.Record {
-	return FileOnlyRecords(live, b.providers, b.providerKeys, b.governance)
+	return append(FileOnlyRecords(live, b.providers, b.providerKeys, b.governance), b.settingsRecords(live)...)
 }
 
 // FileOnlyRecords wraps the records a gateway without a config store loads into live, as

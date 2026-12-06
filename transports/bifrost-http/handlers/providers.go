@@ -53,6 +53,10 @@ type ProviderManager interface {
 	// ReloadProvider reloads a provider after a write; isNew is set when the add endpoint created
 	// it, and unset when the update endpoint edited it.
 	ReloadProvider(ctx context.Context, provider schemas.ModelProvider, isNew bool, opts ...livestore.RefreshOption) (*tables.TableProvider, error)
+	// RemoveProvider makes memory and the runtime follow a provider delete the handler committed:
+	// the provider is dropped without reading the database, with the records it owns, the records
+	// that named it are re-read, and the runtime stops serving the provider. A failure means memory
+	// did not follow the saved delete.
 	RemoveProvider(ctx context.Context, provider schemas.ModelProvider) error
 	GetModelsForProvider(provider schemas.ModelProvider) []string
 	GetUnfilteredModelsForProvider(provider schemas.ModelProvider) []string
@@ -61,6 +65,7 @@ type ProviderManager interface {
 	UpsertModelPricingAttributes(ctx context.Context, entries []ModelPricingAttributesEntry) error
 	OnKeyAdded(ctx context.Context, provider schemas.ModelProvider, key schemas.Key) error
 	OnKeyUpdated(ctx context.Context, provider schemas.ModelProvider, key schemas.Key) error
+	// OnKeyDeleted follows a key delete whose memory removal already ran.
 	OnKeyDeleted(ctx context.Context, provider schemas.ModelProvider, keyID string) error
 	// RefreshLiveModelsForKey re-fetches list-models for a single key on
 	// demand. Returns ErrRefreshInProgress when the provider is already being
@@ -905,28 +910,31 @@ func (h *ProviderHandler) deleteProvider(ctx *fasthttp.RequestCtx) {
 	}
 	defer h.lockProvider(provider)()
 
-	// Check if provider exists
 	var existing *configstore.ProviderConfig
 	if stored, ok := h.config.LiveStore.Collections.Providers.Get(string(provider)); ok {
 		existing = stored.Config.Redacted()
 	}
-
-	// Any failure answers 500, a failed database delete included: a success would hide a provider
-	// that is still stored, or still served from memory. A provider already deleted is not a failure.
-	err = h.manager.RemoveProvider(ctx, provider)
-	if err != nil && !errors.Is(err, lib.ErrNotFound) {
-		if lib.IsSavedNotApplied(err) {
-			logger.Error("Provider %s deleted but runtime cleanup failed: %v", provider, err)
-			lib.RecordAuditChange(ctx, "provider.deleted", "provider", string(provider), string(provider), auditProviderConfig(existing), nil)
-			SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Provider deleted but runtime cleanup failed: %v", err))
+	if h.config.ConfigStore == nil {
+		SendError(ctx, fasthttp.StatusInternalServerError, "Failed to delete provider: config store is not available")
+		return
+	}
+	// The delete takes the provider's keys, its model configs and the virtual keys' provider configs
+	// with it; the provider's removal drops the records it owns and those naming it, and re-reads the
+	// virtual keys that held a provider config, through the live store's links.
+	if err := h.config.ConfigStore.DeleteProvider(ctx, provider); err != nil {
+		if errors.Is(err, configstore.ErrNotFound) {
+			SendError(ctx, fasthttp.StatusNotFound, "Provider not found")
 			return
 		}
 		logger.Warn("Failed to delete provider %s: %v", provider, err)
-		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to delete provider: %v", err))
+		SendError(ctx, fasthttp.StatusInternalServerError, "Failed to delete provider")
 		return
 	}
-	if err == nil { // ErrNotFound: already deleted, so this request changed nothing
-		lib.RecordAuditChange(ctx, "provider.deleted", "provider", string(provider), string(provider), auditProviderConfig(existing), nil)
+	lib.RecordAuditChange(ctx, "provider.deleted", "provider", string(provider), string(provider), auditProviderConfig(existing), nil)
+	if err := h.manager.RemoveProvider(ctx, provider); err != nil {
+		logger.Error("Provider %s deleted but memory did not follow: %v", provider, err)
+		SendReloadFailure(ctx, "Provider deleted")
+		return
 	}
 
 	response := ProviderResponse{
@@ -2144,7 +2152,13 @@ func (h *ProviderHandler) saveDatasheetOverride(ctx *fasthttp.RequestCtx) {
 		PricingPatch: req.PricingPatch,
 		ParamsPatch:  req.ParamsPatch,
 	}
-	existing := catalog.FindDatasheetOverride(row.Provider, row.Model, row.Mode)
+	// The stored override for the target, not memory's, decides a reset and gives the audit's
+	// before; the save takes its spelling and config hash from the store in its own transaction.
+	existing, err := h.configStore.GetDatasheetOverrideByTarget(ctx, row.Provider, row.Model, row.Mode)
+	if err != nil && !errors.Is(err, configstore.ErrNotFound) {
+		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to read datasheet override: %v", err))
+		return
+	}
 	if !row.IsCustom && isEmptyJSONPatch(row.PricingPatch) && isEmptyJSONPatch(row.ParamsPatch) && existing != nil {
 		if err := catalog.DeleteDatasheetOverride(ctx, existing.ID); err != nil && !errors.Is(err, configstore.ErrNotFound) {
 			SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to remove datasheet override: %v", err))
@@ -2153,10 +2167,6 @@ func (h *ProviderHandler) saveDatasheetOverride(ctx *fasthttp.RequestCtx) {
 		lib.RecordAuditChange(ctx, "datasheet_override.deleted", "datasheet_override", existing.ID, existing.Provider+"/"+existing.Model, existing, nil)
 		SendJSON(ctx, map[string]any{"message": "Datasheet override removed", "override": nil})
 		return
-	}
-	if existing != nil {
-		// A UI edit of a config.json-managed entry stands until the file entry changes.
-		row.ConfigHash = existing.ConfigHash
 	}
 	if err := modelcatalog.ValidateDatasheetOverride(row); err != nil {
 		SendError(ctx, fasthttp.StatusBadRequest, err.Error())

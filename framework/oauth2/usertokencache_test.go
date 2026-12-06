@@ -557,7 +557,7 @@ func TestGetUserAccessTokenByMode_ForceRefreshEvictsAndServesNewToken(t *testing
 }
 
 // testLiveStore returns a new, empty live store closed when the test ends.
-var testLiveStore = livestoretest.New
+var testLiveStore = livestoretest.Loaded
 
 // newTestTokenCache returns a token cache in a live store of its own.
 func newTestTokenCache(t testing.TB) *userTokenCache {
