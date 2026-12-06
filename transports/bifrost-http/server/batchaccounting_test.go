@@ -255,12 +255,14 @@ func TestRemoveGovernanceRestartsRelaySweeper(t *testing.T) {
 	defer client.Shutdown()
 	bifrostCtx := schemas.NewBifrostContext(ctx, schemas.NoDeadline)
 	defer bifrostCtx.Cancel()
+	tracer := tracing.NewTracer(tracing.NewTraceStore(time.Minute, noopTestLogger{}), nil, noopTestLogger{})
+	t.Cleanup(tracer.Stop)
 	s := &BifrostHTTPServer{
 		Ctx:               bifrostCtx,
 		Config:            cfg,
 		Client:            client,
 		relays:            relay.NewManager(nil, nil),
-		TracingMiddleware: handlers.NewTracingMiddleware(tracing.NewTracer(tracing.NewTraceStore(time.Minute, noopTestLogger{}), nil, noopTestLogger{})),
+		TracingMiddleware: handlers.NewTracingMiddleware(tracer),
 	}
 	running, cancel := context.WithCancel(ctx)
 	defer cancel()
