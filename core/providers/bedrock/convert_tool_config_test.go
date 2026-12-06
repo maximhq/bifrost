@@ -3163,3 +3163,115 @@ func TestToBedrockResponsesRequest_CustomPin(t *testing.T) {
 		}
 	})
 }
+
+func TestToBedrockConverseResponse_NovaServerToolBlocks(t *testing.T) {
+	assistantTextMsg := func(text string) schemas.ResponsesMessage {
+		return schemas.ResponsesMessage{
+			Type: schemas.Ptr(schemas.ResponsesMessageTypeMessage),
+			Role: schemas.Ptr(schemas.ResponsesInputMessageRoleAssistant),
+			Content: &schemas.ResponsesMessageContent{
+				ContentStr: schemas.Ptr(text),
+			},
+		}
+	}
+
+	hasServerToolBlocks := func(resp *BedrockConverseResponse, wantName, wantResultType string) (bool, bool) {
+		if resp == nil || resp.Output == nil || resp.Output.Message == nil {
+			return false, false
+		}
+		var hasUse, hasResult bool
+		for _, block := range resp.Output.Message.Content {
+			if block.ToolUse != nil && block.ToolUse.Name == wantName && block.ToolUse.Type == "server_tool_use" {
+				hasUse = true
+			}
+			if block.ToolResult != nil && block.ToolResult.Type != nil && *block.ToolResult.Type == wantResultType {
+				hasResult = true
+			}
+		}
+		return hasUse, hasResult
+	}
+
+	t.Run("nova_grounding_with_web_search_call", func(t *testing.T) {
+		bifrostResp := &schemas.BifrostResponsesResponse{
+			Model: "gpt-4o",
+			Output: []schemas.ResponsesMessage{
+				{
+					Type: schemas.Ptr(schemas.ResponsesMessageTypeWebSearchCall),
+					ResponsesToolMessage: &schemas.ResponsesToolMessage{
+						CallID: schemas.Ptr("ws_123"),
+						Action: &schemas.ResponsesToolMessageActionStruct{
+							ResponsesWebSearchToolCallAction: &schemas.ResponsesWebSearchToolCallAction{
+								Query: schemas.Ptr("current weather in Tokyo"),
+							},
+						},
+					},
+				},
+				assistantTextMsg("It is currently 18C in Tokyo."),
+			},
+		}
+		converseResp, err := ToBedrockConverseResponseWithContext(nil, bifrostResp)
+		if err != nil {
+			t.Fatalf("ToBedrockConverseResponseWithContext failed: %v", err)
+		}
+		hasUse, hasResult := hasServerToolBlocks(converseResp, string(BedrockSystemToolNovaGrounding), BedrockNovaGroundingResultType)
+		if !hasUse || !hasResult {
+			t.Fatalf("expected nova_grounding server_tool_use and nova_grounding_result, got hasUse=%v hasResult=%v content=%+v", hasUse, hasResult, converseResp.Output.Message.Content)
+		}
+	})
+
+	t.Run("nova_code_interpreter_with_code_interpreter_call", func(t *testing.T) {
+		bifrostResp := &schemas.BifrostResponsesResponse{
+			Model: "gpt-4o",
+			Output: []schemas.ResponsesMessage{
+				{
+					Type: schemas.Ptr(schemas.ResponsesMessageTypeCodeInterpreterCall),
+					ID:   schemas.Ptr("ci_123"),
+					ResponsesToolMessage: &schemas.ResponsesToolMessage{
+						ResponsesCodeInterpreterToolCall: &schemas.ResponsesCodeInterpreterToolCall{
+							ContainerID: "cntr_123",
+							Code:        schemas.Ptr("print(127 * 389)"),
+							Outputs: []schemas.ResponsesCodeInterpreterOutput{
+								{ResponsesCodeInterpreterOutputLogs: &schemas.ResponsesCodeInterpreterOutputLogs{Logs: "49403\n"}},
+							},
+						},
+					},
+				},
+				assistantTextMsg("127 * 389 = 49403."),
+			},
+		}
+		converseResp, err := ToBedrockConverseResponseWithContext(nil, bifrostResp)
+		if err != nil {
+			t.Fatalf("ToBedrockConverseResponseWithContext failed: %v", err)
+		}
+		hasUse, hasResult := hasServerToolBlocks(converseResp, string(BedrockSystemToolNovaCodeInterpreter), BedrockNovaCodeInterpreterResultType)
+		if !hasUse || !hasResult {
+			t.Fatalf("expected nova_code_interpreter server_tool_use and nova_code_interpreter_result, got hasUse=%v hasResult=%v content=%+v", hasUse, hasResult, converseResp.Output.Message.Content)
+		}
+	})
+
+	t.Run("dropped_tool_plain_text_response_lacks_server_tool_blocks", func(t *testing.T) {
+		// When the hosted tool is dropped before reaching OpenAI, OpenAI returns only
+		// an assistant text message, so the Converse response has no server_tool_use
+		// or *_result blocks and the folder 430 assertions fail.
+		bifrostResp := &schemas.BifrostResponsesResponse{
+			Model:  "gpt-4o",
+			Output: []schemas.ResponsesMessage{assistantTextMsg("127 * 389 = 49403.")},
+		}
+		converseResp, err := ToBedrockConverseResponseWithContext(nil, bifrostResp)
+		if err != nil {
+			t.Fatalf("ToBedrockConverseResponseWithContext failed: %v", err)
+		}
+		for _, tc := range []struct {
+			toolName   string
+			resultType string
+		}{
+			{string(BedrockSystemToolNovaGrounding), BedrockNovaGroundingResultType},
+			{string(BedrockSystemToolNovaCodeInterpreter), BedrockNovaCodeInterpreterResultType},
+		} {
+			hasUse, hasResult := hasServerToolBlocks(converseResp, tc.toolName, tc.resultType)
+			if hasUse || hasResult {
+				t.Errorf("expected no %s/%s blocks when tool was dropped, got hasUse=%v hasResult=%v", tc.toolName, tc.resultType, hasUse, hasResult)
+			}
+		}
+	})
+}
