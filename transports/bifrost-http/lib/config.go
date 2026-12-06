@@ -5,6 +5,8 @@ package lib
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -958,7 +960,7 @@ var DefaultClientConfig = configstore.ClientConfig{
 	WhitelistedRoutes:               []string{},
 	MaxRequestBodySizeMB:            100,
 	MCPAgentDepth:                   10,
-	MCPToolExecutionTimeout:         30,
+	MCPToolExecutionTimeout:         180,
 	MCPCodeModeBindingLevel:         string(schemas.CodeModeBindingLevelServer),
 	MCPEnableTempTokenAuth:          false,
 	HideDeletedVirtualKeysInFilters: false,
@@ -1993,6 +1995,14 @@ func loadClientConfig(ctx context.Context, config *Config, configData *ConfigDat
 			logger.Debug("mcp.tool_manager_config unchanged, keeping DB config")
 			return persistNormalizedClientConfig(ctx, config, defaulted)
 		}
+		// A row stored by a release before #10771 carries legacyToolManagerOnlyHash of the
+		// same file. The file did not change, so keep the DB config (and any dashboard
+		// edits) and only move the stored hash forward.
+		if !forceToolManagerSync && legacyToolManagerOnlyHashMatches(clientConfig.ConfigHash, toolManagerFromFile) {
+			logger.Debug("mcp.tool_manager_config unchanged since it was stored under the previous hash, keeping DB config")
+			config.boot.client.ConfigHash = tmHash
+			return persistReconciledClientConfig(ctx, config)
+		}
 		logger.Info("mcp.tool_manager_config was updated in config.json, syncing. Note that: file config takes precedence.")
 		applyToolManagerToClientConfig(config.boot.client, toolManagerFromFile)
 		config.boot.client.ConfigHash = tmHash
@@ -2117,12 +2127,52 @@ func persistReconciledClientConfig(ctx context.Context, config *Config) error {
 }
 
 // toolManagerOnlyHash is the config hash of a file with an mcp.tool_manager_config
-// and no client section: the default client config with tm applied. Case 1 of
-// loadClientConfig stores it and Case 2a compares against it.
+// and no client section. Case 1 of loadClientConfig stores it and Case 2a compares
+// against it. It hashes only what the file sets, so changing a DefaultClientConfig
+// default does not change it and cannot read as a file edit that overwrites
+// dashboard settings: a zero ClientConfig plus tm, which keeps the presence rules
+// GenerateClientConfigHashWithToolManager applies, and tm's own JSON, so every field
+// tm carries (the instruction caps included, and any field added later) is covered.
+// The result is tagged so it never equals the hash of a client section: a section
+// added later whose hashed values are all zero (an invalid negative limit, say) is
+// a file edit Case 2b must apply and validate, not a match that keeps the stored row.
 func toolManagerOnlyHash(tm *schemas.MCPToolManagerConfig) (string, error) {
+	base, err := new(configstore.ClientConfig).GenerateClientConfigHashWithToolManager(tm)
+	if err != nil {
+		return "", err
+	}
+	h := sha256.New()
+	h.Write([]byte("toolManagerOnly:" + base))
+	if tm != nil {
+		file := *tm
+		// The allowlist's order carries no meaning, as in the base hash.
+		file.OAuthPrivateAllowlist = slices.Clone(tm.OAuthPrivateAllowlist)
+		slices.Sort(file.OAuthPrivateAllowlist)
+		data, err := json.Marshal(file)
+		if err != nil {
+			return "", err
+		}
+		h.Write(data)
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// legacyDefaultMCPToolExecutionTimeout is the global MCP tool timeout default (seconds)
+// releases before #10771 used, and so the one legacyToolManagerOnlyHash applies.
+const legacyDefaultMCPToolExecutionTimeout = 30
+
+// legacyToolManagerOnlyHashMatches reports whether stored is toolManagerOnlyHash(tm) as
+// releases before #10771 computed it: the default client config, with the 30s tool
+// timeout default, and tm applied. Rows those releases stored carry it until their first
+// start under the current hash moves it forward.
+func legacyToolManagerOnlyHashMatches(stored string, tm *schemas.MCPToolManagerConfig) bool {
 	cc := new(DefaultClientConfig)
 	applyToolManagerToClientConfig(cc, tm)
-	return cc.GenerateClientConfigHashWithToolManager(tm)
+	if tm.ToolExecutionTimeout.D() <= 0 {
+		cc.MCPToolExecutionTimeout = legacyDefaultMCPToolExecutionTimeout
+	}
+	legacy, err := cc.GenerateClientConfigHashWithToolManager(tm)
+	return err == nil && legacy == stored
 }
 
 // applyToolManagerToClientConfig copies tool manager settings from the file into ClientConfig.

@@ -764,7 +764,7 @@ Every execution gets its own budget. The limits below are the defaults; each one
 | Size budget for each tool payload and converted result. Tool result strings count at their raw size; values leaving the interpreter (the `result` and tool arguments) count conservatively for JSON escaping, containers, and indentation | `max_value_bytes` | 1 MiB (1048576) |
 | Nesting depth of values crossing the tool boundary | `max_nesting_depth` | 64 |
 
-- Default timeout: 30 seconds per tool execution (`tool_execution_timeout`)
+- Default timeout: 180 seconds (`tool_execution_timeout`). The global value bounds the whole script; each tool call inside it is bounded by its server's own `tool_execution_timeout`, else the global one, and never outlasts the script
 - Arguments and results must be JSON-compatible values (tuples are converted to arrays) with scalar dictionary keys. Cycles and integers exceeding 4096 bits are always rejected
 - Starlark has no direct file system or network APIs. Nested tools run in the gateway with the original request's authorization and tool filters
 
