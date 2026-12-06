@@ -3867,7 +3867,7 @@ const CONN10 = folder("CONN-10 Tool execution timeout", "Setup: alpha (echo_tool
   execTool("CONN-10", "execute with the 2s override", "conn10o-echo_tool", [A.status(400), A.msgContains("MCP tool call timed out after 2s: conn10o-echo_tool"), responseTime(1500, 4500)]),
   createClient("CONN-10", httpClient("conn10-d", "conn10d", "alpha", { tools_to_execute: ["*"] }), "setup: create conn10d with the default tool timeout"),
   mockPost("CONN-10", "alpha", "faults", "setup: alpha answers tools/call after 35s", { faults: { latency: "35s", methods: ["tools/call"] } }),
-  execTool("CONN-10", "execute with the default timeout past 30s", "conn10d-echo_tool", [A.status(200), responseTime(34000, 60000)]),
+  execTool("CONN-10", "execute with the default timeout past 30s", "conn10d-echo_tool", [A.status(200), contentEquals("echo_tool:{\"text\":\"hi\"}"), noIsError(), responseTime(34000, 60000)]),
   mockPost("CONN-10", "alpha", "faults/clear", "teardown: clear alpha's faults"),
   deleteClient("CONN-10", "conn10-o"), deleteClient("CONN-10", "conn10-d"),
 ]);

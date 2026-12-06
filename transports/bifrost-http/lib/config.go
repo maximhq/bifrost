@@ -2128,19 +2128,33 @@ func persistReconciledClientConfig(ctx context.Context, config *Config) error {
 
 // toolManagerOnlyHash is the config hash of a file with an mcp.tool_manager_config
 // and no client section. Case 1 of loadClientConfig stores it and Case 2a compares
-// against it. It hashes only what the file sets (a zero ClientConfig plus tm), so
-// changing a DefaultClientConfig default does not change it and cannot read as a
-// file edit that overwrites dashboard settings. The result is tagged so it never
-// equals the hash of a client section: a section added later whose hashed values
-// are all zero (an invalid negative limit, say) is a file edit Case 2b must apply
-// and validate, not a match that keeps the stored row.
+// against it. It hashes only what the file sets, so changing a DefaultClientConfig
+// default does not change it and cannot read as a file edit that overwrites
+// dashboard settings: a zero ClientConfig plus tm, which keeps the presence rules
+// GenerateClientConfigHashWithToolManager applies, and tm's own JSON, so every field
+// tm carries (the instruction caps included, and any field added later) is covered.
+// The result is tagged so it never equals the hash of a client section: a section
+// added later whose hashed values are all zero (an invalid negative limit, say) is
+// a file edit Case 2b must apply and validate, not a match that keeps the stored row.
 func toolManagerOnlyHash(tm *schemas.MCPToolManagerConfig) (string, error) {
 	base, err := new(configstore.ClientConfig).GenerateClientConfigHashWithToolManager(tm)
 	if err != nil {
 		return "", err
 	}
-	sum := sha256.Sum256([]byte("toolManagerOnly:" + base))
-	return hex.EncodeToString(sum[:]), nil
+	h := sha256.New()
+	h.Write([]byte("toolManagerOnly:" + base))
+	if tm != nil {
+		file := *tm
+		// The allowlist's order carries no meaning, as in the base hash.
+		file.OAuthPrivateAllowlist = slices.Clone(tm.OAuthPrivateAllowlist)
+		slices.Sort(file.OAuthPrivateAllowlist)
+		data, err := json.Marshal(file)
+		if err != nil {
+			return "", err
+		}
+		h.Write(data)
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 // legacyDefaultMCPToolExecutionTimeout is the global MCP tool timeout default (seconds)

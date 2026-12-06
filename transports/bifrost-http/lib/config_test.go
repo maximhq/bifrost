@@ -24910,6 +24910,91 @@ func TestToolManagerOnlyHash_IgnoresClientDefaults(t *testing.T) {
 	assert.Equal(t, before, after, "changing client config defaults must not change the hash of an unchanged file")
 }
 
+// TestToolManagerOnlyHash_CoversEveryField pins that setting any one field of a
+// tool_manager_config changes its hash. A field the hash misses is one whose edit in
+// config.json is never applied: the unchanged hash keeps the stored row. The loop
+// walks the struct, so a field added later is covered without touching this test.
+func TestToolManagerOnlyHash_CoversEveryField(t *testing.T) {
+	empty, err := toolManagerOnlyHash(&schemas.MCPToolManagerConfig{})
+	require.NoError(t, err)
+	typ := reflect.TypeOf(schemas.MCPToolManagerConfig{})
+	for i := range typ.NumField() {
+		field := typ.Field(i)
+		t.Run(field.Name, func(t *testing.T) {
+			var tm schemas.MCPToolManagerConfig
+			v := reflect.ValueOf(&tm).Elem().Field(i)
+			switch v.Kind() {
+			case reflect.Int, reflect.Int64:
+				v.SetInt(7)
+			case reflect.Bool:
+				v.SetBool(true)
+			case reflect.String:
+				v.SetString("tool")
+			case reflect.Slice:
+				v.Set(reflect.MakeSlice(v.Type(), 1, 1))
+			case reflect.Pointer:
+				v.Set(reflect.New(v.Type().Elem()))
+			default:
+				t.Fatalf("no non-zero value for %s of kind %s; extend this test", field.Name, v.Kind())
+			}
+			got, err := toolManagerOnlyHash(&tm)
+			require.NoError(t, err)
+			assert.NotEqual(t, empty, got, "setting %s must change the hash", field.Name)
+		})
+	}
+
+	ordered, err := toolManagerOnlyHash(&schemas.MCPToolManagerConfig{OAuthPrivateAllowlist: []string{"10.0.0.0/8", "localhost"}})
+	require.NoError(t, err)
+	reordered, err := toolManagerOnlyHash(&schemas.MCPToolManagerConfig{OAuthPrivateAllowlist: []string{"localhost", "10.0.0.0/8"}})
+	require.NoError(t, err)
+	assert.Equal(t, ordered, reordered, "reordering the allowlist is not an edit")
+}
+
+// TestLoadClientConfig_ToolManagerOnlyFileAppliesInstructionCaps pins that, with no client
+// section, changing or clearing max_instructions_per_client or max_instructions_total in the
+// file reaches the store, while restarting on the unchanged file keeps a dashboard edit.
+func TestLoadClientConfig_ToolManagerOnlyFileAppliesInstructionCaps(t *testing.T) {
+	initTestLogger()
+	store := createTestSQLiteConfigStore(t, t.TempDir())
+	ctx := context.Background()
+	start := func(tm *schemas.MCPToolManagerConfig) *configstore.ClientConfig {
+		t.Helper()
+		cfg := &Config{ConfigStore: store, boot: &bootConfig{}}
+		require.NoError(t, loadClientConfig(ctx, cfg, &ConfigData{MCP: &MCPFileConfig{MCPConfig: schemas.MCPConfig{ToolManagerConfig: tm}}}))
+		stored, err := store.GetClientConfig(ctx)
+		require.NoError(t, err)
+		return stored
+	}
+	caps := func(perClient, total int) *schemas.MCPToolManagerConfig {
+		return &schemas.MCPToolManagerConfig{MaxAgentDepth: 5, MaxInstructionsPerClient: perClient, MaxInstructionsTotal: total}
+	}
+
+	first := start(caps(4096, 8192))
+	assert.Equal(t, 4096, first.MCPMaxInstructionsPerClient)
+	assert.Equal(t, 8192, first.MCPMaxInstructionsTotal)
+
+	for _, step := range []struct {
+		name             string
+		perClient, total int
+	}{
+		{"change max_instructions_per_client", 1024, 8192},
+		{"change max_instructions_total", 1024, 2048},
+		{"clear max_instructions_per_client", 0, 2048},
+		{"clear max_instructions_total", 0, 0},
+		{"set both again", 512, 1024},
+	} {
+		got := start(caps(step.perClient, step.total))
+		assert.Equal(t, step.perClient, got.MCPMaxInstructionsPerClient, step.name)
+		assert.Equal(t, step.total, got.MCPMaxInstructionsTotal, step.name)
+	}
+
+	// A dashboard edit, then a restart with the same file: the edit survives.
+	edited := start(caps(512, 1024))
+	edited.MCPMaxInstructionsPerClient = 300
+	require.NoError(t, store.UpdateClientConfig(ctx, edited))
+	assert.Equal(t, 300, start(caps(512, 1024)).MCPMaxInstructionsPerClient, "an unchanged file must keep dashboard edits")
+}
+
 // TestLoadClientConfig_InvalidAllowlistIsNeverPersisted pins that client config
 // reconciliation validates before it writes: an invalid oauth_private_allowlist
 // in config.json fails startup without reaching the store, so fixing the file
