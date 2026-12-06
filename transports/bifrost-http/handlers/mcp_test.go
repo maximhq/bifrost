@@ -943,6 +943,55 @@ func TestGetMCPLibrary_InstalledLooksPastFirstHundredClients(t *testing.T) {
 	assert.Equal(t, 3, store.clientPages, "251 clients read in pages of 100")
 }
 
+// With no model catalog, force-sync reads the library URL and its public-only
+// mark from the framework config. A URL saved through the API carries the mark
+// and must not reach a loopback catalog; a config.json URL carries none and may.
+func TestForceSyncMCPLibraryNilCatalogHonoursPublicOnlyMark(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"servers":[{"name":"Loopback Entry","connection_type":"http","connection_url":"https://mcp.example.invalid/loopback/mcp","auth_type":"none"}]}`)
+	}))
+	t.Cleanup(srv.Close)
+
+	// Init gives the context a server, which the sync's retry loop needs for Done.
+	newCtx := func() *fasthttp.RequestCtx {
+		var req fasthttp.Request
+		ctx := &fasthttp.RequestCtx{}
+		ctx.Init(&req, nil, nil)
+		return ctx
+	}
+	newHandler := func(publicOnly bool) *MCPHandler {
+		return &MCPHandler{store: libtest.WithSettings(t, &lib.Config{ConfigStore: newTestConfigStore(t)}, libtest.Settings{
+			Framework: &configtables.TableFrameworkConfig{
+				MCPLibraryURL:           new(srv.URL + "/catalog.json"),
+				MCPLibraryURLPublicOnly: publicOnly,
+			},
+		})}
+	}
+
+	t.Run("marked public-only: refused before any request", func(t *testing.T) {
+		hits.Store(0)
+		ctx := newCtx()
+		newHandler(true).forceSyncMCPLibrary(ctx)
+
+		require.Equal(t, fasthttp.StatusInternalServerError, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+		assert.Contains(t, string(ctx.Response.Body()), "non-public address")
+		assert.Equal(t, int32(0), hits.Load(), "the loopback catalog must never be fetched")
+	})
+
+	t.Run("not marked: the loopback catalog syncs", func(t *testing.T) {
+		hits.Store(0)
+		ctx := newCtx()
+		newHandler(false).forceSyncMCPLibrary(ctx)
+
+		require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+		assert.Contains(t, string(ctx.Response.Body()), "MCP library sync completed, 1 entries synced")
+		assert.Equal(t, int32(1), hits.Load())
+	})
+}
+
 func TestIsMCPLibraryEntryInstalled(t *testing.T) {
 	httpEntry := configtables.TableMCPLibrary{
 		Name:           "Context7",

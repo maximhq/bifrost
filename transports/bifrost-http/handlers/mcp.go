@@ -1760,11 +1760,20 @@ func (h *MCPHandler) forceSyncMCPLibrary(ctx *fasthttp.RequestCtx) {
 		count, err = h.store.ModelCatalog.ForceReloadMCPLibrary(ctx)
 	} else {
 		// Resolve the effective MCP library URL from framework config (DB → file → default).
+		// A URL saved through the API is fetched under the public-address rule it
+		// was accepted under; one from config.json may be on the operator's network.
 		mcpLibraryURL := modelcatalog.DefaultMCPLibraryURL
-		if u := h.store.FrameworkSettings().Pricing.MCPLibraryURL; u != nil && *u != "" {
+		publicOnly := false
+		pricing := h.store.FrameworkSettings().Pricing
+		if u := pricing.MCPLibraryURL; u != nil && *u != "" {
 			mcpLibraryURL = *u
+			publicOnly = pricing.MCPLibraryURLPublicOnly && *u != modelcatalog.DefaultMCPLibraryURL
 		}
-		count, err = modelcatalog.SyncMCPLibrary(ctx, mcpLibraryURL, h.store.ConfigStore)
+		if publicOnly {
+			count, err = modelcatalog.SyncMCPLibraryPublicOnly(ctx, mcpLibraryURL, h.store.ConfigStore)
+		} else {
+			count, err = modelcatalog.SyncMCPLibrary(ctx, mcpLibraryURL, h.store.ConfigStore)
+		}
 	}
 	if err != nil {
 		logger.Error("failed to sync MCP library: %v", err)

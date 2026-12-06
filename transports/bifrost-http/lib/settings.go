@@ -68,7 +68,17 @@ func pricingSettings(rec *configstoreTables.TableFrameworkConfig) *modelcatalog.
 		MCPLibrarySyncInterval: int64Or(rec.MCPLibrarySyncInterval, int64(modelcatalog.DefaultSyncInterval.Seconds())),
 		LiveModelsSyncInterval: int64Or(rec.LiveModelsSyncInterval, int64(modelcatalog.DefaultLiveModelsSyncInterval.Seconds())),
 		OpenAPIURL:             nonEmptyOpenAPIURL(rec.OpenAPIURL),
+
+		// A mark holds only while its URL comes from rec: the built-in default is never public-only.
+		PricingURLPublicOnly:         rec.PricingURLPublicOnly && isSet(rec.PricingURL),
+		ModelParametersURLPublicOnly: rec.ModelParametersURLPublicOnly && isSet(rec.ModelParametersURL),
+		MCPLibraryURLPublicOnly:      rec.MCPLibraryURLPublicOnly && isSet(rec.MCPLibraryURL),
 	}
+}
+
+// isSet reports whether v holds a non-empty value.
+func isSet(v *string) bool {
+	return v != nil && *v != ""
 }
 
 // stringOr returns v, or a pointer to fallback when v is nil or empty.
