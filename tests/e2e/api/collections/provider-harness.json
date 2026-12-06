@@ -386686,7 +386686,7 @@
       ]
     },
     {
-      "name": "460. OpenAI Retry-After (#6971)",
+      "name": "463. OpenAI Retry-After (#6971)",
       "description": "Local fixture regression for core retry scheduling. Follow runners/retry-after-fixture.md and set retryAfterFixture=1. The fixture returns 429 with Retry-After, then rejects any early retry with 400. Cases cover delta-seconds, HTTP-date, streaming startup, and a hint exceeding retry_backoff_max. Do not skip 429/400 as infrastructure noise: those statuses are the behavior under test.",
       "event": [
         {
