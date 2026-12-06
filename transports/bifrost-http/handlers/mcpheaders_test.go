@@ -22,7 +22,7 @@ func TestHeadersCredentialRevoke_DropsItsDiscovery(t *testing.T) {
 	seedDiscovery(t, store, schemas.MCPAuthModeUser, "alice", client.ID)
 	log := &evictionLog{}
 
-	require.Equal(t, fasthttp.StatusNoContent, callRevoke(NewMCPPerUserHeadersHandler(&signInMCPManager{}, log, cfg, nil).revoke, cred.ID))
+	require.Equal(t, fasthttp.StatusNoContent, callRevoke(newSignInHeadersHandler(t, cfg, withEvictions(&signInMCPManager{}, log)).revoke, cred.ID))
 
 	assert.Nil(t, storedDiscovery(store, schemas.MCPAuthModeUser, "alice", client.ID))
 	assert.Contains(t, log.logged(), "discovery user/alice/"+client.ID, "every node drops its cached copy")
@@ -50,7 +50,7 @@ func TestHeadersCredentialRevoke_LeavesOthersCredentialsToCallersTheServerAllows
 			require.NoError(t, store.UpsertMCPPerUserHeaderCredential(context.Background(), cred))
 			policy := credentialsPolicy{others: tc.others}
 
-			status := callRevokeAs(NewMCPPerUserHeadersHandler(policy, &evictionLog{}, cfg, nil).revoke, cred.ID, tc.caller)
+			status := callRevokeAs(newSignInHeadersHandler(t, cfg, withEvictions(policy, &evictionLog{})).revoke, cred.ID, tc.caller)
 
 			require.Equal(t, tc.want, status)
 			kept, err := store.GetMCPPerUserHeaderCredentialByID(context.Background(), cred.ID)

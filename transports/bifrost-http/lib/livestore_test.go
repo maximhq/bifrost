@@ -952,3 +952,56 @@ func TestOAuth2SigningKeyFailedLoadIsNotCached(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int32(2), store.calls.Load(), "the failed load is retried once and the key is then cached")
 }
+
+// TestReadDBRowWithRetriesRetriesAFailedReadAndNotAMissingRow pins the retried pre-read a reload makes
+// of a row its write just committed: a read that fails is retried until it succeeds, a missing row
+// is returned at once, and a read that keeps failing past the context's deadline is a saved but
+// not applied error.
+func TestReadDBRowWithRetriesRetriesAFailedReadAndNotAMissingRow(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	calls := 0
+	row, err := ReadDBRowWithRetries(ctx, func(context.Context) (string, error) {
+		calls++
+		if calls == 1 {
+			return "", errors.New("connection reset")
+		}
+		return "row", nil
+	})
+	if err != nil || row != "row" || calls != 2 {
+		t.Fatalf("ReadDBRowWithRetries = %q, %v after %d reads; want the row after two reads", row, err, calls)
+	}
+
+	calls = 0
+	_, err = ReadDBRowWithRetries(ctx, func(context.Context) (string, error) {
+		calls++
+		return "", configstore.ErrNotFound
+	})
+	if calls != 1 || !errors.Is(err, configstore.ErrNotFound) || !IsSavedNotApplied(err) {
+		t.Fatalf("missing row: %v after %d reads; want one read and a saved but not applied not-found", err, calls)
+	}
+
+	short, cancelShort := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancelShort()
+	_, err = ReadDBRowWithRetries(short, func(context.Context) (string, error) {
+		return "", errors.New("connection reset")
+	})
+	if !IsSavedNotApplied(err) {
+		t.Fatalf("failing read: %v; want a saved but not applied error", err)
+	}
+}
+
+// TestReadDBRowWithRetriesReturnsAnUnreadableRowAtOnce pins that a row this version cannot read is
+// returned after one read, as a missing row is: reading it again cannot change what is stored.
+func TestReadDBRowWithRetriesReturnsAnUnreadableRowAtOnce(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	calls := 0
+	_, err := ReadDBRowWithRetries(ctx, func(context.Context) (string, error) {
+		calls++
+		return "", fmt.Errorf("%w: row 1", configstore.ErrConfigUnreadable)
+	})
+	if calls != 1 || !errors.Is(err, configstore.ErrConfigUnreadable) || !IsSavedNotApplied(err) {
+		t.Fatalf("unreadable row: %v after %d reads; want one read and a saved but not applied unreadable error", err, calls)
+	}
+}

@@ -2,6 +2,7 @@ package lib
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -270,21 +271,39 @@ func (b *bootConfig) uniqueKeyIDs() error {
 	return nil
 }
 
-// adminRetryBudget is how long an admin write keeps retrying the re-read of the rows it wrote when
-// its context has no deadline, as a *fasthttp.RequestCtx does not. With AdminRetry's wait of
-// 2*DBLookupDelay it allows the first read and up to two retries: enough to ride out a dropped
-// connection, a failover or a lock timeout, while the operator still gets an answer within seconds.
-// A peer applying a change made elsewhere has no one waiting and uses DBLookupRetry's longer run.
-const adminRetryBudget = DBLookupMaxRetries * DBLookupDelay
-
-// AdminRetry is the refresh options for an admin write re-reading the rows it just wrote: a read
-// that fails with an error is retried 2*DBLookupDelay apart, DBLookupRetry's wait, until the
-// context's deadline or, when it has none, for adminRetryBudget. A missing row is not retried:
-// this node just wrote it, so a row it cannot find was deleted since, and its record is removed as
-// on any refresh. When the retries run out the refresh returns the read's error, the previous
-// record stays, and the write answers 500. Callers spread it: Refresh(ctx, refs, AdminRetry()...).
+// AdminRetry is the refresh options for an admin write re-reading the rows it just wrote:
+// RetryErrorsWithin with livestore's DefaultWriteRetryBudget and DefaultWriteRetryWait, the bounds
+// every writer shares. A failed read is retried until the context's deadline or, when it has none,
+// as a *fasthttp.RequestCtx does not, for a few seconds. A missing row is not retried: this node
+// just wrote it, so a row it cannot find was deleted since, and its record is removed as on any
+// refresh. When the retries run out the refresh returns the read's error, the previous record
+// stays, and the write answers 500. A peer applying a change made elsewhere has no one waiting and
+// uses DBLookupRetry's longer run. Callers spread it: Refresh(ctx, refs, AdminRetry()...).
 func AdminRetry() []livestore.RefreshOption {
-	return []livestore.RefreshOption{livestore.RetryErrorsWithin(adminRetryBudget, 2*DBLookupDelay)}
+	return []livestore.RefreshOption{livestore.RetryErrorsWithin(livestore.DefaultWriteRetryBudget, livestore.DefaultWriteRetryWait)}
+}
+
+// RefreshLiveStore brings the rows a write just committed into the live store, with what refreshes
+// with them: one Refresh of refs, retried with AdminRetry unless opts are given, which then apply
+// instead. When the read still fails, memory keeps the previous records and the error says the
+// write was saved but not loaded: it is a *SavedNotAppliedError, and for a row that is missing it
+// also matches configstore.ErrNotFound. A nil live store is that error too: the write stands either
+// way.
+func RefreshLiveStore(ctx context.Context, live *livestore.Store, refs []livestore.Ref, opts ...livestore.RefreshOption) error {
+	if live == nil {
+		return &SavedNotAppliedError{Err: livestore.ErrNoLiveStore}
+	}
+	if len(opts) == 0 {
+		opts = AdminRetry()
+	}
+	err := live.Refresh(ctx, refs, opts...)
+	if err == nil {
+		return nil
+	}
+	if _, ok := errors.AsType[*livestore.MissingError](err); ok {
+		err = fmt.Errorf("%w: %w", configstore.ErrNotFound, err)
+	}
+	return &SavedNotAppliedError{Err: err}
 }
 
 // DBLookupRetry is the refresh options for applying a change made elsewhere, whose row may not be

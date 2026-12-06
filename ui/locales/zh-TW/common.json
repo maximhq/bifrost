@@ -511,6 +511,31 @@
 		"stopJob": "停止作業",
 		"keep": "保留"
 	},
+	"listSort": {
+		"sortBy": "排序方式",
+		"usedDesc": "使用率由高到低",
+		"usedAsc": "使用率由低到高",
+		"usedTag": "使用率",
+		"spentDesc": "花費由高到低",
+		"spentAsc": "花費由低到高",
+		"spentTag": "花費",
+		"limitDesc": "預算上限由高到低",
+		"limitAsc": "預算上限由低到高",
+		"limitTag": "上限",
+		"tokensDesc": "已用權杖由多到少",
+		"tokensAsc": "已用權杖由少到多",
+		"tokensTag": "權杖",
+		"requestsDesc": "已用請求由多到少",
+		"requestsAsc": "已用請求由少到多",
+		"requestsTag": "請求",
+		"tokenLimitDesc": "權杖上限由高到低",
+		"tokenLimitAsc": "權杖上限由低到高",
+		"tokenLimitTag": "權杖上限",
+		"requestLimitDesc": "請求上限由高到低",
+		"requestLimitAsc": "請求上限由低到高",
+		"requestLimitTag": "請求上限",
+		"clear": "清除排序"
+	},
 	"tableColumns": {
 		"configAria": "欄位配置",
 		"toggle": "切換欄位",
@@ -668,6 +693,7 @@
 	},
 	"apiErrors": {
 		"networkUnreachable": "網路錯誤：無法連線到伺服器",
+		"savedNotApplied": "您的變更已儲存，但此伺服器尚未載入。伺服器載入後或伺服器重新啟動後即會生效。",
 		"unexpected": "發生非預期的錯誤",
 		"requestTimeout": "請求逾時",
 		"network": "網路錯誤"
