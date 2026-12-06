@@ -1474,7 +1474,6 @@ func TestUpdateMCPClient_RefusesNonWebAuthorizeURL(t *testing.T) {
 			require.NoError(t, store.CreateMCPClientConfig(bg, existing))
 			cfg := &lib.Config{
 				MCPConfig:     &schemas.MCPConfig{},
-				ClientConfig:  &configstore.ClientConfig{},
 				ConfigStore:   store,
 				OAuthProvider: newTestOAuthProvider(t, store, bifrost.NewDefaultLogger(schemas.LogLevelError)),
 			}
