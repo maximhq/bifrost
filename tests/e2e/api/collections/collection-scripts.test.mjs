@@ -1158,6 +1158,76 @@ test("routing-wiring: a trail check resolves run variables in the lines it expec
   assert.throws(() => new Function("pm", probe)(pm), /should not contain/, "an absent line naming {{run_id}} was not resolved before the check");
 });
 
+// ── Model catalog wiring / list-models-timeout aggregate assertion ────────────
+const modelCatalogWiring = JSON.parse(
+  readFileSync(join(here, "bifrost-model-catalog-wiring.postman_collection.json"), "utf8"),
+);
+
+// The /v1/models assertion of the list-models-timeout scenario, run against a canned response.
+// It returns whether the step's pm.test passed and the request it jumped to on failure.
+const aggregateAssertion = (() => {
+  const folder = modelCatalogWiring.item.find((item) => item.name.startsWith("List-models upstream cut off by the page deadline"));
+  assert.ok(folder, "no list-models-timeout scenario in the model-catalog wiring collection");
+  const request = folder.item.find((item) => !item.item && item.name.includes("aggregate keeps last-known models"));
+  assert.ok(request, "no aggregate assertion in the list-models-timeout scenario");
+  return listenScript(request, "test");
+})();
+const timeoutModel = JSON.parse(aggregateAssertion.match(/var expectSubset = (\[.*\]);/)[1])[0];
+const timeoutProvider = "catwiring-list-models-timeout-run7";
+
+function runAggregateAssertion({ responseTime, body, variables = {} }) {
+  const vars = { run_id: "run7", ...variables };
+  const result = { passed: null, nextRequest: null };
+  const pm = {
+    variables: { get: (key) => vars[key] },
+    response: { code: 200, responseTime, text: () => JSON.stringify(body), json: () => body },
+    test: (name, fn) => {
+      try {
+        fn();
+        result.passed = true;
+      } catch {
+        result.passed = false;
+      }
+    },
+    execution: { setNextRequest: (name) => { result.nextRequest = name; } },
+  };
+  new Function("pm", aggregateAssertion)(pm);
+  return result;
+}
+
+const failedStatus = (provider) => ({ provider, status: "list_models_failed", error: { error: { message: "page deadline" } } });
+const validAggregate = {
+  data: [{ id: `${timeoutProvider}/${timeoutModel}` }, { id: "openai/gpt-4o" }],
+  key_statuses: [failedStatus(timeoutProvider)],
+};
+
+test("model-catalog-wiring: a 10s aggregate with the last-known model and a failed status passes", () => {
+  const result = runAggregateAssertion({ responseTime: 10050, body: validAggregate, variables: { clean_server: "true" } });
+  assert.strictEqual(result.passed, true);
+  assert.strictEqual(result.nextRequest, null);
+});
+
+test("model-catalog-wiring: an aggregate faster than the page deadline is rejected", () => {
+  const result = runAggregateAssertion({ responseTime: 40, body: validAggregate, variables: { clean_server: "true" } });
+  assert.strictEqual(result.passed, false);
+  assert.ok(result.nextRequest, "a failed assertion must jump to the scenario cleanup");
+});
+
+test("model-catalog-wiring: an aggregate past the upper bound is rejected on a clean server only", () => {
+  assert.strictEqual(runAggregateAssertion({ responseTime: 14000, body: validAggregate, variables: { clean_server: "true" } }).passed, false);
+  assert.strictEqual(runAggregateAssertion({ responseTime: 14000, body: validAggregate }).passed, true);
+});
+
+test("model-catalog-wiring: an aggregate missing the last-known model is rejected", () => {
+  const body = { ...validAggregate, data: [{ id: "openai/gpt-4o" }] };
+  assert.strictEqual(runAggregateAssertion({ responseTime: 10050, body, variables: { clean_server: "true" } }).passed, false);
+});
+
+test("model-catalog-wiring: a failed status for another provider does not satisfy the assertion", () => {
+  const body = { ...validAggregate, key_statuses: [failedStatus("openai")] };
+  assert.strictEqual(runAggregateAssertion({ responseTime: 10050, body, variables: { clean_server: "true" } }).passed, false);
+});
+
 // Exercise provider-harness assertions with valid and misleading wire responses.
 // A no-op expect chain would hide these regressions, so this sandbox evaluates
 // the small Chai subset used by the scripts and records real assertion failures.

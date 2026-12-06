@@ -154,6 +154,41 @@ function inferenceAssertLines(resolvedModel) {
   ];
 }
 
+// GET /v1/models with no provider runs the aggregate listing. Rows of this
+// scenario's provider are `<provider>/<model>`; `failedStatus` requires a
+// list_models_failed key status carrying an error for the provider;
+// `minResponseMs` requires the listing to have taken at least that long, which
+// proves a poll was held until the page deadline rather than failing fast;
+// `maxResponseMs` requires it to have answered before that bound, which proves
+// the page deadline cut the poll off rather than the provider's own timeout. The
+// aggregate also waits on every other configured provider, so that bound holds
+// only on a server the runner booted clean (`clean_server` is "true", set by
+// the runner's --binary mode); on an existing gateway it is skipped.
+function listAllModelsAssertLines(sid, { subset = [], failedStatus = false, minResponseMs = 0, maxResponseMs = 0 }) {
+  return [
+    `var providerName = ${jsProviderName(sid)};`,
+    `var expectSubset = ${JSON.stringify(subset)};`,
+    `var expectFailedStatus = ${failedStatus ? "true" : "false"};`,
+    `var minResponseMs = ${minResponseMs};`,
+    `var maxResponseMs = ${maxResponseMs};`,
+    "if (pm.response.code !== 200) { throw new Error('/v1/models status ' + pm.response.code + ': ' + pm.response.text()); }",
+    "if (pm.response.responseTime < minResponseMs) { throw new Error('/v1/models answered in ' + pm.response.responseTime + 'ms, before the ' + minResponseMs + 'ms page deadline: the upstream failed fast instead of hanging, so the deadline path was not exercised'); }",
+    "if (maxResponseMs > 0 && pm.variables.get('clean_server') === 'true' && pm.response.responseTime >= maxResponseMs) { throw new Error('/v1/models answered in ' + pm.response.responseTime + 'ms, at or after the ' + maxResponseMs + 'ms bound: the page deadline did not cut the poll off, so the listing waited on the provider timeout instead'); }",
+    "var body = pm.response.json();",
+    "var ids = (body.data || []).map(function (m) { return m.id; })",
+    "  .filter(function (id) { return id.indexOf(providerName + '/') === 0; });",
+    "expectSubset.forEach(function (m) {",
+    "  if (ids.indexOf(providerName + '/' + m) < 0) { throw new Error('expected ' + providerName + '/' + m + ' in ' + JSON.stringify(ids)); }",
+    "});",
+    "if (expectFailedStatus) {",
+    "  var failed = (body.key_statuses || []).filter(function (ks) {",
+    "    return ks.provider === providerName && ks.status === 'list_models_failed' && ks.error;",
+    "  });",
+    "  if (failed.length === 0) { throw new Error('no list_models_failed key status with an error for ' + providerName + ': ' + JSON.stringify(body.key_statuses || [])); }",
+    "}",
+  ];
+}
+
 // --------------------------------------------------------------------------- //
 // Step expansion
 // --------------------------------------------------------------------------- //
@@ -186,6 +221,7 @@ function expandScenario(sc) {
         if (step.allowedRequests) customProviderConfig.allowed_requests = step.allowedRequests;
         const body = { provider: seg, custom_provider_config: customProviderConfig };
         if (step.baseUrl) body.network_config = { base_url: step.baseUrl };
+        if (step.requestTimeoutSeconds) body.network_config = { ...body.network_config, default_request_timeout_in_seconds: step.requestTimeoutSeconds };
         const name = uniq("add provider");
         items.push(item(nextId("add-provider"), name, request("POST", url(["api", "providers"]), body),
           events(null, mutationTest(name, [200, 201], cleanupName))));
@@ -221,6 +257,12 @@ function expandScenario(sc) {
         const query = [{ key: "provider", value: seg }, { key: "limit", value: "1000" }];
         items.push(item(nextId("assert-models"), name, request("GET", url(["api", "models"], query), null),
           events(pollPrerequest(step.waitSeconds), pollTest(name, listModelsAssertLines(sid, step), cleanupName))));
+        break;
+      }
+      case "assertListAllModels": {
+        const name = uniq(step.label);
+        items.push(item(nextId("assert-list-all-models"), name, request("GET", url(["v1", "models"]), null),
+          events(null, singleTest(name, listAllModelsAssertLines(sid, step), cleanupName))));
         break;
       }
       case "captureModel": {
@@ -281,7 +323,7 @@ function expandScenario(sc) {
     name: sc.title,
     description: sc.description,
     item: [...items, { name: "Cleanup", item: [cleanupItem] }],
-    event: events(folderPrerequest([]), null),
+    event: events(folderPrerequest(sc.requires || []), null),
   };
 }
 
@@ -458,6 +500,34 @@ const GLOBAL_SCENARIOS = [
     steps: [
       { type: "addProvider", baseUrl: "http://127.0.0.1:9", keys: [key({ id: "k1", models: [PROVIDERS[0].modelA] })] },
       { type: "assertModels", subset: [PROVIDERS[0].modelA], waitSeconds: 2, label: "key allow-list survives discovery failure" },
+      { type: "cleanup" },
+    ],
+  },
+  // A list-models upstream that never answers is cut off by the aggregate's
+  // per-page deadline (10s) before its worker can fall back to the catalog.
+  // The runner serves {{silent_upstream_url}} from runners/lib/silent-upstream.mjs,
+  // a loopback listener that accepts and never responds, so the hang does not
+  // depend on how the host's network treats an unrouted address; the scenario
+  // is skipped when that variable is unset. The page deadline is a fixed 10s,
+  // so proving the deadline path costs that long. The listing must take at
+  // least the page deadline, so a poll that failed fast instead fails the step,
+  // and must answer well before the provider's own 15s request timeout, so a
+  // listing that waited on that timeout instead of the page deadline fails too.
+  // That timeout bounds the hung discovery, so cleanup does not wait on it.
+  // GET /v1/models with no provider must still list the key's allowed model for
+  // this provider and report a list_models_failed key status for it.
+  {
+    id: "list-models-timeout",
+    title: "List-models upstream cut off by the page deadline keeps last-known models in /v1/models",
+    description:
+      "A provider whose base_url never answers is cut off by the aggregate /v1/models page deadline; the " +
+      "aggregate still lists the models its keys allow, with a list_models_failed key status for the provider.",
+    provider: PROVIDERS[0],
+    requires: ["silent_upstream_url"],
+    steps: [
+      { type: "addProvider", baseUrl: "{{silent_upstream_url}}", requestTimeoutSeconds: 15, keys: [key({ id: "k1", models: [PROVIDERS[0].modelA] })] },
+      { type: "assertModels", subset: [PROVIDERS[0].modelA], waitSeconds: 2, label: "catalog holds the key allow-list" },
+      { type: "assertListAllModels", subset: [PROVIDERS[0].modelA], failedStatus: true, minResponseMs: 9500, maxResponseMs: 13000, label: "aggregate keeps last-known models and reports the failed poll" },
       { type: "cleanup" },
     ],
   },
