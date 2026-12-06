@@ -46,7 +46,7 @@ func newPluginForA2A(t *testing.T, agents map[string]bool, vk *configstoreTables
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
 	}, &liveFixture{enabledAgents: agents})
 	store := h.mustGovernanceStore(logger, nil)
-	plugin, err := InitFromStore(context.Background(), &Config{IsVkMandatory: boolPtr(false)}, logger, store, nil, nil, nil, store.live)
+	plugin, err := InitFromStore(context.Background(), &Config{}, logger, store, nil, nil, nil, store.live)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
 	return plugin, h

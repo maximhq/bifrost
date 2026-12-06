@@ -520,6 +520,16 @@ func readsStoredRun(requestType schemas.RequestType, result *schemas.BifrostResp
 	return false
 }
 
+// responsesReadReportsCost reports whether a Responses retrieve, streamed retrieve or cancel
+// carries a cost its provider reported on the usage.
+func responsesReadReportsCost(result *schemas.BifrostResponse) bool {
+	response := result.ResponsesResponse
+	if response == nil && result.ResponsesStreamResponse != nil {
+		response = result.ResponsesStreamResponse.Response
+	}
+	return response != nil && response.Usage != nil && response.Usage.Cost != nil
+}
+
 // calculateBaseCost extracts usage from the response and routes to the appropriate compute function.
 func (s *Store) calculateBaseCost(result *schemas.BifrostResponse, scopes LookupScopes) *schemas.BifrostCost {
 	extraFields := result.GetExtraFields()
@@ -560,6 +570,17 @@ func (s *Store) calculateBaseCost(result *schemas.BifrostResponse, scopes Lookup
 	// as before.
 	if readsStoredRun(requestType, result) {
 		return nil
+	}
+	// A stored Responses response repeats its usage on every read once it has finished,
+	// including what its server tools used, and a tool is priced at its own model, so it would
+	// price here even though the read names no model. The work was charged when it ran: from
+	// the create, or for a background response from its settlement, which prices it as a create.
+	// A read that carries a cost its provider reported keeps it, as above.
+	switch requestType {
+	case schemas.ResponsesRetrieveRequest, schemas.ResponsesRetrieveStreamRequest, schemas.ResponsesCancelRequest:
+		if !responsesReadReportsCost(result) {
+			return nil
+		}
 	}
 
 	// Extract usage data from the response (passthrough and native paths unified)

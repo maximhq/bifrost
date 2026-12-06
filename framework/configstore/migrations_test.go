@@ -4758,6 +4758,33 @@ func TestMigrationAddVirtualKeyDisableContentLoggingColumn(t *testing.T) {
 	assert.Equal(t, storedOff.ConfigHash, recomputed, "the stored hash must match what synchronization recomputes")
 }
 
+func TestNormalizeVirtualKeyIsActive(t *testing.T) {
+	const id = "normalize_virtual_key_is_active"
+	step := configstoreMigrationSteps[migrationStepIndex(t, id)]
+	dbs := []namedDB{{"sqlite", setupTestDB(t)}}
+	if pg := trySetupPostgresSchemaStore(t, "vk_active_"+strconv.FormatInt(time.Now().UnixNano(), 10)); pg != nil {
+		dbs = append(dbs, namedDB{"postgres", pg.DB()})
+	}
+	for _, backend := range dbs {
+		t.Run(backend.name, func(t *testing.T) {
+			db := backend.db
+			require.NoError(t, db.Exec("CREATE TABLE governance_virtual_keys (id TEXT PRIMARY KEY, is_active BOOLEAN)").Error)
+			require.NoError(t, db.Exec("INSERT INTO governance_virtual_keys VALUES ('active', TRUE), ('disabled', FALSE), ('legacy', NULL)").Error)
+			require.NoError(t, step.run(context.Background(), db, testMigrationLogger))
+
+			var rows []struct{ IsActive *bool }
+			require.NoError(t, db.Table("governance_virtual_keys").Order("id").Find(&rows).Error)
+			require.Len(t, rows, 3)
+			assert.Equal(t, schemas.Ptr(true), rows[0].IsActive)
+			assert.Equal(t, schemas.Ptr(false), rows[1].IsActive)
+			assert.Equal(t, schemas.Ptr(true), rows[2].IsActive)
+			var applied int64
+			require.NoError(t, db.Table("migrations").Where("id = ?", id).Count(&applied).Error)
+			assert.EqualValues(t, 1, applied)
+		})
+	}
+}
+
 // TestMigrationAddVirtualKeyMetadataColumn pins the metadata column: the migration adds it and is
 // idempotent, a key without metadata reads back with none, and the config hash only moves when the
 // key has metadata, so every pre-existing key keeps the hash synchronization already stored for it.
@@ -5127,6 +5154,67 @@ func TestMigrationAddFrameworkConfigOpenAPIURLColumn(t *testing.T) {
 	// Idempotent: a re-run with the column already present must not fail.
 	require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", "add_framework_config_openapi_url_column").Error)
 	require.NoError(t, migrationAddFrameworkConfigOpenAPIURLColumn(ctx, db, testMigrationLogger))
+}
+
+// TestMigrationAddFrameworkConfigURLPublicOnlyColumns: the three columns are
+// added, an existing row reads back false for each (the config.json rule, so an
+// upgrade changes no fetch), and the values survive a save and a load.
+func TestMigrationAddFrameworkConfigURLPublicOnlyColumns(t *testing.T) {
+	db := setupVKTestDBWithoutRotationColumns(t)
+	ctx := context.Background()
+	require.NoError(t, db.AutoMigrate(&tables.TableFrameworkConfig{}))
+	mirror := "http://10.0.0.5/pricing.json"
+	require.NoError(t, db.Create(&tables.TableFrameworkConfig{PricingURL: &mirror}).Error)
+	mg := db.Migrator()
+	columns := []string{"pricing_url_public_only", "model_parameters_url_public_only", "mcp_library_url_public_only"}
+	for _, column := range columns {
+		require.NoError(t, mg.DropColumn(&tables.TableFrameworkConfig{}, column))
+		require.False(t, mg.HasColumn(&tables.TableFrameworkConfig{}, column))
+	}
+
+	require.NoError(t, migrationAddFrameworkConfigURLPublicOnlyColumns(ctx, db, testMigrationLogger))
+	for _, column := range columns {
+		assert.True(t, mg.HasColumn(&tables.TableFrameworkConfig{}, column))
+	}
+
+	store := &RDBConfigStore{logger: testMigrationLogger}
+	store.db.Store(db)
+	cfg, err := store.GetFrameworkConfig(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, cfg)
+	assert.Equal(t, mirror, *cfg.PricingURL)
+	assert.False(t, cfg.PricingURLPublicOnly)
+	assert.False(t, cfg.ModelParametersURLPublicOnly)
+	assert.False(t, cfg.MCPLibraryURLPublicOnly)
+
+	// Save and load: each flag is stored on its own.
+	cfg.PricingURLPublicOnly = true
+	cfg.MCPLibraryURLPublicOnly = true
+	require.NoError(t, store.UpdateFrameworkConfig(ctx, cfg))
+	loaded, err := store.GetFrameworkConfig(ctx)
+	require.NoError(t, err)
+	assert.True(t, loaded.PricingURLPublicOnly)
+	assert.False(t, loaded.ModelParametersURLPublicOnly)
+	assert.True(t, loaded.MCPLibraryURLPublicOnly)
+	loaded.PricingURLPublicOnly = false
+	require.NoError(t, store.UpdateFrameworkConfig(ctx, loaded))
+	loaded, err = store.GetFrameworkConfig(ctx)
+	require.NoError(t, err)
+	assert.False(t, loaded.PricingURLPublicOnly)
+	assert.True(t, loaded.MCPLibraryURLPublicOnly)
+
+	// The flags are stored state, not part of the config a client reads or sends.
+	loaded.PricingURLPublicOnly = true
+	encoded, err := json.Marshal(loaded)
+	require.NoError(t, err)
+	assert.NotContains(t, string(encoded), "public_only")
+	var decoded tables.TableFrameworkConfig
+	require.NoError(t, json.Unmarshal([]byte(`{"pricing_url_public_only":true,"PricingURLPublicOnly":true}`), &decoded))
+	assert.False(t, decoded.PricingURLPublicOnly)
+
+	// Idempotent: a re-run with the columns already present must not fail.
+	require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", "add_framework_config_url_public_only_columns").Error)
+	require.NoError(t, migrationAddFrameworkConfigURLPublicOnlyColumns(ctx, db, testMigrationLogger))
 }
 
 func TestMigrationAddVirtualKeyDeleteAfterExpireColumn(t *testing.T) {
@@ -5619,6 +5707,24 @@ func TestMigrationAddMCPClientMetadataURLColumns(t *testing.T) {
 	var marked *bool
 	require.NoError(t, db.Table("oauth_configs").Select("client_metadata_document").Where("id = ?", "existing").Scan(&marked).Error)
 	assert.True(t, marked == nil || !*marked, "an existing config stays unmarked")
+}
+
+// TestMigrationAddClientConfigMCPOAuthClientIdentityColumns adds the three columns, leaves an existing row
+// empty, and is a no-op on a re-run.
+func TestMigrationAddClientConfigMCPOAuthClientIdentityColumns(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	require.NoError(t, err)
+	require.NoError(t, db.Exec("CREATE TABLE config_client (id INTEGER PRIMARY KEY)").Error)
+	require.NoError(t, db.Exec("INSERT INTO config_client (id) VALUES (1)").Error)
+	for range 2 {
+		require.NoError(t, migrationAddClientConfigMCPOAuthClientIdentityColumns(context.Background(), db, testMigrationLogger))
+	}
+	for _, column := range []string{"mcp_oauth_client_name", "mcp_oauth_client_uri", "mcp_oauth_logo_uri"} {
+		require.True(t, db.Migrator().HasColumn(&tables.TableClientConfig{}, column), column)
+		var value *string
+		require.NoError(t, db.Table("config_client").Select(column).Where("id = ?", 1).Scan(&value).Error)
+		assert.True(t, value == nil || *value == "", "an existing row keeps the default %s", column)
+	}
 }
 
 // TestMigrationAddMCPClientMetadataURLColumnsBoundsLockWait pins that on postgres the migration gives up on
@@ -6477,4 +6583,31 @@ func TestMigrationWidenProviderJobColumns(t *testing.T) {
 	require.NoError(t, migrationWidenProviderJobColumns(context.Background(), db, testMigrationLogger))
 	require.NoError(t, db.Exec(insert, long, long).Error)
 	require.NoError(t, migrationWidenProviderJobColumns(context.Background(), db, testMigrationLogger), "running it again is a no-op")
+}
+
+// The public-only marks are the only record of which catalog URLs were saved through the API.
+// Dropping the columns and adding them back would bring every mark back as false while the
+// URLs stayed, so an API-saved URL would then be fetched as if config.json had set it,
+// private addresses included. The rollback refuses and leaves the marks in place.
+func TestRollbackFrameworkConfigURLPublicOnlyColumnsKeepsTheMarks(t *testing.T) {
+	db := setupVKTestDBWithoutRotationColumns(t)
+	ctx := context.Background()
+	require.NoError(t, db.AutoMigrate(&tables.TableFrameworkConfig{}))
+	saved := "https://catalog.example.com/pricing.json"
+	require.NoError(t, db.Create(&tables.TableFrameworkConfig{PricingURL: &saved, PricingURLPublicOnly: true}).Error)
+
+	err := rollbackFrameworkConfigURLPublicOnlyColumns(ctx, db, testMigrationLogger)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "non-rollbackable")
+
+	mg := db.Migrator()
+	for _, column := range []string{"pricing_url_public_only", "model_parameters_url_public_only", "mcp_library_url_public_only"} {
+		assert.True(t, mg.HasColumn(&tables.TableFrameworkConfig{}, column), "%s is kept", column)
+	}
+	store := &RDBConfigStore{logger: testMigrationLogger}
+	store.db.Store(db)
+	cfg, err := store.GetFrameworkConfig(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, cfg)
+	assert.True(t, cfg.PricingURLPublicOnly, "the mark on the API-saved URL survives")
 }

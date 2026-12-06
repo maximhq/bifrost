@@ -734,6 +734,51 @@ func TestUpdateProvidersConfig_ServiceTierRoundTrip(t *testing.T) {
 	assert.Nil(t, keys[0].ServiceTier, "clearing the key service_tier must persist")
 }
 
+// TestUpdateProvidersConfig_VertexBatchGCSConfigRoundTrip pins that a Vertex key's bucket list
+// survives save and reload, that an edit to the list persists, and that clearing it persists.
+func TestUpdateProvidersConfig_VertexBatchGCSConfigRoundTrip(t *testing.T) {
+	store := setupRDBTestStore(t)
+	ctx := context.Background()
+
+	key := schemas.Key{
+		ID:     "key-uuid-gcs",
+		Name:   "vertex-buckets",
+		Value:  *schemas.NewSecretVar(""),
+		Weight: 1,
+		VertexKeyConfig: &schemas.VertexKeyConfig{
+			ProjectID: *schemas.NewSecretVar("my-gcp-project"),
+			Region:    *schemas.NewSecretVar("us-central1"),
+			BatchGCSConfig: &schemas.BatchGCSConfig{Buckets: []schemas.GCSBucketConfig{
+				{BucketName: "team-batch", Prefix: "jobs/"},
+				{BucketName: "team-files"},
+			}},
+		},
+	}
+	save := func() schemas.Key {
+		t.Helper()
+		require.NoError(t, store.UpdateProvidersConfig(ctx,
+			map[schemas.ModelProvider]ProviderConfig{"vertex": {}},
+			map[schemas.ModelProvider][]schemas.Key{"vertex": {key}}))
+		stored := storedProviderKeys(t, store, "vertex")
+		require.Len(t, stored, 1)
+		require.NotNil(t, stored[0].VertexKeyConfig)
+		return stored[0]
+	}
+
+	got := save()
+	require.NotNil(t, got.VertexKeyConfig.BatchGCSConfig, "the bucket list must survive the round trip")
+	assert.Equal(t, []schemas.GCSBucketConfig{{BucketName: "team-batch", Prefix: "jobs/"}, {BucketName: "team-files"}}, got.VertexKeyConfig.BatchGCSConfig.Buckets)
+
+	key.VertexKeyConfig.BatchGCSConfig = &schemas.BatchGCSConfig{Buckets: []schemas.GCSBucketConfig{{BucketName: "team-files", Prefix: "uploads"}}}
+	got = save()
+	require.NotNil(t, got.VertexKeyConfig.BatchGCSConfig)
+	assert.Equal(t, []schemas.GCSBucketConfig{{BucketName: "team-files", Prefix: "uploads"}}, got.VertexKeyConfig.BatchGCSConfig.Buckets, "an edit to the bucket list must persist")
+
+	key.VertexKeyConfig.BatchGCSConfig = nil
+	got = save()
+	assert.Nil(t, got.VertexKeyConfig.BatchGCSConfig, "clearing the bucket list must persist")
+}
+
 func TestUpdateProvidersConfig_UpdateExistingByKeyID(t *testing.T) {
 	store := setupRDBTestStore(t)
 	ctx := context.Background()
@@ -1785,6 +1830,30 @@ func TestGetVirtualKeyByValue(t *testing.T) {
 	result, err := store.GetVirtualKeyByValue(ctx, "vk-unique-value-xyz")
 	require.NoError(t, err)
 	assert.Equal(t, "vk-lookup", result.ID)
+}
+
+func TestUpdateVirtualKeyOmittedIsActive(t *testing.T) {
+	store := setupRDBTestStore(t)
+	ctx := context.Background()
+	vk := &tables.TableVirtualKey{ID: "vk-active", Name: "active", Value: *schemas.NewSecretVar("vk-active-value")}
+	require.NoError(t, store.UpdateVirtualKey(ctx, vk))
+	assert.Equal(t, schemas.Ptr(true), vk.IsActive)
+
+	for _, tc := range []struct {
+		stored *bool
+		want   bool
+	}{{schemas.Ptr(false), false}, {nil, true}} {
+		require.NoError(t, store.DB().Model(vk).UpdateColumn("is_active", tc.stored).Error)
+		existing, err := store.GetVirtualKey(ctx, vk.ID)
+		require.NoError(t, err)
+		assert.Equal(t, tc.stored, existing.IsActive)
+		existing.IsActive = nil
+		require.NoError(t, store.UpdateVirtualKey(ctx, existing))
+		assert.Equal(t, &tc.want, existing.IsActive)
+		persisted, err := store.GetVirtualKey(ctx, vk.ID)
+		require.NoError(t, err)
+		assert.Equal(t, &tc.want, persisted.IsActive)
+	}
 }
 
 func TestUpdateVirtualKey(t *testing.T) {
@@ -3110,6 +3179,53 @@ func TestUpdateClientConfig_MCPClientMetadataURLRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, unsetHash, emptyHash, "configs written before the field existed keep their hash")
 	assert.NotEqual(t, unsetHash, hostedHash)
+}
+
+// TestUpdateClientConfig_MCPOAuthClientIdentityRoundTrip pins that the client_name, client_uri and logo_uri
+// overrides persist and are hashed only when set.
+func TestUpdateClientConfig_MCPOAuthClientIdentityRoundTrip(t *testing.T) {
+	store := setupRDBTestStore(t)
+	ctx := context.Background()
+
+	unset := ClientConfig{EnableLogging: new(true), InitialPoolSize: 100, LogRetentionDays: 30, MaxRequestBodySizeMB: 50, EnforceVKObjectOwnership: true}
+	branded := unset
+	branded.MCPOAuthClientName = "Acme AI Gateway"
+	branded.MCPOAuthClientURI = "https://acme.example.com"
+	branded.MCPOAuthLogoURI = "https://acme.example.com/logo.png"
+	require.NoError(t, store.UpdateClientConfig(ctx, &branded))
+	result, err := store.GetClientConfig(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, "Acme AI Gateway", result.MCPOAuthClientName)
+	assert.Equal(t, "https://acme.example.com", result.MCPOAuthClientURI)
+	assert.Equal(t, "https://acme.example.com/logo.png", result.MCPOAuthLogoURI)
+
+	unsetHash, err := unset.GenerateClientConfigHash()
+	require.NoError(t, err)
+	hashes := map[string]bool{unsetHash: true}
+	for _, set := range []func(*ClientConfig){
+		func(c *ClientConfig) { c.MCPOAuthClientName = "Acme AI Gateway" },
+		func(c *ClientConfig) { c.MCPOAuthClientURI = "https://acme.example.com" },
+		func(c *ClientConfig) { c.MCPOAuthLogoURI = "https://acme.example.com" },
+	} {
+		changed := unset
+		set(&changed)
+		hash, err := changed.GenerateClientConfigHash()
+		require.NoError(t, err)
+		assert.False(t, hashes[hash], "each field changes the hash on its own")
+		hashes[hash] = true
+	}
+
+	// A name that spells out the next field's prefix must not hash like a name plus that field.
+	split := unset
+	split.MCPOAuthClientName = "Acme"
+	split.MCPOAuthClientURI = "https://acme.example.com"
+	joined := unset
+	joined.MCPOAuthClientName = "AcmemcpOAuthClientURI:https://acme.example.com"
+	splitHash, err := split.GenerateClientConfigHash()
+	require.NoError(t, err)
+	joinedHash, err := joined.GenerateClientConfigHash()
+	require.NoError(t, err)
+	assert.NotEqual(t, splitHash, joinedHash)
 }
 
 func TestUpdateClientConfig_MCPOpenAPIMaxSpecMBRoundTrip(t *testing.T) {
@@ -6958,7 +7074,9 @@ func TestPerUserDiscovery_KeepsToolDetailsResourcesAndPrompts(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, got)
 	assert.Equal(t, search.Annotations, got.Tools["search"].Annotations)
-	assert.Equal(t, search.MCP, got.Tools["search"].MCP)
+	expectedMetadata := *search.MCP
+	expectedMetadata.HasParamHeaders = schemas.Ptr(false)
+	assert.Equal(t, &expectedMetadata, got.Tools["search"].MCP)
 	require.Len(t, got.Resources, 1)
 	assert.Equal(t, "file:///handbook.md", got.Resources[0].URI)
 	require.Len(t, got.ResourceTemplates, 1)
@@ -6975,23 +7093,6 @@ func TestPerUserDiscovery_KeepsToolDetailsResourcesAndPrompts(t *testing.T) {
 	assert.Nil(t, got.ResourceTemplates)
 	assert.Nil(t, got.Prompts)
 	assert.Nil(t, got.Tools["search"].Annotations)
-}
-
-func TestPerUserDiscovery_DeleteByClient(t *testing.T) {
-	store := setupRDBTestStore(t)
-	ctx := context.Background()
-
-	require.NoError(t, store.UpsertMCPPerUserDiscovery(ctx, samplePerUserDiscovery(schemas.MCPAuthModeUser, "alice", "notes", "a")))
-	require.NoError(t, store.UpsertMCPPerUserDiscovery(ctx, samplePerUserDiscovery(schemas.MCPAuthModeVK, "vk-1", "notes", "b")))
-	require.NoError(t, store.UpsertMCPPerUserDiscovery(ctx, samplePerUserDiscovery(schemas.MCPAuthModeUser, "alice", "wiki", "a")))
-
-	require.NoError(t, store.DeleteMCPPerUserDiscoveriesByClient(ctx, "notes"))
-	var count int64
-	require.NoError(t, store.DB().Model(&tables.TableMCPPerUserDiscovery{}).Count(&count).Error)
-	assert.EqualValues(t, 1, count)
-	got, err := store.GetMCPPerUserDiscoveryByMode(ctx, schemas.MCPAuthModeUser, "alice", "wiki")
-	require.NoError(t, err)
-	require.NotNil(t, got)
 }
 
 func TestPerUserDiscovery_CascadesWithClientAndVirtualKey(t *testing.T) {
