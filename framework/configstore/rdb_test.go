@@ -1832,6 +1832,30 @@ func TestGetVirtualKeyByValue(t *testing.T) {
 	assert.Equal(t, "vk-lookup", result.ID)
 }
 
+func TestUpdateVirtualKeyOmittedIsActive(t *testing.T) {
+	store := setupRDBTestStore(t)
+	ctx := context.Background()
+	vk := &tables.TableVirtualKey{ID: "vk-active", Name: "active", Value: *schemas.NewSecretVar("vk-active-value")}
+	require.NoError(t, store.UpdateVirtualKey(ctx, vk))
+	assert.Equal(t, schemas.Ptr(true), vk.IsActive)
+
+	for _, tc := range []struct {
+		stored *bool
+		want   bool
+	}{{schemas.Ptr(false), false}, {nil, true}} {
+		require.NoError(t, store.DB().Model(vk).UpdateColumn("is_active", tc.stored).Error)
+		existing, err := store.GetVirtualKey(ctx, vk.ID)
+		require.NoError(t, err)
+		assert.Equal(t, tc.stored, existing.IsActive)
+		existing.IsActive = nil
+		require.NoError(t, store.UpdateVirtualKey(ctx, existing))
+		assert.Equal(t, &tc.want, existing.IsActive)
+		persisted, err := store.GetVirtualKey(ctx, vk.ID)
+		require.NoError(t, err)
+		assert.Equal(t, &tc.want, persisted.IsActive)
+	}
+}
+
 func TestUpdateVirtualKey(t *testing.T) {
 	store := setupRDBTestStore(t)
 	ctx := context.Background()
