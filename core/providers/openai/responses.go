@@ -1702,6 +1702,19 @@ func (resp *OpenAIResponsesRequest) filterUnsupportedTools(webSearchContentTypes
 
 				newTool.ResponsesToolWebSearch = newWebSearch
 				filteredTools = append(filteredTools, newTool)
+			} else if tool.Type == schemas.ResponsesToolTypeCodeInterpreter &&
+				(tool.Name == nil || *tool.Name == "") &&
+				(tool.ResponsesToolCodeInterpreter == nil || tool.ResponsesToolCodeInterpreter.Container == nil) {
+				// OpenAI requires a container on code_interpreter; translated tools such as
+				// Bedrock Nova's nova_code_interpreter arrive nameless without one.
+				newTool := *tool
+				var ciCopy schemas.ResponsesToolCodeInterpreter
+				if tool.ResponsesToolCodeInterpreter != nil {
+					ciCopy = *tool.ResponsesToolCodeInterpreter
+				}
+				ciCopy.Container = map[string]interface{}{"type": "auto"}
+				newTool.ResponsesToolCodeInterpreter = &ciCopy
+				filteredTools = append(filteredTools, newTool)
 			} else {
 				filteredTools = append(filteredTools, *tool)
 			}

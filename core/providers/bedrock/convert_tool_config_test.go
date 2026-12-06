@@ -2934,6 +2934,12 @@ func TestBedrockConverseIngress_NovaSystemTools_OpenAIRouteNoName(t *testing.T) 
 			if bifrostReq.Params.Tools[0].Name != nil {
 				t.Errorf("expected ingress tool Name to be nil, got %q", *bifrostReq.Params.Tools[0].Name)
 			}
+			if tc.systemTool == BedrockSystemToolNovaCodeInterpreter {
+				container, ok := decoded.Tools[0]["container"].(map[string]any)
+				if !ok || container["type"] != "auto" {
+					t.Errorf("expected OpenAI code_interpreter container {\"type\":\"auto\"}, got %#v (raw=%s)", decoded.Tools[0]["container"], string(raw))
+				}
+			}
 		})
 	}
 }

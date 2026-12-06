@@ -386135,6 +386135,13 @@
                   "  var j = {};",
                   "  try { j = pm.response.json(); } catch (e) { pm.expect.fail('response was not JSON: ' + raw.slice(0, 300)); }",
                   "  pm.expect(j.error, 'unexpected error: ' + raw).to.be.undefined;",
+                  "  pm.expect(j.output && j.output.message, 'expected output.message: ' + raw.slice(0, 300)).to.be.an('object');",
+                  "  pm.expect(j.output.message.role, 'expected assistant role: ' + raw.slice(0, 300)).to.equal('assistant');",
+                  "  pm.expect(j.output.message.content, 'expected non-empty content: ' + raw.slice(0, 300)).to.be.an('array').and.not.be.empty;",
+                  "  pm.expect(j.stopReason, 'expected stopReason: ' + raw.slice(0, 300)).to.be.a('string').and.not.be.empty;",
+                  "  pm.expect(j.usage, 'expected usage: ' + raw.slice(0, 300)).to.be.an('object');",
+                  "  pm.expect(j.usage.inputTokens, 'expected usage.inputTokens: ' + raw.slice(0, 300)).to.be.a('number');",
+                  "  pm.expect(j.usage.outputTokens, 'expected usage.outputTokens: ' + raw.slice(0, 300)).to.be.a('number');",
                   "});"
                 ]
               }
@@ -386183,6 +386190,13 @@
                   "  var j = {};",
                   "  try { j = pm.response.json(); } catch (e) { pm.expect.fail('response was not JSON: ' + raw.slice(0, 300)); }",
                   "  pm.expect(j.error, 'unexpected error: ' + raw).to.be.undefined;",
+                  "  pm.expect(j.output && j.output.message, 'expected output.message: ' + raw.slice(0, 300)).to.be.an('object');",
+                  "  pm.expect(j.output.message.role, 'expected assistant role: ' + raw.slice(0, 300)).to.equal('assistant');",
+                  "  pm.expect(j.output.message.content, 'expected non-empty content: ' + raw.slice(0, 300)).to.be.an('array').and.not.be.empty;",
+                  "  pm.expect(j.stopReason, 'expected stopReason: ' + raw.slice(0, 300)).to.be.a('string').and.not.be.empty;",
+                  "  pm.expect(j.usage, 'expected usage: ' + raw.slice(0, 300)).to.be.an('object');",
+                  "  pm.expect(j.usage.inputTokens, 'expected usage.inputTokens: ' + raw.slice(0, 300)).to.be.a('number');",
+                  "  pm.expect(j.usage.outputTokens, 'expected usage.outputTokens: ' + raw.slice(0, 300)).to.be.a('number');",
                   "});"
                 ]
               }

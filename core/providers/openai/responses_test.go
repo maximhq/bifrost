@@ -6154,3 +6154,86 @@ func TestToOpenAIResponsesRequest_NamelessHostedToolsOmitName(t *testing.T) {
 	require.Equal(t, "get_weather", decoded.Tools[3]["name"])
 	require.Equal(t, "custom_tool", decoded.Tools[4]["name"])
 }
+
+func TestToOpenAIResponsesRequest_CodeInterpreterContainerDefault(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	makeReq := func(tools []schemas.ResponsesTool) *schemas.BifrostResponsesRequest {
+		return &schemas.BifrostResponsesRequest{
+			Provider: schemas.OpenAI,
+			Model:    "gpt-4o",
+			Input:    []schemas.ResponsesMessage{{Role: new(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: new("hi")}}},
+			Params:   &schemas.ResponsesParameters{Tools: tools},
+		}
+	}
+
+	t.Run("nameless_without_container_gets_auto", func(t *testing.T) {
+		tools := []schemas.ResponsesTool{{Type: schemas.ResponsesToolTypeCodeInterpreter}}
+		openAIReq := ToOpenAIResponsesRequest(ctx, makeReq(tools))
+		require.NotNil(t, openAIReq)
+		raw, err := openAIReq.MarshalJSON()
+		require.NoError(t, err)
+
+		var decoded struct {
+			Tools []map[string]any `json:"tools"`
+		}
+		require.NoError(t, json.Unmarshal(raw, &decoded))
+		require.Len(t, decoded.Tools, 1)
+		require.Equal(t, map[string]any{"type": "auto"}, decoded.Tools[0]["container"])
+		require.Nil(t, tools[0].ResponsesToolCodeInterpreter, "caller tool slice must not be mutated")
+	})
+
+	t.Run("explicit_string_container_preserved", func(t *testing.T) {
+		tools := []schemas.ResponsesTool{{
+			Type:                         schemas.ResponsesToolTypeCodeInterpreter,
+			ResponsesToolCodeInterpreter: &schemas.ResponsesToolCodeInterpreter{Container: "cntr_abc123"},
+		}}
+		openAIReq := ToOpenAIResponsesRequest(ctx, makeReq(tools))
+		require.NotNil(t, openAIReq)
+		raw, err := openAIReq.MarshalJSON()
+		require.NoError(t, err)
+
+		var decoded struct {
+			Tools []map[string]any `json:"tools"`
+		}
+		require.NoError(t, json.Unmarshal(raw, &decoded))
+		require.Len(t, decoded.Tools, 1)
+		require.Equal(t, "cntr_abc123", decoded.Tools[0]["container"])
+	})
+
+	t.Run("explicit_object_container_preserved", func(t *testing.T) {
+		tools := []schemas.ResponsesTool{{
+			Type:                         schemas.ResponsesToolTypeCodeInterpreter,
+			ResponsesToolCodeInterpreter: &schemas.ResponsesToolCodeInterpreter{Container: map[string]any{"type": "auto", "memory_limit": "4g"}},
+		}}
+		openAIReq := ToOpenAIResponsesRequest(ctx, makeReq(tools))
+		require.NotNil(t, openAIReq)
+		raw, err := openAIReq.MarshalJSON()
+		require.NoError(t, err)
+
+		var decoded struct {
+			Tools []map[string]any `json:"tools"`
+		}
+		require.NoError(t, json.Unmarshal(raw, &decoded))
+		require.Len(t, decoded.Tools, 1)
+		require.Equal(t, map[string]any{"type": "auto", "memory_limit": "4g"}, decoded.Tools[0]["container"])
+	})
+
+	t.Run("named_code_interpreter_untouched", func(t *testing.T) {
+		tools := []schemas.ResponsesTool{{
+			Type: schemas.ResponsesToolTypeCodeInterpreter,
+			Name: schemas.Ptr("custom_ci"),
+		}}
+		openAIReq := ToOpenAIResponsesRequest(ctx, makeReq(tools))
+		require.NotNil(t, openAIReq)
+		raw, err := openAIReq.MarshalJSON()
+		require.NoError(t, err)
+
+		var decoded struct {
+			Tools []map[string]any `json:"tools"`
+		}
+		require.NoError(t, json.Unmarshal(raw, &decoded))
+		require.Len(t, decoded.Tools, 1)
+		_, hasContainer := decoded.Tools[0]["container"]
+		require.False(t, hasContainer)
+	})
+}
