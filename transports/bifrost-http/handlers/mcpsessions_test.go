@@ -681,6 +681,7 @@ func TestMCPSessionsRefresh_DiscoversTheCallersToolsAgainWithTheirStoredCredenti
 			assert.Equal(t, 1, counts.ResourceCount)
 			handed := tc.handed(manager)
 			require.Len(t, handed, 1, "one discovery, with the stored credential")
+			assert.True(t, manager.savedRefresh, "stored credentials use saved session discovery")
 			assert.Contains(t, handed[0], "stored-")
 			row := storedDiscovery(store, schemas.MCPAuthModeVK, "vk-1", client.ID)
 			require.NotNil(t, row)
