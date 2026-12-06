@@ -1783,7 +1783,7 @@ type failingReloadPluginsLoader struct {
 	noopPluginManager
 }
 
-func (failingReloadPluginsLoader) ReloadPlugin(context.Context, string, *string, any, *schemas.PluginPlacement, *int) error {
+func (failingReloadPluginsLoader) ReloadPlugin(context.Context, string, *schemas.PluginSource, any, *schemas.PluginPlacement, *int) error {
 	return errors.New("plugin failed to load")
 }
 
@@ -1835,7 +1835,7 @@ type marshallerOnLoadPluginsLoader struct {
 	loaded bool
 }
 
-func (l *marshallerOnLoadPluginsLoader) ReloadPlugin(context.Context, string, *string, any, *schemas.PluginPlacement, *int) error {
+func (l *marshallerOnLoadPluginsLoader) ReloadPlugin(context.Context, string, *schemas.PluginSource, any, *schemas.PluginPlacement, *int) error {
 	l.loaded = true
 	return nil
 }

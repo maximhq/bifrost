@@ -6496,3 +6496,88 @@ func TestMigrationWidenProviderJobColumns(t *testing.T) {
 	require.NoError(t, db.Exec(insert, long, long).Error)
 	require.NoError(t, migrationWidenProviderJobColumns(context.Background(), db, testMigrationLogger), "running it again is a no-op")
 }
+
+// TestMigrationAddPluginStarlarkColumns pins the upgrade path for Starlark plugins: the four
+// nullable columns are added to an existing config_plugins table, rows already there keep
+// loading as before, and a second run is a no-op.
+func TestMigrationAddPluginStarlarkColumns(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	require.NoError(t, err)
+	ctx := context.Background()
+	require.NoError(t, db.Exec(`CREATE TABLE IF NOT EXISTS migrations (id VARCHAR(255) PRIMARY KEY)`).Error)
+	require.NoError(t, db.AutoMigrate(&tables.TablePlugin{}))
+	for _, c := range pluginStarlarkColumns {
+		require.NoError(t, db.Migrator().DropColumn(&tables.TablePlugin{}, c.column))
+	}
+	require.NoError(t, db.Exec(`INSERT INTO config_plugins (name, enabled, path, config_json, is_custom, created_at, updated_at) VALUES ('old-so', 1, '/p.so', '{}', 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`).Error)
+
+	require.NoError(t, migrationAddPluginStarlarkColumns(ctx, db, testMigrationLogger))
+	for _, c := range pluginStarlarkColumns {
+		assert.True(t, db.Migrator().HasColumn(&tables.TablePlugin{}, c.column), c.column)
+	}
+	var row tables.TablePlugin
+	require.NoError(t, db.Where("name = ?", "old-so").First(&row).Error)
+	assert.Nil(t, row.Type)
+	assert.Nil(t, row.Source)
+	assert.Nil(t, row.StarlarkLimits)
+	assert.Equal(t, "/p.so", *row.Path)
+
+	require.NoError(t, migrationAddPluginStarlarkColumns(ctx, db, testMigrationLogger))
+}
+
+// TestMigrationAddPluginStarlarkColumnsBoundsLockWait pins that on postgres the Starlark columns'
+// ALTERs on config_plugins give up on a held lock instead of queueing every later query on the
+// table behind them.
+func TestMigrationAddPluginStarlarkColumnsBoundsLockWait(t *testing.T) {
+	var db *gorm.DB
+	for _, ndb := range indexMigrationDBs(t) {
+		if ndb.name == "postgres" {
+			db = ndb.db
+		}
+	}
+	if db == nil {
+		t.Skip("local test Postgres is not reachable")
+	}
+	require.NoError(t, db.Exec("CREATE TABLE config_plugins (id SERIAL PRIMARY KEY, name VARCHAR(255) NOT NULL UNIQUE)").Error)
+
+	ctx := context.Background()
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	reader, err := sqlDB.Conn(ctx)
+	require.NoError(t, err)
+	defer reader.Close()
+	_, err = reader.ExecContext(ctx, "BEGIN")
+	require.NoError(t, err)
+	defer reader.ExecContext(ctx, "ROLLBACK") //nolint:errcheck
+	// A long reader's ACCESS SHARE lock conflicts with the ACCESS EXCLUSIVE lock ALTER TABLE needs.
+	_, err = reader.ExecContext(ctx, "SELECT * FROM config_plugins")
+	require.NoError(t, err)
+
+	migrateCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	err = migrationAddPluginStarlarkColumns(migrateCtx, db, testMigrationLogger)
+	require.Error(t, err)
+	assert.True(t, postgresconn.IsLockNotAvailableError(err), "expected lock_not_available, got: %v", err)
+}
+
+// TestMigrationNormalizeOtelTraceTypeRunsBeforeTheStarlarkColumns pins an upgrade where the otel
+// normalization is still pending: it runs against a config_plugins table that has none of the
+// columns later migrations add, and must neither write them nor fail.
+func TestMigrationNormalizeOtelTraceTypeRunsBeforeTheStarlarkColumns(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	require.NoError(t, err)
+	ctx := context.Background()
+	require.NoError(t, db.Exec(`CREATE TABLE IF NOT EXISTS migrations (id VARCHAR(255) PRIMARY KEY)`).Error)
+	require.NoError(t, db.AutoMigrate(&tables.TablePlugin{}))
+	for _, c := range pluginStarlarkColumns {
+		require.NoError(t, db.Migrator().DropColumn(&tables.TablePlugin{}, c.column))
+	}
+	require.NoError(t, db.Exec(`INSERT INTO config_plugins (name, enabled, config_json, is_custom, created_at, updated_at) VALUES ('otel', 1, '{"trace_type":"otel"}', 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`).Error)
+
+	require.NoError(t, migrationNormalizeOtelTraceType(ctx, db, testMigrationLogger))
+	var row tables.TablePlugin
+	require.NoError(t, db.Where("name = ?", "otel").First(&row).Error)
+	cfg, ok := row.Config.(map[string]any)
+	require.True(t, ok, "config = %#v", row.Config)
+	assert.Equal(t, "genai_extension", cfg["trace_type"])
+}

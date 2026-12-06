@@ -3479,12 +3479,7 @@ func (s *RDBConfigStore) CreatePlugin(ctx context.Context, plugin *tables.TableP
 	} else {
 		txDB = s.DB()
 	}
-	// Mark plugin as custom if path is not empty
-	if plugin.Path != nil && strings.TrimSpace(*plugin.Path) != "" {
-		plugin.IsCustom = true
-	} else {
-		plugin.IsCustom = false
-	}
+	plugin.IsCustom = isCustomPlugin(plugin)
 	if err := txDB.WithContext(ctx).Create(plugin).Error; err != nil {
 		return s.parseGormError(err)
 	}
@@ -3499,12 +3494,7 @@ func (s *RDBConfigStore) UpsertPlugin(ctx context.Context, plugin *tables.TableP
 	} else {
 		txDB = s.DB()
 	}
-	// Mark plugin as custom if path is not empty
-	if plugin.Path != nil && strings.TrimSpace(*plugin.Path) != "" {
-		plugin.IsCustom = true
-	} else {
-		plugin.IsCustom = false
-	}
+	plugin.IsCustom = isCustomPlugin(plugin)
 	// Upsert plugin (create or update if exists based on unique name)
 	if err := txDB.WithContext(ctx).Clauses(
 		clause.OnConflict{
@@ -3515,6 +3505,12 @@ func (s *RDBConfigStore) UpsertPlugin(ctx context.Context, plugin *tables.TableP
 		return s.parseGormError(err)
 	}
 	return nil
+}
+
+// isCustomPlugin reports whether a plugin row holds user code: a path, an inline script, or a
+// declared plugin type.
+func isCustomPlugin(plugin *tables.TablePlugin) bool {
+	return (plugin.Path != nil && strings.TrimSpace(*plugin.Path) != "") || plugin.Source != nil || plugin.Type != nil
 }
 
 // UpdatePlugin updates an existing plugin in the database.
@@ -3529,12 +3525,7 @@ func (s *RDBConfigStore) UpdatePlugin(ctx context.Context, plugin *tables.TableP
 		txDB = s.DB().Begin()
 		localTx = true
 	}
-	// Mark plugin as custom if path is not empty
-	if plugin.Path != nil && strings.TrimSpace(*plugin.Path) != "" {
-		plugin.IsCustom = true
-	} else {
-		plugin.IsCustom = false
-	}
+	plugin.IsCustom = isCustomPlugin(plugin)
 	// Lock the row before reading it: everything preserved below is a read-modify-write
 	// feeding a delete-and-recreate, so two concurrent edits would otherwise both read the
 	// pre-state and the second would drop the first's fields, or race on the unique name.
