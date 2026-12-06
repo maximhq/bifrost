@@ -110,3 +110,15 @@ test("the Responses stream fixture sends a late output index", async (t) => {
   ]);
   assert.equal(events[4].input, "print(1)");
 });
+
+test("the Responses stream fixture sends a divergent terminal followed by a matching item", async (t) => {
+  const post = await startFixture(t);
+  const response = await post({ model: "gpt-5-pro", stream: true, input: "divergent-terminal-fixture" }, "/v1/responses");
+  assert.equal(response.status, 200);
+  const events = (await response.text()).split("\n")
+    .filter((line) => line.startsWith("data: {"))
+    .map((line) => JSON.parse(line.slice(6)));
+  assert.equal(events[2].delta, '{"path":');
+  assert.equal(events[3].arguments, '{"name":');
+  assert.equal(events[4].item.arguments, '{"path":"ok"}');
+});

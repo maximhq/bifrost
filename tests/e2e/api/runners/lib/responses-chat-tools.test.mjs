@@ -9,6 +9,7 @@ const parallel = folder.item.find(item => item.name.includes('parallel streamed 
 const single = folder.item.find(item => item.name.includes('single streamed tools'));
 const mixed = folder.item.find(item => item.name.includes('mixed streamed tools'));
 const lateIndex = collection.item.find(item => item.name.includes('(late-tool-output-index)')).item;
+const divergentTerminal = collection.item.find(item => item.name.includes('(divergent-tool-terminal)')).item;
 
 // failuresFor runs the Postman assertions against synthetic SSE and returns their errors.
 function failuresFor(parts, item = parallel, ending = 'data: [DONE]\n\n') {
@@ -87,6 +88,15 @@ for (const item of lateIndex) {
     assert.deepEqual(failuresFor([call], item), []);
     const incomplete = { ...call, custom: { ...call.custom, input: 'print(' } };
     assert.ok(failuresFor([incomplete], item).some(error => error.message.includes('incomplete custom input')));
+  });
+}
+
+for (const item of divergentTerminal) {
+  test(`${item.name} requires complete function arguments`, () => {
+    const call = { index: 0, id: 'call_0', type: 'function', function: { name: 'read', arguments: '{"path":"ok"}' } };
+    assert.deepEqual(failuresFor([call], item), []);
+    const incomplete = { ...call, function: { ...call.function, arguments: '{"path":' } };
+    assert.ok(failuresFor([incomplete], item).some(error => error.message.includes('incomplete function arguments')));
   });
 }
 

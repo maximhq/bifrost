@@ -815,17 +815,18 @@ func TestWrapConvertedStreamPostHookRunnerPreservesToolCalls(t *testing.T) {
 		id, name, arguments string
 	}
 	tests := []struct {
-		name   string
-		events []string
-		want   map[uint16]toolCall
+		name      string
+		events    []string
+		want      map[uint16]toolCall
+		wantKinds map[uint16]string
 	}{
 		{
 			name: "parallel calls with terminal-only arguments",
 			events: []string{
 				`{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_0","call_id":"call_0","name":"read","arguments":""}}`,
+				`{"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"glob","arguments":""}}`,
 				`{"type":"response.function_call_arguments.done","output_index":0,"item_id":"fc_0","arguments":"{\"filePath\":\"/tmp/demo.txt\"}"}`,
 				`{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc_0","call_id":"call_0","name":"read","arguments":"{\"filePath\":\"/tmp/demo.txt\"}"}}`,
-				`{"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"glob","arguments":""}}`,
 				`{"type":"response.function_call_arguments.done","output_index":1,"item_id":"fc_1","arguments":"{\"pattern\":\"*.go\"}"}`,
 				`{"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"glob","arguments":"{\"pattern\":\"*.go\"}"}}`,
 			},
@@ -867,6 +868,16 @@ func TestWrapConvertedStreamPostHookRunnerPreservesToolCalls(t *testing.T) {
 				0: {id: "call_0", name: "read", arguments: `{"filePath":"/tmp/demo.txt"}`},
 				1: {id: "call_1", name: "code_exec", arguments: "print(1)"},
 			},
+			wantKinds: map[uint16]string{0: "function", 1: "custom"},
+		},
+		{
+			name: "custom input supplied only by the terminal event",
+			events: []string{
+				`{"type":"response.output_item.added","output_index":0,"item":{"type":"custom_tool_call","id":"ct_0","call_id":"call_0","name":"code_exec"}}`,
+				`{"type":"response.custom_tool_call_input.done","output_index":0,"item_id":"ct_0","input":"print(1)"}`,
+			},
+			want:      map[uint16]toolCall{0: {id: "call_0", name: "code_exec", arguments: "print(1)"}},
+			wantKinds: map[uint16]string{0: "custom"},
 		},
 		{
 			name: "custom input keeps fragments when the output index arrives later",
@@ -876,7 +887,8 @@ func TestWrapConvertedStreamPostHookRunnerPreservesToolCalls(t *testing.T) {
 				`{"type":"response.custom_tool_call_input.delta","output_index":0,"delta":"1)"}`,
 				`{"type":"response.custom_tool_call_input.done","item_id":"ct_0","output_index":0,"input":"print(1)"}`,
 			},
-			want: map[uint16]toolCall{0: {id: "call_0", name: "code_exec", arguments: "print(1)"}},
+			want:      map[uint16]toolCall{0: {id: "call_0", name: "code_exec", arguments: "print(1)"}},
+			wantKinds: map[uint16]string{0: "custom"},
 		},
 		{
 			name: "function arguments keep fragments when the output index arrives later",
@@ -899,6 +911,21 @@ func TestWrapConvertedStreamPostHookRunnerPreservesToolCalls(t *testing.T) {
 				0: {id: "call_0", name: "read", arguments: "{}"},
 				1: {id: "call_1", name: "code_exec", arguments: "x"},
 			},
+			wantKinds: map[uint16]string{0: "function", 1: "custom"},
+		},
+		{
+			name: "distinct calls announced with the same output index stay separate by item id",
+			events: []string{
+				`{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_0","call_id":"call_0","name":"read","arguments":""}}`,
+				`{"type":"response.output_item.added","output_index":0,"item":{"type":"custom_tool_call","id":"ct_1","call_id":"call_1","name":"code_exec"}}`,
+				`{"type":"response.function_call_arguments.delta","item_id":"fc_0","delta":"{}"}`,
+				`{"type":"response.custom_tool_call_input.delta","item_id":"ct_1","delta":"print(1)"}`,
+			},
+			want: map[uint16]toolCall{
+				0: {id: "call_0", name: "read", arguments: "{}"},
+				1: {id: "call_1", name: "code_exec", arguments: "print(1)"},
+			},
+			wantKinds: map[uint16]string{0: "function", 1: "custom"},
 		},
 		{
 			name: "completed item supplies missing arguments",
@@ -932,6 +959,46 @@ func TestWrapConvertedStreamPostHookRunnerPreservesToolCalls(t *testing.T) {
 				`{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc_0","call_id":"call_0","name":"read","arguments":"{\"filePath\":\"/tmp/b\"}"}}`,
 			},
 			want: map[uint16]toolCall{0: {id: "call_0", name: "read", arguments: `{"filePath":"/tmp/a"}`}},
+		},
+		{
+			name: "equal length divergent arguments done allows a later item suffix",
+			events: []string{
+				`{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_0","call_id":"call_0","name":"read","arguments":""}}`,
+				`{"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_0","delta":"{\"path\":"}`,
+				`{"type":"response.function_call_arguments.done","output_index":0,"item_id":"fc_0","arguments":"{\"name\":"}`,
+				`{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc_0","call_id":"call_0","name":"read","arguments":"{\"path\":\"ok\"}"}}`,
+			},
+			want: map[uint16]toolCall{0: {id: "call_0", name: "read", arguments: `{"path":"ok"}`}},
+		},
+		{
+			name: "empty arguments done allows a later item snapshot",
+			events: []string{
+				`{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_0","call_id":"call_0","name":"read","arguments":""}}`,
+				`{"type":"response.function_call_arguments.done","output_index":0,"item_id":"fc_0","arguments":""}`,
+				`{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc_0","call_id":"call_0","name":"read","arguments":"{}"}}`,
+			},
+			want: map[uint16]toolCall{0: {id: "call_0", name: "read", arguments: "{}"}},
+		},
+		{
+			name: "arguments done prevents later deltas while waiting for the item snapshot",
+			events: []string{
+				`{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_0","call_id":"call_0","name":"read","arguments":""}}`,
+				`{"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_0","delta":"{\"path\":"}`,
+				`{"type":"response.function_call_arguments.done","output_index":0,"item_id":"fc_0","arguments":"{\"path\":"}`,
+				`{"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_0","delta":"wrong"}`,
+				`{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc_0","call_id":"call_0","name":"read","arguments":"{\"path\":\"ok\"}"}}`,
+			},
+			want: map[uint16]toolCall{0: {id: "call_0", name: "read", arguments: `{"path":"ok"}`}},
+		},
+		{
+			name: "a later divergent item does not extend an equal length terminal snapshot",
+			events: []string{
+				`{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_0","call_id":"call_0","name":"read","arguments":""}}`,
+				`{"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_0","delta":"{\"path\":"}`,
+				`{"type":"response.function_call_arguments.done","output_index":0,"item_id":"fc_0","arguments":"{\"path\":"}`,
+				`{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc_0","call_id":"call_0","name":"read","arguments":"{\"name\":\"ok\"}"}}`,
+			},
+			want: map[uint16]toolCall{0: {id: "call_0", name: "read", arguments: `{"path":`}},
 		},
 		{
 			name: "longer divergent terminal snapshot does not append a suffix",
@@ -970,6 +1037,7 @@ func TestWrapConvertedStreamPostHookRunnerPreservesToolCalls(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			calls := make(map[uint16]toolCall)
+			kinds := make(map[uint16]string)
 			runner := wrapConvertedStreamPostHookRunner(func(_ *schemas.BifrostContext, result *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
 				for _, choice := range result.ChatResponse.Choices {
 					if choice.Delta == nil {
@@ -977,14 +1045,24 @@ func TestWrapConvertedStreamPostHookRunnerPreservesToolCalls(t *testing.T) {
 					}
 					for _, chunk := range choice.Delta.ToolCalls {
 						call := calls[chunk.Index]
+						if chunk.Type != nil {
+							if kind, exists := kinds[chunk.Index]; exists {
+								require.Equal(t, kind, *chunk.Type)
+							}
+							kinds[chunk.Index] = *chunk.Type
+						}
 						if chunk.ID != nil {
 							call.id = *chunk.ID
+						}
+						if chunk.Function.Name != nil || chunk.Function.Arguments != "" {
+							require.Equal(t, "function", kinds[chunk.Index])
 						}
 						if chunk.Function.Name != nil {
 							call.name = *chunk.Function.Name
 						}
 						call.arguments += chunk.Function.Arguments
 						if chunk.Custom != nil {
+							require.Equal(t, "custom", kinds[chunk.Index])
 							if chunk.Custom.Name != nil {
 								call.name = *chunk.Custom.Name
 							}
@@ -1003,6 +1081,9 @@ func TestWrapConvertedStreamPostHookRunnerPreservesToolCalls(t *testing.T) {
 				require.Nil(t, err)
 			}
 			require.Equal(t, tt.want, calls)
+			if tt.wantKinds != nil {
+				require.Equal(t, tt.wantKinds, kinds)
+			}
 		})
 	}
 }

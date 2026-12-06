@@ -260,14 +260,23 @@ const server = http.createServer((req, res) => {
 		// "toString" must be an unknown model, not an inherited function.
 		const name = model.split("~")[0];
 		if (path === "/v1/responses") {
-			if (model === "gpt-5-pro" && parsed.stream === true && JSON.stringify(parsed.input ?? "").includes("late-output-index-fixture")) {
+			const fixtureInput = model === "gpt-5-pro" && parsed.stream === true ? JSON.stringify(parsed.input ?? "") : "";
+			if (fixtureInput.includes("late-output-index-fixture") || fixtureInput.includes("divergent-terminal-fixture")) {
 				const response = { id: "resp_tool_fixture", object: "response", created_at: 1, model, status: "in_progress", output: [] };
-				const events = [
-					{ type: "response.created", response },
+				const calls = fixtureInput.includes("late-output-index-fixture") ? [
 					{ type: "response.output_item.added", item: { type: "custom_tool_call", id: "ct_0", call_id: "call_0", name: "code_exec" } },
 					{ type: "response.custom_tool_call_input.delta", item_id: "ct_0", output_index: 0, delta: "print(" },
 					{ type: "response.custom_tool_call_input.delta", output_index: 0, delta: "1)" },
 					{ type: "response.custom_tool_call_input.done", item_id: "ct_0", output_index: 0, input: "print(1)" },
+				] : [
+					{ type: "response.output_item.added", output_index: 0, item: { type: "function_call", id: "fc_0", call_id: "call_0", name: "read", arguments: "" } },
+					{ type: "response.function_call_arguments.delta", item_id: "fc_0", output_index: 0, delta: '{"path":' },
+					{ type: "response.function_call_arguments.done", item_id: "fc_0", output_index: 0, arguments: '{"name":' },
+					{ type: "response.output_item.done", output_index: 0, item: { type: "function_call", id: "fc_0", call_id: "call_0", name: "read", arguments: '{"path":"ok"}' } },
+				];
+				const events = [
+					{ type: "response.created", response },
+					...calls,
 					{ type: "response.completed", response: { ...response, status: "completed" } },
 				];
 				res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });

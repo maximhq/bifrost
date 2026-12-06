@@ -17,6 +17,7 @@ type responsesChatToolCall struct {
 	hash         *maphash.Hash
 	argumentSize int
 	finished     bool
+	awaitingItem bool
 }
 
 // Convert maps a Responses event to a Chat Completions chunk while retaining
@@ -68,7 +69,7 @@ func (state *ResponsesToChatStreamState) Convert(event *BifrostResponsesStreamRe
 	case ResponsesStreamResponseTypeFunctionCallArgumentsDone:
 		call = state.find(event)
 		if call != nil && event.Arguments != nil {
-			state.emitTerminal(response, call, *event.Arguments)
+			state.emitTerminal(response, call, *event.Arguments, false)
 		}
 	case ResponsesStreamResponseTypeOutputItemDone:
 		if !isResponsesFunctionCall(event.Item) {
@@ -92,7 +93,7 @@ func (state *ResponsesToChatStreamState) Convert(event *BifrostResponsesStreamRe
 			return response
 		}
 		if event.Item.Arguments != nil {
-			state.emitTerminal(response, call, *event.Item.Arguments)
+			state.emitTerminal(response, call, *event.Item.Arguments, true)
 		}
 	}
 	return response
@@ -185,8 +186,14 @@ func (call *responsesChatToolCall) record(fragment string) {
 }
 
 // emitTerminal emits only the unseen suffix when the final arguments extend the emitted prefix.
-func (state *ResponsesToChatStreamState) emitTerminal(response *BifrostChatResponse, call *responsesChatToolCall, arguments string) {
-	if call.finished || len(arguments) < call.argumentSize {
+func (state *ResponsesToChatStreamState) emitTerminal(response *BifrostChatResponse, call *responsesChatToolCall, arguments string, itemDone bool) {
+	if (call.finished && (!call.awaitingItem || !itemDone)) || len(arguments) < call.argumentSize {
+		return
+	}
+	if !itemDone && len(arguments) == call.argumentSize {
+		// Keep the prefix hash for a later item snapshot without rehashing equal-length arguments.
+		call.finished = true
+		call.awaitingItem = true
 		return
 	}
 	if len(arguments) > call.argumentSize && call.hash != nil &&
@@ -194,6 +201,7 @@ func (state *ResponsesToChatStreamState) emitTerminal(response *BifrostChatRespo
 		return
 	}
 	call.finished = true
+	call.awaitingItem = false
 	call.hash = nil
 	if suffix := arguments[call.argumentSize:]; suffix != "" {
 		response.Choices[0].Delta.ToolCalls = []ChatAssistantMessageToolCall{{

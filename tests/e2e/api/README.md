@@ -15,6 +15,13 @@ make run-provider-harness-test PROVIDER=openai FEATURE="late-tool-output-index" 
 The fixture emits a custom tool call with a late output index; both routes must
 return its complete `print(1)` input. No live provider is called.
 
+Folder 448 uses the same setup to check that a longer final item completes the
+arguments after a divergent equal-length terminal event:
+
+```bash
+make run-provider-harness-test PROVIDER=openai FEATURE="divergent-tool-terminal" BASE_URL=http://localhost:8790 ENV_FILE=tmp/content-length-truncation.env.json COMPAT=off DB_VERIFY=0 SKIP_STREAM_CANCEL=1
+```
+
 ## Immediate registration of management-created provider prefixes
 
 Folder 378 (`provider-prefix-registration`) creates fresh providers with discovery
