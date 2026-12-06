@@ -663,8 +663,7 @@ func (gs *LocalGovernanceStore) BumpBudgetUsage(ctx context.Context, budgetID st
 // usageLogTimestamp applies the log backend's timestamp precision before comparing
 // a request's attribution time against the exact reset epoch.
 func (gs *LocalGovernanceStore) usageLogTimestamp(ctx context.Context) time.Time {
-	startedAt, _ := ctx.Value(usageRequestStartKey).(time.Time)
-	return startedAt.Truncate(gs.logTimestampPrecision)
+	return usageSettlementOf(ctx).startedAt.Truncate(gs.logTimestampPrecision)
 }
 
 // SetLogTimestampPrecision sets the precision the log store keeps request timestamps at, so a charge
@@ -688,8 +687,14 @@ func countsAfterUsageReset(startedAt time.Time, resetEpoch int64) bool {
 // callers. Eligibility is checked independently for each dimension against the
 // reset evidence in the same state as the write. No-op when the rate limit is
 // absent, including one whose usage state the store has not seeded yet.
+//
+// A limit whose settings leave cached reads out is charged tokensUsed minus the
+// cached read count ctx carries (see netOfCachedReads), recomputed from
+// tokensUsed on every retry; any other limit is charged tokensUsed. O(1) per
+// attempt; the only allocation is the state the swap stores.
 func (gs *LocalGovernanceStore) BumpRateLimitUsage(ctx context.Context, rateLimitID string, tokensUsed int64, shouldUpdateTokens, shouldUpdateRequests bool) error {
-	requestStartedAt := gs.usageLogTimestamp(ctx)
+	settlement := usageSettlementOf(ctx)
+	requestStartedAt := settlement.startedAt.Truncate(gs.logTimestampPrecision)
 	resetAttempts := 0
 	for {
 		settings, cur, ok := gs.rateLimitAt(rateLimitID)
@@ -732,7 +737,11 @@ func (gs *LocalGovernanceStore) BumpRateLimitUsage(ctx context.Context, rateLimi
 			return nil
 		}
 		if countTokens {
-			next.Usage[TokenSlot] = WholeCount(next.Usage[TokenSlot].Whole() + tokensUsed)
+			charged := tokensUsed
+			if settings.ExcludeCachedReadTokens {
+				charged = netOfCachedReads(tokensUsed, settlement.cachedReadTokens)
+			}
+			next.Usage[TokenSlot] = WholeCount(next.Usage[TokenSlot].Whole() + charged)
 		}
 		if countRequests {
 			next.Usage[RequestSlot] = WholeCount(next.Usage[RequestSlot].Whole() + 1)
@@ -741,6 +750,19 @@ func (gs *LocalGovernanceStore) BumpRateLimitUsage(ctx context.Context, rateLimi
 			return nil
 		}
 	}
+}
+
+// netOfCachedReads returns gross minus the cached reads it includes, with the read
+// count bounded to [0, gross]: a negative count leaves the gross and a count above
+// the gross charges nothing.
+func netOfCachedReads(gross, cachedReads int64) int64 {
+	if cachedReads <= 0 {
+		return gross
+	}
+	if cachedReads >= gross {
+		return 0
+	}
+	return gross - cachedReads
 }
 
 // BumpBudgetUsageBy atomically adds an arbitrary delta without applying a
@@ -763,7 +785,9 @@ func (gs *LocalGovernanceStore) BumpBudgetUsageBy(_ context.Context, budgetID st
 // dimensions — used to fold accumulated usage carried from another rate limit.
 // Same compare-and-swap contract: no increment is dropped under concurrent
 // callers. No window-reset side effect, since carried deltas are not request
-// traffic. No-op when the rate limit is absent or both deltas are zero.
+// traffic. The deltas are already counted, so a limit that leaves cached reads
+// out takes them as given. No-op when the rate limit is absent or both deltas
+// are zero.
 func (gs *LocalGovernanceStore) BumpRateLimitUsageBy(ctx context.Context, rateLimitID string, tokenDelta, requestDelta int64) error {
 	if tokenDelta == 0 && requestDelta == 0 {
 		return nil

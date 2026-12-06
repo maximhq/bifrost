@@ -1,0 +1,108 @@
+{
+  "providers": {
+    "anthropic": {
+      "keys": [
+        {
+          "name": "local-cached-read-fixture",
+          "value": "test-key",
+          "models": ["claude-sonnet-5"],
+          "weight": 1
+        }
+      ],
+      "network_config": {
+        "base_url": "http://127.0.0.1:8801",
+        "max_retries": 0,
+        "default_request_timeout_in_seconds": 10,
+        "stream_idle_timeout_in_seconds": 5
+      }
+    }
+  },
+  "governance": {
+    "rate_limits": [
+      {
+        "id": "rl-cached-read-default",
+        "token_max_limit": 100000000,
+        "token_reset_duration": "1d",
+        "request_max_limit": 100000,
+        "request_reset_duration": "1d"
+      },
+      {
+        "id": "rl-cached-read-excluded-a",
+        "token_max_limit": 100000000,
+        "token_reset_duration": "1d",
+        "request_max_limit": 100000,
+        "request_reset_duration": "1d",
+        "exclude_cached_read_tokens": true
+      },
+      {
+        "id": "rl-cached-read-explicit-false",
+        "token_max_limit": 100000000,
+        "token_reset_duration": "1d",
+        "request_max_limit": 100000,
+        "request_reset_duration": "1d",
+        "exclude_cached_read_tokens": false
+      },
+      {
+        "id": "rl-cached-read-excluded-b",
+        "token_max_limit": 100000000,
+        "token_reset_duration": "1d",
+        "request_max_limit": 100000,
+        "request_reset_duration": "1d",
+        "exclude_cached_read_tokens": true
+      },
+      {
+        "id": "rl-cached-read-cap-excluded",
+        "token_max_limit": 2000,
+        "token_reset_duration": "1d",
+        "exclude_cached_read_tokens": true
+      },
+      {
+        "id": "rl-cached-read-cap-counted",
+        "token_max_limit": 2000,
+        "token_reset_duration": "1d"
+      }
+    ],
+    "virtual_keys": [
+      {
+        "id": "vk-cached-read-default",
+        "name": "cached read: default and excluded",
+        "value": "sk-bf-cached-read-default",
+        "is_active": true,
+        "rate_limit_id": "rl-cached-read-default",
+        "provider_configs": [
+          { "provider": "anthropic", "allowed_models": ["*"], "weight": 1, "key_ids": ["*"], "rate_limit_id": "rl-cached-read-excluded-a" }
+        ]
+      },
+      {
+        "id": "vk-cached-read-explicit-false",
+        "name": "cached read: explicit false and excluded",
+        "value": "sk-bf-cached-read-explicit-false",
+        "is_active": true,
+        "rate_limit_id": "rl-cached-read-explicit-false",
+        "provider_configs": [
+          { "provider": "anthropic", "allowed_models": ["*"], "weight": 1, "key_ids": ["*"], "rate_limit_id": "rl-cached-read-excluded-b" }
+        ]
+      },
+      {
+        "id": "vk-cached-read-cap-excluded",
+        "name": "cached read: small cap, reads left out",
+        "value": "sk-bf-cached-read-cap-excluded",
+        "is_active": true,
+        "rate_limit_id": "rl-cached-read-cap-excluded",
+        "provider_configs": [
+          { "provider": "anthropic", "allowed_models": ["*"], "weight": 1, "key_ids": ["*"] }
+        ]
+      },
+      {
+        "id": "vk-cached-read-cap-counted",
+        "name": "cached read: small cap, reads counted",
+        "value": "sk-bf-cached-read-cap-counted",
+        "is_active": true,
+        "rate_limit_id": "rl-cached-read-cap-counted",
+        "provider_configs": [
+          { "provider": "anthropic", "allowed_models": ["*"], "weight": 1, "key_ids": ["*"] }
+        ]
+      }
+    ]
+  }
+}
