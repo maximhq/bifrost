@@ -171,12 +171,15 @@ func (provider *OllamaProvider) listNativeModelsByKey(ctx *schemas.BifrostContex
 		return nil, providerUtils.SetErrorLatency(providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseDecode, err), latency), false
 	}
 
-	if bytes.HasPrefix(bytes.TrimSpace(body), []byte("{")) {
+	trimmedBody := bytes.TrimSpace(body)
+	missingModelsArray := bytes.Equal(trimmedBody, []byte("null"))
+	if !missingModelsArray && bytes.HasPrefix(trimmedBody, []byte("{")) {
 		modelsField := gjson.GetBytes(body, "models")
-		if (!modelsField.Exists() || !modelsField.IsArray()) && gjson.ValidBytes(body) {
-			operationErr := providerUtils.NewBifrostOperationError("ollama native model catalog response is missing the models array", nil)
-			return nil, providerUtils.SetErrorLatency(operationErr, latency), true
-		}
+		missingModelsArray = (!modelsField.Exists() || !modelsField.IsArray()) && gjson.ValidBytes(body)
+	}
+	if missingModelsArray {
+		operationErr := providerUtils.NewBifrostOperationError("ollama native model catalog response is missing the models array", nil)
+		return nil, providerUtils.SetErrorLatency(operationErr, latency), true
 	}
 
 	sendBackRawRequest := providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest)

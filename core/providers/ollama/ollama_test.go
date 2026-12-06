@@ -319,6 +319,8 @@ func TestOllamaListModelsFallsBackWhenNativeCatalogIsUnsupported(t *testing.T) {
 		"object without models": {status: http.StatusOK, body: `{"object":"list"}`},
 		"models is null":        {status: http.StatusOK, body: `{"models":null}`},
 		"models is an object":   {status: http.StatusOK, body: `{"models":{"qwen3.8:27b":{}}}`},
+		"bare null":             {status: http.StatusOK, body: `null`},
+		"whitespace bare null":  {status: http.StatusOK, body: " \r\n\tnull\n"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var mu sync.Mutex
