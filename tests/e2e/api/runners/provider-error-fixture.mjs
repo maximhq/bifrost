@@ -1,4 +1,5 @@
 import http from "node:http";
+import { gzipSync } from "node:zlib";
 
 const port = Number(process.env.PROVIDER_ERROR_FIXTURE_PORT || "8791");
 
@@ -13,7 +14,15 @@ const errorBody = (message, type, code) => JSON.stringify({ error: { message, ty
 // deadline always fires first and short enough to stay inside any request timeout.
 const SLOW_MS = 2000;
 
-const completionResponse = (model, extraUsage = {}) => ({
+// An in-band error after content exits the SSE parser while deferred response
+// cleanup still has network I/O to do, without the terminating HTTP chunk.
+const lifecycleSSE = 'data: ' + JSON.stringify({
+	id: "chatcmpl-body-lifecycle", object: "chat.completion.chunk", created: 1,
+	model: "body-lifecycle-drain", choices: [{ index: 0, delta: { content: "hello" }, finish_reason: null }],
+	usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+}) + "\n\ndata: " + JSON.stringify({ error: { message: "fixture cleanup error", type: "server_error", code: "fixture_error" } }) + "\n\n";
+
+const completionResponse = (model, extraUsage = {}, content = "hello") => ({
 	status: 200,
 	headers: {},
 	body: JSON.stringify({
@@ -21,13 +30,31 @@ const completionResponse = (model, extraUsage = {}) => ({
 		object: "chat.completion",
 		created: 1,
 		model,
-		choices: [{ index: 0, message: { role: "assistant", content: "hello" }, finish_reason: "stop" }],
+		choices: [{ index: 0, message: { role: "assistant", content }, finish_reason: "stop" }],
 		usage: { prompt_tokens: 10, completion_tokens: 1, total_tokens: 11, ...extraUsage },
 	}),
 });
 
 const behaviours = {
 	"upstream-400-detail": () => ({ status: 400, headers: {}, body: JSON.stringify({ detail: 'Error: 400 - Bad Request - {"object":"error","message":"The input exceeds context length.","type":"BadRequestError","code":400}' }) }),
+	// Only raw handoff preserves the fixture's upstream-only usage field.
+	"body-lifecycle-large-unary": () => completionResponse("body-lifecycle-large-unary", { fixture_raw_body: true }, "x".repeat(2 * 1024 * 1024 - 4) + "TAIL"),
+	"body-lifecycle-reject-401": () => ({ status: 401, headers: {}, body: '{"error":', shortBody: true }),
+	"body-lifecycle-empty-gzip": () => ({ status: 401, headers: { "Content-Encoding": "gzip", "Content-Length": "0" }, body: "" }),
+	"body-lifecycle-reject-403-gzip": () => ({ status: 403, headers: { "Content-Encoding": "gzip" }, body: "invalid gzip header" }),
+	"body-lifecycle-reject-429": () => ({ status: 429, headers: { "Retry-After": "7" }, body: '{"error":', shortBody: "chunked" }),
+	"body-lifecycle-gzip-limit": () => ({
+		status: 429,
+		headers: { "Content-Encoding": "gzip", "Retry-After": "7" },
+		body: gzipSync(errorBody("quota exhausted", "rate_limit_error", "quota").padEnd(512 * 1024), { level: 0 }),
+	}),
+	"body-lifecycle-reject-503-gzip": () => {
+		const body = gzipSync(errorBody("unavailable", "server_error", "unavailable")).subarray(0, -4);
+		return { status: 503, headers: { "Content-Encoding": "gzip", "Content-Length": String(body.length), "retry-after-ms": "2500" }, body };
+	},
+	"body-lifecycle-error": () => ({ status: 400, headers: {}, body: errorBody("late error body", "invalid_request_error", "late_body"), stall: true }),
+	"body-lifecycle-gzip": () => ({ status: 200, headers: { "Content-Type": "text/event-stream", "Content-Encoding": "gzip" }, body: gzipSync(lifecycleSSE), stall: true }),
+	"body-lifecycle-drain": () => ({ status: 200, headers: { "Content-Type": "text/event-stream" }, prefix: lifecycleSSE, body: "", stall: true }),
 	"upstream-500": () => ({ status: 500, headers: {}, body: errorBody("internal server error", "server_error", "internal_error") }),
 	"upstream-503": () => ({ status: 503, headers: {}, body: errorBody("service unavailable", "server_error", "service_unavailable") }),
 	"upstream-429": () => ({ status: 429, headers: { "Retry-After": "7" }, body: errorBody("rate limit exceeded", "rate_limit_error", "rate_limit_exceeded") }),
@@ -163,7 +190,7 @@ const server = http.createServer((req, res) => {
 		});
 		return;
 	}
-	if (req.method !== "POST" || (path !== "/v1/chat/completions" && path !== "/openai/v1/chat/completions" && path !== "/v1/responses" && path !== "/v1/live/sessions" && path !== "/v1/messages")) {
+	if (req.method !== "POST" || (path !== "/v1/chat/completions" && path !== "/openai/v1/chat/completions" && path !== "/v1/responses" && path !== "/v1/live/sessions" && path !== "/v1/messages" && path !== "/v1beta/interactions")) {
 		return send(404, {}, errorBody("not found", "invalid_request_error", "not_found"));
 	}
 	const chunks = [];
@@ -210,6 +237,9 @@ const server = http.createServer((req, res) => {
 		// than reaching the string handling below, which would throw and stop the fixture.
 		const model = typeof parsed.model === "string" ? parsed.model : "";
 		hits[model] = (hits[model] || 0) + 1;
+		if (path === "/v1beta/interactions" && (model !== "body-lifecycle-error" || parsed.stream !== true)) {
+			return send(404, {}, errorBody("unknown fixture interaction", "invalid_request_error", "model_not_found"));
+		}
 		if (path === "/v1/messages") {
 			if (req.headers["x-api-key"] !== "test-key") {
 				return send(401, {}, errorBody("Incorrect API key provided", "authentication_error", "invalid_api_key"));
@@ -259,25 +289,37 @@ const server = http.createServer((req, res) => {
 		// The model's behaviour picks the response, so only an own entry may be looked up: "constructor" or
 		// "toString" must be an unknown model, not an inherited function.
 		const name = model.split("~")[0];
-		if (path === "/v1/responses") {
-			// A Responses request whose model names an error behaviour gets that error; any other model gets the
-			// fixed reasoning response below.
-			const failing = Object.hasOwn(behaviours, name) ? behaviours[name]() : undefined;
-			if (failing && failing.status !== 200) {
-				return send(failing.status, failing.headers, failing.body);
-			}
-			let body = {};
-			try {
-				body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-			} catch {}
-			const r = responsesFor(body, (k) => { hits[k] = (hits[k] || 0) + 1; });
-			return send(r.status, r.headers, r.body);
+		const isResponses = path === "/v1/responses";
+		const behaviour = !isResponses && name === "azure-filtered" ? azureFiltered : Object.hasOwn(behaviours, name) ? behaviours[name] : undefined;
+		const r = behaviour?.();
+		if (isResponses && (!r || r.status === 200)) {
+			const result = responsesFor(parsed, (k) => { hits[k] = (hits[k] || 0) + 1; });
+			return send(result.status, result.headers, result.body);
 		}
-		const behaviour = name === "azure-filtered" ? azureFiltered : Object.hasOwn(behaviours, name) ? behaviours[name] : undefined;
-		if (!behaviour) {
+		if (!r) {
 			return send(404, {}, errorBody(`unknown fixture model ${model}`, "invalid_request_error", "model_not_found"));
 		}
-		const r = behaviour();
+		if (r.stall) {
+			res.writeHead(r.status, { "Content-Type": "application/json", ...r.headers });
+			res.flushHeaders();
+			if (r.prefix) res.write(r.prefix);
+			// Pre-fix readers unblock only when this timer finishes. Post-fix the
+			// one-second body idle timeout closes the socket first. Also release
+			// the fixture timer immediately when the gateway cancels/disconnects.
+			const timer = setTimeout(() => res.end(r.body), 5000);
+			res.on("close", () => clearTimeout(timer));
+			return;
+		}
+		if (r.shortBody) {
+			const socket = res.socket;
+			if (r.shortBody === "chunked") {
+				res.writeHead(r.status, { "Content-Type": "application/json", "Transfer-Encoding": "chunked", ...r.headers });
+				return res.write(r.body, () => socket.end()); // Omit the terminating zero-length chunk.
+			}
+			res.writeHead(r.status, { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(r.body) + 16, ...r.headers });
+			return res.end(r.body, () => socket.end());
+		}
+		if (isResponses) return send(r.status, r.headers, r.body);
 		const answer = () => {
 			if (r.cut) {
 				if (parsed.stream !== true) {
