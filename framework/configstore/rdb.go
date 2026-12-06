@@ -8617,7 +8617,8 @@ func (s *RDBConfigStore) GetOauthUserSessionByModeIdentityAndMCPClient(ctx conte
 		return nil, fmt.Errorf("unknown auth mode: %s", mode)
 	}
 	var flow tables.TableMCPOauthFlow
-	if err := q.First(&flow).Error; err != nil {
+	// Prefer an active pending row over a claiming row for the same binding, then newest expiry.
+	if err := q.Order("CASE WHEN status = 'pending' THEN 0 ELSE 1 END, expires_at DESC").First(&flow).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, nil
 		}

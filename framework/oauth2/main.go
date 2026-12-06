@@ -1660,13 +1660,33 @@ func generateSecureRandomString(length int) (string, error) {
 
 // ---------- Per-User OAuth Methods ----------
 
+// keepsPendingAttempt reports whether an existing pending flow row should be
+// returned unchanged instead of rotating CSRF state and PKCE credentials.
+// Re-initiating a per-user flow while the user is already on the consent page
+// (for example, from repeated tool calls or status checks) would otherwise
+// invalidate the in-flight authorize URL's state. Admin-mode reauthorize is an
+// explicit new attempt and continues to rotate.
+func keepsPendingAttempt(flow *tables.TableMCPOauthFlow, mode schemas.MCPAuthMode, oauthConfigID, redirectURI, origin string, now time.Time) bool {
+	if flow == nil || mode == schemas.MCPAuthModeAdmin {
+		return false
+	}
+	return flow.Status == "pending" &&
+		now.Before(flow.ExpiresAt) &&
+		flow.OauthConfigID == oauthConfigID &&
+		flow.RedirectURI == redirectURI &&
+		flow.Origin == origin
+}
+
 // InitiateUserOAuthFlow creates or refreshes the per-user OAuth flow row for a
 // given (mode, identity, mcp_client) binding and returns the auth landing URL.
 //
-// Determinism: there is exactly one flow row per binding. If one already exists
-// (from a prior auth attempt), it's updated in place — fresh CSRF state, fresh
-// PKCE verifier, status reset to 'pending'. Otherwise a new row is inserted.
-// Reauth never duplicates rows; revoke deletes them.
+// Determinism: there is exactly one flow row per binding. For per-user modes,
+// an unexpired 'pending' row matching the same (oauthConfigID, redirectURI,
+// origin) is returned unchanged so polled retries do not rotate state/PKCE out
+// from under an in-flight sign-in. Otherwise, an existing 'pending' row is
+// updated in place — fresh CSRF state, fresh PKCE verifier, status reset to
+// 'pending' — or a new row is inserted. Reauth never duplicates rows; revoke
+// deletes them.
 //
 // The function errors out cleanly on any misconfig (missing identity, unknown
 // mode, missing template config) — no fallbacks, no generated identities.
@@ -1718,77 +1738,90 @@ func (p *OAuth2Provider) InitiateUserOAuthFlow(ctx context.Context, oauthConfigI
 		return nil, "", fmt.Errorf("unknown auth mode for flow: %s", flowMode)
 	}
 
-	// 3. Generate fresh CSRF state + PKCE verifier for this attempt.
-	state, err := generateSecureRandomString(32)
-	if err != nil {
-		return nil, "", fmt.Errorf("failed to generate state token: %w", err)
-	}
-	codeVerifier, _, err := GeneratePKCEChallenge()
-	if err != nil {
-		return nil, "", fmt.Errorf("failed to generate PKCE challenge: %w", err)
-	}
-	expiresAt := time.Now().Add(15 * time.Minute)
-
-	// 4. Single canonical lookup: one flow row per (mode, identity, mcp_client).
+	// 3. Single canonical lookup: one flow row per (mode, identity, mcp_client).
 	//
 	//    Only treat a 'pending' hit as reusable. A 'claiming' row means an
 	//    upstream callback is mid-flight for this binding — rotating its
 	//    state/PKCE here would invalidate that callback's state token and
 	//    leave the user with an "OAuth flow not found" error. Falling through
 	//    to insert a fresh row lets both flows complete independently.
-	var existing *tables.TableMCPOauthFlow
 	found, lookupErr := p.configStore.GetOauthUserSessionByModeIdentityAndMCPClient(ctx, flowMode, lookupID, mcpClientID)
 	if lookupErr != nil {
 		return nil, "", fmt.Errorf("failed to look up existing flow row: %w", lookupErr)
 	}
-	if found != nil && found.Status == "pending" {
-		existing = found
-	}
 
-	var rowID string
-	if existing != nil {
-		// Reauth path: update the same row in place. Identity columns already
-		// match (we looked them up); only rotate the OAuth-dance fields.
-		existing.OauthConfigID = oauthConfigID
-		existing.State = state
-		existing.RedirectURI = redirectURI
-		existing.CodeVerifier = codeVerifier
-		existing.Status = "pending"
-		existing.ExpiresAt = expiresAt
-		existing.Issuer, existing.IssParameterSupported = templateConfig.Issuer, templateConfig.IssParameterSupported
-		// This attempt starts where its caller is, not where an earlier one did.
-		existing.Origin = origin
-		if err := p.configStore.UpdateOauthUserSession(ctx, existing); err != nil {
-			return nil, "", fmt.Errorf("failed to update flow row for reauth: %w", err)
-		}
-		rowID = existing.ID
+	var (
+		rowID     string
+		state     string
+		expiresAt time.Time
+	)
+	now := time.Now()
+	if keepsPendingAttempt(found, flowMode, oauthConfigID, redirectURI, origin, now) {
+		rowID = found.ID
+		state = found.State
+		expiresAt = found.ExpiresAt
 	} else {
-		// First-time auth: insert a new row. SessionID is populated only for
-		// session-mode (the caller's x-bf-mcp-session-id); vk/user-mode rows
-		// have an empty SessionID — their identity lives in virtual_key_id /
-		// user_id.
-		row := &tables.TableMCPOauthFlow{
-			ID:            uuid.New().String(),
-			MCPClientID:   mcpClientID,
-			OauthConfigID: oauthConfigID,
-			State:         state,
-			RedirectURI:   redirectURI,
-			CodeVerifier:  codeVerifier,
-			SessionID:     sessionID,
-			VirtualKeyID:  vkId,
-			UserID:        uid,
-			FlowMode:      string(flowMode),
-			Status:        "pending",
-			ExpiresAt:     expiresAt,
-			Origin:        origin,
+		// 4. Generate fresh CSRF state + PKCE verifier for this attempt.
+		var codeVerifier string
+		state, err = generateSecureRandomString(32)
+		if err != nil {
+			return nil, "", fmt.Errorf("failed to generate state token: %w", err)
+		}
+		codeVerifier, _, err = GeneratePKCEChallenge()
+		if err != nil {
+			return nil, "", fmt.Errorf("failed to generate PKCE challenge: %w", err)
+		}
+		expiresAt = now.Add(15 * time.Minute)
 
-			Issuer:                templateConfig.Issuer,
-			IssParameterSupported: templateConfig.IssParameterSupported,
+		var existing *tables.TableMCPOauthFlow
+		if found != nil && found.Status == "pending" {
+			existing = found
 		}
-		if err := p.configStore.CreateOauthUserSession(ctx, row); err != nil {
-			return nil, "", fmt.Errorf("failed to create flow row: %w", err)
+
+		if existing != nil {
+			// Reauth path: update the same row in place. Identity columns already
+			// match (we looked them up); only rotate the OAuth-dance fields.
+			existing.OauthConfigID = oauthConfigID
+			existing.State = state
+			existing.RedirectURI = redirectURI
+			existing.CodeVerifier = codeVerifier
+			existing.Status = "pending"
+			existing.ExpiresAt = expiresAt
+			existing.Issuer, existing.IssParameterSupported = templateConfig.Issuer, templateConfig.IssParameterSupported
+			// This attempt starts where its caller is, not where an earlier one did.
+			existing.Origin = origin
+			if err := p.configStore.UpdateOauthUserSession(ctx, existing); err != nil {
+				return nil, "", fmt.Errorf("failed to update flow row for reauth: %w", err)
+			}
+			rowID = existing.ID
+		} else {
+			// First-time auth: insert a new row. SessionID is populated only for
+			// session-mode (the caller's x-bf-mcp-session-id); vk/user-mode rows
+			// have an empty SessionID — their identity lives in virtual_key_id /
+			// user_id.
+			row := &tables.TableMCPOauthFlow{
+				ID:            uuid.New().String(),
+				MCPClientID:   mcpClientID,
+				OauthConfigID: oauthConfigID,
+				State:         state,
+				RedirectURI:   redirectURI,
+				CodeVerifier:  codeVerifier,
+				SessionID:     sessionID,
+				VirtualKeyID:  vkId,
+				UserID:        uid,
+				FlowMode:      string(flowMode),
+				Status:        "pending",
+				ExpiresAt:     expiresAt,
+				Origin:        origin,
+
+				Issuer:                templateConfig.Issuer,
+				IssParameterSupported: templateConfig.IssParameterSupported,
+			}
+			if err := p.configStore.CreateOauthUserSession(ctx, row); err != nil {
+				return nil, "", fmt.Errorf("failed to create flow row: %w", err)
+			}
+			rowID = row.ID
 		}
-		rowID = row.ID
 	}
 	sessionID = rowID
 
