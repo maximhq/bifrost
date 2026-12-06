@@ -127,9 +127,16 @@ type Profile struct {
 	// content, tool definitions, and tool call arguments/results are dropped from span attributes.
 	DisableContentLogging bool `json:"disable_content_logging,omitempty"`
 
-	// ExportRawPayloads attaches raw provider bodies to LLM spans. Off by default;
-	// requires store_raw_request_response and is suppressed by disable_content_logging.
+	ApplyTraceDimensionsToChildSpans bool `json:"apply_trace_dimensions_to_child_spans,omitempty"` // merge x-bf-dim-* onto every span; see convertTraceToResourceSpan
+
+	// ExportRawPayloads attaches captured provider or agent bodies to operation
+	// spans. Off by default; requires the corresponding raw-storage setting and
+	// is suppressed by disable_content_logging.
 	ExportRawPayloads bool `json:"export_raw_payloads,omitempty"`
+
+	// ExcludedAttributes lists span-attribute names to drop before export, matched
+	// exactly (e.g. "gen_ai.request.tools"). Unknown names are a no-op.
+	ExcludedAttributes []string `json:"excluded_attributes,omitempty"`
 
 	// GroupTracesBySession, when true, groups all requests sharing the same x-bf-session-id
 	// header into a single OTEL trace: every span adopts a session-derived trace ID and each
@@ -281,26 +288,29 @@ func profileCarriers(data []byte) []spanFilterCarrier {
 // flattened to plain strings ("env.VAR_NAME" or the literal value) for DB/config-file
 // persistence.
 type profileForStorage struct {
-	Enabled                  bool              `json:"enabled"`
-	TracesEnabled            bool              `json:"traces_enabled"`
-	ServiceName              string            `json:"service_name"`
-	CollectorURL             string            `json:"collector_url"`
-	Headers                  map[string]string `json:"headers,omitempty"`
-	TraceHeaders             map[string]string `json:"trace_headers,omitempty"`
-	MetricsHeaders           map[string]string `json:"metrics_headers,omitempty"`
-	TraceType                TraceType         `json:"trace_type"`
-	Protocol                 Protocol          `json:"protocol"`
-	TLSCACert                string            `json:"tls_ca_cert,omitempty"`
-	Insecure                 bool              `json:"insecure"`
-	ExportTimeout            int               `json:"export_timeout,omitempty"`
-	MetricsEnabled           bool              `json:"metrics_enabled"`
-	MetricsEndpoint          string            `json:"metrics_endpoint,omitempty"`
-	MetricsPushInterval      int               `json:"metrics_push_interval,omitempty"`
-	OverheadBreakdownEnabled bool              `json:"overhead_breakdown_enabled,omitempty"`
-	RequestHeaders           []string          `json:"request_headers,omitempty"`
-	DisableContentLogging    bool              `json:"disable_content_logging,omitempty"`
-	GroupTracesBySession     bool              `json:"group_traces_by_session,omitempty"`
-	DisableRootSpanContent   bool              `json:"disable_root_span_content,omitempty"`
+	Enabled                          bool              `json:"enabled"`
+	TracesEnabled                    bool              `json:"traces_enabled"`
+	ServiceName                      string            `json:"service_name"`
+	CollectorURL                     string            `json:"collector_url"`
+	Headers                          map[string]string `json:"headers,omitempty"`
+	TraceHeaders                     map[string]string `json:"trace_headers,omitempty"`
+	MetricsHeaders                   map[string]string `json:"metrics_headers,omitempty"`
+	TraceType                        TraceType         `json:"trace_type"`
+	Protocol                         Protocol          `json:"protocol"`
+	TLSCACert                        string            `json:"tls_ca_cert,omitempty"`
+	Insecure                         bool              `json:"insecure"`
+	ExportTimeout                    int               `json:"export_timeout,omitempty"`
+	MetricsEnabled                   bool              `json:"metrics_enabled"`
+	MetricsEndpoint                  string            `json:"metrics_endpoint,omitempty"`
+	MetricsPushInterval              int               `json:"metrics_push_interval,omitempty"`
+	OverheadBreakdownEnabled         bool              `json:"overhead_breakdown_enabled,omitempty"`
+	RequestHeaders                   []string          `json:"request_headers,omitempty"`
+	DisableContentLogging            bool              `json:"disable_content_logging,omitempty"`
+	ApplyTraceDimensionsToChildSpans bool              `json:"apply_trace_dimensions_to_child_spans,omitempty"`
+	ExportRawPayloads                bool              `json:"export_raw_payloads,omitempty"`
+	ExcludedAttributes               []string          `json:"excluded_attributes,omitempty"`
+	GroupTracesBySession             bool              `json:"group_traces_by_session,omitempty"`
+	DisableRootSpanContent           bool              `json:"disable_root_span_content,omitempty"`
 }
 
 // configForStorage is the persisted wrapper shape.
@@ -325,26 +335,29 @@ func (c *Config) MarshalForStorage() ([]byte, error) {
 			continue
 		}
 		out.Profiles = append(out.Profiles, profileForStorage{
-			Enabled:                  p.Enabled,
-			TracesEnabled:            p.TracesEnabled,
-			ServiceName:              p.ServiceName,
-			CollectorURL:             schemas.SecretVarAsString(p.CollectorURL),
-			Headers:                  p.Headers,
-			TraceHeaders:             p.TraceHeaders,
-			MetricsHeaders:           p.MetricsHeaders,
-			TraceType:                p.TraceType,
-			Protocol:                 p.Protocol,
-			TLSCACert:                p.TLSCACert,
-			Insecure:                 p.Insecure,
-			ExportTimeout:            p.ExportTimeout,
-			MetricsEnabled:           p.MetricsEnabled,
-			MetricsEndpoint:          schemas.SecretVarAsString(p.MetricsEndpoint),
-			MetricsPushInterval:      p.MetricsPushInterval,
-			OverheadBreakdownEnabled: p.OverheadBreakdownEnabled,
-			RequestHeaders:           p.RequestHeaders,
-			DisableContentLogging:    p.DisableContentLogging,
-			GroupTracesBySession:     p.GroupTracesBySession,
-			DisableRootSpanContent:   p.DisableRootSpanContent,
+			Enabled:                          p.Enabled,
+			TracesEnabled:                    p.TracesEnabled,
+			ServiceName:                      p.ServiceName,
+			CollectorURL:                     schemas.SecretVarAsString(p.CollectorURL),
+			Headers:                          p.Headers,
+			TraceHeaders:                     p.TraceHeaders,
+			MetricsHeaders:                   p.MetricsHeaders,
+			TraceType:                        p.TraceType,
+			Protocol:                         p.Protocol,
+			TLSCACert:                        p.TLSCACert,
+			Insecure:                         p.Insecure,
+			ExportTimeout:                    p.ExportTimeout,
+			MetricsEnabled:                   p.MetricsEnabled,
+			MetricsEndpoint:                  schemas.SecretVarAsString(p.MetricsEndpoint),
+			MetricsPushInterval:              p.MetricsPushInterval,
+			OverheadBreakdownEnabled:         p.OverheadBreakdownEnabled,
+			RequestHeaders:                   p.RequestHeaders,
+			DisableContentLogging:            p.DisableContentLogging,
+			ApplyTraceDimensionsToChildSpans: p.ApplyTraceDimensionsToChildSpans,
+			ExportRawPayloads:                p.ExportRawPayloads,
+			ExcludedAttributes:               p.ExcludedAttributes,
+			GroupTracesBySession:             p.GroupTracesBySession,
+			DisableRootSpanContent:           p.DisableRootSpanContent,
 		})
 	}
 	return sonic.Marshal(out)
@@ -417,17 +430,19 @@ func hideResolvedEnvValue(v *schemas.SecretVar) *schemas.SecretVar {
 // plus an optional metrics exporter, along with the per-profile identity (service name)
 // used when converting traces for this destination.
 type otelTarget struct {
-	serviceName              string
-	url                      string
-	traceType                TraceType
-	client                   OtelClient
-	metricsExporter          *MetricsExporter
-	requestHeaders           []string
-	disableContentLogging    bool
-	exportRawPayloads        bool
-	groupTracesBySession     bool
-	disableRootSpanContent   bool
-	overheadBreakdownEnabled bool
+	serviceName                      string
+	url                              string
+	traceType                        TraceType
+	client                           OtelClient
+	metricsExporter                  *MetricsExporter
+	requestHeaders                   []string
+	disableContentLogging            bool
+	applyTraceDimensionsToChildSpans bool
+	exportRawPayloads                bool
+	excludedAttributes               []string
+	groupTracesBySession             bool
+	disableRootSpanContent           bool
+	overheadBreakdownEnabled         bool
 
 	// exportTimeout bounds a single Emit. See Profile.ExportTimeout.
 	exportTimeout time.Duration
@@ -622,15 +637,17 @@ func (p *OtelPlugin) buildTarget(index int, profile *Profile) (*otelTarget, erro
 	}
 
 	target := &otelTarget{
-		serviceName:              serviceName,
-		traceType:                profile.TraceType,
-		requestHeaders:           slices.Clone(profile.RequestHeaders),
-		disableContentLogging:    profile.DisableContentLogging,
-		exportRawPayloads:        profile.ExportRawPayloads,
-		groupTracesBySession:     profile.GroupTracesBySession,
-		disableRootSpanContent:   profile.DisableRootSpanContent,
-		overheadBreakdownEnabled: profile.OverheadBreakdownEnabled,
-		exportTimeout:            exportTimeout,
+		serviceName:                      serviceName,
+		traceType:                        profile.TraceType,
+		requestHeaders:                   slices.Clone(profile.RequestHeaders),
+		disableContentLogging:            profile.DisableContentLogging,
+		applyTraceDimensionsToChildSpans: profile.ApplyTraceDimensionsToChildSpans,
+		exportRawPayloads:                profile.ExportRawPayloads,
+		excludedAttributes:               profile.ExcludedAttributes,
+		groupTracesBySession:             profile.GroupTracesBySession,
+		disableRootSpanContent:           profile.DisableRootSpanContent,
+		overheadBreakdownEnabled:         profile.OverheadBreakdownEnabled,
+		exportTimeout:                    exportTimeout,
 	}
 
 	// Build the trace client only when traces are enabled; Inject skips a nil client.
@@ -780,6 +797,11 @@ func (p *OtelPlugin) HTTPTransportPostHook(ctx *schemas.BifrostContext, req *sch
 	return nil
 }
 
+// HTTPTransportResponseHeadersHook leaves response headers unchanged.
+func (p *OtelPlugin) HTTPTransportResponseHeadersHook(_ *schemas.BifrostContext, _ *schemas.HTTPRequest, _ *schemas.HTTPResponseMetadata) error {
+	return nil
+}
+
 // HTTPTransportStreamChunkHook passes through streaming chunks unchanged
 func (p *OtelPlugin) HTTPTransportStreamChunkHook(ctx *schemas.BifrostContext, req *schemas.HTTPRequest, chunk *schemas.BifrostStreamChunk) (*schemas.BifrostStreamChunk, error) {
 	return chunk, nil
@@ -883,6 +905,38 @@ func (p *OtelPlugin) ConsumesOverheadSpans() bool {
 }
 
 // ConsumesRawPayloads opts in when any profile exports raw bodies.
+// stripExcludedFromResourceSpan drops denied attributes from converted spans,
+// matched exactly against the exported key.
+func stripExcludedFromResourceSpan(rs *ResourceSpan, excluded []string) {
+	if rs == nil || len(excluded) == 0 {
+		return
+	}
+	denied := make(map[string]struct{}, len(excluded))
+	for _, k := range excluded {
+		if k != "" {
+			denied[k] = struct{}{}
+		}
+	}
+	if len(denied) == 0 {
+		return
+	}
+	for _, ss := range rs.ScopeSpans {
+		for _, span := range ss.Spans {
+			if span == nil || len(span.Attributes) == 0 {
+				continue
+			}
+			kept := span.Attributes[:0]
+			for _, kv := range span.Attributes {
+				if _, bad := denied[kv.GetKey()]; bad {
+					continue
+				}
+				kept = append(kept, kv)
+			}
+			span.Attributes = kept
+		}
+	}
+}
+
 func (p *OtelPlugin) ConsumesRawPayloads() bool {
 	for _, t := range p.targets {
 		// Raw bodies ride spans: a nil client means metrics-only, and
@@ -911,11 +965,26 @@ func (p *OtelPlugin) Inject(ctx context.Context, trace *schemas.Trace) error {
 			if t.metricsExporter != nil {
 				p.recordMetricsFromTrace(ctx, t.metricsExporter, trace, t.overheadBreakdownEnabled)
 				p.recordMCPMetricsFromTrace(ctx, t.metricsExporter, trace)
+				p.recordA2AMetricsFromTrace(ctx, t.metricsExporter, trace)
+				p.recordRelayMetricsFromTrace(ctx, t.metricsExporter, trace)
 			}
 			if t.client == nil || t.breakerOpen() {
 				return
 			}
-			resourceSpan := p.convertTraceToResourceSpan(t.serviceName, trace, t.requestHeaders, t.disableContentLogging, t.exportRawPayloads, t.groupTracesBySession, t.disableRootSpanContent)
+			// Free when unconfigured: an empty list returns the trace unchanged.
+			disableContent := t.disableContentLogging || schemas.ContentLoggingDisabledForTrace(trace)
+			traceForTarget := schemas.StripTraceAttributes(trace, t.excludedAttributes)
+			resourceSpan := p.convertTraceToResourceSpan(t.serviceName, traceForTarget, convertOptions{
+				requestHeaders:                   t.requestHeaders,
+				disableContentLogging:            disableContent,
+				applyTraceDimensionsToChildSpans: t.applyTraceDimensionsToChildSpans,
+				exportRawPayloads:                t.exportRawPayloads,
+				groupTracesBySession:             t.groupTracesBySession,
+				disableRootSpanContent:           t.disableRootSpanContent,
+			})
+			// Again after conversion: it adds root-span attributes of its own
+			// (session.id, request id, instance attrs, captured headers).
+			stripExcludedFromResourceSpan(resourceSpan, t.excludedAttributes)
 			// The caller passes context.Background(), so this deadline is the only bound
 			// on the export — and the only bound at all on the gRPC path.
 			emitCtx, cancel := context.WithTimeout(ctx, t.exportTimeout)
@@ -1071,24 +1140,40 @@ func buildSpanAttrs(span *schemas.Span) []attribute.KeyValue {
 	customerIDs, customerNames := entitySet(e, attrs, entityCustomer)
 	buIDs, buNames := entitySet(e, attrs, entityBusinessUnit)
 
-	return BuildBifrostAttributes(
-		provider,
-		schemas.NormalizeModelName(model),
-		method,
-		enrichedStr(e, attrs, schemas.AttrBifrostVirtualKeyID, func(e *schemas.SpanEnrichment) string { return e.VirtualKeyID }),
-		enrichedStr(e, attrs, schemas.AttrBifrostVirtualKeyName, func(e *schemas.SpanEnrichment) string { return e.VirtualKeyName }),
-		enrichedStr(e, attrs, schemas.AttrBifrostSelectedKeyID, func(e *schemas.SpanEnrichment) string { return e.SelectedKeyID }),
-		enrichedStr(e, attrs, schemas.AttrBifrostSelectedKeyName, func(e *schemas.SpanEnrichment) string { return e.SelectedKeyName }),
-		fallbackIndex(e, attrs),
-		teamIDs,
-		teamNames,
-		customerIDs,
-		customerNames,
-		buIDs,
-		buNames,
-		enrichedStr(e, attrs, schemas.AttrBifrostProjectID, func(e *schemas.SpanEnrichment) string { return e.ProjectID }),
-		enrichedStr(e, attrs, schemas.AttrBifrostProjectName, func(e *schemas.SpanEnrichment) string { return e.ProjectName }),
-	)
+	alias := schemas.GetStringAttr(attrs, schemas.AttrBifrostAlias)
+	if span.LLM != nil && span.LLM.Alias != "" {
+		alias = span.LLM.Alias
+	}
+	routingEngineUsed := schemas.GetStringAttr(attrs, schemas.AttrBifrostRoutingEngineUsed)
+	if e != nil && len(e.RoutingEnginesUsed) > 0 {
+		routingEngineUsed = strings.Join(e.RoutingEnginesUsed, ",")
+	}
+
+	return BuildBifrostAttributes(BifrostMetricLabels{
+		Provider:            provider,
+		Model:               schemas.NormalizeModelName(model),
+		Method:              method,
+		Alias:               alias,
+		App:                 enrichedStr(e, attrs, schemas.AttrBifrostApp, func(e *schemas.SpanEnrichment) string { return e.App }),
+		RoutingEngineUsed:   routingEngineUsed,
+		VirtualKeyID:        enrichedStr(e, attrs, schemas.AttrBifrostVirtualKeyID, func(e *schemas.SpanEnrichment) string { return e.VirtualKeyID }),
+		VirtualKeyName:      enrichedStr(e, attrs, schemas.AttrBifrostVirtualKeyName, func(e *schemas.SpanEnrichment) string { return e.VirtualKeyName }),
+		SelectedKeyID:       enrichedStr(e, attrs, schemas.AttrBifrostSelectedKeyID, func(e *schemas.SpanEnrichment) string { return e.SelectedKeyID }),
+		SelectedKeyName:     enrichedStr(e, attrs, schemas.AttrBifrostSelectedKeyName, func(e *schemas.SpanEnrichment) string { return e.SelectedKeyName }),
+		RoutingRuleID:       enrichedStr(e, attrs, schemas.AttrBifrostRoutingRuleID, func(e *schemas.SpanEnrichment) string { return e.RoutingRuleID }),
+		RoutingRuleName:     enrichedStr(e, attrs, schemas.AttrBifrostRoutingRuleName, func(e *schemas.SpanEnrichment) string { return e.RoutingRuleName }),
+		ComplexityTier:      enrichedStr(e, attrs, schemas.AttrBifrostComplexityTier, func(e *schemas.SpanEnrichment) string { return e.ComplexityTier }),
+		ComplexityMechanism: enrichedStr(e, attrs, schemas.AttrBifrostComplexityMechanism, func(e *schemas.SpanEnrichment) string { return e.ComplexityMechanism }),
+		TeamIDs:             teamIDs,
+		TeamNames:           teamNames,
+		CustomerIDs:         customerIDs,
+		CustomerNames:       customerNames,
+		BusinessUnitIDs:     buIDs,
+		BusinessUnitNames:   buNames,
+		ProjectID:           enrichedStr(e, attrs, schemas.AttrBifrostProjectID, func(e *schemas.SpanEnrichment) string { return e.ProjectID }),
+		ProjectName:         enrichedStr(e, attrs, schemas.AttrBifrostProjectName, func(e *schemas.SpanEnrichment) string { return e.ProjectName }),
+		FallbackIndex:       fallbackIndex(e, attrs),
+	})
 }
 
 // enrichedStr prefers the typed dimension, falling back to the attribute key.
@@ -1157,31 +1242,44 @@ func entitySet(e *schemas.SpanEnrichment, attrs map[string]any, kind entityKind)
 // metrics (e.g. cache hits) that fire without a provider-attempt span to read from.
 func buildContextAttrs(ctx context.Context, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) []attribute.KeyValue {
 	requestType, provider, originalModel, resolvedModel := bifrost.GetResponseFields(resp, bifrostErr)
+	// alias keeps the raw requested name, as the span path and Prometheus do.
 	model := originalModel
+	alias := ""
 	if resolvedModel != "" {
 		model = resolvedModel
+		if resolvedModel != originalModel {
+			alias = originalModel
+		}
 	}
+	routingEngines, _ := ctx.Value(schemas.BifrostContextKeyRoutingEnginesUsed).([]string)
 	teamIDs, teamNames := entitySetFromContext(ctx, schemas.BifrostContextKeyGovernanceTeamIDs, schemas.BifrostContextKeyGovernanceTeamNames, schemas.BifrostContextKeyGovernanceTeamID, schemas.BifrostContextKeyGovernanceTeamName)
 	customerIDs, customerNames := entitySetFromContext(ctx, schemas.BifrostContextKeyGovernanceCustomerIDs, schemas.BifrostContextKeyGovernanceCustomerNames, schemas.BifrostContextKeyGovernanceCustomerID, schemas.BifrostContextKeyGovernanceCustomerName)
 	buIDs, buNames := entitySetFromContext(ctx, schemas.BifrostContextKeyGovernanceBusinessUnitIDs, schemas.BifrostContextKeyGovernanceBusinessUnitNames, schemas.BifrostContextKeyGovernanceBusinessUnitID, schemas.BifrostContextKeyGovernanceBusinessUnitName)
-	return BuildBifrostAttributes(
-		string(provider),
-		schemas.NormalizeModelName(model),
-		string(requestType),
-		bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyGovernanceVirtualKeyID),
-		bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyGovernanceVirtualKeyName),
-		bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeySelectedKeyID),
-		bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeySelectedKeyName),
-		bifrost.GetIntFromContext(ctx, schemas.BifrostContextKeyFallbackIndex),
-		teamIDs,
-		teamNames,
-		customerIDs,
-		customerNames,
-		buIDs,
-		buNames,
-		bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyGovernanceProjectID),
-		bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyGovernanceProjectName),
-	)
+	return BuildBifrostAttributes(BifrostMetricLabels{
+		Provider:            string(provider),
+		Model:               schemas.NormalizeModelName(model),
+		Method:              string(requestType),
+		Alias:               alias,
+		App:                 schemas.DetectAppFromUserAgent(bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyUserAgent)),
+		RoutingEngineUsed:   strings.Join(routingEngines, ","),
+		VirtualKeyID:        bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyGovernanceVirtualKeyID),
+		VirtualKeyName:      bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyGovernanceVirtualKeyName),
+		SelectedKeyID:       bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeySelectedKeyID),
+		SelectedKeyName:     bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeySelectedKeyName),
+		RoutingRuleID:       bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyGovernanceRoutingRuleID),
+		RoutingRuleName:     bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyGovernanceRoutingRuleName),
+		ComplexityTier:      bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyGovernanceComplexityTier),
+		ComplexityMechanism: bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyGovernanceComplexityMechanism),
+		TeamIDs:             teamIDs,
+		TeamNames:           teamNames,
+		CustomerIDs:         customerIDs,
+		CustomerNames:       customerNames,
+		BusinessUnitIDs:     buIDs,
+		BusinessUnitNames:   buNames,
+		ProjectID:           bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyGovernanceProjectID),
+		ProjectName:         bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyGovernanceProjectName),
+		FallbackIndex:       bifrost.GetIntFromContext(ctx, schemas.BifrostContextKeyFallbackIndex),
+	})
 }
 
 // buildMCPSpanAttrs builds the duration-metric dimensions: semconv attrs + governance
@@ -1256,6 +1354,139 @@ func (p *OtelPlugin) recordMCPMetricsFromTrace(ctx context.Context, exporter *Me
 	}
 }
 
+// buildA2ASpanAttrs builds the duration-metric dimensions for one Agent
+// operation span. Every sample carries the Bifrost operation name; JSON-RPC
+// operations additionally carry their strict-v1 method name.
+func buildA2ASpanAttrs(span *schemas.Span) []attribute.KeyValue {
+	attrs := span.Attributes
+	out := []attribute.KeyValue{
+		attribute.String(schemas.AttrBifrostA2AOperationName, schemas.GetStringAttr(attrs, schemas.AttrBifrostA2AOperationName)),
+	}
+	if method := schemas.GetStringAttr(attrs, schemas.AttrA2AMethodName); method != "" {
+		out = append(out, attribute.String(schemas.AttrA2AMethodName, method))
+	}
+	if transport := schemas.GetStringAttr(attrs, schemas.AttrBifrostA2AUpstreamTransport); transport != "" {
+		out = append(out, attribute.String(schemas.AttrBifrostA2AUpstreamTransport, transport))
+	}
+	// Governance identity: bifrost.* span attrs → flat metric label names.
+	for spanKey, labelKey := range mcpGovernanceLabelMap {
+		if v := schemas.GetStringAttr(attrs, spanKey); v != "" {
+			out = append(out, attribute.String(labelKey, v))
+		}
+	}
+	return out
+}
+
+// recordA2AMetricsFromTrace records the duration metric once per A2A op span.
+// Called from Inject alongside recordMCPMetricsFromTrace.
+func (p *OtelPlugin) recordA2AMetricsFromTrace(ctx context.Context, exporter *MetricsExporter, trace *schemas.Trace) {
+	if trace == nil || exporter == nil {
+		return
+	}
+	for _, span := range trace.Spans {
+		if span == nil || span.Kind != schemas.SpanKindA2AOperation {
+			continue
+		}
+		// Skip un-enriched spans so we never emit an empty operation dimension.
+		if schemas.GetStringAttr(span.Attributes, schemas.AttrBifrostA2AOperationName) == "" {
+			continue
+		}
+		a2aAttrs := buildA2ASpanAttrs(span)
+		if span.Status == schemas.SpanStatusError {
+			errorType := schemas.GetStringAttr(span.Attributes, schemas.AttrErrorTypeSpec)
+			if errorType == "" {
+				errorType = "_OTHER"
+			}
+			a2aAttrs = append(a2aAttrs, attribute.String(schemas.AttrErrorTypeSpec, errorType))
+		}
+		// Prefer the gateway-measured wire latency over span wall-time (which
+		// covers the PostHooks). Fall back to wall-time when it's absent.
+		var durationSeconds float64
+		if opMs := schemas.GetIntAttr(span.Attributes, schemas.AttrBifrostA2AOperationDurationMs); opMs > 0 {
+			durationSeconds = float64(opMs) / 1000.0
+		} else if !span.StartTime.IsZero() && !span.EndTime.IsZero() {
+			durationSeconds = span.EndTime.Sub(span.StartTime).Seconds()
+		}
+		exporter.RecordA2AOperationDuration(ctx, durationSeconds, a2aAttrs...)
+	}
+}
+
+// buildRelaySpanAttrs builds the metric dimensions of one relay span: the relay, the HTTP
+// method and matched route, the status code, and the governance identity. The path itself is
+// not a dimension, since an unmatched path is caller input of unbounded cardinality.
+func buildRelaySpanAttrs(span *schemas.Span) []attribute.KeyValue {
+	attrs := span.Attributes
+	out := []attribute.KeyValue{
+		attribute.String(schemas.AttrBifrostRelayName, schemas.GetStringAttr(attrs, schemas.AttrBifrostRelayName)),
+		attribute.String(schemas.AttrHTTPRequestMethod, schemas.RelayMethodLabel(schemas.GetStringAttr(attrs, schemas.AttrHTTPRequestMethod))),
+	}
+	if route := schemas.GetStringAttr(attrs, schemas.AttrBifrostRelayRoutePath); route != "" {
+		out = append(out, attribute.String(schemas.AttrBifrostRelayRoutePath, route))
+	}
+	if code := schemas.GetIntAttr(attrs, schemas.AttrHTTPResponseStatusCode); code > 0 {
+		out = append(out, attribute.Int(schemas.AttrHTTPResponseStatusCode, int(code)))
+	}
+	for spanKey, labelKey := range mcpGovernanceLabelMap {
+		if v := schemas.GetStringAttr(attrs, spanKey); v != "" {
+			out = append(out, attribute.String(labelKey, v))
+		}
+	}
+	return out
+}
+
+// recordRelayMetricsFromTrace records the duration and cost metrics once per relay span.
+// Called from Inject alongside recordMCPMetricsFromTrace and recordA2AMetricsFromTrace.
+func (p *OtelPlugin) recordRelayMetricsFromTrace(ctx context.Context, exporter *MetricsExporter, trace *schemas.Trace) {
+	if trace == nil || exporter == nil {
+		return
+	}
+	for _, span := range trace.Spans {
+		if span == nil || span.Kind != schemas.SpanKindRelay {
+			continue
+		}
+		if schemas.GetStringAttr(span.Attributes, schemas.AttrBifrostRelayName) == "" {
+			continue
+		}
+		relayAttrs := buildRelaySpanAttrs(span)
+		// A settled job's charge counts toward relay cost, but it is no call: no duration or overhead.
+		if settled, _ := span.Attributes[schemas.AttrBifrostRelayJobSettlement].(bool); settled {
+			if cost, ok := schemas.GetFloat64AttrOK(span.Attributes, schemas.AttrBifrostRelayCost); ok && cost > 0 {
+				exporter.RecordRelayCost(ctx, cost, relayAttrs...)
+			}
+			continue
+		}
+		if span.Status == schemas.SpanStatusError {
+			errorType := schemas.GetStringAttr(span.Attributes, schemas.AttrErrorTypeSpec)
+			if errorType == "" {
+				errorType = "_OTHER"
+			}
+			relayAttrs = append(relayAttrs, attribute.String(schemas.AttrErrorTypeSpec, errorType))
+		}
+		exporter.RecordRelayOperationDuration(ctx, schemas.RelaySpanDurationSeconds(span), relayAttrs...)
+		if upstreamMs, ok := schemas.GetFloat64AttrOK(span.Attributes, schemas.AttrBifrostRelayUpstreamDurationMs); ok && upstreamMs > 0 {
+			exporter.RecordRelayUpstreamDuration(ctx, upstreamMs/1000, relayAttrs...)
+		}
+		if trace.RootSpan != nil {
+			if overheadMs, ok := schemas.GetFloat64AttrOK(trace.RootSpan.Attributes, schemas.AttrBifrostOverheadDurationMs); ok && overheadMs >= 0 {
+				exporter.RecordRelayOverheadLatency(ctx, overheadMs*1000, relayAttrs...)
+			}
+		}
+		if cost, ok := schemas.GetFloat64AttrOK(span.Attributes, schemas.AttrBifrostRelayCost); ok && cost > 0 {
+			exporter.RecordRelayCost(ctx, cost, relayAttrs...)
+		}
+	}
+}
+
+// hasRelaySpan reports whether the trace carries a relay call.
+func hasRelaySpan(trace *schemas.Trace) bool {
+	for _, span := range trace.Spans {
+		if span != nil && span.Kind == schemas.SpanKindRelay {
+			return true
+		}
+	}
+	return false
+}
+
 // recordMetricsFromTrace extracts metrics data from a completed trace and records them
 // via the OTEL metrics exporter. This is called from Inject after trace emission.
 //
@@ -1294,7 +1525,14 @@ func (p *OtelPlugin) recordMetricsFromTrace(ctx context.Context, exporter *Metri
 			if code := schemas.GetIntAttr(span.Attributes, schemas.AttrHTTPResponseStatusCode); code != 0 {
 				statusCode = strconv.Itoa(code)
 			}
-			errorAttrs := append(spanAttrs[:len(spanAttrs):len(spanAttrs)], attribute.String("status_code", statusCode))
+			// error_type mirrors Prometheus: status_code alone cannot attribute fault.
+			errorType := schemas.GetStringAttr(span.Attributes, schemas.AttrBifrostErrorType)
+			if errorType == "" {
+				errorType = string(schemas.ErrorTypeOther)
+			}
+			errorAttrs := append(spanAttrs[:len(spanAttrs):len(spanAttrs)],
+				attribute.String("status_code", statusCode),
+				attribute.String("error_type", errorType))
 			exporter.RecordErrorRequest(ctx, errorAttrs...)
 		} else {
 			exporter.RecordSuccessRequest(ctx, spanAttrs...)
@@ -1310,7 +1548,9 @@ func (p *OtelPlugin) recordMetricsFromTrace(ctx context.Context, exporter *Metri
 	// transport work no llm.call span sees). Labelled off the final attempt span so
 	// provider/model dimensions match the other per-request metrics; the root span
 	// carries only HTTP attributes.
-	if overheadMicros, ok := overheadMicrosFromTrace(trace); ok {
+	// A relay trace has no LLM attempt to label the overhead with: recorded here it would land in
+	// the LLM overhead histogram with empty provider and model labels, keyed by the raw URL path.
+	if overheadMicros, ok := overheadMicrosFromTrace(trace); ok && (finalSpan != nil || !hasRelaySpan(trace)) {
 		labelSpan := finalSpan
 		if labelSpan == nil {
 			labelSpan = trace.RootSpan

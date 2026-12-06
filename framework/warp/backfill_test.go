@@ -4,14 +4,21 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/bytedance/sonic"
+	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/logstore"
+	"github.com/maximhq/bifrost/framework/modelcatalog"
+	"github.com/maximhq/bifrost/framework/modelcatalog/datasheet"
+	"github.com/maximhq/bifrost/framework/modelcatalog/datasheet/datasheettest"
+	"github.com/maximhq/bifrost/framework/sidekiq"
 	"github.com/stretchr/testify/require"
 )
 
@@ -108,7 +115,7 @@ func TestWarpBackfillIndexesWindowAndCheckpointsCounts(t *testing.T) {
 		{ID: "visible", Timestamp: start.Add(time.Hour), Object: string(schemas.ChatCompletionRequest), Status: "success", ContentSummary: "payment failed"},
 		{ID: "hidden", Timestamp: start.Add(2 * time.Hour), Object: string(schemas.ResponsesRequest), Status: "success", ContentHidden: true, ContentSummary: "secret"},
 	}}
-	service := NewService(nil,
+	service := serviceForTest(t, nil,
 		WithConfigStore(&recordingStore{row: validWarpConfigRow()}), WithLogReader(reader),
 		WithVectorStore(newFakeWarpVectorStore()), WithEmbeddingExecutor(backfillEmbeddingExecutor),
 	)
@@ -136,7 +143,7 @@ func TestWarpBackfillIndexesWindowAndCheckpointsCounts(t *testing.T) {
 }
 
 func TestWarpBackfillCancellationReturnsLastProgress(t *testing.T) {
-	service := NewService(nil,
+	service := serviceForTest(t, nil,
 		WithConfigStore(&recordingStore{row: validWarpConfigRow()}), WithLogReader(&backfillLogReader{}),
 		WithVectorStore(newFakeWarpVectorStore()), WithEmbeddingExecutor(backfillEmbeddingExecutor),
 	)
@@ -160,7 +167,7 @@ func TestWarpBackfillCancellationReturnsLastProgress(t *testing.T) {
 func TestWarpBackfillFetchErrorDoesNotAdvanceOrCount(t *testing.T) {
 	start := time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)
 	reader := &erroringOnceLogsByIDsReader{backfillLogReader: backfillLogReader{logs: backfillLogsForAbort(start, 5)}}
-	service := NewService(nil,
+	service := serviceForTest(t, nil,
 		WithConfigStore(&recordingStore{row: validWarpConfigRow()}), WithLogReader(reader),
 		WithVectorStore(newFakeWarpVectorStore()), WithEmbeddingExecutor(backfillEmbeddingExecutor),
 	)
@@ -198,13 +205,13 @@ func TestWarpBackfillCancellationDuringIndexingNotCounted(t *testing.T) {
 	defer cancel()
 	cancelID := logs[2].ID
 	cancelDuringIndex := func(bctx *schemas.BifrostContext, request *schemas.BifrostEmbeddingRequest) (*schemas.BifrostEmbeddingResponse, *schemas.BifrostError) {
-		if request.Input != nil && request.Input.Text != nil && strings.Contains(*request.Input.Text, cancelID) {
+		if strings.Contains(embeddingRequestText(request), cancelID) {
 			cancel()
 			return nil, &schemas.BifrostError{Error: &schemas.ErrorField{Message: "caller cancelled"}}
 		}
 		return backfillEmbeddingExecutor(bctx, request)
 	}
-	service := NewService(nil,
+	service := serviceForTest(t, nil,
 		WithConfigStore(&recordingStore{row: validWarpConfigRow()}), WithLogReader(reader),
 		WithVectorStore(newFakeWarpVectorStore()), WithEmbeddingExecutor(cancelDuringIndex),
 	)
@@ -232,7 +239,7 @@ func (s activeBackfillStore) GetLatestSidekiqJobByKind(context.Context, string) 
 
 func TestWarpEmbeddingSpaceChangeBlockedDuringBackfill(t *testing.T) {
 	store := &recordingStore{row: validWarpConfigRow()}
-	service := NewService(nil, WithConfigStore(store), WithVectorStore(newFakeWarpVectorStore()), WithBackfillJobStore(activeBackfillStore{active: &tables.TableSidekiqJob{ID: "job"}}))
+	service := serviceForTest(t, nil, WithConfigStore(store), WithVectorStore(newFakeWarpVectorStore()), WithBackfillJobStore(activeBackfillStore{active: &tables.TableSidekiqJob{ID: "job"}}))
 	input := validWarpConfigInput()
 	input.EmbeddingModel = "new-model"
 	input.LogVectorStoreNamespace = "BifrostWarpLogsV2"
@@ -382,7 +389,7 @@ func TestWarpBackfillCursorStaysBehindACancelledIndex(t *testing.T) {
 		return backfillEmbeddingExecutor(bctx, req)
 	}
 
-	service := NewService(nil,
+	service := serviceForTest(t, nil,
 		WithConfigStore(&recordingStore{row: validWarpConfigRow()}), WithLogReader(reader),
 		WithVectorStore(newFakeWarpVectorStore()), WithEmbeddingExecutor(cancelling),
 	)
@@ -398,6 +405,195 @@ func TestWarpBackfillCursorStaysBehindACancelledIndex(t *testing.T) {
 	require.NoError(t, sonic.Unmarshal([]byte(finalJSON), &final))
 	require.Zero(t, final.Scanned, "a log whose indexing was cancelled was not scanned")
 	require.Nil(t, final.CursorTime, "the cursor must not have moved past it, so the resume retries it")
+}
+
+// usageBackfillEmbeddingExecutor answers like backfillEmbeddingExecutor and
+// reports 5 prompt tokens per call, the way a real provider bills an embed.
+func usageBackfillEmbeddingExecutor(ctx *schemas.BifrostContext, request *schemas.BifrostEmbeddingRequest) (*schemas.BifrostEmbeddingResponse, *schemas.BifrostError) {
+	response, bifrostErr := backfillEmbeddingExecutor(ctx, request)
+	response.Usage = &schemas.BifrostLLMUsage{PromptTokens: 5, TotalTokens: 5}
+	return response, bifrostErr
+}
+
+// embeddingPricedCatalog prices text-embedding-3-small at $0.02 / 1M tokens -
+// the model validWarpConfigRow embeds with - from a local datasheet, so the
+// real pricing path runs without reaching the network.
+func embeddingPricedCatalog(t *testing.T) *modelcatalog.ModelCatalog {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "pricing.json")
+	require.NoError(t, os.WriteFile(path, []byte(`{"text-embedding-3-small":{"input_cost_per_token":2e-08,"provider":"openai","mode":"embedding"}}`), 0o600))
+	store := datasheetForTest(t, nil, bifrost.NewNoOpLogger(), datasheet.Config{URL: "file://" + path})
+	require.NoError(t, store.LoadFromURLIntoMemory(context.Background()))
+	return catalogWithDatasheetForTest(t, store)
+}
+
+func runBackfillToEnd(t *testing.T, service *Service, start time.Time) (BackfillJobMeta, error) {
+	t.Helper()
+	metaJSON, err := service.BuildBackfillJobMeta(context.Background(), start, start.Add(24*time.Hour), false)
+	require.NoError(t, err)
+	finalJSON, runErr := service.RunBackfillJob(context.Background(), tables.TableSidekiqJob{Metadata: metaJSON}, func(string) error { return nil })
+	var final BackfillJobMeta
+	require.NoError(t, sonic.Unmarshal([]byte(finalJSON), &final))
+	return final, runErr
+}
+
+// The backfill's embedding calls skip the plugin pipeline, so they never reach
+// the logs - the job's own checkpoint is the only place their spend shows up.
+func TestWarpBackfillTotalsEmbeddingSpend(t *testing.T) {
+	start := time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)
+	reader := &backfillLogReader{logs: backfillLogsForAbort(start, 3)}
+	service := serviceForTest(t, nil,
+		WithConfigStore(&recordingStore{row: validWarpConfigRow()}), WithLogReader(reader),
+		WithVectorStore(newFakeWarpVectorStore()), WithEmbeddingExecutor(usageBackfillEmbeddingExecutor),
+		WithModelCatalog(embeddingPricedCatalog(t)),
+	)
+	defer service.Shutdown()
+
+	final, err := runBackfillToEnd(t, service, start)
+	require.NoError(t, err)
+	require.Equal(t, 3, final.Indexed)
+	require.Equal(t, int64(15), final.EmbeddingTokens)
+	require.NotNil(t, final.EmbeddingCost)
+	require.InDelta(t, 15*2e-08, *final.EmbeddingCost, 1e-15)
+}
+
+// Without a catalog the cost is unknown, not free: it stays absent so the UI
+// does not render $0, while tokens are still counted.
+func TestWarpBackfillLeavesCostUnsetWithoutCatalog(t *testing.T) {
+	start := time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)
+	reader := &backfillLogReader{logs: backfillLogsForAbort(start, 2)}
+	service := serviceForTest(t, nil,
+		WithConfigStore(&recordingStore{row: validWarpConfigRow()}), WithLogReader(reader),
+		WithVectorStore(newFakeWarpVectorStore()), WithEmbeddingExecutor(usageBackfillEmbeddingExecutor),
+	)
+	defer service.Shutdown()
+
+	final, err := runBackfillToEnd(t, service, start)
+	require.NoError(t, err)
+	require.Equal(t, int64(10), final.EmbeddingTokens)
+	require.Nil(t, final.EmbeddingCost)
+}
+
+// A catalog with no row for the embedding model cannot price it: the cost stays
+// absent rather than reading as a free $0, while tokens are still counted.
+func TestWarpBackfillLeavesCostUnsetWhenModelUnpriced(t *testing.T) {
+	start := time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)
+	reader := &backfillLogReader{logs: backfillLogsForAbort(start, 2)}
+	path := filepath.Join(t.TempDir(), "pricing.json")
+	require.NoError(t, os.WriteFile(path, []byte(`{"some-other-embedding":{"input_cost_per_token":2e-08,"provider":"openai","mode":"embedding"}}`), 0o600))
+	store := datasheetForTest(t, nil, bifrost.NewNoOpLogger(), datasheet.Config{URL: "file://" + path})
+	require.NoError(t, store.LoadFromURLIntoMemory(context.Background()))
+	service := serviceForTest(t, nil,
+		WithConfigStore(&recordingStore{row: validWarpConfigRow()}), WithLogReader(reader),
+		WithVectorStore(newFakeWarpVectorStore()), WithEmbeddingExecutor(usageBackfillEmbeddingExecutor),
+		WithModelCatalog(catalogWithDatasheetForTest(t, store)),
+	)
+	defer service.Shutdown()
+
+	final, err := runBackfillToEnd(t, service, start)
+	require.NoError(t, err)
+	require.Equal(t, int64(10), final.EmbeddingTokens)
+	require.Nil(t, final.EmbeddingCost)
+}
+
+// A resumed checkpoint's cost covers only the calls before it. Once any call
+// cannot be priced the total is unknown: the prior cost must not be reported as
+// the whole spend, and a later priced call must not restart a partial sum.
+func TestWarpBackfillSpendUnknownOnceAnyCallUnpriced(t *testing.T) {
+	usage := &schemas.BifrostLLMUsage{PromptTokens: 5, TotalTokens: 5}
+	config := &schemas.WarpConfig{EmbeddingProvider: schemas.OpenAI, EmbeddingModel: "text-embedding-3-small"}
+	unpricedConfig := &schemas.WarpConfig{EmbeddingProvider: schemas.OpenAI, EmbeddingModel: "unpriced-embedding"}
+	priced := &Service{catalog: embeddingPricedCatalog(t)}
+	prior := func() *BackfillJobMeta {
+		cost := 0.5
+		return &BackfillJobMeta{EmbeddingTokens: 100, EmbeddingCost: &cost}
+	}
+
+	noCatalog := prior()
+	(&Service{}).recordBackfillSpend(noCatalog, config, usage)
+	require.Nil(t, noCatalog.EmbeddingCost, "no catalog: the checkpoint's cost is not the total")
+	require.Equal(t, int64(105), noCatalog.EmbeddingTokens)
+
+	noRow := prior()
+	priced.recordBackfillSpend(noRow, unpricedConfig, usage)
+	require.Nil(t, noRow.EmbeddingCost, "no pricing row: the checkpoint's cost is not the total")
+
+	priced.recordBackfillSpend(noRow, config, usage)
+	require.Nil(t, noRow.EmbeddingCost, "a later priced call does not restart the sum")
+	require.Equal(t, int64(110), noRow.EmbeddingTokens)
+
+	fresh := &BackfillJobMeta{}
+	priced.recordBackfillSpend(fresh, config, usage)
+	require.NotNil(t, fresh.EmbeddingCost, "the first call of a job starts the sum")
+	require.InDelta(t, 5*2e-08, *fresh.EmbeddingCost, 1e-15)
+}
+
+// A page the failure breaker rolls back out of the progress counters was still
+// billed call by call, so its spend must survive the rollback.
+func TestWarpBackfillKeepsSpendOfRolledBackPage(t *testing.T) {
+	start := time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)
+	reader := &backfillLogReader{logs: backfillLogsForAbort(start, backfillMaxConsecutiveFailures)}
+	// Answers, and bills, but with a vector of the wrong size - so every log
+	// fails after the provider has already charged for it.
+	wrongDimension := func(_ *schemas.BifrostContext, _ *schemas.BifrostEmbeddingRequest) (*schemas.BifrostEmbeddingResponse, *schemas.BifrostError) {
+		return &schemas.BifrostEmbeddingResponse{
+			Data:  []schemas.EmbeddingData{{Embedding: schemas.EmbeddingStruct{EmbeddingArray: make([]float64, 3)}}},
+			Usage: &schemas.BifrostLLMUsage{PromptTokens: 5, TotalTokens: 5},
+		}, nil
+	}
+	service := serviceForTest(t, nil,
+		WithConfigStore(&recordingStore{row: validWarpConfigRow()}), WithLogReader(reader),
+		WithVectorStore(newFakeWarpVectorStore()), WithEmbeddingExecutor(wrongDimension),
+		WithModelCatalog(embeddingPricedCatalog(t)),
+	)
+	defer service.Shutdown()
+
+	final, err := runBackfillToEnd(t, service, start)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "consecutive")
+	require.Zero(t, final.Scanned, "the page is rolled back out of progress")
+	require.Equal(t, int64(5*backfillMaxConsecutiveFailures), final.EmbeddingTokens)
+	require.NotNil(t, final.EmbeddingCost)
+	require.InDelta(t, float64(5*backfillMaxConsecutiveFailures)*2e-08, *final.EmbeddingCost, 1e-15)
+}
+
+// A call cut off by cancellation was still billed, so its spend must reach the
+// checkpoint even though the log is neither counted nor passed by the cursor.
+func TestWarpBackfillKeepsSpendOfCancelledIndex(t *testing.T) {
+	start := time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)
+	reader := &backfillLogReader{logs: backfillLogsForAbort(start, 1)}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cancelling := func(bctx *schemas.BifrostContext, req *schemas.BifrostEmbeddingRequest) (*schemas.BifrostEmbeddingResponse, *schemas.BifrostError) {
+		cancel()
+		return usageBackfillEmbeddingExecutor(bctx, req)
+	}
+	service := serviceForTest(t, nil,
+		WithConfigStore(&recordingStore{row: validWarpConfigRow()}), WithLogReader(reader),
+		WithVectorStore(newFakeWarpVectorStore()), WithEmbeddingExecutor(cancelling),
+		WithModelCatalog(embeddingPricedCatalog(t)),
+	)
+	defer service.Shutdown()
+
+	metaJSON, err := service.BuildBackfillJobMeta(context.Background(), start, start.Add(24*time.Hour), false)
+	require.NoError(t, err)
+	var checkpointed string
+	finalJSON, err := service.RunBackfillJob(ctx, tables.TableSidekiqJob{Metadata: metaJSON}, func(snapshot string) error {
+		checkpointed = snapshot
+		return nil
+	})
+	require.ErrorIs(t, err, context.Canceled)
+
+	var final, saved BackfillJobMeta
+	require.NoError(t, sonic.Unmarshal([]byte(finalJSON), &final))
+	require.NoError(t, sonic.Unmarshal([]byte(checkpointed), &saved))
+	for _, meta := range []BackfillJobMeta{final, saved} {
+		require.Zero(t, meta.Scanned, "the cancelled log is not counted")
+		require.Nil(t, meta.CursorTime, "the cursor stays behind the cancelled log")
+		require.Equal(t, int64(5), meta.EmbeddingTokens)
+		require.NotNil(t, meta.EmbeddingCost)
+		require.InDelta(t, 5*2e-08, *meta.EmbeddingCost, 1e-15)
+	}
 }
 
 func failingBackfillEmbeddingExecutor(_ *schemas.BifrostContext, _ *schemas.BifrostEmbeddingRequest) (*schemas.BifrostEmbeddingResponse, *schemas.BifrostError) {
@@ -423,7 +619,7 @@ func backfillLogsForAbort(start time.Time, count int) []logstore.Log {
 func TestWarpBackfillStopsAfterConsecutiveFailures(t *testing.T) {
 	start := time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)
 	reader := &backfillLogReader{logs: backfillLogsForAbort(start, backfillMaxConsecutiveFailures+50)}
-	service := NewService(nil,
+	service := serviceForTest(t, nil,
 		WithConfigStore(&recordingStore{row: validWarpConfigRow()}), WithLogReader(reader),
 		WithVectorStore(newFakeWarpVectorStore()), WithEmbeddingExecutor(failingBackfillEmbeddingExecutor),
 	)
@@ -463,12 +659,12 @@ func TestWarpBackfillSuccessResetsConsecutiveFailures(t *testing.T) {
 	// nothing about which call lands "first" or "the Nth" is deterministic.
 	successID := logs[len(logs)/2].ID
 	flaky := func(ctx *schemas.BifrostContext, request *schemas.BifrostEmbeddingRequest) (*schemas.BifrostEmbeddingResponse, *schemas.BifrostError) {
-		if request.Input != nil && request.Input.Text != nil && strings.Contains(*request.Input.Text, successID) {
+		if strings.Contains(embeddingRequestText(request), successID) {
 			return backfillEmbeddingExecutor(ctx, request)
 		}
 		return failingBackfillEmbeddingExecutor(ctx, request)
 	}
-	service := NewService(nil,
+	service := serviceForTest(t, nil,
 		WithConfigStore(&recordingStore{row: validWarpConfigRow()}), WithLogReader(reader),
 		WithVectorStore(newFakeWarpVectorStore()), WithEmbeddingExecutor(flaky),
 	)
@@ -512,11 +708,11 @@ func TestWarpBackfillDoesNotCountVanishedLogsAsFailures(t *testing.T) {
 		}
 	}
 	reader := &backfillLogReader{logs: logs, missing: missing}
-	service := NewService(nil,
+	service := serviceForTest(t, nil,
 		WithConfigStore(&recordingStore{row: validWarpConfigRow()}), WithLogReader(reader),
 		WithVectorStore(newFakeWarpVectorStore()),
 		WithEmbeddingExecutor(func(ctx *schemas.BifrostContext, request *schemas.BifrostEmbeddingRequest) (*schemas.BifrostEmbeddingResponse, *schemas.BifrostError) {
-			if strings.Contains(*request.Input.Text, "poison entry") {
+			if strings.Contains(embeddingRequestText(request), "poison entry") {
 				return nil, &schemas.BifrostError{Error: &schemas.ErrorField{Message: "embedding failed"}}
 			}
 			return backfillEmbeddingExecutor(ctx, request)
@@ -554,7 +750,7 @@ func TestWarpBackfillStopsWhenEveryReadFails(t *testing.T) {
 		})
 	}
 	reader := &backfillLogReader{logs: logs, getErr: fmt.Errorf("database is unreachable")}
-	service := NewService(nil,
+	service := serviceForTest(t, nil,
 		WithConfigStore(&recordingStore{row: validWarpConfigRow()}), WithLogReader(reader),
 		WithVectorStore(newFakeWarpVectorStore()),
 		WithEmbeddingExecutor(backfillEmbeddingExecutor),
@@ -599,7 +795,7 @@ func TestWarpBackfillStreakSurvivesVanishedLogsBetweenFailures(t *testing.T) {
 		}
 	}
 	reader := &backfillLogReader{logs: logs, missing: missing}
-	service := NewService(nil,
+	service := serviceForTest(t, nil,
 		WithConfigStore(&recordingStore{row: validWarpConfigRow()}), WithLogReader(reader),
 		WithVectorStore(newFakeWarpVectorStore()),
 		WithEmbeddingExecutor(func(*schemas.BifrostContext, *schemas.BifrostEmbeddingRequest) (*schemas.BifrostEmbeddingResponse, *schemas.BifrostError) {
@@ -649,12 +845,12 @@ func TestWarpBackfillResumesFromFailedRunCheckpoint(t *testing.T) {
 	// order regardless of completion order.
 	successID := logs[0].ID
 	firstThenFailing := func(ctx *schemas.BifrostContext, request *schemas.BifrostEmbeddingRequest) (*schemas.BifrostEmbeddingResponse, *schemas.BifrostError) {
-		if request.Input != nil && request.Input.Text != nil && strings.Contains(*request.Input.Text, successID) {
+		if strings.Contains(embeddingRequestText(request), successID) {
 			return backfillEmbeddingExecutor(ctx, request)
 		}
 		return failingBackfillEmbeddingExecutor(ctx, request)
 	}
-	service := NewService(nil,
+	service := serviceForTest(t, nil,
 		WithConfigStore(&recordingStore{row: validWarpConfigRow()}), WithLogReader(reader),
 		WithVectorStore(newFakeWarpVectorStore()), WithEmbeddingExecutor(firstThenFailing),
 	)
@@ -708,3 +904,56 @@ func TestWarpBackfillResumesFromFailedRunCheckpoint(t *testing.T) {
 	require.Zero(t, restarted.Scanned)
 	require.Nil(t, restarted.CursorTime)
 }
+
+func TestSummarizeBackfillMeta(t *testing.T) {
+	got := SummarizeBackfillMeta(`{"total":200,"scanned":50,"indexed":40}`)
+	require.Equal(t, sidekiq.JobSummary{Done: 50, Total: 200}, got)
+
+	require.Equal(t, sidekiq.JobSummary{}, SummarizeBackfillMeta(`{not json`), "malformed metadata yields an empty summary")
+}
+
+// enqueueOnlySidekiqStore accepts a job and claims none of them, so a test can
+// see whether a kind was registered without the job running.
+type enqueueOnlySidekiqStore struct{ sidekiq.Store }
+
+func (enqueueOnlySidekiqStore) CreateSidekiqJob(context.Context, *tables.TableSidekiqJob) error {
+	return nil
+}
+
+func (enqueueOnlySidekiqStore) ClaimSidekiqJob(context.Context, string, string, time.Time) (bool, error) {
+	return false, nil
+}
+
+// Topic clustering reads vectors that are already indexed and needs no
+// embedding executor, so a deployment without one still accepts a topics run
+// (BuildTopicsJobMeta does). Registering it behind the backfill's guard left
+// that run with no handler.
+func TestRegisterBackfillRegistersTopicsWithoutAnIndexer(t *testing.T) {
+	service := serviceForTest(t, nil,
+		WithConfigStore(&recordingStore{row: validWarpConfigRow()}), WithLogReader(&backfillLogReader{}),
+		WithVectorStore(newFakeWarpVectorStore()))
+	defer service.Shutdown()
+	require.Nil(t, service.indexer, "no embedding executor, so nothing indexes")
+
+	runner := sidekiq.New(enqueueOnlySidekiqStore{}, nil, 1, "")
+	defer runner.Shutdown()
+	service.RegisterBackfill(runner)
+
+	require.NoError(t, runner.Enqueue(context.Background(), "topics-1", TopicsJobKind, "{}", ""))
+	require.Error(t, runner.Enqueue(context.Background(), "backfill-1", BackfillJobKind, "{}", ""), "the backfill does need the indexer")
+}
+
+// catalogWithDatasheetForTest returns a test model catalog over ds that is
+// cleaned up when the test ends, failing the test if it cannot be built.
+func catalogWithDatasheetForTest(t testing.TB, ds *datasheet.Store) *modelcatalog.ModelCatalog {
+	t.Helper()
+	catalog, err := modelcatalog.NewTestCatalogWithDatasheet(ds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = catalog.Cleanup() })
+	return catalog
+}
+
+// datasheetForTest returns a datasheet over a new live store closed when the test ends.
+var datasheetForTest = datasheettest.New

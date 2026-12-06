@@ -14,8 +14,9 @@ import (
 
 // chatService builds a service whose model is scripted and whose store holds a
 // usable configuration, which is the shape both transports run against.
-func chatService(model *scriptedModel, fake *fakeLogReader) *Service {
-	return NewService(nil,
+func chatService(t testing.TB, model *scriptedModel, fake *fakeLogReader) *Service {
+	return serviceForTest(t, nil,
+		withManagement(newFakeManagement()),
 		WithConfigStore(&recordingStore{row: validWarpConfigRow()}),
 		WithVectorStore(newFakeWarpVectorStore()),
 		WithLogReader(fake),
@@ -107,12 +108,12 @@ func TestWarpRunTurnBufferedAndStreamedAgree(t *testing.T) {
 	// otherwise be the one field the two responses legitimately differ on.
 	request := &ChatRequest{ConversationID: "thread-1", Messages: []ChatMessage{{Role: "user", Content: "how many?"}}}
 
-	buffered := chatService(turns(), &fakeLogReader{})
+	buffered := chatService(t, turns(), &fakeLogReader{})
 	turn, err := buffered.NewTurn(context.Background(), request, 64)
 	require.NoError(t, err)
 	fromBuffer := buffered.RunTurn(context.Background(), turn, nil)
 
-	streamed := chatService(turns(), &fakeLogReader{})
+	streamed := chatService(t, turns(), &fakeLogReader{})
 	turn, err = streamed.NewTurn(context.Background(), request, 64)
 	require.NoError(t, err)
 	replay := newFold()
@@ -180,7 +181,8 @@ func TestWarpRunTurnStopsWhenSinkRefuses(t *testing.T) {
 		close(released)
 		return nil, &schemas.BifrostError{Error: &schemas.ErrorField{Message: ctx.Err().Error()}}
 	}
-	service := NewService(nil,
+	service := serviceForTest(t, nil,
+		withManagement(newFakeManagement()),
 		WithConfigStore(&recordingStore{row: validWarpConfigRow()}),
 		WithVectorStore(newFakeWarpVectorStore()),
 		WithLogReader(&fakeLogReader{}),
@@ -237,7 +239,7 @@ func TestWarpRunTurnStopsWhenSinkRefuses(t *testing.T) {
 }
 
 func TestWarpNewTurnMapsRequestProblems(t *testing.T) {
-	service := chatService(&scriptedModel{}, &fakeLogReader{})
+	service := chatService(t, &scriptedModel{}, &fakeLogReader{})
 	_, err := service.NewTurn(context.Background(), &ChatRequest{}, 10)
 	require.ErrorIs(t, err, ErrEmptyConversation)
 
@@ -247,7 +249,7 @@ func TestWarpNewTurnMapsRequestProblems(t *testing.T) {
 	_, err = service.NewTurn(context.Background(), &ChatRequest{Messages: []ChatMessage{{Role: "user", Content: "x"}}}, MaxHistoryBytes+1)
 	require.ErrorIs(t, err, ErrConversationTooLong)
 
-	unconfigured := NewService(nil, WithConfigStore(&recordingStore{}), WithLogReader(&fakeLogReader{}), WithChatFunc((&scriptedModel{}).respond))
+	unconfigured := serviceForTest(t, nil, WithConfigStore(&recordingStore{}), WithLogReader(&fakeLogReader{}), WithChatFunc((&scriptedModel{}).respond))
 	_, err = unconfigured.NewTurn(context.Background(), &ChatRequest{Messages: []ChatMessage{{Role: "user", Content: "x"}}}, 10)
 	require.ErrorIs(t, err, ErrUnavailable)
 }
@@ -255,7 +257,7 @@ func TestWarpNewTurnMapsRequestProblems(t *testing.T) {
 // NewTurn is the one place a raw client-sent offset exists; everything
 // downstream trusts what it produces, so the sanitizing has to happen here.
 func TestWarpNewTurnSanitizesUTCOffset(t *testing.T) {
-	service := chatService(&scriptedModel{}, &fakeLogReader{})
+	service := chatService(t, &scriptedModel{}, &fakeLogReader{})
 	message := []ChatMessage{{Role: "user", Content: "x"}}
 
 	turn, err := service.NewTurn(context.Background(), &ChatRequest{Messages: message, UTCOffsetMinutes: 330}, 10)
@@ -273,7 +275,7 @@ func TestWarpNewTurnSanitizesUTCOffset(t *testing.T) {
 
 // NewTurn is also the one place a raw client-sent zone name exists.
 func TestWarpNewTurnSanitizesTimezone(t *testing.T) {
-	service := chatService(&scriptedModel{}, &fakeLogReader{})
+	service := chatService(t, &scriptedModel{}, &fakeLogReader{})
 	message := []ChatMessage{{Role: "user", Content: "x"}}
 
 	turn, err := service.NewTurn(context.Background(), &ChatRequest{Messages: message, Timezone: "Asia/Kolkata"}, 10)
@@ -292,20 +294,18 @@ func TestWarpNewTurnSanitizesTimezone(t *testing.T) {
 // Without a log reader there is nothing to research, so the service must say
 // so up front rather than register a chat route that always fails.
 func TestWarpCanChatRequiresLogReader(t *testing.T) {
-	require.False(t, NewService(nil, WithChatFunc((&scriptedModel{}).respond)).CanChat())
-	require.True(t, NewService(nil, WithLogReader(&fakeLogReader{}), WithChatFunc((&scriptedModel{}).respond)).CanChat())
-	require.False(t, NewService(nil).CanChat())
+	require.False(t, serviceForTest(t, nil, WithChatFunc((&scriptedModel{}).respond)).CanChat())
+	require.True(t, serviceForTest(t, nil, WithLogReader(&fakeLogReader{}), WithChatFunc((&scriptedModel{}).respond)).CanChat())
+	require.False(t, serviceForTest(t, nil).CanChat())
 }
 
-// SetLogReader writes s.client under the lock; every reader must take it.
+// SetLogReader writes s.logs under the lock; every reader must take it.
 //
 // ReloadPlugin calls SetLogReader while requests are in flight, so an
-// unsynchronized read of s.client in chatFuncFor or Shutdown is a data race on
-// a pointer written concurrently - and beyond the race detector, a request can
-// observe a stale nil client and return ErrNoModelClient after CanChat()
-// already reported true.
+// unsynchronized read in chatFuncFor, CanChat or Shutdown is a data race on a
+// field written concurrently.
 func TestWarpServiceClientAccessIsRaceFree(t *testing.T) {
-	service := NewService(nil, WithConfigStore(&recordingStore{row: validWarpConfigRow()}))
+	service := serviceForTest(t, nil, WithConfigStore(&recordingStore{row: validWarpConfigRow()}))
 	config := &schemas.WarpConfig{Provider: "openai", Model: "gpt-4o"}
 
 	var wg sync.WaitGroup
@@ -340,7 +340,7 @@ func TestWarpServiceClientAccessIsRaceFree(t *testing.T) {
 // tool this agent has reads logs, so the first one the model reached for
 // dereferenced nil inside the agent.
 func TestWarpNewTurnRefusesWhenTheLogReaderIsGone(t *testing.T) {
-	service := chatService(&scriptedModel{}, &fakeLogReader{})
+	service := chatService(t, &scriptedModel{}, &fakeLogReader{})
 	defer service.Shutdown()
 
 	request := &ChatRequest{Messages: []ChatMessage{{Role: "user", Content: "how much?"}}}
@@ -361,7 +361,8 @@ func TestWarpNewTurnRefusesWhenTheLogReaderIsGone(t *testing.T) {
 func TestWarpRunTurnStampsConversationIDOnDone(t *testing.T) {
 	store := newMemoryConversations()
 	model := &scriptedModel{turns: []*schemas.BifrostResponsesResponse{TextTurn("42 requests.")}}
-	service := NewService(nil,
+	service := serviceForTest(t, nil,
+		withManagement(newFakeManagement()),
 		WithConfigStore(&recordingStore{row: validWarpConfigRow()}),
 		WithVectorStore(newFakeWarpVectorStore()),
 		WithLogReader(&fakeLogReader{}),
@@ -395,7 +396,8 @@ func TestWarpStreamedErrorCarriesTheConversationID(t *testing.T) {
 	failing := func(context.Context, *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
 		return nil, &schemas.BifrostError{Error: &schemas.ErrorField{Message: "provider is down"}}
 	}
-	service := NewService(nil,
+	service := serviceForTest(t, nil,
+		withManagement(newFakeManagement()),
 		WithConfigStore(&recordingStore{row: validWarpConfigRow()}),
 		WithConversationStore(store),
 		// A reader, because CanChat requires one and the route will not dispatch
@@ -430,7 +432,7 @@ func TestWarpStreamedErrorCarriesTheConversationID(t *testing.T) {
 // returns an empty id and the turn silently vanishes from history. Not a UUID
 // check: the local contract accepts ids like "thread-1".
 func TestWarpNewTurnRejectsOversizedConversationID(t *testing.T) {
-	service := chatService(&scriptedModel{}, &fakeLogReader{})
+	service := chatService(t, &scriptedModel{}, &fakeLogReader{})
 	_, err := service.NewTurn(context.Background(), &ChatRequest{
 		ConversationID: strings.Repeat("x", MaxConversationIDChars+1),
 		Messages:       []ChatMessage{{Role: "user", Content: "hi"}},
@@ -444,4 +446,77 @@ func TestWarpNewTurnRejectsOversizedConversationID(t *testing.T) {
 	}, 10)
 	require.NoError(t, err)
 	require.Equal(t, "thread-1", turn.ConversationID)
+}
+
+func chatServiceWithModels(t testing.TB, model *scriptedModel) *Service {
+	row := validWarpConfigRow()
+	row.APIKeyID = "key-default"
+	additional := `[{"provider":"anthropic","model":"claude-sonnet-5","api_key_id":"key-anthropic"}]`
+	row.AdditionalModels = &additional
+	return serviceForTest(t, nil,
+		withManagement(newFakeManagement()),
+		WithConfigStore(&recordingStore{row: row}),
+		WithVectorStore(newFakeWarpVectorStore()),
+		WithLogReader(&fakeLogReader{}),
+		WithChatFunc(model.respond),
+	)
+}
+
+// A turn runs on the model the request names, when the operator exposed it,
+// and on the default when it names none. The start frame reports which.
+func TestWarpTurnRunsOnTheSelectedModel(t *testing.T) {
+	for name, test := range map[string]struct {
+		request      ChatRequest
+		wantProvider schemas.ModelProvider
+		wantModel    string
+		wantKey      string
+	}{
+		"no selection is the default": {ChatRequest{}, schemas.OpenAI, "gpt-4o", "key-default"},
+		"the default, named":          {ChatRequest{Provider: schemas.OpenAI, Model: "gpt-4o"}, schemas.OpenAI, "gpt-4o", "key-default"},
+		"an additional model":         {ChatRequest{Provider: " anthropic ", Model: " claude-sonnet-5 "}, schemas.Anthropic, "claude-sonnet-5", "key-anthropic"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			scripted := &scriptedModel{turns: []*schemas.BifrostResponsesResponse{TextTurn("done.")}}
+			service := chatServiceWithModels(t, scripted)
+			request := test.request
+			request.Messages = []ChatMessage{{Role: "user", Content: "hi"}}
+			turn, err := service.NewTurn(context.Background(), &request, 64)
+			require.NoError(t, err)
+			// The pinned key is read off the turn's config by warpInferenceContext.
+			require.Equal(t, test.wantKey, turn.config.APIKeyID)
+
+			var started Event
+			response := service.RunTurn(context.Background(), turn, func(event Event) bool {
+				if event.Type == EventStart {
+					started = event
+				}
+				return true
+			})
+			require.Equal(t, "done.", response.Answer)
+			require.Equal(t, test.wantProvider, scripted.lastProvider)
+			require.Equal(t, test.wantModel, scripted.lastModel)
+			require.Equal(t, string(test.wantProvider), started.Provider)
+			require.Equal(t, test.wantModel, started.Model)
+		})
+	}
+}
+
+// The pair is client-sent, so a model the operator never exposed must be
+// refused before anything runs - not answered on the default, and never routed
+// to a model nobody approved.
+func TestWarpNewTurnRefusesAnUnexposedModel(t *testing.T) {
+	for name, request := range map[string]ChatRequest{
+		"unknown model":                 {Provider: schemas.OpenAI, Model: "gpt-5"},
+		"exposed model, wrong provider": {Provider: schemas.Anthropic, Model: "gpt-4o"},
+		"model without provider":        {Model: "claude-sonnet-5"},
+		"provider without model":        {Provider: schemas.Anthropic},
+	} {
+		t.Run(name, func(t *testing.T) {
+			scripted := &scriptedModel{turns: []*schemas.BifrostResponsesResponse{TextTurn("done.")}}
+			request.Messages = []ChatMessage{{Role: "user", Content: "hi"}}
+			_, err := chatServiceWithModels(t, scripted).NewTurn(context.Background(), &request, 64)
+			require.ErrorIs(t, err, ErrModelNotAvailable)
+			require.Zero(t, scripted.calls)
+		})
+	}
 }

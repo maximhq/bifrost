@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -48,6 +49,11 @@ func deepCopyResponsesStreamResponse(original *schemas.BifrostResponsesStreamRes
 	}
 
 	// Copy pointer fields
+	if original.EventID != nil {
+		copyEventID := *original.EventID
+		copy.EventID = &copyEventID
+	}
+
 	if original.OutputIndex != nil {
 		copyOutputIndex := *original.OutputIndex
 		copy.OutputIndex = &copyOutputIndex
@@ -138,6 +144,38 @@ func deepCopyResponsesStreamResponse(original *schemas.BifrostResponsesStreamRes
 		copy.Arguments = &copyArguments
 	}
 
+	if original.Command != nil {
+		copyCommand := *original.Command
+		copy.Command = &copyCommand
+	}
+
+	if original.Diff != nil {
+		copyDiff := *original.Diff
+		copy.Diff = &copyDiff
+	}
+
+	if original.CommandIndex != nil {
+		copyCommandIndex := *original.CommandIndex
+		copy.CommandIndex = &copyCommandIndex
+	}
+
+	if original.Output != nil {
+		copy.Output = deepCopyShellCallOutput(original.Output)
+	}
+
+	if original.ShellOutputDelta != nil {
+		copyShellOutputDelta := *original.ShellOutputDelta
+		if original.ShellOutputDelta.Stdout != nil {
+			stdout := *original.ShellOutputDelta.Stdout
+			copyShellOutputDelta.Stdout = &stdout
+		}
+		if original.ShellOutputDelta.Stderr != nil {
+			stderr := *original.ShellOutputDelta.Stderr
+			copyShellOutputDelta.Stderr = &stderr
+		}
+		copy.ShellOutputDelta = &copyShellOutputDelta
+	}
+
 	if original.PartialImageB64 != nil {
 		copyPartialImageB64 := *original.PartialImageB64
 		copy.PartialImageB64 = &copyPartialImageB64
@@ -150,7 +188,12 @@ func deepCopyResponsesStreamResponse(original *schemas.BifrostResponsesStreamRes
 
 	if original.Annotation != nil {
 		copyAnnotation := *original.Annotation
+		copyAnnotation.SourceContent = append([]string(nil), original.Annotation.SourceContent...)
 		copy.Annotation = &copyAnnotation
+	}
+	if original.BedrockContentBlockIndex != nil {
+		index := *original.BedrockContentBlockIndex
+		copy.BedrockContentBlockIndex = &index
 	}
 
 	if original.AnnotationIndex != nil {
@@ -330,6 +373,10 @@ func deepCopyResponsesMessage(original schemas.ResponsesMessage) schemas.Respons
 				}
 			}
 
+			if original.ResponsesToolMessage.Output.ResponsesShellCallOutput != nil {
+				copy.ResponsesToolMessage.Output.ResponsesShellCallOutput = deepCopyShellCallOutput(original.ResponsesToolMessage.Output.ResponsesShellCallOutput)
+			}
+
 			if original.ResponsesToolMessage.Output.ResponsesComputerToolCallOutput != nil {
 				copyOutput := *original.ResponsesToolMessage.Output.ResponsesComputerToolCallOutput
 				copy.ResponsesToolMessage.Output.ResponsesComputerToolCallOutput = &copyOutput
@@ -374,6 +421,20 @@ func deepCopyResponsesMessage(original schemas.ResponsesMessage) schemas.Respons
 				copy.ResponsesToolMessage.Action.ResponsesLocalShellToolCallAction = &copyAction
 			}
 
+			if original.ResponsesToolMessage.Action.ResponsesShellToolCallAction != nil {
+				copyAction := *original.ResponsesToolMessage.Action.ResponsesShellToolCallAction
+				copyAction.Commands = append([]string(nil), copyAction.Commands...)
+				if copyAction.TimeoutMS != nil {
+					timeoutMS := *copyAction.TimeoutMS
+					copyAction.TimeoutMS = &timeoutMS
+				}
+				if copyAction.MaxOutputLength != nil {
+					maxOutputLength := *copyAction.MaxOutputLength
+					copyAction.MaxOutputLength = &maxOutputLength
+				}
+				copy.ResponsesToolMessage.Action.ResponsesShellToolCallAction = &copyAction
+			}
+
 			if original.ResponsesToolMessage.Action.ResponsesMCPApprovalRequestAction != nil {
 				copyAction := *original.ResponsesToolMessage.Action.ResponsesMCPApprovalRequestAction
 				copy.ResponsesToolMessage.Action.ResponsesMCPApprovalRequestAction = &copyAction
@@ -387,6 +448,28 @@ func deepCopyResponsesMessage(original schemas.ResponsesMessage) schemas.Respons
 				copyCaller.ToolID = &copyToolID
 			}
 			copy.ResponsesToolMessage.Caller = &copyCaller
+		}
+
+		if original.ResponsesToolMessage.ItemCaller != nil {
+			itemCaller := *original.ResponsesToolMessage.ItemCaller
+			if original.ResponsesToolMessage.ItemCaller.CallerID != nil {
+				callerID := *original.ResponsesToolMessage.ItemCaller.CallerID
+				itemCaller.CallerID = &callerID
+			}
+			copy.ResponsesToolMessage.ItemCaller = &itemCaller
+		}
+
+		if original.ResponsesToolMessage.CreatedBy != nil {
+			createdBy := *original.ResponsesToolMessage.CreatedBy
+			copy.ResponsesToolMessage.CreatedBy = &createdBy
+		}
+
+		if original.ResponsesToolMessage.ResponsesShellCall != nil {
+			copy.ResponsesToolMessage.ResponsesShellCall = deepCopyShellCall(original.ResponsesToolMessage.ResponsesShellCall)
+		}
+
+		if original.ResponsesToolMessage.ResponsesApplyPatchCall != nil {
+			copy.ResponsesToolMessage.ResponsesApplyPatchCall = deepCopyApplyPatchCall(original.ResponsesToolMessage.ResponsesApplyPatchCall)
 		}
 
 		// Deep copy embedded tool call structs
@@ -471,9 +554,9 @@ func deepCopyResponsesMessage(original schemas.ResponsesMessage) schemas.Respons
 			copy.ResponsesToolMessage.ResponsesCodeInterpreterToolCall = &copyToolCall
 		}
 
-		if original.ResponsesToolMessage.ResponsesMCPToolCall != nil {
-			copyToolCall := *original.ResponsesToolMessage.ResponsesMCPToolCall
-			copy.ResponsesToolMessage.ResponsesMCPToolCall = &copyToolCall
+		if original.ResponsesToolMessage.ServerLabel != nil {
+			serverLabel := *original.ResponsesToolMessage.ServerLabel
+			copy.ResponsesToolMessage.ServerLabel = &serverLabel
 		}
 
 		if original.ResponsesToolMessage.ResponsesCustomToolCall != nil {
@@ -505,6 +588,55 @@ func deepCopyResponsesMessage(original schemas.ResponsesMessage) schemas.Respons
 	}
 
 	return copy
+}
+
+// deepCopyShellCallOutput copies a shell_call_output "output" array, pointers included.
+func deepCopyShellCallOutput(original []schemas.ResponsesShellCallOutputContent) []schemas.ResponsesShellCallOutputContent {
+	copied := make([]schemas.ResponsesShellCallOutputContent, len(original))
+	for i, content := range original {
+		copied[i] = content
+		if content.Outcome.ExitCode != nil {
+			exitCode := *content.Outcome.ExitCode
+			copied[i].Outcome.ExitCode = &exitCode
+		}
+		if content.CreatedBy != nil {
+			createdBy := *content.CreatedBy
+			copied[i].CreatedBy = &createdBy
+		}
+	}
+	return copied
+}
+
+// deepCopyShellCall copies the shell_call / shell_call_output fields.
+func deepCopyShellCall(original *schemas.ResponsesShellCall) *schemas.ResponsesShellCall {
+	copied := *original
+	if original.Environment != nil {
+		environment := *original.Environment
+		if original.Environment.ContainerID != nil {
+			containerID := *original.Environment.ContainerID
+			environment.ContainerID = &containerID
+		}
+		copied.Environment = &environment
+	}
+	if original.MaxOutputLength != nil {
+		maxOutputLength := *original.MaxOutputLength
+		copied.MaxOutputLength = &maxOutputLength
+	}
+	return &copied
+}
+
+// deepCopyApplyPatchCall copies the apply_patch_call operation.
+func deepCopyApplyPatchCall(original *schemas.ResponsesApplyPatchCall) *schemas.ResponsesApplyPatchCall {
+	copied := *original
+	if original.Operation != nil {
+		operation := *original.Operation
+		if original.Operation.Diff != nil {
+			diff := *original.Operation.Diff
+			operation.Diff = &diff
+		}
+		copied.Operation = &operation
+	}
+	return &copied
 }
 
 func copyRawMessageFieldByName(dst *schemas.ResponsesMessage, src schemas.ResponsesMessage, fieldName string) {
@@ -562,6 +694,9 @@ func deepCopyResponsesMessageContentBlock(original schemas.ResponsesMessageConte
 		// Annotations
 		if t.Annotations != nil {
 			t.Annotations = append([]schemas.ResponsesOutputMessageContentTextAnnotation(nil), t.Annotations...)
+			for i := range t.Annotations {
+				t.Annotations[i].SourceContent = append([]string(nil), t.Annotations[i].SourceContent...)
+			}
 		}
 		// LogProbs (and their inner slices)
 		if t.LogProbs != nil {
@@ -588,7 +723,34 @@ func deepCopyResponsesMessageContentBlock(original schemas.ResponsesMessageConte
 		copy.ResponsesOutputMessageContentRefusal = &copyRefusal
 	}
 
+	if original.ResponsesInputMessageContentBlockImage != nil {
+		copy.ResponsesInputMessageContentBlockImage = &schemas.ResponsesInputMessageContentBlockImage{
+			ImageURL: copyString(original.ResponsesInputMessageContentBlockImage.ImageURL),
+			Detail:   copyString(original.ResponsesInputMessageContentBlockImage.Detail),
+		}
+	}
+	if f := original.ResponsesInputMessageContentBlockFile; f != nil {
+		copy.ResponsesInputMessageContentBlockFile = &schemas.ResponsesInputMessageContentBlockFile{
+			FileData: copyString(f.FileData), FileURL: copyString(f.FileURL),
+			Filename: copyString(f.Filename), FileType: copyString(f.FileType),
+		}
+	}
+	if original.Audio != nil {
+		audio := *original.Audio
+		copy.Audio = &audio
+	}
+	copy.FileID = copyString(original.FileID)
+
 	return copy
+}
+
+// copyString is a copy of s that shares nothing with it.
+func copyString(s *string) *string {
+	if s == nil {
+		return nil
+	}
+	c := *s
+	return &c
 }
 
 // respMsgAccum holds strings.Builders for one output message so streamed deltas
@@ -599,16 +761,64 @@ type respMsgAccum struct {
 	cbRefusal   map[int]*strings.Builder // contentIndex -> refusal builder
 	cbSignature map[int]*strings.Builder // contentIndex -> signature builder
 	args        *strings.Builder         // function-call arguments
-	summary     *strings.Builder         // reasoning summary text (Summary[0].Text)
+	summary     map[int]*strings.Builder // summary index -> reasoning summary text builder
 	encrypted   *strings.Builder         // reasoning encrypted content
 }
 
-// buildCompleteMessageFromResponsesStreamChunks builds complete messages from
+// keepStreamedMedia adds to message, built from its deltas, the media blocks of the finished item, which have
+// no delta event. Each goes where the item has it when the blocks the deltas own, whose builders address them by
+// index, are text at the same place in the item, and after them otherwise.
+func keepStreamedMedia(message *schemas.ResponsesMessage, item *schemas.ResponsesMessage, acc *respMsgAccum) {
+	if item.Content == nil || message.Content == nil {
+		return
+	}
+	isMedia := func(b schemas.ResponsesMessageContentBlock) bool {
+		return b.ResponsesInputMessageContentBlockImage != nil || b.ResponsesInputMessageContentBlockFile != nil || b.Audio != nil
+	}
+	if slices.ContainsFunc(message.Content.ContentBlocks, isMedia) || !slices.ContainsFunc(item.Content.ContentBlocks, isMedia) {
+		return
+	}
+	final := item.Content.ContentBlocks
+	inPlace := true
+	for _, builders := range []map[int]*strings.Builder{acc.cbText, acc.cbRefusal, acc.cbSignature} {
+		for at := range builders {
+			inPlace = inPlace && at < len(final) && !isMedia(final[at])
+		}
+	}
+	if inPlace {
+		streamed := message.Content.ContentBlocks
+		blocks := make([]schemas.ResponsesMessageContentBlock, len(final))
+		for at := range final {
+			if !isMedia(final[at]) && at < len(streamed) && streamed[at].Type != "" {
+				blocks[at] = streamed[at]
+			} else {
+				blocks[at] = deepCopyResponsesMessageContentBlock(final[at])
+			}
+		}
+		message.Content.ContentBlocks = blocks
+		return
+	}
+	for _, block := range item.Content.ContentBlocks {
+		if isMedia(block) {
+			message.Content.ContentBlocks = append(message.Content.ContentBlocks, deepCopyResponsesMessageContentBlock(block))
+		}
+	}
+}
+
+// buildCompleteMessageFromResponsesStreamChunks builds complete messages from accumulated chunks.
+func (a *Accumulator) buildCompleteMessageFromResponsesStreamChunks(chunks []*ResponsesStreamChunk) []schemas.ResponsesMessage {
+	return BuildResponsesMessagesFromChunks(chunks)
+}
+
+// BuildResponsesMessagesFromChunks builds complete messages from
 // accumulated responses stream chunks. Streamed string fields are gathered into
 // strings.Builder accumulators during the walk and materialized once at the end,
 // avoiding the O(n²) churn of repeated `*field += delta` on immutable strings
 // (mirrors buildCompleteMessageFromChatStreamChunks).
-func (a *Accumulator) buildCompleteMessageFromResponsesStreamChunks(chunks []*ResponsesStreamChunk) []schemas.ResponsesMessage {
+//
+// It sorts chunks in place by ChunkIndex and holds no state, so callers that rebuild a stream
+// outside the Accumulator (e.g. from a recorded passthrough body) get the same result.
+func BuildResponsesMessagesFromChunks(chunks []*ResponsesStreamChunk) []schemas.ResponsesMessage {
 	var messages []schemas.ResponsesMessage
 
 	// Sort chunks by chunk index to ensure correct processing order
@@ -703,9 +913,12 @@ func (a *Accumulator) buildCompleteMessageFromResponsesStreamChunks(chunks []*Re
 					}
 					if accums[i] == nil {
 						messages[i] = deepCopyResponsesMessage(*resp.Item)
-					} else if resp.Item.Status != nil {
-						status := *resp.Item.Status
-						messages[i].Status = &status
+					} else {
+						if resp.Item.Status != nil {
+							status := *resp.Item.Status
+							messages[i].Status = &status
+						}
+						keepStreamedMedia(&messages[i], resp.Item, accums[i])
 					}
 					matched = true
 					break
@@ -876,14 +1089,21 @@ func (a *Accumulator) buildCompleteMessageFromResponsesStreamChunks(chunks []*Re
 						if targetMessage.ResponsesReasoning == nil {
 							targetMessage.ResponsesReasoning = &schemas.ResponsesReasoning{Summary: []schemas.ResponsesReasoningSummary{}}
 						}
-						if len(targetMessage.ResponsesReasoning.Summary) == 0 {
-							targetMessage.ResponsesReasoning.Summary = append(targetMessage.ResponsesReasoning.Summary, schemas.ResponsesReasoningSummary{
+						// Items stream in order, so an index past the next one starts the next one.
+						reasoning, at := targetMessage.ResponsesReasoning, 0
+						if resp.SummaryIndex != nil && *resp.SummaryIndex > 0 {
+							at = min(*resp.SummaryIndex, len(reasoning.Summary))
+						}
+						if at == len(reasoning.Summary) {
+							reasoning.Summary = append(reasoning.Summary, schemas.ResponsesReasoningSummary{
 								Type: schemas.ResponsesReasoningContentBlockTypeSummaryText,
 							})
 						}
 						acc := getAccum(targetIdx)
-						acc.summary = singleBuilder(acc.summary, &targetMessage.ResponsesReasoning.Summary[0].Text)
-						acc.summary.WriteString(*resp.Delta)
+						if acc.summary == nil {
+							acc.summary = map[int]*strings.Builder{}
+						}
+						builderFor(acc.summary, at, &reasoning.Summary[at].Text).WriteString(*resp.Delta)
 					}
 				}
 
@@ -932,16 +1152,8 @@ func (a *Accumulator) buildCompleteMessageFromResponsesStreamChunks(chunks []*Re
 			}
 			msg.ResponsesToolMessage.Arguments = &s
 		}
-		if acc.summary != nil {
-			if msg.ResponsesReasoning == nil {
-				msg.ResponsesReasoning = &schemas.ResponsesReasoning{}
-			}
-			if len(msg.ResponsesReasoning.Summary) == 0 {
-				msg.ResponsesReasoning.Summary = append(msg.ResponsesReasoning.Summary, schemas.ResponsesReasoningSummary{
-					Type: schemas.ResponsesReasoningContentBlockTypeSummaryText,
-				})
-			}
-			msg.ResponsesReasoning.Summary[0].Text = acc.summary.String()
+		for at, b := range acc.summary {
+			msg.ResponsesReasoning.Summary[at].Text = b.String()
 		}
 		if acc.encrypted != nil {
 			s := acc.encrypted.String()
@@ -1040,8 +1252,13 @@ func (a *Accumulator) processAccumulatedResponsesStreamingChunks(requestID strin
 	}
 	// The response envelope carrying service_tier can precede a later usage-only
 	// event, so retain the newest non-nil tier across the stream.
+	reasonChunkIndex := -1
 	tierChunkIndex := -1
 	for _, streamChunk := range accumulator.ResponsesStreamChunks {
+		if streamChunk.FinishReason != nil && streamChunk.ChunkIndex > reasonChunkIndex {
+			data.FinishReason = streamChunk.FinishReason
+			reasonChunkIndex = streamChunk.ChunkIndex
+		}
 		if streamChunk.ServiceTier != nil && streamChunk.ChunkIndex > tierChunkIndex {
 			data.ServiceTier = streamChunk.ServiceTier
 			tierChunkIndex = streamChunk.ChunkIndex
@@ -1061,6 +1278,10 @@ func (a *Accumulator) processAccumulatedResponsesStreamingChunks(requestID strin
 					rawBuilder.WriteString("\n\n")
 				}
 				rawBuilder.WriteString(*chunk.RawResponse)
+				// Every frame comes from one provider stream, so the first declared format describes them all.
+				if data.RawResponseFormat == "" {
+					data.RawResponseFormat = chunk.RawResponseFormat
+				}
 			}
 		}
 		if rawBuilder.Len() > 0 {
@@ -1104,9 +1325,14 @@ func (a *Accumulator) processResponsesStreamingResponse(ctx *schemas.BifrostCont
 	} else if result != nil && result.ResponsesStreamResponse != nil {
 		if result.ResponsesStreamResponse.ExtraFields.RawResponse != nil {
 			chunk.RawResponse = bifrost.Ptr(fmt.Sprintf("%v", result.ResponsesStreamResponse.ExtraFields.RawResponse))
+			chunk.RawResponseFormat = result.ResponsesStreamResponse.ExtraFields.RawResponseFormat
 		}
 		// Store a deep copy of the stream response to prevent shared data mutation between plugins
 		chunk.StreamResponse = deepCopyResponsesStreamResponse(result.ResponsesStreamResponse)
+		// Retain the provider stop reason independently of output text and trailing usage.
+		if response := result.ResponsesStreamResponse.Response; response != nil && response.StopReason != nil {
+			chunk.FinishReason = bifrost.Ptr(*response.StopReason)
+		}
 		// Extract token usage from stream response if available
 		if result.ResponsesStreamResponse.Response != nil &&
 			result.ResponsesStreamResponse.Response.Usage != nil {

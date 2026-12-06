@@ -28,6 +28,7 @@
 //     defect being rerun.
 
 const SETTER_RE = /collectionVariables\.set\(\s*['"]([^'"]+)['"]/g;
+const GETTER_RE = /collectionVariables\.get\(\s*['"]([^'"]+)['"]/g;
 const TEMPLATE_RE = /\{\{([A-Za-z0-9_-]+)\}\}/g;
 
 // Depth-first walk preserving collection order, so callers can rely on "producers appear before
@@ -134,9 +135,46 @@ export function chainedDependencies(item, producerIndex) {
     .map(([variable, producer]) => ({ variable, producer: producer.name, producerItem: producer }));
 }
 
+// Variables this item's SCRIPTS read that another request's script sets. Same shape as
+// chainedDependencies, but the consumer side is a pm.collectionVariables.get() in a test or
+// pre-request script rather than a {{var}} in the body or URL.
+//
+// This is how the generated cache-parity rounds talk to each other, and ONLY how: round 2 reads
+// ca_<cell>_write to compare against round 1's counters, the matrix rounds append to one series
+// variable, the growing-turn read consults grow_<cell>_r1. Nothing in those bodies names the
+// earlier round, so the body scan sees five independent requests. That matters because the
+// rounds are per-process state twice over - the collection variables above, and the {{pcNonce}}
+// salt the collection-level pre-request script mints once per newman process - so a read round
+// that lands in a slice or a rerun without its write round is guaranteed to start cold, write
+// again, and fail on read=0 for a reason that has nothing to do with the cache under test.
+//
+// Deliberately NOT gated on `own.has(name)` the way chainedDependencies is: a matrix round both
+// reads and re-sets the series variable, and the producer index already resolves it to the FIRST
+// setter, which is round 1. A variable set by no request (pcNonce itself comes from the
+// collection-level script) is not a dependency. Callers that pull producers into a filtered set
+// should union this with chainedDependencies; the body guard must NOT be injected for these -
+// a script read has no unresolved-template failure mode, and the round's own assertions already
+// name the missing state.
+export function scriptDependencies(item, producerIndex) {
+  const deps = new Map();
+  for (const src of scriptsOf(item)) {
+    for (const m of src.matchAll(GETTER_RE)) {
+      const name = m[1];
+      const producer = producerIndex.get(name);
+      if (producer && producer !== item) deps.set(name, producer);
+    }
+  }
+  return [...deps.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([variable, producer]) => ({ variable, producer: producer.name, producerItem: producer }));
+}
+
 // Marker on the injected pre-request script, so re-running the augment step over a collection
 // that already carries guards replaces them instead of stacking a second copy.
 const GUARD_MARKER = "// [chained-var-guard]";
+
+// A pre-request script that opens with `if (pm.variables.get('x') !== '1') { pm.execution.skipRequest(); }`.
+const FIXTURE_GATE_RE = /^\s*if \(pm\.variables\.get\(['"]([A-Za-z0-9_]+)['"]\) !== ['"]1['"]\) \{\s*pm\.execution\.skipRequest\(\);\s*\}/;
 
 // The guard itself. It cannot live in the body or URL (both are dumb string substitutions with
 // no failure mode), so it runs as a pre-request script: if any variable the request needs is
@@ -144,10 +182,13 @@ const GUARD_MARKER = "// [chained-var-guard]";
 // producer, then skip the request instead of shipping "{{var}}" to a provider as if it were a
 // real value. Asserting rather than silently skipping is deliberate - a chain that never ran
 // must not let the suite go green.
-function guardScript(deps, itemName) {
+function guardScript(deps, itemName, gateVar) {
   const vars = JSON.stringify(deps.map((d) => d.variable));
   const producers = JSON.stringify(deps.map((d) => `${d.variable} <- "${d.producer}"`).join("; "));
   const label = JSON.stringify(`${itemName}: skipped - prerequisite request did not set its chained variable`);
+  // A request that skips itself unless a fixture variable is "1" has producers gated the same way,
+  // so with the gate closed a missing variable is expected and the request skips on its own.
+  const gate = gateVar ? ` && pm.variables.get(${JSON.stringify(gateVar)}) === "1"` : "";
   return [
     GUARD_MARKER,
     `var __cbgMissing = ${vars}.filter(function (name) {`,
@@ -156,7 +197,7 @@ function guardScript(deps, itemName) {
     // unresolved - either way the request cannot be well formed.
     '  return v === undefined || v === null || v === "" || /^\\s*\\{\\{/.test(String(v));',
     "});",
-    "if (__cbgMissing.length) {",
+    `if (__cbgMissing.length${gate}) {`,
     `  pm.test(${label}, function () {`,
     `    pm.expect(__cbgMissing, "unresolved chained variable(s); produced by: " + ${producers}).to.eql([]);`,
     "  });",
@@ -186,7 +227,8 @@ export function injectChainedVarGuards(collection) {
       (e) => !(e.listen === "prerequest" && (e.script?.exec || []).some((l) => l.includes(GUARD_MARKER)))
     );
     const existing = events.find((e) => e.listen === "prerequest");
-    const lines = guardScript(deps, item.name);
+    const gate = (existing?.script?.exec || []).join("\n").match(FIXTURE_GATE_RE);
+    const lines = guardScript(deps, item.name, gate ? gate[1] : "");
     if (existing) {
       existing.script = { ...existing.script, type: existing.script?.type || "text/javascript", exec: [...lines, ...(existing.script?.exec || [])] };
       item.event = events;

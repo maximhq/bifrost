@@ -1,60 +1,57 @@
 import { Button } from "@/components/ui/button";
+import {
+	DropdownMenu,
+	DropdownMenuContent,
+	DropdownMenuRadioGroup,
+	DropdownMenuRadioItem,
+	DropdownMenuTrigger,
+} from "@/components/ui/dropdownMenu";
 import { matchWarpCommands, resolveWarpCommand, type WarpCommand } from "@/components/warp/warpCommands";
-import { cn } from "@/lib/utils";
 import { ProviderIconType, RenderProviderIcon } from "@/lib/constants/icons";
-import { warpModelLabel } from "./warpComposer.utils";
+import type { WarpModel } from "@/lib/types/warp";
+import { cn } from "@/lib/utils";
 import { Link } from "@tanstack/react-router";
-import { ArrowUp, Settings2, Square } from "lucide-react";
-import { useState } from "react";
+import { ArrowUp, ChevronDown, Settings2, Square } from "lucide-react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useTranslation } from "react-i18next";
 import TextareaAutosize from "react-textarea-autosize";
+import { hasProviderIcon, warpModelKey, warpModelLabel } from "./warpComposer.utils";
+import { WarpTrayActiveContext } from "./warpTrayContext";
 
 interface WarpComposerProps {
-	/** Runs a slash command. Returns true when the input should be cleared. */
 	onCommand?: (command: WarpCommand) => void;
 	isStreaming: boolean;
 	disabled?: boolean;
-	/**
-	 * Set when a question card is showing above. It only drops this control's own
-	 * top padding, since the card already supplies the gap - the two stay
-	 * separate cards rather than merging into one.
-	 */
-	attached?: boolean;
-	/** Shown with the provider's mark on the control row, so it is obvious what is answering. */
-	provider?: string;
-	model?: string;
+	/** A card that grows out of the top of the input box, such as a question awaiting an answer. */
+	tray?: ReactNode;
+	/** Every model the operator exposed, the default first. */
+	models: WarpModel[];
+	/** The model the next question runs on. */
+	selectedModel?: WarpModel;
+	onSelectModel: (model: WarpModel) => void;
+	/** Offers the link to Warp's settings. Only for callers who may change them. */
+	canConfigure?: boolean;
 	onSend: (question: string) => void;
-	/**
-	 * Holds a message typed while an answer is still streaming, to be sent once
-	 * it finishes. Without it a submit mid-answer is silently dropped, which
-	 * reads as the panel ignoring you.
-	 */
+	/** Holds a message submitted mid-answer until it finishes; without it the submit is dropped. */
 	onQueue?: (question: string) => void;
 	onStop: () => void;
 }
 
-/**
- * The question input at the foot of the dock.
- *
- * Two rows: the textarea owns the full width, and the controls sit on their own
- * line beneath it. A single row has to reserve horizontal space for the send
- * button, which crowds the text at the panel's narrow width and leaves the
- * button pressed against the rounded border. Stacking also gives the control row
- * somewhere to name the model that is answering.
- */
 export default function WarpComposer({
 	isStreaming,
 	disabled,
-	attached,
-	provider,
-	model,
+	tray,
+	models,
+	selectedModel,
+	onSelectModel,
+	canConfigure,
 	onCommand,
 	onSend,
 	onQueue,
 	onStop,
 }: WarpComposerProps) {
+	const { t } = useTranslation("shell");
 	const [value, setValue] = useState("");
-	// Which command the arrow keys have landed on. Reset whenever the list
-	// changes, so a shrinking list cannot leave the highlight past its end.
 	const [highlighted, setHighlighted] = useState(0);
 
 	const commands = onCommand ? matchWarpCommands(value) : [];
@@ -70,18 +67,13 @@ export default function WarpComposer({
 		const text = value.trim();
 		if (!text || disabled) return;
 
-		// A command is resolved before anything is sent, so "/clear" never reaches
-		// the model as a question - but only where there is a handler to run it.
-		// Without one, runCommand cleared the input and did nothing, so the
-		// message vanished with no answer and no error. The command menu is
-		// already gated the same way.
+		// Only with a handler: otherwise the input would clear and nothing would run.
 		const command = onCommand ? resolveWarpCommand(text) : undefined;
 		if (command) {
 			runCommand(command);
 			return;
 		}
 		if (isStreaming) {
-			// The answer in flight is not interrupted; the message waits for it.
 			if (!onQueue) return;
 			onQueue(text);
 			setValue("");
@@ -92,15 +84,13 @@ export default function WarpComposer({
 	};
 
 	return (
-		<div className={cn("shrink-0 px-3 pb-3", attached ? "pt-0" : "pt-3")}>
+		<div className="shrink-0 px-3 pt-3 pb-3">
 			{menuOpen && (
 				<div className="bg-popover mb-2 overflow-hidden rounded-md border shadow-sm" data-testid="warp-command-menu">
 					{commands.map((command, index) => (
 						<button
 							key={command.id}
 							type="button"
-							// Mouse and keyboard share one highlight, so moving the pointer
-							// does not leave two things looking selected.
 							onMouseEnter={() => setHighlighted(index)}
 							onClick={() => runCommand(command)}
 							data-testid={`warp-command-${command.id}`}
@@ -110,111 +100,253 @@ export default function WarpComposer({
 							)}
 						>
 							<span className="font-mono text-xs">/{command.name}</span>
-							<span className="text-muted-foreground truncate text-xs font-normal">{command.description}</span>
+							<span className="text-muted-foreground truncate text-xs font-normal">{t(command.descriptionKey)}</span>
 						</button>
 					))}
 				</div>
 			)}
-			<div className="focus-within:border-ring bg-background dark:bg-card flex flex-col gap-2 rounded-lg border p-2 transition-colors">
-				<TextareaAutosize
-					value={value}
-					onChange={(event) => setValue(event.target.value)}
-					// Enter sends, Shift+Enter breaks the line. Questions here are usually
-					// one line, so making the common case require a modifier would be the
-					// wrong default.
-					onKeyDown={(event) => {
-						// An IME commits its candidate with Enter, so acting on that
-						// keypress sends a half-composed question and swallows the commit.
-						// This sits ahead of the menu keys too: a commit must not drive
-						// the command list either. nativeEvent.isComposing is the reliable
-						// signal; keyCode 229 is the older equivalent some browsers report.
-						if (event.nativeEvent.isComposing || event.keyCode === 229) return;
-						// The menu owns the arrow keys and Enter only while it is open, so
-						// normal typing is untouched the rest of the time.
-						if (menuOpen) {
-							if (event.key === "ArrowDown") {
-								event.preventDefault();
-								setHighlighted((current) => (current + 1) % commands.length);
-								return;
-							}
-							if (event.key === "ArrowUp") {
-								event.preventDefault();
-								setHighlighted((current) => (current - 1 + commands.length) % commands.length);
-								return;
-							}
-							if (event.key === "Escape") {
-								event.preventDefault();
-								setValue("");
-								return;
+			{/* One shell for the tray and the input, so a card opens out of the input box and folds back into it. */}
+			<div className="has-[textarea:focus]:border-ring bg-background dark:bg-card flex flex-col overflow-hidden rounded-lg border transition-colors">
+				<WarpComposerTray tray={tray} />
+				<div className="flex flex-col gap-2 p-2">
+					<TextareaAutosize
+						value={value}
+						onChange={(event) => setValue(event.target.value)}
+						onKeyDown={(event) => {
+							// IME commits with Enter; keyCode 229 covers browsers without isComposing.
+							if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+							if (menuOpen) {
+								if (event.key === "ArrowDown") {
+									event.preventDefault();
+									setHighlighted((current) => (current + 1) % commands.length);
+									return;
+								}
+								if (event.key === "ArrowUp") {
+									event.preventDefault();
+									setHighlighted((current) => (current - 1 + commands.length) % commands.length);
+									return;
+								}
+								if (event.key === "Escape") {
+									event.preventDefault();
+									setValue("");
+									return;
+								}
+								if (event.key === "Enter" && !event.shiftKey) {
+									event.preventDefault();
+									runCommand(commands[Math.min(highlighted, commands.length - 1)]);
+									return;
+								}
 							}
 							if (event.key === "Enter" && !event.shiftKey) {
 								event.preventDefault();
-								runCommand(commands[Math.min(highlighted, commands.length - 1)]);
-								return;
+								submit();
 							}
-						}
-						if (event.key === "Enter" && !event.shiftKey) {
-							event.preventDefault();
-							submit();
-						}
-					}}
-					placeholder={
-						isStreaming && onQueue ? "Ask a follow-up, it is sent when this answer finishes..." : "Ask about your Bifrost data..."
-					}
-					disabled={disabled}
-					minRows={1}
-					maxRows={8}
-					data-testid="warp-composer-input"
-					className="placeholder:text-muted-foreground max-h-48 w-full resize-none bg-transparent px-1 text-sm outline-none disabled:opacity-50"
-				/>
-				<div className="flex items-center justify-between gap-2">
-					{/* Which model is answering. Warp runs on a model chosen separately
-					    from the traffic Bifrost serves, so naming it here is the
-					    difference between an answer you can weigh and one that arrived
-					    from nowhere.
-
-					    min-w-0 + truncate so a long model name shortens rather than
-					    pushing the send button out of the row. */}
-					{/* The model label is also the way into its settings. Someone reading
-					    "which model is this?" is one step from "and how do I change it?".
-					    The gear is always visible rather than appearing on hover - an
-					    affordance you have to discover by accident is not one. */}
-					<Link
-						to="/workspace/config/warp"
-						className="text-muted-foreground hover:text-foreground hover:bg-accent flex min-w-0 items-center gap-1.5 rounded px-1 py-0.5 text-xs transition-colors"
-						data-testid="warp-composer-model"
-					>
-						{provider && <RenderProviderIcon provider={provider as ProviderIconType} size="xs" className="size-3.5 shrink-0" />}
-						<span className="truncate">{warpModelLabel(provider, model)}</span>
-						<Settings2 className="size-3 shrink-0 opacity-60" />
-					</Link>
-					{isStreaming ? (
-						<Button
-							type="button"
-							size="icon"
-							variant="secondary"
-							onClick={onStop}
-							aria-label="Stop"
-							data-testid="warp-stop-btn"
-							className="size-7 shrink-0 rounded-full"
-						>
-							<Square className="size-3" />
-						</Button>
-					) : (
-						<Button
-							type="button"
-							size="icon"
-							onClick={submit}
-							disabled={!value.trim() || disabled}
-							aria-label="Send"
-							data-testid="warp-send-btn"
-							className="size-7 shrink-0 rounded-full"
-						>
-							<ArrowUp className="size-3.5" />
-						</Button>
-					)}
+						}}
+						placeholder={isStreaming && onQueue ? t("warp.composer.followUp") : t("warp.composer.placeholder")}
+						disabled={disabled}
+						minRows={1}
+						maxRows={8}
+						data-testid="warp-composer-input"
+						className="placeholder:text-muted-foreground max-h-48 w-full resize-none bg-transparent px-1 text-sm outline-none disabled:opacity-50"
+					/>
+					<div className="flex items-center justify-between gap-2">
+						<div className="flex min-w-0 items-center gap-0.5">
+							<WarpModelSwitcher models={models} selectedModel={selectedModel} onSelectModel={onSelectModel} />
+							{canConfigure && (
+								<Link
+									to="/workspace/config/warp"
+									aria-label={t("warp.composer.settings")}
+									title={t("warp.composer.settings")}
+									className="text-muted-foreground hover:text-foreground hover:bg-accent flex size-5 shrink-0 items-center justify-center rounded transition-colors"
+									data-testid="warp-composer-settings"
+								>
+									<Settings2 className="size-3" />
+								</Link>
+							)}
+						</div>
+						{isStreaming ? (
+							<Button
+								type="button"
+								size="icon"
+								variant="secondary"
+								onClick={onStop}
+								aria-label={t("warp.composer.stop")}
+								data-testid="warp-stop-btn"
+								className="size-7 shrink-0 rounded-full"
+							>
+								<Square className="size-3" />
+							</Button>
+						) : (
+							<Button
+								type="button"
+								size="icon"
+								onClick={submit}
+								disabled={!value.trim() || disabled}
+								aria-label={t("warp.composer.send")}
+								data-testid="warp-send-btn"
+								className="size-7 shrink-0 rounded-full"
+							>
+								<ArrowUp className="size-3.5" />
+							</Button>
+						)}
+					</div>
 				</div>
 			</div>
 		</div>
+	);
+}
+
+// Matches the tray's close transition, after which the closed card unmounts.
+const TRAY_CLOSE_MS = 180;
+const SPRING = "var(--warp-spring, cubic-bezier(0.165, 0.84, 0.44, 1))";
+// Folding back in accelerates out of rest and eases into the input, so it reads as drawn back rather than dropped.
+const FOLD = "cubic-bezier(0.645, 0.045, 0.355, 1)";
+
+/**
+ * The top of the input box. It opens by springing its measured height up from zero, so the card rises out of
+ * the input with the same overshoot as a sent message, and on close keeps the last card rendered while it folds
+ * back down. A pixel height, not grid rows: an fr track caps at its content, which flattens the spring's overshoot.
+ */
+function WarpComposerTray({ tray }: { tray?: ReactNode }) {
+	const hasTray = !!tray;
+	const kept = useRef<ReactNode>(tray);
+	if (tray) kept.current = tray;
+	const [mounted, setMounted] = useState(hasTray);
+	const [open, setOpen] = useState(hasTray);
+	const [height, setHeight] = useState(0);
+	const [content, setContent] = useState<HTMLDivElement | null>(null);
+	// Read here because the inline transitions below outrank a motion-reduce class.
+	const still = typeof window !== "undefined" && !!window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+
+	// Follows the card as it changes size, such as a confirm card's rows landing, so the frame never clips it.
+	useEffect(() => {
+		if (!content) return;
+		setHeight(content.offsetHeight);
+		const observer = new ResizeObserver(() => setHeight(content.offsetHeight));
+		observer.observe(content);
+		return () => observer.disconnect();
+	}, [content]);
+
+	useEffect(() => {
+		if (hasTray) {
+			setMounted(true);
+			// Two frames: the first paints the closed tray, so the second has something to transition from.
+			let inner = 0;
+			const outer = requestAnimationFrame(() => {
+				inner = requestAnimationFrame(() => setOpen(true));
+			});
+			return () => {
+				cancelAnimationFrame(outer);
+				cancelAnimationFrame(inner);
+			};
+		}
+		setOpen(false);
+		const timer = setTimeout(() => setMounted(false), TRAY_CLOSE_MS);
+		return () => clearTimeout(timer);
+	}, [hasTray]);
+
+	if (!mounted) return null;
+	return (
+		<div
+			className="overflow-hidden"
+			style={{
+				height: open ? height : 0,
+				transition: still ? "none" : open ? `height 380ms ${SPRING}` : `height ${TRAY_CLOSE_MS}ms ${FOLD}`,
+			}}
+			inert={!open}
+			data-testid="warp-composer-tray"
+		>
+			<div
+				ref={setContent}
+				className={cn(
+					// A lighter step of the input's grey: set apart from the white panel, still one unit with the input.
+					"bg-background/50 dark:bg-muted/20 border-b",
+					open ? "translate-y-0 opacity-100" : "translate-y-2 opacity-0",
+				)}
+				style={{
+					// In: rises on the spring a beat behind the frame. Out: fades first, so the fold never crushes visible text.
+					transition: still
+						? "none"
+						: open
+							? `opacity 180ms ease-out 30ms, translate 380ms ${SPRING} 20ms`
+							: "opacity 90ms ease-in, translate 150ms ease-in",
+				}}
+			>
+				<WarpTrayActiveContext.Provider value={hasTray}>{tray ?? kept.current}</WarpTrayActiveContext.Provider>
+			</div>
+		</div>
+	);
+}
+
+function WarpModelName({ model }: { model: WarpModel }) {
+	return (
+		<>
+			{hasProviderIcon(model.provider) && (
+				<RenderProviderIcon provider={model.provider as ProviderIconType} size="xs" className="size-3.5 shrink-0" />
+			)}
+			<span className="truncate">{warpModelLabel(model.provider, model.model)}</span>
+		</>
+	);
+}
+
+interface WarpModelSwitcherProps {
+	models: WarpModel[];
+	selectedModel?: WarpModel;
+	onSelectModel: (model: WarpModel) => void;
+}
+
+/**
+ * Names the model the next question runs on, and switches between the models
+ * the operator exposed when there is more than one.
+ *
+ * A menu over that fixed list rather than ModelSelector: this picks one of a
+ * handful of configured provider and model pairs, not a model from the catalog.
+ */
+function WarpModelSwitcher({ models, selectedModel, onSelectModel }: WarpModelSwitcherProps) {
+	const { t } = useTranslation("shell");
+	if (!selectedModel) return null;
+	const chipClassName = "text-muted-foreground flex min-w-0 items-center gap-1.5 rounded px-1 py-0.5 text-xs";
+	if (models.length < 2) {
+		return (
+			<span className={chipClassName} data-testid="warp-composer-model">
+				<WarpModelName model={selectedModel} />
+			</span>
+		);
+	}
+	return (
+		<DropdownMenu>
+			<DropdownMenuTrigger asChild>
+				<button
+					type="button"
+					aria-label={t("warp.composer.switchModel")}
+					className={cn(chipClassName, "hover:text-foreground hover:bg-accent cursor-pointer transition-colors")}
+					data-testid="warp-composer-model"
+				>
+					<WarpModelName model={selectedModel} />
+					<ChevronDown className="size-3 shrink-0 opacity-60" />
+				</button>
+			</DropdownMenuTrigger>
+			<DropdownMenuContent side="top" align="start" className="max-w-72" data-testid="warp-model-menu">
+				<DropdownMenuRadioGroup
+					value={warpModelKey(selectedModel)}
+					onValueChange={(key) => {
+						const next = models.find((model) => warpModelKey(model) === key);
+						if (next) onSelectModel(next);
+					}}
+				>
+					{models.map((model, index) => (
+						<DropdownMenuRadioItem
+							key={warpModelKey(model)}
+							value={warpModelKey(model)}
+							className="text-xs"
+							data-testid={`warp-model-option-${model.provider}-${model.model}`}
+						>
+							<WarpModelName model={model} />
+							{index === 0 && <span className="text-muted-foreground ml-auto pl-2 text-[10px]">{t("warp.composer.defaultModel")}</span>}
+						</DropdownMenuRadioItem>
+					))}
+				</DropdownMenuRadioGroup>
+			</DropdownMenuContent>
+		</DropdownMenu>
 	);
 }

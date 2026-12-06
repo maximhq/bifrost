@@ -2,8 +2,11 @@ package bifrost
 
 import (
 	"bytes"
+	"encoding/json"
 	"strings"
 
+	"github.com/maximhq/bifrost/core/providers/anthropic"
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	schemas "github.com/maximhq/bifrost/core/schemas"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -117,8 +120,131 @@ func containsAnyMarker(message string, markers []string) bool {
 	return false
 }
 
+// reasoningTokenWords are the family names every upstream uses when it refuses a
+// replayed reasoning token, whatever else the sentence says. OpenAI, Azure, xAI and
+// Bedrock's OpenAI-compatible surfaces say "encrypted content" or "encrypted
+// reasoning"; Bedrock Converse says "reasoningContent"; Anthropic says "thinking" and
+// "redacted_thinking"; Gemini and Vertex say "thought signature". These are the names
+// of the field, not the provider's verdict on it, which is why they hold still while
+// the verdict wording ("invalid", "corrupted", "not valid", "could not decrypt",
+// "different region") keeps changing.
+var reasoningTokenWords = []string{"encrypted", "reasoning", "thinking", "thought"}
+
+// reasoningConfigParams are request parameters that configure reasoning rather than
+// replay it. A 400 naming one is a configuration error -- an effort level or summary
+// mode the model does not take, a thinking budget outside Anthropic's documented
+// bounds, or a thinking mode the model has retired -- and the strip never touches
+// these parameters, so the retry would only earn the same 400.
+var reasoningConfigParams = []string{
+	"reasoning.effort",
+	"reasoning_effort",
+	"reasoning.summary",
+	"reasoning_summary",
+	"budget_tokens",
+	"thinking.type",
+	"thinking_budget",
+	"thinkingbudget",
+	"thinking_level",
+	"thinkinglevel",
+	"include_thoughts",
+	"includethoughts",
+}
+
+// thinkingPrefixBindingMismatchMarker is the lowercased phrase Anthropic adds to a thinking
+// block's signature refusal when the block is valid but the content before it changed.
+const thinkingPrefixBindingMismatchMarker = "bound to a different conversation"
+
+// shouldStripReasoningAfterClientError reports whether a failed attempt earns one more
+// try with the request's replayed reasoning tokens removed.
+//
+// The gate is a 400 whose message names a reasoning token, by family word alone. It
+// deliberately does not require the upstream's verdict wording: only Anthropic
+// documents its refusal text, and every mid-conversation provider or model switch
+// (bedrock to bedrock_mantle, Azure to Mantle, a per-turn router) produced a new
+// sentence per surface that the older verdict-based matcher missed, each time handing a
+// healable 400 straight to the client. Requiring the family word keeps an unrelated
+// 400 (context length, an unsupported parameter) from spending an upstream call that
+// would only return the same error.
+//
+// A 400 is the only class where the payload is the plausible cause: 401/403 are
+// identity, 404 is routing, 429 and 5xx are transient, and the ordinary retry classes
+// already own those. The caller pairs this with stripUnverifiableReasoning, which
+// returns false when the request carries no token, so the extra attempt is spent only
+// on requests that replay one. A 400 that names the family for another reason (a
+// missing thought_signature) costs one cheap call that is rejected before inference
+// and returns the same error; a successful response is never touched, because the
+// strip runs only after a refusal.
+//
+// Two exclusions are certain to earn the same 400 again. Anthropic's documented
+// "`thinking` or `redacted_thinking` blocks in the latest assistant message cannot be
+// modified": the strip drops those blocks. And a 400 that names a reasoning
+// configuration parameter (see reasoningConfigParams) but no replayed-token field:
+// the strip leaves the parameter in place.
+//
+// A thinking block "bound to a different conversation" is a third. Its signature is
+// valid, but the content before it changed since it was created. The client keeps the
+// block in its history, so the 400 returns next turn, and the 200 a stripped retry earns
+// carries a new block bound to a prefix with no thinking, which the client then replays
+// after the blocks it still holds. The caller gets the 400 and owns the fix: removing the
+// block from its history or sending thinking.block_binding.
+// https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/fix-bound-to-a-different-conversation
+func shouldStripReasoningAfterClientError(err *schemas.BifrostError) bool {
+	if err == nil || err.Error == nil || err.StatusCode == nil || *err.StatusCode != 400 {
+		return false
+	}
+	message := strings.ToLower(err.Error.Message)
+	if strings.Contains(message, "cannot be modified") || strings.Contains(message, thinkingPrefixBindingMismatchMarker) {
+		return false
+	}
+	if containsAnyMarker(message, reasoningConfigParams) && !namesEncryptedReasoningField(message) {
+		return false
+	}
+	return containsAnyMarker(message, reasoningTokenWords)
+}
+
+// shouldRetryThinkingWithDropBlock reports whether a "bound to a different conversation" 400
+// earns one resend of the unchanged request with thinking.block_binding "drop_block", so the
+// host drops only the block whose prefix changed and the turn answers. Unlike stripping every
+// thinking block, the reply is created against the history the client holds, so the next turn
+// carries no new bad block. The client still holds the old one, so each later turn of that
+// session repeats the 400 and this retry. Clients that cannot heal (claude-cli <= 2.1.250,
+// Codex) would otherwise get the same 400 on every turn.
+//
+// It fires once per request, only on a host that takes the binding beta, and never for token
+// counting or a caller that set block_binding itself: that caller asked for the 400.
+// https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/fix-bound-to-a-different-conversation
+func shouldRetryThinkingWithDropBlock(ctx *schemas.BifrostContext, req *schemas.BifrostRequest, err *schemas.BifrostError, baseProvider schemas.ModelProvider) bool {
+	if err == nil || err.Error == nil || err.StatusCode == nil || *err.StatusCode != 400 || req == nil ||
+		!strings.Contains(strings.ToLower(err.Error.Message), thinkingPrefixBindingMismatchMarker) ||
+		!anthropic.ProviderFeatures[baseProvider].ThinkingBinding || anthropic.ThinkingDropBlockRetry(ctx) {
+		return false
+	}
+	var rawBody []byte
+	var extraParams map[string]interface{}
+	switch {
+	case req.ResponsesRequest != nil:
+		rawBody = req.ResponsesRequest.RawRequestBody
+		if req.ResponsesRequest.Params != nil {
+			extraParams = req.ResponsesRequest.Params.ExtraParams
+		}
+	case req.ChatRequest != nil:
+		rawBody = req.ChatRequest.RawRequestBody
+		if req.ChatRequest.Params != nil {
+			extraParams = req.ChatRequest.Params.ExtraParams
+		}
+	default:
+		return false
+	}
+	return !anthropic.CallerSetThinkingBlockBinding(ctx, rawBody, extraParams["thinking"])
+}
+
 // isEncryptedReasoningRejection reports whether err is an upstream refusal to accept
-// replayed encrypted reasoning content.
+// replayed encrypted reasoning content, as far as the known phrasings go.
+//
+// It no longer gates the fail-soft retry; shouldStripReasoningAfterClientError does,
+// on status alone. This classifier labels the retry in logs and metrics, so an
+// operator can tell a recognised token refusal from a speculative strip after an
+// unrelated 400. A miss here costs a less specific log line, not a failed turn.
 //
 // encrypted_content is bound to the identity that minted it: the item id it was
 // issued with, the API key's organization, and the serving endpoint. A gateway
@@ -156,6 +282,11 @@ func isEncryptedReasoningRejection(err *schemas.BifrostError) bool {
 	// The strip drops the redacted block outright, so treating this as a fail-soft
 	// trigger would spend an upstream call to arrive at the same error, worse.
 	if strings.Contains(message, "cannot be modified") {
+		return false
+	}
+	// A prefix binding mismatch names the same signature, but the signature verified; the
+	// content before the block changed (see shouldStripReasoningAfterClientError).
+	if strings.Contains(message, thinkingPrefixBindingMismatchMarker) {
 		return false
 	}
 
@@ -278,6 +409,49 @@ func stripChatUnverifiableReasoning(ctx *schemas.BifrostContext, req *schemas.Bi
 
 	changed := false
 	for i := range rewritten {
+		// The chat analogue of the Responses call-id strip: the Gemini chat converter
+		// carries the thought signature inside tool_calls[].id as "<id>_ts_<signature>"
+		// and rebuilds it from there, so a history minted on the other platform has no
+		// reasoning detail to strip and the retry never fired. Cloned only when a strip
+		// is needed, so the caller's slices are never mutated.
+		if assistant := rewritten[i].ChatAssistantMessage; assistant != nil && len(assistant.ToolCalls) > 0 {
+			var cloned []schemas.ChatAssistantMessageToolCall
+			clone := func() {
+				if cloned == nil {
+					cloned = make([]schemas.ChatAssistantMessageToolCall, len(assistant.ToolCalls))
+					copy(cloned, assistant.ToolCalls)
+				}
+			}
+			for j := range assistant.ToolCalls {
+				if id := assistant.ToolCalls[j].ID; id != nil {
+					if base := providerUtils.StripThoughtSignature(*id); base != *id {
+						clone()
+						cloned[j].ID = &base
+					}
+				}
+				// The Gemini chat converter also replays the signature from
+				// extra_content.google.thought_signature.
+				if extra, ok := stripExtraContentThoughtSignature(assistant.ToolCalls[j].ExtraContent); ok {
+					clone()
+					cloned[j].ExtraContent = extra
+				}
+			}
+			if cloned != nil {
+				assistantCopy := *assistant
+				assistantCopy.ToolCalls = cloned
+				rewritten[i].ChatAssistantMessage = &assistantCopy
+				changed = true
+			}
+		}
+		if tool := rewritten[i].ChatToolMessage; tool != nil && tool.ToolCallID != nil {
+			if base := providerUtils.StripThoughtSignature(*tool.ToolCallID); base != *tool.ToolCallID {
+				toolCopy := *tool
+				toolCopy.ToolCallID = &base
+				rewritten[i].ChatToolMessage = &toolCopy
+				changed = true
+			}
+		}
+
 		assistant := rewritten[i].ChatAssistantMessage
 		if assistant == nil || len(assistant.ReasoningDetails) == 0 {
 			continue
@@ -300,6 +474,20 @@ func stripChatUnverifiableReasoning(ctx *schemas.BifrostContext, req *schemas.Bi
 	}
 	req.Input = rewritten
 	return true
+}
+
+// stripExtraContentThoughtSignature returns a copy of a tool call's extra_content without
+// google.thought_signature, and whether there was one to remove.
+func stripExtraContentThoughtSignature(extraContent json.RawMessage) (json.RawMessage, bool) {
+	const path = "google.thought_signature"
+	if len(extraContent) == 0 || !gjson.GetBytes(extraContent, path).Exists() {
+		return nil, false
+	}
+	stripped, err := sjson.DeleteBytes(extraContent, path)
+	if err != nil {
+		return nil, false
+	}
+	return stripped, true
 }
 
 // stripChatReasoningDetails returns the details with every signature and encrypted
@@ -353,6 +541,21 @@ func dropChatReasoningDetails(details []schemas.ChatReasoningDetails) ([]schemas
 // strip gets a single retry, so healing one field per attempt would need two upstream
 // calls to reach a payload the upstream accepts.
 var contentBlockReasoningCarriers = []string{"signature", "encrypted_content"}
+
+// contentBlockTypeEncryptedContent is the block type Codex multi_agent v1 uses to carry a
+// subagent task's ciphertext on an agent_message: {"type":"encrypted_content",
+// "encrypted_content":"..."}. The block holds nothing but that field.
+const contentBlockTypeEncryptedContent = "encrypted_content"
+
+// dropsWholeContentBlock reports whether the strip must remove a content block rather than
+// clear its encrypted_content. An "encrypted_content" block is nothing but the field, so a
+// blanked one is refused with "Missing required parameter:
+// 'input[N].content[M].encrypted_content'" (ticket 11340: a Codex subagent turn moved from
+// Azure East to Azure West). It carries no text, so dropping it loses nothing visible. Every
+// other block keeps its text and loses only the field.
+func dropsWholeContentBlock(blockType string) bool {
+	return blockType == contentBlockTypeEncryptedContent
+}
 
 // dropsWholeReasoningBlocks reports whether the upstream this request is bound for
 // requires a replayed thinking block to be deleted outright rather than emptied.
@@ -511,7 +714,8 @@ func joinRawJSONArray(parts [][]byte, sizeHint int) []byte {
 
 // stripContentBlockReasoningPayloads returns the message's content blocks with every
 // unverifiable reasoning payload removed -- signature and encrypted_content -- and
-// whether anything was removed. Anthropic thinking replayed over the Responses shape
+// whether anything was removed. A block of type "encrypted_content" is dropped whole (see
+// dropsWholeContentBlock). Anthropic thinking replayed over the Responses shape
 // carries its signature here rather than on the reasoning item, so clearing the
 // reasoning item's encrypted_content alone left the unverifiable half in place; the
 // block models encrypted_content too, so a block-only ciphertext survived the same way.
@@ -519,18 +723,22 @@ func stripContentBlockReasoningPayloads(content *schemas.ResponsesMessageContent
 	if content == nil || len(content.ContentBlocks) == 0 {
 		return nil, false
 	}
-	blocks := make([]schemas.ResponsesMessageContentBlock, len(content.ContentBlocks))
-	copy(blocks, content.ContentBlocks)
+	blocks := make([]schemas.ResponsesMessageContentBlock, 0, len(content.ContentBlocks))
 	changed := false
-	for i := range blocks {
-		if blocks[i].Signature != nil {
-			blocks[i].Signature = nil
+	for _, block := range content.ContentBlocks {
+		if dropsWholeContentBlock(string(block.Type)) {
+			changed = true
+			continue
+		}
+		if block.Signature != nil {
+			block.Signature = nil
 			changed = true
 		}
-		if blocks[i].EncryptedContent != nil {
-			blocks[i].EncryptedContent = nil
+		if block.EncryptedContent != nil {
+			block.EncryptedContent = nil
 			changed = true
 		}
+		blocks = append(blocks, block)
 	}
 	if !changed {
 		return nil, false
@@ -543,9 +751,10 @@ func stripContentBlockReasoningPayloads(content *schemas.ResponsesMessageContent
 // left with nothing to say -- no summary and no content blocks -- are dropped entirely
 // rather than forwarded as bare ids the upstream never issued.
 //
-// Summaries, ids, and every other item are preserved: the model loses the verbatim
+// Summaries, call ids and every other item are preserved: the model loses the verbatim
 // chain of thought from earlier turns but keeps the visible narrative, which is what
-// a client that never captured encrypted reasoning would have sent anyway.
+// a client that never captured encrypted reasoning would have sent anyway. On a retry to
+// OpenAI's Responses API item ids are not: see detachableItemTypes and clearsReplayedItemIDs.
 //
 // Both wire forms are handled, because the answer must be truthful for the caller to
 // decide whether a retry is worth an upstream call:
@@ -566,23 +775,21 @@ func stripResponsesEncryptedContent(ctx *schemas.BifrostContext, req *schemas.Bi
 		return false
 	}
 
-	// A reasoning item's id was issued by the identity that minted the encrypted_content
-	// this upstream just refused, so on a shape that resolves ids server-side it is no
-	// more replayable than the ciphertext was. /v1/responses and its token-counting twin
-	// accept an inline reasoning item whose id they never issued, and the id is worth
-	// keeping there because it is what links the item to the turn that produced it.
-	// /v1/responses/compact instead looks the id up and answers 404 "Items are not
-	// persisted when `store` is set to false", so a stripped retry that carries the id
-	// spends an upstream call only to earn a different error. Summary and content survive
-	// on both shapes -- those are the client's own bytes, not the upstream's handle.
+	targetProvider, targetModel, _ := req.GetRequestFields()
+	// Compaction looks a stripped reasoning id up and answers 404, so that id goes on every provider.
 	dropItemIDs := req.CompactionRequest != nil
+	clearIDs := clearsReplayedItemIDs(ctx, targetProvider, targetModel)
 
 	if ctx != nil {
 		if isLargePayload, ok := ctx.Value(schemas.BifrostContextKeyLargePayloadMode).(bool); ok && isLargePayload {
 			return false
 		}
 		if useRawBody, ok := ctx.Value(schemas.BifrostContextKeyUseRawRequestBody).(bool); ok && useRawBody {
-			return stripRawResponsesEncryptedContent(rawBodyRef, dropItemIDs)
+			// /anthropic/v1/messages is typed as Responses but its raw body is an Anthropic messages array.
+			if integrationType, _ := ctx.Value(schemas.BifrostContextKeyIntegrationType).(string); integrationType == "anthropic" {
+				return stripRawAnthropicChatThinking(rawBodyRef)
+			}
+			return stripRawResponsesEncryptedContent(rawBodyRef, dropItemIDs, clearIDs)
 		}
 	}
 
@@ -594,22 +801,56 @@ func stripResponsesEncryptedContent(ctx *schemas.BifrostContext, req *schemas.Bi
 
 	// Anthropic refuses a blanked signature on every turn it appears in, so there the
 	// only rewrite it accepts is deleting the block (see dropsWholeReasoningBlocks).
-	targetModel := ""
-	switch {
-	case req.ResponsesRequest != nil:
-		targetModel = req.ResponsesRequest.Model
-	case req.CountTokensRequest != nil:
-		targetModel = req.CountTokensRequest.Model
-	case req.CompactionRequest != nil:
-		targetModel = req.CompactionRequest.Model
-	}
 	dropWhole := dropsWholeReasoningBlocks(ctx, targetModel)
 
+	signedSearches := schemas.SignedToolSearchCalls(input)
 	stripped := make([]schemas.ResponsesMessage, 0, len(input))
 	changed := false
 
 	for _, message := range input {
 		messageChanged := false
+
+		// A tool search item is history, not reasoning: it outlives the signature Google put on it, and
+		// is held in decoded form so a converter can rebuild it without one.
+		if message.Type != nil && (*message.Type == schemas.ResponsesMessageTypeToolSearchCall || *message.Type == schemas.ResponsesMessageTypeToolSearchOutput) {
+			unsigned, signed := message.WithoutEncryptedContent()
+			if !signed && message.ResponsesToolMessage != nil && message.CallID != nil {
+				_, signed = signedSearches[*message.CallID] // the other half of a signed pair
+			}
+			if signed {
+				unsigned.ResponsesReasoning = nil
+				stripped = append(stripped, unsigned.WithoutPreservedBytes())
+				changed = true
+				continue
+			}
+		}
+
+		// Gemini and Vertex mint no encrypted_content: the thought signature rides on the
+		// function call, and the converters carry it inside the call id as
+		// "<id>_ts_<signature>" and rebuild thoughtSignature from that suffix on the way
+		// back in. A history minted on the other platform therefore had nothing below to
+		// strip, the strip reported false, and the one fail-soft retry never fired: the
+		// "Corrupted thought signature." 400 reached the client. The suffix IS the token
+		// here, so it is dropped from the call and from its output (both strip to the same
+		// base id, which is what keeps them paired), and from an item id the streaming path
+		// built from the call id. A tool item is never an emptied reasoning item, so it is
+		// appended here rather than routed through the survival check below.
+		if message.ResponsesToolMessage != nil && message.ResponsesToolMessage.CallID != nil {
+			callID := *message.ResponsesToolMessage.CallID
+			if base := providerUtils.StripThoughtSignature(callID); base != callID {
+				toolCopy := *message.ResponsesToolMessage
+				toolCopy.CallID = &base
+				message.ResponsesToolMessage = &toolCopy
+				if message.ID != nil {
+					if baseID := providerUtils.StripThoughtSignature(*message.ID); baseID != *message.ID {
+						message.ID = &baseID
+					}
+				}
+				changed = true
+				stripped = append(stripped, message)
+				continue
+			}
+		}
 
 		if message.ResponsesReasoning != nil && message.ResponsesReasoning.EncryptedContent != nil {
 			reasoningCopy := *message.ResponsesReasoning
@@ -671,8 +912,59 @@ func stripResponsesEncryptedContent(ctx *schemas.BifrostContext, req *schemas.Bi
 		return false
 	}
 
+	// stripped holds copies of the caller's items, so clearing a pointer here leaves theirs alone.
+	for i := range stripped {
+		if clearIDs && detachableItemTypes[responsesItemType(&stripped[i])] && !isReasoningReference(&stripped[i]) {
+			stripped[i].ID = nil
+		}
+	}
+
 	*inputRef = stripped
 	return true
+}
+
+// detachableItemTypes replay without an id; the strip clears theirs so none points at dropped reasoning.
+var detachableItemTypes = map[string]bool{
+	string(schemas.ResponsesMessageTypeReasoning):      true,
+	string(schemas.ResponsesMessageTypeMessage):        true,
+	string(schemas.ResponsesMessageTypeFunctionCall):   true,
+	string(schemas.ResponsesMessageTypeCustomToolCall): true,
+	string(schemas.ResponsesMessageTypeWebSearchCall):  true,
+	string(schemas.ResponsesMessageTypeComputerCall):   true,
+	string(schemas.ResponsesMessageTypeMCPCall):        true,
+	string(schemas.ResponsesMessageTypeMCPListTools):   true,
+}
+
+// clearsReplayedItemIDs reports whether the retry goes to OpenAI's Responses API, the only upstream that pairs item ids with reasoning.
+func clearsReplayedItemIDs(ctx *schemas.BifrostContext, provider schemas.ModelProvider, model string) bool {
+	switch schemas.ResolveBaseProvider(ctx, provider) {
+	case schemas.OpenAI, schemas.Azure:
+		return !schemas.IsAnthropicModelFamily(ctx, model)
+	}
+	return false
+}
+
+// isReasoningReference reports an id-only reasoning item, which resolves server-side and keeps its id.
+func isReasoningReference(message *schemas.ResponsesMessage) bool {
+	if responsesItemType(message) != string(schemas.ResponsesMessageTypeReasoning) || message.Content != nil {
+		return false
+	}
+	reasoning := message.ResponsesReasoning
+	return reasoning == nil || (len(reasoning.Summary) == 0 && reasoning.EncryptedContent == nil)
+}
+
+// responsesItemType returns an input item's wire type, inferring it for the untyped
+// reasoning and role-only message shapes.
+func responsesItemType(message *schemas.ResponsesMessage) string {
+	switch {
+	case message.Type != nil:
+		return string(*message.Type)
+	case message.ResponsesReasoning != nil:
+		return string(schemas.ResponsesMessageTypeReasoning)
+	case message.Role != nil:
+		return string(schemas.ResponsesMessageTypeMessage)
+	}
+	return ""
 }
 
 // stripRawResponsesEncryptedContent applies the same rewrite to a buffered raw request
@@ -680,8 +972,8 @@ func stripResponsesEncryptedContent(ctx *schemas.BifrostContext, req *schemas.Bi
 // Each surviving item keeps its original bytes (minus the deleted fields) so fields
 // Bifrost's schema does not model are not lost on the way through.
 //
-// dropItemIDs carries the caller's shape decision, described at its assignment.
-func stripRawResponsesEncryptedContent(rawBody *[]byte, dropItemIDs bool) bool {
+// dropItemIDs and clearIDs carry the caller's target decisions, described at their assignment.
+func stripRawResponsesEncryptedContent(rawBody *[]byte, dropItemIDs, clearIDs bool) bool {
 	if rawBody == nil {
 		return false
 	}
@@ -699,6 +991,30 @@ func stripRawResponsesEncryptedContent(rawBody *[]byte, dropItemIDs bool) bool {
 	for _, item := range input.Array() {
 		rest := item.Raw
 		itemChanged := false
+
+		// The raw analogue of the call-id strip on the typed path: a Gemini/Vertex thought
+		// signature lives in call_id (and in an item id built from it), not in any
+		// reasoning field. Rewritten in place and appended directly, since a tool item can
+		// never be an emptied reasoning item.
+		if callID := gjson.Get(rest, "call_id"); callID.Type == gjson.String {
+			if base := providerUtils.StripThoughtSignature(callID.Str); base != callID.Str {
+				updated, err := sjson.Set(rest, "call_id", base)
+				if err != nil {
+					items = append(items, item.Raw)
+					continue
+				}
+				if itemID := gjson.Get(updated, "id"); itemID.Type == gjson.String {
+					if baseID := providerUtils.StripThoughtSignature(itemID.Str); baseID != itemID.Str {
+						if withID, err := sjson.Set(updated, "id", baseID); err == nil {
+							updated = withID
+						}
+					}
+				}
+				changed = true
+				items = append(items, updated)
+				continue
+			}
+		}
 
 		if gjson.Get(rest, "encrypted_content").Exists() {
 			updated, err := sjson.Delete(rest, "encrypted_content")
@@ -728,6 +1044,10 @@ func stripRawResponsesEncryptedContent(rawBody *[]byte, dropItemIDs bool) bool {
 			var rebuiltBlocks [][]byte
 			contentChanged := false
 			for _, block := range contentResult.Array() {
+				if dropsWholeContentBlock(block.Get("type").Str) {
+					contentChanged = true
+					continue
+				}
 				blockRaw := []byte(block.Raw)
 				for _, field := range contentBlockReasoningCarriers {
 					if !gjson.GetBytes(blockRaw, field).Exists() {
@@ -741,7 +1061,13 @@ func stripRawResponsesEncryptedContent(rawBody *[]byte, dropItemIDs bool) bool {
 				}
 				rebuiltBlocks = append(rebuiltBlocks, blockRaw)
 			}
-			if contentChanged {
+			if contentChanged && len(rebuiltBlocks) == 0 {
+				// Every block was dropped. Remove content so the empty-item check below drops
+				// the item: providers reject an empty content array outright.
+				if updated, err := sjson.Delete(rest, "content"); err == nil {
+					rest, itemChanged = updated, true
+				}
+			} else if contentChanged {
 				if updated, err := sjson.SetRawBytes([]byte(rest), "content", joinRawJSONArray(rebuiltBlocks, len(rest))); err == nil {
 					rest, itemChanged = string(updated), true
 				}
@@ -765,6 +1091,24 @@ func stripRawResponsesEncryptedContent(rawBody *[]byte, dropItemIDs bool) bool {
 	}
 	if !changed {
 		return false
+	}
+
+	for i, item := range items {
+		itemType := gjson.Get(item, "type").Str
+		if itemType == "" && gjson.Get(item, "role").Exists() {
+			itemType = string(schemas.ResponsesMessageTypeMessage)
+		}
+		if !clearIDs || !detachableItemTypes[itemType] || !gjson.Get(item, "id").Exists() {
+			continue
+		}
+		// A bare reasoning reference resolves server-side, see isReasoningReference.
+		if itemType == string(schemas.ResponsesMessageTypeReasoning) && len(gjson.Get(item, "summary").Array()) == 0 &&
+			!gjson.Get(item, "content").Exists() && !gjson.Get(item, "encrypted_content").Exists() {
+			continue
+		}
+		if withoutID, err := sjson.Delete(item, "id"); err == nil {
+			items[i] = withoutID
+		}
 	}
 
 	updated, err := sjson.SetRawBytes(body, "input", []byte("["+strings.Join(items, ",")+"]"))

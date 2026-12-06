@@ -21,42 +21,43 @@ import (
 	"github.com/bytedance/sonic"
 	"github.com/fasthttp/router"
 	bifrost "github.com/maximhq/bifrost/core"
+	"github.com/tidwall/gjson"
 
+	"github.com/maximhq/bifrost/core/providers/typesafe"
 	"github.com/maximhq/bifrost/core/schemas"
-	"github.com/maximhq/bifrost/framework/modelcatalog"
-	"github.com/maximhq/bifrost/transports/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/valyala/fasthttp"
 )
-
-// forwardProviderHeaders forwards provider response headers to the HTTP response.
-func forwardProviderHeaders(ctx *fasthttp.RequestCtx, headers map[string]string) {
-	for key, value := range headers {
-		ctx.Response.Header.Set(key, value)
-	}
-}
 
 // forwardProviderHeadersFromContext extracts provider response headers from the bifrost context
 // and forwards them to the HTTP response. This ensures error responses also include provider headers.
 func forwardProviderHeadersFromContext(ctx *fasthttp.RequestCtx, bifrostCtx *schemas.BifrostContext) {
 	if headers, ok := bifrostCtx.Value(schemas.BifrostContextKeyProviderResponseHeaders).(map[string]string); ok {
-		forwardProviderHeaders(ctx, headers)
+		lib.ForwardProviderResponseHeaders(ctx, headers)
 	}
 }
 
 // CompletionHandler manages HTTP requests for completion operations
 type CompletionHandler struct {
-	modelsManager ModelsManager
-	client        *bifrost.Bifrost
-	config        *lib.Config
+	accessResolver AccessResolver
+	client         *bifrost.Bifrost
+	config         *lib.Config
 }
 
-// NewInferenceHandler creates a new completion handler instance
-func NewInferenceHandler(modelsManager ModelsManager, client *bifrost.Bifrost, config *lib.Config) *CompletionHandler {
-	return &CompletionHandler{
-		modelsManager: modelsManager,
-		client:        client,
-		config:        config,
+// NewInferenceHandler creates a new completion handler instance. client and config are required;
+// accessResolver may be nil, which leaves a model listing's provider fan-out unnarrowed.
+func NewInferenceHandler(accessResolver AccessResolver, client *bifrost.Bifrost, config *lib.Config) (*CompletionHandler, error) {
+	if client == nil {
+		return nil, MissingDependency("inference", "client")
 	}
+	if config == nil {
+		return nil, MissingDependency("inference", "config")
+	}
+	return &CompletionHandler{
+		accessResolver: accessResolver,
+		client:         client,
+		config:         config,
+	}, nil
 }
 
 // resolveModelAndProvider parses the model string. An empty provider is allowed here —
@@ -139,6 +140,7 @@ var chatParamsKnownFields = map[string]bool{
 	"parallel_tool_calls":    true,
 	"presence_penalty":       true,
 	"prompt_cache_key":       true,
+	"prompt_cache_options":   true,
 	"prompt_cache_retention": true,
 	"reasoning":              true,
 	"reasoning_effort":       true,
@@ -160,10 +162,12 @@ var chatParamsKnownFields = map[string]bool{
 
 var responsesParamsKnownFields = map[string]bool{
 	"model":                  true,
+	"access_programs":        true,
 	"input":                  true,
 	"fallbacks":              true,
 	"stream":                 true,
 	"background":             true,
+	"background_options":     true,
 	"conversation":           true,
 	"include":                true,
 	"instructions":           true,
@@ -173,6 +177,7 @@ var responsesParamsKnownFields = map[string]bool{
 	"parallel_tool_calls":    true,
 	"previous_response_id":   true,
 	"prompt_cache_key":       true,
+	"prompt_cache_options":   true,
 	"prompt_cache_retention": true,
 	"reasoning":              true,
 	"safety_identifier":      true,
@@ -207,6 +212,9 @@ var embeddingParamsKnownFields = map[string]bool{
 	"fallbacks":       true,
 	"encoding_format": true,
 	"dimensions":      true,
+	"task_type":       true,
+	"title":           true,
+	"auto_truncate":   true,
 }
 
 var rerankParamsKnownFields = map[string]bool{
@@ -222,6 +230,21 @@ var rerankParamsKnownFields = map[string]bool{
 }
 
 var decisionParamsKnownFields = map[string]bool{
+	"model":             true,
+	"input":             true,
+	"questions":         true,
+	"safety_identifier": true,
+	"fallbacks":         true,
+	// The deprecated map form's input. Next to "input" it is dropped, not
+	// forwarded as a provider extension that could override the real state.
+	"state": true,
+
+	"prompt_cache_key":     true,
+	"prompt_cache_options": true,
+}
+
+// Known fields for DecisionMapFormRequest, the deprecated /v1/decisions body.
+var decisionMapFormKnownFields = map[string]bool{
 	"model":     true,
 	"state":     true,
 	"questions": true,
@@ -376,6 +399,8 @@ var transcriptionParamsKnownFields = map[string]bool{
 	"prompt":          true,
 	"response_format": true,
 	"file_format":     true,
+
+	"timestamp_granularities[]": true,
 }
 
 var batchCreateParamsKnownFields = map[string]bool{
@@ -560,8 +585,79 @@ type CompactionHTTPRequest struct {
 }
 
 // EmbeddingRequest is a bifrost embedding request
+// EmbeddingRequestInput is a union of the input shapes /v1/embeddings accepts:
+//
+//	Str    → "input": "text"                              (single text shorthand)
+//	Strs   → "input": ["text1", "text2"]                   (multi-text shorthand)
+//	Tokens → "input": [15339, 1917]                        (single pre-tokenized input)
+//	TokenB → "input": [[15339, 1917], [9906]]               (several pre-tokenized inputs)
+//	Items  → "input": [[{"type":"text",...}], ...]         (multimodal parts)
+//	         "input": [{"content": [...], "params": {...}}] (per-item parameter overrides)
+//
+// The last two are both handled by EmbeddingInputItem, which accepts either shape per entry,
+// so one array may mix plain content entries and entries carrying their own params.
+type EmbeddingRequestInput struct {
+	Str          *string
+	Strs         []string
+	Tokens       []int
+	TokenBatches [][]int
+	Items        []schemas.EmbeddingInputItem
+}
+
+func (e *EmbeddingRequestInput) UnmarshalJSON(data []byte) error {
+	var str string
+	if err := sonic.Unmarshal(data, &str); err == nil {
+		e.Str = &str
+		return nil
+	}
+	var strs []string
+	if err := sonic.Unmarshal(data, &strs); err == nil {
+		e.Strs = strs
+		return nil
+	}
+	// Both token forms must precede Items: a bare number array would otherwise be read as
+	// an item list and fail to decode.
+	var tokens []int
+	if err := sonic.Unmarshal(data, &tokens); err == nil {
+		e.Tokens = tokens
+		return nil
+	}
+	var tokenBatches [][]int
+	if err := sonic.Unmarshal(data, &tokenBatches); err == nil {
+		e.TokenBatches = tokenBatches
+		return nil
+	}
+	return sonic.Unmarshal(data, &e.Items)
+}
+
+// toEmbeddingInput normalises every input variant into []EmbeddingInputItem.
+func (e *EmbeddingRequestInput) toEmbeddingInput() []schemas.EmbeddingInputItem {
+	switch {
+	case e.Str != nil:
+		t := *e.Str
+		return []schemas.EmbeddingInputItem{{Content: schemas.EmbeddingContent{{Type: schemas.EmbeddingContentPartTypeText, Text: &t}}}}
+	case len(e.Strs) > 0:
+		items := make([]schemas.EmbeddingInputItem, len(e.Strs))
+		for i, str := range e.Strs {
+			sc := str
+			items[i] = schemas.EmbeddingInputItem{Content: schemas.EmbeddingContent{{Type: schemas.EmbeddingContentPartTypeText, Text: &sc}}}
+		}
+		return items
+	case len(e.Tokens) > 0:
+		return []schemas.EmbeddingInputItem{{Content: schemas.EmbeddingContent{{Type: schemas.EmbeddingContentPartTypeTokens, Tokens: e.Tokens}}}}
+	case len(e.TokenBatches) > 0:
+		items := make([]schemas.EmbeddingInputItem, len(e.TokenBatches))
+		for i, tokens := range e.TokenBatches {
+			items[i] = schemas.EmbeddingInputItem{Content: schemas.EmbeddingContent{{Type: schemas.EmbeddingContentPartTypeTokens, Tokens: tokens}}}
+		}
+		return items
+	}
+	return e.Items
+}
+
+// EmbeddingRequest is a bifrost embedding request.
 type EmbeddingRequest struct {
-	Input *schemas.EmbeddingInput `json:"input"`
+	Input EmbeddingRequestInput `json:"input"`
 	BifrostParams
 	*schemas.EmbeddingParameters
 }
@@ -576,8 +672,24 @@ type RerankRequest struct {
 
 // DecisionHandlerRequest is a bifrost decision request
 type DecisionHandlerRequest struct {
-	State     interface{}                         `json:"state"`
-	Questions map[string]schemas.DecisionQuestion `json:"questions"`
+	Input            schemas.DecisionInput      `json:"input"`
+	Questions        []schemas.DecisionQuestion `json:"questions"`
+	SafetyIdentifier *string                    `json:"safety_identifier,omitempty"`
+	BifrostParams
+
+	PromptCacheKey     *string                     `json:"prompt_cache_key,omitempty"`
+	PromptCacheOptions *schemas.PromptCacheOptions `json:"prompt_cache_options,omitempty"`
+}
+
+// DecisionMapFormRequest is a /v1/decisions request in the deprecated map
+// form: a state plus questions keyed by name, answered by answers keyed by the
+// same names. Its questions are Typesafe's System One questions (written with
+// "kind" for "type"), so it is decoded and converted through the Typesafe
+// package. It stays served for callers written against it; new callers send
+// DecisionHandlerRequest.
+type DecisionMapFormRequest struct {
+	State     interface{}                          `json:"state"`
+	Questions map[string]typesafe.TypesafeQuestion `json:"questions"`
 	BifrostParams
 }
 
@@ -769,6 +881,9 @@ func (h *CompletionHandler) RegisterRoutes(r *router.Router, middlewares ...sche
 
 	// Model endpoints
 	r.GET("/v1/models", lib.ChainMiddlewares(h.listModels, baseMiddlewares...))
+	// Catch-all so a model can be addressed the way it is everywhere else: "provider/model".
+	modelRetrieveMW := append([]schemas.BifrostHTTPMiddleware{createRequestTypeMiddleware(schemas.ModelRetrieveRequest)}, middlewares...)
+	r.GET("/v1/models/{model:*}", lib.ChainMiddlewares(h.modelRetrieve, modelRetrieveMW...))
 
 	// Completion endpoints (non-parameterized)
 	r.POST("/v1/completions", lib.ChainMiddlewares(h.textCompletion, baseMiddlewares...))
@@ -867,10 +982,10 @@ func (h *CompletionHandler) RegisterRoutes(r *router.Router, middlewares ...sche
 // integration routes that list models; a handler wired without one leaves the fan-out alone,
 // because narrowing is an optimization over the answer and not the check that produces it.
 func (h *CompletionHandler) applyListModelsProviderFilter(bifrostCtx *schemas.BifrostContext) {
-	if h.modelsManager == nil {
+	if h.accessResolver == nil {
 		return
 	}
-	h.modelsManager.NarrowListModelsProviders(bifrostCtx)
+	h.accessResolver.NarrowListModelsProviders(bifrostCtx)
 }
 
 // listModels handles GET /v1/models - Process list models requests
@@ -936,7 +1051,7 @@ func (h *CompletionHandler) listModels(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	enrichListModelsResponse(resp, h.config.ModelCatalog)
+	h.config.ModelCatalog.EnrichListModelsResponse(resp)
 	if resp != nil {
 		lib.ApplyBifrostResponseHeaders(ctx, bifrostCtx, resp.ExtraFields)
 	}
@@ -944,26 +1059,64 @@ func (h *CompletionHandler) listModels(ctx *fasthttp.RequestCtx) {
 	SendJSON(ctx, resp)
 }
 
-func enrichListModelsResponse(resp *schemas.BifrostListModelsResponse, catalog *modelcatalog.ModelCatalog) {
-	if resp == nil || len(resp.Data) == 0 {
+// modelRetrieve handles GET /v1/models/{model} - retrieve a single model's metadata
+func (h *CompletionHandler) modelRetrieve(ctx *fasthttp.RequestCtx) {
+	provider, model, err := modelRetrieveTarget(ctx)
+	if err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
 		return
 	}
 
-	if catalog == nil {
+	bifrostCtx, cancel := lib.ConvertToBifrostContext(ctx, h.config)
+	defer cancel() // Ensure cleanup on function exit
+	if bifrostCtx == nil {
+		SendError(ctx, fasthttp.StatusBadRequest, "Failed to convert context")
 		return
 	}
 
-	for i := range resp.Data {
-		modelEntry := resp.Data[i]
-		provider, modelName := schemas.ParseModelString(modelEntry.ID, "")
-		pricingEntry := catalog.GetPricingEntryForModel(modelName, provider)
-		if pricingEntry == nil && modelEntry.Alias != nil {
-			pricingEntry = catalog.GetPricingEntryForModel(*modelEntry.Alias, provider)
-		}
-		// Same mapping ctx.GetModelInfo hands to plugins, so the two never drift.
-		modelcatalog.ApplyModelInfo(&modelEntry, pricingEntry)
-		resp.Data[i] = modelEntry
+	resp, bifrostErr := h.client.ModelRetrieveRequest(bifrostCtx, &schemas.BifrostModelRetrieveRequest{
+		Provider: provider,
+		Model:    model,
+	})
+	if bifrostErr != nil {
+		forwardProviderHeadersFromContext(ctx, bifrostCtx)
+		SendBifrostError(ctx, bifrostErr)
+		return
 	}
+
+	h.config.ModelCatalog.EnrichModelRetrieveResponse(resp)
+	if resp != nil {
+		lib.ApplyBifrostResponseHeaders(ctx, bifrostCtx, resp.ExtraFields)
+	}
+	SendJSON(ctx, resp)
+}
+
+// modelRetrieveTarget resolves the provider and model a GET /v1/models/{model} request names.
+func modelRetrieveTarget(ctx *fasthttp.RequestCtx) (schemas.ModelProvider, string, error) {
+	rawModel, _ := ctx.UserValue("model").(string)
+	// The router hands the catch-all over still percent-encoded, and OpenAI SDKs send "provider%2Fmodel".
+	decodedModel, err := url.PathUnescape(rawModel)
+	if err != nil {
+		return "", "", errors.New("invalid model encoding")
+	}
+	rawModel = strings.Trim(strings.TrimSpace(decodedModel), "/")
+	if rawModel == "" {
+		return "", "", errors.New("model is required")
+	}
+
+	// ?provider= wins: ParseModelString only splits on a known provider, so a custom
+	// provider's name would otherwise be read as part of the model.
+	provider := schemas.ModelProvider(ctx.QueryArgs().Peek("provider"))
+	model := rawModel
+	if provider != "" {
+		model = strings.TrimPrefix(rawModel, string(provider)+"/")
+	} else {
+		provider, model = schemas.ParseModelString(rawModel, "")
+	}
+	if provider == "" {
+		return "", "", errors.New("provider is required: prefix the model with it or pass ?provider=")
+	}
+	return provider, model, nil
 }
 
 // prepareTextCompletionRequest prepares a BifrostTextCompletionRequest from the HTTP request body
@@ -1025,7 +1178,7 @@ func (h *CompletionHandler) textCompletion(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	// Send successful response
-	SendJSON(ctx, resp)
+	SendJSON(ctx, resp.WithPreservedUsage())
 }
 
 // prepareChatCompletionRequest prepares a BifrostChatRequest from a ChatRequest
@@ -1104,7 +1257,7 @@ func (h *CompletionHandler) chatCompletion(ctx *fasthttp.RequestCtx) {
 	}
 	// Send successful response
 	mt, mh := startTransportSpan(ctx, "response-marshal")
-	SendJSON(ctx, resp)
+	SendJSON(ctx, resp.WithPreservedUsage())
 	if mt != nil {
 		mt.EndSpan(mh, schemas.SpanStatusOk, "")
 	}
@@ -1184,8 +1337,12 @@ func prepareEmbeddingRequest(ctx *fasthttp.RequestCtx, config *lib.Config) (*Emb
 	if err != nil {
 		return nil, nil, err
 	}
-	if req.Input == nil || (req.Input.Text == nil && req.Input.Texts == nil && req.Input.Embedding == nil && req.Input.Embeddings == nil) {
+	contents := req.Input.toEmbeddingInput()
+	if len(contents) == 0 {
 		return nil, nil, fmt.Errorf("input is required for embeddings")
+	}
+	if err := schemas.ValidateEmbeddingInput(contents); err != nil {
+		return nil, nil, err
 	}
 	if req.EmbeddingParameters == nil {
 		req.EmbeddingParameters = &schemas.EmbeddingParameters{}
@@ -1194,7 +1351,7 @@ func prepareEmbeddingRequest(ctx *fasthttp.RequestCtx, config *lib.Config) (*Emb
 	return req, &schemas.BifrostEmbeddingRequest{
 		Provider:  base.Provider,
 		Model:     base.ModelName,
-		Input:     req.Input,
+		Input:     contents,
 		Params:    req.EmbeddingParameters,
 		Fallbacks: base.Fallbacks,
 	}, nil
@@ -1300,30 +1457,151 @@ func (h *CompletionHandler) rerank(ctx *fasthttp.RequestCtx) {
 	SendJSON(ctx, resp)
 }
 
-// prepareDecisionRequest prepares a BifrostDecisionRequest from the HTTP request body
-func prepareDecisionRequest(ctx *fasthttp.RequestCtx, config *lib.Config) (*DecisionHandlerRequest, *schemas.BifrostDecisionRequest, error) {
-	req, base, err := prepareRequest[DecisionHandlerRequest](ctx, config, decisionParamsKnownFields)
+// prepareDecisionRequest prepares a BifrostDecisionRequest from the HTTP
+// request body. The body is read as the normalized request first; one that does
+// not decode as it is read as the deprecated map form, whose questions are an
+// object keyed by name rather than a list. mapForm reports which, so the
+// response is rendered in the same form.
+func prepareDecisionRequest(ctx *fasthttp.RequestCtx, config *lib.Config) (req *schemas.BifrostDecisionRequest, mapForm bool, err error) {
+	files, err := readDecisionMultipart(ctx)
 	if err != nil {
-		return nil, nil, err
+		return nil, false, err
 	}
-	if req.State == nil {
-		return nil, nil, fmt.Errorf("state is required for decision")
+	handlerReq, base, decodeErr := prepareRequest[DecisionHandlerRequest](ctx, config, decisionParamsKnownFields)
+	if decodeErr != nil {
+		if files != nil {
+			return nil, true, fmt.Errorf("a multipart decision request needs the input form in its request part")
+		}
+		req, err := prepareDecisionMapFormRequest(ctx, config)
+		return req, true, err
+	}
+	// Decoding reads an absent input and an explicit null the same way. A null
+	// input is forwarded as a null state, so only an absent key is rejected.
+	if !gjson.GetBytes(ctx.PostBody(), "input").Exists() {
+		return nil, false, fmt.Errorf("input is required for decision")
+	}
+	if len(handlerReq.Questions) == 0 {
+		return nil, false, fmt.Errorf("questions are required for decision")
+	}
+	if err := attachDecisionFiles(&handlerReq.Input, files); err != nil {
+		return nil, false, err
+	}
+	return &schemas.BifrostDecisionRequest{
+		Provider:         base.Provider,
+		Model:            base.ModelName,
+		Input:            handlerReq.Input,
+		Questions:        handlerReq.Questions,
+		SafetyIdentifier: handlerReq.SafetyIdentifier,
+		Fallbacks:        base.Fallbacks,
+		ExtraParams:      base.ExtraParams,
+
+		PromptCacheKey:     handlerReq.PromptCacheKey,
+		PromptCacheOptions: handlerReq.PromptCacheOptions,
+	}, false, nil
+}
+
+// readDecisionMultipart reads a multipart decision request: the JSON in its "request"
+// part replaces the body, so it decodes exactly as a JSON request does, and the file
+// parts are returned for attachDecisionFiles. A JSON request returns no files.
+func readDecisionMultipart(ctx *fasthttp.RequestCtx) (map[string][]byte, error) {
+	boundary := ctx.Request.Header.MultipartFormBoundary()
+	if len(boundary) == 0 {
+		return nil, nil
+	}
+	request, files, err := lib.ReadMultipartRequest(ctx.Request.Body(), string(boundary))
+	if err != nil {
+		return nil, err
+	}
+	ctx.Request.SetBody(request)
+	ctx.Request.Header.SetContentType("application/json")
+	return files, nil
+}
+
+// attachDecisionFiles gives each part that names a file part, an image sent by
+// reference or an input_file, the bytes of the file part its name points at, so a
+// large file arrives as raw bytes rather than base64 in the JSON. files is nil for a
+// JSON request, where no part can name a file. Only what the request cannot be built
+// from is rejected, each a 400 Typesafe's own multipart rules also give: a name with
+// no file part, two parts naming one file, and a file part no part names. An image's
+// file part takes precedence over its data; an input_file sends its bytes one way
+// only, so naming a file part as well as sending data or a url is rejected.
+func attachDecisionFiles(input *schemas.DecisionInput, files map[string][]byte) error {
+	used := make(map[string]string, len(files))
+	for m := range input.Messages {
+		parts := input.Messages[m].Content.Parts
+		for i := range parts {
+			part := &parts[i]
+			if part.Name == nil {
+				continue
+			}
+			var label string
+			switch {
+			case part.IsAsset():
+				label = fmt.Sprintf("input_image part %q", *part.ID)
+			case part.Type == schemas.DecisionInputPartTypeFile:
+				label = "input_file part"
+				if part.Data.File != nil || part.URL != nil {
+					return fmt.Errorf("input_file part names file part %q and also sends data or url; send its bytes one way", *part.Name)
+				}
+			default:
+				continue
+			}
+			if files == nil {
+				return fmt.Errorf("%s names file part %q, which needs a multipart request", label, *part.Name)
+			}
+			data, ok := files[*part.Name]
+			if !ok {
+				return fmt.Errorf("%s names part %q, which the request does not carry", label, *part.Name)
+			}
+			if other, taken := used[*part.Name]; taken {
+				return fmt.Errorf("%s and %s both name part %q", other, label, *part.Name)
+			}
+			used[*part.Name] = label
+			part.Data.File = data
+		}
+	}
+	for name := range files {
+		if _, ok := used[name]; !ok {
+			return fmt.Errorf("multipart part %q is not named by any input_image or input_file part", name)
+		}
+	}
+	return nil
+}
+
+// prepareDecisionMapFormRequest prepares a BifrostDecisionRequest from a
+// map-form body: the state becomes the input and the questions are normalized
+// through the Typesafe converter.
+func prepareDecisionMapFormRequest(ctx *fasthttp.RequestCtx, config *lib.Config) (*schemas.BifrostDecisionRequest, error) {
+	req, base, err := prepareRequest[DecisionMapFormRequest](ctx, config, decisionMapFormKnownFields)
+	if err != nil {
+		return nil, err
+	}
+	// An explicit null state is SDK-valid and forwarded; only an absent key is
+	// rejected here.
+	if req.State == nil && !gjson.GetBytes(ctx.PostBody(), "state").Exists() {
+		return nil, fmt.Errorf("state is required for decision")
 	}
 	if len(req.Questions) == 0 {
-		return nil, nil, fmt.Errorf("questions are required for decision")
+		return nil, fmt.Errorf("questions are required for decision")
 	}
-	return req, &schemas.BifrostDecisionRequest{
-		Provider:  base.Provider,
-		Model:     base.ModelName,
-		State:     req.State,
-		Questions: req.Questions,
-		Fallbacks: base.Fallbacks,
+	questions, err := typesafe.ToBifrostDecisionQuestions(req.Questions)
+	if err != nil {
+		return nil, err
+	}
+	return &schemas.BifrostDecisionRequest{
+		Provider:    base.Provider,
+		Model:       base.ModelName,
+		Input:       typesafe.ToBifrostDecisionInput(req.State),
+		Questions:   questions,
+		Fallbacks:   base.Fallbacks,
+		ExtraParams: base.ExtraParams,
 	}, nil
 }
 
-// evaluation handles POST /v1/decisions - Process decision requests
+// evaluation handles POST /v1/decisions - Process decision requests. A
+// deprecated map-form request is answered in the map form.
 func (h *CompletionHandler) evaluation(ctx *fasthttp.RequestCtx) {
-	_, bifrostDecisionReq, err := prepareDecisionRequest(ctx, h.config)
+	bifrostDecisionReq, mapForm, err := prepareDecisionRequest(ctx, h.config)
 	if err != nil {
 		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
 		return
@@ -1352,7 +1630,83 @@ func (h *CompletionHandler) evaluation(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	// Send successful response
+	if mapForm {
+		SendJSON(ctx, toDecisionMapFormResponse(resp))
+		return
+	}
 	SendJSON(ctx, resp)
+}
+
+// DecisionMapFormResponse is the response to a map-form request: answers keyed
+// by question name.
+type DecisionMapFormResponse struct {
+	ID          string                             `json:"id,omitempty"`
+	Model       string                             `json:"model"`
+	Answers     map[string]DecisionMapAnswer       `json:"answers"`
+	Usage       *schemas.BifrostLLMUsage           `json:"usage,omitempty"`
+	ExtraFields schemas.BifrostResponseExtraFields `json:"extra_fields"`
+
+	// Laya-specific fields
+	Routing json.RawMessage `json:"routing,omitempty"`
+}
+
+// DecisionMapAnswer is one answer of a map-form response. Value is the noul
+// probability, the chosen option, or the score; a refusal has no value.
+type DecisionMapAnswer struct {
+	Kind          string             `json:"kind"`
+	Value         interface{}        `json:"value"`
+	Confidence    *float64           `json:"confidence,omitempty"`
+	Probabilities map[string]float64 `json:"probabilities,omitempty"`
+	Legend        map[string]any     `json:"legend,omitempty"`
+
+	// Laya-specific fields
+	AnswerConfidence    *float64        `json:"answer_confidence,omitempty"`
+	Action              json.RawMessage `json:"action,omitempty"`
+	Abstention          *string         `json:"abstention,omitempty"`
+	AbstentionThreshold *float64        `json:"abstention_threshold,omitempty"`
+	LowConfidence       *bool           `json:"low_confidence,omitempty"`
+}
+
+// toDecisionMapFormResponse renders a normalized response in the map form,
+// through Typesafe's answer shape: each answer's noul, choice, or score
+// becomes its value.
+func toDecisionMapFormResponse(resp *schemas.BifrostDecisionResponse) *DecisionMapFormResponse {
+	if resp == nil {
+		return nil
+	}
+	answers := make(map[string]DecisionMapAnswer, len(resp.Answers))
+	for name, native := range typesafe.ToTypesafeAnswers(resp.Answers) {
+		answer := DecisionMapAnswer{
+			Kind:                native.Type,
+			Confidence:          native.Confidence,
+			Probabilities:       native.Probabilities,
+			Legend:              native.Legend,
+			AnswerConfidence:    native.AnswerConfidence,
+			Action:              native.Action,
+			Abstention:          native.Abstention,
+			AbstentionThreshold: native.AbstentionThreshold,
+			LowConfidence:       native.LowConfidence,
+		}
+		switch {
+		case native.Noul != nil:
+			answer.Value = *native.Noul
+		case native.Choice != nil:
+			answer.Value = *native.Choice
+		case native.Score != nil:
+			answer.Value = *native.Score
+		case native.Box != nil:
+			answer.Value = *native.Box
+		}
+		answers[name] = answer
+	}
+	return &DecisionMapFormResponse{
+		ID:          resp.ID,
+		Model:       resp.Model,
+		Answers:     answers,
+		Usage:       resp.Usage,
+		ExtraFields: resp.ExtraFields,
+		Routing:     resp.Routing,
+	}
 }
 
 // prepareOCRRequest prepares a BifrostOCRRequest from the HTTP request body
@@ -1456,32 +1810,6 @@ func prepareSpeechRequest(ctx *fasthttp.RequestCtx, config *lib.Config) (*Speech
 	}, nil
 }
 
-// speechAttachmentFilename derives the download filename from the requested
-// audio format so non-MP3 responses aren't mislabeled as "speech.mp3". The
-// format may be OpenAI-style ("opus", "wav", "flac", ...) or ElevenLabs-style
-// with a codec/rate prefix ("mp3_22050_32", "pcm_16000", "ulaw_8000"). Unknown
-// or empty formats fall back to mp3 (the API default).
-func speechAttachmentFilename(responseFormat string) string {
-	ext := "mp3"
-	switch {
-	case strings.HasPrefix(responseFormat, "opus"):
-		ext = "opus"
-	case strings.HasPrefix(responseFormat, "aac"):
-		ext = "aac"
-	case strings.HasPrefix(responseFormat, "flac"):
-		ext = "flac"
-	case strings.HasPrefix(responseFormat, "wav"):
-		ext = "wav"
-	case strings.HasPrefix(responseFormat, "pcm"):
-		ext = "pcm"
-	case strings.HasPrefix(responseFormat, "ulaw"):
-		ext = "ulaw"
-	case strings.HasPrefix(responseFormat, "alaw"):
-		ext = "alaw"
-	}
-	return "speech." + ext
-}
-
 // speech handles POST /v1/audio/speech - Process speech completion requests.
 // ElevenLabs sound-effect models (e.g. "eleven_text_to_sound_v2") also flow
 // through here; the provider routes them to /v1/sound-generation by model id,
@@ -1494,7 +1822,7 @@ func (h *CompletionHandler) speech(ctx *fasthttp.RequestCtx) {
 	}
 	// Filename tracks the requested audio format (prepareSpeechRequest guarantees
 	// req.SpeechParameters is non-nil, so ResponseFormat is safe to read here).
-	attachmentFilename := speechAttachmentFilename(req.ResponseFormat)
+	attachmentFilename := lib.SpeechAttachmentFilename(req.ResponseFormat)
 
 	bifrostCtx, cancel := lib.ConvertToBifrostContext(ctx, h.config)
 	if bifrostCtx == nil {
@@ -1545,7 +1873,7 @@ func (h *CompletionHandler) speech(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	ctx.Response.Header.Set("Content-Type", "audio/mpeg")
+	ctx.Response.Header.Set("Content-Type", lib.SpeechContentType(req.ResponseFormat, resp.Audio))
 	ctx.Response.Header.Set("Content-Disposition", "attachment; filename="+attachmentFilename)
 	ctx.Response.Header.Set("Content-Length", strconv.Itoa(len(resp.Audio)))
 	ctx.Response.SetBody(resp.Audio)
@@ -1593,6 +1921,10 @@ func prepareTranscriptionRequest(ctx *fasthttp.RequestCtx, config *lib.Config) (
 	}
 	if responseFormatValues := form.Value["response_format"]; len(responseFormatValues) > 0 && responseFormatValues[0] != "" {
 		transcriptionParams.ResponseFormat = &responseFormatValues[0]
+	}
+	// Repeated "timestamp_granularities[]" fields, matching the OpenAI SDK's encoding and the /openai route.
+	if granularityValues := form.Value["timestamp_granularities[]"]; len(granularityValues) > 0 {
+		transcriptionParams.TimestampGranularities = granularityValues
 	}
 	if transcriptionParams.ExtraParams == nil {
 		transcriptionParams.ExtraParams = make(map[string]interface{})
@@ -1757,6 +2089,9 @@ func (h *CompletionHandler) responsesRetrieve(ctx *fasthttp.RequestCtx) {
 			return
 		}
 		bifrostReq.StartingAfter = schemas.Ptr(n)
+	}
+	if raw := ctx.QueryArgs().Peek("last_event_id"); len(raw) > 0 {
+		bifrostReq.LastEventID = schemas.Ptr(string(raw))
 	}
 	if raw := ctx.QueryArgs().Peek("include_obfuscation"); len(raw) > 0 {
 		b, err := strconv.ParseBool(string(raw))
@@ -2039,12 +2374,14 @@ func (h *CompletionHandler) handleStreamingResponse(ctx *fasthttp.RequestCtx, bi
 
 	// Forward provider response headers stored in context by streaming handlers
 	if headers, ok := bifrostCtx.Value(schemas.BifrostContextKeyProviderResponseHeaders).(map[string]string); ok {
-		forwardProviderHeaders(ctx, headers)
+		lib.ForwardProviderResponseHeaders(ctx, headers)
 	}
 
 	// Routed-identity headers from the context snapshot — routing is final once
 	// the stream channel is returned, before any chunk arrives.
 	lib.ApplyBifrostStreamResponseHeaders(ctx, bifrostCtx, requestType)
+	// Read once on the handler goroutine: in headers mode every chunk drops extra_fields.
+	stripExtraFields := lib.ExtraFieldsInHeaders(ctx)
 
 	// Signal to tracing middleware that trace completion should be deferred
 	// The streaming callback will complete the trace after the stream ends
@@ -2153,7 +2490,7 @@ func (h *CompletionHandler) handleStreamingResponse(ctx *fasthttp.RequestCtx, bi
 			// Fallback: on early-return paths (client disconnect, interceptor error)
 			// we never reached the pre-[DONE] invocation, so run it now. Any error is
 			// logged server-side only — the stream is already closing.
-			runCompleter(false)
+			lib.RunRecovered("stream transport post-hook completer", func() { runCompleter(false) })
 			// Safe now: the heartbeat goroutine has fully exited (waited on above), so no
 			// other goroutine can be mid-send on eventCh when this closes it. Closing it
 			// while a send was still in flight would panic ("send on closed channel").
@@ -2161,9 +2498,20 @@ func (h *CompletionHandler) handleStreamingResponse(ctx *fasthttp.RequestCtx, bi
 			// Complete the trace after streaming finishes, passing transport plugin logs.
 			// This ensures all spans (including llm.call) are properly ended before the trace is sent to OTEL.
 			if traceCompleter != nil {
-				traceCompleter(transportLogs)
+				lib.RunRecovered("stream trace completer", func() { traceCompleter(transportLogs) })
 			}
 		}()
+		// Registered after the teardown above so it runs first: a panic while converting a
+		// chunk is logged, an error frame goes to the client, upstream is cancelled and
+		// drained, then the teardown closes the stream.
+		defer lib.RecoverStreamProducer(cancel, stream, func() {
+			if errorJSON, err := sonic.Marshal(lib.SanitizeBifrostErrorForClient(lib.StreamProducerPanicError())); err == nil {
+				if stripExtraFields {
+					errorJSON = lib.StripExtraFields(errorJSON)
+				}
+				reader.SendError(errorJSON)
+			}
+		})
 
 		var includeEventType bool
 		var skipDoneMarker bool
@@ -2211,6 +2559,9 @@ func (h *CompletionHandler) handleStreamingResponse(ctx *fasthttp.RequestCtx, bi
 							}
 							return
 						}
+						if stripExtraFields {
+							errorJSON = lib.StripExtraFields(errorJSON)
+						}
 						// Return error event and stop streaming
 						reader.SendError(errorJSON)
 						cancel()
@@ -2230,6 +2581,9 @@ func (h *CompletionHandler) handleStreamingResponse(ctx *fasthttp.RequestCtx, bi
 			// Convert response to JSON (transport-goroutine CPU).
 			cpuStart := time.Now()
 			chunkJSON, err := sonic.Marshal(chunk)
+			if err == nil && stripExtraFields {
+				chunkJSON = lib.StripExtraFields(chunkJSON)
+			}
 			streamTransportCPUNs += time.Since(cpuStart).Nanoseconds()
 			if err != nil {
 				logger.Warn("Failed to marshal streaming response: %v", err)
@@ -3479,6 +3833,14 @@ func (h *CompletionHandler) batchCreate(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusBadRequest, "either input_file_id, input_blob, or requests is required")
 		return
 	}
+	// A batch's work is named once. No provider runs inline requests beside a file: OpenAI, Azure
+	// and Bedrock submit the file and drop them, Gemini and Vertex refuse the mix. Refusing it here
+	// keeps a client from losing its inline requests, and keeps the file batch rule in governance
+	// from being judged on items that would never run.
+	if (req.InputFileID != "" || hasInputBlob) && len(req.Requests) > 0 {
+		SendError(ctx, fasthttp.StatusBadRequest, "input_file_id or input_blob and requests are exclusive: name the batch's work as a file, a blob, or inline requests, not both")
+		return
+	}
 
 	// Extract extra params
 	extraParams, err := extractExtraParams(ctx.PostBody(), batchCreateParamsKnownFields)
@@ -3787,13 +4149,13 @@ func decodeStorageFileID(id string) string {
 	return id
 }
 
-// fileUpload handles POST /v1/files - Upload a file
-func (h *CompletionHandler) fileUpload(ctx *fasthttp.RequestCtx) {
+// prepareFileUploadRequest parses a POST /v1/files multipart form into a BifrostFileUploadRequest.
+// On failure it returns the HTTP status and the message to send.
+func prepareFileUploadRequest(ctx *fasthttp.RequestCtx) (*schemas.BifrostFileUploadRequest, int, error) {
 	// Parse multipart form
 	form, err := ctx.MultipartForm()
 	if err != nil {
-		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("Failed to parse multipart form: %v", err))
-		return
+		return nil, fasthttp.StatusBadRequest, fmt.Errorf("Failed to parse multipart form: %v", err)
 	}
 
 	// Get provider from query parameters or header
@@ -3808,15 +4170,13 @@ func (h *CompletionHandler) fileUpload(ctx *fasthttp.RequestCtx) {
 	}
 
 	if provider == "" {
-		SendError(ctx, fasthttp.StatusBadRequest, "provider query parameter or x-model-provider header is required")
-		return
+		return nil, fasthttp.StatusBadRequest, errors.New("provider query parameter or x-model-provider header is required")
 	}
 
 	// Extract purpose (required)
 	purposeValues := form.Value["purpose"]
 	if len(purposeValues) == 0 || purposeValues[0] == "" {
-		SendError(ctx, fasthttp.StatusBadRequest, "purpose is required")
-		return
+		return nil, fasthttp.StatusBadRequest, errors.New("purpose is required")
 	}
 	purpose := purposeValues[0]
 
@@ -3835,8 +4195,7 @@ func (h *CompletionHandler) fileUpload(ctx *fasthttp.RequestCtx) {
 		file, err := fileHeader.Open()
 		if err != nil {
 			logger.Warn("Failed to open uploaded file: %v", err)
-			SendError(ctx, fasthttp.StatusInternalServerError, "Internal Server Error")
-			return
+			return nil, fasthttp.StatusInternalServerError, errors.New("Internal Server Error")
 		}
 		defer file.Close()
 
@@ -3844,8 +4203,7 @@ func (h *CompletionHandler) fileUpload(ctx *fasthttp.RequestCtx) {
 		fileData, err = io.ReadAll(file)
 		if err != nil {
 			logger.Warn("Failed to read uploaded file: %v", err)
-			SendError(ctx, fasthttp.StatusInternalServerError, "Internal Server Error")
-			return
+			return nil, fasthttp.StatusInternalServerError, errors.New("Internal Server Error")
 		}
 	} else if len(form.Value["filename"]) > 0 {
 		filename = form.Value["filename"][0]
@@ -3870,9 +4228,25 @@ func (h *CompletionHandler) fileUpload(ctx *fasthttp.RequestCtx) {
 		storageConfig = &schemas.FileStorageConfig{GCS: gcs}
 	}
 
+	// Expiration config in bracket notation, read the same way as the /openai route.
+	var expiresAfter *schemas.FileExpiresAfter
+	if anchorValues := form.Value["expires_after[anchor]"]; len(anchorValues) > 0 && anchorValues[0] != "" {
+		expiresAfter = &schemas.FileExpiresAfter{Anchor: anchorValues[0]}
+	}
+	if secondsValues := form.Value["expires_after[seconds]"]; len(secondsValues) > 0 && secondsValues[0] != "" {
+		seconds, err := strconv.Atoi(secondsValues[0])
+		if err != nil {
+			return nil, fasthttp.StatusBadRequest, errors.New("invalid expires_after[seconds] value: " + secondsValues[0])
+		}
+		if expiresAfter == nil {
+			expiresAfter = &schemas.FileExpiresAfter{}
+		}
+		expiresAfter.Seconds = seconds
+	}
+
 	// Collect unknown form fields as extra params (multipart — cannot use extractExtraParams which expects JSON).
 	// gcs_bucket/gcs_prefix are consumed into StorageConfig above; other providers (e.g. Bedrock s3_bucket) still flow through here.
-	fileUploadKnownFields := map[string]bool{"file": true, "purpose": true, "provider": true, "filename": true, "content_type": true, "gcs_bucket": true, "gcs_prefix": true}
+	fileUploadKnownFields := map[string]bool{"file": true, "purpose": true, "provider": true, "filename": true, "content_type": true, "gcs_bucket": true, "gcs_prefix": true, "expires_after[anchor]": true, "expires_after[seconds]": true}
 	extraParams := map[string]interface{}{}
 	for k, vals := range form.Value {
 		if !fileUploadKnownFields[k] && len(vals) > 0 && vals[0] != "" {
@@ -3881,14 +4255,24 @@ func (h *CompletionHandler) fileUpload(ctx *fasthttp.RequestCtx) {
 	}
 
 	// Build Bifrost file upload request
-	bifrostFileReq := &schemas.BifrostFileUploadRequest{
+	return &schemas.BifrostFileUploadRequest{
 		Provider:      schemas.ModelProvider(provider),
 		File:          fileData,
 		Filename:      filename,
 		Purpose:       schemas.FilePurpose(purpose),
 		ContentType:   contentType,
 		StorageConfig: storageConfig,
+		ExpiresAfter:  expiresAfter,
 		ExtraParams:   extraParams,
+	}, 0, nil
+}
+
+// fileUpload handles POST /v1/files - Upload a file
+func (h *CompletionHandler) fileUpload(ctx *fasthttp.RequestCtx) {
+	bifrostFileReq, status, err := prepareFileUploadRequest(ctx)
+	if err != nil {
+		SendError(ctx, status, err.Error())
+		return
 	}
 
 	// Convert context
