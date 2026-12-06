@@ -2929,7 +2929,7 @@ func GetObservabilityPlugins(plugins []schemas.BasePlugin) []schemas.Observabili
 
 	obsPlugins := make([]schemas.ObservabilityPlugin, 0)
 	for _, plugin := range plugins {
-		if obsPlugin, ok := plugin.(schemas.ObservabilityPlugin); ok {
+		if obsPlugin, ok := schemas.AsObservabilityPlugin(plugin); ok {
 			obsPlugins = append(obsPlugins, obsPlugin)
 		}
 	}
