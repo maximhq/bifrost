@@ -176,9 +176,6 @@ func NewClientGatewayHandler(store *lib.Config, tempTokens *temptoken.Service, i
 	if store.LiveStore == nil {
 		return nil, MissingDependency("client gateway", "store.LiveStore")
 	}
-	if store.ClientConfig == nil {
-		return nil, MissingDependency("client gateway", "store.ClientConfig")
-	}
 	if len(profiles) == 0 {
 		profiles = clientGatewayProfiles
 	}
@@ -319,9 +316,7 @@ func (h *ClientGatewayHandler) RegisterInferenceRoutes(r *router.Router, client 
 // from it, and the Host-header fallback oauth2IssuerURL keeps for header-only
 // deployments is caller-controlled, so a gateway never runs on it.
 func (ep *clientGatewayEndpoint) enabled() bool {
-	ep.store.Mu.RLock()
-	defer ep.store.Mu.RUnlock()
-	cc := ep.store.ClientConfig
+	cc := ep.store.ClientSettings()
 	if !ep.profile.Enabled(cc.OAuth2ServerConfig) {
 		return false
 	}
@@ -814,9 +809,7 @@ func (ep *clientGatewayEndpoint) authenticate(ctx *fasthttp.RequestCtx) (int, st
 		ctx.SetUserValue(schemas.BifrostContextKeyAuthCredential, grant.NewCredential(grant.CredentialMCPToken, claims.Subject))
 		lib.MarkPreAuthenticated(ctx, lib.PreAuthClientGateway)
 	case schemas.MCPAuthModeSession:
-		ep.store.Mu.RLock()
-		enforceAuth := ep.store.ClientConfig.EnforceAuthOnInference
-		ep.store.Mu.RUnlock()
+		enforceAuth := ep.store.ClientSettings().EnforceAuthOnInference
 		if enforceAuth {
 			return fasthttp.StatusUnauthorized, "anonymous sessions are not accepted while authentication is enforced; " + hint + " using a virtual key or your account"
 		}

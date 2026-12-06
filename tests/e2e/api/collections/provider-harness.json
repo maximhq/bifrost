@@ -26,6 +26,10 @@
           "// Absent => harness baseline (compat config off). Lets the suite run once with compat off and once with compat on.",
           "var __compat = (pm.environment.get('compat') || pm.variables.get('compat') || '');",
           "if (__compat) { pm.request.headers.upsert({ key: 'x-bf-compat', value: String(__compat) }); }",
+          "// [COMPAT-SKIP] rows assert a wire value that compat may legitimately drop (e.g. seed missing from the catalog parameter list), so they only run without compat.",
+          "if (__compat && name.indexOf('[COMPAT-SKIP]') !== -1) {",
+          "  pm.execution.skipRequest();",
+          "}",
           "// Prompt-caching harness (Round 31): stable per-run nonce so write/read pairs share a cold-then-warm prefix.",
           "if (!pm.collectionVariables.get('pcNonce')) { pm.collectionVariables.set('pcNonce', String(Date.now())); }"
         ]
@@ -355981,11 +355985,11 @@
       ]
     },
     {
-      "name": "386. Deleting an already deleted provider still succeeds (provider-repeat-delete)",
-      "description": "Pins DELETE /api/providers/{provider} for a provider that is already gone. The store reports ErrNotFound for the second delete, which the server and the handler must treat as done and answer 200, as the first delete does; only a delete that fails answers 500. The unit test mocks ErrNotFound at the handler, so this case covers the mapping from the store through the server.\n\nThe case creates a run-scoped keyless custom provider, deletes it twice and checks the provider list no longer names it. No inference request is sent. The case name carries openai only so the openai provider filter selects it. Run with FEATURE=\"provider-repeat-delete\".",
+      "name": "386. Deleting an already deleted provider answers 404 (provider-repeat-delete)",
+      "description": "Pins DELETE /api/providers/{provider} for a provider that is already gone. The store reports ErrNotFound for the second delete, which the handler answers 404 \"Provider not found\", changing nothing, as every delete of a row already gone does. The unit test mocks ErrNotFound at the handler, so this case covers the mapping from the store through the handler.\n\nThe case creates a run-scoped keyless custom provider, deletes it twice and checks the provider list no longer names it. No inference request is sent. The case name carries openai only so the openai provider filter selects it. Run with FEATURE=\"provider-repeat-delete\".",
       "item": [
         {
-          "name": "openai custom provider deleted twice answers 200 both times and is gone from the list - provider-repeat-delete",
+          "name": "openai custom provider deleted twice answers 200, then 404, and is gone from the list - provider-repeat-delete",
           "event": [
             {
               "listen": "prerequest",
@@ -356030,10 +356034,10 @@
                   "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
                   "});",
                   "mgmt('DELETE', '/api/providers/' + encodeURIComponent(provider), null, function (err, res) {",
-                  "  pm.test('the second delete answers 200 and names the provider', function () {",
+                  "  pm.test('the second delete answers 404 Provider not found', function () {",
                   "    pm.expect(err).to.equal(null);",
-                  "    pm.expect(res.code, res.text()).to.equal(200);",
-                  "    pm.expect((res.json() || {}).name, res.text()).to.equal(provider);",
+                  "    pm.expect(res.code, res.text()).to.equal(404);",
+                  "    pm.expect(((res.json() || {}).error || {}).message, res.text()).to.equal('Provider not found');",
                   "  });",
                   "  mgmt('GET', '/api/providers', null, function (err2, res2) {",
                   "    pm.test('the provider is gone from the list', function () {",
@@ -357273,6 +357277,254 @@
             }
           },
           "response": []
+        }
+      ]
+    },
+    {
+      "name": "439. Gemini chat completions seed reaches generationConfig (gemini seed) (PR #9275)",
+      "description": "A seed on a /v1/chat/completions request to Gemini was dropped by the converter, so output was never reproducible. The first two cases read the outgoing request through x-bf-send-back-raw-request and pin generationConfig.seed, including seed 0 (a falsy value that must not be omitted). The third pins that a seed outside the int32 range Gemini accepts is a 400 from the gateway, not a 5xx. The last one pins the same 400 for an extra_params seed on /v1/responses, which used to wrap around.",
+      "item": [
+        {
+          "name": "439.1 [COMPAT-SKIP] gemini/gemini-2.5-flash chat seed reaches generationConfig.seed (gemini seed)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gemini/gemini-2.5-flash\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply OK.\"\n    }\n  ],\n  \"max_tokens\": 16,\n  \"seed\": 42\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var __b = pm.response.json() || {};",
+                  "var rr = (__b.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "pm.test('raw_request captured', function () { pm.expect(rr, 'raw_request missing: ' + pm.response.text().slice(0, 400)).to.be.an('object'); });",
+                  "if (rr) {",
+                  "  var gc = rr.generationConfig || {};",
+                  "  pm.test('seed 42 is on the Gemini wire', function () {",
+                  "    pm.expect(gc.seed, JSON.stringify(rr).slice(0, 600)).to.equal(42);",
+                  "  });",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "439.2 [COMPAT-SKIP] gemini/gemini-2.5-flash chat seed 0 is kept in generationConfig.seed (gemini seed)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gemini/gemini-2.5-flash\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply OK.\"\n    }\n  ],\n  \"max_tokens\": 16,\n  \"seed\": 0\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var __b = pm.response.json() || {};",
+                  "var rr = (__b.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "pm.test('raw_request captured', function () { pm.expect(rr, 'raw_request missing: ' + pm.response.text().slice(0, 400)).to.be.an('object'); });",
+                  "if (rr) {",
+                  "  var gc = rr.generationConfig || {};",
+                  "  pm.test('seed 0 is on the Gemini wire', function () {",
+                  "    pm.expect(gc.seed, JSON.stringify(rr).slice(0, 600)).to.equal(0);",
+                  "  });",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "439.3 [COMPAT-SKIP] [EXPECT-400] gemini/gemini-2.5-flash chat seed above int32 is a client error (gemini seed)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gemini/gemini-2.5-flash\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply OK.\"\n    }\n  ],\n  \"max_tokens\": 16,\n  \"seed\": 2147483648\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('seed outside int32 is refused as a client error, not a 5xx', function () {",
+                  "  pm.expect(pm.response.code, 'want 400: ' + pm.response.text().slice(0, 400)).to.eql(400);",
+                  "  pm.expect(pm.response.text(), 'error should name the seed: ' + pm.response.text().slice(0, 400)).to.include('seed');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "439.4 [COMPAT-SKIP] vertex/gemini-2.5-flash chat seed reaches generationConfig.seed on the Vertex path (gemini seed)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/gemini-2.5-flash\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply OK.\"\n    }\n  ],\n  \"max_tokens\": 16,\n  \"seed\": 42\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var __b = pm.response.json() || {};",
+                  "var rr = (__b.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "pm.test('raw_request captured', function () { pm.expect(rr, 'raw_request missing: ' + pm.response.text().slice(0, 400)).to.be.an('object'); });",
+                  "if (rr) {",
+                  "  var gc = rr.generationConfig || {};",
+                  "  pm.test('seed 42 is on the Vertex Gemini wire', function () {",
+                  "    pm.expect(gc.seed, JSON.stringify(rr).slice(0, 600)).to.equal(42);",
+                  "  });",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "439.5 [EXPECT-400] gemini/gemini-2.5-flash responses seed above int32 is a client error (gemini seed)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gemini/gemini-2.5-flash\",\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply OK.\"\n    }\n  ],\n  \"max_output_tokens\": 16,\n  \"seed\": 2147483648\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('seed outside int32 is refused as a client error, not a 5xx', function () {",
+                  "  pm.expect(pm.response.code, 'want 400: ' + pm.response.text().slice(0, 400)).to.eql(400);",
+                  "  pm.expect(pm.response.text(), 'error should name the seed: ' + pm.response.text().slice(0, 400)).to.include('seed');",
+                  "});"
+                ]
+              }
+            }
+          ]
         }
       ]
     },
@@ -385687,6 +385939,173 @@
                 "v1",
                 "chat",
                 "completions"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "438. Compat keeps chat params on the provider-qualified lookup (PR #9382)",
+      "description": "The plain OpenAI gpt-4.1 chat row accepts seed; a narrower qualified image-generation row must not remove it. OpenRouter openai/gpt-6-luna (#9356) must keep tools under should_drop_params on /v1/chat/completions and /v1/responses.",
+      "item": [
+        {
+          "name": "openai/gpt-4.1 compat preserves chat seed - #9382",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('OpenAI chat succeeds', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "});",
+                  "pm.test('Compat preserves the seed in the upstream request', function () {",
+                  "  var raw = (pm.response.json().extra_fields || {}).raw_request;",
+                  "  var outgoing = typeof raw === 'string' ? JSON.parse(raw) : raw;",
+                  "  pm.expect(outgoing, 'upstream request payload missing').to.be.an('object');",
+                  "  pm.expect(outgoing.seed).to.equal(42);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-compat",
+                "value": "[\"should_drop_params\"]"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\": \"openai/gpt-4.1\", \"messages\": [{\"role\": \"user\", \"content\": \"Reply OK.\"}], \"seed\": 42, \"max_completion_tokens\": 16}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "openrouter/openai/gpt-6-luna compat keeps chat tools - #9356",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('OpenRouter chat succeeds', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "});",
+                  "pm.test('Compat keeps tools in the upstream request', function () {",
+                  "  var raw = (pm.response.json().extra_fields || {}).raw_request;",
+                  "  var outgoing = typeof raw === 'string' ? JSON.parse(raw) : raw;",
+                  "  pm.expect(outgoing, 'upstream request payload missing').to.be.an('object');",
+                  "  pm.expect(outgoing).to.have.property('tools');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-compat",
+                "value": "[\"should_drop_params\"]"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\": \"openrouter/openai/gpt-6-luna\", \"messages\": [{\"role\": \"user\", \"content\": \"Call get_weather for Paris.\"}], \"tools\": [{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get current weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"]}}}], \"tool_choice\": \"required\", \"max_completion_tokens\": 64}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "openrouter/openai/gpt-6-luna compat keeps responses tools - #9356",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('OpenRouter responses succeeds', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "});",
+                  "pm.test('Compat keeps tools in the upstream request', function () {",
+                  "  var raw = (pm.response.json().extra_fields || {}).raw_request;",
+                  "  var outgoing = typeof raw === 'string' ? JSON.parse(raw) : raw;",
+                  "  pm.expect(outgoing, 'upstream request payload missing').to.be.an('object');",
+                  "  pm.expect(outgoing).to.have.property('tools');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-compat",
+                "value": "[\"should_drop_params\"]"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\": \"openrouter/openai/gpt-6-luna\", \"input\": \"Call get_weather for Paris.\", \"tools\": [{\"type\": \"function\", \"name\": \"get_weather\", \"description\": \"Get current weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"]}}], \"tool_choice\": \"required\", \"max_output_tokens\": 64}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
               ]
             }
           }

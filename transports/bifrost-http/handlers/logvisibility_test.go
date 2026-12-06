@@ -11,6 +11,7 @@ import (
 	"github.com/maximhq/bifrost/framework/queryscope"
 	"github.com/maximhq/bifrost/plugins/logging"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 	"gorm.io/gorm"
@@ -53,7 +54,7 @@ func TestHiddenRequestTypesRoutes(t *testing.T) {
 		}
 		h := &LoggingHandler{
 			logManager: mgr, redactedKeysResolver: noRedactedKeys{},
-			config: &lib.Config{ClientConfig: &configstore.ClientConfig{HiddenRequestTypes: hidden}},
+			config: libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{HiddenRequestTypes: hidden}}),
 		}
 		r := router.New()
 		h.RegisterRoutes(r)
@@ -77,14 +78,14 @@ func TestHiddenRequestTypesRoutes(t *testing.T) {
 func TestHiddenRequestTypesFilterCache(t *testing.T) {
 	h := withFilterDataCaches(t, &LoggingHandler{
 		logManager: &visibilityLogManager{t: t}, redactedKeysResolver: noRedactedKeys{},
-		config: &lib.Config{ClientConfig: &configstore.ClientConfig{}, LogsStoreConfig: &logstore.Config{Type: logstore.LogStoreTypeSQLite}},
+		config: libtest.WithSettings(t, &lib.Config{LogsStoreConfig: &logstore.Config{Type: logstore.LogStoreTypeSQLite}}, libtest.Settings{Client: &configstore.ClientConfig{}}),
 	})
 	r := router.New()
 	h.RegisterRoutes(r)
 	// Populate the unrestricted cache first, then ensure hiding a type does not
 	// serve that cached result. Removing the setting restores all options.
 	for _, hidden := range [][]string{nil, {"embedding"}, nil} {
-		h.config.ClientConfig.HiddenRequestTypes = hidden
+		libtest.SaveClientSettings(t, h.config, func(s *configstore.ClientConfig) { s.HiddenRequestTypes = hidden })
 		var req fasthttp.Request
 		req.SetRequestURI("/api/logs/filterdata?dimensions=models")
 		req.Header.SetMethod("GET")
