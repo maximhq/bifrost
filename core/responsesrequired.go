@@ -103,15 +103,24 @@ func chatParamsConvertLosslessly(p *schemas.ChatParameters) bool {
 	rest.PromptCacheKey, rest.PromptCacheRetention, rest.PromptCacheOptions, rest.SafetyIdentifier = nil, nil, nil, nil
 	rest.ServiceTier, rest.Store, rest.Temperature, rest.TopLogProbs, rest.TopP = nil, nil, nil, nil, nil
 	rest.ToolChoice, rest.User, rest.Verbosity = nil, nil, nil
-	return reflect.ValueOf(rest).IsZero()
+	// An empty slice, map or raw value is omitted on the wire like an unset one.
+	value := reflect.ValueOf(&rest).Elem()
+	for i := 0; i < value.NumField(); i++ {
+		if field := value.Field(i); (field.Kind() == reflect.Slice || field.Kind() == reflect.Map) && field.Len() == 0 {
+			field.SetZero()
+		}
+	}
+	return value.IsZero()
 }
 
 // chatMessageConvertsLosslessly reports whether ToResponsesMessages keeps
 // everything a chat message carries: no participant name (the Responses input has
 // none), content blocks the role's Responses item takes, an assistant message that
 // is either text or a refusal (the conversion keeps only the refusal when both are
-// set) without audio, images, annotations or Azure context, and a tool result whose
-// media every Responses provider reads (ToolResultForResponses changes nothing).
+// set), a refusal without tool calls, and has no audio, images, annotations or Azure
+// context, and a tool result whose media every Responses provider reads
+// (ToolResultForResponses changes nothing) with no image file id or prompt cache
+// breakpoint, which a function_call_output does not keep.
 func chatMessageConvertsLosslessly(message *schemas.ChatMessage) bool {
 	if message.Name != nil {
 		return false
@@ -132,10 +141,18 @@ func chatMessageConvertsLosslessly(message *schemas.ChatMessage) bool {
 			if am.Refusal != nil && message.Content != nil && ((message.Content.ContentStr != nil && *message.Content.ContentStr != "") || len(message.Content.ContentBlocks) > 0) {
 				return false
 			}
+			// With tool calls the conversion emits only the calls, so a refusal would be lost.
+			if am.Refusal != nil && len(am.ToolCalls) > 0 {
+				return false
+			}
 		}
 		return chatContentConvertsLosslessly(message.Content, schemas.ChatContentBlockTypeText)
 	case schemas.ChatMessageRoleTool:
-		return message.ChatAssistantMessage == nil && message.ChatToolMessage != nil && schemas.ToolResultForResponses(message) == message
+		// A function_call_output keeps neither a block's prompt cache breakpoint nor an
+		// image's file id.
+		return message.ChatAssistantMessage == nil && message.ChatToolMessage != nil && schemas.ToolResultForResponses(message) == message &&
+			chatContentConvertsLosslessly(message.Content, schemas.ChatContentBlockTypeText, schemas.ChatContentBlockTypeImage, schemas.ChatContentBlockTypeFile) &&
+			(message.Content == nil || !slices.ContainsFunc(message.Content.ContentBlocks, func(block schemas.ChatContentBlock) bool { return block.PromptCacheBreakpoint != nil }))
 	}
 	return false
 }

@@ -510,6 +510,13 @@ func TestChatParamsConvertLosslessly_AllowlistsEveryField(t *testing.T) {
 	}
 }
 
+// An empty slice or map is omitted on the wire, so it counts as unset; a non-empty
+// one still keeps the request on chat.
+func TestChatParamsConvertLosslessly_EmptyCollectionsAreUnset(t *testing.T) {
+	require.True(t, chatParamsConvertLosslessly(&schemas.ChatParameters{Stop: []string{}, Modalities: []string{}, MCPServers: []schemas.ChatMCPServer{}}))
+	require.False(t, chatParamsConvertLosslessly(&schemas.ChatParameters{Stop: []string{"END"}}))
+}
+
 // Only message shapes ToResponsesMessages keeps whole are converted.
 func TestChatMessageConvertsLosslessly(t *testing.T) {
 	text := func(s string) *schemas.ChatMessageContent { return &schemas.ChatMessageContent{ContentStr: new(s)} }
@@ -532,6 +539,11 @@ func TestChatMessageConvertsLosslessly(t *testing.T) {
 		{"assistant text and refusal", schemas.ChatMessage{Role: schemas.ChatMessageRoleAssistant, Content: text("noon"), ChatAssistantMessage: &schemas.ChatAssistantMessage{Refusal: new("")}}, false},
 		{"assistant audio", schemas.ChatMessage{Role: schemas.ChatMessageRoleAssistant, Content: text("noon"), ChatAssistantMessage: &schemas.ChatAssistantMessage{Audio: &schemas.ChatAudioMessageAudio{}}}, false},
 		{"tool text", schemas.ChatMessage{Role: schemas.ChatMessageRoleTool, Content: text("12:00"), ChatToolMessage: &schemas.ChatToolMessage{ToolCallID: new("call_1")}}, true},
+		{"assistant tool calls", schemas.ChatMessage{Role: schemas.ChatMessageRoleAssistant, ChatAssistantMessage: &schemas.ChatAssistantMessage{ToolCalls: []schemas.ChatAssistantMessageToolCall{{ID: new("call_1"), Function: schemas.ChatAssistantMessageToolCallFunction{Name: new("get_time")}}}}}, true},
+		{"assistant refusal and tool calls", schemas.ChatMessage{Role: schemas.ChatMessageRoleAssistant, ChatAssistantMessage: &schemas.ChatAssistantMessage{Refusal: new("no"), ToolCalls: []schemas.ChatAssistantMessageToolCall{{ID: new("call_1"), Function: schemas.ChatAssistantMessageToolCallFunction{Name: new("get_time")}}}}}, false},
+		{"tool image", schemas.ChatMessage{Role: schemas.ChatMessageRoleTool, Content: blocks(schemas.ChatContentBlock{Type: schemas.ChatContentBlockTypeImage, ImageURLStruct: &schemas.ChatInputImage{URL: "https://example.com/a.png"}}), ChatToolMessage: &schemas.ChatToolMessage{ToolCallID: new("call_1")}}, true},
+		{"tool image by file id", schemas.ChatMessage{Role: schemas.ChatMessageRoleTool, Content: blocks(schemas.ChatContentBlock{Type: schemas.ChatContentBlockTypeImage, ImageURLStruct: &schemas.ChatInputImage{FileID: new("file-1")}}), ChatToolMessage: &schemas.ChatToolMessage{ToolCallID: new("call_1")}}, false},
+		{"tool text with breakpoint", schemas.ChatMessage{Role: schemas.ChatMessageRoleTool, Content: blocks(schemas.ChatContentBlock{Type: schemas.ChatContentBlockTypeText, Text: new("12:00"), PromptCacheBreakpoint: &schemas.PromptCacheBreakpoint{Mode: new("explicit")}}), ChatToolMessage: &schemas.ChatToolMessage{ToolCallID: new("call_1")}}, false},
 		{"tool audio", schemas.ChatMessage{Role: schemas.ChatMessageRoleTool, Content: blocks(schemas.ChatContentBlock{Type: schemas.ChatContentBlockTypeInputAudio, InputAudio: &schemas.ChatInputAudio{Data: "AAAA"}}), ChatToolMessage: &schemas.ChatToolMessage{ToolCallID: new("call_1")}}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
