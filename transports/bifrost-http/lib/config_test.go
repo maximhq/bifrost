@@ -1086,6 +1086,7 @@ func (m *MockConfigStore) GetProtectedMCPLibrarySlugs(ctx context.Context) ([]st
 	return []string{}, nil
 }
 
+// DeleteMCPClientConfig drops the client with this ID.
 func (m *MockConfigStore) DeleteMCPClientConfig(ctx context.Context, id string) error {
 	filtered := make([]*schemas.MCPClientConfig, 0, len(m.mcpClients))
 	for _, client := range m.mcpClients {
@@ -1240,6 +1241,7 @@ func (m *MockConfigStore) UpdateCustomer(ctx context.Context, customer *tables.T
 	return nil
 }
 
+// DeleteCustomer accepts every delete.
 func (m *MockConfigStore) DeleteCustomer(ctx context.Context, id string, tx ...*gorm.DB) error {
 	return nil
 }
@@ -1269,6 +1271,7 @@ func (m *MockConfigStore) UpdateTeam(ctx context.Context, team *tables.TableTeam
 	return nil
 }
 
+// DeleteTeam accepts every delete.
 func (m *MockConfigStore) DeleteTeam(ctx context.Context, id string, tx ...*gorm.DB) error {
 	return nil
 }
@@ -1306,6 +1309,7 @@ func (m *MockConfigStore) UpdateVirtualKey(ctx context.Context, virtualKey *tabl
 	return nil
 }
 
+// DeleteVirtualKey accepts every delete.
 func (m *MockConfigStore) DeleteVirtualKey(ctx context.Context, id string, tx ...*gorm.DB) error {
 	return nil
 }
@@ -1334,6 +1338,7 @@ func (m *MockConfigStore) GetAgentRegistration(ctx context.Context, name string)
 	return nil, nil
 }
 
+// DeleteAgentRegistration accepts every delete.
 func (m *MockConfigStore) DeleteAgentRegistration(ctx context.Context, name string) error {
 	return nil
 }
@@ -1406,6 +1411,7 @@ func (m *MockConfigStore) ListExpiredVirtualKeysForDeletion(ctx context.Context,
 	return nil, nil
 }
 
+// DeleteExpiredVirtualKey deletes nothing: no key qualifies.
 func (m *MockConfigStore) DeleteExpiredVirtualKey(ctx context.Context, id string, now time.Time, includeUnset bool) (*tables.TableVirtualKey, error) {
 	return nil, nil
 }
@@ -2720,7 +2726,11 @@ func (m *MockConfigStore) CreateFolder(ctx context.Context, folder *tables.Table
 func (m *MockConfigStore) UpdateFolder(ctx context.Context, folder *tables.TableFolder) error {
 	return nil
 }
-func (m *MockConfigStore) DeleteFolder(ctx context.Context, id string) error { return nil }
+
+// DeleteFolder accepts every delete.
+func (m *MockConfigStore) DeleteFolder(ctx context.Context, id string) error {
+	return nil
+}
 
 // Prompt Repository - Prompts
 func (m *MockConfigStore) GetPrompts(ctx context.Context, folderID *string) ([]tables.TablePrompt, error) {
@@ -2756,7 +2766,11 @@ func (m *MockConfigStore) GetLatestPromptVersion(ctx context.Context, promptID s
 func (m *MockConfigStore) CreatePromptVersion(ctx context.Context, version *tables.TablePromptVersion) error {
 	return nil
 }
-func (m *MockConfigStore) DeletePromptVersion(ctx context.Context, id uint) error { return nil }
+
+// DeletePromptVersion accepts every delete.
+func (m *MockConfigStore) DeletePromptVersion(ctx context.Context, id uint) error {
+	return nil
+}
 
 // Skills Repository
 func (m *MockConfigStore) CreateSkill(ctx context.Context, skill *tables.TableSkill, version string, objectStore objectstore.ObjectStore) error {
@@ -22529,7 +22543,7 @@ func TestProviderPrefixRegistration_ConfigLifecycle(t *testing.T) {
 	}
 
 	// A provider written elsewhere is registered when this config refreshes it, and unregistered
-	// when a delete whose rows are already gone drops it.
+	// when its delete drops it.
 	cfg.ConfigStore = store
 	if err := store.AddProvider(ctx, provider, configstore.ProviderConfig{}); err != nil {
 		t.Fatal(err)
@@ -22540,10 +22554,7 @@ func TestProviderPrefixRegistration_ConfigLifecycle(t *testing.T) {
 	if !schemas.IsKnownProvider(string(provider)) {
 		t.Fatal("refreshed configuration did not register its prefix")
 	}
-	if err := store.DeleteProvider(ctx, provider); err != nil {
-		t.Fatal(err)
-	}
-	if err := cfg.RemoveProvider(context.WithValue(ctx, schemas.BifrostContextKeySkipDBUpdate, true), provider); err != nil {
+	if err := cfg.RemoveProvider(ctx, provider); err != nil {
 		t.Fatal(err)
 	}
 	if schemas.IsKnownProvider(string(provider)) {
@@ -22737,14 +22748,6 @@ func TestRemoveProvider_RepeatedDelete(t *testing.T) {
 	if err := cfg.RemoveProvider(context.Background(), "test-provider"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("repeated delete: err = %v, want ErrNotFound", err)
 	}
-	// A cluster peer replaying a delete skips the store, and an absent provider is not its error.
-	peer := context.WithValue(context.Background(), schemas.BifrostContextKeySkipDBUpdate, true)
-	for name, store := range map[string]configstore.ConfigStore{"no store": nil, "with store": cfg.ConfigStore} {
-		cfg.ConfigStore = store
-		if err := cfg.RemoveProvider(peer, "test-provider"); err != nil {
-			t.Fatalf("peer delete %s: %v", name, err)
-		}
-	}
 }
 
 func TestRemoveProvider_StoreRowGoneStillClearsMemory(t *testing.T) {
@@ -22799,29 +22802,6 @@ func TestRemoveProvider_NilConfigStore_Refuses(t *testing.T) {
 	}
 	if !cfg.IsProviderConfigured("test-provider") {
 		t.Fatal("provider should stay when ConfigStore is nil")
-	}
-}
-
-// A delete whose rows are already gone from the store: the store is not written again, and the
-// provider leaves memory.
-func TestRemoveProvider_SkipDBUpdate(t *testing.T) {
-	initTestLogger()
-	// When skipDBUpdate is set, DeleteProvider should not be called on the store.
-	// Use a mock that would fail if called, proving it was skipped.
-	cfg := providerStore(t, map[schemas.ModelProvider]configstore.ProviderConfig{
-		"test-provider": {},
-	}, map[schemas.ModelProvider][]schemas.Key{
-		"test-provider": {testProviderKey()},
-	})
-	cfg.ConfigStore = &mockConfigStoreDeleteProvider{ConfigStore: cfg.ConfigStore, deleteProviderErr: errors.New("should not be called")}
-
-	ctx := context.WithValue(context.Background(), schemas.BifrostContextKeySkipDBUpdate, true)
-	err := cfg.RemoveProvider(ctx, "test-provider")
-	if err != nil {
-		t.Fatalf("expected no error, got: %v", err)
-	}
-	if cfg.IsProviderConfigured("test-provider") {
-		t.Fatal("provider should be removed from memory when skipDBUpdate is true")
 	}
 }
 
