@@ -42,9 +42,9 @@ locals {
   # setup provided via config_json/config_json_file is never silently rewritten.
   schema_url = coalesce(var.schema_url, try(local.base_config["$schema"], null), "https://www.getbifrost.ai/schema")
 
-  # Managed database and generated secrets are only wired for the container
-  # services that read PG_* / BIFROST_* from their task environment.
-  managed_runtime_supported = contains(["aws/ecs", "gcp/cloud-run", "azure/aci"], "${var.cloud_provider}/${var.service}")
+  # Managed database and generated secrets are wired for every cloud target;
+  # the generic kubernetes target has no cloud APIs to provision them with.
+  managed_runtime_supported = var.cloud_provider != "kubernetes"
 
   # Store definition injected when create_database is on. Every value is an
   # env reference resolved inside the container, so the same config.json works
@@ -99,6 +99,14 @@ locals {
     } : k => v if v != null
   }
 
+  # Skip the managed disk only when PostgreSQL handles both stores.  When either
+  # effective store is null (Bifrost defaults to SQLite) or explicitly typed as
+  # something other than postgres, the disk must be preserved.
+  effective_azure_volume_gb = (
+    local.effective_config_store != null && try(local.effective_config_store.type, "") == "postgres" &&
+    local.effective_logs_store   != null && try(local.effective_logs_store.type,   "") == "postgres"
+  ) ? 0 : var.volume_size_gb
+
   # Merge: base config + overrides (overrides win at top-level key)
   config_json = jsonencode(merge(local.base_config, local.overrides))
 
@@ -124,11 +132,11 @@ resource "terraform_data" "validate_service_combination" {
     }
     precondition {
       condition     = !var.create_database || local.managed_runtime_supported
-      error_message = "create_database is supported for aws/ecs, gcp/cloud-run and azure/aci only. Point config_store and logs_store at your own PostgreSQL for '${var.cloud_provider}/${var.service}'."
+      error_message = "create_database needs a cloud target (aws, gcp or azure). Point config_store and logs_store at your own PostgreSQL for '${var.cloud_provider}/${var.service}'."
     }
     precondition {
       condition     = !var.generate_secrets || local.managed_runtime_supported
-      error_message = "generate_secrets is supported for aws/ecs, gcp/cloud-run and azure/aci only. Pass encryption_key and setup_token explicitly for '${var.cloud_provider}/${var.service}'."
+      error_message = "generate_secrets needs a cloud target (aws, gcp or azure). Pass encryption_key and setup_token explicitly for '${var.cloud_provider}/${var.service}'."
     }
   }
 }
@@ -177,6 +185,7 @@ module "aws" {
   database_skip_final_snapshot = var.database_skip_final_snapshot
   generate_secrets             = var.generate_secrets
   setup_token                  = var.setup_token
+  service_type                 = var.service_type
 }
 
 # --- GCP ---
@@ -219,7 +228,9 @@ module "gcp" {
   database_storage_gb          = var.database_storage_gb
   database_deletion_protection = var.database_deletion_protection
   generate_secrets             = var.generate_secrets
-  setup_token                  = var.setup_token
+  service_type                       = var.service_type
+  setup_token                        = var.setup_token
+  create_private_services_connection = var.create_private_services_connection
 }
 
 # --- Azure ---
@@ -253,7 +264,7 @@ module "azure" {
   kubernetes_namespace         = var.kubernetes_namespace
   node_count                   = var.node_count
   node_machine_type            = var.node_machine_type
-  volume_size_gb               = var.volume_size_gb
+  volume_size_gb               = local.effective_azure_volume_gb
   resource_group_name          = var.azure_resource_group_name
   create_database              = var.create_database
   database_name                = var.database_name
@@ -266,6 +277,7 @@ module "azure" {
   # Azure-only settings
   key_vault_network_default_action = var.key_vault_network_default_action
   image_registry_credentials       = var.image_registry_credentials
+  service_type                     = var.service_type
 }
 
 # --- Generic Kubernetes ---
