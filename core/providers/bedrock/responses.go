@@ -1738,22 +1738,31 @@ func ToBedrockConverseStreamResponse(bifrostResp *schemas.BifrostResponsesStream
 
 	case schemas.ResponsesStreamResponseTypeOutputItemAdded:
 		// Content block start — handles nova_grounding (web_search_call), function calls, and text items.
-		if bifrostResp.Item != nil && bifrostResp.Item.ResponsesToolMessage != nil {
+		if bifrostResp.Item != nil {
 			contentBlockIndex := 0
 			if bifrostResp.ContentIndex != nil {
 				contentBlockIndex = *bifrostResp.ContentIndex
 			}
-			// web_search_call (nova_grounding): CallID is set, Name is nil
-			if bifrostResp.Item.Type != nil && *bifrostResp.Item.Type == schemas.ResponsesMessageTypeWebSearchCall &&
-				bifrostResp.Item.ResponsesToolMessage.CallID != nil {
+			// web_search_call (nova_grounding): prefer CallID when present, fall back to Item.ID
+			// for native OpenAI web_search_call items that omit call_id.
+			if bifrostResp.Item.Type != nil && *bifrostResp.Item.Type == schemas.ResponsesMessageTypeWebSearchCall {
+				var toolUseID string
+				if bifrostResp.Item.ResponsesToolMessage != nil && bifrostResp.Item.ResponsesToolMessage.CallID != nil {
+					toolUseID = *bifrostResp.Item.ResponsesToolMessage.CallID
+				} else if bifrostResp.Item.ID != nil {
+					toolUseID = *bifrostResp.Item.ID
+				}
+				if toolUseID == "" {
+					return nil, nil
+				}
 				event.ContentBlockIndex = &contentBlockIndex
 				event.Start = &BedrockContentBlockStart{
 					ToolUse: &BedrockToolUseStart{
-						ToolUseID: *bifrostResp.Item.ResponsesToolMessage.CallID,
+						ToolUseID: toolUseID,
 						Name:      string(BedrockSystemToolNovaGrounding),
 					},
 				}
-			} else if bifrostResp.Item.ResponsesToolMessage.Name != nil && bifrostResp.Item.ResponsesToolMessage.CallID != nil {
+			} else if bifrostResp.Item.ResponsesToolMessage != nil && bifrostResp.Item.ResponsesToolMessage.Name != nil && bifrostResp.Item.ResponsesToolMessage.CallID != nil {
 				// Regular function call
 				event.ContentBlockIndex = &contentBlockIndex
 				event.Start = &BedrockContentBlockStart{
@@ -1762,12 +1771,10 @@ func ToBedrockConverseStreamResponse(bifrostResp *schemas.BifrostResponsesStream
 						Name:      *bifrostResp.Item.ResponsesToolMessage.Name,
 					},
 				}
-			} else {
+			} else if bifrostResp.Item.Content != nil || (bifrostResp.Item.Type != nil && *bifrostResp.Item.Type == schemas.ResponsesMessageTypeMessage) {
+				// Text item added - Bedrock doesn't have an explicit text start event, so we skip it
 				return nil, nil
-			}
-		} else if bifrostResp.Item != nil {
-			// Text item added - Bedrock doesn't have an explicit text start event, so we skip it
-			if bifrostResp.Item.Content != nil || (bifrostResp.Item.Type != nil && *bifrostResp.Item.Type == schemas.ResponsesMessageTypeMessage) {
+			} else {
 				return nil, nil
 			}
 		}
@@ -4319,13 +4326,18 @@ func ConvertBifrostMessagesToBedrockMessages(ctx context.Context, model string, 
 
 		case schemas.ResponsesMessageTypeWebSearchCall:
 			// Convert web_search_call → nova_grounding toolUse + toolResult.
-			if msg.ResponsesToolMessage == nil || msg.ResponsesToolMessage.CallID == nil {
+			// Prefer CallID when present; native OpenAI web_search_call items carry ID without call_id.
+			var callID string
+			if msg.ResponsesToolMessage != nil && msg.ResponsesToolMessage.CallID != nil {
+				callID = *msg.ResponsesToolMessage.CallID
+			} else if msg.ID != nil {
+				callID = *msg.ID
+			} else {
 				continue
 			}
-			callID := *msg.ResponsesToolMessage.CallID
 			// Build toolUse input from the search query (matches original Bedrock format).
 			inputMap := map[string]string{}
-			if msg.ResponsesToolMessage.Action != nil &&
+			if msg.ResponsesToolMessage != nil && msg.ResponsesToolMessage.Action != nil &&
 				msg.ResponsesToolMessage.Action.ResponsesWebSearchToolCallAction != nil {
 				action := msg.ResponsesToolMessage.Action.ResponsesWebSearchToolCallAction
 				if action.Query != nil {
@@ -4343,7 +4355,7 @@ func ConvertBifrostMessagesToBedrockMessages(ctx context.Context, model string, 
 			}
 			// Serialize sources as JSON for the toolResult content; preserve type and status.
 			sourcesText := "[]"
-			if msg.ResponsesToolMessage.Action != nil &&
+			if msg.ResponsesToolMessage != nil && msg.ResponsesToolMessage.Action != nil &&
 				msg.ResponsesToolMessage.Action.ResponsesWebSearchToolCallAction != nil {
 				action := msg.ResponsesToolMessage.Action.ResponsesWebSearchToolCallAction
 				if len(action.Sources) > 0 {

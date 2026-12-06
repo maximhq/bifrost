@@ -386168,7 +386168,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"text\": \"What is the current weather in Tokyo?\"\n        }\n      ]\n    }\n  ],\n  \"toolConfig\": {\n    \"tools\": [\n      {\n        \"systemTool\": {\n          \"name\": \"nova_grounding\"\n        }\n      }\n    ],\n    \"toolChoice\": {\n      \"auto\": {}\n    }\n  },\n  \"inferenceConfig\": {\n    \"maxTokens\": 256\n  }\n}"
+              "raw": "{\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"text\": \"What is the current weather in Tokyo?\"\n        }\n      ]\n    }\n  ],\n  \"toolConfig\": {\n    \"tools\": [\n      {\n        \"systemTool\": {\n          \"name\": \"nova_grounding\"\n        }\n      }\n    ],\n    \"toolChoice\": {\n      \"any\": {}\n    }\n  },\n  \"inferenceConfig\": {\n    \"maxTokens\": 256\n  }\n}"
             },
             "url": {
               "raw": "{{baseUrl}}/bedrock/model/openai%2Fgpt-4o/converse",
@@ -386234,7 +386234,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"text\": \"Run Python code using the code execution tool to compute 127 * 389, then state the result.\"\n        }\n      ]\n    }\n  ],\n  \"toolConfig\": {\n    \"tools\": [\n      {\n        \"systemTool\": {\n          \"name\": \"nova_code_interpreter\"\n        }\n      }\n    ],\n    \"toolChoice\": {\n      \"auto\": {}\n    }\n  },\n  \"inferenceConfig\": {\n    \"maxTokens\": 512\n  }\n}"
+              "raw": "{\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"text\": \"Run Python code using the code execution tool to compute 127 * 389, then state the result.\"\n        }\n      ]\n    }\n  ],\n  \"toolConfig\": {\n    \"tools\": [\n      {\n        \"systemTool\": {\n          \"name\": \"nova_code_interpreter\"\n        }\n      }\n    ],\n    \"toolChoice\": {\n      \"any\": {}\n    }\n  },\n  \"inferenceConfig\": {\n    \"maxTokens\": 512\n  }\n}"
             },
             "url": {
               "raw": "{{baseUrl}}/bedrock/model/openai%2Fgpt-4o/converse",

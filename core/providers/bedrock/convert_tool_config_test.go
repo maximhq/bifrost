@@ -3274,4 +3274,108 @@ func TestToBedrockConverseResponse_NovaServerToolBlocks(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("nova_grounding_with_native_openai_web_search_call", func(t *testing.T) {
+		rawJSON := `{
+			"model": "gpt-4o",
+			"output": [
+				{
+					"id": "ws_123",
+					"type": "web_search_call",
+					"status": "completed",
+					"action": {
+						"type": "search",
+						"query": "current weather in Tokyo"
+					}
+				},
+				{
+					"id": "msg_123",
+					"type": "message",
+					"role": "assistant",
+					"content": [{"type": "output_text", "text": "It is currently 18C in Tokyo."}]
+				}
+			]
+		}`
+		var bifrostResp schemas.BifrostResponsesResponse
+		if err := json.Unmarshal([]byte(rawJSON), &bifrostResp); err != nil {
+			t.Fatalf("failed to unmarshal native OpenAI web_search_call response: %v", err)
+		}
+		if bifrostResp.Output[0].ID == nil || *bifrostResp.Output[0].ID != "ws_123" {
+			t.Fatalf("expected Output[0].ID == ws_123, got %v", bifrostResp.Output[0].ID)
+		}
+		if bifrostResp.Output[0].ResponsesToolMessage != nil && bifrostResp.Output[0].ResponsesToolMessage.CallID != nil {
+			t.Fatalf("expected native OpenAI web_search_call to have nil CallID, got %v", *bifrostResp.Output[0].ResponsesToolMessage.CallID)
+		}
+		converseResp, err := ToBedrockConverseResponseWithContext(nil, &bifrostResp)
+		if err != nil {
+			t.Fatalf("ToBedrockConverseResponseWithContext failed: %v", err)
+		}
+		hasUse, hasResult := hasServerToolBlocks(converseResp, string(BedrockSystemToolNovaGrounding), BedrockNovaGroundingResultType)
+		if !hasUse || !hasResult {
+			t.Fatalf("expected nova_grounding server_tool_use and nova_grounding_result for native web_search_call, got hasUse=%v hasResult=%v content=%+v", hasUse, hasResult, converseResp.Output.Message.Content)
+		}
+	})
+}
+
+func TestToBedrockConverseStreamResponse_NativeOpenAIWebSearchCallIDFallback(t *testing.T) {
+	t.Run("native_openai_web_search_call_uses_item_id", func(t *testing.T) {
+		rawEvent := `{"type":"response.output_item.added","sequence_number":2,"output_index":0,"item":{"id":"ws_123","type":"web_search_call","status":"in_progress"}}`
+		var streamResp schemas.BifrostResponsesStreamResponse
+		if err := json.Unmarshal([]byte(rawEvent), &streamResp); err != nil {
+			t.Fatalf("failed to unmarshal output_item.added event: %v", err)
+		}
+		event, err := ToBedrockConverseStreamResponse(&streamResp)
+		if err != nil {
+			t.Fatalf("ToBedrockConverseStreamResponse failed: %v", err)
+		}
+		if event == nil || event.Start == nil || event.Start.ToolUse == nil {
+			t.Fatalf("expected ToolUse start event for native web_search_call, got %+v", event)
+		}
+		if event.Start.ToolUse.Name != string(BedrockSystemToolNovaGrounding) {
+			t.Fatalf("expected ToolUse.Name=%s, got %s", BedrockSystemToolNovaGrounding, event.Start.ToolUse.Name)
+		}
+		if event.Start.ToolUse.ToolUseID != "ws_123" {
+			t.Fatalf("expected ToolUse.ToolUseID=ws_123, got %s", event.Start.ToolUse.ToolUseID)
+		}
+	})
+
+	t.Run("call_id_takes_precedence_over_item_id", func(t *testing.T) {
+		streamResp := &schemas.BifrostResponsesStreamResponse{
+			Type: schemas.ResponsesStreamResponseTypeOutputItemAdded,
+			Item: &schemas.ResponsesMessage{
+				ID:   schemas.Ptr("ws_item"),
+				Type: schemas.Ptr(schemas.ResponsesMessageTypeWebSearchCall),
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{
+					CallID: schemas.Ptr("call_preferred"),
+				},
+			},
+		}
+		event, err := ToBedrockConverseStreamResponse(streamResp)
+		if err != nil {
+			t.Fatalf("ToBedrockConverseStreamResponse failed: %v", err)
+		}
+		if event == nil || event.Start == nil || event.Start.ToolUse == nil {
+			t.Fatalf("expected ToolUse start event, got %+v", event)
+		}
+		if event.Start.ToolUse.ToolUseID != "call_preferred" {
+			t.Fatalf("expected CallID precedence (call_preferred), got %s", event.Start.ToolUse.ToolUseID)
+		}
+	})
+
+	t.Run("missing_both_call_id_and_item_id_skips", func(t *testing.T) {
+		streamResp := &schemas.BifrostResponsesStreamResponse{
+			Type: schemas.ResponsesStreamResponseTypeOutputItemAdded,
+			Item: &schemas.ResponsesMessage{
+				Type:                 schemas.Ptr(schemas.ResponsesMessageTypeWebSearchCall),
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{},
+			},
+		}
+		event, err := ToBedrockConverseStreamResponse(streamResp)
+		if err != nil {
+			t.Fatalf("ToBedrockConverseStreamResponse failed: %v", err)
+		}
+		if event != nil {
+			t.Fatalf("expected nil event when both CallID and ID are nil, got %+v", event)
+		}
+	})
 }
