@@ -455,7 +455,6 @@
 		"concurrencyMustBeLessThan100000": "La concorrenza deve essere minore di 100000",
 		"bufferSizeMustBeANumber": "La dimensione del buffer deve essere un numero",
 		"bufferSizeMustBeLessThan100000": "La dimensione del buffer deve essere minore di 100000",
-		"concurrencyMustBeLessThanOrEqualToBufferSize": "La concorrenza deve essere minore o uguale alla dimensione del buffer",
 		"pleaseSelectATraceType": "Seleziona un tipo di trace",
 		"pleaseSelectAProtocol": "Seleziona un protocollo",
 		"portMustBeBetween1And65535": "La porta deve essere compresa tra 1 e 65535",

@@ -455,7 +455,6 @@
 		"concurrencyMustBeLessThan100000": "동시성은 100000보다 작아야 해요",
 		"bufferSizeMustBeANumber": "버퍼 크기는 숫자여야 해요",
 		"bufferSizeMustBeLessThan100000": "버퍼 크기는 100000보다 작아야 해요",
-		"concurrencyMustBeLessThanOrEqualToBufferSize": "동시성은 버퍼 크기 이하여야 해요",
 		"pleaseSelectATraceType": "트레이스 유형을 선택하세요",
 		"pleaseSelectAProtocol": "프로토콜을 선택하세요",
 		"portMustBeBetween1And65535": "포트는 1에서 65535 사이여야 해요",

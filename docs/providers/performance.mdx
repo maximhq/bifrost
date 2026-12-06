@@ -83,9 +83,9 @@ func (a *MyAccount) GetConfigForProvider(provider schemas.ModelProvider) (*schem
 - `false` (default): New requests block until queue space is available
 - `true`: New requests are immediately dropped with an error when queue is full
 
-<Warning>
+<Note>
 Buffer size and concurrency are independent. For example, `concurrency: 7` and `buffer_size: 1` allow one request to wait while seven workers are busy.
-</Warning>
+</Note>
 
 ### Initial Pool Size (Global)
 

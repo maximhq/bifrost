@@ -455,7 +455,6 @@
 		"concurrencyMustBeLessThan100000": "Die Parallelität muss kleiner als 100000 sein",
 		"bufferSizeMustBeANumber": "Die Puffergröße muss eine Zahl sein",
 		"bufferSizeMustBeLessThan100000": "Die Puffergröße muss kleiner als 100000 sein",
-		"concurrencyMustBeLessThanOrEqualToBufferSize": "Die Parallelität muss kleiner oder gleich der Puffergröße sein",
 		"pleaseSelectATraceType": "Bitte wähle einen Trace-Typ aus",
 		"pleaseSelectAProtocol": "Bitte wähle ein Protokoll aus",
 		"portMustBeBetween1And65535": "Der Port muss zwischen 1 und 65535 liegen",
