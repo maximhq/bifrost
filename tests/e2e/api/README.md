@@ -109,7 +109,7 @@ reply content. Run them against the same fixture and gateway:
 
 ```bash
 newman run tests/e2e/api/collections/provider-harness.json \
-  --folder "447. Chat->Responses streaming commentary phase (local fixture) (#10755 / PR #10789)" \
+  --folder "453. Chat->Responses streaming commentary phase (local fixture) (#10755 / PR #10789)" \
   --env-var baseUrl=http://127.0.0.1:8790 \
   --env-var azureStreamPreambleFixture=1
 ```

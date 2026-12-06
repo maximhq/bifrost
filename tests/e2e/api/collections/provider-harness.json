@@ -151661,7 +151661,7 @@
       ]
     },
     {
-      "name": "447. Chat->Responses streaming commentary phase (local fixture) (#10755 / PR #10789)",
+      "name": "453. Chat->Responses streaming commentary phase (local fixture) (#10755 / PR #10789)",
       "description": "Local fixture regression for the duplicated-reply bug (#10755): a Responses stream can carry a phase \"commentary\" message and then a phase \"final_answer\" message with the same text; the converted chat stream must contain that text once, while commentary that a function call follows keeps its text as reply content. Uses the same fixture and isolated profile as folder 74 (azure-stream-preamble-fixture.mjs, tests/e2e/api/provider_config/azure-stream-preamble.config.json); the fixture serves gpt-5.3-codex on the responses route only, so a chat-route hit fails loudly. x-bf-compat enables the datasheet-driven chat->responses conversion; the second case selects the tool-call scenario via x-bf-eh-fixture-scenario. Set azureStreamPreambleFixture=1 to enable; see the Azure streaming preamble README section for setup.",
       "event": [
         {
