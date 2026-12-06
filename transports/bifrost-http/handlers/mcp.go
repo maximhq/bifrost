@@ -1264,10 +1264,11 @@ func (h *MCPHandler) verifyMCPClientExchange(ctx *fasthttp.RequestCtx) {
 // reference metadata passes through intact.
 // oauthBootstrapErrorStatus is the status for a failed OAuth bootstrap: 400 for a request the caller
 // must change, such as discovery refused because the target is a private address the private
-// allowlist does not permit, or endpoints discovery could not find, and 500 otherwise.
+// allowlist does not permit, endpoints discovery could not find, or an authorize URL that is not
+// an absolute http(s) URL, and 500 otherwise.
 func oauthBootstrapErrorStatus(err error) int {
 	var blocked *network.PrivateTargetNotAllowedError
-	if errors.Is(err, oauth2.ErrClientMetadataDocumentWithClientID) || errors.Is(err, oauth2.ErrClientMetadataDocumentUnavailable) || errors.Is(err, oauth2.ErrOAuthDiscoveryFailed) || errors.As(err, &blocked) {
+	if errors.Is(err, oauth2.ErrClientMetadataDocumentWithClientID) || errors.Is(err, oauth2.ErrClientMetadataDocumentUnavailable) || errors.Is(err, oauth2.ErrOAuthDiscoveryFailed) || errors.Is(err, oauth2.ErrInvalidAuthorizeURL) || errors.As(err, &blocked) {
 		return fasthttp.StatusBadRequest
 	}
 	return fasthttp.StatusInternalServerError
@@ -4112,6 +4113,12 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 			resolvedOauthFields.ClientSecret = req.OauthConfig.ClientSecret
 		}
 		if trimmed := strings.TrimSpace(req.OauthConfig.AuthorizeURL); trimmed != "" {
+			// The authorize URL is opened in the user's browser: refuse anything but
+			// an absolute http(s) URL, as the create path does.
+			if err := oauth2.ValidateAuthorizeURL(trimmed); err != nil {
+				SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("%v: %v", oauth2.ErrInvalidAuthorizeURL, err))
+				return
+			}
 			resolvedOauthFields.AuthorizeURL = trimmed
 		}
 		if trimmed := strings.TrimSpace(req.OauthConfig.TokenURL); trimmed != "" {
