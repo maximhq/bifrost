@@ -85,9 +85,9 @@ export const privateKeyRequiredMessage = () => i18n.t("validation.mcp.privateKey
 // Message for a send method chosen without the secret it sends.
 export const secretRequiredForMethodMessage = () => i18n.t("validation.mcp.secretRequiredForMethod");
 
-// UpstreamClientAuthFields is how Bifrost authenticates at an upstream token endpoint: a client
+// UpstreamClientAuthValues is how Bifrost authenticates at an upstream token endpoint: a client
 // secret, or a private key signing a client assertion. Mirrors the server's UpstreamClientAuth.
-export interface UpstreamClientAuthFields {
+export interface UpstreamClientAuthValues {
 	authMode?: string;
 	secret?: { value?: string; ref?: string };
 	method?: string;
@@ -108,7 +108,7 @@ export function idjagUpstreamAuth(te?: {
 	resource_key_id?: string;
 	resource_signing_algorithm?: string;
 	resource_assertion_audience?: string;
-}): UpstreamClientAuthFields | undefined {
+}): UpstreamClientAuthValues | undefined {
 	if (te?.profile !== "id_jag") return undefined;
 	return {
 		authMode: te.resource_auth_mode,
@@ -124,14 +124,14 @@ export function idjagUpstreamAuth(te?: {
 // hasPrivateKeySettingsWithoutKey reports authentication set to private_key_jwt, or carrying a key
 // ID, signing algorithm or assertion audience, without a private key. Saved as is, the payload would
 // drop the key settings, so the forms refuse it.
-export function hasPrivateKeySettingsWithoutKey(a?: UpstreamClientAuthFields): boolean {
+export function hasPrivateKeySettingsWithoutKey(a?: UpstreamClientAuthValues): boolean {
 	if (!a || isSecretVarSet(a.key)) return false;
 	return a.authMode === "private_key" || !!(a.keyId?.trim() || a.alg || a.audience?.trim());
 }
 
 // hasSendMethodWithoutSecret reports authentication that names how to send the client secret but
 // has none. The payload would drop the method, which the server refuses.
-export function hasSendMethodWithoutSecret(a?: UpstreamClientAuthFields): boolean {
+export function hasSendMethodWithoutSecret(a?: UpstreamClientAuthValues): boolean {
 	return !!a?.method && !isSecretVarSet(a.secret);
 }
 
@@ -153,7 +153,7 @@ interface ClientCredentialsFields {
 // form and the edit sheet both report these beside the field they name.
 export function clientCredentialsIssues(cc?: ClientCredentialsFields): { path: keyof ClientCredentialsFields; message: string }[] {
 	const issues: { path: keyof ClientCredentialsFields; message: string }[] = [];
-	const auth: UpstreamClientAuthFields = {
+	const auth: UpstreamClientAuthValues = {
 		authMode: cc?.auth_mode,
 		secret: cc?.client_secret,
 		method: cc?.auth_method,
@@ -2204,6 +2204,58 @@ export const mcpOpenAPIConfigSchema = mcpOpenAPIConfigBaseSchema.superRefine((v,
 });
 export type MCPOpenAPIConfigSchema = z.infer<typeof mcpOpenAPIConfigSchema>;
 
+// tokenExchangeConfigSchema validates a token_exchange block.
+export const tokenExchangeConfigSchema = z
+	.object({
+		audience: z.string().trim().min(1, msg("validation.audienceIsRequired")),
+		use_idp_credentials: z.boolean().optional(),
+		client_id: secretVarSchema.optional(),
+		client_secret: secretVarSchema.optional(),
+		authorization_server_url: z
+			.string()
+			.optional()
+			.refine((val) => !val || /^https?:\/\/.+$/.test(val), {
+				error: () => i18n.t("validation.authorizationServerUrlMustStartWithHttpOrHttps"),
+			}),
+		scopes: z.array(z.string()).optional(),
+		profile: z.enum(["", "id_jag"]).optional(),
+		resource: z.string().optional(),
+		resource_token_endpoint: z.string().optional(),
+		resource_client_id: secretVarSchema.optional(),
+		resource_client_secret: secretVarSchema.optional(),
+		resource_client_auth_method: z.enum(["", "client_secret_basic", "client_secret_post"]).optional(),
+		resource_private_key: secretVarSchema.optional(),
+		resource_key_id: z.string().optional(),
+		resource_signing_algorithm: z.string().optional(),
+		resource_auth_mode: z.enum(["secret", "private_key"]).optional(),
+		resource_assertion_audience: z.string().optional(),
+	})
+	// The id_jag fields are hidden for the direct profile, so they are checked only
+	// with it selected: a value left behind must not block Save with no visible error.
+	.superRefine((te, ctx) => {
+		if (te.profile !== "id_jag") return;
+		const issue = (path: string, message: string) => ctx.addIssue({ code: "custom", path: [path], message });
+		if (!isSecretVarSet(te.resource_client_id)) {
+			issue("resource_client_id", i18n.t("registry.form.resourceClientIdRequired", { ns: "mcp" }));
+		}
+		if (te.resource_token_endpoint && !isHTTPSOrLoopbackURL(te.resource_token_endpoint)) {
+			issue("resource_token_endpoint", i18n.t("registry.form.resourceTokenEndpointHttps", { ns: "mcp" }));
+		}
+		const audience = te.resource_assertion_audience?.trim();
+		if (audience && !isHTTPSOrLoopbackURL(audience)) {
+			issue("resource_assertion_audience", i18n.t("registry.form.assertionAudienceHttps", { ns: "mcp" }));
+		}
+		if (isSecretVarSet(te.resource_client_secret) && isSecretVarSet(te.resource_private_key)) {
+			issue("resource_private_key", i18n.t("registry.form.resourceBothAuth", { ns: "mcp" }));
+		}
+		if (hasPrivateKeySettingsWithoutKey(idjagUpstreamAuth(te))) {
+			issue("resource_private_key", privateKeyRequiredMessage());
+		}
+		if (hasSendMethodWithoutSecret(idjagUpstreamAuth(te))) {
+			issue("resource_client_secret", secretRequiredForMethodMessage());
+		}
+	});
+
 // MCP Client update schema
 export const mcpClientUpdateSchema = z
 	.object({
@@ -2317,57 +2369,7 @@ export const mcpClientUpdateSchema = z
 				use_client_metadata_document: z.boolean().optional(),
 			})
 			.optional(),
-		token_exchange: z
-			.object({
-				audience: z.string().trim().min(1, msg("validation.audienceIsRequired")),
-				use_idp_credentials: z.boolean().optional(),
-				client_id: secretVarSchema.optional(),
-				client_secret: secretVarSchema.optional(),
-				authorization_server_url: z
-					.string()
-					.optional()
-					.refine((val) => !val || /^https?:\/\/.+$/.test(val), {
-						error: () => i18n.t("validation.authorizationServerUrlMustStartWithHttpOrHttps"),
-					}),
-				scopes: z.array(z.string()).optional(),
-				profile: z.enum(["", "id_jag"]).optional(),
-				resource: z.string().optional(),
-				resource_token_endpoint: z.string().optional(),
-				resource_client_id: secretVarSchema.optional(),
-				resource_client_secret: secretVarSchema.optional(),
-				resource_client_auth_method: z.enum(["", "client_secret_basic", "client_secret_post"]).optional(),
-				resource_private_key: secretVarSchema.optional(),
-				resource_key_id: z.string().optional(),
-				resource_signing_algorithm: z.string().optional(),
-				resource_auth_mode: z.enum(["secret", "private_key"]).optional(),
-				resource_assertion_audience: z.string().optional(),
-			})
-			// The id_jag fields are hidden for the direct profile, so they are checked only
-			// with it selected: a value left behind must not block Save with no visible error.
-			.superRefine((te, ctx) => {
-				if (te.profile !== "id_jag") return;
-				const issue = (path: string, message: string) => ctx.addIssue({ code: "custom", path: [path], message });
-				if (!isSecretVarSet(te.resource_client_id)) {
-					issue("resource_client_id", i18n.t("registry.form.resourceClientIdRequired", { ns: "mcp" }));
-				}
-				if (te.resource_token_endpoint && !isHTTPSOrLoopbackURL(te.resource_token_endpoint)) {
-					issue("resource_token_endpoint", i18n.t("registry.form.resourceTokenEndpointHttps", { ns: "mcp" }));
-				}
-				const audience = te.resource_assertion_audience?.trim();
-				if (audience && !isHTTPSOrLoopbackURL(audience)) {
-					issue("resource_assertion_audience", i18n.t("registry.form.assertionAudienceHttps", { ns: "mcp" }));
-				}
-				if (isSecretVarSet(te.resource_client_secret) && isSecretVarSet(te.resource_private_key)) {
-					issue("resource_private_key", i18n.t("registry.form.resourceBothAuth", { ns: "mcp" }));
-				}
-				if (hasPrivateKeySettingsWithoutKey(idjagUpstreamAuth(te))) {
-					issue("resource_private_key", privateKeyRequiredMessage());
-				}
-				if (hasSendMethodWithoutSecret(idjagUpstreamAuth(te))) {
-					issue("resource_client_secret", secretRequiredForMethodMessage());
-				}
-			})
-			.optional(),
+		token_exchange: tokenExchangeConfigSchema.optional(),
 		client_credentials: z
 			.object({
 				token_url: z.string().optional(),

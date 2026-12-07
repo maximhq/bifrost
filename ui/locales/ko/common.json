@@ -698,5 +698,45 @@
 		"requestTimeout": "요청 시간이 초과됐어요",
 		"network": "네트워크 오류"
 	},
-	"valueOrEnvVar": "{{value}} 또는 {{env}}"
+	"valueOrEnvVar": "{{value}} 또는 {{env}}",
+	"tokenExchange": {
+		"profileLabel": "업스트림 토큰을 얻는 방법",
+		"profileAria": "토큰 교환 프로필",
+		"profileDirect": "ID 공급자가 발급",
+		"profileIdJag": "Cross App Access (ID-JAG)",
+		"profileDirectDesc": "ID 공급자가 호출자의 토큰을 대상 범위의 토큰으로 교환해요. ID 공급자를 신뢰하는 내부 서버에 사용하세요.",
+		"profileIdJagDesc": "Cross App Access (ID-JAG)의 예로 Okta XAA가 있어요. ID 공급자가 대상(Audience)에 지정된 업스트림 인증 서버를 위한 ID 어설션(ID-JAG)을 발급하고, 해당 서버가 이를 자체 토큰으로 교환해요. 사용자는 ID 공급자를 통해 Bifrost에 로그인한 상태여야 해요. Bifrost는 ID 공급자가 사용자의 로그인 토큰을 받아주는 유일한 앱인 SSO 로그인 애플리케이션으로서 요청해요.",
+		"dedicatedApplication": "전용 애플리케이션",
+		"idpApplication": "ID 공급자 애플리케이션",
+		"authServerUrlPlaceholder": "https://your-domain.okta.com/oauth2/your-auth-server-id",
+		"resourceClientId": "업스트림 서버의 클라이언트 ID",
+		"resourceTokenEndpoint": "업스트림 토큰 엔드포인트 (선택사항)",
+		"resourceTokenEndpointPlaceholder": "대상에서 자동 검색",
+		"resourceTokenEndpointHelp": "비워 두면 대상에서 자동으로 검색해요. 서버가 jwt-bearer 그랜트를 지원해야 해요.",
+		"resourceOptional": "리소스 (선택사항)",
+		"resourcePlaceholder": "IdP 연결에서 정의한 경우에만 입력",
+		"scopesPlaceholder": "jira.read, jira.write, offline_access"
+	},
+	"upstreamClientAuth": {
+		"resourceAuth": "업스트림 서버에서의 인증",
+		"resourceAuthSecret": "클라이언트 시크릿 (퍼블릭 클라이언트는 없음)",
+		"resourceAuthPrivateKey": "프라이빗 키 (private_key_jwt)",
+		"resourceClientSecret": "업스트림 서버의 클라이언트 시크릿",
+		"resourceClientSecretPlaceholder": "퍼블릭 클라이언트는 비워 두세요",
+		"sendSecret": "시크릿 전송 방식",
+		"authMethodAutomatic": "자동",
+		"authMethodBasic": "HTTP Basic (client_secret_basic)",
+		"authMethodPost": "요청 본문 (client_secret_post)",
+		"authMethodHelp": "자동은 서버 메타데이터에 client_secret_post만 나열되어 있으면 요청 본문을 사용하고, 그렇지 않으면 HTTP Basic을 사용해요. 토큰 엔드포인트를 직접 지정할 때는 하나를 선택하세요.",
+		"privateKey": "프라이빗 키",
+		"privateKeyPlaceholder": "-----BEGIN PRIVATE KEY----- 또는 env.UPSTREAM_PRIVATE_KEY",
+		"privateKeyHelp": "PEM 형식의 RSA 또는 EC 키예요. Bifrost는 교환할 때마다 이 키로 클라이언트 어설션에 서명해요. 공개 키는 업스트림 서버에 등록하세요.",
+		"keyIdOptional": "키 ID (선택사항)",
+		"keyIdPlaceholder": "업스트림 서버가 이 키에 등록한 kid",
+		"signingAlgorithm": "서명 알고리즘",
+		"algorithmFromKey": "자동(키에서 결정)",
+		"assertionAudience": "어설션 대상 (선택사항)",
+		"assertionAudiencePlaceholder": "기본값은 업스트림 토큰 엔드포인트예요",
+		"assertionAudienceHelp": "업스트림 서버가 발급자 URL 등 다른 aud를 기대하는 경우에만 설정하세요."
+	}
 }

@@ -4,11 +4,11 @@ import { SearchSelect } from "@/components/ui/searchSelect";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useDebouncedValue } from "@/hooks/useDebounce";
+import { useIdentityProviderStatus } from "@/hooks/useIdentityProviderStatus";
 import { IS_ENTERPRISE } from "@/lib/constants/config";
 import { useGetCoreConfigQuery, useGetMCPClientsQuery, useGetVirtualKeysQuery } from "@/lib/store";
 import { cn } from "@/lib/utils";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
-import { useGetSCIMProvidersQuery } from "@enterprise/lib/store/apis/scimApi";
 import { Link } from "@tanstack/react-router";
 import { Check, Fingerprint, Globe2, KeyRound, Server, ShieldCheck, SquareTerminal } from "lucide-react";
 import { parseAsArrayOf, parseAsBoolean, parseAsString, parseAsStringLiteral, useQueryStates } from "nuqs";
@@ -62,22 +62,48 @@ export function MCPUsageGuideSheet() {
 	const debouncedVirtualKeySearch = useDebouncedValue(virtualKeySearch, 250);
 
 	// ── Queries ──────────────────────────────────────────────────────────
-	const { data: bifrostConfig } = useGetCoreConfigQuery({ fromDB: true }, { skip: !open });
+	const { data: bifrostConfig, isError: configFailed } = useGetCoreConfigQuery({ fromDB: true }, { skip: !open });
 	// The identity-provider path is enterprise-only and needs an enabled provider to
 	// authenticate against. The SCIM query is stubbed to [] in OSS builds. Each lookup
 	// is skipped without the View its endpoint needs, so a caller missing one sees no
 	// identity provider / no keys to pick rather than a 403.
-	const hasUserProvisioningAccess = useRbac(RbacResource.UserProvisioning, RbacOperation.View);
 	const hasVirtualKeysAccess = useRbac(RbacResource.VirtualKeys, RbacOperation.View);
-	const canReadScimProviders = IS_ENTERPRISE && hasUserProvisioningAccess;
-	const { data: scimProviders } = useGetSCIMProvidersQuery(undefined, { skip: !open || !canReadScimProviders });
+	const { idpConfigured, idpStatusPending, idpStatusFailed } = useIdentityProviderStatus({ skip: !open });
+
+	// ── Authentication method ────────────────────────────────────────────
+	// Which credentials /mcp accepts is a server setting, so only the methods the
+	// gateway is actually configured for can produce a working config:
+	//   headers → virtual key and (enterprise) identity-provider token
+	//   both    → all three
+	//   oauth   → OAuth only; header credentials are rejected outright
+	const serverAuthMode = bifrostConfig?.client_config?.mcp_server_auth_mode ?? "headers";
+
+	const availableAuthMethods = useMemo<AuthMethod[]>(() => {
+		const methods: AuthMethod[] = [];
+		if (serverAuthMode !== "oauth") methods.push("virtual_key");
+		if (serverAuthMode !== "headers") methods.push("oauth");
+		if (serverAuthMode !== "oauth" && IS_ENTERPRISE && idpConfigured) methods.push("idp_token");
+		return methods;
+	}, [idpConfigured, serverAuthMode]);
+
+	// The identity-provider card stays visible without an enabled provider so the
+	// method is discoverable, just disabled with the reason.
+	const visibleAuthMethods = useMemo<AuthMethod[]>(() => {
+		const methods: AuthMethod[] = ["virtual_key", "oauth"];
+		if (IS_ENTERPRISE) methods.push("idp_token");
+		return methods;
+	}, []);
+
+	const authMethod = availableAuthMethods.includes(urlState.auth) ? urlState.auth : (availableAuthMethods[0] ?? "virtual_key");
+	const usesVirtualKey = authMethod === "virtual_key";
+
 	const { data: virtualKeysData, isFetching: isFetchingVirtualKeys } = useGetVirtualKeysQuery(
 		{ limit: 50, search: debouncedVirtualKeySearch || undefined },
-		{ skip: !open || urlState.auth !== "virtual_key" || !hasVirtualKeysAccess },
+		{ skip: !open || !usesVirtualKey || !hasVirtualKeysAccess },
 	);
 	const { data: mcpClientsData, isFetching: isFetchingMCPClients } = useGetMCPClientsQuery(
 		{ limit: 50 },
-		{ skip: !open || urlState.auth !== "virtual_key" || !selectedVirtualKey, refetchOnMountOrArgChange: true },
+		{ skip: !open || !usesVirtualKey || !selectedVirtualKey, refetchOnMountOrArgChange: true },
 	);
 
 	// ── Derived data ─────────────────────────────────────────────────────
@@ -107,34 +133,6 @@ export function MCPUsageGuideSheet() {
 		[allowedMCPClients, urlState.servers],
 	);
 
-	// ── Authentication method ────────────────────────────────────────────
-	// Which credentials /mcp accepts is a server setting, so only the methods the
-	// gateway is actually configured for can produce a working config:
-	//   headers → virtual key and (enterprise) identity-provider token
-	//   both    → all three
-	//   oauth   → OAuth only; header credentials are rejected outright
-	const serverAuthMode = bifrostConfig?.client_config?.mcp_server_auth_mode ?? "headers";
-	const idpConfigured = !!scimProviders?.some((provider) => (provider as { enabled?: boolean }).enabled);
-
-	const availableAuthMethods = useMemo<AuthMethod[]>(() => {
-		const methods: AuthMethod[] = [];
-		if (serverAuthMode !== "oauth") methods.push("virtual_key");
-		if (serverAuthMode !== "headers") methods.push("oauth");
-		if (serverAuthMode !== "oauth" && IS_ENTERPRISE && idpConfigured) methods.push("idp_token");
-		return methods;
-	}, [idpConfigured, serverAuthMode]);
-
-	// The identity-provider card stays visible without an enabled provider so the
-	// method is discoverable, just disabled with the reason.
-	const visibleAuthMethods = useMemo<AuthMethod[]>(() => {
-		const methods: AuthMethod[] = ["virtual_key", "oauth"];
-		if (IS_ENTERPRISE) methods.push("idp_token");
-		return methods;
-	}, []);
-
-	const authMethod = availableAuthMethods.includes(urlState.auth) ? urlState.auth : (availableAuthMethods[0] ?? "virtual_key");
-	const usesVirtualKey = authMethod === "virtual_key";
-
 	const headers = useMemo(
 		() =>
 			buildMCPHeaders({
@@ -151,19 +149,27 @@ export function MCPUsageGuideSheet() {
 		idp_token: { label: t("usageGuide.idp"), description: t("usageGuide.idpDesc") },
 	};
 
-	const canGenerateCommand = usesVirtualKey ? !!selectedVirtualKey && (serverScope === "all" || selectedServers.length > 0) : true;
+	// No command until the config has answered (or failed, leaving the headers default), since its
+	// auth mode decides which methods work.
+	const configSettled = !!bifrostConfig || configFailed;
+	const canGenerateCommand =
+		configSettled && (usesVirtualKey ? !!selectedVirtualKey && (serverScope === "all" || selectedServers.length > 0) : true);
 	const emptyMessage = selectedVirtualKey ? t("usageGuide.selectServersOrRoot") : t("usageGuide.selectVirtualKey");
 
 	// ── Effects ──────────────────────────────────────────────────────────
 	// Keep the URL honest when the stored method is not one the gateway accepts
 	// (config changed, or a shared link from a differently configured instance).
 	// Waits for both sources availability is derived from, so a link carrying a
-	// still-valid method is not rewritten while the config is in flight.
+	// still-valid method is not rewritten while the config is in flight. After the
+	// provider lookup failed without an answer, only an idp_token the gateway's auth
+	// mode would accept is kept, since the lookup could have made it valid; until it
+	// answers, the sheet shows the fallback method and loads that method's data.
 	useEffect(() => {
-		if (!open || !bifrostConfig || (canReadScimProviders && !scimProviders)) return;
+		if (!open || !bifrostConfig || idpStatusPending) return;
+		if (idpStatusFailed && urlState.auth === "idp_token" && serverAuthMode !== "oauth") return;
 		if (availableAuthMethods.length === 0 || availableAuthMethods.includes(urlState.auth)) return;
 		setUrlState({ auth: availableAuthMethods[0] });
-	}, [availableAuthMethods, bifrostConfig, canReadScimProviders, open, scimProviders, setUrlState, urlState.auth]);
+	}, [availableAuthMethods, bifrostConfig, idpStatusFailed, idpStatusPending, open, serverAuthMode, setUrlState, urlState.auth]);
 
 	// Resolve the persisted virtual-key id into its full object, otherwise
 	// fall back to auto-selecting the first active key. Auto-selection is kept

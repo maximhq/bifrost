@@ -347,8 +347,8 @@ export function authRows(config: MCPClientConfig, scopeLabel: string): MCPClient
 				key: "token_exchange_application",
 				label: i18n.t("registry.form.exchangeApplication", { ns: "mcp" }),
 				value: asSSOApplication
-					? i18n.t("registry.tokenExchange.idpApplication", { ns: "mcp" })
-					: i18n.t("registry.tokenExchange.dedicatedApplication", { ns: "mcp" }),
+					? i18n.t("tokenExchange.idpApplication", { ns: "common" })
+					: i18n.t("tokenExchange.dedicatedApplication", { ns: "common" }),
 			},
 			{
 				key: "token_exchange_server",
@@ -361,7 +361,7 @@ export function authRows(config: MCPClientConfig, scopeLabel: string): MCPClient
 			rows.push({
 				key: "token_exchange_profile",
 				label: i18n.t("registry.view.profile", { ns: "mcp" }),
-				value: i18n.t("registry.tokenExchange.profileIdJag", { ns: "mcp" }),
+				value: i18n.t("tokenExchange.profileIdJag", { ns: "common" }),
 			});
 		}
 	}
@@ -388,8 +388,8 @@ export function authRows(config: MCPClientConfig, scopeLabel: string): MCPClient
 				key: "client_credentials_authentication",
 				label: i18n.t("registry.clientCredentials.authenticateWith", { ns: "mcp" }),
 				value: usesKey
-					? `${i18n.t("registry.tokenExchange.resourceAuthPrivateKey", { ns: "mcp" })} · ${cc?.signing_algorithm || "RS256"}`
-					: cc?.auth_method || i18n.t("registry.tokenExchange.authMethodAutomatic", { ns: "mcp" }),
+					? `${i18n.t("upstreamClientAuth.resourceAuthPrivateKey", { ns: "common" })} · ${cc?.signing_algorithm || "RS256"}`
+					: cc?.auth_method || i18n.t("upstreamClientAuth.authMethodAutomatic", { ns: "common" }),
 			},
 			listRow("client_credentials_scopes", i18n.t("sessions.scopes", { ns: "mcp" }), cc?.scopes),
 			{

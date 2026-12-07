@@ -1,4 +1,9 @@
 import BetaBadge from "@/components/betaBadge";
+import {
+	exchangesAsSSOApplication,
+	TokenExchangeFields,
+	tokenExchangeProfilePayload,
+} from "@/components/tokenExchange/tokenExchangeFields";
 import { FormControl, FormField, FormItem, FormLabel, FormMessage } from "@/components/ui/form";
 import { HeadersTable } from "@/components/ui/headersTable";
 import { Input } from "@/components/ui/input";
@@ -10,6 +15,7 @@ import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
+import { useIdentityProviderStatus } from "@/hooks/useIdentityProviderStatus";
 import { IS_ENTERPRISE } from "@/lib/constants/config";
 import i18n from "@/lib/i18n";
 import { getErrorMessage, usePreviewOpenAPISpecMutation } from "@/lib/store";
@@ -37,8 +43,6 @@ import {
 import { parseArrayFromText } from "@/lib/utils/array";
 import { supportsPerUserDiscovery } from "@/lib/utils/mcpPerUserDiscovery";
 import { buildOAuthConfigPayload } from "./mcpClientOAuthPayload";
-import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
-import { useGetSCIMProvidersQuery } from "@enterprise/lib/store/apis/scimApi";
 import { Info } from "lucide-react";
 import { useCallback, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
@@ -66,7 +70,6 @@ import { ServerTypeOnSlugSelect } from "./serverTypeOnSlugSelect";
 import { TLSConfigFields } from "./tlsConfigFields";
 import { AWSSigV4Fields, awsSigV4Payload } from "./awsSigV4Fields";
 import { ClientCredentialsFields, clientCredentialsPayload } from "./clientCredentialsFields";
-import { exchangesAsSSOApplication, TokenExchangeFields, tokenExchangeProfilePayload } from "./tokenExchangeFields";
 
 /**
  * Shared configuration body for creating an MCP client. Rendered identically by
@@ -654,14 +657,7 @@ export function MCPClientFormFields({ form, satellites, headersValidationError, 
 	// exchange-client requirement is enforced server-side at create; a missing
 	// tokenExchangeClient section surfaces as the create error. Reading the
 	// providers needs UserProvisioning:View; without it the option stays hidden.
-	const hasUserProvisioningAccess = useRbac(RbacResource.UserProvisioning, RbacOperation.View);
-	const { data: scimProviders } = useGetSCIMProvidersQuery(undefined, { skip: !IS_ENTERPRISE || !hasUserProvisioningAccess });
-	const enabledScimProvider = scimProviders?.find((p) => (p as { enabled?: boolean }).enabled) as { name?: string } | undefined;
-	const idpConfigured = !!enabledScimProvider;
-	// Entra's on-behalf-of grant requires use_idp_credentials — see the
-	// Prerequisites warning in docs/mcp/auth/token-exchange.mdx for why a
-	// dedicated exchange app structurally can't work there.
-	const isEntraIdp = ["entra", "azure", "azuread"].includes((enabledScimProvider?.name ?? "").toLowerCase());
+	const { idpConfigured, isEntraIdp } = useIdentityProviderStatus();
 
 	const authKind = authKindOf(authType);
 	const { authScope, setAuthScope } = satellites;

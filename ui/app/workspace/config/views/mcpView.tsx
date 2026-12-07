@@ -9,14 +9,13 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { MCP_MAX_PROTOCOL_VERSION_OPTIONS, mcpMaxProtocolVersionLabel } from "@/lib/constants/mcp";
 import { Switch } from "@/components/ui/switch";
 import { TagInput } from "@/components/ui/tagInput";
-import { IS_ENTERPRISE } from "@/lib/constants/config";
+import { useIdentityProviderStatus } from "@/hooks/useIdentityProviderStatus";
 import { getErrorMessage, useGetCoreConfigQuery, useUpdateCoreConfigMutation } from "@/lib/store";
 import { CoreConfig, DefaultCoreConfig, MCPCodeModeLimits } from "@/lib/types/config";
 import { SecretVar } from "@/lib/types/schemas";
 import { getEndpointUrl } from "@/lib/utils/port";
 import { isSecretVarSet } from "@/lib/utils/secretVarForm";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
-import { useGetSCIMProvidersQuery } from "@enterprise/lib/store/apis/scimApi";
 import { Link } from "@tanstack/react-router";
 import { AlertTriangle } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
@@ -70,9 +69,7 @@ export default function MCPView() {
 	// meaningful when an identity provider is configured — the backend ignores
 	// disable_vk_identity otherwise, so surfacing it would be a no-op. The SCIM
 	// query is skipped (and stubbed to []) in OSS builds, and without UserProvisioning:View.
-	const hasUserProvisioningAccess = useRbac(RbacResource.UserProvisioning, RbacOperation.View);
-	const { data: scimProviders } = useGetSCIMProvidersQuery(undefined, { skip: !IS_ENTERPRISE || !hasUserProvisioningAccess });
-	const idpConfigured = !!scimProviders?.some((p) => (p as { enabled?: boolean }).enabled);
+	const { idpConfigured } = useIdentityProviderStatus();
 	const [updateCoreConfig, { isLoading }] = useUpdateCoreConfigMutation();
 	const [localConfig, setLocalConfig] = useState<CoreConfig>(DefaultCoreConfig);
 
