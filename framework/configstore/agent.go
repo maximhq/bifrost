@@ -385,7 +385,7 @@ func (s *RDBConfigStore) ResetAgentOauthClient(ctx context.Context, name string)
 		return err
 	})
 	if err == nil {
-		s.removeAgentClientSecrets(ctx, cleared)
+		s.removeAgentClientSecrets(ctx, name, cleared)
 	}
 	return err
 }
