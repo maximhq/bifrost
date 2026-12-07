@@ -430,7 +430,6 @@ func TestAgentGatewaySavedAgentInspectRouteRestoresMaskedCredentials(t *testing.
 	defer manager.Close()
 	h, err := NewAgentGatewayHandler(manager, localAgentManager{runtime: manager}, libtest.WithSettings(t, &lib.Config{LiveStore: liveStoreForTest(t)}, libtest.Settings{Client: &configstore.ClientConfig{A2AExternalClientURL: schemas.NewSecretVar("http://gateway")}}), pricingOverrideTestGovernanceManager{})
 	require.NoError(t, err)
-	h := NewAgentGatewayHandler(manager, nil, &lib.Config{ClientConfig: &configstore.ClientConfig{A2AExternalClientURL: schemas.NewSecretVar("http://gateway")}}, nil)
 	r := router.New()
 	h.RegisterManagementRoutes(r)
 	server := &fasthttp.Server{Handler: r.Handler}

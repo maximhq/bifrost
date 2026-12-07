@@ -441,7 +441,6 @@ func TestUserAgentMappingWriteNeedsReloadToTakeEffect(t *testing.T) {
 	store := newTestStore(t)
 	defer store.Close(context.Background())
 	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = plugin.Cleanup() })
 

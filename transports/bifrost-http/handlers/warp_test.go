@@ -1477,15 +1477,6 @@ func TestWarpChatPresentsWarpVirtualKeyForACallerWithNoIdentity(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
 	handler := &WarpHandler{live: live}
-	store, err := governance.NewLocalGovernanceStore(context.Background(), &mockLogger{}, nil,
-		&configstore.GovernanceConfig{VirtualKeys: []tables.TableVirtualKey{warpKey}}, nil, nil)
-	require.NoError(t, err)
-	isVkMandatory := true
-	plugin, err := governance.InitFromStore(context.Background(), &governance.Config{IsVkMandatory: &isVkMandatory},
-		&mockLogger{}, store, nil, nil, nil, nil)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
-	handler := &WarpHandler{virtualKeyCache: func() VirtualKeyCache { return store }}
 
 	// governed records what governance attributed the call to.
 	var governed string
@@ -1588,34 +1579,4 @@ func warpServiceForTest(t testing.TB, store configstore.ConfigStore, opts ...war
 		t.Fatal(err)
 	}
 	return service
-// blockingVirtualKeyStore answers no lookup until its context ends, as a config
-// store does while every pooled connection is taken.
-type blockingVirtualKeyStore struct{}
-
-func (blockingVirtualKeyStore) GetVirtualKey(ctx context.Context, _ string) (*tables.TableVirtualKey, error) {
-	<-ctx.Done()
-	return nil, ctx.Err()
-}
-
-// The store read of Warp's virtual key runs on a background context, so neither
-// the request nor a disconnect bounds it. A store that never answers must end in
-// an error (the chat's 500), not hold the turn open.
-func TestWarpVirtualKeyLookupIsBounded(t *testing.T) {
-	previous := warpVirtualKeyLookupTimeout
-	warpVirtualKeyLookupTimeout = 50 * time.Millisecond
-	t.Cleanup(func() { warpVirtualKeyLookupTimeout = previous })
-	handler := &WarpHandler{virtualKeyStore: blockingVirtualKeyStore{}}
-
-	done := make(chan error, 1)
-	go func() {
-		_, err := handler.warpVirtualKey(&fasthttp.RequestCtx{}, "vk-warp")
-		done <- err
-	}()
-	select {
-	case err := <-done:
-		require.ErrorIs(t, err, context.DeadlineExceeded)
-		require.NotErrorIs(t, err, errWarpVirtualKeyMissing, "a slow store is not a deleted key")
-	case <-time.After(2 * time.Second):
-		t.Fatal("warp's virtual key lookup did not return while the store was blocked")
-	}
 }

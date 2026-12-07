@@ -2868,8 +2868,6 @@ func TestMCPGateway_CallsAnOpenAPIServersTool(t *testing.T) {
 	spec := `{"openapi":"3.0.3","info":{"title":"Traces","version":"1.0.0"},"paths":{"/traces":{"get":{"operationId":"trace_list","responses":{"200":{"description":"ok"}}}}}}`
 
 	logger := bifrost.NewDefaultLogger(schemas.LogLevelError)
-	m := coremcp.NewMCPManager(ctx, schemas.MCPConfig{InProcessServerFactory: openapimcp.Factory()}, nil, logger, starlark.NewStarlarkCodeMode(nil, logger))
-	t.Cleanup(func() { _ = m.Cleanup() })
 	openAPIClient := func(name string, codeMode bool) *schemas.MCPClientConfig {
 		return &schemas.MCPClientConfig{
 			ID: name, Name: name, EndpointSlug: name, ConnectionType: schemas.MCPConnectionTypeOpenAPI, IsCodeModeClient: codeMode,
@@ -2884,10 +2882,6 @@ func TestMCPGateway_CallsAnOpenAPIServersTool(t *testing.T) {
 	require.NoError(t, m.AddClient(ctx, traces.ID))
 	require.NoError(t, m.AddClient(ctx, scripted.ID))
 	h, err := NewMCPServerHandler(ctx, cfg, coreGatewayManager{m}, slugAdmitter{clients: map[string][]string{"traces": {"traces-*"}, "scripted": {"scripted-*"}}}, nil)
-	require.NoError(t, m.AddClient(ctx, traces))
-	require.NoError(t, m.AddClient(ctx, scripted))
-	cfg := &lib.Config{ClientConfig: &configstore.ClientConfig{}, MCPConfig: &schemas.MCPConfig{ClientConfigs: []*schemas.MCPClientConfig{traces, scripted}}}
-	h, err := NewMCPServerHandler(ctx, cfg, coreGatewayManager{m}, slugAdmitter{clients: map[string][]string{"traces": {"traces-*"}, "scripted": {"scripted-*"}}}, nil, nil)
 	require.NoError(t, err)
 	baseURL := startGateway(t, h)
 
