@@ -302,7 +302,46 @@
 		"hiddenRequestTypesLoadError": "Impossibile caricare i tipi di richiesta nascosti.",
 		"loadingConfiguration": "Caricamento della configurazione…",
 		"allRequestTypesVisible": "Tutti i tipi di richiesta sono visibili",
-		"noRequestTypes": "Nessun tipo di richiesta trovato."
+		"noRequestTypes": "Nessun tipo di richiesta trovato.",
+		"objectTags": {
+			"title": "Tag dell'object storage",
+			"help": "Tag scritti su ogni oggetto di log nell'object storage. S3 li salva come tag dell'oggetto, Azure e GCS come metadati. Una tabella modificata sostituisce i suoi tag predefiniti.",
+			"tables": {
+				"logs": "Log LLM",
+				"mcp_logs": "Log MCP",
+				"agent_logs": "Log degli agenti",
+				"relay_logs": "Log del relay"
+			},
+			"custom": "Personalizzato",
+			"tableHasErrors": "Questa tabella contiene errori",
+			"usingDefaults": "Uso dei tag predefiniti",
+			"count": "{{count}} / {{max}} tag",
+			"reset": "Ripristina predefiniti",
+			"key": "Chiave",
+			"source": "Origine",
+			"value": "Valore",
+			"remove": "Rimuovi tag",
+			"empty": "Nessun tag. Gli oggetti di questa tabella vengono scritti senza tag.",
+			"keyPlaceholder": "team",
+			"staticValue": "Valore statico",
+			"fromLog": "Preso da ogni log",
+			"valuePlaceholder": "piattaforma o env.MY_VAR",
+			"add": "Aggiungi tag",
+			"limitReached": "Limite di {{max}} tag raggiunto",
+			"fixErrors": "Correggi gli errori dei tag dell'object storage prima di salvare.",
+			"errors": {
+				"keyRequired": "Inserisci una chiave.",
+				"keyTooLong": "Le chiavi possono contenere al massimo 128 caratteri.",
+				"keyInvalid": "Usa solo lettere, cifre, spazi e + - = . _ : / @",
+				"keyReserved": "Le chiavi che iniziano con aws: sono riservate da AWS.",
+				"keyDuplicate": "Questa chiave è già usata in questa tabella.",
+				"keyCollides": "Un'altra chiave in questa tabella produce lo stesso nome di metadati Azure, che ignora maiuscole e minuscole e sostituisce i caratteri diversi da lettere, cifre e _.",
+				"valueRequired": "Inserisci un valore o un riferimento env.VAR.",
+				"valueTooLong": "I valori possono contenere al massimo 256 caratteri.",
+				"valueInvalid": "Usa solo lettere, cifre, spazi e + - = . _ : / @",
+				"valueVault": "I riferimenti a Vault non sono supportati qui. Usa un valore o env.VAR."
+			}
+		}
 	},
 	"observability": {
 		"prometheusLabels": "Etichette Prometheus",

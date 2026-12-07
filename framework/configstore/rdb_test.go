@@ -76,6 +76,8 @@ func setupRDBTestStore(t *testing.T) *RDBConfigStore {
 	require.NoError(t, err, "Failed to migrate test database")
 	require.NoError(t, migrationAddAgentGatewayTables(context.Background(), db, testMigrationLogger), "Failed to migrate Agent Gateway tables")
 	require.NoError(t, migrationAddRelaysTables(context.Background(), db, testMigrationLogger), "Failed to migrate relay tables")
+	require.NoError(t, migrationAddRelayRoutesTable(context.Background(), db, testMigrationLogger), "Failed to migrate relay route table")
+	require.NoError(t, migrationAddRelayGrantRoutesColumn(context.Background(), db, testMigrationLogger), "Failed to migrate relay grant routes")
 
 	// Virtual MCP tables (separate call: the in-batch AutoMigrate above does not create
 	// enterprise_mcp_tool_groups reliably). MCP client create now cross-checks slugs against them.
@@ -777,6 +779,30 @@ func TestUpdateProvidersConfig_VertexBatchGCSConfigRoundTrip(t *testing.T) {
 	key.VertexKeyConfig.BatchGCSConfig = nil
 	got = save()
 	assert.Nil(t, got.VertexKeyConfig.BatchGCSConfig, "clearing the bucket list must persist")
+}
+
+// TestUpdateProvidersConfig_RawRequestResponseModeRoundTrip pins that the mode survives save,
+// reload and redaction, and that only errors_only changes the config hash.
+func TestUpdateProvidersConfig_RawRequestResponseModeRoundTrip(t *testing.T) {
+	store := setupRDBTestStore(t)
+	ctx := context.Background()
+
+	cfg := ProviderConfig{StoreRawRequestResponse: true, RawRequestResponseMode: schemas.RawRequestResponseModeErrorsOnly}
+	require.NoError(t, store.UpdateProvidersConfig(ctx, map[schemas.ModelProvider]ProviderConfig{"openai": cfg}, nil))
+
+	result, err := store.GetProvidersConfig(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, schemas.RawRequestResponseModeErrorsOnly, result["openai"].RawRequestResponseMode)
+	assert.Equal(t, schemas.RawRequestResponseModeErrorsOnly, cfg.Redacted().RawRequestResponseMode)
+
+	unset, err := (&ProviderConfig{StoreRawRequestResponse: true}).GenerateConfigHash("openai")
+	require.NoError(t, err)
+	all, err := (&ProviderConfig{StoreRawRequestResponse: true, RawRequestResponseMode: schemas.RawRequestResponseModeAll}).GenerateConfigHash("openai")
+	require.NoError(t, err)
+	errorsOnly, err := cfg.GenerateConfigHash("openai")
+	require.NoError(t, err)
+	assert.Equal(t, unset, all, "explicit all must hash like unset so existing hashes stay stable")
+	assert.NotEqual(t, unset, errorsOnly)
 }
 
 func TestUpdateProvidersConfig_UpdateExistingByKeyID(t *testing.T) {
@@ -1527,6 +1553,72 @@ func TestUpdateRateLimitPreservesRuntimeCounters(t *testing.T) {
 	assert.True(t, result.RequestLastReset.Equal(requestLastReset),
 		"runtime-owned request_last_reset must survive a config-shaped update: got %s, want %s",
 		result.RequestLastReset.UTC(), requestLastReset)
+}
+
+// TestUpdateRateLimitKeepsTheStoredCachedReadFlagOnlyWhenAsked: an update marked to keep the
+// stored exclude_cached_read_tokens takes the flag from the row it reads, whatever the struct
+// carries, while an unmarked update (a full row, as a config.json reload passes) writes the value
+// it carries, true or false.
+func TestUpdateRateLimitKeepsTheStoredCachedReadFlagOnlyWhenAsked(t *testing.T) {
+	store := setupRDBTestStore(t)
+	ctx := context.Background()
+	tokenMax, window := int64(1000), "1h"
+	require.NoError(t, store.CreateRateLimit(ctx, &tables.TableRateLimit{
+		ID: "rate-limit-keep-flag", TokenMaxLimit: &tokenMax, TokenResetDuration: &window, ExcludeCachedReadTokens: true,
+	}))
+	stored := func() bool {
+		t.Helper()
+		result, err := store.GetRateLimit(ctx, "rate-limit-keep-flag")
+		require.NoError(t, err)
+		return result.ExcludeCachedReadTokens
+	}
+
+	newMax := int64(2000)
+	update := &tables.TableRateLimit{ID: "rate-limit-keep-flag", TokenMaxLimit: &newMax, TokenResetDuration: &window, KeepStoredExcludeCachedReadTokens: true}
+	require.NoError(t, store.UpdateRateLimit(ctx, update))
+	assert.True(t, stored(), "a marked update keeps the stored flag over the false it carries")
+	assert.True(t, update.ExcludeCachedReadTokens, "the caller's row is left holding what was saved")
+
+	require.NoError(t, store.UpdateRateLimit(ctx, &tables.TableRateLimit{ID: "rate-limit-keep-flag", TokenMaxLimit: &newMax, TokenResetDuration: &window}))
+	assert.False(t, stored(), "an unmarked update writes the false it carries")
+
+	require.NoError(t, store.UpdateRateLimit(ctx, &tables.TableRateLimit{ID: "rate-limit-keep-flag", TokenMaxLimit: &newMax, TokenResetDuration: &window, ExcludeCachedReadTokens: true}))
+	assert.True(t, stored(), "an unmarked update writes the true it carries")
+}
+
+// TestKeepStoredCachedReadFlagMarkStaysOutOfJSONHashAndDatabase: the mark that asks an update to
+// keep the stored exclude_cached_read_tokens is request state only. A JSON answer or config.json
+// never carries it, a body naming it cannot set it, the config hash is the same with it on or off,
+// the table has no column for it, and a row read back never has it set.
+func TestKeepStoredCachedReadFlagMarkStaysOutOfJSONHashAndDatabase(t *testing.T) {
+	tokenMax, window := int64(1000), "1h"
+	marked := tables.TableRateLimit{ID: "rate-limit-mark", TokenMaxLimit: &tokenMax, TokenResetDuration: &window, KeepStoredExcludeCachedReadTokens: true}
+
+	encoded, err := json.Marshal(marked)
+	require.NoError(t, err)
+	assert.NotContains(t, strings.ToLower(string(encoded)), "keep", "the JSON of a marked row: %s", encoded)
+
+	var decoded tables.TableRateLimit
+	require.NoError(t, json.Unmarshal([]byte(`{"id":"rate-limit-mark","KeepStoredExcludeCachedReadTokens":true,"keep_stored_exclude_cached_read_tokens":true}`), &decoded))
+	assert.False(t, decoded.KeepStoredExcludeCachedReadTokens, "a body cannot set the mark")
+
+	unmarked := marked
+	unmarked.KeepStoredExcludeCachedReadTokens = false
+	markedHash, err := GenerateRateLimitHash(marked)
+	require.NoError(t, err)
+	unmarkedHash, err := GenerateRateLimitHash(unmarked)
+	require.NoError(t, err)
+	assert.Equal(t, unmarkedHash, markedHash, "the mark is not part of the config hash")
+
+	store := setupRDBTestStore(t)
+	ctx := context.Background()
+	require.NoError(t, store.CreateRateLimit(ctx, &marked))
+	assert.False(t, store.DB().Migrator().HasColumn(&tables.TableRateLimit{}, "keep_stored_exclude_cached_read_tokens"), "no column holds the mark")
+	assert.False(t, store.DB().Migrator().HasColumn(&tables.TableRateLimit{}, "KeepStoredExcludeCachedReadTokens"), "no column holds the mark")
+	require.NoError(t, store.UpdateRateLimit(ctx, &tables.TableRateLimit{ID: "rate-limit-mark", TokenMaxLimit: &tokenMax, TokenResetDuration: &window, KeepStoredExcludeCachedReadTokens: true}))
+	read, err := store.GetRateLimit(ctx, "rate-limit-mark")
+	require.NoError(t, err)
+	assert.False(t, read.KeepStoredExcludeCachedReadTokens, "a row read back is unmarked")
 }
 
 // =============================================================================
@@ -4726,6 +4818,8 @@ func TestUpsertModelPricesBatch_VoiceLiveColumns_SurviveResync(t *testing.T) {
 		OutputCostPerStandardSpeechAudioTokenVoiceLive: cost(0.000031),
 		InputCostPerCustomSpeechAudioTokenVoiceLive:    cost(0.00004),
 		OutputCostPerCustomSpeechAudioTokenVoiceLive:   cost(0.000055),
+		OutputCostPerAvatarSecond:                      cost(0.50 / 60),
+		OutputCostPerCustomAvatarSecond:                cost(0.60 / 60),
 	}}
 	require.NoError(t, s.UpsertModelPricesBatch(ctx, pricing))
 	pricing[0].InputCostPerTokenVoiceLive = cost(0.00000066)
@@ -4737,6 +4831,8 @@ func TestUpsertModelPricesBatch_VoiceLiveColumns_SurviveResync(t *testing.T) {
 	pricing[0].OutputCostPerStandardSpeechAudioTokenVoiceLive = cost(0.000026)
 	pricing[0].InputCostPerCustomSpeechAudioTokenVoiceLive = cost(0.000039)
 	pricing[0].OutputCostPerCustomSpeechAudioTokenVoiceLive = cost(0.00005)
+	pricing[0].OutputCostPerAvatarSecond = cost(0.70 / 60)
+	pricing[0].OutputCostPerCustomAvatarSecond = cost(0.80 / 60)
 	require.NoError(t, s.UpsertModelPricesBatch(ctx, pricing))
 
 	got, err := s.GetModelPrices(ctx)
@@ -4761,6 +4857,10 @@ func TestUpsertModelPricesBatch_VoiceLiveColumns_SurviveResync(t *testing.T) {
 	assert.InDelta(t, 0.000026, *row.OutputCostPerStandardSpeechAudioTokenVoiceLive, 1e-12)
 	assert.InDelta(t, 0.000039, *row.InputCostPerCustomSpeechAudioTokenVoiceLive, 1e-12)
 	assert.InDelta(t, 0.00005, *row.OutputCostPerCustomSpeechAudioTokenVoiceLive, 1e-12)
+	require.NotNil(t, row.OutputCostPerAvatarSecond)
+	require.NotNil(t, row.OutputCostPerCustomAvatarSecond)
+	assert.InDelta(t, 0.70/60, *row.OutputCostPerAvatarSecond, 1e-12)
+	assert.InDelta(t, 0.80/60, *row.OutputCostPerCustomAvatarSecond, 1e-12)
 }
 
 func TestUpsertModelPricesBatch_DecisionRateColumns_SurviveResync(t *testing.T) {
@@ -6670,6 +6770,7 @@ func trySetupPostgresVKMetadataStore(t *testing.T) *RDBConfigStore {
 		&tables.TableAgentRegistration{},
 		&tables.TableVirtualKeyAgentGrant{},
 		&tables.TableRelay{},
+		&tables.TableRelayRoute{},
 		&tables.TableVirtualKeyRelayGrant{},
 	)
 	if s == nil {
@@ -7377,9 +7478,9 @@ func TestMCPClientPendingVerification_OnlyItsSetterClearsIt(t *testing.T) {
 		PendingOAuthConfig:  &schemas.OAuth2Config{},
 		PendingVerification: true,
 		PerUserDiscovery:    schemas.Ptr(true),
-	}))
+	}, nil))
 	loaded := func() *schemas.MCPClientConfig {
-		config, err := store.GetMCPClientConfigByID(ctx, "pending-client")
+		config, err := storedMCPClient(ctx, store, "pending-client")
 		require.NoError(t, err)
 		return config
 	}
@@ -7390,7 +7491,7 @@ func TestMCPClientPendingVerification_OnlyItsSetterClearsIt(t *testing.T) {
 		if withClientConfig {
 			require.NoError(t, store.UpdateClientConfig(ctx, &ClientConfig{}))
 		}
-		clients, err := store.GetMCPClientConfigs(ctx)
+		clients, err := storedMCPClients(ctx, store)
 		require.NoError(t, err)
 		require.Len(t, clients, 1)
 		assert.True(t, clients[0].PendingVerification, "read back on load (client config row: %v)", withClientConfig)
@@ -7436,10 +7537,10 @@ func TestMCPClientPendingVerification_ReadFromTheOldSignalsWithoutTheFlag(t *tes
 		case schemas.MCPAuthTypePerUserHeaders:
 			config.PerUserHeaderKeys = []string{"x-api-key"}
 		}
-		require.NoError(t, store.CreateMCPClientConfig(ctx, config))
+		require.NoError(t, store.CreateMCPClientConfig(ctx, config, nil))
 	}
 	pending := func(id string) bool {
-		config, err := store.GetMCPClientConfigByID(ctx, id)
+		config, err := storedMCPClient(ctx, store, id)
 		require.NoError(t, err)
 		return config.PendingVerification
 	}
@@ -7547,7 +7648,7 @@ func TestUpdateMCPClientConfig_TurningPerUserDiscoveryOnOrOff(t *testing.T) {
 				if client.AuthType == schemas.MCPAuthTypePerUserHeaders {
 					client.PerUserHeaderKeys = []string{"x-api-key"}
 				}
-				require.NoError(t, store.CreateMCPClientConfig(ctx, client))
+				require.NoError(t, store.CreateMCPClientConfig(ctx, client, nil))
 			}
 			if tc.tools {
 				tools := map[string]schemas.ChatTool{"notes-search": {
@@ -7595,17 +7696,19 @@ func TestUpdateMCPClientConfig_TurningPerUserDiscoveryOnOrOff(t *testing.T) {
 			}
 			assert.ElementsMatch(t, tc.wantCredentials, credentials)
 			assert.ElementsMatch(t, tc.wantDiscoveries, storedDiscoveries(t, store))
-			config, err := store.GetMCPClientConfigByID(ctx, "notes")
+			config, err := storedMCPClient(ctx, store, "notes")
 			require.NoError(t, err)
 			assert.Equal(t, schemas.Ptr(tc.to), config.PerUserDiscovery)
 			assert.Equal(t, tc.wantPending, config.PendingVerification, "record of the admin step")
-			assert.Equal(t, tc.wantTools, config.DiscoveredTools != nil, "stored tools")
+			stored, err := store.GetMCPClientByID(ctx, "notes")
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantTools, stored.DiscoveredTools != nil, "stored tools")
 			// The resources, templates and prompts came from the same discovery and go with it.
-			assert.Equal(t, tc.wantTools, config.DiscoveredResources != nil, "stored resources")
-			assert.Equal(t, tc.wantTools, config.DiscoveredResourceTemplates != nil, "stored resource templates")
-			assert.Equal(t, tc.wantTools, config.DiscoveredPrompts != nil, "stored prompts")
+			assert.Equal(t, tc.wantTools, stored.DiscoveredResources != nil, "stored resources")
+			assert.Equal(t, tc.wantTools, stored.DiscoveredResourceTemplates != nil, "stored resource templates")
+			assert.Equal(t, tc.wantTools, stored.DiscoveredPrompts != nil, "stored prompts")
 			if !tc.wantTools {
-				assert.Empty(t, config.DiscoveredInstructions)
+				assert.Empty(t, stored.DiscoveredInstructions)
 				var details string
 				require.NoError(t, store.DB().Model(&tables.TableMCPClient{}).Where("client_id = ?", "notes").Pluck("discovered_tool_details_json", &details).Error)
 				assert.Empty(t, details, "stored tool details")
@@ -7629,7 +7732,7 @@ func TestUpdateMCPClientConfig_KeepsPerUserDiscoveryWhenUnset(t *testing.T) {
 		AuthType:          schemas.MCPAuthTypePerUserHeaders,
 		PerUserHeaderKeys: []string{"x-api-key"},
 		PerUserDiscovery:  schemas.Ptr(true),
-	}))
+	}, nil))
 	stored := func() *bool {
 		row, err := store.GetMCPClientByID(ctx, "pud-client")
 		require.NoError(t, err)
@@ -7661,7 +7764,7 @@ func TestCreateMCPClientConfigStoresToolPricing(t *testing.T) {
 		AuthType:         schemas.MCPAuthTypeHeaders,
 		ToolsToExecute:   []string{"*"},
 		ToolPricing:      map[string]float64{"search": 0.25},
-	}))
+	}, nil))
 	row, err := store.GetMCPClientByID(ctx, "priced-client")
 	require.NoError(t, err)
 	assert.Equal(t, map[string]float64{"search": 0.25}, row.ToolPricing)
@@ -7680,7 +7783,7 @@ func TestUpdateMCPClientConfigHash(t *testing.T) {
 		AuthType:         schemas.MCPAuthTypeHeaders,
 		ToolsToExecute:   []string{"*"},
 		ConfigHash:       "legacy",
-	}))
+	}, nil))
 	// Another node edits the client after this node read it.
 	edited, err := store.GetMCPClientByID(ctx, "hash-client")
 	require.NoError(t, err)
@@ -7713,7 +7816,7 @@ func TestMCPClientServerTypeOnSlugRoundTrip(t *testing.T) {
 		AuthType:         schemas.MCPAuthTypeHeaders,
 		IsCodeModeClient: true,
 		ServerTypeOnSlug: schemas.MCPServerTypeOnSlugDisabled,
-	}))
+	}, nil))
 	stored := func() schemas.MCPServerTypeOnSlug {
 		row, err := store.GetMCPClientByID(ctx, "scm-client")
 		require.NoError(t, err)
@@ -7721,7 +7824,7 @@ func TestMCPClientServerTypeOnSlugRoundTrip(t *testing.T) {
 	}
 	require.Equal(t, schemas.MCPServerTypeOnSlugDisabled, stored(), "created with the override")
 
-	clients, err := store.GetMCPClientConfigs(ctx)
+	clients, err := storedMCPClients(ctx, store)
 	require.NoError(t, err)
 	require.NotNil(t, clients)
 	var loaded *schemas.MCPClientConfig

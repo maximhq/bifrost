@@ -280,6 +280,46 @@ func TestEnrichError_DoesNotSetLatencyWithoutExplicitValue(t *testing.T) {
 
 // TestEnrichError_RespectsFlags verifies that EnrichError respects
 // sendBackRawRequest and sendBackRawResponse flags
+// TestEnrichError_ErrorsOnlyMode pins that errors_only attaches raw bodies to a failure
+// while the success-path capture checks stay off, except for a side the request asked for.
+func TestEnrichError_ErrorsOnlyMode(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyCaptureRawRequest, true)
+	ctx.SetValue(schemas.BifrostContextKeyCaptureRawResponse, true)
+	ctx.SetValue(schemas.BifrostContextKeyCaptureRawErrorsOnly, true)
+
+	if ShouldSendBackRawRequest(ctx, true) || ShouldSendBackRawResponse(ctx, true) {
+		t.Fatal("success-path capture is on, want off in errors_only mode")
+	}
+
+	// A header-requested side is captured on success only when overrides are allowed.
+	ctx.SetValue(schemas.BifrostContextKeySendBackRawResponse, true)
+	if ShouldSendBackRawResponse(ctx, false) {
+		t.Fatal("success-path capture follows a header that is not allowed")
+	}
+	ctx.SetValue(schemas.BifrostContextKeyAllowPerRequestRawOverride, true)
+	if !ShouldSendBackRawResponse(ctx, false) || ShouldSendBackRawRequest(ctx, false) {
+		t.Fatal("want only the header-requested response side captured on success")
+	}
+
+	bifrostErr := EnrichError(ctx, &schemas.BifrostError{Error: &schemas.ErrorField{Message: "Error"}},
+		[]byte(`{"model": "m"}`), []byte(`{"error": "boom"}`), false, false)
+	if got, _ := bifrostErr.ExtraFields.RawRequest.(json.RawMessage); string(got) != `{"model":"m"}` {
+		t.Errorf("RawRequest = %s, want the compacted request body", got)
+	}
+	if got, _ := bifrostErr.ExtraFields.RawResponse.(json.RawMessage); string(got) != `{"error":"boom"}` {
+		t.Errorf("RawResponse = %s, want the compacted error body", got)
+	}
+
+	// With both sides off, the same call strips them.
+	ctx.SetValue(schemas.BifrostContextKeyCaptureRawRequest, false)
+	ctx.SetValue(schemas.BifrostContextKeyCaptureRawResponse, false)
+	bifrostErr = EnrichError(ctx, bifrostErr, []byte(`{"model": "m"}`), []byte(`{"error": "boom"}`), false, false)
+	if bifrostErr.ExtraFields.RawRequest != nil || bifrostErr.ExtraFields.RawResponse != nil {
+		t.Errorf("raw fields kept with every signal off: %v / %v", bifrostErr.ExtraFields.RawRequest, bifrostErr.ExtraFields.RawResponse)
+	}
+}
+
 func TestEnrichError_RespectsFlags(t *testing.T) {
 	tests := []struct {
 		name                string

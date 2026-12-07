@@ -510,7 +510,8 @@
 				"perRequestFee": "リクエスト単位の料金",
 				"reasoning": "推論",
 				"citations": "引用",
-				"webSearch": "Web 検索"
+				"webSearch": "Web 検索",
+				"avatar": "アバター"
 			},
 			"costPerSecond": "≈ {{value}}＄ / 秒",
 			"costPer1k": "≈ {{value}}＄ / 1k",
@@ -970,7 +971,14 @@
 			"label": "リレーへのアクセス",
 			"tooltip": "このキーに <strong>/relay/&lt;name&gt;/...</strong> のリレー呼び出しを許可します。各呼び出しのコストはキーの予算に課金されます。リレーを 1 つも付与しない場合、このキーはどのリレーも呼び出せません。",
 			"selectRelay": "追加するリレーを選択",
-			"remove": "{{name}} を削除"
+			"remove": "{{name}} を削除",
+			"allRoutes": "すべてのルート",
+			"allRoutesDescription": "このリレーのすべてのルート（どのルートにも一致しない呼び出しを含む）",
+			"selectRoutes": "ルートを選択",
+			"allRoutesAllowed": "すべてのルートを許可",
+			"noRoutesSelected": "ルートが選択されていません",
+			"deletedRoute": "削除されたルート",
+			"routeCount_other": "{{count}} 件のルート"
 		}
 	},
 	"mcpLogs": {
@@ -1163,6 +1171,8 @@
 			"enableOverheadBreakdown": "オーバーヘッドの内訳を有効にする",
 			"metricsEndpoint": "メトリクス エンドポイント",
 			"metricsHeadersHelp": "共通のヘッダー（例：Databricksテーブル名）に加えて、メトリクスエンドポイントのみに送信されます。",
+			"customLabels": "カスタムラベル",
+			"customLabelsHelp": "すべてのメトリクスに追加するラベル名のカンマ区切りリスト。各ラベルの値は、対応する x-bf-dim-* リクエストヘッダー、またはプラグインがリクエストに設定した値から取得されます。",
 			"pushInterval": "プッシュ間隔（秒）",
 			"pushIntervalHelp": "メトリクスをプッシュする頻度（1～300秒）",
 			"exportRawPayloads": "生のペイロードをエクスポート",

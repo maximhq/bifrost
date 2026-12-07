@@ -24,6 +24,7 @@ import (
 	"github.com/maximhq/bifrost/framework/encrypt"
 	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/livestore/registry"
+	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/framework/modelcatalog"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/valyala/fasthttp"
@@ -87,7 +88,7 @@ func getPasswordPolicyFailures(password string) []string {
 }
 
 // ConfigManager makes memory follow saved settings. The handler writes the rows; each reload
-// re-reads the settings record through lib.RefreshLiveStore (AdminRetry unless opts are given),
+// re-reads the settings record through lib.RefreshLiveStore (RefreshRetry unless opts are given),
 // keeps the previous record and returns a *lib.SavedNotAppliedError when that read still fails,
 // and applies the record, never the request, to the running server.
 type ConfigManager interface {
@@ -242,6 +243,7 @@ func (h *ConfigHandler) getConfig(ctx *fasthttp.RequestCtx) {
 	mapConfig["is_cache_connected"] = h.store.VectorStore != nil
 	mapConfig["is_logs_connected"] = h.store.LogsStore != nil
 	mapConfig["is_object_storage_connected"] = h.store.LogsStoreConfig != nil && h.store.LogsStoreConfig.ObjectStorage != nil
+	mapConfig["object_storage_tag_catalog"] = logstore.ObjectStorageTagCatalog()
 	// Fetching proxy config
 	if h.store.ConfigStore != nil {
 		proxyConfig, err := h.store.ConfigStore.GetProxyConfig(ctx)
@@ -390,6 +392,15 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 	if err := configstore.ValidatePublicBaseURL(payload.ClientConfig.SkillsExternalClientURL.GetValue()); err != nil {
 		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("skills_external_client_url %v", err))
 		return
+	}
+	_, objectStorageTagsSent := clientConfigFields["object_storage_tags"]
+	storedObjectStorageTags := h.store.ClientSettings().ObjectStorageTags
+	// Only a changed tag config is checked, so a save from another settings page is not blocked by an env var unset on this node.
+	if objectStorageTagsSent && !configstore.ObjectStorageTagsEqual(payload.ClientConfig.ObjectStorageTags, storedObjectStorageTags) {
+		if err := logstore.ValidateObjectStorageTags(payload.ClientConfig.ObjectStorageTags); err != nil {
+			SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("object_storage_tags: %v", err))
+			return
+		}
 	}
 	if err := configstore.ValidatePublicBaseURL(payload.ClientConfig.A2AExternalClientURL.GetValue()); err != nil {
 		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("a2a_external_client_url %v", err))
@@ -1076,6 +1087,10 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 	}
 	if _, present := clientConfigFields["skills_external_client_url"]; present {
 		updatedConfig.SkillsExternalClientURL = payload.ClientConfig.SkillsExternalClientURL
+	}
+	// No restart needed: the reload below applies the tags to later uploads.
+	if objectStorageTagsSent {
+		updatedConfig.ObjectStorageTags = payload.ClientConfig.ObjectStorageTags
 	}
 	if _, present := clientConfigFields["a2a_external_client_url"]; present {
 		updatedConfig.A2AExternalClientURL = payload.ClientConfig.A2AExternalClientURL
