@@ -473,6 +473,45 @@ func TestWeaviateReadPropertiesKeepsTheEarlierShapes(t *testing.T) {
 	assert.NotNil(t, weaviateReadProperties(nil))
 }
 
+// A copy of read properties shares nothing with the original: changing a
+// value, an array element or a nested object in the copy leaves the original
+// as it was, for every shape a read returns.
+func TestCloneWeaviatePropertiesSharesNothing(t *testing.T) {
+	original := weaviateReadProperties(map[string]any{
+		"size":   int64(1024),
+		"tags":   []string{"a", "b"},
+		"counts": []int64{1, 2},
+		"scores": []float64{0.5},
+		"flags":  []bool{true},
+		"blob":   []byte("xy"),
+		"object": map[string]interface{}{"inner": []interface{}{"x"}},
+		"type":   "pdf",
+	})
+	snapshot := map[string]interface{}{
+		"size":   float64(1024),
+		"tags":   []interface{}{"a", "b"},
+		"counts": []interface{}{float64(1), float64(2)},
+		"scores": []interface{}{0.5},
+		"flags":  []interface{}{true},
+		"blob":   []byte("xy"),
+		"object": map[string]interface{}{"inner": []interface{}{"x"}},
+		"type":   "pdf",
+	}
+	require.Equal(t, snapshot, original)
+
+	cp := cloneWeaviateProperties(original)
+	require.Equal(t, original, cp)
+	cp["size"] = 1.0
+	cp["tags"].([]interface{})[0] = "changed"
+	cp["counts"].([]interface{})[0] = 9.0
+	cp["scores"].([]interface{})[0] = 9.0
+	cp["flags"].([]interface{})[0] = false
+	cp["blob"].([]byte)[0] = 'z'
+	cp["object"].(map[string]interface{})["inner"].([]interface{})[0] = "changed"
+	cp["object"].(map[string]interface{})["added"] = 1
+	assert.Equal(t, snapshot, original)
+}
+
 func TestBuildWeaviateFilter(t *testing.T) {
 	t.Run("empty queries", func(t *testing.T) {
 		expr, err := buildWeaviateFilter(nil)
@@ -1388,7 +1427,7 @@ func TestWeaviateStore_GetChunksSkipsMissingIDs(t *testing.T) {
 	defer setup.Cleanup(t)
 
 	a, b := generateUUID(), generateUUID()
-	require.NoError(t, setup.Store.Add(setup.ctx, TestClassName, a, generateTestEmbedding(TestEmbeddingDim), map[string]interface{}{"key": "a"}))
+	require.NoError(t, setup.Store.Add(setup.ctx, TestClassName, a, generateTestEmbedding(TestEmbeddingDim), map[string]interface{}{"key": "a", "tags": []string{"x", "y"}}))
 	require.NoError(t, setup.Store.Add(setup.ctx, TestClassName, b, generateTestEmbedding(TestEmbeddingDim), map[string]interface{}{"key": "b"}))
 
 	got, err := setup.Store.GetChunks(setup.ctx, TestClassName, []string{b, generateUUID(), "not-a-uuid", a})
@@ -1405,6 +1444,8 @@ func TestWeaviateStore_GetChunksSkipsMissingIDs(t *testing.T) {
 	assert.Equal(t, []string{a, b, a}, []string{got[0].ID, got[1].ID, got[2].ID})
 	got[0].Properties["key"] = "changed"
 	assert.Equal(t, "a", got[2].Properties["key"])
+	got[0].Properties["tags"].([]interface{})[0] = "changed"
+	assert.Equal(t, []interface{}{"x", "y"}, got[2].Properties["tags"])
 
 	_, err = setup.Store.GetChunk(setup.ctx, TestClassName, generateUUID())
 	assert.ErrorIs(t, err, ErrNotFound)
@@ -1489,6 +1530,77 @@ func BenchmarkWeaviateAdd(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
+}
+
+// The delete loop goes on while a round removes something and stops on a
+// round that removes nothing, capped or not, reporting each failed id once.
+// A capped round's match count is limit+1 (limit 4 here: 5).
+func TestWeaviateDeleteUntilDone(t *testing.T) {
+	ids := make([]uuid.UUID, 6)
+	for i := range ids {
+		ids[i] = uuid.New()
+	}
+	fail := func(idx ...int) map[uuid.UUID]error {
+		out := map[uuid.UUID]error{}
+		for _, i := range idx {
+			out[ids[i]] = fmt.Errorf("failed %d", i)
+		}
+		return out
+	}
+	type reply struct {
+		matches int64
+		failed  map[uuid.UUID]error
+	}
+	for name, tc := range map[string]struct {
+		replies    []reply
+		wantRounds int
+		wantFailed []int
+	}{
+		"one clean round":                     {[]reply{{3, nil}, {0, nil}}, 2, nil},
+		"nothing matches":                     {[]reply{{0, nil}}, 1, nil},
+		"every object fails uncapped":         {[]reply{{3, fail(0, 1, 2)}}, 1, []int{0, 1, 2}},
+		"uncapped round removes one":          {[]reply{{3, fail(0, 1)}, {2, fail(0, 1)}}, 2, []int{0, 1}},
+		"every capped round fails everything": {[]reply{{5, fail(0, 1, 2, 3)}, {5, fail(0, 1, 2, 3)}, {5, fail(0, 1, 2, 3)}}, 2, []int{0, 1, 2, 3}},
+		"capped round partly succeeds":        {[]reply{{5, fail(0)}, {5, fail(0, 1)}, {2, fail(0, 1)}}, 3, []int{0, 1}},
+		"capped, then stuck at the cap":       {[]reply{{5, fail(0)}, {5, fail(0, 1, 2, 3)}, {5, fail(0, 1, 2, 3)}, {5, nil}}, 3, []int{0, 1, 2, 3}},
+		"capped all fail, then a new set":     {[]reply{{5, fail(0, 1, 2, 3)}, {4, fail(0, 1, 2)}, {3, fail(0, 1, 2)}}, 3, []int{0, 1, 2, 3}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rounds := 0
+			got, err := weaviateDeleteUntilDone(context.Background(), func(context.Context) (int64, map[uuid.UUID]error, error) {
+				require.Less(t, rounds, len(tc.replies), "the loop ran past the last reply")
+				r := tc.replies[rounds]
+				rounds++
+				return r.matches, r.failed, nil
+			})
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantRounds, rounds)
+			want := make([]string, 0, len(tc.wantFailed))
+			for _, i := range tc.wantFailed {
+				want = append(want, ids[i].String())
+			}
+			gotIDs := make([]string, 0, len(got))
+			for _, r := range got {
+				gotIDs = append(gotIDs, r.ID)
+				assert.Equal(t, DeleteStatusError, r.Status)
+			}
+			assert.ElementsMatch(t, want, gotIDs)
+		})
+	}
+
+	t.Run("a round error stops the loop with the failures so far", func(t *testing.T) {
+		rounds := 0
+		got, err := weaviateDeleteUntilDone(context.Background(), func(context.Context) (int64, map[uuid.UUID]error, error) {
+			rounds++
+			if rounds == 1 {
+				return 5, fail(0), nil
+			}
+			return 0, nil, fmt.Errorf("boom")
+		})
+		assert.EqualError(t, err, "boom")
+		require.Len(t, got, 1)
+		assert.Equal(t, ids[0].String(), got[0].ID)
+	})
 }
 
 // DeleteAll removes every match, not only the first batch: Weaviate deletes
@@ -1644,25 +1756,36 @@ func TestWeaviateStoreReachesIPv6Hosts(t *testing.T) {
 	assert.True(t, strings.HasPrefix(got, "[::1]:"), "host %q", got)
 }
 
-// OIDC grants find the token endpoint through the server, send the password
-// exactly as configured, and give up on a token endpoint that does not answer
-// within the timeout.
+// OIDC grants find the token endpoint through the server's configuration and
+// the issuer's discovery document, send the password exactly as configured,
+// and give up on a token endpoint that does not answer within the timeout.
 func TestWeaviateStoreOIDCGrants(t *testing.T) {
 	logger := bifrost.NewDefaultLogger(schemas.LogLevelInfo)
-	newOIDCServer := func(t *testing.T, token http.HandlerFunc) *httptest.Server {
+	// newOIDCServerWithIssuer serves Weaviate's OIDC configuration, whose href
+	// names the issuer's discovery document at /issuer/...; issuer answers it.
+	newOIDCServerWithIssuer := func(t *testing.T, token, issuer func(w http.ResponseWriter, r *http.Request, base string)) *httptest.Server {
 		var server *httptest.Server
 		server = weaviateStubServer(t, "", "1.41.1", func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
 			case "/v1/.well-known/openid-configuration":
 				w.Header().Set("Content-Type", "application/json")
-				_, _ = fmt.Fprintf(w, `{"href":%q,"clientId":"bifrost-client","scopes":["openid"]}`, server.URL+"/token")
+				_, _ = fmt.Fprintf(w, `{"href":%q,"clientId":"bifrost-client","scopes":["openid"]}`, server.URL+"/issuer/.well-known/openid-configuration")
+			case "/issuer/.well-known/openid-configuration":
+				issuer(w, r, server.URL)
 			case "/token":
-				token(w, r)
+				token(w, r, server.URL)
 			default:
 				http.NotFound(w, r)
 			}
 		})
 		return server
+	}
+	serveTokenEndpoint := func(w http.ResponseWriter, _ *http.Request, base string) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"issuer":%q,"token_endpoint":%q}`, base+"/issuer", base+"/token")
+	}
+	newOIDCServer := func(t *testing.T, token http.HandlerFunc) *httptest.Server {
+		return newOIDCServerWithIssuer(t, func(w http.ResponseWriter, r *http.Request, _ string) { token(w, r) }, serveTokenEndpoint)
 	}
 	issue := func(w http.ResponseWriter) {
 		w.Header().Set("Content-Type", "application/json")
@@ -1741,6 +1864,65 @@ func TestWeaviateStoreOIDCGrants(t *testing.T) {
 		assert.Equal(t, "secret", form.Get("client_secret"))
 		assert.Equal(t, "offline_access extra openid", form.Get("scope"))
 	})
+
+	t.Run("the issuer discovery gets none of the configured headers", func(t *testing.T) {
+		var issuerHeader string
+		server := newOIDCServerWithIssuer(t,
+			func(w http.ResponseWriter, _ *http.Request, _ string) { issue(w) },
+			func(w http.ResponseWriter, r *http.Request, base string) {
+				issuerHeader = r.Header.Get("X-Module-Key")
+				serveTokenEndpoint(w, r, base)
+			})
+		defer server.Close()
+		config := WeaviateConfig{
+			Scheme:  "http",
+			Host:    schemas.NewSecretVar(strings.TrimPrefix(server.URL, "http://")),
+			Headers: map[string]string{"X-Module-Key": "module-secret"},
+			Auth:    &WeaviateAuthConfig{ClientSecret: schemas.NewSecretVar("secret")},
+		}
+		store, err := newWeaviateStore(context.Background(), &config, logger)
+		require.NoError(t, err)
+		defer store.Close(context.Background(), "")
+		assert.Empty(t, issuerHeader)
+	})
+
+	for name, tc := range map[string]struct {
+		issuer func(w http.ResponseWriter, r *http.Request, base string)
+		err    string
+	}{
+		"issuer document without token_endpoint": {
+			issuer: func(w http.ResponseWriter, _ *http.Request, base string) {
+				_, _ = fmt.Fprintf(w, `{"issuer":%q}`, base+"/issuer")
+			},
+			err: "has no token_endpoint",
+		},
+		"issuer document not found": {
+			issuer: func(w http.ResponseWriter, r *http.Request, _ string) { http.NotFound(w, r) },
+			err:    "issuer discovery: HTTP 404",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tokenCalled := false
+			server := newOIDCServerWithIssuer(t, func(w http.ResponseWriter, _ *http.Request, _ string) {
+				tokenCalled = true
+				issue(w)
+			}, tc.issuer)
+			defer server.Close()
+			for grant, auth := range map[string]*WeaviateAuthConfig{
+				"client credentials": {ClientSecret: schemas.NewSecretVar("secret")},
+				"password":           {Username: schemas.NewSecretVar("user"), Password: schemas.NewSecretVar("pass")},
+			} {
+				config := WeaviateConfig{
+					Scheme: "http",
+					Host:   schemas.NewSecretVar(strings.TrimPrefix(server.URL, "http://")),
+					Auth:   auth,
+				}
+				_, err := newWeaviateStore(context.Background(), &config, logger)
+				assert.ErrorContains(t, err, tc.err, grant)
+			}
+			assert.False(t, tokenCalled, "no token request without a token endpoint")
+		})
+	}
 }
 
 func TestWeaviateCloudEndpoint(t *testing.T) {
@@ -1799,6 +1981,37 @@ func TestWeaviateCloudEndpoint(t *testing.T) {
 	})
 }
 
+// A host is a secret value and may carry credentials: no endpoint error, on
+// the cloud path, the REST host or the gRPC host, quotes any part of it.
+func TestWeaviateEndpointErrorsDoNotQuoteTheHost(t *testing.T) {
+	const secret = "s3cr3tMARK"
+	key := schemas.NewSecretVar("key")
+	cluster := "abc123.c0.europe-west3.gcp.weaviate.cloud"
+	for name, config := range map[string]WeaviateConfig{
+		"cloud URL with user and password":  {Cloud: true, Host: schemas.NewSecretVar("https://user:" + secret + "@" + cluster), APIKey: key},
+		"cloud URL with a user":             {Cloud: true, Host: schemas.NewSecretVar("https://" + secret + "@" + cluster), APIKey: key},
+		"cloud host with user and password": {Cloud: true, Host: schemas.NewSecretVar("user:" + secret + "@" + cluster), APIKey: key},
+		"cloud non-https scheme":            {Cloud: true, Host: schemas.NewSecretVar(secret + "://" + cluster), APIKey: key},
+		"cloud other port":                  {Cloud: true, Host: schemas.NewSecretVar(cluster + ":" + secret), APIKey: key},
+		"cloud invalid host":                {Cloud: true, Host: schemas.NewSecretVar("https://" + secret + "?x=1"), APIKey: key},
+		"host with user and password":       {Scheme: "https", Host: schemas.NewSecretVar("user:" + secret + "@weaviate.example.com")},
+		"host with a user and no port":      {Scheme: "https", Host: schemas.NewSecretVar(secret + "@weaviate.example.com")},
+		"host with a bad port":              {Scheme: "https", Host: schemas.NewSecretVar("weaviate.example.com:" + secret)},
+		"host with no host part":            {Scheme: "https", Host: schemas.NewSecretVar(":" + secret)},
+		"host with too many colons":         {Scheme: "https", Host: schemas.NewSecretVar("a:b:" + secret)},
+		"grpc host with credentials": {Scheme: "https", Host: schemas.NewSecretVar("weaviate.example.com"),
+			GrpcConfig: &WeaviateGrpcConfig{Host: schemas.NewSecretVar("user:" + secret + "@grpc.example.com:443")}},
+		"grpc host with a bad port": {Scheme: "https", Host: schemas.NewSecretVar("weaviate.example.com"),
+			GrpcConfig: &WeaviateGrpcConfig{Host: schemas.NewSecretVar("grpc.example.com:" + secret)}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := resolveWeaviateEndpoint(&config, nil)
+			require.Error(t, err)
+			assert.NotContains(t, err.Error(), secret)
+		})
+	}
+}
+
 // TestWeaviateStoreConnectsToCloud runs against a real Weaviate Cloud cluster
 // when WEAVIATE_CLOUD_URL and WEAVIATE_CLOUD_API_KEY are set.
 func TestWeaviateStoreConnectsToCloud(t *testing.T) {
@@ -1813,8 +2026,9 @@ func TestWeaviateStoreConnectsToCloud(t *testing.T) {
 	require.NoError(t, err)
 	defer store.Close(ctx, "")
 
-	className := "BifrostCloudConnectionTest"
-	_ = store.DeleteNamespace(ctx, className)
+	// A collection of this run's own, so a concurrent run on the same cluster
+	// is never touched; it is removed only once this run created it.
+	className := "BifrostCloudConnectionTest" + strings.ReplaceAll(uuid.NewString(), "-", "")
 	require.NoError(t, store.CreateNamespace(ctx, className, 4, map[string]VectorStoreProperties{"key": {DataType: VectorStorePropertyTypeString}}))
 	defer store.DeleteNamespace(ctx, className)
 

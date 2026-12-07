@@ -1,5 +1,9 @@
 services:
   weaviate:
+      # An existing weaviate_data volume from Weaviate 1.40 or earlier cannot jump straight
+      # to 1.41: back it up and upgrade one minor version at a time (latest patch of each),
+      # see https://docs.weaviate.io/deploy/migration. Removing the volume (docker compose
+      # down -v) also avoids it, but drops everything Bifrost stored in Weaviate.
       image: cr.weaviate.io/semitechnologies/weaviate:1.41.1
       command:
           - --host

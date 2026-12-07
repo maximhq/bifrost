@@ -12289,6 +12289,14 @@
       ],
       "additionalProperties": false
     },
+    "weaviate_auth_credential": {
+      "description": "A Weaviate auth block holding a credential: a non-blank bearer_token or client_secret, or a non-blank username with a password.",
+      "anyOf": [
+        { "required": ["bearer_token"], "properties": { "bearer_token": { "pattern": "\\S" } } },
+        { "required": ["client_secret"], "properties": { "client_secret": { "pattern": "\\S" } } },
+        { "required": ["username", "password"], "properties": { "username": { "pattern": "\\S" }, "password": { "pattern": "\\S" } } }
+      ]
+    },
     "weaviate_config": {
       "type": "object",
       "description": "Weaviate configuration for vector store",
@@ -12337,7 +12345,10 @@
               "description": "OIDC scopes to request"
             }
           },
-          "additionalProperties": false
+          "additionalProperties": false,
+          "dependentRequired": { "username": ["password"], "password": ["username"] },
+          "if": { "required": ["bearer_token"] },
+          "then": { "not": { "anyOf": [{ "required": ["client_secret"] }, { "required": ["username"] }, { "required": ["password"] }] } }
         },
         "grpc_config": {
           "type": "object",
@@ -12493,9 +12504,18 @@
           "then": {
             "properties": { "scheme": { "enum": ["https", "HTTPS"] } },
             "not": { "required": ["grpc_config"] },
-            "anyOf": [{ "required": ["api_key"] }, { "required": ["auth"] }]
+            "anyOf": [
+              { "required": ["api_key"], "properties": { "api_key": { "pattern": "\\S" } } },
+              { "required": ["auth"], "properties": { "auth": { "$ref": "#/$defs/weaviate_auth_credential" } } }
+            ]
           },
           "else": { "required": ["scheme"] }
+        },
+        {
+          "not": {
+            "required": ["api_key", "auth"],
+            "properties": { "api_key": { "pattern": "\\S" }, "auth": { "$ref": "#/$defs/weaviate_auth_credential" } }
+          }
         },
         {
           "if": {

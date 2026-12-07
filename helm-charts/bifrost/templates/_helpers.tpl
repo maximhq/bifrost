@@ -2977,8 +2977,8 @@ Call this template at the beginning of deployment/stateful templates
 {{/* Validate external Weaviate when vector store type is weaviate */}}
 {{- if and .Values.vectorStore.enabled (eq .Values.vectorStore.type "weaviate") }}
 {{- if .Values.vectorStore.weaviate.external.enabled }}
-{{- if not .Values.vectorStore.weaviate.external.scheme }}
-{{- fail "ERROR: vectorStore.weaviate.external.scheme is required when using external Weaviate. Values: http or https" }}
+{{- if and (not .Values.vectorStore.weaviate.external.cloud) (not .Values.vectorStore.weaviate.external.scheme) }}
+{{- fail "ERROR: vectorStore.weaviate.external.scheme is required when using external Weaviate without cloud. Values: http or https" }}
 {{- end }}
 {{- if not .Values.vectorStore.weaviate.external.host }}
 {{- fail "ERROR: vectorStore.weaviate.external.host is required when using external Weaviate." }}

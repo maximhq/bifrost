@@ -7188,16 +7188,44 @@
                   "additionalProperties": false
                 }
               },
-              "if": {
-                "properties": {
-                  "enabled": {
-                    "const": true
+              "allOf": [
+                {
+                  "if": { "properties": { "enabled": { "const": true } }, "required": ["enabled"] },
+                  "then": { "required": ["host"] }
+                },
+                {
+                  "if": {
+                    "properties": { "enabled": { "const": true }, "cloud": { "not": { "const": true } } },
+                    "required": ["enabled"]
+                  },
+                  "then": { "required": ["scheme"] }
+                },
+                {
+                  "if": {
+                    "properties": { "enabled": { "const": true }, "cloud": { "const": true } },
+                    "required": ["enabled", "cloud"]
+                  },
+                  "then": {
+                    "anyOf": [
+                      { "required": ["apiKey"], "properties": { "apiKey": { "pattern": "\\S" } } },
+                      { "required": ["existingSecret"], "properties": { "existingSecret": { "pattern": "\\S" } } },
+                      {
+                        "required": ["auth"],
+                        "properties": {
+                          "auth": {
+                            "anyOf": [
+                              { "required": ["bearerToken"], "properties": { "bearerToken": { "pattern": "\\S" } } },
+                              { "required": ["clientSecret"], "properties": { "clientSecret": { "pattern": "\\S" } } },
+                              { "required": ["username", "password"], "properties": { "username": { "pattern": "\\S" }, "password": { "pattern": "\\S" } } },
+                              { "required": ["existingSecret"], "properties": { "existingSecret": { "pattern": "\\S" } } }
+                            ]
+                          }
+                        }
+                      }
+                    ]
                   }
                 }
-              },
-              "then": {
-                "required": ["scheme", "host"]
-              }
+              ]
             },
             "vectorIndex": {
               "type": "object",

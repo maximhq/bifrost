@@ -6,10 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"math"
 	"net"
 	"net/http"
+	"reflect"
 	"slices"
 	"sort"
 	"strconv"
@@ -268,6 +268,45 @@ func weaviateReadProperties(props map[string]any) map[string]interface{} {
 	return props
 }
 
+// cloneWeaviateProperties deep-copies read properties: maps and slices are
+// copied at every level, so a change to the copy, an element of an array
+// property included, never reaches the original.
+func cloneWeaviateProperties(props map[string]interface{}) map[string]interface{} {
+	out := make(map[string]interface{}, len(props))
+	for key, value := range props {
+		out[key] = cloneWeaviateValue(value)
+	}
+	return out
+}
+
+func cloneWeaviateValue(value interface{}) interface{} {
+	switch v := value.(type) {
+	case map[string]interface{}:
+		return cloneWeaviateProperties(v)
+	case []interface{}:
+		out := make([]interface{}, len(v))
+		for i, item := range v {
+			out[i] = cloneWeaviateValue(item)
+		}
+		return out
+	case []map[string]interface{}:
+		out := make([]map[string]interface{}, len(v))
+		for i, item := range v {
+			out[i] = cloneWeaviateProperties(item)
+		}
+		return out
+	default:
+		// Any other slice (bytes, dates, uuids, geo points) holds values, so
+		// a shallow copy of its elements is enough.
+		if rv := reflect.ValueOf(value); rv.Kind() == reflect.Slice && !rv.IsNil() {
+			cp := reflect.MakeSlice(rv.Type(), rv.Len(), rv.Len())
+			reflect.Copy(cp, rv)
+			return cp.Interface()
+		}
+		return value
+	}
+}
+
 func toInterfaceSlice[T any](values []T) []interface{} {
 	out := make([]interface{}, len(values))
 	for i, v := range values {
@@ -358,7 +397,7 @@ func (s *WeaviateStore) GetChunks(ctx context.Context, className string, ids []s
 			continue
 		}
 		if _, again := returned[objectID]; again {
-			props = maps.Clone(props)
+			props = cloneWeaviateProperties(props)
 		}
 		returned[objectID] = struct{}{}
 		out = append(out, SearchResult{ID: objectID.String(), Properties: props})
@@ -565,27 +604,59 @@ func (s *WeaviateStore) DeleteAll(ctx context.Context, className string, queries
 		return []DeleteResult{}, nil
 	}
 
-	// One delete removes at most QUERY_MAXIMUM_RESULTS objects (10,000 by
-	// default), and the reply does not say whether that limit was hit, so the
-	// delete repeats until a round matches nothing. Objects that fail to delete
-	// match again in the next round, so the loop goes on only while a round
-	// removes something; each failed id is reported once, with its last error.
-	failures := map[uuid.UUID]string{}
 	handle := s.client.Collections.Use(className)
-	for {
+	return weaviateDeleteUntilDone(ctx, func(ctx context.Context) (int64, map[uuid.UUID]error, error) {
 		res, err := handle.Data.DeleteSelected(ctx, data.DeleteSelected{Filter: where, Verbose: true})
 		var deleteErr data.DeleteError
-		failed := 0
 		if errors.As(err, &deleteErr) {
-			failed = len(deleteErr.Errors)
-			for id, failure := range deleteErr.Errors {
-				failures[id] = failure.Error()
-			}
+			err = nil
 		} else if err != nil {
+			return 0, nil, err
+		}
+		if res == nil {
+			return 0, deleteErr.Errors, nil
+		}
+		return res.Matches, deleteErr.Errors, nil
+	})
+}
+
+// weaviateDeleteRound runs one filtered delete and returns the reply's match
+// count and the objects it failed to delete.
+type weaviateDeleteRound func(ctx context.Context) (matches int64, failed map[uuid.UUID]error, err error)
+
+// weaviateDeleteUntilDone repeats a filtered delete until it is done and
+// reports each object that failed, once, with its last error. One delete
+// removes at most QUERY_MAXIMUM_RESULTS objects (limit); its match count is
+// exact up to limit and limit+1 above it. Objects that fail match again in the
+// next round, so the loop goes on only while a round removes something:
+//   - matches <= failed: the round removed nothing and was not capped; done.
+//   - matches == failed+1: either an uncapped round that removed one object
+//     (the next round then has matches == failed and ends), or a capped round
+//     that removed nothing, which leaves the same objects for the next round.
+//     A second such round with the same match count is the capped case: done.
+//   - otherwise the round removed at least one object; delete again.
+func weaviateDeleteUntilDone(ctx context.Context, round weaviateDeleteRound) ([]DeleteResult, error) {
+	failures := map[uuid.UUID]string{}
+	prevMatches := int64(-1)
+	for {
+		matches, failedIDs, err := round(ctx)
+		if err != nil {
 			return weaviateDeleteFailures(failures), err
 		}
-		if res == nil || res.Matches <= int64(failed) {
+		for id, failure := range failedIDs {
+			failures[id] = failure.Error()
+		}
+		failed := int64(len(failedIDs))
+		if matches <= failed {
 			return weaviateDeleteFailures(failures), nil
+		}
+		if matches == failed+1 {
+			if matches == prevMatches {
+				return weaviateDeleteFailures(failures), nil
+			}
+			prevMatches = matches
+		} else {
+			prevMatches = -1
 		}
 		if err := ctx.Err(); err != nil {
 			return weaviateDeleteFailures(failures), err
@@ -807,22 +878,27 @@ func weaviateCloudEndpoint(config *WeaviateConfig) (weaviateEndpoint, error) {
 		return weaviateEndpoint{}, fmt.Errorf("weaviate cloud needs an api_key or the auth block")
 	}
 
+	// The host is a secret value and may carry credentials, so no error
+	// below quotes any part of it.
 	host := strings.TrimSpace(config.Host.GetValue())
 	if scheme, rest, ok := strings.Cut(host, "://"); ok {
 		if !strings.EqualFold(scheme, "https") {
-			return weaviateEndpoint{}, fmt.Errorf("weaviate cloud host must be an https URL, got %q", scheme+"://")
+			return weaviateEndpoint{}, fmt.Errorf("weaviate cloud host must be an https URL")
 		}
 		host = rest
 	}
 	host, _, _ = strings.Cut(host, "/")
+	if strings.Contains(host, "@") {
+		return weaviateEndpoint{}, fmt.Errorf("invalid weaviate cloud host: credentials in the URL are not allowed, use api_key or auth")
+	}
 	if h, port, err := net.SplitHostPort(host); err == nil {
 		if port != "443" {
-			return weaviateEndpoint{}, fmt.Errorf("weaviate cloud serves on port 443, got %q", port)
+			return weaviateEndpoint{}, fmt.Errorf("weaviate cloud serves on port 443: remove the port or set 443")
 		}
 		host = h
 	}
-	if host == "" || strings.ContainsAny(host, " ?#@") {
-		return weaviateEndpoint{}, fmt.Errorf("invalid weaviate cloud host %q", config.Host.GetValue())
+	if host == "" || strings.ContainsAny(host, " ?#:") {
+		return weaviateEndpoint{}, fmt.Errorf("invalid weaviate cloud host: expected https://<cluster> or <cluster>")
 	}
 	return weaviateEndpoint{scheme: "https", httpHost: host, httpPort: "443", grpcHost: "grpc-" + host, grpcPort: "443"}, nil
 }
@@ -867,9 +943,12 @@ func bracketIPv6(host string) string {
 }
 
 // splitWeaviateHost splits "host:port"; a host without a port uses the
-// scheme's default port.
+// scheme's default port. The host is a secret value, so no error quotes it.
 func splitWeaviateHost(hostport string, secure bool) (string, string, error) {
 	hostport = strings.TrimSpace(hostport)
+	if strings.Contains(hostport, "@") {
+		return "", "", fmt.Errorf("credentials in the host are not allowed")
+	}
 	defaultPort := "80"
 	if secure {
 		defaultPort = "443"
@@ -879,13 +958,13 @@ func splitWeaviateHost(hostport string, secure bool) (string, string, error) {
 	}
 	host, port, err := net.SplitHostPort(hostport)
 	if err != nil {
-		return "", "", err
+		return "", "", fmt.Errorf("expected host or host:port")
 	}
 	if host == "" {
-		return "", "", fmt.Errorf("%q has no host", hostport)
+		return "", "", fmt.Errorf("missing host")
 	}
 	if _, err := strconv.ParseUint(port, 10, 16); err != nil {
-		return "", "", fmt.Errorf("%q has an invalid port", hostport)
+		return "", "", fmt.Errorf("invalid port")
 	}
 	return host, port, nil
 }
@@ -993,41 +1072,41 @@ func weaviateAuthOption(ctx context.Context, config *WeaviateConfig, oidc weavia
 
 // weaviateOIDCTokenSource reads the server's OIDC configuration and returns a
 // token source for the client credentials grant, or for the password grant
-// when username is set. Every token request, the first and each refresh, goes
-// through an HTTP client bounded by the endpoint's timeout. Scopes follow the
-// Weaviate clients: offline_access, the configured scopes, the server's
-// scopes, and "<client id>/.default" for Microsoft Entra.
+// when username is set. Weaviate's configuration names the issuer's discovery
+// document (href); the token endpoint is that document's token_endpoint, as in
+// the Weaviate clients. Every request, the discovery reads, the first token
+// and each refresh, goes through an HTTP client bounded by the endpoint's
+// timeout. The configured headers go to Weaviate only, never to the issuer.
+// Scopes follow the Weaviate clients: offline_access, the configured scopes,
+// the server's scopes, and "<client id>/.default" for Microsoft Entra.
 func weaviateOIDCTokenSource(ctx context.Context, oidc weaviateOIDCEndpoint, clientSecret string, scopes []string, username, password string) (oauth2.TokenSource, error) {
 	httpClient := &http.Client{Timeout: oidc.timeout}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, oidc.restURL+"/.well-known/openid-configuration", nil)
-	if err != nil {
-		return nil, fmt.Errorf("weaviate openid configuration: %w", err)
-	}
-	req.Header = oidc.header.Clone()
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("weaviate openid configuration: %w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("weaviate openid configuration: HTTP %d (is OIDC enabled on the server?)", resp.StatusCode)
-	}
 	var discovered struct {
-		TokenURL string   `json:"href"`
+		Href     string   `json:"href"`
 		ClientID string   `json:"clientId"`
 		Scopes   []string `json:"scopes"`
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&discovered); err != nil {
-		return nil, fmt.Errorf("weaviate openid configuration: %w", err)
+	if err := weaviateGetJSON(ctx, httpClient, oidc.restURL+"/.well-known/openid-configuration", oidc.header, &discovered); err != nil {
+		return nil, fmt.Errorf("weaviate openid configuration: %w (is OIDC enabled on the server?)", err)
 	}
-	if discovered.TokenURL == "" {
-		return nil, fmt.Errorf("weaviate openid configuration has no token endpoint")
+	if discovered.Href == "" {
+		return nil, fmt.Errorf("weaviate openid configuration names no issuer discovery document (href)")
 	}
+	var issuer struct {
+		TokenEndpoint string `json:"token_endpoint"`
+	}
+	if err := weaviateGetJSON(ctx, httpClient, discovered.Href, nil, &issuer); err != nil {
+		return nil, fmt.Errorf("weaviate oidc issuer discovery: %w", err)
+	}
+	if issuer.TokenEndpoint == "" {
+		return nil, fmt.Errorf("weaviate oidc issuer discovery has no token_endpoint")
+	}
+	tokenURL := issuer.TokenEndpoint
 
 	allScopes := append([]string{"offline_access"}, scopes...)
 	allScopes = append(allScopes, discovered.Scopes...)
-	if strings.HasPrefix(discovered.TokenURL, "https://login.microsoftonline.com") {
+	if strings.HasPrefix(discovered.Href, "https://login.microsoftonline.com") || strings.HasPrefix(tokenURL, "https://login.microsoftonline.com") {
 		allScopes = append(allScopes, discovered.ClientID+"/.default")
 	}
 
@@ -1035,7 +1114,7 @@ func weaviateOIDCTokenSource(ctx context.Context, oidc weaviateOIDCEndpoint, cli
 	refreshCtx := context.WithValue(context.Background(), oauth2.HTTPClient, httpClient)
 	if username == "" {
 		cc := clientcredentials.Config{
-			TokenURL:     discovered.TokenURL,
+			TokenURL:     tokenURL,
 			ClientID:     discovered.ClientID,
 			ClientSecret: clientSecret,
 			Scopes:       allScopes,
@@ -1046,7 +1125,7 @@ func weaviateOIDCTokenSource(ctx context.Context, oidc weaviateOIDCEndpoint, cli
 	cfg := oauth2.Config{
 		ClientID:     discovered.ClientID,
 		ClientSecret: clientSecret,
-		Endpoint:     oauth2.Endpoint{TokenURL: discovered.TokenURL},
+		Endpoint:     oauth2.Endpoint{TokenURL: tokenURL},
 		Scopes:       allScopes,
 	}
 	token, err := cfg.PasswordCredentialsToken(context.WithValue(ctx, oauth2.HTTPClient, httpClient), username, password)
@@ -1054,6 +1133,27 @@ func weaviateOIDCTokenSource(ctx context.Context, oidc weaviateOIDCEndpoint, cli
 		return nil, fmt.Errorf("weaviate oidc password grant: %w", err)
 	}
 	return cfg.TokenSource(refreshCtx, token), nil
+}
+
+// weaviateGetJSON GETs url with the given headers (nil sends none) and decodes
+// a JSON body of at most 1 MiB into out. Anything but 200 is an error.
+func weaviateGetJSON(ctx context.Context, client *http.Client, url string, header http.Header, out any) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return err
+	}
+	if header != nil {
+		req.Header = header.Clone()
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	return json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(out)
 }
 
 func secretValue(v *schemas.SecretVar) string {

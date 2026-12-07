@@ -2543,9 +2543,10 @@ vectorStore:
     external:
       enabled: false
       # Weaviate Cloud: set cloud: true, host to the cluster's REST endpoint
-      # (https://<cluster>.weaviate.cloud) and apiKey (or existingSecret). Bifrost then
-      # uses https and the cluster's gRPC endpoint; scheme, grpcHost and grpcSecured are
-      # not used.
+      # (https://<cluster>.weaviate.cloud) and apiKey (or existingSecret, or auth). Bifrost
+      # then uses https and the cluster's gRPC endpoint. scheme is ignored; grpcHost and
+      # grpcSecured must be unset (rendering fails if either is set, grpcSecured: false
+      # included).
       cloud: false
       scheme: http
       host: ""

@@ -4665,6 +4665,9 @@ func TestSchemaVectorStoreTypes(t *testing.T) {
 			"cloud with url and api key":  `{"cloud": true, "host": "https://abc.weaviate.cloud", "api_key": "env.WEAVIATE_API_KEY"}`,
 			"cloud with https scheme":     `{"cloud": true, "scheme": "https", "host": "abc.weaviate.cloud", "api_key": "k"}`,
 			"cloud with an auth block":    `{"cloud": true, "host": "abc.weaviate.cloud", "auth": {"bearer_token": "t"}}`,
+			"cloud with oidc password":    `{"cloud": true, "host": "abc.weaviate.cloud", "auth": {"username": "u", "password": "env.WEAVIATE_PASSWORD", "client_secret": "s"}}`,
+			"cloud with client secret":    `{"cloud": true, "host": "abc.weaviate.cloud", "auth": {"client_secret": "env.WEAVIATE_CLIENT_SECRET", "scopes": ["openid"]}}`,
+			"cloud key with scopes only":  `{"cloud": true, "host": "abc.weaviate.cloud", "api_key": "k", "auth": {"scopes": ["openid"]}}`,
 			"cloud false needs no change": `{"cloud": false, "scheme": "http", "host": "localhost:8080"}`,
 		} {
 			if err := validateConfig(t, compiled, cloud(config)); err != nil {
@@ -4677,6 +4680,17 @@ func TestSchemaVectorStoreTypes(t *testing.T) {
 			"cloud with http scheme":  `{"cloud": true, "scheme": "http", "host": "abc.weaviate.cloud", "api_key": "k"}`,
 			"cloud with grpc_config":  `{"cloud": true, "host": "abc.weaviate.cloud", "api_key": "k", "grpc_config": {"host": "x:1"}}`,
 			"cloud without a host":    `{"cloud": true, "api_key": "k"}`,
+			// Each of these passes property checks and is refused by the store at startup.
+			"cloud with an empty auth":          `{"cloud": true, "host": "abc.weaviate.cloud", "auth": {}}`,
+			"cloud with only scopes":            `{"cloud": true, "host": "abc.weaviate.cloud", "auth": {"scopes": ["openid"]}}`,
+			"cloud with a blank api key":        `{"cloud": true, "host": "abc.weaviate.cloud", "api_key": "  "}`,
+			"cloud with a blank bearer token":   `{"cloud": true, "host": "abc.weaviate.cloud", "auth": {"bearer_token": ""}}`,
+			"cloud api key and bearer token":    `{"cloud": true, "host": "abc.weaviate.cloud", "api_key": "k", "auth": {"bearer_token": "t"}}`,
+			"api key and client secret":         `{"scheme": "https", "host": "abc.weaviate.cloud", "api_key": "k", "auth": {"client_secret": "s"}}`,
+			"bearer token with oidc credential": `{"scheme": "https", "host": "abc.weaviate.cloud", "auth": {"bearer_token": "t", "username": "u", "password": "p"}}`,
+			"bearer token with client secret":   `{"scheme": "https", "host": "abc.weaviate.cloud", "auth": {"bearer_token": "t", "client_secret": "s"}}`,
+			"username without password":         `{"scheme": "https", "host": "abc.weaviate.cloud", "auth": {"username": "u"}}`,
+			"password without username":         `{"scheme": "https", "host": "abc.weaviate.cloud", "auth": {"password": "p"}}`,
 		} {
 			if err := validateConfig(t, compiled, cloud(config)); err == nil {
 				t.Errorf("%s must be rejected", name)

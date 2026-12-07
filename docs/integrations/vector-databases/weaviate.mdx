@@ -125,7 +125,7 @@ With `cloud: true`, `host` is the cluster's REST endpoint as the console shows i
 </Tabs>
 
 <Note>
-gRPC uses TLS exactly when `scheme` is `https`. `grpc_config.secured: true` with an `http` scheme is refused at startup; `false` (or unset) with `https` still uses TLS. A gRPC host without a port uses 443 for `https` and 80 for `http`.
+gRPC uses TLS exactly when `scheme` is `https`. With `cloud: true` the scheme is always `https`, so gRPC uses TLS even when `scheme` is omitted. `grpc_config.secured: true` with an `http` scheme is refused at startup; `false` (or unset) with `https` still uses TLS. A gRPC host without a port uses 443 for `https` and 80 for `http`.
 </Note>
 
 ### Authentication
