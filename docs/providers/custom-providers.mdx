@@ -668,6 +668,40 @@ Test new features with limited user groups:
 }
 ```
 
+### 4. Connecting an OpenAI-Compatible Inference Provider (Inference.net)
+
+Connect Bifrost to [Inference.net](https://inference.net/) via `network_config.base_url` for hosted open-weight and cybersecurity models (`moonshotai/kimi-k3.1-pro`, `kimi-k3.1-pro-cyber`, `deepseek-v4.1-flash`, `deepseek-v4.1-flash-1017-cyber`, `glm-5.3`) with automatic prompt caching (up to 90% off cached input tokens), default Zero Data Retention (ZDR) on eligible models, and optional Anthropic Messages compatibility at `https://api.inference.net/v1/messages`:
+
+```json
+{
+    "inference-net": {
+        "keys": [
+            {
+                "name": "inference-net-key-1",
+                "value": "env.INFERENCE_API_KEY",
+                "models": ["*"],
+                "weight": 1.0
+            }
+        ],
+        "network_config": {
+            "base_url": "https://api.inference.net/v1"
+        },
+        "custom_provider_config": {
+            "base_provider_type": "openai",
+            "allowed_requests": {
+                "list_models": true,
+                "chat_completion": true,
+                "chat_completion_stream": true,
+                "responses": true,
+                "responses_stream": true
+            }
+        }
+    }
+}
+```
+
+Then route requests using the `inference-net/<model-id>` prefix (for example `inference-net/moonshotai/kimi-k3.1-pro` or `inference-net/deepseek-v4.1-flash`). Browse live model IDs and pricing at [https://inference.net/models.json](https://inference.net/models.json).
+
 ## Making Requests
 
 Use your custom provider name in requests:
