@@ -138,6 +138,38 @@ func TestProxyRefusesNamesOutsideItsDomain(t *testing.T) {
 	}
 }
 
+// TestProxyForwardsListedHostsOutsideItsDomain: a host listed in forward reaches the fleet like a
+// proxy-only name and keeps its Host; an unlisted one still answers 502; clearing forward refuses it again.
+func TestProxyForwardsListedHostsOutsideItsDomain(t *testing.T) {
+	fleet, _ := newFleetWithTools(t)
+	client, _ := startProxy(t, fleet, nil)
+	fleetURL, _ := url.Parse(fleet.URL())
+	base := "http://203.0.113.10:" + fleetURL.Port()
+	get := func(raw string) (int, string) {
+		t.Helper()
+		resp, err := client.Get(raw)
+		if err != nil {
+			t.Fatalf("GET %s through the proxy: %v", raw, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		return resp.StatusCode, string(body)
+	}
+
+	controlPost(t, fleet, `{"proxy":{"forward":["203.0.113.10"]}}`)
+	enableOAuth(t, fleet)
+	if code, body := get(base + "/.well-known/oauth-protected-resource/s/alpha/mcp"); code != 200 || !strings.Contains(body, base+"/s/alpha/mcp") {
+		t.Fatalf("expected 200 with metadata on the forwarded host, got %d %s", code, body)
+	}
+	if code, _ := get("http://198.51.100.7:" + fleetURL.Port() + "/x"); code != http.StatusBadGateway {
+		t.Fatalf("expected an unlisted host to answer 502, got %d", code)
+	}
+	controlPost(t, fleet, `{"proxy":{}}`)
+	if code, _ := get(base + "/.well-known/oauth-protected-resource/s/alpha/mcp"); code != http.StatusBadGateway {
+		t.Fatalf("expected 502 once forward is cleared, got %d", code)
+	}
+}
+
 // TestProxyAuthAndDown: with auth set the proxy answers 407 to a client without credentials and
 // forwards one with them; down fails the connection; clear_log empties the log.
 func TestProxyAuthAndDown(t *testing.T) {

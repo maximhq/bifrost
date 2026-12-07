@@ -50,6 +50,7 @@ type ProxyMode struct {
 	Stall         []string `json:"stall,omitempty"`           // hosts never answered, like dropped traffic
 	Intercept     bool     `json:"intercept,omitempty"`       // decrypt CONNECT with a certificate from the proxy's CA
 	IdleTimeoutMs int      `json:"idle_timeout_ms,omitempty"` // cut client connections quiet this long
+	Forward       []string `json:"forward,omitempty"`         // hosts outside ProxyDomain also forwarded to the fleet (an address a client checks as public)
 }
 
 // forwardProxy is an HTTP forward proxy: absolute-form requests for plain http and CONNECT tunnels.
@@ -215,7 +216,7 @@ func (p *forwardProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "proxy authentication required", http.StatusProxyAuthRequired)
 		return
 	}
-	if !strings.HasSuffix(host, ProxyDomain) {
+	if !strings.HasSuffix(host, ProxyDomain) && !slices.Contains(mode.Forward, host) {
 		p.record(r, http.StatusBadGateway)
 		http.Error(w, "proxy: cannot resolve "+host, http.StatusBadGateway)
 		return

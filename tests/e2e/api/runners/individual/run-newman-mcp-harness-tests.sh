@@ -42,6 +42,11 @@
 # 127.0.0.1, so its OAuth server fetches Client ID Metadata Documents from the fleet over http: real
 # clients' documents, served from fleet routes, then sign in as those clients. Any other private host
 # stays refused, and a release build has no such switch (a --binary built without the tag fails OAS-45).
+# It is also started with BIFROST_HARNESS_OAUTH_HOSTS, so the check that vets a proxied OAuth destination
+# answers the proxy-only names the same way on every machine, without asking the host's resolver:
+# private.proxy.test resolves to the loopback fleet (NET-15) and the other *.proxy.test names are not found,
+# as on a proxy-only network, while the mock proxy forwards them all to the fleet. A release build has no
+# such switch either.
 #
 # The upstream MCP servers are an mcpchaos fleet (tests/cmd/mcpconsole), built
 # and started here. Tests reach it through two collection variables: chaos_url,
@@ -405,7 +410,7 @@ start_bifrost() {
     AWS_CONTAINER_CREDENTIALS_RELATIVE_URI="" AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE="" \
     AWS_CONTAINER_CREDENTIALS_FULL_URI="http://127.0.0.1:$CHAOS_PORT/aws/credentials" AWS_CONTAINER_AUTHORIZATION_TOKEN="chaos-pod-identity" \
     AWS_ENDPOINT_URL_STS="http://127.0.0.1:$CHAOS_PORT/aws/sts" AWS_IGNORE_CONFIGURED_ENDPOINT_URLS=false \
-    MCP_E2E_HEADER_KEY="mcp-e2e-header-key" BIFROST_SETUP_TOKEN="$SETUP_TOKEN" BIFROST_HARNESS_CLIENT_METADATA_PRIVATE_ALLOWLIST="127.0.0.1" "$BIFROST_BINARY" --app-dir "$SERVER_DIR" --host 127.0.0.1 --port "$PORT" --log-level info > "$log" 2>&1 &
+    MCP_E2E_HEADER_KEY="mcp-e2e-header-key" BIFROST_SETUP_TOKEN="$SETUP_TOKEN" BIFROST_HARNESS_CLIENT_METADATA_PRIVATE_ALLOWLIST="127.0.0.1" BIFROST_HARNESS_OAUTH_HOSTS="private.proxy.test=127.0.0.1,chaos.proxy.test=,blocked.proxy.test=,dark.proxy.test=,doc.proxy.test=" "$BIFROST_BINARY" --app-dir "$SERVER_DIR" --host 127.0.0.1 --port "$PORT" --log-level info > "$log" 2>&1 &
     SERVER_PID=$!
     local elapsed=0
     while [ $elapsed -lt 60 ]; do

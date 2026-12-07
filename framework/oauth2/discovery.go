@@ -131,7 +131,8 @@ func requirePublicTargetFrom(ctx context.Context) bool {
 }
 
 // proxiedDestinationResolver answers the local lookups that vet a proxied
-// OAuth destination: the system resolver unless a test replaces it.
+// OAuth destination: the system resolver, or, in a harness build, one that also
+// answers the fixture hostnames the MCP harness names (harnesshosts.go).
 var proxiedDestinationResolver network.IPLookuper = net.DefaultResolver
 
 // liveResolver looks names up through proxiedDestinationResolver when it is
