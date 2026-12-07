@@ -16,6 +16,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -43,6 +44,11 @@ type RDBConfigStore struct {
 	logger           schemas.Logger
 	migrateOnFreshFn func(ctx context.Context, fn func(context.Context, *gorm.DB) error) error
 	refreshPoolFn    func(ctx context.Context) error
+
+	// relayGrantTables are the grant tables beyond virtual keys whose route lists a relay edit
+	// prunes in its own transaction (see RegisterRelayGrantTable).
+	relayGrantTablesMu sync.RWMutex
+	relayGrantTables   []RelayGrantTable
 }
 
 // getWeight safely dereferences a *float64 weight pointer, returning 1.0 as default if nil.
@@ -359,6 +365,7 @@ func (s *RDBConfigStore) UpdateClientConfig(ctx context.Context, config *ClientC
 		EntityAccessProfileMode:                   config.EntityAccessProfileMode,
 		HiddenRequestTypes:                        config.HiddenRequestTypes,
 		UsageEstimationTokenizers:                 config.UsageEstimationTokenizers,
+		ObjectStorageTags:                         config.ObjectStorageTags,
 		RoutingChainMaxDepth:                      config.RoutingChainMaxDepth,
 		MCPExternalClientURL:                      mcpExternalURLToString(config.MCPExternalClientURL),
 		MCPClientMetadataURL:                      mcpExternalURLToString(config.MCPClientMetadataURL),
@@ -703,6 +710,7 @@ func ReadClientConfig(ctx context.Context, db *gorm.DB) (*ClientConfig, error) {
 		EntityAccessProfileMode:                 dbConfig.EntityAccessProfileMode,
 		HiddenRequestTypes:                      dbConfig.HiddenRequestTypes,
 		UsageEstimationTokenizers:               dbConfig.UsageEstimationTokenizers,
+		ObjectStorageTags:                       dbConfig.ObjectStorageTags,
 		RoutingChainMaxDepth:                    dbConfig.RoutingChainMaxDepth,
 		MCPExternalClientURL:                    schemas.NewSecretVar(dbConfig.MCPExternalClientURL),
 		MCPClientMetadataURL:                    schemas.NewSecretVar(dbConfig.MCPClientMetadataURL),
@@ -839,6 +847,7 @@ func (s *RDBConfigStore) UpdateProvidersConfig(ctx context.Context, providers ma
 			SendBackRawResponse:      providerConfig.SendBackRawResponse,
 			StoreRawRequestResponse:  providerConfig.StoreRawRequestResponse,
 			IgnoreProviderCost:       providerConfig.IgnoreProviderCost,
+			RawRequestResponseMode:   string(providerConfig.RawRequestResponseMode),
 			CustomProviderConfig:     providerConfig.CustomProviderConfig,
 			OpenAIConfig:             providerConfig.OpenAIConfig,
 			PromptCache:              providerConfig.PromptCache,
@@ -1121,6 +1130,7 @@ func (s *RDBConfigStore) UpdateProvider(ctx context.Context, provider schemas.Mo
 	dbProvider.SendBackRawResponse = configCopy.SendBackRawResponse
 	dbProvider.StoreRawRequestResponse = configCopy.StoreRawRequestResponse
 	dbProvider.IgnoreProviderCost = configCopy.IgnoreProviderCost
+	dbProvider.RawRequestResponseMode = string(configCopy.RawRequestResponseMode)
 	dbProvider.CustomProviderConfig = configCopy.CustomProviderConfig
 	dbProvider.OpenAIConfig = configCopy.OpenAIConfig
 	dbProvider.PromptCache = configCopy.PromptCache
@@ -1158,6 +1168,7 @@ func (s *RDBConfigStore) AddProvider(ctx context.Context, provider schemas.Model
 		SendBackRawResponse:      configCopy.SendBackRawResponse,
 		StoreRawRequestResponse:  configCopy.StoreRawRequestResponse,
 		IgnoreProviderCost:       configCopy.IgnoreProviderCost,
+		RawRequestResponseMode:   string(configCopy.RawRequestResponseMode),
 		CustomProviderConfig:     configCopy.CustomProviderConfig,
 		OpenAIConfig:             configCopy.OpenAIConfig,
 		PromptCache:              configCopy.PromptCache,
@@ -1272,6 +1283,7 @@ func ProviderConfigFromTable(dbProvider *tables.TableProvider) ProviderConfig {
 		SendBackRawResponse:      dbProvider.SendBackRawResponse,
 		StoreRawRequestResponse:  dbProvider.StoreRawRequestResponse,
 		IgnoreProviderCost:       dbProvider.IgnoreProviderCost,
+		RawRequestResponseMode:   schemas.RawRequestResponseMode(dbProvider.RawRequestResponseMode),
 		CustomProviderConfig:     dbProvider.CustomProviderConfig,
 		OpenAIConfig:             dbProvider.OpenAIConfig,
 		PromptCache:              dbProvider.PromptCache,
@@ -3008,6 +3020,8 @@ var pricingSyncUpdateColumns = []string{
 	"output_cost_per_standard_speech_audio_token_voice_live",
 	"input_cost_per_custom_speech_audio_token_voice_live",
 	"output_cost_per_custom_speech_audio_token_voice_live",
+	"output_cost_per_avatar_second",
+	"output_cost_per_custom_avatar_second",
 	"output_cost_per_video_per_second_480p",
 	"output_cost_per_video_per_second_720p",
 	"output_cost_per_video_per_second_1024p",
@@ -3816,7 +3830,7 @@ func preloadVirtualKeyBaseRelations(db *gorm.DB) *gorm.DB {
 		Preload("MCPConfigs").
 		Preload("MCPConfigs.MCPClient").
 		Preload("AgentGrants").
-		Preload("RelayGrants")
+		Preload("RelayConfigs")
 }
 
 // preloadVirtualKeyDetailRelations preloads the detail relationships for a virtual key.

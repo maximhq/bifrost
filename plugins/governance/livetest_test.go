@@ -847,11 +847,11 @@ func (h *liveHarness) writeVirtualKey(vk *configstoreTables.TableVirtualKey, lis
 			return err
 		}
 	}
-	for _, g := range vk.RelayGrants {
+	for _, g := range vk.DeclaredRelayConfigs() {
 		if err := h.db.Clauses(clause.OnConflict{DoNothing: true}).Create(&configstoreTables.TableRelay{Name: g.RelayName, ConfigJSON: "{}"}).Error; err != nil {
 			return err
 		}
-		if err := h.db.Omit(clause.Associations).Create(&configstoreTables.TableVirtualKeyRelayGrant{VirtualKeyID: vk.ID, RelayName: g.RelayName}).Error; err != nil {
+		if err := h.db.Omit(clause.Associations).Create(&configstoreTables.TableVirtualKeyRelayGrant{VirtualKeyID: vk.ID, RelayName: g.RelayName, Routes: g.Routes}).Error; err != nil {
 			return err
 		}
 	}

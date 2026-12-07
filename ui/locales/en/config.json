@@ -302,7 +302,46 @@
 		"hiddenRequestTypesLoadError": "Unable to load hidden request types.",
 		"loadingConfiguration": "Loading configuration…",
 		"allRequestTypesVisible": "All request types are visible",
-		"noRequestTypes": "No request types found."
+		"noRequestTypes": "No request types found.",
+		"objectTags": {
+			"title": "Object storage tags",
+			"help": "Tags written on every log object in object storage. S3 stores them as object tags, Azure and GCS as metadata. A table you edit replaces its default tags.",
+			"tables": {
+				"logs": "LLM logs",
+				"mcp_logs": "MCP logs",
+				"agent_logs": "Agent logs",
+				"relay_logs": "Relay logs"
+			},
+			"custom": "Custom",
+			"tableHasErrors": "This table has errors",
+			"usingDefaults": "Using default tags",
+			"count": "{{count}} / {{max}} tags",
+			"reset": "Reset to defaults",
+			"key": "Key",
+			"source": "Source",
+			"value": "Value",
+			"remove": "Remove tag",
+			"empty": "No tags. Objects for this table are written without tags.",
+			"keyPlaceholder": "team",
+			"staticValue": "Static value",
+			"fromLog": "Taken from each log",
+			"valuePlaceholder": "platform or env.MY_VAR",
+			"add": "Add tag",
+			"limitReached": "Limit of {{max}} tags reached",
+			"fixErrors": "Fix the object storage tag errors before saving.",
+			"errors": {
+				"keyRequired": "Enter a key.",
+				"keyTooLong": "Keys can be at most 128 characters.",
+				"keyInvalid": "Use only letters, digits, spaces and + - = . _ : / @",
+				"keyReserved": "Keys starting with aws: are reserved by AWS.",
+				"keyDuplicate": "This key is already used in this table.",
+				"keyCollides": "Another key in this table maps to the same Azure metadata name, which ignores case and replaces characters other than letters, digits and _.",
+				"valueRequired": "Enter a value or an env.VAR reference.",
+				"valueTooLong": "Values can be at most 256 characters.",
+				"valueInvalid": "Use only letters, digits, spaces and + - = . _ : / @",
+				"valueVault": "Vault references are not supported here. Use a value or env.VAR."
+			}
+		}
 	},
 	"observability": {
 		"prometheusLabels": "Prometheus Labels",

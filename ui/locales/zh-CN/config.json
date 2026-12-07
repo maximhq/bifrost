@@ -302,7 +302,46 @@
 		"hiddenRequestTypesLoadError": "无法加载隐藏的请求类型。",
 		"loadingConfiguration": "正在加载配置…",
 		"allRequestTypesVisible": "所有请求类型均可见",
-		"noRequestTypes": "未找到请求类型。"
+		"noRequestTypes": "未找到请求类型。",
+		"objectTags": {
+			"title": "对象存储标签",
+			"help": "写入对象存储中每个日志对象的标签。S3 将其存为对象标签，Azure 和 GCS 存为元数据。编辑某个表后，将替换其默认标签。",
+			"tables": {
+				"logs": "LLM 日志",
+				"mcp_logs": "MCP 日志",
+				"agent_logs": "Agent 日志",
+				"relay_logs": "Relay 日志"
+			},
+			"custom": "自定义",
+			"tableHasErrors": "此表存在错误",
+			"usingDefaults": "正在使用默认标签",
+			"count": "{{count}} / {{max}} 个标签",
+			"reset": "重置为默认值",
+			"key": "键",
+			"source": "来源",
+			"value": "值",
+			"remove": "移除标签",
+			"empty": "没有标签。此表的对象将不带标签写入。",
+			"keyPlaceholder": "team",
+			"staticValue": "静态值",
+			"fromLog": "取自每条日志",
+			"valuePlaceholder": "platform 或 env.MY_VAR",
+			"add": "添加标签",
+			"limitReached": "已达到 {{max}} 个标签的上限",
+			"fixErrors": "请先修复对象存储标签的错误，再保存。",
+			"errors": {
+				"keyRequired": "请输入键。",
+				"keyTooLong": "键最多 128 个字符。",
+				"keyInvalid": "仅可使用字母、数字、空格以及 + - = . _ : / @",
+				"keyReserved": "以 aws: 开头的键由 AWS 保留。",
+				"keyDuplicate": "此键已在该表中使用。",
+				"keyCollides": "该表中的另一个键会生成相同的 Azure 元数据名称。Azure 元数据名称不区分大小写，并会替换字母、数字和 _ 以外的字符。",
+				"valueRequired": "请输入值或 env.VAR 引用。",
+				"valueTooLong": "值最多 256 个字符。",
+				"valueInvalid": "仅可使用字母、数字、空格以及 + - = . _ : / @",
+				"valueVault": "此处不支持 Vault 引用。请使用值或 env.VAR。"
+			}
+		}
 	},
 	"observability": {
 		"prometheusLabels": "Prometheus 标签",

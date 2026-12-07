@@ -450,7 +450,7 @@ func buildParent(found []map[string]limitHolder, owners []LimitOwner, id string)
 		}
 		holderID := h.HolderID
 		if owners[i].NumericHolder {
-			n, err := strconv.ParseUint(holderID, 10, 64)
+			n, err := strconv.ParseUint(holderID, 10, strconv.IntSize)
 			if err != nil {
 				return limitParent{}, fmt.Errorf("holder %q of limit %s is not a number: %w", holderID, id, err)
 			}
@@ -537,7 +537,7 @@ func readChildIDs(ctx context.Context, db *gorm.DB, owners []LimitOwner, parent 
 			if numbers == nil {
 				numbers = make([]uint, 0, len(parentIDs))
 				for _, id := range parentIDs {
-					n, err := strconv.ParseUint(id, 10, 64)
+					n, err := strconv.ParseUint(id, 10, strconv.IntSize)
 					if err != nil {
 						return nil, fmt.Errorf("%s record ID %q is not a number: %w", parent, id, err)
 					}

@@ -1605,6 +1605,7 @@ export const modelProviderConfigSchema = z.object({
 	send_back_raw_response: z.boolean().optional(),
 	store_raw_request_response: z.boolean().optional(),
 	ignore_provider_cost: z.boolean().optional(),
+	raw_request_response_mode: z.enum(["all", "errors_only"]).optional(),
 	custom_provider_config: customProviderConfigSchema.optional(),
 });
 
@@ -1623,6 +1624,7 @@ export const formModelProviderConfigSchema = z.object({
 	send_back_raw_response: z.boolean().optional(),
 	store_raw_request_response: z.boolean().optional(),
 	ignore_provider_cost: z.boolean().optional(),
+	raw_request_response_mode: z.enum(["all", "errors_only"]).optional(),
 	custom_provider_config: formCustomProviderConfigSchema.optional(),
 });
 
@@ -1642,6 +1644,7 @@ export const addProviderRequestSchema = z.object({
 	send_back_raw_response: z.boolean().optional(),
 	store_raw_request_response: z.boolean().optional(),
 	ignore_provider_cost: z.boolean().optional(),
+	raw_request_response_mode: z.enum(["all", "errors_only"]).optional(),
 	custom_provider_config: customProviderConfigSchema.optional(),
 	openai_config: openaiConfigFormSchema.optional(),
 	prompt_cache: promptCacheFormSchema.optional(),
@@ -1659,6 +1662,7 @@ export const updateProviderRequestSchema = z.object({
 	send_back_raw_response: z.boolean().optional(),
 	store_raw_request_response: z.boolean().optional(),
 	ignore_provider_cost: z.boolean().optional(),
+	raw_request_response_mode: z.enum(["all", "errors_only"]).optional(),
 	custom_provider_config: customProviderConfigSchema.optional(),
 	openai_config: openaiConfigFormSchema.optional(),
 	prompt_cache: promptCacheFormSchema.optional(),
@@ -1836,6 +1840,9 @@ export const coreConfigSchema = z.object({
 	mcp_oauth_private_allowlist: z.array(z.string()).optional(),
 	a2a_private_allowlist: z.array(z.string()).optional(),
 	skills_external_client_url: secretVarSchema.optional(),
+	object_storage_tags: z
+		.record(z.string(), z.array(z.object({ key: z.string(), field: z.string().optional(), value: secretVarSchema.optional() })))
+		.optional(),
 });
 
 // Bifrost config schema
@@ -1888,6 +1895,7 @@ export const debuggingFormSchema = z.object({
 	send_back_raw_request: z.boolean(),
 	send_back_raw_response: z.boolean(),
 	store_raw_request_response: z.boolean(),
+	raw_request_response_mode: z.enum(["all", "errors_only"]),
 });
 
 export type DebuggingFormSchema = z.infer<typeof debuggingFormSchema>;
@@ -1942,6 +1950,8 @@ export const otelConfigSchema = z
 		overhead_breakdown_enabled: z.boolean().default(false),
 		metrics_endpoint: secretVarSchema.optional(),
 		metrics_push_interval: z.number().int().min(1).max(300).default(15),
+		// Extra metric labels, resolved per request from x-bf-dim-* or a plugin-set value.
+		custom_labels: z.array(z.string()).default([]),
 		request_headers: z.array(z.string()).default([]),
 		disable_content_logging: z.boolean().default(false),
 		apply_trace_dimensions_to_child_spans: z.boolean().default(false),
@@ -3040,6 +3050,7 @@ export const relayJobSchema = z
 	});
 
 export const relayRouteFormSchema = z.object({
+	id: z.string().optional(),
 	method: z.enum(["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"]),
 	path: relayGlob,
 	headers: z.array(relayHeaderPairSchema).superRefine((pairs, ctx) => {

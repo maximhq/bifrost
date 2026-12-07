@@ -302,7 +302,46 @@
 		"hiddenRequestTypesLoadError": "無法載入隱藏的請求型別。",
 		"loadingConfiguration": "正在載入配置…",
 		"allRequestTypesVisible": "所有請求型別均可見",
-		"noRequestTypes": "未找到請求型別。"
+		"noRequestTypes": "未找到請求型別。",
+		"objectTags": {
+			"title": "物件儲存標籤",
+			"help": "寫入物件儲存中每個日誌物件的標籤。S3 將其存為物件標籤，Azure 和 GCS 存為中繼資料。編輯某個表後，將取代其預設標籤。",
+			"tables": {
+				"logs": "LLM 日誌",
+				"mcp_logs": "MCP 日誌",
+				"agent_logs": "Agent 日誌",
+				"relay_logs": "Relay 日誌"
+			},
+			"custom": "自訂",
+			"tableHasErrors": "此表有錯誤",
+			"usingDefaults": "正在使用預設標籤",
+			"count": "{{count}} / {{max}} 個標籤",
+			"reset": "重設為預設值",
+			"key": "鍵",
+			"source": "來源",
+			"value": "值",
+			"remove": "移除標籤",
+			"empty": "沒有標籤。此表的物件將不帶標籤寫入。",
+			"keyPlaceholder": "team",
+			"staticValue": "靜態值",
+			"fromLog": "取自每筆日誌",
+			"valuePlaceholder": "platform 或 env.MY_VAR",
+			"add": "新增標籤",
+			"limitReached": "已達到 {{max}} 個標籤的上限",
+			"fixErrors": "請先修復物件儲存標籤的錯誤，再儲存。",
+			"errors": {
+				"keyRequired": "請輸入鍵。",
+				"keyTooLong": "鍵最多 128 個字元。",
+				"keyInvalid": "僅可使用字母、數字、空格以及 + - = . _ : / @",
+				"keyReserved": "以 aws: 開頭的鍵由 AWS 保留。",
+				"keyDuplicate": "此鍵已在該表中使用。",
+				"keyCollides": "此表中的另一個鍵會產生相同的 Azure 中繼資料名稱。Azure 中繼資料名稱不區分大小寫，並會取代字母、數字和 _ 以外的字元。",
+				"valueRequired": "請輸入值或 env.VAR 參照。",
+				"valueTooLong": "值最多 256 個字元。",
+				"valueInvalid": "僅可使用字母、數字、空格以及 + - = . _ : / @",
+				"valueVault": "此處不支援 Vault 參照。請使用值或 env.VAR。"
+			}
+		}
 	},
 	"observability": {
 		"prometheusLabels": "Prometheus 標籤",

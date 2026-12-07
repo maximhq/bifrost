@@ -3,7 +3,7 @@
 // script's pure shell helpers are extracted and run on their own.
 import assert from "node:assert";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -284,6 +284,68 @@ echo "calls=$(tr '\\n' ' ' < "$calls")"
   assert.match(out, /^result=pass$/m, `a record written after the first read failed the cell: ${out}`);
 });
 
+// runManifestRoutes runs assert_cell_routes for a global http cell whose proxy log holds the
+// given host:port lines, reading the manifest at manifestPath, and returns bash's exit status and
+// stderr. The manifest path reaches the script as an argument, never as script text.
+function runManifestRoutes(manifestPath, log) {
+  const fn = ["cell_proxy_hosts", "assert_cell_routes"].map(shellFunction).join("\n");
+  assert.ok(shellFunction("assert_cell_routes"), "assert_cell_routes() not found");
+  const dir = mkdtempSync(path.join(tmpdir(), "proxy-matrix-routes-"));
+  writeFileSync(path.join(dir, "seen"), log.join("\n") + "\n");
+  const script = `set -euo pipefail
+MANIFEST="$2"
+SEEN="$1/seen"; PROXY_HTTP_PORT=3128; PROXY_INFRA_PORT=3129
+proxy_hosts_on_port() { if [ "$1" = 3128 ]; then cat "$SEEN"; fi; }
+proxy_hosts_on_port_since() { :; }
+${fn}
+assert_cell_routes global http
+`;
+  try {
+    execFileSync("bash", ["-c", script, "bash", dir, manifestPath], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+    return { status: 0, stderr: "" };
+  } catch (err) {
+    return { status: err.status, stderr: String(err.stderr) };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+// assertManifestRoutes runs assert_cell_routes against a proxy log that holds one concrete host
+// for every pattern in the manifest at manifestPath, and fails unless the routes pass.
+function assertManifestRoutes(manifestPath) {
+  const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+  const concrete = (pattern) =>
+    pattern.replace(/^\\\./, "gw.").replace(/\(([^|)]+)\|[^)]*\)/g, "$1").replace(/\[a-z0-9-\]\+/g, "us-east-1").replace(/\\\./g, ".");
+  const log = [...new Set(manifest.pillars.flatMap((p) => [...p.hosts, ...(p.token_hosts || [])].map(concrete)))].map((h) => `${h}:443`);
+  const result = runManifestRoutes(manifestPath, log);
+  assert.strictEqual(result.status, 0, `every manifest host is in the proxy log, yet the routes failed: ${result.stderr}`);
+}
+
+// The scripts take file paths as arguments, so a path holding shell syntax reaches the helper as
+// data. The manifest sits under a directory whose name holds a double quote, a space and a
+// command substitution ($(ir)); spliced into the script text, the quote would end the string and
+// the substitution would break the script. The manifest names one host the repo manifest does
+// not, so the check passes only when it read this file: with the host in the proxy log the routes
+// pass, and without it they fail naming that host. A missing or unread manifest yields no hosts,
+// so bash exits 0 in both runs and the second run fails the test.
+await test("assert_cell_routes reads a manifest whose path holds a double quote, a space and a command substitution", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "proxy-matrix-quoted-path-"));
+  try {
+    const quoted = path.join(dir, 'q"uote d$(ir)');
+    mkdirSync(quoted);
+    const manifestPath = path.join(quoted, "manifest.json");
+    const host = "quoted-path-pillar\\.example";
+    writeFileSync(manifestPath, JSON.stringify({ pillars: [{ key: "quoted_path", hosts: [host] }] }));
+    const present = runManifestRoutes(manifestPath, ["quoted-path-pillar.example:443"]);
+    assert.strictEqual(present.status, 0, `the manifest's host is in the proxy log, yet the routes failed: ${present.stderr}`);
+    const absent = runManifestRoutes(manifestPath, ["api.openai.com:443"]);
+    assert.notStrictEqual(absent.status, 0, "the manifest's host is not in the proxy log, yet the routes passed");
+    assert.ok(absent.stderr.includes(`quoted_path(${host})`), `the failure does not name the manifest's host: ${absent.stderr}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // workflow-lint runs check-egress-allowlist.sh, which requires every host the harness
 // sources name to be allowlisted (or exempted) in each job that runs the harness.
 await test("the test-proxy-e2e job passes the egress allowlist check", () => {
@@ -301,31 +363,7 @@ await test("the test-proxy-e2e job passes the egress allowlist check", () => {
 // matched with grep -E, so they must reach grep unescaped: one concrete host per pattern
 // in the proxy's log must satisfy every pillar.
 await test("assert_cell_routes matches the manifest's host patterns against the proxy log", () => {
-  const fn = ["cell_proxy_hosts", "assert_cell_routes"].map(shellFunction).join("\n");
-  assert.ok(shellFunction("assert_cell_routes"), "assert_cell_routes() not found");
-  const manifest = JSON.parse(readFileSync(path.join(REPO_ROOT, "tests/e2e/api/collections/proxy-smoke-manifest.json"), "utf8"));
-  const concrete = (pattern) =>
-    pattern.replace(/^\\\./, "gw.").replace(/\(([^|)]+)\|[^)]*\)/g, "$1").replace(/\[a-z0-9-\]\+/g, "us-east-1").replace(/\\\./g, ".");
-  const log = [...new Set(manifest.pillars.flatMap((p) => [...p.hosts, ...(p.token_hosts || [])].map(concrete)))].map((h) => `${h}:443`).join("\n");
-  const dir = mkdtempSync(path.join(tmpdir(), "proxy-matrix-routes-"));
-  writeFileSync(path.join(dir, "seen"), log + "\n");
-  const script = `set -euo pipefail
-MANIFEST="${path.join(REPO_ROOT, "tests/e2e/api/collections/proxy-smoke-manifest.json")}"
-SEEN="$1/seen"; PROXY_HTTP_PORT=3128; PROXY_INFRA_PORT=3129
-proxy_hosts_on_port() { if [ "$1" = 3128 ]; then cat "$SEEN"; fi; }
-proxy_hosts_on_port_since() { :; }
-${fn}
-assert_cell_routes global http
-`;
-  let result = { status: 0, stderr: "" };
-  try {
-    execFileSync("bash", ["-c", script, "bash", dir], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
-  } catch (err) {
-    result = { status: err.status, stderr: String(err.stderr) };
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-  assert.strictEqual(result.status, 0, `every manifest host is in the proxy log, yet the routes failed: ${result.stderr}`);
+  assertManifestRoutes(path.join(REPO_ROOT, "tests/e2e/api/collections/proxy-smoke-manifest.json"));
 });
 
 // The cells boot the python profile, whose vector store is a Weaviate on localhost:9000.
@@ -339,9 +377,9 @@ await test("seed_cell turns off the profile's vector store in every mode", () =>
   for (const mode of ["global", "provider", "env"]) {
     const dir = mkdtempSync(path.join(tmpdir(), "proxy-matrix-seed-"));
     const script = `set -euo pipefail
-APP_DIR="$1/app"; PROXY_DIR="$1"; NO_PROXY_LIST=localhost; INFRA_PROXY=http://127.0.0.1:3129; CA_BUNDLE=""
+PROFILE="$2"; APP_DIR="$1/app"; PROXY_DIR="$1"; NO_PROXY_LIST=localhost; INFRA_PROXY=http://127.0.0.1:3129; CA_BUNDLE=""
 PROXY_USER=u; PROXY_PASS=p
-harness_seed_app_dir() { mkdir -p "$1"; cp "${profile}" "$1/config.json"; }
+harness_seed_app_dir() { mkdir -p "$1"; cp "$PROFILE" "$1/config.json"; }
 cell_proxy_url() { echo "http://127.0.0.1:3128"; }
 ${fn}
 seed_cell ${mode} http
@@ -349,7 +387,7 @@ jq -c '.vector_store.enabled' "$APP_DIR/config.json"
 `;
     let out;
     try {
-      out = execFileSync("bash", ["-c", script, "bash", dir], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+      out = execFileSync("bash", ["-c", script, "bash", dir, profile], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -409,7 +447,7 @@ await test("a token exchange made only at gateway startup still counts for its p
   writeFileSync(path.join(dir, "inference"), inference.join("\n") + "\n");
   const script = `set -euo pipefail
 WORK_DIR="$1"; APP_DIR="$1/app"; REPO_ROOT="$1"; PROXY_DIR="$1/proxies"; PORT=0; RERUN_ATTEMPTS=0
-MANIFEST="${path.join(REPO_ROOT, "tests/e2e/api/collections/proxy-smoke-manifest.json")}"
+MANIFEST="$2"
 PROXY_HTTP_PORT=3128; PROXY_INFRA_PORT=3129; PROXY_LOG_SETTLE_SECONDS=1
 mkdir -p "$REPO_ROOT/tmp" "$PROXY_DIR"
 SOCKS_LOG="$PROXY_DIR/microsocks.log"
@@ -431,7 +469,7 @@ echo "result=$(get_cell_result provider-socks5)"
 `;
   let out = "";
   try {
-    out = execFileSync("bash", ["-c", script, "bash", dir], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+    out = execFileSync("bash", ["-c", script, "bash", dir, path.join(REPO_ROOT, "tests/e2e/api/collections/proxy-smoke-manifest.json")], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -458,7 +496,7 @@ await test("a provider connection opened at startup and reused counts only in a 
     writeFileSync(path.join(dir, "smoke"), smoke.join("\n") + "\n");
     const script = `set -euo pipefail
 WORK_DIR="$1"; APP_DIR="$1/app"; REPO_ROOT="$1"; PROXY_DIR="$1/proxies"; PORT=0; RERUN_ATTEMPTS=0; OVERALL=0
-MANIFEST="${path.join(REPO_ROOT, "tests/e2e/api/collections/proxy-smoke-manifest.json")}"
+MANIFEST="$2"
 PROXY_HTTP_PORT=3128; PROXY_INFRA_PORT=3129; PROXY_LOG_SETTLE_SECONDS=1
 mkdir -p "$REPO_ROOT/tmp" "$PROXY_DIR"
 LOG="$PROXY_DIR/cell.log"
@@ -479,7 +517,7 @@ run_cell ${cell} 2>&1
 echo "result=$(get_cell_result ${cell})"
 `;
     try {
-      return execFileSync("bash", ["-c", script, "bash", dir], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+      return execFileSync("bash", ["-c", script, "bash", dir, path.join(REPO_ROOT, "tests/e2e/api/collections/proxy-smoke-manifest.json")], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -611,7 +649,7 @@ await test("an infra tunnel opened before the reset is not a leak, one opened af
     writeFileSync(path.join(dir, "smoke"), smoke.join("\n") + "\n");
     const script = `set -euo pipefail
 WORK_DIR="$1"; APP_DIR="$1/app"; REPO_ROOT="$1"; PROXY_DIR="$1/proxies"; PORT=0; RERUN_ATTEMPTS=0; OVERALL=0
-MANIFEST="${path.join(REPO_ROOT, "tests/e2e/api/collections/proxy-smoke-manifest.json")}"
+MANIFEST="$2"
 PROXY_HTTP_PORT=3128; PROXY_INFRA_PORT=3130; PROXY_LOG_SETTLE_SECONDS=1
 mkdir -p "$REPO_ROOT/tmp" "$PROXY_DIR"
 LOG="$PROXY_DIR/squid-access.log"
@@ -635,7 +673,7 @@ run_cell global-http 2>&1
 echo "result=$(get_cell_result global-http)"
 `;
     try {
-      return execFileSync("bash", ["-c", script, "bash", dir], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+      return execFileSync("bash", ["-c", script, "bash", dir, path.join(REPO_ROOT, "tests/e2e/api/collections/proxy-smoke-manifest.json")], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -756,9 +794,9 @@ await test("seed_cell gives the relays the cell's proxy and the fixture's addres
   for (const mode of Object.keys(want)) {
     const dir = mkdtempSync(path.join(tmpdir(), "proxy-matrix-relays-"));
     const script = `set -euo pipefail
-APP_DIR="$1/app"; PROXY_DIR="$1"; NO_PROXY_LIST=localhost; INFRA_PROXY=http://127.0.0.1:3129; CA_BUNDLE=""
+PROFILE="$2"; APP_DIR="$1/app"; PROXY_DIR="$1"; NO_PROXY_LIST=localhost; INFRA_PROXY=http://127.0.0.1:3129; CA_BUNDLE=""
 PROXY_USER=u; PROXY_PASS=p; RELAY_UPSTREAM_IP=10.1.2.3
-harness_seed_app_dir() { mkdir -p "$1"; cp "${profile}" "$1/config.json"; }
+harness_seed_app_dir() { mkdir -p "$1"; cp "$PROFILE" "$1/config.json"; }
 cell_proxy_url() { echo "http://127.0.0.1:3128"; }
 ${fn}
 seed_cell ${mode} http
@@ -766,7 +804,7 @@ jq -c '.relays' "$APP_DIR/config.json"
 `;
     let out;
     try {
-      out = execFileSync("bash", ["-c", script, "bash", dir], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+      out = execFileSync("bash", ["-c", script, "bash", dir, profile], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -789,7 +827,7 @@ await test("assert_cell_routes resolves RELAY_UPSTREAM to the relay fixture's ad
   const run = (seen) => {
     writeFileSync(path.join(dir, "seen"), seen);
     const script = `set -euo pipefail
-MANIFEST="${manifest}"; RELAY_UPSTREAM_IP=10.1.2.3
+MANIFEST="$1/manifest.json"; RELAY_UPSTREAM_IP=10.1.2.3
 SEEN="$1/seen"; PROXY_HTTP_PORT=3128; PROXY_INFRA_PORT=3130
 proxy_hosts_on_port() { if [ "$1" = 3128 ]; then cat "$SEEN"; fi; }
 proxy_hosts_on_port_since() { :; }

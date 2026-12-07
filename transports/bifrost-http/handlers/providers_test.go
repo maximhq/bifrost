@@ -428,6 +428,62 @@ func TestUpdateProvider_RejectsBaseURLComponents(t *testing.T) {
 	}
 }
 
+// raw_request_response_mode is validated on update: an unknown value is rejected and leaves
+// the stored provider alone, a known one is saved.
+func TestUpdateProvider_RawRequestResponseMode(t *testing.T) {
+	SetLogger(&mockLogger{})
+	lib.SetLogger(&mockLogger{})
+	for _, tt := range []struct {
+		mode       schemas.RawRequestResponseMode
+		wantStatus int
+		wantStored schemas.RawRequestResponseMode
+	}{
+		{"failures", fasthttp.StatusBadRequest, ""},
+		{schemas.RawRequestResponseModeErrorsOnly, fasthttp.StatusOK, schemas.RawRequestResponseModeErrorsOnly},
+	} {
+		t.Run(string(tt.mode), func(t *testing.T) {
+			customConfig := &schemas.CustomProviderConfig{BaseProviderType: schemas.OpenAI, IsKeyLess: true}
+			networkConfig := schemas.NetworkConfig{BaseURL: "https://1.1.1.1/v1"}
+			h := &ProviderHandler{
+				config: libtest.WithProviders(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), map[schemas.ModelProvider]configstore.ProviderConfig{
+					"mock-openai": {
+						NetworkConfig:            &networkConfig,
+						ConcurrencyAndBufferSize: &schemas.ConcurrencyAndBufferSize{Concurrency: 1, BufferSize: 4},
+						CustomProviderConfig:     customConfig,
+					},
+				}, nil),
+				manager: &mockProviderManager{},
+			}
+			attachBifrostClient(t, h.config)
+
+			mode := tt.mode
+			body, err := schemas.MarshalSorted(providerUpdatePayload{
+				NetworkConfig:            networkConfig,
+				ConcurrencyAndBufferSize: schemas.ConcurrencyAndBufferSize{Concurrency: 1, BufferSize: 4},
+				CustomProviderConfig:     customConfig,
+				RawRequestResponseMode:   &mode,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx := &fasthttp.RequestCtx{}
+			ctx.Request.Header.SetMethod(fasthttp.MethodPut)
+			ctx.Request.SetRequestURI("/api/providers/mock-openai")
+			ctx.Request.SetBody(body)
+			ctx.SetUserValue("provider", "mock-openai")
+
+			h.updateProvider(ctx)
+
+			if ctx.Response.StatusCode() != tt.wantStatus {
+				t.Fatalf("status = %d, want %d: %s", ctx.Response.StatusCode(), tt.wantStatus, ctx.Response.Body())
+			}
+			if got := libtest.Providers(h.config)["mock-openai"].RawRequestResponseMode; got != tt.wantStored {
+				t.Fatalf("stored raw_request_response_mode = %q, want %q", got, tt.wantStored)
+			}
+		})
+	}
+}
+
 // An injected_tools list the typed payload cannot hold must be rejected, not decoded
 // into an empty or zeroed config: the old object shape, a null entry or a typo'd field
 // would otherwise return 200 with no tool configured. Repeated names are rejected too.
@@ -1764,6 +1820,39 @@ func TestListModels_DecisionsPerplexityListsDeciders(t *testing.T) {
 	}
 	slices.Sort(names)
 	if want := []string{"pplx-decider-v1-27b", "pplx-decider-v1.1-27b"}; !slices.Equal(names, want) {
+		t.Fatalf("expected %v, got %v", want, names)
+	}
+}
+
+// TestListModels_DecisionsFireworksListsRune pins that decisions=true lists
+// Fireworks' Rune model, under any name Fireworks accepts for it, and not its
+// chat models.
+func TestListModels_DecisionsFireworksListsRune(t *testing.T) {
+	SetLogger(&mockLogger{})
+	schemas.SetCapabilityResolver(func(schemas.ModelProvider, string) *schemas.ModelCapabilities { return nil })
+	t.Cleanup(func() { schemas.SetCapabilityResolver(nil) })
+
+	models := []string{"accounts/fireworks/models/rune", "rune", "accounts/fireworks/models/glm-5p3-flash"}
+	h := providerHandlerForTest(t, schemas.Fireworks, []schemas.Key{{ID: "key-a"}}, models, models)
+
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Request.Header.SetMethod("GET")
+	ctx.Request.SetRequestURI("/api/models?provider=fireworks&decisions=true&limit=10")
+	h.listModels(ctx)
+
+	if ctx.Response.StatusCode() != fasthttp.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", ctx.Response.StatusCode(), string(ctx.Response.Body()))
+	}
+	var resp ListModelsResponse
+	if err := json.Unmarshal(ctx.Response.Body(), &resp); err != nil {
+		t.Fatalf("failed to unmarshal response: %v", err)
+	}
+	names := make([]string, 0, len(resp.Models))
+	for _, model := range resp.Models {
+		names = append(names, model.Name)
+	}
+	slices.Sort(names)
+	if want := []string{"accounts/fireworks/models/rune", "rune"}; !slices.Equal(names, want) {
 		t.Fatalf("expected %v, got %v", want, names)
 	}
 }
