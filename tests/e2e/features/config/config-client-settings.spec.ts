@@ -337,3 +337,58 @@ test.describe('Client Settings', () => {
     expect(after.framework_config.openapi_url).toEqual(before.framework_config.openapi_url)
   })
 })
+
+test.describe('Auto mode classifier model picker', () => {
+  test.use({ skipAutoLogin: true })
+
+  test('checks the exact custom classifier name before offering it', async ({ page }) => {
+    await mockUnconfiguredInstance(page, { disableOnboarding: true })
+    await page.route('**/api/providers', route => route.fulfill({ json: { providers: [{ name: 'openrouter' }] } }))
+    await page.route('**/api/models?**', route => {
+      const params = new URL(route.request().url()).searchParams
+      const supported = params.get('classifier_score') === 'true' && params.get('query') === 'team/deployment'
+      return route.fulfill({ json: { models: [], total: 0, classifier_score_supported: supported } })
+    })
+    await page.goto('/workspace/config/client-settings')
+    await page.getByTestId('client-settings-classifier-provider').click()
+    await page.getByRole('option', { name: /openrouter/i }).click()
+    const picker = page.getByTestId('client-settings-classifier')
+    await picker.click()
+    const search = page.getByPlaceholder('Search models...')
+    await search.fill('team/deployment')
+    await expect(page.getByRole('option', { name: /Use team\/deployment/i })).toBeVisible()
+    const response = page.waitForResponse(res => new URL(res.url()).searchParams.get('query') === 'embed-only')
+    await search.fill('embed-only')
+    await response
+    await expect(page.getByRole('option', { name: /Use embed-only/i })).toHaveCount(0)
+    await search.fill('team/deployment')
+    await page.getByRole('option', { name: /Use team\/deployment/i }).click()
+    await expect(picker).toContainText('team/deployment')
+  })
+
+  test('preserves the model namespace under the selected provider', async ({ page }) => {
+    await mockUnconfiguredInstance(page, { disableOnboarding: true })
+    await page.route('**/api/providers', route => route.fulfill({ json: { providers: [{ name: 'openrouter' }] } }))
+    const model = 'anthropic/claude-sonnet-4'
+    await page.route('**/api/models?**', route => {
+      const provider = new URL(route.request().url()).searchParams.get('provider')
+      return route.fulfill({ json: { models: provider === 'openrouter' ? [{ provider, name: model }] : [], total: provider === 'openrouter' ? 1 : 0 } })
+    })
+    await page.goto('/workspace/config/client-settings')
+    for (const field of ['classifier', 'reviewer']) {
+      const picker = page.getByTestId('client-settings-' + field)
+      await expect(picker).toBeDisabled()
+      await page.getByTestId('client-settings-' + field + '-provider').click()
+      await page.getByRole('option', { name: /openrouter/i }).click()
+      await picker.click()
+      await page.getByRole('option').filter({ hasText: model }).first().click()
+      await expect(picker).toContainText(model)
+    }
+    const saving = page.waitForRequest(req => req.method() === 'PUT' && new URL(req.url()).pathname === '/api/config')
+    await page.getByTestId('client-settings-save-btn').click()
+    expect((await saving).postDataJSON().client_config.safeguards_classifier).toEqual({
+      classifier: { provider: 'openrouter', model },
+      reviewer: { provider: 'openrouter', model },
+    })
+  })
+})

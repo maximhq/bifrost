@@ -4139,3 +4139,35 @@ func TestDatasheetOverrideHandlers_RejectInvalidBodies(t *testing.T) {
 		t.Fatalf("entry for unknown model: %d, want 404", missing.Response.StatusCode())
 	}
 }
+
+func TestListModelsClassifierScore(t *testing.T) {
+	SetLogger(&mockLogger{})
+	names := []string{"gpt-4o", "embed"}
+	h := providerHandlerForTest(schemas.OpenAI, []schemas.Key{{ID: "key-a"}}, names, names)
+	h.inMemoryStore.ModelCatalog = modelCatalogForPricingJSON(t, []byte(`{"openai/embed":{"provider":"openai","mode":"embedding"},"openai/gpt-4o":{"provider":"openai","mode":"chat"}}`))
+	for _, tc := range []struct {
+		query  string
+		names  []string
+		custom bool
+	}{
+		{"", []string{"gpt-4o"}, false}, {"embed", nil, false}, {"my-deployment", nil, true},
+	} {
+		ctx := &fasthttp.RequestCtx{}
+		ctx.Request.SetRequestURI("/api/models?provider=openai&classifier_score=true&query=" + tc.query)
+		h.listModels(ctx)
+		var got struct {
+			Models []ModelResponse
+			Custom bool `json:"classifier_score_supported"`
+		}
+		if err := json.Unmarshal(ctx.Response.Body(), &got); err != nil {
+			t.Fatal(err)
+		}
+		var models []string
+		for _, m := range got.Models {
+			models = append(models, m.Name)
+		}
+		if !slices.Equal(models, tc.names) || got.Custom != tc.custom {
+			t.Errorf("query %q: models %v, custom %v; want %v, %v", tc.query, models, got.Custom, tc.names, tc.custom)
+		}
+	}
+}

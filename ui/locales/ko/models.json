@@ -1,5 +1,6 @@
 {
 	"providers": {
+		"safeguardsClassifier": "자동 모드 분류기",
 		"title": "공급자",
 		"configuredProviders": "구성된 공급자",
 		"selectProvider": "제공업체 선택",
