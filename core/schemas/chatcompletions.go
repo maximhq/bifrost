@@ -969,12 +969,25 @@ func objectCompositionMembers(value gjson.Result) string {
 	return out.String()
 }
 
+// withoutJSONMember returns a comma-separated member list without the member named
+// key, as a new slice; members is left as it is.
+func withoutJSONMember(members []byte, key string) []byte {
+	var out []byte
+	gjson.Parse("{" + string(members) + "}").ForEach(func(name, value gjson.Result) bool {
+		if name.Str != key {
+			out = appendJSONMember(out, name.Raw, value.Raw)
+		}
+		return true
+	})
+	return out
+}
+
 // appendObjectMembers adds a comma-separated member list to the end of a
 // marshaled JSON object. The typed fields never emit unmodeled keys, so no key
 // appears twice.
 func appendObjectMembers(object, members []byte) []byte {
 	end := bytes.LastIndexByte(object, '}')
-	if end < 1 || object[0] != '{' {
+	if len(members) == 0 || end < 1 || object[0] != '{' {
 		return object
 	}
 	out := make([]byte, 0, len(object)+len(members)+1)
@@ -1018,6 +1031,11 @@ func (t ToolFunctionParameters) MarshalJSON() ([]byte, error) {
 		return nil, err
 	}
 	if members := t.unmodeled(); len(members) > 0 {
+		// The only modeled key a member list can hold is an enum the typed field could not;
+		// a typed Enum set since then replaces it.
+		if len(t.Enum) > 0 {
+			members = withoutJSONMember(members, "enum")
+		}
 		data = appendObjectMembers(data, members)
 	}
 	return t.keyOrder.Apply(data)

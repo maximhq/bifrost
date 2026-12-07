@@ -1180,6 +1180,41 @@ func TestToolFunctionParameters_ExtraOnlyWhenNeeded(t *testing.T) {
 	assert.Nil(t, decoded.extra, "a materialized schema without kept members carries no extra state")
 }
 
+// A raw schema whose only root member is kept as written (an enum the typed field
+// cannot hold) is not an empty object, and a typed Enum set afterwards replaces the
+// kept enum rather than appearing beside it.
+func TestToolFunctionParameters_KeptEnum(t *testing.T) {
+	materialize := func(t *testing.T, schema string) *ToolFunctionParameters {
+		t.Helper()
+		raw, err := NewRawToolFunctionParameters([]byte(schema))
+		require.NoError(t, err)
+		typed, err := raw.Materialize()
+		require.NoError(t, err)
+		return typed
+	}
+
+	t.Run("an enum-only schema is not empty", func(t *testing.T) {
+		typed := materialize(t, `{"enum":[{"q":"x"}]}`)
+		assert.False(t, typed.IsExplicitEmptyObject())
+		out, err := Marshal(typed)
+		require.NoError(t, err)
+		assert.Equal(t, `[{"q":"x"}]`, gjson.GetBytes(out, "enum").Raw, "enum lost: %s", out)
+	})
+
+	t.Run("a typed enum replaces the kept one", func(t *testing.T) {
+		typed := materialize(t, `{"type":"string","enum":[1,"a"]}`)
+		out, err := Marshal(typed)
+		require.NoError(t, err)
+		assert.Equal(t, `{"type":"string","properties":{},"enum":[1,"a"]}`, string(out))
+
+		typed.Enum = []string{"b"}
+		out, err = Marshal(typed)
+		require.NoError(t, err)
+		assert.Equal(t, 1, strings.Count(string(out), `"enum"`), "enum written twice: %s", out)
+		assert.Equal(t, `["b"]`, gjson.GetBytes(out, "enum").Raw, "typed enum lost: %s", out)
+	})
+}
+
 func TestToolFunctionParameters_RawJSONValidation(t *testing.T) {
 	tests := []struct {
 		name    string
