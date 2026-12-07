@@ -3,6 +3,7 @@ package mcp
 import (
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/maximhq/bifrost/core/schemas"
@@ -110,6 +111,27 @@ type responsesAPIAdapter struct {
 	makeReq         func(ctx *schemas.BifrostContext, req *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesResponse, *schemas.BifrostError)
 
 	carriedOutput []schemas.ResponsesMessage // output items of superseded turns, executed tool calls removed
+}
+
+// addExecutedToolResult preserves one result per tool call, grouping repeated tool names by call ID.
+// A result without a call ID is keyed by its index so repeated unknown results stay distinct.
+func addExecutedToolResult(toolResults map[string]interface{}, toolCallIDsByName map[string]string, toolName, toolCallID string, index int, output interface{}) {
+	if toolCallID == "" {
+		toolCallID = strconv.Itoa(index)
+	}
+	firstCallID, repeatedName := toolCallIDsByName[toolName]
+	if !repeatedName {
+		toolCallIDsByName[toolName] = toolCallID
+		toolResults[toolName] = output
+		return
+	}
+
+	resultsByCallID, grouped := toolResults[toolName].(map[string]interface{})
+	if !grouped {
+		resultsByCallID = map[string]interface{}{firstCallID: toolResults[toolName]}
+		toolResults[toolName] = resultsByCallID
+	}
+	resultsByCallID[toolCallID] = output
 }
 
 // Chat API adapter implementations
@@ -379,13 +401,13 @@ func createChatResponseWithExecutedToolsAndNonAutoExecutableCalls(
 	// Build content text showing executed tool results
 	var contentText string
 	if len(executedToolResults) > 0 {
-		// Format tool results as JSON-like structure
-		toolResultsMap := make(map[string]interface{})
-		for _, toolResult := range executedToolResults {
+		toolResultsMap := make(map[string]interface{}, len(executedToolResults))
+		toolCallIDsByName := make(map[string]string, len(executedToolResults))
+		for i, toolResult := range executedToolResults {
 			// Get tool name from tool call ID mapping
-			var toolName string
+			var toolCallID, toolName string
 			if toolResult.ChatToolMessage != nil && toolResult.ChatToolMessage.ToolCallID != nil {
-				toolCallID := *toolResult.ChatToolMessage.ToolCallID
+				toolCallID = *toolResult.ChatToolMessage.ToolCallID
 				if name, ok := toolCallIDToName[toolCallID]; ok {
 					toolName = name
 				} else {
@@ -404,7 +426,7 @@ func createChatResponseWithExecutedToolsAndNonAutoExecutableCalls(
 					output = toolResultSummaryBlocks(toolResult.Content.ContentBlocks)
 				}
 			}
-			toolResultsMap[toolName] = output
+			addExecutedToolResult(toolResultsMap, toolCallIDsByName, toolName, toolCallID, i, output)
 		}
 
 		// Convert to JSON string for display
@@ -655,13 +677,13 @@ func createResponsesResponseWithExecutedToolsAndNonAutoExecutableCalls(
 	// Build content text showing executed tool results
 	var contentText string
 	if len(executedToolResults) > 0 {
-		// Format tool results as JSON-like structure
-		toolResultsMap := make(map[string]interface{})
-		for _, toolResult := range executedToolResults {
+		toolResultsMap := make(map[string]interface{}, len(executedToolResults))
+		toolCallIDsByName := make(map[string]string, len(executedToolResults))
+		for i, toolResult := range executedToolResults {
 			// Get tool name from tool call ID mapping
-			var toolName string
+			var toolCallID, toolName string
 			if toolResult.ChatToolMessage != nil && toolResult.ChatToolMessage.ToolCallID != nil {
-				toolCallID := *toolResult.ChatToolMessage.ToolCallID
+				toolCallID = *toolResult.ChatToolMessage.ToolCallID
 				if name, ok := toolCallIDToName[toolCallID]; ok {
 					toolName = name
 				} else {
@@ -680,7 +702,7 @@ func createResponsesResponseWithExecutedToolsAndNonAutoExecutableCalls(
 					output = toolResultSummaryBlocks(toolResult.Content.ContentBlocks)
 				}
 			}
-			toolResultsMap[toolName] = output
+			addExecutedToolResult(toolResultsMap, toolCallIDsByName, toolName, toolCallID, i, output)
 		}
 
 		// Convert to JSON string for display
