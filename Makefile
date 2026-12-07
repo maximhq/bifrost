@@ -2183,6 +2183,16 @@ cli-harness-report: ## Regenerate tests/e2e/clis/reports/index.html from existin
 test-harness-runner-lib: ## Run the provider-harness runner unit tests (tests/e2e/api/runners/lib/*.test.mjs). No network, no Bifrost, no credentials.
 	@$(ECHO) "$(GREEN)Running provider-harness runner lib tests...$(NC)"
 	@$(USE_NODE); RC=0; \
+	: "check-egress-allowlist.sh, which run-proxy-matrix.test.mjs runs, needs PyYAML. When python3"; \
+	: "has none, install the hash-pinned one CI uses into a venv under tmp/ and put it on PATH."; \
+	: "If that fails the tests still run, and the egress tests name the missing prerequisite."; \
+	if ! python3 -c 'import yaml' >/dev/null 2>&1; then \
+		VENV="$$(pwd)/tmp/harness-runner-lib-venv"; \
+		{ [ -x "$$VENV/bin/python3" ] || python3 -m venv "$$VENV"; } && \
+		{ "$$VENV/bin/python3" -c 'import yaml' >/dev/null 2>&1 || "$$VENV/bin/python3" -m pip install --quiet --disable-pip-version-check --require-hashes -r .github/workflows/requirements/pyyaml.txt; } && \
+		PATH="$$VENV/bin:$$PATH" && export PATH || \
+		{ rm -rf "$$VENV"; $(ECHO) "$(YELLOW)Could not install PyYAML from .github/workflows/requirements/pyyaml.txt$(NC)"; }; \
+	fi; \
 	for t in tests/e2e/api/runners/lib/*.test.mjs; do \
 		printf '%s\n' "$(CYAN)-> $$t$(NC)"; \
 		node "$$t" || RC=1; \

@@ -636,9 +636,11 @@ jobs:
           egress-policy: block
           # test-core's allowlist: the proxies run on this runner, so every provider
           # host still leaves it. Plus the runware, runway and typesafe upstreams,
-          # which the manifest reaches and test-core's list does not name, and every
-          # other host the harness sources name, which check-egress-allowlist.sh
-          # requires of a harness job (the .invalid and example names never resolve).
+          # which the manifest reaches and test-core's list does not name, and other
+          # hosts the harness sources name (the .invalid and example names never
+          # resolve). check-egress-allowlist.sh holds this job only to the rows
+          # proxy-smoke-manifest.json selects, the seeded config and the manifest's
+          # provider and token hosts, so a host only unselected rows reach stays out.
           allowed-endpoints: >
             127.0.0.1:8080
             7defe2860d5ee49a1e667e1eeea34b25.r2.cloudflarestorage.com:443
