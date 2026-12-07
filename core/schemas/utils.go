@@ -1230,6 +1230,19 @@ func deepCopyChatMCPToolsetConfig(original *ChatMCPToolsetConfig) *ChatMCPToolse
 	return copyConfig
 }
 
+// deepCopyToolParametersExtra copies the byte slices, so a deep copy never
+// shares them with the original. The shared {} marker carries none and is kept.
+func deepCopyToolParametersExtra(extra *toolParametersExtra) *toolParametersExtra {
+	if extra == nil || extra == explicitEmptyToolParameters {
+		return extra
+	}
+	return &toolParametersExtra{
+		explicitEmptyObject: extra.explicitEmptyObject,
+		rawJSON:             append(json.RawMessage(nil), extra.rawJSON...),
+		unmodeledMembers:    append([]byte(nil), extra.unmodeledMembers...),
+	}
+}
+
 // DeepCopyToolFunctionParameters creates a deep copy of ToolFunctionParameters,
 // preserving all JSON Schema fields so references and validation metadata are
 // not dropped during tool cloning.
@@ -1239,11 +1252,9 @@ func DeepCopyToolFunctionParameters(original *ToolFunctionParameters) *ToolFunct
 	}
 
 	copyParams := &ToolFunctionParameters{
-		Type:                original.Type,
-		keyOrder:            JSONKeyOrder{keys: append([]string(nil), original.keyOrder.keys...)},
-		explicitEmptyObject: original.explicitEmptyObject,
-		rawJSON:             append(json.RawMessage(nil), original.rawJSON...),
-		unmodeledMembers:    append([]byte(nil), original.unmodeledMembers...),
+		Type:     original.Type,
+		keyOrder: JSONKeyOrder{keys: append([]string(nil), original.keyOrder.keys...)},
+		extra:    deepCopyToolParametersExtra(original.extra),
 	}
 
 	if original.Description != nil {

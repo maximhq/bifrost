@@ -1153,6 +1153,33 @@ func TestToolFunctionParameters_RawJSON(t *testing.T) {
 	assert.Nil(t, missing.RawJSON())
 }
 
+// The raw-JSON state sits behind one pointer so that typed parameters, copied for
+// every tool of every request, do not grow. Only the schemas that need it set it,
+// and a decoded {} shares one marker instead of allocating.
+func TestToolFunctionParameters_ExtraOnlyWhenNeeded(t *testing.T) {
+	var typed ToolFunctionParameters
+	require.NoError(t, Unmarshal([]byte(`{"type":"object","properties":{"query":{"type":"string"}}}`), &typed))
+	assert.Nil(t, typed.extra, "typed parameters carry no extra state")
+
+	var empty ToolFunctionParameters
+	require.NoError(t, Unmarshal([]byte(`{}`), &empty))
+	assert.Same(t, explicitEmptyToolParameters, empty.extra, "a decoded {} shares the marker")
+
+	raw, err := NewRawToolFunctionParameters([]byte(`{"type":"object","minProperties":1,"anyOf":[{"properties":{"q":{"type":"string"}}}]}`))
+	require.NoError(t, err)
+	require.NotNil(t, raw.extra)
+	materialized, err := raw.Materialize()
+	require.NoError(t, err)
+	require.NotNil(t, materialized.extra, "kept root members need the extra state")
+	assert.Equal(t, `"minProperties":1`, string(materialized.extra.unmodeledMembers))
+
+	plain, err := NewRawToolFunctionParameters([]byte(`{"type":"object","anyOf":[{"properties":{"q":{"type":"string"}}}]}`))
+	require.NoError(t, err)
+	decoded, err := plain.Materialize()
+	require.NoError(t, err)
+	assert.Nil(t, decoded.extra, "a materialized schema without kept members carries no extra state")
+}
+
 func TestToolFunctionParameters_RawJSONValidation(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -1246,7 +1273,7 @@ func TestToolFunctionParameters_RawJSONDeepCopy(t *testing.T) {
 	copied := DeepCopyToolFunctionParameters(params)
 	require.NotNil(t, copied)
 	require.True(t, copied.HasRawJSON())
-	params.rawJSON[2] = 'z'
+	params.extra.rawJSON[2] = 'z'
 
 	marshaled, err := Marshal(copied)
 	require.NoError(t, err)

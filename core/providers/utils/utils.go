@@ -5872,9 +5872,9 @@ func ApplyToolSchemaPolicy(params *schemas.ToolFunctionParameters, p ToolSchemaP
 	}
 
 	// The struct is copied on the first change only, so an unchanged schema does not
-	// allocate. Struct assignment carries the unexported keyOrder and
-	// explicitEmptyObject fields across, so a rewritten schema still serializes in
-	// the client's key order and an explicit `{}` stays `{}`.
+	// allocate. Struct assignment carries the unexported keyOrder and extra
+	// fields across, so a rewritten schema still serializes in the client's key
+	// order and an explicit `{}` stays `{}`.
 	var updated *schemas.ToolFunctionParameters
 	edit := func() *schemas.ToolFunctionParameters {
 		if updated == nil {
