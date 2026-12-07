@@ -288,7 +288,8 @@ func (s *dcrConfigStore) GetOauthUserSessionByModeIdentityAndMCPClient(ctx conte
 	return &flow, nil
 }
 
-func (s *dcrConfigStore) GetMCPClientConfigByID(ctx context.Context, id string) (*schemas.MCPClientConfig, error) {
+// GetMCPClientByID reads the client's row.
+func (s *dcrConfigStore) GetMCPClientByID(ctx context.Context, id string) (*tables.TableMCPClient, error) {
 	var client tables.TableMCPClient
 	if err := s.db.WithContext(ctx).Where("client_id = ?", id).First(&client).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -296,7 +297,7 @@ func (s *dcrConfigStore) GetMCPClientConfigByID(ctx context.Context, id string) 
 		}
 		return nil, err
 	}
-	return &schemas.MCPClientConfig{ID: client.ClientID, Name: client.Name, OauthConfigID: client.OauthConfigID, RequirePublicTarget: client.RequirePublicTarget}, nil
+	return &client, nil
 }
 
 func (s *dcrConfigStore) GetMCPClientByOauthConfigID(ctx context.Context, oauthConfigID string) (*tables.TableMCPClient, error) {

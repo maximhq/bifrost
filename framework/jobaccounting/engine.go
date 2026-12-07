@@ -37,6 +37,19 @@ func AccountJob(ctx context.Context, stateStore JobStore, logStore AggregateLogS
 	return accountJob(ctx, stateStore, llmLogsRecorder{logStore: logStore, pricing: pricing}, pricing, settler, req)
 }
 
+// claimReleaseTimeout bounds releasing a claim once the settle's own context has ended.
+const claimReleaseTimeout = 5 * time.Second
+
+// releaseClaim gives up this runner's claim so a later attempt can retry at once. It runs on a
+// context detached from ctx: a settle that failed because its context ended would otherwise fail
+// the release too and leave the job processing until the claim TTL lapses. Best effort; the TTL
+// still covers a release that fails.
+func releaseClaim(ctx context.Context, stateStore JobStore, jobID, runnerID string, cause error) {
+	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), claimReleaseTimeout)
+	defer cancel()
+	_ = stateStore.FailProviderJob(releaseCtx, jobID, runnerID, cause)
+}
+
 // accountJob is the settlement every kind shares; recorder decides where the job is logged and billed.
 func accountJob(ctx context.Context, stateStore JobStore, recorder LogsRecorder, pricing PricingManager, settler Settler, req JobRequest) (*Outcome, error) {
 	if req.Provider == "" || req.ProviderJobID == "" {
@@ -89,7 +102,7 @@ func accountJob(ctx context.Context, stateStore JobStore, recorder LogsRecorder,
 	// cleanly rather than waiting out the claim TTL.
 	persisted, err := stateStore.GetProviderJob(ctx, job.ID)
 	if err != nil {
-		_ = stateStore.FailProviderJob(ctx, job.ID, runnerID, err)
+		releaseClaim(ctx, stateStore, job.ID, runnerID, err)
 		return nil, err
 	}
 	if persisted != nil {
@@ -107,7 +120,7 @@ func accountJob(ctx context.Context, stateStore JobStore, recorder LogsRecorder,
 
 	settlement, err := settler.Settle(ctx, pricing, req)
 	if err != nil {
-		_ = stateStore.FailProviderJob(ctx, job.ID, runnerID, err)
+		releaseClaim(ctx, stateStore, job.ID, runnerID, err)
 		return nil, err
 	}
 	if settlement == nil {
@@ -142,7 +155,7 @@ func accountJob(ctx context.Context, stateStore JobStore, recorder LogsRecorder,
 			// nature: the mark above is itself a store write, so if it failed this one
 			// probably will too — but leaving the job "processing" under a runner that
 			// has already given up strands it for the whole claim TTL.
-			_ = stateStore.FailProviderJob(ctx, job.ID, runnerID, err)
+			releaseClaim(ctx, stateStore, job.ID, runnerID, err)
 			return nil, err
 		}
 		return out, nil
@@ -176,23 +189,23 @@ func accountJob(ctx context.Context, stateStore JobStore, recorder LogsRecorder,
 		// ForceClaim) — so recalculation plus a re-drive remain the recovery path.
 		out.UnpriceableReason = settlement.UnpriceableReason
 		if err := stateStore.MarkProviderJobUnpriceable(ctx, job.ID, runnerID, out.UnpriceableReason, nil); err != nil {
-			_ = stateStore.FailProviderJob(ctx, job.ID, runnerID, err)
+			releaseClaim(ctx, stateStore, job.ID, runnerID, err)
 			return nil, err
 		}
 		return out, nil
 	}
 	if entry.CanReport() && job.GovernanceReportedAt == nil {
 		if err := entry.Report(ctx); err != nil {
-			_ = stateStore.FailProviderJob(ctx, job.ID, runnerID, err)
+			releaseClaim(ctx, stateStore, job.ID, runnerID, err)
 			return nil, err
 		}
 		if err := stateStore.MarkProviderJobGovernanceReported(ctx, job.ID, runnerID); err != nil {
-			_ = stateStore.FailProviderJob(ctx, job.ID, runnerID, err)
+			releaseClaim(ctx, stateStore, job.ID, runnerID, err)
 			return nil, err
 		}
 	}
 	if err := stateStore.CompleteProviderJob(ctx, job.ID, runnerID); err != nil {
-		_ = stateStore.FailProviderJob(ctx, job.ID, runnerID, err)
+		releaseClaim(ctx, stateStore, job.ID, runnerID, err)
 		return nil, err
 	}
 	out.Accounted = true
@@ -203,11 +216,11 @@ func accountJob(ctx context.Context, stateStore JobStore, recorder LogsRecorder,
 // failure releases the claim so a later attempt can retry cleanly.
 func writeAggregateLog(ctx context.Context, stateStore JobStore, entry LogsRecord, job *cstables.TableProviderJob, runnerID string) error {
 	if err := entry.Write(ctx); err != nil {
-		_ = stateStore.FailProviderJob(ctx, job.ID, runnerID, err)
+		releaseClaim(ctx, stateStore, job.ID, runnerID, err)
 		return err
 	}
 	if err := stateStore.MarkProviderJobAggregateLogWritten(ctx, job.ID, runnerID); err != nil {
-		_ = stateStore.FailProviderJob(ctx, job.ID, runnerID, err)
+		releaseClaim(ctx, stateStore, job.ID, runnerID, err)
 		return err
 	}
 	entry.Emit(ctx)
