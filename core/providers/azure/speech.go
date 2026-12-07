@@ -508,7 +508,7 @@ func (provider *AzureProvider) speechSynthesis(ctx *schemas.BifrostContext, key 
 	// The SSML body is not JSON, so it is attached as a string rather than through EnrichError.
 	enrich := func(bifrostErr *schemas.BifrostError, latency time.Duration) *schemas.BifrostError {
 		bifrostErr = providerUtils.EnrichError(ctx, bifrostErr, nil, nil, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
-		if sendBackRawRequest {
+		if providerUtils.ShouldCaptureRawRequestOnError(ctx, sendBackRawRequest) {
 			bifrostErr.ExtraFields.RawRequest = string(body)
 		}
 		return bifrostErr
@@ -569,7 +569,7 @@ func (provider *AzureProvider) speechSynthesisStream(ctx *schemas.BifrostContext
 	sendBackRawResponse := providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse)
 	enrich := func(bifrostErr *schemas.BifrostError, latency time.Duration) *schemas.BifrostError {
 		bifrostErr = providerUtils.EnrichError(ctx, bifrostErr, nil, nil, provider.sendBackRawRequest, provider.sendBackRawResponse, latency)
-		if sendBackRawRequest {
+		if providerUtils.ShouldCaptureRawRequestOnError(ctx, sendBackRawRequest) {
 			bifrostErr.ExtraFields.RawRequest = string(body)
 		}
 		return bifrostErr

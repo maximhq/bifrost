@@ -328,9 +328,9 @@ type ConfigStore interface {
 
 	// MCP config CRUD
 	GetMCPConfig(ctx context.Context) (*schemas.MCPConfig, error)
-	GetMCPClientConfigs(ctx context.Context) ([]*schemas.MCPClientConfig, error)
+	// GetMCPClients reads every MCP client row, in the order the clients were created.
+	GetMCPClients(ctx context.Context) ([]tables.TableMCPClient, error)
 	GetMCPClientByID(ctx context.Context, id string) (*tables.TableMCPClient, error)
-	GetMCPClientConfigByID(ctx context.Context, id string) (*schemas.MCPClientConfig, error)
 	GetMCPClientByName(ctx context.Context, name string) (*tables.TableMCPClient, error)
 	// MCPEndpointSlugTaken reports whether a Virtual MCP or MCP client already
 	// serves /mcp/<slug>.
@@ -339,7 +339,9 @@ type ConfigStore interface {
 	UpdateMCPClientOAuthConfigID(ctx context.Context, clientID string, oauthConfigID *string) error
 	ClearMCPClientPendingVerification(ctx context.Context, clientID string) error
 	GetMCPClientsPaginated(ctx context.Context, params MCPClientsQueryParams) ([]tables.TableMCPClient, int64, error)
-	CreateMCPClientConfig(ctx context.Context, clientConfig *schemas.MCPClientConfig) error
+	// CreateMCPClientConfig inserts the client's row with discovery, what verifying it found,
+	// stored on the same row; nil stores none.
+	CreateMCPClientConfig(ctx context.Context, clientConfig *schemas.MCPClientConfig, discovery *schemas.MCPDiscovery) error
 	UpdateMCPClientConfig(ctx context.Context, id string, clientConfig *tables.TableMCPClient) error
 	// UpdateMCPClientConfigHash writes only config_hash, and only while it still equals oldHash.
 	UpdateMCPClientConfigHash(ctx context.Context, clientID, oldHash, newHash string) (bool, error)
@@ -429,7 +431,9 @@ type ConfigStore interface {
 	UpdateVirtualKey(ctx context.Context, virtualKey *tables.TableVirtualKey, tx ...*gorm.DB) error
 	DeleteVirtualKey(ctx context.Context, id string, tx ...*gorm.DB) error
 	ReplaceVirtualKeyAgentGrants(ctx context.Context, virtualKeyID string, agentNames []string, tx ...*gorm.DB) error
-	ReplaceVirtualKeyRelayGrants(ctx context.Context, virtualKeyID string, endpointNames []string, tx ...*gorm.DB) error
+	ReplaceVirtualKeyRelayGrants(ctx context.Context, virtualKeyID string, grants []tables.TableVirtualKeyRelayGrant, tx ...*gorm.DB) error
+	GetRelayRouteIDs(ctx context.Context, names []string) (map[string][]string, error)
+	RegisterRelayGrantTable(table RelayGrantTable)
 
 	// Relay CRUD.
 	ListRelays(ctx context.Context) ([]*schemas.RelayConfig, error)
@@ -829,6 +833,9 @@ type ConfigStore interface {
 	// RecordOAuthFlowIssuer writes only a flow's expected issuer, while the flow is still pending with
 	// state; it reports whether the row matched.
 	RecordOAuthFlowIssuer(ctx context.Context, id, state, issuer string, issParameterSupported bool) (bool, error)
+	// RecordOAuthFlowBrowserBinding writes only the hash that ties a per-user flow to the browser
+	// that started it, while the flow is still pending with state; it reports whether the row matched.
+	RecordOAuthFlowBrowserBinding(ctx context.Context, id, state, bindingHash string) (bool, error)
 
 	// Per-user OAuth token CRUD. These operate on the same TableMCPOauthToken /
 	// oauth_tokens rows as the shared-token methods above, scoped to
@@ -1075,9 +1082,6 @@ type ConfigStore interface {
 	// re-evaluates every VK that holds a credential for the changed MCP.
 	ReconcileOauthAfterMCPChange(ctx context.Context, mcpClientID string) error
 	ReconcileMCPHeadersAfterMCPChange(ctx context.Context, mcpClientID string) error
-
-	// Not found retry wrapper
-	RetryOnNotFound(ctx context.Context, fn func(ctx context.Context) (any, error), maxRetries int, retryDelay time.Duration) (any, error)
 
 	// Prompt Repository - Folders
 	GetFolders(ctx context.Context) ([]tables.TableFolder, error)

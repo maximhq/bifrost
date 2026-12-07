@@ -355,3 +355,101 @@ variable "ingress_annotations" {
   type        = map(string)
   default     = {}
 }
+
+# --- Managed database and generated secrets (AWS ECS and GCP Cloud Run) ---
+variable "create_database" {
+  description = "Provision a managed PostgreSQL 16 database (RDS on AWS, Cloud SQL on GCP, Flexible Server on Azure) and point both Bifrost stores at it through PG_* environment variables. Supported on every aws, gcp and azure target; the generic kubernetes target cannot provision one. Explicit config_store or logs_store values, and stores already present in config_json or config_json_file, still win."
+  type        = bool
+  default     = false
+}
+
+variable "database_name" {
+  description = "Database name created on the managed PostgreSQL instance."
+  type        = string
+  default     = "bifrost"
+}
+
+variable "database_user" {
+  description = "Application user created on the managed PostgreSQL instance. Its password is generated and stored in the cloud secret manager."
+  type        = string
+  default     = "bifrost"
+}
+
+variable "database_instance_class" {
+  description = "Managed database size. AWS: an RDS instance class (default db.t4g.small). GCP: a Cloud SQL tier (default db-custom-1-3840). Azure: a Flexible Server SKU (default B_Standard_B1ms)."
+  type        = string
+  default     = null
+}
+
+variable "database_storage_gb" {
+  description = "Managed database disk size in GB. Azure raises values below its 32 GB minimum."
+  type        = number
+  default     = 20
+}
+
+variable "database_deletion_protection" {
+  description = "Protect the managed database from terraform destroy. Leave false for evaluation stacks so cleanup works; set true for production."
+  type        = bool
+  default     = false
+}
+
+variable "database_skip_final_snapshot" {
+  description = "AWS only. Skip the final RDS snapshot on destroy. Set false to keep one named <name_prefix>-db-final; independent of database_deletion_protection, which has to be switched off before a destroy can run at all."
+  type        = bool
+  default     = true
+}
+
+variable "generate_secrets" {
+  description = "Generate BIFROST_ENCRYPTION_KEY and BIFROST_SETUP_TOKEN, store them in the cloud secret manager (secure environment variables on ACI, a Kubernetes Secret on EKS, GKE and AKS), inject them into the container, and reference them from config.json. Explicit encryption_key or setup_token values, and values already present in config_json or config_json_file, still win. Supported on every aws, gcp and azure target."
+  type        = bool
+  default     = false
+}
+
+variable "setup_token" {
+  description = "Bootstrap token used once to create the first admin account. Written to config.json as setup_token; accepts a literal or an env.VARIABLE reference."
+  type        = string
+  default     = null
+  sensitive   = true
+}
+
+variable "key_vault_network_default_action" {
+  description = "Azure only. Key Vault network ACL default: Deny limits data-plane access to the service subnet and trusted Azure services; Allow lets the Terraform runner (for example Azure Cloud Shell) write the config secret from any network."
+  type        = string
+  default     = "Deny"
+  validation {
+    condition     = contains(["Allow", "Deny"], var.key_vault_network_default_action)
+    error_message = "key_vault_network_default_action must be Allow or Deny"
+  }
+}
+
+variable "image_registry_credentials" {
+  description = "Azure Container Instances only. Registry credentials for a private image (Bifrost Enterprise); each entry becomes an image_registry_credential block on the container group."
+  type = list(object({
+    server   = string
+    username = string
+    password = string
+  }))
+  default   = []
+  sensitive = true
+
+  validation {
+    condition     = alltrue([for c in var.image_registry_credentials : c.server != null && c.server != "" && c.username != null && c.username != "" && c.password != null && c.password != ""])
+    error_message = "Each image_registry_credentials entry needs a non-empty server, username and password; a partial credential would only fail when the container group pulls the image."
+  }
+}
+
+variable "service_type" {
+  description = "Kubernetes Service type for EKS, GKE and AKS: ClusterIP (default), LoadBalancer (public cloud load balancer, URL in the external_url output) or NodePort."
+  type        = string
+  default     = "ClusterIP"
+  validation {
+    condition     = contains(["ClusterIP", "LoadBalancer", "NodePort"], var.service_type)
+    error_message = "service_type must be ClusterIP, LoadBalancer or NodePort"
+  }
+}
+
+variable "create_private_services_connection" {
+  description = "GKE + managed database only. Create the private services connection (VPC peering range + servicenetworking connection) required for Cloud SQL. Set to false when the VPC already has a peering to servicenetworking.googleapis.com; GCP allows only one per VPC and returns an error if a second is created."
+  type        = bool
+  default     = true
+}

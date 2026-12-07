@@ -565,8 +565,8 @@ func (h *ProviderHandler) providerKeys(ctx context.Context, provider schemas.Mod
 
 // readBackKey reads a key back after its write committed, as redactedKeyOf does, retrying a failed
 // read within the request's deadline or the write budget, as a reload retries its re-read. A key
-// no longer found is not read again: it is returned as configstore.ErrNotFound, which
-// sendReadBackFailure answers with sendProviderKeyNotFound.
+// not found is read again as lib.RefreshRetry waits for a missing row, then returned as
+// configstore.ErrNotFound, which sendReadBackFailure answers with sendProviderKeyNotFound.
 func (h *ProviderHandler) readBackKey(ctx context.Context, provider schemas.ModelProvider, keyID string) (schemas.Key, error) {
 	return lib.ReadDBRowWithRetries(ctx, func(readCtx context.Context) (schemas.Key, error) {
 		key, err := h.redactedKeyOf(readCtx, provider, keyID)

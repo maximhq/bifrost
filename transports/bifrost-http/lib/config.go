@@ -1334,6 +1334,9 @@ func LoadConfig(ctx context.Context, configDirPath string) (*Config, error) {
 	if err := ApplyMCPOAuthPrivateAllowlist(config.boot.client.MCPOAuthPrivateAllowlist); err != nil {
 		return nil, fmt.Errorf("mcp_oauth_private_allowlist: %w", err)
 	}
+	if err := logstore.ApplyObjectStorageTags(config.boot.client.ObjectStorageTags, logger); err != nil {
+		return nil, fmt.Errorf("object_storage_tags: %w", err)
+	}
 	if oc := config.boot.client.OAuth2ServerConfig; oc != nil && slices.Contains(oc.AllowedRedirectURIs, configstoreTables.AllowAnyRedirectURI) {
 		logger.Warn(`oauth2_server_config.allowed_redirect_uris contains "*": any MCP OAuth client may register any https callback, so only the consent page stands between a user and a phishing client`)
 	}
@@ -1728,6 +1731,12 @@ func validateClientConfig(cc *configstore.ClientConfig) error {
 		return fmt.Errorf("vk_rotation_cooldown %s must not be negative", cd)
 	} else if cd > configstore.MaxVKRotationCooldown {
 		return fmt.Errorf("vk_rotation_cooldown %s exceeds the maximum of %s (30 days)", cd, configstore.MaxVKRotationCooldown)
+	}
+	// Object storage tags are applied after the client config is stored, so a config the
+	// upload path would refuse is rejected here first and never reaches the store, where it
+	// would fail every later startup too. The check tolerates an env.VAR this node lacks.
+	if err := logstore.CheckObjectStorageTags(cc.ObjectStorageTags); err != nil {
+		return fmt.Errorf("object_storage_tags: %w", err)
 	}
 	// When OAuth discovery is enabled, every issuer reference (the discovery
 	// documents' issuer/token_endpoint/jwks_uri, the authorize redirect, JWT
@@ -2314,6 +2323,9 @@ func processProvider(
 	if err := providerCfgInFile.Passthrough.Validate(); err != nil {
 		return fmt.Errorf("invalid passthrough for provider %s: %w", provider, err)
 	}
+	if !providerCfgInFile.RawRequestResponseMode.IsValid() {
+		return fmt.Errorf("invalid raw_request_response_mode %q for provider %s: must be \"all\" or \"errors_only\"", providerCfgInFile.RawRequestResponseMode, provider)
+	}
 
 	baseProvider := provider
 	if providerCfgInFile.CustomProviderConfig != nil && providerCfgInFile.CustomProviderConfig.BaseProviderType != "" {
@@ -2362,6 +2374,9 @@ func processAuthoritativeProvider(
 	}
 	if err := providerCfgInFile.Passthrough.Validate(); err != nil {
 		logger.Warn("invalid passthrough for provider %s (writing through): %v", provider, err)
+	}
+	if !providerCfgInFile.RawRequestResponseMode.IsValid() {
+		logger.Warn("invalid raw_request_response_mode %q for provider %s (writing through): must be \"all\" or \"errors_only\"", providerCfgInFile.RawRequestResponseMode, provider)
 	}
 	baseProvider := provider
 	if providerCfgInFile.CustomProviderConfig != nil && providerCfgInFile.CustomProviderConfig.BaseProviderType != "" {
@@ -2738,13 +2753,12 @@ func loadMCPConfig(ctx context.Context, config *Config, configData *ConfigData) 
 		// the source of truth, by declared client_id (syncMCPConfigFromFile).
 		storedByName := map[string]*schemas.MCPClientConfig{}
 		storedByID := map[string]*schemas.MCPClientConfig{}
-		if storedClients, err := config.ConfigStore.GetMCPClientConfigs(ctx); err == nil {
-			for _, stored := range storedClients {
-				if stored != nil {
-					storedByName[stored.Name] = stored
-					if stored.ID != "" {
-						storedByID[stored.ID] = stored
-					}
+		if rows, err := config.ConfigStore.GetMCPClients(ctx); err == nil {
+			for i := range rows {
+				stored := configstore.MCPClientConfigFromTable(&rows[i])
+				storedByName[stored.Name] = &stored
+				if stored.ID != "" {
+					storedByID[stored.ID] = &stored
 				}
 			}
 		}
@@ -2860,8 +2874,14 @@ func loadMCPConfig(ctx context.Context, config *Config, configData *ConfigData) 
 			logger.Warn("failed to get MCP config from store: %v", err)
 		} else if tableMCPConfig != nil {
 			config.MCPConfig = tableMCPConfig
-			if stored, err = config.ConfigStore.GetMCPClientConfigs(ctx); err != nil {
+			if rows, err := config.ConfigStore.GetMCPClients(ctx); err != nil {
 				logger.Warn("failed to get MCP clients from store: %v", err)
+			} else {
+				stored = make([]*schemas.MCPClientConfig, 0, len(rows))
+				for i := range rows {
+					client := configstore.MCPClientConfigFromTable(&rows[i])
+					stored = append(stored, &client)
+				}
 			}
 		}
 	}
@@ -2958,11 +2978,12 @@ func pinnedPerUserDiscoveryError(fileClient, existing *schemas.MCPClientConfig) 
 // runtime):
 //   - OauthConfigID links the oauth_configs row (token / provider config)
 //     created by the admin's browser flow.
-//   - DiscoveredTools is populated by the
-//     one-time admin verification for per-user auth types.
 //   - PendingOAuthConfig stays whatever the store holds: the stash declared
 //     at creation while verification is pending, nil once the OAuth callback
 //     has cleared it.
+//
+// What the client discovered needs no carrying: the row update leaves the
+// discovery columns alone when the row it is given carries none.
 //
 // The returned list names the immutable fields whose file values differ from
 // the stored ones, for the caller's advisory log. authorizedOauth is the
@@ -3044,15 +3065,6 @@ func pinMCPClientImmutableFields(fileClient, existing *schemas.MCPClientConfig) 
 	}
 
 	fileClient.OauthConfigID = existing.OauthConfigID
-	if len(fileClient.DiscoveredTools) == 0 {
-		fileClient.DiscoveredTools = existing.DiscoveredTools
-		fileClient.DiscoveredInstructions = existing.DiscoveredInstructions
-	}
-	if fileClient.DiscoveredResources == nil && fileClient.DiscoveredResourceTemplates == nil && fileClient.DiscoveredPrompts == nil {
-		fileClient.DiscoveredResources = existing.DiscoveredResources
-		fileClient.DiscoveredResourceTemplates = existing.DiscoveredResourceTemplates
-		fileClient.DiscoveredPrompts = existing.DiscoveredPrompts
-	}
 
 	// Not immutable, and an explicit file declaration (true or false) is
 	// honored same as the update API — but an undeclared (nil) file value
@@ -3339,11 +3351,6 @@ func applyMCPClientPinnedStateToRow(row *configstoreTables.TableMCPClient, clien
 	row.ClientCredentials = clientConfig.ClientCredentials
 	row.AWSSigV4 = clientConfig.AWSSigV4
 	row.OauthConfigID = clientConfig.OauthConfigID
-	row.DiscoveredTools = clientConfig.DiscoveredTools
-	row.DiscoveredInstructions = clientConfig.DiscoveredInstructions
-	row.DiscoveredResources = clientConfig.DiscoveredResources
-	row.DiscoveredResourceTemplates = clientConfig.DiscoveredResourceTemplates
-	row.DiscoveredPrompts = clientConfig.DiscoveredPrompts
 	row.PendingOAuthConfig = clientConfig.PendingOAuthConfig
 	row.NeedsSessionStickiness = clientConfig.NeedsSessionStickiness
 	row.RequirePublicTarget = clientConfig.RequirePublicTarget
@@ -3360,17 +3367,15 @@ func mcpClientPerUserDiscoveryOn(c *schemas.MCPClientConfig) bool {
 
 // readBackPerUserDiscoveryChange copies onto client what turning
 // per_user_discovery on or off reset in its stored row (see the store's
-// UpdateMCPClientConfig): the record of its admin step, and the stored tools it
-// no longer has.
+// UpdateMCPClientConfig): the record of its admin step. The runtime drops the
+// discovery the row no longer has when it takes the change.
 func readBackPerUserDiscoveryChange(ctx context.Context, store configstore.ConfigStore, client *schemas.MCPClientConfig) {
-	stored, err := store.GetMCPClientConfigByID(ctx, client.ID)
+	stored, err := store.GetMCPClientByID(ctx, client.ID)
 	if err != nil {
 		logger.Warn("failed to read back MCP client %q after per_user_discovery changed: %v", client.Name, err)
 		return
 	}
-	client.PendingVerification = stored.PendingVerification
-	client.DiscoveredTools = stored.DiscoveredTools
-	client.DiscoveredInstructions = stored.DiscoveredInstructions
+	client.PendingVerification = stored.AwaitsAdminVerification()
 }
 
 // mcpClientStartsPendingVerification reports whether a client declared in
@@ -3450,9 +3455,9 @@ func mergeMCPConfig(ctx context.Context, config *Config, configData *ConfigData,
 					noteConfigFileApplied("mcp_client", newClientConfig.Name)
 					newClientConfig.ID = existingClientConfig.ID
 					// Pin immutable fields to their stored values and carry
-					// server-side verification state (authorized OAuth link,
-					// discovered tools) the file cannot express, so a config
-					// edit does not reset a verified client.
+					// server-side verification state (authorized OAuth link)
+					// the file cannot express, so a config edit does not reset
+					// a verified client.
 					authorizedOauth := authorizedOauthRowForComparison(ctx, config.ConfigStore, newClientConfig, existingClientConfig)
 					incompleteRotation := rotateMCPOauthConfigFromFile(ctx, config.ConfigStore, existingClientConfig.Name, newClientConfig.PendingOAuthConfig, authorizedOauth)
 					rotateMCPTokenExchangeConfigFromFile(ctx, config.ConfigStore, existingClientConfig.ID, existingClientConfig.Name, newClientConfig.TokenExchange, existingClientConfig.TokenExchange)
@@ -3557,7 +3562,7 @@ func mcpClientRowWithFilePrices(stored *schemas.MCPClientConfig, filePrices map[
 // createFileMCPClient stores a config.json MCP client. When a node booting at the same time stored it
 // first, the client takes that row's ID and slug, so every node serves it under the same identity.
 func createFileMCPClient(ctx context.Context, store configstore.ConfigStore, client *schemas.MCPClientConfig) {
-	err := store.CreateMCPClientConfig(ctx, client)
+	err := store.CreateMCPClientConfig(ctx, client, nil) // a config.json client carries no discovery
 	if err == nil {
 		return
 	}
@@ -3699,6 +3704,9 @@ func reconcileMCPProtocolCap(field, declared string, stored *string) bool {
 	return true
 }
 
+// mcpClientConfigToTable converts a config.json MCP client into the row the store writes, refusing
+// settings the store cannot hold. The row carries no discovery, so an update written with it keeps
+// the discovery the stored row holds.
 func mcpClientConfigToTable(clientConfig *schemas.MCPClientConfig) (configstoreTables.TableMCPClient, error) {
 	if clientConfig == nil {
 		return configstoreTables.TableMCPClient{}, nil
@@ -3761,8 +3769,6 @@ func mcpClientConfigToTable(clientConfig *schemas.MCPClientConfig) (configstoreT
 		ToolPricing:            clientConfig.ToolPricing,
 		AllowByDefault:         clientConfig.AllowByDefault,
 		Disabled:               clientConfig.Disabled,
-		DiscoveredTools:        clientConfig.DiscoveredTools,
-		DiscoveredInstructions: clientConfig.DiscoveredInstructions,
 		PerUserHeaderKeys:      mcputils.CanonicalizeHeaderKeys(clientConfig.PerUserHeaderKeys),
 		TokenExchange:          clientConfig.TokenExchange,
 		ClientCredentials:      clientConfig.ClientCredentials,
@@ -3770,10 +3776,6 @@ func mcpClientConfigToTable(clientConfig *schemas.MCPClientConfig) (configstoreT
 		PendingOAuthConfig:     clientConfig.PendingOAuthConfig,
 		OpenAPIConfig:          clientConfig.OpenAPIConfig,
 		ConfigHash:             clientConfig.ConfigHash,
-
-		DiscoveredResources:         clientConfig.DiscoveredResources,
-		DiscoveredResourceTemplates: clientConfig.DiscoveredResourceTemplates,
-		DiscoveredPrompts:           clientConfig.DiscoveredPrompts,
 	}, nil
 }
 
@@ -3889,9 +3891,9 @@ func syncMCPConfigFromFile(ctx context.Context, config *Config, configData *Conf
 			adds = append(adds, fileClient)
 		} else {
 			// Pin immutable fields to their stored values and carry
-			// server-side verification state (authorized OAuth link,
-			// discovered tools) the file cannot express, so the every-boot
-			// overwrite does not reset a verified client. The advisory log
+			// server-side verification state (authorized OAuth link) the
+			// file cannot express, so the every-boot overwrite does not
+			// reset a verified client. The advisory log
 			// is gated on the stored hash so it fires once per file edit,
 			// not on every boot.
 			fileEdited := existing.ConfigHash != fileHash
@@ -4749,6 +4751,8 @@ func mergeGovernanceConfig(ctx context.Context, config *Config, configData *Conf
 			continue
 		}
 		configData.Governance.VirtualKeys[i].ConfigHash = fileVKHash
+		// Hashed as written; from here on the key's relay access is one list.
+		configData.Governance.VirtualKeys[i].PromoteDeprecatedRelayGrants()
 		// Preparing hash
 		found := false
 		for j, existingVirtualKey := range governanceConfig.VirtualKeys {
@@ -4827,6 +4831,11 @@ func mergeGovernanceConfig(ctx context.Context, config *Config, configData *Conf
 						configData.Governance.VirtualKeys[i].Metadata = existingVirtualKey.Metadata
 					}
 					virtualKeysToUpdate = append(virtualKeysToUpdate, configData.Governance.VirtualKeys[i])
+					// The queued write resolves an omitted state under the row lock.
+					// Use the current snapshot for the in-memory config.
+					if newVirtualKey.IsActive == nil {
+						configData.Governance.VirtualKeys[i].IsActive = schemas.Ptr(existingVirtualKey.IsActiveValue())
+					}
 					governanceConfig.VirtualKeys[j] = configData.Governance.VirtualKeys[i]
 				} else {
 					logger.Debug("config hash matches for virtual key %s, keeping DB config", newVirtualKey.ID)
@@ -4836,6 +4845,9 @@ func mergeGovernanceConfig(ctx context.Context, config *Config, configData *Conf
 		}
 		if !found {
 			configData.Governance.VirtualKeys[i].ConfigHash = fileVKHash
+			if newVirtualKey.IsActive == nil {
+				configData.Governance.VirtualKeys[i].IsActive = schemas.Ptr(true)
+			}
 			if configData.Governance.VirtualKeys[i].ID == "" {
 				configData.Governance.VirtualKeys[i].ID = uuid.NewString()
 			}
@@ -6479,10 +6491,10 @@ func updateGovernanceConfigInStore(
 		}
 
 		// The relays the file could grant, loaded once on first use: declared grants are checked
-		// against them, so a typo in one key's relay_grants is skipped with a warning rather than
+		// against them, so a typo in one key's relay_configs is skipped with a warning rather than
 		// failing the sync.
-		var storedRelayNames map[string]bool
-		relayNamesForGrants := func() (map[string]bool, error) {
+		var storedRelayNames map[string][]string
+		relayNamesForGrants := func() (map[string][]string, error) {
 			if storedRelayNames != nil {
 				return storedRelayNames, nil
 			}
@@ -6490,9 +6502,13 @@ func updateGovernanceConfigInStore(
 			if err != nil {
 				return nil, err
 			}
-			storedRelayNames = make(map[string]bool, len(relays))
+			storedRelayNames = make(map[string][]string, len(relays))
 			for _, r := range relays {
-				storedRelayNames[r.Name] = true
+				routeIDs := make([]string, 0, len(r.Routes))
+				for _, route := range r.Routes {
+					routeIDs = append(routeIDs, route.ID)
+				}
+				storedRelayNames[r.Name] = routeIDs
 			}
 			return storedRelayNames, nil
 		}
@@ -6518,27 +6534,27 @@ func updateGovernanceConfigInStore(
 			rateLimitID := virtualKey.RateLimitID
 			// Grants are written after the key, through the same checks an update uses: left here the
 			// save would cascade them, and one name with no stored relay or agent fails the whole sync.
-			relayGrants := virtualKey.RelayGrants
+			relayGrants := virtualKey.RelayConfigs
 			agentGrants := virtualKey.AgentGrants
 			virtualKey.ProviderConfigs = nil
 			virtualKey.MCPConfigs = nil
 			virtualKey.Budgets = nil
 			virtualKey.RateLimitID = nil
-			virtualKey.RelayGrants = nil
+			virtualKey.RelayConfigs = nil
 			virtualKey.AgentGrants = nil
 			// Here we wll filter provider / keys that are not available
 			if err := config.ConfigStore.CreateVirtualKey(ctx, virtualKey, tx); err != nil {
 				return fmt.Errorf("failed to create virtual key %s: %w", virtualKey.ID, err)
 			}
-			virtualKey.RelayGrants = relayGrants
+			virtualKey.RelayConfigs = relayGrants
 			virtualKey.AgentGrants = agentGrants
 			if len(relayGrants) > 0 && !governed.skipKeyLimits(virtualKey.ID) {
 				stored, err := relayNamesForGrants()
 				if err != nil {
 					return fmt.Errorf("failed to list relays for virtual key relay grants: %w", err)
 				}
-				if names := grantableRelayNames(relayGrantNames(relayGrants), stored, virtualKey.ID, virtualKey.Name); len(names) > 0 {
-					if err := config.ConfigStore.ReplaceVirtualKeyRelayGrants(ctx, virtualKey.ID, names, tx); err != nil {
+				if grants := grantableRelayGrants(relayGrants, stored, virtualKey.ID, virtualKey.Name); len(grants) > 0 {
+					if err := config.ConfigStore.ReplaceVirtualKeyRelayGrants(ctx, virtualKey.ID, grants, tx); err != nil {
 						return fmt.Errorf("failed to create relay grants for virtual key %s: %w", virtualKey.ID, err)
 					}
 				}
@@ -6615,15 +6631,15 @@ func updateGovernanceConfigInStore(
 			// declaration as a whole, as its provider and MCP configs do: the grants it lists replace the
 			// stored ones, and a key that lists none is left with none.
 			if !governed.skipKeyLimits(virtualKey.ID) {
-				names := []string{}
-				if len(virtualKey.RelayGrants) > 0 {
+				grants := []configstoreTables.TableVirtualKeyRelayGrant{}
+				if len(virtualKey.RelayConfigs) > 0 {
 					stored, err := relayNamesForGrants()
 					if err != nil {
 						return fmt.Errorf("failed to list relays for virtual key relay grants: %w", err)
 					}
-					names = grantableRelayNames(relayGrantNames(virtualKey.RelayGrants), stored, virtualKey.ID, virtualKey.Name)
+					grants = grantableRelayGrants(virtualKey.RelayConfigs, stored, virtualKey.ID, virtualKey.Name)
 				}
-				if err := config.ConfigStore.ReplaceVirtualKeyRelayGrants(ctx, virtualKey.ID, names, tx); err != nil {
+				if err := config.ConfigStore.ReplaceVirtualKeyRelayGrants(ctx, virtualKey.ID, grants, tx); err != nil {
 					return fmt.Errorf("failed to update relay grants for virtual key %s: %w", virtualKey.ID, err)
 				}
 			}
@@ -7459,6 +7475,15 @@ func syncPluginsFromFile(ctx context.Context, config *Config, configData *Config
 // never passed through the env lookup — partial/embedded references such as
 // "https://host/env.PATH" are treated as plain strings without any expansion.
 //
+// Each of pricing_url, model_parameters_url and mcp_library_url also carries a
+// stored public-only mark (TableFrameworkConfig.*PublicOnly). The management API
+// sets it when it saves a changed URL, because the API accepts only a public
+// http(s) address and the sync must fetch the URL under that same rule. Here the
+// mark follows the value: a URL taken from the DB keeps the DB's mark, so a
+// restart does not loosen an API-saved URL; a URL taken from config.json or the
+// built-in default is unmarked, so private-network mirrors and file:// keep
+// working.
+//
 // NOTE on pricingSyncInterval naming:
 // Despite its name, pricingSyncInterval is NOT a scheduling frequency.
 // It defines the minimum allowed elapsed time between sync executions.
@@ -7659,6 +7684,8 @@ func ResolveFrameworkPricingConfig(
 
 	needsDBUpdate := false
 	configID := uint(0)
+	// Set only where a URL is taken from the DB below; see the function comment.
+	pricingURLPublicOnly, modelParametersURLPublicOnly, mcpLibraryURLPublicOnly := false, false, false
 
 	// Hash the file-resolved values; skip if nothing valid survived Phase 1.
 	fileHash := ""
@@ -7705,6 +7732,7 @@ func ResolveFrameworkPricingConfig(
 				needsDBUpdate = true
 			} else {
 				resolvedPricingURL = dbConfig.PricingURL
+				pricingURLPublicOnly = dbConfig.PricingURLPublicOnly
 			}
 		} else if !skipURLBackfill {
 			needsDBUpdate = true
@@ -7715,6 +7743,7 @@ func ResolveFrameworkPricingConfig(
 				needsDBUpdate = true
 			} else {
 				resolvedModelParametersURL = dbConfig.ModelParametersURL
+				modelParametersURLPublicOnly = dbConfig.ModelParametersURLPublicOnly
 			}
 		} else if !skipModelParamsURLBackfill {
 			needsDBUpdate = true
@@ -7752,6 +7781,7 @@ func ResolveFrameworkPricingConfig(
 					needsDBUpdate = true
 				} else {
 					resolvedMCPLibraryURL = &trimmed
+					mcpLibraryURLPublicOnly = dbConfig.MCPLibraryURLPublicOnly
 				}
 			} else if !skipMCPLibraryURLBackfill {
 				needsDBUpdate = true
@@ -7886,6 +7916,10 @@ func ResolveFrameworkPricingConfig(
 		LiveModelsSyncInterval: resolvedLiveModelsSyncInterval,
 		OpenAPIURL:             resolvedOpenAPIURL,
 		ConfigHash:             persistedHash,
+
+		PricingURLPublicOnly:         pricingURLPublicOnly,
+		ModelParametersURLPublicOnly: modelParametersURLPublicOnly,
+		MCPLibraryURLPublicOnly:      mcpLibraryURLPublicOnly,
 	}, &modelcatalog.Config{
 		PricingURL:             resolvedPricingURL,
 		PricingSyncInterval:    resolvedSyncSeconds,
@@ -7894,6 +7928,10 @@ func ResolveFrameworkPricingConfig(
 		MCPLibrarySyncInterval: resolvedMCPLibrarySyncInterval,
 		LiveModelsSyncInterval: resolvedLiveModelsSyncInterval,
 		OpenAPIURL:             resolvedOpenAPIURL,
+
+		PricingURLPublicOnly:         pricingURLPublicOnly,
+		ModelParametersURLPublicOnly: modelParametersURLPublicOnly,
+		MCPLibraryURLPublicOnly:      mcpLibraryURLPublicOnly,
 	}, needsDBUpdate
 }
 
@@ -8863,7 +8901,7 @@ func (c *Config) liveProviderKey(provider schemas.ModelProvider, keyID string) (
 
 // refreshRef brings one record a write just changed into the live store through RefreshLiveStore;
 // noun names the record's kind in the error it returns, which is a *SavedNotAppliedError. opts,
-// when given, replace AdminRetry for the read.
+// when given, replace RefreshRetry for the read.
 func (c *Config) refreshRef(ctx context.Context, noun string, ref livestore.Ref, opts ...livestore.RefreshOption) error {
 	if err := RefreshLiveStore(ctx, c.LiveStore, []livestore.Ref{ref}, opts...); err != nil {
 		return fmt.Errorf("failed to refresh %s %s: %w", noun, ref.ID, err)
@@ -8877,7 +8915,7 @@ func (c *Config) liveMCPClient(id string) (*registry.MCPClient, bool) {
 }
 
 // refreshMCPClient re-reads an MCP client's row into the live store; a row that is gone removes it.
-// opts, when given, replace AdminRetry for the read.
+// opts, when given, replace RefreshRetry for the read.
 func (c *Config) refreshMCPClient(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
 	return c.refreshRef(ctx, "MCP client", livestore.Ref{Kind: livestore.KindMCPClient, ID: id}, opts...)
 }
@@ -11505,35 +11543,52 @@ func (c *Config) GetA2APrivateAllowlist() []string {
 	return slices.Clone(c.ClientSettings().A2APrivateAllowlist)
 }
 
-// grantableRelayNames returns the relay names a key's relay_grants in config.json can grant: each
-// name once, and only names with a stored relay. A repeated name is dropped silently; a name no
-// relay carries (a typo, or a declaration loadRelaysConfig skipped as invalid) is dropped with a
-// warning, as other unresolvable references on a key are, so one bad grant never fails the whole
-// governance sync. The store rejects both, and the sync treats a store error as fatal.
-func grantableRelayNames(names []string, stored map[string]bool, vkID, vkName string) []string {
-	out := make([]string, 0, len(names))
-	seen := make(map[string]bool, len(names))
-	for _, name := range names {
-		if seen[name] {
+// grantableRelayGrants returns the grants a key's relay_configs in config.json can make: each relay
+// once, only relays that are stored, and only route IDs that are routes of their relay. A repeated
+// relay is dropped silently; a relay no stored relay carries (a typo, or a declaration
+// loadRelaysConfig skipped as invalid), or a route ID it does not have, is dropped with a warning, as
+// other unresolvable references on a key are, so one bad grant never fails the whole governance
+// sync. A grant whose every route was dropped is skipped. The store rejects all of these, and the
+// sync treats a store error as fatal.
+func grantableRelayGrants(grants []configstoreTables.TableVirtualKeyRelayGrant, stored map[string][]string, vkID, vkName string) []configstoreTables.TableVirtualKeyRelayGrant {
+	out := make([]configstoreTables.TableVirtualKeyRelayGrant, 0, len(grants))
+	seen := make(map[string]bool, len(grants))
+	for _, g := range grants {
+		if seen[g.RelayName] {
 			continue
 		}
-		seen[name] = true
-		if !stored[name] {
-			logger.Warn("virtual key %s (%s): relay_grants names relay %q, which is not configured; skipping that grant", vkID, vkName, name)
+		seen[g.RelayName] = true
+		routeIDs, ok := stored[g.RelayName]
+		if !ok {
+			logger.Warn("virtual key %s (%s): relay_configs names relay %q, which is not configured; skipping that grant", vkID, vkName, g.RelayName)
 			continue
 		}
-		out = append(out, name)
+		// A missing or empty list allows no route, as allowed_models does, so the grant is skipped.
+		routes := g.Routes
+		if len(routes) == 0 {
+			continue
+		}
+		if err := configstoreTables.ValidateRelayGrantRoutes(routes); err != nil {
+			logger.Warn("virtual key %s (%s): relay_configs for relay %q: %v; skipping that grant", vkID, vkName, g.RelayName, err)
+			continue
+		}
+		if !routes.IsUnrestricted() {
+			kept := make(schemas.WhiteList, 0, len(routes))
+			for _, id := range routes {
+				if slices.Contains(routeIDs, id) {
+					kept = append(kept, id)
+					continue
+				}
+				logger.Warn("virtual key %s (%s): relay_configs names route %q, which relay %q does not have; skipping that route", vkID, vkName, id, g.RelayName)
+			}
+			if len(kept) == 0 {
+				continue
+			}
+			routes = kept
+		}
+		out = append(out, configstoreTables.TableVirtualKeyRelayGrant{RelayName: g.RelayName, Routes: routes})
 	}
 	return out
-}
-
-// relayGrantNames returns the relay names a key's relay_grants declare, in file order.
-func relayGrantNames(grants []configstoreTables.TableVirtualKeyRelayGrant) []string {
-	names := make([]string, 0, len(grants))
-	for _, g := range grants {
-		names = append(names, g.RelayName)
-	}
-	return names
 }
 
 // grantableAgentNames returns the agent names a new key's agent_grants in config.json can grant:

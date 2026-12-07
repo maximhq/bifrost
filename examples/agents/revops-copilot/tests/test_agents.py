@@ -253,7 +253,7 @@ async def test_a_report_request_runs_the_pipeline(wired: dict[str, Any]) -> None
     assert wired["calls"] == [AgentName.SUPPORT_ANALYST, AgentName.REPORT_WRITER, AgentName.PUBLISHER]
     assert wired["sent"][AgentName.SUPPORT_ANALYST]["data"] == {
         "start": "2026-07-01", "end": "2026-09-30", "label": "Q3 2026", "audience": "leadership", "focus": ""}
-    assert out.data["publish"]["link"].startswith("https://drive.google.com")
+    assert out.data["publish"]["link"] == "https://drive.google.com/file/d/x/view"
     assert out.files[0].name == "r.pdf"
     assert out.text == "Published the Q3 2026 report."
 
@@ -347,7 +347,7 @@ async def test_a_report_for_yesterday_runs_the_pipeline(wired: dict[str, Any]) -
     out = await supervisor.run(TaskInput("upload a report of yesterday's issues to Drive", [], [], _session()))
     assert wired["calls"] == [AgentName.SUPPORT_ANALYST, AgentName.REPORT_WRITER, AgentName.PUBLISHER]
     assert wired["sent"][AgentName.SUPPORT_ANALYST]["data"]["label"] == "2026-11-10"
-    assert out.data["publish"]["link"].startswith("https://drive.google.com")
+    assert out.data["publish"]["link"] == "https://drive.google.com/file/d/x/view"
 
 
 def test_prepare_report_accepts_timestamps_as_days() -> None:
