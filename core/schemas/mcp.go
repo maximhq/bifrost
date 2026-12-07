@@ -1086,7 +1086,7 @@ type MCPClientConfig struct {
 // TokenExchangeTarget is the delegated token exchange target for c.
 func (c *MCPClientConfig) TokenExchangeTarget() TokenExchangeTarget {
 	return TokenExchangeTarget{
-		Kind:                TokenExchangeTargetMCPClient,
+		Kind:                UpstreamKindMCPClient,
 		ID:                  c.ID,
 		Name:                c.Name,
 		Config:              c.TokenExchange,

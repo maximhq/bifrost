@@ -631,6 +631,8 @@ var configstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"add_avatar_pricing_columns"}, run: migrationAddAvatarPricingColumns},
 	{IDs: []string{"add_raw_request_response_mode_column"}, run: migrationAddRawRequestResponseModeColumn},
 	{IDs: []string{"add_agent_caller_header_lists"}, run: migrationAddAgentCallerHeaderLists},
+	{IDs: []string{"add_oauth_upstream_kind_columns"}, run: migrationAddOauthUpstreamKindColumns},
+	{IDs: []string{"add_oauth_upstream_kind_indexes"}, run: migrationAddOauthUpstreamKindIndexes},
 }
 
 // warpLogEmbeddingColumns are the semantic-search configuration columns added
@@ -18558,6 +18560,172 @@ func migrationAddObjectStorageTagsJSONColumn(ctx context.Context, db *gorm.DB, l
 	}})
 	if err := m.Migrate(); err != nil {
 		return fmt.Errorf("error running %s migration: %w", migrationName, err)
+	}
+	return nil
+}
+
+// migrationAddOauthUpstreamKindColumns adds upstream_kind and agent_name to
+// mcp_oauth_tokens and mcp_oauth_flows, so a row can hold an agent's
+// credential or sign-in as well as an MCP client's. Existing rows get
+// upstream_kind 'mcp_client' and an empty agent_name from the column defaults.
+func migrationAddOauthUpstreamKindColumns(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_oauth_upstream_kind_columns"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	return RunSingleMigration(ctx, nil, db, logger, oauthUpstreamKindColumnsMigration(ctx, logger, migrationName))
+}
+
+// oauthUpstreamKindColumnsMigration builds the migration applied by
+// migrationAddOauthUpstreamKindColumns, so tests exercise its callbacks.
+func oauthUpstreamKindColumnsMigration(ctx context.Context, logger schemas.Logger, migrationName string) *migrator.Migration {
+	models := []any{&tables.TableMCPOauthToken{}, &tables.TableMCPOauthFlow{}}
+	return &migrator.Migration{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			for _, model := range models {
+				for _, column := range []string{"upstream_kind", "agent_name"} {
+					if err := addColumnIfNotExists(tx, logger, model, column); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		},
+		Rollback: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := refuseWhileAgentOauthRowsExist(tx); err != nil {
+				return err
+			}
+			for _, model := range models {
+				for _, column := range []string{"agent_name", "upstream_kind"} {
+					if tx.Dialector.Name() == "sqlite" {
+						// The driver's DropColumn rebuilds the table, which loses its
+						// other indexes; SQLite drops an unindexed column in place.
+						if err := dropSQLiteColumnInPlace(tx, model, column); err != nil {
+							return err
+						}
+						continue
+					}
+					if err := dropColumnIfExists(tx, logger, model, column); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		},
+	}
+}
+
+// dropSQLiteColumnInPlace drops column with ALTER TABLE, after the index its
+// struct tag builds, keeping every other index on the table.
+func dropSQLiteColumnInPlace(tx *gorm.DB, model any, column string) error {
+	if !tx.Migrator().HasColumn(model, column) {
+		return nil
+	}
+	stmt := &gorm.Statement{DB: tx}
+	if err := stmt.Parse(model); err != nil {
+		return err
+	}
+	if err := tx.Exec("DROP INDEX IF EXISTS " + "idx_" + stmt.Table + "_" + column).Error; err != nil {
+		return err
+	}
+	return tx.Exec("ALTER TABLE ? DROP COLUMN ?", clause.Table{Name: stmt.Table}, clause.Column{Name: column}).Error
+}
+
+// oauthUpstreamIndex is one index migrationAddOauthUpstreamKindIndexes builds.
+type oauthUpstreamIndex struct {
+	table, name, definition, where string
+	unique                         bool
+}
+
+// oauthUpstreamKindIndexes are the indexes that scope per-owner credentials by
+// upstream kind: the MCP uniques keep their old predicate restricted to MCP
+// rows, and agent rows get one credential per (owner, agent). Lookups by agent
+// use the agent_name indexes.
+var oauthUpstreamKindIndexes = []oauthUpstreamIndex{
+	{"mcp_oauth_tokens", "idx_mcp_oauth_tokens_user_mcp_v2", "user_id, mcp_client_id", "auth_mode = 'user' AND user_id IS NOT NULL AND user_id != '' AND upstream_kind = 'mcp_client'", true},
+	{"mcp_oauth_tokens", "idx_mcp_oauth_tokens_vk_mcp_v2", "virtual_key_id, mcp_client_id", "auth_mode = 'vk' AND virtual_key_id IS NOT NULL AND virtual_key_id != '' AND upstream_kind = 'mcp_client'", true},
+	{"mcp_oauth_tokens", "idx_mcp_oauth_tokens_user_agent", "user_id, agent_name", "auth_mode = 'user' AND user_id IS NOT NULL AND user_id != '' AND upstream_kind = 'agent'", true},
+	{"mcp_oauth_tokens", "idx_mcp_oauth_tokens_vk_agent", "virtual_key_id, agent_name", "auth_mode = 'vk' AND virtual_key_id IS NOT NULL AND virtual_key_id != '' AND upstream_kind = 'agent'", true},
+	{"mcp_oauth_tokens", "idx_mcp_oauth_tokens_agent_name", "agent_name", "", false},
+	{"mcp_oauth_flows", "idx_mcp_oauth_flows_agent_name", "agent_name", "", false},
+}
+
+// oauthUpstreamKindReplacedIndexes are the MCP uniques the _v2 indexes replace.
+// Their predicates do not name the kind, so two agents with one owner would
+// collide on (owner, empty mcp_client_id).
+var oauthUpstreamKindReplacedIndexes = []oauthUpstreamIndex{
+	{"mcp_oauth_tokens", "idx_mcp_oauth_tokens_user_mcp", "user_id, mcp_client_id", "auth_mode = 'user' AND user_id IS NOT NULL AND user_id != ''", true},
+	{"mcp_oauth_tokens", "idx_mcp_oauth_tokens_vk_mcp", "virtual_key_id, mcp_client_id", "auth_mode = 'vk' AND virtual_key_id IS NOT NULL AND virtual_key_id != ''", true},
+}
+
+// migrationAddOauthUpstreamKindIndexes builds oauthUpstreamKindIndexes, then
+// drops the indexes they replace, so MCP rows stay unique throughout. Built
+// outside a transaction so Postgres can build concurrently on large tables.
+func migrationAddOauthUpstreamKindIndexes(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_oauth_upstream_kind_indexes"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	noTxOpts := *migrator.DefaultOptions
+	noTxOpts.UseTransaction = false
+	return RunSingleMigration(ctx, &noTxOpts, db, logger, oauthUpstreamKindIndexesMigration(ctx, migrationName))
+}
+
+// oauthUpstreamKindIndexesMigration builds the migration applied by
+// migrationAddOauthUpstreamKindIndexes, so tests exercise its callbacks.
+func oauthUpstreamKindIndexesMigration(ctx context.Context, migrationName string) *migrator.Migration {
+	return &migrator.Migration{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			for _, ix := range oauthUpstreamKindIndexes {
+				if err := ensurePartialIndexConcurrently(tx, ix.table, ix.name, ix.definition, ix.where, ix.unique); err != nil {
+					return fmt.Errorf("create index %s: %w", ix.name, err)
+				}
+			}
+			for _, ix := range oauthUpstreamKindReplacedIndexes {
+				if err := dropIndexConcurrently(tx, ix.table, ix.name); err != nil {
+					return fmt.Errorf("drop index %s: %w", ix.name, err)
+				}
+			}
+			return nil
+		},
+		Rollback: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := refuseWhileAgentOauthRowsExist(tx); err != nil {
+				return err
+			}
+			for _, ix := range oauthUpstreamKindReplacedIndexes {
+				if err := ensurePartialIndexConcurrently(tx, ix.table, ix.name, ix.definition, ix.where, ix.unique); err != nil {
+					return fmt.Errorf("create index %s: %w", ix.name, err)
+				}
+			}
+			for _, ix := range oauthUpstreamKindIndexes {
+				if err := dropIndexConcurrently(tx, ix.table, ix.name); err != nil {
+					return fmt.Errorf("drop index %s: %w", ix.name, err)
+				}
+			}
+			return nil
+		},
+	}
+}
+
+// refuseWhileAgentOauthRowsExist stops a rollback of the upstream kind
+// migrations while agent credentials or sign-ins are stored: without the kind
+// they would read as MCP rows with no MCP client.
+func refuseWhileAgentOauthRowsExist(tx *gorm.DB) error {
+	for _, model := range []any{&tables.TableMCPOauthToken{}, &tables.TableMCPOauthFlow{}} {
+		var count int64
+		if err := tx.Model(model).Where("upstream_kind = ?", schemas.UpstreamKindAgent).Count(&count).Error; err != nil {
+			return fmt.Errorf("count agent oauth rows: %w", err)
+		}
+		if count > 0 {
+			return fmt.Errorf("cannot roll back the oauth upstream kind migrations while agent oauth rows exist: revoke agent connections first")
+		}
 	}
 	return nil
 }

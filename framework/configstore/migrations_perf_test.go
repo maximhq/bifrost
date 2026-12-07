@@ -643,3 +643,57 @@ func TestMigrationCreateMCPOauthFlowsTablePerf(t *testing.T) {
 		})
 	}
 }
+
+// TestMigrationAddOauthUpstreamKindPerf times the upstream kind migrations on
+// mcp_oauth_tokens as the token-table merge leaves it with ~1,000,000 rows:
+// the merge creates the table from today's struct, so the test first drops the
+// new columns and indexes (and creates an empty flows table) to recreate a
+// pre-upgrade database.
+func TestMigrationAddOauthUpstreamKindPerf(t *testing.T) {
+	if os.Getenv(migrationPerfTestEnvVar) != "1" {
+		t.Skipf("set %s=1 to run this migration performance test (seeds ~1,000,000 rows; slow by design)", migrationPerfTestEnvVar)
+	}
+	dbs := []namedDB{{"sqlite", setupPreMergeSQLiteDB(t)}}
+	if pgDB := trySetupPreMergePostgresDB(t); pgDB != nil {
+		dbs = append(dbs, namedDB{"postgres", pgDB})
+	}
+	for _, ndb := range dbs {
+		t.Run(ndb.name, func(t *testing.T) {
+			db, ctx := ndb.db, context.Background()
+			if ndb.name == "sqlite" {
+				t.Cleanup(func() {
+					if sqlDB, err := db.DB(); err == nil {
+						_ = sqlDB.Close()
+					}
+				})
+			}
+			seedSyntheticMCPClients(t, db, perfSyntheticClientCount)
+			bulkInsertOauthTokens(t, db, perfSharedTokenCount)
+			bulkInsertOauthUserTokens(t, db, perfPerUserTokenCount, perfSyntheticClientCount)
+			require.NoError(t, migrationMergeOauthTokenTables(ctx, db, testMigrationLogger))
+			for _, ix := range oauthUpstreamKindIndexes {
+				require.NoError(t, dropIndexConcurrently(db, ix.table, ix.name))
+			}
+			if !db.Migrator().HasTable(&tables.TableMCPOauthFlow{}) {
+				require.NoError(t, db.Migrator().CreateTable(&tables.TableMCPOauthFlow{}))
+			}
+			for _, model := range []any{&tables.TableMCPOauthToken{}, &tables.TableMCPOauthFlow{}} {
+				for _, column := range []string{"agent_name", "upstream_kind"} {
+					require.NoError(t, dropColumnIfExists(db, testMigrationLogger, model, column))
+				}
+			}
+
+			start := time.Now()
+			require.NoError(t, migrationAddOauthUpstreamKindColumns(ctx, db, testMigrationLogger))
+			columns := time.Since(start)
+			start = time.Now()
+			require.NoError(t, migrationAddOauthUpstreamKindIndexes(ctx, db, testMigrationLogger))
+			t.Logf("[%s] add_oauth_upstream_kind_columns took %v, add_oauth_upstream_kind_indexes took %v, on %d token rows",
+				ndb.name, columns, time.Since(start), perfSharedTokenCount+perfPerUserTokenCount)
+
+			var mcpRows int64
+			require.NoError(t, db.Table("mcp_oauth_tokens").Where("upstream_kind = ?", "mcp_client").Count(&mcpRows).Error)
+			require.EqualValues(t, perfSharedTokenCount+perfPerUserTokenCount, mcpRows, "every existing row is an MCP row")
+		})
+	}
+}

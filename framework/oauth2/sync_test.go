@@ -303,22 +303,22 @@ func (s *testConfigStore) UpdateOauthUserSession(_ context.Context, session *tab
 	return nil
 }
 
-// GetOauthUserSessionByModeIdentityAndMCPClient is the test-double
+// GetOauthUserSessionByModeIdentityAndUpstream is the test-double
 // equivalent of the real store's canonical flow-row lookup by binding. Mirrors
 // the real implementation's admin carve-out: admin mode matches on
-// (flow_mode='admin', mcp_client_id) alone, every other mode requires a
+// (flow_mode='admin', upstream) alone, every other mode requires a
 // non-empty identity and matches on its own identity column.
-func (s *testConfigStore) GetOauthUserSessionByModeIdentityAndMCPClient(_ context.Context, mode schemas.MCPAuthMode, identity, mcpClientID string) (*tables.TableMCPOauthFlow, error) {
+func (s *testConfigStore) GetOauthUserSessionByModeIdentityAndUpstream(_ context.Context, mode schemas.MCPAuthMode, identity string, upstream schemas.UpstreamRef) (*tables.TableMCPOauthFlow, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if mcpClientID == "" {
+	if upstream.ID == "" {
 		return nil, nil
 	}
 	if mode != schemas.MCPAuthModeAdmin && identity == "" {
 		return nil, nil
 	}
 	for _, flow := range s.oauthFlows {
-		if flow.MCPClientID != mcpClientID {
+		if flow.Upstream() != upstream {
 			continue
 		}
 		switch mode {

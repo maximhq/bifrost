@@ -96,15 +96,15 @@ func TestUserTokenCache_EvictByTokenID(t *testing.T) {
 
 func TestUserTokenCache_EvictByTarget(t *testing.T) {
 	c := newTestTokenCache(t)
-	keyA1 := userTokenCacheKey(schemas.MCPAuthModeUser, "u1", schemas.TokenExchangeTargetMCPClient, "client-a", "")
-	keyA2 := userTokenCacheKey(schemas.MCPAuthModeVK, "vk1", schemas.TokenExchangeTargetMCPClient, "client-a", "")
-	keyB := userTokenCacheKey(schemas.MCPAuthModeUser, "u1", schemas.TokenExchangeTargetMCPClient, "client-b", "")
+	keyA1 := userTokenCacheKey(schemas.MCPAuthModeUser, "u1", schemas.UpstreamKindMCPClient, "client-a", "")
+	keyA2 := userTokenCacheKey(schemas.MCPAuthModeVK, "vk1", schemas.UpstreamKindMCPClient, "client-a", "")
+	keyB := userTokenCacheKey(schemas.MCPAuthModeUser, "u1", schemas.UpstreamKindMCPClient, "client-b", "")
 	for i, k := range []string{keyA1, keyA2, keyB} {
 		_, err := c.Fill(context.Background(), k, fillWith(testToken(fmt.Sprintf("t%d", i), "access", nil)))
 		require.NoError(t, err)
 	}
 
-	c.EvictByTarget(schemas.TokenExchangeTargetMCPClient, "client-a")
+	c.EvictByTarget(schemas.UpstreamKindMCPClient, "client-a")
 	_, ok := c.Get(keyA1)
 	assert.False(t, ok, "user-mode entry for the client must be gone")
 	_, ok = c.Get(keyA2)
@@ -114,8 +114,8 @@ func TestUserTokenCache_EvictByTarget(t *testing.T) {
 	assert.Equal(t, 1, c.Len())
 
 	// Empty client ID and unknown client IDs are no-ops.
-	c.EvictByTarget(schemas.TokenExchangeTargetMCPClient, "")
-	c.EvictByTarget(schemas.TokenExchangeTargetMCPClient, "client-x")
+	c.EvictByTarget(schemas.UpstreamKindMCPClient, "")
+	c.EvictByTarget(schemas.UpstreamKindMCPClient, "client-x")
 	assert.Equal(t, 1, c.Len())
 }
 
@@ -125,12 +125,12 @@ func TestUserTokenCache_CallerLabelDropsAVirtualKeysTokens(t *testing.T) {
 	live := testLiveStore(t)
 	c, err := newUserTokenCache(live)
 	require.NoError(t, err)
-	keyVK1A := userTokenCacheKey(schemas.MCPAuthModeVK, "vk1", schemas.TokenExchangeTargetMCPClient, "client-a", "")
-	keyVK1B := userTokenCacheKey(schemas.MCPAuthModeVK, "vk1", schemas.TokenExchangeTargetMCPClient, "client-b", "")
-	keyVK2 := userTokenCacheKey(schemas.MCPAuthModeVK, "vk2", schemas.TokenExchangeTargetMCPClient, "client-a", "")
+	keyVK1A := userTokenCacheKey(schemas.MCPAuthModeVK, "vk1", schemas.UpstreamKindMCPClient, "client-a", "")
+	keyVK1B := userTokenCacheKey(schemas.MCPAuthModeVK, "vk1", schemas.UpstreamKindMCPClient, "client-b", "")
+	keyVK2 := userTokenCacheKey(schemas.MCPAuthModeVK, "vk2", schemas.UpstreamKindMCPClient, "client-a", "")
 	// A user-mode identity that happens to equal the VK ID must survive:
 	// the label is scoped to vk-mode entries only.
-	keyUser := userTokenCacheKey(schemas.MCPAuthModeUser, "vk1", schemas.TokenExchangeTargetMCPClient, "client-a", "")
+	keyUser := userTokenCacheKey(schemas.MCPAuthModeUser, "vk1", schemas.UpstreamKindMCPClient, "client-a", "")
 	for i, k := range []string{keyVK1A, keyVK1B, keyVK2, keyUser} {
 		_, err := c.Fill(context.Background(), k, fillWith(testToken(fmt.Sprintf("vt%d", i), "access", nil)))
 		require.NoError(t, err)
@@ -157,12 +157,12 @@ func TestUserTokenCache_CallerLabelDropsAUsersTokens(t *testing.T) {
 	live := testLiveStore(t)
 	c, err := newUserTokenCache(live)
 	require.NoError(t, err)
-	keyU1A := userTokenCacheKey(schemas.MCPAuthModeUser, "u1", schemas.TokenExchangeTargetMCPClient, "client-a", "")
-	keyU1B := userTokenCacheKey(schemas.MCPAuthModeUser, "u1", schemas.TokenExchangeTargetMCPClient, "client-b", "")
-	keyU2 := userTokenCacheKey(schemas.MCPAuthModeUser, "u2", schemas.TokenExchangeTargetMCPClient, "client-a", "")
+	keyU1A := userTokenCacheKey(schemas.MCPAuthModeUser, "u1", schemas.UpstreamKindMCPClient, "client-a", "")
+	keyU1B := userTokenCacheKey(schemas.MCPAuthModeUser, "u1", schemas.UpstreamKindMCPClient, "client-b", "")
+	keyU2 := userTokenCacheKey(schemas.MCPAuthModeUser, "u2", schemas.UpstreamKindMCPClient, "client-a", "")
 	// A vk-mode identity that happens to equal the user ID must survive:
 	// the label is scoped to user-mode entries only.
-	keyVK := userTokenCacheKey(schemas.MCPAuthModeVK, "u1", schemas.TokenExchangeTargetMCPClient, "client-a", "")
+	keyVK := userTokenCacheKey(schemas.MCPAuthModeVK, "u1", schemas.UpstreamKindMCPClient, "client-a", "")
 	for i, k := range []string{keyU1A, keyU1B, keyU2, keyVK} {
 		_, err := c.Fill(context.Background(), k, fillWith(testToken(fmt.Sprintf("ut%d", i), "access", nil)))
 		require.NoError(t, err)
@@ -353,9 +353,9 @@ type countingConfigStore struct {
 	getUserTokenByModeCalls atomic.Int64
 }
 
-func (s *countingConfigStore) GetOauthUserTokenByMode(ctx context.Context, mode schemas.MCPAuthMode, identity, mcpClientID string) (*tables.TableMCPOauthToken, error) {
+func (s *countingConfigStore) GetOauthUserTokenByMode(ctx context.Context, mode schemas.MCPAuthMode, identity string, upstream schemas.UpstreamRef) (*tables.TableMCPOauthToken, error) {
 	s.getUserTokenByModeCalls.Add(1)
-	return s.testConfigStore.GetOauthUserTokenByMode(ctx, mode, identity, mcpClientID)
+	return s.testConfigStore.GetOauthUserTokenByMode(ctx, mode, identity, upstream)
 }
 
 func newCountingConfigStore() *countingConfigStore {
@@ -591,7 +591,7 @@ type sessionTokenStore struct {
 }
 
 // GetOauthUserTokenByMode returns a copy of the session's token, nil when it has none.
-func (s *sessionTokenStore) GetOauthUserTokenByMode(_ context.Context, _ schemas.MCPAuthMode, identity, _ string) (*tables.TableMCPOauthToken, error) {
+func (s *sessionTokenStore) GetOauthUserTokenByMode(_ context.Context, _ schemas.MCPAuthMode, identity string, _ schemas.UpstreamRef) (*tables.TableMCPOauthToken, error) {
 	token, ok := s.bySession[identity]
 	if !ok {
 		return nil, nil

@@ -823,11 +823,11 @@ type ConfigStore interface {
 	// binding's flows before its token, so a completion that finishes after a
 	// revoke cannot bring the token back.
 	CompleteOauthUserSession(ctx context.Context, sessionID string, token *tables.TableMCPOauthToken) error
-	// GetOauthUserSessionByModeIdentityAndMCPClient returns the canonical flow
-	// row for an (identity, mcp_client) binding. Used at flow-init time as the
+	// GetOauthUserSessionByModeIdentityAndUpstream returns the canonical flow
+	// row for an (identity, upstream) binding. Used at flow-init time as the
 	// single source of truth: reauth updates this row in place rather than
 	// inserting a new one. Returns (nil, nil) when no row exists.
-	GetOauthUserSessionByModeIdentityAndMCPClient(ctx context.Context, mode schemas.MCPAuthMode, identity, mcpClientID string) (*tables.TableMCPOauthFlow, error)
+	GetOauthUserSessionByModeIdentityAndUpstream(ctx context.Context, mode schemas.MCPAuthMode, identity string, upstream schemas.UpstreamRef) (*tables.TableMCPOauthFlow, error)
 	CreateOauthUserSession(ctx context.Context, session *tables.TableMCPOauthFlow) error
 	UpdateOauthUserSession(ctx context.Context, session *tables.TableMCPOauthFlow) error
 	// RecordOAuthFlowIssuer writes only a flow's expected issuer, while the flow is still pending with
@@ -845,8 +845,8 @@ type ConfigStore interface {
 	// GetOauthUserTokenByMode looks up the active token row keyed by a single
 	// identity dimension. Filters status='active'. identity is the user ID for
 	// AuthModeUser, the VK row ID for AuthModeVK, and the session ID for
-	// AuthModeSession.
-	GetOauthUserTokenByMode(ctx context.Context, mode schemas.MCPAuthMode, identity, mcpClientID string) (*tables.TableMCPOauthToken, error)
+	// AuthModeSession, for the given upstream.
+	GetOauthUserTokenByMode(ctx context.Context, mode schemas.MCPAuthMode, identity string, upstream schemas.UpstreamRef) (*tables.TableMCPOauthToken, error)
 	UpdateOauthUserToken(ctx context.Context, token *tables.TableMCPOauthToken) error
 	DeleteOauthUserToken(ctx context.Context, id string) error
 	// DeleteOauthUserSession hard-deletes a single flow row by primary key.
@@ -854,10 +854,10 @@ type ConfigStore interface {
 	// failed, and expired-at-completion flows don't accumulate. The UI
 	// treats 404 on flow-detail as "expired or completed".
 	DeleteOauthUserSession(ctx context.Context, id string) error
-	// DeleteOauthUserSessionsByModeIdentityAndMCPClient hard-deletes any flow
-	// rows matching the given identity column + MCP client. Used by revoke
+	// DeleteOauthUserSessionsByModeIdentityAndUpstream hard-deletes any flow
+	// rows matching the given identity column + upstream. Used by revoke
 	// across all auth modes so subsequent OAuth init starts from a clean slate.
-	DeleteOauthUserSessionsByModeIdentityAndMCPClient(ctx context.Context, mode schemas.MCPAuthMode, identity, mcpClientID string) error
+	DeleteOauthUserSessionsByModeIdentityAndUpstream(ctx context.Context, mode schemas.MCPAuthMode, identity string, upstream schemas.UpstreamRef) error
 	// MarkOauthUserTokenNeedsReauthByID flips status to 'needs_reauth' on a
 	// single token row, regardless of auth_mode ('shared' included). Called
 	// by the unified refresh function when the upstream credential is
@@ -1030,7 +1030,7 @@ type ConfigStore interface {
 	GetMCPPerUserHeaderFlowByID(ctx context.Context, id string) (*tables.TableMCPPerUserHeaderFlow, error)
 	// GetMCPPerUserHeaderFlowByModeIdentityAndMCPClient returns the canonical
 	// pending flow row for the (mode, identity, mcp_client) triple, if any.
-	// Companion to GetOauthUserSessionByModeIdentityAndMCPClient — used by
+	// Companion to GetOauthUserSessionByModeIdentityAndUpstream — used by
 	// InitiateUserSubmissionFlow to keep at most one pending row per binding
 	// (mirrors OAuth's single-row-per-binding invariant).
 	GetMCPPerUserHeaderFlowByModeIdentityAndMCPClient(ctx context.Context, mode schemas.MCPAuthMode, identity, mcpClientID string) (*tables.TableMCPPerUserHeaderFlow, error)
@@ -1041,7 +1041,7 @@ type ConfigStore interface {
 	// pending flow rows for a binding. Called from revoke so a credential
 	// delete also clears any in-flight resubmission flow for the same
 	// (mode, identity, mcp_client). Mirrors
-	// DeleteOauthUserSessionsByModeIdentityAndMCPClient.
+	// DeleteOauthUserSessionsByModeIdentityAndUpstream.
 	DeleteMCPPerUserHeaderFlowsByModeIdentityAndMCPClient(ctx context.Context, mode schemas.MCPAuthMode, identity, mcpClientID string) error
 	DeleteMCPPerUserHeaderFlow(ctx context.Context, id string) error
 	// CompleteMCPPerUserHeaderFlow consumes the submission flow row flowID and

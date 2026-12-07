@@ -580,7 +580,7 @@ func (p *OAuth2Provider) ForceRefreshAccessToken(ctx *schemas.BifrostContext, co
 		if identity == "" {
 			return fmt.Errorf("per-user OAuth for %s requires an identity to force-refresh its token", config.Name)
 		}
-		token, err := p.configStore.GetOauthUserTokenByMode(ctx, mode, identity, config.ID)
+		token, err := p.configStore.GetOauthUserTokenByMode(ctx, mode, identity, schemas.MCPClientRef(config.ID))
 		if err != nil {
 			return fmt.Errorf("failed to load per-user oauth token (mode=%s): %w", mode, err)
 		}
@@ -1733,7 +1733,7 @@ func (p *OAuth2Provider) InitiateUserOAuthFlow(ctx context.Context, oauthConfigI
 		lookupID = v
 	case schemas.MCPAuthModeAdmin:
 		// No identity dimension, a shared credential's reauth is scoped to
-		// the MCP client alone (see GetOauthUserSessionByModeIdentityAndMCPClient's
+		// the MCP client alone (see GetOauthUserSessionByModeIdentityAndUpstream's
 		// admin branch). lookupID stays "" and vkId/uid/sessionID all stay
 		// nil/empty; the row this creates/reuses is found again purely by
 		// (flow_mode='admin', mcp_client_id).
@@ -1760,7 +1760,7 @@ func (p *OAuth2Provider) InitiateUserOAuthFlow(ctx context.Context, oauthConfigI
 	//    leave the user with an "OAuth flow not found" error. Falling through
 	//    to insert a fresh row lets both flows complete independently.
 	var existing *tables.TableMCPOauthFlow
-	found, lookupErr := p.configStore.GetOauthUserSessionByModeIdentityAndMCPClient(ctx, flowMode, lookupID, mcpClientID)
+	found, lookupErr := p.configStore.GetOauthUserSessionByModeIdentityAndUpstream(ctx, flowMode, lookupID, schemas.MCPClientRef(mcpClientID))
 	if lookupErr != nil {
 		return nil, "", fmt.Errorf("failed to look up existing flow row: %w", lookupErr)
 	}
@@ -2175,7 +2175,7 @@ func (p *OAuth2Provider) CompleteUserOAuthFlow(ctx context.Context, state string
 // lookups are never cached, so a caller completing OAuth (or a token being
 // reactivated) becomes visible on the very next call.
 func (p *OAuth2Provider) GetUserAccessTokenByMode(ctx context.Context, mode schemas.MCPAuthMode, identity, mcpClientID string) (string, error) {
-	key := userTokenCacheKey(mode, identity, schemas.TokenExchangeTargetMCPClient, mcpClientID, "")
+	key := userTokenCacheKey(mode, identity, schemas.UpstreamKindMCPClient, mcpClientID, "")
 	if cached, ok := p.userTokens.Get(key); ok {
 		return cached.accessToken, nil
 	}
@@ -2192,7 +2192,7 @@ func (p *OAuth2Provider) GetUserAccessTokenByMode(ctx context.Context, mode sche
 // the full database lookup, including the lazy pre-flight refresh for a
 // known-expired row with a refresh token available.
 func (p *OAuth2Provider) loadUserAccessTokenByMode(ctx context.Context, mode schemas.MCPAuthMode, identity, mcpClientID string) (cachedUserToken, error) {
-	token, err := p.configStore.GetOauthUserTokenByMode(ctx, mode, identity, mcpClientID)
+	token, err := p.configStore.GetOauthUserTokenByMode(ctx, mode, identity, schemas.MCPClientRef(mcpClientID))
 	if err != nil {
 		return cachedUserToken{}, fmt.Errorf("failed to load per-user oauth token (mode=%s): %w", mode, err)
 	}
@@ -2205,7 +2205,7 @@ func (p *OAuth2Provider) loadUserAccessTokenByMode(ctx context.Context, mode sch
 		if err := p.RefreshAccessToken(ctx, token.ID); err != nil {
 			return cachedUserToken{}, fmt.Errorf("per-user token expired and refresh failed: %w", err)
 		}
-		token, err = p.configStore.GetOauthUserTokenByMode(ctx, mode, identity, mcpClientID)
+		token, err = p.configStore.GetOauthUserTokenByMode(ctx, mode, identity, schemas.MCPClientRef(mcpClientID))
 		if err != nil || token == nil {
 			return cachedUserToken{}, fmt.Errorf("failed to reload per-user token after refresh")
 		}
@@ -2228,7 +2228,7 @@ func (p *OAuth2Provider) EvictUserToken(mode schemas.MCPAuthMode, identity, mcpC
 	if p == nil {
 		return
 	}
-	p.userTokens.Evict(userTokenCacheKey(mode, identity, schemas.TokenExchangeTargetMCPClient, mcpClientID, ""))
+	p.userTokens.Evict(userTokenCacheKey(mode, identity, schemas.UpstreamKindMCPClient, mcpClientID, ""))
 }
 
 // EvictUserTokenByID drops the cached access token backed by the given token
@@ -2432,7 +2432,7 @@ func (p *OAuth2Provider) EvictUserTokensByMCPClient(mcpClientID string) {
 	if p == nil {
 		return
 	}
-	p.evictTarget(schemas.TokenExchangeTargetMCPClient, mcpClientID)
+	p.evictTarget(schemas.UpstreamKindMCPClient, mcpClientID)
 }
 
 // EvictUserTokensByAgent drops every token exchanged for the named agent,
@@ -2444,11 +2444,11 @@ func (p *OAuth2Provider) EvictUserTokensByAgent(name string) {
 	if p == nil {
 		return
 	}
-	p.evictTarget(schemas.TokenExchangeTargetAgent, name)
+	p.evictTarget(schemas.UpstreamKindAgent, name)
 }
 
 // evictTarget drops everything cached for one target.
-func (p *OAuth2Provider) evictTarget(kind schemas.TokenExchangeTargetKind, id string) {
+func (p *OAuth2Provider) evictTarget(kind schemas.UpstreamKind, id string) {
 	p.userTokens.EvictByTarget(kind, id)
 	p.idjagGrants.evictByTarget(kind, id)
 	p.resourceEndpointsFor(kind).Delete(id)

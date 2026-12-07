@@ -1690,7 +1690,7 @@ func TestIDJAGExchange_ReusesGrantUntilExpiry(t *testing.T) {
 	p := l.newIDJAGProvider(t, resolver)
 	cfg := l.idjagClientConfig(true)
 	ctx := idjagUserContext()
-	key := idjagGrantKey{kind: schemas.TokenExchangeTargetMCPClient, userID: "user-1", id: cfg.ID}
+	key := idjagGrantKey{kind: schemas.UpstreamKindMCPClient, userID: "user-1", id: cfg.ID}
 	call := func(wantIdP, wantAS int64, step string) {
 		t.Helper()
 		if _, err := p.GetExchangedAccessToken(ctx, cfg.TokenExchangeTarget()); err != nil {
@@ -1707,7 +1707,7 @@ func TestIDJAGExchange_ReusesGrantUntilExpiry(t *testing.T) {
 
 	// The upstream token lapsed: the held grant is re-presented and the
 	// identity provider is not asked again, nor is the stored session loaded.
-	p.userTokens.EvictByBinding(schemas.MCPAuthModeUser, "user-1", schemas.TokenExchangeTargetMCPClient, cfg.ID)
+	p.userTokens.EvictByBinding(schemas.MCPAuthModeUser, "user-1", schemas.UpstreamKindMCPClient, cfg.ID)
 	call(1, 2, "re-present held grant")
 	if resolver.calls.Load() != 1 {
 		t.Fatalf("subject resolved %d times, want once: reusing the grant must not load the stored session", resolver.calls.Load())
@@ -1716,7 +1716,7 @@ func TestIDJAGExchange_ReusesGrantUntilExpiry(t *testing.T) {
 	// An expired grant is replaced.
 	held, _ := p.idjagGrants.load(key)
 	held.expiresAt = time.Now().Add(-time.Second)
-	p.userTokens.EvictByBinding(schemas.MCPAuthModeUser, "user-1", schemas.TokenExchangeTargetMCPClient, cfg.ID)
+	p.userTokens.EvictByBinding(schemas.MCPAuthModeUser, "user-1", schemas.UpstreamKindMCPClient, cfg.ID)
 	call(2, 3, "expired grant")
 
 	// A forced refresh after an upstream rejection drops the grant so the
@@ -1741,14 +1741,14 @@ func TestIDJAGExchange_RejectedGrantIsReplaced(t *testing.T) {
 	p := l.newIDJAGProvider(t, subjectResolver("okta-refresh", schemas.TokenTypeRefreshToken))
 	cfg := l.idjagClientConfig(true)
 	ctx := idjagUserContext()
-	key := idjagGrantKey{kind: schemas.TokenExchangeTargetMCPClient, userID: "user-1", id: cfg.ID}
+	key := idjagGrantKey{kind: schemas.UpstreamKindMCPClient, userID: "user-1", id: cfg.ID}
 	if _, err := p.GetExchangedAccessToken(ctx, cfg.TokenExchangeTarget()); err != nil {
 		t.Fatal(err)
 	}
 
 	// The upstream refuses the held grant: one fresh grant is tried, and when
 	// that is refused too nothing stays held.
-	p.userTokens.EvictByBinding(schemas.MCPAuthModeUser, "user-1", schemas.TokenExchangeTargetMCPClient, cfg.ID)
+	p.userTokens.EvictByBinding(schemas.MCPAuthModeUser, "user-1", schemas.UpstreamKindMCPClient, cfg.ID)
 	l.asStatus = http.StatusBadRequest
 	var rejected *schemas.TokenExchangeRejectedError
 	if _, err := p.GetExchangedAccessToken(ctx, cfg.TokenExchangeTarget()); !errors.As(err, &rejected) {
@@ -1840,17 +1840,17 @@ func TestIDJAGGrantCache_Expiring(t *testing.T) {
 		}
 	}
 	for _, user := range []string{"u1", "u2", "u3"} {
-		hold(idjagGrantKey{kind: schemas.TokenExchangeTargetMCPClient, userID: user, id: "c"}, &idjagGrant{assertion: user, expiresAt: live})
+		hold(idjagGrantKey{kind: schemas.UpstreamKindMCPClient, userID: user, id: "c"}, &idjagGrant{assertion: user, expiresAt: live})
 	}
-	if _, ok := c.load(idjagGrantKey{kind: schemas.TokenExchangeTargetMCPClient, userID: "u1", id: "c"}); !ok {
+	if _, ok := c.load(idjagGrantKey{kind: schemas.UpstreamKindMCPClient, userID: "u1", id: "c"}); !ok {
 		t.Fatal("a live grant must be held")
 	}
-	hold(idjagGrantKey{kind: schemas.TokenExchangeTargetMCPClient, userID: "old", id: "c"}, &idjagGrant{expiresAt: time.Now().Add(-time.Second)})
-	if _, ok := c.load(idjagGrantKey{kind: schemas.TokenExchangeTargetMCPClient, userID: "old", id: "c"}); ok {
+	hold(idjagGrantKey{kind: schemas.UpstreamKindMCPClient, userID: "old", id: "c"}, &idjagGrant{expiresAt: time.Now().Add(-time.Second)})
+	if _, ok := c.load(idjagGrantKey{kind: schemas.UpstreamKindMCPClient, userID: "old", id: "c"}); ok {
 		t.Fatal("an expired grant is a miss")
 	}
-	c.evictByTarget(schemas.TokenExchangeTargetMCPClient, "c")
-	if _, ok := c.load(idjagGrantKey{kind: schemas.TokenExchangeTargetMCPClient, userID: "u3", id: "c"}); ok {
+	c.evictByTarget(schemas.UpstreamKindMCPClient, "c")
+	if _, ok := c.load(idjagGrantKey{kind: schemas.UpstreamKindMCPClient, userID: "u3", id: "c"}); ok {
 		t.Fatal("evictByTarget must drop the target's grants")
 	}
 }
@@ -2002,7 +2002,7 @@ func TestIDJAGExchange_EvictionDuringIssueWins(t *testing.T) {
 	if _, err := p.GetExchangedAccessToken(idjagUserContext(), cfg.TokenExchangeTarget()); err != nil {
 		t.Fatalf("GetExchangedAccessToken: %v", err)
 	}
-	if p.cachedIDJAG(idjagGrantKey{kind: schemas.TokenExchangeTargetMCPClient, userID: "user-1", id: cfg.ID}) != nil {
+	if p.cachedIDJAG(idjagGrantKey{kind: schemas.UpstreamKindMCPClient, userID: "user-1", id: cfg.ID}) != nil {
 		t.Fatal("a grant evicted while it was being issued came back")
 	}
 }
@@ -2170,7 +2170,7 @@ func TestIDJAGAdminCredential_RenewsFromLiveSession(t *testing.T) {
 	// The admin's session rotated its refresh token: renewal must use the
 	// live session, not the retained copy, and keep the row current.
 	resolver.subject = &schemas.IDJAGSubjectToken{Token: "rotated-refresh", TokenType: schemas.TokenTypeRefreshToken}
-	p.idjagGrants.delete(idjagGrantKey{kind: schemas.TokenExchangeTargetMCPClient, userID: "user-1", id: cfg.ID})
+	p.idjagGrants.delete(idjagGrantKey{kind: schemas.UpstreamKindMCPClient, userID: "user-1", id: cfg.ID})
 	time.Sleep(1100 * time.Millisecond)
 	if token, err := p.GetAdminAccessToken(context.Background(), cfg.ID); err != nil || token != "saas-token" {
 		t.Fatalf("renewal: token=%q err=%v", token, err)
@@ -2184,7 +2184,7 @@ func TestIDJAGAdminCredential_RenewsFromLiveSession(t *testing.T) {
 
 	// With no live session the retained copy still renews.
 	resolver.subject = nil
-	p.idjagGrants.delete(idjagGrantKey{kind: schemas.TokenExchangeTargetMCPClient, userID: "user-1", id: cfg.ID})
+	p.idjagGrants.delete(idjagGrantKey{kind: schemas.UpstreamKindMCPClient, userID: "user-1", id: cfg.ID})
 	time.Sleep(1100 * time.Millisecond)
 	if _, err := p.GetAdminAccessToken(context.Background(), cfg.ID); err != nil {
 		t.Fatalf("fallback renewal: %v", err)
@@ -2196,7 +2196,7 @@ func TestIDJAGAdminCredential_RenewsFromLiveSession(t *testing.T) {
 	// A failed session lookup is not "no session": the retained copy may be
 	// stale, so nothing is sent and the row stays usable for a later retry.
 	resolver.err = errors.New("session store unavailable")
-	p.idjagGrants.delete(idjagGrantKey{kind: schemas.TokenExchangeTargetMCPClient, userID: "user-1", id: cfg.ID})
+	p.idjagGrants.delete(idjagGrantKey{kind: schemas.UpstreamKindMCPClient, userID: "user-1", id: cfg.ID})
 	idpHits := l.idpHits.Load()
 	time.Sleep(1100 * time.Millisecond)
 	if _, err := p.GetAdminAccessToken(context.Background(), cfg.ID); err == nil {
@@ -2217,7 +2217,7 @@ func TestIDJAGAdminCredential_RenewsFromLiveSession(t *testing.T) {
 	// with a retained refresh token the identity provider would still honour.
 	resolver.inactive = true
 	resolver.subject = nil
-	p.idjagGrants.delete(idjagGrantKey{kind: schemas.TokenExchangeTargetMCPClient, userID: "user-1", id: cfg.ID})
+	p.idjagGrants.delete(idjagGrantKey{kind: schemas.UpstreamKindMCPClient, userID: "user-1", id: cfg.ID})
 	idpHits = l.idpHits.Load()
 	time.Sleep(1100 * time.Millisecond)
 	if _, err := p.GetAdminAccessToken(context.Background(), cfg.ID); err == nil {
@@ -2330,7 +2330,7 @@ func TestIDJAGExchange_ClientRefusalKeepsGrant(t *testing.T) {
 	p := l.newIDJAGProvider(t, subjectResolver("okta-refresh", schemas.TokenTypeRefreshToken))
 	cfg := l.idjagClientConfig(true)
 	ctx := idjagUserContext()
-	key := idjagGrantKey{kind: schemas.TokenExchangeTargetMCPClient, userID: "user-1", id: cfg.ID}
+	key := idjagGrantKey{kind: schemas.UpstreamKindMCPClient, userID: "user-1", id: cfg.ID}
 
 	// A fresh grant refused for the client: the ID-JAG stays held.
 	l.asStatus, l.asError = http.StatusUnauthorized, "invalid_client"
@@ -2575,7 +2575,7 @@ func BenchmarkGetExchangedAccessToken(b *testing.B) {
 // agentTarget is an agent target sharing exchangeTestClientConfig's ID and
 // name, so any key that ignored the kind would collide with the MCP client's.
 func agentTarget(config *schemas.TokenExchangeConfig) schemas.TokenExchangeTarget {
-	return schemas.TokenExchangeTarget{Kind: schemas.TokenExchangeTargetAgent, ID: "client-1", Name: "Exchange Client", Config: config}
+	return schemas.TokenExchangeTarget{Kind: schemas.UpstreamKindAgent, ID: "client-1", Name: "Exchange Client", Config: config}
 }
 
 // An MCP client and an agent exchange the same way and fail the same way, with
@@ -2723,7 +2723,7 @@ func TestTokenExchangeTargetKindsHoldIDJAGGrantsSeparately(t *testing.T) {
 	p := l.newIDJAGProvider(t, subjectResolver("t", schemas.TokenTypeIDToken))
 	config := l.idjagClientConfig(false)
 	mcp := config.TokenExchangeTarget()
-	agent := schemas.TokenExchangeTarget{Kind: schemas.TokenExchangeTargetAgent, ID: config.ID, Name: "Linear", Config: config.TokenExchange}
+	agent := schemas.TokenExchangeTarget{Kind: schemas.UpstreamKindAgent, ID: config.ID, Name: "Linear", Config: config.TokenExchange}
 	for _, target := range []schemas.TokenExchangeTarget{mcp, agent} {
 		if _, err := p.GetExchangedAccessToken(idjagUserContext(), target); err != nil {
 			t.Fatalf("%s: %v", target.Kind, err)
@@ -2732,8 +2732,8 @@ func TestTokenExchangeTargetKindsHoldIDJAGGrantsSeparately(t *testing.T) {
 	if got := l.idpHits.Load(); got != 2 {
 		t.Fatalf("ID-JAGs issued = %d, want one per kind", got)
 	}
-	mcpKey := idjagGrantKey{kind: schemas.TokenExchangeTargetMCPClient, userID: "user-1", id: config.ID}
-	agentKey := idjagGrantKey{kind: schemas.TokenExchangeTargetAgent, userID: "user-1", id: config.ID}
+	mcpKey := idjagGrantKey{kind: schemas.UpstreamKindMCPClient, userID: "user-1", id: config.ID}
+	agentKey := idjagGrantKey{kind: schemas.UpstreamKindAgent, userID: "user-1", id: config.ID}
 	for _, key := range []idjagGrantKey{mcpKey, agentKey} {
 		if _, ok := p.idjagGrants.load(key); !ok {
 			t.Fatalf("no grant held for %s", key.kind)
