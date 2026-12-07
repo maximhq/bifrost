@@ -2074,12 +2074,12 @@ func (h *GovernanceHandler) getVirtualKeys(ctx *fasthttp.RequestCtx) {
 	// Check if "from_memory" query parameter is set to true
 	fromMemory := string(ctx.QueryArgs().Peek("from_memory")) == "true"
 	if fromMemory {
-		// The in-memory cache holds no VK↔user assignments (GovernanceData.Users carries
-		// only budget/rate-limit ids), so a user_id filter cannot be applied here. Reject
-		// the combination rather than silently dropping the filter: the database path
-		// fails closed on user_id, and returning every cached key instead would be the
-		// exact inverse of that contract. Metadata filters are applied below; the
-		// other filters keep their long-standing ignored-under-from_memory behaviour.
+		// The from_memory listing carries no VK↔user assignments, so a user_id filter
+		// cannot be applied here. Reject the combination rather than silently dropping
+		// the filter: the database path fails closed on user_id, and returning every
+		// cached key instead would be the exact inverse of that contract. Metadata
+		// filters are applied below; the other filters keep their long-standing
+		// ignored-under-from_memory behaviour.
 		if len(ctx.QueryArgs().Peek("user_id")) > 0 {
 			SendError(ctx, 400, "user_id filter is not supported with from_memory=true; omit from_memory to filter virtual keys by user")
 			return

@@ -116,7 +116,7 @@ func (p *reloadVirtualKeyPlugin) GetGovernanceStore() governance.GovernanceStore
 
 // governedServer returns a server over a new SQLite config store with a governance plugin whose
 // store reads the server's live store, as a running gateway's does, and that store.
-func governedServer(t *testing.T) (*BifrostHTTPServer, *governance.LocalGovernanceStore) {
+func governedServer(t testing.TB) (*BifrostHTTPServer, *governance.LocalGovernanceStore) {
 	t.Helper()
 	handlers.SetLogger(noopTestLogger{})
 	previousLogger := logger
@@ -143,7 +143,7 @@ func assignedVirtualMCPs(t *testing.T, server *BifrostHTTPServer, gs *governance
 
 // storeTestVirtualKey writes an active key with this ID, name and value to the server's config
 // store.
-func storeTestVirtualKey(t *testing.T, server *BifrostHTTPServer, id, name, value string) {
+func storeTestVirtualKey(t testing.TB, server *BifrostHTTPServer, id, name, value string) {
 	t.Helper()
 	require.NoError(t, server.Config.ConfigStore.CreateVirtualKey(context.Background(), &configstoreTables.TableVirtualKey{
 		ID: id, Name: name, Value: *schemas.NewSecretVar(value), IsActive: schemas.Ptr(true),
@@ -222,20 +222,19 @@ func TestVirtualKeyReloadAndRemoveFollowTheDatabase(t *testing.T) {
 	require.Nil(t, gs.LoadBudget(ctx, "budget-1"), "and its budget went with it")
 }
 
-// TestGetVirtualKeyAnswersAsyncJobKeyLookups checks the async job executor's key lookup: a key's
-// value resolves to a row carrying only its ID and name, a rotated key's previous value still
-// resolves during its grace period, an unknown value does not, and nothing resolves once the
-// governance plugin is not loaded.
-func TestGetVirtualKeyAnswersAsyncJobKeyLookups(t *testing.T) {
+// TestVirtualKeyIDAnswersAsyncJobKeyLookups checks the async job executor's key lookup: a key's
+// value resolves to the key's ID, a rotated key's previous value still resolves during its grace
+// period, an unknown value does not, and nothing resolves once the governance plugin is not loaded.
+func TestVirtualKeyIDAnswersAsyncJobKeyLookups(t *testing.T) {
 	server, _ := governedServer(t)
 	ctx := context.Background()
 
 	storeTestVirtualKey(t, server, "vk-1", "app", "sk-bf-app")
 	_, err := server.ReloadVirtualKey(ctx, "vk-1")
 	require.NoError(t, err)
-	row, ok := server.GetVirtualKey(ctx, "sk-bf-app")
+	id, ok := server.VirtualKeyID(ctx, "sk-bf-app")
 	require.True(t, ok, "a loaded key resolves by its value")
-	require.Equal(t, &configstoreTables.TableVirtualKey{ID: "vk-1", Name: "app"}, row, "the row carries only the key's ID and name")
+	require.Equal(t, "vk-1", id)
 
 	now := time.Now().UTC()
 	graceEnds := now.Add(5 * time.Minute)
@@ -245,18 +244,49 @@ func TestGetVirtualKeyAnswersAsyncJobKeyLookups(t *testing.T) {
 	}))
 	_, err = server.ReloadVirtualKey(ctx, "vk-2")
 	require.NoError(t, err)
-	row, ok = server.GetVirtualKey(ctx, "sk-bf-old")
+	id, ok = server.VirtualKeyID(ctx, "sk-bf-old")
 	require.True(t, ok, "a rotated key's previous value resolves during its grace period")
-	require.Equal(t, &configstoreTables.TableVirtualKey{ID: "vk-2", Name: "rotated"}, row)
+	require.Equal(t, "vk-2", id)
 
-	row, ok = server.GetVirtualKey(ctx, "sk-bf-unknown")
+	id, ok = server.VirtualKeyID(ctx, "sk-bf-unknown")
 	require.False(t, ok, "an unknown value does not resolve")
-	require.Nil(t, row)
+	require.Empty(t, id)
 
 	server.Config.BasePlugins.Store(&[]schemas.BasePlugin{})
-	row, ok = server.GetVirtualKey(ctx, "sk-bf-app")
+	id, ok = server.VirtualKeyID(ctx, "sk-bf-app")
 	require.False(t, ok, "nothing resolves once the governance plugin is not loaded")
-	require.Nil(t, row)
+	require.Empty(t, id)
+}
+
+// BenchmarkVirtualKeyID measures the async job executor's key lookup, for a key's current value
+// and for a rotated key's previous value during its grace period.
+func BenchmarkVirtualKeyID(b *testing.B) {
+	server, _ := governedServer(b)
+	ctx := context.Background()
+	storeTestVirtualKey(b, server, "vk-1", "app", "sk-bf-app")
+	now := time.Now().UTC()
+	graceEnds := now.Add(time.Hour)
+	require.NoError(b, server.Config.ConfigStore.CreateVirtualKey(ctx, &configstoreTables.TableVirtualKey{
+		ID: "vk-2", Name: "rotated", Value: *schemas.NewSecretVar("sk-bf-new"), IsActive: schemas.Ptr(true),
+		PreviousValue: *schemas.NewSecretVar("sk-bf-old"), PreviousValueExpiresAt: &graceEnds, RotatedAt: &now,
+	}))
+	for _, id := range []string{"vk-1", "vk-2"} {
+		_, err := server.ReloadVirtualKey(ctx, id)
+		require.NoError(b, err)
+	}
+	for _, c := range []struct{ name, value, id string }{
+		{"current value", "sk-bf-app", "vk-1"},
+		{"previous value in grace", "sk-bf-old", "vk-2"},
+	} {
+		b.Run(c.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if id, ok := server.VirtualKeyID(ctx, c.value); !ok || id != c.id {
+					b.Fatalf("VirtualKeyID(%q) = %q, %v; want %q", c.value, id, ok, c.id)
+				}
+			}
+		})
+	}
 }
 
 // errGovernanceRead is the error a failingGovernanceReadStore read returns.
