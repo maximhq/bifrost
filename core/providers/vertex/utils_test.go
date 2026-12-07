@@ -1437,6 +1437,13 @@ func TestClassifyURLSource(t *testing.T) {
 		{name: "http to gemini is fetched", url: "http://example.com/a.pdf", want: urlSourceFetchHTTP},
 		{name: "gcs to gemini is forwarded", url: "gs://bucket/clip.mp4", want: urlSourceForward},
 		{name: "data uri to gemini is forwarded", url: "data:image/png;base64,iVBORw0KGgo=", want: urlSourceForward},
+		{name: "youtube watch url to gemini is forwarded", url: "https://www.youtube.com/watch?v=abc123", want: urlSourceForward},
+		{name: "bare youtube host to gemini is forwarded", url: "https://youtube.com/watch?v=abc123", want: urlSourceForward},
+		{name: "mobile youtube url to gemini is forwarded", url: "https://m.youtube.com/watch?v=abc123", want: urlSourceForward},
+		{name: "youtu.be short link to gemini is forwarded", url: "https://youtu.be/abc123", want: urlSourceForward},
+		{name: "youtube host match ignores case", url: "https://WWW.YouTube.com/watch?v=abc123", want: urlSourceForward},
+		{name: "lookalike youtube host to gemini is fetched", url: "https://youtube.com.example.com/watch?v=abc123", want: urlSourceFetchHTTP},
+		{name: "youtube url to claude is still fetched", url: "https://www.youtube.com/watch?v=abc123", anthropic: true, want: urlSourceFetchHTTP},
 
 		{name: "https to claude is fetched", url: "https://example.com/a.pdf", anthropic: true, want: urlSourceFetchHTTP},
 		{name: "http to claude is fetched", url: "http://example.com/a.pdf", anthropic: true, want: urlSourceFetchHTTP},
@@ -1467,13 +1474,15 @@ func TestClassifyURLSource(t *testing.T) {
 // intact. gs:// is the load-bearing case: downloading it fails outright today (the
 // reported bug) and forwarding keeps large media out of the 25 MiB inline path.
 // https is deliberately absent -- Vertex rejects a forwarded https fileUri, measured
-// against harness 47.10, so it stays on the fetch path. See classifyURLSource.
+// against harness 47.10, so it stays on the fetch path. YouTube is the https exception:
+// Vertex reads it itself, and downloading it only yields the watch page. See classifyURLSource.
 var forwardedGeminiURLs = []struct {
 	name string
 	url  string
 }{
 	{name: "gcs", url: "gs://my-bucket/video-eval/clip.mp4"},
 	{name: "data uri", url: "data:image/png;base64,iVBORw0KGgo="},
+	{name: "youtube", url: "https://www.youtube.com/watch?v=abc123"},
 }
 
 func TestInlineRemoteURLSourcesForwardsGeminiURLs(t *testing.T) {
@@ -2864,5 +2873,21 @@ func TestVertexListModelsAPIKeyOnlyKeyListsConfiguration(t *testing.T) {
 	}
 	if n := hits.Load(); n != 0 {
 		t.Errorf("an API-key-only key called Model Garden %d times", n)
+	}
+}
+
+// BenchmarkClassifyURLSource covers the common https document (now one host lookup first) and a
+// YouTube URL on a Gemini-family model.
+func BenchmarkClassifyURLSource(b *testing.B) {
+	for _, c := range []struct{ name, url string }{
+		{"https_document", "https://example.com/letters/2024ltr.pdf"},
+		{"youtube", "https://www.youtube.com/watch?v=jNQXAC9IVRw"},
+	} {
+		b.Run(c.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = classifyURLSource(c.url, false)
+			}
+		})
 	}
 }
