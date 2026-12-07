@@ -113,8 +113,10 @@ func assertCompletionUsage(t *testing.T, response any, want string) {
 // lookups needed only by zero/unknown counts are included in the measured cost.
 func BenchmarkCompletionUsageDecodeAndMarshal(b *testing.B) {
 	for _, tc := range []struct{ name, usage string }{
-		{"nil", `null`}, {"nonzero", `{"prompt_tokens":204,"completion_tokens":2,"total_tokens":206}`},
-		{"zero", `{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}`}, {"missing", `{"total_tokens":12}`},
+		{"nil", `null`},
+		{"nonzero", `{"prompt_tokens":204,"completion_tokens":2,"total_tokens":206}`},
+		{"zero", `{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}`},
+		{"missing", `{"total_tokens":12}`},
 	} {
 		body := []byte(`{"id":"bench","object":"chat.completion","model":"fixture","choices":[{"index":0,"message":{"role":"assistant","content":"hello"}}],"usage":` + tc.usage + `}`)
 		for _, preserve := range []bool{false, true} {
@@ -1455,23 +1457,30 @@ func TestToOpenAIChatRequest_StripsAssistantReasoningContentForCompatibleProvide
 // Groq rejects reasoning_content on assistant messages ("property 'reasoning_content'
 // is unsupported") but accepts the OpenRouter-style "reasoning" spelling, so replayed
 // reasoning has to move to that key rather than be dropped.
-func TestToOpenAIChatRequest_MovesAssistantReasoningToAliasForGroq(t *testing.T) {
+func TestToOpenAIChatRequest_MovesAssistantReasoningToAlias(t *testing.T) {
 	for _, tt := range []struct {
 		name     string
 		provider schemas.ModelProvider
+		base     schemas.ModelProvider
 		model    string
 	}{
 		{name: "groq", provider: schemas.Groq, model: "qwen/qwen3.8-27b"},
 		{name: "cerebras", provider: schemas.Cerebras, model: "gpt-oss-120b"},
+		{name: "vllm", provider: schemas.VLLM, model: "Qwen/Qwen3-8B"},
+		{name: "custom provider on a vllm base", provider: "my-vllm", base: schemas.VLLM, model: "Qwen/Qwen3-8B"},
 	} {
-		t.Run(tt.name, func(t *testing.T) { assertMovesAssistantReasoningToAlias(t, tt.provider, tt.model) })
+		t.Run(tt.name, func(t *testing.T) { assertMovesAssistantReasoningToAlias(t, tt.provider, tt.base, tt.model) })
 	}
 }
 
-func assertMovesAssistantReasoningToAlias(t *testing.T, provider schemas.ModelProvider, model string) {
+func assertMovesAssistantReasoningToAlias(t *testing.T, provider, base schemas.ModelProvider, model string) {
 	t.Helper()
 	ctx, cancel := schemas.NewBifrostContextWithCancel(nil)
 	defer cancel()
+	if base != "" {
+		ctx.SetValue(schemas.BifrostContextKeyIsCustomProvider, true)
+		ctx.SetValue(schemas.BifrostContextKeyBaseProviderType, base)
+	}
 
 	reasoning := "step by step"
 	assistantContent := "The weather in Paris is mild today."
