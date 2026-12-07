@@ -183526,10 +183526,9 @@
                   "  var response = pm.response.json();",
                   "  pm.expect(response.status, 'producer did not complete: ' + body).to.equal('completed');",
                   "  pm.expect(response.output, 'missing producer output: ' + body).to.be.an('array').that.is.not.empty;",
-                  "  // Gemini mints its thought signature alongside the function call and Bifrost carries it inside call_id (..._ts_<signature>).",
+                  "  // Gemini mints its thought signature alongside the function call and Bifrost returns it on the reasoning item after the call.",
                   "  var reasoning = response.output.filter(function (item) {",
-                  "    if (item.type === 'reasoning' && typeof item.encrypted_content === 'string' && item.encrypted_content.length > 0) { return true; }",
-                  "    return item.type === 'function_call' && typeof item.call_id === 'string' && item.call_id.indexOf('_ts_') !== -1;",
+                  "    return item.type === 'reasoning' && typeof item.encrypted_content === 'string' && item.encrypted_content.length > 0;",
                   "  });",
                   "  pm.expect(reasoning, 'producer returned no encrypted reasoning, so there is nothing for the consumers to replay: ' + body).to.not.be.empty;",
                   "  var history = [{role: 'user', content: \"What time is it in Tokyo? Use the get_time tool, thinking it through first.\"}];",
@@ -183722,10 +183721,9 @@
                   "  var response = pm.response.json();",
                   "  pm.expect(response.status, 'producer did not complete: ' + body).to.equal('completed');",
                   "  pm.expect(response.output, 'missing producer output: ' + body).to.be.an('array').that.is.not.empty;",
-                  "  // Gemini mints its thought signature alongside the function call and Bifrost carries it inside call_id (..._ts_<signature>).",
+                  "  // Gemini mints its thought signature alongside the function call and Bifrost returns it on the reasoning item after the call.",
                   "  var reasoning = response.output.filter(function (item) {",
-                  "    if (item.type === 'reasoning' && typeof item.encrypted_content === 'string' && item.encrypted_content.length > 0) { return true; }",
-                  "    return item.type === 'function_call' && typeof item.call_id === 'string' && item.call_id.indexOf('_ts_') !== -1;",
+                  "    return item.type === 'reasoning' && typeof item.encrypted_content === 'string' && item.encrypted_content.length > 0;",
                   "  });",
                   "  pm.expect(reasoning, 'producer returned no encrypted reasoning, so there is nothing for the consumers to replay: ' + body).to.not.be.empty;",
                   "  var history = [{role: 'user', content: \"What time is it in Tokyo? Use the get_time tool, thinking it through first.\"}];",
@@ -285918,29 +285916,34 @@
     },
     {
       "name": "272. Gemini tool-call ids reach the provider without the thought signature (#8546) (gemini-call-id-strip)",
-      "description": "Bifrost joins a Gemini thought signature onto the tool-call id it hands the client (\"<id>_ts_<base64url sig>\"), because the Anthropic and OpenAI wire formats have no per-tool-call signature field. On the way back to Gemini the signature is lifted into Part.ThoughtSignature, but the joined id was also forwarded as functionCall.id / functionResponse.id, so Gemini saw a ~500-character id with the base64 signature in it as plain text -- and a model asked to reference a call by its id reproduced the whole string.\n\nEach route gets a capture row and a replay row. The signature is captured from a live turn rather than synthesised: Gemini validates the signature it is given, so a made-up blob would fail the replay for an unrelated reason. The capture row stores nothing unless the id it got back actually contains the separator, and the replay row skips on an unresolved placeholder, so a run where the model returned a bare id does not pass green having tested nothing.\n\nThe replay row reads the outbound Gemini request back through x-bf-send-back-raw-request and asserts that every functionCall.id and functionResponse.id is the base id the capture stored, with no \"_ts_\", and that the signature travels as Part.thoughtSignature. It checks the gateway's own output rather than the model's reply: Gemini does not show call ids to the model as text (asked to repeat one, it answers with the function name), so an echo-based check could not tell a stripped id from a joined one.\n\nBoth converters are covered because they are the two that reach Gemini: convertResponsesMessagesToGeminiContents (/v1/responses, /anthropic/v1/messages, the Go SDK) and convertBifrostMessagesToGemini (/v1/chat/completions). Vertex has no converters of its own and reaches the same two through the WithImageURLSchemes entry points, so it is covered by the same change; swap the model prefix to a Vertex Gemini model to exercise it on that host.",
+      "description": "On /v1/chat/completions Bifrost joins a Gemini thought signature onto the tool-call id it hands the client (\"<id>_ts_<base64url sig>\"), because that wire has no per-tool-call signature field. On /v1/responses and /anthropic/v1/messages the id stays the one Gemini issued and the signature follows the call on its own item (a reasoning item with encrypted_content, a redacted_thinking block on Anthropic); a client may still replay a joined id it got on an older turn. On the way back to Gemini the signature is lifted into Part.ThoughtSignature, but the joined id was also forwarded as functionCall.id / functionResponse.id, so Gemini saw a ~500-character id with the base64 signature in it as plain text -- and a model asked to reference a call by its id reproduced the whole string.\n\nEach route gets a capture row and a replay row. The signature is captured from a live turn rather than synthesised: Gemini validates the signature it is given, so a made-up blob would fail the replay for an unrelated reason. The capture row stores nothing unless the call it got back is signed (the separator on chat, the item after the call on the other two routes), and the replay row skips on an unresolved placeholder, so a run where the model returned a bare id does not pass green having tested nothing.\n\nThe replay row reads the outbound Gemini request back through x-bf-send-back-raw-request and asserts that every functionCall.id and functionResponse.id is the base id the capture stored, with no \"_ts_\", and that the signature travels as Part.thoughtSignature. It checks the gateway's own output rather than the model's reply: Gemini does not show call ids to the model as text (asked to repeat one, it answers with the function name), so an echo-based check could not tell a stripped id from a joined one.\n\nBoth converters are covered because they are the two that reach Gemini: convertResponsesMessagesToGeminiContents (/v1/responses, /anthropic/v1/messages, the Go SDK) and convertBifrostMessagesToGemini (/v1/chat/completions). Vertex has no converters of its own and reaches the same two through the WithImageURLSchemes entry points, so it is covered by the same change; swap the model prefix to a Vertex Gemini model to exercise it on that host.",
       "item": [
         {
-          "name": "gemini/gemini-3.6-flash /v1/responses signature-bearing call id captures replay input - gemini-call-id-strip",
+          "name": "gemini/gemini-3.6-flash /v1/responses signed tool call keeps a short call_id and captures replay input - gemini-call-id-strip",
           "event": [
             {
               "listen": "test",
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.test('Gemini returned a tool call whose id carries a thought signature', function () {",
+                  "pm.test('Gemini returned a signed tool call with a short call_id', function () {",
                   "  pm.expect(pm.response.code, 'request failed: ' + pm.response.text()).to.be.below(400);",
                   "  var j = pm.response.json();",
                   "  pm.expect(j.output, 'expected output array').to.be.an('array').that.is.not.empty;",
                   "  var kinds = j.output.map(function (o) { return o.type; });",
                   "  pm.expect(kinds, 'no function_call came back, so the replay row would silently skip').to.include('function_call');",
-                  "  // A bare id makes the whole pair vacuous: the replay row below skips on its",
-                  "  // unresolved-variable guard, so without this assertion the feature run reports",
-                  "  // green having never sent a joined id anywhere near the provider.",
-                  "  var signedIds = j.output.filter(function (o) { return o.type === 'function_call' && o.call_id; })",
-                  "    .map(function (o) { return o.call_id; })",
-                  "    .filter(function (id) { return id.indexOf('_ts_') !== -1; });",
-                  "  pm.expect(signedIds, 'no returned call_id carried a thought signature (_ts_), so the replay row would skip and this feature would pass having tested nothing').to.be.an('array').that.is.not.empty;",
+                  "  // The signature follows the call on its own item and never rides on the id. An unsigned",
+                  "  // call makes the whole pair vacuous: the replay row below skips on its unresolved-variable",
+                  "  // guard, so without this assertion the feature run reports green having replayed no signature.",
+                  "  var signedIds = [];",
+                  "  j.output.forEach(function (o, i) {",
+                  "    if (o.type !== 'function_call' || !o.call_id) { return; }",
+                  "    pm.expect(o.call_id, 'call_id carries the thought signature').to.not.include('_ts_');",
+                  "    pm.expect(o.call_id.length, 'call_id is ' + o.call_id.length + ' bytes').to.be.at.most(64);",
+                  "    var next = j.output[i + 1];",
+                  "    if (next && next.type === 'reasoning' && next.encrypted_content) { signedIds.push(o.call_id); }",
+                  "  });",
+                  "  pm.expect(signedIds, 'no function_call was followed by a reasoning item carrying its thought signature (encrypted_content), so the replay row would skip and this feature would pass having tested nothing').to.be.an('array').that.is.not.empty;",
                   "});",
                   "// Stash the replay input and the base id. The capture test above has already",
                   "// failed the row if no signature came back, so reaching here with nothing",
@@ -285949,7 +285952,7 @@
                   "try {",
                   "  var body = pm.response.json();",
                   "  var calls = (body.output || []).filter(function (o) { return o.type === 'function_call' && o.call_id; });",
-                  "  var signed = calls.filter(function (c) { return c.call_id.indexOf('_ts_') !== -1; });",
+                  "  var signed = calls.filter(function (c) { var next = body.output[body.output.indexOf(c) + 1]; return next && next.type === 'reasoning' && next.encrypted_content; });",
                   "  pm.collectionVariables.unset('geminiCallIdStripBase8546');",
                   "  if (signed.length) {",
                   "    var input = [{ type: 'message', role: 'user', content: \"What time is it in Tokyo? Use the get_time tool, thinking it through first.\" }]",
@@ -285957,7 +285960,7 @@
                   "      .concat(calls.map(function (c) { return { type: 'function_call_output', call_id: c.call_id, output: '{\"time\": \"21:00 JST\"}' }; }))",
                   "      .concat([{ type: 'message', role: 'user', content: \"Repeat the id of the tool call you just made, exactly as it was given to you, and output nothing else.\" }]);",
                   "    pm.collectionVariables.set('geminiCallIdStripInput8546', JSON.stringify(input));",
-                  "    pm.collectionVariables.set('geminiCallIdStripBase8546', signed[0].call_id.split('_ts_')[0]);",
+                  "    pm.collectionVariables.set('geminiCallIdStripBase8546', signed[0].call_id);",
                   "  }",
                   "} catch (e) {}"
                 ]
@@ -286014,7 +286017,7 @@
                   "  var signed = 0;",
                   "  (raw.contents || []).forEach(function (content) {",
                   "    (content.parts || []).forEach(function (part) {",
-                  "      if (part.functionCall) { ids.push(part.functionCall.id || ''); if (part.thoughtSignature) { signed++; } }",
+                  "      if (part.functionCall) { ids.push(part.functionCall.id || ''); if (part.thoughtSignature && part.thoughtSignature !== 'skip_thought_signature_validator') { signed++; } }",
                   "      if (part.functionResponse) { ids.push(part.functionResponse.id || ''); }",
                   "    });",
                   "  });",
@@ -286023,7 +286026,7 @@
                   "    pm.expect(id, 'the signature-joined id reached Gemini').to.not.include('_ts_');",
                   "  });",
                   "  pm.expect(ids, 'Gemini did not get back the id it issued').to.include(baseId);",
-                  "  pm.expect(signed, 'the thought signature was not sent as Part.thoughtSignature').to.be.above(0);",
+                  "  pm.expect(signed, 'the thought signature Gemini issued was not sent as Part.thoughtSignature').to.be.above(0);",
                   "});"
                 ]
               }
@@ -286150,7 +286153,7 @@
                   "  var signed = 0;",
                   "  (raw.contents || []).forEach(function (content) {",
                   "    (content.parts || []).forEach(function (part) {",
-                  "      if (part.functionCall) { ids.push(part.functionCall.id || ''); if (part.thoughtSignature) { signed++; } }",
+                  "      if (part.functionCall) { ids.push(part.functionCall.id || ''); if (part.thoughtSignature && part.thoughtSignature !== 'skip_thought_signature_validator') { signed++; } }",
                   "      if (part.functionResponse) { ids.push(part.functionResponse.id || ''); }",
                   "    });",
                   "  });",
@@ -286159,7 +286162,7 @@
                   "    pm.expect(id, 'the signature-joined id reached Gemini').to.not.include('_ts_');",
                   "  });",
                   "  pm.expect(ids, 'Gemini did not get back the id it issued').to.include(baseId);",
-                  "  pm.expect(signed, 'the thought signature was not sent as Part.thoughtSignature').to.be.above(0);",
+                  "  pm.expect(signed, 'the thought signature Gemini issued was not sent as Part.thoughtSignature').to.be.above(0);",
                   "});"
                 ]
               }
@@ -286195,31 +286198,36 @@
           }
         },
         {
-          "name": "gemini/gemini-3.6-flash /anthropic/v1/messages signature-bearing tool_use id captures replay input - gemini-call-id-strip",
+          "name": "gemini/gemini-3.6-flash /anthropic/v1/messages signed tool_use keeps a short id and captures replay input - gemini-call-id-strip",
           "event": [
             {
               "listen": "test",
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.test('Gemini returned a tool_use whose id carries a thought signature', function () {",
+                  "pm.test('Gemini returned a signed tool_use with a short id', function () {",
                   "  pm.expect(pm.response.code, 'request failed: ' + pm.response.text()).to.be.below(400);",
                   "  var j = pm.response.json();",
                   "  pm.expect(j.content, 'expected content array').to.be.an('array').that.is.not.empty;",
                   "  var uses = j.content.filter(function (b) { return b.type === 'tool_use'; });",
                   "  pm.expect(uses, 'no tool_use came back, so the replay row would silently skip').to.be.an('array').that.is.not.empty;",
-                  "  // A bare id makes the whole pair vacuous: the replay row below skips on its",
-                  "  // unresolved-variable guard, so without this assertion the feature run reports",
-                  "  // green having never sent a joined id anywhere near the provider.",
-                  "  var signedIds = uses.filter(function (b) { return b.id; })",
-                  "    .map(function (b) { return b.id; })",
-                  "    .filter(function (id) { return id.indexOf('_ts_') !== -1; });",
-                  "  pm.expect(signedIds, 'no returned tool_use id carried a thought signature (_ts_), so the replay row would skip and this feature would pass having tested nothing').to.be.an('array').that.is.not.empty;",
+                  "  // The signature follows the call on its own item and never rides on the id. An unsigned",
+                  "  // call makes the whole pair vacuous: the replay row below skips on its unresolved-variable",
+                  "  // guard, so without this assertion the feature run reports green having replayed no signature.",
+                  "  var signedIds = [];",
+                  "  j.content.forEach(function (b, i) {",
+                  "    if (b.type !== 'tool_use' || !b.id) { return; }",
+                  "    pm.expect(b.id, 'tool_use id carries the thought signature').to.not.include('_ts_');",
+                  "    pm.expect(b.id.length, 'tool_use id is ' + b.id.length + ' bytes').to.be.at.most(64);",
+                  "    var next = j.content[i + 1];",
+                  "    if (next && next.type === 'redacted_thinking' && next.data) { signedIds.push(b.id); }",
+                  "  });",
+                  "  pm.expect(signedIds, 'no tool_use was followed by a redacted_thinking block carrying its thought signature, so the replay row would skip and this feature would pass having tested nothing').to.be.an('array').that.is.not.empty;",
                   "});",
                   "try {",
                   "  var j = pm.response.json();",
                   "  var uses = (j.content || []).filter(function (b) { return b.type === 'tool_use' && b.id; });",
-                  "  var signed = uses.filter(function (b) { return b.id.indexOf('_ts_') !== -1; });",
+                  "  var signed = uses.filter(function (b) { var next = j.content[j.content.indexOf(b) + 1]; return next && next.type === 'redacted_thinking' && next.data; });",
                   "  pm.collectionVariables.unset('geminiCallIdStripAnthropicBase8546');",
                   "  if (signed.length) {",
                   "    var input = [",
@@ -286229,7 +286237,7 @@
                   "      { role: 'user', content: \"Repeat the id of the tool call you just made, exactly as it was given to you, and output nothing else.\" }",
                   "    ];",
                   "    pm.collectionVariables.set('geminiCallIdStripAnthropicInput8546', JSON.stringify(input));",
-                  "    pm.collectionVariables.set('geminiCallIdStripAnthropicBase8546', signed[0].id.split('_ts_')[0]);",
+                  "    pm.collectionVariables.set('geminiCallIdStripAnthropicBase8546', signed[0].id);",
                   "  }",
                   "} catch (e) {}"
                 ]
@@ -286287,7 +286295,7 @@
                   "  var signed = 0;",
                   "  (raw.contents || []).forEach(function (content) {",
                   "    (content.parts || []).forEach(function (part) {",
-                  "      if (part.functionCall) { ids.push(part.functionCall.id || ''); if (part.thoughtSignature) { signed++; } }",
+                  "      if (part.functionCall) { ids.push(part.functionCall.id || ''); if (part.thoughtSignature && part.thoughtSignature !== 'skip_thought_signature_validator') { signed++; } }",
                   "      if (part.functionResponse) { ids.push(part.functionResponse.id || ''); }",
                   "    });",
                   "  });",
@@ -286296,7 +286304,7 @@
                   "    pm.expect(id, 'the signature-joined id reached Gemini').to.not.include('_ts_');",
                   "  });",
                   "  pm.expect(ids, 'Gemini did not get back the id it issued').to.include(baseId);",
-                  "  pm.expect(signed, 'the thought signature was not sent as Part.thoughtSignature').to.be.above(0);",
+                  "  pm.expect(signed, 'the thought signature Gemini issued was not sent as Part.thoughtSignature').to.be.above(0);",
                   "});"
                 ]
               }
@@ -363098,7 +363106,7 @@
     },
     {
       "name": "421. Gemini Responses stream sends a tool call's arguments in one delta (gemini tool call delta)",
-      "description": "Gemini returns each functionCall whole. The Responses stream converter (core/providers/gemini/responses.go, processGeminiFunctionCallPart) sends its arguments in one response.function_call_arguments.delta, and every event of the function_call item names it by a short fc_ item id. The thought signature rides only on call_id, which a replay hands back to Gemini.\n\nBefore the change the arguments were cut into 8-character deltas and each one carried the call_id (with the base64 thought signature appended) as item_id, so one tool call could reach hundreds of MB of SSE.\n\nCases: the streamed call on /v1/responses (also the producer of the replay history), on /openai/v1/responses, and on Vertex, which shares the Gemini converter but streams Gemini 3 arguments (streamFunctionCallArguments, folder 429), so its deltas are several and join to the done arguments; then a replay of the /v1/responses call proving the signature still round-trips through call_id.",
+      "description": "Gemini returns each functionCall whole. The Responses stream converter (core/providers/gemini/responses.go, processGeminiFunctionCallPart) sends its arguments in one response.function_call_arguments.delta, and every event of the function_call item names it by a short fc_ item id. Neither id carries the thought signature: it follows the call on a reasoning item (encrypted_content), which a replay hands back to Gemini.\n\nBefore the change the arguments were cut into 8-character deltas and each one carried the call_id (with the base64 thought signature appended) as item_id, so one tool call could reach hundreds of MB of SSE.\n\nCases: the streamed call on /v1/responses (also the producer of the replay history), on /openai/v1/responses, and on Vertex, which shares the Gemini converter but streams Gemini 3 arguments (streamFunctionCallArguments, folder 429), so its deltas are several and join to the done arguments; then a replay of the /v1/responses call proving the signature still round-trips through that reasoning item.",
       "item": [
         {
           "name": "gemini/gemini-3.7-flash native /v1/responses streamed tool call - gemini tool call delta",
@@ -363124,7 +363132,8 @@
                   "  pm.expect(itemId.indexOf('fc_'), 'item id must be an fc_ id, got ' + itemId.slice(0, 80)).to.equal(0);",
                   "  pm.expect(itemId.length, 'item id is ' + itemId.length + ' chars: ' + itemId.slice(0, 80)).to.be.at.most(64);",
                   "  pm.expect(itemId.indexOf('_ts_'), 'item id carries the thought signature: ' + itemId.slice(0, 80)).to.equal(-1);",
-                  "  pm.expect(item.call_id, 'call_id must carry the thought signature (_ts_) so a replay can return it').to.include('_ts_');",
+                  "  pm.expect(item.call_id, 'call_id carries the thought signature: ' + String(item.call_id).slice(0, 80)).to.not.include('_ts_');",
+                  "  pm.expect(item.call_id.length, 'call_id is ' + item.call_id.length + ' bytes').to.be.at.most(64);",
                   "  var outputIndex = added[0].output_index;",
                   "  events.forEach(function (e) {",
                   "    if (e.output_index === outputIndex && e.item_id !== undefined) {",
@@ -363144,9 +363153,12 @@
                   "  pm.expect(itemDone[0].item.id, 'output_item.done id').to.equal(itemId);",
                   "  pm.expect(itemDone[0].item.call_id, 'output_item.done call_id').to.equal(item.call_id);",
                   "  pm.expect(itemDone[0].item.arguments, 'output_item.done arguments').to.equal(done[0].arguments);",
+                  "  var sigItems = events.filter(function (e) { return e.type === 'response.output_item.done' && e.output_index === outputIndex + 1 && e.item && e.item.type === 'reasoning' && e.item.encrypted_content; });",
+                  "  pm.expect(sigItems, 'want one reasoning item carrying the thought signature (encrypted_content) right after the call').to.have.lengthOf(1);",
                   "  var history = [",
                   "    { type: 'message', role: 'user', content: 'Call write_file with path notes.md and content set to a markdown note of at least 120 words about how HTTP caching works.' },",
                   "    { type: 'function_call', id: itemId, call_id: item.call_id, name: item.name, arguments: done[0].arguments },",
+                  "    sigItems[0].item,",
                   "    { type: 'function_call_output', call_id: item.call_id, output: '{\"ok\":true,\"bytes_written\":' + args.content.length + '}' }",
                   "  ];",
                   "  pm.collectionVariables.set('geminiToolCallDeltaHistory', JSON.stringify(history));",
@@ -363208,7 +363220,8 @@
                   "  pm.expect(itemId.indexOf('fc_'), 'item id must be an fc_ id, got ' + itemId.slice(0, 80)).to.equal(0);",
                   "  pm.expect(itemId.length, 'item id is ' + itemId.length + ' chars: ' + itemId.slice(0, 80)).to.be.at.most(64);",
                   "  pm.expect(itemId.indexOf('_ts_'), 'item id carries the thought signature: ' + itemId.slice(0, 80)).to.equal(-1);",
-                  "  pm.expect(item.call_id, 'call_id must carry the thought signature (_ts_) so a replay can return it').to.include('_ts_');",
+                  "  pm.expect(item.call_id, 'call_id carries the thought signature: ' + String(item.call_id).slice(0, 80)).to.not.include('_ts_');",
+                  "  pm.expect(item.call_id.length, 'call_id is ' + item.call_id.length + ' bytes').to.be.at.most(64);",
                   "  var outputIndex = added[0].output_index;",
                   "  events.forEach(function (e) {",
                   "    if (e.output_index === outputIndex && e.item_id !== undefined) {",
@@ -363228,6 +363241,8 @@
                   "  pm.expect(itemDone[0].item.id, 'output_item.done id').to.equal(itemId);",
                   "  pm.expect(itemDone[0].item.call_id, 'output_item.done call_id').to.equal(item.call_id);",
                   "  pm.expect(itemDone[0].item.arguments, 'output_item.done arguments').to.equal(done[0].arguments);",
+                  "  var sigItems = events.filter(function (e) { return e.type === 'response.output_item.done' && e.output_index === outputIndex + 1 && e.item && e.item.type === 'reasoning' && e.item.encrypted_content; });",
+                  "  pm.expect(sigItems, 'want one reasoning item carrying the thought signature (encrypted_content) right after the call').to.have.lengthOf(1);",
                   "});"
                 ]
               }
@@ -363287,7 +363302,8 @@
                   "  pm.expect(itemId.indexOf('fc_'), 'item id must be an fc_ id, got ' + itemId.slice(0, 80)).to.equal(0);",
                   "  pm.expect(itemId.length, 'item id is ' + itemId.length + ' chars: ' + itemId.slice(0, 80)).to.be.at.most(64);",
                   "  pm.expect(itemId.indexOf('_ts_'), 'item id carries the thought signature: ' + itemId.slice(0, 80)).to.equal(-1);",
-                  "  pm.expect(item.call_id, 'call_id must carry the thought signature (_ts_) so a replay can return it').to.include('_ts_');",
+                  "  pm.expect(item.call_id, 'call_id carries the thought signature: ' + String(item.call_id).slice(0, 80)).to.not.include('_ts_');",
+                  "  pm.expect(item.call_id.length, 'call_id is ' + item.call_id.length + ' bytes').to.be.at.most(64);",
                   "  var outputIndex = added[0].output_index;",
                   "  events.forEach(function (e) {",
                   "    if (e.output_index === outputIndex && e.item_id !== undefined) {",
@@ -363307,6 +363323,8 @@
                   "  pm.expect(itemDone[0].item.id, 'output_item.done id').to.equal(itemId);",
                   "  pm.expect(itemDone[0].item.call_id, 'output_item.done call_id').to.equal(item.call_id);",
                   "  pm.expect(itemDone[0].item.arguments, 'output_item.done arguments').to.equal(done[0].arguments);",
+                  "  var sigItems = events.filter(function (e) { return e.type === 'response.output_item.done' && e.output_index === outputIndex + 1 && e.item && e.item.type === 'reasoning' && e.item.encrypted_content; });",
+                  "  pm.expect(sigItems, 'want one reasoning item carrying the thought signature (encrypted_content) right after the call').to.have.lengthOf(1);",
                   "});"
                 ]
               }
@@ -370207,7 +370225,8 @@
                   "  var item = added[0].item;",
                   "  var outputIndex = added[0].output_index;",
                   "  pm.expect(item.id.indexOf('fc_'), 'item id must be an fc_ id, got ' + item.id.slice(0, 80)).to.equal(0);",
-                  "  pm.expect(item.call_id, 'call_id must carry the thought signature (_ts_)').to.include('_ts_');",
+                  "  pm.expect(item.call_id, 'call_id carries the thought signature: ' + String(item.call_id).slice(0, 80)).to.not.include('_ts_');",
+                  "  pm.expect(item.call_id.length, 'call_id is ' + item.call_id.length + ' bytes').to.be.at.most(64);",
                   "  var deltas = events.filter(function (e) { return e.type === 'response.function_call_arguments.delta' && e.output_index === outputIndex; });",
                   "  pm.expect(deltas.length, 'Vertex streams the arguments; want several deltas, got ' + deltas.length).to.be.at.least(2);",
                   "  deltas.forEach(function (e) {",
@@ -370225,6 +370244,8 @@
                   "  pm.expect(itemDone[0].item.id, 'output_item.done id').to.equal(item.id);",
                   "  pm.expect(itemDone[0].item.call_id, 'output_item.done call_id').to.equal(item.call_id);",
                   "  pm.expect(itemDone[0].item.arguments, 'output_item.done arguments').to.equal(done[0].arguments);",
+                  "  var sigItems = events.filter(function (e) { return e.type === 'response.output_item.done' && e.output_index === outputIndex + 1 && e.item && e.item.type === 'reasoning' && e.item.encrypted_content; });",
+                  "  pm.expect(sigItems, 'want one reasoning item carrying the thought signature (encrypted_content) right after the call').to.have.lengthOf(1);",
                   "  var completed = events.filter(function (e) { return e.type === 'response.completed'; });",
                   "  pm.expect(completed, 'want response.completed').to.have.lengthOf(1);",
                   "  var at = function (e) { return events.indexOf(e); };",
@@ -373299,6 +373320,206 @@
               "path": [
                 "v1",
                 "responses"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "436. Gemini tool call ids stay short on Responses (gemini short call id)",
+      "description": "A Gemini function call comes back with a thought signature that has to return on the next turn. The Responses converter (core/providers/gemini/responses.go) keeps call_id as the id Gemini issued and sends the signature on a reasoning item right after the call (encrypted_content); on /anthropic/v1/messages that item is a redacted_thinking block after the tool_use. A client that caps tool call ids, such as Codex's code-mode host at 256 bytes, can therefore run Gemini tool calls, and a replay of the items puts the signature back on the functionCall part.\n\nCases: a streamed custom tool call on Vertex (the shape Codex sends) with every call_id within 256 bytes and the signature item after the call, which also stores the replay history; the replay, read back through x-bf-send-back-raw-request to show Gemini gets its own id and its own signature, not the skip placeholder; and the Anthropic Messages stream, where the tool_use id is short and a redacted_thinking block follows it. Non-streaming /v1/responses and /anthropic/v1/messages are pinned in folder 272, the streamed function tool in folders 421 and 429. /v1/chat/completions is not covered here: that wire has no item to carry the signature, so its tool call id still joins it.",
+      "item": [
+        {
+          "name": "vertex/gemini-3.7-flash /v1/responses stream: custom tool call_id stays within 256 bytes and captures replay input - gemini short call id",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('every call_id is short and the thought signature follows the call on a reasoning item', function () {",
+                  "  var body = pm.response.text();",
+                  "  pm.expect(pm.response.code, 'stream failed: ' + body.slice(0, 2000)).to.equal(200);",
+                  "  var events = body.split(/\\r?\\n/).filter(function (line) { return line.indexOf('data:') === 0; }).map(function (line) {",
+                  "    return line.slice(5).trim();",
+                  "  }).filter(function (data) { return data && data !== '[DONE]'; }).map(function (data) { return JSON.parse(data); });",
+                  "  var errors = events.filter(function (e) { return e.error || e.type === 'error' || e.type === 'response.failed' || (e.response && e.response.error); });",
+                  "  pm.expect(errors, 'SSE errors: ' + JSON.stringify(errors).slice(0, 2000)).to.be.empty;",
+                  "  events.forEach(function (e) {",
+                  "    if (!e.item || typeof e.item.call_id !== 'string') { return; }",
+                  "    pm.expect(e.item.call_id.length, e.type + ' call_id is ' + e.item.call_id.length + ' bytes: ' + e.item.call_id.slice(0, 60)).to.be.at.most(256);",
+                  "    pm.expect(e.item.call_id, e.type + ' call_id carries the thought signature').to.not.include('_ts_');",
+                  "  });",
+                  "  var done = events.filter(function (e) { return e.type === 'response.output_item.done' && e.item; });",
+                  "  var calls = done.filter(function (e) { return e.item.type === 'custom_tool_call' || e.item.type === 'function_call'; });",
+                  "  pm.expect(calls, 'no tool call came back, so there is no call_id to check: ' + body.slice(-1500)).to.not.be.empty;",
+                  "  var signed = calls.filter(function (c) {",
+                  "    return done.some(function (e) { return e.output_index === c.output_index + 1 && e.item.type === 'reasoning' && e.item.encrypted_content; });",
+                  "  });",
+                  "  pm.expect(signed, 'no tool call was followed by a reasoning item carrying its thought signature (encrypted_content)').to.not.be.empty;",
+                  "  var completed = events.filter(function (e) { return e.type === 'response.completed'; });",
+                  "  pm.expect(completed, 'want response.completed: ' + body.slice(-1500)).to.have.lengthOf(1);",
+                  "  var output = completed[0].response.output || [];",
+                  "  var finalCalls = output.filter(function (o) { return o.type === 'custom_tool_call' || o.type === 'function_call'; });",
+                  "  pm.expect(finalCalls.map(function (o) { return o.call_id; }), 'response.completed call ids').to.deep.equal(calls.map(function (c) { return c.item.call_id; }));",
+                  "  pm.collectionVariables.unset('geminiShortCallIdBase');",
+                  "  var history = [{ type: 'message', role: 'user', content: 'Call exec with: text(\"hi\")' }]",
+                  "    .concat(output)",
+                  "    .concat(finalCalls.map(function (o) {",
+                  "      return { type: o.type === 'custom_tool_call' ? 'custom_tool_call_output' : 'function_call_output', call_id: o.call_id, output: 'hi' };",
+                  "    }));",
+                  "  pm.collectionVariables.set('geminiShortCallIdHistory', JSON.stringify(history));",
+                  "  pm.collectionVariables.set('geminiShortCallIdBase', signed[0].item.call_id);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vertex/gemini-3.7-flash\",\"store\":false,\"stream\":true,\"max_output_tokens\":2048,\"reasoning\":{\"effort\":\"low\"},\"tools\":[{\"type\":\"custom\",\"name\":\"exec\",\"description\":\"Run JS\"}],\"tool_choice\":\"required\",\"input\":\"Call exec with: text(\\\"hi\\\")\"}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "vertex/gemini-3.7-flash /v1/responses replay of the short call_id returns the thought signature - gemini short call id",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('the replay is accepted and Gemini gets its own id and its own thought signature', function () {",
+                  "  pm.expect(pm.request.body.raw, 'the capture row stored no history, so there is nothing to replay').to.not.include('{{');",
+                  "  var text = pm.response.text() || '';",
+                  "  pm.expect(pm.response.code, 'replay failed: ' + text.slice(0, 2000)).to.equal(200);",
+                  "  var json = pm.response.json();",
+                  "  pm.expect(json.status, 'response status: ' + text.slice(0, 2000)).to.equal('completed');",
+                  "  var raw = (json.extra_fields || {}).raw_request;",
+                  "  if (typeof raw === 'string') { raw = JSON.parse(raw); }",
+                  "  pm.expect(raw, 'raw_request missing: ' + text.slice(0, 300)).to.be.an('object');",
+                  "  var baseId = pm.collectionVariables.get('geminiShortCallIdBase') || '';",
+                  "  pm.expect(baseId, 'capture stored no call id').to.have.length.above(0);",
+                  "  var calls = [], bare = [];",
+                  "  (raw.contents || []).forEach(function (content) {",
+                  "    (content.parts || []).forEach(function (part) {",
+                  "      if (part.functionCall) { calls.push(part); } else if (part.thoughtSignature && Object.keys(part).length === 1) { bare.push(part.thoughtSignature); }",
+                  "    });",
+                  "  });",
+                  "  pm.expect(calls, 'no functionCall reached Gemini: ' + JSON.stringify(raw).slice(0, 400)).to.not.be.empty;",
+                  "  // Vertex takes no functionCall.id, so the id is checked only when it is sent.",
+                  "  calls.forEach(function (part) {",
+                  "    if (part.functionCall.id) { pm.expect(part.functionCall.id, 'functionCall.id').to.not.include('_ts_'); }",
+                  "  });",
+                  "  var signed = calls.filter(function (part) { return part.thoughtSignature && part.thoughtSignature !== 'skip_thought_signature_validator'; });",
+                  "  pm.expect(signed, 'the thought signature Gemini issued did not go back on its functionCall: ' + JSON.stringify(calls).slice(0, 400)).to.not.be.empty;",
+                  "  signed.forEach(function (part) { pm.expect(bare, 'the signature also went out on a part of its own').to.not.include(part.thoughtSignature); });",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vertex/gemini-3.7-flash\",\"store\":false,\"max_output_tokens\":2048,\"reasoning\":{\"effort\":\"low\"},\"tools\":[{\"type\":\"custom\",\"name\":\"exec\",\"description\":\"Run JS\"}],\"tool_choice\":\"none\",\"input\":{{geminiShortCallIdHistory}}}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "gemini/gemini-3.7-flash /anthropic/v1/messages stream: tool_use id stays short and redacted_thinking carries the signature - gemini short call id",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('the tool_use id is short and a redacted_thinking block follows it', function () {",
+                  "  var body = pm.response.text();",
+                  "  pm.expect(pm.response.code, 'stream failed: ' + body.slice(0, 2000)).to.equal(200);",
+                  "  var events = body.split(/\\r?\\n/).filter(function (line) { return line.indexOf('data:') === 0; }).map(function (line) {",
+                  "    return line.slice(5).trim();",
+                  "  }).filter(function (data) { return data && data !== '[DONE]'; }).map(function (data) { return JSON.parse(data); });",
+                  "  var errors = events.filter(function (e) { return e.type === 'error' || e.error; });",
+                  "  pm.expect(errors, 'SSE errors: ' + JSON.stringify(errors).slice(0, 2000)).to.be.empty;",
+                  "  var starts = events.filter(function (e) { return e.type === 'content_block_start' && e.content_block; });",
+                  "  var uses = starts.filter(function (e) { return e.content_block.type === 'tool_use'; });",
+                  "  pm.expect(uses, 'no tool_use came back: ' + body.slice(-1500)).to.not.be.empty;",
+                  "  uses.forEach(function (e) {",
+                  "    pm.expect(e.content_block.id, 'tool_use id').to.be.a('string');",
+                  "    pm.expect(e.content_block.id.length, 'tool_use id is ' + e.content_block.id.length + ' bytes').to.be.at.most(64);",
+                  "    pm.expect(e.content_block.id, 'tool_use id carries the thought signature').to.not.include('_ts_');",
+                  "  });",
+                  "  var signed = uses.filter(function (u) {",
+                  "    return starts.some(function (e) { return e.index === u.index + 1 && e.content_block.type === 'redacted_thinking' && e.content_block.data; });",
+                  "  });",
+                  "  pm.expect(signed, 'no tool_use was followed by a redacted_thinking block carrying its thought signature').to.not.be.empty;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"gemini/gemini-3.7-flash\",\"max_tokens\":2048,\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"What time is it in Tokyo? Use the get_time tool.\"}],\"tools\":[{\"name\":\"get_time\",\"description\":\"Get the current time\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"timezone\":{\"type\":\"string\"}},\"required\":[]}}],\"tool_choice\":{\"type\":\"tool\",\"name\":\"get_time\"}}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
               ]
             }
           }

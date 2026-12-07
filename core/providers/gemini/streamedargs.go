@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
-	"fmt"
 	"slices"
 	"strconv"
 	"strings"
@@ -249,8 +248,9 @@ type geminiStreamedCall struct {
 	ended   bool   // the arguments JSON is closed
 	index   int    // chat tool_calls index, or Responses output index
 	itemID  string // Responses item id
-	callID  string // call id the item was opened with, thought signature included
+	callID  string // call id the item was opened with; on chat it carries the thought signature
 	name    string
+	sig     []byte // Responses only: thought signature for the reasoning item after the call
 	text    []byte // arguments so far
 	sent    int    // bytes of text already emitted as deltas
 	strPath string // path of the string value still open, "" when none
@@ -550,17 +550,15 @@ func processGeminiStreamedFunctionCallPart(part *Part, state *GeminiResponsesStr
 		outputIndex := state.nextOutputIndex()
 		toolUseID := fc.ID
 		if toolUseID == "" {
-			toolUseID = fc.Name
+			toolUseID = newGeminiCallID()
 		}
 		itemID := "fc_" + schemas.GetRandomString(50)
 		state.ItemIDs[outputIndex] = itemID
 		state.ToolCallIDs[outputIndex] = toolUseID
 		state.ToolCallNames[outputIndex] = fc.Name
-		if len(part.ThoughtSignature) > 0 && !strings.Contains(toolUseID, thoughtSignatureSeparator) {
-			toolUseID = fmt.Sprintf("%s%s%s", toolUseID, thoughtSignatureSeparator, base64.RawURLEncoding.EncodeToString(part.ThoughtSignature))
-		}
 		call.begin(outputIndex, toolUseID, fc.Name)
 		call.itemID = itemID
+		call.sig = part.ThoughtSignature
 		state.HasStartedToolCall = true
 		item := &schemas.ResponsesMessage{
 			ID:     &itemID,
@@ -571,6 +569,7 @@ func processGeminiStreamedFunctionCallPart(part *Part, state *GeminiResponsesStr
 				Name:      &fc.Name,
 				Arguments: schemas.Ptr(""),
 			},
+			ProviderNativeParts: callSignaturePayload(part.ThoughtSignature),
 		}
 		if state.ClientToolSearchName != "" && fc.Name == state.ClientToolSearchName {
 			// A client tool_search_call carries its arguments whole, so none stream as deltas.
@@ -624,7 +623,7 @@ func closeGeminiStreamedCall(state *GeminiResponsesStreamState, complete bool, s
 		call.end()
 	}
 	responses := streamedArgsDeltaEvent(state, sequenceNumber)
-	outputIndex, itemID, callID, name := call.index, call.itemID, call.callID, call.name
+	outputIndex, itemID, callID, name, signature := call.index, call.itemID, call.callID, call.name, call.sig
 	args := string(call.text)
 	status := "incomplete"
 	if complete {
@@ -648,6 +647,7 @@ func closeGeminiStreamedCall(state *GeminiResponsesStreamState, complete bool, s
 			Name:      &name,
 			Arguments: &args,
 		},
+		ProviderNativeParts: callSignaturePayload(signature),
 	}
 	if state.ClientToolSearchName != "" && name == state.ClientToolSearchName {
 		toClientToolSearchCall(item)
@@ -660,6 +660,10 @@ func closeGeminiStreamedCall(state *GeminiResponsesStreamState, complete bool, s
 		Item:           item,
 	})
 	call.reset()
+	// A call that was cut off is left out of a replay, so only a complete one gets the item.
+	if complete {
+		responses = append(responses, callSignatureReasoningEvents(signature, state, sequenceNumber+len(responses))...)
+	}
 	return responses
 }
 
@@ -1100,6 +1104,7 @@ type geminiEgressCall struct {
 	outputIndex int
 	name        string
 	callID      string
+	signature   []byte // thought signature of the call's item
 	enc         geminiArgsEncoder
 	fed         int    // bytes of the arguments received
 	held        []byte // arguments received before the call went on the wire
@@ -1124,8 +1129,8 @@ func (s *BifrostToGeminiStreamState) streamedCallAt(outputIndex *int) *geminiEgr
 }
 
 // streamedCallAdded queues a function call; the first in line goes on the wire.
-func (s *BifrostToGeminiStreamState) streamedCallAdded(outputIndex *int, name, callID string) []*Part {
-	call := &geminiEgressCall{name: name, callID: callID}
+func (s *BifrostToGeminiStreamState) streamedCallAdded(outputIndex *int, name, callID string, signature []byte) []*Part {
+	call := &geminiEgressCall{name: name, callID: callID, signature: signature}
 	if outputIndex != nil {
 		call.outputIndex = *outputIndex
 	}
@@ -1204,11 +1209,11 @@ func (s *BifrostToGeminiStreamState) drainStreamedCalls() []*Part {
 	return parts
 }
 
-// startPart opens the call: name, id and the thought signature its call id carries, as the
-// whole call's part on this route does.
+// startPart opens the call: name, id and the thought signature of its item (or the one its
+// call id carries), as the whole call's part on this route does.
 func (c *geminiEgressCall) startPart() *Part {
-	part := &Part{FunctionCall: &FunctionCall{Name: c.name, ID: c.callID, WillContinue: new(true)}}
-	if _, sig, ok := strings.Cut(c.callID, thoughtSignatureSeparator); ok {
+	part := &Part{FunctionCall: &FunctionCall{Name: c.name, ID: c.callID, WillContinue: new(true)}, ThoughtSignature: c.signature}
+	if _, sig, ok := strings.Cut(c.callID, thoughtSignatureSeparator); ok && len(c.signature) == 0 {
 		if decoded, err := base64.RawURLEncoding.DecodeString(sig); err == nil {
 			part.ThoughtSignature = decoded
 		}

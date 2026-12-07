@@ -377,7 +377,7 @@ func (response *GenerateContentResponse) ToResponsesBifrostResponsesResponse() *
 			bifrostResp.Output = outputMessages
 		}
 		if bifrostResp.Status != nil && *bifrostResp.Status == schemas.ResponsesResponseStatusIncomplete {
-			schemas.MarkTruncatedOutputItem(bifrostResp.Output)
+			markTruncatedGeminiOutputItem(bifrostResp.Output)
 		}
 
 		// safetyRatings, avgLogprobs, and the native responseId have no field in Bifrost's
@@ -1081,9 +1081,22 @@ type BifrostToGeminiStreamState struct {
 	ToolCallNames map[int]string // Maps output_index to tool name
 	ToolCallIDs   map[int]string // Maps output_index to tool call ID
 
+	callSignatures map[int][]byte // output_index to the thought signature its function call item carries
+
 	StreamFunctionCallArguments bool                // the client asked for partialArgs (streamFunctionCallArguments)
 	streamedCalls               []*geminiEgressCall // calls not yet ended, in output order
 	heldParts                   []*Part             // other parts that arrived while a call was on the wire
+}
+
+// isCallSignature reports whether sig already went out on a function call of this stream, whose
+// reasoning item must not repeat it as a part of its own.
+func (s *BifrostToGeminiStreamState) isCallSignature(sig []byte) bool {
+	for _, signature := range s.callSignatures {
+		if bytes.Equal(signature, sig) {
+			return true
+		}
+	}
+	return false
 }
 
 // NewBifrostToGeminiStreamState creates a new state for Bifrost→Gemini streaming
@@ -1272,24 +1285,20 @@ func ToGeminiResponsesStreamResponse(bifrostResp *schemas.BifrostResponsesStream
 				functionCall.Name = *name
 			}
 
-			var thoughtSig string
-			if callID != nil {
-				// Extract thought signature from CallID if present
-				if strings.Contains(*callID, thoughtSignatureSeparator) {
-					parts := strings.SplitN(*callID, thoughtSignatureSeparator, 2)
-					if len(parts) == 2 {
-						thoughtSig = parts[1]
-					}
-				}
-				functionCall.ID = *callID
-			}
 			functionCallPart := &Part{
 				FunctionCall: functionCall,
 			}
-			if thoughtSig != "" {
-				if decodedSig, err := base64.RawURLEncoding.DecodeString(thoughtSig); err == nil {
-					functionCallPart.ThoughtSignature = decodedSig
+			if state != nil && bifrostResp.OutputIndex != nil {
+				functionCallPart.ThoughtSignature = state.callSignatures[*bifrostResp.OutputIndex]
+			}
+			if callID != nil {
+				// A call id from another converter may still carry its signature.
+				if _, encoded, ok := strings.Cut(*callID, thoughtSignatureSeparator); ok && len(functionCallPart.ThoughtSignature) == 0 {
+					if decodedSig, err := base64.RawURLEncoding.DecodeString(encoded); err == nil {
+						functionCallPart.ThoughtSignature = decodedSig
+					}
 				}
+				functionCall.ID = *callID
 			}
 			candidate.Content.Parts = append(candidate.Content.Parts, functionCallPart)
 		}
@@ -1309,7 +1318,7 @@ func ToGeminiResponsesStreamResponse(bifrostResp *schemas.BifrostResponsesStream
 			// encodes, so emitting both would hand the client the signature twice.
 			if native := nativePartsFromItem(bifrostResp.Item); len(native) > 0 {
 				candidate.Content.Parts = append(candidate.Content.Parts, native...)
-			} else if sig := thoughtSignatureFromEncryptedContent(bifrostResp.Item.ResponsesReasoning.EncryptedContent); sig != nil {
+			} else if sig := thoughtSignatureFromEncryptedContent(bifrostResp.Item.ResponsesReasoning.EncryptedContent); sig != nil && !state.isCallSignature(sig) {
 				candidate.Content.Parts = append(candidate.Content.Parts, &Part{ThoughtSignature: sig})
 			}
 		}
@@ -1327,6 +1336,13 @@ func ToGeminiResponsesStreamResponse(bifrostResp *schemas.BifrostResponsesStream
 			if bifrostResp.Item.ResponsesToolMessage.CallID != nil {
 				state.ToolCallIDs[outputIndex] = *bifrostResp.Item.ResponsesToolMessage.CallID
 			}
+			signature := callSignatureFromItem(bifrostResp.Item)
+			if len(signature) > 0 {
+				if state.callSignatures == nil {
+					state.callSignatures = make(map[int][]byte)
+				}
+				state.callSignatures[outputIndex] = signature
+			}
 			if state.StreamFunctionCallArguments {
 				var name, callID string
 				if bifrostResp.Item.ResponsesToolMessage.Name != nil {
@@ -1335,7 +1351,7 @@ func ToGeminiResponsesStreamResponse(bifrostResp *schemas.BifrostResponsesStream
 				if bifrostResp.Item.ResponsesToolMessage.CallID != nil {
 					callID = *bifrostResp.Item.ResponsesToolMessage.CallID
 				}
-				candidate.Content.Parts = append(candidate.Content.Parts, state.streamedCallAdded(bifrostResp.OutputIndex, name, callID)...)
+				candidate.Content.Parts = append(candidate.Content.Parts, state.streamedCallAdded(bifrostResp.OutputIndex, name, callID, signature)...)
 			}
 		}
 		// Fall through to the emptiness check below rather than returning unconditionally:
@@ -2149,6 +2165,11 @@ func nativePartPayload(part *Part) json.RawMessage {
 	if part == nil || (part.ToolCall == nil && part.ToolResponse == nil) {
 		return nil
 	}
+	return nativePartPayloadOf(part)
+}
+
+// nativePartPayloadOf serializes part as the one-element array nativePartsFromItem reads.
+func nativePartPayloadOf(part *Part) json.RawMessage {
 	encoded, err := sonic.Marshal([]*Part{part})
 	if err != nil {
 		return nil
@@ -2182,14 +2203,15 @@ func processGeminiFunctionCallPart(part *Part, state *GeminiResponsesStreamState
 
 	toolUseID := part.FunctionCall.ID
 	if toolUseID == "" {
-		toolUseID = part.FunctionCall.Name // Fallback to name as ID
+		toolUseID = newGeminiCallID()
 	}
 
-	// The item id stays short; the thought signature rides only on call_id.
+	// The item id and call_id stay short; the thought signature follows on a reasoning item.
 	itemID := "fc_" + schemas.GetRandomString(50)
 	state.ItemIDs[outputIndex] = itemID
 	state.ToolCallIDs[outputIndex] = toolUseID
 	state.ToolCallNames[outputIndex] = part.FunctionCall.Name
+	callSignature := callSignaturePayload(part.ThoughtSignature)
 
 	// Convert args to JSON string
 	argsJSON := ""
@@ -2197,12 +2219,6 @@ func processGeminiFunctionCallPart(part *Part, state *GeminiResponsesStreamState
 		argsJSON = string(part.FunctionCall.Args)
 	}
 	state.ToolArgumentBuffers[outputIndex] = argsJSON
-
-	// Attach thought signature to ID if present
-	if len(part.ThoughtSignature) > 0 && !strings.Contains(toolUseID, thoughtSignatureSeparator) {
-		encoded := base64.RawURLEncoding.EncodeToString(part.ThoughtSignature)
-		toolUseID = fmt.Sprintf("%s%s%s", toolUseID, thoughtSignatureSeparator, encoded)
-	}
 
 	// Emit output_item.added for function call
 	status := "in_progress"
@@ -2220,6 +2236,7 @@ func processGeminiFunctionCallPart(part *Part, state *GeminiResponsesStreamState
 				Name:      &part.FunctionCall.Name,
 				Arguments: schemas.Ptr(""),
 			},
+			ProviderNativeParts: callSignature,
 		},
 	}
 
@@ -2236,6 +2253,7 @@ func processGeminiFunctionCallPart(part *Part, state *GeminiResponsesStreamState
 			Type:                 schemas.Ptr(schemas.ResponsesMessageTypeFunctionCall),
 			Status:               schemas.Ptr("completed"),
 			ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: &toolUseID, Name: &part.FunctionCall.Name, Arguments: &args},
+			ProviderNativeParts:  callSignature,
 		}
 		toClientToolSearchCall(doneItem)
 		responses = append(responses, &schemas.BifrostResponsesStreamResponse{
@@ -2247,7 +2265,7 @@ func processGeminiFunctionCallPart(part *Part, state *GeminiResponsesStreamState
 		})
 		delete(state.ToolArgumentBuffers, outputIndex)
 		state.HasStartedToolCall = true
-		return responses
+		return append(responses, callSignatureReasoningEvents(part.ThoughtSignature, state, sequenceNumber+len(responses))...)
 	}
 
 	// Gemini sends each function call whole, so its arguments go out in one delta.
@@ -2285,6 +2303,7 @@ func processGeminiFunctionCallPart(part *Part, state *GeminiResponsesStreamState
 				Name:      &part.FunctionCall.Name,
 				Arguments: &argsJSON,
 			},
+			ProviderNativeParts: callSignature,
 		},
 	}
 
@@ -2294,7 +2313,86 @@ func processGeminiFunctionCallPart(part *Part, state *GeminiResponsesStreamState
 
 	state.HasStartedToolCall = true
 
-	return responses
+	return append(responses, callSignatureReasoningEvents(part.ThoughtSignature, state, sequenceNumber+len(responses))...)
+}
+
+// callSignaturePayload carries a function call's thought signature on its item, so the native
+// egress can put it back on the functionCall part. Returns nil when the call is unsigned.
+func callSignaturePayload(signature []byte) json.RawMessage {
+	if len(signature) == 0 {
+		return nil
+	}
+	return nativePartPayloadOf(&Part{ThoughtSignature: signature})
+}
+
+// callSignatureFromItem recovers the signature callSignaturePayload stored on a function call item.
+func callSignatureFromItem(item *schemas.ResponsesMessage) []byte {
+	if parts := nativePartsFromItem(item); len(parts) == 1 && parts[0] != nil {
+		return parts[0].ThoughtSignature
+	}
+	return nil
+}
+
+// newGeminiCallID mints the call_id of a function call Gemini returned without an id, so each
+// call of a response, and of the turns after it, has an id of its own.
+func newGeminiCallID() string {
+	return "bf_call_" + schemas.GetRandomString(24)
+}
+
+// isCallSignatureItem reports whether item is the reasoning item that carries only a function
+// call's thought signature.
+func isCallSignatureItem(item *schemas.ResponsesMessage) bool {
+	return item.Type != nil && *item.Type == schemas.ResponsesMessageTypeReasoning &&
+		item.Content == nil && item.ResponsesReasoning != nil &&
+		item.ResponsesReasoning.EncryptedContent != nil && len(item.ResponsesReasoning.Summary) == 0
+}
+
+// isFunctionCallItem reports whether item is a function call.
+func isFunctionCallItem(item *schemas.ResponsesMessage) bool {
+	return item.Type != nil && *item.Type == schemas.ResponsesMessageTypeFunctionCall && item.ResponsesToolMessage != nil
+}
+
+// callSignatureBefore returns the thought signature of the function call at messages[i] when it
+// arrives on a signature item right before the call, as a client that orders reasoning ahead of
+// its tool call sends it. It returns nil when the call carries its signature another way (on its
+// call id, or on the item after it), or when the item before belongs to the call before that.
+func callSignatureBefore(messages []schemas.ResponsesMessage, i int) []byte {
+	if i < 1 || i >= len(messages) || !isCallSignatureItem(&messages[i-1]) {
+		return nil
+	}
+	if i >= 2 && isFunctionCallItem(&messages[i-2]) {
+		return nil
+	}
+	if call := messages[i].ResponsesToolMessage; call != nil && call.CallID != nil && strings.Contains(*call.CallID, thoughtSignatureSeparator) {
+		return nil
+	}
+	if i+1 < len(messages) {
+		next := &messages[i+1]
+		if next.Type != nil && *next.Type == schemas.ResponsesMessageTypeReasoning && next.ResponsesReasoning != nil && next.ResponsesReasoning.EncryptedContent != nil {
+			return nil
+		}
+	}
+	return thoughtSignatureFromEncryptedContent(messages[i-1].ResponsesReasoning.EncryptedContent)
+}
+
+// markTruncatedGeminiOutputItem marks the item a truncated turn was writing as incomplete. A
+// function call's signature item follows the call, so the call before it is the one marked.
+func markTruncatedGeminiOutputItem(output []schemas.ResponsesMessage) {
+	if n := len(output); n >= 2 && isCallSignatureItem(&output[n-1]) && output[n-2].Type != nil &&
+		(*output[n-2].Type == schemas.ResponsesMessageTypeFunctionCall || *output[n-2].Type == schemas.ResponsesMessageTypeToolSearchCall) {
+		output = output[:n-1]
+	}
+	schemas.MarkTruncatedOutputItem(output)
+}
+
+// callSignatureReasoningEvents emits the reasoning item that carries a function call's thought
+// signature as encrypted_content, right after the call's item. call_id stays the id Gemini
+// issued, and a replay reads the signature back from this item.
+func callSignatureReasoningEvents(signature []byte, state *GeminiResponsesStreamState, sequenceNumber int) []*schemas.BifrostResponsesStreamResponse {
+	if len(signature) == 0 {
+		return nil
+	}
+	return processGeminiThoughtSignaturePart(&Part{ThoughtSignature: signature}, state, sequenceNumber)
 }
 
 // geminiCodeInterpreterItem rebuilds the code_interpreter_call item for the currently
@@ -2942,7 +3040,7 @@ func closeGeminiOpenItems(state *GeminiResponsesStreamState, groundingMetadata *
 	terminalType := schemas.ResponsesStreamResponseTypeCompleted
 	if completedResp.Status != nil && *completedResp.Status == schemas.ResponsesResponseStatusIncomplete {
 		terminalType = schemas.ResponsesStreamResponseTypeIncomplete
-		schemas.MarkTruncatedOutputItem(completedResp.Output)
+		markTruncatedGeminiOutputItem(completedResp.Output)
 	} else if state.PromptBlockError != nil {
 		// A refused prompt ends in response.failed; candidate-level errors keep response.completed.
 		terminalType = schemas.ResponsesStreamResponseTypeFailed
@@ -4278,13 +4376,7 @@ func convertGeminiCandidatesToResponsesOutput(candidates []*Candidate, messageID
 
 				callID := part.FunctionCall.ID
 				if strings.TrimSpace(callID) == "" {
-					callID = part.FunctionCall.Name
-				}
-
-				// Attach thought signature to callID (same as streaming path)
-				if len(part.ThoughtSignature) > 0 && !strings.Contains(callID, thoughtSignatureSeparator) {
-					thoughtSig := base64.RawURLEncoding.EncodeToString(part.ThoughtSignature)
-					callID = fmt.Sprintf("%s%s%s", callID, thoughtSignatureSeparator, thoughtSig)
+					callID = newGeminiCallID()
 				}
 
 				name := part.FunctionCall.Name
@@ -4301,6 +4393,11 @@ func convertGeminiCandidatesToResponsesOutput(candidates []*Candidate, messageID
 					ResponsesToolMessage: toolMsg,
 				}
 				messages = append(messages, msg)
+				// call_id stays the id Gemini issued; the signature follows on a reasoning item.
+				if sigMsg, ok := reasoningFromThoughtSignature(part); ok {
+					sigMsg.ID = schemas.Ptr(generateItemID(&messageID, "reasoning", len(messages)))
+					messages = append(messages, sigMsg)
+				}
 
 			case part.FunctionResponse != nil:
 				// Function response message
@@ -5413,7 +5510,9 @@ func convertResponsesMessagesToGeminiContents(messages []schemas.ResponsesMessag
 			consumedByLookAhead := i > 0 &&
 				messages[i-1].Type != nil &&
 				*messages[i-1].Type == schemas.ResponsesMessageTypeFunctionCall
-			if !consumedByLookAhead {
+			// A signature item ahead of its call goes back on that call (callSignatureBefore).
+			consumedByNextCall := i+1 < len(messages) && isFunctionCallItem(&messages[i+1]) && callSignatureBefore(messages, i+1) != nil
+			if !consumedByLookAhead && !consumedByNextCall {
 				if sig := thoughtSignatureFromEncryptedContent(msg.ResponsesReasoning.EncryptedContent); sig != nil {
 					parts = append(parts, &Part{ThoughtSignature: sig})
 				}
@@ -5571,6 +5670,11 @@ func convertResponsesMessagesToGeminiContents(messages []schemas.ResponsesMessag
 								part.ThoughtSignature = decodedSig
 							}
 						}
+					}
+
+					// A client that orders reasoning ahead of its tool call sends the signature item first.
+					if part.ThoughtSignature == nil {
+						part.ThoughtSignature = callSignatureBefore(messages, i)
 					}
 
 					if part.ThoughtSignature == nil {
