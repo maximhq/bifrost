@@ -62,7 +62,7 @@ export function MCPUsageGuideSheet() {
 	const debouncedVirtualKeySearch = useDebouncedValue(virtualKeySearch, 250);
 
 	// ── Queries ──────────────────────────────────────────────────────────
-	const { data: bifrostConfig } = useGetCoreConfigQuery({ fromDB: true }, { skip: !open });
+	const { data: bifrostConfig, isError: configFailed } = useGetCoreConfigQuery({ fromDB: true }, { skip: !open });
 	// The identity-provider path is enterprise-only and needs an enabled provider to
 	// authenticate against. The SCIM query is stubbed to [] in OSS builds. Each lookup
 	// is skipped without the View its endpoint needs, so a caller missing one sees no
@@ -149,7 +149,11 @@ export function MCPUsageGuideSheet() {
 		idp_token: { label: t("usageGuide.idp"), description: t("usageGuide.idpDesc") },
 	};
 
-	const canGenerateCommand = usesVirtualKey ? !!selectedVirtualKey && (serverScope === "all" || selectedServers.length > 0) : true;
+	// No command until the config has answered (or failed, leaving the headers default), since its
+	// auth mode decides which methods work.
+	const configSettled = !!bifrostConfig || configFailed;
+	const canGenerateCommand =
+		configSettled && (usesVirtualKey ? !!selectedVirtualKey && (serverScope === "all" || selectedServers.length > 0) : true);
 	const emptyMessage = selectedVirtualKey ? t("usageGuide.selectServersOrRoot") : t("usageGuide.selectVirtualKey");
 
 	// ── Effects ──────────────────────────────────────────────────────────
