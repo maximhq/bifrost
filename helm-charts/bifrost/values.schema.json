@@ -74,7 +74,7 @@
           "properties": {
             "create": {
               "type": "boolean",
-              "description": "Create the ClusterRole/ClusterRoleBinding that lets the gateway read the kube-system namespace (and the OpenShift ClusterVersion) for Bifrost Enterprise licenses bound to a cluster. Keep true unless the deploying account cannot create cluster-scoped RBAC."
+              "description": "Create a ClusterRole and ClusterRoleBinding to read the kube-system namespace and OpenShift clusterversions/version. Set false if the deploying account cannot create cluster-scoped RBAC."
             }
           },
           "additionalProperties": false
