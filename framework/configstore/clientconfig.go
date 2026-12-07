@@ -2011,6 +2011,12 @@ func GenerateRateLimitHash(rl tables.TableRateLimit) (string, error) {
 		hash.Write([]byte(*rl.RequestResetDuration))
 	}
 
+	// Hash ExcludeCachedReadTokens only when set, under its own tag, so a limit
+	// that leaves it off keeps the hash it had before the flag existed.
+	if rl.ExcludeCachedReadTokens {
+		hash.Write([]byte("exclude_cached_read_tokens:true"))
+	}
+
 	return hex.EncodeToString(hash.Sum(nil)), nil
 }
 
