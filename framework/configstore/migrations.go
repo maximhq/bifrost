@@ -18572,8 +18572,14 @@ func migrationAddOauthUpstreamKindColumns(ctx context.Context, db *gorm.DB, logg
 	migrationName := "add_oauth_upstream_kind_columns"
 	logger.Info("[configstore] starting migration %s", migrationName)
 	defer logger.Info("[configstore] finished migration %s", migrationName)
+	return RunSingleMigration(ctx, nil, db, logger, oauthUpstreamKindColumnsMigration(ctx, logger, migrationName))
+}
+
+// oauthUpstreamKindColumnsMigration builds the migration applied by
+// migrationAddOauthUpstreamKindColumns, so tests exercise its callbacks.
+func oauthUpstreamKindColumnsMigration(ctx context.Context, logger schemas.Logger, migrationName string) *migrator.Migration {
 	models := []any{&tables.TableMCPOauthToken{}, &tables.TableMCPOauthFlow{}}
-	return RunSingleMigration(ctx, nil, db, logger, &migrator.Migration{
+	return &migrator.Migration{
 		ID: migrationName,
 		Migrate: func(tx *gorm.DB) error {
 			tx = tx.WithContext(ctx)
@@ -18596,6 +18602,14 @@ func migrationAddOauthUpstreamKindColumns(ctx context.Context, db *gorm.DB, logg
 			}
 			for _, model := range models {
 				for _, column := range []string{"agent_name", "upstream_kind"} {
+					if tx.Dialector.Name() == "sqlite" {
+						// The driver's DropColumn rebuilds the table, which loses its
+						// other indexes; SQLite drops an unindexed column in place.
+						if err := dropSQLiteColumnInPlace(tx, model, column); err != nil {
+							return err
+						}
+						continue
+					}
 					if err := dropColumnIfExists(tx, logger, model, column); err != nil {
 						return err
 					}
@@ -18603,7 +18617,23 @@ func migrationAddOauthUpstreamKindColumns(ctx context.Context, db *gorm.DB, logg
 			}
 			return nil
 		},
-	})
+	}
+}
+
+// dropSQLiteColumnInPlace drops column with ALTER TABLE, after the index its
+// struct tag builds, keeping every other index on the table.
+func dropSQLiteColumnInPlace(tx *gorm.DB, model any, column string) error {
+	if !tx.Migrator().HasColumn(model, column) {
+		return nil
+	}
+	stmt := &gorm.Statement{DB: tx}
+	if err := stmt.Parse(model); err != nil {
+		return err
+	}
+	if err := tx.Exec("DROP INDEX IF EXISTS " + "idx_" + stmt.Table + "_" + column).Error; err != nil {
+		return err
+	}
+	return tx.Exec("ALTER TABLE ? DROP COLUMN ?", clause.Table{Name: stmt.Table}, clause.Column{Name: column}).Error
 }
 
 // oauthUpstreamIndex is one index migrationAddOauthUpstreamKindIndexes builds.
