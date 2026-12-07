@@ -62,6 +62,7 @@ If the card offers alternatives, select a **Card requirement**. Names joined wit
 | Headers | The required header values, such as `Authorization: Bearer …` or `X-Agent-Key` |
 | OAuth 2.0 client credentials | Client ID, client secret, token endpoint or discovery information, and any required scopes or resource |
 | No authentication | No runtime credential. Custom TLS can still be configured. |
+| Token exchange (Enterprise) | The identity-provider settings that exchange each caller's identity for a token scoped to the agent. See [Call the agent as the caller](#call-the-agent-as-the-caller-token-exchange). |
 
 ### Additional agent endpoints
 
@@ -197,6 +198,169 @@ This option applies to request authentication. Card authentication is always con
 <Warning>
 Selecting **No authentication** means Bifrost sends no configured runtime credential. Use it when your agent accepts unauthenticated requests or authenticates with the caller's forwarded credential.
 </Warning>
+
+## Call the agent as the caller (token exchange)
+
+With headers or OAuth client credentials, every caller reaches your agent with the same service identity. With `runtime_auth.type: "token_exchange"`, Bifrost exchanges each caller's identity at your identity provider for a short-lived token scoped to the agent, and sends it as `Authorization: Bearer <exchanged token>` on every call it proxies. Your agent sees, and can authorize, each user.
+
+The `token_exchange` block is the same one MCP clients use, with both profiles:
+
+| Profile | `token_exchange.profile` | Upstream token issued by |
+| --- | --- | --- |
+| Direct (on-behalf-of, RFC 8693 or Entra OBO) | `""` (default) | Your identity provider |
+| Cross App Access (ID-JAG) | `"id_jag"` | The agent's own authorization server, which redeems an ID-JAG from Okta |
+
+<Note>
+Token exchange is a **Bifrost Enterprise** feature and needs an identity provider with an exchange client configured. It is available for request authentication only: card discovery never carries a caller's identity, so `discovery_auth` cannot use it. Set up your identity provider first: see [Token Exchange: Identity Provider Setup](/enterprise/token-exchange-identity-providers) for Okta, Microsoft Entra ID and identity providers on a private network.
+</Note>
+
+### Configure token exchange
+
+<Tabs group="config-method">
+<Tab title="Web UI">
+1. In **Agent Gateway**, add or edit an agent and fetch its card.
+2. Under **Request authentication**, turn on **Configure manually** and set the type to **Token exchange (on-behalf-of)**. The option is shown only on Bifrost Enterprise with an identity provider configured.
+3. Fill in the same fields as an MCP client's token exchange: **Audience**, the **Exchange application** (a dedicated application with its client ID and secret, or the identity provider application), and optionally the **Authorization Server URL** and **Scopes**. For Cross App Access, choose the ID-JAG profile and enter Bifrost's client at the agent's authorization server.
+4. Save the registration.
+
+While token exchange is selected, the same-header option **Use the incoming Bifrost authentication** is not available, so the caller's own token never replaces the exchanged one.
+</Tab>
+<Tab title="API">
+Send the block in `runtime_auth` on `POST /api/agents` or `PUT /api/agents/{name}`. Updates replace the registration, including `runtime_auth`.
+
+```bash
+curl -X POST http://localhost:8080/api/agents \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "expense-agent",
+    "agent_card_url": "https://expenses.example.com/.well-known/agent-card.json",
+    "enabled": true,
+    "runtime_auth": {
+      "type": "token_exchange",
+      "advanced": true,
+      "token_exchange": {
+        "audience": "api://expense-agent",
+        "client_id": "env.EXPENSE_EXCHANGE_CLIENT_ID",
+        "client_secret": "env.EXPENSE_EXCHANGE_CLIENT_SECRET",
+        "scopes": ["expenses.access"]
+      }
+    }
+  }'
+```
+
+Responses mask every token-exchange secret (`client_id`, `client_secret`, `resource_client_id`, `resource_client_secret`, `resource_private_key`) as `<REDACTED>`. Send a masked value back on an update to keep the stored secret. For the ID-JAG profile, changing `audience`, `resource_token_endpoint` or `resource_assertion_audience` requires resending the resource client secret or private key, since the stored one was never paired with the new target. Secrets are encrypted at rest when `encryption_key` or `BIFROST_ENCRYPTION_KEY` is set.
+</Tab>
+<Tab title="config.json">
+```json
+{
+  "agents": [
+    {
+      "name": "expense-agent",
+      "agent_card_url": "https://expenses.example.com/.well-known/agent-card.json",
+      "runtime_auth": {
+        "type": "token_exchange",
+        "advanced": true,
+        "token_exchange": {
+          "audience": "api://expense-agent",
+          "client_id": "env.EXPENSE_EXCHANGE_CLIENT_ID",
+          "client_secret": "env.EXPENSE_EXCHANGE_CLIENT_SECRET",
+          "scopes": ["expenses.access"]
+        }
+      }
+    }
+  ]
+}
+```
+
+For Microsoft Entra ID, exchange as the SSO application instead of a dedicated one:
+
+```json
+"token_exchange": {
+  "audience": "<entra-resource-app-client-id>",
+  "use_idp_credentials": true
+}
+```
+
+For Cross App Access:
+
+```json
+"token_exchange": {
+  "profile": "id_jag",
+  "audience": "https://auth.expenses.example.com",
+  "scopes": ["expenses.read"],
+  "resource_client_id": "env.EXPENSE_XAA_CLIENT_ID",
+  "resource_client_secret": "env.EXPENSE_XAA_CLIENT_SECRET"
+}
+```
+
+config.json checks only that the build is Bifrost Enterprise: on an OSS build, and for an invalid block, the agent is skipped at startup with a log naming it. Whether the identity provider can exchange is known only once it is set up, so an agent declared before that fails its calls with `Internal` until it is.
+</Tab>
+<Tab title="Helm">
+Agent entries use the config.json field names unchanged.
+
+```yaml
+bifrost:
+  agents:
+    - name: expense-agent
+      agent_card_url: https://expenses.example.com/.well-known/agent-card.json
+      runtime_auth:
+        type: token_exchange
+        advanced: true
+        token_exchange:
+          audience: api://expense-agent
+          client_id: env.EXPENSE_EXCHANGE_CLIENT_ID
+          client_secret: env.EXPENSE_EXCHANGE_CLIENT_SECRET
+          scopes:
+            - expenses.access
+```
+</Tab>
+</Tabs>
+
+The fields are the same as for MCP: see the [token exchange configuration reference](/mcp/auth/token-exchange#configuration-reference) and the [Cross App Access fields](/mcp/auth/cross-app-access#setup). Agents keep no admin discovery credential, so `offline_access` is not needed in `scopes`.
+
+Bifrost refuses to create or update an agent with token exchange when:
+
+- the build is not Bifrost Enterprise, or no identity provider with an exchange client is configured;
+- the `token_exchange` block is invalid, for example with no `audience`, or no `client_id` while `use_idp_credentials` is off and the profile is direct;
+- `discovery_auth` uses `token_exchange`;
+- `forward_accepted_credential_overrides_auth` is `true`, since it would send the caller's own token to the agent;
+- `dual_credential_conflict_behavior` is `error`. The other direction is refused too: the behavior cannot be set to `error` while any agent or MCP client uses token exchange. See [Requests with both an identity token and a virtual key](/enterprise/user-provisioning#requests-with-both-an-identity-token-and-a-virtual-key).
+
+### How calls are exchanged
+
+1. Bifrost authenticates the caller and runs access checks, budgets and rate limits first. A denied request never reaches the identity provider.
+2. Bifrost looks up an exchanged token for this caller and agent, and exchanges on a miss.
+3. The call goes to the agent with `Authorization: Bearer <exchanged token>`. Bifrost manages this header: the [caller header lists](#choose-which-caller-headers-reach-the-agent) never filter it, and the caller's own identity-provider token is never sent to the agent.
+
+Every call Bifrost proxies to the agent carries the exchanged token: send message, streaming send, task resubscription, get task, list tasks, cancel task, get extended agent card, create task push notification config (including the delete Bifrost sends to undo a create that failed locally), and delete task push notification config. Get and list task push notification config are answered by Bifrost from its own records and make no call to the agent, so they exchange nothing.
+
+Exchanged tokens are cached per caller and agent until shortly before they expire. Updating, reloading or deleting the agent drops its cached tokens on every node of a cluster. If the agent answers `401`, Bifrost drops that caller's token for the agent and returns the error without retrying; the next request exchanges again.
+
+Bifrost fails closed: without an exchanged token, nothing is sent to the agent.
+
+### Who can call through token exchange
+
+- **Direct profile**: the subject is the caller's identity-provider token, validated by Bifrost. Over HTTP it comes from `Authorization: Bearer <IdP token>`, also when the request carries a virtual key and [`dual_credential_conflict_behavior`](/enterprise/user-provisioning#requests-with-both-an-identity-token-and-a-virtual-key) is `prefer_vk`. A virtual key alone carries nothing to exchange, so the call fails with `Unauthenticated`.
+- **ID-JAG profile**: the subject is always the user's Bifrost SSO sign-in, never the token on the request, which only identifies the caller. A caller who authenticates with an identity-provider token but has never signed in to Bifrost gets `Unauthenticated` on every call, over HTTP and gRPC. Have them sign in to the Bifrost dashboard once.
+- **gRPC**: an identity-provider token in the `authorization` metadata is the subject. gRPC has no Bifrost sign-in to fall back on for the direct profile. A gRPC caller that sends both a virtual key and an identity-provider token is authenticated by the virtual key, and no exchange takes place, so the call fails with `Unauthenticated`.
+
+### Errors
+
+Exchange failures return native A2A errors on every binding:
+
+| Cause | A2A error | JSON-RPC | HTTP+JSON | gRPC |
+| --- | --- | --- | --- | --- |
+| No subject to exchange, the Bifrost sign-in expired, or the identity provider rejected the subject | `Unauthenticated` | `-31401` | `401 UNAUTHENTICATED` | `UNAUTHENTICATED` |
+| The identity provider refused the exchange for another reason, such as a client or audience it does not accept | `Unauthorized` | `-31403` | `403 PERMISSION_DENIED` | `PERMISSION_DENIED` |
+| The identity provider is unavailable, a transient failure, or token exchange is not set up | `Internal` | `-32603` | `500 INTERNAL` | `INTERNAL` |
+
+These are failed operations in **Agent Logs**, not [authentication refusals](#when-authentication-fails): Bifrost accepted the caller and could not obtain a token for the agent.
+
+### Things to know
+
+- **Identity provider network access.** Token-exchange requests follow the MCP **OAuth Private Network Allowlist**, not `a2a_private_allowlist` or the agent's `credential_origins`. An agent last saved while dashboard authentication was off can reach only public identity-provider and authorization-server addresses; saving it again as an authenticated admin lifts that. See [Identity providers on a private network](/enterprise/token-exchange-identity-providers#identity-providers-on-a-private-network).
+- **Push notification config reads are not checked per caller.** Bifrost answers get and list task push notification config from its own records without checking that the caller created the configuration. Any caller allowed to reach the agent who knows a task ID can read its push configurations, including callback URLs.
+- **Clusters.** Upgrade every node before registering a token-exchange agent. A node running an older version does not know the type and fails every call to that agent, without sending anything to it.
 
 <span id="forward-bifrost-authentication" />
 
@@ -394,6 +558,7 @@ Agent registrations are reconciled at startup. Keep the complete registration, i
 | --- | --- |
 | Card fetch fails | Card URL, card credentials, and the card connection's TLS settings. Runtime credentials do not authenticate this fetch. |
 | Card loads but requests are unauthorized upstream | Request authentication, selected card requirement, and the same-header forwarding policy. |
+| Token-exchange calls fail with `Unauthenticated`, `Unauthorized` or `Internal` | The caller's identity token or Bifrost sign-in, and the identity provider setup. See [token exchange errors](#errors). |
 | Registration reports a requirement mismatch | Refetch the card and choose a complete requirement, or deliberately configure authentication manually. |
 | LLM or MCP logs show a service key | Confirm your server reuses the forwarded caller credential instead of its shared service key. |
 | Bifrost refuses the caller | Check the client's Bifrost credential and [agent access](/features/agent-gateway/access-control). The refusal appears in Agent Logs with its reason. |

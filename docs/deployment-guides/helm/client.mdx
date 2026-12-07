@@ -352,4 +352,33 @@ bifrost:
 
 Adding an origin does not grant private-network access, and adding a host to the network allowlist does not approve a different runtime origin. If the card or OAuth server is also private, include its destination in `a2aPrivateAllowlist` too. See [Agent Gateway authentication](/features/agent-gateway/authentication#additional-agent-endpoints) for credentials and TLS examples.
 
-Agent entries use the config.json field names unchanged, including `credential_origins`, `allowed_caller_headers` and `denied_caller_headers`; the client value uses the chart's camelCase name. Registrations are reconciled at startup. See [source-of-truth behavior](/deployment-guides/config-json/source-of-truth) before managing the same agent through Helm and the dashboard.
+Agent entries use the config.json field names unchanged, including `credential_origins`, `allowed_caller_headers`, `denied_caller_headers` and `runtime_auth.token_exchange`; the client value uses the chart's camelCase name.
+
+On Bifrost Enterprise, an agent can call its upstream as each caller with `runtime_auth.type: token_exchange`. The `token_exchange` block takes the same fields as an MCP client's, in their config.json (snake_case) names:
+
+```yaml
+bifrost:
+  agents:
+    - name: expense-agent
+      agent_card_url: https://expenses.example.com/.well-known/agent-card.json
+      runtime_auth:
+        type: token_exchange
+        advanced: true
+        token_exchange:
+          audience: api://expense-agent
+          client_id: env.EXPENSE_EXCHANGE_CLIENT_ID
+          client_secret: env.EXPENSE_EXCHANGE_CLIENT_SECRET
+```
+
+`discovery_auth` does not accept `token_exchange`. Token-exchange requests to an identity provider on a private network need `bifrost.mcp.toolManagerConfig.oauthPrivateAllowlist`, not `a2aPrivateAllowlist`. The chart renders that allowlist only with `bifrost.mcp.enabled: true`, so set it even when no MCP servers are configured:
+
+```yaml
+bifrost:
+  mcp:
+    enabled: true
+    toolManagerConfig:
+      oauthPrivateAllowlist:
+        - idp.internal
+```
+
+See [Agent Gateway token exchange](/features/agent-gateway/authentication#call-the-agent-as-the-caller-token-exchange). Registrations are reconciled at startup. See [source-of-truth behavior](/deployment-guides/config-json/source-of-truth) before managing the same agent through Helm and the dashboard.

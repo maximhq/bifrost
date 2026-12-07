@@ -5854,8 +5854,11 @@
                 "description": "When forwarding the accepted credential, replace the configured runtime auth Authorization header with it instead of sending it alongside (default: false)."
               },
               "discovery_auth": {
-                "$ref": "#/properties/bifrost/properties/agents/$defs/upstreamAuth",
-                "description": "Authentication used when fetching the upstream Agent Card."
+                "allOf": [
+                  { "$ref": "#/properties/bifrost/properties/agents/$defs/upstreamAuth" },
+                  { "not": { "properties": { "type": { "const": "token_exchange" } }, "required": ["type"] } }
+                ],
+                "description": "Authentication used when fetching the upstream Agent Card. token_exchange is not accepted: card discovery never carries a caller identity."
               },
               "runtime_auth": {
                 "$ref": "#/properties/bifrost/properties/agents/$defs/upstreamAuth",
@@ -5886,7 +5889,15 @@
               }
             },
             "required": ["name", "agent_card_url"],
-            "additionalProperties": false
+            "additionalProperties": false,
+            "if": {
+              "properties": { "runtime_auth": { "properties": { "type": { "const": "token_exchange" } }, "required": ["type"] } },
+              "required": ["runtime_auth"]
+            },
+            "then": {
+              "$comment": "The caller's own token must never replace the exchanged one, so the override is refused with token exchange.",
+              "properties": { "forward_accepted_credential_overrides_auth": { "const": false } }
+            }
           },
           "$defs": {
             "upstreamAuth": {
@@ -5895,8 +5906,8 @@
               "properties": {
                 "type": {
                   "type": "string",
-                  "enum": ["none", "headers", "oauth"],
-                  "description": "Authentication type."
+                  "enum": ["none", "headers", "oauth", "token_exchange"],
+                  "description": "Authentication type. 'token_exchange' (runtime_auth only, Enterprise builds only) exchanges each caller's identity for a token scoped to the agent; it needs token_exchange."
                 },
                 "headers": {
                   "type": "object",
@@ -5940,6 +5951,9 @@
                   },
                   "additionalProperties": false
                 },
+                "token_exchange": {
+                  "$ref": "#/properties/bifrost/properties/agents/$defs/tokenExchange"
+                },
                 "security_schemes": {
                   "type": "array",
                   "items": { "type": "string" },
@@ -5978,8 +5992,155 @@
                       }
                     }
                   }
+                },
+                {
+                  "$comment": "token_exchange requires its block, and the block only applies to that type.",
+                  "if": {
+                    "properties": { "type": { "const": "token_exchange" } },
+                    "required": ["type"]
+                  },
+                  "then": { "required": ["token_exchange"] },
+                  "else": { "not": { "required": ["token_exchange"] } }
                 }
               ]
+            },
+            "tokenExchange": {
+              "type": "object",
+              "description": "Delegated token-exchange configuration for runtime_auth type 'token_exchange' (Enterprise builds only), with the same fields as an MCP client's token_exchange in their config.json names. Each caller's identity is exchanged at runtime for a short-lived token scoped to the agent, sent as Authorization: Bearer.",
+              "properties": {
+                "audience": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "Resource identifier the exchanged token is scoped to at the identity provider (e.g. 'api://expense-agent'). Required."
+                },
+                "use_idp_credentials": {
+                  "type": "boolean",
+                  "description": "When true, performs the exchange as the SSO login application itself instead of client_id/client_secret (which are then ignored). Required for Microsoft Entra ID. Always on for profile id_jag."
+                },
+                "client_id": {
+                  "type": "string",
+                  "description": "Identity-provider application authorized to perform exchanges for this audience. Required unless use_idp_credentials is true or profile is id_jag. Can use env./vault. prefix."
+                },
+                "client_secret": {
+                  "type": "string",
+                  "description": "Secret for the exchange application; omit for public clients. Ignored when use_idp_credentials is true. Can use env./vault. prefix."
+                },
+                "authorization_server_url": {
+                  "type": "string",
+                  "description": "Overrides where the exchange request is sent, for providers that bind an audience to a specific authorization server (e.g. Okta Custom Authorization Servers). An issuer URL, from which the token endpoint is derived, or a full token endpoint URL ending in /token, which is used as is."
+                },
+                "scopes": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "description": "Optional scopes to request on the exchanged token."
+                },
+                "profile": {
+                  "type": "string",
+                  "enum": ["", "id_jag"],
+                  "description": "Empty (default): the identity provider issues the upstream token directly. 'id_jag': Cross App Access (Okta XAA), where the identity provider issues an ID-JAG for audience from the user's SSO session and the agent's authorization server redeems it with the jwt-bearer grant."
+                },
+                "resource": {
+                  "type": "string",
+                  "description": "id_jag only: resource indicator sent to the identity provider; set only when the IdP connection defines one."
+                },
+                "resource_token_endpoint": {
+                  "type": "string",
+                  "description": "id_jag only: the upstream authorization server's token endpoint; when empty, discovered from the audience's own metadata, whose issuer must equal the audience."
+                },
+                "resource_client_id": {
+                  "type": "string",
+                  "description": "id_jag only, required: Bifrost's client ID at the upstream authorization server. Can use env./vault. prefix."
+                },
+                "resource_client_secret": {
+                  "type": "string",
+                  "description": "id_jag only: secret for resource_client_id; omit for a public client or with resource_private_key. Can use env./vault. prefix."
+                },
+                "resource_private_key": {
+                  "type": "string",
+                  "description": "id_jag only: PEM RSA or EC key for private_key_jwt at the upstream authorization server, instead of a secret. Can use env./vault. prefix."
+                },
+                "resource_key_id": {
+                  "type": "string",
+                  "description": "id_jag only: kid header of the client assertion. Requires resource_private_key."
+                },
+                "resource_signing_algorithm": {
+                  "type": "string",
+                  "enum": ["", "RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512"],
+                  "description": "id_jag only: client assertion algorithm; empty (default) means RS256. Requires resource_private_key."
+                },
+                "resource_assertion_audience": {
+                  "type": "string",
+                  "description": "id_jag only: aud of the client assertion; default the upstream token endpoint. Requires resource_private_key."
+                },
+                "resource_client_auth_method": {
+                  "type": "string",
+                  "enum": ["", "client_secret_basic", "client_secret_post"],
+                  "description": "id_jag only: how resource_client_secret is sent; empty follows discovery, else HTTP Basic."
+                }
+              },
+              "required": ["audience"],
+              "allOf": [
+                {
+                  "$comment": "client_id is required unless use_idp_credentials is true or profile is id_jag, as for MCP clients. A blank client_id counts as unset.",
+                  "if": {
+                    "not": {
+                      "anyOf": [
+                        { "properties": { "use_idp_credentials": { "const": true } }, "required": ["use_idp_credentials"] },
+                        { "properties": { "profile": { "const": "id_jag" } }, "required": ["profile"] }
+                      ]
+                    }
+                  },
+                  "then": {
+                    "properties": { "client_id": { "pattern": "\\S" } },
+                    "required": ["client_id"]
+                  }
+                },
+                {
+                  "$comment": "A client secret or a private key, not both; a blank value counts as unset, as at runtime.",
+                  "not": {
+                    "properties": {
+                      "resource_client_secret": { "pattern": "\\S" },
+                      "resource_private_key": { "pattern": "\\S" }
+                    },
+                    "required": ["resource_client_secret", "resource_private_key"]
+                  }
+                },
+                {
+                  "if": { "properties": { "profile": { "const": "id_jag" } }, "required": ["profile"] },
+                  "then": {
+                    "properties": { "resource_client_id": { "pattern": "\\S" } },
+                    "required": ["resource_client_id"]
+                  }
+                },
+                {
+                  "$comment": "resource_key_id, resource_signing_algorithm and resource_assertion_audience configure the private key's client assertion.",
+                  "if": {
+                    "anyOf": [
+                      { "properties": { "resource_key_id": { "pattern": "\\S" } }, "required": ["resource_key_id"] },
+                      { "properties": { "resource_signing_algorithm": { "minLength": 1 } }, "required": ["resource_signing_algorithm"] },
+                      { "properties": { "resource_assertion_audience": { "pattern": "\\S" } }, "required": ["resource_assertion_audience"] }
+                    ]
+                  },
+                  "then": {
+                    "properties": { "resource_private_key": { "pattern": "\\S" } },
+                    "required": ["resource_private_key"]
+                  }
+                },
+                {
+                  "$comment": "resource_client_auth_method says how resource_client_secret is sent.",
+                  "if": {
+                    "properties": { "resource_client_auth_method": { "minLength": 1 } },
+                    "required": ["resource_client_auth_method"]
+                  },
+                  "then": {
+                    "properties": { "resource_client_secret": { "pattern": "\\S" } },
+                    "required": ["resource_client_secret"]
+                  }
+                }
+              ],
+              "additionalProperties": false
             }
           }
         },
