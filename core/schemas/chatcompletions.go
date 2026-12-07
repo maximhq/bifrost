@@ -814,39 +814,124 @@ func (t *ToolFunctionParameters) HasRootProperties() bool {
 
 // Materialize returns parameters whose typed fields describe the schema. Raw
 // parameters are decoded into a new value; any other value is returned as is.
-// Root members without a typed field (minProperties, $schema, vendor keys) are
-// kept as raw JSON and written back by MarshalJSON, so a rewrite of the typed
-// fields does not drop them. Decoding gives up the raw passthrough, so callers
-// use it only for a schema they must rewrite.
+// Root members the typed fields cannot hold (minProperties, $schema, vendor keys,
+// an enum that is not a list of strings) are kept as raw JSON and written back by
+// MarshalJSON, so a rewrite of the typed fields does not drop them. Decoding gives
+// up the raw passthrough, so callers use it only for a schema they must rewrite.
 func (t *ToolFunctionParameters) Materialize() (*ToolFunctionParameters, error) {
 	if t == nil || len(t.rawJSON) == 0 || t.hasDefinedSchemaFields() {
 		return t, nil
 	}
+	decode, unmodeled := splitRawRootMembers(t.rawJSON)
 	var typed ToolFunctionParameters
-	if err := Unmarshal(t.rawJSON, &typed); err != nil {
+	if err := Unmarshal(decode, &typed); err != nil {
 		return nil, err
 	}
-	typed.unmodeledMembers = unmodeledRootMembers(t.rawJSON)
+	typed.unmodeledMembers = unmodeled
 	return &typed, nil
 }
 
-// unmodeledRootMembers returns the root members of a JSON object that have no
-// typed field, as a comma-separated member list, or nil when there are none.
-func unmodeledRootMembers(object json.RawMessage) []byte {
+// splitRawRootMembers prepares a raw schema for the typed decode. It returns the
+// document to decode, and the root members to keep as written as a comma-separated
+// member list, or nil when there are none. Members without a typed field, and an
+// enum that is not a list of strings, are kept and left out of the decode. A
+// boolean member of a root oneOf, anyOf or allOf, which an OrderedMap cannot hold,
+// is decoded as its object form: {} for true, and {"not":{}} for false, which
+// FlattenRootComposition reads as a member that never matches. The document is
+// copied only when a member is left out or rewritten.
+func splitRawRootMembers(object json.RawMessage) (decode, unmodeled []byte) {
+	root := gjson.ParseBytes(object)
+	rewrite := false
+	root.ForEach(func(key, value gjson.Result) bool {
+		rewrite = rawEnumKept(key.Str, value) || hasBooleanCompositionMember(key.Str, value)
+		return !rewrite
+	})
 	var members []byte
-	gjson.ParseBytes(object).ForEach(func(key, value gjson.Result) bool {
-		if _, modeled := toolFunctionParametersKeys[key.Str]; modeled {
-			return true
+	root.ForEach(func(key, value gjson.Result) bool {
+		_, modeled := toolFunctionParametersKeys[key.Str]
+		switch {
+		case !modeled || rawEnumKept(key.Str, value):
+			unmodeled = appendJSONMember(unmodeled, key.Raw, value.Raw)
+		case rewrite && hasBooleanCompositionMember(key.Str, value):
+			members = appendJSONMember(members, key.Raw, objectCompositionMembers(value))
+		case rewrite:
+			members = appendJSONMember(members, key.Raw, value.Raw)
 		}
-		if len(members) > 0 {
-			members = append(members, ',')
-		}
-		members = append(members, key.Raw...)
-		members = append(members, ':')
-		members = append(members, value.Raw...)
 		return true
 	})
-	return members
+	if !rewrite {
+		return object, unmodeled
+	}
+	decode = make([]byte, 0, len(members)+2)
+	decode = append(decode, '{')
+	decode = append(decode, members...)
+	return append(decode, '}'), unmodeled
+}
+
+// appendJSONMember appends key:value to a comma-separated member list.
+func appendJSONMember(members []byte, key, value string) []byte {
+	if len(members) > 0 {
+		members = append(members, ',')
+	}
+	members = append(members, key...)
+	members = append(members, ':')
+	return append(members, value...)
+}
+
+// rawEnumKept reports whether a root member is an enum that the typed Enum field,
+// a list of strings, cannot hold. JSON Schema allows enum values of any type.
+func rawEnumKept(key string, value gjson.Result) bool {
+	if key != "enum" {
+		return false
+	}
+	if !value.IsArray() {
+		return true
+	}
+	kept := false
+	value.ForEach(func(_, element gjson.Result) bool {
+		kept = element.Type != gjson.String
+		return !kept
+	})
+	return kept
+}
+
+// hasBooleanCompositionMember reports whether a root oneOf, anyOf or allOf has a
+// boolean schema as a member.
+func hasBooleanCompositionMember(key string, value gjson.Result) bool {
+	if (key != "oneOf" && key != "anyOf" && key != "allOf") || !value.IsArray() {
+		return false
+	}
+	found := false
+	value.ForEach(func(_, member gjson.Result) bool {
+		found = member.Type == gjson.True || member.Type == gjson.False
+		return !found
+	})
+	return found
+}
+
+// objectCompositionMembers returns a composition array with each boolean member
+// replaced by its object form; object members are copied as written.
+func objectCompositionMembers(value gjson.Result) string {
+	var out strings.Builder
+	out.WriteByte('[')
+	first := true
+	value.ForEach(func(_, member gjson.Result) bool {
+		if !first {
+			out.WriteByte(',')
+		}
+		first = false
+		switch member.Type {
+		case gjson.True:
+			out.WriteString("{}")
+		case gjson.False:
+			out.WriteString(`{"not":{}}`)
+		default:
+			out.WriteString(member.Raw)
+		}
+		return true
+	})
+	out.WriteByte(']')
+	return out.String()
 }
 
 // appendObjectMembers adds a comma-separated member list to the end of a
