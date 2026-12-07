@@ -132,6 +132,7 @@
 		"conversationThresholdHelp": "この件数を超えるメッセージの会話はキャッシュをスキップします。長い履歴は完全一致しにくく、キャッシュを肥大化させがちです。",
 		"cacheByModelHelp": "キャッシュキーにモデル名を含めます。異なるモデルはキャッシュを共有しません。",
 		"cacheByProviderHelp": "キャッシュキーにプロバイダー名を含めます。異なるプロバイダーはキャッシュを共有しません。",
+		"cacheByAgentHelp": "User-Agent から検出したクライアントアプリ（Claude Code、Cursor、Codex など）をキャッシュキーに含めます。異なるアプリはキャッシュを共有しません。",
 		"overrides": {
 			"key": "<b0>x-bf-cache-key</b0>：このリクエストを特定のキャッシュ区画に限定します。",
 			"ttl": "<b0>x-bf-cache-ttl</b0>：このリクエストだけ TTL を上書きします。",
@@ -158,6 +159,7 @@
 		"cacheKeyComposition": "キャッシュキーの構成",
 		"cacheByModel": "モデルでキャッシュ",
 		"cacheByProvider": "プロバイダーでキャッシュ",
+		"cacheByAgent": "エージェントでキャッシュ",
 		"perRequestOverrides": "リクエスト単位の上書き",
 		"semanticProviderRequired": "セマンティックモードには埋め込み対応プロバイダーの構成が必要です。",
 		"searchEmbeddingModel": "埋め込みモデルを検索または入力…",
@@ -178,6 +180,7 @@
 			"excludeSystemPrompt": "システムプロンプトを除外",
 			"cacheByModel": "モデルごとにキャッシュ",
 			"cacheByProvider": "プロバイダーごとにキャッシュ",
+			"cacheByAgent": "エージェントごとにキャッシュ",
 			"scopeByIdentity": "ID ごとにキャッシュを分離"
 		}
 	},

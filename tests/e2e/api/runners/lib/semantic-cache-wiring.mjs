@@ -417,6 +417,10 @@ export function scwLib(pm) {
       var msg = errorMessage(json, text);
       check(String(msg).indexOf(spec.message) >= 0, "message " + show(msg) + " does not include " + show(spec.message));
     }
+    if (spec.messageEq !== undefined) {
+      var exact = errorMessage(json, text);
+      check(exact === spec.messageEq, "message " + show(exact) + ", expected exactly " + show(spec.messageEq));
+    }
     var source = spec.source || "auto";
     var sse = null;
     var cd;

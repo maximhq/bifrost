@@ -115,6 +115,39 @@ test.describe("Caching identity scoping", () => {
   });
 });
 
+test.describe("Caching agent scoping", () => {
+  test("Cache by Agent saves as cache_by_agent", async ({ configSettingsPage }) => {
+    const page = configSettingsPage.page;
+    const savedBodies = await mockCachePlugin(page, {
+      dimension: 1,
+      ttl: 300,
+      threshold: 0.8,
+      cache_by_model: true,
+      cache_by_provider: true,
+    });
+
+    await configSettingsPage.goto("caching");
+    const agentSwitch = page.getByTestId("caching-cache-by-agent-switch");
+    const saveButton = page.getByTestId("caching-save-button");
+
+    // A saved config without the field means entries are not scoped by agent.
+    await expect(agentSwitch).toHaveAttribute("data-state", "unchecked");
+
+    await agentSwitch.click();
+    await expect(agentSwitch).toHaveAttribute("data-state", "checked");
+    await saveButton.click();
+    await expect.poll(() => savedBodies.length).toBe(1);
+    expect(savedBodies[0].config.cache_by_agent).toBe(true);
+    await expect(agentSwitch).toHaveAttribute("data-state", "checked");
+
+    await agentSwitch.click();
+    await expect(agentSwitch).toHaveAttribute("data-state", "unchecked");
+    await saveButton.click();
+    await expect.poll(() => savedBodies.length).toBe(2);
+    expect(savedBodies[1].config.cache_by_agent).toBe(false);
+  });
+});
+
 test.describe("Caching mode switch", () => {
   // An update merges its config over the saved one, so a direct-only save that left the
   // provider out would keep the semantic provider, and the server refuses a provider at

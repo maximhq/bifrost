@@ -5,7 +5,7 @@ description: Use when a change touches semantic cache behaviour (the semantic_ca
 
 # Semantic cache wiring suite
 
-Every end-to-end semantic cache case lives in the semantic cache wiring suite: `tests/e2e/api/runners/build-semantic-cache-wiring.mjs` generates `tests/e2e/api/collections/bifrost-semantic-cache-wiring.postman_collection.json`, which is committed. Edit the generator, regenerate, and commit both; never hand-edit the JSON. The generator embeds the assertion library (`tests/e2e/api/runners/lib/semantic-cache-wiring.mjs`) in the collection as `scw_lib`, so a library change needs a regenerate too. `tests/e2e/api/runners/individual/run-newman-semantic-cache-wiring-tests.sh` boots one clean Bifrost per vector store (Redis and Weaviate, concurrently by default) on its own SQLite config and logs stores, and runs the collection against each; CI runs it from `.github/workflows/scripts/test-api-integrations.sh`. The run is live and paid (OpenAI, Anthropic, Gemini, Cohere, OpenRouter and Bedrock): run the offline checks in section 5 yourself and hand the live commands to the user.
+Every end-to-end semantic cache case lives in the semantic cache wiring suite: `tests/e2e/api/runners/build-semantic-cache-wiring.mjs` generates the collection, which is not committed: the runner generates it at the start of each run (gitignored, at `tests/e2e/api/collections/bifrost-semantic-cache-wiring.postman_collection.json`). Edit the generator and commit only the generator. The generator embeds the assertion library (`tests/e2e/api/runners/lib/semantic-cache-wiring.mjs`) in the collection as `scw_lib`, so every run picks up a library change. `tests/e2e/api/runners/individual/run-newman-semantic-cache-wiring-tests.sh` boots one clean Bifrost per vector store (Redis and Weaviate, concurrently by default) on its own SQLite config and logs stores, and runs the collection against each; CI runs it from `.github/workflows/scripts/test-api-integrations.sh`. The run is live and paid (OpenAI, Anthropic, Gemini, Cohere, OpenRouter and Bedrock): run the offline checks in section 5 yourself and hand the live commands to the user.
 
 Read AGENTS.md "Every semantic cache change ships with semantic cache wiring cases" first. Cite names, not line numbers: the helpers below are names in the generator and in `tests/e2e/api/runners/lib/semantic-cache-wiring.mjs` on `dev`.
 
@@ -32,11 +32,11 @@ Every semantic cache change sits on some of these axes. Section 3 says which one
 - **Route:** `/v1/*`, and the SDK routes `/openai`, `/anthropic`, `/genai`, `/cohere` and `/bedrock`. Only `/v1` and `/openai` bodies carry `cache_debug`; on the others the outcome is read from the headers (`source: "headers"`, `noBodyCacheDebug: true`) and from the log row.
 - **Where the outcome shows:** `extra_fields.cache_debug` on a JSON body, the final chunk of a stream (`stream.finalOnly`), the `x-bifrost-cache-*` headers (`headersMatch`), the log row reached through `x-bifrost-request-id` (`saveReq`, `logRow`, `cdEquals`), the `cache_hit_types` logs filter and `/api/logs/stats`.
 - **Outcome:** `miss` (looked up and written), `direct`, `semantic`, and `none` (no lookup: no `cache_debug` and no cache headers).
-- **What makes two requests share an entry:** the cache key (`x-bf-cache-key`, `default_cache_key`), the model and provider (`cache_by_model`, `cache_by_provider`), every request parameter, the system prompt (`exclude_system_prompt`), tools and `tool_choice`, attachments, message normalization (letter case, surrounding whitespace, unicode), conversation length (`conversation_history_threshold`) and the earlier turns, `previous_response_id`, stream or not, the request type, the caller's identity, and the namespace.
+- **What makes two requests share an entry:** the cache key (`x-bf-cache-key`, `default_cache_key`), the model and provider (`cache_by_model`, `cache_by_provider`), the client app the User-Agent names (`cache_by_agent`; `H.agent` sends a known app's User-Agent), every request parameter, the system prompt (`exclude_system_prompt`), tools and `tool_choice`, attachments, message normalization (letter case, surrounding whitespace, unicode), conversation length (`conversation_history_threshold`) and the earlier turns, `previous_response_id`, stream or not, the request type, the caller's identity, and the namespace.
 - **Per-request headers:** `x-bf-cache-key`, `x-bf-cache-ttl`, `x-bf-cache-threshold`, `x-bf-cache-type` and `x-bf-cache-no-store` (`H.*`), each with valid, edge and invalid values.
 - **Caller identity:** virtual key A, virtual key B and no virtual key (`H.vk`), with `disable_identity_scoping` off (the default) and on.
 - **Plugin state:** created, updated (a PUT merges over the stored config), disabled, deleted and re-created, all through `/api/plugins`. A plugin loaded from `config.json` at boot is not covered yet (section 6).
-- **Entry lifecycle:** TTL from the plugin and from the header, clear by `cache_id`, clear by key, a namespace switch, a dimension change.
+- **Entry lifecycle:** TTL from the plugin and from the header, clear by `cache_id`, clear by key, clear by agent, a namespace switch, a dimension change.
 - **Embedding provider state:** healthy, an invalid key, deleted and re-created.
 
 ## 3. The cases each kind of change needs
@@ -81,7 +81,7 @@ Each block lists what the cases must prove and the folders they go in (P precond
 
 **The plugin and cache admin API, TTL and entry lifecycle** (M, C, H):
 - Create, conflict, read, list, PUT merge, disable, delete and re-create, with exact statuses and messages; the clear endpoints refused while the plugin is disabled or deleted; entries surviving disable, enable, delete and re-create.
-- Clear by `cache_id` and by key, including a URL-encoded key with spaces and colons; unknown IDs and keys; TTL expiry from the plugin and from the header.
+- Clear by `cache_id`, by key and by agent, including a URL-encoded key with spaces and colons and an app named by its key or its URL-encoded name; clear by agent reaches every key, so each case clears an app no other case writes under; unknown IDs and keys; TTL expiry from the plugin and from the header.
 
 **Vector store behaviour** (M, S, and `framework/vectorstore`):
 - Every row that touches the store passes on Redis, on Weaviate and on pgvector with the same expectation; similarity is cosine on every store (the cosine check in each store's test file, built with `unitVectorAtCosine`).
@@ -99,10 +99,10 @@ Each block lists what the cases must prove and the folders they go in (P precond
 - **Isolation:** every cache key goes through `H.key`, which adds the run ID, and every namespace through `NS`, which adds the run's suffix, so runs never read each other's entries. A row that must miss runs only after the entry it is isolated from was seen to hit. The only fixed waits are TTL rows (the TTL plus two seconds) and "nothing was written" rows (`{ wait: 2 }`).
 - **Config:** a row that changes the plugin calls `putPlugin(..., DIRECT({...}))` or `SEMANTIC({...})` and restores the folder's baseline afterwards, so later rows never inherit it. `RESET` names every config field with `null`, because a PUT merges over the stored config.
 - **Providers:** a row that needs a provider the run does not create adds it to `STANDARD_PROVIDERS` or `CUSTOM_PROVIDERS`, and its key variable to the runner's `REQUIRED_ENV`. Keys are always `env.<NAME>`, never written into the collection.
-- **Assert facts, exactly:** the status, the message (`message`), the outcome. Never return early on an error status, and never assert a 500 as the expected answer.
+- **Assert facts, exactly:** the status, the message (`messageEq` for the whole text, `message` for a part when the rest varies by run), the outcome. Never return early on an error status, and never assert a 500 as the expected answer.
 - **A known bug:** the library has no skip. Add the row in the PR that fixes the bug, asserting the intended answer.
 - **Red before green:** get your red-then-green loop from a unit test against a fake store, which you can run (section 5). The row itself only runs live, so the handed-over block names the rows that should fail on the code before the change and pass after.
-- **Regenerate:** `node tests/e2e/api/runners/build-semantic-cache-wiring.mjs` rewrites the collection; on unchanged code it reproduces the committed file byte for byte, so `git diff` shows only your rows.
+- **Check it builds:** `node tests/e2e/api/runners/build-semantic-cache-wiring.mjs --out tmp/semantic-cache-wiring.json` generates the collection where you can read it; nothing is committed but the generator.
 
 ## 5. Running
 
@@ -119,8 +119,8 @@ docker compose -f tests/docker-compose.yml up -d && (cd framework && go test ./v
 # the assertion library (offline)
 node tests/e2e/api/runners/lib/semantic-cache-wiring.test.mjs
 
-# the generator: regenerates the collection, fails on a duplicate request name
-node tests/e2e/api/runners/build-semantic-cache-wiring.mjs
+# the generator: builds the collection, fails on a duplicate request name
+node tests/e2e/api/runners/build-semantic-cache-wiring.mjs --out tmp/semantic-cache-wiring.json
 ```
 
 Most of the plugin package's existing tests are not offline. `NewTestSetup` and its variants build a real Bifrost client with `env.OPENAI_API_KEY` and a real vector store (Weaviate on `localhost:9000` by default), and the test calls `t.Skipf` when the store is unreachable or the upstream call fails. Without the key or the store, `go test ./...` in `plugins/semanticcache` still prints `ok`, with most of its tests skipped. So write a new unit test on a fake store, run it by name, and read the `-v` output: a `--- SKIP` is reported as skipped, never as passed.

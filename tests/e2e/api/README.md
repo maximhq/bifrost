@@ -740,8 +740,7 @@ pillar row through every proxy cell, with the profile's relays given each cell's
 
 | Path | Description |
 |------|-------------|
-| `collections/bifrost-semantic-cache-wiring.postman_collection.json` | Generated collection covering the `semantic_cache` plugin end to end on one vector store: plugin management, direct and semantic caching on every cacheable request type, streams, per-request headers, the clear endpoints, `x-bifrost-cache-*` response headers, identity scoping and the logs. **Generated — do not hand-edit.** |
-| `runners/build-semantic-cache-wiring.mjs` | Generator for the collection above. Its folders are the scenario table and the source of truth. |
+| `runners/build-semantic-cache-wiring.mjs` | Generator for the collection covering the `semantic_cache` plugin end to end on one vector store: plugin management, direct and semantic caching on every cacheable request type, streams, per-request headers, the clear endpoints, `x-bifrost-cache-*` response headers, identity scoping and the logs. Its folders are the scenario table and the source of truth. The collection is not committed: the runner generates it at the start of each run. |
 | `runners/lib/semantic-cache-wiring.mjs` | Assertion library embedded in the collection: cache_debug outcomes, SSE parsing, header and log checks, polled reads. Unit tests: `runners/lib/semantic-cache-wiring.test.mjs`. |
 | `runners/individual/run-newman-semantic-cache-wiring-tests.sh` | Boots one clean server per vector store (Redis, Weaviate, or both concurrently) and runs the collection against each. |
 
@@ -1252,10 +1251,10 @@ docker compose -f ../../docker-compose.yml up -d redis-stack weaviate
 
 Reports land in `newman-reports/semantic-cache-wiring-<store>/`, with the server
 log next to a failed run's report. To change a scenario, edit
-`runners/build-semantic-cache-wiring.mjs` and regenerate:
+`runners/build-semantic-cache-wiring.mjs`; the next run picks it up. To check it builds and read the collection:
 
 ```bash
-node runners/build-semantic-cache-wiring.mjs
+node runners/build-semantic-cache-wiring.mjs --out ../../../tmp/semantic-cache-wiring.json
 node runners/lib/semantic-cache-wiring.test.mjs
 ```
 

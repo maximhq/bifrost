@@ -132,6 +132,7 @@
 		"conversationThresholdHelp": "Skip caching for conversations with more than this many messages. Long histories rarely match exactly and inflate the cache without paying off.",
 		"cacheByModelHelp": "Include model name in the cache key. Different models won't share cached responses.",
 		"cacheByProviderHelp": "Include provider name in the cache key. Different providers won't share cached responses.",
+		"cacheByAgentHelp": "Include the client app, detected from the User-Agent (Claude Code, Cursor, Codex…), in the cache key. Different apps won't share cached responses.",
 		"overrides": {
 			"key": "<b0>x-bf-cache-key</b0>: scope this request to a specific cache partition.",
 			"ttl": "<b0>x-bf-cache-ttl</b0>: override TTL for just this request.",
@@ -158,6 +159,7 @@
 		"cacheKeyComposition": "Cache Key Composition",
 		"cacheByModel": "Cache by Model",
 		"cacheByProvider": "Cache by Provider",
+		"cacheByAgent": "Cache by Agent",
 		"perRequestOverrides": "Per-request overrides",
 		"semanticProviderRequired": "Configure an embedding-capable provider to enable semantic mode.",
 		"searchEmbeddingModel": "Search or type an embedding model...",
@@ -178,6 +180,7 @@
 			"excludeSystemPrompt": "Exclude system prompt",
 			"cacheByModel": "Cache by model",
 			"cacheByProvider": "Cache by provider",
+			"cacheByAgent": "Cache by agent",
 			"scopeByIdentity": "Scope cache by identity"
 		}
 	},

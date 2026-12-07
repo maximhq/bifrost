@@ -129,7 +129,7 @@ func TestResponseHasToolCalls_ShellAndApplyPatch(t *testing.T) {
 // identityScopeTestPlugin builds a direct-only plugin over store. configJSON is decoded over the
 // defaults the way the plugins API decodes a saved config, so a test can toggle settings by their
 // wire names.
-func identityScopeTestPlugin(t *testing.T, store vectorstore.VectorStore, configJSON string) *Plugin {
+func identityScopeTestPlugin(t testing.TB, store vectorstore.VectorStore, configJSON string) *Plugin {
 	t.Helper()
 	config := &Config{
 		Dimension:                    1,
@@ -612,6 +612,280 @@ func TestIdentityScopeSemanticSearchFilters(t *testing.T) {
 	}
 	if hashA1 == hashB {
 		t.Fatalf("vk-A and vk-B searched the same params hash %v, so a paraphrase could cross identities", hashA1)
+	}
+}
+
+// User-Agents of real clients, two per app where the version or platform differs.
+const (
+	uaClaudeCode      = "claude-cli/2.0.14 (external, cli)"
+	uaClaudeCodeLinux = "claude-cli/2.1.3 (external, cli) linux x64"
+	uaCursor          = "Cursor/1.4.2"
+	uaUnknown         = "my-internal-agent/1.0"
+)
+
+// byAgent is the plugin config that scopes entries by the client app.
+const byAgent = `{"cache_by_agent": true}`
+
+// agentContext is identityContext sent with the User-Agent ua ("" sends none), set under
+// BifrostContextKeyUserAgent as the HTTP transport sets it on every request.
+func agentContext(t *testing.T, cacheKey string, who identityRef, ua string) *schemas.BifrostContext {
+	t.Helper()
+	ctx := identityContext(t, cacheKey, who)
+	if ua != "" {
+		ctx.SetValue(schemas.BifrostContextKeyUserAgent, ua)
+	}
+	return ctx
+}
+
+// TestAgentScopedDirectCache pins scoping by client app on the direct path: with cache_by_agent on,
+// within one cache key an entry is served only to requests from the app that wrote it, whatever
+// that app's version or platform; the scope adds to the caller's identity rather than replacing
+// it; and the app's key is stored on the entry for clear-by-agent. With it off, the User-Agent
+// changes nothing.
+func TestAgentScopedDirectCache(t *testing.T) {
+	const prompt = "Summarise the release notes."
+	anonymous := identityRef{}
+
+	t.Run("the same app hits, other apps, unknown and missing User-Agents miss", func(t *testing.T) {
+		plugin := identityScopeTestPlugin(t, newObservableStore(), byAgent)
+		key := keyForTest(t, "")
+		writeThroughCache(t, plugin, agentContext(t, key, anonymous, uaClaudeCode), identityTestChatRequest(prompt, nil))
+		if !cacheHits(t, plugin, agentContext(t, key, anonymous, uaClaudeCode), identityTestChatRequest(prompt, nil)) {
+			t.Fatal("the same app should hit its own entry")
+		}
+		if cacheHits(t, plugin, agentContext(t, key, anonymous, uaCursor), identityTestChatRequest(prompt, nil)) {
+			t.Fatal("another app must not be served Claude Code's entry")
+		}
+		if cacheHits(t, plugin, agentContext(t, key, anonymous, uaUnknown), identityTestChatRequest(prompt, nil)) {
+			t.Fatal("a User-Agent naming no known app must not be served Claude Code's entry")
+		}
+		if cacheHits(t, plugin, agentContext(t, key, anonymous, ""), identityTestChatRequest(prompt, nil)) {
+			t.Fatal("a request with no User-Agent must not be served Claude Code's entry")
+		}
+	})
+
+	t.Run("one app keeps one scope across its versions and platforms", func(t *testing.T) {
+		plugin := identityScopeTestPlugin(t, newObservableStore(), byAgent)
+		key := keyForTest(t, "")
+		writeThroughCache(t, plugin, agentContext(t, key, anonymous, uaClaudeCode), identityTestChatRequest(prompt, nil))
+		if !cacheHits(t, plugin, agentContext(t, key, anonymous, uaClaudeCodeLinux), identityTestChatRequest(prompt, nil)) {
+			t.Fatal("another version of the same app on another platform should hit its entry")
+		}
+	})
+
+	t.Run("unknown and missing User-Agents share the unscoped entries", func(t *testing.T) {
+		plugin := identityScopeTestPlugin(t, newObservableStore(), byAgent)
+		key := keyForTest(t, "")
+		writeThroughCache(t, plugin, agentContext(t, key, anonymous, ""), identityTestChatRequest(prompt, nil))
+		if !cacheHits(t, plugin, agentContext(t, key, anonymous, uaUnknown), identityTestChatRequest(prompt, nil)) {
+			t.Fatal("a User-Agent naming no known app scopes nothing, so it should hit the unscoped entry")
+		}
+		if cacheHits(t, plugin, agentContext(t, key, anonymous, uaClaudeCode), identityTestChatRequest(prompt, nil)) {
+			t.Fatal("a known app must not be served an unscoped entry")
+		}
+	})
+
+	t.Run("with cache_by_agent off the User-Agent changes nothing", func(t *testing.T) {
+		for _, config := range []string{"", `{"cache_by_agent": false}`} {
+			plugin := identityScopeTestPlugin(t, newObservableStore(), config)
+			key := keyForTest(t, "")
+			writeThroughCache(t, plugin, agentContext(t, key, anonymous, uaClaudeCode), identityTestChatRequest(prompt, nil))
+			for _, ua := range []string{uaCursor, uaUnknown, ""} {
+				if !cacheHits(t, plugin, agentContext(t, key, anonymous, ua), identityTestChatRequest(prompt, nil)) {
+					t.Fatalf("config %q: a request with User-Agent %q should share Claude Code's entry", config, ua)
+				}
+			}
+		}
+	})
+
+	t.Run("only the User-Agent key names the app, not the raw headers", func(t *testing.T) {
+		plugin := identityScopeTestPlugin(t, newObservableStore(), byAgent)
+		key := keyForTest(t, "")
+		writeThroughCache(t, plugin, agentContext(t, key, anonymous, ""), identityTestChatRequest(prompt, nil))
+		ctx := agentContext(t, key, anonymous, "")
+		ctx.SetValue(schemas.BifrostContextKeyRequestHeaders, map[string]string{"user-agent": uaClaudeCode})
+		if !cacheHits(t, plugin, ctx, identityTestChatRequest(prompt, nil)) {
+			t.Fatal("a User-Agent only in the header map should leave the request unscoped")
+		}
+	})
+
+	t.Run("the agent adds to the caller's identity", func(t *testing.T) {
+		plugin := identityScopeTestPlugin(t, newObservableStore(), byAgent)
+		key := keyForTest(t, "")
+		vkA := identityRef{vk: "vk-A"}
+		writeThroughCache(t, plugin, agentContext(t, key, vkA, uaClaudeCode), identityTestChatRequest(prompt, nil))
+		if !cacheHits(t, plugin, agentContext(t, key, vkA, uaClaudeCode), identityTestChatRequest(prompt, nil)) {
+			t.Fatal("the same virtual key and app should hit")
+		}
+		if cacheHits(t, plugin, agentContext(t, key, identityRef{vk: "vk-B"}, uaClaudeCode), identityTestChatRequest(prompt, nil)) {
+			t.Fatal("the same app under another virtual key must not be served vk-A's entry")
+		}
+	})
+
+	t.Run("the agent adds to default_cache_key", func(t *testing.T) {
+		key := keyForTest(t, "default")
+		plugin := identityScopeTestPlugin(t, newObservableStore(), `{"cache_by_agent": true, "default_cache_key": "`+key+`"}`)
+		noKey := func(ua string) *schemas.BifrostContext {
+			ctx := withTestRequestID(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline))
+			ctx.SetValue(schemas.BifrostContextKeyUserAgent, ua)
+			return ctx
+		}
+		writeThroughCache(t, plugin, noKey(uaClaudeCode), identityTestChatRequest(prompt, nil))
+		if !cacheHits(t, plugin, noKey(uaClaudeCode), identityTestChatRequest(prompt, nil)) {
+			t.Fatal("the same app under the default key should hit")
+		}
+		if cacheHits(t, plugin, noKey(uaCursor), identityTestChatRequest(prompt, nil)) {
+			t.Fatal("another app under the default key must not be served Claude Code's entry")
+		}
+	})
+
+	t.Run("an agent shares its entry across models when cache_by_model is off", func(t *testing.T) {
+		plugin := identityScopeTestPlugin(t, newObservableStore(), `{"cache_by_agent": true, "cache_by_model": false}`)
+		key := keyForTest(t, "")
+		onModel := func(model string) *schemas.BifrostRequest {
+			return newCrossProviderChatRequest(schemas.OpenAI, model, schemas.ChatCompletionRequest, prompt)
+		}
+		writeThroughCache(t, plugin, agentContext(t, key, anonymous, uaClaudeCode), onModel("gpt-4o-mini"))
+		if !cacheHits(t, plugin, agentContext(t, key, anonymous, uaClaudeCode), onModel("gpt-4o")) {
+			t.Fatal("with cache_by_model off, the app should be served its entry on another model")
+		}
+		if cacheHits(t, plugin, agentContext(t, key, anonymous, uaCursor), onModel("gpt-4o")) {
+			t.Fatal("with cache_by_model off, another app must still not be served Claude Code's entry")
+		}
+	})
+
+	t.Run("cache_by_model on keeps an agent's entries per model", func(t *testing.T) {
+		plugin := identityScopeTestPlugin(t, newObservableStore(), `{"cache_by_agent": true, "cache_by_model": true}`)
+		key := keyForTest(t, "")
+		writeThroughCache(t, plugin, agentContext(t, key, anonymous, uaClaudeCode), newCrossProviderChatRequest(schemas.OpenAI, "gpt-4o-mini", schemas.ChatCompletionRequest, prompt))
+		if cacheHits(t, plugin, agentContext(t, key, anonymous, uaClaudeCode), newCrossProviderChatRequest(schemas.OpenAI, "gpt-4o", schemas.ChatCompletionRequest, prompt)) {
+			t.Fatal("with cache_by_model on, the app must not be served its entry on another model")
+		}
+	})
+
+	t.Run("the stored entry carries the app's key and the raw cache key", func(t *testing.T) {
+		store := newObservableStore()
+		plugin := identityScopeTestPlugin(t, store, byAgent)
+		key := keyForTest(t, "")
+		writeThroughCache(t, plugin, agentContext(t, key, anonymous, uaClaudeCode), identityTestChatRequest(prompt, nil))
+		writeThroughCache(t, plugin, agentContext(t, key, anonymous, ""), identityTestChatRequest(prompt, nil))
+		store.mu.Lock()
+		defer store.mu.Unlock()
+		if len(store.chunks) != 2 {
+			t.Fatalf("expected one entry per agent scope, got %d", len(store.chunks))
+		}
+		var scoped, unscoped int
+		for id, chunk := range store.chunks {
+			if got := chunk.Properties["cache_key"]; got != key {
+				t.Fatalf("entry %s stored cache_key %v, want the raw key %q", id, got, key)
+			}
+			agent, ok := chunk.Properties["agent"]
+			switch {
+			case !ok:
+				unscoped++
+			case agent == "claude-code":
+				scoped++
+			default:
+				t.Fatalf("entry %s stored agent %v, want the app key claude-code", id, agent)
+			}
+		}
+		if scoped != 1 || unscoped != 1 {
+			t.Fatalf("expected one entry with agent=claude-code and one with no agent field, got %d and %d", scoped, unscoped)
+		}
+	})
+
+	t.Run("a request body field named agent_scope cannot borrow another app's entry", func(t *testing.T) {
+		plugin := identityScopeTestPlugin(t, newObservableStore(), byAgent)
+		key := keyForTest(t, "")
+		writeThroughCache(t, plugin, agentContext(t, key, anonymous, uaClaudeCode), identityTestChatRequest(prompt, nil))
+		forged := identityTestChatRequest(prompt, map[string]interface{}{"agent_scope": "claude-code"})
+		if cacheHits(t, plugin, agentContext(t, key, anonymous, ""), forged) {
+			t.Fatal("a request with no app claimed Claude Code's scope through a body field")
+		}
+		if cacheHits(t, plugin, agentContext(t, key, anonymous, uaCursor), forged) {
+			t.Fatal("Cursor claimed Claude Code's scope through a body field")
+		}
+	})
+}
+
+// TestNoAgentKeepsTheParamsHash pins that a request scoped to no app adds nothing to the params
+// hash, so entries written before apps were told apart are still found.
+func TestNoAgentKeepsTheParamsHash(t *testing.T) {
+	plugin := identityScopeTestPlugin(t, newObservableStore(), "")
+	req := identityTestChatRequest("Name the largest moon of Neptune.", nil)
+	metadata, err := plugin.buildRequestMetadataForCaching(&cacheState{IdentityScope: map[string]interface{}{}}, req)
+	if err != nil {
+		t.Fatalf("build metadata: %v", err)
+	}
+	if _, ok := metadata["agent_scope"]; ok {
+		t.Fatalf("a request with no agent must add no agent_scope, got %+v", metadata)
+	}
+	scoped, err := plugin.buildRequestMetadataForCaching(&cacheState{IdentityScope: map[string]interface{}{}, Agent: "claude-code"}, req)
+	if err != nil {
+		t.Fatalf("build metadata: %v", err)
+	}
+	if scoped["agent_scope"] != "claude-code" {
+		t.Fatalf("expected agent_scope=claude-code, got %+v", scoped)
+	}
+}
+
+// TestAgentScopeSemanticSearchFilters pins app scoping on the semantic path: the similarity search
+// is filtered by a params hash that differs per app, so a paraphrase from one app can never match
+// another app's entry, while two versions of one app search the same hash.
+func TestAgentScopeSemanticSearchFilters(t *testing.T) {
+	store := &semanticFilterStore{observableStore: newObservableStore()}
+	plugin := identityScopeTestPlugin(t, store, `{"cache_by_agent": true, "provider": "openai", "embedding_model": "text-embedding-3-small", "dimension": 3}`)
+	plugin.SetEmbeddingRequestExecutor(func(_ *schemas.BifrostContext, _ *schemas.BifrostEmbeddingRequest) (*schemas.BifrostEmbeddingResponse, *schemas.BifrostError) {
+		return &schemas.BifrostEmbeddingResponse{
+			Data: []schemas.EmbeddingData{{Embedding: schemas.EmbeddingStruct{EmbeddingArray: []float64{0.1, 0.2, 0.3}}}},
+		}, nil
+	})
+	key := keyForTest(t, "")
+	const prompt = "Name the tallest mountain in Asia."
+
+	for _, ua := range []string{uaClaudeCode, uaClaudeCodeLinux, uaCursor, ""} {
+		ctx := agentContext(t, key, identityRef{}, ua)
+		ctx.SetValue(CacheTypeKey, CacheTypeSemantic)
+		if cacheHits(t, plugin, ctx, identityTestChatRequest(prompt, nil)) {
+			t.Fatal("the recording store never matches, so no lookup should hit")
+		}
+	}
+
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if len(store.searches) != 4 {
+		t.Fatalf("expected 4 similarity searches, got %d", len(store.searches))
+	}
+	hashes := make([]interface{}, len(store.searches))
+	for i, search := range store.searches {
+		hashes[i], _ = filterValue(search, "params_hash")
+	}
+	if hashes[0] != hashes[1] {
+		t.Fatalf("two versions of the same app must search the same params hash, got %v and %v", hashes[0], hashes[1])
+	}
+	if hashes[0] == hashes[2] || hashes[0] == hashes[3] || hashes[2] == hashes[3] {
+		t.Fatalf("Claude Code, Cursor and no app must each search their own params hash, got %v", hashes)
+	}
+}
+
+// BenchmarkAgentScope measures the lookup of a Claude Code request with cache_by_agent off and on.
+func BenchmarkAgentScope(b *testing.B) {
+	for _, config := range []struct{ name, json string }{{"off", ""}, {"on", byAgent}} {
+		b.Run(config.name, func(b *testing.B) {
+			plugin := identityScopeTestPlugin(b, newObservableStore(), config.json)
+			key := keyForTest(b, "")
+			req := identityTestChatRequest("Name the largest moon of Uranus.", nil)
+			b.ReportAllocs()
+			for b.Loop() {
+				ctx := schemas.NewBifrostContextWithValue(context.Background(), schemas.NoDeadline, CacheKey, key)
+				ctx.SetValue(schemas.BifrostContextKeyRequestID, "bench-request")
+				ctx.SetValue(schemas.BifrostContextKeyUserAgent, uaClaudeCode)
+				if _, _, err := plugin.PreLLMHook(ctx, req); err != nil {
+					b.Fatal(err)
+				}
+				plugin.clearCacheState("bench-request")
+			}
+		})
 	}
 }
 

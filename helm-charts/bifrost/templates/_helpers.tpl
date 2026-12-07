@@ -2054,6 +2054,9 @@ false
 {{- if hasKey $inputConfig "cache_by_provider" }}
 {{- $_ := set $scConfig "cache_by_provider" $inputConfig.cache_by_provider }}
 {{- end }}
+{{- if hasKey $inputConfig "cache_by_agent" }}
+{{- $_ := set $scConfig "cache_by_agent" $inputConfig.cache_by_agent }}
+{{- end }}
 {{- if hasKey $inputConfig "exclude_system_prompt" }}
 {{- $_ := set $scConfig "exclude_system_prompt" $inputConfig.exclude_system_prompt }}
 {{- end }}

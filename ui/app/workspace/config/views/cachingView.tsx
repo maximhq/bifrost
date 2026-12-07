@@ -50,6 +50,7 @@ const defaultDirectConfig: EditorCacheConfig = {
 	exclude_system_prompt: false,
 	cache_by_model: true,
 	cache_by_provider: true,
+	cache_by_agent: false,
 	disable_identity_scoping: false,
 };
 
@@ -87,6 +88,7 @@ const buildPayload = (config: EditorCacheConfig, mode: CacheMode): CacheConfig =
 		exclude_system_prompt: config.exclude_system_prompt,
 		cache_by_model: config.cache_by_model,
 		cache_by_provider: config.cache_by_provider,
+		cache_by_agent: config.cache_by_agent ?? false,
 		disable_identity_scoping: config.disable_identity_scoping ?? false,
 		// Sent as "" (not undefined) when blank so the server-side merge clears
 		// a previously saved value instead of keeping it.
@@ -193,6 +195,7 @@ export default function CachingView() {
 			"exclude_system_prompt",
 			"cache_by_model",
 			"cache_by_provider",
+			"cache_by_agent",
 			"disable_identity_scoping",
 			"vector_store_namespace",
 			"default_cache_key",
@@ -607,6 +610,19 @@ export default function CachingView() {
 												data-testid="caching-cache-by-provider-switch"
 												checked={cacheConfig.cache_by_provider}
 												onCheckedChange={(checked) => updateLocal({ cache_by_provider: checked })}
+												size="md"
+											/>
+										</div>
+										<div className="flex items-center justify-between space-x-2 rounded-sm border p-3">
+											<div className="space-y-0.5">
+												<Label className="text-sm font-medium">{t("caching.cacheByAgent")}</Label>
+												<p className="text-muted-foreground text-xs">{t("caching.cacheByAgentHelp")}</p>
+											</div>
+											<Switch
+												aria-label={t("caching.aria.cacheByAgent")}
+												data-testid="caching-cache-by-agent-switch"
+												checked={cacheConfig.cache_by_agent ?? false}
+												onCheckedChange={(checked) => updateLocal({ cache_by_agent: checked })}
 												size="md"
 											/>
 										</div>

@@ -132,6 +132,7 @@
 		"conversationThresholdHelp": "Skip caching for conversations with more than this many messages. Las historias largas rara vez coinciden exactamente e inflan el cache sin pagar.",
 		"cacheByModelHelp": "Incluye el nombre del modelo en la tecla de caché.",
 		"cacheByProviderHelp": "Incluir el nombre del proveedor en la clave de caché. Diferentes proveedores no compartirán respuestas caché.",
+		"cacheByAgentHelp": "Incluir la aplicación cliente, detectada a partir del User-Agent (Claude Code, Cursor, Codex…), en la clave de caché. Diferentes aplicaciones no compartirán respuestas en caché.",
 		"overrides": {
 			"key": "<b0>x-bf-cache-key</b0>: alcance esta solicitud a una partición de caché específica.",
 			"ttl": "<b0>x-bf-cache-ttl</b0>: invalide TTL para esta solicitud.",
@@ -158,6 +159,7 @@
 		"cacheKeyComposition": "Composición de clave de caché",
 		"cacheByModel": "Caché por modelo",
 		"cacheByProvider": "Cache by Proveedor",
+		"cacheByAgent": "Caché por agente",
 		"perRequestOverrides": "Sobrevaloración de la investigación",
 		"semanticProviderRequired": "Configurar un proveedor de capacidad de incrustación para habilitar el modo semántico.",
 		"searchEmbeddingModel": "Buscar o escribir un modelo de embedding...",
@@ -178,6 +180,7 @@
 			"excludeSystemPrompt": "Excluir el prompt del sistema",
 			"cacheByModel": "Caché por modelo",
 			"cacheByProvider": "Caché por proveedor",
+			"cacheByAgent": "Caché por agente",
 			"scopeByIdentity": "Limitar la caché por identidad"
 		}
 	},

@@ -132,6 +132,7 @@
 		"conversationThresholdHelp": "Salta il caching per le conversazioni con un numero di messaggi superiore a questo. Le cronologie lunghe raramente corrispondono esattamente e gonfiano la cache senza alcun beneficio.",
 		"cacheByModelHelp": "Includi il nome del modello nella chiave di cache. Modelli diversi non condivideranno le risposte in cache.",
 		"cacheByProviderHelp": "Includi il nome del provider nella chiave di cache. Provider diversi non condivideranno le risposte in cache.",
+		"cacheByAgentHelp": "Includi l'app client, rilevata dallo User-Agent (Claude Code, Cursor, Codex…), nella chiave di cache. App diverse non condivideranno le risposte in cache.",
 		"overrides": {
 			"key": "<b0>x-bf-cache-key</b0>: limita l'ambito di questa richiesta a una partizione specifica della cache.",
 			"ttl": "<b0>x-bf-cache-ttl</b0>: sovrascrivi il TTL solo per questa richiesta.",
@@ -158,6 +159,7 @@
 		"cacheKeyComposition": "Composizione della chiave di cache",
 		"cacheByModel": "Cache per modello",
 		"cacheByProvider": "Cache per provider",
+		"cacheByAgent": "Cache per agente",
 		"perRequestOverrides": "Override per richiesta",
 		"semanticProviderRequired": "Configura un provider compatibile con gli embedding per abilitare la modalità semantica.",
 		"searchEmbeddingModel": "Cerca o digita un modello di embedding...",
@@ -178,6 +180,7 @@
 			"excludeSystemPrompt": "Escludi prompt di sistema",
 			"cacheByModel": "Cache per modello",
 			"cacheByProvider": "Cache per provider",
+			"cacheByAgent": "Cache per agente",
 			"scopeByIdentity": "Limita la cache per identità"
 		}
 	},

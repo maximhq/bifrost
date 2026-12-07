@@ -1965,6 +1965,10 @@
                     "cache_by_provider": {
                       "type": "boolean"
                     },
+                    "cache_by_agent": {
+                      "type": "boolean",
+                      "description": "Keep entries with the client app that wrote them, detected from the request's User-Agent. A User-Agent naming no known app scopes nothing."
+                    },
                     "exclude_system_prompt": {
                       "type": "boolean"
                     },
