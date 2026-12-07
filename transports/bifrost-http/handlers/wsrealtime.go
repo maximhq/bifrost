@@ -47,8 +47,12 @@ type WSRealtimeHandler struct {
 	sessions     *bfws.SessionManager
 }
 
-// NewWSRealtimeHandler creates a new Realtime WebSocket handler.
-func NewWSRealtimeHandler(client *bifrost.Bifrost, config *lib.Config, pool *bfws.Pool) *WSRealtimeHandler {
+// NewWSRealtimeHandler creates a new Realtime WebSocket handler. client, config and pool are
+// required.
+func NewWSRealtimeHandler(client *bifrost.Bifrost, config *lib.Config, pool *bfws.Pool) (*WSRealtimeHandler, error) {
+	if err := requireWSDependencies("ws realtime", client, config, pool); err != nil {
+		return nil, err
+	}
 	maxConns := config.WebSocketConfig.MaxConnections
 
 	return &WSRealtimeHandler{
@@ -57,7 +61,7 @@ func NewWSRealtimeHandler(client *bifrost.Bifrost, config *lib.Config, pool *bfw
 		handlerStore: config,
 		pool:         pool,
 		sessions:     bfws.NewSessionManager(maxConns),
-	}
+	}, nil
 }
 
 // RegisterRoutes registers the Realtime WebSocket endpoint at the base path and the OpenAI and Azure integration paths,
@@ -149,7 +153,7 @@ func (h *WSRealtimeHandler) handleUpgrade(ctx *fasthttp.RequestCtx) {
 	// malformed model would otherwise get a completed upgrade and a way to probe which models
 	// and paths the deployment accepts, without ever presenting a credential.
 	if authErr := refuseUnauthenticatedRealtime(
-		h.config.ClientConfig.EnforceAuthOnInference,
+		h.config.ClientSettings().EnforceAuthOnInference,
 		preReqCtx,
 		setupHeaders.authorization,
 	); authErr != nil {
@@ -204,7 +208,7 @@ func (h *WSRealtimeHandler) handleUpgrade(ctx *fasthttp.RequestCtx) {
 	// a plain 401 before the upgrade, before a session slot is allocated, and before an
 	// upstream session opens on the operator's key.
 	if authErr := refuseUnresolvedRealtimeCredential(
-		h.config.ClientConfig.EnforceAuthOnInference,
+		h.config.ClientSettings().EnforceAuthOnInference,
 		preReqCtx,
 		token,
 		preMapped && preMapping.VirtualKey != "",
@@ -364,7 +368,7 @@ func (h *WSRealtimeHandler) runBootstrappedRealtimeSession(
 	// necessarily runs post-upgrade here. It still runs before the session slot and the
 	// upstream connection, so an unresolved credential spends nothing beyond the socket.
 	if authErr := refuseUnresolvedRealtimeCredential(
-		h.config.ClientConfig.EnforceAuthOnInference,
+		h.config.ClientSettings().EnforceAuthOnInference,
 		preReqCtx,
 		token,
 		mapped && mapping.VirtualKey != "",
@@ -455,7 +459,7 @@ func (h *WSRealtimeHandler) websocketUpgrader(subprotocol string) ws.FastHTTPUpg
 			if origin == "" {
 				return true
 			}
-			return IsOriginAllowed(origin, h.config.ClientConfig.AllowedOrigins)
+			return IsOriginAllowed(origin, h.config.ClientSettings().AllowedOrigins)
 		},
 	}
 	if strings.TrimSpace(subprotocol) != "" {
@@ -566,6 +570,7 @@ func (h *WSRealtimeHandler) runRealtimeSession(
 	// for realtime WebSocket connections. Setting it on the session context ensures
 	// turn-level hooks can read it via shouldStoreRealtimeRawPayloads().
 	applyRealtimeRawStorageContext(bifrostCtx, h.client.ComputeRawStorageForProvider(bifrostCtx, providerKey))
+	applyRealtimeRawModeContext(bifrostCtx, h.client.RawErrorsOnlyForProvider(providerKey))
 
 	// Tag the session context with transport type for downstream logging/metadata.
 	bifrostCtx.SetValue(schemas.BifrostContextKeyRealtimeTransport, "websocket")
@@ -611,6 +616,8 @@ func (h *WSRealtimeHandler) runRealtimeSession(
 		}
 	}
 
+	relaysEnd := &realtimeRelaysEnd{now: time.Now}
+	defer endRealtimeAvatar(bifrostCtx, session, providerKey, model, &key, relaysEnd.time)
 	logErr := runRealtimeRelays(clientConn.conn,
 		func() error {
 			return h.relayClientToRealtimeProvider(clientConn, session, upstream, protocol, bifrostCtx, providerKey, model, key, intent == "transcription", buffered)
@@ -619,6 +626,7 @@ func (h *WSRealtimeHandler) runRealtimeSession(
 			return h.relayRealtimeProviderToClient(clientConn, session, upstream, protocol, bifrostCtx, providerKey, model, key, intent == "transcription")
 		},
 		func() {
+			relaysEnd.mark()
 			// close client side first, it marks the teardown, so the upstream read this close ends is
 			// not reported to the client as a provider failure.
 			_ = clientConn.Close()
@@ -1122,6 +1130,12 @@ func (h *WSRealtimeHandler) forwardRealtimeProviderFrame(
 			}
 			// Track session tool definitions from session.created/session.updated.
 			updateRealtimeSessionFromEvent(session, event)
+			if h.client != nil {
+				if bifrostErr := observeRealtimeAvatar(h.client, bifrostCtx, session, providerKey, model, &key, event, time.Now); bifrostErr != nil {
+					clientConn.writeRealtimeError(bifrostErr)
+					return true, nil
+				}
+			}
 			if event.Delta != nil && provider.ShouldAccumulateRealtimeOutput(event.Type) {
 				session.AppendRealtimeOutputText(event.Delta.Text)
 				session.AppendRealtimeOutputText(event.Delta.Transcript)

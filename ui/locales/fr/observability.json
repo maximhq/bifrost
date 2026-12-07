@@ -143,6 +143,10 @@
 			"noData": "Aucune donnée d'utilisation de {{dimension}} n'est disponible pour cette période.",
 			"attributedTooltipShort": "Attribué - une requête est comptabilisée pour chaque {{dimension}} dont elle fait partie, cela peut donc dépasser le nombre réel de requêtes.",
 			"attributedTooltipLong": "Une requête est comptabilisée dans chaque {{dimension}} à laquelle elle appartient, cela peut donc dépasser le nombre total de requêtes.",
+			"groupBy": "Grouper par",
+			"groupByModel": "Modèle",
+			"groupByModelProvider": "Modèle + fournisseur",
+			"servedBy": "Servi par {{providers}}",
 			"newBadge": "nouveau",
 			"requestsCount_one": "{{formattedCount}} requête",
 			"requestsCount_other": "{{formattedCount}} requêtes"
@@ -489,7 +493,8 @@
 				"perRequestFee": "Frais par requête",
 				"reasoning": "Raisonnement",
 				"citations": "Citations",
-				"webSearch": "Recherche Web"
+				"webSearch": "Recherche Web",
+				"avatar": "Avatar"
 			},
 			"costPerSecond": "≈ {{value}}＄ par seconde",
 			"costPer1k": "≈ {{value}}＄ pour 1 000",
@@ -972,7 +977,15 @@
 			"label": "Accès aux relais",
 			"tooltip": "Autorise cette clé à appeler les relais sur <strong>/relay/&lt;name&gt;/...</strong>. Le coût de chaque appel est imputé aux budgets de la clé. Sans relais autorisé, la clé n’en peut appeler aucun.",
 			"selectRelay": "Sélectionner un relais à ajouter",
-			"remove": "Supprimer {{name}}"
+			"remove": "Supprimer {{name}}",
+			"allRoutes": "Toutes les routes",
+			"allRoutesDescription": "Toutes les routes de ce relais, y compris les appels qui ne correspondent à aucune route",
+			"selectRoutes": "Sélectionner des routes",
+			"allRoutesAllowed": "Toutes les routes autorisées",
+			"noRoutesSelected": "Aucune route sélectionnée",
+			"deletedRoute": "Route supprimée",
+			"routeCount_one": "{{count}} route",
+			"routeCount_other": "{{count}} routes"
 		}
 	},
 	"mcpLogs": {
@@ -1165,6 +1178,8 @@
 			"enableOverheadBreakdown": "Activer la décomposition de la surcharge",
 			"metricsEndpoint": "Point de terminaison des métriques",
 			"metricsHeadersHelp": "Envoyé uniquement au point de terminaison des métriques, en plus des en-têtes communs (par ex. un nom de table Databricks).",
+			"customLabels": "Libellés personnalisés",
+			"customLabelsHelp": "Liste de noms de libellés, séparés par des virgules, à ajouter à chaque métrique. Chaque libellé prend sa valeur dans l'en-tête de requête x-bf-dim-* correspondant ou dans une valeur qu'un plugin définit sur la requête.",
 			"pushInterval": "Intervalle d’envoi (secondes)",
 			"pushIntervalHelp": "Fréquence d’envoi des métriques (1-300 secondes)",
 			"exportRawPayloads": "Exporter les charges utiles brutes",
