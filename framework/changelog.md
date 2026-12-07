@@ -25,3 +25,4 @@
 - fix: jobaccounting - Seedance video settlements record output tokens
 - fix: openapimcp - every tool argument gets a name clients accept
 - chore: upgraded Go to 1.27.4 and core to v1.16.0
+- feat: objectstore - dedicated Cloudflare R2 backend for log and audit object storage (thanks [@hanseo0507](https://github.com/hanseo0507)!)
