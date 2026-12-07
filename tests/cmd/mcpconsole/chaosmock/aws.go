@@ -2,6 +2,7 @@ package chaosmock
 
 import (
 	"encoding/xml"
+	"fmt"
 	"net/http"
 	"strings"
 	"sync"
@@ -16,7 +17,8 @@ import (
 //	GET  /aws/credentials  the pod's credentials (needs the container authorization token)
 //	POST /aws/sts          STS AssumeRole, itself SigV4-signed by the pod for sts
 //	GET  /aws/state        counters and the AssumeRole log
-//	POST /aws/reset        zero them
+//	POST /aws/rotate       issue the pod a new access key from the next fetch on
+//	POST /aws/reset        zero them, forget the rotated pod keys and go back to the first one
 //
 // Trust policies: a role whose name contains "external" needs ExternalId
 // AWSExternalID, and a role whose name contains "denied" cannot be assumed.
@@ -42,6 +44,7 @@ type AWSAssumeRoleEntry struct {
 // AWSState is the fake account's counters and log.
 type AWSState struct {
 	CredentialFetches int64                `json:"credential_fetches"`
+	PodAccessKeyID    string               `json:"pod_access_key_id"` // the key the next credential fetch issues
 	AssumeRole        []AWSAssumeRoleEntry `json:"assume_role"`
 }
 
@@ -49,6 +52,7 @@ type AWSState struct {
 type fakeAWSAccount struct {
 	mu         sync.Mutex
 	identities map[string]string // access key ID -> identity
+	generation int               // how many times the pod's key was rotated since the last reset
 	d          AWSState
 }
 
@@ -63,6 +67,15 @@ func (a *fakeAWSAccount) lookup(accessKeyID string) (string, string, string, boo
 	defer a.mu.Unlock()
 	identity, ok := a.identities[accessKeyID]
 	return awsSecretFor(accessKeyID), identity, awsTokenFor(accessKeyID), ok
+}
+
+// podAccessKeyID is the pod's access key after generation rotations: AWSPodAccessKeyID
+// first, then AWSPodAccessKeyID followed by the generation.
+func podAccessKeyID(generation int) string {
+	if generation == 0 {
+		return AWSPodAccessKeyID
+	}
+	return fmt.Sprintf("%s%d", AWSPodAccessKeyID, generation)
 }
 
 // awsSecretFor derives an access key's secret, so no secret needs storing.
@@ -86,11 +99,24 @@ func (a *fakeAWSAccount) routeAWS(w http.ResponseWriter, r *http.Request) {
 		a.mu.Lock()
 		d := a.d
 		d.AssumeRole = append([]AWSAssumeRoleEntry{}, a.d.AssumeRole...)
+		d.PodAccessKeyID = podAccessKeyID(a.generation)
 		a.mu.Unlock()
 		writeJSON(w, http.StatusOK, d)
+	case path == "rotate" && r.Method == http.MethodPost:
+		a.mu.Lock()
+		a.generation++
+		key := podAccessKeyID(a.generation)
+		a.identities[key] = AWSPodIdentity
+		a.mu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]string{"pod_access_key_id": key})
 	case path == "reset" && r.Method == http.MethodPost:
 		a.mu.Lock()
 		a.d = AWSState{}
+		// The rotated pod keys are forgotten; the first pod key and the role sessions STS issued stay known.
+		for g := 1; g <= a.generation; g++ {
+			delete(a.identities, podAccessKeyID(g))
+		}
+		a.generation = 0
 		a.mu.Unlock()
 		writeJSON(w, http.StatusOK, map[string]bool{"reset": true})
 	default:
@@ -106,11 +132,12 @@ func (a *fakeAWSAccount) serveCredentials(w http.ResponseWriter, r *http.Request
 	}
 	a.mu.Lock()
 	a.d.CredentialFetches++
+	key := podAccessKeyID(a.generation)
 	a.mu.Unlock()
 	writeJSON(w, http.StatusOK, map[string]string{
-		"AccessKeyId":     AWSPodAccessKeyID,
-		"SecretAccessKey": awsSecretFor(AWSPodAccessKeyID),
-		"Token":           awsTokenFor(AWSPodAccessKeyID),
+		"AccessKeyId":     key,
+		"SecretAccessKey": awsSecretFor(key),
+		"Token":           awsTokenFor(key),
 		"Expiration":      time.Now().Add(awsCredentialLife).UTC().Format(time.RFC3339),
 	})
 }

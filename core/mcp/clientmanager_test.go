@@ -595,7 +595,7 @@ func TestUpdateClientCredentials_PerCallAWSSigV4_InstallsBlock(t *testing.T) {
 	block := func(region string) *schemas.MCPAWSSigV4Config {
 		return &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar(region)}
 	}
-	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, nil, nil, nil, nil)
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, nil, nil)
 	config := &schemas.MCPClientConfig{
 		ID:               "client-percall-sigv4",
 		Name:             "percall-sigv4",
@@ -621,6 +621,80 @@ func TestUpdateClientCredentials_PerCallAWSSigV4_InstallsBlock(t *testing.T) {
 		c.AWSSigV4 = block("us-mcp-test-6")
 	}))
 	assert.Equal(t, "us-mcp-test-5", region(), "a failed discovery keeps the installed block")
+}
+
+// recordingLogger is a schemas.Logger that keeps every formatted line, at every level.
+type recordingLogger struct {
+	MockLogger
+	mu    sync.Mutex
+	lines []string
+}
+
+func (l *recordingLogger) record(msg string, args ...any) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.lines = append(l.lines, fmt.Sprintf(msg, args...))
+}
+
+// Debug records the line.
+func (l *recordingLogger) Debug(msg string, args ...any) { l.record(msg, args...) }
+
+// Info records the line.
+func (l *recordingLogger) Info(msg string, args ...any) { l.record(msg, args...) }
+
+// Warn records the line.
+func (l *recordingLogger) Warn(msg string, args ...any) { l.record(msg, args...) }
+
+// Error records the line.
+func (l *recordingLogger) Error(msg string, args ...any) { l.record(msg, args...) }
+
+// all returns every line recorded so far, joined.
+func (l *recordingLogger) all() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return strings.Join(l.lines, "\n")
+}
+
+// TestAWSSigV4Refusal_ServerBodyStaysOutOfErrorsLogsAndLastFailure: an upstream that
+// refuses signed requests and echoes request material in its body has the refusal
+// reported with its status and a fixed reason; the body reaches neither the error a
+// create returns, nor a log line, nor the client's last_failure.
+func TestAWSSigV4Refusal_ServerBodyStaysOutOfErrorsLogsAndLastFailure(t *testing.T) {
+	const secret = "FwoGZXIvYXdzSYNTHETICSESSIONTOKEN0123456789"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "credential scope is for us-west-2/bedrock-agentcore; X-Amz-Security-Token: "+secret+"; "+r.Header.Get("Authorization"), http.StatusForbidden)
+	}))
+	t.Cleanup(server.Close)
+	withStaticAWSEnv(t)
+	t.Setenv("AWS_SESSION_TOKEN", secret)
+
+	for _, sticky := range []bool{false, true} {
+		config := &schemas.MCPClientConfig{
+			ID: fmt.Sprintf("client-sigv4-refused-%t", sticky), Name: fmt.Sprintf("sigv4_refused_%t", sticky),
+			AuthType: schemas.MCPAuthTypeAWSSigV4, ConnectionType: schemas.MCPConnectionTypeHTTP,
+			ConnectionString: schemas.NewSecretVar(server.URL + "/mcp"), NeedsSessionStickiness: schemas.Ptr(sticky), ToolsToExecute: schemas.WhiteList{"*"},
+			AWSSigV4: &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("us-mcp-test-3")},
+		}
+		logger := &recordingLogger{}
+		m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(config), nil, logger, nil)
+		err := m.AddClient(context.Background(), config.ID)
+		t.Cleanup(func() { _ = m.RemoveClient(config.ID) })
+		if err != nil {
+			assert.NotContains(t, err.Error(), secret, "sticky=%t: the create error", sticky)
+			assert.NotContains(t, err.Error(), "us-west-2", "sticky=%t: the server's words are not repeated", sticky)
+		}
+		state, exists := snapshotClientState(m, config.ID)
+		if sticky && !exists {
+			require.Error(t, err, "a refused persistent create fails")
+			assert.Contains(t, err.Error(), "refused the signed request with HTTP 403: "+string(utils.AWSSigV4ReasonCredentialScope))
+		} else {
+			require.True(t, exists)
+			require.NotNil(t, state.LastFailure, "sticky=%t", sticky)
+			assert.Contains(t, state.LastFailure.Message, "refused the signed request with HTTP 403: "+string(utils.AWSSigV4ReasonCredentialScope), "sticky=%t", sticky)
+			assert.NotContains(t, state.LastFailure.Message, secret, "sticky=%t: last_failure", sticky)
+		}
+		assert.NotContains(t, logger.all(), secret, "sticky=%t: the logs", sticky)
+	}
 }
 
 // TestSetClientDiscovery_ReplacesStaleTools pins SetClientDiscovery' replace
@@ -957,15 +1031,27 @@ func withStaticAWSEnv(t *testing.T) {
 // Authorization header the server received.
 func authorizationSeenBy(t *testing.T, httpClient *http.Client) string {
 	t.Helper()
+	serverURL, seen := authorizationRecorder(t)
+	return seen(httpClient, serverURL)
+}
+
+// authorizationRecorder starts a server and returns its /mcp URL and a function that
+// sends one request through a client to a URL and returns the Authorization header the
+// server received.
+func authorizationRecorder(t *testing.T) (string, func(*http.Client, string) string) {
+	t.Helper()
 	got := make(chan string, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		got <- r.Header.Get("Authorization")
 	}))
 	t.Cleanup(server.Close)
-	resp, err := httpClient.Post(server.URL+"/mcp", "application/json", strings.NewReader(`{}`))
-	require.NoError(t, err)
-	require.NoError(t, resp.Body.Close())
-	return <-got
+	return server.URL + "/mcp", func(httpClient *http.Client, target string) string {
+		t.Helper()
+		resp, err := httpClient.Post(target, "application/json", strings.NewReader(`{}`))
+		require.NoError(t, err)
+		require.NoError(t, resp.Body.Close())
+		return <-got
+	}
 }
 
 // TestBuildTLSHTTPClient_SignsOnlyAWSSigV4Clients: an aws_sigv4 client's requests
@@ -976,12 +1062,14 @@ func TestBuildTLSHTTPClient_SignsOnlyAWSSigV4Clients(t *testing.T) {
 	withStaticAWSEnv(t)
 	m := &MCPManager{logger: defaultLogger}
 
+	serverURL, seen := authorizationRecorder(t)
 	signed, err := m.buildTLSHTTPClient(&schemas.MCPClientConfig{
-		Name: "gateway", AuthType: schemas.MCPAuthTypeAWSSigV4,
-		AWSSigV4: &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("us-mcp-test-1"), Service: "execute-api"},
+		Name: "gateway", AuthType: schemas.MCPAuthTypeAWSSigV4, ConnectionType: schemas.MCPConnectionTypeHTTP,
+		ConnectionString: schemas.NewSecretVar(serverURL),
+		AWSSigV4:         &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("us-mcp-test-1"), Service: "execute-api"},
 	})
 	require.NoError(t, err)
-	auth := authorizationSeenBy(t, signed)
+	auth := seen(signed, serverURL)
 	assert.True(t, strings.HasPrefix(auth, "AWS4-HMAC-SHA256 Credential=AKIDMCPTEST/"), auth)
 	assert.Contains(t, auth, "/us-mcp-test-1/execute-api/aws4_request")
 
@@ -996,6 +1084,11 @@ func TestBuildTLSHTTPClient_SignsOnlyAWSSigV4Clients(t *testing.T) {
 
 	_, err = m.buildTLSHTTPClient(&schemas.MCPClientConfig{Name: "gateway", AuthType: schemas.MCPAuthTypeAWSSigV4})
 	require.ErrorContains(t, err, "aws_sigv4 is required for aws_sigv4 auth type in client 'gateway'")
+
+	// An MCP connection's signer is pinned to its server's origin, so it needs one.
+	_, err = m.buildTLSHTTPClient(&schemas.MCPClientConfig{Name: "gateway", AuthType: schemas.MCPAuthTypeAWSSigV4, ConnectionType: schemas.MCPConnectionTypeSSE,
+		AWSSigV4: &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("us-mcp-test-1")}})
+	require.ErrorContains(t, err, "the MCP server URL must be an absolute http or https URL in client 'gateway'")
 }
 
 // TestCreateOpenAPIConnection_AWSSigV4SpecFetchUnsigned: an openapi aws_sigv4
@@ -2893,10 +2986,11 @@ func TestPerCallConnFor_Lifecycle(t *testing.T) {
 // TestPerCallConnFor_AWSSigV4ChangeRebuilds: the signer lives in the per-call HTTP client, so an
 // edited aws_sigv4 block, or a switch to or from aws_sigv4, builds a new one; an equal block reuses it.
 func TestPerCallConnFor_AWSSigV4ChangeRebuilds(t *testing.T) {
-	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, nil, nil, &MockLogger{}, nil)
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
 	sigv4 := func(region string) *schemas.MCPClientConfig {
 		return &schemas.MCPClientConfig{ID: "percall-sigv4", Name: "gateway", ConnectionType: schemas.MCPConnectionTypeHTTP,
-			AuthType: schemas.MCPAuthTypeAWSSigV4, AWSSigV4: &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar(region)}}
+			ConnectionString: schemas.NewSecretVar("https://gw.example.com/mcp"),
+			AuthType:         schemas.MCPAuthTypeAWSSigV4, AWSSigV4: &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar(region)}}
 	}
 	putClient(m, &schemas.MCPClientState{Name: "gateway", ExecutionConfig: sigv4("us-east-1")})
 
@@ -2915,6 +3009,30 @@ func TestPerCallConnFor_AWSSigV4ChangeRebuilds(t *testing.T) {
 	plain, err := m.perCallConnFor(unsigned)
 	require.NoError(t, err)
 	assert.NotSame(t, moved, plain, "leaving aws_sigv4 drops the signer")
+}
+
+// BenchmarkPerCallConnBuiltFrom measures the check every per-call connection runs to reuse its
+// client's HTTP client, for a client without signing and for an aws_sigv4 client: it reads the
+// record's settings and allocates nothing.
+func BenchmarkPerCallConnBuiltFrom(b *testing.B) {
+	for _, bc := range []struct {
+		name   string
+		config *schemas.MCPClientConfig
+	}{
+		{"headers", &schemas.MCPClientConfig{AuthType: schemas.MCPAuthTypeHeaders, ConnectionType: schemas.MCPConnectionTypeHTTP}},
+		{"aws_sigv4", &schemas.MCPClientConfig{AuthType: schemas.MCPAuthTypeAWSSigV4, ConnectionType: schemas.MCPConnectionTypeHTTP,
+			AWSSigV4: &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("us-east-1"), RoleARN: schemas.NewSecretVar("arn:aws:iam::123456789012:role/gateway")}}},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			conn := newPerCallConn(bc.config, &http.Client{})
+			b.ReportAllocs()
+			for b.Loop() {
+				if !conn.builtFrom(bc.config) {
+					b.Fatal("an unchanged config must reuse the HTTP client")
+				}
+			}
+		})
+	}
 }
 
 // A call that took its client discovery before RemoveClient and builds per-call state afterwards must

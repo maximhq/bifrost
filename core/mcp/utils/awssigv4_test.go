@@ -9,16 +9,20 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
+	"github.com/mark3labs/mcp-go/client/transport"
+	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/maximhq/bifrost/core/providers/utils/awsauth"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
@@ -256,8 +260,37 @@ func TestAWSSigV4Client_RefusesRedirects(t *testing.T) {
 	req, err := http.NewRequest(http.MethodPost, redirecting.URL+"/mcp", strings.NewReader(`{}`))
 	require.NoError(t, err)
 	_, err = sigV4Client(testRegion("redirect"), "").Do(req)
-	require.ErrorContains(t, err, "aws_sigv4: not following the redirect")
+	require.ErrorIs(t, err, ErrAWSSigV4Redirect)
 	assert.False(t, followed.Load())
+}
+
+// TestAWSSigV4Client_RedirectRefusalNamesNoTarget: a redirect whose target carries a query
+// credential, on the same host as an OpenAPI call's query API key would, is refused by the
+// signer before net/http reads its Location, with the signer's fixed text; the credential
+// appears nowhere in the error, on an MCP or an OpenAPI client.
+func TestAWSSigV4Client_RedirectRefusalNamesNoTarget(t *testing.T) {
+	withEnvCredentials(t, "")
+	const secret = "redirect-query-secret-0123456789"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/pets" {
+			http.Redirect(w, r, "/pets/?api_key="+secret, http.StatusMovedPermanently)
+		}
+	}))
+	t.Cleanup(server.Close)
+	cfg := &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar(testRegion("redirectquery"))}
+	mcpClient, err := NewAWSSigV4MCPClient(&http.Client{}, cfg, server.URL+"/pets")
+	require.NoError(t, err)
+	for name, client := range map[string]*http.Client{"mcp": mcpClient, "openapi": NewAWSSigV4Client(&http.Client{}, cfg, false)} {
+		resp, err := client.Get(server.URL + "/pets")
+		if resp != nil {
+			resp.Body.Close()
+		}
+		require.ErrorIs(t, err, ErrAWSSigV4Redirect, name)
+		var urlErr *url.Error
+		require.ErrorAs(t, err, &urlErr, name)
+		assert.Equal(t, ErrAWSSigV4Redirect.Error(), urlErr.Err.Error(), "%s: the signer's own text names nothing", name)
+		assert.NotContains(t, err.Error(), secret, "%s: the redirect target is never read", name)
+	}
 }
 
 // idleCloser records CloseIdleConnections, so a test can see the signer pass it on.
@@ -389,8 +422,8 @@ func TestAWSSigV4Client_AssumesRole(t *testing.T) {
 }
 
 // TestAWSSigV4Client_RefusalIsATypedError: on an MCP connection a 401 or 403 becomes
-// an error carrying the server's reason (with the status text isAuthFailure reads);
-// on an OpenAPI upstream it is the API's answer and passes through.
+// an error carrying a fixed reason (with the status text isAuthFailure reads); on an
+// OpenAPI upstream it is the API's answer and passes through.
 func TestAWSSigV4Client_RefusalIsATypedError(t *testing.T) {
 	withEnvCredentials(t, "")
 	const reason = "User: arn:aws:sts::123456789012:assumed-role/pod/x is not authorized to perform: bedrock-agentcore:InvokeGateway"
@@ -408,7 +441,8 @@ func TestAWSSigV4Client_RefusalIsATypedError(t *testing.T) {
 		var rejected *AWSSigV4RejectedError
 		require.ErrorAs(t, err, &rejected)
 		assert.Equal(t, status, rejected.StatusCode)
-		assert.Equal(t, reason, rejected.Message)
+		assert.Equal(t, AWSSigV4ReasonAccessDenied, rejected.Reason)
+		assert.NotContains(t, err.Error(), "arn:aws:sts", "the server's words are not repeated")
 		assert.Contains(t, err.Error(), "HTTP "+strconv.Itoa(status))
 	}
 
@@ -425,6 +459,178 @@ func TestAWSSigV4Client_RefusalIsATypedError(t *testing.T) {
 	require.NoError(t, err, "other statuses are left to the MCP transport")
 	resp.Body.Close()
 	assert.Equal(t, http.StatusNotFound, resp.StatusCode)
+}
+
+// syntheticRefusalSecret stands in for signed request material an upstream echoes in a refusal.
+const syntheticRefusalSecret = "FwoGZXIvYXdzSYNTHETICSESSIONTOKEN0123456789"
+
+// TestAWSSigV4Client_RefusalReasonIsAFixedText: a refusal is reported with one of a fixed
+// set of reasons chosen from markers in its body, and nothing from the body itself, so a
+// server that echoes the session token or signature does not put it in the error.
+func TestAWSSigV4Client_RefusalReasonIsAFixedText(t *testing.T) {
+	withEnvCredentials(t, "")
+	cases := []struct {
+		status int
+		body   string
+		want   AWSSigV4RejectionReason
+	}{
+		{403, "AccessDeniedException: User is not authorized to perform bedrock-agentcore:InvokeGateway", AWSSigV4ReasonAccessDenied},
+		{403, "credential scope is for us-west-2/bedrock-agentcore, expected us-east-1/bedrock-agentcore", AWSSigV4ReasonCredentialScope},
+		{403, "Credential should be scoped to a valid region.", AWSSigV4ReasonCredentialScope},
+		{403, `{"message":"The security token included in the request is expired"}`, AWSSigV4ReasonExpired},
+		{403, "Signature expired: 20260101T000000Z is now earlier than 20260101T000500Z", AWSSigV4ReasonExpired},
+		{403, "UnrecognizedClientException: The security token included in the request is invalid.", AWSSigV4ReasonUnknownCredential},
+		{403, "SignatureDoesNotMatch: The request signature we calculated does not match", AWSSigV4ReasonSignature},
+		{401, "nope", AWSSigV4ReasonUnauthorized},
+		{403, "", AWSSigV4ReasonForbidden},
+	}
+	for _, tc := range cases {
+		body := tc.body + " X-Amz-Security-Token: " + syntheticRefusalSecret + " Authorization: AWS4-HMAC-SHA256 Credential=" + syntheticRefusalSecret
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, body, tc.status)
+		}))
+		client, err := NewAWSSigV4MCPClient(&http.Client{}, &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar(testRegion("reason"))}, server.URL+"/mcp")
+		require.NoError(t, err)
+		resp, err := client.Post(server.URL+"/mcp", "application/json", strings.NewReader(`{}`))
+		server.Close()
+		if resp != nil {
+			resp.Body.Close()
+		}
+		var rejected *AWSSigV4RejectedError
+		require.ErrorAs(t, err, &rejected, tc.body)
+		assert.Equal(t, tc.status, rejected.StatusCode, tc.body)
+		assert.Equal(t, tc.want, rejected.Reason, tc.body)
+		assert.NotContains(t, err.Error(), syntheticRefusalSecret, tc.body)
+		if tc.body != "" {
+			assert.NotContains(t, err.Error(), tc.body, "the server's words are not repeated")
+		}
+	}
+}
+
+// recordingTransport records every request it is handed before passing it to next.
+type recordingTransport struct {
+	next http.RoundTripper
+	mu   sync.Mutex
+	seen []*http.Request
+}
+
+// RoundTrip records req and sends it with next.
+func (r *recordingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	r.mu.Lock()
+	r.seen = append(r.seen, req)
+	r.mu.Unlock()
+	return r.next.RoundTrip(req)
+}
+
+// requests returns the method and URL of every request recorded so far.
+func (r *recordingTransport) requests() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]string, 0, len(r.seen))
+	for _, req := range r.seen {
+		out = append(out, req.Method+" "+req.URL.String())
+	}
+	return out
+}
+
+// TestAWSSigV4MCPClient_PinsTheServerOrigin: an MCP client signs only for the configured
+// server's scheme, host name and effective port; anything else is refused before it is
+// signed or handed to the transport below.
+func TestAWSSigV4MCPClient_PinsTheServerOrigin(t *testing.T) {
+	withEnvCredentials(t, "")
+	cfg := &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar(testRegion("origin"))}
+	rec := &recordingTransport{next: nopTransport{}}
+	client, err := NewAWSSigV4MCPClient(&http.Client{Transport: rec}, cfg, "https://GW.example.com/mcp")
+	require.NoError(t, err)
+
+	for _, target := range []string{"https://gw.example.com/mcp", "https://gw.example.com:443/sse/message?sessionId=1", "HTTPS://gw.EXAMPLE.com/other"} {
+		resp, err := client.Post(target, "application/json", strings.NewReader(`{}`))
+		require.NoError(t, err, target)
+		resp.Body.Close()
+	}
+	require.Len(t, rec.requests(), 3)
+	for _, req := range rec.seen {
+		assert.True(t, strings.HasPrefix(req.Header.Get("Authorization"), "AWS4-HMAC-SHA256 "))
+	}
+
+	for _, target := range []string{"http://gw.example.com/mcp", "http://gw.example.com:443/mcp", "https://gw.example.com:8443/mcp", "https://other.example.com/mcp", "https://gw.example.com.evil.test/mcp"} {
+		_, err := client.Post(target, "application/json", strings.NewReader(`{}`))
+		require.ErrorIs(t, err, ErrAWSSigV4OriginMismatch, target)
+	}
+	assert.Len(t, rec.requests(), 3, "a refused request is neither signed nor sent")
+
+	for _, bad := range []string{"", "gw.example.com/mcp", "ftp://gw.example.com/mcp", "https:///mcp"} {
+		_, err := NewAWSSigV4MCPClient(&http.Client{}, cfg, bad)
+		require.Error(t, err, bad)
+	}
+}
+
+// sseEndpointServer starts an HTTPS SSE server whose stream advertises endpoint as the URL
+// to post messages to, and returns it with the transport every request Bifrost sends goes
+// through below the signer.
+func sseEndpointServer(t *testing.T, endpoint func(serverURL string) string) (*httptest.Server, *recordingTransport) {
+	t.Helper()
+	var server *httptest.Server
+	server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "event: endpoint\ndata: "+endpoint(server.URL)+"\n\n")
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
+			return
+		}
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	t.Cleanup(server.Close)
+	return server, &recordingTransport{next: server.Client().Transport}
+}
+
+// TestAWSSigV4MCPClient_SSEEndpointOnAnotherSchemeIsNotSigned: an HTTPS SSE stream that
+// advertises a plain http:// endpoint on the same host gets no signed request there;
+// the same stream advertising a same-origin endpoint has its posts signed.
+func TestAWSSigV4MCPClient_SSEEndpointOnAnotherSchemeIsNotSigned(t *testing.T) {
+	withEnvCredentials(t, "")
+	cfg := &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar(testRegion("sse"))}
+	notification := mcp.JSONRPCNotification{JSONRPC: mcp.JSONRPC_VERSION, Notification: mcp.Notification{Method: "notifications/initialized"}}
+
+	run := func(t *testing.T, endpoint func(string) string) (*recordingTransport, error) {
+		server, rec := sseEndpointServer(t, endpoint)
+		client, err := NewAWSSigV4MCPClient(&http.Client{Transport: rec}, cfg, server.URL+"/sse")
+		require.NoError(t, err)
+		sse, err := transport.NewSSE(server.URL+"/sse", transport.WithHTTPClient(client))
+		require.NoError(t, err)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		require.NoError(t, sse.Start(ctx))
+		t.Cleanup(func() { _ = sse.Close() })
+		return rec, sse.SendNotification(ctx, notification)
+	}
+
+	t.Run("plain http endpoint", func(t *testing.T) {
+		rec, err := run(t, func(serverURL string) string {
+			return "http://" + strings.TrimPrefix(serverURL, "https://") + "/sse/message?sessionId=1"
+		})
+		require.ErrorIs(t, err, ErrAWSSigV4OriginMismatch)
+		for _, req := range rec.requests() {
+			assert.False(t, strings.HasPrefix(req, "POST "), "no request leaves for the http endpoint: %v", rec.requests())
+		}
+	})
+
+	t.Run("same-origin endpoint", func(t *testing.T) {
+		rec, err := run(t, func(string) string { return "/sse/message?sessionId=1" })
+		require.NoError(t, err)
+		rec.mu.Lock()
+		defer rec.mu.Unlock()
+		var posted *http.Request
+		for _, req := range rec.seen {
+			if req.Method == http.MethodPost {
+				posted = req
+			}
+		}
+		require.NotNil(t, posted, "the same-origin endpoint gets the post")
+		assert.Equal(t, "https", posted.URL.Scheme)
+		assert.True(t, strings.HasPrefix(posted.Header.Get("Authorization"), "AWS4-HMAC-SHA256 "))
+	})
 }
 
 func TestAWSSigV4Credentials(t *testing.T) {
@@ -449,19 +655,35 @@ func (nopTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 }
 
 // BenchmarkAWSSigV4Transport is the per-request cost an aws_sigv4 client adds: clone,
-// body hash, a cached credential lookup and the signature.
+// body hash, a cached credential lookup and the signature, without and with the MCP
+// client's origin pin.
 func BenchmarkAWSSigV4Transport(b *testing.B) {
 	withEnvCredentials(b, "")
-	client := NewAWSSigV4Client(&http.Client{Transport: nopTransport{}}, &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("us-sigv4-bench-1")}, true)
+	const target = "https://gw.gateway.bedrock-agentcore.us-east-1.amazonaws.com/mcp"
+	cfg := &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("us-sigv4-bench-1")}
+	pinned, err := NewAWSSigV4MCPClient(&http.Client{Transport: nopTransport{}}, cfg, target)
+	if err != nil {
+		b.Fatal(err)
+	}
 	body := []byte(`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"web_search","arguments":{"query":"bifrost"}}}`)
-	b.ReportAllocs()
-	for b.Loop() {
-		req, _ := http.NewRequest(http.MethodPost, "https://gw.gateway.bedrock-agentcore.us-east-1.amazonaws.com/mcp", bytes.NewReader(body))
-		req.Header.Set("Content-Type", "application/json")
-		resp, err := client.Do(req)
-		if err != nil {
-			b.Fatal(err)
-		}
-		resp.Body.Close()
+	for _, bc := range []struct {
+		name   string
+		client *http.Client
+	}{
+		{"unpinned", NewAWSSigV4Client(&http.Client{Transport: nopTransport{}}, cfg, true)},
+		{"pinned", pinned},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				req, _ := http.NewRequest(http.MethodPost, target, bytes.NewReader(body))
+				req.Header.Set("Content-Type", "application/json")
+				resp, err := bc.client.Do(req)
+				if err != nil {
+					b.Fatal(err)
+				}
+				resp.Body.Close()
+			}
+		})
 	}
 }
