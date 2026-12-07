@@ -5796,6 +5796,39 @@ func rawSchemaMayNeedPolicy(raw []byte, p ToolSchemaPolicy) bool {
 	return bytes.Contains(raw, rawJSONEscape)
 }
 
+// orderedJSONValue builds the value OrderedMap.UnmarshalJSON would, except that a
+// number stays a json.Number: a float64 would round integers past 2^53 and rewrite
+// 1.50 as 1.5, and the marshal writes a json.Number exactly as it was written.
+func orderedJSONValue(value gjson.Result) any {
+	switch {
+	case value.IsObject():
+		object := schemas.NewOrderedMap()
+		value.ForEach(func(key, member gjson.Result) bool {
+			object.Set(key.Str, orderedJSONValue(member))
+			return true
+		})
+		return object
+	case value.IsArray():
+		array := []any{}
+		value.ForEach(func(_, element gjson.Result) bool {
+			array = append(array, orderedJSONValue(element))
+			return true
+		})
+		return array
+	}
+	switch value.Type {
+	case gjson.Number:
+		return json.Number(value.Raw)
+	case gjson.String:
+		return value.Str
+	case gjson.True:
+		return true
+	case gjson.False:
+		return false
+	}
+	return nil
+}
+
 // applyRawToolSchemaPolicy applies p to parameters that MarshalJSON forwards as raw
 // bytes. The schema is decoded only when the bytes can hold a keyword p rewrites. The
 // whole document is walked, so root members without a typed field (patternProperties,
@@ -5805,14 +5838,14 @@ func applyRawToolSchemaPolicy(params *schemas.ToolFunctionParameters, raw []byte
 	if !rawSchemaMayNeedPolicy(raw, p) {
 		return params, false
 	}
-	// NewRawToolFunctionParameters validated the bytes as a JSON object, so the decode
+	// NewRawToolFunctionParameters validated the bytes as a JSON object, so the build
 	// and the marshal below do not fail in practice; if one did, the schema is sent
 	// as the caller built it.
-	var root schemas.OrderedMap
-	if err := root.UnmarshalJSON(raw); err != nil {
+	root, ok := orderedJSONValue(gjson.ParseBytes(raw)).(*schemas.OrderedMap)
+	if !ok {
 		return params, false
 	}
-	normalized, changed := normalizeSchemaMap(&root, p, false)
+	normalized, changed := normalizeSchemaMap(root, p, false)
 	if !changed {
 		return params, false
 	}

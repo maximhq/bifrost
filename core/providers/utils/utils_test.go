@@ -4280,6 +4280,19 @@ func TestApplyToolSchemaPolicy_RawSchemas(t *testing.T) {
 		}
 	})
 
+	// A float64 decode would turn 9007199254740993 into ...992 and 1.50 into 1.5, so the
+	// rewrite keeps every number as the caller wrote it.
+	t.Run("numbers keep their text", func(t *testing.T) {
+		params := raw(t, `{"type":"object","properties":{"id":{"type":"integer","const":9007199254740993},`+
+			`"ratio":{"type":"number","minimum":1.50,"maximum":1e3},"blob":{"type":"string","format":"byte"}}}`)
+		got := rewritten(t, params, ToolSchemaPolicy{StringFormats: kimiSchemaFormats})
+		want := `{"type":"object","properties":{"id":{"type":"integer","const":9007199254740993},` +
+			`"ratio":{"type":"number","minimum":1.50,"maximum":1e3},"blob":{"type":"string"}}}`
+		if got != want {
+			t.Fatalf("got  %s\nwant %s", got, want)
+		}
+	})
+
 	t.Run("a keyword spelled with an escape is found", func(t *testing.T) {
 		params := raw(t, `{"type":"object","properties":{"blob":{"type":"string","format":"byte"}}}`)
 		if got := rewritten(t, params, ToolSchemaPolicy{StringFormats: kimiSchemaFormats}); got != `{"type":"object","properties":{"blob":{"type":"string"}}}` {
