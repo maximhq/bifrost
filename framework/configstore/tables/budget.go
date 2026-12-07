@@ -2,6 +2,7 @@ package tables
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"time"
@@ -40,7 +41,7 @@ type BudgetResetConfig struct {
 type TableBudget struct {
 	ID            string    `gorm:"primaryKey;type:varchar(255)" json:"id"`
 	MaxLimit      float64   `gorm:"not null" json:"max_limit"`                       // Maximum budget in dollars
-	ResetDuration string    `gorm:"type:varchar(50);not null" json:"reset_duration"` // e.g., "30s", "5m", "1h", "1d", "1w", "1M", "1Y"
+	ResetDuration string    `gorm:"type:varchar(50);not null" json:"reset_duration"` // e.g., "30s", "5m", "1h", "1d", "1w", "1M", "1Y", or "never"
 	LastReset     time.Time `gorm:"index" json:"last_reset"`                         // Last time budget was reset
 	CurrentUsage  float64   `gorm:"default:0" json:"current_usage"`                  // Current usage in dollars
 
@@ -218,13 +219,13 @@ func (b *TableBudget) AfterFind(tx *gorm.DB) error {
 // happens for budgets that were loaded straight from a config file and never
 // round-tripped through the database. Such a budget still resets on a stable
 // cadence; it just anchors on its own last reset rather than its creation.
-// Returns LastReset unchanged when the duration is missing, unparseable or
-// non-positive, so callers comparing against LastReset see "not due".
+// Returns LastReset unchanged when the duration is missing, "never", unparseable
+// or non-positive, so callers comparing against LastReset see "not due".
 func (b *TableBudget) WindowStart(now time.Time) time.Time {
 	if b == nil {
 		return time.Time{}
 	}
-	if b.ResetDuration == "" {
+	if b.ResetDuration == "" || IsNeverResetDuration(b.ResetDuration) {
 		return b.LastReset
 	}
 	if b.IsCalendarAligned && IsCalendarAlignableDuration(b.ResetDuration) {
@@ -338,6 +339,9 @@ func (b *TableBudget) SetOverrideAt(amount float64, mode BudgetOverrideMode, cyc
 	if b == nil {
 		return fmt.Errorf("budget is required")
 	}
+	if mode == BudgetOverrideModeCycles && IsNeverResetDuration(b.ResetDuration) {
+		return ErrCyclesOverrideOnNeverBudget
+	}
 	previousAmount := b.OverrideAmount
 	previousMode := b.OverrideMode
 	previousCyclesRemaining := b.OverrideCyclesRemaining
@@ -378,6 +382,22 @@ func (b *TableBudget) ClearOverride() {
 	b.OverrideCyclesRemaining = 0
 	b.OverrideCyclesTotal = 0
 	b.OverrideAnchorReset = nil
+}
+
+// ErrCyclesOverrideOnNeverBudget rejects a cycles override on a budget that never resets.
+var ErrCyclesOverrideOnNeverBudget = errors.New("a budget that never resets only takes an override until removed")
+
+// LockNeverOverride turns a cycles override on a budget that never resets into one that lasts
+// until removed, keeping its amount, and reports whether it changed anything.
+func (b *TableBudget) LockNeverOverride() bool {
+	if b == nil || !IsNeverResetDuration(b.ResetDuration) || b.OverrideMode != BudgetOverrideModeCycles {
+		return false
+	}
+	b.OverrideMode = BudgetOverrideModeForever
+	b.OverrideCyclesRemaining = 0
+	b.OverrideCyclesTotal = 0
+	b.OverrideAnchorReset = nil
+	return true
 }
 
 // boundaryJitterTolerance absorbs sub-millisecond noise when counting whole
@@ -539,6 +559,7 @@ func (b *TableBudget) BeforeSave(tx *gorm.DB) error {
 	if b.MaxLimit < 0 {
 		return fmt.Errorf("budget max_limit cannot be negative: %.2f", b.MaxLimit)
 	}
+	b.LockNeverOverride()
 	if err := b.validateOverride(); err != nil {
 		return err
 	}

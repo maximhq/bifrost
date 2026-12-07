@@ -646,6 +646,7 @@
 	},
 	"duration": {
 		"unknown": "不明",
+		"never": "なし",
 		"second_one": "{{count}} 秒",
 		"second_other": "{{count}} 秒",
 		"minute_one": "{{count}} 分",
