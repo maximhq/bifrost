@@ -1057,6 +1057,50 @@ func TestSetClientDiscovery_ReplacesStaleTools(t *testing.T) {
 	assert.NotContains(t, state.ToolMap, "replace-tools-client-removed", "a tool absent from the fresh discovery result must not survive in memory")
 }
 
+// TestSetClientDiscovery_MovesTheGenerationOfAPerCallClientOnly: installing a
+// discovery moves the generation of a per-call client, which drops a check
+// still in flight, and leaves a sticky client's alone while it has no
+// connection, since only a dial or a teardown moves that one.
+func TestSetClientDiscovery_MovesTheGenerationOfAPerCallClientOnly(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		sticky bool
+		want   uint64
+	}{
+		{name: "per-call client", sticky: false, want: 8},
+		{name: "sticky client without a connection", sticky: true, want: 7},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, nil, nil)
+			config := &schemas.MCPClientConfig{
+				ID:               "client-generation",
+				Name:             "generation",
+				AuthType:         schemas.MCPAuthTypeHeaders,
+				ConnectionType:   schemas.MCPConnectionTypeHTTP,
+				ConnectionString: schemas.NewSecretVar("http://127.0.0.1:1/mcp"),
+			}
+			if tc.sticky {
+				config.NeedsSessionStickiness = schemas.Ptr(true)
+			}
+			require.Equal(t, !tc.sticky, m.RequiresPerCallConnection(config))
+			putClient(m, &schemas.MCPClientState{
+				Name:            config.Name,
+				ExecutionConfig: config,
+				State:           schemas.MCPConnectionStateUnstable,
+				ConnGeneration:  7,
+			})
+
+			m.SetClientDiscovery(config.ID, &schemas.MCPDiscovery{Tools: map[string]schemas.ChatTool{"generation-echo": {}}})
+
+			m.mu.RLock()
+			got := m.clientMap[config.ID].ConnGeneration
+			m.mu.RUnlock()
+			assert.Equal(t, tc.want, got)
+			assert.Contains(t, storedTools(m, config.ID), "generation-echo", "the discovery is installed either way")
+		})
+	}
+}
+
 // TestUpdateClientCredentials_PerCallSharedOAuth_DiscoveryFailureFailsUpdate
 // pins the strict half of the same symmetry: a sticky reconnect whose
 // tools/list fails is a failed reconnect, so a per-call refresh whose

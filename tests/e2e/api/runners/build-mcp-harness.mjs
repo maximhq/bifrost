@@ -11474,6 +11474,34 @@ const PUD59 = folder("PUD-59 A refresh that loses to a newer sign-in keeps the n
   pudVKDelete("PUD-59", "pud59", "a"),
 ]);
 
+// ADM-91 sits here, after the race helpers it uses.
+const adm91OnMcp = "tools.filter(function (t) { return t.name.indexOf('adm91_k-') === 0; }).map(function (t) { return t.name; }).sort()";
+const ADM91 = folder("ADM-91 A refresh that loses to a header edit keeps the edit's tools", "Setup: admin credentials; fleet server adm91 identifies callers by X-Key: old sees echo_tool and old_tool, new sees echo_tool, add_tool and new_tool; client adm91-k, auth headers with X-Key old, per call on adm91; a gate holds old's tools/list. refresh-tools is sent; while its discovery waits at the gate, the client's headers are changed to X-Key new; then the gate opens.", [
+  ...freshServer("ADM-91", "adm91", ["echo_tool"]),
+  mockAuth("ADM-91", "adm91", "setup: adm91 identifies callers by X-Key", { identity_header: "X-Key" }),
+  overlay("ADM-91", "adm91", "old", ["echo_tool", "old_tool"]),
+  overlay("ADM-91", "adm91", "new", ["echo_tool", "add_tool", "new_tool"]),
+  createClient("ADM-91", httpClient("adm91-k", "adm91_k", "adm91", { auth_type: "headers", headers: { "X-Key": "old" }, tools_to_execute: ["*"] }), "setup: create the headers client"),
+  getClient("ADM-91", "adm91-k", "control: the client holds old's tools", [clientState("healthy"), toolNamesAre(["echo_tool", "old_tool"])]),
+  gatesSet("ADM-91", "adm91", { name: "g91", method: "tools/list", identity: "old" }),
+  race("ADM-91", "refresh-tools waits at the gate while the headers change to X-Key new", "adm91", "g91", { method: "POST", url: "{{base_url}}/api/mcp/client/adm91-k/refresh-tools", header: ADMIN_H },
+    [sendStep({ method: "PUT", url: "{{base_url}}/api/mcp/client/adm91-k", header: { ...ADMIN_H, ...JSON_H }, body: { headers: { "X-Key": "new" } } })], "adm91_race",
+    [raceHeld("adm91_race"), raceStep("adm91_race", 0, 200),
+      A.custom("the edit answered status success, message \"MCP client edited successfully\"", [RACE("adm91_race"), "var edit = JSON.parse((race.steps[0] || {}).body);", "pm.expect([edit.status, edit.message], 'race: ' + JSON.stringify(race)).to.eql(['success', 'MCP client edited successfully']);"]),
+      raceFirst("adm91_race", "refresh-tools answered 200, status success, message \"MCP client tools refreshed successfully\", with the 3 tools the edit installed", ["pm.expect(first.code, 'race: ' + JSON.stringify(race)).to.equal(200);", "pm.expect(JSON.parse(first.body), 'race: ' + JSON.stringify(race)).to.eql({ message: 'MCP client tools refreshed successfully', status: 'success', tool_count: 3 });"])]),
+  getClient("ADM-91", "adm91-k", "the client is healthy with new's tools and no last_failure", [clientState("healthy"), toolNamesAre(["add_tool", "echo_tool", "new_tool"]),
+    A.custom("there is no last_failure", ["pm.expect(pm.response.json().clients[0].last_failure == null, 'body: ' + pm.response.text()).to.equal(true);"])]),
+  request("ADM-91", "/mcp lists new's tools", "POST", "/mcp", {
+    noAuth: true, raw: JSON.stringify(listMsg), headers: [MCP_ACCEPT], pre: pollMcpList(`JSON.stringify(${adm91OnMcp}) === '["adm91_k-add_tool","adm91_k-echo_tool","adm91_k-new_tool"]'`),
+    asserts: [A.status(200), A.custom("adm91_k's tools are exactly [\"adm91_k-add_tool\",\"adm91_k-echo_tool\",\"adm91_k-new_tool\"]", [
+      "var tools = pm.response.json().result.tools;",
+      `pm.expect(${adm91OnMcp}, 'body: ' + pm.response.text()).to.eql(["adm91_k-add_tool", "adm91_k-echo_tool", "adm91_k-new_tool"]);`,
+    ])],
+  }),
+  gatesClear("ADM-91", "adm91"),
+  deleteClient("ADM-91", "adm91-k"),
+]);
+
 const PUD60 = folder("PUD-60 can_refresh and refusals on header rows", `Setup: ${HDOOR_TEXT("pud60")} with VK-A signed in and VK-B's flow left pending; pud60u, as pud60 with per_user_discovery unset, VK-A signed in through a header flow; pud60s, the same unset client where session pud60-sess signed in, then per_user_discovery turned on; HDOOR(pud60k) with VK-C signed in, then header key x-extra added; HDOOR(pud60p) with VK-D signed in, then per_user_discovery turned off and on again, which leaves it awaiting verification.`, [
   ...hdoor("PUD-60", "pud60"),
   ...hdoor("PUD-60", "pud60u", { flag: false }),
@@ -14792,7 +14820,7 @@ const collection = {
     { key: "admin_auth_header", value: "" },
   ],
   item: [
-    section("ADM Client admin", "Client admin tests.", [ADM01, ADM02, ADM03, ADM04, ADM05, ADM06, ADM07, ADM08, ADM10, ADM11, ADM12, ADM13, ADM14, ADM15, ADM16, ADM17, ADM18, ADM19, ADM20, ADM21, ADM22, ADM23, ADM24, ADM25, ADM26, ADM27, ADM28, ADM29, ADM30, ADM31, ADM32, ADM33, ADM34, ADM35, ADM37, ADM38, ADM39, ADM40, ADM41, ADM42, ADM43, ADM45, ADM46, ADM47, ADM50, ADM51, ADM52, ADM53, ADM54, ADM55, ADM56, ADM57, ADM58, ADM59, ADM60, ADM61, ADM62, ADM63, ADM65, ADM66, ADM67, ADM68, ADM69, ADM70, ADM71, ADM72, ADM73, ADM74, ADM75, ADM76, ADM77, ADM78, ADM80, ADM81, ADM82, ADM83, ADM84, ADM85, ADM86, ADM87, ADM88, ADM89, ADM90]),
+    section("ADM Client admin", "Client admin tests.", [ADM01, ADM02, ADM03, ADM04, ADM05, ADM06, ADM07, ADM08, ADM10, ADM11, ADM12, ADM13, ADM14, ADM15, ADM16, ADM17, ADM18, ADM19, ADM20, ADM21, ADM22, ADM23, ADM24, ADM25, ADM26, ADM27, ADM28, ADM29, ADM30, ADM31, ADM32, ADM33, ADM34, ADM35, ADM37, ADM38, ADM39, ADM40, ADM41, ADM42, ADM43, ADM45, ADM46, ADM47, ADM50, ADM51, ADM52, ADM53, ADM54, ADM55, ADM56, ADM57, ADM58, ADM59, ADM60, ADM61, ADM62, ADM63, ADM65, ADM66, ADM67, ADM68, ADM69, ADM70, ADM71, ADM72, ADM73, ADM74, ADM75, ADM76, ADM77, ADM78, ADM80, ADM81, ADM82, ADM83, ADM84, ADM85, ADM86, ADM87, ADM88, ADM89, ADM90, ADM91]),
     section("AUTH Upstream auth", "Upstream auth tests.", [AUTH01, AUTH02, AUTH03, AUTH04, AUTH05, AUTH06, AUTH07, AUTH08, AUTH09, AUTH10, AUTH11, AUTH12, AUTH13, AUTH14, AUTH15, AUTH16, AUTH17, AUTH18, AUTH19, AUTH20, AUTH21, AUTH23, AUTH24, AUTH25, AUTH27, AUTH28, AUTH29, AUTH30, AUTH31, AUTH32, AUTH33, AUTH34, AUTH35, AUTH36, AUTH37, AUTH38, AUTH39, AUTH40, AUTH41, AUTH42, AUTH43, AUTH44, AUTH45, AUTH47, AUTH48, AUTH49, AUTH50, AUTH51, AUTH52, AUTH53, AUTH54, AUTH55, AUTH56, AUTH57, AUTH58, AUTH59, AUTH60, AUTH61, AUTH62, AUTH63, AUTH64, AUTH65, AUTH66, AUTH67, AUTH68, AUTH69, AUTH70, AUTH71, AUTH72, AUTH73, AUTH74, AUTH75, AUTH76]),
     section("CONN Connection types", "Connection type tests.", [CONN01, CONN02, CONN03, CONN04, CONN05, CONN06, CONN07, CONN08, CONN09, CONN10, CONN11, CONN12, CONN17, CONN18, CONN19, CONN20, CONN21, CONN22, GO18, CONN23, CONN24, CONN25, CONN27, CONN28, CONN29, CONN30, GO34, GO36]),
     section("EP Bifrost MCP endpoint", "Bifrost MCP endpoint tests.", [EP01, EP02, EP03, EP04, EP05, EP06, EP07, EP08, EP09, EP11, EP12, EP13, EP14, EP15, EP16, EP17, EP18, EP19, EP20, EP21, EP22, EP23, EP24, EP25, EP26, EP27, EP28, EP29, EP30, EP31, EP32, EP33, EP34, EP35, EP36, EP37, EP38, EP39, EP40, EP41, EP42, EP43, EP44, EP45, EP46, EP47, EP48, EP49, EP50, EP51, EP52, EP53, EP54, EP55, EP56, EP57, EP58, EP59, EP60, EP61, EP62, EP63, EP64, EP65, EP66, EP67, EP68, EP69, EP70, EP71, EP72, EP73, EP74, EP75, EP76, EP77, EP78, EP79, EP80, EP81, EP82, EP83, EP84, EP85, EP86, GO01, GO02, GO03, GO06, GO07, GO08, GO09, GO10, GO11, GO12, GO13, GO14, GO33, GO35]),
