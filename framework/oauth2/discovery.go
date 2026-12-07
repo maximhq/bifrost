@@ -178,6 +178,10 @@ func defaultOAuthRoute(req *http.Request) (network.ProxyRoute, error) {
 // proxy configuration of its own.
 type oauthRouteKey struct{}
 
+// oauthForwardKey marks, on its context, a plain http request sent to an https
+// proxy in absolute form over a TLS connection to the proxy, not tunnelled.
+type oauthForwardKey struct{}
+
 // errNoProxyRoute refuses a request that reached the proxied transport without
 // a proxy decision; that transport never connects to a destination itself.
 var errNoProxyRoute = errors.New("no proxy decision for a proxied OAuth request")
@@ -271,7 +275,11 @@ func (t *oauthTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if proxiedSelected != nil {
 		proxiedSelected()
 	}
-	resp, err := pool.transport.RoundTrip(req.WithContext(context.WithValue(req.Context(), oauthRouteKey{}, route)))
+	ctx = context.WithValue(req.Context(), oauthRouteKey{}, route)
+	if route.URL.Scheme == "https" && req.URL.Scheme == "http" {
+		ctx = context.WithValue(ctx, oauthForwardKey{}, true)
+	}
+	resp, err := pool.transport.RoundTrip(req.WithContext(ctx))
 	t.release(pool)
 	return resp, err
 }
@@ -327,8 +335,10 @@ func (t *oauthTransport) release(pool *proxiedPool) {
 // Its proxy and dial decisions come only from the route on the request's
 // context. Every proxy is reached with viaDial: an http or socks5 proxy is
 // handed to net/http, which dials it so; an https proxy is dialed by the
-// transport's own DialContext, which then speaks the route's hop TLS (the proxy
-// CA and skip_tls_verify, which never reaches a target) and CONNECT. Targets
+// transport's own DialContext with the route's hop TLS (the proxy CA and
+// skip_tls_verify, which never reaches a target), then CONNECT for an https
+// target, while a plain http target is handed to net/http as an http proxy at
+// the same address, so it is sent in absolute form over that TLS hop. Targets
 // are verified against the global proxy's CA as well as the system roots, since
 // a TLS-inspecting proxy re-signs them with it; an environment proxy adds none.
 func (t *oauthTransport) newProxiedTransport(key proxiedKey, roots *x509.CertPool) *http.Transport {
@@ -337,6 +347,11 @@ func (t *oauthTransport) newProxiedTransport(key proxiedKey, roots *x509.CertPoo
 		route, ok := req.Context().Value(oauthRouteKey{}).(network.ProxyRoute)
 		if !ok || route.URL == nil || proxiedKeyOf(route) != key {
 			return nil, errNoProxyRoute
+		}
+		if route.URL.Scheme == "https" && req.URL.Scheme == "http" {
+			forward := *route.URL
+			forward.Scheme = "http"
+			return &forward, nil
 		}
 		if route.URL.Scheme == "https" {
 			return nil, nil
@@ -347,6 +362,9 @@ func (t *oauthTransport) newProxiedTransport(key proxiedKey, roots *x509.CertPoo
 		route, ok := ctx.Value(oauthRouteKey{}).(network.ProxyRoute)
 		if !ok || route.URL == nil || proxiedKeyOf(route) != key {
 			return nil, errNoProxyRoute
+		}
+		if route.URL.Scheme == "https" && ctx.Value(oauthForwardKey{}) != nil {
+			return network.DialTLSProxy(ctx, t.viaDial, route.URL, route.HopTLS())
 		}
 		if route.URL.Scheme == "https" {
 			return network.DialHTTPSProxy(ctx, t.viaDial, route.URL, addr, route.HopTLS())
