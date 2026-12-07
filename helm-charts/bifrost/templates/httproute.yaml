@@ -28,7 +28,7 @@ spec:
   rules:
     {{- range (.Values.httpRoute.rules | default (list (dict "matches" (list (dict "path" (dict "type" "PathPrefix" "value" "/")))))) }}
     - {{- with .name }}
-      name: {{ . }}
+      name: {{ . | quote }}
       {{- end }}
       {{- with .matches }}
       matches:

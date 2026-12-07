@@ -1924,6 +1924,56 @@ assert route["spec"]["rules"][0]["backendRefs"] == [{"name": "bifrost", "port": 
   --set httpRoute.enabled=true --set 'httpRoute.parentRefs[0].name=gw' \
   --set 'httpRoute.labels.app\.kubernetes\.io/name=other' --set 'httpRoute.rules[0].name=api'
 
+check_httproute "httpRoute: rule names that look like numbers or booleans stay strings" \
+  'names = [r["name"] for r in route["spec"]["rules"]]
+assert names == ["123", "true"], "names: %r" % names' \
+  --set httpRoute.enabled=true --set 'httpRoute.parentRefs[0].name=gw' \
+  --set-string 'httpRoute.rules[0].name=123' --set-string 'httpRoute.rules[1].name=true'
+
+# check_notes renders NOTES.txt (helm template skips it, and helm install --dry-run
+# may still need a cluster) from a copy of the chart where it is wrapped in a named
+# template, and checks that each expected line is printed.
+check_notes() {
+  local test_name=$1
+  local expected=$2
+  shift 2
+  local chart notes
+  chart=$(mktemp -d)
+  cp -r ./helm-charts/bifrost/. "$chart"
+  { echo '{{- define "bifrost.notesTest" }}'; cat "$chart/templates/NOTES.txt"; echo '{{- end }}'; } \
+    > "$chart/templates/_notes_test.tpl"
+  echo 'notes: {{ include "bifrost.notesTest" . | quote }}' > "$chart/templates/zz-notes-test.yaml"
+  rm "$chart/templates/NOTES.txt"
+  if ! notes=$(helm template bifrost "$chart" --set image.tag=v1.0.0 "$@" \
+    --show-only templates/zz-notes-test.yaml 2> /tmp/helm-template-stderr \
+    | python3 -c 'import sys, yaml; print(yaml.safe_load(sys.stdin)["notes"])'); then
+    rm -rf "$chart"
+    report_result "$test_name" 1
+    head -10 /tmp/helm-template-stderr | sed 's/^/    /'
+    return
+  fi
+  rm -rf "$chart"
+  local line
+  while IFS= read -r line; do
+    if ! grep -qF -- "$line" <<< "$notes"; then
+      report_result "$test_name" 1
+      echo -e "${YELLOW}  missing from NOTES: ${line}${NC}"
+      return
+    fi
+  done <<< "$expected"
+  report_result "$test_name" 0
+}
+
+check_notes "httpRoute: NOTES list wildcard hostnames with how to reach them" \
+  'bifrost.example.com
+*.example.com  (wildcard: use a hostname it matches that resolves to the Gateway)' \
+  --set httpRoute.enabled=true --set 'httpRoute.parentRefs[0].name=gw' \
+  --set 'httpRoute.hostnames[0]=bifrost.example.com' --set 'httpRoute.hostnames[1]=*.example.com'
+
+check_notes "httpRoute: NOTES point to the Gateway address without hostnames" \
+  "No hostname is set: use the Gateway's address." \
+  --set httpRoute.enabled=true --set 'httpRoute.parentRefs[0].name=gw'
+
 # Cleanup
 rm -f /tmp/helm-template-output.yaml
 

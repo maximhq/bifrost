@@ -29,15 +29,13 @@ Bifrost has been installed!
 
 1. Bifrost is exposed by an HTTPRoute on the Gateway listener(s) in parentRefs
    (use the listener's scheme: https on a TLS listener, http otherwise).
-{{- $hosts := list }}
-{{- range .Values.httpRoute.hostnames }}{{- if not (hasPrefix "*" .) }}{{- $hosts = append $hosts . }}{{- end }}{{- end }}
-{{- if $hosts }}
+{{- with .Values.httpRoute.hostnames }}
    Hostnames:
-{{- range $hosts }}
-   {{ . }}{{ $basePath }}
+{{- range . }}
+   {{ . }}{{ $basePath }}{{ if hasPrefix "*" . }}  (wildcard: use a hostname it matches that resolves to the Gateway){{ end }}
 {{- end }}
 {{- else }}
-   No fixed hostname is set: use the Gateway's address{{ $basePath }}.
+   No hostname is set: use the Gateway's address{{ $basePath }}.
 {{- end }}
 {{- if .Values.httpRoute.rules }}
    Only the paths matched by httpRoute.rules are routed.
