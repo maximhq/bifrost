@@ -720,14 +720,26 @@ func validateToolChoicePin(rawPin string, sentTools []schemas.ChatTool) error {
 	return nil
 }
 
+type bedrockNovaSystemToolMask uint8
+
+const (
+	bedrockNovaSystemToolGrounding bedrockNovaSystemToolMask = 1 << iota
+	bedrockNovaSystemToolCodeInterpreter
+)
+
+type bedrockNovaSystemToolProvenanceKeyType struct{}
+
+var bedrockNovaSystemToolProvenanceKey = bedrockNovaSystemToolProvenanceKeyType{}
+
 // matchesBedrockNovaSystemToolPin reports whether rawPin is the Bedrock Converse
-// system-tool name corresponding to a nameless neutral web_search or code_interpreter tool.
-func matchesBedrockNovaSystemToolPin(toolType schemas.ResponsesToolType, rawPin string) bool {
+// system-tool name corresponding to a nameless neutral web_search or code_interpreter tool
+// whose Converse ingress provenance confirms it came from that native systemTool.
+func matchesBedrockNovaSystemToolPin(toolType schemas.ResponsesToolType, rawPin string, novaProvenance bedrockNovaSystemToolMask) bool {
 	switch toolType {
 	case schemas.ResponsesToolTypeWebSearch:
-		return rawPin == string(BedrockSystemToolNovaGrounding)
+		return (novaProvenance&bedrockNovaSystemToolGrounding) != 0 && rawPin == string(BedrockSystemToolNovaGrounding)
 	case schemas.ResponsesToolTypeCodeInterpreter:
-		return rawPin == string(BedrockSystemToolNovaCodeInterpreter)
+		return (novaProvenance&bedrockNovaSystemToolCodeInterpreter) != 0 && rawPin == string(BedrockSystemToolNovaCodeInterpreter)
 	default:
 		return false
 	}
@@ -736,7 +748,7 @@ func matchesBedrockNovaSystemToolPin(toolType schemas.ResponsesToolType, rawPin 
 // validateResponsesToolChoicePin is the Responses API variant of validateToolChoicePin.
 // It checks if a tool_choice pin names a tool that was sent by the client.
 // The rawPin must be the exact name the client sent (before aliasing).
-func validateResponsesToolChoicePin(rawPin string, sentTools []schemas.ResponsesTool) error {
+func validateResponsesToolChoicePin(rawPin string, sentTools []schemas.ResponsesTool, novaProvenance bedrockNovaSystemToolMask) error {
 	if rawPin == "" {
 		return nil
 	}
@@ -754,7 +766,7 @@ func validateResponsesToolChoicePin(rawPin string, sentTools []schemas.Responses
 			allHaveNames = false
 			continue
 		}
-		if name == rawPin || (isNameless && matchesBedrockNovaSystemToolPin(tool.Type, rawPin)) {
+		if name == rawPin || (isNameless && matchesBedrockNovaSystemToolPin(tool.Type, rawPin, novaProvenance)) {
 			return nil // pin matches a sent tool
 		}
 	}

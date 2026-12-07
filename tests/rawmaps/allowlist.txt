@@ -37,6 +37,10 @@ lockedmap	core/network	HTTPClientFactory.liveHTTP	core: OSS core cannot import l
 lockedmap	core/providers/anthropic	anthropicStreamDeltaPromptUsageLedger.absent	core: OSS core cannot import livestore
 pkgsyncmap	core/providers/anthropic	anthropicStreamDeltaPromptUsageLedgers	core: OSS core cannot import livestore
 syncmap	core/providers/azure	AzureProvider.credentials	core: OSS core cannot import livestore
+lockedmap	core/providers/bedrock	bedrockConverseStreamState.blockIndices	core: OSS core cannot import livestore; inflight: per-stream Converse block indices keyed by request ID, removed on stream end
+lockedmap	core/providers/bedrock	bedrockConverseStreamState.sawToolInputDelta	core: OSS core cannot import livestore; inflight: per-stream Converse tool-input delta flags keyed by request ID, removed on stream end
+lockedmap	core/providers/bedrock	bedrockConverseStreamState.webSearchStartIndices	core: OSS core cannot import livestore; inflight: per-stream Converse web_search start indices keyed by request ID, removed on stream end
+pkgsyncmap	core/providers/bedrock	bedrockConverseStreamStates	core: OSS core cannot import livestore; inflight: per-stream Converse block state manager keyed by request ID, removed on stream end
 lockedmap	core/providers/bedrock	bedrockInvokeStreamState.openedBlocks	core: OSS core cannot import livestore
 lockedmap	core/providers/bedrock	signingKeyCache.cache	core: OSS core cannot import livestore
 syncmap	core/providers/databricks	DatabricksProvider.responsesUnsupported	core: OSS core cannot import livestore
