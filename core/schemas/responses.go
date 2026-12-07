@@ -56,6 +56,8 @@ type BifrostResponsesRequest struct {
 	// target wire does not support namespace tools, and the response path reads it to
 	// restore function_call items. Never serialized; the shared request never has it.
 	NamespaceToolAliases map[string]NamespaceToolAlias `json:"-"`
+	// PlaintextToolArgs is set with NamespaceToolAliases when the wire cannot encrypt tool arguments.
+	PlaintextToolArgs bool `json:"-"`
 
 	// CustomToolNames holds custom tools sent as function tools, for restoring their calls.
 	CustomToolNames map[string]struct{} `json:"-"`
@@ -1670,6 +1672,7 @@ const (
 	ResponsesMessageTypeAdditionalTools      ResponsesMessageType = "additional_tools"
 	ResponsesMessageTypeAdvisorCall          ResponsesMessageType = "advisor_call"         // Anthropic advisor server tool (server_tool_use + advisor_tool_result)
 	ResponsesMessageTypeConfigurationUpdate  ResponsesMessageType = "configuration_update" // OpenAI mid-conversation reasoning effort change
+	ResponsesMessageTypeAgentMessage         ResponsesMessageType = "agent_message"        // Codex multi-agent message between agents: author and recipient, no role
 )
 
 // ResponsesMessage is a union type that can contain different types of input items
@@ -2343,6 +2346,8 @@ type ResponsesToolMessage struct {
 	Output    *ResponsesToolMessageOutputStruct `json:"output,omitempty"`
 	Action    *ResponsesToolMessageActionStruct `json:"action,omitempty"`
 	Error     *ResponsesToolMessageError        `json:"error,omitempty"`
+	// EncryptedFunctionArgs is OpenAI's encrypted-arguments list; Codex reads [] as "none encrypted".
+	EncryptedFunctionArgs *[]string `json:"encrypted_function_args,omitempty"`
 	// Caller is the neutral form of Anthropic's "caller" union on server-tool blocks
 	Caller *ResponsesToolCaller `json:"tool_caller,omitempty"`
 	// ToolsetName is the client toolset a member call belongs to ("computer" for

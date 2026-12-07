@@ -2033,6 +2033,38 @@ func TestResponsesToolCallAsyncSurvives(t *testing.T) {
 	}
 }
 
+// TestResponsesFunctionCallEncryptedArgsSurvive pins encrypted_function_args on
+// function_call items, including the empty list: Codex reads [] as "no argument is
+// encrypted", and an absent or null field as encrypted.
+func TestResponsesFunctionCallEncryptedArgsSurvive(t *testing.T) {
+	for _, in := range []string{
+		`{"type":"function_call","call_id":"call_1","name":"spawn_agent","namespace":"collaboration","arguments":"{\"message\":\"hi\"}","encrypted_function_args":[]}`,
+		`{"type":"function_call","call_id":"call_2","name":"spawn_agent","namespace":"collaboration","arguments":"{}","encrypted_function_args":["gAAAAB"]}`,
+		`{"type":"function_call","call_id":"call_3","name":"get_weather","arguments":"{}"}`,
+	} {
+		var msg ResponsesMessage
+		if err := Unmarshal([]byte(in), &msg); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		for name, item := range map[string]ResponsesMessage{"original": msg, "deep copy": DeepCopyResponsesMessage(msg)} {
+			out, err := MarshalSorted(item)
+			if err != nil {
+				t.Fatalf("%s: marshal: %v", name, err)
+			}
+			var got, want any
+			if err := json.Unmarshal(out, &got); err != nil {
+				t.Fatalf("%s: decode output: %v", name, err)
+			}
+			if err := json.Unmarshal([]byte(in), &want); err != nil {
+				t.Fatalf("%s: decode input: %v", name, err)
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("%s: round trip mismatch\n got: %s\nwant: %s", name, out, in)
+			}
+		}
+	}
+}
+
 // The Responses API carries tool_usage at the top level; internally it rides on usage for pricing.
 func TestBifrostResponsesResponseToolUsageIsTopLevelOnTheWire(t *testing.T) {
 	body := `{"id":"resp_1","object":"response","created_at":1,"status":"completed","output":[],
@@ -2960,7 +2992,7 @@ func TestAccessPrograms_PreservesUnknownMembers(t *testing.T) {
 }
 
 // BenchmarkDeepCopyResponsesMessage measures copying a message with a file block, without and with
-// video_metadata, as retries and fallbacks do.
+// video_metadata, and a function call, without and with encrypted_function_args, as retries and fallbacks do.
 func BenchmarkDeepCopyResponsesMessage(b *testing.B) {
 	build := func(vm *VideoMetadata) ResponsesMessage {
 		fileURL := "https://example.com/clip.mp4"
@@ -2974,12 +3006,23 @@ func BenchmarkDeepCopyResponsesMessage(b *testing.B) {
 			}}},
 		}
 	}
+	call := func(encryptedArgs *[]string) ResponsesMessage {
+		return ResponsesMessage{
+			Type: new(ResponsesMessageTypeFunctionCall),
+			ResponsesToolMessage: &ResponsesToolMessage{
+				CallID: new("call_1"), Name: new("spawn_agent"), Namespace: new("collaboration"),
+				Arguments: new(`{"message":"Fix the login test"}`), EncryptedFunctionArgs: encryptedArgs,
+			},
+		}
+	}
 	for _, c := range []struct {
 		name string
 		msg  ResponsesMessage
 	}{
 		{"file_block", build(nil)},
 		{"video_metadata", build(&VideoMetadata{FPS: new(2.0), StartOffset: new("2s"), EndOffset: new("12s")})},
+		{"function_call", call(nil)},
+		{"function_call_plaintext_args", call(new([]string{}))},
 	} {
 		b.Run(c.name, func(b *testing.B) {
 			b.ReportAllocs()

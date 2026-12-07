@@ -1702,6 +1702,36 @@ func TestWrapResponsesToolRestorePostHookRunner_Namespace(t *testing.T) {
 	assert.Equal(t, "namespace_a__js", *seen.ResponsesStreamResponse.Item.Name)
 }
 
+// Only a flattened wire Bifrost translates, which cannot encrypt tool arguments, marks the
+// prepared copy, so restored calls tell Codex the collaboration message is plain text.
+func TestPrepareResponsesRequest_PlaintextToolArgsOnTranslatedWiresOnly(t *testing.T) {
+	cases := []struct {
+		name     string
+		provider schemas.Provider
+		model    string
+		want     bool
+	}{
+		{"gemini", stubProvider{key: schemas.Gemini}, "gemini-4-neon", true},
+		{"bedrock converse claude", namespaceCapableStub{stubProvider: stubProvider{key: schemas.Bedrock}}, "anthropic.claude-sonnet-5-5", true},
+		{"bedrock gpt flattened", namespaceCapableStub{stubProvider: stubProvider{key: schemas.Bedrock}}, "openai.gpt-5.6-sol", false},
+		{"third-party wire", stubProvider{key: schemas.DeepSeek}, "deepseek-v4.1-flash", false},
+		{"openai keeps namespaces", stubProvider{key: schemas.OpenAI}, "gpt-5.6-sol", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			req := responsesReqWithNamespaces(tc.provider.GetProviderKey())
+			req.Model = tc.model
+
+			out, bifrostErr := prepareResponsesRequest(ctx, &schemas.ProviderConfig{}, tc.provider, schemas.Key{}, req)
+
+			require.Nil(t, bifrostErr)
+			assert.Equal(t, tc.want, out.PlaintextToolArgs)
+			assert.False(t, req.PlaintextToolArgs, "the shared request was marked")
+		})
+	}
+}
+
 // Codex >= 0.147 sends a "functions" namespace on every request. It is the default
 // namespace by definition, so it is unwrapped for EVERY provider, including ones
 // whose wire accepts namespaces: Bedrock Mantle reserves the name and 400s, and on
