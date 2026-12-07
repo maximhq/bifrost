@@ -168,11 +168,16 @@ python3 - "${FILES[@]}" <<'PY'
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import yaml
 
 REPO_ROOT = os.environ["REPO_ROOT"]
-COLLECTION = os.path.join(REPO_ROOT, "tests/e2e/api/collections/provider-harness.json")
+# EGRESS_CHECK_COLLECTION points the check at another copy of the collection (the
+# runner lib tests use it to prove a host reached through the selection is required).
+COLLECTION = os.environ.get("EGRESS_CHECK_COLLECTION") or os.path.join(REPO_ROOT, "tests/e2e/api/collections/provider-harness.json")
 PROVIDER_CONFIG = os.path.join(REPO_ROOT, "tests/integrations/python/config.json")
 
 # A missing input means this check verified nothing, which must be an error and
@@ -184,6 +189,15 @@ for required_input in (COLLECTION, PROVIDER_CONFIG):
 
 # Scripts that mean "this job runs the provider harness".
 HARNESS_MARKERS = ("test-core.sh", "test-provider-harness.sh", "test-proxy-e2e.sh")
+
+# Harness scripts that run only the rows a selection manifest names, mapped to that
+# manifest. A job whose harness steps are all scoped is held to what its selection
+# reaches (see scoped_census), not to every host the collection and provider source
+# name: allowlisting hosts a credential-bearing job never dials only widens its egress.
+# Every other harness job keeps the full census.
+SCOPED_HARNESS = {
+    "test-proxy-e2e.sh": "tests/e2e/api/collections/proxy-smoke-manifest.json",
+}
 
 # Hosts that appear in the sources scanned above but that the runner never
 # dials, each with the reason it is exempt. Anything not listed here and not
@@ -208,6 +222,30 @@ NOT_DIALLED_HOSTS = {
     # Identifiers that merely look like endpoints.
     "s3.amazonaws.com": "XML namespace URI in a ListBucketResult document; namespaces are names, not fetches",
     "www.googleapis.com": "the cloud-platform OAuth SCOPE string; the token exchange itself goes to oauth2.googleapis.com",
+    "bifrost-harness-other-site.example": "an Origin header value the CORS cases send; a header, not a URL anyone fetches",
+    # Configurations Bifrost validates, previews or stores without dialling them.
+    "api.example.com": "base_url of a relay config sent to the usage preview, which prices a body and calls nothing",
+    "s3.us-east-1.amazonaws.com": "base_url of a relay the case creates and deletes without sending traffic through it",
+    "logs.example.com": "servers URL inside an OpenAPI spec the MCP spec preview parses; the preview calls no server",
+    "mcp.example.com": "MCP server_url in a request Bifrost refuses with a 400 before any provider call",
+    "public.example.invalid": "reserved .invalid TLD in a config update Bifrost refuses with a 400 before writing",
+    "skills.example.invalid": "reserved .invalid TLD in a config update Bifrost refuses with a 400 before writing",
+    # Fetched by the provider's own server-side tooling, never by Bifrost.
+    "gemini-api-docs-mcp.dev": "MCP server_url on a Google Interactions request; Google calls the MCP server",
+    # Citation URLs inside web_search results replayed as conversation history.
+    "example.org": "web_search_result URL replayed as history; nothing fetches it",
+    "angrysysops.com": "web_search_result URL replayed as history; nothing fetches it",
+    "docs.netscaler.com": "web_search_result URL replayed as history; nothing fetches it",
+    "esxi-patches.v-front.de": "web_search_result URL replayed as history; nothing fetches it",
+    "knowledge-broadcom-com.translate.goog": "web_search_result URL replayed as history; nothing fetches it",
+    "knowledge.broadcom.com": "web_search_result URL replayed as history; nothing fetches it",
+    "support.broadcom.com": "web_search_result URL replayed as history; nothing fetches it",
+    "techdocs.broadcom.com": "web_search_result URL replayed as history; nothing fetches it",
+    "vibsdepot.hpe.com": "web_search_result URL replayed as history; nothing fetches it",
+    "vinfrastructure.it": "web_search_result URL replayed as history; nothing fetches it",
+    "www.progressiverobot.com": "web_search_result URL replayed as history; nothing fetches it",
+    "www.virten.net": "web_search_result URL replayed as history; nothing fetches it",
+    "runware.ai": "doc link in a folder description",
 }
 
 HOST_RE = re.compile(r"https?://([A-Za-z0-9._-]+\.[A-Za-z]{2,})")
@@ -221,7 +259,11 @@ def hosts_in(path):
     if not os.path.exists(path):
         return set()
     with open(path, encoding="utf-8") as fh:
-        raw = fh.read()
+        return hosts_in_text(fh.read())
+
+
+def hosts_in_text(raw):
+    """Literal hosts in raw text, skipping URLs whose authority is a {{var}} template."""
     found = set()
     for line in raw.splitlines():
         if TEMPLATED.search(line):
@@ -262,9 +304,184 @@ def hosts_in_go(root):
     return found
 
 
-required = hosts_in(COLLECTION) | hosts_in(PROVIDER_CONFIG) | hosts_in_go(REPO_ROOT)
-required -= set(NOT_DIALLED_HOSTS)
-required = {h for h in required if h not in ("localhost",)}
+def dialled(hosts):
+    """Drops the exempt and loopback names from a census."""
+    return {h for h in hosts if h not in NOT_DIALLED_HOSTS and h != "localhost"}
+
+
+ENDPOINT_RE = re.compile(r"(https?)://([A-Za-z0-9._-]+\.[A-Za-z]{2,})(?::([0-9]+))?")
+DEFAULT_PORTS = {"http": "80", "https": "443"}
+
+
+def endpoints_in_text(raw):
+    """Literal host:port endpoints in raw text (the scheme's default port when none is
+    written), skipping URLs whose authority is a {{var}} template, as hosts_in does."""
+    found = set()
+    for line in raw.splitlines():
+        if TEMPLATED.search(line):
+            line = re.sub(r"https?://[^\s\"'/]*\{\{[^\s\"']*", " ", line)
+        for scheme, host, port in ENDPOINT_RE.findall(line):
+            if host not in NOT_DIALLED_HOSTS and host != "localhost":
+                found.add(f"{host}:{port or DEFAULT_PORTS[scheme]}")
+    return found
+
+
+def runner_selection(manifest_rel, workdir):
+    """Writes the collections the harness recipe runs for `SMOKE=<manifest> PARALLEL=0`
+    and returns their paths.
+
+    These are the recipe's own steps (the Makefile's run-provider-harness-test): augment
+    the collection, then filter it into the main pass (the manifest's rows minus
+    cache-parity) and the deferred cache-parity pass. filter-collection.mjs selects every
+    row a manifest key matches and pulls in the producers they chain to through templates
+    and script reads, and the cleanup rows of those producers, so each output is exactly
+    what newman runs, with its collection variables and collection and folder scripts.
+    """
+    node = shutil.which("node")
+    if node is None:
+        print("::error::node is required to build the scoped harness selection", file=sys.stderr)
+        sys.exit(1)
+    runners = os.path.join(REPO_ROOT, "tests", "e2e", "api", "runners")
+    manifest = os.path.join(REPO_ROOT, manifest_rel)
+    augmented = os.path.join(workdir, "augmented.json")
+    passes = {
+        os.path.join(workdir, "main.json"): ["--exclude-feature-any", "cache-parity"],
+        os.path.join(workdir, "cache.json"): ["--feature", "cache-parity"],
+    }
+    steps = [[os.path.join(runners, "augment-provider-harness.mjs"), "--source", COLLECTION, "--out", augmented]]
+    for out, args in passes.items():
+        steps.append([os.path.join(runners, "filter-collection.mjs"), "--source", augmented, "--out", out, *args, "--smoke", manifest])
+    for step in steps:
+        run = subprocess.run([node, *step], cwd=REPO_ROOT, capture_output=True, text=True)
+        if run.returncode != 0:
+            print(f"::error::{os.path.basename(step[0])} failed building the selection for {manifest_rel}: {run.stderr.strip()}", file=sys.stderr)
+            sys.exit(1)
+    return list(passes)
+
+
+def is_literal_host(pattern):
+    """Whether a manifest host regex names one fixed host (only escaped dots)."""
+    return re.fullmatch(r"[A-Za-z0-9-]+(\\\.[A-Za-z0-9-]+)+", pattern) is not None
+
+
+# Providers whose upstream host is built from a field of the seeded key's config
+# rather than a fixed base URL: field, the host a literal value builds, and the shape
+# of the hosts it can build (what a declared endpoint must look like).
+def vertex_host(region):
+    """The Vertex API host for a region (core/providers/vertex getVertexAPIHost)."""
+    if region == "global":
+        return "aiplatform.googleapis.com"
+    if region in ("us", "eu"):
+        return f"aiplatform.{region}.rep.googleapis.com"
+    return f"{region}-aiplatform.googleapis.com"
+
+
+CONFIGURED_HOSTS = {
+    "vertex": ("vertex_key_config", "region", vertex_host, r"(^|[a-z0-9-]+-)aiplatform\.googleapis\.com$|^aiplatform\.(us|eu)\.rep\.googleapis\.com$"),
+    "bedrock": ("bedrock_key_config", "region", lambda r: f"bedrock-runtime.{r}.amazonaws.com", r"^bedrock-runtime\.[a-z0-9-]+\.amazonaws\.com$"),
+    "bedrock_mantle": ("bedrock_mantle_key_config", "region", lambda r: f"bedrock-mantle.{r}.api.aws", r"^bedrock-mantle\.[a-z0-9-]+\.api\.aws$"),
+    "azure": ("azure_key_config", "endpoint", lambda u: re.sub(r"^https?://([^/:]+).*$", r"\1", u), r"\.openai\.azure\.com$|\.cognitiveservices\.azure\.com$"),
+}
+# "model": "<provider>/<model>" in a selected request body (escaped inside raw strings).
+MODEL_FIELD_RE = re.compile(r'\\?"model\\?"\s*:\s*\\?"([a-z0-9_-]+)/([^"\\]+)')
+
+
+def configured_endpoints(provider, config, models, declared):
+    """Returns (endpoints, problems) for the hosts a provider builds from its seeded keys.
+
+    A key counts when it can serve a selected model ("*", the model, or one of its
+    aliases; every key when no selected body names the provider). A literal region or
+    endpoint gives its host on 443. A value read from the environment (env.X) is not
+    known here, so the pillar must declare the concrete endpoint it resolves to on CI,
+    in the shape that provider builds. A key config field that names a region or an
+    endpoint on a provider with no rule here is a problem, so a new regional provider
+    forces a rule instead of passing unchecked.
+    """
+    found, problems = set(), []
+    for key in (config.get("providers") or {}).get(provider, {}).get("keys") or []:
+        allowed = key.get("models") or ["*"]
+        if models and "*" not in allowed and not (models & (set(allowed) | set(key.get("aliases") or {}))):
+            continue
+        for name, value in key.items():
+            if not name.endswith("_key_config") or not isinstance(value, dict):
+                continue
+            rule = CONFIGURED_HOSTS.get(provider)
+            if rule is None or rule[0] != name:
+                if any(f in value for f in ("region", "endpoint")):
+                    problems.append(f"a host rule for {provider} keys, whose {name} sets a region or endpoint (add it to CONFIGURED_HOSTS)")
+                continue
+            setting = value.get(rule[1])
+            if not isinstance(setting, str) or not setting:
+                continue
+            if setting.startswith("env."):
+                if not any(re.search(rule[3], e.rsplit(":", 1)[0]) for e in declared):
+                    problems.append(f"a declared endpoint for pillar {provider}: key '{key.get('name')}' takes its {rule[1]} from {setting}")
+            else:
+                found.add(rule[2](setting) + ":443")
+    return found, problems
+
+
+def scoped_census(manifest_rel):
+    """Returns (endpoints, problems) for a manifest-scoped harness job.
+
+    endpoints: every host:port the job reaches, each of which must be an exact
+    allowlist entry:
+    - every literal endpoint in the collections the runner builds from the manifest
+      (runner_selection), so every matching row, its template and script producers,
+      their cleanups, and the collection and folder scripts and variables they run with;
+    - every literal endpoint in the seeded provider config the gateway boots with;
+    - each manifest provider or token host that names one fixed host (on 443);
+    - every endpoint a pillar declares under "endpoints", each of which must match one
+      of its patterns; a regional or suffix pattern (bedrock-runtime.<region>,
+      *.openai.azure.com) must have one. A pattern only says which proxy log lines
+      count; a firewall entry is a host and port, so a pattern never stands in for one;
+    - the hosts a provider builds from the seeded keys that serve the selected models
+      (configured_endpoints): the Vertex region, the Bedrock and Bedrock Mantle
+      regions, the Azure endpoint.
+    problems: patterns with no concrete endpoint to check, or declared endpoints that
+    do not match their pattern. Relay pillars reach a local fixture and add nothing.
+    The Go-built provider hosts outside the manifest (reranking, workload identity
+    exchanges) are not required: no selected row reaches them.
+    """
+    with open(os.path.join(REPO_ROOT, manifest_rel), encoding="utf-8") as fh:
+        manifest = json.load(fh)
+    endpoints, problems = set(), []
+    with open(PROVIDER_CONFIG, encoding="utf-8") as fh:
+        endpoints |= endpoints_in_text(fh.read())
+    selected_models = {}
+    with tempfile.TemporaryDirectory(prefix="egress-scope-") as workdir:
+        for path in runner_selection(manifest_rel, workdir):
+            with open(path, encoding="utf-8") as fh:
+                raw = fh.read()
+            endpoints |= endpoints_in_text(raw)
+            for provider, model in MODEL_FIELD_RE.findall(raw):
+                selected_models.setdefault(provider, set()).add(model)
+    with open(PROVIDER_CONFIG, encoding="utf-8") as fh:
+        config = json.load(fh)
+    for pillar in manifest.get("pillars") or []:
+        if pillar.get("harness") == "relay":
+            continue
+        declared = pillar.get("endpoints") or []
+        endpoints.update(e for e in declared if ":" in e)
+        found, missing = configured_endpoints(pillar.get("key"), config, selected_models.get(pillar.get("key")), declared)
+        endpoints |= found
+        problems += missing
+        for pattern in (pillar.get("hosts") or []) + (pillar.get("token_hosts") or []):
+            if is_literal_host(pattern):
+                endpoints.add(pattern.replace("\\.", ".") + ":443")
+                continue
+            matching = [e for e in declared if re.search(pattern, e.rsplit(":", 1)[0])]
+            if not matching:
+                problems.append(f"a concrete endpoint for /{pattern}/ (declare it in pillar {pillar.get('key')}'s endpoints)")
+        for entry in declared:
+            host = entry.rsplit(":", 1)[0]
+            if ":" not in entry or not any(re.search(p, host) for p in (pillar.get("hosts") or []) + (pillar.get("token_hosts") or [])):
+                problems.append(f"pillar {pillar.get('key')} endpoint {entry} (must be host:port and match one of its host patterns)")
+    return endpoints, problems
+
+
+required = dialled(hosts_in(COLLECTION) | hosts_in(PROVIDER_CONFIG) | hosts_in_go(REPO_ROOT))
+scoped = {}
 
 failures = []
 checked = 0
@@ -278,12 +495,14 @@ for path in sys.argv[1:]:
             continue
         steps = job.get("steps") or []
 
-        runs_harness = any(
-            any(marker in (step.get("run") or "") for marker in HARNESS_MARKERS)
+        markers = {
+            marker
             for step in steps
             if isinstance(step, dict)
-        )
-        if not runs_harness:
+            for marker in HARNESS_MARKERS
+            if marker in (step.get("run") or "")
+        }
+        if not markers:
             continue
 
         harden = next(
@@ -307,7 +526,16 @@ for path in sys.argv[1:]:
             entry.rsplit(":", 1)[0]
             for entry in (with_block.get("allowed-endpoints") or "").split()
         }
-        missing = sorted(h for h in required if h not in allowed)
+        if markers <= set(SCOPED_HARNESS):
+            entries = set((with_block.get("allowed-endpoints") or "").split())
+            missing = []
+            for manifest_rel in sorted({SCOPED_HARNESS[m] for m in markers}):
+                if manifest_rel not in scoped:
+                    scoped[manifest_rel] = scoped_census(manifest_rel)
+                job_endpoints, problems = scoped[manifest_rel]
+                missing += sorted(e for e in job_endpoints if e not in entries) + problems
+        else:
+            missing = sorted(h for h in required if h not in allowed)
         if missing:
             failures.append((path, job_name, missing))
 

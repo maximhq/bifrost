@@ -88,7 +88,7 @@ func getPasswordPolicyFailures(password string) []string {
 }
 
 // ConfigManager makes memory follow saved settings. The handler writes the rows; each reload
-// re-reads the settings record through lib.RefreshLiveStore (AdminRetry unless opts are given),
+// re-reads the settings record through lib.RefreshLiveStore (RefreshRetry unless opts are given),
 // keeps the previous record and returns a *lib.SavedNotAppliedError when that read still fails,
 // and applies the record, never the request, to the running server.
 type ConfigManager interface {

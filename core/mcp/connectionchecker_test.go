@@ -393,7 +393,7 @@ func TestClientConnectionCheckerStart_DoesNotDeadlockAgainstAStop(t *testing.T) 
 		t.Run(tc.name, func(t *testing.T) {
 			m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
 			defer m.checkerManager.StopAll()
-			config := newVerifiedClientConfig("client", schemas.MCPAuthTypePerUserHeaders, map[string]schemas.ChatTool{})
+			config := newVerifiedClientConfig("client", schemas.MCPAuthTypePerUserHeaders)
 			putClient(m, &schemas.MCPClientState{
 				Name:            config.Name,
 				ExecutionConfig: config,

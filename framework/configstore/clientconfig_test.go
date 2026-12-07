@@ -451,3 +451,56 @@ func TestRedactedKeyRapidMLXURL(t *testing.T) {
 		})
 	}
 }
+
+// cachedReadHashLimit is a rate limit with every hashed field set.
+func cachedReadHashLimit() tables.TableRateLimit {
+	tokens, requests := int64(5000), int64(50)
+	tokenWindow, requestWindow := "1h", "1d"
+	return tables.TableRateLimit{
+		ID:                   "rl-hash",
+		TokenMaxLimit:        &tokens,
+		TokenResetDuration:   &tokenWindow,
+		RequestMaxLimit:      &requests,
+		RequestResetDuration: &requestWindow,
+	}
+}
+
+// TestGenerateRateLimitHashIsStable pins the rate limit hash formula. The expected value is fixed: a
+// change to it means every rate limit stored with the old hash re-syncs from config.json on the next
+// start, overwriting its dashboard edits, so it must be deliberate.
+func TestGenerateRateLimitHashIsStable(t *testing.T) {
+	got, err := GenerateRateLimitHash(cachedReadHashLimit())
+	require.NoError(t, err)
+	require.Equal(t, "d51c5aed45a0b2bc8c48e613f6d334ee44d0d74c7dfec8eb589a889626f7f6a7", got)
+}
+
+// TestGenerateRateLimitHashCoversExcludeCachedReadTokens: leaving cached reads out of a limit is a
+// config change, so it moves the hash; a limit that leaves the flag off hashes as it always has.
+func TestGenerateRateLimitHashCoversExcludeCachedReadTokens(t *testing.T) {
+	plain, err := GenerateRateLimitHash(cachedReadHashLimit())
+	require.NoError(t, err)
+
+	excluded := cachedReadHashLimit()
+	excluded.ExcludeCachedReadTokens = true
+	flagged, err := GenerateRateLimitHash(excluded)
+	require.NoError(t, err)
+	require.NotEqual(t, plain, flagged, "turning the flag on is a change")
+
+	excluded.ExcludeCachedReadTokens = false
+	cleared, err := GenerateRateLimitHash(excluded)
+	require.NoError(t, err)
+	require.Equal(t, plain, cleared, "the flag off hashes exactly as a limit without it")
+}
+
+// TestRateLimitFromConfigJSONWithoutTheCachedReadFlagKeepsItsHash pins how a config.json rate limit
+// written before exclude_cached_read_tokens existed loads: it decodes as counting cached reads and
+// hashes to the value every earlier build stored, so the next start finds it unchanged and does not
+// overwrite edits made since.
+func TestRateLimitFromConfigJSONWithoutTheCachedReadFlagKeepsItsHash(t *testing.T) {
+	var rl tables.TableRateLimit
+	require.NoError(t, json.Unmarshal([]byte(`{"id":"rl-hash","token_max_limit":5000,"token_reset_duration":"1h","request_max_limit":50,"request_reset_duration":"1d"}`), &rl))
+	require.False(t, rl.ExcludeCachedReadTokens, "an old limit counts cached reads")
+	got, err := GenerateRateLimitHash(rl)
+	require.NoError(t, err)
+	require.Equal(t, "d51c5aed45a0b2bc8c48e613f6d334ee44d0d74c7dfec8eb589a889626f7f6a7", got)
+}

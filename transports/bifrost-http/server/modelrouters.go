@@ -18,7 +18,7 @@ import (
 // returns the read error; a row gone by the time it is read was deleted meanwhile, so its record is
 // dropped and configstore.ErrNotFound returned, as a reload of it always has. The read does not
 // carry the caller's data access: the gateway serves what is saved, not what the editor can see.
-// opts, when given, replace lib.AdminRetry for the read.
+// opts, when given, replace lib.RefreshRetry for the read.
 func (s *BifrostHTTPServer) refreshModelRouter(ctx context.Context, id string, opts ...livestore.RefreshOption) (*registry.ModelRouter, error) {
 	if err := s.refreshRows(ctx, []livestore.Ref{{Kind: livestore.KindModelRouter, ID: id}}, opts...); err != nil {
 		return nil, fmt.Errorf("failed to get model router from config store: %w", err)
