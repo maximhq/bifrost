@@ -127,7 +127,8 @@ cleanup() {
 }
 trap 'cleanup' EXIT
 
-cmd=(newman run "$COLLECTION" "${ENV_FLAG[@]}" -r "cli,htmlextra")
+# shellcheck disable=SC2054 # Newman expects one comma-separated reporter argument.
+cmd=(newman run "$COLLECTION" "${ENV_FLAG[@]}" -r cli,htmlextra)
 
 # Forward a seed-env value if present, falling back to the process environment
 # so local runs work with credentials exported in the shell.
@@ -146,7 +147,10 @@ add_env_var_if_set() {
 # the collection's keys use Bifrost's `env.<NAME>` resolution, so each key reads
 # its credential from the Bifrost process env at request time (the Bifrost server
 # must have the provider env vars, e.g. OPENAI_API_KEY/ANTHROPIC_API_KEY/...).
-add_env_var_if_set e2e_seed_prefix
+# shellcheck disable=SC2043 # The seed variable allowlist currently has one entry.
+for v in e2e_seed_prefix; do
+    add_env_var_if_set "$v"
+done
 
 # The live-model cache populates with one upstream round-trip's latency, and the
 # in-collection poll loop can busy-wait up to ~4s per attempt. Give scripts and
