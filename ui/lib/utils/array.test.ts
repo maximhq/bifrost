@@ -32,6 +32,10 @@ describe("parseListWithRegexEntriesFromText", () => {
 		expect(parseListWithRegexEntriesFromText("regex:x-[[:alpha:],]+, x-b")).toEqual(["regex:x-[[:alpha:],]+", "x-b"]);
 	});
 
+	it("reads [: as a plain class character when no letters-only POSIX class follows", () => {
+		expect(parseListWithRegexEntriesFromText("regex:x-[[:], x-b, x-c:]")).toEqual(["regex:x-[[:]", "x-b", "x-c:]"]);
+	});
+
 	it("returns no entries for empty text", () => {
 		expect(parseListWithRegexEntriesFromText("")).toEqual([]);
 		expect(parseListWithRegexEntriesFromText(undefined)).toEqual([]);
