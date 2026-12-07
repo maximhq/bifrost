@@ -26,6 +26,7 @@ Audit log entries can be signed with an HMAC key, retained for a configurable nu
 | **Retention**        | Configure how long audit log entries are kept.                                                |
 | **IP omission**      | Keep the audit trail without recording client IP addresses.                                   |
 | **Legacy view**     | Read audit events recorded in the config store before they moved to the log store. |
+| **SIEM connectors** | Stream events to Splunk, Sumo Logic or Amazon Security Lake as they happen. See [Audit log connectors](/enterprise/audit-log-connectors/overview). |
 | **Object storage archival** | Periodically archive audit events to S3/GCS in time-windowed, size-bounded JSONL objects for long-term, off-box, compliance-grade retention. |
 
 ---
@@ -53,6 +54,7 @@ Audit log entries can be signed with an HMAC key, retained for a configurable nu
 | `retention_days` | integer | Days to retain audit log entries **in the database**. `0` disables retention-based cleanup. Does not affect archived objects (see [Archiving to Object Storage](#archiving-to-object-storage)). |
 | `omit_ip_addresses` | boolean | When `true`, audit logs stop recording client IP addresses and never return them. Every other field is kept. Default: `false`. See [Omitting IP Addresses](#omitting-ip-addresses). |
 | `include_reads` | boolean | When `true`, every GET request is audited. When `false`, reads are audited only when they disclose a secret or export data. Default: `false`. See [What gets recorded](#what-gets-recorded). |
+| `connectors` | array | Optional. Audit log connectors that stream events to Splunk, Sumo Logic or Amazon Security Lake. See [Audit log connectors](/enterprise/audit-log-connectors/overview#set-up-a-connector-in-configjson). |
 | `object_storage` | object  | Optional. When set, archives audit events to S3/GCS in addition to the database. Setting it is what enables archival — there is no separate on/off flag. See [Archiving to Object Storage](#archiving-to-object-storage). |
 | `archive_interval` | string | Archival window size, as a Go duration string (e.g. `"6h"`). Also the nominal period of the archival job. Default: `"24h"`. Minimum: `"5m"` (lower values are clamped up). |
 | `archive_grace_period` | string | How long a window is held open past its end before it may be archived, absorbing clock skew and late inserts. Must be **strictly less than** `archive_interval`. Default: `"15m"`. |
@@ -462,6 +464,7 @@ Every event Bifrost records by name, grouped by area. Events marked "System even
 | `audit.settings_changed` | System event. The `audit_logs` settings differ from the previous boot. Severity `high`. |
 | `audit.logging_disabled` | System event. Bifrost boots with audit logging turned off. Written once, on the first such boot. Severity `high`. |
 | `audit.retention_purged` | System event. Retention deletes audit rows older than the retention period.           |
+| `audit.connector_updated` | An [audit log connector](/enterprise/audit-log-connectors/overview) is saved: turned on or off, or its settings changed. Secrets are masked in the diff. Severity `high`. |
 
 ## Signing keys
 

@@ -437,7 +437,17 @@
                   "enterprise/alerting/alert-history"
                 ]
               },
-              "enterprise/audit-logs",
+              {
+                "group": "Audit Logs",
+                "icon": "scroll",
+                "pages": [
+                  "enterprise/audit-logs",
+                  "enterprise/audit-log-connectors/overview",
+                  "enterprise/audit-log-connectors/splunk",
+                  "enterprise/audit-log-connectors/sumo-logic",
+                  "enterprise/audit-log-connectors/security-lake"
+                ]
+              },
               "enterprise/secret-management",
               "enterprise/log-exports",
               "enterprise/clustering",
