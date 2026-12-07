@@ -20,6 +20,7 @@ import (
 	mcpgo "github.com/mark3labs/mcp-go/mcp"
 	bifrost "github.com/maximhq/bifrost/core"
 	coremcp "github.com/maximhq/bifrost/core/mcp"
+	mcputils "github.com/maximhq/bifrost/core/mcp/utils"
 	"github.com/maximhq/bifrost/core/network"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
@@ -2028,6 +2029,34 @@ func TestAddMCPClient_UnknownAuthTypeIs400(t *testing.T) {
 	assert.Empty(t, mgr.added, "the runtime is not asked to connect")
 	_, err := h.store.ConfigStore.GetMCPClientByName(context.Background(), "bogus_auth")
 	assert.ErrorIs(t, err, configstore.ErrNotFound, "no row is stored")
+}
+
+// TestAddMCPClient_SignerRefusalIs400 pins the status of a create whose client could not
+// connect: a request the aws_sigv4 signer refused for its origin or a redirect is the
+// client's own configuration and answers 400, any other connect failure 500; either way no
+// row stays.
+func TestAddMCPClient_SignerRefusalIs400(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want int
+	}{
+		{"origin mismatch", fmt.Errorf("failed to initialize MCP client: transport error: failed to send request: %w", &url.Error{Op: "Post", URL: "http://127.0.0.1:9/mcp", Err: mcputils.ErrAWSSigV4OriginMismatch}), fasthttp.StatusBadRequest},
+		{"redirect refusal", fmt.Errorf("failed to initialize MCP client: transport error: failed to send request: %w", mcputils.ErrAWSSigV4Redirect), fasthttp.StatusBadRequest},
+		{"other failure", errors.New("failed to initialize MCP client: transport error: connection refused"), fasthttp.StatusInternalServerError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, mgr := newOpenAPITestHandler(t)
+			mgr.addErr = tc.err
+			name := "signer_" + strings.ReplaceAll(tc.name, " ", "_")
+			body := `{"name":"` + name + `","connection_type":"http","connection_string":"http://127.0.0.1:9/mcp","auth_type":"aws_sigv4","aws_sigv4":{"region":"us-east-1"}}`
+			status, respBody := doMCPRequest(t, h.addMCPClient, fasthttp.MethodPost, body, "", false)
+			require.Equal(t, tc.want, status, respBody)
+			assert.Contains(t, respBody, "Failed to connect MCP client: ")
+			_, err := h.store.ConfigStore.GetMCPClientByName(context.Background(), name)
+			assert.ErrorIs(t, err, configstore.ErrNotFound, "the row is removed")
+		})
+	}
 }
 
 // clientCredentialsUpstream is an MCP server whose authorization server issues

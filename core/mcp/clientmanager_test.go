@@ -697,6 +697,65 @@ func TestAWSSigV4Refusal_ServerBodyStaysOutOfErrorsLogsAndLastFailure(t *testing
 	}
 }
 
+// TestConnectGateFailure_KeepsOnlyTheSignerRefusal: a connect whose gate failed returns the
+// gate's text, and only an aws_sigv4 signer refusal's sentinel (another origin, a redirect)
+// stays behind it: the rest of the chain, such as an unrelated error joined to it or a
+// typed wrapper around it, is not reachable through errors.Is or errors.As, and a failure
+// of any other kind is the same flat text as before. A real SSE create whose server
+// advertises a message endpoint on another scheme is errors.Is the origin refusal.
+func TestConnectGateFailure_KeepsOnlyTheSignerRefusal(t *testing.T) {
+	gate := func(cause error) *schemas.BifrostError {
+		return &schemas.BifrostError{Error: &schemas.ErrorField{Message: "failed to initialize MCP client", Error: cause}}
+	}
+	unrelated := errors.New("unrelated failure")
+	for _, refusal := range []error{utils.ErrAWSSigV4OriginMismatch, utils.ErrAWSSigV4Redirect} {
+		for name, cause := range map[string]error{
+			"joined with an unrelated error": errors.Join(unrelated, fmt.Errorf("transport error: %w", refusal)),
+			"inside a typed wrapper":         fmt.Errorf("transport error: %w", &url.Error{Op: "Post", URL: "https://gw.example.com/sse/message?session=1", Err: refusal}),
+		} {
+			got := connectGateFailure(gate(cause))
+			assert.Equal(t, "failed to initialize MCP client", got.Error(), "%v %s: the text is unchanged", refusal, name)
+			assert.ErrorIs(t, got, refusal, name)
+			assert.NotErrorIs(t, got, unrelated, "%s: nothing else in the chain is kept", name)
+			_, wrapped := errors.AsType[*url.Error](got)
+			assert.False(t, wrapped, "%s: no wrapper type is kept", name)
+		}
+	}
+	for _, cause := range []error{
+		fmt.Errorf("refresh failed: %w", schemas.ErrOAuth2TokenExpired),
+		errors.New("connection refused"),
+		nil,
+	} {
+		got := connectGateFailure(gate(cause))
+		assert.Equal(t, "failed to initialize MCP client", got.Error())
+		assert.Nil(t, errors.Unwrap(got), "no other failure's chain is exposed: %v", cause)
+	}
+
+	var sse *httptest.Server
+	sse = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "event: endpoint\ndata: https://"+strings.TrimPrefix(sse.URL, "http://")+"/sse/message?session=1\n\n")
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	t.Cleanup(sse.Close)
+	withStaticAWSEnv(t)
+	config := &schemas.MCPClientConfig{
+		ID: "client-sigv4-gate", Name: "sigv4_gate", AuthType: schemas.MCPAuthTypeAWSSigV4, ConnectionType: schemas.MCPConnectionTypeSSE,
+		ConnectionString: schemas.NewSecretVar(sse.URL + "/sse"), ToolsToExecute: schemas.WhiteList{"*"},
+		AWSSigV4: &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("us-mcp-test-9")},
+	}
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(config), nil, &recordingLogger{}, nil)
+	err := m.AddClient(context.Background(), config.ID)
+	t.Cleanup(func() { _ = m.RemoveClient(config.ID) })
+	require.Error(t, err)
+	assert.ErrorIs(t, err, utils.ErrAWSSigV4OriginMismatch, "the create's error carries the signer's refusal")
+}
+
 // TestAWSSigV4SignerFailures_NameNoURLOrCredentialText: a redirect whose Location carries
 // a secret, an SSE stream advertising a message URL on another scheme that carries one,
 // and a credential endpoint that answers with one are each reported with the signer's

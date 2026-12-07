@@ -3345,7 +3345,7 @@ func (m *MCPManager) connectToMCPClientWithin(dialCtx, requestCtx context.Contex
 		needsReauth := gateErr.Error != nil && errors.Is(gateErr.Error.Error, schemas.ErrOAuth2TokenExpired)
 		m.failConnectAttempt(entry, config, cancel, externalClient, oldCancel, oldConn, needsReauth, recordable(errors.New(gateErr.GetErrorString())))
 		// The reason alone: each caller says what failed and for which client.
-		return errors.New(gateErr.GetErrorString())
+		return connectGateFailure(gateErr)
 	}
 
 	tools := make(map[string]schemas.ChatTool)
@@ -3788,6 +3788,46 @@ func (m *MCPManager) buildTLSHTTPClient(config *schemas.MCPClientConfig) (*http.
 	}
 	return signed, nil
 }
+
+// connectGateFailure is the error a connect whose gate failed returns: the gate's text
+// alone, except that an aws_sigv4 signer refusal (awsSigV4ConfigRefusal) is kept behind
+// it, so a caller can tell a configuration the signer refuses on every attempt from any
+// other failure. Only the refusal's sentinel is kept, never the rest of the chain, and the
+// text is the same either way.
+func connectGateFailure(gateErr *schemas.BifrostError) error {
+	text := gateErr.GetErrorString()
+	if gateErr.Error != nil {
+		if refusal := awsSigV4ConfigRefusal(gateErr.Error.Error); refusal != nil {
+			return &signerRefusalError{text: text, refusal: refusal}
+		}
+	}
+	return errors.New(text)
+}
+
+// awsSigV4ConfigRefusal returns the sentinel of a request the aws_sigv4 signer refused
+// because of where the configured server led it (a message endpoint on another origin, a
+// redirect) when err carries one, and nil otherwise.
+func awsSigV4ConfigRefusal(err error) error {
+	if errors.Is(err, utils.ErrAWSSigV4OriginMismatch) {
+		return utils.ErrAWSSigV4OriginMismatch
+	}
+	if errors.Is(err, utils.ErrAWSSigV4Redirect) {
+		return utils.ErrAWSSigV4Redirect
+	}
+	return nil
+}
+
+// signerRefusalError is a connect gate's text with the aws_sigv4 refusal sentinel behind it.
+type signerRefusalError struct {
+	text    string
+	refusal error
+}
+
+// Error returns the gate's text.
+func (e *signerRefusalError) Error() string { return e.text }
+
+// Unwrap returns the signer's refusal sentinel.
+func (e *signerRefusalError) Unwrap() error { return e.refusal }
 
 // signerSafeTransport returns t, wrapped for an aws_sigv4 client so that an error the
 // signer raises reaches mcp-go without the URL net/http names it with
