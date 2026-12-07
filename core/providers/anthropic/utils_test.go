@@ -502,6 +502,135 @@ func TestNormalizeSchemaForAnthropic(t *testing.T) {
 	}
 }
 
+// TestNormalizeSchemaForAnthropicMovesTypeKeywordsIntoBranches covers a type
+// list split into anyOf: keywords that apply to one type (items, properties,
+// minLength, ...) go into that type's branch, since Anthropic refuses them
+// beside anyOf ("For 'anyOf', 'items' is not supported"). Both the map-based
+// and the raw normalizer must give the same result.
+func TestNormalizeSchemaForAnthropicMovesTypeKeywordsIntoBranches(t *testing.T) {
+	tests := []struct {
+		name     string
+		input    string
+		expected string
+	}{
+		{
+			name:  "nullable array keeps items in the array branch",
+			input: `{"type":["array","null"],"items":{"type":"string"},"minItems":1,"description":"ids"}`,
+			expected: `{"description":"ids","anyOf":[` +
+				`{"type":"array","items":{"type":"string"},"minItems":1},` +
+				`{"type":"null"}]}`,
+		},
+		{
+			name: "nullable object keeps properties in the object branch and normalizes them",
+			input: `{"type":["object","null"],"title":"Filter","additionalProperties":false,"required":["q"],` +
+				`"properties":{"q":{"type":["string","null"],"maxLength":5}}}`,
+			expected: `{"title":"Filter","anyOf":[` +
+				`{"type":"object","additionalProperties":false,"required":["q"],"properties":{"q":{"anyOf":[` +
+				`{"type":"string","maxLength":5},{"type":"null"}]}}},` +
+				`{"type":"null"}]}`,
+		},
+		{
+			name:  "nullable array of nullable items",
+			input: `{"type":["array","null"],"items":{"type":["integer","null"],"minimum":0}}`,
+			expected: `{"anyOf":[` +
+				`{"type":"array","items":{"anyOf":[{"type":"integer","minimum":0},{"type":"null"}]}},` +
+				`{"type":"null"}]}`,
+		},
+		{
+			name:  "multi-type list sends each keyword to its own type",
+			input: `{"type":["string","integer"],"pattern":"^a","minimum":1,"default":"a"}`,
+			expected: `{"default":"a","anyOf":[` +
+				`{"type":"string","pattern":"^a"},` +
+				`{"type":"integer","minimum":1}]}`,
+		},
+		{
+			name:     "keyword of a type not in the list stays on the parent",
+			input:    `{"type":["string","null"],"items":{"type":"string"}}`,
+			expected: `{"items":{"type":"string"},"anyOf":[{"type":"string"},{"type":"null"}]}`,
+		},
+		{
+			name: "nested nullable array inside properties",
+			input: `{"type":"object","additionalProperties":false,"required":["ids"],` +
+				`"properties":{"ids":{"type":["array","null"],"items":{"type":"string"}}}}`,
+			expected: `{"type":"object","additionalProperties":false,"required":["ids"],` +
+				`"properties":{"ids":{"anyOf":[{"type":"array","items":{"type":"string"}},{"type":"null"}]}}}`,
+		},
+	}
+
+	assertJSONEqual := func(t *testing.T, label string, got []byte, want string) {
+		t.Helper()
+		var gotValue, wantValue interface{}
+		if err := json.Unmarshal(got, &gotValue); err != nil {
+			t.Fatalf("%s: unmarshal result %s: %v", label, got, err)
+		}
+		if err := json.Unmarshal([]byte(want), &wantValue); err != nil {
+			t.Fatalf("%s: unmarshal expected: %v", label, err)
+		}
+		if !reflect.DeepEqual(gotValue, wantValue) {
+			t.Errorf("%s mismatch:\ngot:  %s\nwant: %s", label, got, want)
+		}
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var input map[string]interface{}
+			if err := json.Unmarshal([]byte(tt.input), &input); err != nil {
+				t.Fatalf("unmarshal input: %v", err)
+			}
+			mapResult, err := json.Marshal(normalizeSchemaForAnthropic(input))
+			if err != nil {
+				t.Fatalf("marshal map result: %v", err)
+			}
+			assertJSONEqual(t, "normalizeSchemaForAnthropic", mapResult, tt.expected)
+
+			ordered := schemas.NewOrderedMap()
+			if err := json.Unmarshal([]byte(tt.input), ordered); err != nil {
+				t.Fatalf("unmarshal ordered input: %v", err)
+			}
+			orderedResult, err := json.Marshal(normalizeOrderedSchemaForAnthropic(ordered))
+			if err != nil {
+				t.Fatalf("marshal ordered result: %v", err)
+			}
+			assertJSONEqual(t, "normalizeOrderedSchemaForAnthropic", orderedResult, tt.expected)
+
+			rawResult := NormalizeSchemaForAnthropicRaw(json.RawMessage(tt.input))
+			assertJSONEqual(t, "NormalizeSchemaForAnthropicRaw", rawResult, tt.expected)
+		})
+	}
+}
+
+// BenchmarkNormalizeSchemaForAnthropic measures both normalizers on a schema
+// with no type list (the common case), a nullable scalar and a nullable array
+// whose items move into the array branch.
+func BenchmarkNormalizeSchemaForAnthropic(b *testing.B) {
+	for _, bc := range []struct {
+		name string
+		raw  string
+	}{
+		{"plain_object", `{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}`},
+		{"nullable_string", `{"type":"object","properties":{"city":{"type":["string","null"],"maxLength":64}}}`},
+		{"nullable_array", `{"type":"object","properties":{"ids":{"type":["array","null"],"items":{"type":"string"}}}}`},
+	} {
+		b.Run(bc.name+"/map", func(b *testing.B) {
+			var schema map[string]interface{}
+			if err := json.Unmarshal([]byte(bc.raw), &schema); err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = normalizeSchemaForAnthropic(schema)
+			}
+		})
+		b.Run(bc.name+"/raw", func(b *testing.B) {
+			raw := json.RawMessage(bc.raw)
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = NormalizeSchemaForAnthropicRaw(raw)
+			}
+		})
+	}
+}
+
 func TestConvertChatResponseFormatToAnthropicOutputFormat(t *testing.T) {
 	tests := []struct {
 		name     string

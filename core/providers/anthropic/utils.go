@@ -4553,6 +4553,36 @@ func compactJSONBytes(data []byte) []byte {
 	return buf.Bytes()
 }
 
+// typeSpecificSchemaKeywords lists, per JSON Schema type, the keywords that
+// only apply to values of that type. When a type list such as
+// ["array", "null"] is split into anyOf branches, these keywords move into the
+// branch of their type: Anthropic refuses them beside anyOf ("For 'anyOf',
+// 'items' is not supported"). Keywords that apply to any type (description,
+// title, default, examples, ...) stay on the parent node.
+var typeSpecificSchemaKeywords = map[string][]string{
+	"array": {
+		"items", "prefixItems", "additionalItems", "unevaluatedItems",
+		"contains", "minContains", "maxContains",
+		"minItems", "maxItems", "uniqueItems",
+	},
+	"object": {
+		"properties", "required", "additionalProperties", "patternProperties",
+		"unevaluatedProperties", "propertyNames",
+		"minProperties", "maxProperties",
+		"dependentRequired", "dependentSchemas",
+	},
+	"string": {
+		"minLength", "maxLength", "pattern", "format",
+		"contentEncoding", "contentMediaType", "contentSchema",
+	},
+	"number":  numericSchemaKeywords,
+	"integer": numericSchemaKeywords,
+}
+
+var numericSchemaKeywords = []string{
+	"minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf",
+}
+
 // extractTypesFromValue extracts type strings from various formats (string, []string, []interface{})
 func extractTypesFromValue(typeVal interface{}) []string {
 	switch t := typeVal.(type) {
@@ -4723,9 +4753,19 @@ func NormalizeSchemaForAnthropicRaw(schema json.RawMessage) json.RawMessage {
 
 			anyOf := []byte("[]")
 			i := 0
+			var moved []string
 			for _, t := range nonNullTypes {
 				branch := []byte(`{}`)
 				branch, _ = sjson.SetBytes(branch, "type", t)
+				// Type-specific keywords (items, properties, minLength, ...)
+				// move into their type's branch; the anyOf pass below
+				// normalizes the branch, nested schemas included.
+				for _, keyword := range typeSpecificSchemaKeywords[t] {
+					if v := gjson.GetBytes(body, keyword); v.Exists() {
+						branch, _ = sjson.SetRawBytes(branch, keyword, []byte(v.Raw))
+						moved = append(moved, keyword)
+					}
+				}
 				if hasEnum {
 					filtered := filterEnumValuesByTypeRaw(enumArr, t)
 					if len(filtered) > 0 {
@@ -4745,6 +4785,9 @@ func NormalizeSchemaForAnthropicRaw(schema json.RawMessage) json.RawMessage {
 			}
 			body, _ = sjson.SetRawBytes(body, "anyOf", anyOf)
 			body, _ = sjson.DeleteBytes(body, "enum")
+			for _, keyword := range moved {
+				body, _ = sjson.DeleteBytes(body, keyword)
+			}
 		}
 	}
 
@@ -4827,10 +4870,27 @@ func normalizeSchemaForAnthropic(schema map[string]interface{}) map[string]inter
 				// Examples: ["string", "null"], ["string", "integer"], ["string", "integer", "null"]
 				delete(normalized, "type")
 
+				// Type-specific keywords (items, properties, minLength, ...)
+				// move into their type's branch. When the node already carries
+				// an anyOf, that anyOf replaces the branches built here (see the
+				// composition step below), so the keywords stay where they are.
+				_, hasOwnAnyOf := schema["anyOf"]
+				moveTypeKeywords := !hasOwnAnyOf
+
 				// Build anyOf with each non-null type
 				anyOfSchemas := make([]interface{}, 0, len(types))
 				for _, t := range nonNullTypes {
 					typeSchema := map[string]interface{}{"type": t}
+					if moveTypeKeywords {
+						for _, keyword := range typeSpecificSchemaKeywords[t] {
+							if v, ok := normalized[keyword]; ok {
+								typeSchema[keyword] = v
+							}
+						}
+						if len(typeSchema) > 1 {
+							typeSchema = normalizeSchemaForAnthropic(typeSchema)
+						}
+					}
 
 					// If there's an enum, filter enum values by type for each anyOf branch
 					if enumVal, hasEnum := normalized["enum"]; hasEnum {
@@ -4869,12 +4929,22 @@ func normalizeSchemaForAnthropic(schema map[string]interface{}) map[string]inter
 
 				// Remove enum from top level since it's now in anyOf branches
 				delete(normalized, "enum")
+
+				// Remove the keywords copied into the branches above
+				if moveTypeKeywords {
+					for _, t := range nonNullTypes {
+						for _, keyword := range typeSpecificSchemaKeywords[t] {
+							delete(normalized, keyword)
+						}
+					}
+				}
 			}
 		}
 	}
 
-	// Recursively normalize properties
-	switch properties := schema["properties"].(type) {
+	// Recursively normalize properties. Read from normalized, not schema: a
+	// type list split above may have moved properties into an anyOf branch.
+	switch properties := normalized["properties"].(type) {
 	case map[string]interface{}:
 		newProps := make(map[string]interface{})
 		for key, prop := range properties {
@@ -4897,10 +4967,11 @@ func normalizeSchemaForAnthropic(schema map[string]interface{}) map[string]inter
 		normalized["properties"] = newProps
 	}
 
-	// Recursively normalize items (for arrays)
-	switch schema["items"].(type) {
+	// Recursively normalize items (for arrays), unless the split above moved
+	// them into an anyOf branch.
+	switch items := normalized["items"].(type) {
 	case map[string]interface{}, *schemas.OrderedMap, schemas.OrderedMap:
-		normalized["items"] = normalizeSchemaValueForAnthropic(schema["items"])
+		normalized["items"] = normalizeSchemaValueForAnthropic(items)
 	}
 
 	// Recursively normalize composition fields (anyOf, oneOf, allOf), which may
