@@ -7,8 +7,8 @@ set -euo pipefail
 # race where origin moved underneath the job. Then the full pinned set (pin
 # file, Fly.io config, Kubernetes values, nginx compose): bump, prerelease,
 # repeated and stale runs, and listed files absent from the branch. Then a
-# checkout older than origin, a file whose pins differ, a refused version and
-# a push that loses to another push.
+# checkout older than origin, a file whose pins differ, a refused version, a
+# push that loses to another push, and a second destination branch (dev).
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
@@ -673,6 +673,112 @@ grep -q 'Push attempt 1 failed' "$WORK/log" || fail "BUMP-CONTENTION (newer rele
 grep -qE '^::notice::main on origin holds a pin newer than v2\.6\.0; this run changes nothing$' "$WORK/log" \
   || fail "BUMP-CONTENTION (newer release): no notice that origin holds a newer pin"
 
+# A second destination: the release job runs the bump again with dev as the
+# destination, from the checkout of the release branch.
+# add_dev <tag>: origin gets a dev branch, one commit ahead of main, whose
+# full set pins <tag>.
+add_dev() {
+  rm -rf "${WORK:?}/other"
+  git clone -q "$WORK/origin.git" "$WORK/other" 2>/dev/null
+  (
+    cd "$WORK/other"
+    git config user.name o; git config user.email o@example.com
+    git checkout -q -b dev
+    for f in render.yaml .do/deploy.template.yaml deploy/heroku/Dockerfile "${EXTRA_FILES[@]}"; do
+      sed -E "s#(maximhq/bifrost:)v[0-9][0-9A-Za-z.+-]*#\1$1#g; s#^( *tag: )v[0-9][0-9A-Za-z.+-]*#\1$1#; s#^v[0-9][0-9A-Za-z.+-]*\$#$1#" "$f" > "$f.tmp" && mv "$f.tmp" "$f"
+    done
+    echo dev > dev-only.txt; git add -A; git commit -q -m "dev work"; git push -q origin dev
+  )
+}
+# branch_pins <branch>: the distinct tags the full set carries on that branch
+# of origin.
+branch_pins() {
+  for f in render.yaml .do/deploy.template.yaml deploy/heroku/Dockerfile "${EXTRA_FILES[@]}"; do
+    git --git-dir="$WORK/origin.git" show "$1:$f" 2>/dev/null | sed -n -e 's/.*maximhq\/bifrost:\(v[^ "]*\).*/\1/p' -e 's/^ *tag: \(v[^ ]*\).*/\1/p' -e 's/^\(v[0-9][^ ]*\)$/\1/p'
+  done | sort -u | tr '\n' ' ' | sed 's/ $//'
+}
+branch_subject() { git --git-dir="$WORK/origin.git" log -1 --format=%s "$1"; }
+# run_bump_dev <version> [VAR=value ...]: the bump with dev as the destination.
+run_bump_dev() {
+  local v="$1"; shift
+  (cd "$WORK/repo" && env GITHUB_REF_NAME=main PATH="$WORK/race-bin-sleep:$PATH" "$@" bash "$SCRIPT_DIR/bump-deploy-image-tags.sh" "$v" dev) > "$WORK/log" 2>&1
+}
+mkdir -p "$WORK/race-bin-sleep"
+cp "$WORK/race-bin/sleep" "$WORK/race-bin-sleep/sleep"
+
+# 23. BUMP-DEV: dev behind the release gets the bump, on top of its own
+# commits, and the bump on main stays as it was.
+fresh_repo_full v2.5.0
+add_dev v2.5.0
+run_bump 2.6.0 || { cat "$WORK/log" >&2; fail "BUMP-DEV: the main bump exited non-zero"; }
+MAIN_TIP="$(git --git-dir="$WORK/origin.git" rev-parse main)"
+run_bump_dev 2.6.0 || { cat "$WORK/log" >&2; fail "BUMP-DEV: the dev bump exited non-zero"; }
+[[ "$(branch_pins dev)" == v2.6.0 ]] || fail "BUMP-DEV: dev pins are '$(branch_pins dev)', expected v2.6.0 everywhere"
+[[ "$(branch_subject dev)" == "Pins deploy templates and examples to v2.6.0 --skip-ci" ]] || fail "BUMP-DEV: dev subject is '$(branch_subject dev)'"
+[[ "$(git --git-dir="$WORK/origin.git" log --format=%s dev | sed -n 2p)" == "dev work" ]] || fail "BUMP-DEV: dev's own commit is not right below the bump"
+git --git-dir="$WORK/origin.git" cat-file -e dev:dev-only.txt || fail "BUMP-DEV: dev lost its own file"
+[[ "$(git --git-dir="$WORK/origin.git" rev-parse main)" == "$MAIN_TIP" ]] || fail "BUMP-DEV: the dev bump moved main"
+[[ "$(branch_pins main)" == v2.6.0 ]] || fail "BUMP-DEV: main pins are '$(branch_pins main)'"
+
+# 24. BUMP-DEV-SAME: dev already on the release tag gets no commit.
+DEV_TIP="$(git --git-dir="$WORK/origin.git" rev-parse dev)"
+run_bump_dev 2.6.0 || { cat "$WORK/log" >&2; fail "BUMP-DEV-SAME: script exited non-zero"; }
+[[ "$(git --git-dir="$WORK/origin.git" rev-parse dev)" == "$DEV_TIP" ]] || fail "BUMP-DEV-SAME: a commit was pushed to dev"
+grep -q "Nothing to commit" "$WORK/log" || fail "BUMP-DEV-SAME: expected 'Nothing to commit'"
+
+# 25. BUMP-DEV-NEWER: dev on a newer tag is not moved back.
+fresh_repo_full v2.5.0
+add_dev v2.7.0
+DEV_TIP="$(git --git-dir="$WORK/origin.git" rev-parse dev)"
+run_bump_dev 2.6.0 || { cat "$WORK/log" >&2; fail "BUMP-DEV-NEWER: script exited non-zero"; }
+[[ "$(git --git-dir="$WORK/origin.git" rev-parse dev)" == "$DEV_TIP" ]] || fail "BUMP-DEV-NEWER: a commit was pushed to dev"
+[[ "$(branch_pins dev)" == v2.7.0 ]] || fail "BUMP-DEV-NEWER: dev pins are '$(branch_pins dev)', expected v2.7.0 everywhere"
+grep -qE '^::notice::dev on origin holds a pin newer than v2\.6\.0; this run changes nothing$' "$WORK/log" || fail "BUMP-DEV-NEWER: no notice that dev holds a newer pin"
+
+# 26. BUMP-DEV-ABSENT: a listed file dev does not carry is a notice there too,
+# and a version of the wrong shape is refused for dev as for main.
+fresh_repo_full v2.5.0
+add_dev v2.5.0
+(cd "$WORK/other" && git rm -q deploy/fly/fly.toml && git commit -q -m "dev without fly" && git push -q origin dev)
+run_bump_dev 2.6.0 || { cat "$WORK/log" >&2; fail "BUMP-DEV-ABSENT: script exited non-zero"; }
+grep -qE '^::notice::deploy/fly/fly.toml does not exist on this branch; skipping$' "$WORK/log" || fail "BUMP-DEV-ABSENT: no notice for the file dev does not carry"
+[[ "$(branch_pins dev)" == v2.6.0 ]] || fail "BUMP-DEV-ABSENT: dev pins are '$(branch_pins dev)'"
+DEV_TIP="$(git --git-dir="$WORK/origin.git" rev-parse dev)"
+if run_bump_dev 2.7; then fail "BUMP-DEV-ABSENT: a version of the wrong shape must be refused for dev"; fi
+[[ "$(git --git-dir="$WORK/origin.git" rev-parse dev)" == "$DEV_TIP" ]] || fail "BUMP-DEV-ABSENT: a refused version reached dev"
+
+# 27. BUMP-DEV-PUSH-FAIL: origin refuses pushes to dev. The run for dev exits
+# non-zero and, with BUMP_ON_FAILURE=warn as the release job sets it, reports
+# the reason as a warning and no error; the bump already on main stands and
+# dev keeps its pins. Without BUMP_ON_FAILURE the same failure is an error.
+fresh_repo_full v2.5.0
+add_dev v2.5.0
+printf '#!/bin/sh\n[ "$1" = refs/heads/dev ] && { echo "dev is protected" >&2; exit 1; }\nexit 0\n' > "$WORK/origin.git/hooks/update"
+chmod +x "$WORK/origin.git/hooks/update"
+run_bump 2.6.0 || { cat "$WORK/log" >&2; fail "BUMP-DEV-PUSH-FAIL: the main bump exited non-zero"; }
+MAIN_TIP="$(git --git-dir="$WORK/origin.git" rev-parse main)"
+DEV_TIP="$(git --git-dir="$WORK/origin.git" rev-parse dev)"
+if run_bump_dev 2.6.0 BUMP_ON_FAILURE=warn; then fail "BUMP-DEV-PUSH-FAIL: the dev run must exit non-zero when dev cannot be pushed"; fi
+grep -qE '^::warning::Could not push the deploy pins for v2\.6\.0 to dev after 5 attempts' "$WORK/log" || fail "BUMP-DEV-PUSH-FAIL: no ::warning:: naming the failed push to dev, got: $(tail -3 "$WORK/log")"
+grep -q '^::error::' "$WORK/log" && fail "BUMP-DEV-PUSH-FAIL: BUMP_ON_FAILURE=warn must not annotate an error: $(grep '^::error::' "$WORK/log")"
+[[ "$(git --git-dir="$WORK/origin.git" rev-parse main)" == "$MAIN_TIP" && "$(branch_pins main)" == v2.6.0 ]] || fail "BUMP-DEV-PUSH-FAIL: the bump on main did not stand: '$(branch_pins main)'"
+[[ "$(git --git-dir="$WORK/origin.git" rev-parse dev)" == "$DEV_TIP" && "$(branch_pins dev)" == v2.5.0 ]] || fail "BUMP-DEV-PUSH-FAIL: dev changed: '$(branch_pins dev)'"
+if run_bump_dev 2.6.0; then fail "BUMP-DEV-PUSH-FAIL: without BUMP_ON_FAILURE the dev run must exit non-zero too"; fi
+grep -q '^::error::Could not push the deploy pins for v2\.6\.0 to dev' "$WORK/log" || fail "BUMP-DEV-PUSH-FAIL: without BUMP_ON_FAILURE the failure must be an ::error::"
+rm -f "$WORK/origin.git/hooks/update"
+
+# 28. BUMP-DEV-NO-BRANCH: origin has no dev branch. The run for dev exits
+# non-zero with a warning naming the fetch, creates no dev branch, and the
+# bump on main stands.
+fresh_repo_full v2.5.0
+run_bump 2.6.0 || { cat "$WORK/log" >&2; fail "BUMP-DEV-NO-BRANCH: the main bump exited non-zero"; }
+MAIN_TIP="$(git --git-dir="$WORK/origin.git" rev-parse main)"
+if run_bump_dev 2.6.0 BUMP_ON_FAILURE=warn; then fail "BUMP-DEV-NO-BRANCH: the dev run must exit non-zero when origin has no dev"; fi
+grep -qE '^::warning::Could not fetch dev from origin' "$WORK/log" || fail "BUMP-DEV-NO-BRANCH: no ::warning:: naming the failed fetch, got: $(tail -3 "$WORK/log")"
+grep -q '^::error::' "$WORK/log" && fail "BUMP-DEV-NO-BRANCH: BUMP_ON_FAILURE=warn must not annotate an error"
+git --git-dir="$WORK/origin.git" rev-parse -q --verify refs/heads/dev >/dev/null && fail "BUMP-DEV-NO-BRANCH: a dev branch was created on origin"
+[[ "$(git --git-dir="$WORK/origin.git" rev-parse main)" == "$MAIN_TIP" && "$(branch_pins main)" == v2.6.0 ]] || fail "BUMP-DEV-NO-BRANCH: the bump on main did not stand: '$(branch_pins main)'"
+
 # Ordering guard: pin-deploy-templates pushes to the release branch; if it
 # runs concurrently with push-mintlify-changelog (which also pushes to that
 # branch), the two jobs can race and one will be rejected.  pin-deploy-templates
@@ -727,6 +833,375 @@ if 'push-mintlify-changelog' not in needs_val:
 # The step that runs the bump is named for everything it moves.
 grep -B3 'bump-deploy-image-tags.sh' "$PIPELINE" | grep -q 'name: Pin deploy templates and examples to this release' \
   || fail "release-pipeline.yml: the step running bump-deploy-image-tags.sh must be named 'Pin deploy templates and examples to this release'"
+
+# 29. BUMP-OPTIONAL: the wrapper the dev job runs. A bump that works is a
+# plain success. A bump that fails or stalls is a warning and exit 0, and a
+# stalled fetch is cut off by the bump's own network deadline, long before the
+# wrapper's deadline for the whole run.
+OPTIONAL="$SCRIPT_DIR/bump-deploy-image-tags-optional.sh"
+# run_optional <version> <branch> [VAR=value ...]
+run_optional() {
+  local v="$1" b="$2"; shift 2
+  (cd "$WORK/repo" && env GITHUB_REF_NAME=main PATH="$WORK/race-bin-sleep:$PATH" "$@" bash "$OPTIONAL" "$v" "$b") > "$WORK/log" 2>&1
+}
+fresh_repo_full v2.5.0
+add_dev v2.5.0
+run_bump 2.6.0 || { cat "$WORK/log" >&2; fail "BUMP-OPTIONAL: the main bump exited non-zero"; }
+MAIN_TIP="$(git --git-dir="$WORK/origin.git" rev-parse main)"
+run_optional 2.6.0 dev || fail "BUMP-OPTIONAL: a working dev bump must exit 0"
+[[ "$(branch_pins dev)" == v2.6.0 ]] || fail "BUMP-OPTIONAL: dev pins are '$(branch_pins dev)', expected v2.6.0 everywhere"
+grep -q '^::warning::' "$WORK/log" && fail "BUMP-OPTIONAL: a working dev bump must not warn: $(grep '^::warning::' "$WORK/log")"
+
+# A stalled fetch: git hangs on `fetch` far longer than the network deadline.
+mkdir -p "$WORK/stall-bin"
+cat > "$WORK/stall-bin/git" <<'GIT'
+#!/usr/bin/env bash
+for arg in "$@"; do
+  if [ "$arg" = "$STALL_ON" ]; then echo "$$" > "$STALL_DIR/stalled"; exec "$REAL_SLEEP" 600; fi
+done
+exec "$REAL_GIT" "$@"
+GIT
+chmod +x "$WORK/stall-bin/git"
+# run_stalled <fetch|push> <version> [VAR=value ...]: the wrapper with git
+# hanging on that subcommand; prints the seconds it took.
+run_stalled() {
+  local on="$1" v="$2" start; shift 2
+  rm -f "$WORK/stall-bin/stalled"
+  start="$(date +%s)"
+  (cd "$WORK/repo" && env GITHUB_REF_NAME=main STALL_ON="$on" STALL_DIR="$WORK/stall-bin" REAL_GIT="$(command -v git)" REAL_SLEEP="$(command -v sleep)" \
+    PATH="$WORK/stall-bin:$WORK/race-bin-sleep:$PATH" "$@" bash "$OPTIONAL" "$v" dev) > "$WORK/log" 2>&1 && STALL_RC=0 || STALL_RC=$?
+  STALL_SECONDS=$(( $(date +%s) - start ))
+}
+if command -v timeout >/dev/null 2>&1; then
+  fresh_repo_full v2.5.0
+  add_dev v2.5.0
+  run_bump 2.6.0 || { cat "$WORK/log" >&2; fail "BUMP-OPTIONAL (stalled fetch): the main bump exited non-zero"; }
+  MAIN_TIP="$(git --git-dir="$WORK/origin.git" rev-parse main)"
+  DEV_TIP="$(git --git-dir="$WORK/origin.git" rev-parse dev)"
+  run_stalled fetch 2.6.0 BUMP_NETWORK_TIMEOUT=2 BUMP_DEADLINE=60
+  [[ -e "$WORK/stall-bin/stalled" ]] || fail "BUMP-OPTIONAL (stalled fetch): the fetch never stalled, so the case proves nothing"
+  [[ "$STALL_RC" == 0 ]] || fail "BUMP-OPTIONAL (stalled fetch): the wrapper exited $STALL_RC, expected 0"
+  [[ "$STALL_SECONDS" -lt 30 ]] || fail "BUMP-OPTIONAL (stalled fetch): took ${STALL_SECONDS}s; the network deadline of 2s did not cut the fetch off"
+  grep -q '^::warning::Could not fetch dev from origin' "$WORK/log" || fail "BUMP-OPTIONAL (stalled fetch): no ::warning:: naming the fetch, got: $(tail -3 "$WORK/log")"
+  grep -q '^::warning::The deploy pin bump for dev failed' "$WORK/log" || fail "BUMP-OPTIONAL (stalled fetch): the wrapper did not warn"
+  grep -q '^::error::' "$WORK/log" && fail "BUMP-OPTIONAL (stalled fetch): an error was annotated: $(grep '^::error::' "$WORK/log")"
+  [[ "$(git --git-dir="$WORK/origin.git" rev-parse main)" == "$MAIN_TIP" && "$(branch_pins main)" == v2.6.0 ]] || fail "BUMP-OPTIONAL (stalled fetch): the bump on main did not stand"
+  [[ "$(git --git-dir="$WORK/origin.git" rev-parse dev)" == "$DEV_TIP" ]] || fail "BUMP-OPTIONAL (stalled fetch): dev changed"
+  [[ "$(cd "$WORK/repo" && git worktree list | wc -l | tr -d ' ')" == 1 ]] || fail "BUMP-OPTIONAL (stalled fetch): a temporary worktree was left behind"
+
+  # A stalled push is cut off the same way on each attempt and ends as a warning.
+  run_stalled push 2.6.0 BUMP_NETWORK_TIMEOUT=1 BUMP_DEADLINE=60
+  [[ "$STALL_RC" == 0 ]] || fail "BUMP-OPTIONAL (stalled push): the wrapper exited $STALL_RC, expected 0"
+  [[ "$STALL_SECONDS" -lt 40 ]] || fail "BUMP-OPTIONAL (stalled push): took ${STALL_SECONDS}s"
+  grep -q '^::warning::Could not push the deploy pins for v2\.6\.0 to dev' "$WORK/log" || fail "BUMP-OPTIONAL (stalled push): no ::warning:: naming the push, got: $(tail -3 "$WORK/log")"
+  [[ "$(git --git-dir="$WORK/origin.git" rev-parse dev)" == "$DEV_TIP" ]] || fail "BUMP-OPTIONAL (stalled push): dev changed"
+
+  # With the network deadline out of reach, the wrapper's own deadline stops
+  # the run, still as a warning and exit 0.
+  run_stalled fetch 2.6.0 BUMP_NETWORK_TIMEOUT=500 BUMP_DEADLINE=2
+  [[ "$STALL_RC" == 0 ]] || fail "BUMP-OPTIONAL (deadline): the wrapper exited $STALL_RC, expected 0"
+  [[ "$STALL_SECONDS" -lt 12 ]] || fail "BUMP-OPTIONAL (deadline): took ${STALL_SECONDS}s; the stopped run did not end at once"
+  sleep 1
+  kill -0 "$(cat "$WORK/stall-bin/stalled")" 2>/dev/null && fail "BUMP-OPTIONAL (deadline): the stalled command is still running after the run was stopped"
+  [[ "$(cd "$WORK/repo" && git worktree list | wc -l | tr -d ' ')" == 1 ]] || fail "BUMP-OPTIONAL (deadline): a temporary worktree was left behind"
+  grep -q '^::warning::The deploy pin bump for dev did not finish within 2s' "$WORK/log" || fail "BUMP-OPTIONAL (deadline): no deadline warning, got: $(tail -3 "$WORK/log")"
+else
+  echo "SKIP: BUMP-OPTIONAL stall cases need the timeout command"
+fi
+# An ordinary failure (origin has no such branch) is a warning and exit 0 too.
+fresh_repo_full v2.5.0
+run_optional 2.6.0 dev || fail "BUMP-OPTIONAL (no branch): the wrapper must exit 0"
+grep -q '^::warning::Could not fetch dev from origin' "$WORK/log" || fail "BUMP-OPTIONAL (no branch): the reason is missing"
+grep -q '^::warning::The deploy pin bump for dev failed' "$WORK/log" || fail "BUMP-OPTIONAL (no branch): the wrapper did not warn"
+
+# BUMP-OPTIONAL-REPORT: where GitHub's files are set, the wrapper writes its
+# result as a step output, and for a bump that did not happen one summary line
+# naming the branch, the version and the reason. A bump that works writes no
+# summary line.
+fresh_repo_full v2.5.0
+add_dev v2.5.0
+: > "$WORK/gh-summary"; : > "$WORK/gh-output"
+run_optional 2.6.0 dev GITHUB_STEP_SUMMARY="$WORK/gh-summary" GITHUB_OUTPUT="$WORK/gh-output" || fail "BUMP-OPTIONAL-REPORT: a working dev bump must exit 0"
+[[ "$(cat "$WORK/gh-output")" == "result=bumped" ]] || fail "BUMP-OPTIONAL-REPORT: a working bump wrote '$(cat "$WORK/gh-output")' as its output"
+[[ ! -s "$WORK/gh-summary" ]] || fail "BUMP-OPTIONAL-REPORT: a working bump wrote a summary: $(cat "$WORK/gh-summary")"
+grep -q '^Pinned deploy/image-tag to v2.6.0$' "$WORK/log" || fail "BUMP-OPTIONAL-REPORT: the bump's own output is no longer shown"
+printf '#!/bin/sh\n[ "$1" = refs/heads/dev ] && { echo "dev is protected" >&2; exit 1; }\nexit 0\n' > "$WORK/origin.git/hooks/update"
+chmod +x "$WORK/origin.git/hooks/update"
+: > "$WORK/gh-summary"; : > "$WORK/gh-output"
+run_optional 2.7.0 dev GITHUB_STEP_SUMMARY="$WORK/gh-summary" GITHUB_OUTPUT="$WORK/gh-output" || fail "BUMP-OPTIONAL-REPORT: a refused dev push must exit 0"
+rm -f "$WORK/origin.git/hooks/update"
+[[ "$(cat "$WORK/gh-output")" == "result=skipped" ]] || fail "BUMP-OPTIONAL-REPORT: a failed bump wrote '$(cat "$WORK/gh-output")' as its output"
+[[ "$(wc -l < "$WORK/gh-summary" | tr -d ' ')" == 1 ]] || fail "BUMP-OPTIONAL-REPORT: expected one summary line, got: $(cat "$WORK/gh-summary")"
+grep -q '^The deploy pin bump for dev to v2\.7\.0 did not complete: Could not push the deploy pins for v2\.7\.0 to dev after 5 attempts' "$WORK/gh-summary" \
+  || fail "BUMP-OPTIONAL-REPORT: the summary line does not name dev, the version and the reason: $(cat "$WORK/gh-summary")"
+if command -v timeout >/dev/null 2>&1; then
+  : > "$WORK/gh-summary"; : > "$WORK/gh-output"
+  run_stalled fetch 2.7.0 BUMP_NETWORK_TIMEOUT=500 BUMP_DEADLINE=2 GITHUB_STEP_SUMMARY="$WORK/gh-summary" GITHUB_OUTPUT="$WORK/gh-output"
+  [[ "$(cat "$WORK/gh-output")" == "result=skipped" ]] || fail "BUMP-OPTIONAL-REPORT (deadline): output is '$(cat "$WORK/gh-output")'"
+  grep -q '^The deploy pin bump for dev to v2\.7\.0 did not complete: the bump did not finish within 2s' "$WORK/gh-summary" \
+    || fail "BUMP-OPTIONAL-REPORT (deadline): the summary line is: $(cat "$WORK/gh-summary")"
+fi
+# BUMP-OPTIONAL-STATE: every message says only what is known about dev. Before
+# any push was attempted, dev was not changed. Once a push was attempted, its
+# state is unknown, whatever failed afterwards. The bump's warning, the
+# wrapper's warning and the summary line agree, and are checked in full.
+STATE_UNKNOWN="Its commit may or may not have been pushed: dev may already be updated if a push was accepted."
+STATE_SAME="No push to dev was attempted, so dev was not changed."
+# expect_messages <case> <bump-warning-or-empty> <wrapper-warning> <summary-line>
+expect_messages() {
+  local id="$1" bump="$2" wrapper="$3" summary="$4" got
+  if [ -n "$bump" ]; then
+    got="$(grep '^::warning::' "$WORK/log" | grep -v '^::warning::The deploy pin bump for dev' | tail -n 1)"
+    [[ "$got" == "$bump" ]] || fail "BUMP-OPTIONAL-STATE ($id): the bump's warning is '$got', expected '$bump'"
+  fi
+  got="$(grep '^::warning::The deploy pin bump for dev' "$WORK/log")"
+  [[ "$got" == "$wrapper" ]] || fail "BUMP-OPTIONAL-STATE ($id): the wrapper's warning is '$got', expected '$wrapper'"
+  got="$(cat "$WORK/gh-summary")"
+  [[ "$got" == "$summary" ]] || fail "BUMP-OPTIONAL-STATE ($id): the summary is '$got', expected '$summary'"
+}
+TAIL_W="The release and the pins on the release branch are not affected."
+TAIL_S="The release is not affected."
+# run_optional_gh <version> [VAR=value ...]: the wrapper for dev with fresh GitHub files.
+run_optional_gh() {
+  local v="$1"; shift
+  : > "$WORK/gh-summary"; : > "$WORK/gh-output"
+  run_optional "$v" dev GITHUB_STEP_SUMMARY="$WORK/gh-summary" GITHUB_OUTPUT="$WORK/gh-output" "$@" || fail "BUMP-OPTIONAL-STATE: the wrapper must exit 0"
+}
+
+# A failure before any push: origin has no dev branch.
+fresh_repo_full v2.5.0
+run_optional_gh 2.6.0
+expect_messages "no branch" \
+  "::warning::Could not fetch dev from origin; no push was attempted, so dev was not changed" \
+  "::warning::The deploy pin bump for dev failed (exit 1, reason above). $STATE_SAME $TAIL_W" \
+  "The deploy pin bump for dev to v2.6.0 did not complete: Could not fetch dev from origin. $STATE_SAME $TAIL_S"
+# A refused version, before the destination is even read.
+add_dev v2.5.0
+run_optional_gh 2.6
+expect_messages "refused version" \
+  "::warning::'2.6' is neither a stable X.Y.Z version nor an X.Y.Z-<prerelease>; no deploy pin was changed" \
+  "::warning::The deploy pin bump for dev failed (exit 1, reason above). $STATE_SAME $TAIL_W" \
+  "The deploy pin bump for dev to v2.6 did not complete: '2.6' is neither a stable X.Y.Z version nor an X.Y.Z-<prerelease>. $STATE_SAME $TAIL_S"
+
+# A push origin accepts while its answer is lost, then a retry whose fetch
+# fails: dev is in fact updated, and no message may say it was not changed.
+mkdir -p "$WORK/lost-bin"
+cat > "$WORK/lost-bin/git" <<'GIT'
+#!/usr/bin/env bash
+# The first push reaches origin and is then reported as failed; every fetch
+# after it fails.
+kind=""
+for arg in "$@"; do case "$arg" in push|fetch) kind="$arg"; break ;; esac; done
+if [ "$kind" = push ] && [ ! -e "$LOST_DIR/pushed" ]; then
+  "$REAL_GIT" "$@" >/dev/null 2>&1 && : > "$LOST_DIR/pushed"
+  echo "fatal: the remote end hung up unexpectedly" >&2
+  exit 1
+fi
+if [ "$kind" = fetch ] && [ -e "$LOST_DIR/pushed" ]; then
+  echo "fatal: unable to access origin" >&2
+  exit 128
+fi
+exec "$REAL_GIT" "$@"
+GIT
+chmod +x "$WORK/lost-bin/git"
+# run_lost <version> [VAR=value ...]
+run_lost() {
+  local v="$1"; shift
+  rm -f "$WORK/lost-bin/pushed"
+  : > "$WORK/gh-summary"; : > "$WORK/gh-output"
+  (cd "$WORK/repo" && env GITHUB_REF_NAME=main LOST_DIR="$WORK/lost-bin" REAL_GIT="$(command -v git)" PATH="$WORK/lost-bin:$WORK/race-bin-sleep:$PATH" \
+    GITHUB_STEP_SUMMARY="$WORK/gh-summary" GITHUB_OUTPUT="$WORK/gh-output" "$@" bash "$OPTIONAL" "$v" dev) > "$WORK/log" 2>&1 \
+    || fail "BUMP-OPTIONAL-STATE (lost answer): the wrapper must exit 0"
+}
+fresh_repo_full v2.5.0
+add_dev v2.5.0
+run_lost 2.6.0
+[[ -e "$WORK/lost-bin/pushed" && "$(branch_pins dev)" == v2.6.0 ]] || fail "BUMP-OPTIONAL-STATE (lost answer): origin did not accept the push, so the case proves nothing: '$(branch_pins dev)'"
+expect_messages "lost answer" \
+  "::warning::Could not fetch dev from origin; a push to dev was attempted and may have been accepted, so dev may already be updated" \
+  "::warning::The deploy pin bump for dev failed (exit 1, reason above). $STATE_UNKNOWN $TAIL_W" \
+  "The deploy pin bump for dev to v2.6.0 did not complete: Could not fetch dev from origin. $STATE_UNKNOWN $TAIL_S"
+grep -E '^::warning::|^The deploy pin bump' "$WORK/log" "$WORK/gh-summary" | grep -qE 'was not changed|keeps its earlier pins|no deploy pin' \
+  && fail "BUMP-OPTIONAL-STATE (lost answer): a message claims dev was not changed although origin accepted the push"
+[[ "$(cat "$WORK/gh-output")" == "result=skipped" ]] || fail "BUMP-OPTIONAL-STATE (lost answer): output is '$(cat "$WORK/gh-output")'"
+
+# Every push refused: five attempts, the state is still reported as unknown.
+fresh_repo_full v2.5.0
+add_dev v2.5.0
+printf '#!/bin/sh\n[ "$1" = refs/heads/dev ] && { echo "dev is protected" >&2; exit 1; }\nexit 0\n' > "$WORK/origin.git/hooks/update"
+chmod +x "$WORK/origin.git/hooks/update"
+run_optional_gh 2.6.0
+rm -f "$WORK/origin.git/hooks/update"
+expect_messages "push refused" \
+  "::warning::Could not push the deploy pins for v2.6.0 to dev after 5 attempts; a push to dev was attempted and may have been accepted, so dev may already be updated" \
+  "::warning::The deploy pin bump for dev failed (exit 1, reason above). $STATE_UNKNOWN $TAIL_W" \
+  "The deploy pin bump for dev to v2.6.0 did not complete: Could not push the deploy pins for v2.6.0 to dev after 5 attempts. $STATE_UNKNOWN $TAIL_S"
+
+# The wrapper's own record of the bump's output is lost while origin accepts
+# the push (answer lost, retry fetch fails, as above). Without that record the
+# wrapper does not know whether a push was attempted, and must say so: the
+# summary is checked against what origin's dev holds.
+STATE_LOST="The bump's output could not be kept, so it is not known whether a push was attempted: dev may already be updated if a push was accepted."
+mkdir -p "$WORK/tee-fails" "$WORK/tee-drops"
+# tee that passes the output on and then fails without writing the file.
+printf '#!/bin/sh\ncat\nexit 1\n' > "$WORK/tee-fails/tee"
+# tee that passes the output on, removes the file and reports success.
+printf '#!/bin/sh\ncat\nrm -f "$1"\nexit 0\n' > "$WORK/tee-drops/tee"
+chmod +x "$WORK/tee-fails/tee" "$WORK/tee-drops/tee"
+for lost in tee-fails tee-drops; do
+  fresh_repo_full v2.5.0
+  add_dev v2.5.0
+  run_lost 2.6.0 PATH="$WORK/$lost:$WORK/lost-bin:$WORK/race-bin-sleep:$PATH"
+  [[ -e "$WORK/lost-bin/pushed" && "$(branch_pins dev)" == v2.6.0 ]] || fail "BUMP-OPTIONAL-STATE ($lost): origin did not accept the push, so the case proves nothing: '$(branch_pins dev)'"
+  expect_messages "$lost" \
+    "::warning::Could not fetch dev from origin; a push to dev was attempted and may have been accepted, so dev may already be updated" \
+    "::warning::The deploy pin bump for dev failed (exit 1, reason above). $STATE_LOST $TAIL_W" \
+    "The deploy pin bump for dev to v2.6.0 did not complete: the bump exited 1. $STATE_LOST $TAIL_S"
+  grep '^The deploy pin bump\|^::warning::The deploy pin bump' "$WORK/log" "$WORK/gh-summary" | grep -q 'was not changed' \
+    && fail "BUMP-OPTIONAL-STATE ($lost): the wrapper says dev was not changed although origin's dev is at $(branch_pins dev)"
+  [[ "$(cat "$WORK/gh-output")" == "result=skipped" ]] || fail "BUMP-OPTIONAL-STATE ($lost): output is '$(cat "$WORK/gh-output")'"
+done
+# A bump that works is still reported as bumped when its output is lost.
+fresh_repo_full v2.5.0
+add_dev v2.5.0
+: > "$WORK/gh-summary"; : > "$WORK/gh-output"
+run_optional 2.6.0 dev GITHUB_STEP_SUMMARY="$WORK/gh-summary" GITHUB_OUTPUT="$WORK/gh-output" PATH="$WORK/tee-fails:$WORK/race-bin-sleep:$PATH" || fail "BUMP-OPTIONAL-STATE (lost output, working bump): the wrapper must exit 0"
+[[ "$(cat "$WORK/gh-output")" == "result=bumped" && ! -s "$WORK/gh-summary" && "$(branch_pins dev)" == v2.6.0 ]] \
+  || fail "BUMP-OPTIONAL-STATE (lost output, working bump): output '$(cat "$WORK/gh-output")', summary '$(cat "$WORK/gh-summary")', dev '$(branch_pins dev)'"
+
+# The file for the bump's output cannot be created: the bump is not started,
+# so nothing is fetched or pushed and dev is as it was.
+mkdir -p "$WORK/mktemp-fails"
+printf '#!/bin/sh\necho "mktemp: failed to create file" >&2\nexit 1\n' > "$WORK/mktemp-fails/mktemp"
+chmod +x "$WORK/mktemp-fails/mktemp"
+fresh_repo_full v2.5.0
+add_dev v2.5.0
+DEV_TIP="$(git --git-dir="$WORK/origin.git" rev-parse dev)"
+run_lost 2.6.0 PATH="$WORK/mktemp-fails:$WORK/lost-bin:$WORK/race-bin-sleep:$PATH"
+[[ ! -e "$WORK/lost-bin/pushed" && "$(git --git-dir="$WORK/origin.git" rev-parse dev)" == "$DEV_TIP" ]] || fail "BUMP-OPTIONAL-STATE (no log file): a push reached origin although the bump must not start"
+grep -q 'Pushing the deploy pin commit\|Pinned ' "$WORK/log" && fail "BUMP-OPTIONAL-STATE (no log file): the bump ran"
+expect_messages "no log file" "" \
+  "::warning::The deploy pin bump for dev was not started: no file could be created to keep its output. $STATE_SAME $TAIL_W" \
+  "The deploy pin bump for dev to v2.6.0 did not complete: it was not started, because no file could be created to keep its output. $STATE_SAME $TAIL_S"
+[[ "$(cat "$WORK/gh-output")" == "result=skipped" ]] || fail "BUMP-OPTIONAL-STATE (no log file): output is '$(cat "$WORK/gh-output")'"
+
+if command -v timeout >/dev/null 2>&1; then
+  # The deadline during a fetch that never answers: nothing was pushed.
+  : > "$WORK/gh-summary"; : > "$WORK/gh-output"
+  run_stalled fetch 2.7.0 BUMP_NETWORK_TIMEOUT=500 BUMP_DEADLINE=2 GITHUB_STEP_SUMMARY="$WORK/gh-summary" GITHUB_OUTPUT="$WORK/gh-output"
+  expect_messages "deadline in fetch" "" \
+    "::warning::The deploy pin bump for dev did not finish within 2s and was stopped. $STATE_SAME $TAIL_W" \
+    "The deploy pin bump for dev to v2.7.0 did not complete: the bump did not finish within 2s and was stopped. $STATE_SAME $TAIL_S"
+  # The deadline during a push that never answers: the state is unknown.
+  : > "$WORK/gh-summary"; : > "$WORK/gh-output"
+  run_stalled push 2.7.0 BUMP_NETWORK_TIMEOUT=500 BUMP_DEADLINE=3 GITHUB_STEP_SUMMARY="$WORK/gh-summary" GITHUB_OUTPUT="$WORK/gh-output"
+  expect_messages "deadline in push" "" \
+    "::warning::The deploy pin bump for dev did not finish within 3s and was stopped. $STATE_UNKNOWN $TAIL_W" \
+    "The deploy pin bump for dev to v2.7.0 did not complete: the bump did not finish within 3s and was stopped. $STATE_UNKNOWN $TAIL_S"
+fi
+
+# Without those files the wrapper still works (a run outside GitHub).
+run_optional 2.7.0 no-such-branch || fail "BUMP-OPTIONAL-REPORT: the wrapper must exit 0 without GitHub's files"
+
+# The dev bump is a job of its own that needs the release-branch bump, so it
+# cannot fail or outlast that job: it may fail without failing the run, has
+# its own time limit, runs the wrapper with dev as the destination, and uses
+# the same runner, egress allowlist, checkout and single secret as the main
+# job. No job waits for it.
+python3 -c "
+import re, sys
+yml = open(sys.argv[1]).read()
+def job(name):
+    m = re.search(r'\n  ' + re.escape(name) + r':\n(.*?)(?=\n  [a-z][a-z0-9-]*:\n|\Z)', yml, re.DOTALL)
+    return m.group(1) if m else ''
+main, dev = job('pin-deploy-templates'), job('pin-deploy-templates-dev')
+problems = []
+if not dev:
+    problems.append('job pin-deploy-templates-dev is missing')
+else:
+    if 'bump-deploy-image-tags' not in main or re.search(r'\bdev\b\s*\$', main, re.M) or 'continue-on-error' in main or '-optional.sh' in main:
+        problems.append('pin-deploy-templates must only run the release-branch bump and must be able to fail')
+    needs = re.search(r'^    needs:\s*\[(.*?)\]', dev, re.M)
+    if not needs or 'pin-deploy-templates' not in [n.strip() for n in needs.group(1).split(',')]:
+        problems.append('the dev job must need pin-deploy-templates')
+    if \"needs.pin-deploy-templates.result == 'success'\" not in dev:
+        problems.append('the dev job must run only after the release-branch bump succeeded')
+    if not re.search(r'^    continue-on-error: true\$', dev, re.M):
+        problems.append('the dev job must set continue-on-error: true at job level')
+    t = re.search(r'^    timeout-minutes: (\d+)\$', dev, re.M)
+    if not t:
+        problems.append('the dev job must have its own timeout-minutes')
+    elif int(t.group(1)) * 60 <= 480 + 60:
+        problems.append('the dev job limit must leave room past the wrapper deadline of 480 seconds')
+    if not re.search(r'bump-deploy-image-tags-optional\.sh \"[^\"]*transport-version[^\"]*\" dev\s*\$', dev, re.M):
+        problems.append('the dev job must run bump-deploy-image-tags-optional.sh with the transport version and dev')
+    def part(block, start):
+        i = block.find(start)
+        return block[i:block.find('\n      - name: ', i + 1)] if i != -1 else None
+    for start in ('      - name: Harden Runner', '      - name: Checkout repository'):
+        if part(main, start) is None or part(main, start) != part(dev, start):
+            problems.append('the dev job step ' + start.strip() + ' must be the same as in pin-deploy-templates')
+    for key in ('runs-on',):
+        if re.search(r'^    ' + key + r': .*\$', main, re.M).group(0) != (re.search(r'^    ' + key + r': .*\$', dev, re.M) or re.match('', '')).group(0):
+            problems.append('the dev job must use the same ' + key)
+    if dev.count('secrets.') != 1 or main.count('secrets.') != 1:
+        problems.append('each bump job must use the one checkout secret, found %d and %d' % (main.count('secrets.'), dev.count('secrets.')))
+    if 'permissions:' in dev:
+        problems.append('the dev job must not set permissions of its own')
+    for m in re.finditer(r'^    needs:\s*(\[[^\]]*\]|\n(?:      .*\n)+)', yml, re.M):
+        if re.search(r'pin-deploy-templates-dev', m.group(0)):
+            if not re.search(r'\n  notify:\n    needs:\s*' + re.escape(m.group(1)), yml):
+                problems.append('only notify may need pin-deploy-templates-dev')
+    notify = job('notify')
+    if 'pin-deploy-templates-dev' not in (re.search(r'^    needs:\s*\[(.*?)\]', notify, re.M | re.S) or re.match('', '')).group(0):
+        problems.append('notify must need pin-deploy-templates-dev so it can report it')
+    if 'always()' not in notify:
+        problems.append('notify must run whatever the dev bump did')
+    if not re.search(r'^    outputs:\n      result: \\\$\{\{ steps\.bump\.outputs\.result \}\}\$', dev, re.M) or not re.search(r'^        id: bump\$', dev, re.M):
+        problems.append('the dev job must pass the wrapper result on as its result output')
+    if 'needs.pin-deploy-templates-dev.outputs.result' not in notify or 'needs.pin-deploy-templates-dev.result' not in notify or 'Deploy pins on dev' not in notify:
+        problems.append('the notification must say when dev was not bumped, from the dev job output and result')
+for p in problems:
+    print('FAIL: release-pipeline.yml dev bump: ' + p)
+sys.exit(1 if problems else 0)
+" "$PIPELINE" || FAILED=1
+
+# NOTIFY-DEV-PINS: the notification's own lines, taken from the workflow and
+# run with each job result and output. It speaks up when the bump reports
+# "skipped", when the job failed or was cancelled, and when a job that ran
+# wrote no output; it says nothing for a bump that worked or a job that did
+# not run. The values reach the script through env, not through expressions
+# pasted into it.
+python3 - "$PIPELINE" > "$WORK/notify-dev-pins.sh" <<'PY' || fail "NOTIFY-DEV-PINS: the DEV_PINS lines were not found in the notify step"
+import re, sys
+yml = open(sys.argv[1]).read()
+m = re.search(r'^( +)DEV_PINS=""\n(?:\1.*\n)*?\1fi\n', yml, re.M)
+if not m:
+    sys.exit(1)
+block = m.group(0)
+if "${{" in block:
+    print("echo EXPRESSION-IN-SCRIPT")
+print(block)
+print('printf "%s" "$DEV_PINS"')
+PY
+grep -q 'DEV_PINS_JOB_RESULT: \${{ needs.pin-deploy-templates-dev.result }}' "$PIPELINE" && grep -q 'DEV_PINS_OUTPUT: \${{ needs.pin-deploy-templates-dev.outputs.result }}' "$PIPELINE" \
+  || fail "NOTIFY-DEV-PINS: the notify step must take the dev job result and output through env"
+while IFS='|' read -r job_result output expect; do
+  got="$(DEV_PINS_JOB_RESULT="$job_result" DEV_PINS_OUTPUT="$output" bash "$WORK/notify-dev-pins.sh")"
+  case "$expect" in
+    silent) [[ -z "$got" ]] || fail "NOTIFY-DEV-PINS (result '$job_result', output '$output'): expected no line, got: $got" ;;
+    *) [[ "$got" == *"Deploy pins on dev"*"$expect"* ]] || fail "NOTIFY-DEV-PINS (result '$job_result', output '$output'): expected a line with '$expect', got: '$got'" ;;
+  esac
+done <<'CASES'
+success|bumped|silent
+skipped||silent
+||silent
+success|skipped|the bump did not complete
+success||without reporting a result
+failure||without reporting a result
+cancelled||without reporting a result
+failure|skipped|the bump did not complete
+CASES
 
 if [[ $FAILED -ne 0 ]]; then
   exit 1

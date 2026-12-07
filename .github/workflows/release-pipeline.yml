@@ -4447,6 +4447,39 @@ jobs:
         run: |
           ./.github/workflows/scripts/bump-deploy-image-tags.sh "${{ needs.detect-changes.outputs.transport-version }}" main
 
+  # dev is the branch a clone checks out, so its deploy pins follow the release
+  # too: the same script and rules, with dev as the destination. A job of its
+  # own, after the bump on the release branch, so nothing here can fail that
+  # bump, hold it past its time limit or fail the release: the job is allowed
+  # to fail, the script cuts each fetch and push off and stops the whole run
+  # well inside this job's limit, and any failure is reported as a warning.
+  pin-deploy-templates-dev:
+    needs: [check-skip, detect-changes, pin-deploy-templates]
+    if: "always() && needs.check-skip.outputs.should-skip != 'true' && needs.pin-deploy-templates.result == 'success'"
+    runs-on: builder-8-32
+    timeout-minutes: 10
+    continue-on-error: true
+    outputs:
+      result: ${{ steps.bump.outputs.result }}
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@fe104658747b27e96e4f7e80cd0a94068e53901d # v2.16.1
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            github.com:443
+
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GH_TOKEN }}
+
+      - name: Pin deploy templates and examples on dev to this release
+        id: bump
+        run: |
+          ./.github/workflows/scripts/bump-deploy-image-tags-optional.sh "${{ needs.detect-changes.outputs.transport-version }}" dev
+
   # Notification
   notify:
     needs:
@@ -4473,6 +4506,7 @@ jobs:
         bifrost-http-release,
         docker-manifest,
         docker-manifest-ubi9,
+        pin-deploy-templates-dev,
       ]
     # A run rejected at the phone gate ran nothing, so there is no release to
     # report; without this clause Discord would get an all-skipped "complete".
@@ -4515,6 +4549,8 @@ jobs:
       - name: Discord Notification
         env:
           DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+          DEV_PINS_JOB_RESULT: ${{ needs.pin-deploy-templates-dev.result }}
+          DEV_PINS_OUTPUT: ${{ needs.pin-deploy-templates-dev.outputs.result }}
         run: |
           # Build status summary
           CORE_STATUS="⏭️ Skipped"
@@ -4546,8 +4582,21 @@ jobs:
             BIFROST_STATUS="❌ Failed"
           fi
 
+          # The dev pin bump may fail without failing the release, so a job
+          # that ran reports success whatever happened in it. Its output says
+          # what the bump did: "bumped", or "skipped" when the bump did not
+          # complete. A job that ran and wrote no output (a failed checkout, a
+          # job time limit) did not get as far as the bump, and is reported
+          # too. A job that did not run at all (no image release) says nothing.
+          DEV_PINS=""
+          if [ "$DEV_PINS_OUTPUT" = "skipped" ]; then
+            DEV_PINS="\n• Deploy pins on dev: ⚠️ the bump did not complete (the run summary says whether dev may have changed)"
+          elif [ "$DEV_PINS_JOB_RESULT" = "failure" ] || [ "$DEV_PINS_JOB_RESULT" = "cancelled" ] || { [ "$DEV_PINS_JOB_RESULT" = "success" ] && [ -z "$DEV_PINS_OUTPUT" ]; }; then
+            DEV_PINS="\n• Deploy pins on dev: ⚠️ the bump job ended without reporting a result (see the run)"
+          fi
+
           # Build the message with proper formatting
-          MESSAGE=$(printf "🚀 **Release Pipeline Complete**\n\n**Components:**\n• Core: %s\n• Framework: %s\n• Plugins: %s\n• Bifrost HTTP: %s\n\n**Details:**\n• Branch: \`${{ github.ref_name }}\`\n• Commit: \`%.8s\`\n• Author: %s\n\n[View Workflow Run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})" "$CORE_STATUS" "$FRAMEWORK_STATUS" "$PLUGINS_STATUS" "$BIFROST_STATUS" "${{ github.sha }}" "${{ github.actor }}")
+          MESSAGE=$(printf "🚀 **Release Pipeline Complete**\n\n**Components:**\n• Core: %s\n• Framework: %s\n• Plugins: %s\n• Bifrost HTTP: %s%b\n\n**Details:**\n• Branch: \`${{ github.ref_name }}\`\n• Commit: \`%.8s\`\n• Author: %s\n\n[View Workflow Run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})" "$CORE_STATUS" "$FRAMEWORK_STATUS" "$PLUGINS_STATUS" "$BIFROST_STATUS" "$DEV_PINS" "${{ github.sha }}" "${{ github.actor }}")
 
           payload="$(jq -n --arg content "$MESSAGE" '{content:$content}')"
           curl -sS -H "Content-Type: application/json" -d "$payload" "$DISCORD_WEBHOOK"
