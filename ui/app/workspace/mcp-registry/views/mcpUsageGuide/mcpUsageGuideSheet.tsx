@@ -69,13 +69,41 @@ export function MCPUsageGuideSheet() {
 	// identity provider / no keys to pick rather than a 403.
 	const hasVirtualKeysAccess = useRbac(RbacResource.VirtualKeys, RbacOperation.View);
 	const { idpConfigured, idpStatusPending, idpStatusFailed } = useIdentityProviderStatus({ skip: !open });
+
+	// ── Authentication method ────────────────────────────────────────────
+	// Which credentials /mcp accepts is a server setting, so only the methods the
+	// gateway is actually configured for can produce a working config:
+	//   headers → virtual key and (enterprise) identity-provider token
+	//   both    → all three
+	//   oauth   → OAuth only; header credentials are rejected outright
+	const serverAuthMode = bifrostConfig?.client_config?.mcp_server_auth_mode ?? "headers";
+
+	const availableAuthMethods = useMemo<AuthMethod[]>(() => {
+		const methods: AuthMethod[] = [];
+		if (serverAuthMode !== "oauth") methods.push("virtual_key");
+		if (serverAuthMode !== "headers") methods.push("oauth");
+		if (serverAuthMode !== "oauth" && IS_ENTERPRISE && idpConfigured) methods.push("idp_token");
+		return methods;
+	}, [idpConfigured, serverAuthMode]);
+
+	// The identity-provider card stays visible without an enabled provider so the
+	// method is discoverable, just disabled with the reason.
+	const visibleAuthMethods = useMemo<AuthMethod[]>(() => {
+		const methods: AuthMethod[] = ["virtual_key", "oauth"];
+		if (IS_ENTERPRISE) methods.push("idp_token");
+		return methods;
+	}, []);
+
+	const authMethod = availableAuthMethods.includes(urlState.auth) ? urlState.auth : (availableAuthMethods[0] ?? "virtual_key");
+	const usesVirtualKey = authMethod === "virtual_key";
+
 	const { data: virtualKeysData, isFetching: isFetchingVirtualKeys } = useGetVirtualKeysQuery(
 		{ limit: 50, search: debouncedVirtualKeySearch || undefined },
-		{ skip: !open || urlState.auth !== "virtual_key" || !hasVirtualKeysAccess },
+		{ skip: !open || !usesVirtualKey || !hasVirtualKeysAccess },
 	);
 	const { data: mcpClientsData, isFetching: isFetchingMCPClients } = useGetMCPClientsQuery(
 		{ limit: 50 },
-		{ skip: !open || urlState.auth !== "virtual_key" || !selectedVirtualKey, refetchOnMountOrArgChange: true },
+		{ skip: !open || !usesVirtualKey || !selectedVirtualKey, refetchOnMountOrArgChange: true },
 	);
 
 	// ── Derived data ─────────────────────────────────────────────────────
@@ -105,33 +133,6 @@ export function MCPUsageGuideSheet() {
 		[allowedMCPClients, urlState.servers],
 	);
 
-	// ── Authentication method ────────────────────────────────────────────
-	// Which credentials /mcp accepts is a server setting, so only the methods the
-	// gateway is actually configured for can produce a working config:
-	//   headers → virtual key and (enterprise) identity-provider token
-	//   both    → all three
-	//   oauth   → OAuth only; header credentials are rejected outright
-	const serverAuthMode = bifrostConfig?.client_config?.mcp_server_auth_mode ?? "headers";
-
-	const availableAuthMethods = useMemo<AuthMethod[]>(() => {
-		const methods: AuthMethod[] = [];
-		if (serverAuthMode !== "oauth") methods.push("virtual_key");
-		if (serverAuthMode !== "headers") methods.push("oauth");
-		if (serverAuthMode !== "oauth" && IS_ENTERPRISE && idpConfigured) methods.push("idp_token");
-		return methods;
-	}, [idpConfigured, serverAuthMode]);
-
-	// The identity-provider card stays visible without an enabled provider so the
-	// method is discoverable, just disabled with the reason.
-	const visibleAuthMethods = useMemo<AuthMethod[]>(() => {
-		const methods: AuthMethod[] = ["virtual_key", "oauth"];
-		if (IS_ENTERPRISE) methods.push("idp_token");
-		return methods;
-	}, []);
-
-	const authMethod = availableAuthMethods.includes(urlState.auth) ? urlState.auth : (availableAuthMethods[0] ?? "virtual_key");
-	const usesVirtualKey = authMethod === "virtual_key";
-
 	const headers = useMemo(
 		() =>
 			buildMCPHeaders({
@@ -157,7 +158,8 @@ export function MCPUsageGuideSheet() {
 	// Waits for both sources availability is derived from, so a link carrying a
 	// still-valid method is not rewritten while the config is in flight. After the
 	// provider lookup failed without an answer, only an idp_token the gateway's auth
-	// mode would accept is kept, since the lookup could have made it valid.
+	// mode would accept is kept, since the lookup could have made it valid; until it
+	// answers, the sheet shows the fallback method and loads that method's data.
 	useEffect(() => {
 		if (!open || !bifrostConfig || idpStatusPending) return;
 		if (idpStatusFailed && urlState.auth === "idp_token" && serverAuthMode !== "oauth") return;
