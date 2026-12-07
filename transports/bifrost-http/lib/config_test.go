@@ -455,7 +455,7 @@ func TestLoadClientConfig_InferenceAuthSetup(t *testing.T) {
 func TestLoadClientConfig_RejectedObjectStorageTagsAreNotStored(t *testing.T) {
 	SetLogger(&testLogger{})
 	store := &MockConfigStore{}
-	cfg := &Config{ConfigStore: store}
+	cfg := &Config{ConfigStore: store, boot: &bootConfig{}}
 	var first ConfigData
 	require.NoError(t, json.Unmarshal([]byte(`{"client":{"log_retention_days":7}}`), &first))
 	require.NoError(t, loadClientConfig(context.Background(), cfg, &first))
@@ -10717,7 +10717,7 @@ func TestVirtualKeyConfigSyncPreservesDisableAfterRead(t *testing.T) {
 	key.IsActive = schemas.Ptr(false)
 	require.NoError(t, cfg.ConfigStore.UpdateVirtualKey(ctx, &key))
 	data.Governance.VirtualKeys[0].Description = "changed in the file"
-	cfg.boot.governance = snapshot
+	cfg.boot = &bootConfig{governance: snapshot}
 	mergeGovernanceConfig(ctx, cfg, data, snapshot)
 
 	assert.Equal(t, schemas.Ptr(true), cfg.boot.governance.VirtualKeys[0].IsActive)
@@ -28707,7 +28707,7 @@ func TestLoadClientConfigMCPOAuthClientIdentity(t *testing.T) {
 	ctx := context.Background()
 	start := func(raw string) *Config {
 		t.Helper()
-		cfg := &Config{ConfigStore: store}
+		cfg := &Config{ConfigStore: store, boot: &bootConfig{}}
 		require.NoError(t, loadClientConfig(ctx, cfg, parseConfigData(t, raw)))
 		return cfg
 	}
@@ -28771,7 +28771,6 @@ func TestMCPOAuthClientIdentityPolicy(t *testing.T) {
 	client := &configstore.ClientConfig{MCPOAuthClientName: " Acme AI Gateway ", MCPOAuthClientURI: "http://acme.example.com", MCPOAuthLogoURI: "https://acme.example.com/logo.png"}
 	require.Equal(t, oauth2.ClientIdentity{Name: "Acme AI Gateway", LogoURI: "https://acme.example.com/logo.png"}, (&Config{LiveStore: livestoretest.WithClientSettings(t, *client)}).GetMCPOAuthClientIdentity())
 	require.Equal(t, oauth2.ClientIdentity{}, (*Config)(nil).GetMCPOAuthClientIdentity())
-	require.Equal(t, oauth2.ClientIdentity{}, (&Config{}).GetMCPOAuthClientIdentity())
 }
 
 // TestLoadClientConfigExplicitEmptyA2AURL disables a stored Agent Gateway URL while omission preserves dashboard edits.

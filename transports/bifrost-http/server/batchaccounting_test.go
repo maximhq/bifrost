@@ -222,7 +222,7 @@ func TestRemoveGovernanceRestartsRelaySweeper(t *testing.T) {
 	logger = noopTestLogger{}
 	defer func() { logger = prevLogger }()
 	ctx := context.Background()
-	cfg := &lib.Config{}
+	cfg := libtest.Config(t, nil, nil)
 	cfg.BasePlugins.Store(&[]schemas.BasePlugin{removableGovernancePlugin{}})
 	cfg.UpdatePluginOverallStatus(governance.PluginName, governance.PluginName, schemas.PluginStatusActive, nil, nil)
 	client, err := bifrost.Init(ctx, schemas.BifrostConfig{Account: lib.NewBaseAccount(cfg), Logger: bifrost.NewDefaultLogger(schemas.LogLevelError)})

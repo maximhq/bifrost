@@ -856,7 +856,7 @@ ObjectStorageTagSpec:
       description: "Log field the tag value is read from, such as provider, model or virtual_key_name. See object_storage_tag_catalog for each table's fields."
     value:
       description: 'Static tag value: a literal, or "env.MY_VAR" to read it from the environment of each node. Vault references are not supported. A literal uses the same characters as a key and is at most 256 characters, counting a character outside the Basic Multilingual Plane twice as S3 does; an env reference has no length limit of its own. The object forms are how a saved value reads back: {"value", "type": "plain_text"} for a literal, {"value", "ref", "type": "env"} for a reference, whose value is empty or redacted.'
-      anyOf:
+      oneOf:
       - type: string
         minLength: 1
         anyOf:
