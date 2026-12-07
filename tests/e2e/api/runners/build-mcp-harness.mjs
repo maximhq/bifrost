@@ -3776,6 +3776,17 @@ const LOG53 = folder("LOG-53 A refused call cannot take the log id of a later ca
 
 // LOG54_COUNT reads the duration-count series for refused calls of alpha's echo_tool. A failed call's mcp_tool_name is
 // the prefixed name the call was made with (alpha-echo_tool), as for every failed tool call; an absent series counts 0.
+const LOG55_ORIGIN = "https://log55.example.com";
+const LOG55 = folder("LOG-55 A tools/call refused for its browser origin writes no row", `Setup: ${ALPHA_TOOLS_TEXT}; headers mode, enforce_auth_on_inference off; a tools/call with no credential from Origin ${LOG55_ORIGIN} (log55-origin), refused by the origin check; then enforce_auth_on_inference on and a refused tools/call with no credential (log55-ctl) shows rows are being written.`, [
+  ...setClient("LOG-55", {}), readConfig("LOG-55"), authMode("LOG-55", "H", false),
+  REFUSED_CALL("LOG-55", "a tools/call from another site's origin is refused (response unchanged)", "/mcp", "log55-origin", [{ key: "Origin", value: LOG55_ORIGIN }], [A.status(403), A.msgEquals(`Requests from origin "${LOG55_ORIGIN}" are refused while enforce_auth_on_inference is off; require authentication on inference, or list the origin explicitly in client_config.allowed_origins (localhost origins are always allowed).`)]),
+  authMode("LOG-55", "H", true),
+  REFUSED_CALL("LOG-55", "control: a tools/call with no credential is refused", "/mcp", "log55-ctl", [], [A.status(401), A.msgContains(NO_VK_MSG)]),
+  refusalRow("LOG-55", "control: its row was written", "log55-ctl", 401, "credential_required"),
+  noRefusalRows("LOG-55", "no row for the origin refusal", ["log55-origin"]),
+  restoreConfig("LOG-55"), deleteClient("LOG-55", "log-55-a"),
+]);
+
 const LOG54_COUNT = "function log54Count(text) { var line = text.split('\\n').filter(function (l) { return l.indexOf('bifrost_mcp_client_operation_duration_seconds_count{') === 0 && l.indexOf('mcp_client=\"alpha\"') >= 0 && l.indexOf('mcp_tool_name=\"alpha-echo_tool\"') >= 0 && l.indexOf('error_type=\"unauthenticated\"') >= 0 && l.indexOf('virtual_key_id=\"\"') >= 0; })[0]; return line ? Number(line.split(/\\s+/).pop()) : 0; }";
 const LOG54_POLL = [
   LOG54_COUNT,
@@ -14599,7 +14610,7 @@ const collection = {
     section("GOV Governance", "Virtual MCP and virtual key governance tests.", [GOV01, GOV02, GOV03, GOV04, GOV05, GOV06, GOV07, GOV08, GOV09, GOV10, GOV11, GOV12, GOV14, GOV15, GOV16, GOV17, GOV18, GOV19, GOV20, GOV21, GOV22, GOV23, GOV24, GOV25, GOV26, GOV28, GOV29, GOV30, GOV31, GOV32, GOV33, GOV34, GOV35, GOV36, GOV37, GOV38, GOV39]),
     section("INF Inference", "Inference tests.", [INF01, INF02, INF03, INF04, INF06, INF07, INF08, INF09, INF10, INF11, INF12, INF14, INF15, INF16, INF17, INF18, INF19, INF20, INF21, INF22, INF23, INF24, INF25, INF26, INF27, INF28, INF29, INF30, INF31, INF32, INF33, INF34, INF35, INF36, INF37, INF38, INF39, INF40, INF41, INF42, INF43, INF44, INF45, INF46, INF47, INF48, INF49, INF50, INF51, INF52, INF53, INF54, INF55, INF56, INF57, INF58, INF59, INF60, INF61, INF62, INF63, INF64, INF65, INF66, INF76, INF77, INF67, INF78, INF79, INF80, INF81, INF82, INF83]),
     section("LIB MCP library", "MCP library tests.", [LIB01, LIB02, LIB03, LIB05, LIB06, LIB07, LIB08, LIB09, LIB10, LIB11, LIB12, LIB13, LIB14, LIB15, LIB16, LIB17, LIB18, LIB19, LIB20, LIB21, LIB22, LIB23, LIB24, LIB25, LIB26, LIB27, LIB32, LIB33, LIB34, LIB36, LIB37, LIB38]),
-    section("LOG Logs and telemetry", "Logs and telemetry tests.", [LOG01, LOG02, LOG03, LOG04, LOG05, LOG06, LOG07, LOG08, LOG09, LOG10, LOG11, LOG12, LOG13, LOG14, LOG16, LOG17, LOG18, LOG19, LOG20, LOG21, LOG22, LOG23, LOG26, LOG27, LOG28, LOG29, LOG30, LOG31, LOG32, LOG33, LOG34, LOG35, LOG37, LOG38, LOG39, LOG40, LOG41, LOG43, LOG49, LOG50, LOG51, LOG53, LOG54]),
+    section("LOG Logs and telemetry", "Logs and telemetry tests.", [LOG01, LOG02, LOG03, LOG04, LOG05, LOG06, LOG07, LOG08, LOG09, LOG10, LOG11, LOG12, LOG13, LOG14, LOG16, LOG17, LOG18, LOG19, LOG20, LOG21, LOG22, LOG23, LOG26, LOG27, LOG28, LOG29, LOG30, LOG31, LOG32, LOG33, LOG34, LOG35, LOG37, LOG38, LOG39, LOG40, LOG41, LOG43, LOG49, LOG50, LOG51, LOG53, LOG54, LOG55]),
     section("FAIL Failure handling", "Failure handling tests.", [FAIL01, FAIL02, FAIL04, FAIL05, FAIL06, FAIL07, FAIL09, FAIL10, FAIL12, FAIL14, FAIL16, FAIL18, FAIL19, FAIL23, FAIL24, FAIL25, FAIL27, FAIL28]),
     section("PUD Per-user discovery", "Per-user discovery tests.", [PUD01, PUD02, PUD03, PUD04, PUD05, PUD06, PUD07, PUD08, PUD09, PUD10, PUD11, PUD12, PUD13, PUD14, PUD15, PUD16, PUD17, PUD18, PUD19, PUD20, PUD21, PUD22, PUD23, PUD24, PUD25, PUD26, PUD27, PUD28, PUD29, PUD30, PUD31, PUD32, PUD33, PUD34, PUD35, PUD36, PUD37, PUD38, PUD39, PUD40, PUD41, PUD42, PUD43, PUD44, PUD45, PUD46, PUD47, PUD48, PUD49, PUD50, PUD51, PUD52, PUD53, PUD54, PUD55, PUD56, PUD57, PUD58, PUD59, PUD60, PUD61, PUD62, PUD63, PUD64, PUD65, PUD66, PUD67, PUD68, PUD69, PUD70, PUD71, PUD72, PUD73, PUD74, PUD75, PUD76, PUD77, PUD78, PUD79, PUD80, PUD81, PUD82, PUD83, PUD84, PUD85, PUD86, PUD87, PUD88, PUD89, PUD90, PUD91, GO37]),
     section("SYNC Tool sync", "Upstream tool changes reaching every client type: the sync interval, a tools/list_changed push and refresh-tools.", SYNC),
