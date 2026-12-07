@@ -513,7 +513,8 @@
 				"perRequestFee": "每次請求費用",
 				"reasoning": "推理",
 				"citations": "引文",
-				"webSearch": "網頁搜尋"
+				"webSearch": "網頁搜尋",
+				"avatar": "虛擬形象"
 			},
 			"costPerSecond": "≈ {{value}}＄ 每秒",
 			"costPer1k": "≈ {{value}}＄ 每 1k",
@@ -971,7 +972,14 @@
 			"label": "轉送存取",
 			"tooltip": "允許此金鑰呼叫位於 <strong>/relay/&lt;name&gt;/...</strong> 的轉送。每次呼叫的成本會向該金鑰的預算收費。未授權任何轉送時，此金鑰無法呼叫任何轉送。",
 			"selectRelay": "選擇要新增的轉送",
-			"remove": "移除 {{name}}"
+			"remove": "移除 {{name}}",
+			"allRoutes": "所有路由",
+			"allRoutesDescription": "此中繼的所有路由，包括不符合任何路由的呼叫",
+			"selectRoutes": "選擇路由",
+			"allRoutesAllowed": "允許所有路由",
+			"noRoutesSelected": "未選擇路由",
+			"deletedRoute": "已刪除的路由",
+			"routeCount_other": "{{count}} 條路由"
 		}
 	},
 	"mcpLogs": {
@@ -1164,6 +1172,8 @@
 			"enableOverheadBreakdown": "啟用開銷分解",
 			"metricsEndpoint": "Metrics 端點",
 			"metricsHeadersHelp": "僅傳送到 metrics 端點，併疊加通用 Headers（例如 Databricks 表名）。",
+			"customLabels": "自訂標籤",
+			"customLabelsHelp": "要加入每個指標的標籤名稱清單，以逗號分隔。每個標籤的值取自對應的 x-bf-dim-* 請求標頭，或外掛為請求設定的值。",
 			"pushInterval": "推送間隔（秒）",
 			"pushIntervalHelp": "推送指標的頻率（1-300 秒）",
 			"exportRawPayloads": "匯出原始載荷",

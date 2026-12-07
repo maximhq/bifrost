@@ -31,6 +31,8 @@ ClientConfig:
     disable_content_logging:
       type: boolean
       description: Whether content logging is disabled
+    object_storage_tags:
+      $ref: '#/ObjectStorageTags'
     allow_per_request_content_storage_override:
       type: boolean
       default: false
@@ -798,10 +800,121 @@ GetConfigResponse:
       type: boolean
     is_logs_connected:
       type: boolean
+    is_object_storage_connected:
+      type: boolean
+      description: Whether the logs store offloads payloads to object storage.
+    object_storage_tag_catalog:
+      type: object
+      description: Per log table, the fields an object storage tag can read and the default tags.
+      additionalProperties:
+        type: object
+        additionalProperties: false
+        properties:
+          fields:
+            type: array
+            items:
+              type: object
+              additionalProperties: false
+              properties:
+                name:
+                  type: string
+                enterprise:
+                  type: boolean
+                  description: The field is only populated on Bifrost Enterprise.
+          defaults:
+            type: array
+            items:
+              $ref: '#/ObjectStorageTagSpec'
     proxy_config:
       $ref: '#/ProxyConfig'
     restart_required:
       $ref: '#/RestartRequiredConfig'
+
+ObjectStorageTagSpec:
+  type: object
+  description: One tag on a stored log object. Set exactly one of field or value.
+  required: [key]
+  additionalProperties: false
+  oneOf:
+  - required: [field]
+    not:
+      required: [value]
+  - required: [value]
+    not:
+      required: [field]
+  properties:
+    key:
+      type: string
+      minLength: 1
+      maxLength: 128
+      pattern: '^[\p{L}\p{N} +\-=._:/@]*$'
+      not:
+        pattern: '^\s*[aA][wW][sS]:'
+      description: 'Tag key: letters, digits, spaces and + - = . _ : / @. Must not start with aws:, in any letter case, after leading spaces.'
+    field:
+      type: string
+      description: "Log field the tag value is read from, such as provider, model or virtual_key_name. See object_storage_tag_catalog for each table's fields."
+    value:
+      description: 'Static tag value: a literal, or "env.MY_VAR" to read it from the environment of each node. Vault references are not supported. A literal uses the same characters as a key and is at most 256 characters, counting a character outside the Basic Multilingual Plane twice as S3 does; an env reference has no length limit of its own. The object forms are how a saved value reads back: {"value", "type": "plain_text"} for a literal, {"value", "ref", "type": "env"} for a reference, whose value is empty or redacted.'
+      anyOf:
+      - type: string
+        minLength: 1
+        anyOf:
+        - maxLength: 256
+          pattern: '^[\p{L}\p{N} +\-=._:/@]*$'
+        - pattern: '^env\.'
+      - type: object
+        description: A literal.
+        additionalProperties: false
+        required: [value]
+        properties:
+          value:
+            type: string
+            minLength: 1
+            maxLength: 256
+            pattern: '^[\p{L}\p{N} +\-=._:/@]*$'
+          type:
+            type: string
+            enum: [plain_text]
+      - type: object
+        description: An environment reference.
+        additionalProperties: false
+        required: [ref]
+        properties:
+          value:
+            type: string
+          ref:
+            type: string
+            pattern: '^env\.'
+          type:
+            type: string
+            enum: [env]
+
+ObjectStorageTags:
+  type: object
+  description: 'Tags written on log objects in object storage, per log table. A table left out keeps its default tags; an empty list writes no tags. At most 10 tags per table. S3 stores them as object tags, Azure and GCS as metadata.'
+  properties:
+    logs:
+      type: array
+      maxItems: 10
+      items:
+        $ref: '#/ObjectStorageTagSpec'
+    mcp_logs:
+      type: array
+      maxItems: 10
+      items:
+        $ref: '#/ObjectStorageTagSpec'
+    agent_logs:
+      type: array
+      maxItems: 10
+      items:
+        $ref: '#/ObjectStorageTagSpec'
+    relay_logs:
+      type: array
+      maxItems: 10
+      items:
+        $ref: '#/ObjectStorageTagSpec'
+  additionalProperties: false
 
 UpdateConfigRequest:
   type: object

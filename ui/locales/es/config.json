@@ -302,7 +302,46 @@
 		"hiddenRequestTypesLoadError": "Incapaz de cargar tipos de petición ocultos.",
 		"loadingConfiguration": "Carga de configuración...",
 		"allRequestTypesVisible": "Todos los tipos de solicitud son visibles",
-		"noRequestTypes": "No hay tipos de petición encontrados."
+		"noRequestTypes": "No hay tipos de petición encontrados.",
+		"objectTags": {
+			"title": "Etiquetas de almacenamiento de objetos",
+			"help": "Etiquetas que se escriben en cada objeto de log en el almacenamiento de objetos. S3 las guarda como etiquetas de objeto; Azure y GCS, como metadatos. Una tabla que edites reemplaza sus etiquetas predeterminadas.",
+			"tables": {
+				"logs": "Logs de LLM",
+				"mcp_logs": "Logs de MCP",
+				"agent_logs": "Logs de agentes",
+				"relay_logs": "Logs de relay"
+			},
+			"custom": "Personalizadas",
+			"tableHasErrors": "Esta tabla tiene errores",
+			"usingDefaults": "Usando etiquetas predeterminadas",
+			"count": "{{count}} / {{max}} etiquetas",
+			"reset": "Restablecer valores predeterminados",
+			"key": "Clave",
+			"source": "Origen",
+			"value": "Valor",
+			"remove": "Quitar etiqueta",
+			"empty": "Sin etiquetas. Los objetos de esta tabla se escriben sin etiquetas.",
+			"keyPlaceholder": "equipo",
+			"staticValue": "Valor estático",
+			"fromLog": "Tomado de cada log",
+			"valuePlaceholder": "plataforma o env.MY_VAR",
+			"add": "Agregar etiqueta",
+			"limitReached": "Se alcanzó el límite de {{max}} etiquetas",
+			"fixErrors": "Corrige los errores de las etiquetas de almacenamiento de objetos antes de guardar.",
+			"errors": {
+				"keyRequired": "Introduce una clave.",
+				"keyTooLong": "Las claves pueden tener como máximo 128 caracteres.",
+				"keyInvalid": "Usa solo letras, dígitos, espacios y + - = . _ : / @",
+				"keyReserved": "Las claves que empiezan por aws: están reservadas por AWS.",
+				"keyDuplicate": "Esta clave ya se usa en esta tabla.",
+				"keyCollides": "Otra clave de esta tabla genera el mismo nombre de metadatos de Azure, que no distingue mayúsculas y reemplaza los caracteres que no son letras, dígitos ni _.",
+				"valueRequired": "Introduce un valor o una referencia env.VAR.",
+				"valueTooLong": "Los valores pueden tener como máximo 256 caracteres.",
+				"valueInvalid": "Usa solo letras, dígitos, espacios y + - = . _ : / @",
+				"valueVault": "Las referencias a Vault no se admiten aquí. Usa un valor o env.VAR."
+			}
+		}
 	},
 	"observability": {
 		"prometheusLabels": "Prometeo Etiquetas",

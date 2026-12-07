@@ -302,7 +302,46 @@
 		"hiddenRequestTypesLoadError": "Impossible de charger les types de requêtes masqués.",
 		"loadingConfiguration": "Chargement de la configuration…",
 		"allRequestTypesVisible": "Tous les types de requêtes sont visibles",
-		"noRequestTypes": "Aucun type de requête trouvé."
+		"noRequestTypes": "Aucun type de requête trouvé.",
+		"objectTags": {
+			"title": "Tags du stockage objet",
+			"help": "Tags écrits sur chaque objet de journal dans le stockage objet. S3 les enregistre comme tags d'objet, Azure et GCS comme métadonnées. Un tableau que vous modifiez remplace ses tags par défaut.",
+			"tables": {
+				"logs": "Journaux LLM",
+				"mcp_logs": "Journaux MCP",
+				"agent_logs": "Journaux des agents",
+				"relay_logs": "Journaux de relais"
+			},
+			"custom": "Personnalisé",
+			"tableHasErrors": "Cette table contient des erreurs",
+			"usingDefaults": "Tags par défaut utilisés",
+			"count": "{{count}} / {{max}} tags",
+			"reset": "Rétablir les valeurs par défaut",
+			"key": "Clé",
+			"source": "Source",
+			"value": "Valeur",
+			"remove": "Supprimer le tag",
+			"empty": "Aucun tag. Les objets de ce tableau sont écrits sans tags.",
+			"keyPlaceholder": "équipe",
+			"staticValue": "Valeur statique",
+			"fromLog": "Tirée de chaque journal",
+			"valuePlaceholder": "plateforme ou env.MY_VAR",
+			"add": "Ajouter un tag",
+			"limitReached": "Limite de {{max}} tags atteinte",
+			"fixErrors": "Corrigez les erreurs des tags du stockage objet avant d'enregistrer.",
+			"errors": {
+				"keyRequired": "Saisissez une clé.",
+				"keyTooLong": "Les clés peuvent contenir 128 caractères au maximum.",
+				"keyInvalid": "Utilisez uniquement des lettres, des chiffres, des espaces et + - = . _ : / @",
+				"keyReserved": "Les clés commençant par aws: sont réservées par AWS.",
+				"keyDuplicate": "Cette clé est déjà utilisée dans ce tableau.",
+				"keyCollides": "Une autre clé de ce tableau donne le même nom de métadonnée Azure, qui ignore la casse et remplace les caractères autres que les lettres, chiffres et _.",
+				"valueRequired": "Saisissez une valeur ou une référence env.VAR.",
+				"valueTooLong": "Les valeurs peuvent contenir 256 caractères au maximum.",
+				"valueInvalid": "Utilisez uniquement des lettres, des chiffres, des espaces et + - = . _ : / @",
+				"valueVault": "Les références Vault ne sont pas prises en charge ici. Utilisez une valeur ou env.VAR."
+			}
+		}
 	},
 	"observability": {
 		"prometheusLabels": "Libellés Prometheus",
