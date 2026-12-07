@@ -239,6 +239,9 @@ jobs:
       - name: Check the release record and its lookup
         run: bash ./.github/workflows/scripts/release-record.test.sh
 
+      - name: Check the release manifest signing script
+        run: bash ./.github/workflows/scripts/release-manifest.test.sh
+
       # A chart change that keeps a released version fails here, not on main.
       - name: Check the chart version against its released archive
         if: github.event_name == 'pull_request'

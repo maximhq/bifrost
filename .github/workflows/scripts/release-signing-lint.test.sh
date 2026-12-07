@@ -33,7 +33,7 @@ fail() { echo "FAIL: $*" >&2; FAILED=1; }
 # PyYAML, which drops the version comments.
 lint() {
   python3 - "$1" "${2:-}" <<'PY'
-import os, re, sys, yaml
+import itertools, os, re, sys, yaml
 wf_dir = sys.argv[1]
 check_pins = sys.argv[2] != "nopin"
 # Release jobs that must keep their name and must not gain id-token.
@@ -74,13 +74,20 @@ for wf, baseline in BASELINE.items():
         n = j.get("needs") or []
         return [n] if isinstance(n, str) else list(n)
     signers = {n for n, j in jobs.items() if is_signer(n, j)}
-    # Jobs that are signers or wait on one, directly or through other jobs.
+    def waits_safely(j, deps):
+        # always() in the if, and every result check of a gated need paired
+        # with vars.REQUIRE_SIGNATURES: the job runs whatever signing did.
+        cond = str(j.get("if", ""))
+        return "always()" in cond and all(f"needs.{d}." not in cond or "REQUIRE_SIGNATURES" in cond for d in deps)
+    # Jobs that are signers or wait on one, directly or through other jobs. A
+    # job that waits on a gated job in the allowed form stops the chain.
     gated = set(signers)
     changed = True
     while changed:
         changed = False
         for n, j in jobs.items():
-            if n not in gated and any(d in gated for d in needs(j)):
+            deps = [d for d in needs(j) if d in gated]
+            if n not in gated and deps and not waits_safely(j, deps):
                 gated.add(n); changed = True
     for name in baseline:
         j = jobs.get(name)
@@ -99,6 +106,40 @@ for wf, baseline in BASELINE.items():
         for d in waits:
             if f"needs.{d}." in cond and "REQUIRE_SIGNATURES" not in cond:
                 problems.append(f"SL-3 {wf}: '{name}' tests needs.{d} without vars.REQUIRE_SIGNATURES")
+    # SL-5: evaluate the `if` of every existing job that waits on a signing
+    # job, over every result of its other needs. With REQUIRE_SIGNATURES unset
+    # or "false", whether the job runs must not depend on what signing did.
+    def evaluate(cond, state, variables):
+        e = cond.replace("always()", "True")
+        e = re.sub(r"needs\.([A-Za-z0-9_-]+)\.result", lambda m: repr(state[m.group(1)][0]), e)
+        e = re.sub(r"needs\.([A-Za-z0-9_-]+)\.outputs\.([A-Za-z0-9_-]+)", lambda m: repr(state[m.group(1)][1]), e)
+        e = re.sub(r"vars\.([A-Za-z0-9_]+)", lambda m: repr(variables.get(m.group(1), "")), e)
+        e = e.replace("&&", " and ").replace("||", " or ")
+        if re.search(r"[A-Za-z_][A-Za-z0-9_.-]*\(|\$\{\{|github\.|!(?!=)", re.sub(r"'[^']*'", "''", e).replace("True", "")):
+            raise ValueError(f"SL-5 cannot evaluate: {cond}")
+        return bool(eval(e, {"__builtins__": {}}, {}))
+    for name in baseline:
+        j = jobs.get(name)
+        deps = [d for d in needs(j or {}) if d in signers]
+        if j is None or not deps:
+            continue
+        cond = str(j.get("if", "success()"))
+        others = [d for d in needs(j) if d not in signers]
+        # Each need is (result, value of any output read from it).
+        other_states = [("success", "true"), ("success", "false"), ("failure", ""), ("skipped", "")]
+        signer_states = [("success", "signed"), ("success", "missing"), ("failure", "missing"), ("failure", ""), ("skipped", "")]
+        try:
+            for combo in itertools.product(other_states, repeat=len(others)):
+                base = dict(zip(others, combo))
+                for value in ("", "false"):
+                    runs = {evaluate(cond, dict(base, **{d: s for d in deps}), {"REQUIRE_SIGNATURES": value}) for s in signer_states}
+                    if len(runs) != 1:
+                        problems.append(f"SL-5 {wf}: with REQUIRE_SIGNATURES='{value}', whether '{name}' runs depends on the signing job ({dict(base)})")
+                        raise StopIteration
+        except StopIteration:
+            pass
+        except ValueError as err:
+            problems.append(str(err))
     for i, line in enumerate(text.splitlines() if check_pins else [], 1):
         m = re.match(r"^\s*-?\s*uses:\s*(\S+)(.*)$", line)
         if not m or m.group(1).startswith("./"):
@@ -206,6 +247,37 @@ yaml.safe_dump(d, open(p, "w"), sort_keys=False)
 PY
 lint "$WORK/transitive" nopin > "$WORK/transitive.log" 2>&1 && fail "SL-3 a needs through a job waiting on signing passed"
 grep -q "^SL-3 " "$WORK/transitive.log" || fail "SL-3 transitive: wrong finding: $(cat "$WORK/transitive.log")"
+
+# SL-3: a job that waits on a signer in the allowed form does not gate the
+# jobs after it, which may test its result plainly.
+fixture between
+add_job "$WORK/between/release-cli.yml" "$SIGNER"
+python3 - "$WORK/between/release-cli.yml" <<'PY'
+import sys, yaml
+p = sys.argv[1]; d = yaml.safe_load(open(p))
+j = d["jobs"]["release-cli"]
+j["needs"] = list(j.get("needs") or []) + ["sign-cli"]
+j["if"] = "always() && (vars.REQUIRE_SIGNATURES != 'true' || needs.sign-cli.outputs.signature == 'signed')"
+d["jobs"]["sign-cli"]["needs"] = ["check-version"]
+d["jobs"]["push-mintlify-changelog"]["if"] = "needs.release-cli.result == 'success'"
+yaml.safe_dump(d, open(p, "w"), sort_keys=False)
+PY
+lint "$WORK/between" nopin > "$WORK/between.log" 2>&1 || fail "SL-3 a job after an allowed-form gate was refused: $(cat "$WORK/between.log")"
+
+# SL-5: a condition that names REQUIRE_SIGNATURES and has always(), yet still
+# skips the job when signing fails in the default mode.
+fixture defaultgate
+add_job "$WORK/defaultgate/release-cli.yml" "$SIGNER"
+python3 - "$WORK/defaultgate/release-cli.yml" <<'PY'
+import sys, yaml
+p = sys.argv[1]; d = yaml.safe_load(open(p))
+j = d["jobs"]["push-mintlify-changelog"]
+j["needs"] = ["check-version", "release-cli", "sign-cli"]
+j["if"] = "always() && needs.release-cli.result == 'success' && (vars.REQUIRE_SIGNATURES == 'true' || needs.sign-cli.result == 'success')"
+yaml.safe_dump(d, open(p, "w"), sort_keys=False)
+PY
+lint "$WORK/defaultgate" nopin > "$WORK/defaultgate.log" 2>&1 && fail "SL-5 a default-mode gate on signing passed"
+grep -q "SL-5 release-cli.yml" "$WORK/defaultgate.log" || fail "SL-5 default-mode gate: wrong finding: $(cat "$WORK/defaultgate.log")"
 
 # SL-2: an existing job gains id-token.
 fixture idtoken
