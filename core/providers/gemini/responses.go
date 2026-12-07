@@ -376,6 +376,9 @@ func (response *GenerateContentResponse) ToResponsesBifrostResponsesResponse() *
 		if len(outputMessages) > 0 {
 			bifrostResp.Output = outputMessages
 		}
+		if bifrostResp.StopReason != nil {
+			*bifrostResp.StopReason = geminiToolTurnStopReason(candidate.FinishReason, bifrostResp.Output)
+		}
 		if bifrostResp.Status != nil && *bifrostResp.Status == schemas.ResponsesResponseStatusIncomplete {
 			schemas.MarkTruncatedOutputItem(bifrostResp.Output)
 		}
@@ -2999,7 +3002,7 @@ func closeGeminiOpenItems(state *GeminiResponsesStreamState, groundingMetadata *
 		completedResp.Status = new(schemas.ResponsesResponseStatusFailed)
 		completedResp.Error = state.PromptBlockError
 	} else if finishReason != "" {
-		stopReason := ConvertGeminiFinishReasonToBifrost(finishReason)
+		stopReason := geminiToolTurnStopReason(finishReason, completedResp.Output)
 		completedResp.StopReason = &stopReason
 
 		// For error finish reasons, set status to failed
