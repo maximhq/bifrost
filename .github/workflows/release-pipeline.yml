@@ -367,6 +367,10 @@ jobs:
           # discoveryengine.googleapis.com is the Vertex semantic-ranker backend for
           # the rerank rows. Its host is built in Go rather than declared in
           # config.json, so auditing the seeded provider config does not reveal it.
+          #
+          # cdn.jsdelivr.net hosts the PDF a Vertex Responses row passes as a file_url,
+          # which Bifrost downloads and inlines; texttospeech.googleapis.com serves the
+          # Vertex Chirp speech rows.
           allowed-endpoints: >
             127.0.0.1:8080
             172.38.0.12:8080
@@ -413,6 +417,7 @@ jobs:
             bedrock-runtime.us-east-1.amazonaws.com:443
             bedrock.us-east-1.amazonaws.com:443
             bifrost-batch-api-file-upload-testing.s3.us-east-1.amazonaws.com:443
+            cdn.jsdelivr.net:443
             discoveryengine.googleapis.com:443
             dl.google.com:443
             fal.media:443
@@ -439,6 +444,7 @@ jobs:
             router.huggingface.co:443
             storage.googleapis.com:443
             sum.golang.org:443
+            texttospeech.googleapis.com:443
             us-central1-aiplatform.googleapis.com:443
             www.berkshirehathaway.com:443
             www.getbifrost.ai:443
