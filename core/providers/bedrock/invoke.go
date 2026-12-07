@@ -154,6 +154,15 @@ func (r *BedrockInvokeRequest) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// anthropicInvokeSource is the source of an Anthropic-native image or document
+// block on the InvokeModel ingress.
+type anthropicInvokeSource struct {
+	Type      string `json:"type,omitempty"`
+	MediaType string `json:"media_type,omitempty"`
+	Data      string `json:"data,omitempty"`
+	URL       string `json:"url,omitempty"`
+}
+
 // UnmarshalJSON implements custom JSON unmarshalling for BedrockContentBlock.
 // Bedrock's InvokeModel route passes Claude's native Anthropic Messages format
 // straight through, so content blocks may arrive in Anthropic's type-discriminated
@@ -166,23 +175,18 @@ func (r *BedrockInvokeRequest) UnmarshalJSON(data []byte) error {
 func (b *BedrockContentBlock) UnmarshalJSON(data []byte) error {
 	type Alias BedrockContentBlock
 	aux := &struct {
-		Type   *string `json:"type,omitempty"`
-		Source *struct {
-			Type      string `json:"type,omitempty"`
-			MediaType string `json:"media_type,omitempty"`
-			Data      string `json:"data,omitempty"`
-			URL       string `json:"url,omitempty"`
-		} `json:"source,omitempty"`
-		Title     *string         `json:"title,omitempty"`
-		ID        *string         `json:"id,omitempty"`
-		Name      *string         `json:"name,omitempty"`
-		Input     json.RawMessage `json:"input,omitempty"`
-		ToolUseID *string         `json:"tool_use_id,omitempty"`
-		Content   json.RawMessage `json:"content,omitempty"`
-		IsError   *bool           `json:"is_error,omitempty"`
-		Thinking  *string         `json:"thinking,omitempty"`
-		Signature *string         `json:"signature,omitempty"`
-		ToolName  *string         `json:"tool_name,omitempty"`
+		Type      *string                `json:"type,omitempty"`
+		Source    *anthropicInvokeSource `json:"source,omitempty"`
+		Title     *string                `json:"title,omitempty"`
+		ID        *string                `json:"id,omitempty"`
+		Name      *string                `json:"name,omitempty"`
+		Input     json.RawMessage        `json:"input,omitempty"`
+		ToolUseID *string                `json:"tool_use_id,omitempty"`
+		Content   json.RawMessage        `json:"content,omitempty"`
+		IsError   *bool                  `json:"is_error,omitempty"`
+		Thinking  *string                `json:"thinking,omitempty"`
+		Signature *string                `json:"signature,omitempty"`
+		ToolName  *string                `json:"tool_name,omitempty"`
 		*Alias
 	}{
 		Alias: (*Alias)(b),
@@ -199,8 +203,14 @@ func (b *BedrockContentBlock) UnmarshalJSON(data []byte) error {
 
 	switch *aux.Type {
 	case "image":
-		if aux.Source == nil || aux.Source.Data == "" {
-			return nil
+		// InvokeModel takes only base64 image sources for Claude; Bedrock answers
+		// a url source with 400 "URL content sources are not yet supported for
+		// this model". Fail the request the same way rather than dropping the
+		// block, which sent the rest of the prompt without the image and answered
+		// 200. Errors never echo the URL: a pre-signed URL's query is a bearer
+		// credential.
+		if err := validateAnthropicImageSourceForInvoke(aux.Source); err != nil {
+			return err
 		}
 		format := "jpeg"
 		switch aux.Source.MediaType {
@@ -301,6 +311,29 @@ func (b *BedrockContentBlock) UnmarshalJSON(data []byte) error {
 	}
 
 	return nil
+}
+
+// validateAnthropicImageSourceForInvoke checks an Anthropic-native image block's
+// source on the InvokeModel ingress. Only an inline base64 source can be sent on;
+// a missing source, a url or file source, or a base64 source without data is an
+// error, so the caller gets a 4xx instead of a request that reaches the model
+// without the image. A source with data and no type is accepted as base64, as
+// before.
+func validateAnthropicImageSourceForInvoke(source *anthropicInvokeSource) error {
+	if source == nil {
+		return fmt.Errorf("image block requires a source")
+	}
+	switch source.Type {
+	case "base64", "":
+		if source.Data == "" {
+			return fmt.Errorf("image block with a base64 source requires source.data")
+		}
+		return nil
+	case "url":
+		return fmt.Errorf("image block with a url source is not supported on Bedrock InvokeModel; send the image as a base64 source")
+	default:
+		return fmt.Errorf("unsupported image source type %q on Bedrock InvokeModel", source.Type)
+	}
 }
 
 // anthropicDocumentToBedrock maps an Anthropic-native document block's source onto a
