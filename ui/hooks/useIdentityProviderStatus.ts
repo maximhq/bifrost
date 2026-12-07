@@ -12,7 +12,8 @@ const ENTRA_PROVIDER_NAMES = ["entra", "azure", "azuread"];
  * identity provider, and whether it is Microsoft Entra ID. Providers are read
  * only on enterprise builds and with UserProvisioning:View; otherwise, or while
  * skip is set, none is configured. idpStatusPending is true while a lookup that
- * runs has not answered yet; a failed lookup has answered, with no provider.
+ * runs has not answered yet, and idpStatusFailed when it failed without an answer;
+ * either way idpConfigured is false, but neither means no provider is enabled.
  */
 export function useIdentityProviderStatus({ skip = false }: { skip?: boolean } = {}) {
 	const hasUserProvisioningAccess = useRbac(RbacResource.UserProvisioning, RbacOperation.View);
@@ -25,5 +26,6 @@ export function useIdentityProviderStatus({ skip = false }: { skip?: boolean } =
 		idpConfigured: !!enabledProvider,
 		isEntraIdp: ENTRA_PROVIDER_NAMES.includes((enabledProvider?.name ?? "").toLowerCase()),
 		idpStatusPending: !shouldSkip && !scimProviders && !isError,
+		idpStatusFailed: !shouldSkip && !scimProviders && isError,
 	};
 }

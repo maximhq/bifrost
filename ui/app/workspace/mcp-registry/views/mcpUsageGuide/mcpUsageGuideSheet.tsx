@@ -68,7 +68,7 @@ export function MCPUsageGuideSheet() {
 	// is skipped without the View its endpoint needs, so a caller missing one sees no
 	// identity provider / no keys to pick rather than a 403.
 	const hasVirtualKeysAccess = useRbac(RbacResource.VirtualKeys, RbacOperation.View);
-	const { idpConfigured, idpStatusPending } = useIdentityProviderStatus({ skip: !open });
+	const { idpConfigured, idpStatusPending, idpStatusFailed } = useIdentityProviderStatus({ skip: !open });
 	const { data: virtualKeysData, isFetching: isFetchingVirtualKeys } = useGetVirtualKeysQuery(
 		{ limit: 50, search: debouncedVirtualKeySearch || undefined },
 		{ skip: !open || urlState.auth !== "virtual_key" || !hasVirtualKeysAccess },
@@ -155,12 +155,13 @@ export function MCPUsageGuideSheet() {
 	// Keep the URL honest when the stored method is not one the gateway accepts
 	// (config changed, or a shared link from a differently configured instance).
 	// Waits for both sources availability is derived from, so a link carrying a
-	// still-valid method is not rewritten while the config is in flight.
+	// still-valid method is not rewritten while the config is in flight, or after the
+	// provider lookup failed without an answer.
 	useEffect(() => {
-		if (!open || !bifrostConfig || idpStatusPending) return;
+		if (!open || !bifrostConfig || idpStatusPending || idpStatusFailed) return;
 		if (availableAuthMethods.length === 0 || availableAuthMethods.includes(urlState.auth)) return;
 		setUrlState({ auth: availableAuthMethods[0] });
-	}, [availableAuthMethods, bifrostConfig, idpStatusPending, open, setUrlState, urlState.auth]);
+	}, [availableAuthMethods, bifrostConfig, idpStatusFailed, idpStatusPending, open, setUrlState, urlState.auth]);
 
 	// Resolve the persisted virtual-key id into its full object, otherwise
 	// fall back to auto-selecting the first active key. Auto-selection is kept

@@ -44,7 +44,7 @@ function readStatus(options?: { skip?: boolean }) {
 	return value;
 }
 
-const none = { idpConfigured: false, isEntraIdp: false, idpStatusPending: false };
+const none = { idpConfigured: false, isEntraIdp: false, idpStatusPending: false, idpStatusFailed: false };
 
 describe("useIdentityProviderStatus", () => {
 	beforeEach(() => {
@@ -56,7 +56,7 @@ describe("useIdentityProviderStatus", () => {
 	});
 
 	test("reports an enabled provider", () => {
-		expect(readStatus()).toEqual({ idpConfigured: true, isEntraIdp: false, idpStatusPending: false });
+		expect(readStatus()).toEqual({ idpConfigured: true, isEntraIdp: false, idpStatusPending: false, idpStatusFailed: false });
 		expect(mocks.skips).toEqual([false]);
 	});
 
@@ -77,10 +77,10 @@ describe("useIdentityProviderStatus", () => {
 		expect(readStatus()).toEqual({ ...none, idpStatusPending: true });
 	});
 
-	test("is not pending once a lookup has failed", () => {
+	test("reports a failed lookup apart from an answer with no provider", () => {
 		mocks.providers = undefined;
 		mocks.failed = true;
-		expect(readStatus()).toEqual(none);
+		expect(readStatus()).toEqual({ ...none, idpStatusFailed: true });
 	});
 
 	test("skips the lookup and reports none when skipped, on OSS, or without UserProvisioning:View", () => {
