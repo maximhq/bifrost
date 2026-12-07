@@ -191,11 +191,8 @@ func VirtualKeyFromTable(t *tables.TableVirtualKey, budgetIDs []string, virtualM
 	for _, a := range t.AgentGrants {
 		set.Agents = append(set.Agents, a.AgentName)
 	}
-	if t.RelayGrants != nil {
-		set.Relays = make([]string, 0, len(t.RelayGrants))
-	}
-	for _, r := range t.RelayGrants {
-		set.Relays = append(set.Relays, r.RelayName)
+	if t.RelayConfigs != nil {
+		set.Relays = tables.RelayGrantPermits(t.RelayConfigs)
 	}
 	k.Grants = SealGrantSet(set)
 	return k
@@ -216,7 +213,7 @@ func readVirtualKeys(ctx context.Context, db *gorm.DB, where func(*gorm.DB) *gor
 		Preload("MCPConfigs").
 		Preload("MCPConfigs.MCPClient", func(c *gorm.DB) *gorm.DB { return c.Select("id, client_id, name") }).
 		Preload("AgentGrants").
-		Preload("RelayGrants")
+		Preload("RelayConfigs")
 	if err := where(q).Find(&rows).Error; err != nil {
 		return nil, err
 	}

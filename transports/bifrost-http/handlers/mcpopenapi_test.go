@@ -112,11 +112,7 @@ func (m *openAPIRecordingManager) VerifyHeadersConnection(_ context.Context, c *
 func newOpenAPITestHandler(t *testing.T) (*MCPHandler, *openAPIRecordingManager) {
 	t.Helper()
 	SetLogger(&mockLogger{})
-	store := libtest.FromStore(t, &lib.Config{
-		ConfigStore:  newRealOAuth2Store(t),
-		ClientConfig: &configstore.ClientConfig{},
-		MCPConfig:    &schemas.MCPConfig{},
-	})
+	store := libtest.FromStore(t, libtest.WithSettings(t, &lib.Config{ConfigStore: newRealOAuth2Store(t), MCPConfig: &schemas.MCPConfig{}}, libtest.Settings{Client: &configstore.ClientConfig{}}))
 	store.OAuthProvider = newTestOAuthProvider(t, store.ConfigStore, &mockLogger{})
 	store.MCPHeadersProvider = newTestHeadersProvider(t, store.ConfigStore, &mockLogger{})
 	store.MCPPerUserDiscoveryStore = newTestPerUserDiscovery(t, store.ConfigStore, &mockLogger{})
@@ -334,7 +330,7 @@ func TestOpenAPISpec_ConfiguredMaxSpecSize(t *testing.T) {
 		"openapi_config":   map[string]any{"spec": padded},
 	})
 
-	h.store.ClientConfig.MCPOpenAPIMaxSpecMB = 1
+	libtest.SaveClientSettings(t, h.store, func(s *configstore.ClientConfig) { s.MCPOpenAPIMaxSpecMB = 1 })
 	status, body := doMCPRequest(t, h.previewOpenAPISpec, fasthttp.MethodPost, string(preview), "", false)
 	assert.Equal(t, fasthttp.StatusRequestEntityTooLarge, status, body)
 	assert.Contains(t, body, fmt.Sprintf("exceeds %d bytes", 1<<20))
@@ -342,7 +338,7 @@ func TestOpenAPISpec_ConfiguredMaxSpecSize(t *testing.T) {
 	assert.Equal(t, fasthttp.StatusRequestEntityTooLarge, status, body)
 	assert.Empty(t, mgr.added)
 
-	h.store.ClientConfig.MCPOpenAPIMaxSpecMB = 0
+	libtest.SaveClientSettings(t, h.store, func(s *configstore.ClientConfig) { s.MCPOpenAPIMaxSpecMB = 0 })
 	status, body = doMCPRequest(t, h.previewOpenAPISpec, fasthttp.MethodPost, string(preview), "", false)
 	assert.Equal(t, fasthttp.StatusOK, status, body)
 	status, body = doMCPRequest(t, h.addMCPClient, fasthttp.MethodPost, string(create), "", false)

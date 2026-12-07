@@ -1563,10 +1563,13 @@ func (gs *LocalGovernanceStore) virtualKeyView(ctx context.Context, k *registry.
 		vk.AgentGrants[i] = configstoreTables.TableVirtualKeyAgentGrant{VirtualKeyID: k.ID, AgentName: name}
 	}
 	if set.Relays != nil {
-		vk.RelayGrants = make([]configstoreTables.TableVirtualKeyRelayGrant, len(set.Relays))
+		vk.RelayConfigs = make([]configstoreTables.TableVirtualKeyRelayGrant, len(set.Relays))
 	}
-	for i, name := range set.Relays {
-		vk.RelayGrants[i] = configstoreTables.TableVirtualKeyRelayGrant{VirtualKeyID: k.ID, RelayName: name}
+	for i, r := range set.Relays {
+		vk.RelayConfigs[i] = configstoreTables.TableVirtualKeyRelayGrant{VirtualKeyID: k.ID, RelayName: r.Relay, Routes: r.Routes}
+	}
+	if vk.RelayConfigs != nil {
+		vk.RelayGrants = configstoreTables.WholeRelayGrants(vk.RelayConfigs)
 	}
 	return vk
 }

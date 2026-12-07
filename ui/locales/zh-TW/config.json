@@ -259,7 +259,7 @@
 		"deleteExpiredVirtualKeys": "刪除過期的虛擬金鑰",
 		"deleteExpiredVirtualKeysHelp": "啟用後，每日清理作業將刪除每個已過期的虛擬金鑰，並發布通知，列出已刪除的金鑰。每個按鍵都可以在 expire</b0> 開關後從其 <b0>Delete 中覆蓋此設定：保留設定為關閉的鍵，設定為開啟的鍵即使在停用時也會被刪除。",
 		"enforceVkObjectOwnership": "將提供者物件限制為建立虛擬金鑰",
-		"enforceVkObjectOwnershipHelp": "啟用後，使用虛擬金鑰建立的檔案、批次、影片、容器、快取內容和即時會話只能使用相同金鑰讀取、列出或刪除。其他虛擬鍵會出現未找到錯誤，並且在清單中看不到它們。沒有虛擬金鑰的請求不受影響。即使停用此功能，建立金鑰也會被記錄，因此再次啟用它也會覆蓋同時建立的對象，但無法記錄其建立金鑰的對象除外。",
+		"enforceVkObjectOwnershipHelp": "啟用後，使用虛擬金鑰建立的檔案、批次、影片、容器、快取內容、已儲存的回應和即時會話只能使用相同金鑰讀取、列出或刪除。其他虛擬鍵會出現未找到錯誤，並且在清單中看不到它們。沒有虛擬金鑰的請求不受影響。即使停用此功能，建立金鑰也會被記錄，因此再次啟用它也會覆蓋同時建立的對象，但無法記錄其建立金鑰的對象除外。",
 		"bifrostMcpAllowWrites": "允許透過 Bifrost MCP 變更設定",
 		"bifrostMcpAllowWritesHelp": "將閘道中非 GET 的 /api 操作作為 <code0>/v1/mcp</code0> 上的工具提供。推論、批次與檔案路由一律提供。破壞性工具會要求 MCP 用戶端確認。",
 		"proofRequired": "輸入目前的管理員密碼以確認此變更。儀表板保護已關閉，因此此會話未登入。如果您不知道密碼，請改用設定令牌。",
@@ -302,7 +302,46 @@
 		"hiddenRequestTypesLoadError": "無法載入隱藏的請求型別。",
 		"loadingConfiguration": "正在載入配置…",
 		"allRequestTypesVisible": "所有請求型別均可見",
-		"noRequestTypes": "未找到請求型別。"
+		"noRequestTypes": "未找到請求型別。",
+		"objectTags": {
+			"title": "物件儲存標籤",
+			"help": "寫入物件儲存中每個日誌物件的標籤。S3 將其存為物件標籤，Azure 和 GCS 存為中繼資料。編輯某個表後，將取代其預設標籤。",
+			"tables": {
+				"logs": "LLM 日誌",
+				"mcp_logs": "MCP 日誌",
+				"agent_logs": "Agent 日誌",
+				"relay_logs": "Relay 日誌"
+			},
+			"custom": "自訂",
+			"tableHasErrors": "此表有錯誤",
+			"usingDefaults": "正在使用預設標籤",
+			"count": "{{count}} / {{max}} 個標籤",
+			"reset": "重設為預設值",
+			"key": "鍵",
+			"source": "來源",
+			"value": "值",
+			"remove": "移除標籤",
+			"empty": "沒有標籤。此表的物件將不帶標籤寫入。",
+			"keyPlaceholder": "team",
+			"staticValue": "靜態值",
+			"fromLog": "取自每筆日誌",
+			"valuePlaceholder": "platform 或 env.MY_VAR",
+			"add": "新增標籤",
+			"limitReached": "已達到 {{max}} 個標籤的上限",
+			"fixErrors": "請先修復物件儲存標籤的錯誤，再儲存。",
+			"errors": {
+				"keyRequired": "請輸入鍵。",
+				"keyTooLong": "鍵最多 128 個字元。",
+				"keyInvalid": "僅可使用字母、數字、空格以及 + - = . _ : / @",
+				"keyReserved": "以 aws: 開頭的鍵由 AWS 保留。",
+				"keyDuplicate": "此鍵已在該表中使用。",
+				"keyCollides": "此表中的另一個鍵會產生相同的 Azure 中繼資料名稱。Azure 中繼資料名稱不區分大小寫，並會取代字母、數字和 _ 以外的字元。",
+				"valueRequired": "請輸入值或 env.VAR 參照。",
+				"valueTooLong": "值最多 256 個字元。",
+				"valueInvalid": "僅可使用字母、數字、空格以及 + - = . _ : / @",
+				"valueVault": "此處不支援 Vault 參照。請使用值或 env.VAR。"
+			}
+		}
 	},
 	"observability": {
 		"prometheusLabels": "Prometheus 標籤",

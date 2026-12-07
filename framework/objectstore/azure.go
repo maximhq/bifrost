@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"sort"
 	"strings"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
@@ -29,6 +30,17 @@ var (
 	_ OptionsPutter = (*AzureObjectStore)(nil)
 )
 
+// AzureServiceURL returns the Blob service URL a connection string selects,
+// which is what names the storage account. It is parsed locally, with no
+// network call.
+func AzureServiceURL(connectionString string) (string, error) {
+	client, err := azblob.NewClientFromConnectionString(strings.TrimSpace(connectionString), nil)
+	if err != nil {
+		return "", err
+	}
+	return client.URL(), nil
+}
+
 // NewAzureObjectStore uses an explicit connection string or the default Azure
 // credential chain with a Blob service endpoint. It never creates containers.
 func NewAzureObjectStore(_ context.Context, cfg *Config, _ schemas.Logger) (*AzureObjectStore, error) {
@@ -39,22 +51,15 @@ func NewAzureObjectStore(_ context.Context, cfg *Config, _ schemas.Logger) (*Azu
 	if container == "" {
 		return nil, fmt.Errorf("objectstore: azure container (bucket) is required")
 	}
-	if cfg.ConnectionString != nil && cfg.Endpoint != nil {
-		return nil, fmt.Errorf("objectstore: azure connection_string and endpoint are mutually exclusive")
+	if err := cfg.validateAzureAuth(); err != nil {
+		return nil, err
 	}
 
 	var client *azblob.Client
 	var err error
 	if cfg.ConnectionString != nil {
-		connectionString := strings.TrimSpace(cfg.ConnectionString.GetValue())
-		if connectionString == "" {
-			return nil, fmt.Errorf("objectstore: azure connection_string must resolve to a non-empty value")
-		}
-		client, err = azblob.NewClientFromConnectionString(connectionString, nil)
+		client, err = azblob.NewClientFromConnectionString(strings.TrimSpace(cfg.ConnectionString.GetValue()), nil)
 	} else {
-		if cfg.Endpoint == nil || strings.TrimSpace(cfg.Endpoint.GetValue()) == "" {
-			return nil, fmt.Errorf("objectstore: azure endpoint must resolve to a non-empty Blob service URL when using DefaultAzureCredential")
-		}
 		credential, credentialErr := azidentity.NewDefaultAzureCredential(nil)
 		if credentialErr != nil {
 			return nil, fmt.Errorf("objectstore: create azure default credential: %w", credentialErr)
@@ -93,19 +98,9 @@ func (a *AzureObjectStore) PutWithOptions(ctx context.Context, key string, data 
 		encoding := "gzip"
 		headers.BlobContentEncoding = &encoding
 	}
-	var metadata map[string]*string
-	if len(tags) > 0 {
-		metadata = make(map[string]*string, len(tags))
-		for key, value := range tags {
-			// Metadata avoids index-tag permissions and character restrictions.
-			// HTTP header values must be ASCII, even for Unicode log metadata.
-			encoded := url.QueryEscape(value)
-			metadata[key] = &encoded
-		}
-	}
 	_, err := a.client.UploadBuffer(ctx, a.container, key, body, &azblob.UploadBufferOptions{
 		HTTPHeaders: headers,
-		Metadata:    metadata,
+		Metadata:    azureMetadata(tags),
 	})
 	if err != nil {
 		return fmt.Errorf("objectstore: azure put %s: %w", key, err)
@@ -200,4 +195,70 @@ func (a *AzureObjectStore) Ping(ctx context.Context) error {
 // Close is a no-op; the Azure SDK client has no resources requiring closure.
 func (a *AzureObjectStore) Close() error {
 	return nil
+}
+
+// azureMetadataLimit is the most bytes of metadata names and values Azure accepts on one blob (8 KiB).
+const azureMetadataLimit = 8 * 1024
+
+// azureMetadata turns tags into blob metadata. Metadata avoids index-tag permissions and character
+// restrictions; values are query-escaped because HTTP header values must be ASCII. Azure compares names
+// case-insensitively and rejects duplicates, so when two keys map to the same name the key sorting first is
+// kept and the others are dropped. Azure also caps the metadata of one blob at azureMetadataLimit, which
+// escaped non-ASCII values can reach well within the per-tag limits, so a tag that does not fit the remaining
+// budget is dropped and the walk goes on in key order, rather than failing the upload and leaving the row
+// without its payload. The same tags are dropped on every object with the same tag set.
+func azureMetadata(tags map[string]string) map[string]*string {
+	if len(tags) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(tags))
+	for k := range tags {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	metadata := make(map[string]*string, len(tags))
+	used := make(map[string]struct{}, len(tags))
+	size := 0
+	for _, k := range keys {
+		name := azureMetadataName(k)
+		folded := strings.ToLower(name)
+		if _, dup := used[folded]; dup {
+			continue
+		}
+		used[folded] = struct{}{}
+		encoded := url.QueryEscape(tags[k])
+		if size+len(name)+len(encoded) > azureMetadataLimit {
+			continue
+		}
+		size += len(name) + len(encoded)
+		metadata[name] = &encoded
+	}
+	return metadata
+}
+
+// AzureMetadataName is the metadata name an Azure store writes a tag key under. Azure compares names case-insensitively.
+func AzureMetadataName(key string) string {
+	return azureMetadataName(key)
+}
+
+// azureMetadataName turns a tag key into a valid Azure metadata name (a C# identifier).
+func azureMetadataName(key string) string {
+	if key == "" {
+		return "_"
+	}
+	var b strings.Builder
+	for i, r := range key {
+		switch {
+		case r == '_' || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z'):
+			b.WriteRune(r)
+		case r >= '0' && r <= '9':
+			if i == 0 {
+				b.WriteByte('_')
+			}
+			b.WriteRune(r)
+		default:
+			b.WriteByte('_')
+		}
+	}
+	return b.String()
 }

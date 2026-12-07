@@ -560,6 +560,37 @@ Inside a session, `/model <name>` switches to any provider and model configured 
 
 Claude Code can also add Bifrost's models to the `/model` picker. Set `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1`; Claude Code then reads `/anthropic/v1/models` at startup and lists IDs that contain `claude` or `anthropic`. Bifrost CLI enables this automatically for sessions it launches.
 
+### Names and descriptions in the `/model` picker
+
+Each model Bifrost lists has an `id`, a `display_name` and an optional `description`. Claude Code shows the name on the left of the picker and the description on the right. A model without a description reads "From gateway".
+
+Bifrost picks the name in this order:
+
+1. A `display_name` attribute set on the model in the model catalog.
+2. The name the provider reports, unless Bifrost generated it from the ID (for example "Claude Fable 5 1").
+3. The catalog name for the base model, such as "Claude Fable 5.1".
+
+The description comes from the catalog `description` attribute first, then from the provider.
+
+To set them, open **Model Catalog**, pick the model and click **Edit Model Attributes**. Fill in **Description**, and add a row under **Other Attributes** with the key `display_name` for a custom name. You can also write both through the API. `PUT /api/models/catalog` replaces the model's whole `additional_attributes` map, so include every attribute you want to keep, such as existing tags, in the request:
+
+```bash
+curl -X PUT http://localhost:8080/api/models/catalog \
+  -H "Content-Type: application/json" \
+  -d '[{
+    "model": "claude-opus-5-5",
+    "provider": "anthropic",
+    "additional_attributes": {
+      "display_name": "Opus 5.5",
+      "description": "Best for long refactors and hard debugging"
+    }
+  }]'
+```
+
+Bifrost reloads the catalog after each save, so the next `/v1/models` call returns the new values. Claude Code caches the list in `~/.claude/cache/gateway-models.json` and refreshes it at startup, so restart Claude Code to see a change.
+
+Attributes are stored per provider. When several providers serve the same model ID, Bifrost returns one row for that ID. A catalog `display_name` or `description` on any of those providers beats the provider-reported values, so setting them on one provider is enough. If you set different values on two providers, the one listed first wins, so keep them the same or set them on one provider only.
+
 ## Auto mode classifier compatibility
 
 Claude Code can perform eligible auto mode classifier checks on the server without separate classifier requests. This requires both a supported Claude Code model name and an upstream platform that has server-side checks enabled.

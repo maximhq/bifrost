@@ -259,7 +259,7 @@
 		"deleteExpiredVirtualKeys": "Elimina chiavi virtuali scadute",
 		"deleteExpiredVirtualKeysHelp": "Se abilitato, un job di pulizia giornaliero elimina ogni chiave virtuale la cui scadenza è trascorsa e invia una notifica con l'elenco delle chiavi rimosse. Ogni chiave può ignorare questa impostazione con l'interruttore <b0>Elimina dopo la scadenza</b0>: una chiave impostata su off viene conservata, una impostata su on viene eliminata anche se questa opzione è disabilitata.",
 		"enforceVkObjectOwnership": "Limita gli oggetti del provider alla chiave virtuale che li ha creati",
-		"enforceVkObjectOwnershipHelp": "Se abilitato, file, batch, video, container, contenuti in cache e sessioni live creati con una chiave virtuale possono essere letti, elencati o eliminati solo con quella stessa chiave. Le altre chiavi virtuali ricevono un errore not-found e non li vedono negli elenchi. Le richieste senza chiave virtuale non sono interessate. La chiave creatrice viene registrata anche quando l'opzione è disabilitata, quindi riabilitarla copre anche gli oggetti creati nel frattempo, tranne quelli la cui chiave creatrice non è stato possibile registrare.",
+		"enforceVkObjectOwnershipHelp": "Se abilitato, file, batch, video, container, contenuti in cache, risposte memorizzate e sessioni live creati con una chiave virtuale possono essere letti, elencati o eliminati solo con quella stessa chiave. Le altre chiavi virtuali ricevono un errore not-found e non li vedono negli elenchi. Le richieste senza chiave virtuale non sono interessate. La chiave creatrice viene registrata anche quando l'opzione è disabilitata, quindi riabilitarla copre anche gli oggetti creati nel frattempo, tranne quelli la cui chiave creatrice non è stato possibile registrare.",
 		"bifrostMcpAllowWrites": "Consenti modifiche alla configurazione tramite l'MCP di Bifrost",
 		"bifrostMcpAllowWritesHelp": "Espone come strumenti su <code0>/v1/mcp</code0> le operazioni /api del gateway diverse da GET. Le route di inferenza, batch e file vengono esposte in ogni caso. Gli strumenti distruttivi chiedono conferma ai client MCP.",
 		"proofRequired": "Inserisci la password admin attuale per confermare questa modifica. La protezione della dashboard è disattivata, quindi questa sessione non è autenticata. Se non conosci la password, usa invece il token di configurazione.",
@@ -302,7 +302,46 @@
 		"hiddenRequestTypesLoadError": "Impossibile caricare i tipi di richiesta nascosti.",
 		"loadingConfiguration": "Caricamento della configurazione…",
 		"allRequestTypesVisible": "Tutti i tipi di richiesta sono visibili",
-		"noRequestTypes": "Nessun tipo di richiesta trovato."
+		"noRequestTypes": "Nessun tipo di richiesta trovato.",
+		"objectTags": {
+			"title": "Tag dell'object storage",
+			"help": "Tag scritti su ogni oggetto di log nell'object storage. S3 li salva come tag dell'oggetto, Azure e GCS come metadati. Una tabella modificata sostituisce i suoi tag predefiniti.",
+			"tables": {
+				"logs": "Log LLM",
+				"mcp_logs": "Log MCP",
+				"agent_logs": "Log degli agenti",
+				"relay_logs": "Log del relay"
+			},
+			"custom": "Personalizzato",
+			"tableHasErrors": "Questa tabella contiene errori",
+			"usingDefaults": "Uso dei tag predefiniti",
+			"count": "{{count}} / {{max}} tag",
+			"reset": "Ripristina predefiniti",
+			"key": "Chiave",
+			"source": "Origine",
+			"value": "Valore",
+			"remove": "Rimuovi tag",
+			"empty": "Nessun tag. Gli oggetti di questa tabella vengono scritti senza tag.",
+			"keyPlaceholder": "team",
+			"staticValue": "Valore statico",
+			"fromLog": "Preso da ogni log",
+			"valuePlaceholder": "piattaforma o env.MY_VAR",
+			"add": "Aggiungi tag",
+			"limitReached": "Limite di {{max}} tag raggiunto",
+			"fixErrors": "Correggi gli errori dei tag dell'object storage prima di salvare.",
+			"errors": {
+				"keyRequired": "Inserisci una chiave.",
+				"keyTooLong": "Le chiavi possono contenere al massimo 128 caratteri.",
+				"keyInvalid": "Usa solo lettere, cifre, spazi e + - = . _ : / @",
+				"keyReserved": "Le chiavi che iniziano con aws: sono riservate da AWS.",
+				"keyDuplicate": "Questa chiave è già usata in questa tabella.",
+				"keyCollides": "Un'altra chiave in questa tabella produce lo stesso nome di metadati Azure, che ignora maiuscole e minuscole e sostituisce i caratteri diversi da lettere, cifre e _.",
+				"valueRequired": "Inserisci un valore o un riferimento env.VAR.",
+				"valueTooLong": "I valori possono contenere al massimo 256 caratteri.",
+				"valueInvalid": "Usa solo lettere, cifre, spazi e + - = . _ : / @",
+				"valueVault": "I riferimenti a Vault non sono supportati qui. Usa un valore o env.VAR."
+			}
+		}
 	},
 	"observability": {
 		"prometheusLabels": "Etichette Prometheus",
