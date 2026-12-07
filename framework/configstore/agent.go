@@ -143,7 +143,7 @@ func (s *RDBConfigStore) CreateAgentRegistration(ctx context.Context, registrati
 		return nil
 	})
 	if err == nil {
-		s.removeAgentClientSecrets(ctx, cleared)
+		s.removeAgentClientSecrets(ctx, registration.Name, cleared)
 	}
 	return err
 }
@@ -205,7 +205,7 @@ func (s *RDBConfigStore) UpdateAgentRegistration(ctx context.Context, registrati
 		return nil
 	})
 	if err == nil {
-		s.removeAgentClientSecrets(ctx, cleared)
+		s.removeAgentClientSecrets(ctx, registration.Name, cleared)
 	}
 	return err
 }
@@ -314,10 +314,19 @@ func (s *RDBConfigStore) ReplaceVirtualKeyAgentGrants(ctx context.Context, virtu
 
 // DeleteAgentRegistration removes the agent's grants and then the registration in one
 // transaction, so no grant row can outlive the agent it references. A missing
-// registration is reported as ErrNotFound rather than silently succeeding.
+// registration is reported as ErrNotFound rather than silently succeeding. The
+// registration is locked first, as CreateAgentOauthClient locks it, so a client
+// prepared meanwhile is stored before the OAuth state is cleared, or refused.
 func (s *RDBConfigStore) DeleteAgentRegistration(ctx context.Context, name string) error {
 	var cleared []tables.TableOauthConfig
 	err := s.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var registration tables.TableAgentRegistration
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&registration, "name = ?", name).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrNotFound
+			}
+			return err
+		}
 		if err := tx.Where("agent_name = ?", name).Delete(&tables.TableVirtualKeyAgentGrant{}).Error; err != nil {
 			return err
 		}
@@ -325,17 +334,10 @@ func (s *RDBConfigStore) DeleteAgentRegistration(ctx context.Context, name strin
 		if cleared, err = deleteAgentOauthState(tx, name, false); err != nil {
 			return err
 		}
-		result := tx.Delete(&tables.TableAgentRegistration{}, "name = ?", name)
-		if result.Error != nil {
-			return result.Error
-		}
-		if result.RowsAffected == 0 {
-			return ErrNotFound
-		}
-		return nil
+		return tx.Delete(&tables.TableAgentRegistration{}, "name = ?", name).Error
 	})
 	if err == nil {
-		s.removeAgentClientSecrets(ctx, cleared)
+		s.removeAgentClientSecrets(ctx, name, cleared)
 	}
 	return err
 }
@@ -400,18 +402,37 @@ func deleteAgentOauthState(tx *gorm.DB, name string, keepTokens bool) ([]tables.
 	return clients, nil
 }
 
-// removeAgentClientSecrets removes the vault secrets of agent OAuth clients a
-// committed transaction deleted.
-func (s *RDBConfigStore) removeAgentClientSecrets(ctx context.Context, clients []tables.TableOauthConfig) {
-	if !schemas.VaultStoreWriteEnabled() {
+// removeAgentClientSecrets removes the vault secrets of the named agent's OAuth
+// clients a committed transaction deleted. A client prepared since then takes
+// the same ID and vault path, so it holds the registration lock
+// CreateAgentOauthClient takes, and skips a client whose ID is stored again.
+func (s *RDBConfigStore) removeAgentClientSecrets(ctx context.Context, name string, clients []tables.TableOauthConfig) {
+	if len(clients) == 0 || !schemas.VaultStoreWriteEnabled() {
 		return
 	}
-	for i := range clients {
-		base := schemas.VaultBasePath(clients[i].TableName(), clients[i].VaultPathKey())
-		for _, err := range schemas.RemoveOwnedVaultSecretVars(ctx, base, &clients[i]) {
-			if s.logger != nil {
-				s.logger.Warn("failed to remove the vault secret of agent OAuth client %s: %v", clients[i].ID, err)
+	err := s.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var locked []tables.TableAgentRegistration
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("name = ?", name).Find(&locked).Error; err != nil {
+			return err
+		}
+		for i := range clients {
+			var stored int64
+			if err := tx.Model(&tables.TableOauthConfig{}).Where("id = ?", clients[i].ID).Count(&stored).Error; err != nil {
+				return err
+			}
+			if stored > 0 {
+				continue
+			}
+			base := schemas.VaultBasePath(clients[i].TableName(), clients[i].VaultPathKey())
+			for _, err := range schemas.RemoveOwnedVaultSecretVars(ctx, base, &clients[i]) {
+				if s.logger != nil {
+					s.logger.Warn("failed to remove the vault secret of agent OAuth client %s: %v", clients[i].ID, err)
+				}
 			}
 		}
+		return nil
+	})
+	if err != nil && s.logger != nil {
+		s.logger.Warn("failed to remove the vault secrets of agent %s's OAuth client: %v", name, err)
 	}
 }
