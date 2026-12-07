@@ -388086,6 +388086,13 @@
                   "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
                   "pm.test('anthropic/claude-opus-5-5 /openai/v1/responses deferred code execution turn 2: 200', function () {",
                   "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 600)).to.eql(200);",
+                  "});",
+                  "var useId = pm.collectionVariables.get('deferredCodeExecOpenAIUseId');",
+                  "var output = body.output || [];",
+                  "var mine = output.filter(function (o) { return o.type === 'code_interpreter_call' && o.id === useId; });",
+                  "pm.test('anthropic/claude-opus-5-5 /openai/v1/responses deferred code execution turn 2: the late result is one finished code_interpreter_call with the same id', function () {",
+                  "  pm.expect(mine, JSON.stringify(output).slice(0, 1500)).to.have.lengthOf(1);",
+                  "  pm.expect(mine[0].status, JSON.stringify(mine[0])).to.eql('completed');",
                   "});"
                 ]
               }
