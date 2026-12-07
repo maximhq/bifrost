@@ -31,8 +31,11 @@
 # from routes on that server, so a run calls nothing outside this machine.
 #
 # config.json also declares a few MCP clients, because a client that boots pending
-# verification (an OAuth or per-user headers client nobody has verified yet) can
-# only come from config.json. Each belongs to one test, which its id names, and
+# verification (an OAuth or per-user headers client nobody has verified yet), or one
+# whose aws_sigv4 block is loaded from the file at boot, can only come from config.json.
+# AUTH-75's aws_sigv4 clients expose no tools until that test widens them, so a run that
+# leaves it out never sees them, and their servers are seeded with SigV4 already on, so
+# they connect signed from boot. Each belongs to one test, which its id names, and
 # points at a fleet server of the same name that the test sets up.
 #
 # Bifrost is built with the harness tag and started with BIFROST_HARNESS_CLIENT_METADATA_PRIVATE_ALLOWLIST
@@ -238,6 +241,8 @@ write_chaos_seed() {
 {"servers": {
   "alpha": {"tools": [{"name": "echo_tool"}, {"name": "add_tool"}]},
   "beta": {"tools": [{"name": "echo_tool"}, {"name": "add_tool"}]},
+  "auth75": {"tools": [{"name": "echo_tool"}], "auth": {"sigv4": {"region": "us-west-1", "service": "bedrock-agentcore"}}},
+  "auth75o": {"tools": [{"name": "echo_tool"}], "auth": {"sigv4": {"region": "us-west-1", "service": "execute-api"}}},
   "library": {"tools": [], "routes": [{"method": "GET", "path": "/catalog.json", "json": {"servers": [
     {"name": "Harness Catalog Server", "description": "Mock catalog entry for the MCP harness", "category": "testing", "connection_type": "http", "connection_url": "https://mcp.example.invalid/harness/mcp", "auth_type": "none", "publisher": "Harness Labs", "tags": ["x"]},
     {"name": "Delta Files", "description": "File access, maintained by Acme", "category": "files", "connection_type": "sse", "connection_url": "https://mcp.example.invalid/delta/sse", "auth_type": "headers", "required_header_keys": ["X-Api-Key"], "publisher": "Delta Org", "tags": ["y"]},
@@ -360,7 +365,10 @@ write_config() {
     { "client_id": "pud10-x", "name": "pud10_x", "connection_type": "http", "connection_string": "http://127.0.0.1:$CHAOS_PORT/s/pud10/mcp", "auth_type": "headers", "headers": { "X-Api-Key": "admin-key" }, "per_user_discovery": true, "tools_to_execute": ["*"] },
     { "client_id": "pud11-p", "name": "pud11_p", "connection_type": "http", "connection_string": "http://127.0.0.1:$CHAOS_PORT/s/pud11p/mcp", "auth_type": "per_user_headers", "per_user_header_keys": ["x-api-key"], "per_user_discovery": true, "tools_to_execute": ["*"] },
     { "client_id": "set35-c", "name": "set35_c", "endpoint_slug": "set35", "connection_type": "http", "connection_string": "http://127.0.0.1:$CHAOS_PORT/s/set35/mcp", "auth_type": "none", "tool_sync_interval": "5s", "tools_to_execute": ["*"], "is_code_mode_client": true, "server_type_on_slug": "disabled" },
-    { "client_id": "pud68-o", "name": "pud68_o", "connection_type": "http", "connection_string": "http://127.0.0.1:$CHAOS_PORT/s/pud68/mcp", "auth_type": "per_user_oauth", "per_user_discovery": true, "tools_to_execute": ["*"] }
+    { "client_id": "pud68-o", "name": "pud68_o", "connection_type": "http", "connection_string": "http://127.0.0.1:$CHAOS_PORT/s/pud68/mcp", "auth_type": "per_user_oauth", "per_user_discovery": true, "tools_to_execute": ["*"] },
+    { "client_id": "auth75-h", "name": "auth75h", "connection_type": "http", "connection_string": "http://127.0.0.1:$CHAOS_PORT/s/auth75/mcp", "auth_type": "aws_sigv4", "aws_sigv4": { "region": "us-west-1" }, "tools_to_execute": [] },
+    { "client_id": "auth75-s", "name": "auth75s", "connection_type": "sse", "connection_string": "http://127.0.0.1:$CHAOS_PORT/s/auth75/sse", "auth_type": "aws_sigv4", "aws_sigv4": { "region": "us-west-1" }, "tools_to_execute": [] },
+    { "client_id": "auth75-o", "name": "auth75o", "connection_type": "openapi", "openapi_config": { "spec_file": "auth75-pets.json", "base_url": "http://127.0.0.1:$CHAOS_PORT/s/auth75o/rest" }, "auth_type": "aws_sigv4", "aws_sigv4": { "region": "us-west-1", "service": "execute-api" }, "tools_to_execute": [] }
   ] },
   "providers": {
     "openai": { "keys": [{ "name": "openai-mock", "value": "sk-mock", "models": ["*"], "weight": 1 }],
@@ -377,6 +385,10 @@ write_config() {
   } }
 }
 EOF
+    # AUTH-75's boot-declared OpenAPI client reads its document from a file beside config.json.
+    cat > "$dir/auth75-pets.json" <<'PETS'
+{"openapi":"3.0.3","info":{"title":"Pets","version":"1.0.0"},"paths":{"/pets":{"get":{"operationId":"listPets","parameters":[{"name":"limit","in":"query","schema":{"type":"integer"}}],"responses":{"200":{"description":"ok"}}},"post":{"operationId":"createPet","requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","properties":{"name":{"type":"string"}}}}}},"responses":{"201":{"description":"created"}}}},"/pets/{petId}":{"get":{"operationId":"getPetById","parameters":[{"name":"petId","in":"path","required":true,"schema":{"type":"string"}}],"responses":{"200":{"description":"ok"}}}}}}
+PETS
 }
 
 start_bifrost() {
