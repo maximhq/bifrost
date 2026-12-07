@@ -2420,40 +2420,6 @@ func (p *OAuth2Provider) EvictUserTokensByMCPClient(mcpClientID string) {
 		return
 	}
 	p.userTokens.EvictByMCPClient(mcpClientID)
-	p.evictIDJAGGrants(func(k idjagGrantKey) bool { return k.clientID == mcpClientID })
+	p.idjagGrants.evictByMCPClient(mcpClientID)
 	p.resourceEndpoints.Delete(mcpClientID)
-}
-
-// EvictUserTokensByVirtualKey drops every cached vk-mode access token bound
-// to the given virtual key, across all MCP clients. Used after virtual key
-// mutations that orphan or delete its token rows as a set. Side-effect only
-// and safe to call when the cache is absent.
-func (p *OAuth2Provider) EvictUserTokensByVirtualKey(virtualKeyID string) {
-	if p == nil {
-		return
-	}
-	p.userTokens.EvictByVirtualKey(virtualKeyID)
-}
-
-// EvictUserTokensByUser drops every cached user-mode access token bound to
-// the given user, across all MCP clients. Used after user-level mutations
-// that orphan or delete the user's token rows as a set. Side-effect only
-// and safe to call when the cache is absent.
-func (p *OAuth2Provider) EvictUserTokensByUser(userID string) {
-	if p == nil {
-		return
-	}
-	p.userTokens.EvictByUser(userID)
-	p.evictIDJAGGrants(func(k idjagGrantKey) bool { return k.userID == userID })
-}
-
-// FlushUserTokenCache drops every cached per-user access token. The coarse
-// fallback for mutations whose blast radius cannot be scoped to one client
-// or virtual key. Side-effect only.
-func (p *OAuth2Provider) FlushUserTokenCache() {
-	if p == nil {
-		return
-	}
-	p.userTokens.Flush()
-	p.evictIDJAGGrants(func(idjagGrantKey) bool { return true })
 }
