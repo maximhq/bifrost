@@ -21,6 +21,7 @@ import (
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/livestore"
+	"github.com/maximhq/bifrost/framework/livestore/registry"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/framework/queryscope"
 	"github.com/maximhq/bifrost/framework/sidekiq"
@@ -36,6 +37,7 @@ import (
 type LoggingHandler struct {
 	logManager                     logging.LogManager
 	redactedKeysResolver           RedactedKeysResolver
+	userAgentMappingReloader       UserAgentMappingReloader // optional; nil skips the matcher reload after a mapping write
 	config                         *lib.Config
 	logRedactionMappingResolver    LogRedactionMappingResolver
 	mcpLogRedactionMappingResolver MCPLogRedactionMappingResolver
@@ -228,6 +230,24 @@ func shouldUseFilterDataCache(ctx context.Context, query string) bool {
 	return strings.TrimSpace(query) == "" && queryscope.FromContext(ctx) == nil
 }
 
+// filterDataLabels files a cached filter-data response under the user it was
+// built for and that user's role, read back from the "who=<user>/<role>|" start
+// of its key (see filterDataCacheIdentity), so removing the user, changing their
+// access or changing the role's permissions clears it with one
+// Store.DeleteByLabel. The shared "anon" partition belongs to no caller.
+func filterDataLabels(key string, _ map[string]interface{}) []string {
+	who, _, _ := strings.Cut(strings.TrimPrefix(key, "who="), "|")
+	slash := strings.LastIndexByte(who, '/')
+	if slash <= 0 {
+		return nil
+	}
+	labels := []string{registry.CallerLabel(schemas.MCPAuthModeUser, who[:slash])}
+	if roleID, err := strconv.ParseUint(who[slash+1:], 10, 0); err == nil && roleID != 0 {
+		labels = append(labels, lib.RoleLabel(uint(roleID)))
+	}
+	return labels
+}
+
 // filterDataCacheIdentity returns the cache-key fragment that partitions
 // filterdata responses per caller.
 //
@@ -372,9 +392,11 @@ type filterDataCacheEntry struct {
 }
 
 // newFilterDataCache creates a filter-data cache whose responses live in the
-// live-store table named name.
+// live-store table named name, labeled with the user and role each was built for
+// (see filterDataLabels).
 func newFilterDataCache(live *livestore.Store, name string) (*filterDataCache, error) {
-	payloads, err := live.NewTable[string, map[string]interface{}](context.Background(), name, livestore.WithTTL(filterDataCacheTTL))
+	// caller-keyed: logs filter data
+	payloads, err := live.NewTable[string, map[string]interface{}](context.Background(), name, livestore.WithTTL(filterDataCacheTTL), livestore.WithLabels(filterDataLabels))
 	if err != nil {
 		return nil, err
 	}
@@ -454,9 +476,25 @@ type MCPLogRedactionMappingResolver interface {
 	ResolveMCPLogRedactionMapping(ctx *fasthttp.RequestCtx, log *logstore.MCPToolLog) (*schemas.RedactionMapsByPhase, error)
 }
 
+// UserAgentMappingReloader refreshes the custom User-Agent matcher after a mapping write.
+type UserAgentMappingReloader interface {
+	ReloadUserAgentMappings(ctx context.Context) error
+}
+
+// reloadUserAgentMappings logs a failed reload instead of failing a write that already committed.
+func (h *LoggingHandler) reloadUserAgentMappings(ctx context.Context) {
+	if h.userAgentMappingReloader == nil {
+		return
+	}
+	if err := h.userAgentMappingReloader.ReloadUserAgentMappings(context.WithoutCancel(ctx)); err != nil {
+		logger.Warn("user agent mapping saved but matcher reload failed: %v", err)
+	}
+}
+
 // NewLoggingHandler creates a new logging handler instance. logManager, redactedKeysResolver and
-// config, with its client config and live store, are required.
-func NewLoggingHandler(logManager logging.LogManager, redactedKeysResolver RedactedKeysResolver, config *lib.Config) (*LoggingHandler, error) {
+// config, with its client config and live store, are required. userAgentMappingReloader is
+// optional: nil skips the matcher reload after a mapping write.
+func NewLoggingHandler(logManager logging.LogManager, redactedKeysResolver RedactedKeysResolver, userAgentMappingReloader UserAgentMappingReloader, config *lib.Config) (*LoggingHandler, error) {
 	if logManager == nil {
 		return nil, MissingDependency("logging", "logManager")
 	}
@@ -465,9 +503,6 @@ func NewLoggingHandler(logManager logging.LogManager, redactedKeysResolver Redac
 	}
 	if config == nil {
 		return nil, MissingDependency("logging", "config")
-	}
-	if config.ClientConfig == nil {
-		return nil, MissingDependency("logging", "config.ClientConfig")
 	}
 	if config.LiveStore == nil {
 		return nil, MissingDependency("logging", "config.LiveStore")
@@ -481,11 +516,12 @@ func NewLoggingHandler(logManager logging.LogManager, redactedKeysResolver Redac
 		return nil, err
 	}
 	return &LoggingHandler{
-		logManager:           logManager,
-		redactedKeysResolver: redactedKeysResolver,
-		config:               config,
-		filterDataCache:      filterData,
-		mcpFilterDataCache:   mcpFilterData,
+		logManager:               logManager,
+		redactedKeysResolver:     redactedKeysResolver,
+		userAgentMappingReloader: userAgentMappingReloader,
+		config:                   config,
+		filterDataCache:          filterData,
+		mcpFilterDataCache:       mcpFilterData,
 	}, nil
 }
 
@@ -504,7 +540,7 @@ func (h *LoggingHandler) shouldHideDeletedVirtualKeysInFilters() bool {
 	if h == nil {
 		return false
 	}
-	return h.config.ClientConfig.HideDeletedVirtualKeysInFilters
+	return h.config.ClientSettings().HideDeletedVirtualKeysInFilters
 }
 
 // RegisterRoutes registers all logging-related routes. Log routes read the log store and stay
@@ -520,6 +556,7 @@ func (h *LoggingHandler) RegisterRoutes(r *router.Router, middlewares ...schemas
 	r.POST("/api/logs/user-agent-mappings", lib.ChainMiddlewares(h.createUserAgentMapping, middlewares...))
 	r.PUT("/api/logs/user-agent-mappings/{id}", lib.ChainMiddlewares(h.updateUserAgentMapping, middlewares...))
 	r.DELETE("/api/logs/user-agent-mappings/{id}", lib.ChainMiddlewares(h.deleteUserAgentMapping, middlewares...))
+	r.GET("/api/logs/app-icons", lib.ChainMiddlewares(h.listAppIcons, middlewares...))
 	r.GET("/api/logs/{id}", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getLogByID), middlewares...))
 	r.GET("/api/logs/search", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.searchLogs), middlewares...))
 	r.GET("/api/logs/{id}/trace", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getLogTrace), middlewares...))
@@ -570,6 +607,39 @@ func (h *LoggingHandler) listUserAgentMappings(ctx *fasthttp.RequestCtx) {
 	SendJSON(ctx, map[string]any{"mappings": mappings})
 }
 
+// AppIcon is a custom app logo, without the mapping pattern that produced the label.
+type AppIcon struct {
+	App      string `json:"app"`
+	Logo     []byte `json:"logo"`
+	LogoMime string `json:"logo_mime"`
+}
+
+// listAppIcons returns the uploaded logo for each custom app label, first mapping wins.
+func (h *LoggingHandler) listAppIcons(ctx *fasthttp.RequestCtx) {
+	mappings, err := h.logManager.ListUserAgentMappings(ctx)
+	if err != nil {
+		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to list app icons: %v", err))
+		return
+	}
+	SendJSON(ctx, map[string]any{"icons": appIconsFromMappings(mappings)})
+}
+
+func appIconsFromMappings(mappings []logstore.UserAgentMapping) []AppIcon {
+	icons := make([]AppIcon, 0, len(mappings))
+	seen := make(map[string]struct{}, len(mappings))
+	for _, m := range mappings {
+		if m.App == "" || len(m.Logo) == 0 || m.LogoMime == nil || *m.LogoMime == "" {
+			continue
+		}
+		if _, ok := seen[m.App]; ok {
+			continue
+		}
+		seen[m.App] = struct{}{}
+		icons = append(icons, AppIcon{App: m.App, Logo: m.Logo, LogoMime: *m.LogoMime})
+	}
+	return icons
+}
+
 // createUserAgentMapping validates and creates a client identification mapping.
 func (h *LoggingHandler) createUserAgentMapping(ctx *fasthttp.RequestCtx) {
 	var mapping logstore.UserAgentMapping
@@ -586,6 +656,7 @@ func (h *LoggingHandler) createUserAgentMapping(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to create user agent mapping: %v", err))
 		return
 	}
+	h.reloadUserAgentMappings(ctx)
 	if created != nil {
 		lib.RecordAuditChange(ctx, "user_agent_mapping.created", "user_agent_mapping", created.ID, created.App, nil, auditUserAgentMapping(created))
 	}
@@ -618,6 +689,7 @@ func (h *LoggingHandler) updateUserAgentMapping(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to update user agent mapping: %v", err))
 		return
 	}
+	h.reloadUserAgentMappings(ctx)
 	if updated != nil {
 		lib.RecordAuditChange(ctx, "user_agent_mapping.updated", "user_agent_mapping", id, updated.App, auditUserAgentMapping(before), auditUserAgentMapping(updated))
 	}
@@ -640,6 +712,7 @@ func (h *LoggingHandler) deleteUserAgentMapping(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to delete user agent mapping: %v", err))
 		return
 	}
+	h.reloadUserAgentMappings(ctx)
 	targetName := id
 	if before != nil && before.App != "" {
 		targetName = before.App
@@ -1839,7 +1912,7 @@ func (h *LoggingHandler) getLogsCostHistogram(ctx *fasthttp.RequestCtx) {
 // getLogsModelHistogram handles GET /api/logs/histogram/models - Get time-bucketed model usage with success/error breakdown
 func (h *LoggingHandler) getLogsModelHistogram(ctx *fasthttp.RequestCtx) {
 	filters := parseHistogramFilters(ctx)
-	if filters == nil {
+	if filters == nil || !ParseModelGroupBy(ctx, filters) {
 		return
 	}
 	bucketSizeSeconds := calculateBucketSize(filters.StartTime, filters.EndTime)
@@ -2098,13 +2171,29 @@ func ParseRankingLimit(ctx *fasthttp.RequestCtx, filters *logstore.SearchFilters
 	return true
 }
 
+// ParseModelGroupBy reads the group_by query param into filters.ModelGroupBy;
+// on an invalid value it writes a 400 and returns false.
+func ParseModelGroupBy(ctx *fasthttp.RequestCtx, filters *logstore.SearchFilters) bool {
+	switch groupBy := logstore.ModelGroupBy(ctx.QueryArgs().Peek("group_by")); groupBy {
+	case logstore.ModelGroupByModelProvider, logstore.ModelGroupByModel:
+		filters.ModelGroupBy = groupBy
+		return true
+	case "model_provider":
+		filters.ModelGroupBy = logstore.ModelGroupByModelProvider
+		return true
+	default:
+		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("Invalid group_by: %s. Expected model or model_provider", groupBy))
+		return false
+	}
+}
+
 // getModelRankings handles GET /api/logs/rankings - Get models ranked by usage with trends
 func (h *LoggingHandler) getModelRankings(ctx *fasthttp.RequestCtx) {
 	filters := parseHistogramFilters(ctx)
 	if filters == nil {
 		return
 	}
-	if !ParseRankingLimit(ctx, filters) {
+	if !ParseRankingLimit(ctx, filters) || !ParseModelGroupBy(ctx, filters) {
 		return
 	}
 
@@ -2334,7 +2423,7 @@ const dashboardMCPTopToolsLimit = 10
 // rankings endpoints (period OR start_time/end_time, providers, models, status,
 // virtual_key_ids, team_ids, etc., plus metadata_<key> filters) and the MCP
 // filter params (tool_names, server_labels), plus the ranking row-cap params
-// (limit, all). Filters are parsed once and the
+// (limit, all) and the model grouping param (group_by). Filters are parsed once and the
 // histogram bucket size is derived once from the resolved time range, so every
 // section is computed against an identical window. All sub-queries run
 // concurrently; if any fails the whole request fails, so consumers always get a
@@ -2344,7 +2433,7 @@ func (h *LoggingHandler) getDashboard(ctx *fasthttp.RequestCtx) {
 	if filters == nil {
 		return
 	}
-	if !ParseRankingLimit(ctx, filters) {
+	if !ParseRankingLimit(ctx, filters) || !ParseModelGroupBy(ctx, filters) {
 		return
 	}
 	bucketSizeSeconds := calculateBucketSize(filters.StartTime, filters.EndTime)

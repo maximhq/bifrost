@@ -2,8 +2,8 @@
 // Run directly: `node run-proxy-matrix.test.mjs`. No proxies, no gateway, no network: the
 // script's pure shell helpers are extracted and run on their own.
 import assert from "node:assert";
-import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -284,9 +284,85 @@ echo "calls=$(tr '\\n' ' ' < "$calls")"
   assert.match(out, /^result=pass$/m, `a record written after the first read failed the cell: ${out}`);
 });
 
+// runManifestRoutes runs assert_cell_routes for a global http cell whose proxy log holds the
+// given host:port lines, reading the manifest at manifestPath, and returns bash's exit status and
+// stderr. The manifest path reaches the script as the MANIFEST environment variable, never as
+// script text.
+function runManifestRoutes(manifestPath, log) {
+  const fn = ["cell_proxy_hosts", "assert_cell_routes"].map(shellFunction).join("\n");
+  assert.ok(shellFunction("assert_cell_routes"), "assert_cell_routes() not found");
+  const dir = mkdtempSync(path.join(tmpdir(), "proxy-matrix-routes-"));
+  writeFileSync(path.join(dir, "seen"), log.join("\n") + "\n");
+  const script = `set -euo pipefail
+: "\${MANIFEST:?}"
+SEEN="$1/seen"; PROXY_HTTP_PORT=3128; PROXY_INFRA_PORT=3129
+proxy_hosts_on_port() { if [ "$1" = 3128 ]; then cat "$SEEN"; fi; }
+proxy_hosts_on_port_since() { :; }
+${fn}
+assert_cell_routes global http
+`;
+  try {
+    execFileSync("bash", ["-c", script, "bash", dir], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, MANIFEST: manifestPath } });
+    return { status: 0, stderr: "" };
+  } catch (err) {
+    return { status: err.status, stderr: String(err.stderr) };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+// assertManifestRoutes runs assert_cell_routes against a proxy log that holds one concrete host
+// for every pattern in the manifest at manifestPath, and fails unless the routes pass.
+function assertManifestRoutes(manifestPath) {
+  const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+  const concrete = (pattern) =>
+    pattern.replace(/^\\\./, "gw.").replace(/\(([^|)]+)\|[^)]*\)/g, "$1").replace(/\[a-z0-9-\]\+/g, "us-east-1").replace(/\\\./g, ".");
+  const log = [...new Set(manifest.pillars.flatMap((p) => [...p.hosts, ...(p.token_hosts || [])].map(concrete)))].map((h) => `${h}:443`);
+  const result = runManifestRoutes(manifestPath, log);
+  assert.strictEqual(result.status, 0, `every manifest host is in the proxy log, yet the routes failed: ${result.stderr}`);
+}
+
+// The scripts read file paths from environment variables, so a path holding shell syntax reaches
+// the helper as data. The manifest sits under a directory whose name holds a double quote, a space
+// and a command substitution ($(ir)); spliced into the script text, the quote would end the string
+// and the substitution would break the script. The manifest names one host the repo manifest does
+// not, so the check passes only when it read this file: with the host in the proxy log the routes
+// pass, and without it they fail naming that host. A missing or unread manifest yields no hosts, so
+// bash exits 0 in both runs and the second run fails the test.
+await test("assert_cell_routes reads a manifest whose path holds a double quote, a space and a command substitution", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "proxy-matrix-quoted-path-"));
+  try {
+    const quoted = path.join(dir, 'q"uote d$(ir)');
+    mkdirSync(quoted);
+    const manifestPath = path.join(quoted, "manifest.json");
+    const host = "quoted-path-pillar\\.example";
+    writeFileSync(manifestPath, JSON.stringify({ pillars: [{ key: "quoted_path", hosts: [host] }] }));
+    const present = runManifestRoutes(manifestPath, ["quoted-path-pillar.example:443"]);
+    assert.strictEqual(present.status, 0, `the manifest's host is in the proxy log, yet the routes failed: ${present.stderr}`);
+    const absent = runManifestRoutes(manifestPath, ["api.openai.com:443"]);
+    assert.notStrictEqual(absent.status, 0, "the manifest's host is not in the proxy log, yet the routes passed");
+    assert.ok(absent.stderr.includes(`quoted_path(${host})`), `the failure does not name the manifest's host: ${absent.stderr}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// check-egress-allowlist.sh parses the workflows with PyYAML. Without it the checker stops
+// at its import and reports on no job, so a test that runs it first asserts the module is
+// there and names how to get it. `make test-harness-runner-lib` installs it when missing.
+function requireEgressCheckPrerequisites() {
+  const probe = spawnSync("python3", ["-c", "import yaml"], { encoding: "utf8" });
+  assert.strictEqual(
+    probe.status,
+    0,
+    "check-egress-allowlist.sh needs PyYAML for python3, which is missing. Run `make test-harness-runner-lib`, or install it with: python3 -m pip install --require-hashes -r .github/workflows/requirements/pyyaml.txt",
+  );
+}
+
 // workflow-lint runs check-egress-allowlist.sh, which requires every host the harness
 // sources name to be allowlisted (or exempted) in each job that runs the harness.
 await test("the test-proxy-e2e job passes the egress allowlist check", () => {
+  requireEgressCheckPrerequisites();
   let stderr = "";
   try {
     execFileSync("bash", [path.join(REPO_ROOT, ".github/workflows/scripts/check-egress-allowlist.sh"), path.join(REPO_ROOT, ".github/workflows/release-pipeline.yml")], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
@@ -297,35 +373,438 @@ await test("the test-proxy-e2e job passes the egress allowlist check", () => {
   assert.ok(!line, line);
 });
 
+// jobEgressFailure runs the egress check on a copy of `workflow` (a path under
+// .github/workflows) whose `job` allowlist drops `hosts`, optionally against another copy of
+// the harness collection and with a job-level VERTEX_AUTH_EGRESS declaration, and returns
+// that job's FAIL line ("" when it passes). opts.config is another seeded provider config;
+// opts.edit changes the job's text from its heading to the end of its allowlist.
+function jobEgressFailure(workflow, job, hosts, collection, vertexAuth, opts = {}) {
+  requireEgressCheckPrerequisites();
+  const text = readFileSync(path.join(REPO_ROOT, ".github/workflows", workflow), "utf8");
+  const start = text.indexOf(`\n  ${job}:\n`);
+  const list = text.indexOf("allowed-endpoints:", start);
+  const end = text.indexOf("\n\n", list);
+  assert.ok(start >= 0 && list > start && end > list, `${job} harden-runner allowlist not found in ${workflow}`);
+  let block = text.slice(start, end + 1);
+  for (const host of hosts) {
+    const entry = `            ${host}:443\n`;
+    assert.ok(block.includes(entry), `${host} is not in the ${job} allowlist`);
+    block = block.replace(entry, "");
+  }
+  if (vertexAuth) {
+    const heading = `\n  ${job}:\n`;
+    const declaration = `      VERTEX_AUTH_EGRESS: ${vertexAuth}\n`;
+    const jobEnv = block.indexOf("\n    env:\n");
+    block = jobEnv >= 0 && jobEnv < block.indexOf("\n    steps:")
+      ? block.replace("\n    env:\n", `\n    env:\n${declaration}`)
+      : block.replace(heading, `${heading}    env:\n${declaration}`);
+  }
+  if (opts.edit) block = opts.edit(block);
+  const dir = mkdtempSync(path.join(tmpdir(), "egress-scope-"));
+  try {
+    const file = path.join(dir, path.basename(workflow));
+    writeFileSync(file, text.slice(0, start) + block + text.slice(end + 1));
+    const env = { ...process.env };
+    if (opts.config) {
+      env.EGRESS_CHECK_PROVIDER_CONFIG = path.join(dir, "config.json");
+      writeFileSync(env.EGRESS_CHECK_PROVIDER_CONFIG, JSON.stringify(opts.config));
+    }
+    if (collection) {
+      env.EGRESS_CHECK_COLLECTION = path.join(dir, "provider-harness.json");
+      writeFileSync(env.EGRESS_CHECK_COLLECTION, JSON.stringify(collection));
+    }
+    try {
+      execFileSync("bash", [path.join(REPO_ROOT, ".github/workflows/scripts/check-egress-allowlist.sh"), file], { encoding: "utf8", env, stdio: ["ignore", "pipe", "pipe"] });
+      return "";
+    } catch (err) {
+      // Another job of the same workflow failing is not this job's failure.
+      const lines = String(err.stderr).split("\n");
+      return lines.find((l) => l.includes(`job '${job}'`) || l.includes("::error::")) || (lines.some((l) => l.startsWith("FAIL ")) ? "" : String(err.stderr));
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+// named(line) is the set of entries a FAIL line says its job omits, for exact membership.
+const named = (line) => new Set((line.split("\n")[0].split(" but omits ")[1] || "").split(", ").map((h) => h.trim()));
+
+// proxyEgressFailure is jobEgressFailure for the test-proxy-e2e job in release-pipeline.yml.
+function proxyEgressFailure(hosts, collection, opts) {
+  return jobEgressFailure("release-pipeline.yml", "test-proxy-e2e", hosts, collection, undefined, opts);
+}
+
+// The proxy job runs only the rows proxy-smoke-manifest.json selects, so the check holds it
+// to those rows, the seeded config, the manifest's provider and token hosts and the hosts a
+// provider builds from its seeded keys (the regional Vertex host as well as the global one),
+// each as an exact host:port entry: a pattern match on a sibling host does not stand in for one.
+await test("the test-proxy-e2e egress check is scoped to the rows the proxy manifest selects", () => {
+  const block = readFileSync(path.join(REPO_ROOT, ".github/workflows/release-pipeline.yml"), "utf8").split("\n  test-proxy-e2e:")[1].split("\n      - name: Checkout repository")[0];
+  for (const host of ["cdn.jsdelivr.net", "texttospeech.googleapis.com"]) {
+    assert.ok(!block.includes(`${host}:443`), `${host} is reached by no selected row, yet test-proxy-e2e allowlists it`);
+  }
+  assert.ok(block.includes("router.huggingface.co:443"), "router.huggingface.co must stay allowlisted for the Hugging Face case below");
+  for (const host of ["api.anthropic.com", "oauth2.googleapis.com", "storage.googleapis.com", "huggingface.co", "aiplatform.googleapis.com", "us-central1-aiplatform.googleapis.com", "bedrock-runtime.us-east-1.amazonaws.com"]) {
+    const line = proxyEgressFailure([host]);
+    assert.ok(line.includes(`${host}:443`), `dropping ${host} from test-proxy-e2e passed the check: ${line}`);
+  }
+});
+
+// collectionWithProbe returns a copy of the harness collection that `mutate` changed, where
+// rows(folder, name) lists every request with that folder and name.
+function collectionWithProbe(mutate) {
+  const collection = JSON.parse(readFileSync(path.join(REPO_ROOT, "tests/e2e/api/collections/provider-harness.json"), "utf8"));
+  const rows = (folder, name) => {
+    const out = [];
+    const walk = (items, parent) => {
+      for (const it of items || []) {
+        if (Array.isArray(it.item)) walk(it.item, it.name);
+        else if (parent === folder && it.name === name) out.push(it);
+      }
+    };
+    walk(collection.item, "");
+    return out;
+  };
+  mutate(collection, rows);
+  return collection;
+}
+
+const addScript = (item, listen, line) => {
+  item.event = item.event || [];
+  item.event.push({ listen, script: { type: "text/javascript", exec: [line] } });
+};
+
+const probeRequest = (name, url, testLine) => ({
+  name,
+  event: testLine ? [{ listen: "test", script: { type: "text/javascript", exec: [testLine] } }] : [],
+  request: { method: "GET", header: [], url },
+});
+
+// The census is the runner's own selection: every row a manifest key matches, the producers
+// its scripts read, and the cleanup rows of producers that run. A host reached only through
+// one of those paths fails the check.
+await test("the test-proxy-e2e egress check requires hosts reached only through the runner's selection", () => {
+  const second = collectionWithProbe((_, rows) => {
+    const matches = rows("Gemini / GenAI (10 latest)", "gemini/gemini-2.5-flash");
+    assert.ok(matches.length > 1, "the manifest key no longer matches two rows");
+    addScript(matches[1], "test", "// https://second-row.egress-probe.dev/check");
+  });
+  const secondLine = proxyEgressFailure([], second);
+  assert.ok(named(secondLine).has("second-row.egress-probe.dev:443"), `a host in the second matching row passed the check: ${secondLine}`);
+
+  const producer = collectionWithProbe((collection, rows) => {
+    addScript(rows("OpenAI (10 latest)", "openai/gpt-4o-mini")[0], "prerequest", 'pm.collectionVariables.get("egressProbeToken");');
+    collection.item.unshift({ name: "egress probe producers", item: [probeRequest("egress probe token", "https://script-producer.egress-probe.dev/token", 'pm.collectionVariables.set("egressProbeToken", "1");')] });
+  });
+  const producerLine = proxyEgressFailure([], producer);
+  assert.ok(named(producerLine).has("script-producer.egress-probe.dev:443"), `a host in a script-read producer passed the check: ${producerLine}`);
+
+  const cleanup = collectionWithProbe((collection, rows) => {
+    addScript(rows("OpenAI (10 latest)", "openai/gpt-4o-mini")[0], "test", 'pm.collectionVariables.set("egressProbeObject", "1");');
+    collection.item.push({ name: "egress probe cleanups", item: [probeRequest("cleanup: egress probe object", "https://cleanup-row.egress-probe.dev/{{egressProbeObject}}")] });
+  });
+  const cleanupLine = proxyEgressFailure([], cleanup);
+  assert.ok(named(cleanupLine).has("cleanup-row.egress-probe.dev:443"), `a host in an included cleanup row passed the check: ${cleanupLine}`);
+});
+
+// The core test jobs run the whole harness sweep, so the check holds them to every host the
+// collection, the seeded config and the Go provider source name, minus the hosts no runner
+// dials, each as an exact host:port entry. omitted(line) lists what a FAIL line names.
+const CORE_TEST_JOBS = [
+  ["release-pipeline.yml", "test-core"],
+  ["run-core-tests.yml", "run-core-tests"],
+];
+const omitted = (line) => [...named(line)];
+
+await test("the core test jobs pass the egress allowlist check", () => {
+  for (const [workflow, job] of CORE_TEST_JOBS) {
+    assert.strictEqual(jobEgressFailure(workflow, job, []), "", `${job} in ${workflow} fails the egress check`);
+  }
+});
+
+// A host the sweep really dials cannot leave a core job's allowlist: the PDF a Vertex
+// Responses row passes as a file_url (Bifrost downloads it), the Chirp speech host, the
+// PDF the document-input rows pass by URL, and the Go-built Vertex reranker host.
+await test("dropping a host the full harness sweep dials fails the core test jobs", () => {
+  const needed = ["cdn.jsdelivr.net", "texttospeech.googleapis.com", "www.berkshirehathaway.com", "discoveryengine.googleapis.com"];
+  for (const [workflow, job] of CORE_TEST_JOBS) {
+    const names = omitted(jobEgressFailure(workflow, job, needed));
+    for (const host of needed) {
+      assert.ok(names.includes(`${host}:443`), `dropping ${host} from ${job} in ${workflow} passed the check: ${names.join(", ")}`);
+    }
+  }
+});
+
+// Each of those hosts is dialled over HTTPS, so its entry must be on 443: the PDF the
+// gateway downloads and the Go-built speech host on port 80 open nothing the sweep uses.
+await test("a core job that allowlists a dialled HTTPS host on port 80 fails the egress check", () => {
+  const hosts = ["cdn.jsdelivr.net", "texttospeech.googleapis.com"];
+  const onPort80 = (block) => hosts.reduce((text, host) => {
+    assert.ok(text.includes(`            ${host}:443\n`), `${host}:443 is not in the allowlist`);
+    return text.replace(`            ${host}:443\n`, `            ${host}:80\n`);
+  }, block);
+  for (const [workflow, job] of CORE_TEST_JOBS) {
+    const line = jobEgressFailure(workflow, job, [], undefined, undefined, { edit: onPort80 });
+    assert.deepStrictEqual(omitted(line), hosts.map((h) => `${h}:443`), `${job} in ${workflow} passed with its HTTPS hosts on port 80: ${line}`);
+  }
+});
+
+// harden-runner endpoint tokens of `job` in `workflow`, read through PyYAML the way the
+// checker reads them.
+function allowlistTokens(workflow, job) {
+  requireEgressCheckPrerequisites();
+  const script = [
+    "import sys, yaml",
+    "job = yaml.safe_load(open(sys.argv[1]))['jobs'][sys.argv[2]]",
+    "step = next(s for s in job['steps'] if 'step-security/harden-runner' in (s.get('uses') or ''))",
+    "print('\\n'.join((step.get('with') or {}).get('allowed-endpoints', '').split()))",
+  ].join("\n");
+  const out = execFileSync("python3", ["-c", script, path.join(REPO_ROOT, ".github/workflows", workflow), job], { encoding: "utf8" });
+  return out.split("\n").filter(Boolean);
+}
+
+// Hosts the harness only names (doc links, namespaces, Origin headers, refused configs,
+// .invalid targets, URLs the provider fetches) are exempt, so the credential-bearing core
+// jobs carry no egress for any of them.
+const NAMED_ONLY_HOSTS = [
+  "ai.google.dev", "code.claude.com", "learn.microsoft.com", "www.w3.org", "www.ietf.org", "petstore3.swagger.io",
+  "evil.example", "inspector.example.com", "unlisted.example", "other-mcp.invalid", "auth.example.invalid", "mcp.example.invalid",
+  "idp.example", "harness-endpoint-guard.example.invalid", "harness-plugin-guard.example.invalid", "harness-credential-guard.example.invalid",
+  "harness-lib-installed.invalid", "does-not-resolve.invalid", "dbx-fixture-workspace.invalid", "does-not-exist-h150.invalid",
+  "mcp.deepwiki.com", "www.wikipedia.org", "does-not-exist-h146.search.windows.net", "replace-me.search.windows.net",
+];
+
+await test("the core test jobs get no egress for hosts the harness only names", () => {
+  assert.strictEqual(NAMED_ONLY_HOSTS.length, 24);
+  for (const [workflow, job] of CORE_TEST_JOBS) {
+    const hosts = new Set(allowlistTokens(workflow, job).map((t) => t.replace(/:\d+$/, "")));
+    assert.ok(hosts.has("api.openai.com"), `no allowlist read for ${job} in ${workflow}`);
+    for (const host of [...NAMED_ONLY_HOSTS, "sts.googleapis.com", "iamcredentials.googleapis.com"]) {
+      assert.ok(!hosts.has(host), `${job} in ${workflow} allowlists ${host}, which no runner dials`);
+    }
+  }
+});
+
+// An exemption covers the places a host is only named. The same host as a request URL, or
+// as a literal URL in a script outside its comments and assertions, is dialled, so it fails
+// the check in the full census and in the scoped one.
+await test("a request to an exempt host fails the egress check in both censuses", () => {
+  const direct = collectionWithProbe((collection) => {
+    collection.item.push({ name: "egress probe exempt hosts", item: [
+      probeRequest("egress probe request to an exempt host", "https://petstore3.swagger.io/api/v3/pet/1"),
+      probeRequest("egress probe request to a long-standing exempt host", "https://en.wikipedia.org/wiki/Probe"),
+      probeRequest("egress probe script fetch to an exempt host", "{{baseUrl}}/health", "pm.sendRequest('https://www.w3.org/2001/10/synthesis', function () {});"),
+    ] });
+  });
+  for (const [workflow, job] of CORE_TEST_JOBS) {
+    const names = omitted(jobEgressFailure(workflow, job, [], direct));
+    for (const host of ["petstore3.swagger.io:443", "en.wikipedia.org:443", "www.w3.org:443"]) {
+      assert.ok(names.includes(host), `a request to exempt ${host} passed the full census for ${job}: ${names.join(", ")}`);
+    }
+  }
+  const selected = collectionWithProbe((collection, rows) => {
+    const row = rows("OpenAI (10 latest)", "openai/gpt-4o-mini")[0];
+    addScript(row, "prerequest", 'pm.collectionVariables.get("egressProbeToken");');
+    addScript(row, "test", "pm.sendRequest({ url: 'https://docs.x.ai/probe', method: 'GET' }, function () {});");
+    collection.item.unshift({ name: "egress probe producers", item: [probeRequest("egress probe token", "https://www.youtube.com/probe", 'pm.collectionVariables.set("egressProbeToken", "1");')] });
+  });
+  const line = proxyEgressFailure([], selected);
+  for (const endpoint of ["www.youtube.com:443", "docs.x.ai:443"]) {
+    assert.ok(line.includes(endpoint), `a request to exempt ${endpoint} passed the scoped census: ${line}`);
+  }
+});
+
+// selectedProbe returns a collection whose proxy selection runs `producer` (a script-read
+// producer of a selected OpenAI row) and that row with `testLine` as a test script.
+const selectedProbe = (producer, testLine) => collectionWithProbe((collection, rows) => {
+  const row = rows("OpenAI (10 latest)", "openai/gpt-4o-mini")[0];
+  addScript(row, "prerequest", 'pm.collectionVariables.get("egressProbeToken");');
+  if (testLine) addScript(row, "test", testLine);
+  if (producer) {
+    addScript(producer, "test", 'pm.collectionVariables.set("egressProbeToken", "1");');
+    collection.item.unshift({ name: "egress probe producers", item: [producer] });
+  }
+});
+
+// A script that fetches and asserts on one line still fetches: only the pm.expect(...) call,
+// its matcher chain and the pm.test name are names, whatever line they sit on.
+await test("a fetch on the line of its assertion fails the egress check in both censuses", () => {
+  const line = "pm.sendRequest('https://en.wikipedia.org/probe', function (e, r) { pm.test('answers like https://www.w3.org/ok (see docs)', function () { pm.expect(e, 'https://docs.x.ai/a').to.eql(null); pm.expect(r.text()).to.include('https://petstore3.swagger.io/x'); }); });";
+  const full = collectionWithProbe((collection) => collection.item.push({ name: "egress probe one-line fetch", item: [probeRequest("egress probe fetch and assertion", "{{baseUrl}}/health", line)] }));
+  for (const [workflow, job] of CORE_TEST_JOBS) {
+    const names = omitted(jobEgressFailure(workflow, job, [], full));
+    assert.deepStrictEqual(names, ["en.wikipedia.org:443"], `${job}: only the fetched host is required of a one-line fetch and assertion`);
+  }
+  const scoped = proxyEgressFailure([], selectedProbe(null, line));
+  assert.deepStrictEqual(omitted(scoped), ["en.wikipedia.org:443"], `the scoped census: ${scoped}`);
+});
+
+// A request's destination is the authority of its URL, in whichever form Postman stores it:
+// a raw string, a url object without raw, or a {{variable}} the collection defines. A URL
+// inside the query string is a value, not a destination.
+await test("a request's destination is its URL authority in every form, in both censuses", () => {
+  const parts = () => ({ ...probeRequest("egress probe url parts", ""), request: { method: "GET", header: [], url: { protocol: "https", host: ["en", "wikipedia", "org"], path: ["api", "v3", "pet"] } } });
+  const query = () => probeRequest("egress probe url in a query", "https://www.youtube.com/probe?next=https://docs.x.ai/a&ref=http%3A%2F%2Fx");
+  const variable = () => probeRequest("egress probe variable url", "{{egressProbeOrigin}}/wiki/Probe");
+  const withVariable = (collection) => {
+    collection.variable.push({ key: "egressProbeOrigin", value: "https://{{egressProbeHost}}:8443" }, { key: "egressProbeHost", value: "en.wikipedia.org" });
+    return collection;
+  };
+  const cases = [
+    ["a url object without raw", parts, ["en.wikipedia.org:443"]],
+    ["an absolute URL in the query", query, ["www.youtube.com:443"]],
+    ["a URL through collection variables", variable, ["en.wikipedia.org:8443"]],
+  ];
+  for (const [what, build, expected] of cases) {
+    const full = withVariable(collectionWithProbe((collection) => collection.item.push({ name: "egress probe url forms", item: [build()] })));
+    for (const [workflow, job] of CORE_TEST_JOBS) {
+      assert.deepStrictEqual(omitted(jobEgressFailure(workflow, job, [], full)), expected, `${what} in the full census for ${job}`);
+    }
+    const scoped = proxyEgressFailure([], withVariable(selectedProbe(build())));
+    assert.deepStrictEqual(omitted(scoped), expected, `${what} in the scoped census: ${scoped}`);
+  }
+});
+
+// The full census holds a request and a token exchange to the exact host:port entry, as the
+// scoped one does: the same host on another port does not open the port they use.
+await test("another port of a host a core job dials does not satisfy the egress check", () => {
+  const direct = collectionWithProbe((collection) => collection.item.push({ name: "egress probe ports", item: [probeRequest("egress probe https request", "https://petstore3.swagger.io/api/v3/pet/1")] }));
+  const onPort80 = (...hosts) => (block) => block.replace("allowed-endpoints: >\n", `allowed-endpoints: >\n${hosts.map((h) => `            ${h}:80\n`).join("")}`);
+  for (const [workflow, job] of CORE_TEST_JOBS) {
+    const request = jobEgressFailure(workflow, job, [], direct, undefined, { edit: onPort80("petstore3.swagger.io") });
+    assert.deepStrictEqual(omitted(request), ["petstore3.swagger.io:443"], `${job}: a :80 entry stood in for an https request: ${request}`);
+    const exchange = jobEgressFailure(workflow, job, [], undefined, "aws-federation-impersonation", { edit: onPort80("sts.googleapis.com", "iamcredentials.googleapis.com") });
+    assert.deepStrictEqual(omitted(exchange), ["iamcredentials.googleapis.com:443", "sts.googleapis.com:443"], `${job}: a :80 entry stood in for the token exchange: ${exchange}`);
+  }
+});
+
+// The Vertex AWS workload identity exchange always reaches Google STS, and IAM Credentials
+// only to impersonate a service account. A harness source that configures it, in a body, a
+// script, a collection variable or a seeded key, requires those hosts, read one credential
+// at a time; a job whose secret credentials federate declares it.
+const STS = "sts.googleapis.com:443";
+const IAM = "iamcredentials.googleapis.com:443";
+// The proxy job allowlists both exchange hosts, so its cases drop them first.
+const EXCHANGE_HOSTS = ["sts.googleapis.com", "iamcredentials.googleapis.com"];
+const SERVICE_ACCOUNT = "sa@p.iam.gserviceaccount.com";
+const federatedKey = (identity, extra = {}) => ({ name: "egress-probe", vertex_key_config: { project_id: "p", region: "global", aws_workload_identity: identity, ...extra } });
+const keyRequest = (raw) => ({ name: "egress probe vertex key", event: [], request: { method: "POST", header: [], url: "{{baseUrl}}/api/providers/vertex/keys", body: { mode: "raw", raw } } });
+const withRow = (item) => collectionWithProbe((collection) => collection.item.push({ name: "egress probe workload identity", item: [item] }));
+const externalAccount = (extra = {}) => JSON.stringify({ type: "external_account", audience: "a", credential_source: { environment_id: "aws1" }, ...extra });
+const IMPERSONATION_URL = "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/sa:generateAccessToken";
+
+await test("AWS workload identity needs Google STS, and IAM Credentials only with impersonation", () => {
+  const scripted = { ...probeRequest("egress probe vertex key from a script", "{{baseUrl}}/health"), event: [{ listen: "prerequest", script: { type: "text/javascript", exec: ["var key = { vertex_key_config: { aws_workload_identity: { audience: 'a' } } };", "pm.variables.set('egressProbeKey', JSON.stringify(key));"] } }] };
+  const apart = collectionWithProbe((collection) => collection.item.push({ name: "egress probe workload identity", item: [
+    keyRequest(JSON.stringify(federatedKey({ audience: "a" }))),
+    { ...keyRequest(JSON.stringify({ name: "egress-probe-other", vertex_key_config: { project_id: "p", service_account_email: SERVICE_ACCOUNT } })), name: "egress probe unrelated key" },
+  ] }));
+  const cases = [
+    ["a key with aws_workload_identity", withRow(keyRequest(JSON.stringify(federatedKey({ audience: "a" })))), [STS]],
+    ["a direct federated key beside an unrelated impersonation field", apart, [STS]],
+    ["a key that impersonates through service_account_email", withRow(keyRequest(JSON.stringify(federatedKey({ audience: "a", service_account_email: SERVICE_ACCOUNT })))), [IAM, STS]],
+    ["a key built in a script", withRow(scripted), [STS]],
+    ["an AWS external_account credential that impersonates", withRow(keyRequest(JSON.stringify({ name: "egress-probe", vertex_key_config: { project_id: "p", auth_credentials: externalAccount({ service_account_impersonation_url: IMPERSONATION_URL }) } }))), [IAM, STS]],
+  ];
+  for (const [workflow, job] of CORE_TEST_JOBS) {
+    for (const [what, collection, expected] of cases) {
+      assert.deepStrictEqual(omitted(jobEgressFailure(workflow, job, [], collection)), expected, `${what} in ${job}`);
+    }
+  }
+});
+
+// IAM Credentials is called only for an impersonation field that has a value, on the
+// credential that federates: an empty or null field, or a field of another key in the same
+// body, does not require it.
+await test("an empty impersonation field, or one on another key, does not require IAM Credentials", () => {
+  const twoKeys = { keys: [federatedKey({ audience: "a" }), { name: "egress-probe-other", vertex_key_config: { project_id: "p", auth_credentials: "env.OTHER", service_account_email: SERVICE_ACCOUNT } }] };
+  const cases = [
+    ["an empty service_account_email", federatedKey({ audience: "a", service_account_email: "" }), [STS]],
+    ["a null service_account_email", federatedKey({ audience: "a", service_account_email: null }), [STS]],
+    ["an empty service_account_impersonation_url", { name: "egress-probe", vertex_key_config: { project_id: "p", auth_credentials: externalAccount({ service_account_impersonation_url: "" }) } }, [STS]],
+    ["a null aws_workload_identity beside an impersonation field", federatedKey(null, { service_account_email: SERVICE_ACCOUNT }), [""]],
+    ["an impersonation field on another key of the same body", twoKeys, [STS]],
+    ["two keys of one body, one of which impersonates", { keys: [twoKeys.keys[1], federatedKey({ audience: "a", service_account_email: SERVICE_ACCOUNT })] }, [IAM, STS]],
+  ];
+  for (const [workflow, job] of CORE_TEST_JOBS) {
+    for (const [what, body, expected] of cases) {
+      assert.deepStrictEqual(omitted(jobEgressFailure(workflow, job, [], withRow(keyRequest(JSON.stringify(body))))), expected, `${what} in ${job}`);
+    }
+  }
+});
+
+// A credential kept in a collection variable is read where a request or a script uses it.
+// An AWS external_account without a token_url exchanges at Google STS by default.
+await test("a federated credential in a collection variable requires the exchange hosts in both censuses", () => {
+  const variableBacked = (collection, credential) => {
+    collection.variable.push({ key: "egressProbeCredential", value: credential }, { key: "egressProbeAccount", value: "" });
+    return collection;
+  };
+  const body = '{"name":"egress-probe","vertex_key_config":{"project_id":"p","auth_credentials":{{egressProbeCredential}}}}';
+  const cases = [
+    ["without impersonation", JSON.stringify(externalAccount()), [STS]],
+    ["with impersonation", JSON.stringify(externalAccount({ service_account_impersonation_url: IMPERSONATION_URL })), [IAM, STS]],
+  ];
+  for (const [what, credential, expected] of cases) {
+    for (const [workflow, job] of CORE_TEST_JOBS) {
+      assert.deepStrictEqual(omitted(jobEgressFailure(workflow, job, [], variableBacked(withRow(keyRequest(body)), credential))), expected, `a variable-backed external_account ${what} in ${job}`);
+    }
+    const scoped = proxyEgressFailure(EXCHANGE_HOSTS, variableBacked(selectedProbe(keyRequest(body)), credential));
+    assert.deepStrictEqual(omitted(scoped), expected, `a variable-backed external_account ${what} in the scoped census: ${scoped}`);
+  }
+  const emptyVariable = variableBacked(withRow(keyRequest(JSON.stringify(federatedKey({ audience: "a", service_account_email: "{{egressProbeAccount}}" })))), "{}");
+  assert.deepStrictEqual(omitted(jobEgressFailure(...CORE_TEST_JOBS[0], [], emptyVariable)), [STS], "a service_account_email variable that resolves to nothing");
+});
+
+// Seeded keys are read one at a time, and a scoped job reads only the keys that serve the
+// models its selection names.
+await test("seeded keys are classified one by one, and a scoped job reads only the keys it selects", () => {
+  const seeded = (...keys) => {
+    const config = JSON.parse(readFileSync(path.join(REPO_ROOT, "tests/integrations/python/config.json"), "utf8"));
+    config.providers.vertex.keys.push(...keys);
+    return config;
+  };
+  const key = (name, models, identity, extra) => ({ ...federatedKey(identity, extra), name, value: "", models, weight: 1 });
+  const direct = key("egress-probe-direct", ["*"], { audience: "a", service_account_email: "" });
+  const stray = { name: "egress-probe-stray", value: "", models: ["*"], weight: 1, vertex_key_config: { project_id: "p", region: "global", auth_credentials: "env.VERTEX_CREDENTIALS", service_account_email: SERVICE_ACCOUNT } };
+  const impersonating = (models) => key("egress-probe-impersonating", models, { audience: "a", service_account_email: SERVICE_ACCOUNT });
+  for (const [workflow, job] of CORE_TEST_JOBS) {
+    assert.deepStrictEqual(omitted(jobEgressFailure(workflow, job, [], undefined, undefined, { config: seeded(direct, stray) })), [STS], `fields of two seeded keys combined in ${job}`);
+    assert.deepStrictEqual(omitted(jobEgressFailure(workflow, job, [], undefined, undefined, { config: seeded(direct, impersonating(["egress-probe-unselected-model"])) })), [IAM, STS], `the full census skipped a seeded key in ${job}`);
+  }
+  assert.deepStrictEqual(omitted(proxyEgressFailure(EXCHANGE_HOSTS, undefined, { config: seeded(direct, stray) })), [STS], "fields of two seeded keys combined in the scoped census");
+  assert.strictEqual(proxyEgressFailure(EXCHANGE_HOSTS, undefined, { config: seeded(impersonating(["egress-probe-unselected-model"])) }), "", "a key no selected model can use required the exchange hosts of the scoped job");
+  assert.deepStrictEqual(omitted(proxyEgressFailure(EXCHANGE_HOSTS, undefined, { config: seeded(impersonating(["*"])) })), [IAM, STS], "a key the selection can use");
+});
+
+await test("a job declaring AWS federated Vertex credentials needs the exchange hosts it declares", () => {
+  for (const [workflow, job] of CORE_TEST_JOBS) {
+    assert.deepStrictEqual(omitted(jobEgressFailure(workflow, job, [], undefined, "aws-federation")), [STS], `declared aws-federation in ${job}`);
+    assert.deepStrictEqual(omitted(jobEgressFailure(workflow, job, [], undefined, "aws-federation-impersonation")), [IAM, STS], `declared aws-federation-impersonation in ${job}`);
+    assert.strictEqual(jobEgressFailure(workflow, job, [], undefined, "none"), "", `an explicit none failed ${job}`);
+    const unknown = jobEgressFailure(workflow, job, [], undefined, "aws");
+    assert.ok(unknown.includes("a known VERTEX_AUTH_EGRESS value") && unknown.includes("or leave it unset"), `an unknown declaration passed in ${job}: ${unknown}`);
+  }
+  assert.strictEqual(proxyEgressFailure(["sts.googleapis.com"]), "", "the proxy job needs STS without a declaration");
+  const proxyDeclared = jobEgressFailure("release-pipeline.yml", "test-proxy-e2e", ["sts.googleapis.com"], undefined, "aws-federation");
+  assert.ok(named(proxyDeclared).has("sts.googleapis.com:443"), `a declaration on the scoped proxy job did not require STS: ${proxyDeclared}`);
+});
+
+// Only the job's env is read, so a declaration written on a step would be ignored: the
+// check fails and names the step.
+await test("a VERTEX_AUTH_EGRESS set on a step fails the egress check and names the step", () => {
+  const onStep = (block) => block.replace("\n        with:\n          egress-policy: block", "\n        env:\n          VERTEX_AUTH_EGRESS: aws-federation\n        with:\n          egress-policy: block");
+  for (const [workflow, job] of [...CORE_TEST_JOBS, ["release-pipeline.yml", "test-proxy-e2e"]]) {
+    const line = jobEgressFailure(workflow, job, [], undefined, undefined, { edit: onStep });
+    assert.ok(line.includes(`job '${job}'`) && line.includes("a job-level VERTEX_AUTH_EGRESS (step 'Harden Runner' sets it"), `a step-level declaration passed in ${job}: ${line}`);
+  }
+});
+
 // The manifest's hosts are regular expressions (api\.openai\.com), read into bash and
 // matched with grep -E, so they must reach grep unescaped: one concrete host per pattern
 // in the proxy's log must satisfy every pillar.
 await test("assert_cell_routes matches the manifest's host patterns against the proxy log", () => {
-  const fn = ["cell_proxy_hosts", "assert_cell_routes"].map(shellFunction).join("\n");
-  assert.ok(shellFunction("assert_cell_routes"), "assert_cell_routes() not found");
-  const manifest = JSON.parse(readFileSync(path.join(REPO_ROOT, "tests/e2e/api/collections/proxy-smoke-manifest.json"), "utf8"));
-  const concrete = (pattern) =>
-    pattern.replace(/^\\\./, "gw.").replace(/\(([^|)]+)\|[^)]*\)/g, "$1").replace(/\[a-z0-9-\]\+/g, "us-east-1").replace(/\\\./g, ".");
-  const log = [...new Set(manifest.pillars.flatMap((p) => [...p.hosts, ...(p.token_hosts || [])].map(concrete)))].map((h) => `${h}:443`).join("\n");
-  const dir = mkdtempSync(path.join(tmpdir(), "proxy-matrix-routes-"));
-  writeFileSync(path.join(dir, "seen"), log + "\n");
-  const script = `set -euo pipefail
-MANIFEST="${path.join(REPO_ROOT, "tests/e2e/api/collections/proxy-smoke-manifest.json")}"
-SEEN="$1/seen"; PROXY_HTTP_PORT=3128; PROXY_INFRA_PORT=3129
-proxy_hosts_on_port() { if [ "$1" = 3128 ]; then cat "$SEEN"; fi; }
-proxy_hosts_on_port_since() { :; }
-${fn}
-assert_cell_routes global http
-`;
-  let result = { status: 0, stderr: "" };
-  try {
-    execFileSync("bash", ["-c", script, "bash", dir], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
-  } catch (err) {
-    result = { status: err.status, stderr: String(err.stderr) };
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-  assert.strictEqual(result.status, 0, `every manifest host is in the proxy log, yet the routes failed: ${result.stderr}`);
+  assertManifestRoutes(path.join(REPO_ROOT, "tests/e2e/api/collections/proxy-smoke-manifest.json"));
 });
 
 // The cells boot the python profile, whose vector store is a Weaviate on localhost:9000.
@@ -339,9 +818,10 @@ await test("seed_cell turns off the profile's vector store in every mode", () =>
   for (const mode of ["global", "provider", "env"]) {
     const dir = mkdtempSync(path.join(tmpdir(), "proxy-matrix-seed-"));
     const script = `set -euo pipefail
+: "\${PROFILE:?}"
 APP_DIR="$1/app"; PROXY_DIR="$1"; NO_PROXY_LIST=localhost; INFRA_PROXY=http://127.0.0.1:3129; CA_BUNDLE=""
 PROXY_USER=u; PROXY_PASS=p
-harness_seed_app_dir() { mkdir -p "$1"; cp "${profile}" "$1/config.json"; }
+harness_seed_app_dir() { mkdir -p "$1"; cp "$PROFILE" "$1/config.json"; }
 cell_proxy_url() { echo "http://127.0.0.1:3128"; }
 ${fn}
 seed_cell ${mode} http
@@ -349,7 +829,7 @@ jq -c '.vector_store.enabled' "$APP_DIR/config.json"
 `;
     let out;
     try {
-      out = execFileSync("bash", ["-c", script, "bash", dir], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+      out = execFileSync("bash", ["-c", script, "bash", dir], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, PROFILE: profile } });
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -408,8 +888,8 @@ await test("a token exchange made only at gateway startup still counts for its p
   const dir = mkdtempSync(path.join(tmpdir(), "proxy-matrix-startup-"));
   writeFileSync(path.join(dir, "inference"), inference.join("\n") + "\n");
   const script = `set -euo pipefail
+: "\${MANIFEST:?}"
 WORK_DIR="$1"; APP_DIR="$1/app"; REPO_ROOT="$1"; PROXY_DIR="$1/proxies"; PORT=0; RERUN_ATTEMPTS=0
-MANIFEST="${path.join(REPO_ROOT, "tests/e2e/api/collections/proxy-smoke-manifest.json")}"
 PROXY_HTTP_PORT=3128; PROXY_INFRA_PORT=3129; PROXY_LOG_SETTLE_SECONDS=1
 mkdir -p "$REPO_ROOT/tmp" "$PROXY_DIR"
 SOCKS_LOG="$PROXY_DIR/microsocks.log"
@@ -431,7 +911,7 @@ echo "result=$(get_cell_result provider-socks5)"
 `;
   let out = "";
   try {
-    out = execFileSync("bash", ["-c", script, "bash", dir], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+    out = execFileSync("bash", ["-c", script, "bash", dir], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, MANIFEST: path.join(REPO_ROOT, "tests/e2e/api/collections/proxy-smoke-manifest.json") } });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -457,8 +937,8 @@ await test("a provider connection opened at startup and reused counts only in a 
     const dir = mkdtempSync(path.join(tmpdir(), "proxy-matrix-reuse-"));
     writeFileSync(path.join(dir, "smoke"), smoke.join("\n") + "\n");
     const script = `set -euo pipefail
+: "\${MANIFEST:?}"
 WORK_DIR="$1"; APP_DIR="$1/app"; REPO_ROOT="$1"; PROXY_DIR="$1/proxies"; PORT=0; RERUN_ATTEMPTS=0; OVERALL=0
-MANIFEST="${path.join(REPO_ROOT, "tests/e2e/api/collections/proxy-smoke-manifest.json")}"
 PROXY_HTTP_PORT=3128; PROXY_INFRA_PORT=3129; PROXY_LOG_SETTLE_SECONDS=1
 mkdir -p "$REPO_ROOT/tmp" "$PROXY_DIR"
 LOG="$PROXY_DIR/cell.log"
@@ -479,7 +959,7 @@ run_cell ${cell} 2>&1
 echo "result=$(get_cell_result ${cell})"
 `;
     try {
-      return execFileSync("bash", ["-c", script, "bash", dir], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+      return execFileSync("bash", ["-c", script, "bash", dir], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, MANIFEST: path.join(REPO_ROOT, "tests/e2e/api/collections/proxy-smoke-manifest.json") } });
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -610,8 +1090,8 @@ await test("an infra tunnel opened before the reset is not a leak, one opened af
     const dir = mkdtempSync(path.join(tmpdir(), "proxy-matrix-infra-"));
     writeFileSync(path.join(dir, "smoke"), smoke.join("\n") + "\n");
     const script = `set -euo pipefail
+: "\${MANIFEST:?}"
 WORK_DIR="$1"; APP_DIR="$1/app"; REPO_ROOT="$1"; PROXY_DIR="$1/proxies"; PORT=0; RERUN_ATTEMPTS=0; OVERALL=0
-MANIFEST="${path.join(REPO_ROOT, "tests/e2e/api/collections/proxy-smoke-manifest.json")}"
 PROXY_HTTP_PORT=3128; PROXY_INFRA_PORT=3130; PROXY_LOG_SETTLE_SECONDS=1
 mkdir -p "$REPO_ROOT/tmp" "$PROXY_DIR"
 LOG="$PROXY_DIR/squid-access.log"
@@ -635,7 +1115,7 @@ run_cell global-http 2>&1
 echo "result=$(get_cell_result global-http)"
 `;
     try {
-      return execFileSync("bash", ["-c", script, "bash", dir], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+      return execFileSync("bash", ["-c", script, "bash", dir], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, MANIFEST: path.join(REPO_ROOT, "tests/e2e/api/collections/proxy-smoke-manifest.json") } });
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -756,9 +1236,10 @@ await test("seed_cell gives the relays the cell's proxy and the fixture's addres
   for (const mode of Object.keys(want)) {
     const dir = mkdtempSync(path.join(tmpdir(), "proxy-matrix-relays-"));
     const script = `set -euo pipefail
+: "\${PROFILE:?}"
 APP_DIR="$1/app"; PROXY_DIR="$1"; NO_PROXY_LIST=localhost; INFRA_PROXY=http://127.0.0.1:3129; CA_BUNDLE=""
 PROXY_USER=u; PROXY_PASS=p; RELAY_UPSTREAM_IP=10.1.2.3
-harness_seed_app_dir() { mkdir -p "$1"; cp "${profile}" "$1/config.json"; }
+harness_seed_app_dir() { mkdir -p "$1"; cp "$PROFILE" "$1/config.json"; }
 cell_proxy_url() { echo "http://127.0.0.1:3128"; }
 ${fn}
 seed_cell ${mode} http
@@ -766,7 +1247,7 @@ jq -c '.relays' "$APP_DIR/config.json"
 `;
     let out;
     try {
-      out = execFileSync("bash", ["-c", script, "bash", dir], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+      out = execFileSync("bash", ["-c", script, "bash", dir], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, PROFILE: profile } });
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -789,7 +1270,7 @@ await test("assert_cell_routes resolves RELAY_UPSTREAM to the relay fixture's ad
   const run = (seen) => {
     writeFileSync(path.join(dir, "seen"), seen);
     const script = `set -euo pipefail
-MANIFEST="${manifest}"; RELAY_UPSTREAM_IP=10.1.2.3
+MANIFEST="$1/manifest.json"; RELAY_UPSTREAM_IP=10.1.2.3
 SEEN="$1/seen"; PROXY_HTTP_PORT=3128; PROXY_INFRA_PORT=3130
 proxy_hosts_on_port() { if [ "$1" = 3128 ]; then cat "$SEEN"; fi; }
 proxy_hosts_on_port_since() { :; }
@@ -891,6 +1372,13 @@ await test("push and default dispatch runs stay off the tests-only path", () => 
     assert.strictEqual(code, 0, `${JSON.stringify(trigger)}: ${output}`);
     assert.strictEqual(output.trim(), "tests-only=false", JSON.stringify(trigger));
   }
+});
+
+await test("tests_only applies the same exclusions as --skip-core-test", () => {
+  const jobs = releasePipelineJobs();
+  assert.ok(jobs.get("check-skip").block.includes("skip-core-test: ${{ steps.tests_only.outputs.tests-only == 'true' && 'true' || steps.check.outputs.skip-core-test }}"));
+  const excluded = [...jobs].filter(([, job]) => job.cond.includes("needs.check-skip.outputs.skip-core-test != 'true'"));
+  assert.deepStrictEqual(excluded.map(([name]) => name).sort(), ["test-core", "test-core-integrations", "test-proxy-e2e"]);
 });
 
 // Every test job is gated on a module's needs-release flag, so tests-only must force all of them on,

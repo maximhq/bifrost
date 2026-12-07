@@ -25,6 +25,11 @@ type pricingOverrideTestGovernanceManager struct{}
 func (pricingOverrideTestGovernanceManager) GetGovernanceData(ctx context.Context) *governance.GovernanceData {
 	return nil
 }
+
+// OverlayLiveUsage changes nothing: the fake has no governance store.
+func (pricingOverrideTestGovernanceManager) OverlayLiveUsage(context.Context, [][]configstoreTables.TableBudget, []*configstoreTables.TableRateLimit) bool {
+	return false
+}
 func (pricingOverrideTestGovernanceManager) ResetBudgetUsageInMemory(context.Context, BudgetUsageResetOwner, []string) error {
 	return nil
 }
@@ -34,18 +39,24 @@ func (pricingOverrideTestGovernanceManager) AdoptCalendarAlignmentInMemory(conte
 func (pricingOverrideTestGovernanceManager) ReloadVirtualKey(context.Context, string, ...livestore.RefreshOption) (*configstoreTables.TableVirtualKey, error) {
 	return nil, nil
 }
+
+// RemoveVirtualKey does nothing.
 func (pricingOverrideTestGovernanceManager) RemoveVirtualKey(context.Context, string) error {
 	return nil
 }
 func (pricingOverrideTestGovernanceManager) ReloadTeam(context.Context, string, ...livestore.RefreshOption) (*configstoreTables.TableTeam, error) {
 	return nil, nil
 }
+
+// RemoveTeam does nothing.
 func (pricingOverrideTestGovernanceManager) RemoveTeam(context.Context, string) error {
 	return nil
 }
 func (pricingOverrideTestGovernanceManager) ReloadCustomer(context.Context, string, ...livestore.RefreshOption) (*configstoreTables.TableCustomer, error) {
 	return nil, nil
 }
+
+// RemoveCustomer does nothing.
 func (pricingOverrideTestGovernanceManager) RemoveCustomer(context.Context, string) error {
 	return nil
 }

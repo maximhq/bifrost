@@ -143,7 +143,11 @@
 			"sendBackRawResponseHint": "Sovrascrivi per singola richiesta con l'intestazione: <code>x-bf-send-back-raw-response: {{value}}</code>",
 			"storeRaw": "Memorizza richiesta/risposta non elaborate",
 			"storeRawHelp": "Salva i payload non elaborati di richiesta e risposta nei record di log.",
-			"storeRawHint": "Sovrascrivi per singola richiesta con l'intestazione: <code>x-bf-store-raw-request-response: {{value}}</code>"
+			"storeRawHint": "Sovrascrivi per singola richiesta con l'intestazione: <code>x-bf-store-raw-request-response: {{value}}</code>",
+			"rawMode": "Applica a",
+			"rawModeHelp": "Scegli se le impostazioni di richiesta/risposta non elaborate qui sopra si applicano a tutte le richieste o solo a quelle che hanno raggiunto il provider e sono fallite.",
+			"rawModeAll": "Tutte le richieste",
+			"rawModeErrorsOnly": "Solo richieste non riuscite"
 		},
 		"openaiConfig": "Configurazione OpenAI",
 		"network": {
@@ -1667,6 +1671,8 @@
 			"output_cost_per_standard_speech_audio_token_voice_live": "Output / token audio vocale standard (Voice Live)",
 			"input_cost_per_custom_speech_audio_token_voice_live": "Input / token audio vocale personalizzato (Voice Live)",
 			"output_cost_per_custom_speech_audio_token_voice_live": "Output / token audio vocale personalizzato (Voice Live)",
+			"output_cost_per_avatar_second": "Output / secondo di avatar",
+			"output_cost_per_custom_avatar_second": "Output / secondo di avatar personalizzato",
 			"output_cost_per_video_token": "Output / token video",
 			"input_cost_per_image_token": "Input / token immagine",
 			"input_cost_per_image": "Input / immagine",
@@ -2180,8 +2186,8 @@
 				"estimateBackfill_one": "{{count}} richiesta precedente all'attivazione dei suggerimenti viene prima incorporata dal suo log.",
 				"estimateBackfill_other": "{{count}} richieste precedenti all'attivazione dei suggerimenti vengono prima incorporate dai loro log.",
 				"estimateBackfillUnknown": "Le richieste precedenti, di prima dell'attivazione dei suggerimenti, potrebbero essere incorporate prima dai rispettivi log; non è stato possibile stabilire quante.",
-				"captureUnavailableEmbedded": "I suggerimenti richiedono un archivio vettoriale condiviso come Weaviate, Qdrant, Redis o Pinecone. L'archivio vettoriale di questo gateway è Chromem, che conserva i vettori nella memoria di ciascun gateway, quindi le richieste non vengono acquisite per i suggerimenti.",
-				"captureUnavailableNone": "I suggerimenti richiedono un archivio vettoriale condiviso come Weaviate, Qdrant, Redis o Pinecone in cui conservare le richieste acquisite. Non ne è configurato nessuno, quindi le richieste non vengono acquisite per i suggerimenti.",
+				"captureUnavailableEmbedded": "I suggerimenti richiedono un archivio vettoriale condiviso come Weaviate, Qdrant, Redis, Pinecone o pgvector. L'archivio vettoriale di questo gateway è Chromem, che conserva i vettori nella memoria di ciascun gateway, quindi le richieste non vengono acquisite per i suggerimenti.",
+				"captureUnavailableNone": "I suggerimenti richiedono un archivio vettoriale condiviso come Weaviate, Qdrant, Redis, Pinecone o pgvector in cui conservare le richieste acquisite. Non ne è configurato nessuno, quindi le richieste non vengono acquisite per i suggerimenti.",
 				"runInBackground": "Viene eseguito in background nel tuo gateway, fuori dal percorso delle richieste.",
 				"runStart": "Avvia esecuzione",
 				"stale": "Frasi modificate da allora",

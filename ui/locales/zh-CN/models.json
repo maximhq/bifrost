@@ -143,7 +143,11 @@
 			"sendBackRawResponseHint": "可用请求头按请求覆盖：<code>x-bf-send-back-raw-response: {{value}}</code>",
 			"storeRaw": "存储原始请求/响应",
 			"storeRawHelp": "将原始请求和响应载荷持久化到日志记录中。",
-			"storeRawHint": "可用请求头按请求覆盖：<code>x-bf-store-raw-request-response: {{value}}</code>"
+			"storeRawHint": "可用请求头按请求覆盖：<code>x-bf-store-raw-request-response: {{value}}</code>",
+			"rawMode": "应用范围",
+			"rawModeHelp": "选择上述原始请求/响应设置是应用于所有请求，还是仅应用于已到达提供商并失败的请求。",
+			"rawModeAll": "所有请求",
+			"rawModeErrorsOnly": "仅失败的请求"
 		},
 		"openaiConfig": "OpenAI 配置",
 		"network": {
@@ -1667,6 +1671,8 @@
 			"output_cost_per_standard_speech_audio_token_voice_live": "输出 / 标准语音音频 token（Voice Live）",
 			"input_cost_per_custom_speech_audio_token_voice_live": "输入 / 自定义语音音频 token（Voice Live）",
 			"output_cost_per_custom_speech_audio_token_voice_live": "输出 / 自定义语音音频 token（Voice Live）",
+			"output_cost_per_avatar_second": "输出 / 虚拟形象秒",
+			"output_cost_per_custom_avatar_second": "输出 / 自定义虚拟形象秒",
 			"output_cost_per_video_token": "输出 / 视频 token",
 			"input_cost_per_image_token": "输入 / 图像 token",
 			"input_cost_per_image": "输入 / 图像",
@@ -2178,8 +2184,8 @@
 				"estimateBackfill_one": "启用建议之前的 {{count}} 个请求会先从其日志中嵌入。",
 				"estimateBackfill_other": "启用建议之前的 {{count}} 个请求会先从其日志中嵌入。",
 				"estimateBackfillUnknown": "启用建议之前的较早请求可能会先从其日志中嵌入；无法计算具体数量。",
-				"captureUnavailableEmbedded": "建议功能需要共享向量存储，例如 Weaviate、Qdrant、Redis 或 Pinecone。此网关的向量存储是 Chromem，它将向量保存在每个网关自身的内存中，因此不会为建议采集请求。",
-				"captureUnavailableNone": "建议功能需要共享向量存储（例如 Weaviate、Qdrant、Redis 或 Pinecone）来保存采集的请求。当前未配置，因此不会为建议采集请求。",
+				"captureUnavailableEmbedded": "建议功能需要共享向量存储，例如 Weaviate、Qdrant、Redis、Pinecone 或 pgvector。此网关的向量存储是 Chromem，它将向量保存在每个网关自身的内存中，因此不会为建议采集请求。",
+				"captureUnavailableNone": "建议功能需要共享向量存储（例如 Weaviate、Qdrant、Redis、Pinecone 或 pgvector）来保存采集的请求。当前未配置，因此不会为建议采集请求。",
 				"runInBackground": "在你的网关内后台运行，不在请求路径上。",
 				"runStart": "开始运行",
 				"stale": "短语已更改",

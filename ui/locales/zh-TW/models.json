@@ -143,7 +143,11 @@
 			"sendBackRawResponseHint": "可用請求頭按請求覆蓋：<code>x-bf-send-back-raw-response: {{value}}</code>",
 			"storeRaw": "儲存原始請求/響應",
 			"storeRawHelp": "將原始請求和響應載荷持久化到日誌記錄中。",
-			"storeRawHint": "可用請求頭按請求覆蓋：<code>x-bf-store-raw-request-response: {{value}}</code>"
+			"storeRawHint": "可用請求頭按請求覆蓋：<code>x-bf-store-raw-request-response: {{value}}</code>",
+			"rawMode": "套用範圍",
+			"rawModeHelp": "選擇上述原始請求/回應設定是套用於所有請求，還是僅套用於已到達供應商並失敗的請求。",
+			"rawModeAll": "所有請求",
+			"rawModeErrorsOnly": "僅失敗的請求"
 		},
 		"openaiConfig": "OpenAI 配置",
 		"network": {
@@ -1667,6 +1671,8 @@
 			"output_cost_per_standard_speech_audio_token_voice_live": "輸出 / 標準語音音訊權杖（Voice Live）",
 			"input_cost_per_custom_speech_audio_token_voice_live": "輸入 / 自訂語音音訊權杖（Voice Live）",
 			"output_cost_per_custom_speech_audio_token_voice_live": "輸出 / 自訂語音音訊權杖（Voice Live）",
+			"output_cost_per_avatar_second": "輸出 / 虛擬形象秒",
+			"output_cost_per_custom_avatar_second": "輸出 / 自訂虛擬形象秒",
 			"output_cost_per_video_token": "輸出 / 影片權杖",
 			"input_cost_per_image_token": "輸入 / 圖片 token",
 			"input_cost_per_image": "輸入 / 圖片",
@@ -2178,8 +2184,8 @@
 				"estimateBackfill_one": "啟用建議之前的 {{count}} 個請求會先從其日誌中嵌入。",
 				"estimateBackfill_other": "啟用建議之前的 {{count}} 個請求會先從其日誌中嵌入。",
 				"estimateBackfillUnknown": "啟用建議之前的較早請求可能會先從其日誌中嵌入；無法計算確切數量。",
-				"captureUnavailableEmbedded": "建議功能需要共用向量儲存，例如 Weaviate、Qdrant、Redis 或 Pinecone。此閘道的向量儲存是 Chromem，它將向量保存在每個閘道自身的記憶體中，因此不會為建議擷取請求。",
-				"captureUnavailableNone": "建議功能需要共用向量儲存（例如 Weaviate、Qdrant、Redis 或 Pinecone）來保存擷取的請求。目前未設定，因此不會為建議擷取請求。",
+				"captureUnavailableEmbedded": "建議功能需要共用向量儲存，例如 Weaviate、Qdrant、Redis、Pinecone 或 pgvector。此閘道的向量儲存是 Chromem，它將向量保存在每個閘道自身的記憶體中，因此不會為建議擷取請求。",
+				"captureUnavailableNone": "建議功能需要共用向量儲存（例如 Weaviate、Qdrant、Redis、Pinecone 或 pgvector）來保存擷取的請求。目前未設定，因此不會為建議擷取請求。",
 				"runInBackground": "在你的閘道內於背景執行，不在請求路徑上。",
 				"runStart": "開始執行",
 				"stale": "短語已變更",

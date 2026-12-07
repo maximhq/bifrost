@@ -143,7 +143,11 @@
 			"sendBackRawResponseHint": "Sustituye en cada solicitud con el encabezado: <code>x-bf-send-back-raw-response: {{value}}</code>",
 			"storeRaw": "Tienda Raw Solicitud/Response",
 			"storeRawHelp": "Persiste las cargas de pago de la solicitud y respuesta en los registros de registro.",
-			"storeRawHint": "Sustituye en cada solicitud con el encabezado: <code>x-bf-store-raw-request-response: {{value}}</code>"
+			"storeRawHint": "Sustituye en cada solicitud con el encabezado: <code>x-bf-store-raw-request-response: {{value}}</code>",
+			"rawMode": "Aplicar a",
+			"rawModeHelp": "Elige si los ajustes de solicitud/respuesta sin procesar anteriores se aplican a todas las solicitudes o solo a las que llegaron al proveedor y fallaron.",
+			"rawModeAll": "Todas las solicitudes",
+			"rawModeErrorsOnly": "Solo solicitudes fallidas"
 		},
 		"openaiConfig": "Configuración OpenAI",
 		"network": {
@@ -1667,6 +1671,8 @@
 			"output_cost_per_standard_speech_audio_token_voice_live": "Salida / token de audio de voz estándar (Voice Live)",
 			"input_cost_per_custom_speech_audio_token_voice_live": "Entrada / token de audio de voz personalizada (Voice Live)",
 			"output_cost_per_custom_speech_audio_token_voice_live": "Salida / token de audio de voz personalizada (Voice Live)",
+			"output_cost_per_avatar_second": "Salida / segundo de avatar",
+			"output_cost_per_custom_avatar_second": "Salida / segundo de avatar personalizado",
 			"output_cost_per_video_token": "Salida / token de video",
 			"input_cost_per_image_token": "Entrada / token de imagen",
 			"input_cost_per_image": "Entrada / imagen",
@@ -2180,8 +2186,8 @@
 				"estimateBackfill_one": "{{count}} solicitud anterior, de antes de activar las sugerencias, se incrusta primero desde su registro.",
 				"estimateBackfill_other": "{{count}} solicitudes anteriores, de antes de activar las sugerencias, se incrustan primero desde sus registros.",
 				"estimateBackfillUnknown": "Las solicitudes anteriores, de antes de activar las sugerencias, pueden incrustarse primero desde sus registros; no se pudo calcular cuántas.",
-				"captureUnavailableEmbedded": "Las sugerencias necesitan un almacén vectorial compartido como Weaviate, Qdrant, Redis o Pinecone. El almacén vectorial de este gateway es Chromem, que guarda los vectores en la memoria de cada gateway, por lo que no se capturan solicitudes para sugerencias.",
-				"captureUnavailableNone": "Las sugerencias necesitan un almacén vectorial compartido como Weaviate, Qdrant, Redis o Pinecone para guardar las solicitudes capturadas. No hay ninguno configurado, por lo que no se capturan solicitudes para sugerencias.",
+				"captureUnavailableEmbedded": "Las sugerencias necesitan un almacén vectorial compartido como Weaviate, Qdrant, Redis, Pinecone o pgvector. El almacén vectorial de este gateway es Chromem, que guarda los vectores en la memoria de cada gateway, por lo que no se capturan solicitudes para sugerencias.",
+				"captureUnavailableNone": "Las sugerencias necesitan un almacén vectorial compartido como Weaviate, Qdrant, Redis, Pinecone o pgvector para guardar las solicitudes capturadas. No hay ninguno configurado, por lo que no se capturan solicitudes para sugerencias.",
 				"runInBackground": "Se ejecuta en segundo plano dentro de tu gateway, fuera de la ruta de las solicitudes.",
 				"runStart": "Iniciar ejecución",
 				"stale": "Frases cambiadas desde entonces",
