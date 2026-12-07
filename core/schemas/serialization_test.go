@@ -1064,6 +1064,312 @@ func TestToolFunctionParameters_RootCompositionOmitsEmptyProperties(t *testing.T
 	})
 }
 
+func TestToolFunctionParameters_RawJSONPassthrough(t *testing.T) {
+	raw := []byte(`{"x-provider-key":{"enabled":true},"type":"object","properties":{"query":{"type":["string","null"]}}}`)
+	params, err := NewRawToolFunctionParameters(raw)
+	require.NoError(t, err)
+	require.True(t, params.HasRawJSON())
+	assert.Empty(t, params.Type, "raw construction must not materialize typed fields")
+	assert.Nil(t, params.Properties, "raw construction must not materialize ordered maps")
+
+	// The constructor owns its bytes so caller mutation cannot alter requests.
+	raw[2] = 'z'
+
+	marshaled, err := Marshal(params)
+	require.NoError(t, err)
+	assert.Equal(t, `{"x-provider-key":{"enabled":true},"type":"object","properties":{"query":{"type":["string","null"]}}}`, string(marshaled))
+
+	normalized, err := Marshal(params.Normalized())
+	require.NoError(t, err)
+	assert.Equal(t, string(marshaled), string(normalized))
+}
+
+func TestToolFunctionParameters_RawJSONValidation(t *testing.T) {
+	tests := []struct {
+		name    string
+		input   string
+		wantErr bool
+	}{
+		{name: "empty", input: "", wantErr: true},
+		{name: "whitespace", input: "  \n\t", wantErr: true},
+		{name: "invalid syntax", input: `{"type":"object"`, wantErr: true},
+		{name: "null", input: `null`, wantErr: true},
+		{name: "array", input: `[]`, wantErr: true},
+		{name: "number", input: `42`, wantErr: true},
+		{name: "string", input: `"object"`, wantErr: true},
+		{name: "boolean", input: `true`, wantErr: true},
+		{name: "empty object", input: `{}`},
+		{name: "object schema", input: `{"type":"object","properties":{}}`},
+		{name: "object with whitespace", input: `  {"type":"object"}  `},
+		{name: "string schema document", input: `{"type":"string"}`},
+		{name: "array schema document", input: `{"type":"array"}`},
+		{name: "union schema document", input: `{"type":["object","null"]}`},
+		{name: "provider-invalid schema document", input: `{"type":42}`},
+		{name: "enum schema document", input: `{"enum":["a"]}`},
+		{name: "implicit object schema document", input: `{"properties":{"name":{"type":"string"}}}`},
+		{name: "reference schema document", input: `{"$ref":"#/$defs/arguments"}`},
+		{name: "composition schema document", input: `{"anyOf":[{"type":"object"},{"type":"null"}]}`},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			params, err := NewRawToolFunctionParameters([]byte(tt.input))
+			if tt.wantErr {
+				require.Error(t, err)
+				assert.Nil(t, params)
+				return
+			}
+
+			require.NoError(t, err)
+			require.NotNil(t, params)
+			assert.True(t, params.HasRawJSON())
+		})
+	}
+}
+
+func TestToolFunctionParameters_IsExplicitEmptyObject(t *testing.T) {
+	rawEmpty, err := NewRawToolFunctionParameters([]byte(`{ }`))
+	require.NoError(t, err)
+	rawPopulated, err := NewRawToolFunctionParameters([]byte(`{"type":"object"}`))
+	require.NoError(t, err)
+
+	var decodedEmpty ToolFunctionParameters
+	require.NoError(t, Unmarshal([]byte(`{}`), &decodedEmpty))
+
+	// A caller may decode or wrap {} and fill in the schema afterwards.
+	// MarshalJSON then emits the typed fields, so the schema is no longer empty.
+	var decodedEdited ToolFunctionParameters
+	require.NoError(t, Unmarshal([]byte(`{}`), &decodedEdited))
+	rawEdited, err := NewRawToolFunctionParameters([]byte(`{}`))
+	require.NoError(t, err)
+	for _, params := range []*ToolFunctionParameters{&decodedEdited, rawEdited} {
+		params.Type = "object"
+		params.Properties = NewOrderedMapFromPairs(KV("query", map[string]interface{}{"type": "string"}))
+		params.Required = []string{"query"}
+	}
+
+	tests := []struct {
+		name   string
+		params *ToolFunctionParameters
+		want   bool
+	}{
+		{name: "nil", params: nil},
+		{name: "programmatic empty", params: &ToolFunctionParameters{}},
+		{name: "decoded empty", params: &decodedEmpty, want: true},
+		{name: "raw empty", params: rawEmpty, want: true},
+		{name: "raw populated", params: rawPopulated},
+		{name: "typed populated", params: &ToolFunctionParameters{Type: "object"}},
+		{name: "decoded empty with later typed fields", params: &decodedEdited},
+		{name: "raw empty with later typed fields", params: rawEdited},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, tt.params.IsExplicitEmptyObject())
+		})
+	}
+}
+
+func TestToolFunctionParameters_RawJSONDeepCopy(t *testing.T) {
+	params, err := NewRawToolFunctionParameters([]byte(`{"type":"object"}`))
+	require.NoError(t, err)
+
+	copied := DeepCopyToolFunctionParameters(params)
+	require.NotNil(t, copied)
+	require.True(t, copied.HasRawJSON())
+	params.rawJSON[2] = 'z'
+
+	marshaled, err := Marshal(copied)
+	require.NoError(t, err)
+	assert.Equal(t, `{"type":"object"}`, string(marshaled))
+}
+
+func TestToolFunctionParameters_HasRootComposition(t *testing.T) {
+	newRaw := func(raw string) *ToolFunctionParameters {
+		t.Helper()
+		params, err := NewRawToolFunctionParameters([]byte(raw))
+		require.NoError(t, err)
+		return params
+	}
+	rawWithTypedFields := newRaw(`{"anyOf":[{"type":"object"}]}`)
+	rawWithTypedFields.Type = "object"
+
+	tests := []struct {
+		name   string
+		params *ToolFunctionParameters
+		want   bool
+	}{
+		{name: "nil", params: nil},
+		{name: "typed without composition", params: &ToolFunctionParameters{Type: "object"}},
+		{name: "typed anyOf", params: &ToolFunctionParameters{AnyOf: []OrderedMap{*NewOrderedMap()}}, want: true},
+		{name: "raw oneOf", params: newRaw(`{"oneOf":[{"type":"object"}]}`), want: true},
+		{name: "raw anyOf", params: newRaw(`{"type":"object","anyOf":[{"type":"object"}]}`), want: true},
+		{name: "raw allOf", params: newRaw(`{"allOf":[{"type":"object"}]}`), want: true},
+		{name: "raw nested anyOf only", params: newRaw(`{"type":"object","properties":{"note":{"anyOf":[{"type":"string"},{"type":"null"}]}}}`)},
+		{name: "raw without composition", params: newRaw(`{"type":"object","properties":{}}`)},
+		{name: "typed fields win over raw anyOf", params: rawWithTypedFields},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, tt.params.HasRootComposition())
+		})
+	}
+}
+
+func TestToolFunctionParameters_Materialize(t *testing.T) {
+	t.Run("raw parameters are decoded into a new value", func(t *testing.T) {
+		raw, err := NewRawToolFunctionParameters([]byte(`{"type":"object","properties":{"query":{"type":"string"}},"anyOf":[{"required":["query"]}]}`))
+		require.NoError(t, err)
+
+		typed, err := raw.Materialize()
+		require.NoError(t, err)
+		require.NotSame(t, raw, typed)
+		assert.False(t, typed.HasRawJSON())
+		assert.Equal(t, "object", typed.Type)
+		require.NotNil(t, typed.Properties)
+		assert.Equal(t, 1, typed.Properties.Len())
+		assert.Len(t, typed.AnyOf, 1)
+		assert.True(t, raw.HasRawJSON(), "the raw value must not be changed")
+	})
+
+	t.Run("root members without a typed field are kept", func(t *testing.T) {
+		const schema = `{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","minProperties":1,"properties":{"query":{"type":"string"}},"x-vendor":{"enabled":true}}`
+		raw, err := NewRawToolFunctionParameters([]byte(schema))
+		require.NoError(t, err)
+
+		typed, err := raw.Materialize()
+		require.NoError(t, err)
+		marshaled, err := Marshal(typed)
+		require.NoError(t, err)
+		assert.Equal(t, schema, string(marshaled), "members and their order must survive the decode")
+
+		copied, err := Marshal(DeepCopyToolFunctionParameters(typed))
+		require.NoError(t, err)
+		assert.Equal(t, schema, string(copied))
+
+		normalized, err := Marshal(typed.Normalized())
+		require.NoError(t, err)
+		for _, key := range []string{"$schema", "minProperties", "x-vendor"} {
+			assert.Contains(t, string(normalized), `"`+key+`"`)
+		}
+	})
+
+	t.Run("root members are kept beside a root union without properties", func(t *testing.T) {
+		const schema = `{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","oneOf":[{"properties":{"left":{"type":"string"}},"type":"object"}],"x-vendor":{"enabled":true}}`
+		raw, err := NewRawToolFunctionParameters([]byte(schema))
+		require.NoError(t, err)
+
+		typed, err := raw.Materialize()
+		require.NoError(t, err)
+		marshaled, err := Marshal(typed)
+		require.NoError(t, err)
+		assert.Equal(t, schema, string(marshaled), "members and their order must survive the decode")
+	})
+
+	t.Run("typed parameters are returned as is", func(t *testing.T) {
+		typed := &ToolFunctionParameters{Type: "object"}
+		got, err := typed.Materialize()
+		require.NoError(t, err)
+		assert.Same(t, typed, got)
+	})
+
+	t.Run("raw parameters with typed fields keep the typed fields", func(t *testing.T) {
+		raw, err := NewRawToolFunctionParameters([]byte(`{}`))
+		require.NoError(t, err)
+		raw.Type = "object"
+		got, err := raw.Materialize()
+		require.NoError(t, err)
+		assert.Same(t, raw, got)
+	})
+
+	t.Run("raw parameters that do not fit the typed fields fail", func(t *testing.T) {
+		raw, err := NewRawToolFunctionParameters([]byte(`{"required":"query"}`))
+		require.NoError(t, err)
+		_, err = raw.Materialize()
+		assert.Error(t, err)
+	})
+}
+
+func TestToolFunctionParameters_HasRootProperties(t *testing.T) {
+	raw := func(t *testing.T, schema string) *ToolFunctionParameters {
+		t.Helper()
+		params, err := NewRawToolFunctionParameters([]byte(schema))
+		require.NoError(t, err)
+		return params
+	}
+	filled := raw(t, `{}`)
+	filled.Type = "object"
+
+	for _, tc := range []struct {
+		name   string
+		params *ToolFunctionParameters
+		want   bool
+	}{
+		{"nil", nil, false},
+		{"typed with properties", &ToolFunctionParameters{Properties: NewOrderedMapFromPairs(KV("q", map[string]any{"type": "string"}))}, true},
+		{"typed with empty properties", &ToolFunctionParameters{Properties: NewOrderedMap()}, false},
+		{"raw with properties", raw(t, `{"type":"object","properties":{"q":{"type":"string"}},"anyOf":[{"minProperties":1}]}`), true},
+		{"raw with empty properties", raw(t, `{"type":"object","properties": { },"anyOf":[{"minProperties":1}]}`), false},
+		{"raw without properties", raw(t, `{"type":"object","oneOf":[{"properties":{"q":{"type":"string"}}}]}`), false},
+		{"raw properties that are not an object", raw(t, `{"properties":["q"]}`), false},
+		{"raw filled with typed fields", filled, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, tc.params.HasRootProperties())
+		})
+	}
+}
+
+// BenchmarkToolFunctionParameters_HasRootProperties measures the check that
+// Gemini and Bedrock run before flattening a raw root composition.
+func BenchmarkToolFunctionParameters_HasRootProperties(b *testing.B) {
+	params, err := NewRawToolFunctionParameters([]byte(`{"type":"object","properties":{"query":{"type":"string","description":"Search query"},"limit":{"type":"integer","minimum":1,"maximum":50}},"anyOf":[{"required":["query"]},{"required":["limit"]}]}`))
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if !params.HasRootProperties() {
+			b.Fatal("expected root properties")
+		}
+	}
+}
+
+// BenchmarkToolFunctionParameters_HasRootComposition measures the check that
+// runs before Anthropic normalization on raw parameters without a root
+// composition, the common case that keeps the raw passthrough.
+func BenchmarkToolFunctionParameters_HasRootComposition(b *testing.B) {
+	params, err := NewRawToolFunctionParameters([]byte(`{"type":"object","properties":{"query":{"type":"string","description":"Search query"},"limit":{"type":"integer","minimum":1,"maximum":50},"filters":{"type":"object","properties":{"tag":{"anyOf":[{"type":"string"},{"type":"null"}]}}}},"required":["query"],"additionalProperties":false}`))
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if params.HasRootComposition() {
+			b.Fatal("unexpected root composition")
+		}
+	}
+}
+
+// BenchmarkToolFunctionParameters_Materialize measures decoding a raw schema
+// with a root composition and root members that have no typed field, the path
+// taken before Claude's composition rewrite.
+func BenchmarkToolFunctionParameters_Materialize(b *testing.B) {
+	params, err := NewRawToolFunctionParameters([]byte(`{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","minProperties":1,"properties":{"query":{"type":"string"}},"anyOf":[{"required":["query"]}],"x-vendor":{"enabled":true}}`))
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if _, err := params.Materialize(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 // TestResponsesToolFileSearchFilter_MarshalJSON_Deterministic verifies deterministic
 // serialization for file search filters.
 func TestResponsesToolFileSearchFilter_MarshalJSON_Deterministic(t *testing.T) {

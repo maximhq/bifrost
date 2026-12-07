@@ -1807,7 +1807,7 @@ func mapBifrostServiceTierToGemini(tier schemas.BifrostServiceTier) ServiceTier 
 // dropping an explicit empty root required and bounding recursive maps that Gemini and
 // Vertex both reject.
 func marshalGeminiToolParameters(params *schemas.ToolFunctionParameters, flattenRoot, bound bool) (json.RawMessage, error) {
-	params = schemas.FlattenRootCompositionIf(params, flattenRoot && params.Properties.Len() == 0)
+	params = schemas.FlattenRootCompositionIf(params, flattenRoot && !params.HasRootProperties())
 	raw, err := providerUtils.MarshalSorted(withoutEmptyRootRequired(params))
 	if err != nil || !bound {
 		return raw, err

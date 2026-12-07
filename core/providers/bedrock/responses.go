@@ -2892,7 +2892,7 @@ func ToBedrockResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.
 				var schemaObject interface{}
 				if parameters := tool.ResponsesToolFunction.Parameters; parameters != nil {
 					// Claude rejects oneOf/anyOf/allOf at the input_schema root.
-					if (len(parameters.OneOf) > 0 || len(parameters.AnyOf) > 0 || len(parameters.AllOf) > 0) && schemas.IsAnthropicModelFamily(ctx, bifrostReq.Model) {
+					if schemas.IsAnthropicModelFamily(ctx, bifrostReq.Model) && parameters.HasRootComposition() {
 						var err error
 						if parameters, err = anthropic.NormalizeAnthropicToolInputSchema(parameters); err != nil {
 							return nil, err
@@ -2900,7 +2900,7 @@ func ToBedrockResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.
 					} else {
 						// Nova answers 424 and Kimi K2.5 invents arguments for a root union that carries
 						// every parameter; a schema with root properties is sent as declared.
-						parameters = schemas.FlattenRootCompositionIf(parameters, parameters.Properties.Len() == 0 &&
+						parameters = schemas.FlattenRootCompositionIf(parameters, !parameters.HasRootProperties() &&
 							!caps.SupportsRootSchemaComposition(schemas.ModelSupportsRootSchemaComposition(capModel)))
 					}
 					schemaObject = parameters

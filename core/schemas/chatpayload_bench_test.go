@@ -199,6 +199,38 @@ func BenchmarkToolSchemaMarshal(b *testing.B) {
 	}
 }
 
+// BenchmarkToolSchemaRoundTrip measures a Go SDK caller that holds a tool
+// schema as JSON, up to the bytes the OpenAI and Anthropic converters send:
+// "typed" decodes it into ToolFunctionParameters, "raw" passes the bytes with
+// NewRawToolFunctionParameters. Both normalize and marshal like the converters.
+func BenchmarkToolSchemaRoundTrip(b *testing.B) {
+	data := []byte(benchToolSchemaJSON)
+	b.Run("typed", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			var params ToolFunctionParameters
+			if err := Unmarshal(data, &params); err != nil {
+				b.Fatalf("unmarshal tool schema: %v", err)
+			}
+			if out, err := Marshal(params.Normalized()); err != nil || len(out) == 0 {
+				b.Fatalf("marshal tool schema: %v", err)
+			}
+		}
+	})
+	b.Run("raw", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			params, err := NewRawToolFunctionParameters(data)
+			if err != nil {
+				b.Fatalf("raw tool schema: %v", err)
+			}
+			if out, err := Marshal(params.Normalized()); err != nil || len(out) == 0 {
+				b.Fatalf("marshal tool schema: %v", err)
+			}
+		}
+	})
+}
+
 // BenchmarkChatSchemaNormalized measures the deterministic re-ordering applied
 // to tool schemas before they go out to a provider. It runs on every tools
 // request and exists to keep provider-side prompt caches hitting.
