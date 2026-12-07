@@ -2,6 +2,7 @@ package tables
 
 import (
 	"fmt"
+	"math"
 	"time"
 )
 
@@ -10,6 +11,15 @@ import (
 // budget-only concept. January is not a fallback here but the correct answer,
 // since a window with no fiscal calendar snaps to plain calendar quarters.
 const QuarterStartNotApplicable = time.January
+
+// ResetDurationNever is the reset duration of a budget or rate-limit counter that
+// never resets on its own.
+const ResetDurationNever = "never"
+
+// IsNeverResetDuration reports whether duration is ResetDurationNever.
+func IsNeverResetDuration(duration string) bool {
+	return duration == ResetDurationNever
+}
 
 // IsCalendarAlignableDuration reports whether the given duration string supports calendar-aligned resets.
 // Only single-unit days, weeks, months, quarters and years have calendar boundaries.
@@ -161,10 +171,15 @@ func CountCalendarPeriods(duration string, from, to time.Time, quarterStart time
 	}
 }
 
-// ParseDuration function to parse duration strings
+// ParseDuration parses a reset duration string into a window length.
+// "never" parses as the longest possible duration so it validates and sorts after
+// every window; code that turns a window into a date must check IsNeverResetDuration first.
 func ParseDuration(duration string) (time.Duration, error) {
 	if duration == "" {
 		return 0, fmt.Errorf("duration is empty")
+	}
+	if IsNeverResetDuration(duration) {
+		return time.Duration(math.MaxInt64), nil
 	}
 
 	// Handle special cases for days, weeks, months, years
