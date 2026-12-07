@@ -538,6 +538,21 @@ func TestSSEStreamReaderEOFOnDone(t *testing.T) {
 	}
 }
 
+// TestSSEStreamReaderFailReportsErrorAfterEvents checks that Fail replaces the final io.EOF with
+// its error only after every event sent before Done has been read.
+func TestSSEStreamReaderFailReportsErrorAfterEvents(t *testing.T) {
+	r := NewSSEStreamReader()
+	go func() {
+		r.Send([]byte("data: first\n\n"))
+		r.Fail(io.ErrUnexpectedEOF)
+		r.Done()
+	}()
+
+	got, err := io.ReadAll(r)
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	require.Equal(t, "data: first\n\n", string(got))
+}
+
 func TestSSEStreamReaderCloseSignalsProducer(t *testing.T) {
 	r := NewSSEStreamReader()
 
