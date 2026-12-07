@@ -414,6 +414,19 @@ func TestBoundRecursiveToolSchemaMaps(t *testing.T) {
 			input: `{"$defs":{"R":{"anyOf":[{"type":"string"},{"type":"object","additionalProperties":{"$ref":"#/$defs/R"}}]}},"properties":{"id":{"const":9007199254740993},"r":{"$ref":"#/$defs/R"}}}`,
 		},
 		{
+			name:  "decimal beyond float64 precision",
+			input: `{"$defs":{"R":{"anyOf":[{"type":"string"},{"type":"object","additionalProperties":{"$ref":"#/$defs/R"}}]}},"properties":{"id":{"const":9007199254740993.0},"r":{"$ref":"#/$defs/R"}}}`,
+		},
+		{
+			name:  "exponent beyond float64 precision",
+			input: `{"$defs":{"R":{"anyOf":[{"type":"string"},{"type":"object","additionalProperties":{"$ref":"#/$defs/R"}}]}},"properties":{"id":{"const":9.007199254740993e15},"r":{"$ref":"#/$defs/R"}}}`,
+		},
+		{
+			name:  "decimals that float64 writes back the same",
+			input: `{"$defs":{"R":{"anyOf":[{"type":"string"},{"type":"object","additionalProperties":{"$ref":"#/$defs/R"}}]}},"properties":{"ratio":{"type":"number","minimum":0.1,"maximum":1.50,"multipleOf":1e-3},"r":{"$ref":"#/$defs/R"}}}`,
+			path:  "properties.r.anyOf.1.additionalProperties.anyOf.0.type", want: "string",
+		},
+		{
 			name:  "zod json value recursing through items and additionalProperties",
 			input: `{"$defs":{"__schema0":{"anyOf":[{"type":"string"},{"type":"number"},{"type":"boolean"},{"type":"null"},{"type":"array","items":{"$ref":"#/$defs/__schema0"}},{"type":"object","propertyNames":{"type":"string"},"additionalProperties":{"$ref":"#/$defs/__schema0"}}]}},"properties":{"value":{"$ref":"#/$defs/__schema0"}},"required":["value"],"type":"object"}`,
 			path:  "properties.value.anyOf.5.additionalProperties.anyOf.0.type", want: "string",

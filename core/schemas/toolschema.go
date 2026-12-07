@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math/big"
 	"net/url"
 	"reflect"
 	"strconv"
@@ -805,22 +806,42 @@ func withRefAnnotations(expanded any, ref *OrderedMap) any {
 }
 
 // toolSchemaRewritable rejects documents a rewrite would alter beyond its references: a $ref that is
-// not a string, or an integer that a float64 decode would round.
+// not a string, or a number that a float64 decode would change.
 func toolSchemaRewritable(n gjson.Result) bool {
 	ok := true
 	n.ForEach(func(key, value gjson.Result) bool {
 		switch {
 		case key.Str == "$ref" && value.Type != gjson.String:
 			ok = false
-		case value.Type == gjson.Number && !strings.ContainsAny(value.Raw, ".eE"):
-			i, err := strconv.ParseInt(value.Raw, 10, 64)
-			ok = err == nil && i <= 1<<53 && i >= -(1<<53)
+		case value.Type == gjson.Number:
+			ok = numberSurvivesFloat64(value.Raw)
 		case value.IsObject() || value.IsArray():
 			ok = toolSchemaRewritable(value)
 		}
 		return ok
 	})
 	return ok
+}
+
+// numberSurvivesFloat64 reports whether a JSON number keeps its value through the float64
+// decode and the marshal of a rewrite. 0.1 and 1.50 do, since the marshal writes the shortest
+// form that reads back as the same float64; 9007199254740993, 9007199254740993.0 and
+// 9.007199254740993e15 would all come back as 9007199254740992.
+func numberSurvivesFloat64(literal string) bool {
+	if !strings.ContainsAny(literal, ".eE") {
+		i, err := strconv.ParseInt(literal, 10, 64)
+		return err == nil && i <= 1<<53 && i >= -(1<<53)
+	}
+	f, err := strconv.ParseFloat(literal, 64)
+	if err != nil {
+		return false
+	}
+	exact, ok := new(big.Rat).SetString(literal)
+	if !ok {
+		return false
+	}
+	written, ok := new(big.Rat).SetString(strconv.FormatFloat(f, 'g', -1, 64))
+	return ok && exact.Cmp(written) == 0
 }
 
 func (w *recursiveMapSchemaWalk) resolve(ref string) *OrderedMap {
