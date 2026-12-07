@@ -5620,6 +5620,104 @@ func TestAnthropicProviderStreamingUsesBaseProviderForBetaFiltering(t *testing.T
 	}
 }
 
+func TestAnthropicProviderTextCompletionUsesBaseProviderForBetaFiltering(t *testing.T) {
+	tests := []struct {
+		name      string
+		base      schemas.ModelProvider
+		overrides map[string]bool
+	}{
+		{
+			name:      "anthropic override disables advisor beta",
+			base:      schemas.Anthropic,
+			overrides: map[string]bool{AnthropicAdvisorBetaHeaderPrefix: false},
+		},
+		{
+			name: "bedrock feature table filters advisor beta",
+			base: schemas.Bedrock,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			type observedHeaders struct {
+				beta          string
+				authorization string
+			}
+			gotHeaders := make(chan observedHeaders, 1)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotHeaders <- observedHeaders{
+					beta:          r.Header.Get(AnthropicBetaHeader),
+					authorization: r.Header.Get("Authorization"),
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"id":"test","type":"completion","completion":"OK","model":"claude-opus-4-8","usage":{"input_tokens":1,"output_tokens":1}}`))
+			}))
+			defer server.Close()
+
+			provider := NewAnthropicProvider(&schemas.ProviderConfig{
+				NetworkConfig: schemas.NetworkConfig{
+					BaseURL:             server.URL,
+					BetaHeaderOverrides: tc.overrides,
+				},
+				CustomProviderConfig: &schemas.CustomProviderConfig{
+					CustomProviderKey: "anthropic-credits",
+					BaseProviderType:  tc.base,
+				},
+			}, truncationTestLogger{})
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			ctx.SetValue(schemas.BifrostContextKeyBaseProviderType, tc.base)
+			ctx.SetValue(schemas.BifrostContextKeyExtraHeaders, map[string][]string{
+				AnthropicBetaHeader: {AnthropicAdvisorBetaHeader},
+			})
+			ctx.SetValue(schemas.BifrostContextKeyPassthroughHeaders, map[string][]string{
+				"authorization": {"Bearer caller-captured-token"},
+			})
+			key := schemas.Key{Value: *schemas.NewSecretVar("test-key")}
+			prompt := "Hello"
+
+			_, bifrostErr := provider.TextCompletion(ctx, key, &schemas.BifrostTextCompletionRequest{
+				Provider: schemas.ModelProvider("anthropic-credits"),
+				Model:    "claude-opus-4-8",
+				Input:    &schemas.TextCompletionInput{PromptStr: &prompt},
+			})
+			if bifrostErr != nil {
+				t.Fatalf("unexpected error: %s", bifrostErr.Error.Message)
+			}
+			got := <-gotHeaders
+			if got.beta != "" {
+				t.Errorf("anthropic-beta = %q, want it filtered", got.beta)
+			}
+			if got.authorization != "" {
+				t.Errorf("custom upstream received captured caller Authorization %q", got.authorization)
+			}
+		})
+	}
+}
+
+func BenchmarkAnthropicTextCompletionBaseProviderResolution(b *testing.B) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyBaseProviderType, schemas.Anthropic)
+	providerKey := schemas.ModelProvider("anthropic-credits")
+	var resolved schemas.ModelProvider
+
+	b.Run("provider-key", func(b *testing.B) {
+		for i := 0; i < b.N; i++ {
+			resolved = providerKey
+		}
+		if resolved != providerKey {
+			b.Fatalf("provider key = %q, want %q", resolved, providerKey)
+		}
+	})
+	b.Run("base-provider", func(b *testing.B) {
+		for i := 0; i < b.N; i++ {
+			resolved = schemas.ResolveBaseProvider(ctx, providerKey)
+		}
+		if resolved != schemas.Anthropic {
+			b.Fatalf("base provider = %q, want %q", resolved, schemas.Anthropic)
+		}
+	})
+}
+
 // Automatic beta injection follows the strip gate and existing header policies.
 func TestSafeguardsBetaGatesAndOverrides(t *testing.T) {
 	for _, provider := range []schemas.ModelProvider{schemas.Anthropic, schemas.Bedrock, schemas.BedrockMantle, schemas.Vertex, schemas.Azure, schemas.DeepSeek} {
@@ -6061,9 +6159,8 @@ func TestTypedAndRawSignalScansStayInLockstep(t *testing.T) {
 // a feature working on one call shape and not the other.
 //
 // Rather than trust that they match, this extracts every block that sets the header and
-// compares them after normalizing the provider argument. Unary requests already receive
-// the base provider; streaming resolves it here because providerName is also used for
-// passthrough gating.
+// compares them after normalizing the provider argument. Each path resolves the base provider
+// for beta filtering while keeping the original provider name for passthrough gating.
 func TestEveryOutboundPathSetsBetaHeadersIdentically(t *testing.T) {
 	source, err := os.ReadFile("anthropic.go")
 	if err != nil {
@@ -6102,12 +6199,9 @@ func TestEveryOutboundPathSetsBetaHeadersIdentically(t *testing.T) {
 	}
 
 	resolvedProvider := "schemas.ResolveBaseProvider(ctx, providerName)"
-	if strings.Contains(blocks[0], resolvedProvider) {
-		t.Errorf("unary beta-header block at anthropic.go:%d should keep its base provider argument", at[0])
-	}
-	for i := 1; i < len(blocks); i++ {
+	for i := range blocks {
 		if !strings.Contains(blocks[i], resolvedProvider) {
-			t.Errorf("streaming beta-header block at anthropic.go:%d should resolve the base provider", at[i])
+			t.Errorf("beta-header block at anthropic.go:%d should resolve the base provider", at[i])
 		}
 	}
 
