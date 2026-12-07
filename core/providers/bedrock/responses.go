@@ -369,12 +369,9 @@ func recordBedrockOutputItems(state *BedrockResponsesStreamState, responses []*s
 		return
 	}
 	for _, response := range responses {
-		// Responses indices are item-local; Converse keeps the native block index.
-		if response != nil && response.ContentIndex != nil {
-			response.BedrockContentBlockIndex = schemas.Ptr(*response.ContentIndex)
-			if *response.ContentIndex != 0 {
-				response.ContentIndex = schemas.Ptr(0)
-			}
+		// Responses indices are item-local; Converse keeps the native block index on BedrockContentBlockIndex.
+		if response != nil && response.ContentIndex != nil && *response.ContentIndex != 0 {
+			response.ContentIndex = schemas.Ptr(0)
 		}
 		if response == nil || response.Type != schemas.ResponsesStreamResponseTypeOutputItemDone {
 			continue
@@ -497,12 +494,13 @@ func (chunk *BedrockStreamEvent) toBifrostResponsesStream(sequenceNumber int, st
 				// Emit reasoning_summary_text.done with the text accumulated for this block
 				reasoningText := takeBedrockReasoningText(state, prevOutputIndex)
 				reasoningDoneResponse := &schemas.BifrostResponsesStreamResponse{
-					Type:           schemas.ResponsesStreamResponseTypeReasoningSummaryTextDone,
-					SequenceNumber: sequenceNumber + len(responses),
-					OutputIndex:    schemas.Ptr(prevOutputIndex),
-					ContentIndex:   &reasoningContentIndex,
-					SummaryIndex:   schemas.Ptr(bedrockReasoningSummaryIndex),
-					Text:           &reasoningText,
+					Type:                     schemas.ResponsesStreamResponseTypeReasoningSummaryTextDone,
+					SequenceNumber:           sequenceNumber + len(responses),
+					OutputIndex:              schemas.Ptr(prevOutputIndex),
+					ContentIndex:             &reasoningContentIndex,
+					BedrockContentBlockIndex: schemas.Ptr(prevContentIndex),
+					SummaryIndex:             schemas.Ptr(bedrockReasoningSummaryIndex),
+					Text:                     &reasoningText,
 				}
 				if itemID != "" {
 					reasoningDoneResponse.ItemID = &itemID
@@ -515,11 +513,12 @@ func (chunk *BedrockStreamEvent) toBifrostResponsesStream(sequenceNumber int, st
 					Text: &reasoningText,
 				}
 				partDoneResponse := &schemas.BifrostResponsesStreamResponse{
-					Type:           schemas.ResponsesStreamResponseTypeContentPartDone,
-					SequenceNumber: sequenceNumber + len(responses),
-					OutputIndex:    schemas.Ptr(prevOutputIndex),
-					ContentIndex:   &reasoningContentIndex,
-					Part:           part,
+					Type:                     schemas.ResponsesStreamResponseTypeContentPartDone,
+					SequenceNumber:           sequenceNumber + len(responses),
+					OutputIndex:              schemas.Ptr(prevOutputIndex),
+					ContentIndex:             &reasoningContentIndex,
+					BedrockContentBlockIndex: schemas.Ptr(prevContentIndex),
+					Part:                     part,
 				}
 				if itemID != "" {
 					partDoneResponse.ItemID = &itemID
@@ -550,11 +549,12 @@ func (chunk *BedrockStreamEvent) toBifrostResponsesStream(sequenceNumber int, st
 					doneItem.ID = &itemID
 				}
 				responses = append(responses, &schemas.BifrostResponsesStreamResponse{
-					Type:           schemas.ResponsesStreamResponseTypeOutputItemDone,
-					SequenceNumber: sequenceNumber + len(responses),
-					OutputIndex:    schemas.Ptr(prevOutputIndex),
-					ContentIndex:   &reasoningContentIndex,
-					Item:           doneItem,
+					Type:                     schemas.ResponsesStreamResponseTypeOutputItemDone,
+					SequenceNumber:           sequenceNumber + len(responses),
+					OutputIndex:              schemas.Ptr(prevOutputIndex),
+					ContentIndex:             &reasoningContentIndex,
+					BedrockContentBlockIndex: schemas.Ptr(prevContentIndex),
+					Item:                     doneItem,
 				})
 
 				// Mark this output index as completed
@@ -633,12 +633,13 @@ func (chunk *BedrockStreamEvent) toBifrostResponsesStream(sequenceNumber int, st
 						},
 					}
 					responses = append(responses, &schemas.BifrostResponsesStreamResponse{
-						Type:           schemas.ResponsesStreamResponseTypeContentPartDone,
-						SequenceNumber: sequenceNumber + len(responses),
-						OutputIndex:    schemas.Ptr(prevOutputIndex),
-						ContentIndex:   schemas.Ptr(prevContentIndex),
-						ItemID:         &prevItemID,
-						Part:           part,
+						Type:                     schemas.ResponsesStreamResponseTypeContentPartDone,
+						SequenceNumber:           sequenceNumber + len(responses),
+						OutputIndex:              schemas.Ptr(prevOutputIndex),
+						ContentIndex:             schemas.Ptr(prevContentIndex),
+						BedrockContentBlockIndex: schemas.Ptr(prevContentIndex),
+						ItemID:                   &prevItemID,
+						Part:                     part,
 					})
 
 					if accumulatedArgs != "" {
@@ -665,12 +666,13 @@ func (chunk *BedrockStreamEvent) toBifrostResponsesStream(sequenceNumber int, st
 						},
 					}
 					responses = append(responses, &schemas.BifrostResponsesStreamResponse{
-						Type:           schemas.ResponsesStreamResponseTypeOutputItemDone,
-						SequenceNumber: sequenceNumber + len(responses),
-						OutputIndex:    schemas.Ptr(prevOutputIndex),
-						ContentIndex:   schemas.Ptr(prevContentIndex),
-						ItemID:         &prevItemID,
-						Item:           toolDoneItem,
+						Type:                     schemas.ResponsesStreamResponseTypeOutputItemDone,
+						SequenceNumber:           sequenceNumber + len(responses),
+						OutputIndex:              schemas.Ptr(prevOutputIndex),
+						ContentIndex:             schemas.Ptr(prevContentIndex),
+						BedrockContentBlockIndex: schemas.Ptr(prevContentIndex),
+						ItemID:                   &prevItemID,
+						Item:                     toolDoneItem,
 					})
 				}
 
@@ -709,18 +711,20 @@ func (chunk *BedrockStreamEvent) toBifrostResponsesStream(sequenceNumber int, st
 					},
 				}
 				responses = append(responses, &schemas.BifrostResponsesStreamResponse{
-					Type:           schemas.ResponsesStreamResponseTypeOutputItemAdded,
-					SequenceNumber: sequenceNumber + len(responses),
-					OutputIndex:    schemas.Ptr(outputIndex),
-					ContentIndex:   schemas.Ptr(contentBlockIndex),
-					Item:           item,
+					Type:                     schemas.ResponsesStreamResponseTypeOutputItemAdded,
+					SequenceNumber:           sequenceNumber + len(responses),
+					OutputIndex:              schemas.Ptr(outputIndex),
+					ContentIndex:             schemas.Ptr(contentBlockIndex),
+					BedrockContentBlockIndex: schemas.Ptr(contentBlockIndex),
+					Item:                     item,
 				})
 				responses = append(responses, &schemas.BifrostResponsesStreamResponse{
-					Type:           schemas.ResponsesStreamResponseTypeCodeInterpreterCallInProgress,
-					SequenceNumber: sequenceNumber + len(responses),
-					OutputIndex:    schemas.Ptr(outputIndex),
-					ContentIndex:   schemas.Ptr(contentBlockIndex),
-					Item:           item,
+					Type:                     schemas.ResponsesStreamResponseTypeCodeInterpreterCallInProgress,
+					SequenceNumber:           sequenceNumber + len(responses),
+					OutputIndex:              schemas.Ptr(outputIndex),
+					ContentIndex:             schemas.Ptr(contentBlockIndex),
+					BedrockContentBlockIndex: schemas.Ptr(contentBlockIndex),
+					Item:                     item,
 				})
 			} else if toolName == string(BedrockSystemToolNovaGrounding) {
 				state.NovaGroundingIndices[outputIndex] = true
@@ -739,11 +743,12 @@ func (chunk *BedrockStreamEvent) toBifrostResponsesStream(sequenceNumber int, st
 					},
 				}
 				responses = append(responses, &schemas.BifrostResponsesStreamResponse{
-					Type:           schemas.ResponsesStreamResponseTypeOutputItemAdded,
-					SequenceNumber: sequenceNumber + len(responses),
-					OutputIndex:    schemas.Ptr(outputIndex),
-					ContentIndex:   schemas.Ptr(contentBlockIndex),
-					Item:           item,
+					Type:                     schemas.ResponsesStreamResponseTypeOutputItemAdded,
+					SequenceNumber:           sequenceNumber + len(responses),
+					OutputIndex:              schemas.Ptr(outputIndex),
+					ContentIndex:             schemas.Ptr(contentBlockIndex),
+					BedrockContentBlockIndex: schemas.Ptr(contentBlockIndex),
+					Item:                     item,
 				})
 				responses = append(responses, &schemas.BifrostResponsesStreamResponse{
 					Type:           schemas.ResponsesStreamResponseTypeWebSearchCallInProgress,
@@ -769,11 +774,12 @@ func (chunk *BedrockStreamEvent) toBifrostResponsesStream(sequenceNumber int, st
 					},
 				}
 				responses = append(responses, &schemas.BifrostResponsesStreamResponse{
-					Type:           schemas.ResponsesStreamResponseTypeOutputItemAdded,
-					SequenceNumber: sequenceNumber + len(responses),
-					OutputIndex:    schemas.Ptr(outputIndex),
-					ContentIndex:   schemas.Ptr(contentBlockIndex),
-					Item:           item,
+					Type:                     schemas.ResponsesStreamResponseTypeOutputItemAdded,
+					SequenceNumber:           sequenceNumber + len(responses),
+					OutputIndex:              schemas.Ptr(outputIndex),
+					ContentIndex:             schemas.Ptr(contentBlockIndex),
+					BedrockContentBlockIndex: schemas.Ptr(contentBlockIndex),
+					Item:                     item,
 				})
 			}
 
@@ -817,12 +823,13 @@ func (chunk *BedrockStreamEvent) toBifrostResponsesStream(sequenceNumber int, st
 						// Emit reasoning_summary_text.done with the text accumulated for this block
 						reasoningText := takeBedrockReasoningText(state, prevOutputIndex)
 						reasoningDoneResponse := &schemas.BifrostResponsesStreamResponse{
-							Type:           schemas.ResponsesStreamResponseTypeReasoningSummaryTextDone,
-							SequenceNumber: sequenceNumber + len(responses),
-							OutputIndex:    schemas.Ptr(prevOutputIndex),
-							ContentIndex:   &reasoningContentIndex,
-							SummaryIndex:   schemas.Ptr(bedrockReasoningSummaryIndex),
-							Text:           &reasoningText,
+							Type:                     schemas.ResponsesStreamResponseTypeReasoningSummaryTextDone,
+							SequenceNumber:           sequenceNumber + len(responses),
+							OutputIndex:              schemas.Ptr(prevOutputIndex),
+							ContentIndex:             &reasoningContentIndex,
+							BedrockContentBlockIndex: schemas.Ptr(prevContentIndex),
+							SummaryIndex:             schemas.Ptr(bedrockReasoningSummaryIndex),
+							Text:                     &reasoningText,
 						}
 						if itemID != "" {
 							reasoningDoneResponse.ItemID = &itemID
@@ -835,11 +842,12 @@ func (chunk *BedrockStreamEvent) toBifrostResponsesStream(sequenceNumber int, st
 							Text: &reasoningText,
 						}
 						partDoneResponse := &schemas.BifrostResponsesStreamResponse{
-							Type:           schemas.ResponsesStreamResponseTypeContentPartDone,
-							SequenceNumber: sequenceNumber + len(responses),
-							OutputIndex:    schemas.Ptr(prevOutputIndex),
-							ContentIndex:   &reasoningContentIndex,
-							Part:           part,
+							Type:                     schemas.ResponsesStreamResponseTypeContentPartDone,
+							SequenceNumber:           sequenceNumber + len(responses),
+							OutputIndex:              schemas.Ptr(prevOutputIndex),
+							ContentIndex:             &reasoningContentIndex,
+							BedrockContentBlockIndex: schemas.Ptr(prevContentIndex),
+							Part:                     part,
 						}
 						if itemID != "" {
 							partDoneResponse.ItemID = &itemID
@@ -870,11 +878,12 @@ func (chunk *BedrockStreamEvent) toBifrostResponsesStream(sequenceNumber int, st
 							doneItem.ID = &itemID
 						}
 						responses = append(responses, &schemas.BifrostResponsesStreamResponse{
-							Type:           schemas.ResponsesStreamResponseTypeOutputItemDone,
-							SequenceNumber: sequenceNumber + len(responses),
-							OutputIndex:    schemas.Ptr(prevOutputIndex),
-							ContentIndex:   &reasoningContentIndex,
-							Item:           doneItem,
+							Type:                     schemas.ResponsesStreamResponseTypeOutputItemDone,
+							SequenceNumber:           sequenceNumber + len(responses),
+							OutputIndex:              schemas.Ptr(prevOutputIndex),
+							ContentIndex:             &reasoningContentIndex,
+							BedrockContentBlockIndex: schemas.Ptr(prevContentIndex),
+							Item:                     doneItem,
 						})
 
 						// Clear the reasoning content index tracking
@@ -916,11 +925,12 @@ func (chunk *BedrockStreamEvent) toBifrostResponsesStream(sequenceNumber int, st
 
 				// Emit output_item.added for text
 				responses = append(responses, &schemas.BifrostResponsesStreamResponse{
-					Type:           schemas.ResponsesStreamResponseTypeOutputItemAdded,
-					SequenceNumber: sequenceNumber + len(responses),
-					OutputIndex:    schemas.Ptr(outputIndex),
-					ContentIndex:   &contentBlockIndex,
-					Item:           item,
+					Type:                     schemas.ResponsesStreamResponseTypeOutputItemAdded,
+					SequenceNumber:           sequenceNumber + len(responses),
+					OutputIndex:              schemas.Ptr(outputIndex),
+					ContentIndex:             &contentBlockIndex,
+					BedrockContentBlockIndex: schemas.Ptr(contentBlockIndex),
+					Item:                     item,
 				})
 
 				// Emit content_part.added with empty output_text part
@@ -934,12 +944,13 @@ func (chunk *BedrockStreamEvent) toBifrostResponsesStream(sequenceNumber int, st
 					},
 				}
 				responses = append(responses, &schemas.BifrostResponsesStreamResponse{
-					Type:           schemas.ResponsesStreamResponseTypeContentPartAdded,
-					SequenceNumber: sequenceNumber + len(responses),
-					OutputIndex:    schemas.Ptr(outputIndex),
-					ContentIndex:   &contentBlockIndex,
-					ItemID:         &itemID,
-					Part:           part,
+					Type:                     schemas.ResponsesStreamResponseTypeContentPartAdded,
+					SequenceNumber:           sequenceNumber + len(responses),
+					OutputIndex:              schemas.Ptr(outputIndex),
+					ContentIndex:             &contentBlockIndex,
+					BedrockContentBlockIndex: schemas.Ptr(contentBlockIndex),
+					ItemID:                   &itemID,
+					Part:                     part,
 				})
 			}
 		}
@@ -956,12 +967,13 @@ func (chunk *BedrockStreamEvent) toBifrostResponsesStream(sequenceNumber int, st
 				state.TextBuffers[outputIndex].WriteString(text)
 				itemID := state.ItemIDs[outputIndex]
 				response := &schemas.BifrostResponsesStreamResponse{
-					Type:           schemas.ResponsesStreamResponseTypeOutputTextDelta,
-					SequenceNumber: sequenceNumber + len(responses),
-					OutputIndex:    schemas.Ptr(outputIndex),
-					ContentIndex:   &contentBlockIndex,
-					Delta:          &text,
-					LogProbs:       []schemas.ResponsesOutputMessageContentTextLogProb{},
+					Type:                     schemas.ResponsesStreamResponseTypeOutputTextDelta,
+					SequenceNumber:           sequenceNumber + len(responses),
+					OutputIndex:              schemas.Ptr(outputIndex),
+					ContentIndex:             &contentBlockIndex,
+					BedrockContentBlockIndex: schemas.Ptr(contentBlockIndex),
+					Delta:                    &text,
+					LogProbs:                 []schemas.ResponsesOutputMessageContentTextLogProb{},
 				}
 				if itemID != "" {
 					response.ItemID = &itemID
@@ -985,12 +997,13 @@ func (chunk *BedrockStreamEvent) toBifrostResponsesStream(sequenceNumber int, st
 			annotationIndex := state.AnnotationIndices[outputIndex]
 			state.AnnotationIndices[outputIndex]++
 			response := &schemas.BifrostResponsesStreamResponse{
-				Type:            schemas.ResponsesStreamResponseTypeOutputTextAnnotationAdded,
-				SequenceNumber:  sequenceNumber + len(responses),
-				OutputIndex:     schemas.Ptr(outputIndex),
-				ContentIndex:    &contentBlockIndex,
-				AnnotationIndex: &annotationIndex,
-				Annotation:      annotation,
+				Type:                     schemas.ResponsesStreamResponseTypeOutputTextAnnotationAdded,
+				SequenceNumber:           sequenceNumber + len(responses),
+				OutputIndex:              schemas.Ptr(outputIndex),
+				ContentIndex:             &contentBlockIndex,
+				BedrockContentBlockIndex: schemas.Ptr(contentBlockIndex),
+				AnnotationIndex:          &annotationIndex,
+				Annotation:               annotation,
 			}
 			if itemID := state.ItemIDs[outputIndex]; itemID != "" {
 				response.ItemID = &itemID
@@ -1011,19 +1024,21 @@ func (chunk *BedrockStreamEvent) toBifrostResponsesStream(sequenceNumber int, st
 					// Each nova_code_interpreter delta is a complete JSON object {"snippet":"..."}.
 					codeDelta := providerUtils.GetJSONField([]byte(toolUseDelta.Input), "snippet").String()
 					response = &schemas.BifrostResponsesStreamResponse{
-						Type:           schemas.ResponsesStreamResponseTypeCodeInterpreterCallCodeDelta,
-						SequenceNumber: sequenceNumber,
-						OutputIndex:    schemas.Ptr(outputIndex),
-						ContentIndex:   &contentBlockIndex,
-						Delta:          &codeDelta,
+						Type:                     schemas.ResponsesStreamResponseTypeCodeInterpreterCallCodeDelta,
+						SequenceNumber:           sequenceNumber,
+						OutputIndex:              schemas.Ptr(outputIndex),
+						ContentIndex:             &contentBlockIndex,
+						BedrockContentBlockIndex: schemas.Ptr(contentBlockIndex),
+						Delta:                    &codeDelta,
 					}
 				} else {
 					response = &schemas.BifrostResponsesStreamResponse{
-						Type:           schemas.ResponsesStreamResponseTypeFunctionCallArgumentsDelta,
-						SequenceNumber: sequenceNumber,
-						OutputIndex:    schemas.Ptr(outputIndex),
-						ContentIndex:   &contentBlockIndex,
-						Delta:          &toolUseDelta.Input,
+						Type:                     schemas.ResponsesStreamResponseTypeFunctionCallArgumentsDelta,
+						SequenceNumber:           sequenceNumber,
+						OutputIndex:              schemas.Ptr(outputIndex),
+						ContentIndex:             &contentBlockIndex,
+						BedrockContentBlockIndex: schemas.Ptr(contentBlockIndex),
+						Delta:                    &toolUseDelta.Input,
 					}
 				}
 				if itemID != "" {
@@ -1077,11 +1092,12 @@ func (chunk *BedrockStreamEvent) toBifrostResponsesStream(sequenceNumber int, st
 
 				// Emit output_item.added
 				responses = append(responses, &schemas.BifrostResponsesStreamResponse{
-					Type:           schemas.ResponsesStreamResponseTypeOutputItemAdded,
-					SequenceNumber: sequenceNumber,
-					OutputIndex:    schemas.Ptr(outputIndex),
-					ContentIndex:   &contentBlockIndex,
-					Item:           item,
+					Type:                     schemas.ResponsesStreamResponseTypeOutputItemAdded,
+					SequenceNumber:           sequenceNumber,
+					OutputIndex:              schemas.Ptr(outputIndex),
+					ContentIndex:             &contentBlockIndex,
+					BedrockContentBlockIndex: schemas.Ptr(contentBlockIndex),
+					Item:                     item,
 				})
 
 				// Emit content_part.added with empty reasoning_text part
@@ -1095,25 +1111,27 @@ func (chunk *BedrockStreamEvent) toBifrostResponsesStream(sequenceNumber int, st
 					part.Signature = reasoningDelta.Signature
 				}
 				responses = append(responses, &schemas.BifrostResponsesStreamResponse{
-					Type:           schemas.ResponsesStreamResponseTypeContentPartAdded,
-					SequenceNumber: sequenceNumber + len(responses),
-					OutputIndex:    schemas.Ptr(outputIndex),
-					ContentIndex:   &contentBlockIndex,
-					ItemID:         &itemID,
-					Part:           part,
+					Type:                     schemas.ResponsesStreamResponseTypeContentPartAdded,
+					SequenceNumber:           sequenceNumber + len(responses),
+					OutputIndex:              schemas.Ptr(outputIndex),
+					ContentIndex:             &contentBlockIndex,
+					BedrockContentBlockIndex: schemas.Ptr(contentBlockIndex),
+					ItemID:                   &itemID,
+					Part:                     part,
 				})
 
 				// If there's text content, also emit the delta
 				if reasoningDelta.Text != nil && *reasoningDelta.Text != "" {
 					accumulateBedrockReasoningText(state, outputIndex, *reasoningDelta.Text)
 					deltaResponse := &schemas.BifrostResponsesStreamResponse{
-						Type:           schemas.ResponsesStreamResponseTypeReasoningSummaryTextDelta,
-						SequenceNumber: sequenceNumber + len(responses),
-						OutputIndex:    schemas.Ptr(outputIndex),
-						ContentIndex:   &contentBlockIndex,
-						SummaryIndex:   schemas.Ptr(bedrockReasoningSummaryIndex),
-						Delta:          reasoningDelta.Text,
-						ItemID:         &itemID,
+						Type:                     schemas.ResponsesStreamResponseTypeReasoningSummaryTextDelta,
+						SequenceNumber:           sequenceNumber + len(responses),
+						OutputIndex:              schemas.Ptr(outputIndex),
+						ContentIndex:             &contentBlockIndex,
+						BedrockContentBlockIndex: schemas.Ptr(contentBlockIndex),
+						SummaryIndex:             schemas.Ptr(bedrockReasoningSummaryIndex),
+						Delta:                    reasoningDelta.Text,
+						ItemID:                   &itemID,
 					}
 					responses = append(responses, deltaResponse)
 				}
@@ -1125,12 +1143,13 @@ func (chunk *BedrockStreamEvent) toBifrostResponsesStream(sequenceNumber int, st
 					accumulateBedrockReasoningText(state, outputIndex, *reasoningDelta.Text)
 					itemID := state.ItemIDs[outputIndex]
 					response := &schemas.BifrostResponsesStreamResponse{
-						Type:           schemas.ResponsesStreamResponseTypeReasoningSummaryTextDelta,
-						SequenceNumber: sequenceNumber,
-						OutputIndex:    schemas.Ptr(outputIndex),
-						ContentIndex:   &contentBlockIndex,
-						SummaryIndex:   schemas.Ptr(bedrockReasoningSummaryIndex),
-						Delta:          reasoningDelta.Text,
+						Type:                     schemas.ResponsesStreamResponseTypeReasoningSummaryTextDelta,
+						SequenceNumber:           sequenceNumber,
+						OutputIndex:              schemas.Ptr(outputIndex),
+						ContentIndex:             &contentBlockIndex,
+						BedrockContentBlockIndex: schemas.Ptr(contentBlockIndex),
+						SummaryIndex:             schemas.Ptr(bedrockReasoningSummaryIndex),
+						Delta:                    reasoningDelta.Text,
 					}
 					if itemID != "" {
 						response.ItemID = &itemID
@@ -1143,12 +1162,13 @@ func (chunk *BedrockStreamEvent) toBifrostResponsesStream(sequenceNumber int, st
 					recordBedrockReasoningSignature(state, outputIndex, reasoningDelta)
 					itemID := state.ItemIDs[outputIndex]
 					response := &schemas.BifrostResponsesStreamResponse{
-						Type:           schemas.ResponsesStreamResponseTypeReasoningSummaryTextDelta,
-						SequenceNumber: sequenceNumber,
-						OutputIndex:    schemas.Ptr(outputIndex),
-						ContentIndex:   &contentBlockIndex,
-						SummaryIndex:   schemas.Ptr(bedrockReasoningSummaryIndex),
-						Signature:      reasoningDelta.Signature, // Use signature field instead of delta
+						Type:                     schemas.ResponsesStreamResponseTypeReasoningSummaryTextDelta,
+						SequenceNumber:           sequenceNumber,
+						OutputIndex:              schemas.Ptr(outputIndex),
+						ContentIndex:             &contentBlockIndex,
+						BedrockContentBlockIndex: schemas.Ptr(contentBlockIndex),
+						SummaryIndex:             schemas.Ptr(bedrockReasoningSummaryIndex),
+						Signature:                reasoningDelta.Signature, // Use signature field instead of delta
 					}
 					if itemID != "" {
 						response.ItemID = &itemID
@@ -1191,12 +1211,13 @@ func emitCodeInterpreterDoneEvents(outputIndex, contentIndex int, itemID, contai
 	code := providerUtils.GetJSONField([]byte(accumulatedArgs), "snippet").String()
 	statusCompleted := "completed"
 	codeDone := &schemas.BifrostResponsesStreamResponse{
-		Type:           schemas.ResponsesStreamResponseTypeCodeInterpreterCallCodeDone,
-		SequenceNumber: baseSequenceNumber,
-		OutputIndex:    schemas.Ptr(outputIndex),
-		ContentIndex:   &contentIndex,
-		ItemID:         &itemID,
-		Delta:          &code,
+		Type:                     schemas.ResponsesStreamResponseTypeCodeInterpreterCallCodeDone,
+		SequenceNumber:           baseSequenceNumber,
+		OutputIndex:              schemas.Ptr(outputIndex),
+		ContentIndex:             &contentIndex,
+		BedrockContentBlockIndex: schemas.Ptr(contentIndex),
+		ItemID:                   &itemID,
+		Delta:                    &code,
 	}
 	doneItem := &schemas.ResponsesMessage{
 		ID:     &itemID,
@@ -1211,20 +1232,22 @@ func emitCodeInterpreterDoneEvents(outputIndex, contentIndex int, itemID, contai
 		},
 	}
 	completed := &schemas.BifrostResponsesStreamResponse{
-		Type:           schemas.ResponsesStreamResponseTypeCodeInterpreterCallCompleted,
-		SequenceNumber: baseSequenceNumber + 1,
-		OutputIndex:    schemas.Ptr(outputIndex),
-		ContentIndex:   &contentIndex,
-		ItemID:         &itemID,
-		Item:           doneItem,
+		Type:                     schemas.ResponsesStreamResponseTypeCodeInterpreterCallCompleted,
+		SequenceNumber:           baseSequenceNumber + 1,
+		OutputIndex:              schemas.Ptr(outputIndex),
+		ContentIndex:             &contentIndex,
+		BedrockContentBlockIndex: schemas.Ptr(contentIndex),
+		ItemID:                   &itemID,
+		Item:                     doneItem,
 	}
 	outputDone := &schemas.BifrostResponsesStreamResponse{
-		Type:           schemas.ResponsesStreamResponseTypeOutputItemDone,
-		SequenceNumber: baseSequenceNumber + 2,
-		OutputIndex:    schemas.Ptr(outputIndex),
-		ContentIndex:   &contentIndex,
-		ItemID:         &itemID,
-		Item:           doneItem,
+		Type:                     schemas.ResponsesStreamResponseTypeOutputItemDone,
+		SequenceNumber:           baseSequenceNumber + 2,
+		OutputIndex:              schemas.Ptr(outputIndex),
+		ContentIndex:             &contentIndex,
+		BedrockContentBlockIndex: schemas.Ptr(contentIndex),
+		ItemID:                   &itemID,
+		Item:                     doneItem,
 	}
 	return []*schemas.BifrostResponsesStreamResponse{codeDone, completed, outputDone}
 }
@@ -1261,12 +1284,13 @@ func emitNovaGroundingDoneEvents(outputIndex, contentIndex int, itemID string, c
 			ItemID:         &itemID,
 		},
 		{
-			Type:           schemas.ResponsesStreamResponseTypeOutputItemDone,
-			SequenceNumber: baseSequenceNumber + 1,
-			OutputIndex:    schemas.Ptr(outputIndex),
-			ContentIndex:   &contentIndex,
-			ItemID:         &itemID,
-			Item:           doneItem,
+			Type:                     schemas.ResponsesStreamResponseTypeOutputItemDone,
+			SequenceNumber:           baseSequenceNumber + 1,
+			OutputIndex:              schemas.Ptr(outputIndex),
+			ContentIndex:             &contentIndex,
+			BedrockContentBlockIndex: schemas.Ptr(contentIndex),
+			ItemID:                   &itemID,
+			Item:                     doneItem,
 		},
 	}
 }
@@ -1299,13 +1323,14 @@ func appendBedrockTextDoneEvents(responses []*schemas.BifrostResponsesStreamResp
 		text = buf.String()
 	}
 	responses = append(responses, &schemas.BifrostResponsesStreamResponse{
-		Type:           schemas.ResponsesStreamResponseTypeOutputTextDone,
-		SequenceNumber: sequenceNumber + len(responses),
-		OutputIndex:    &outputIndex,
-		ContentIndex:   &contentIndex,
-		ItemID:         &itemID,
-		Text:           &text,
-		LogProbs:       []schemas.ResponsesOutputMessageContentTextLogProb{},
+		Type:                     schemas.ResponsesStreamResponseTypeOutputTextDone,
+		SequenceNumber:           sequenceNumber + len(responses),
+		OutputIndex:              &outputIndex,
+		ContentIndex:             &contentIndex,
+		BedrockContentBlockIndex: schemas.Ptr(contentIndex),
+		ItemID:                   &itemID,
+		Text:                     &text,
+		LogProbs:                 []schemas.ResponsesOutputMessageContentTextLogProb{},
 	})
 	part := &schemas.ResponsesMessageContentBlock{
 		Type: schemas.ResponsesOutputMessageContentTypeText,
@@ -1316,12 +1341,13 @@ func appendBedrockTextDoneEvents(responses []*schemas.BifrostResponsesStreamResp
 		},
 	}
 	responses = append(responses, &schemas.BifrostResponsesStreamResponse{
-		Type:           schemas.ResponsesStreamResponseTypeContentPartDone,
-		SequenceNumber: sequenceNumber + len(responses),
-		OutputIndex:    &outputIndex,
-		ContentIndex:   &contentIndex,
-		ItemID:         &itemID,
-		Part:           part,
+		Type:                     schemas.ResponsesStreamResponseTypeContentPartDone,
+		SequenceNumber:           sequenceNumber + len(responses),
+		OutputIndex:              &outputIndex,
+		ContentIndex:             &contentIndex,
+		BedrockContentBlockIndex: schemas.Ptr(contentIndex),
+		ItemID:                   &itemID,
+		Part:                     part,
 	})
 	contentBlocks := []schemas.ResponsesMessageContentBlock{}
 	if text != "" || len(annotations) > 0 {
@@ -1335,10 +1361,11 @@ func appendBedrockTextDoneEvents(responses []*schemas.BifrostResponsesStreamResp
 		})
 	}
 	responses = append(responses, &schemas.BifrostResponsesStreamResponse{
-		Type:           schemas.ResponsesStreamResponseTypeOutputItemDone,
-		SequenceNumber: sequenceNumber + len(responses),
-		OutputIndex:    &outputIndex,
-		ContentIndex:   &contentIndex,
+		Type:                     schemas.ResponsesStreamResponseTypeOutputItemDone,
+		SequenceNumber:           sequenceNumber + len(responses),
+		OutputIndex:              &outputIndex,
+		ContentIndex:             &contentIndex,
+		BedrockContentBlockIndex: schemas.Ptr(contentIndex),
 		Item: &schemas.ResponsesMessage{
 			ID:      &itemID,
 			Type:    schemas.Ptr(schemas.ResponsesMessageTypeMessage),
@@ -1440,12 +1467,13 @@ func FinalizeBedrockStream(state *BedrockResponsesStreamState, sequenceNumber in
 					},
 				}
 				responses = append(responses, &schemas.BifrostResponsesStreamResponse{
-					Type:           schemas.ResponsesStreamResponseTypeContentPartDone,
-					SequenceNumber: sequenceNumber + len(responses),
-					OutputIndex:    schemas.Ptr(outputIndex),
-					ContentIndex:   &contentIndex,
-					ItemID:         &itemID,
-					Part:           part,
+					Type:                     schemas.ResponsesStreamResponseTypeContentPartDone,
+					SequenceNumber:           sequenceNumber + len(responses),
+					OutputIndex:              schemas.Ptr(outputIndex),
+					ContentIndex:             &contentIndex,
+					BedrockContentBlockIndex: schemas.Ptr(contentIndex),
+					ItemID:                   &itemID,
+					Part:                     part,
 				})
 
 				if accumulatedArgs != "" {
@@ -1472,12 +1500,13 @@ func FinalizeBedrockStream(state *BedrockResponsesStreamState, sequenceNumber in
 					},
 				}
 				responses = append(responses, &schemas.BifrostResponsesStreamResponse{
-					Type:           schemas.ResponsesStreamResponseTypeOutputItemDone,
-					SequenceNumber: sequenceNumber + len(responses),
-					OutputIndex:    schemas.Ptr(outputIndex),
-					ContentIndex:   &contentIndex,
-					ItemID:         &itemID,
-					Item:           doneItem,
+					Type:                     schemas.ResponsesStreamResponseTypeOutputItemDone,
+					SequenceNumber:           sequenceNumber + len(responses),
+					OutputIndex:              schemas.Ptr(outputIndex),
+					ContentIndex:             &contentIndex,
+					BedrockContentBlockIndex: schemas.Ptr(contentIndex),
+					ItemID:                   &itemID,
+					Item:                     doneItem,
 				})
 			} // end else (regular function call)
 		} else {
@@ -1508,12 +1537,13 @@ func FinalizeBedrockStream(state *BedrockResponsesStreamState, sequenceNumber in
 		// Emit reasoning_summary_text.done with the text accumulated for this block
 		reasoningText := takeBedrockReasoningText(state, outputIndex)
 		reasoningDoneResponse := &schemas.BifrostResponsesStreamResponse{
-			Type:           schemas.ResponsesStreamResponseTypeReasoningSummaryTextDone,
-			SequenceNumber: sequenceNumber + len(responses),
-			OutputIndex:    schemas.Ptr(outputIndex),
-			ContentIndex:   &reasoningContentIndex,
-			SummaryIndex:   schemas.Ptr(bedrockReasoningSummaryIndex),
-			Text:           &reasoningText,
+			Type:                     schemas.ResponsesStreamResponseTypeReasoningSummaryTextDone,
+			SequenceNumber:           sequenceNumber + len(responses),
+			OutputIndex:              schemas.Ptr(outputIndex),
+			ContentIndex:             &reasoningContentIndex,
+			BedrockContentBlockIndex: schemas.Ptr(contentIndex),
+			SummaryIndex:             schemas.Ptr(bedrockReasoningSummaryIndex),
+			Text:                     &reasoningText,
 		}
 		if itemID != "" {
 			reasoningDoneResponse.ItemID = &itemID
@@ -1526,11 +1556,12 @@ func FinalizeBedrockStream(state *BedrockResponsesStreamState, sequenceNumber in
 			Text: &reasoningText,
 		}
 		partDoneResponse := &schemas.BifrostResponsesStreamResponse{
-			Type:           schemas.ResponsesStreamResponseTypeContentPartDone,
-			SequenceNumber: sequenceNumber + len(responses),
-			OutputIndex:    schemas.Ptr(outputIndex),
-			ContentIndex:   &reasoningContentIndex,
-			Part:           part,
+			Type:                     schemas.ResponsesStreamResponseTypeContentPartDone,
+			SequenceNumber:           sequenceNumber + len(responses),
+			OutputIndex:              schemas.Ptr(outputIndex),
+			ContentIndex:             &reasoningContentIndex,
+			BedrockContentBlockIndex: schemas.Ptr(contentIndex),
+			Part:                     part,
 		}
 		if itemID != "" {
 			partDoneResponse.ItemID = &itemID
@@ -1561,11 +1592,12 @@ func FinalizeBedrockStream(state *BedrockResponsesStreamState, sequenceNumber in
 			doneItem.ID = &itemID
 		}
 		responses = append(responses, &schemas.BifrostResponsesStreamResponse{
-			Type:           schemas.ResponsesStreamResponseTypeOutputItemDone,
-			SequenceNumber: sequenceNumber + len(responses),
-			OutputIndex:    schemas.Ptr(outputIndex),
-			ContentIndex:   &reasoningContentIndex,
-			Item:           doneItem,
+			Type:                     schemas.ResponsesStreamResponseTypeOutputItemDone,
+			SequenceNumber:           sequenceNumber + len(responses),
+			OutputIndex:              schemas.Ptr(outputIndex),
+			ContentIndex:             &reasoningContentIndex,
+			BedrockContentBlockIndex: schemas.Ptr(contentIndex),
+			Item:                     doneItem,
 		})
 
 		// Mark this output index as completed
@@ -1740,9 +1772,11 @@ const bedrockConverseStreamSweepInterval = time.Second
 // already received an input delta.
 type bedrockConverseStreamState struct {
 	owner                 *schemas.BifrostContext
+	stopCleanup           func() bool
 	mu                    sync.Mutex
 	blockIndices          map[string]int
 	webSearchStartIndices map[string]int
+	pendingWebSearch      map[string]string
 	nextBlockIndex        int
 	sawToolInputDelta     map[int]bool
 }
@@ -1757,7 +1791,9 @@ func sweepFinishedBedrockConverseStreamStates() {
 	bedrockConverseStreamStates.Range(func(key, value any) bool {
 		state, _ := value.(*bedrockConverseStreamState)
 		if state == nil || state.owner == nil || state.owner.Err() != nil {
-			bedrockConverseStreamStates.Delete(key)
+			if bedrockConverseStreamStates.CompareAndDelete(key, value) && state != nil && state.stopCleanup != nil {
+				state.stopCleanup()
+			}
 		}
 		return true
 	})
@@ -1800,6 +1836,7 @@ func getOrCreateBedrockConverseStreamState(ctx *schemas.BifrostContext) *bedrock
 		owner:                 root,
 		blockIndices:          make(map[string]int),
 		webSearchStartIndices: make(map[string]int),
+		pendingWebSearch:      make(map[string]string),
 		sawToolInputDelta:     make(map[int]bool),
 	}
 	actual, loaded := bedrockConverseStreamStates.LoadOrStore(key, state)
@@ -1811,6 +1848,12 @@ func getOrCreateBedrockConverseStreamState(ctx *schemas.BifrostContext) *bedrock
 		key = "bedrock-converse-stream-" + strconv.FormatUint(bedrockConverseStreamStateSeq.Add(1), 10)
 		ctx.SetValue(bedrockConverseStreamStateKey, key)
 		bedrockConverseStreamStates.Store(key, state)
+	}
+	if root != nil {
+		finalKey := key
+		state.stopCleanup = context.AfterFunc(root, func() {
+			bedrockConverseStreamStates.CompareAndDelete(finalKey, state)
+		})
 	}
 	sweepFinishedBedrockConverseStreamStates()
 	return state
@@ -1830,7 +1873,9 @@ func ReleaseBedrockConverseStreamState(ctx *schemas.BifrostContext) {
 	root := ctx.Root()
 	if existing, ok := bedrockConverseStreamStates.Load(key); ok {
 		if state, ok := existing.(*bedrockConverseStreamState); ok && state != nil && state.owner == root {
-			bedrockConverseStreamStates.Delete(key)
+			if bedrockConverseStreamStates.CompareAndDelete(key, existing) && state.stopCleanup != nil {
+				state.stopCleanup()
+			}
 		}
 	}
 }
@@ -1907,6 +1952,51 @@ func (s *bedrockConverseStreamState) webSearchStartIndexFor(itemKey string) (int
 	return idx, ok
 }
 
+func (s *bedrockConverseStreamState) recordPendingWebSearch(itemKey, blockKey, toolUseID string) {
+	if s == nil || toolUseID == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pendingWebSearch == nil {
+		s.pendingWebSearch = make(map[string]string)
+	}
+	if itemKey != "" {
+		s.pendingWebSearch[itemKey] = toolUseID
+	}
+	if blockKey != "" {
+		s.pendingWebSearch[blockKey] = toolUseID
+	}
+}
+
+func (s *bedrockConverseStreamState) takePendingWebSearch(itemKey, blockKey string) (string, bool) {
+	if s == nil {
+		return "", false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.pendingWebSearch) == 0 {
+		return "", false
+	}
+	var toolUseID string
+	var ok bool
+	if itemKey != "" {
+		toolUseID, ok = s.pendingWebSearch[itemKey]
+	}
+	if !ok && blockKey != "" {
+		toolUseID, ok = s.pendingWebSearch[blockKey]
+	}
+	if ok {
+		if itemKey != "" {
+			delete(s.pendingWebSearch, itemKey)
+		}
+		if blockKey != "" {
+			delete(s.pendingWebSearch, blockKey)
+		}
+	}
+	return toolUseID, ok
+}
+
 func (s *bedrockConverseStreamState) markToolInputDelta(blockIndex int) {
 	if s == nil {
 		return
@@ -1970,15 +2060,6 @@ func ToBedrockConverseStreamResponseWithContext(ctx *schemas.BifrostContext, bif
 			// web_search_call (nova_grounding): prefer CallID when present, fall back to Item.ID
 			// for native OpenAI web_search_call items that omit call_id.
 			if bifrostResp.Item.Type != nil && *bifrostResp.Item.Type == schemas.ResponsesMessageTypeWebSearchCall {
-				// Actions without a query (e.g. open_page carrying only a URL) can never
-				// emit a {"query":...} toolUse input delta, so do not open a block for them.
-				if bifrostResp.Item.ResponsesToolMessage != nil &&
-					bifrostResp.Item.ResponsesToolMessage.Action != nil &&
-					bifrostResp.Item.ResponsesToolMessage.Action.ResponsesWebSearchToolCallAction != nil {
-					if q := bifrostResp.Item.ResponsesToolMessage.Action.ResponsesWebSearchToolCallAction.Query; q == nil || *q == "" {
-						return nil, nil
-					}
-				}
 				var toolUseID string
 				if bifrostResp.Item.ResponsesToolMessage != nil && bifrostResp.Item.ResponsesToolMessage.CallID != nil {
 					toolUseID = *bifrostResp.Item.ResponsesToolMessage.CallID
@@ -1986,6 +2067,20 @@ func ToBedrockConverseStreamResponseWithContext(ctx *schemas.BifrostContext, bif
 					toolUseID = *bifrostResp.Item.ID
 				}
 				if toolUseID == "" {
+					return nil, nil
+				}
+				var wsAction *schemas.ResponsesWebSearchToolCallAction
+				if bifrostResp.Item.ResponsesToolMessage != nil && bifrostResp.Item.ResponsesToolMessage.Action != nil {
+					wsAction = bifrostResp.Item.ResponsesToolMessage.Action.ResponsesWebSearchToolCallAction
+				}
+				if wsAction == nil {
+					// Action is absent at added: defer opening until a query-bearing event arrives.
+					state.recordPendingWebSearch(bedrockConverseWebSearchItemKey(bifrostResp), bedrockConverseBlockKey(bifrostResp), toolUseID)
+					return nil, nil
+				}
+				hasQuery := wsAction.Query != nil && *wsAction.Query != ""
+				if wsAction.Type != "search" && !hasQuery {
+					// URL-only, queryless actions (e.g. open_page) never emit a {"query":...} delta.
 					return nil, nil
 				}
 				contentBlockIndex := resolveBedrockConverseContentBlockIndex(state, bifrostResp)
@@ -2096,6 +2191,19 @@ func ToBedrockConverseStreamResponseWithContext(ctx *schemas.BifrostContext, bif
 		// Tool use delta (function call arguments)
 		if bifrostResp.Delta != nil {
 			contentBlockIndex := resolveBedrockConverseContentBlockIndex(state, bifrostResp)
+			if *bifrostResp.Delta != "" {
+				itemKey := bedrockConverseWebSearchItemKey(bifrostResp)
+				blockKey := bedrockConverseBlockKey(bifrostResp)
+				if toolUseID, ok := state.takePendingWebSearch(itemKey, blockKey); ok {
+					state.recordWebSearchStartIndex(itemKey, contentBlockIndex)
+					event.Start = &BedrockContentBlockStart{
+						ToolUse: &BedrockToolUseStart{
+							ToolUseID: toolUseID,
+							Name:      string(BedrockSystemToolNovaGrounding),
+						},
+					}
+				}
+			}
 			state.markToolInputDelta(contentBlockIndex)
 			event.ContentBlockIndex = &contentBlockIndex
 			event.Delta = &BedrockContentBlockDelta{
@@ -2146,19 +2254,34 @@ func ToBedrockConverseStreamResponseWithContext(ctx *schemas.BifrostContext, bif
 		isWebSearch := bifrostResp.Item != nil && bifrostResp.Item.Type != nil &&
 			*bifrostResp.Item.Type == schemas.ResponsesMessageTypeWebSearchCall
 		if isWebSearch {
-			startIdx, hasStart := state.webSearchStartIndexFor(bedrockConverseWebSearchItemKey(bifrostResp))
-			if !hasStart && bifrostResp.Item.ResponsesToolMessage != nil &&
-				bifrostResp.Item.ResponsesToolMessage.Action != nil &&
-				bifrostResp.Item.ResponsesToolMessage.Action.ResponsesWebSearchToolCallAction != nil {
-				if q := bifrostResp.Item.ResponsesToolMessage.Action.ResponsesWebSearchToolCallAction.Query; q == nil || *q == "" {
-					// No tool block was opened for this queryless web_search_call (e.g. open_page).
+			itemKey := bedrockConverseWebSearchItemKey(bifrostResp)
+			blockKey := bedrockConverseBlockKey(bifrostResp)
+			startIdx, hasStart := state.webSearchStartIndexFor(itemKey)
+			if !hasStart {
+				var hasQuery bool
+				if bifrostResp.Item.ResponsesToolMessage != nil &&
+					bifrostResp.Item.ResponsesToolMessage.Action != nil &&
+					bifrostResp.Item.ResponsesToolMessage.Action.ResponsesWebSearchToolCallAction != nil {
+					q := bifrostResp.Item.ResponsesToolMessage.Action.ResponsesWebSearchToolCallAction.Query
+					hasQuery = q != nil && *q != ""
+				}
+				if !hasQuery {
+					// No tool block was opened and no query arrived (e.g. open_page).
+					state.takePendingWebSearch(itemKey, blockKey)
 					return nil, nil
 				}
-			}
-			if hasStart {
-				contentBlockIndex = startIdx
-			} else {
 				contentBlockIndex = resolveBedrockConverseContentBlockIndex(state, bifrostResp)
+				if pendingToolUseID, wasPending := state.takePendingWebSearch(itemKey, blockKey); wasPending {
+					state.recordWebSearchStartIndex(itemKey, contentBlockIndex)
+					event.Start = &BedrockContentBlockStart{
+						ToolUse: &BedrockToolUseStart{
+							ToolUseID: pendingToolUseID,
+							Name:      string(BedrockSystemToolNovaGrounding),
+						},
+					}
+				}
+			} else {
+				contentBlockIndex = startIdx
 			}
 		} else {
 			contentBlockIndex = resolveBedrockConverseContentBlockIndex(state, bifrostResp)
@@ -2477,7 +2600,10 @@ func (request *BedrockConverseRequest) ToBifrostResponsesRequest(ctx *schemas.Bi
 		}
 	}
 	if ctx != nil && novaProvenance != 0 {
-		ctx.SetValue(bedrockNovaSystemToolProvenanceKey, novaProvenance)
+		ctx.SetValue(bedrockNovaSystemToolProvenanceKey, bedrockConverseIngressProvenance{
+			novaTools:      novaProvenance,
+			submittedTools: slices.Clone(bifrostReq.Params.Tools),
+		})
 	}
 
 	// Convert tool choice
@@ -3232,10 +3358,16 @@ func ToBedrockResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.
 			// against the client-sent names and the error uses the raw name.
 			rawPin := bedrockToolChoice.Tool.Name
 			var novaProvenance bedrockNovaSystemToolMask
+			toolsToValidate := bifrostReq.Params.Tools
 			if ctx != nil {
-				novaProvenance, _ = ctx.Value(bedrockNovaSystemToolProvenanceKey).(bedrockNovaSystemToolMask)
+				if prov, ok := ctx.Value(bedrockNovaSystemToolProvenanceKey).(bedrockConverseIngressProvenance); ok {
+					novaProvenance = prov.novaTools
+					if prov.submittedTools != nil {
+						toolsToValidate = prov.submittedTools
+					}
+				}
 			}
-			if err := validateResponsesToolChoicePin(rawPin, bifrostReq.Params.Tools, novaProvenance); err != nil {
+			if err := validateResponsesToolChoicePin(rawPin, toolsToValidate, novaProvenance); err != nil {
 				return nil, err
 			}
 			// Validation passed — now alias the pin for downstream reconciliation.
@@ -4600,11 +4732,17 @@ func ConvertBifrostMessagesToBedrockMessages(ctx context.Context, model string, 
 
 		case schemas.ResponsesMessageTypeWebSearchCall:
 			// Convert web_search_call → nova_grounding toolUse + toolResult.
-			// Prefer CallID when present; native OpenAI web_search_call items carry ID without call_id.
+			// Prefer CallID when present; native OpenAI web_search_call items carry ID without call_id,
+			// but only query-bearing items should fall back to msg.ID (skip queryless actions like open_page).
+			hasQuery := msg.ResponsesToolMessage != nil &&
+				msg.ResponsesToolMessage.Action != nil &&
+				msg.ResponsesToolMessage.Action.ResponsesWebSearchToolCallAction != nil &&
+				msg.ResponsesToolMessage.Action.ResponsesWebSearchToolCallAction.Query != nil &&
+				*msg.ResponsesToolMessage.Action.ResponsesWebSearchToolCallAction.Query != ""
 			var callID string
 			if msg.ResponsesToolMessage != nil && msg.ResponsesToolMessage.CallID != nil {
 				callID = *msg.ResponsesToolMessage.CallID
-			} else if msg.ID != nil {
+			} else if msg.ID != nil && hasQuery {
 				callID = *msg.ID
 			} else {
 				continue

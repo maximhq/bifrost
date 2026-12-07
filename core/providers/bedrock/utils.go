@@ -731,6 +731,11 @@ type bedrockNovaSystemToolProvenanceKeyType struct{}
 
 var bedrockNovaSystemToolProvenanceKey = bedrockNovaSystemToolProvenanceKeyType{}
 
+type bedrockConverseIngressProvenance struct {
+	novaTools      bedrockNovaSystemToolMask
+	submittedTools []schemas.ResponsesTool
+}
+
 // matchesBedrockNovaSystemToolPin reports whether rawPin is the Bedrock Converse
 // system-tool name corresponding to a nameless neutral web_search or code_interpreter tool
 // whose Converse ingress provenance confirms it came from that native systemTool.
@@ -760,6 +765,9 @@ func validateResponsesToolChoicePin(rawPin string, sentTools []schemas.Responses
 		}
 		isNameless := name == ""
 		if isNameless {
+			if tool.Type == schemas.ResponsesToolTypeMCP {
+				continue
+			}
 			name = bedrockServerToolNameForType(string(tool.Type))
 		}
 		if name == "" {
