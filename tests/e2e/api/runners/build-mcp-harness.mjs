@@ -14235,9 +14235,10 @@ const WMG11 = folder("WMG-11 By default Warp offers reads only, and a write it n
 // WMG-12 pins the behaviour until then.
 const WMG_COUPLED = [WMG01, WMG02, WMG03, WMG04, WMG05, WMG06, WMG07, WMG08, WMG09, WMG10, WMG11];
 
-// WMG12_REFUSAL is the tool result Warp's loop hands back for a tool name it does not offer, byte for byte. Its inner
-// quotes are not escaped, so it is compared as text rather than parsed.
-const WMG12_REFUSAL = '{"error":"no tool named "createVirtualKey" is available"}';
+// WMG12_MESSAGE is the error Warp's loop hands back for a tool name it does not offer, and WMG12_REFUSAL that tool
+// result byte for byte: a JSON object whose error is the message, its inner quotes escaped.
+const WMG12_MESSAGE = 'no tool named "createVirtualKey" is available';
+const WMG12_REFUSAL = JSON.stringify({ error: WMG12_MESSAGE });
 // WMG12_REPLY is the scripted model's answer. A reply that rests on no tool data gets one nudge from the loop asking it
 // to reply again, so the model answers twice and the turn makes three model requests.
 const WMG12_REPLY = "I can't create virtual keys.";
@@ -14287,6 +14288,8 @@ const WMG12 = folder("WMG-12 Warp without the Bifrost MCP offers no management t
       "  pm.expect(outs.length, 'request ' + (i + 1) + ' function_call_output items: ' + JSON.stringify(outs)).to.equal(1);",
       "  pm.expect(outs[0].call_id, 'request ' + (i + 1) + ' call_id').to.equal('w1');",
       `  pm.expect(outs[0].output, 'request ' + (i + 1) + ' output').to.equal(${lit(WMG12_REFUSAL)});`,
+      "  var parsed; try { parsed = JSON.parse(outs[0].output); } catch (e) { pm.expect.fail('request ' + (i + 1) + ' output is not valid JSON: ' + outs[0].output); }",
+      `  pm.expect(parsed.error, 'request ' + (i + 1) + ' parsed error').to.equal(${lit(WMG12_MESSAGE)});`,
       "});"]),
   ]),
   keysNamed("WMG-12", "nothing was written", "wmg12-key", 0),
