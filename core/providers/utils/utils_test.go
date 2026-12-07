@@ -3320,7 +3320,7 @@ func TestResolveToolNameLimit_RowBelowHashFloorKeepsDefault(t *testing.T) {
 func TestNamespaceToolAlias_TinyLimitNeverPanicsOrExceeds(t *testing.T) {
 	for _, max := range []int{1, 5, 8, 9, 10} {
 		limit := ToolNameLimit{MaxLength: max, unsafe: toolNameUnsafeStrict}
-		got := namespaceToolAlias("mcp__"+strings.Repeat("long_", 12), "read_repository_file_contents_v2", limit)
+		got := NamespaceToolAlias("mcp__"+strings.Repeat("long_", 12), "read_repository_file_contents_v2", limit)
 		if got == "" || len(got) > max {
 			t.Errorf("limit %d: alias %q (len %d) must be non-empty and within the limit", max, got, len(got))
 		}
@@ -3342,7 +3342,7 @@ func TestNamespaceToolAlias_HashedFormStartsWithLetter(t *testing.T) {
 		}
 		for _, max := range []int{64, 128, 12, 10, 9, 1} {
 			limit := ToolNameLimit{MaxLength: max, unsafe: toolNameUnsafeStrict}
-			got := namespaceToolAlias(namespace, function, limit)
+			got := NamespaceToolAlias(namespace, function, limit)
 			if len(namespace)+len(namespaceToolSeparator)+len(function) <= max {
 				continue
 			}

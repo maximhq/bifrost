@@ -27854,6 +27854,81 @@ func TestLoadClientConfigMCPClientMetadataURL(t *testing.T) {
 	require.Empty(t, start(`{"client":{"log_retention_days":7,"mcp_client_metadata_url":"https://localhost/client.json"}}`).GetMCPClientMetadataURL(), "an unusable URL is dropped")
 }
 
+// TestLoadClientConfigMCPOAuthClientIdentity loads the client identity from config.json into the store,
+// keeps a dashboard edit while the file is unchanged, and drops an unusable value when the file changes.
+func TestLoadClientConfigMCPOAuthClientIdentity(t *testing.T) {
+	initTestLogger()
+	store := createTestSQLiteConfigStore(t, t.TempDir())
+	ctx := context.Background()
+	start := func(raw string) *Config {
+		t.Helper()
+		cfg := &Config{ConfigStore: store}
+		require.NoError(t, loadClientConfig(ctx, cfg, parseConfigData(t, raw)))
+		return cfg
+	}
+	branded := oauth2.ClientIdentity{Name: "Acme AI Gateway", URI: "https://acme.example.com", LogoURI: "https://acme.example.com/logo.png"}
+	file := `{"client":{"log_retention_days":7,"mcp_oauth_client_name":"Acme AI Gateway","mcp_oauth_client_uri":"https://acme.example.com","mcp_oauth_logo_uri":"https://acme.example.com/logo.png"}}`
+	require.Equal(t, branded, start(file).GetMCPOAuthClientIdentity())
+	stored, err := store.GetClientConfig(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "Acme AI Gateway", stored.MCPOAuthClientName)
+
+	stored.MCPOAuthClientName = "Acme Gateway"
+	require.NoError(t, store.UpdateClientConfig(ctx, stored))
+	require.Equal(t, "Acme Gateway", start(file).GetMCPOAuthClientIdentity().Name, "an unchanged file keeps the dashboard's name")
+
+	dropped := start(`{"client":{"log_retention_days":7,"mcp_oauth_client_name":"Acme AI Gateway","mcp_oauth_client_uri":"http://acme.example.com","mcp_oauth_logo_uri":"logo.png"}}`)
+	require.Equal(t, oauth2.ClientIdentity{Name: "Acme AI Gateway"}, dropped.GetMCPOAuthClientIdentity(), "unusable URLs are dropped")
+	require.Equal(t, oauth2.ClientIdentity{}, start(`{"client":{"log_retention_days":7}}`).GetMCPOAuthClientIdentity())
+}
+
+// TestMCPOAuthClientIdentityPolicy is the one table for which client names and client_uri or logo_uri
+// values are accepted, shared by the getter, the API and config.json.
+func TestMCPOAuthClientIdentityPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		value string
+		ok    bool
+	}{
+		{"unset", "", true},
+		{"plain", "Acme AI Gateway", true},
+		{"non-ASCII", "Acme ゲートウェイ", true},
+		{"at the limit", strings.Repeat("a", 255), true},
+		{"over the limit", strings.Repeat("a", 256), false},
+		{"control character", "Acme\nGateway", false},
+		{"invalid UTF-8", "Acme\xff", false},
+	} {
+		t.Run("name/"+tc.name, func(t *testing.T) {
+			require.Equal(t, tc.ok, ValidateMCPOAuthClientName(tc.value) == nil)
+		})
+	}
+	for _, tc := range []struct {
+		name  string
+		value string
+		ok    bool
+	}{
+		{"unset", "", true},
+		{"origin", "https://acme.example.com", true},
+		{"path and query", "https://cdn.acme.example.com/brand/logo.png?v=2", true},
+		{"http", "http://acme.example.com/logo.png", false},
+		{"no scheme", "acme.example.com/logo.png", false},
+		{"no host", "https:///logo.png", false},
+		{"userinfo", "https://user:pass@acme.example.com", false},
+		{"fragment", "https://acme.example.com/#logo", false},
+		{"data URL", "data:image/png;base64,AAAA", false},
+		{"over the limit", "https://acme.example.com/" + strings.Repeat("a", 512), false},
+	} {
+		t.Run("link/"+tc.name, func(t *testing.T) {
+			require.Equal(t, tc.ok, ValidateMCPOAuthClientLink(tc.value) == nil)
+		})
+	}
+
+	client := &configstore.ClientConfig{MCPOAuthClientName: " Acme AI Gateway ", MCPOAuthClientURI: "http://acme.example.com", MCPOAuthLogoURI: "https://acme.example.com/logo.png"}
+	require.Equal(t, oauth2.ClientIdentity{Name: "Acme AI Gateway", LogoURI: "https://acme.example.com/logo.png"}, (&Config{ClientConfig: client}).GetMCPOAuthClientIdentity())
+	require.Equal(t, oauth2.ClientIdentity{}, (*Config)(nil).GetMCPOAuthClientIdentity())
+	require.Equal(t, oauth2.ClientIdentity{}, (&Config{}).GetMCPOAuthClientIdentity())
+}
+
 // TestLoadClientConfigExplicitEmptyA2AURL disables a stored Agent Gateway URL while omission preserves dashboard edits.
 func TestLoadClientConfigExplicitEmptyA2AURL(t *testing.T) {
 	initTestLogger()

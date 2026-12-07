@@ -1092,6 +1092,21 @@
               ],
               "description": "Full HTTPS URL where you host Bifrost's Client ID Metadata Document, for upstream MCP servers that cannot reach Bifrost. Publish the document Bifrost serves at /api/oauth/client-metadata.json there unchanged. Unset, the document is served under mcpExternalClientUrl. Supports env var and vault references. Maps to client.mcp_client_metadata_url."
             },
+            "mcpOAuthClientName": {
+              "type": "string",
+              "maxLength": 255,
+              "description": "Name Bifrost presents as its client_name to upstream MCP authorization servers, in its Client ID Metadata Document and in dynamic client registration. At most 255 bytes of UTF-8, with no control characters. Unset, it is \"Bifrost MCP Gateway\". Maps to client.mcp_oauth_client_name."
+            },
+            "mcpOAuthClientUri": {
+              "type": "string",
+              "maxLength": 512,
+              "description": "HTTPS URL of the page Bifrost presents as its client_uri to upstream MCP authorization servers. At most 512 bytes, with no userinfo or fragment. Unset, the Client ID Metadata Document uses mcpExternalClientUrl and dynamic client registration sends none. Maps to client.mcp_oauth_client_uri."
+            },
+            "mcpOAuthLogoUri": {
+              "type": "string",
+              "maxLength": 512,
+              "description": "HTTPS URL of the logo Bifrost presents as its logo_uri to upstream MCP authorization servers, which load it on their consent page. At most 512 bytes, with no userinfo or fragment. Unset, none is sent. Maps to client.mcp_oauth_logo_uri."
+            },
             "bifrostUrl": {
               "anyOf": [
                 {
@@ -4015,6 +4030,7 @@
                         "$ref": "#/$defs/scim_attribute_project_mappings"
                       },
                       "bulkSyncInterval": { "$ref": "#/$defs/scim_bulk_sync_interval" },
+                      "minSessionDuration": { "$ref": "#/$defs/scim_min_session_duration" },
                       "authProxy": { "$ref": "#/$defs/scim_auth_proxy" },
                       "claimScimAttributes": { "$ref": "#/$defs/scim_claim_attributes" },
                       "provisioningToken": { "$ref": "#/$defs/scim_provisioning_token" }
@@ -4108,6 +4124,7 @@
                         "$ref": "#/$defs/scim_attribute_project_mappings"
                       },
                       "bulkSyncInterval": { "$ref": "#/$defs/scim_bulk_sync_interval" },
+                      "minSessionDuration": { "$ref": "#/$defs/scim_min_session_duration" },
                       "authProxy": { "$ref": "#/$defs/scim_auth_proxy" },
                       "claimScimAttributes": { "$ref": "#/$defs/scim_claim_attributes" },
                       "provisioningToken": { "$ref": "#/$defs/scim_provisioning_token" }
@@ -4190,6 +4207,7 @@
                         "$ref": "#/$defs/scim_attribute_project_mappings"
                       },
                       "bulkSyncInterval": { "$ref": "#/$defs/scim_bulk_sync_interval" },
+                      "minSessionDuration": { "$ref": "#/$defs/scim_min_session_duration" },
                       "authProxy": { "$ref": "#/$defs/scim_auth_proxy" },
                       "claimScimAttributes": { "$ref": "#/$defs/scim_claim_attributes" }
                     },
@@ -4270,6 +4288,7 @@
                         "$ref": "#/$defs/scim_attribute_project_mappings"
                       },
                       "bulkSyncInterval": { "$ref": "#/$defs/scim_bulk_sync_interval" },
+                      "minSessionDuration": { "$ref": "#/$defs/scim_min_session_duration" },
                       "authProxy": { "$ref": "#/$defs/scim_auth_proxy" },
                       "claimScimAttributes": { "$ref": "#/$defs/scim_claim_attributes" }
                     },
@@ -4365,6 +4384,7 @@
                         "$ref": "#/$defs/scim_attribute_project_mappings"
                       },
                       "bulkSyncInterval": { "$ref": "#/$defs/scim_bulk_sync_interval" },
+                      "minSessionDuration": { "$ref": "#/$defs/scim_min_session_duration" },
                       "authProxy": { "$ref": "#/$defs/scim_auth_proxy" },
                       "claimScimAttributes": { "$ref": "#/$defs/scim_claim_attributes" }
                     },
@@ -4477,6 +4497,7 @@
                         "$ref": "#/$defs/scim_attribute_project_mappings"
                       },
                       "bulkSyncInterval": { "$ref": "#/$defs/scim_bulk_sync_interval" },
+                      "minSessionDuration": { "$ref": "#/$defs/scim_min_session_duration" },
                       "authProxy": { "$ref": "#/$defs/scim_auth_proxy" },
                       "claimScimAttributes": { "$ref": "#/$defs/scim_claim_attributes" },
                       "provisioningToken": { "$ref": "#/$defs/scim_provisioning_token" }
@@ -4568,6 +4589,7 @@
                         "$ref": "#/$defs/scim_attribute_project_mappings"
                       },
                       "bulkSyncInterval": { "$ref": "#/$defs/scim_bulk_sync_interval" },
+                      "minSessionDuration": { "$ref": "#/$defs/scim_min_session_duration" },
                       "authProxy": { "$ref": "#/$defs/scim_auth_proxy" },
                       "claimScimAttributes": { "$ref": "#/$defs/scim_claim_attributes" },
                       "provisioningToken": { "$ref": "#/$defs/scim_provisioning_token" }
@@ -11943,6 +11965,12 @@
       "pattern": "^([0-9]+d|([0-9]+(\\.[0-9]+)?(h|m|s))+)$",
       "default": "24h",
       "description": "How often the directory reconcile lists the IdP's users through its admin API and deprovisions the ones it no longer returns, as whole days or h/m/s pairs (e.g. '12h', '1h30m', '7d'). Must be between 1h and 30d. Defaults to 24h. Inert when SCIM provisioning is enabled or the provider has no directory API access (e.g. Okta without apiToken)."
+    },
+    "scim_min_session_duration": {
+      "type": "string",
+      "pattern": "^([0-9]+d|([0-9]+(\\.[0-9]+)?(h|m|s))+)$",
+      "default": "30m",
+      "description": "Shortest lifetime of a Bifrost SSO session before it is re-checked with the IdP, as whole days or h/m/s pairs (e.g. '30m', '8h', '1d'). A session lasts the longer of this and the IdP token's expiry. Must be between 5m and 7d. Defaults to 30m. Longer values mean fewer IdP calls, but role changes and IdP-side disables take longer to reach signed-in users. Applies whether or not SCIM provisioning is enabled."
     },
     "scim_attribute_business_unit_mappings": {
       "type": "array",

@@ -523,6 +523,21 @@
           ],
           "description": "Full HTTPS URL where you host Bifrost's Client ID Metadata Document, for upstream MCP servers that cannot reach Bifrost. Bifrost presents it as its client_id. Publish the document served at /api/oauth/client-metadata.json there unchanged: its client_id must equal this URL with the scheme and host lowercased and a default :443 port removed, the form Bifrost presents, and its redirect_uris keep Bifrost's callback under mcp_external_client_url. Unset, the document is served under mcp_external_client_url. Must have a path, and no query or fragment. Supports env var syntax: \"env.MY_VAR\"."
         },
+        "mcp_oauth_client_name": {
+          "type": "string",
+          "maxLength": 255,
+          "description": "Name Bifrost presents as its client_name to upstream MCP authorization servers, in its Client ID Metadata Document and in dynamic client registration. At most 255 bytes of UTF-8, with no control characters. Unset, it is \"Bifrost MCP Gateway\". A dynamic registration keeps the name it was made with, and a copy of the document hosted at mcp_client_metadata_url must be published again after a change."
+        },
+        "mcp_oauth_client_uri": {
+          "type": "string",
+          "maxLength": 512,
+          "description": "HTTPS URL of the page Bifrost presents as its client_uri to upstream MCP authorization servers. At most 512 bytes, with no userinfo or fragment. Unset, the Client ID Metadata Document uses mcp_external_client_url, or the URL the document was requested on when that is unset too, and dynamic client registration sends none."
+        },
+        "mcp_oauth_logo_uri": {
+          "type": "string",
+          "maxLength": 512,
+          "description": "HTTPS URL of the logo Bifrost presents as its logo_uri to upstream MCP authorization servers, which load it on their consent page. At most 512 bytes, with no userinfo or fragment. Unset, none is sent."
+        },
         "skills_external_client_url": {
           "anyOf": [
             {
@@ -6498,6 +6513,10 @@
         "api_key_id": {
           "type": "string",
           "description": "ID of one of the provider's configured keys to pin Warp to. Omit to load-balance across the provider's keys, or for a provider that needs no key."
+        },
+        "virtual_key_id": {
+          "type": "string",
+          "description": "ID of a virtual key (governance.virtual_keys[].id) that Warp's model calls present when the person asking has no user identity of their own: the local admin, or a deployment without an identity provider. Required for that caller while client.enforce_auth_on_inference is true. Signed-in users are governed as themselves and never use it. The key's permits, budgets and rate limits apply, and Warp's spend is attributed to it. Omitted keeps the stored value; an empty string clears it."
         },
         "additional_models": {
           "type": "array",
@@ -12832,6 +12851,9 @@
         "bulkSyncInterval": {
           "$ref": "#/$defs/scim_bulk_sync_interval"
         },
+        "minSessionDuration": {
+          "$ref": "#/$defs/scim_min_session_duration"
+        },
         "authProxy": {
           "$ref": "#/$defs/scim_auth_proxy"
         },
@@ -12940,6 +12962,9 @@
         "bulkSyncInterval": {
           "$ref": "#/$defs/scim_bulk_sync_interval"
         },
+        "minSessionDuration": {
+          "$ref": "#/$defs/scim_min_session_duration"
+        },
         "authProxy": {
           "$ref": "#/$defs/scim_auth_proxy"
         },
@@ -13031,6 +13056,9 @@
         },
         "bulkSyncInterval": {
           "$ref": "#/$defs/scim_bulk_sync_interval"
+        },
+        "minSessionDuration": {
+          "$ref": "#/$defs/scim_min_session_duration"
         },
         "authProxy": {
           "$ref": "#/$defs/scim_auth_proxy"
@@ -13136,6 +13164,9 @@
         "bulkSyncInterval": {
           "$ref": "#/$defs/scim_bulk_sync_interval"
         },
+        "minSessionDuration": {
+          "$ref": "#/$defs/scim_min_session_duration"
+        },
         "authProxy": {
           "$ref": "#/$defs/scim_auth_proxy"
         },
@@ -13226,6 +13257,9 @@
         },
         "bulkSyncInterval": {
           "$ref": "#/$defs/scim_bulk_sync_interval"
+        },
+        "minSessionDuration": {
+          "$ref": "#/$defs/scim_min_session_duration"
         },
         "authProxy": {
           "$ref": "#/$defs/scim_auth_proxy"
@@ -13334,6 +13368,9 @@
         },
         "bulkSyncInterval": {
           "$ref": "#/$defs/scim_bulk_sync_interval"
+        },
+        "minSessionDuration": {
+          "$ref": "#/$defs/scim_min_session_duration"
         },
         "authProxy": {
           "$ref": "#/$defs/scim_auth_proxy"
@@ -13481,6 +13518,9 @@
         },
         "bulkSyncInterval": {
           "$ref": "#/$defs/scim_bulk_sync_interval"
+        },
+        "minSessionDuration": {
+          "$ref": "#/$defs/scim_min_session_duration"
         },
         "authProxy": {
           "$ref": "#/$defs/scim_auth_proxy"
@@ -16285,6 +16325,12 @@
       "pattern": "^([0-9]+d|([0-9]+(\\.[0-9]+)?(h|m|s))+)$",
       "default": "24h",
       "description": "How often the directory reconcile lists the IdP's users through its admin API and deprovisions the ones it no longer returns, as whole days or h/m/s pairs (e.g. '12h', '1h30m', '7d'). Must be between 1h and 30d. Defaults to 24h. Inert when SCIM provisioning is enabled or the provider has no directory API access (e.g. Okta without apiToken)."
+    },
+    "scim_min_session_duration": {
+      "type": "string",
+      "pattern": "^([0-9]+d|([0-9]+(\\.[0-9]+)?(h|m|s))+)$",
+      "default": "30m",
+      "description": "Shortest lifetime of a Bifrost SSO session before it is re-checked with the IdP, as whole days or h/m/s pairs (e.g. '30m', '8h', '1d'). A session lasts the longer of this and the IdP token's expiry. Must be between 5m and 7d. Defaults to 30m. Longer values mean fewer IdP calls, but role changes and IdP-side disables take longer to reach signed-in users. Applies whether or not SCIM provisioning is enabled."
     },
     "scim_attribute_business_unit_mappings": {
       "type": "array",

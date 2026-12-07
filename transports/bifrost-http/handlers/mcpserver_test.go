@@ -27,6 +27,7 @@ import (
 	"github.com/maximhq/bifrost/core/mcp/codemode/starlark"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
+	"github.com/maximhq/bifrost/framework/openapimcp"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -2824,5 +2825,74 @@ func TestMCPGateway_ServerGivenNamesForPerCallerClients(t *testing.T) {
 	assert.Equal(t, []string{"notes-search as alice", "notes-export as bob", "notes-refresh as gina"}, tm.reachedBifrost())
 	for name := range listedTools(t, h, as("alice", "")) {
 		assert.NotEqual(t, "", coremcp.ToolClientName(name), "tools/list carries no server-given name: %q", name)
+	}
+}
+
+// A tool of an OpenAPI-generated server is called through /mcp, under its prefixed name or from an
+// executeToolCode script, and reaches the REST upstream whichever protocol revision the caller speaks.
+func TestMCPGateway_CallsAnOpenAPIServersTool(t *testing.T) {
+	ctx := context.Background()
+	var upstreamCalls atomic.Int64
+	rest := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"path":"`+r.URL.Path+`"}`)
+	}))
+	t.Cleanup(rest.Close)
+	spec := `{"openapi":"3.0.3","info":{"title":"Traces","version":"1.0.0"},"paths":{"/traces":{"get":{"operationId":"trace_list","responses":{"200":{"description":"ok"}}}}}}`
+
+	logger := bifrost.NewDefaultLogger(schemas.LogLevelError)
+	m := coremcp.NewMCPManager(ctx, schemas.MCPConfig{InProcessServerFactory: openapimcp.Factory()}, nil, logger, starlark.NewStarlarkCodeMode(nil, logger))
+	t.Cleanup(func() { _ = m.Cleanup() })
+	openAPIClient := func(name string, codeMode bool) *schemas.MCPClientConfig {
+		return &schemas.MCPClientConfig{
+			ID: name, Name: name, EndpointSlug: name, ConnectionType: schemas.MCPConnectionTypeOpenAPI, IsCodeModeClient: codeMode,
+			ToolsToExecute: []string{"*"}, OpenAPIConfig: &schemas.MCPOpenAPIConfig{Spec: spec, BaseURL: &rest.URL},
+		}
+	}
+	traces, scripted := openAPIClient("traces", false), openAPIClient("scripted", true)
+	require.NoError(t, m.AddClient(ctx, traces))
+	require.NoError(t, m.AddClient(ctx, scripted))
+	cfg := &lib.Config{ClientConfig: &configstore.ClientConfig{}, MCPConfig: &schemas.MCPConfig{ClientConfigs: []*schemas.MCPClientConfig{traces, scripted}}}
+	h, err := NewMCPServerHandler(ctx, cfg, coreGatewayManager{m}, slugAdmitter{clients: map[string][]string{"traces": {"traces-*"}, "scripted": {"scripted-*"}}}, nil, nil)
+	require.NoError(t, err)
+	baseURL := startGateway(t, h)
+
+	for _, version := range []string{mcp.ProtocolVersion20260728, mcp.ProtocolVersion20251125} {
+		t.Run(version, func(t *testing.T) {
+			tr, err := transport.NewStreamableHTTP(baseURL + "/mcp")
+			require.NoError(t, err)
+			c := client.NewClient(tr, client.WithProtocolVersion(version))
+			require.NoError(t, c.Start(ctx))
+			t.Cleanup(func() { _ = c.Close() })
+			init := mcp.InitializeRequest{}
+			init.Params.ProtocolVersion = version
+			_, err = c.Initialize(ctx, init)
+			require.NoError(t, err)
+
+			calls := []struct {
+				name, tool string
+				args       map[string]any
+				want       string
+			}{
+				{"direct", "traces-trace_list", nil, `{"path":"/traces"}`},
+				{"code mode", "executeToolCode", map[string]any{"code": "r = scripted.trace_list()\nresult = r[\"path\"]"}, `Return value: "/traces"`},
+			}
+			for _, tc := range calls {
+				t.Run(tc.name, func(t *testing.T) {
+					before := upstreamCalls.Load()
+					req := mcp.CallToolRequest{}
+					req.Params.Name = tc.tool
+					req.Params.Arguments = tc.args
+					result, err := c.CallTool(ctx, req)
+					require.NoError(t, err)
+					require.Len(t, result.Content, 1)
+					text := result.Content[0].(mcp.TextContent).Text
+					assert.False(t, result.IsError, text)
+					assert.Contains(t, text, tc.want)
+					assert.Equal(t, before+1, upstreamCalls.Load(), "the REST upstream is called once")
+				})
+			}
+		})
 	}
 }
