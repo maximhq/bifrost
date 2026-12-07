@@ -75,6 +75,9 @@ jobs:
         working-directory: cli
         run: go test ./...
 
+      - name: Cross-compile the CLI for every release platform
+        run: ./.github/workflows/scripts/cli-cross-build.test.sh
+
   release-cli:
     needs: [check-version, test-cli]
     if: needs.check-version.outputs.tag_exists == 'false'
