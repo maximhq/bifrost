@@ -44,6 +44,12 @@ func dbForUpdate(db *gorm.DB) *gorm.DB {
 // model configs, Virtual MCPs) to memory.
 type GovernanceManager interface {
 	GetGovernanceData(ctx context.Context) *governance.GovernanceData
+	// ReloadVirtualKey, ReloadTeam, ReloadCustomer and ReloadModelConfig bring a written owner into
+	// memory and return its row as the database holds it; a response that shows the row's limits
+	// gives them live usage through OverlayLiveUsage. A write that switches calendar
+	// alignment on, for the owner or for one of a key's tiers, has the open windows of its limits
+	// moved onto the calendar grid before the refresh brings them in aligned. A failure means memory
+	// did not follow the saved write.
 	ReloadVirtualKey(ctx context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableVirtualKey, error)
 	// ResetBudgetUsageInMemory clears usage for the given budgets in the store that
 	// enforces spend, leaving each reset boundary untouched. Enterprise also
@@ -61,6 +67,11 @@ type GovernanceManager interface {
 	// re-reading the records that named it; the caches bound to the record are evicted on every exit.
 	// A failure means memory did not follow the saved delete.
 	RemoveVirtualKey(ctx context.Context, id string) error
+	// OverlayLiveUsage gives the budgets and rate limits a response shows, rows read from the
+	// database, the usage the governance store counts for them (see GovernanceStore.OverlayLiveUsage),
+	// changing them in place, and reports whether a governance store was loaded to read it from;
+	// without one nothing changes.
+	OverlayLiveUsage(ctx context.Context, budgets [][]configstoreTables.TableBudget, rateLimits []*configstoreTables.TableRateLimit) bool
 	ReloadTeam(ctx context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableTeam, error)
 	RemoveTeam(ctx context.Context, id string) error
 	ReloadCustomer(ctx context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableCustomer, error)
@@ -1014,6 +1025,26 @@ func (h *GovernanceHandler) adoptCalendarAlignment(ctx context.Context, switched
 		rateLimitIDs = append(rateLimitIDs, *rateLimitID)
 	}
 	return h.manager.AdoptCalendarAlignmentInMemory(ctx, owner, budgetIDs, rateLimitIDs)
+}
+
+// overlayVirtualKeyUsage is the manager's OverlayLiveUsage over every tier a key's response shows: the key's own
+// limits, each provider config's and those of each per-model budget under it.
+func (h *GovernanceHandler) overlayVirtualKeyUsage(ctx context.Context, vk *configstoreTables.TableVirtualKey) {
+	if vk == nil {
+		return
+	}
+	budgets := [][]configstoreTables.TableBudget{vk.Budgets}
+	rateLimits := []*configstoreTables.TableRateLimit{vk.RateLimit}
+	for i := range vk.ProviderConfigs {
+		pc := &vk.ProviderConfigs[i]
+		budgets = append(budgets, pc.Budgets)
+		rateLimits = append(rateLimits, pc.RateLimit)
+		for j := range pc.ModelBudgets {
+			budgets = append(budgets, pc.ModelBudgets[j].Budgets)
+			rateLimits = append(rateLimits, pc.ModelBudgets[j].RateLimit)
+		}
+	}
+	h.manager.OverlayLiveUsage(ctx, budgets, rateLimits)
 }
 
 // NewBudgetUsage says what usage a budget the reconciler creates starts with.
@@ -2628,6 +2659,7 @@ func (h *GovernanceHandler) createVirtualKey(ctx *fasthttp.RequestCtx) {
 	h.hydrateVKGovernance(ctx, preloadedVk)
 
 	rec.SetAfter(auditVirtualKey(preloadedVk))
+	h.overlayVirtualKeyUsage(ctx, preloadedVk)
 	SendJSON(ctx, map[string]any{
 		"message":     "Virtual key created successfully",
 		"virtual_key": preloadedVk,
@@ -2813,6 +2845,9 @@ func (h *GovernanceHandler) mutateVirtualKeyBudgetOverride(ctx *fasthttp.Request
 		}
 		return
 	}
+	shown := []configstoreTables.TableBudget{*budget}
+	h.manager.OverlayLiveUsage(ctx, [][]configstoreTables.TableBudget{shown}, nil)
+	budget = &shown[0]
 	SendJSON(ctx, BudgetOverrideResponse{
 		Budget:            budget,
 		EffectiveMaxLimit: budget.EffectiveMaxLimit(),
@@ -3177,6 +3212,18 @@ func (h *GovernanceHandler) updateVirtualKey(ctx *fasthttp.RequestCtx) {
 		if err := h.syncVKGovernanceToModelConfigs(ctx, tx, vk, top, vkGovProviders, req.ProviderConfigs != nil, usageReset); err != nil {
 			return err
 		}
+		// A calendar switch reaches every tier of the key, those this request leaves alone included,
+		// in both directions. It is written on each key-scoped model config as one column, touching no
+		// budget row, so the write itself resets no usage; after a switch off, a window already past its
+		// rolling reset resets at the next sweep, as the key's own limits do. Written by table name: a
+		// blank model would have the row's save hook validate zero values.
+		if req.CalendarAligned != nil {
+			if err := tx.Table(configstoreTables.TableModelConfig{}.TableName()).
+				Where("scope = ? AND scope_id = ?", configstoreTables.ModelConfigScopeVirtualKey, vk.ID).
+				Update("calendar_aligned", vk.CalendarAligned).Error; err != nil {
+				return fmt.Errorf("failed to write calendar alignment to the virtual key's tiers: %w", err)
+			}
+		}
 		if req.MCPConfigs != nil {
 			// Check for duplicate MCPClientName values among all configs before processing
 			seenMCPClientNames := make(map[string]bool)
@@ -3366,10 +3413,9 @@ func (h *GovernanceHandler) updateVirtualKey(ctx *fasthttp.RequestCtx) {
 		}
 	}
 	if alignmentSwitchedOn {
-		// The VK's own windows, plus every model config that inherits the flag from
-		// it: provider governance carries no alignment field of its own, so a VK
-		// switch is the only event that aligns those budgets and their rate limits.
-		// Reload is allowed to return no entity; fall back to the row already held.
+		// The VK's own windows, plus every tier: each key-scoped model config took the
+		// key's flag in the transaction above. The row read after the commit holds the
+		// limits; fall back to the row the transaction held when that read failed.
 		adoptBudgets, adoptRateLimitID := vk.Budgets, vk.RateLimitID
 		if preloadedVk != nil {
 			adoptBudgets, adoptRateLimitID = preloadedVk.Budgets, preloadedVk.RateLimitID
@@ -3397,6 +3443,8 @@ func (h *GovernanceHandler) updateVirtualKey(ctx *fasthttp.RequestCtx) {
 	}
 
 	rec.SetAfter(auditVirtualKey(preloadedVk))
+	// After the reload and its follow-ups, so the response shows the usage they left.
+	h.overlayVirtualKeyUsage(ctx, preloadedVk)
 	SendJSON(ctx, map[string]interface{}{
 		"message":     "Virtual key updated successfully",
 		"virtual_key": preloadedVk,
@@ -3446,6 +3494,7 @@ func (h *GovernanceHandler) rotateVirtualKey(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	recordVirtualKeyRotated(ctx, preloadedVk)
+	h.overlayVirtualKeyUsage(ctx, preloadedVk)
 	SendJSON(ctx, map[string]interface{}{
 		"message":     "Virtual key rotated successfully",
 		"virtual_key": preloadedVk,
@@ -3503,8 +3552,11 @@ func (h *GovernanceHandler) rotateVirtualKeys(ctx *fasthttp.RequestCtx) {
 			logger.Error("failed to rotate virtual key %s: %v", id, err)
 			continue
 		}
-		rotated = append(rotated, vk)
 		recordVirtualKeyRotated(ctx, vk)
+		// A rotation leaves the key's limits as they were, so memory's usage for them stands
+		// whether or not the reload took the new value.
+		h.overlayVirtualKeyUsage(ctx, vk)
+		rotated = append(rotated, vk)
 	}
 
 	response := map[string]interface{}{
@@ -3734,6 +3786,9 @@ func (h *GovernanceHandler) createTeam(ctx *fasthttp.RequestCtx) {
 		logger.Error("failed to reload team after create: %v", err)
 		SendReloadFailure(ctx, "Team created")
 		return
+	}
+	if preloadedTeam != nil {
+		h.manager.OverlayLiveUsage(ctx, [][]configstoreTables.TableBudget{preloadedTeam.Budgets}, []*configstoreTables.TableRateLimit{preloadedTeam.RateLimit})
 	}
 	rec.SetAfter(auditTeam(preloadedTeam))
 	SendJSON(ctx, map[string]interface{}{
@@ -3967,6 +4022,10 @@ func (h *GovernanceHandler) updateTeam(ctx *fasthttp.RequestCtx) {
 		SendReloadFailure(ctx, "Team updated")
 		return
 	}
+	// After the reload and its follow-ups, so the response shows the usage they left.
+	if preloadedTeam != nil {
+		h.manager.OverlayLiveUsage(ctx, [][]configstoreTables.TableBudget{preloadedTeam.Budgets}, []*configstoreTables.TableRateLimit{preloadedTeam.RateLimit})
+	}
 	after := auditTeam(preloadedTeam)
 	if after == nil {
 		after = auditTeam(team)
@@ -4173,6 +4232,9 @@ func (h *GovernanceHandler) createCustomer(ctx *fasthttp.RequestCtx) {
 		SendReloadFailure(ctx, "Customer created")
 		return
 	}
+	if preloadedCustomer != nil {
+		h.manager.OverlayLiveUsage(ctx, [][]configstoreTables.TableBudget{preloadedCustomer.Budgets}, []*configstoreTables.TableRateLimit{preloadedCustomer.RateLimit})
+	}
 	rec.SetAfter(auditCustomer(preloadedCustomer))
 	SendJSON(ctx, map[string]interface{}{
 		"message":  "Customer created successfully",
@@ -4377,7 +4439,10 @@ func (h *GovernanceHandler) updateCustomer(ctx *fasthttp.RequestCtx) {
 		SendReloadFailure(ctx, "Customer updated")
 		return
 	}
-
+	// After the reload and its follow-ups, so the response shows the usage they left.
+	if preloadedCustomer != nil {
+		h.manager.OverlayLiveUsage(ctx, [][]configstoreTables.TableBudget{preloadedCustomer.Budgets}, []*configstoreTables.TableRateLimit{preloadedCustomer.RateLimit})
+	}
 	after := auditCustomer(preloadedCustomer)
 	if after == nil {
 		after = auditCustomer(customer)
@@ -5017,6 +5082,9 @@ func (h *GovernanceHandler) createModelConfig(ctx *fasthttp.RequestCtx) {
 		SendReloadFailure(ctx, "Model config created")
 		return
 	}
+	if preloadedMC != nil {
+		h.manager.OverlayLiveUsage(ctx, [][]configstoreTables.TableBudget{preloadedMC.Budgets}, []*configstoreTables.TableRateLimit{preloadedMC.RateLimit})
+	}
 	h.resolveModelConfigScopeName(ctx, preloadedMC, map[string]string{})
 	h.resolveModelConfigManagedBy(ctx, preloadedMC, map[string]configstoreTables.SourceRef{})
 	rec.SetAfter(preloadedMC)
@@ -5169,6 +5237,10 @@ func (h *GovernanceHandler) updateModelConfig(ctx *fasthttp.RequestCtx) {
 			SendReloadFailure(ctx, "Model config updated")
 			return
 		}
+	}
+	// After the reload and its follow-ups, so the response shows the usage they left.
+	if updatedMC != nil {
+		h.manager.OverlayLiveUsage(ctx, [][]configstoreTables.TableBudget{updatedMC.Budgets}, []*configstoreTables.TableRateLimit{updatedMC.RateLimit})
 	}
 	h.resolveModelConfigScopeName(ctx, updatedMC, map[string]string{})
 	h.resolveModelConfigManagedBy(ctx, updatedMC, map[string]configstoreTables.SourceRef{})
@@ -5488,6 +5560,7 @@ func (h *GovernanceHandler) updateProviderGovernance(ctx *fasthttp.RequestCtx) {
 		}
 	}
 	rec := lib.RecordAuditChange(ctx, "provider_governance.updated", "provider_governance", providerName, providerName, before, resp)
+	var reloaded *configstoreTables.TableModelConfig
 	if deleted {
 		if err := h.manager.RemoveModelConfig(ctx, mc.ID); err != nil {
 			logger.Error("failed to remove provider governance from memory: %v", err)
@@ -5495,15 +5568,12 @@ func (h *GovernanceHandler) updateProviderGovernance(ctx *fasthttp.RequestCtx) {
 			return
 		}
 	} else if len(mc.Budgets) > 0 || mc.RateLimitID != nil {
-		reloaded, err := h.manager.ReloadModelConfig(ctx, mc.ID)
+		var err error
+		reloaded, err = h.manager.ReloadModelConfig(ctx, mc.ID)
 		if err != nil {
 			logger.Error("failed to reload provider governance in memory: %v", err)
 			SendReloadFailure(ctx, "Provider governance updated")
 			return
-		}
-		if r, ok := modelConfigToProviderGovernance(reloaded); ok {
-			resp = r
-			rec.SetAfter(resp)
 		}
 	}
 	// Clear usage in the store that enforces spend. This runs after the reload,
@@ -5526,6 +5596,14 @@ func (h *GovernanceHandler) updateProviderGovernance(ctx *fasthttp.RequestCtx) {
 			logger.Error("failed to adopt calendar alignment for provider governance: %v", err)
 			SendReloadFailure(ctx, "Provider governance updated")
 			return
+		}
+	}
+	// After the reload and its follow-ups, so the response shows the usage they left.
+	if reloaded != nil {
+		h.manager.OverlayLiveUsage(ctx, [][]configstoreTables.TableBudget{reloaded.Budgets}, []*configstoreTables.TableRateLimit{reloaded.RateLimit})
+		if r, ok := modelConfigToProviderGovernance(reloaded); ok {
+			resp = r
+			rec.SetAfter(resp)
 		}
 	}
 	SendJSON(ctx, map[string]interface{}{

@@ -228,6 +228,16 @@ type GovernanceStore interface {
 	BumpBudgetUsage(ctx context.Context, budgetID string, cost float64) error
 	LoadRateLimit(ctx context.Context, rateLimitID string) *configstoreTables.TableRateLimit
 	BumpRateLimitUsage(ctx context.Context, rateLimitID string, tokensUsed int64, shouldUpdateTokens, shouldUpdateRequests bool) error
+	// OverlayLiveUsage gives the budgets and rate limits a response shows, rows read from the
+	// database, the figures enforcement reads for them, changing them in place: a budget's usage, last
+	// reset and reset epoch, with its override cycles re-derived from the result, and a rate limit's
+	// token and request usage, last resets and reset epochs. Every response that shows a limit's usage
+	// goes through it, so each shows the same figure; the database trails memory by a dump cycle,
+	// which is why a row's own usage is not that figure. Each of budgets is the budget slice of one
+	// owner or tier; nil rate limits are skipped, and a limit the store does not hold keeps the row's
+	// figures. A store that also counts usage outside itself, such as on other nodes sharing the
+	// limits, adds that usage. It writes nothing.
+	OverlayLiveUsage(ctx context.Context, budgets [][]configstoreTables.TableBudget, rateLimits []*configstoreTables.TableRateLimit)
 	// In-memory usage updates (for VK-level)
 	// In-memory usage updates for scoped model configs (mirror the global model updates).
 	// scope/scopeID identify the owning entity; an empty scope or scopeID is a no-op.
@@ -349,13 +359,15 @@ func (gs *LocalGovernanceStore) dropTables() {
 //
 // The live store stamps each limit's record with its holder's calendar flag as it reads the row,
 // so a record whose holder is unchanged, with the flag off before and on now, is the holder
-// switching alignment on (see budgetSwitchedToCalendar), and the limit's open windows are moved
-// onto the calendar grid of the new record, a duration the same edit changed included. A limit
+// switching alignment on (see budgetSwitchedToCalendar), a holder a build adds as much as one the
+// registry knows, and the limit's open windows are moved onto the calendar grid of the new record,
+// a duration the same edit changed included. A limit
 // first seen, one a holder takes over, or one whose holder was already aligned adopts nothing and
 // keeps a reset that is really due. A holder's reload moves the windows before the refresh brings
 // the new record in, since a sweep or charge between the record and this call would read an open
-// window as overdue; what it could not move, a window whose duration changed with the flag, is
-// moved here.
+// window as overdue. A window whose duration changed with the flag was moved then on the previous
+// duration's grid, and is moved here again when the new duration's boundary is later; a window
+// never moves back, so its next reset is the new duration's next boundary either way.
 func (gs *LocalGovernanceStore) follow() {
 	gs.unsubscribe = append(gs.unsubscribe,
 		gs.live.Collections.Budgets.Subscribe(func(ctx context.Context, changes []livestore.Change[registry.Budget]) {
@@ -439,37 +451,17 @@ func (gs *LocalGovernanceStore) follow() {
 }
 
 // budgetSwitchedToCalendar reports whether a budget record's change is its holder switching
-// calendar alignment on: a holder held it before and the same holder holds it now, with the flag
-// off before and on now. A holder taking over a budget it did not hold, as a write handing an owner
-// an existing budget does, is not a switch: like a holder first seen, it adopts nothing and keeps a
-// reset that is really due.
+// calendar alignment on: the same holder held it before and holds it now (registry.SameBudgetHolder,
+// a build's own holders included), with the flag off before and on now. A holder taking over a
+// budget it did not hold, as a write handing an owner an existing budget does, is not a switch:
+// like a holder first seen, it adopts nothing and keeps a reset that is really due.
 func budgetSwitchedToCalendar(old, cur *registry.Budget) bool {
-	if old == nil || cur == nil || old.IsCalendarAligned || !cur.IsCalendarAligned {
-		return false
-	}
-	held := old.VirtualKeyID != nil || old.ProviderConfigID != nil || old.TeamID != nil ||
-		old.CustomerID != nil || old.ModelConfigID != nil || old.Provider != ""
-	return held && samePtr(old.VirtualKeyID, cur.VirtualKeyID) && samePtr(old.ProviderConfigID, cur.ProviderConfigID) &&
-		samePtr(old.TeamID, cur.TeamID) && samePtr(old.CustomerID, cur.CustomerID) &&
-		samePtr(old.ModelConfigID, cur.ModelConfigID) && old.KeyID == cur.KeyID && old.Provider == cur.Provider
+	return old != nil && cur != nil && !old.IsCalendarAligned && cur.IsCalendarAligned && registry.SameBudgetHolder(old, cur)
 }
 
 // rateLimitSwitchedToCalendar is budgetSwitchedToCalendar for rate limits.
 func rateLimitSwitchedToCalendar(old, cur *registry.RateLimit) bool {
-	if old == nil || cur == nil || old.IsCalendarAligned || !cur.IsCalendarAligned {
-		return false
-	}
-	held := old.KeyID != "" || old.TeamID != "" || old.CustomerID != "" || old.ModelConfigID != "" || old.Provider != ""
-	return held && old.KeyID == cur.KeyID && old.TeamID == cur.TeamID && old.CustomerID == cur.CustomerID &&
-		old.ModelConfigID == cur.ModelConfigID && old.Provider == cur.Provider
-}
-
-// samePtr reports whether a and b are both nil or point to equal values.
-func samePtr[T comparable](a, b *T) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return *a == *b
+	return old != nil && cur != nil && !old.IsCalendarAligned && cur.IsCalendarAligned && registry.SameRateLimitHolder(old, cur)
 }
 
 // Close stops following the live store and drops the store's tables (the model config index and
@@ -590,6 +582,37 @@ func (gs *LocalGovernanceStore) LoadRateLimit(ctx context.Context, rateLimitID s
 	}
 	view := rateLimitView(settings, st)
 	return &view
+}
+
+// OverlayLiveUsage gives the budgets and rate limits a response shows the figures this store holds
+// for them, as GovernanceStore.OverlayLiveUsage sets out; this store counts every use itself.
+func (gs *LocalGovernanceStore) OverlayLiveUsage(ctx context.Context, budgets [][]configstoreTables.TableBudget, rateLimits []*configstoreTables.TableRateLimit) {
+	for _, group := range budgets {
+		for i := range group {
+			budget := &group[i]
+			if live := gs.LoadBudget(ctx, budget.ID); live != nil {
+				budget.CurrentUsage = live.CurrentUsage
+				budget.LastReset = live.LastReset
+				budget.UsageResetEpoch = live.UsageResetEpoch
+			}
+			budget.RefreshOverrideCyclesRemaining()
+		}
+	}
+	for _, rateLimit := range rateLimits {
+		if rateLimit == nil {
+			continue
+		}
+		live := gs.LoadRateLimit(ctx, rateLimit.ID)
+		if live == nil {
+			continue
+		}
+		rateLimit.TokenCurrentUsage = live.TokenCurrentUsage
+		rateLimit.RequestCurrentUsage = live.RequestCurrentUsage
+		rateLimit.TokenLastReset = live.TokenLastReset
+		rateLimit.RequestLastReset = live.RequestLastReset
+		rateLimit.TokenUsageResetEpoch = live.TokenUsageResetEpoch
+		rateLimit.RequestUsageResetEpoch = live.RequestUsageResetEpoch
+	}
 }
 
 // maxRequestTimeResetAttempts bounds how many times a Bump* usage loop defers
