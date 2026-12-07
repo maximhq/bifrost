@@ -1143,6 +1143,24 @@ func geminiResponsesStatus(stopReason string) (*string, *schemas.ResponsesRespon
 	return &status, details
 }
 
+// geminiToolTurnStopReason converts finishReason, reporting tool_calls for a turn that hands
+// the caller a tool call. Gemini has no tool finish reason and ends such a turn with STOP, as
+// the chat conversion also handles. Only a clean STOP qualifies: error reasons such as
+// MALFORMED_FUNCTION_CALL also convert to "stop" but can leave a half-streamed call in output.
+// Gemini's only tool_search_call is the caller's client tool_search.
+func geminiToolTurnStopReason(finishReason FinishReason, output []schemas.ResponsesMessage) string {
+	stopReason := ConvertGeminiFinishReasonToBifrost(finishReason)
+	if finishReason != FinishReasonStop {
+		return stopReason
+	}
+	for i := range output {
+		if t := output[i].Type; t != nil && (*t == schemas.ResponsesMessageTypeFunctionCall || *t == schemas.ResponsesMessageTypeToolSearchCall) {
+			return string(schemas.BifrostFinishReasonToolCalls)
+		}
+	}
+	return stopReason
+}
+
 // promptBlockError returns the Responses error for a prompt Gemini refused before generating
 // (promptFeedback.blockReason set, no candidates), or nil when the prompt was not blocked.
 // invalid_prompt is OpenAI's ResponseError code for a refused prompt.

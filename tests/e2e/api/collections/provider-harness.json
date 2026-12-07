@@ -368369,12 +368369,65 @@
       ]
     },
     {
-      "name": "429. Object storage tags over the API (object-storage-tags)",
-      "description": "client_config.object_storage_tags is saved and read through PUT and GET /api/config. A save validates every tag before any state changes: keys outside the allowed character set, keys starting with aws:, and tags with neither field nor value answer 400 with a message naming the rule. Saving tags needs no object storage connected. The folder ends by restoring the default tags with an empty map, so run it in order. The openai keyword is only a harness filter label; no provider calls are made.",
+      "name": "429. Object storage tags over the API (object-storage-tags) [SERIAL]",
+      "description": "client_config.object_storage_tags is saved and read through PUT and GET /api/config. A save validates every tag before any state changes: keys outside the allowed character set, keys starting with aws:, and tags with neither field nor value answer 400 with a message naming the rule. Saving tags needs no object storage connected. PUT /api/config replaces client_config field by field and refuses log_retention_days below 1, so the folder first reads the stored client_config and every save sends it whole with only the tags changed. The 400 cases send the tags alone, since tag validation runs first. The folder clears the tags with an empty map, then restores the tags it found, so run it in order. [SERIAL] because it rewrites the gateway-wide client config. The openai keyword is only a harness filter label; no provider calls are made.",
       "item": [
+        {
+          "name": "[EXPECT-200] openai object-storage-tags: GET /api/config reads the stored client config",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('object-storage-tags snapshot: reads the stored client config', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 400)).to.eql(200);",
+                  "  var cc = pm.response.json().client_config;",
+                  "  pm.expect(cc, pm.response.text().slice(0, 400)).to.be.an('object');",
+                  "  // A fresh install reports 0, which PUT /api/config refuses.",
+                  "  if (!(cc.log_retention_days >= 1)) { cc.log_retention_days = 30; }",
+                  "  pm.collectionVariables.set('objectStorageTagsOriginal', JSON.stringify(cc.object_storage_tags || {}));",
+                  "  pm.collectionVariables.set('objectStorageTagsClientConfig', JSON.stringify(cc));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/config?from_db=true",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ],
+              "query": [
+                {
+                  "key": "from_db",
+                  "value": "true"
+                }
+              ]
+            }
+          }
+        },
         {
           "name": "[EXPECT-200] openai object-storage-tags: PUT /api/config saves a static and a field tag on logs",
           "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cc = JSON.parse(pm.collectionVariables.get('objectStorageTagsClientConfig'));",
+                  "cc.object_storage_tags = { logs: [{ key: 'team', value: 'platform' }, { key: 'provider', field: 'provider' }] };",
+                  "pm.variables.set('objectStorageTagsBody', JSON.stringify({ client_config: cc }));"
+                ]
+              }
+            },
             {
               "listen": "test",
               "script": {
@@ -368408,7 +368461,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"client_config\":{\"object_storage_tags\":{\"logs\":[{\"key\":\"team\",\"value\":\"platform\"},{\"key\":\"provider\",\"field\":\"provider\"}]}}}"
+              "raw": "{{objectStorageTagsBody}}"
             }
           }
         },
@@ -368585,6 +368638,17 @@
           "name": "[EXPECT-200] openai object-storage-tags: PUT /api/config with an empty map restores the default tags",
           "event": [
             {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cc = JSON.parse(pm.collectionVariables.get('objectStorageTagsClientConfig'));",
+                  "cc.object_storage_tags = {};",
+                  "pm.variables.set('objectStorageTagsBody', JSON.stringify({ client_config: cc }));"
+                ]
+              }
+            },
+            {
               "listen": "test",
               "script": {
                 "type": "text/javascript",
@@ -368617,7 +368681,7 @@
             },
             "body": {
               "mode": "raw",
-              "raw": "{\"client_config\":{\"object_storage_tags\":{}}}"
+              "raw": "{{objectStorageTagsBody}}"
             }
           }
         },
@@ -368653,6 +368717,56 @@
                 "api",
                 "config"
               ]
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-200] openai object-storage-tags: PUT /api/config puts back the tags stored before this folder",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cc = JSON.parse(pm.collectionVariables.get('objectStorageTagsClientConfig'));",
+                  "cc.object_storage_tags = JSON.parse(pm.collectionVariables.get('objectStorageTagsOriginal'));",
+                  "pm.variables.set('objectStorageTagsBody', JSON.stringify({ client_config: cc }));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('object-storage-tags cleanup: the original tags are restored', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 400)).to.eql(200);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/config",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{objectStorageTagsBody}}"
             }
           }
         }
@@ -373791,7 +373905,7 @@
     },
     {
       "name": "436. Codex collaboration calls say their arguments are plain text (collaboration plaintext)",
-      "description": "Regression for a customer report: Codex multi-agent v2 on vertex/gemini-4-neon spawned subagents that received no task.\n\nCodex hands the parent's spawn_agent / send_message / followup_task message to the subagent as plain input_text only when the parent's function_call has namespace collaboration and encrypted_function_args: [] (codex-rs core/src/tools/router.rs). Without that field it assumes OpenAI sealed the message and wraps it in an encrypted_content block, which the Gemini and Anthropic converters drop, so the subagent saw only the header.\n\nGemini and Claude cannot encrypt tool arguments, so Bifrost now marks each namespaced call it restores with encrypted_function_args: [] on the wires it translates itself: Anthropic, Gemini, Vertex and Bedrock (minus OpenAI models, which Vertex and Bedrock also host), and Claude on Azure or Mantle. OpenAI's own wire keeps whatever OpenAI sends, and OpenAI-compatible third parties are left unmarked because Bifrost cannot vouch for them.\n\n436.1-436.3 pin Vertex Gemini, the reported provider: unary, streamed (Codex always streams), and streamed through /openai/v1/responses. 436.4 pins Anthropic and 436.5 Bedrock Converse Claude. 436.6 is a control: DeepSeek is flattened too but must stay unmarked; it is green before and after the change.\n\nNot covered: /v1/chat/completions, /anthropic and /genai have no namespace or encrypted_function_args concept. Sessions whose history already holds an encrypted_content brief are not repaired.",
+      "description": "Regression for a customer report: Codex multi-agent v2 on vertex/gemini-4-neon spawned subagents that received no task.\n\nCodex hands the parent's spawn_agent / send_message / followup_task message to the subagent as plain input_text only when the parent's function_call has namespace collaboration and encrypted_function_args: [] (codex-rs core/src/tools/router.rs). Without that field it assumes OpenAI sealed the message and wraps it in an encrypted_content block, which the Gemini and Anthropic converters drop, so the subagent saw only the header.\n\nGemini and Claude cannot encrypt tool arguments, so Bifrost now marks each namespaced call it restores with encrypted_function_args: [] on the wires it translates itself: Anthropic, Gemini, Vertex and Bedrock (minus OpenAI models, which Vertex and Bedrock also host), and Claude on Azure or Mantle. OpenAI's own wire keeps whatever OpenAI sends, and OpenAI-compatible third parties are left unmarked because Bifrost cannot vouch for them.\n\n436.1-436.3 pin Vertex Gemini, the reported provider: unary, streamed (Codex always streams), and streamed through /openai/v1/responses. 436.4 pins Anthropic and 436.5 Bedrock Converse Claude. 436.6 is a control: DeepSeek is flattened too but must stay unmarked; it is green before and after the change.\n\nNot covered: /v1/chat/completions, /anthropic and /genai have no namespace or encrypted_function_args concept. Sessions whose history already holds an encrypted_content brief are not repaired.\n\n436.7-436.12 pin the delivery itself on Claude. Codex sends a subagent its task, and the parent the subagent's answer, as a roleless agent_message item. The Anthropic converter dropped every agent_message, so the worker got no task and the parent never heard back; it now sends one as a user turn, as the Gemini converter has since #10258. 436.7 (worker's task) and 436.8 (parent reads the answer after wait_agent, streamed) cover Anthropic on /v1/responses, 436.9 the /openai/v1/responses route, and 436.10-436.12 Claude on Vertex, Azure and Mantle, which share the converter. Red before the fix: the model answers NO-MESSAGE or NO-REPLY instead of PLUM-4417 or 7391.\n\n436.13 sends the agent_message between two parallel tool outputs. Anthropic wants both tool_result blocks in the user turn right after the tool_use turn, so the agent text must wait behind them; splitting them is a 400 naming call_wait_b.\n\nStill dropping agent_message, not covered here: Bedrock Converse Claude, and every provider that reaches Responses through the Chat Completions bridge (DeepSeek, Groq, Mistral and others).",
       "item": [
         {
           "name": "436.1 vertex/gemini-2.5-flash spawn_agent call carries encrypted_function_args [] (vertex /v1/responses) (collaboration plaintext)",
@@ -374208,6 +374322,660 @@
             }
           },
           "response": []
+        },
+        {
+          "name": "436.7 anthropic/claude-haiku-4-5 subagent receives its task from a roleless agent_message (anthropic /v1/responses) (collaboration plaintext)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text();",
+                  "pm.test('anthropic worker task: 200', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + raw).to.equal(200);",
+                  "});",
+                  "var body = {};",
+                  "try { body = JSON.parse(raw); } catch (e) {}",
+                  "var text = '';",
+                  "(body.output || []).forEach(function (o) {",
+                  "  if (o.type !== 'message') { return; }",
+                  "  (o.content || []).forEach(function (c) { if (typeof c.text === 'string') { text += c.text; } });",
+                  "});",
+                  "pm.test('anthropic worker task: the model read the agent_message', function () {",
+                  "  pm.expect(text, 'the agent_message never reached the model, which answered: ' + raw.slice(0, 1200)).to.include('PLUM-4417');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"anthropic/claude-haiku-4-5\",\n  \"max_output_tokens\": 256,\n  \"store\": false,\n  \"input\": [\n    {\n      \"type\": \"message\",\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"<environment_context>\\n  <cwd>/tmp/ws</cwd>\\n</environment_context>\\nFollow the instructions in the message from the other agent. If you received no message from another agent, reply with exactly NO-MESSAGE.\"\n        }\n      ]\n    },\n    {\n      \"type\": \"agent_message\",\n      \"author\": \"/root\",\n      \"recipient\": \"/root/worker\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"Message Type: NEW_TASK\\nTask name: /root/worker\\nSender: /root\\nPayload:\\nReply with only the code word PLUM-4417.\"\n        }\n      ]\n    }\n  ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "436.8 anthropic/claude-haiku-4-5 streamed parent reads the subagent's FINAL_ANSWER agent_message after wait_agent (anthropic /v1/responses SSE) (collaboration plaintext)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text();",
+                  "pm.test('anthropic parent answer stream: 200', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + raw).to.equal(200);",
+                  "});",
+                  "var deltas = '';",
+                  "var completedText = '';",
+                  "var streamErrors = [];",
+                  "raw.split('\\n').forEach(function (line) {",
+                  "  var t = line.trim();",
+                  "  if (t.indexOf('data:') !== 0) { return; }",
+                  "  var payload = t.slice(5).trim();",
+                  "  if (!payload || payload === '[DONE]') { return; }",
+                  "  var ev;",
+                  "  try { ev = JSON.parse(payload); } catch (e) { return; }",
+                  "  if (ev.type === 'error' || ev.type === 'response.failed') { streamErrors.push(payload.slice(0, 400)); return; }",
+                  "  if (ev.type === 'response.output_text.delta' && typeof ev.delta === 'string') { deltas += ev.delta; }",
+                  "  if (ev.type === 'response.completed' && ev.response) {",
+                  "    (ev.response.output || []).forEach(function (o) {",
+                  "      if (o.type !== 'message') { return; }",
+                  "      (o.content || []).forEach(function (c) { if (typeof c.text === 'string') { completedText += c.text; } });",
+                  "    });",
+                  "  }",
+                  "});",
+                  "pm.test('anthropic parent answer stream: stream carried no error frame', function () {",
+                  "  pm.expect(streamErrors, 'the stream reported an error: ' + streamErrors.join(' | ')).to.be.empty;",
+                  "});",
+                  "pm.test('anthropic parent answer stream deltas: the model read the agent_message', function () {",
+                  "  pm.expect(deltas, 'the agent_message never reached the model, which answered: ' + raw.slice(0, 1200)).to.include('7391');",
+                  "});",
+                  "pm.test('anthropic parent answer stream response.completed: the model read the agent_message', function () {",
+                  "  pm.expect(completedText, 'the agent_message never reached the model, which answered: ' + raw.slice(0, 1200)).to.include('7391');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"anthropic/claude-haiku-4-5\",\n  \"max_output_tokens\": 256,\n  \"store\": false,\n  \"stream\": true,\n  \"input\": [\n    {\n      \"type\": \"message\",\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"Spawn a worker to read clue-a.txt, then tell me the number it reports. Reply with only that number, or NO-REPLY if no worker has reported one.\"\n        }\n      ]\n    },\n    {\n      \"type\": \"function_call\",\n      \"call_id\": \"call_wait_1\",\n      \"name\": \"wait_agent\",\n      \"arguments\": \"{}\"\n    },\n    {\n      \"type\": \"function_call_output\",\n      \"call_id\": \"call_wait_1\",\n      \"output\": \"wait_agent finished: 1 agent completed.\"\n    },\n    {\n      \"type\": \"agent_message\",\n      \"author\": \"/root/worker\",\n      \"recipient\": \"/root\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"Message Type: FINAL_ANSWER\\nTask name: /root\\nSender: /root/worker\\nPayload:\\nThe number in clue-a.txt is 7391.\"\n        }\n      ]\n    }\n  ],\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"name\": \"wait_agent\",\n      \"description\": \"Waits for spawned agents to finish.\",\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": {},\n        \"additionalProperties\": false\n      }\n    }\n  ],\n  \"tool_choice\": \"none\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "436.9 anthropic/claude-haiku-4-5 subagent receives its task from a roleless agent_message (anthropic /openai/v1/responses) (collaboration plaintext)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text();",
+                  "pm.test('anthropic worker task openai-route: 200', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + raw).to.equal(200);",
+                  "});",
+                  "var body = {};",
+                  "try { body = JSON.parse(raw); } catch (e) {}",
+                  "var text = '';",
+                  "(body.output || []).forEach(function (o) {",
+                  "  if (o.type !== 'message') { return; }",
+                  "  (o.content || []).forEach(function (c) { if (typeof c.text === 'string') { text += c.text; } });",
+                  "});",
+                  "pm.test('anthropic worker task openai-route: the model read the agent_message', function () {",
+                  "  pm.expect(text, 'the agent_message never reached the model, which answered: ' + raw.slice(0, 1200)).to.include('PLUM-4417');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"anthropic/claude-haiku-4-5\",\n  \"max_output_tokens\": 256,\n  \"store\": false,\n  \"input\": [\n    {\n      \"type\": \"message\",\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"<environment_context>\\n  <cwd>/tmp/ws</cwd>\\n</environment_context>\\nFollow the instructions in the message from the other agent. If you received no message from another agent, reply with exactly NO-MESSAGE.\"\n        }\n      ]\n    },\n    {\n      \"type\": \"agent_message\",\n      \"author\": \"/root\",\n      \"recipient\": \"/root/worker\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"Message Type: NEW_TASK\\nTask name: /root/worker\\nSender: /root\\nPayload:\\nReply with only the code word PLUM-4417.\"\n        }\n      ]\n    }\n  ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "436.10 vertex/claude-sonnet-4-6 subagent receives its task from a roleless agent_message (vertex /v1/responses) (collaboration plaintext)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text();",
+                  "pm.test('vertex claude worker task: 200', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + raw).to.equal(200);",
+                  "});",
+                  "var body = {};",
+                  "try { body = JSON.parse(raw); } catch (e) {}",
+                  "var text = '';",
+                  "(body.output || []).forEach(function (o) {",
+                  "  if (o.type !== 'message') { return; }",
+                  "  (o.content || []).forEach(function (c) { if (typeof c.text === 'string') { text += c.text; } });",
+                  "});",
+                  "pm.test('vertex claude worker task: the model read the agent_message', function () {",
+                  "  pm.expect(text, 'the agent_message never reached the model, which answered: ' + raw.slice(0, 1200)).to.include('PLUM-4417');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/claude-sonnet-4-6\",\n  \"max_output_tokens\": 256,\n  \"store\": false,\n  \"input\": [\n    {\n      \"type\": \"message\",\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"<environment_context>\\n  <cwd>/tmp/ws</cwd>\\n</environment_context>\\nFollow the instructions in the message from the other agent. If you received no message from another agent, reply with exactly NO-MESSAGE.\"\n        }\n      ]\n    },\n    {\n      \"type\": \"agent_message\",\n      \"author\": \"/root\",\n      \"recipient\": \"/root/worker\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"Message Type: NEW_TASK\\nTask name: /root/worker\\nSender: /root\\nPayload:\\nReply with only the code word PLUM-4417.\"\n        }\n      ]\n    }\n  ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "436.11 azure/claude-sonnet-5-5 subagent receives its task from a roleless agent_message (azure /v1/responses) (collaboration plaintext)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text();",
+                  "pm.test('azure claude worker task: 200', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + raw).to.equal(200);",
+                  "});",
+                  "var body = {};",
+                  "try { body = JSON.parse(raw); } catch (e) {}",
+                  "var text = '';",
+                  "(body.output || []).forEach(function (o) {",
+                  "  if (o.type !== 'message') { return; }",
+                  "  (o.content || []).forEach(function (c) { if (typeof c.text === 'string') { text += c.text; } });",
+                  "});",
+                  "pm.test('azure claude worker task: the model read the agent_message', function () {",
+                  "  pm.expect(text, 'the agent_message never reached the model, which answered: ' + raw.slice(0, 1200)).to.include('PLUM-4417');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"azure/claude-sonnet-5-5\",\n  \"max_output_tokens\": 256,\n  \"store\": false,\n  \"input\": [\n    {\n      \"type\": \"message\",\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"<environment_context>\\n  <cwd>/tmp/ws</cwd>\\n</environment_context>\\nFollow the instructions in the message from the other agent. If you received no message from another agent, reply with exactly NO-MESSAGE.\"\n        }\n      ]\n    },\n    {\n      \"type\": \"agent_message\",\n      \"author\": \"/root\",\n      \"recipient\": \"/root/worker\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"Message Type: NEW_TASK\\nTask name: /root/worker\\nSender: /root\\nPayload:\\nReply with only the code word PLUM-4417.\"\n        }\n      ]\n    }\n  ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "436.12 bedrock_mantle/anthropic.claude-opus-4-8 parent reads the subagent's FINAL_ANSWER agent_message after wait_agent (bedrock_mantle /v1/responses) (collaboration plaintext)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text();",
+                  "pm.test('mantle claude parent answer: 200', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + raw).to.equal(200);",
+                  "});",
+                  "var body = {};",
+                  "try { body = JSON.parse(raw); } catch (e) {}",
+                  "var text = '';",
+                  "(body.output || []).forEach(function (o) {",
+                  "  if (o.type !== 'message') { return; }",
+                  "  (o.content || []).forEach(function (c) { if (typeof c.text === 'string') { text += c.text; } });",
+                  "});",
+                  "pm.test('mantle claude parent answer: the model read the agent_message', function () {",
+                  "  pm.expect(text, 'the agent_message never reached the model, which answered: ' + raw.slice(0, 1200)).to.include('7391');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock_mantle/anthropic.claude-opus-4-8\",\n  \"max_output_tokens\": 256,\n  \"store\": false,\n  \"input\": [\n    {\n      \"type\": \"message\",\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"Spawn a worker to read clue-a.txt, then tell me the number it reports. Reply with only that number, or NO-REPLY if no worker has reported one.\"\n        }\n      ]\n    },\n    {\n      \"type\": \"function_call\",\n      \"call_id\": \"call_wait_1\",\n      \"name\": \"wait_agent\",\n      \"arguments\": \"{}\"\n    },\n    {\n      \"type\": \"function_call_output\",\n      \"call_id\": \"call_wait_1\",\n      \"output\": \"wait_agent finished: 1 agent completed.\"\n    },\n    {\n      \"type\": \"agent_message\",\n      \"author\": \"/root/worker\",\n      \"recipient\": \"/root\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"Message Type: FINAL_ANSWER\\nTask name: /root\\nSender: /root/worker\\nPayload:\\nThe number in clue-a.txt is 7391.\"\n        }\n      ]\n    }\n  ],\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"name\": \"wait_agent\",\n      \"description\": \"Waits for spawned agents to finish.\",\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": {},\n        \"additionalProperties\": false\n      }\n    }\n  ],\n  \"tool_choice\": \"none\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "436.13 anthropic/claude-haiku-4-5 parent reads a FINAL_ANSWER agent_message that arrives between parallel tool outputs (anthropic /v1/responses) (collaboration plaintext)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text();",
+                  "pm.test('anthropic parallel outputs: 200, both tool results stay in one turn', function () {",
+                  "  pm.expect(pm.response.code, 'failed (a 400 naming call_wait_b means the agent text split the parallel results): ' + raw).to.equal(200);",
+                  "});",
+                  "var body = {};",
+                  "try { body = JSON.parse(raw); } catch (e) {}",
+                  "var text = '';",
+                  "(body.output || []).forEach(function (o) {",
+                  "  if (o.type !== 'message') { return; }",
+                  "  (o.content || []).forEach(function (c) { if (typeof c.text === 'string') { text += c.text; } });",
+                  "});",
+                  "pm.test('anthropic parallel outputs: the model read the agent_message', function () {",
+                  "  pm.expect(text, 'the agent_message never reached the model, which answered: ' + raw.slice(0, 1200)).to.include('7391');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"anthropic/claude-haiku-4-5\",\n  \"max_output_tokens\": 256,\n  \"store\": false,\n  \"input\": [\n    {\n      \"type\": \"message\",\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"Spawn two workers, wait for both, then tell me the number a worker reports. Reply with only that number, or NO-REPLY if no worker has reported one.\"\n        }\n      ]\n    },\n    {\n      \"type\": \"function_call\",\n      \"call_id\": \"call_wait_a\",\n      \"name\": \"wait_agent\",\n      \"arguments\": \"{}\"\n    },\n    {\n      \"type\": \"function_call\",\n      \"call_id\": \"call_wait_b\",\n      \"name\": \"wait_agent\",\n      \"arguments\": \"{}\"\n    },\n    {\n      \"type\": \"function_call_output\",\n      \"call_id\": \"call_wait_a\",\n      \"output\": \"wait_agent call_wait_a finished.\"\n    },\n    {\n      \"type\": \"agent_message\",\n      \"author\": \"/root/worker\",\n      \"recipient\": \"/root\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"Message Type: FINAL_ANSWER\\nTask name: /root\\nSender: /root/worker\\nPayload:\\nThe number in clue-a.txt is 7391.\"\n        }\n      ]\n    },\n    {\n      \"type\": \"function_call_output\",\n      \"call_id\": \"call_wait_b\",\n      \"output\": \"wait_agent call_wait_b finished.\"\n    }\n  ],\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"name\": \"wait_agent\",\n      \"description\": \"Waits for spawned agents to finish.\",\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": {},\n        \"additionalProperties\": false\n      }\n    }\n  ],\n  \"tool_choice\": \"none\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "response": []
+        }
+      ]
+    },
+    {
+      "name": "437. Gemini tool-call turns report a tool stop reason (gemini tool stop reason)",
+      "description": "Gemini has no tool finish reason: a turn that ends on a function call reports finishReason STOP. The Responses conversion (shared by the Gemini and Vertex providers) copied that as stop_reason \"stop\", so /anthropic answered stop_reason end_turn after a tool_use block, streaming and not, and /v1/responses reported \"stop\". An Anthropic SDK loop that continues on tool_use stopped after the first call. Chat completions already reported tool_calls. The fix reports tool_calls when the turn hands the caller a function call. /genai must still answer STOP, Gemini's own vocabulary. Vertex streaming on /anthropic is covered by the streamed tool argument folders. Each case forces the tool, so a reply without a call is a failure too.",
+      "item": [
+        {
+          "name": "437.1 vertex/gemini-3.7-flash /anthropic/v1/messages tool call ends on stop_reason tool_use - gemini tool stop reason",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text();",
+                  "pm.test('the tool call reaches the Anthropic client with stop_reason tool_use', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + txt.slice(0, 1500)).to.equal(200);",
+                  "  var j = pm.response.json();",
+                  "  var calls = (j.content || []).filter(function (b) { return b.type === 'tool_use'; });",
+                  "  pm.expect(calls, 'want one tool_use block: ' + txt.slice(0, 1500)).to.have.lengthOf(1);",
+                  "  pm.expect(calls[0].name, 'tool name').to.equal('get_weather');",
+                  "  pm.expect(j.stop_reason, 'a turn that hands the client a tool_use must not end on end_turn: ' + txt.slice(0, 1500)).to.equal('tool_use');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/gemini-3.7-flash\",\n  \"max_tokens\": 1024,\n  \"tools\": [\n    {\n      \"name\": \"get_weather\",\n      \"description\": \"Get the current weather for a city\",\n      \"input_schema\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"city\": {\n            \"type\": \"string\"\n          }\n        },\n        \"required\": [\n          \"city\"\n        ]\n      }\n    }\n  ],\n  \"tool_choice\": {\n    \"type\": \"tool\",\n    \"name\": \"get_weather\"\n  },\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"What is the weather in Paris?\"\n    }\n  ]\n}"
+            }
+          }
+        },
+        {
+          "name": "437.2 gemini/gemini-3.8-flash /anthropic/v1/messages tool call ends on stop_reason tool_use - gemini tool stop reason",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text();",
+                  "pm.test('the tool call reaches the Anthropic client with stop_reason tool_use', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + txt.slice(0, 1500)).to.equal(200);",
+                  "  var j = pm.response.json();",
+                  "  var calls = (j.content || []).filter(function (b) { return b.type === 'tool_use'; });",
+                  "  pm.expect(calls, 'want one tool_use block: ' + txt.slice(0, 1500)).to.have.lengthOf(1);",
+                  "  pm.expect(calls[0].name, 'tool name').to.equal('get_weather');",
+                  "  pm.expect(j.stop_reason, 'a turn that hands the client a tool_use must not end on end_turn: ' + txt.slice(0, 1500)).to.equal('tool_use');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gemini/gemini-3.8-flash\",\n  \"max_tokens\": 1024,\n  \"tools\": [\n    {\n      \"name\": \"get_weather\",\n      \"description\": \"Get the current weather for a city\",\n      \"input_schema\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"city\": {\n            \"type\": \"string\"\n          }\n        },\n        \"required\": [\n          \"city\"\n        ]\n      }\n    }\n  ],\n  \"tool_choice\": {\n    \"type\": \"tool\",\n    \"name\": \"get_weather\"\n  },\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"What is the weather in Paris?\"\n    }\n  ]\n}"
+            }
+          }
+        },
+        {
+          "name": "437.3 gemini/gemini-3.8-flash /anthropic/v1/messages stream tool call ends on stop_reason tool_use - gemini tool stop reason",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('the streamed tool call ends on stop_reason tool_use', function () {",
+                  "  var body = pm.response.text();",
+                  "  pm.expect(pm.response.code, 'stream failed: ' + body.slice(0, 2000)).to.equal(200);",
+                  "  var events = body.split(/\\r?\\n/).filter(function (line) { return line.indexOf('data:') === 0; }).map(function (line) {",
+                  "    return line.slice(5).trim();",
+                  "  }).filter(function (data) { return data && data !== '[DONE]'; }).map(function (data) { return JSON.parse(data); });",
+                  "  var errors = events.filter(function (e) { return e.error || e.type === 'error'; });",
+                  "  pm.expect(errors, 'SSE errors: ' + JSON.stringify(errors).slice(0, 2000)).to.be.empty;",
+                  "  var starts = events.filter(function (e) { return e.type === 'content_block_start' && e.content_block && e.content_block.type === 'tool_use'; });",
+                  "  pm.expect(starts, 'want one tool_use block: ' + body.slice(0, 1500)).to.have.lengthOf(1);",
+                  "  pm.expect(starts[0].content_block.name, 'tool name').to.equal('get_weather');",
+                  "  var stop = events.filter(function (e) { return e.type === 'message_delta'; }).map(function (e) { return e.delta && e.delta.stop_reason; });",
+                  "  pm.expect(stop, 'stop_reason').to.include('tool_use');",
+                  "  pm.expect(stop, 'stop_reason').to.not.include('end_turn');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gemini/gemini-3.8-flash\",\n  \"max_tokens\": 1024,\n  \"stream\": true,\n  \"tools\": [\n    {\n      \"name\": \"get_weather\",\n      \"description\": \"Get the current weather for a city\",\n      \"input_schema\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"city\": {\n            \"type\": \"string\"\n          }\n        },\n        \"required\": [\n          \"city\"\n        ]\n      }\n    }\n  ],\n  \"tool_choice\": {\n    \"type\": \"tool\",\n    \"name\": \"get_weather\"\n  },\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"What is the weather in Paris?\"\n    }\n  ]\n}"
+            }
+          }
+        },
+        {
+          "name": "437.4 vertex/gemini-3.7-flash /v1/responses tool call reports stop_reason tool_calls - gemini tool stop reason",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text();",
+                  "pm.test('the Responses turn that calls a tool reports stop_reason tool_calls', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + txt.slice(0, 1500)).to.equal(200);",
+                  "  var j = pm.response.json();",
+                  "  var calls = (j.output || []).filter(function (o) { return o.type === 'function_call'; });",
+                  "  pm.expect(calls, 'want one function_call: ' + txt.slice(0, 1500)).to.have.lengthOf(1);",
+                  "  pm.expect(calls[0].name, 'tool name').to.equal('get_weather');",
+                  "  pm.expect(j.status, 'status').to.equal('completed');",
+                  "  pm.expect(j.stop_reason, 'Gemini says STOP for a tool turn; Bifrost reports tool_calls as on chat completions').to.equal('tool_calls');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/gemini-3.7-flash\",\n  \"max_output_tokens\": 1024,\n  \"input\": \"What is the weather in Paris?\",\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"name\": \"get_weather\",\n      \"description\": \"Get the current weather for a city\",\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"city\": {\n            \"type\": \"string\"\n          }\n        },\n        \"required\": [\n          \"city\"\n        ]\n      }\n    }\n  ],\n  \"tool_choice\": {\n    \"type\": \"function\",\n    \"name\": \"get_weather\"\n  }\n}"
+            }
+          }
+        },
+        {
+          "name": "437.5 vertex/gemini-3.7-flash /genai generateContent tool call still answers finishReason STOP - gemini tool stop reason",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text();",
+                  "pm.test('the native GenAI route still answers finishReason STOP for a function call', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + txt.slice(0, 1500)).to.equal(200);",
+                  "  var cand = (pm.response.json().candidates || [])[0] || {};",
+                  "  var calls = ((cand.content || {}).parts || []).filter(function (p) { return p.functionCall; });",
+                  "  pm.expect(calls, 'want one functionCall part: ' + txt.slice(0, 1500)).to.have.lengthOf(1);",
+                  "  pm.expect(calls[0].functionCall.name, 'tool name').to.equal('get_weather');",
+                  "  pm.expect(cand.finishReason, 'GenAI has no tool finish reason; tool_calls maps back to STOP: ' + txt.slice(0, 1500)).to.equal('STOP');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/genai/v1beta/models/vertex/gemini-3.7-flash:generateContent",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "genai",
+                "v1beta",
+                "models",
+                "vertex/gemini-3.7-flash:generateContent"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"contents\": [\n    {\n      \"role\": \"user\",\n      \"parts\": [\n        {\n          \"text\": \"What is the weather in Paris?\"\n        }\n      ]\n    }\n  ],\n  \"tools\": [\n    {\n      \"functionDeclarations\": [\n        {\n          \"name\": \"get_weather\",\n          \"description\": \"Get the current weather for a city\",\n          \"parameters\": {\n            \"type\": \"OBJECT\",\n            \"properties\": {\n              \"city\": {\n                \"type\": \"STRING\"\n              }\n            },\n            \"required\": [\n              \"city\"\n            ]\n          }\n        }\n      ]\n    }\n  ],\n  \"toolConfig\": {\n    \"functionCallingConfig\": {\n      \"mode\": \"ANY\",\n      \"allowedFunctionNames\": [\n        \"get_weather\"\n      ]\n    }\n  },\n  \"generationConfig\": {\n    \"maxOutputTokens\": 1024\n  }\n}"
+            }
+          }
         }
       ]
     }

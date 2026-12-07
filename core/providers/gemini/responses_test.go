@@ -152,6 +152,86 @@ func TestGeminiResponsesStreamTerminalFromFinishReason(t *testing.T) {
 	}
 }
 
+// Gemini has no tool-call finish reason, so a turn that ends on a function call reports
+// STOP. The Responses conversion must report tool_calls for it, as the chat conversion
+// does, or the /anthropic route answers stop_reason end_turn after a tool_use block.
+// toolSearchName makes the stream treat the call as the caller's client tool_search.
+var geminiToolTurnStopReasonCases = []struct {
+	name           string
+	part           *Part
+	finishReason   FinishReason
+	toolSearchName string
+	want           string
+}{
+	{"function call on STOP", &Part{FunctionCall: &FunctionCall{Name: "get_weather", Args: json.RawMessage(`{"city":"Paris"}`)}}, FinishReasonStop, "", "tool_calls"},
+	{"client tool_search on STOP", &Part{FunctionCall: &FunctionCall{Name: "tool_search", Args: json.RawMessage(`{"query":"weather"}`)}}, FinishReasonStop, "tool_search", "tool_calls"},
+	{"text on STOP", &Part{Text: "Rome was"}, FinishReasonStop, "", "stop"},
+	{"function call cut off by MAX_TOKENS", &Part{FunctionCall: &FunctionCall{Name: "get_weather", Args: json.RawMessage(`{"city":"Paris"}`)}}, FinishReasonMaxTokens, "", "length"},
+}
+
+func geminiToolTurnFixture(part *Part, finishReason FinishReason) *GenerateContentResponse {
+	resp := geminiTruncationFixture(finishReason)
+	resp.Candidates[0].Content.Parts = []*Part{part}
+	return resp
+}
+
+func TestGeminiResponsesToolTurnStopReason(t *testing.T) {
+	for _, tc := range geminiToolTurnStopReasonCases {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := geminiToolTurnFixture(tc.part, tc.finishReason).ToResponsesBifrostResponsesResponse()
+			require.NotNil(t, resp.StopReason)
+			assert.Equal(t, tc.want, *resp.StopReason)
+		})
+	}
+}
+
+func TestGeminiResponsesStreamToolTurnStopReason(t *testing.T) {
+	for _, tc := range geminiToolTurnStopReasonCases {
+		t.Run(tc.name, func(t *testing.T) {
+			state := &GeminiResponsesStreamState{}
+			state.flush()
+			state.ClientToolSearchName = tc.toolSearchName
+			events, bErr := geminiToolTurnFixture(tc.part, tc.finishReason).ToBifrostResponsesStream(0, state)
+			require.Nil(t, bErr)
+			require.NotEmpty(t, events)
+			terminal := events[len(events)-1]
+			require.NotNil(t, terminal.Response)
+			require.NotNil(t, terminal.Response.StopReason)
+			assert.Equal(t, tc.want, *terminal.Response.StopReason)
+		})
+	}
+}
+
+// TestGeminiResponsesStreamMalformedCallStopReason pins that a streamed call Gemini abandons
+// with MALFORMED_FUNCTION_CALL keeps stop_reason stop: only a clean STOP is a tool turn, so
+// /anthropic does not answer tool_use for a call with cut-off arguments.
+func TestGeminiResponsesStreamMalformedCallStopReason(t *testing.T) {
+	chunks := []string{
+		`{"modelVersion":"gemini-3.7-flash","candidates":[{"index":0,"content":{"role":"model","parts":[{"functionCall":{"name":"get_weather","id":"c1","willContinue":true,"partialArgs":[{"jsonPath":"$.city","stringValue":"Par","willContinue":true}]}}]}}]}`,
+		`{"modelVersion":"gemini-3.7-flash","candidates":[{"index":0,"finishReason":"MALFORMED_FUNCTION_CALL","content":{"role":"model","parts":[]}}]}`,
+	}
+	state := &GeminiResponsesStreamState{}
+	state.flush()
+	var events []*schemas.BifrostResponsesStreamResponse
+	for _, c := range chunks {
+		var chunk GenerateContentResponse
+		require.NoError(t, json.Unmarshal([]byte(c), &chunk))
+		out, bErr := chunk.ToBifrostResponsesStream(len(events), state)
+		require.Nil(t, bErr)
+		events = append(events, out...)
+	}
+	require.NotEmpty(t, events)
+	terminal := events[len(events)-1].Response
+	require.NotNil(t, terminal)
+	require.NotNil(t, terminal.StopReason)
+	assert.Equal(t, "stop", *terminal.StopReason)
+	require.NotNil(t, terminal.Status)
+	assert.Equal(t, "failed", *terminal.Status)
+	require.Len(t, terminal.Output, 1)
+	require.NotNil(t, terminal.Output[0].Status)
+	assert.Equal(t, "incomplete", *terminal.Output[0].Status)
+}
+
 // nilPartBeforeTextFixture is a STOP turn whose candidate parts open with a nil
 // entry (a JSON null decodes to a nil *Part) followed by valid text.
 func nilPartBeforeTextFixture() *GenerateContentResponse {
