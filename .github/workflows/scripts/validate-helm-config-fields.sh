@@ -1316,6 +1316,29 @@ assert_field_value 'weaviate config.grpc_config.secured' '.vector_store.config.g
 assert_field_value 'weaviate config.timeout' '.vector_store.config.timeout' '"10s"'
 assert_field_value 'weaviate config.class_name' '.vector_store.config.class_name' '"BifrostCache"'
 
+# Weaviate Cloud: the cluster URL and an API key from an existing secret
+cat > "$TMPDIR/values-vs-weaviate-cloud.yaml" << 'VALS'
+image:
+  tag: v1.0.0
+vectorStore:
+  enabled: true
+  type: weaviate
+  weaviate:
+    external:
+      enabled: true
+      cloud: true
+      host: "https://abc.c0.europe-west3.gcp.weaviate.cloud"
+      existingSecret: "weaviate-cloud"
+      apiKeyKey: "api-key"
+VALS
+
+render_config "$TMPDIR/values-vs-weaviate-cloud.yaml"
+assert_field_value 'weaviate cloud flag' '.vector_store.config.cloud' 'true'
+assert_field_value 'weaviate cloud host' '.vector_store.config.host' '"https://abc.c0.europe-west3.gcp.weaviate.cloud"'
+assert_field_value 'weaviate cloud api_key from secret' '.vector_store.config.api_key' '"env.BIFROST_WEAVIATE_API_KEY"'
+assert_field_missing 'weaviate cloud has no scheme' '.vector_store.config.scheme'
+assert_field_missing 'weaviate cloud has no grpc_config' '.vector_store.config.grpc_config'
+
 # Weaviate token auth from an existing secret, index and compression settings
 cat > "$TMPDIR/values-vs-weaviate-auth.yaml" << 'VALS'
 image:

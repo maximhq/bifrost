@@ -25,7 +25,7 @@ Weaviate is a production-ready vector database solution that provides advanced q
 **Weaviate Cloud:**
 - Sign up at [console.weaviate.cloud](https://console.weaviate.cloud)
 - Create a new cluster
-- Get your API key and cluster URL
+- Copy the cluster's REST endpoint and an API key, and set `cloud: true` (see the configuration below). Nothing else is needed: Bifrost uses https and the cluster's gRPC endpoint.
 
 **Local Weaviate:**
 ```bash
@@ -92,13 +92,15 @@ if err != nil {
     "enabled": true,
     "type": "weaviate",
     "config": {
-      "scheme": "https",
-      "host": "your-cluster.weaviate.cloud",
+      "cloud": true,
+      "host": "env.WEAVIATE_URL",
       "api_key": "env.WEAVIATE_API_KEY"
     }
   }
 }
 ```
+
+With `cloud: true`, `host` is the cluster's REST endpoint as the console shows it (`https://<cluster>.weaviate.cloud`; a bare host works too). Bifrost connects over https on port 443 and reaches gRPC at `grpc-<cluster>.weaviate.cloud:443`, so `scheme` can be left out and `grpc_config` is not allowed. A Cloud cluster needs credentials: set `api_key`, or the `auth` block for token authentication.
 
 **Separate gRPC endpoint:**
 ```json

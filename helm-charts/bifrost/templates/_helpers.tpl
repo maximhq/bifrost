@@ -1504,12 +1504,19 @@ false
 {{- $vectorStore := dict "enabled" true "type" .Values.vectorStore.type }}
 {{- if eq .Values.vectorStore.type "weaviate" }}
 {{- $weaviateConfig := dict "scheme" (include "bifrost.weaviate.scheme" .) "host" (include "bifrost.weaviate.host" .) }}
+{{- $weaviateCloud := and .Values.vectorStore.weaviate.external.enabled .Values.vectorStore.weaviate.external.cloud }}
+{{- if $weaviateCloud }}
+{{- if or .Values.vectorStore.weaviate.external.grpcHost (hasKey .Values.vectorStore.weaviate.external "grpcSecured") }}
+{{- fail "vectorStore.weaviate.external.cloud derives the gRPC endpoint from the host: unset grpcHost and grpcSecured" }}
+{{- end }}
+{{- $weaviateConfig = dict "cloud" true "host" (include "bifrost.weaviate.host" .) }}
+{{- end }}
 {{- if .Values.vectorStore.weaviate.external.enabled }}
 {{- $weaviateApiKey := include "bifrost.weaviate.apiKey" . }}
 {{- if $weaviateApiKey }}
 {{- $_ := set $weaviateConfig "api_key" $weaviateApiKey }}
 {{- end }}
-{{- if or .Values.vectorStore.weaviate.external.grpcHost (hasKey .Values.vectorStore.weaviate.external "grpcSecured") }}
+{{- if and (not $weaviateCloud) (or .Values.vectorStore.weaviate.external.grpcHost (hasKey .Values.vectorStore.weaviate.external "grpcSecured")) }}
 {{- $grpcConfig := dict }}
 {{- if .Values.vectorStore.weaviate.external.grpcHost }}
 {{- $_ := set $grpcConfig "host" .Values.vectorStore.weaviate.external.grpcHost }}

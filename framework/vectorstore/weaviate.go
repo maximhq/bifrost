@@ -60,9 +60,10 @@ var weaviateCloudDomains = []string{"weaviate.cloud", "weaviate.network", "weavi
 // WeaviateConfig represents the configuration for the Weaviate vector store.
 type WeaviateConfig struct {
 	// Connection settings
-	Scheme     string              `json:"scheme"`                // "http" or "https" - REQUIRED
-	Host       *schemas.SecretVar  `json:"host"`                  // "localhost:8080" - REQUIRED
-	GrpcConfig *WeaviateGrpcConfig `json:"grpc_config,omitempty"` // gRPC endpoint (optional, defaults from host)
+	Cloud      bool                `json:"cloud,omitempty"`       // Weaviate Cloud cluster: host is its REST endpoint, scheme and gRPC are derived
+	Scheme     string              `json:"scheme,omitempty"`      // "http" or "https" - required unless cloud
+	Host       *schemas.SecretVar  `json:"host"`                  // "localhost:8080", or the cloud REST endpoint - REQUIRED
+	GrpcConfig *WeaviateGrpcConfig `json:"grpc_config,omitempty"` // gRPC endpoint (optional, defaults from host; not with cloud)
 
 	// Authentication settings (optional)
 	APIKey  *schemas.SecretVar  `json:"api_key,omitempty"` // API key for authentication
@@ -632,12 +633,20 @@ func newWeaviateStore(ctx context.Context, config *WeaviateConfig, logger schema
 	startupCtx, cancel := context.WithTimeout(ctx, startupTimeout)
 	defer cancel()
 
-	opts, err := weaviateClientOptions(startupCtx, config, weaviateRuntimeVersion(ctx), startupTimeout, logger)
+	endpoint, opts, err := weaviateClientOptions(startupCtx, config, weaviateRuntimeVersion(ctx), startupTimeout, logger)
 	if err != nil {
 		return nil, err
 	}
 
-	client, err := weaviate.NewClient(startupCtx, opts...)
+	var client *weaviate.Client
+	if config.Cloud {
+		// The client's Weaviate Cloud constructor sets https, port 443 and the
+		// cluster's "grpc-<host>" endpoint; the options add auth (an api_key
+		// or the auth block), headers and the timeout.
+		client, err = weaviate.NewWeaviateCloud(startupCtx, endpoint.httpHost, secretValue(config.APIKey), opts...)
+	} else {
+		client, err = weaviate.NewClient(startupCtx, append(endpoint.options(), opts...)...)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to connect to weaviate: %w", err)
 	}
@@ -700,34 +709,32 @@ func parseWeaviateVersion(version string) (int, int, int, bool) {
 	return nums[0], nums[1], nums[2], true
 }
 
-// weaviateClientOptions turns the config into client options, refusing a
-// config the client cannot honour.
-func weaviateClientOptions(ctx context.Context, config *WeaviateConfig, runtimeVersion string, tokenTimeout time.Duration, logger schemas.Logger) ([]weaviate.Option, error) {
-	if config.Scheme == "" || config.Host == nil || config.Host.GetValue() == "" {
-		return nil, fmt.Errorf("weaviate scheme and host are required")
-	}
-	scheme := strings.ToLower(config.Scheme)
-	if scheme != "http" && scheme != "https" {
-		return nil, fmt.Errorf("weaviate scheme must be http or https, got %q", config.Scheme)
-	}
-	secure := scheme == "https"
+// weaviateEndpoint is where the client connects.
+type weaviateEndpoint struct {
+	scheme, httpHost, httpPort, grpcHost, grpcPort string
+}
 
-	httpHost, httpPort, err := splitWeaviateHost(config.Host.GetValue(), secure)
-	if err != nil {
-		return nil, fmt.Errorf("invalid weaviate host: %w", err)
+// options returns the client options that set the endpoint.
+func (e weaviateEndpoint) options() []weaviate.Option {
+	return []weaviate.Option{
+		weaviate.WithScheme(e.scheme),
+		weaviate.WithHTTPHost(bracketIPv6(e.httpHost)),
+		weaviate.WithHTTPPort(e.httpPort),
+		weaviate.WithGRPCHost(bracketIPv6(e.grpcHost)),
+		weaviate.WithGRPCPort(e.grpcPort),
 	}
-	grpcHost, grpcPort, err := weaviateGRPCEndpoint(config, httpHost, secure, logger)
-	if err != nil {
-		return nil, err
-	}
+}
 
-	opts := []weaviate.Option{
-		weaviate.WithScheme(scheme),
-		weaviate.WithHTTPHost(bracketIPv6(httpHost)),
-		weaviate.WithHTTPPort(httpPort),
-		weaviate.WithGRPCHost(bracketIPv6(grpcHost)),
-		weaviate.WithGRPCPort(grpcPort),
+// weaviateClientOptions resolves the endpoint and returns the client options
+// other than the endpoint ones (headers, auth, timeout), refusing a config the
+// client cannot honour.
+func weaviateClientOptions(ctx context.Context, config *WeaviateConfig, runtimeVersion string, tokenTimeout time.Duration, logger schemas.Logger) (weaviateEndpoint, []weaviate.Option, error) {
+	endpoint, err := resolveWeaviateEndpoint(config, logger)
+	if err != nil {
+		return endpoint, nil, err
 	}
+	httpHost, httpPort, scheme := endpoint.httpHost, endpoint.httpPort, endpoint.scheme
+	var opts []weaviate.Option
 
 	// The client sends these headers on every REST request and as gRPC metadata.
 	header := weaviateClientHeaders(config.Headers, runtimeVersion)
@@ -739,7 +746,7 @@ func weaviateClientOptions(ctx context.Context, config *WeaviateConfig, runtimeV
 		timeout: tokenTimeout,
 	})
 	if err != nil {
-		return nil, err
+		return endpoint, nil, err
 	}
 	if authOpt != nil {
 		opts = append(opts, authOpt)
@@ -748,12 +755,76 @@ func weaviateClientOptions(ctx context.Context, config *WeaviateConfig, runtimeV
 	// A zero timeout would give every call an expired deadline, so it is
 	// passed only when set; otherwise the client's defaults apply.
 	if config.Timeout < 0 {
-		return nil, fmt.Errorf("weaviate timeout must not be negative")
+		return endpoint, nil, fmt.Errorf("weaviate timeout must not be negative")
 	}
 	if config.Timeout > 0 {
 		opts = append(opts, weaviate.WithTimeout(time.Duration(config.Timeout)))
 	}
-	return opts, nil
+	return endpoint, opts, nil
+}
+
+// resolveWeaviateEndpoint returns the REST and gRPC endpoint for the config.
+func resolveWeaviateEndpoint(config *WeaviateConfig, logger schemas.Logger) (weaviateEndpoint, error) {
+	if config.Host == nil || strings.TrimSpace(config.Host.GetValue()) == "" {
+		return weaviateEndpoint{}, fmt.Errorf("weaviate host is required")
+	}
+	if config.Cloud {
+		return weaviateCloudEndpoint(config)
+	}
+	if config.Scheme == "" {
+		return weaviateEndpoint{}, fmt.Errorf("weaviate scheme is required (or set cloud for a Weaviate Cloud cluster)")
+	}
+	scheme := strings.ToLower(config.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return weaviateEndpoint{}, fmt.Errorf("weaviate scheme must be http or https, got %q", config.Scheme)
+	}
+	secure := scheme == "https"
+
+	httpHost, httpPort, err := splitWeaviateHost(config.Host.GetValue(), secure)
+	if err != nil {
+		return weaviateEndpoint{}, fmt.Errorf("invalid weaviate host: %w", err)
+	}
+	grpcHost, grpcPort, err := weaviateGRPCEndpoint(config, httpHost, secure, logger)
+	if err != nil {
+		return weaviateEndpoint{}, err
+	}
+	return weaviateEndpoint{scheme: scheme, httpHost: httpHost, httpPort: httpPort, grpcHost: grpcHost, grpcPort: grpcPort}, nil
+}
+
+// weaviateCloudEndpoint reads a Weaviate Cloud cluster's REST endpoint, as the
+// console shows it ("https://<cluster>.weaviate.cloud") or as a bare host. The
+// cluster serves REST and gRPC ("grpc-<host>") on 443 over TLS, so the scheme
+// can only be https and grpc_config does not apply. Cloud clusters need
+// credentials: an api_key or the auth block.
+func weaviateCloudEndpoint(config *WeaviateConfig) (weaviateEndpoint, error) {
+	if config.Scheme != "" && !strings.EqualFold(config.Scheme, "https") {
+		return weaviateEndpoint{}, fmt.Errorf("weaviate cloud uses https, got scheme %q", config.Scheme)
+	}
+	if config.GrpcConfig != nil {
+		return weaviateEndpoint{}, fmt.Errorf("weaviate cloud derives the gRPC endpoint from the host: remove grpc_config")
+	}
+	if secretValue(config.APIKey) == "" && config.Auth == nil {
+		return weaviateEndpoint{}, fmt.Errorf("weaviate cloud needs an api_key or the auth block")
+	}
+
+	host := strings.TrimSpace(config.Host.GetValue())
+	if scheme, rest, ok := strings.Cut(host, "://"); ok {
+		if !strings.EqualFold(scheme, "https") {
+			return weaviateEndpoint{}, fmt.Errorf("weaviate cloud host must be an https URL, got %q", scheme+"://")
+		}
+		host = rest
+	}
+	host, _, _ = strings.Cut(host, "/")
+	if h, port, err := net.SplitHostPort(host); err == nil {
+		if port != "443" {
+			return weaviateEndpoint{}, fmt.Errorf("weaviate cloud serves on port 443, got %q", port)
+		}
+		host = h
+	}
+	if host == "" || strings.ContainsAny(host, " ?#@") {
+		return weaviateEndpoint{}, fmt.Errorf("invalid weaviate cloud host %q", config.Host.GetValue())
+	}
+	return weaviateEndpoint{scheme: "https", httpHost: host, httpPort: "443", grpcHost: "grpc-" + host, grpcPort: "443"}, nil
 }
 
 // weaviateIntegrationHeader tells the Weaviate server which integration sent a request.

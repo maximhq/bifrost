@@ -4658,6 +4658,31 @@ func TestSchemaVectorStoreTypes(t *testing.T) {
 			}
 		}
 
+		cloud := func(config string) string {
+			return `{"vector_store": {"enabled": true, "type": "weaviate", "config": ` + config + `}}`
+		}
+		for name, config := range map[string]string{
+			"cloud with url and api key":  `{"cloud": true, "host": "https://abc.weaviate.cloud", "api_key": "env.WEAVIATE_API_KEY"}`,
+			"cloud with https scheme":     `{"cloud": true, "scheme": "https", "host": "abc.weaviate.cloud", "api_key": "k"}`,
+			"cloud with an auth block":    `{"cloud": true, "host": "abc.weaviate.cloud", "auth": {"bearer_token": "t"}}`,
+			"cloud false needs no change": `{"cloud": false, "scheme": "http", "host": "localhost:8080"}`,
+		} {
+			if err := validateConfig(t, compiled, cloud(config)); err != nil {
+				t.Errorf("%s must be valid, got: %v", name, err)
+			}
+		}
+		for name, config := range map[string]string{
+			"no scheme without cloud": `{"host": "localhost:8080"}`,
+			"cloud without a key":     `{"cloud": true, "host": "abc.weaviate.cloud"}`,
+			"cloud with http scheme":  `{"cloud": true, "scheme": "http", "host": "abc.weaviate.cloud", "api_key": "k"}`,
+			"cloud with grpc_config":  `{"cloud": true, "host": "abc.weaviate.cloud", "api_key": "k", "grpc_config": {"host": "x:1"}}`,
+			"cloud without a host":    `{"cloud": true, "api_key": "k"}`,
+		} {
+			if err := validateConfig(t, compiled, cloud(config)); err == nil {
+				t.Errorf("%s must be rejected", name)
+			}
+		}
+
 		// Every key the Go config reads in these blocks is one the schema accepts.
 		index, err := json.Marshal(vectorstore.WeaviateVectorIndexConfig{Type: "hnsw", Ef: 1, EfConstruction: 1, MaxConnections: 1, VectorCacheMaxObjects: 1})
 		if err != nil {

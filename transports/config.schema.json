@@ -12293,13 +12293,17 @@
       "type": "object",
       "description": "Weaviate configuration for vector store",
       "properties": {
+        "cloud": {
+          "type": "boolean",
+          "description": "Connect to a Weaviate Cloud cluster: set host to the cluster's REST endpoint (for example https://<cluster>.weaviate.cloud) and api_key (or auth). Bifrost uses https and the cluster's gRPC endpoint on 443, so scheme may be omitted and grpc_config is not allowed."
+        },
         "scheme": {
           "type": "string",
-          "description": "Weaviate server scheme (http or https) - REQUIRED. gRPC uses TLS exactly when this is https."
+          "description": "Weaviate server scheme (http or https) - required unless cloud is true. gRPC uses TLS exactly when this is https."
         },
         "host": {
           "type": "string",
-          "description": "Weaviate server host (host:port) - REQUIRED. A host without a port uses 80 for http and 443 for https."
+          "description": "Weaviate server host (host:port) - REQUIRED. A host without a port uses 80 for http and 443 for https. With cloud, the cluster's REST endpoint, as a URL or a bare host."
         },
         "api_key": {
           "type": "string",
@@ -12480,11 +12484,19 @@
         }
       },
       "required": [
-        "scheme",
         "host"
       ],
       "additionalProperties": false,
       "allOf": [
+        {
+          "if": { "properties": { "cloud": { "const": true } }, "required": ["cloud"] },
+          "then": {
+            "properties": { "scheme": { "enum": ["https", "HTTPS"] } },
+            "not": { "required": ["grpc_config"] },
+            "anyOf": [{ "required": ["api_key"] }, { "required": ["auth"] }]
+          },
+          "else": { "required": ["scheme"] }
+        },
         {
           "if": {
             "properties": { "compression": { "properties": { "type": { "enum": ["pq", "sq"] } }, "required": ["type"] } },

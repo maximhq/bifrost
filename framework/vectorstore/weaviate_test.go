@@ -194,8 +194,8 @@ func TestWeaviateConfig_Validation(t *testing.T) {
 		config   WeaviateConfig
 		errorMsg string
 	}{
-		{"missing scheme", WeaviateConfig{Host: schemas.NewSecretVar("localhost:8080")}, "scheme and host are required"},
-		{"missing host", WeaviateConfig{Scheme: "http"}, "scheme and host are required"},
+		{"missing scheme", WeaviateConfig{Host: schemas.NewSecretVar("localhost:8080")}, "scheme is required"},
+		{"missing host", WeaviateConfig{Scheme: "http"}, "host is required"},
 		{"unknown scheme", WeaviateConfig{Scheme: "grpc", Host: schemas.NewSecretVar("localhost:8080")}, "scheme must be http or https"},
 		{"invalid port", WeaviateConfig{Scheme: "http", Host: schemas.NewSecretVar("localhost:http")}, "invalid weaviate host"},
 		{
@@ -313,7 +313,7 @@ func TestWeaviateEndpoints(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, tt.grpcHost, grpcHost)
 			assert.Equal(t, tt.grpcPort, grpcPort)
-			_, err = weaviateClientOptions(context.Background(), &tt.config, "unknown", time.Second, nil)
+			_, _, err = weaviateClientOptions(context.Background(), &tt.config, "unknown", time.Second, nil)
 			require.NoError(t, err)
 		})
 	}
@@ -1741,4 +1741,88 @@ func TestWeaviateStoreOIDCGrants(t *testing.T) {
 		assert.Equal(t, "secret", form.Get("client_secret"))
 		assert.Equal(t, "offline_access extra openid", form.Get("scope"))
 	})
+}
+
+func TestWeaviateCloudEndpoint(t *testing.T) {
+	key := schemas.NewSecretVar("key")
+	cluster := "abc123.c0.europe-west3.gcp.weaviate.cloud"
+	want := weaviateEndpoint{scheme: "https", httpHost: cluster, httpPort: "443", grpcHost: "grpc-" + cluster, grpcPort: "443"}
+	for name, host := range map[string]string{
+		"console URL":        "https://" + cluster,
+		"URL with a slash":   "https://" + cluster + "/",
+		"bare host":          cluster,
+		"host with port 443": cluster + ":443",
+		"URL with spaces":    "  https://" + cluster + "  ",
+		"uppercase scheme":   "HTTPS://" + cluster,
+		"URL with a v1 path": "https://" + cluster + "/v1",
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, err := resolveWeaviateEndpoint(&WeaviateConfig{Cloud: true, Host: schemas.NewSecretVar(host), APIKey: key}, nil)
+			require.NoError(t, err)
+			assert.Equal(t, want, got)
+		})
+	}
+
+	t.Run("scheme may be omitted or https", func(t *testing.T) {
+		for _, scheme := range []string{"", "https", "HTTPS"} {
+			_, err := resolveWeaviateEndpoint(&WeaviateConfig{Cloud: true, Scheme: scheme, Host: schemas.NewSecretVar(cluster), APIKey: key}, nil)
+			assert.NoError(t, err, scheme)
+		}
+	})
+	t.Run("auth block instead of an api key", func(t *testing.T) {
+		_, err := resolveWeaviateEndpoint(&WeaviateConfig{Cloud: true, Host: schemas.NewSecretVar(cluster),
+			Auth: &WeaviateAuthConfig{BearerToken: schemas.NewSecretVar("token")}}, nil)
+		assert.NoError(t, err)
+	})
+
+	for name, tc := range map[string]struct {
+		config WeaviateConfig
+		err    string
+	}{
+		"http URL":       {WeaviateConfig{Cloud: true, Host: schemas.NewSecretVar("http://" + cluster), APIKey: key}, "https URL"},
+		"http scheme":    {WeaviateConfig{Cloud: true, Scheme: "http", Host: schemas.NewSecretVar(cluster), APIKey: key}, "uses https"},
+		"other port":     {WeaviateConfig{Cloud: true, Host: schemas.NewSecretVar(cluster + ":8080"), APIKey: key}, "port 443"},
+		"grpc_config":    {WeaviateConfig{Cloud: true, Host: schemas.NewSecretVar(cluster), APIKey: key, GrpcConfig: &WeaviateGrpcConfig{Host: schemas.NewSecretVar("x:1")}}, "remove grpc_config"},
+		"no credentials": {WeaviateConfig{Cloud: true, Host: schemas.NewSecretVar(cluster)}, "api_key or the auth block"},
+		"empty api key":  {WeaviateConfig{Cloud: true, Host: schemas.NewSecretVar(cluster), APIKey: schemas.NewSecretVar("")}, "api_key or the auth block"},
+		"no host":        {WeaviateConfig{Cloud: true, APIKey: key}, "host is required"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := resolveWeaviateEndpoint(&tc.config, nil)
+			assert.ErrorContains(t, err, tc.err)
+		})
+	}
+
+	t.Run("without cloud the scheme is required", func(t *testing.T) {
+		_, err := resolveWeaviateEndpoint(&WeaviateConfig{Host: schemas.NewSecretVar(cluster), APIKey: key}, nil)
+		assert.ErrorContains(t, err, "scheme is required")
+	})
+}
+
+// TestWeaviateStoreConnectsToCloud runs against a real Weaviate Cloud cluster
+// when WEAVIATE_CLOUD_URL and WEAVIATE_CLOUD_API_KEY are set.
+func TestWeaviateStoreConnectsToCloud(t *testing.T) {
+	url, key := getEnvWithDefault("WEAVIATE_CLOUD_URL", ""), getEnvWithDefault("WEAVIATE_CLOUD_API_KEY", "")
+	if url == "" || key == "" {
+		t.Skip("WEAVIATE_CLOUD_URL and WEAVIATE_CLOUD_API_KEY are not set")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	config := WeaviateConfig{Cloud: true, Host: schemas.NewSecretVar(url), APIKey: schemas.NewSecretVar(key)}
+	store, err := newWeaviateStore(ctx, &config, bifrost.NewDefaultLogger(schemas.LogLevelInfo))
+	require.NoError(t, err)
+	defer store.Close(ctx, "")
+
+	className := "BifrostCloudConnectionTest"
+	_ = store.DeleteNamespace(ctx, className)
+	require.NoError(t, store.CreateNamespace(ctx, className, 4, map[string]VectorStoreProperties{"key": {DataType: VectorStorePropertyTypeString}}))
+	defer store.DeleteNamespace(ctx, className)
+
+	// A write and a read go over gRPC, so they prove the derived gRPC endpoint.
+	id := generateUUID()
+	require.NoError(t, store.Add(ctx, className, id, []float32{0.1, 0.2, 0.3, 0.4}, map[string]interface{}{"key": "cloud"}))
+	got, err := store.GetChunks(ctx, className, []string{id})
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	assert.Equal(t, "cloud", got[0].Properties["key"])
 }

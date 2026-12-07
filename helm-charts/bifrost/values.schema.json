@@ -7132,13 +7132,17 @@
                 "enabled": {
                   "type": "boolean"
                 },
+                "cloud": {
+                  "type": "boolean",
+                  "description": "Weaviate Cloud cluster: host is its REST endpoint and apiKey (or existingSecret, or auth) its credentials; scheme and gRPC settings are derived"
+                },
                 "scheme": {
                   "type": "string",
                   "enum": ["http", "https"]
                 },
                 "host": {
                   "type": "string",
-                  "description": "Weaviate server host (host:port)"
+                  "description": "Weaviate server host (host:port), or with cloud the cluster's REST endpoint"
                 },
                 "apiKey": {
                   "type": "string",
