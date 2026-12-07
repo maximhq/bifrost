@@ -3434,6 +3434,53 @@ func TestToBifrostResponsesStreamResponse_NoArgToolCallIsClosed(t *testing.T) {
 	}
 }
 
+// A no-arg call between two calls with arguments keeps its place: the third call's
+// arguments open the held no-arg call (and close it) before the third call opens.
+func TestToBifrostResponsesStreamResponse_NoArgToolCallKeepsOrder(t *testing.T) {
+	state := AcquireChatToResponsesStreamState()
+	defer ReleaseChatToResponsesStreamState(state)
+
+	toolCallsFinish := string(BifrostFinishReasonToolCalls)
+	chunks := []*BifrostChatResponse{
+		toolStreamChunk(toolCallDelta(0, "call_0", "bash", `{"c":"ls"}`), nil),
+		toolStreamChunk(toolCallDelta(1, "call_1", "get_time", ""), nil),
+		toolStreamChunk(toolCallDelta(2, "call_2", "bash", ""), nil),
+		toolStreamChunk(toolCallDelta(2, "", "", `{"c":"pwd"}`), nil),
+		toolStreamChunk(&ChatStreamResponseChoiceDelta{}, &toolCallsFinish),
+	}
+	var all []*BifrostResponsesStreamResponse
+	for _, c := range chunks {
+		all = append(all, c.ToBifrostResponsesStreamResponse(state)...)
+	}
+
+	done := checkToolCallItemsClosed(t, all)
+	want := []struct{ id, args string }{{"call_0", `{"c":"ls"}`}, {"call_1", ""}, {"call_2", `{"c":"pwd"}`}}
+	if len(done) != len(want) {
+		t.Fatalf("expected %d output_item.done events, got %d", len(want), len(done))
+	}
+	for i, w := range want {
+		item := done[i+1]
+		if item == nil || item.ResponsesToolMessage == nil || item.CallID == nil || *item.CallID != w.id || item.Arguments == nil || *item.Arguments != w.args {
+			t.Fatalf("output_item.done for index %d: want %s with arguments %q, got %+v", i+1, w.id, w.args, item)
+		}
+	}
+
+	var completedOrder []string
+	for _, evt := range all {
+		if evt == nil || evt.Type != ResponsesStreamResponseTypeCompleted || evt.Response == nil {
+			continue
+		}
+		for _, item := range evt.Response.Output {
+			if item.ResponsesToolMessage != nil && item.CallID != nil {
+				completedOrder = append(completedOrder, *item.CallID)
+			}
+		}
+	}
+	if !slices.Equal(completedOrder, []string{"call_0", "call_1", "call_2"}) {
+		t.Fatalf("response.completed function call order = %v", completedOrder)
+	}
+}
+
 // BenchmarkToBifrostResponsesStreamResponse runs one whole chat stream through the
 // Chat-to-Responses stream converter per op (acquire state, every chunk, release):
 // a text-only stream, which never touches the tool-call close path, and streams

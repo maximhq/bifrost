@@ -2332,18 +2332,17 @@ func (cr *BifrostChatResponse) ToBifrostResponsesStreamResponse(state *ChatToRes
 	// arguments start (or at finish) keeps argument deltas for the previous call inside
 	// that call's item when an upstream sends a call's arguments after the next call's
 	// id and name.
-	openToolCall := func(toolCallID string, prevStatus string) {
-		pendingAt := -1
-		for i, id := range state.PendingToolCallIDs {
-			if id == toolCallID {
-				pendingAt = i
-				break
-			}
-		}
-		if pendingAt < 0 {
+	// Calls held ahead of toolCallID (for example a no-arg call, whose arguments never
+	// start) are opened and closed first, so the items keep the order the calls arrived in.
+	var openToolCall func(toolCallID string, prevStatus string)
+	openToolCall = func(toolCallID string, prevStatus string) {
+		if !slices.Contains(state.PendingToolCallIDs, toolCallID) {
 			return
 		}
-		state.PendingToolCallIDs = append(state.PendingToolCallIDs[:pendingAt], state.PendingToolCallIDs[pendingAt+1:]...)
+		for state.PendingToolCallIDs[0] != toolCallID {
+			openToolCall(state.PendingToolCallIDs[0], prevStatus)
+		}
+		state.PendingToolCallIDs = slices.Delete(state.PendingToolCallIDs, 0, 1)
 		closeOpenToolCall(prevStatus)
 
 		outputIndex := state.CurrentOutputIndex
