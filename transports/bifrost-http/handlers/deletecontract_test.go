@@ -503,7 +503,7 @@ func deleteContractRoutes() []deleteContractRoute {
 				require.NoError(t, store.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{
 					ID: "mcp-del", Name: "deleted_client", ConnectionType: schemas.MCPConnectionTypeHTTP,
 					ConnectionString: schemas.NewSecretVar("https://example.invalid/mcp"),
-				}))
+				}, nil))
 				row, err := store.GetMCPClientByID(ctx, "mcp-del")
 				require.NoError(t, err)
 				seedVirtualKey(t, ctx, store, "vk-mcp", "", "")

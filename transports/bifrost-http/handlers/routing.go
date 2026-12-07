@@ -43,7 +43,7 @@ type RoutingManager interface {
 	ReloadRoutingRule(ctx context.Context, id string, opts ...livestore.RefreshOption) error
 	RemoveRoutingRule(ctx context.Context, id string) error
 	// ReloadComplexityAnalyzerConfig re-reads the complexity settings record through
-	// lib.RefreshLiveStore (AdminRetry unless opts are given) and hands it to the routing plugin;
+	// lib.RefreshLiveStore (RefreshRetry unless opts are given) and hands it to the routing plugin;
 	// a read that still fails keeps the previous record and returns a *lib.SavedNotAppliedError.
 	ReloadComplexityAnalyzerConfig(ctx context.Context, opts ...livestore.RefreshOption) error
 	// ValidateComplexityAnalyzerConfig checks runtime dependencies that static

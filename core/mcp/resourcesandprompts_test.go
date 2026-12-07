@@ -177,7 +177,8 @@ func TestResourcesAndPrompts_FailedListKeepsPrevious(t *testing.T) {
 	requireResourcesAndPrompts(t, installedOf(t, m, config.ID), "docs")
 }
 
-// After a restart, a persistent client's first connect that fails a list keeps the saved list.
+// After a restart, a persistent client's first connect that fails a list keeps the saved list the
+// discovery store holds.
 func TestResourcesAndPrompts_FailedFirstListKeepsSaved(t *testing.T) {
 	var failResources atomic.Bool
 	failResources.Store(true)
@@ -187,16 +188,16 @@ func TestResourcesAndPrompts_FailedFirstListKeepsSaved(t *testing.T) {
 	config := &schemas.MCPClientConfig{
 		ID: "restarted", Name: "docs", ConnectionType: schemas.MCPConnectionTypeHTTP,
 		ConnectionString: schemas.NewSecretVar(ts.URL), ToolsToExecute: []string{"*"}, NeedsSessionStickiness: schemas.Ptr(true),
-		DiscoveredResources: saved,
 	}
+	require.NoError(t, m.discoveryStore.SetDiscovery(context.Background(), config, &schemas.MCPDiscovery{Resources: saved}))
 	require.NoError(t, addClient(context.Background(), m, config))
 	t.Cleanup(func() { _ = m.RemoveClient(config.ID) })
 	assert.Equal(t, saved, installedOf(t, m, config.ID).Resources)
 }
 
-// After a restart the store holds the lists each client's row saved and the client's record carries
-// none: a persistent client's first connect that fails its resources and prompts lists keeps the
-// saved ones, and the discovery written back holds them.
+// After a restart the store holds the lists each client's row saved: a persistent client's first
+// connect that fails its resources and prompts lists keeps the saved ones, and the discovery written
+// back holds them.
 func TestResourcesAndPrompts_FailedFirstListKeepsStoreRestoredLists(t *testing.T) {
 	var fail atomic.Bool
 	fail.Store(true)
@@ -572,7 +573,6 @@ func TestResourcesAndPrompts_SetClientDiscoveryCarriesLists(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, stored, state.Prompts)
 	assert.Equal(t, stored, installedOf(t, m, config.ID).Prompts, "the discovery store holds the installed prompts")
-	assert.Nil(t, m.config(config.ID).DiscoveredPrompts, "the client's record is read-only: the discovery is the store's")
 	require.Equal(t, 1, recorder.count())
 	assert.Equal(t, stored, recorder.calls[0].Prompts)
 
@@ -818,9 +818,9 @@ func TestResourcesAndPrompts_FollowsPagination(t *testing.T) {
 	assert.Len(t, listed.Prompts, total)
 }
 
-// A per-call client with no tools still restores its saved resources and prompts at startup, so an
-// unreachable upstream does not wipe them.
-func TestResourcesAndPrompts_ZeroToolPerCallClientRestoresSavedLists(t *testing.T) {
+// A per-call client with no tools keeps the saved resources and prompts the discovery store holds at
+// startup, so an unreachable upstream does not wipe them.
+func TestResourcesAndPrompts_ZeroToolPerCallClientKeepsSavedLists(t *testing.T) {
 	down := httptest.NewServer(http.NotFoundHandler())
 	down.Close()
 	saved := []mcpgo.Prompt{mcpgo.NewPrompt("docs-review")}
@@ -829,8 +829,10 @@ func TestResourcesAndPrompts_ZeroToolPerCallClientRestoresSavedLists(t *testing.
 	config := &schemas.MCPClientConfig{
 		ID: "zero-tools", Name: "docs", AuthType: schemas.MCPAuthTypeHeaders, ConnectionType: schemas.MCPConnectionTypeHTTP,
 		ConnectionString: schemas.NewSecretVar(down.URL), ToolsToExecute: []string{"*"}, NeedsSessionStickiness: schemas.Ptr(false),
-		DiscoveredTools: map[string]schemas.ChatTool{}, DiscoveredPrompts: saved, DiscoveredResources: savedResources,
 	}
+	require.NoError(t, m.discoveryStore.SetDiscovery(context.Background(), config, &schemas.MCPDiscovery{
+		Tools: map[string]schemas.ChatTool{}, Prompts: saved, Resources: savedResources,
+	}))
 	require.NoError(t, addClient(context.Background(), m, config))
 	t.Cleanup(func() { _ = m.RemoveClient(config.ID) })
 

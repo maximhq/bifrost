@@ -146,6 +146,7 @@ test("assertion titles and request names show their values as JSON text, quotes,
   const titles = [
     [A.msgEquals(v), `error message is ${j}`],
     [A.msgContains(v), `error message contains ${j}`],
+    [A.msgNotContains(v), `error message does not contain ${j}`],
     [A.msgStartsWith(v), `error message starts with ${j}`],
     [A.jsonEquals("field", v), `field is ${j}`],
     [A.jsonMessage(v), `message is ${j}`],

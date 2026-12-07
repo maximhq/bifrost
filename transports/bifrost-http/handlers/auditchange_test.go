@@ -402,7 +402,7 @@ func TestAuditChange_MCPClientDeleteRecordedWhenRuntimeRemovalFails(t *testing.T
 		Name:             "audit_delete",
 		ConnectionType:   schemas.MCPConnectionTypeHTTP,
 		ConnectionString: schemas.NewSecretVar("https://example.invalid/mcp"),
-	}); err != nil {
+	}, nil); err != nil {
 		t.Fatalf("create client: %v", err)
 	}
 	h := &MCPHandler{store: libtest.WithSettings(t, &lib.Config{LiveStore: liveStoreForTest(t), ConfigStore: cfgStore}, libtest.Settings{Client: &configstore.ClientConfig{}}), manager: failingRemoveMCPManager{}, governanceManager: pricingOverrideTestGovernanceManager{}}
@@ -1369,16 +1369,6 @@ func (s *storedDiscoveryRollbackStore) GetMCPClientByID(ctx context.Context, id 
 	return row, nil
 }
 
-// GetMCPClientConfigByID reads the client back from the stored row.
-func (s *storedDiscoveryRollbackStore) GetMCPClientConfigByID(ctx context.Context, id string) (*schemas.MCPClientConfig, error) {
-	row, err := s.GetMCPClientByID(ctx, id)
-	if err != nil {
-		return nil, err
-	}
-	config := configstore.MCPClientConfigFromTable(row)
-	return &config, nil
-}
-
 // TestCommitPoint_MCPClientUpdateRuntimeFailureKeepsStoredDiscovery: the stored row has
 // per_user_discovery on while the running client has it off. An update that omits the flag merges
 // onto the stored row, so it brings the runtime up to the stored value; when the runtime update
@@ -1423,15 +1413,15 @@ func (s *readBackFailingMCPStore) UpdateMCPClientConfig(ctx context.Context, id 
 	return s.ConfigStore.UpdateMCPClientConfig(ctx, id, row)
 }
 
-// GetMCPClientConfigByID fails every read of a client once the update committed.
-func (s *readBackFailingMCPStore) GetMCPClientConfigByID(ctx context.Context, id string) (*schemas.MCPClientConfig, error) {
+// GetMCPClientByID fails every read of a client once the update committed.
+func (s *readBackFailingMCPStore) GetMCPClientByID(ctx context.Context, id string) (*configstoreTables.TableMCPClient, error) {
 	if s.updated {
 		if s.readErr != nil {
 			return nil, s.readErr
 		}
 		return nil, errCommitPointInjected
 	}
-	return s.ConfigStore.GetMCPClientConfigByID(ctx, id)
+	return s.ConfigStore.GetMCPClientByID(ctx, id)
 }
 
 // TestCommitPoint_MCPClientDiscoveryFlipReadBackFindsTheClientGone checks a committed
