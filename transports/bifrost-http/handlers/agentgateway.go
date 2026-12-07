@@ -1240,6 +1240,10 @@ func refusedA2AOperation(ctx *fasthttp.RequestCtx, binding agentBinding) (schema
 		return a2aRequestTypeForOperation(gjson.GetBytes(refusalBody(ctx), "method").Str)
 	}
 	restPath, _ := ctx.UserValue("restpath").(string)
+	// The SDK serves no REST route with a trailing slash.
+	if strings.HasSuffix(restPath, "/") {
+		return "", false
+	}
 	segments := strings.Split(strings.Trim(restPath, "/"), "/")
 	method := string(ctx.Method())
 	switch {

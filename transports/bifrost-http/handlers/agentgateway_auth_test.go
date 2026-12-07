@@ -1794,6 +1794,10 @@ func TestRefusedA2AOperationMapsTheRESTRoutes(t *testing.T) {
 		{fasthttp.MethodGet, "tasks/task-1/other", ""},
 		{fasthttp.MethodGet, "tasks/task-1/pushNotificationConfigs/config-1/extra", ""},
 		{fasthttp.MethodGet, "", ""},
+		{fasthttp.MethodGet, "tasks/", ""},
+		{fasthttp.MethodPost, "message:send/", ""},
+		{fasthttp.MethodGet, "tasks/task-1/", ""},
+		{fasthttp.MethodGet, "tasks/task-1/pushNotificationConfigs/", ""},
 		{fasthttp.MethodGet, "unknown", ""},
 		{fasthttp.MethodPost, "v1/message:send", ""},
 	} {
