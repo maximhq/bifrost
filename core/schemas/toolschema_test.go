@@ -53,6 +53,75 @@ func TestFlattenRootCompositionWithoutCompositionIsUnchanged(t *testing.T) {
 	}
 }
 
+// Raw parameters (Go SDK) hold their root composition only in their bytes. They are flattened
+// like decoded ones and keep root members that have no typed field; without a root composition
+// they stay raw.
+func TestFlattenRootCompositionRawSchemas(t *testing.T) {
+	t.Run("root composition is flattened", func(t *testing.T) {
+		params, err := NewRawToolFunctionParameters([]byte(`{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","minProperties":1,"oneOf":[
+			{"type":"object","properties":{"kind":{"type":"string","const":"sales"},"region":{"type":"string"}},"required":["kind"]},
+			{"type":"object","properties":{"kind":{"type":"string","const":"inventory"},"warehouse":{"type":"string"}},"required":["kind"]}
+		]}`))
+		if err != nil {
+			t.Fatalf("raw parameters: %v", err)
+		}
+
+		flat, err := FlattenRootComposition(params)
+		if err != nil {
+			t.Fatalf("flatten: %v", err)
+		}
+		data, err := Marshal(flat)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		var root map[string]interface{}
+		if err := Unmarshal(data, &root); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		for _, keyword := range []string{"oneOf", "anyOf", "allOf"} {
+			if _, ok := root[keyword]; ok {
+				t.Fatalf("root %s left in place: %s", keyword, data)
+			}
+		}
+		properties, _ := root["properties"].(map[string]interface{})
+		for _, name := range []string{"kind", "region", "warehouse"} {
+			if _, ok := properties[name]; !ok {
+				t.Fatalf("property %q missing after flattening: %s", name, data)
+			}
+		}
+		if got := fmt.Sprint(root["required"]); got != "[kind]" {
+			t.Fatalf("required = %s, want [kind]: %s", got, data)
+		}
+		if root["$schema"] != "https://json-schema.org/draft/2020-12/schema" || root["minProperties"] != float64(1) {
+			t.Fatalf("root members without a typed field were dropped: %s", data)
+		}
+		if !params.HasRawJSON() {
+			t.Fatal("the caller's raw schema was changed")
+		}
+	})
+
+	t.Run("without a root composition it stays raw", func(t *testing.T) {
+		params, err := NewRawToolFunctionParameters([]byte(`{"type":"object","properties":{"note":{"anyOf":[{"type":"string"},{"type":"null"}]}}}`))
+		if err != nil {
+			t.Fatalf("raw parameters: %v", err)
+		}
+		flat, err := FlattenRootComposition(params)
+		if err != nil || flat != params {
+			t.Fatalf("got (%p, %v), want the same raw schema back", flat, err)
+		}
+	})
+
+	t.Run("a raw schema that does not decode is an error", func(t *testing.T) {
+		params, err := NewRawToolFunctionParameters([]byte(`{"required":"kind","oneOf":[{"type":"object"}]}`))
+		if err != nil {
+			t.Fatalf("raw parameters: %v", err)
+		}
+		if _, err := FlattenRootComposition(params); err == nil || errors.Is(err, ErrToolSchemaTooComplex) {
+			t.Fatalf("got %v, want a decode error", err)
+		}
+	})
+}
+
 func TestFlattenRootCompositionReportsExcessiveComplexity(t *testing.T) {
 	members := make([]string, 7) // 2^7 combinations exceed the 64-branch limit.
 	for i := range members {

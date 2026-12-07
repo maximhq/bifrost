@@ -790,6 +790,48 @@ func TestToGeminiRequests_RootSchemaComposition(t *testing.T) {
 		require.True(t, gjson.GetBytes(raw, "properties.query").Exists(), "%s", raw)
 	})
 
+	// Raw parameters (Go SDK) follow the same rules; their properties live only in their bytes.
+	rawSchema := func(t *testing.T, path, schema string) []byte {
+		t.Helper()
+		p, err := schemas.NewRawToolFunctionParameters([]byte(schema))
+		require.NoError(t, err)
+		var declarations []*gemini.FunctionDeclaration
+		if path == "responses" {
+			req, err := gemini.ToGeminiResponsesRequest(nil, &schemas.BifrostResponsesRequest{
+				Provider: schemas.Gemini, Model: "gemini-2.5-flash",
+				Input: []schemas.ResponsesMessage{{Role: new(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: new("hi")}}},
+				Params: &schemas.ResponsesParameters{Tools: []schemas.ResponsesTool{{
+					Type: schemas.ResponsesToolTypeFunction, Name: new("fetch_report"),
+					ResponsesToolFunction: &schemas.ResponsesToolFunction{Parameters: p},
+				}}},
+			})
+			require.NoError(t, err)
+			declarations = req.Tools[0].FunctionDeclarations
+		} else {
+			req, err := gemini.ToGeminiChatCompletionRequest(nil, &schemas.BifrostChatRequest{
+				Provider: schemas.Gemini, Model: "gemini-2.5-flash",
+				Input:  []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("hi")}}},
+				Params: &schemas.ChatParameters{Tools: []schemas.ChatTool{{Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{Name: "fetch_report", Parameters: p}}}},
+			})
+			require.NoError(t, err)
+			declarations = req.Tools[0].FunctionDeclarations
+		}
+		require.True(t, p.HasRawJSON(), "the caller's schema must not be changed")
+		raw, ok := declarations[0].ParametersJSONSchema.(json.RawMessage)
+		require.True(t, ok, "parametersJsonSchema is not raw JSON")
+		return raw
+	}
+	for _, path := range []string{"chat", "responses"} {
+		t.Run(path+"/raw root union is flattened", func(t *testing.T) {
+			requireSchema(t, rawSchema(t, path, union), false)
+		})
+		t.Run(path+"/raw union beside root properties is sent as declared", func(t *testing.T) {
+			raw := rawSchema(t, path, `{"type":"object","properties":{"query":{"type":"string"}},"anyOf":[{"type":"object","minProperties":1}],"required":["query"]}`)
+			require.Equal(t, int64(1), gjson.GetBytes(raw, "anyOf.#").Int(), "%s", raw)
+			require.True(t, gjson.GetBytes(raw, "properties.query").Exists(), "%s", raw)
+		})
+	}
+
 	t.Run("datasheet row overrides the fallback", func(t *testing.T) {
 		rows := map[string]bool{"gemini-2.5-flash": true, "gemini-3.8-flash": true}
 		schemas.SetCapabilityResolver(func(_ schemas.ModelProvider, model string) *schemas.ModelCapabilities {
