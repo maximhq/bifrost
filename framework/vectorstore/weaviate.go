@@ -2,14 +2,19 @@ package vectorstore
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"maps"
+	"math"
 	"net"
 	"net/http"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -24,6 +29,7 @@ import (
 	"github.com/weaviate/weaviate-go-client/v6/query/filter"
 	"github.com/weaviate/weaviate-go-client/v6/types"
 	"golang.org/x/oauth2"
+	"golang.org/x/oauth2/clientcredentials"
 )
 
 // Default values for Weaviate vector index configuration
@@ -41,6 +47,7 @@ const (
 	weaviateDefaultGRPCPort = "50051"
 	// weaviateDefaultStartupTimeout bounds the client's startup checks when no timeout is configured.
 	weaviateDefaultStartupTimeout = 10 * time.Second
+	weaviateGetChunksBatch        = 1000
 	// weaviateNotEqual is the server's not-equal operator (Filters_OPERATOR_NOT_EQUAL
 	// in Weaviate's gRPC protocol), which the client does not export.
 	weaviateNotEqual = filter.Operator(2)
@@ -159,6 +166,7 @@ type WeaviateStore struct {
 	config      *WeaviateConfig
 	vectorIndex collections.VectorConfig
 	logger      schemas.Logger
+	closeOnce   sync.Once
 }
 
 // Ping checks if the Weaviate server is ready.
@@ -301,36 +309,58 @@ func (s *WeaviateStore) GetChunk(ctx context.Context, className string, id strin
 // GetChunks returns the objects with the given ids in one read. Ids with no
 // object are left out, as on the other backends.
 func (s *WeaviateStore) GetChunks(ctx context.Context, className string, ids []string) ([]SearchResult, error) {
-	objectIDs := make([]uuid.UUID, 0, len(ids))
+	// Requested ids, in the caller's order and with repeats; each distinct id
+	// is read once.
+	requested := make([]uuid.UUID, 0, len(ids))
+	unique := make([]uuid.UUID, 0, len(ids))
+	seen := make(map[uuid.UUID]struct{}, len(ids))
 	for _, id := range ids {
-		if objectID, err := uuid.Parse(id); err == nil {
-			objectIDs = append(objectIDs, objectID)
+		objectID, err := uuid.Parse(id)
+		if err != nil {
+			continue
+		}
+		requested = append(requested, objectID)
+		if _, ok := seen[objectID]; !ok {
+			seen[objectID] = struct{}{}
+			unique = append(unique, objectID)
 		}
 	}
-	if len(objectIDs) == 0 {
+	if len(unique) == 0 {
 		return []SearchResult{}, nil
 	}
-	res, err := s.client.Collections.Use(className).Query.OverAll(ctx, query.OverAll{
-		Filter: filter.Cond{Target: filter.UUID, Operator: filter.ContainsAny, Value: objectIDs},
-		Limit:  len(objectIDs),
-	})
-	if err != nil {
-		return nil, s.readError(ctx, className, err)
+
+	// A read returns at most QUERY_MAXIMUM_RESULTS objects (10,000 by
+	// default), so the ids are read in batches below that.
+	handle := s.client.Collections.Use(className)
+	byID := make(map[uuid.UUID]map[string]any, len(unique))
+	for start := 0; start < len(unique); start += weaviateGetChunksBatch {
+		batch := unique[start:min(start+weaviateGetChunksBatch, len(unique))]
+		res, err := handle.Query.OverAll(ctx, query.OverAll{
+			Filter: filter.Cond{Target: filter.UUID, Operator: filter.ContainsAny, Value: batch},
+			Limit:  len(batch),
+		})
+		if err != nil {
+			return nil, s.readError(ctx, className, err)
+		}
+		for _, obj := range res.Objects {
+			byID[obj.UUID] = weaviateReadProperties(obj.Properties)
+		}
 	}
 
 	// Keep the caller's order, which the filtered read does not preserve.
-	byID := make(map[uuid.UUID]map[string]any, len(res.Objects))
-	for _, obj := range res.Objects {
-		byID[obj.UUID] = obj.Properties
-	}
-	out := make([]SearchResult, 0, len(res.Objects))
-	for _, objectID := range objectIDs {
+	// A repeated id gets its own copy of the properties.
+	out := make([]SearchResult, 0, len(requested))
+	returned := make(map[uuid.UUID]struct{}, len(byID))
+	for _, objectID := range requested {
 		props, ok := byID[objectID]
 		if !ok {
 			continue
 		}
-		delete(byID, objectID)
-		out = append(out, SearchResult{ID: objectID.String(), Properties: weaviateReadProperties(props)})
+		if _, again := returned[objectID]; again {
+			props = maps.Clone(props)
+		}
+		returned[objectID] = struct{}{}
+		out = append(out, SearchResult{ID: objectID.String(), Properties: props})
 	}
 	return out, nil
 }
@@ -536,35 +566,48 @@ func (s *WeaviateStore) DeleteAll(ctx context.Context, className string, queries
 
 	// One delete removes at most QUERY_MAXIMUM_RESULTS objects (10,000 by
 	// default), and the reply does not say whether that limit was hit, so the
-	// delete repeats until a round matches nothing. A round that fails to
-	// delete something stops the loop, which would otherwise match it forever.
-	results := []DeleteResult{}
+	// delete repeats until a round matches nothing. Objects that fail to delete
+	// match again in the next round, so the loop goes on only while a round
+	// removes something; each failed id is reported once, with its last error.
+	failures := map[uuid.UUID]string{}
 	handle := s.client.Collections.Use(className)
 	for {
 		res, err := handle.Data.DeleteSelected(ctx, data.DeleteSelected{Filter: where, Verbose: true})
 		var deleteErr data.DeleteError
+		failed := 0
 		if errors.As(err, &deleteErr) {
+			failed = len(deleteErr.Errors)
 			for id, failure := range deleteErr.Errors {
-				results = append(results, DeleteResult{ID: id.String(), Status: DeleteStatusError, Error: failure.Error()})
+				failures[id] = failure.Error()
 			}
-			return results, nil
+		} else if err != nil {
+			return weaviateDeleteFailures(failures), err
 		}
-		if err != nil {
-			return results, err
-		}
-		if res == nil || res.Matches == 0 {
-			return results, nil
+		if res == nil || res.Matches <= int64(failed) {
+			return weaviateDeleteFailures(failures), nil
 		}
 		if err := ctx.Err(); err != nil {
-			return results, err
+			return weaviateDeleteFailures(failures), err
 		}
 	}
 }
 
-// Close leaves the client open: one store serves every namespace, and closing
-// a namespace must not close the connection the others share.
+// weaviateDeleteFailures lists the ids a delete could not remove, in id order.
+func weaviateDeleteFailures(failures map[uuid.UUID]string) []DeleteResult {
+	results := make([]DeleteResult, 0, len(failures))
+	for id, msg := range failures {
+		results = append(results, DeleteResult{ID: id.String(), Status: DeleteStatusError, Error: msg})
+	}
+	sort.Slice(results, func(i, j int) bool { return results[i].ID < results[j].ID })
+	return results
+}
+
+// Close closes the client, as the other stores close theirs: its callers own
+// the store. Closing again does nothing.
 func (s *WeaviateStore) Close(ctx context.Context, className string) error {
-	return nil
+	var err error
+	s.closeOnce.Do(func() { err = s.client.Close() })
+	return err
 }
 
 // RequiresVectors returns true because Weaviate's HNSW index
@@ -575,17 +618,13 @@ func (s *WeaviateStore) RequiresVectors() bool {
 
 // newWeaviateStore creates a new Weaviate vector store.
 func newWeaviateStore(ctx context.Context, config *WeaviateConfig, logger schemas.Logger) (*WeaviateStore, error) {
-	opts, err := weaviateClientOptions(config, weaviateRuntimeVersion(ctx), logger)
-	if err != nil {
-		return nil, err
-	}
 	vectorConfig, err := weaviateVectorConfig(config)
 	if err != nil {
 		return nil, err
 	}
 
-	// The client reads the server's metadata (and fetches a first token for
-	// OIDC) while it is built; gRPC connects on the first call.
+	// Building the client reads the server's metadata (and fetches a first
+	// token for OIDC); gRPC connects on the first call.
 	startupTimeout := weaviateDefaultStartupTimeout
 	if config.Timeout > 0 {
 		startupTimeout = time.Duration(config.Timeout)
@@ -593,9 +632,23 @@ func newWeaviateStore(ctx context.Context, config *WeaviateConfig, logger schema
 	startupCtx, cancel := context.WithTimeout(ctx, startupTimeout)
 	defer cancel()
 
+	opts, err := weaviateClientOptions(startupCtx, config, weaviateRuntimeVersion(ctx), startupTimeout, logger)
+	if err != nil {
+		return nil, err
+	}
+
 	client, err := weaviate.NewClient(startupCtx, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to connect to weaviate: %w", err)
+	}
+	meta, err := client.Metadata(startupCtx)
+	if err != nil {
+		_ = client.Close()
+		return nil, fmt.Errorf("failed to read weaviate metadata: %w", err)
+	}
+	if err := checkWeaviateServerVersion(meta.Version); err != nil {
+		_ = client.Close()
+		return nil, err
 	}
 
 	return &WeaviateStore{
@@ -606,9 +659,50 @@ func newWeaviateStore(ctx context.Context, config *WeaviateConfig, logger schema
 	}, nil
 }
 
+// checkWeaviateServerVersion refuses servers that send some object ids over
+// gRPC without their leading zero bytes, which the client cannot read:
+// releases before 1.37.15, and 1.38 before 1.38.8. A version it cannot parse
+// is accepted.
+func checkWeaviateServerVersion(version string) error {
+	major, minor, patch, ok := parseWeaviateVersion(version)
+	if !ok {
+		return nil
+	}
+	tooOld := major < 1 ||
+		(major == 1 && minor < 37) ||
+		(major == 1 && minor == 37 && patch < 15) ||
+		(major == 1 && minor == 38 && patch < 8)
+	if tooOld {
+		return fmt.Errorf("weaviate %s is not supported: Bifrost needs 1.38.8 or later (or 1.37.15 or later on 1.37)", version)
+	}
+	return nil
+}
+
+// parseWeaviateVersion reads "major.minor.patch" from a version such as
+// "1.41.1" or "v1.38.8-rc.0".
+func parseWeaviateVersion(version string) (int, int, int, bool) {
+	version = strings.TrimPrefix(strings.TrimSpace(version), "v")
+	if i := strings.IndexAny(version, "-+"); i >= 0 {
+		version = version[:i]
+	}
+	parts := strings.Split(version, ".")
+	if len(parts) != 3 {
+		return 0, 0, 0, false
+	}
+	nums := [3]int{}
+	for i, part := range parts {
+		n, err := strconv.Atoi(part)
+		if err != nil || n < 0 {
+			return 0, 0, 0, false
+		}
+		nums[i] = n
+	}
+	return nums[0], nums[1], nums[2], true
+}
+
 // weaviateClientOptions turns the config into client options, refusing a
 // config the client cannot honour.
-func weaviateClientOptions(config *WeaviateConfig, runtimeVersion string, logger schemas.Logger) ([]weaviate.Option, error) {
+func weaviateClientOptions(ctx context.Context, config *WeaviateConfig, runtimeVersion string, tokenTimeout time.Duration, logger schemas.Logger) ([]weaviate.Option, error) {
 	if config.Scheme == "" || config.Host == nil || config.Host.GetValue() == "" {
 		return nil, fmt.Errorf("weaviate scheme and host are required")
 	}
@@ -629,22 +723,27 @@ func weaviateClientOptions(config *WeaviateConfig, runtimeVersion string, logger
 
 	opts := []weaviate.Option{
 		weaviate.WithScheme(scheme),
-		weaviate.WithHTTPHost(httpHost),
+		weaviate.WithHTTPHost(bracketIPv6(httpHost)),
 		weaviate.WithHTTPPort(httpPort),
-		weaviate.WithGRPCHost(grpcHost),
+		weaviate.WithGRPCHost(bracketIPv6(grpcHost)),
 		weaviate.WithGRPCPort(grpcPort),
 	}
 
-	authOpt, err := weaviateAuthOption(config)
+	// The client sends these headers on every REST request and as gRPC metadata.
+	header := weaviateClientHeaders(config.Headers, runtimeVersion)
+	opts = append(opts, weaviate.WithHeader(header))
+
+	authOpt, err := weaviateAuthOption(ctx, config, weaviateOIDCEndpoint{
+		restURL: fmt.Sprintf("%s://%s/v1", scheme, net.JoinHostPort(httpHost, httpPort)),
+		header:  header,
+		timeout: tokenTimeout,
+	})
 	if err != nil {
 		return nil, err
 	}
 	if authOpt != nil {
 		opts = append(opts, authOpt)
 	}
-
-	// The client sends these headers on every REST request and as gRPC metadata.
-	opts = append(opts, weaviate.WithHeader(weaviateClientHeaders(config.Headers, runtimeVersion)))
 
 	// A zero timeout would give every call an expired deadline, so it is
 	// passed only when set; otherwise the client's defaults apply.
@@ -687,6 +786,15 @@ func weaviateClientHeaders(configured map[string]string, runtimeVersion string) 
 	return header
 }
 
+// bracketIPv6 brackets an IPv6 literal: the client joins host and port as
+// "host:port", which needs "[::1]:8080" for an IPv6 address.
+func bracketIPv6(host string) string {
+	if strings.Contains(host, ":") && !strings.HasPrefix(host, "[") {
+		return "[" + host + "]"
+	}
+	return host
+}
+
 // splitWeaviateHost splits "host:port"; a host without a port uses the
 // scheme's default port.
 func splitWeaviateHost(hostport string, secure bool) (string, string, error) {
@@ -714,14 +822,12 @@ func splitWeaviateHost(hostport string, secure bool) (string, string, error) {
 // weaviateGRPCEndpoint returns the gRPC host and port: grpc_config's host when
 // it names one, otherwise "grpc-<host>:443" for Weaviate Cloud and the REST
 // host on 50051 for any other server. gRPC uses TLS exactly when the scheme is
-// https, so secured cannot ask for TLS over an http scheme.
+// https: secured true over an http scheme is refused, and secured false (or
+// unset) over https still uses TLS.
 func weaviateGRPCEndpoint(config *WeaviateConfig, httpHost string, secure bool, logger schemas.Logger) (string, string, error) {
 	if grpc := config.GrpcConfig; grpc != nil {
 		if grpc.Secured && !secure {
 			return "", "", fmt.Errorf("weaviate grpc_config.secured requires scheme https: gRPC uses TLS exactly when the scheme is https")
-		}
-		if !grpc.Secured && secure && logger != nil && grpc.Host != nil && grpc.Host.GetValue() != "" {
-			logger.Warn("weaviate grpc_config.secured is false but the scheme is https: gRPC uses TLS")
 		}
 		if grpc.Host != nil && strings.TrimSpace(grpc.Host.GetValue()) != "" {
 			host, port, err := splitWeaviateHost(grpc.Host.GetValue(), secure)
@@ -751,9 +857,19 @@ func isWeaviateCloudHost(host string) bool {
 	return false
 }
 
-// weaviateAuthOption returns the client's authentication option, or nil for
-// anonymous access. An API key and an auth block are exclusive.
-func weaviateAuthOption(config *WeaviateConfig) (weaviate.Option, error) {
+// weaviateOIDCEndpoint is what an OIDC grant needs to find the server's token
+// endpoint: the REST base URL, the headers sent with every request, and the
+// timeout each token request gets.
+type weaviateOIDCEndpoint struct {
+	restURL string
+	header  http.Header
+	timeout time.Duration
+}
+
+// weaviateAuthOption returns the client's authentication: an API key, a
+// static bearer token, or an OIDC grant (client credentials, or username and
+// password). An empty config is anonymous and returns nil.
+func weaviateAuthOption(ctx context.Context, config *WeaviateConfig, oidc weaviateOIDCEndpoint) (weaviate.Option, error) {
 	apiKey := secretValue(config.APIKey)
 	a := config.Auth
 	if a == nil {
@@ -766,29 +882,107 @@ func weaviateAuthOption(config *WeaviateConfig) (weaviate.Option, error) {
 	bearer := secretValue(a.BearerToken)
 	clientSecret := secretValue(a.ClientSecret)
 	username := secretValue(a.Username)
-	password := secretValue(a.Password)
+	// The password is used exactly as resolved; only the presence check trims it.
+	password := ""
+	if a.Password != nil {
+		password = a.Password.GetValue()
+	}
+	hasPassword := strings.TrimSpace(password) != ""
 
-	if apiKey != "" && (bearer != "" || clientSecret != "" || username != "" || password != "") {
+	if apiKey != "" && (bearer != "" || clientSecret != "" || username != "" || hasPassword) {
 		return nil, fmt.Errorf("weaviate api_key and auth are exclusive: set one")
 	}
 	switch {
 	case bearer != "":
-		if clientSecret != "" || username != "" || password != "" {
+		if clientSecret != "" || username != "" || hasPassword {
 			return nil, fmt.Errorf("weaviate auth.bearer_token cannot be combined with OIDC credentials")
 		}
 		return weaviate.WithTokenSource(oauth2.StaticTokenSource(&oauth2.Token{AccessToken: bearer, TokenType: "Bearer"})), nil
-	case username != "" || password != "":
-		if username == "" || password == "" {
+	case username != "" || hasPassword:
+		if username == "" || !hasPassword {
 			return nil, fmt.Errorf("weaviate auth.username and auth.password must be set together")
 		}
-		return weaviate.WithResourceOwnerPasswordCredentials(clientSecret, username, password, a.Scopes), nil
+		src, err := weaviateOIDCTokenSource(ctx, oidc, clientSecret, a.Scopes, username, password)
+		if err != nil {
+			return nil, err
+		}
+		return weaviate.WithTokenSource(src), nil
 	case clientSecret != "":
-		return weaviate.WithClientCredentials(clientSecret, a.Scopes), nil
+		src, err := weaviateOIDCTokenSource(ctx, oidc, clientSecret, a.Scopes, "", "")
+		if err != nil {
+			return nil, err
+		}
+		return weaviate.WithTokenSource(src), nil
 	case apiKey != "":
 		return weaviate.WithAPIKey(apiKey), nil
 	default:
 		return nil, fmt.Errorf("weaviate auth needs bearer_token, client_secret, or username and password")
 	}
+}
+
+// weaviateOIDCTokenSource reads the server's OIDC configuration and returns a
+// token source for the client credentials grant, or for the password grant
+// when username is set. Every token request, the first and each refresh, goes
+// through an HTTP client bounded by the endpoint's timeout. Scopes follow the
+// Weaviate clients: offline_access, the configured scopes, the server's
+// scopes, and "<client id>/.default" for Microsoft Entra.
+func weaviateOIDCTokenSource(ctx context.Context, oidc weaviateOIDCEndpoint, clientSecret string, scopes []string, username, password string) (oauth2.TokenSource, error) {
+	httpClient := &http.Client{Timeout: oidc.timeout}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, oidc.restURL+"/.well-known/openid-configuration", nil)
+	if err != nil {
+		return nil, fmt.Errorf("weaviate openid configuration: %w", err)
+	}
+	req.Header = oidc.header.Clone()
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("weaviate openid configuration: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("weaviate openid configuration: HTTP %d (is OIDC enabled on the server?)", resp.StatusCode)
+	}
+	var discovered struct {
+		TokenURL string   `json:"href"`
+		ClientID string   `json:"clientId"`
+		Scopes   []string `json:"scopes"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&discovered); err != nil {
+		return nil, fmt.Errorf("weaviate openid configuration: %w", err)
+	}
+	if discovered.TokenURL == "" {
+		return nil, fmt.Errorf("weaviate openid configuration has no token endpoint")
+	}
+
+	allScopes := append([]string{"offline_access"}, scopes...)
+	allScopes = append(allScopes, discovered.Scopes...)
+	if strings.HasPrefix(discovered.TokenURL, "https://login.microsoftonline.com") {
+		allScopes = append(allScopes, discovered.ClientID+"/.default")
+	}
+
+	// oauth2 makes token requests with the client found in the context.
+	refreshCtx := context.WithValue(context.Background(), oauth2.HTTPClient, httpClient)
+	if username == "" {
+		cc := clientcredentials.Config{
+			TokenURL:     discovered.TokenURL,
+			ClientID:     discovered.ClientID,
+			ClientSecret: clientSecret,
+			Scopes:       allScopes,
+			AuthStyle:    oauth2.AuthStyleInParams,
+		}
+		return cc.TokenSource(refreshCtx), nil
+	}
+	cfg := oauth2.Config{
+		ClientID:     discovered.ClientID,
+		ClientSecret: clientSecret,
+		Endpoint:     oauth2.Endpoint{TokenURL: discovered.TokenURL},
+		Scopes:       allScopes,
+	}
+	token, err := cfg.PasswordCredentialsToken(context.WithValue(ctx, oauth2.HTTPClient, httpClient), username, password)
+	if err != nil {
+		return nil, fmt.Errorf("weaviate oidc password grant: %w", err)
+	}
+	return cfg.TokenSource(refreshCtx, token), nil
 }
 
 func secretValue(v *schemas.SecretVar) string {
@@ -1047,9 +1241,15 @@ func buildWeaviateFilter(queries []Query) (filter.Expr, error) {
 // Lists become typed slices; any other type is compared as its string form.
 func weaviateFilterValue(v interface{}) (any, error) {
 	switch value := v.(type) {
-	case string, bool, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64,
+	case string, bool, int, int32, int64, uint, uint16, uint32, uint64, float32, float64,
 		[]string, []bool, []int, []int64, []float64, uuid.UUID, time.Time:
 		return value, nil
+	case int8:
+		return int64(value), nil
+	case int16:
+		return int64(value), nil
+	case uint8:
+		return int64(value), nil
 	case []interface{}:
 		if len(value) == 0 {
 			return []string{}, nil
@@ -1069,29 +1269,7 @@ func weaviateFilterValue(v interface{}) (any, error) {
 			}
 			return out, nil
 		case int, int64, float64:
-			out := make([]float64, len(value))
-			allInts := true
-			for i, item := range value {
-				switch n := item.(type) {
-				case int:
-					out[i] = float64(n)
-				case int64:
-					out[i] = float64(n)
-				case float64:
-					out[i] = n
-					allInts = allInts && n == float64(int64(n))
-				default:
-					return nil, fmt.Errorf("mixed types in list value")
-				}
-			}
-			if allInts {
-				ints := make([]int64, len(out))
-				for i, n := range out {
-					ints[i] = int64(n)
-				}
-				return ints, nil
-			}
-			return out, nil
+			return weaviateNumberList(value)
 		}
 		return nil, fmt.Errorf("unsupported list element type %T", value[0])
 	case nil:
@@ -1099,6 +1277,47 @@ func weaviateFilterValue(v interface{}) (any, error) {
 	default:
 		return fmt.Sprintf("%v", value), nil
 	}
+}
+
+// weaviateNumberList converts a list of int, int64 and float64 items. A list
+// whose items are all whole numbers becomes []int64, with int and int64 items
+// kept exactly; a list with a fractional item becomes []float64.
+func weaviateNumberList(value []interface{}) (any, error) {
+	ints := make([]int64, len(value))
+	for i, item := range value {
+		switch n := item.(type) {
+		case int:
+			ints[i] = int64(n)
+		case int64:
+			ints[i] = n
+		case float64:
+			if n != math.Trunc(n) || n < math.MinInt64 || n >= math.MaxInt64 {
+				return weaviateFloatList(value)
+			}
+			ints[i] = int64(n)
+		default:
+			return nil, fmt.Errorf("mixed types in list value")
+		}
+	}
+	return ints, nil
+}
+
+// weaviateFloatList converts a list of int, int64 and float64 items to []float64.
+func weaviateFloatList(value []interface{}) (any, error) {
+	out := make([]float64, len(value))
+	for i, item := range value {
+		switch n := item.(type) {
+		case int:
+			out[i] = float64(n)
+		case int64:
+			out[i] = float64(n)
+		case float64:
+			out[i] = n
+		default:
+			return nil, fmt.Errorf("mixed types in list value")
+		}
+	}
+	return out, nil
 }
 
 // convertOperator converts a query operator to Weaviate's.

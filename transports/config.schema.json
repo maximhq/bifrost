@@ -12345,7 +12345,7 @@
             },
             "secured": {
               "type": "boolean",
-              "description": "Must agree with the scheme: gRPC uses TLS exactly when the scheme is https, so true with an http scheme is refused at startup."
+              "description": "gRPC uses TLS exactly when the scheme is https. true with an http scheme is refused at startup; false (or unset) with https still uses TLS."
             }
           }
         },
@@ -12382,7 +12382,13 @@
               "description": "Maximum number of vectors kept in memory"
             }
           },
-          "additionalProperties": false
+          "additionalProperties": false,
+          "allOf": [
+            {
+              "if": { "properties": { "type": { "const": "flat" } }, "required": ["type"] },
+              "then": { "not": { "anyOf": [{ "required": ["ef"] }, { "required": ["ef_construction"] }, { "required": ["max_connections"] }] } }
+            }
+          ]
         },
         "compression": {
           "type": "object",
@@ -12428,7 +12434,29 @@
           "required": [
             "type"
           ],
-          "additionalProperties": false
+          "additionalProperties": false,
+          "allOf": [
+            {
+              "if": { "properties": { "type": { "const": "none" } } },
+              "then": { "not": { "anyOf": [{ "required": ["bits"] }, { "required": ["rescore_limit"] }, { "required": ["training_limit"] }, { "required": ["segments"] }, { "required": ["centroids"] }] } }
+            },
+            {
+              "if": { "properties": { "type": { "const": "rq" } } },
+              "then": { "not": { "anyOf": [{ "required": ["training_limit"] }, { "required": ["segments"] }, { "required": ["centroids"] }] } }
+            },
+            {
+              "if": { "properties": { "type": { "const": "bq" } } },
+              "then": { "not": { "anyOf": [{ "required": ["bits"] }, { "required": ["training_limit"] }, { "required": ["segments"] }, { "required": ["centroids"] }] } }
+            },
+            {
+              "if": { "properties": { "type": { "const": "sq" } } },
+              "then": { "not": { "anyOf": [{ "required": ["bits"] }, { "required": ["segments"] }, { "required": ["centroids"] }] } }
+            },
+            {
+              "if": { "properties": { "type": { "const": "pq" } } },
+              "then": { "not": { "anyOf": [{ "required": ["bits"] }, { "required": ["rescore_limit"] }] } }
+            }
+          ]
         },
         "headers": {
           "type": "object",
@@ -12455,7 +12483,18 @@
         "scheme",
         "host"
       ],
-      "additionalProperties": false
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": { "compression": { "properties": { "type": { "enum": ["pq", "sq"] } }, "required": ["type"] } },
+            "required": ["compression"]
+          },
+          "then": {
+            "not": { "properties": { "vector_index": { "properties": { "type": { "const": "flat" } }, "required": ["type"] } }, "required": ["vector_index"] }
+          }
+        }
+      ]
     },
     "redis_config": {
       "type": "object",

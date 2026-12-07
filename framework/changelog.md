@@ -25,7 +25,5 @@
 - fix: jobaccounting - Seedance video settlements record output tokens
 - fix: openapimcp - every tool argument gets a name clients accept
 - chore: upgraded Go to 1.27.4 and core to v1.16.0
-- feat: vectorstore - Weaviate store moves to weaviate-go-client v6 (gRPC reads and batched upsert writes; needs Weaviate 1.27+ with its gRPC port reachable, defaulting to the REST host on 50051 or `grpc-<host>:443` on Weaviate Cloud)
-- feat: vectorstore - Weaviate `vector_index`, `compression` and `auth` (bearer token, OIDC password and client credentials) settings
-- fix: vectorstore - Weaviate creates text properties as `text` with field tokenization instead of the deprecated `string` type, and `GetChunks` reads every id in one request
-- feat: vectorstore - Weaviate store sends `X-Weaviate-Client-Integration: bifrost/<version>` on REST and gRPC requests; a configured header of that name takes precedence
+- feat: vectorstore - Weaviate store moves to weaviate-go-client v6: reads go over gRPC and writes are one batched upsert, so the gRPC port must be reachable (the REST host on 50051 by default, `grpc-<host>:443` on Weaviate Cloud) and the server must be 1.38.8 or later (1.37.15 or later on 1.37), which startup checks. New `vector_index`, `compression` and `auth` (bearer token, OIDC password and client credentials, with bounded token requests) settings apply to collections Bifrost creates. Requests carry `X-Weaviate-Client-Integration: bifrost/<version>`, unless a configured header of that name replaces it
+- fix: vectorstore - Weaviate creates text properties as `text` with field tokenization instead of the deprecated `string` type; `GetChunks` reads ids in batched requests and returns repeated ids; `DeleteAll` keeps going while rounds remove objects; integer filter lists keep exact values; IPv6 hosts are bracketed; `Close` closes the client

@@ -170,8 +170,8 @@ spec:
             - name: {{ $env }}
               valueFrom:
                 secretKeyRef:
-                  name: {{ $weaviateAuth.existingSecret }}
-                  key: {{ . }}
+                  name: {{ $weaviateAuth.existingSecret | quote }}
+                  key: {{ . | toString | quote }}
             {{- end }}
             {{- end }}
             {{- end }}

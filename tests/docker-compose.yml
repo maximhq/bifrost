@@ -1,6 +1,10 @@
 services:
     # Weaviate instance for basic tests
     weaviate:
+        # A volume written by an older Weaviate may not open on this version
+        # (collections from before 1.30 need the BlockMax WAND migration, and
+        # upgrades go one minor at a time). These are test fixtures: remove the
+        # volume with `docker compose down -v` before changing the image.
         image: cr.weaviate.io/semitechnologies/weaviate:1.41.1
         command:
             - --host

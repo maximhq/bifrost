@@ -2581,13 +2581,18 @@ vectorStore:
     #   vectorCacheMaxObjects: 1000000
 
     # Vector compression for collections Bifrost creates. Without it the server default applies.
+    # Types: none, rq, pq, bq or sq (pq and sq need an hnsw index). Set only the fields
+    # of the chosen type: rq takes bits and rescoreLimit, bq rescoreLimit, sq rescoreLimit
+    # and trainingLimit, pq trainingLimit, segments and centroids.
     # compression:
-    #   type: rq                # none, rq, pq, bq or sq (pq and sq need an hnsw index)
-    #   bits: 8                 # rq
-    #   rescoreLimit: 20        # rq, bq, sq
-    #   trainingLimit: 100000   # pq, sq
-    #   segments: 0             # pq
-    #   centroids: 256          # pq
+    #   type: rq
+    #   bits: 8
+    #   rescoreLimit: 20
+    # compression:
+    #   type: pq
+    #   trainingLimit: 100000
+    #   segments: 0             # 0 lets the server choose
+    #   centroids: 256
 
     # Weaviate subchart configuration (when weaviate.enabled is true)
     replicas: 1

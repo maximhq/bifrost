@@ -4622,6 +4622,8 @@ func TestSchemaVectorStoreTypes(t *testing.T) {
 		for name, extra := range map[string]string{
 			"hnsw and rq":          `"vector_index": {"type": "hnsw", "ef": -1, "ef_construction": 128, "max_connections": 32, "vector_cache_max_objects": 100000}, "compression": {"type": "rq", "bits": 8, "rescore_limit": 20}`,
 			"flat and bq":          `"vector_index": {"type": "flat"}, "compression": {"type": "bq"}`,
+			"flat and rq":          `"vector_index": {"type": "flat", "vector_cache_max_objects": 1000}, "compression": {"type": "rq", "bits": 1}`,
+			"hnsw and sq":          `"vector_index": {"type": "hnsw"}, "compression": {"type": "sq", "rescore_limit": 20, "training_limit": 1000}`,
 			"pq":                   `"compression": {"type": "pq", "segments": 96, "centroids": 256, "training_limit": 10000}`,
 			"no compression":       `"compression": {"type": "none"}`,
 			"bearer token":         `"auth": {"bearer_token": "env.WEAVIATE_TOKEN"}`,
@@ -4642,6 +4644,14 @@ func TestSchemaVectorStoreTypes(t *testing.T) {
 			"compression without type": `"compression": {"bits": 8}`,
 			"misspelled auth key":      `"auth": {"token": "t"}`,
 			"negative max connections": `"vector_index": {"max_connections": -1}`,
+			"flat with pq":             `"vector_index": {"type": "flat"}, "compression": {"type": "pq"}`,
+			"flat with sq":             `"vector_index": {"type": "flat"}, "compression": {"type": "sq"}`,
+			"flat with ef":             `"vector_index": {"type": "flat", "ef": 64}`,
+			"rq with segments":         `"compression": {"type": "rq", "segments": 4}`,
+			"bq with bits":             `"compression": {"type": "bq", "bits": 8}`,
+			"none with rescore limit":  `"compression": {"type": "none", "rescore_limit": 10}`,
+			"pq with rescore limit":    `"compression": {"type": "pq", "rescore_limit": 10}`,
+			"sq with centroids":        `"compression": {"type": "sq", "centroids": 256}`,
 		} {
 			if err := validateConfig(t, compiled, weaviate(extra)); err == nil {
 				t.Errorf("%s must be rejected", name)
@@ -4653,12 +4663,19 @@ func TestSchemaVectorStoreTypes(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		compression, err := json.Marshal(vectorstore.WeaviateCompressionConfig{Type: "rq", Bits: 1, RescoreLimit: 1, TrainingLimit: 1, Segments: 1, Centroids: 1})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := validateConfig(t, compiled, weaviate(`"vector_index": `+string(index)+`, "compression": `+string(compression))); err != nil {
-			t.Errorf("schema refuses a field the Go config reads: %v", err)
+		// The compression fields are split across the types each applies to.
+		for _, c := range []vectorstore.WeaviateCompressionConfig{
+			{Type: "rq", Bits: 1, RescoreLimit: 1},
+			{Type: "sq", RescoreLimit: 1, TrainingLimit: 1},
+			{Type: "pq", TrainingLimit: 1, Segments: 1, Centroids: 1},
+		} {
+			compression, err := json.Marshal(c)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := validateConfig(t, compiled, weaviate(`"vector_index": `+string(index)+`, "compression": `+string(compression))); err != nil {
+				t.Errorf("schema refuses a field the Go config reads for %s: %v", c.Type, err)
+			}
 		}
 	})
 

@@ -17,7 +17,7 @@ Weaviate is a production-ready vector database solution that provides advanced q
 
 ### Requirements
 
-- Weaviate **1.27 or later** (Bifrost's compose files and Helm chart pin 1.41.1).
+- Weaviate **1.38.8 or later** (1.37.15 or later on the 1.37 line; Bifrost's compose files and Helm chart pin 1.41.1). Older servers send some object IDs in a form the client cannot read, so Bifrost refuses them at startup.
 - The gRPC port must be reachable from Bifrost. Without `grpc_config.host` Bifrost uses the REST host on port **50051**, or `grpc-<host>:443` for a Weaviate Cloud host (`*.weaviate.cloud`, `*.weaviate.network`, `*.weaviate.io`).
 
 ### Setup & Installation
@@ -123,7 +123,7 @@ if err != nil {
 </Tabs>
 
 <Note>
-gRPC uses TLS exactly when `scheme` is `https`. `grpc_config.secured: true` with an `http` scheme is refused at startup. A gRPC host without a port uses 443 for `https` and 80 for `http`.
+gRPC uses TLS exactly when `scheme` is `https`. `grpc_config.secured: true` with an `http` scheme is refused at startup; `false` (or unset) with `https` still uses TLS. A gRPC host without a port uses 443 for `https` and 80 for `http`.
 </Note>
 
 ### Authentication

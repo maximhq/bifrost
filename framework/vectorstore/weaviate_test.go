@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strconv"
 	"strings"
 	"testing"
@@ -48,7 +50,7 @@ type TestSetup struct {
 }
 
 // NewTestSetup creates a test setup with environment-driven configuration
-func NewTestSetup(t *testing.T) *TestSetup {
+func NewTestSetup(t testing.TB) *TestSetup {
 	// Get configuration from environment variables
 	scheme := getEnvWithDefault("WEAVIATE_SCHEME", DefaultTestScheme)
 	host := schemas.NewSecretVar(getEnvWithDefault("WEAVIATE_HOST", DefaultTestHost))
@@ -114,7 +116,7 @@ func (ts *TestSetup) Cleanup(t *testing.T) {
 // the REST schema API in the layout classes had before named vectors (one
 // unnamed vector, word-tokenized text), so every integration test that uses it
 // also checks that the store reads and writes classes created by earlier versions.
-func (ts *TestSetup) ensureClassExists(t *testing.T) {
+func (ts *TestSetup) ensureClassExists(t testing.TB) {
 	exists, err := ts.Store.client.Collections.Exists(ts.ctx, TestClassName)
 	if err == nil && exists {
 		t.Logf("Class %s already exists", TestClassName)
@@ -139,7 +141,7 @@ func (ts *TestSetup) ensureClassExists(t *testing.T) {
 // createLegacyWeaviateClass posts a class definition to the REST schema API.
 // The v6 client creates only named-vector collections, so this is how a test
 // builds a class the way earlier Bifrost versions did.
-func createLegacyWeaviateClass(t *testing.T, ctx context.Context, cfg WeaviateConfig, class map[string]any) {
+func createLegacyWeaviateClass(t testing.TB, ctx context.Context, cfg WeaviateConfig, class map[string]any) {
 	t.Helper()
 	body, err := json.Marshal(class)
 	require.NoError(t, err)
@@ -311,7 +313,7 @@ func TestWeaviateEndpoints(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, tt.grpcHost, grpcHost)
 			assert.Equal(t, tt.grpcPort, grpcPort)
-			_, err = weaviateClientOptions(&tt.config, "unknown", nil)
+			_, err = weaviateClientOptions(context.Background(), &tt.config, "unknown", time.Second, nil)
 			require.NoError(t, err)
 		})
 	}
@@ -326,12 +328,10 @@ func TestWeaviateAuthOption(t *testing.T) {
 		{"anonymous", WeaviateConfig{}, false},
 		{"api key", WeaviateConfig{APIKey: schemas.NewSecretVar("key")}, true},
 		{"bearer token", WeaviateConfig{Auth: &WeaviateAuthConfig{BearerToken: schemas.NewSecretVar("token")}}, true},
-		{"client credentials", WeaviateConfig{Auth: &WeaviateAuthConfig{ClientSecret: schemas.NewSecretVar("secret"), Scopes: []string{"openid"}}}, true},
-		{"password", WeaviateConfig{Auth: &WeaviateAuthConfig{Username: schemas.NewSecretVar("u"), Password: schemas.NewSecretVar("p")}}, true},
 		{"empty api key is anonymous", WeaviateConfig{APIKey: schemas.NewSecretVar("")}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			opt, err := weaviateAuthOption(&tc.cfg)
+			opt, err := weaviateAuthOption(context.Background(), &tc.cfg, weaviateOIDCEndpoint{})
 			require.NoError(t, err)
 			assert.Equal(t, tc.want, opt != nil)
 		})
@@ -517,12 +517,20 @@ func TestBuildWeaviateFilter(t *testing.T) {
 		}{
 			{[]interface{}{"a", "b"}, []string{"a", "b"}},
 			{[]interface{}{1, int64(2), 3.0}, []int64{1, 2, 3}},
+			{[]interface{}{int64(9007199254740993), 1}, []int64{9007199254740993, 1}},
 			{[]interface{}{1, 2.5}, []float64{1, 2.5}},
 			{[]interface{}{true, false}, []bool{true, false}},
 		} {
 			expr, err := buildWeaviateFilter([]Query{{Field: "f", Operator: QueryOperatorContainsAny, Value: tc.in}})
 			require.NoError(t, err)
 			assert.Equal(t, tc.want, expr.(filter.Cond).Value)
+		}
+	})
+	t.Run("small integer types are sent as int64", func(t *testing.T) {
+		for _, v := range []any{int8(-3), int16(300), uint8(7)} {
+			expr, err := buildWeaviateFilter([]Query{{Field: "f", Operator: QueryOperatorEqual, Value: v}})
+			require.NoError(t, err)
+			assert.IsType(t, int64(0), expr.(filter.Cond).Value, "%T", v)
 		}
 	})
 	t.Run("other values compare as strings", func(t *testing.T) {
@@ -1343,9 +1351,13 @@ func TestWeaviateStore_CreateNamespaceAppliesIndexSettings(t *testing.T) {
 	// not it is enabled, so compression is read from the schema itself.
 	req, err := http.NewRequestWithContext(setup.ctx, http.MethodGet, fmt.Sprintf("%s://%s/v1/schema/%s", cfg.Scheme, cfg.Host.GetValue(), className), nil)
 	require.NoError(t, err)
+	if key := secretValue(cfg.APIKey); key != "" {
+		req.Header.Set("Authorization", "Bearer "+key)
+	}
 	resp, err := http.DefaultClient.Do(req)
 	require.NoError(t, err)
 	defer resp.Body.Close()
+	require.Equal(t, http.StatusOK, resp.StatusCode, "read schema of %s", className)
 	var schema struct {
 		VectorConfig map[string]struct {
 			VectorIndexConfig map[string]json.RawMessage `json:"vectorIndexConfig"`
@@ -1386,43 +1398,71 @@ func TestWeaviateStore_GetChunksSkipsMissingIDs(t *testing.T) {
 	assert.Equal(t, "b", got[0].Properties["key"])
 	assert.Equal(t, a, got[1].ID)
 
+	// A repeated id is returned once per request, each with its own properties.
+	got, err = setup.Store.GetChunks(setup.ctx, TestClassName, []string{a, b, a})
+	require.NoError(t, err)
+	require.Len(t, got, 3)
+	assert.Equal(t, []string{a, b, a}, []string{got[0].ID, got[1].ID, got[2].ID})
+	got[0].Properties["key"] = "changed"
+	assert.Equal(t, "a", got[2].Properties["key"])
+
 	_, err = setup.Store.GetChunk(setup.ctx, TestClassName, generateUUID())
 	assert.ErrorIs(t, err, ErrNotFound)
 	_, err = setup.Store.GetChunk(setup.ctx, TestClassName, "not-a-uuid")
 	assert.ErrorIs(t, err, ErrNotFound)
 }
 
-func BenchmarkWeaviateGetChunks(b *testing.B) {
+// newWeaviateBenchSetup gives a benchmark its own collection, removed when the
+// benchmark ends, so its writes never reach the shared test class or later runs.
+func newWeaviateBenchSetup(b *testing.B, className string) (*TestSetup, string) {
+	b.Helper()
 	if testing.Short() {
 		b.Skip("Skipping integration benchmark in short mode")
 	}
-	setup := NewTestSetup(&testing.T{})
-	defer setup.cancel()
+	setup := NewTestSetup(b)
+	_ = setup.Store.DeleteNamespace(setup.ctx, className)
+	properties := map[string]VectorStoreProperties{
+		"key":       {DataType: VectorStorePropertyTypeString},
+		"test_type": {DataType: VectorStorePropertyTypeString},
+		"size":      {DataType: VectorStorePropertyTypeInteger},
+	}
+	if err := setup.Store.CreateNamespace(setup.ctx, className, TestEmbeddingDim, properties); err != nil {
+		setup.cancel()
+		b.Fatalf("create benchmark collection: %v", err)
+	}
+	b.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		_ = setup.Store.DeleteNamespace(ctx, className)
+		_ = setup.Store.Close(ctx, className)
+		setup.cancel()
+	})
+	return setup, className
+}
+
+func BenchmarkWeaviateGetChunks(b *testing.B) {
+	setup, className := newWeaviateBenchSetup(b, "BenchWeaviateGetChunks")
 	ids := make([]string, 20)
 	for i := range ids {
 		ids[i] = generateUUID()
-		if err := setup.Store.Add(setup.ctx, TestClassName, ids[i], generateTestEmbedding(TestEmbeddingDim), map[string]interface{}{"key": "bench"}); err != nil {
+		if err := setup.Store.Add(setup.ctx, className, ids[i], generateTestEmbedding(TestEmbeddingDim), map[string]interface{}{"key": "bench"}); err != nil {
 			b.Skipf("weaviate unavailable: %v", err)
 		}
 	}
 	ctx := context.Background()
 	b.ReportAllocs()
 	for b.Loop() {
-		if _, err := setup.Store.GetChunks(ctx, TestClassName, ids); err != nil {
+		if _, err := setup.Store.GetChunks(ctx, className, ids); err != nil {
 			b.Fatal(err)
 		}
 	}
 }
 
 func BenchmarkWeaviateGetNearest(b *testing.B) {
-	if testing.Short() {
-		b.Skip("Skipping integration benchmark in short mode")
-	}
-	setup := NewTestSetup(&testing.T{})
-	defer setup.cancel()
+	setup, className := newWeaviateBenchSetup(b, "BenchWeaviateGetNearest")
 	embedding := generateTestEmbedding(TestEmbeddingDim)
 	for i := 0; i < 200; i++ {
-		if err := setup.Store.Add(setup.ctx, TestClassName, generateUUID(), generateTestEmbedding(TestEmbeddingDim), map[string]interface{}{"key": "bench", "test_type": "nearest"}); err != nil {
+		if err := setup.Store.Add(setup.ctx, className, generateUUID(), generateTestEmbedding(TestEmbeddingDim), map[string]interface{}{"key": "bench", "test_type": "nearest"}); err != nil {
 			b.Skipf("weaviate unavailable: %v", err)
 		}
 	}
@@ -1430,18 +1470,14 @@ func BenchmarkWeaviateGetNearest(b *testing.B) {
 	ctx := context.Background()
 	b.ReportAllocs()
 	for b.Loop() {
-		if _, err := setup.Store.GetNearest(ctx, TestClassName, embedding, queries, []string{"key"}, 0.0, 5); err != nil {
+		if _, err := setup.Store.GetNearest(ctx, className, embedding, queries, []string{"key"}, 0.0, 5); err != nil {
 			b.Fatal(err)
 		}
 	}
 }
 
 func BenchmarkWeaviateAdd(b *testing.B) {
-	if testing.Short() {
-		b.Skip("Skipping integration benchmark in short mode")
-	}
-	setup := NewTestSetup(&testing.T{})
-	defer setup.cancel()
+	setup, className := newWeaviateBenchSetup(b, "BenchWeaviateAdd")
 	id := generateUUID()
 	embedding := generateTestEmbedding(TestEmbeddingDim)
 	metadata := map[string]interface{}{"key": "bench", "size": 1}
@@ -1449,7 +1485,7 @@ func BenchmarkWeaviateAdd(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		// The same id every time: the second and later writes replace it.
-		if err := setup.Store.Add(ctx, TestClassName, id, embedding, metadata); err != nil {
+		if err := setup.Store.Add(ctx, className, id, embedding, metadata); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -1538,4 +1574,171 @@ func TestWeaviateStoreSendsIntegrationHeader(t *testing.T) {
 			assert.Equal(t, before, config.Headers, "configured headers must not be modified")
 		})
 	}
+}
+
+func TestCheckWeaviateServerVersion(t *testing.T) {
+	for version, ok := range map[string]bool{
+		"1.41.1": true, "1.39.0": true, "1.38.8": true, "1.38.7": false, "1.38.0": false,
+		"1.37.15": true, "1.37.14": false, "1.36.9": false, "1.27.0": false, "2.0.0": true,
+		"v1.38.8": true, "1.38.8-rc.0": true, "1.38.7-rc.1": false, "unknown": true, "": true,
+	} {
+		err := checkWeaviateServerVersion(version)
+		assert.Equal(t, ok, err == nil, "version %q: %v", version, err)
+	}
+}
+
+// weaviateStubServer answers /v1/meta with the given version and passes every
+// other request to next, when set.
+func weaviateStubServer(t *testing.T, listen string, version string, next http.HandlerFunc) *httptest.Server {
+	t.Helper()
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if next != nil && r.URL.Path != "/v1/meta" {
+			next(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"version":%q}`, version)
+	})
+	if listen == "" {
+		return httptest.NewServer(handler)
+	}
+	ln, err := net.Listen("tcp", listen)
+	if err != nil {
+		t.Skipf("cannot listen on %s: %v", listen, err)
+	}
+	server := httptest.NewUnstartedServer(handler)
+	server.Listener = ln
+	server.Start()
+	return server
+}
+
+func TestWeaviateStoreRefusesUnsupportedServerVersions(t *testing.T) {
+	logger := bifrost.NewDefaultLogger(schemas.LogLevelInfo)
+	for version, ok := range map[string]bool{"1.38.7": false, "1.32.4": false, "1.38.8": true} {
+		server := weaviateStubServer(t, "", version, nil)
+		config := WeaviateConfig{Scheme: "http", Host: schemas.NewSecretVar(strings.TrimPrefix(server.URL, "http://"))}
+		_, err := newWeaviateStore(context.Background(), &config, logger)
+		server.Close()
+		if ok {
+			assert.NoError(t, err, version)
+		} else {
+			assert.ErrorContains(t, err, "is not supported", version)
+		}
+	}
+}
+
+// An IPv6 literal host reaches the server: the client joins host and port
+// without adding brackets itself.
+func TestWeaviateStoreReachesIPv6Hosts(t *testing.T) {
+	var got string
+	server := weaviateStubServer(t, "[::1]:0", "1.41.1", nil)
+	defer server.Close()
+	server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Host
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"version":"1.41.1"}`))
+	})
+	config := WeaviateConfig{Scheme: "http", Host: schemas.NewSecretVar(strings.TrimPrefix(server.URL, "http://"))}
+	_, err := newWeaviateStore(context.Background(), &config, bifrost.NewDefaultLogger(schemas.LogLevelInfo))
+	require.NoError(t, err)
+	assert.True(t, strings.HasPrefix(got, "[::1]:"), "host %q", got)
+}
+
+// OIDC grants find the token endpoint through the server, send the password
+// exactly as configured, and give up on a token endpoint that does not answer
+// within the timeout.
+func TestWeaviateStoreOIDCGrants(t *testing.T) {
+	logger := bifrost.NewDefaultLogger(schemas.LogLevelInfo)
+	newOIDCServer := func(t *testing.T, token http.HandlerFunc) *httptest.Server {
+		var server *httptest.Server
+		server = weaviateStubServer(t, "", "1.41.1", func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v1/.well-known/openid-configuration":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprintf(w, `{"href":%q,"clientId":"bifrost-client","scopes":["openid"]}`, server.URL+"/token")
+			case "/token":
+				token(w, r)
+			default:
+				http.NotFound(w, r)
+			}
+		})
+		return server
+	}
+	issue := func(w http.ResponseWriter) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"tok","token_type":"Bearer","expires_in":3600}`))
+	}
+
+	t.Run("password grant keeps the password exactly", func(t *testing.T) {
+		var form url.Values
+		var clientID string
+		server := newOIDCServer(t, func(w http.ResponseWriter, r *http.Request) {
+			require.NoError(t, r.ParseForm())
+			form = r.PostForm
+			// oauth2 sends the client id as basic auth or as a form field.
+			clientID = form.Get("client_id")
+			if id, _, ok := r.BasicAuth(); ok {
+				clientID = id
+			}
+			issue(w)
+		})
+		defer server.Close()
+		config := WeaviateConfig{
+			Scheme: "http",
+			Host:   schemas.NewSecretVar(strings.TrimPrefix(server.URL, "http://")),
+			Auth:   &WeaviateAuthConfig{Username: schemas.NewSecretVar("user"), Password: schemas.NewSecretVar(" pass word ")},
+		}
+		store, err := newWeaviateStore(context.Background(), &config, logger)
+		require.NoError(t, err)
+		defer store.Close(context.Background(), "")
+		assert.Equal(t, "password", form.Get("grant_type"))
+		assert.Equal(t, "user", form.Get("username"))
+		assert.Equal(t, " pass word ", form.Get("password"))
+		assert.Equal(t, "bifrost-client", clientID)
+		assert.Equal(t, "offline_access openid", form.Get("scope"))
+	})
+
+	t.Run("client credentials give up on a stalled token endpoint", func(t *testing.T) {
+		release := make(chan struct{})
+		server := newOIDCServer(t, func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-release:
+			case <-time.After(10 * time.Second):
+			}
+			issue(w)
+		})
+		defer server.Close()
+		defer close(release)
+		config := WeaviateConfig{
+			Scheme:  "http",
+			Host:    schemas.NewSecretVar(strings.TrimPrefix(server.URL, "http://")),
+			Timeout: schemas.Duration(300 * time.Millisecond),
+			Auth:    &WeaviateAuthConfig{ClientSecret: schemas.NewSecretVar("secret")},
+		}
+		start := time.Now()
+		_, err := newWeaviateStore(context.Background(), &config, logger)
+		require.Error(t, err)
+		assert.Less(t, time.Since(start), 5*time.Second)
+	})
+
+	t.Run("client credentials send the secret and scopes", func(t *testing.T) {
+		var form url.Values
+		server := newOIDCServer(t, func(w http.ResponseWriter, r *http.Request) {
+			require.NoError(t, r.ParseForm())
+			form = r.PostForm
+			issue(w)
+		})
+		defer server.Close()
+		config := WeaviateConfig{
+			Scheme: "http",
+			Host:   schemas.NewSecretVar(strings.TrimPrefix(server.URL, "http://")),
+			Auth:   &WeaviateAuthConfig{ClientSecret: schemas.NewSecretVar("secret"), Scopes: []string{"extra"}},
+		}
+		store, err := newWeaviateStore(context.Background(), &config, logger)
+		require.NoError(t, err)
+		defer store.Close(context.Background(), "")
+		assert.Equal(t, "client_credentials", form.Get("grant_type"))
+		assert.Equal(t, "secret", form.Get("client_secret"))
+		assert.Equal(t, "offline_access extra openid", form.Get("scope"))
+	})
 }

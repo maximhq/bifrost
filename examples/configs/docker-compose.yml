@@ -21,7 +21,7 @@ services:
           - LOG_LEVEL=info
       ports:
           - "9000:8080"
-          - "50051:50051" # gRPC: Bifrost reads and writes Weaviate over gRPC
+          - "127.0.0.1:50051:50051" # gRPC: Bifrost reads and writes Weaviate over gRPC
       volumes:
           - weaviate_data:/var/lib/weaviate
       networks:
