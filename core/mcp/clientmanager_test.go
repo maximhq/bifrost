@@ -697,6 +697,165 @@ func TestAWSSigV4Refusal_ServerBodyStaysOutOfErrorsLogsAndLastFailure(t *testing
 	}
 }
 
+// TestAWSSigV4SignerFailures_NameNoURLOrCredentialText: a redirect whose Location carries
+// a secret, an SSE stream advertising a message URL on another scheme that carries one,
+// and a credential endpoint that answers with one are each reported with the signer's
+// fixed text; the secret reaches neither the create error, nor a log line, nor
+// last_failure, on per-call and persistent clients.
+func TestAWSSigV4SignerFailures_NameNoURLOrCredentialText(t *testing.T) {
+	const secret = "signer-secret-0123456789"
+	redirecting := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://127.0.0.1:1/callback?token="+secret, http.StatusFound)
+	}))
+	t.Cleanup(redirecting.Close)
+	var sse *httptest.Server
+	sse = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "event: endpoint\ndata: https://"+strings.TrimPrefix(sse.URL, "http://")+"/sse/message?sessionId="+secret+"\n\n")
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	t.Cleanup(sse.Close)
+	container := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = io.WriteString(w, `{"code":"`+secret+`","message":"token `+secret+`"}`)
+	}))
+	t.Cleanup(container.Close)
+
+	cases := []struct {
+		name, url  string
+		connection schemas.MCPConnectionType
+		sticky     bool
+		noKeys     bool
+		want       string
+	}{
+		{"redirect per-call", redirecting.URL + "/mcp", schemas.MCPConnectionTypeHTTP, false, false, utils.ErrAWSSigV4Redirect.Error()},
+		{"redirect persistent", redirecting.URL + "/mcp", schemas.MCPConnectionTypeHTTP, true, false, utils.ErrAWSSigV4Redirect.Error()},
+		{"advertised endpoint on another scheme", sse.URL + "/sse", schemas.MCPConnectionTypeSSE, true, false, utils.ErrAWSSigV4OriginMismatch.Error()},
+		{"credential endpoint answer", redirecting.URL + "/mcp", schemas.MCPConnectionTypeHTTP, true, true, utils.ErrAWSSigV4Credentials.Error()},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			withStaticAWSEnv(t)
+			if tc.noKeys {
+				t.Setenv("AWS_ACCESS_KEY_ID", "")
+				t.Setenv("AWS_SECRET_ACCESS_KEY", "")
+				t.Setenv("AWS_CONTAINER_CREDENTIALS_FULL_URI", container.URL)
+			}
+			config := &schemas.MCPClientConfig{
+				ID: fmt.Sprintf("client-sigv4-nourl-%d", i), Name: fmt.Sprintf("sigv4_nourl_%d", i),
+				AuthType: schemas.MCPAuthTypeAWSSigV4, ConnectionType: tc.connection, ConnectionString: schemas.NewSecretVar(tc.url),
+				NeedsSessionStickiness: schemas.Ptr(tc.sticky), ToolsToExecute: schemas.WhiteList{"*"},
+				AWSSigV4: &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar(fmt.Sprintf("us-mcp-test-%d", 10+i))},
+			}
+			logger := &recordingLogger{}
+			m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(config), nil, logger, nil)
+			err := m.AddClient(context.Background(), config.ID)
+			t.Cleanup(func() { _ = m.RemoveClient(config.ID) })
+			var reported []string
+			if err != nil {
+				reported = append(reported, err.Error())
+			}
+			if state, ok := snapshotClientState(m, config.ID); ok && state.LastFailure != nil {
+				reported = append(reported, state.LastFailure.Message)
+			}
+			require.NotEmpty(t, reported, "the failure is reported")
+			assert.Contains(t, strings.Join(reported, "\n"), tc.want)
+			for _, text := range append(reported, logger.all()) {
+				assert.NotContains(t, text, secret)
+			}
+		})
+	}
+}
+
+// TestAWSSigV4CredentialFailure_RetriedOnlyWhenTransient: a persistent aws_sigv4 connect
+// retries a credential failure a later attempt can get past (the credential endpoint
+// answering 5xx) and then connects, and fails at once on one that repeats (the endpoint
+// answering 403), without retrying it. The endpoint's answer, which carries a secret,
+// reaches neither the error, nor a log line, nor last_failure.
+func TestAWSSigV4CredentialFailure_RetriedOnlyWhenTransient(t *testing.T) {
+	const secret = "credential-cause-secret-0123456789"
+	s := server.NewMCPServer("sigv4-upstream", "1.0.0", server.WithToolCapabilities(true))
+	s.AddTool(mcpgo.NewTool("echo", mcpgo.WithDescription("echo")), func(context.Context, mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
+		return mcpgo.NewToolResultText("ok"), nil
+	})
+	upstream := httptest.NewServer(server.NewStreamableHTTPServer(s))
+	t.Cleanup(upstream.Close)
+
+	// credentialEndpoint answers status, with a secret in its body, while failing reports
+	// true, and serves credentials after that; it returns the server and its request count.
+	credentialEndpoint := func(t *testing.T, status int, failing func() bool) (*httptest.Server, *atomic.Int64) {
+		var hits atomic.Int64
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			if failing() {
+				w.WriteHeader(status)
+				_, _ = io.WriteString(w, `{"code":"`+secret+`","message":"token `+secret+`"}`)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"AccessKeyId":"AKIDCONTAINER","SecretAccessKey":"container-secret","Token":"container-token","Expiration":"`+time.Now().Add(time.Hour).UTC().Format(time.RFC3339)+`"}`)
+		}))
+		t.Cleanup(srv.Close)
+		return srv, &hits
+	}
+	add := func(t *testing.T, id, region, endpoint string, logger *recordingLogger) (*MCPManager, error) {
+		withStaticAWSEnv(t)
+		t.Setenv("AWS_ACCESS_KEY_ID", "")
+		t.Setenv("AWS_SECRET_ACCESS_KEY", "")
+		t.Setenv("AWS_CONTAINER_CREDENTIALS_FULL_URI", endpoint)
+		config := &schemas.MCPClientConfig{
+			ID: "client-" + id, Name: strings.ReplaceAll(id, "-", "_"),
+			AuthType: schemas.MCPAuthTypeAWSSigV4, ConnectionType: schemas.MCPConnectionTypeHTTP, ConnectionString: schemas.NewSecretVar(upstream.URL + "/mcp"),
+			NeedsSessionStickiness: schemas.Ptr(true), ToolsToExecute: schemas.WhiteList{"*"},
+			AWSSigV4: &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar(region)},
+		}
+		m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(config), nil, logger, nil)
+		err := m.AddClient(context.Background(), config.ID)
+		t.Cleanup(func() { _ = m.RemoveClient(config.ID) })
+		return m, err
+	}
+
+	// The signer caches credentials per region, so every run gets a region of its own.
+	run := time.Now().UnixNano() % 1_000_000
+	t.Run("transient failure is retried, then connects", func(t *testing.T) {
+		logger := &recordingLogger{}
+		// The endpoint recovers once the connect has scheduled a retry of the failed fetch.
+		endpoint, _ := credentialEndpoint(t, http.StatusInternalServerError, func() bool { return !strings.Contains(logger.all(), "retrying after") })
+		m, err := add(t, "cred-transient", fmt.Sprintf("us-mcp-test-%d1", run), endpoint.URL, logger)
+		require.NoError(t, err)
+		state, ok := snapshotClientState(m, "client-cred-transient")
+		require.True(t, ok)
+		assert.Equal(t, schemas.MCPConnectionStateHealthy, state.State)
+		assert.Contains(t, logger.all(), "retrying after")
+		assert.NotContains(t, logger.all(), secret)
+	})
+	t.Run("permanent failure is not retried", func(t *testing.T) {
+		logger := &recordingLogger{}
+		endpoint, _ := credentialEndpoint(t, http.StatusForbidden, func() bool { return true })
+		region := fmt.Sprintf("us-mcp-test-%d2", run)
+		m, err := add(t, "cred-permanent", region, endpoint.URL, logger)
+		reported := []string{logger.all()}
+		if err != nil {
+			reported = append(reported, err.Error())
+		}
+		if state, ok := snapshotClientState(m, "client-cred-permanent"); ok && state.LastFailure != nil {
+			reported = append(reported, state.LastFailure.Message)
+		}
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), utils.ErrAWSSigV4Credentials.Error()+" for region "+region)
+		assert.Contains(t, logger.all(), "permanent error (not retrying)")
+		assert.NotContains(t, logger.all(), "retrying after", "a 403 from the credential endpoint is not retried")
+		for _, text := range reported {
+			assert.NotContains(t, text, secret)
+		}
+	})
+}
+
 // TestSetClientDiscovery_ReplacesStaleTools pins SetClientDiscovery' replace
 // semantics: every caller passes a complete discovery result, so a tool the
 // upstream removed between discoveries must disappear from the in-memory
@@ -1022,6 +1181,13 @@ func withStaticAWSEnv(t *testing.T) {
 		"AWS_SHARED_CREDENTIALS_FILE":        dir + "/credentials",
 		"AWS_EC2_METADATA_DISABLED":          "true",
 		"AWS_CONTAINER_CREDENTIALS_FULL_URI": "",
+		// The SDK checks the relative URI before the full one; the rest are older names it still reads.
+		"AWS_CONTAINER_CREDENTIALS_RELATIVE_URI": "",
+		"AWS_CONTAINER_AUTHORIZATION_TOKEN":      "",
+		"AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE": "",
+		"AWS_ACCESS_KEY":                         "",
+		"AWS_SECRET_KEY":                         "",
+		"AWS_DEFAULT_PROFILE":                    "",
 	} {
 		t.Setenv(k, v)
 	}

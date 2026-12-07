@@ -1,6 +1,7 @@
 package chaosmock
 
 import (
+	"encoding/json"
 	"encoding/xml"
 	"fmt"
 	"net/http"
@@ -18,6 +19,7 @@ import (
 //	POST /aws/sts          STS AssumeRole, itself SigV4-signed by the pod for sts
 //	GET  /aws/state        counters and the AssumeRole log
 //	POST /aws/rotate       issue the pod a new access key from the next fetch on
+//	POST /aws/fail-credentials {"count": n}  answer the next n credential fetches 500
 //	POST /aws/reset        zero them, forget the rotated pod keys and go back to the first one
 //
 // Trust policies: a role whose name contains "external" needs ExternalId
@@ -43,9 +45,10 @@ type AWSAssumeRoleEntry struct {
 
 // AWSState is the fake account's counters and log.
 type AWSState struct {
-	CredentialFetches int64                `json:"credential_fetches"`
-	PodAccessKeyID    string               `json:"pod_access_key_id"` // the key the next credential fetch issues
-	AssumeRole        []AWSAssumeRoleEntry `json:"assume_role"`
+	CredentialFetches  int64                `json:"credential_fetches"`
+	CredentialFailures int64                `json:"credential_failures"` // fetches answered 500 by fail-credentials
+	PodAccessKeyID     string               `json:"pod_access_key_id"`   // the key the next credential fetch issues
+	AssumeRole         []AWSAssumeRoleEntry `json:"assume_role"`
 }
 
 // fakeAWSAccount knows every access key it issued.
@@ -53,6 +56,7 @@ type fakeAWSAccount struct {
 	mu         sync.Mutex
 	identities map[string]string // access key ID -> identity
 	generation int               // how many times the pod's key was rotated since the last reset
+	failNext   int64             // how many of the next credential fetches are answered 500
 	d          AWSState
 }
 
@@ -109,6 +113,18 @@ func (a *fakeAWSAccount) routeAWS(w http.ResponseWriter, r *http.Request) {
 		a.identities[key] = AWSPodIdentity
 		a.mu.Unlock()
 		writeJSON(w, http.StatusOK, map[string]string{"pod_access_key_id": key})
+	case path == "fail-credentials" && r.Method == http.MethodPost:
+		var body struct {
+			Count int64 `json:"count"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Count <= 0 {
+			http.Error(w, "fail-credentials needs a positive count", http.StatusBadRequest)
+			return
+		}
+		a.mu.Lock()
+		a.failNext = body.Count
+		a.mu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]int64{"count": body.Count})
 	case path == "reset" && r.Method == http.MethodPost:
 		a.mu.Lock()
 		a.d = AWSState{}
@@ -117,6 +133,7 @@ func (a *fakeAWSAccount) routeAWS(w http.ResponseWriter, r *http.Request) {
 			delete(a.identities, podAccessKeyID(g))
 		}
 		a.generation = 0
+		a.failNext = 0
 		a.mu.Unlock()
 		writeJSON(w, http.StatusOK, map[string]bool{"reset": true})
 	default:
@@ -133,7 +150,16 @@ func (a *fakeAWSAccount) serveCredentials(w http.ResponseWriter, r *http.Request
 	a.mu.Lock()
 	a.d.CredentialFetches++
 	key := podAccessKeyID(a.generation)
+	failing := a.failNext > 0
+	if failing {
+		a.failNext--
+		a.d.CredentialFailures++
+	}
 	a.mu.Unlock()
+	if failing {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"code": "ServiceUnavailable", "message": "the credential agent is not ready"})
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]string{
 		"AccessKeyId":     key,
 		"SecretAccessKey": awsSecretFor(key),

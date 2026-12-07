@@ -12772,7 +12772,7 @@ const AUTH67 = folder("AUTH-67 AWS SigV4 (IAM) auth", "Setup: Bifrost's default 
     "pm.expect(r[0].caller).to.equal('pod');",
   ])]),
   request("AUTH-67", "an identity IAM does not allow fails the create with AccessDenied", "POST", "/api/mcp/client", { body: sigv4Client("auth67-d", "auth67d", "auth67r", { region: "us-east-1" }, { needs_session_stickiness: true }), asserts: [A.skip(A.status(400)), A.msgContains(SIGV4_DENIED_REFUSAL), A.msgNotContains("pod is not authorized")] }),
-  request("AUTH-67", "a role whose trust policy needs an external ID fails the create without one", "POST", "/api/mcp/client", { body: sigv4Client("auth67-e", "auth67e", "auth67r", { region: "us-east-1", role_arn: AUTH67_ROLE, session_name: "no-external-id" }, { needs_session_stickiness: true }), asserts: [A.skip(A.status(400)), A.msgContains("could not get AWS credentials"), A.msgContains("requires the external ID")] }),
+  request("AUTH-67", "a role whose trust policy needs an external ID fails the create without one", "POST", "/api/mcp/client", { body: sigv4Client("auth67-e", "auth67e", "auth67r", { region: "us-east-1", role_arn: AUTH67_ROLE, session_name: "no-external-id" }, { needs_session_stickiness: true }), asserts: [A.skip(A.status(400)), A.msgEquals("Failed to connect MCP client: failed to initialize MCP client: transport error: failed to send request: failed to send request: aws_sigv4: could not get AWS credentials for region us-east-1 (AccessDenied)"), A.msgNotContains("requires the external ID"), A.msgNotContains("trust policy")] }),
 
   ...freshServer("AUTH-67", "auth67o", ["echo_tool"]),
   sigv4Auth("AUTH-67", "auth67o", { region: "us-east-1", service: "execute-api" }),
@@ -12819,7 +12819,7 @@ const AUTH71 = folder("AUTH-71 aws_sigv4 refreshes stale credentials once when a
   awsRotate("AUTH-71", "AKIDCHAOSPOD2"),
   sigv4Auth("AUTH-71", "auth71", { region: "eu-west-1", service: "bedrock-agentcore", expired_keys: ["AKIDCHAOSPOD", "AKIDCHAOSPOD1", "AKIDCHAOSPOD2"] }),
   mockPost("AUTH-71", "auth71", "counters/reset", "setup: reset auth71's counters and SigV4 log", {}),
-  execTool("AUTH-71", "execute when the refreshed credentials are refused too: the fixed refusal, no second refresh", "auth71p-echo_tool", [A.status(400), A.msgContains(SIGV4_EXPIRED_REFUSAL), A.msgNotContains("ExpiredTokenException")]),
+  execTool("AUTH-71", "execute when the refreshed credentials are refused too: the fixed refusal, no second refresh", "auth71p-echo_tool", [A.status(400), A.msgEquals("failed to establish ephemeral MCP connection: transport error: failed to send request: failed to send request: aws_sigv4: the MCP server " + SIGV4_EXPIRED_REFUSAL)]),
   awsState("AUTH-71", "one refresh for the call, not two", [credentialFetches(3)]),
   mockGet("AUTH-71", "auth71", "the cached key was refused, then the one refreshed key, and nothing was verified", [A.custom("AKIDCHAOSPOD1 refused, then AKIDCHAOSPOD2 refused, no third key, nothing verified", [
     SIGV4_LOG,
@@ -12856,13 +12856,74 @@ const AUTH72 = folder("AUTH-72 aws_sigv4 over SSE refuses a message endpoint on 
   deleteClient("AUTH-72", "auth72-ok"),
   sigv4Auth("AUTH-72", "auth72", { region: "us-east-1", service: "bedrock-agentcore", sse_endpoint_base: "{{auth72_http}}" }),
   mockPost("AUTH-72", "auth72", "counters/reset", "setup: reset auth72's counters and SigV4 log", {}),
-  request("AUTH-72", "an SSE client whose server advertises an http endpoint is refused", "POST", "/api/mcp/client", { body: sseClient("auth72-x", "auth72x", "auth72", { connection_string: "{{auth72_tls}}/s/auth72/sse", tls_config: { ca_cert_pem: "{{auth72_ca}}" }, auth_type: "aws_sigv4", aws_sigv4: { region: "us-east-1" }, tools_to_execute: ["*"] }), asserts: [A.skip(A.status(400)), A.msgContains("aws_sigv4: not signing a request to an origin other than the configured MCP server")] }),
+  request("AUTH-72", "an SSE client whose server advertises an http endpoint is refused", "POST", "/api/mcp/client", { body: sseClient("auth72-x", "auth72x", "auth72", { connection_string: "{{auth72_tls}}/s/auth72/sse", tls_config: { ca_cert_pem: "{{auth72_ca}}" }, auth_type: "aws_sigv4", aws_sigv4: { region: "us-east-1" }, tools_to_execute: ["*"] }), asserts: [A.skip(A.status(400)), A.msgEquals("Failed to connect MCP client: failed to initialize MCP client: transport error: failed to send request: aws_sigv4: not signing a request to an origin other than the configured MCP server"), A.msgNotContains("session=")] }),
   mockGet("AUTH-72", "auth72", "only the signed stream reached the server: no message post, signed or not", [A.custom("the log holds the SSE GET and no POST", [
     SIGV4_LOG,
     "pm.expect(log.some(function (e) { return e.method === 'GET' && /\\/sse$/.test(e.path) && e.result === 'ok'; }), JSON.stringify(log)).to.equal(true);",
     "pm.expect(log.filter(function (e) { return e.method === 'POST'; }), JSON.stringify(log)).to.eql([]);",
   ])]),
   request("AUTH-72", "no client auth72-x was created", "GET", "/api/mcp/clients?server=auth72-x", { asserts: [A.status(200), A.custom("no client is returned", ["pm.expect(pm.response.json().clients, 'body: ' + pm.response.text()).to.eql([]);"])] }),
+]);
+
+const AUTH73_SECRET = "auth73-redirect-secret-0123456789";
+const AUTH73_MARKER = "auth73-stream-marker";
+const AUTH73_REDIRECT = "aws_sigv4: the server answered the signed request with a redirect, which is not followed";
+// lastFailureIs checks the client's last_failure message is exactly text.
+const lastFailureIs = (text) => A.custom(`last_failure is ${displayLit(text)}`, [
+  `pm.expect(((pm.response.json().clients[0].last_failure || {}).message || ''), 'body: ' + pm.response.text()).to.equal(${lit(text)});`,
+]);
+const AUTH73 = folder("AUTH-73 aws_sigv4 refuses a redirect without repeating its target", `Setup: a fleet server auth73 (echo_tool) accepting only SigV4 for us-east-1/bedrock-agentcore that answers every request with a 307 to auth73b with ${AUTH73_SECRET} in the query; a fleet server auth73b (echo_tool) with no auth; aws_sigv4 HTTP clients on auth73, per-call and persistent, and an SSE client whose stream URL carries ${AUTH73_MARKER}; a fleet server auth73o accepting only SigV4 for us-east-1/execute-api whose REST surface answers GET /pets/7 with a 307 to auth73b, and an aws_sigv4 OpenAPI client on it.`, [
+  awsReset("AUTH-73"),
+  ...freshServer("AUTH-73", "auth73b", ["echo_tool"]),
+  ...freshServer("AUTH-73", "auth73", ["echo_tool"]),
+  sigv4Auth("AUTH-73", "auth73", { region: "us-east-1", service: "bedrock-agentcore" }),
+  mockPost("AUTH-73", "auth73", "faults", `setup: auth73 redirects every request to auth73b with ${AUTH73_SECRET} in the query`, { faults: { redirect_to: `${CHAOS}/s/auth73b/mcp?token=${AUTH73_SECRET}` } }),
+  createExpect("AUTH-73", "a per-call client is created, but its discovery meets the redirect", sigv4Client("auth73-p", "auth73p", "auth73", { region: "us-east-1" }), [A.status(200)]),
+  getClient("AUTH-73", "auth73-p", "its health is unstable with the fixed redirect refusal and no URL", [clientState("unstable"), lastFailureIs("failed to verify MCP connection: failed to initialize MCP connection for verification: transport error: failed to send request: failed to send request: " + AUTH73_REDIRECT), A.custom("the response never names the redirect target", [
+    `pm.expect(pm.response.text()).to.not.include(${lit(AUTH73_SECRET)});`,
+    "pm.expect(pm.response.text()).to.not.include('/s/auth73b/');",
+  ])]),
+  deleteClient("AUTH-73", "auth73-p"),
+  request("AUTH-73", "a persistent client's create fails with the fixed redirect refusal and no URL", "POST", "/api/mcp/client", { body: sigv4Client("auth73-s", "auth73s", "auth73", { region: "us-east-1" }, { needs_session_stickiness: true }), asserts: [A.skip(A.status(400)), A.msgEquals("Failed to connect MCP client: failed to initialize MCP client: transport error: failed to send request: failed to send request: " + AUTH73_REDIRECT), A.msgNotContains(AUTH73_SECRET), A.msgNotContains("/s/auth73b/")] }),
+  request("AUTH-73", "no client auth73-s was created", "GET", "/api/mcp/clients?server=auth73-s", { asserts: [A.status(200), A.custom("no client is returned", ["pm.expect(pm.response.json().clients, 'body: ' + pm.response.text()).to.eql([]);"])] }),
+  request("AUTH-73", "an SSE client's create fails on the stream's redirect with the fixed refusal and no URL", "POST", "/api/mcp/client", { body: sseClient("auth73-sse", "auth73sse", "auth73", { connection_string: `${CHAOS}/s/auth73/sse?marker=${AUTH73_MARKER}`, auth_type: "aws_sigv4", aws_sigv4: { region: "us-east-1" }, tools_to_execute: ["*"] }), asserts: [A.skip(A.status(400)), A.msgEquals("Failed to connect MCP client: failed to start MCP client transport: failed to connect to SSE stream: " + AUTH73_REDIRECT), A.msgNotContains(AUTH73_SECRET), A.msgNotContains(AUTH73_MARKER), A.msgNotContains("/s/auth73b/")] }),
+  request("AUTH-73", "no client auth73-sse was created", "GET", "/api/mcp/clients?server=auth73-sse", { asserts: [A.status(200), A.custom("no client is returned", ["pm.expect(pm.response.json().clients, 'body: ' + pm.response.text()).to.eql([]);"])] }),
+  ...freshServer("AUTH-73", "auth73o", ["echo_tool"]),
+  sigv4Auth("AUTH-73", "auth73o", { region: "us-east-1", service: "execute-api" }),
+  mockPost("AUTH-73", "auth73o", "routes/add", `setup: auth73o answers GET /pets/7 with a 307 to auth73b with ${AUTH73_SECRET} in the query`, { route: { method: "GET", path: "/pets/7", status: 307, headers: { Location: `${CHAOS}/s/auth73b/rest/pets/7?token=${AUTH73_SECRET}` } } }),
+  createExpect("AUTH-73", "setup: create an aws_sigv4 OpenAPI client on auth73o's REST surface", oasClient("auth73-o", "auth73o", "auth73o", { auth_type: "aws_sigv4", aws_sigv4: { region: "us-east-1", service: "execute-api" } }), [A.status(200)]),
+  execArgs("AUTH-73", "an OpenAPI call answered with a redirect fails with the fixed refusal and never names the redirect target", "auth73o-getPetById", { petId: "7" }, [A.status(200), A.custom("the tool result is an error naming the fixed refusal, not the redirect target", [
+    "var b = pm.response.json();",
+    "pm.expect(b.is_error, 'body: ' + pm.response.text()).to.equal(true);",
+    "pm.expect(b.content.indexOf('request to upstream failed: Get \"'), 'body: ' + pm.response.text()).to.equal(0);",
+    "pm.expect(b.content, 'body: ' + pm.response.text()).to.include('/s/auth73o/rest/pets/7\": ');",
+    `pm.expect(b.content.endsWith(${lit(AUTH73_REDIRECT)}), 'body: ' + pm.response.text()).to.equal(true);`,
+    `pm.expect(b.content).to.not.include(${lit(AUTH73_SECRET)});`,
+    "pm.expect(b.content).to.not.include('/s/auth73b/');",
+  ])]),
+  deleteClient("AUTH-73", "auth73-o"),
+  mockGet("AUTH-73", "auth73b", "the redirect was never followed: auth73b received no MCP request and no REST call", [A.custom("counters.requests is 0", ["pm.expect(pm.response.json().counters.requests, 'body: ' + pm.response.text()).to.equal(0);"]), noRestCalls()]),
+  mockPost("AUTH-73", "auth73", "faults/clear", "teardown: auth73 stops redirecting", {}),
+]);
+
+const AUTH74 = folder("AUTH-74 aws_sigv4 retries a transient credential-fetch failure and recovers", "Setup: the fake AWS account reset; its Pod Identity endpoint answers the next 9 credential fetches 500, every fetch the first connect attempt makes (three signed requests, each retried three times by the AWS SDK); a fleet server auth74 (echo_tool) accepting only SigV4 for ap-south-1/bedrock-agentcore; a persistent aws_sigv4 client on it for ap-south-1, a region no other test signs for, so no credentials are cached.", [
+  awsReset("AUTH-74"),
+  ...freshServer("AUTH-74", "auth74", ["echo_tool"]),
+  sigv4Auth("AUTH-74", "auth74", { region: "ap-south-1", service: "bedrock-agentcore" }),
+  request("AUTH-74", "setup: the Pod Identity endpoint answers the next 9 credential fetches 500", "POST", "/aws/fail-credentials", { base: CHAOS, noAuth: true, body: { count: 9 }, asserts: [A.status(200)] }),
+  createExpect("AUTH-74", "create a persistent client while credentials fail: the connect retries and then connects", sigv4Client("auth74-s", "auth74s", "auth74", { region: "ap-south-1" }, { needs_session_stickiness: true }), [A.status(200)]),
+  awsState("AUTH-74", "the 9 failed fetches came first, then fetches succeeded", [A.custom("credential_failures is 9 and credential_fetches is at least 10", [
+    "var b = pm.response.json();",
+    "pm.expect(b.credential_failures, 'body: ' + pm.response.text()).to.equal(9);",
+    "pm.expect(b.credential_fetches, 'body: ' + pm.response.text()).to.be.at.least(10);",
+  ])]),
+  execTool("AUTH-74", "execute auth74s-echo_tool with the recovered credentials", "auth74s-echo_tool", [A.status(200), toolContent('echo_tool:{"text":"hi"}')]),
+  mockGet("AUTH-74", "auth74", "the call reached the server as the pod, every request signed for ap-south-1", [callsIs("echo_tool", 1), identityCalls("pod", 1), sigv4Verified("AKIDCHAOSPOD", "ap-south-1", "bedrock-agentcore"), A.custom("a signed POST carried the tools/call", [
+    "var log = (pm.response.json().sigv4 || {}).log || [];",
+    "pm.expect(log.filter(function (e) { return e.method === 'POST' && e.result === 'ok'; }).length, JSON.stringify(log)).to.be.above(1);",
+  ])]),
+  deleteClient("AUTH-74", "auth74-s"),
+  awsReset("AUTH-74"),
 ]);
 
 // AUTH70_CFG is a pre-registered client's oauth_config on auth70 with the given authorize_url, so only that URL varies.
@@ -14570,7 +14631,7 @@ const collection = {
   ],
   item: [
     section("ADM Client admin", "Client admin tests.", [ADM01, ADM02, ADM03, ADM04, ADM05, ADM06, ADM07, ADM08, ADM10, ADM11, ADM12, ADM13, ADM14, ADM15, ADM16, ADM17, ADM18, ADM19, ADM20, ADM21, ADM22, ADM23, ADM24, ADM25, ADM26, ADM27, ADM28, ADM29, ADM30, ADM31, ADM32, ADM33, ADM34, ADM35, ADM37, ADM38, ADM39, ADM40, ADM41, ADM42, ADM43, ADM45, ADM46, ADM47, ADM50, ADM51, ADM52, ADM53, ADM54, ADM55, ADM56, ADM57, ADM58, ADM59, ADM60, ADM61, ADM62, ADM63, ADM65, ADM66, ADM67, ADM68, ADM69, ADM70, ADM71, ADM72, ADM73, ADM74, ADM75, ADM76, ADM77, ADM78, ADM80, ADM81, ADM82, ADM83, ADM84, ADM85, ADM86, ADM87, ADM88, ADM89, ADM90]),
-    section("AUTH Upstream auth", "Upstream auth tests.", [AUTH01, AUTH02, AUTH03, AUTH04, AUTH05, AUTH06, AUTH07, AUTH08, AUTH09, AUTH10, AUTH11, AUTH12, AUTH13, AUTH14, AUTH15, AUTH16, AUTH17, AUTH18, AUTH19, AUTH20, AUTH21, AUTH23, AUTH24, AUTH25, AUTH27, AUTH28, AUTH29, AUTH30, AUTH31, AUTH32, AUTH33, AUTH34, AUTH35, AUTH36, AUTH37, AUTH38, AUTH39, AUTH40, AUTH41, AUTH42, AUTH43, AUTH44, AUTH45, AUTH47, AUTH48, AUTH49, AUTH50, AUTH51, AUTH52, AUTH53, AUTH54, AUTH55, AUTH56, AUTH57, AUTH58, AUTH59, AUTH60, AUTH61, AUTH62, AUTH63, AUTH64, AUTH65, AUTH66, AUTH67, AUTH68, AUTH69, AUTH70, AUTH71, AUTH72]),
+    section("AUTH Upstream auth", "Upstream auth tests.", [AUTH01, AUTH02, AUTH03, AUTH04, AUTH05, AUTH06, AUTH07, AUTH08, AUTH09, AUTH10, AUTH11, AUTH12, AUTH13, AUTH14, AUTH15, AUTH16, AUTH17, AUTH18, AUTH19, AUTH20, AUTH21, AUTH23, AUTH24, AUTH25, AUTH27, AUTH28, AUTH29, AUTH30, AUTH31, AUTH32, AUTH33, AUTH34, AUTH35, AUTH36, AUTH37, AUTH38, AUTH39, AUTH40, AUTH41, AUTH42, AUTH43, AUTH44, AUTH45, AUTH47, AUTH48, AUTH49, AUTH50, AUTH51, AUTH52, AUTH53, AUTH54, AUTH55, AUTH56, AUTH57, AUTH58, AUTH59, AUTH60, AUTH61, AUTH62, AUTH63, AUTH64, AUTH65, AUTH66, AUTH67, AUTH68, AUTH69, AUTH70, AUTH71, AUTH72, AUTH73, AUTH74]),
     section("CONN Connection types", "Connection type tests.", [CONN01, CONN02, CONN03, CONN04, CONN05, CONN06, CONN07, CONN08, CONN09, CONN10, CONN11, CONN12, CONN17, CONN18, CONN19, CONN20, CONN21, CONN22, GO18, CONN23, CONN24, CONN25, CONN27, CONN28, CONN29, CONN30, GO34, GO36]),
     section("EP Bifrost MCP endpoint", "Bifrost MCP endpoint tests.", [EP01, EP02, EP03, EP04, EP05, EP06, EP07, EP08, EP09, EP11, EP12, EP13, EP14, EP15, EP16, EP17, EP18, EP19, EP20, EP21, EP22, EP23, EP24, EP25, EP26, EP27, EP28, EP29, EP30, EP31, EP32, EP33, EP34, EP35, EP36, EP37, EP38, EP39, EP40, EP41, EP42, EP43, EP44, EP45, EP46, EP47, EP48, EP49, EP50, EP51, EP52, EP53, EP54, EP55, EP56, EP57, EP58, EP59, EP60, EP61, EP62, EP63, EP64, EP65, EP66, EP67, EP68, EP69, EP70, EP71, EP72, EP73, EP74, EP75, EP76, EP77, EP78, EP79, EP80, EP81, EP82, EP83, EP84, EP85, EP86, GO01, GO02, GO03, GO06, GO07, GO08, GO09, GO10, GO11, GO12, GO13, GO14, GO33, GO35]),
     section("OAS Bifrost OAuth server", "Bifrost OAuth server tests.", [OAS01, OAS02, OAS03, OAS05, OAS06, OAS07, OAS08, OAS09, OAS10, OAS11, OAS12, OAS13, OAS14, OAS15, OAS16, OAS17, OAS18, OAS19, OAS20, OAS21, OAS23, OAS25, OAS27, OAS28, OAS29, OAS30, OAS31, OAS32, OAS33, OAS34, OAS35, OAS36, OAS38, OAS39, OAS40, OAS42, OAS43, OAS44, OAS45, OAS46, OAS47]),

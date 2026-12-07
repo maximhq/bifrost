@@ -428,8 +428,10 @@ Identity endpoint (it needs the container token `chaos-pod-identity`),
 `POST /aws/sts` answers AssumeRole, `GET /aws/state` returns
 `credential_fetches`, the AssumeRole log and `pod_access_key_id` (the key the
 next fetch issues), `POST /aws/rotate` issues the pod a new access key from the
-next fetch on (`AKIDCHAOSPOD1`, `AKIDCHAOSPOD2`, ...), and `POST /aws/reset`
-zeroes the counters and goes back to `AKIDCHAOSPOD`.
+next fetch on (`AKIDCHAOSPOD1`, `AKIDCHAOSPOD2`, ...), `POST /aws/fail-credentials`
+with `{"count": n}` answers the next n credential fetches 500 (counted in
+`credential_failures`), and `POST /aws/reset` zeroes the counters, drops pending failures,
+forgets the rotated pod keys and goes back to `AKIDCHAOSPOD`.
 
 ## SDK clients
 

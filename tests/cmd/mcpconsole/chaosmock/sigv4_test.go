@@ -414,3 +414,56 @@ func TestFakeAWS_RotationExpiredKeysAndSSEEndpointBase(t *testing.T) {
 		t.Fatalf("pod key after reset = %q", got)
 	}
 }
+
+// TestFakeAWS_FailCredentials: fail-credentials answers the next n credential fetches 500,
+// counting them, then serves credentials again.
+func TestFakeAWS_FailCredentials(t *testing.T) {
+	ts := httptest.NewServer(NewFleet().Handler())
+	t.Cleanup(ts.Close)
+	post := func(path, body string) int {
+		t.Helper()
+		resp, err := http.Post(ts.URL+path, "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	fetch := func() int {
+		t.Helper()
+		r, _ := http.NewRequest(http.MethodGet, ts.URL+"/aws/credentials", nil)
+		r.Header.Set("Authorization", AWSContainerToken)
+		resp, err := http.DefaultClient.Do(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	t.Cleanup(func() { post("/aws/reset", "{}") })
+	post("/aws/reset", "{}")
+	if got := post("/aws/fail-credentials", `{"count":0}`); got != http.StatusBadRequest {
+		t.Fatalf("count 0: status %d, want 400", got)
+	}
+	if got := post("/aws/fail-credentials", `{"count":2}`); got != http.StatusOK {
+		t.Fatalf("fail-credentials: status %d", got)
+	}
+	for i := 0; i < 2; i++ {
+		if got := fetch(); got != http.StatusInternalServerError {
+			t.Fatalf("failing fetch %d: status %d, want 500", i, got)
+		}
+	}
+	if got := fetch(); got != http.StatusOK {
+		t.Fatalf("the fetch after the failures: status %d, want 200", got)
+	}
+	resp, err := http.Get(ts.URL + "/aws/state")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var state AWSState
+	_ = json.NewDecoder(resp.Body).Decode(&state)
+	resp.Body.Close()
+	if state.CredentialFetches != 3 || state.CredentialFailures != 2 {
+		t.Fatalf("state = %+v, want 3 fetches and 2 failures", state)
+	}
+}

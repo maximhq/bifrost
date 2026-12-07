@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -20,7 +21,10 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/aws/retry"
 	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
+	"github.com/aws/smithy-go"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/mark3labs/mcp-go/client/transport"
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/maximhq/bifrost/core/providers/utils/awsauth"
@@ -562,6 +566,348 @@ func TestAWSSigV4MCPClient_PinsTheServerOrigin(t *testing.T) {
 	for _, bad := range []string{"", "gw.example.com/mcp", "ftp://gw.example.com/mcp", "https:///mcp"} {
 		_, err := NewAWSSigV4MCPClient(&http.Client{}, cfg, bad)
 		require.Error(t, err, bad)
+	}
+}
+
+// TestAWSSigV4MCPClient_HostIdentityIsASCII: host names compare in ASCII case only, so
+// a name Unicode case folding equates with the server's (the Kelvin sign, the long s)
+// is refused, as are a trailing dot, another IPv6 zone and a non-ASCII server name; an
+// IPv6 literal matches with its zone exactly and its hex digits in either case.
+func TestAWSSigV4MCPClient_HostIdentityIsASCII(t *testing.T) {
+	withEnvCredentials(t, "")
+	cfg := &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar(testRegion("ascii"))}
+	send := func(t *testing.T, serverURL string, targets []string) []error {
+		t.Helper()
+		client, err := NewAWSSigV4MCPClient(&http.Client{Transport: nopTransport{}}, cfg, serverURL)
+		require.NoError(t, err)
+		errs := make([]error, 0, len(targets))
+		for _, target := range targets {
+			req, err := http.NewRequest(http.MethodPost, target, strings.NewReader(`{}`))
+			require.NoError(t, err, target)
+			resp, err := client.Do(req)
+			if resp != nil {
+				resp.Body.Close()
+			}
+			errs = append(errs, err)
+		}
+		return errs
+	}
+
+	for i, err := range send(t, "https://key.example.com/mcp", []string{
+		"https://\u212aey.example.com/mcp", // Kelvin sign, folds to k
+		"https://key.example.com./mcp",     // trailing dot
+		"https://xn--ey-pmg.example.com/mcp",
+	}) {
+		require.ErrorIs(t, err, ErrAWSSigV4OriginMismatch, "target %d", i)
+	}
+	// The long s folds to s, so this name equals the configured one under Unicode folding.
+	for _, err := range send(t, "https://key.example.test/mcp", []string{"https://key.example.te\u017ft/mcp"}) {
+		require.ErrorIs(t, err, ErrAWSSigV4OriginMismatch, "long s")
+	}
+	for _, err := range send(t, "https://KEY.Example.com/mcp", []string{"https://key.example.com/mcp", "https://key.EXAMPLE.com:443/x"}) {
+		require.NoError(t, err)
+	}
+
+	ipv6 := send(t, "https://[fe80::1%25eth0]:8443/mcp", []string{
+		"https://[fe80::1%25eth0]:8443/mcp",
+		"https://[FE80::1%25eth0]:8443/mcp",
+		"https://[fe80::1%25ETH0]:8443/mcp",
+		"https://[fe80::1]:8443/mcp",
+		"https://[fe80::1%25eth1]:8443/mcp",
+	})
+	assert.NoError(t, ipv6[0], "the same literal and zone")
+	assert.NoError(t, ipv6[1], "hex digits in another case")
+	for i, err := range ipv6[2:] {
+		assert.ErrorIs(t, err, ErrAWSSigV4OriginMismatch, "zone case, no zone, another zone: %d", i)
+	}
+
+	for _, bad := range []string{"https://b\u00fccher.example/mcp", "https://\u212aey.example.com/mcp"} {
+		_, err := NewAWSSigV4MCPClient(&http.Client{}, cfg, bad)
+		require.ErrorContains(t, err, "host must be ASCII", bad)
+	}
+}
+
+// TestAWSSigV4Client_RedirectNamesNoURL: a redirect answer to a signed request is refused
+// by the signer before net/http reads its Location, so the target, and anything its query
+// carries, is not repeated; on an MCP or an OpenAPI client alike.
+func TestAWSSigV4Client_RedirectNamesNoURL(t *testing.T) {
+	withEnvCredentials(t, "")
+	const secret = "redirect-secret-0123456789"
+	var followed atomic.Bool
+	elsewhere := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { followed.Store(true) }))
+	t.Cleanup(elsewhere.Close)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, elsewhere.URL+"/callback?token="+secret, http.StatusFound)
+	}))
+	t.Cleanup(server.Close)
+	cfg := &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar(testRegion("redirect"))}
+	mcpClient, err := NewAWSSigV4MCPClient(&http.Client{}, cfg, server.URL+"/mcp")
+	require.NoError(t, err)
+
+	for name, client := range map[string]*http.Client{"mcp": mcpClient, "openapi": NewAWSSigV4Client(&http.Client{}, cfg, false)} {
+		resp, err := client.Post(server.URL+"/mcp", "application/json", strings.NewReader(`{}`))
+		if resp != nil {
+			resp.Body.Close()
+		}
+		require.ErrorIs(t, err, ErrAWSSigV4Redirect, name)
+		assert.NotContains(t, err.Error(), secret, name)
+		assert.NotContains(t, err.Error(), elsewhere.URL, name)
+		assert.Equal(t, ErrAWSSigV4Redirect.Error(), StripSignerRequestURL(err).Error(), name)
+	}
+	assert.False(t, followed.Load(), "the redirect is not followed")
+}
+
+// TestAWSSigV4Client_RedirectStatusWithoutLocationPassesThrough: a 3xx with no Location is
+// no redirect net/http would follow, so the signer returns it as the server sent it, status
+// and body, on an MCP or an OpenAPI client alike.
+func TestAWSSigV4Client_RedirectStatusWithoutLocationPassesThrough(t *testing.T) {
+	withEnvCredentials(t, "")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusFound)
+		_, _ = io.WriteString(w, "moved, but nowhere in particular")
+	}))
+	t.Cleanup(server.Close)
+	cfg := &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar(testRegion("nolocation"))}
+	mcpClient, err := NewAWSSigV4MCPClient(&http.Client{}, cfg, server.URL+"/mcp")
+	require.NoError(t, err)
+	for name, client := range map[string]*http.Client{"mcp": mcpClient, "openapi": NewAWSSigV4Client(&http.Client{}, cfg, false)} {
+		resp, err := client.Get(server.URL + "/mcp")
+		require.NoError(t, err, name)
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		assert.Equal(t, http.StatusFound, resp.StatusCode, name)
+		assert.Equal(t, "moved, but nowhere in particular", string(body), name)
+	}
+}
+
+// TestStripSignerRequestURL: the URL net/http wraps a signer error with is removed from
+// the whole message, the signer's error stays reachable, and any other error is untouched.
+func TestStripSignerRequestURL(t *testing.T) {
+	const secret = "endpoint-secret-0123456789"
+	wrapped := fmt.Errorf("failed to send request: %w", &url.Error{Op: "Post", URL: "http://gw.example.com/sse/message?sessionId=" + secret, Err: ErrAWSSigV4OriginMismatch})
+	stripped := StripSignerRequestURL(wrapped)
+	assert.Equal(t, "failed to send request: "+ErrAWSSigV4OriginMismatch.Error(), stripped.Error())
+	assert.ErrorIs(t, stripped, ErrAWSSigV4OriginMismatch)
+
+	rejected := &url.Error{Op: "Post", URL: "https://gw.example.com/mcp?x=" + secret, Err: &AWSSigV4RejectedError{StatusCode: 403, Reason: AWSSigV4ReasonExpired}}
+	var got *AWSSigV4RejectedError
+	require.ErrorAs(t, StripSignerRequestURL(rejected), &got)
+	assert.NotContains(t, StripSignerRequestURL(rejected).Error(), secret)
+
+	other := fmt.Errorf("failed to send request: %w", &url.Error{Op: "Post", URL: "https://gw.example.com/mcp", Err: errors.New("connection refused")})
+	assert.Same(t, other, StripSignerRequestURL(other))
+	assert.NoError(t, StripSignerRequestURL(nil))
+}
+
+// TestAWSSigV4Client_CredentialFailureNamesAFixedReason: a credential failure reports
+// ErrAWSSigV4Credentials, the region and an allowlisted AWS error code at most; the
+// message a credential endpoint answered with, and a code outside the allowlist, are left
+// out. The SDK error stays in the chain, and classifies the failure: denied or refused
+// credentials and other 4xx answers are permanent; throttling, a 5xx, an unreachable
+// endpoint and a missing credential source are retryable.
+func TestAWSSigV4Client_CredentialFailureNamesAFixedReason(t *testing.T) {
+	const secret = "credential-secret-0123456789"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	t.Cleanup(server.Close)
+	send := func(t *testing.T, cfg *schemas.MCPAWSSigV4Config) error {
+		t.Helper()
+		client, err := NewAWSSigV4MCPClient(&http.Client{}, cfg, server.URL+"/mcp")
+		require.NoError(t, err)
+		resp, err := client.Post(server.URL+"/mcp", "application/json", strings.NewReader(`{}`))
+		if resp != nil {
+			resp.Body.Close()
+		}
+		require.ErrorIs(t, err, ErrAWSSigV4Credentials)
+		assert.NotContains(t, err.Error(), secret)
+		return err
+	}
+	stsError := func(code string) *httptest.Server {
+		sts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/xml")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(w, `<ErrorResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><Error><Type>Sender</Type><Code>`+code+`</Code><Message>the trust policy needs ExternalId `+secret+`</Message></Error><RequestId>1</RequestId></ErrorResponse>`)
+		}))
+		t.Cleanup(sts.Close)
+		return sts
+	}
+	containerAnswering := func(t *testing.T, status int) string {
+		container := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(status)
+			_, _ = io.WriteString(w, `{"code":"`+secret+`","message":"token `+secret+`"}`)
+		}))
+		t.Cleanup(container.Close)
+		return container.URL
+	}
+	containerEnv := func(t *testing.T, endpoint string) {
+		withEnvCredentials(t, "")
+		t.Setenv("AWS_ACCESS_KEY_ID", "")
+		t.Setenv("AWS_SECRET_ACCESS_KEY", "")
+		t.Setenv("AWS_CONTAINER_CREDENTIALS_FULL_URI", endpoint)
+	}
+	permanent := func(t *testing.T, err error) {
+		t.Helper()
+		assert.True(t, IsPermanentAWSSigV4Error(err), "permanent: %v", err)
+		assert.False(t, IsRetryableAWSSigV4CredentialError(err), "not retryable: %v", err)
+	}
+	retryable := func(t *testing.T, err error) {
+		t.Helper()
+		assert.True(t, IsRetryableAWSSigV4CredentialError(err), "retryable: %v", err)
+		assert.False(t, IsPermanentAWSSigV4Error(err), "not permanent: %v", err)
+	}
+	role := func(name string) *schemas.MCPAWSSigV4Config {
+		return &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar(testRegion(name)), RoleARN: schemas.NewSecretVar("arn:aws:iam::123456789012:role/" + name)}
+	}
+
+	t.Run("allowlisted STS code", func(t *testing.T) {
+		withEnvCredentials(t, "")
+		t.Setenv("AWS_ENDPOINT_URL_STS", stsError("AccessDenied").URL)
+		cfg := role("credcode")
+		err := send(t, cfg)
+		assert.Equal(t, ErrAWSSigV4Credentials.Error()+" for region "+cfg.Region.GetValue()+" (AccessDenied)", err.(*url.Error).Err.Error())
+		apiErr, ok := errors.AsType[smithy.APIError](err)
+		require.True(t, ok, "the SDK error stays in the chain")
+		assert.Equal(t, "AccessDenied", apiErr.ErrorCode())
+		permanent(t, err)
+	})
+	t.Run("STS throttling", func(t *testing.T) {
+		withEnvCredentials(t, "")
+		t.Setenv("AWS_ENDPOINT_URL_STS", stsError("Throttling").URL)
+		cfg := role("credthrottle")
+		err := send(t, cfg)
+		assert.Equal(t, ErrAWSSigV4Credentials.Error()+" for region "+cfg.Region.GetValue()+" (Throttling)", err.(*url.Error).Err.Error())
+		retryable(t, err)
+	})
+	t.Run("container endpoint 5xx", func(t *testing.T) {
+		containerEnv(t, containerAnswering(t, http.StatusServiceUnavailable))
+		retryable(t, send(t, &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar(testRegion("cred5xx"))}))
+	})
+	t.Run("container endpoint unreachable", func(t *testing.T) {
+		containerEnv(t, "http://127.0.0.1:1/credentials?token="+secret)
+		retryable(t, send(t, &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar(testRegion("credrefused"))}))
+	})
+	t.Run("container endpoint 403", func(t *testing.T) {
+		containerEnv(t, containerAnswering(t, http.StatusForbidden))
+		permanent(t, send(t, &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar(testRegion("cred403"))}))
+	})
+	t.Run("no credential source", func(t *testing.T) {
+		withEnvCredentials(t, "")
+		t.Setenv("AWS_ACCESS_KEY_ID", "")
+		t.Setenv("AWS_SECRET_ACCESS_KEY", "")
+		// Nothing in the SDK error marks it as repeating (off AWS it is the metadata endpoint
+		// not answering), so it is retried within the caller's budget.
+		retryable(t, send(t, &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar(testRegion("crednone"))}))
+	})
+	t.Run("credential_process fails once, then succeeds", func(t *testing.T) {
+		withEnvCredentials(t, "")
+		t.Setenv("AWS_ACCESS_KEY_ID", "")
+		t.Setenv("AWS_SECRET_ACCESS_KEY", "")
+		dir := t.TempDir()
+		script := dir + "/creds.sh"
+		require.NoError(t, os.WriteFile(script, []byte("#!/bin/sh\nif [ ! -f "+dir+"/ran ]; then touch "+dir+"/ran; echo 'token "+secret+"' >&2; exit 1; fi\necho '{\"Version\":1,\"AccessKeyId\":\"AKIDPROCESS\",\"SecretAccessKey\":\"process-secret\"}'\n"), 0o700))
+		require.NoError(t, os.WriteFile(os.Getenv("AWS_CONFIG_FILE"), []byte("[default]\ncredential_process = "+script+"\n"), 0o600))
+		cfg := &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar(testRegion("credprocess"))}
+		client, err := NewAWSSigV4MCPClient(&http.Client{}, cfg, server.URL+"/mcp")
+		require.NoError(t, err)
+		_, err = client.Post(server.URL+"/mcp", "application/json", strings.NewReader(`{}`))
+		require.ErrorIs(t, err, ErrAWSSigV4Credentials)
+		assert.NotContains(t, err.Error(), secret)
+		retryable(t, err)
+		resp, err := client.Post(server.URL+"/mcp", "application/json", strings.NewReader(`{}`))
+		require.NoError(t, err, "the next attempt gets credentials")
+		resp.Body.Close()
+	})
+	t.Run("code outside the allowlist", func(t *testing.T) {
+		withEnvCredentials(t, "")
+		t.Setenv("AWS_ENDPOINT_URL_STS", stsError("Leaked"+secret).URL)
+		cfg := role("credother")
+		err := send(t, cfg)
+		assert.Equal(t, ErrAWSSigV4Credentials.Error()+" for region "+cfg.Region.GetValue(), err.(*url.Error).Err.Error())
+		permanent(t, err)
+	})
+	t.Run("container endpoint body", func(t *testing.T) {
+		withEnvCredentials(t, "")
+		t.Setenv("AWS_ACCESS_KEY_ID", "")
+		t.Setenv("AWS_SECRET_ACCESS_KEY", "")
+		container := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = io.WriteString(w, `{"code":"`+secret+`","message":"token `+secret+`"}`)
+		}))
+		t.Cleanup(container.Close)
+		t.Setenv("AWS_CONTAINER_CREDENTIALS_FULL_URI", container.URL)
+		cfg := &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar(testRegion("credcontainer"))}
+		err := send(t, cfg)
+		assert.Equal(t, ErrAWSSigV4Credentials.Error()+" for region "+cfg.Region.GetValue(), err.(*url.Error).Err.Error())
+	})
+}
+
+// statusOnlyError is an error that carries an HTTP status and nothing else, as the instance
+// metadata client returns for an unsuccessful GET.
+type statusOnlyError int
+
+// Error returns the status as text.
+func (e statusOnlyError) Error() string { return "status " + strconv.Itoa(int(e)) }
+
+// HTTPStatusCode returns the status.
+func (e statusOnlyError) HTTPStatusCode() int { return int(e) }
+
+// TestNewAWSSigV4CredentialError_Classification: the SDK error decides whether a credential
+// failure is retried while the caller's context is live: throttling and retryable codes
+// from the SDK's own sets (an HTTP 400 TooManyRequestsException included, with no
+// max-attempts wrapper) and the fetch's own deadline are retryable, a client-fault code is
+// permanent, as are a bare HTTP 403 or 404 with no AWS error, a listed permanent code, a
+// status-less client fault and a configuration that failed to load; a bare 408 or 429 is
+// retryable; a cancellation, in either wrapper the SDK uses, and any failure after the
+// caller's context is done are neither, so the caller stops and its configuration is not
+// blamed. The text stays the fixed reason.
+func TestNewAWSSigV4CredentialError_Classification(t *testing.T) {
+	const secret = "classification-secret-0123456789"
+	apiErr := func(status int, code string, fault smithy.ErrorFault) error {
+		return &smithy.OperationError{ServiceID: "STS", OperationName: "AssumeRole", Err: &smithyhttp.ResponseError{
+			Response: &smithyhttp.Response{Response: &http.Response{StatusCode: status}},
+			Err:      &smithy.GenericAPIError{Code: code, Message: "message " + secret, Fault: fault},
+		}}
+	}
+	live := context.Background()
+	stopped, cancel := context.WithCancel(context.Background())
+	cancel()
+	cases := []struct {
+		name                 string
+		ctx                  context.Context
+		cause                error
+		retryable, permanent bool
+	}{
+		{"HTTP 400 TooManyRequestsException", live, apiErr(http.StatusBadRequest, "TooManyRequestsException", smithy.FaultClient), true, false},
+		{"HTTP 400 RequestTimeoutException", live, apiErr(http.StatusBadRequest, "RequestTimeoutException", smithy.FaultClient), true, false},
+		{"HTTP 400 SlowDown", live, apiErr(http.StatusBadRequest, "SlowDown", smithy.FaultClient), true, false},
+		{"HTTP 403 AccessDenied", live, apiErr(http.StatusForbidden, "AccessDenied", smithy.FaultClient), false, true},
+		{"a permanent code after the SDK ran out of attempts", live, &retry.MaxAttemptsError{Attempt: 3, Err: apiErr(http.StatusServiceUnavailable, "AccessDenied", smithy.FaultServer)}, false, true},
+		{"an exhausted 503 with no permanent code", live, &retry.MaxAttemptsError{Attempt: 3, Err: apiErr(http.StatusServiceUnavailable, "ServiceUnavailable", smithy.FaultServer)}, true, false},
+		{"HTTP 400 IDPCommunicationError", live, apiErr(http.StatusBadRequest, "IDPCommunicationError", smithy.FaultClient), true, false},
+		{"HTTP 400 InvalidClientTokenId", live, apiErr(http.StatusBadRequest, "InvalidClientTokenId", smithy.FaultClient), false, true},
+		{"the fetch's own deadline", live, &smithy.OperationError{ServiceID: "IMDS", OperationName: "GetToken", Err: fmt.Errorf("request canceled: %w", context.DeadlineExceeded)}, true, false},
+		{"cancellation in a send error", live, &smithyhttp.RequestSendError{Err: &url.Error{Op: "Get", URL: "http://169.254.170.2/creds?" + secret, Err: context.Canceled}}, false, false},
+		{"cancellation in a canceled error", live, &smithy.CanceledError{Err: context.Canceled}, false, false},
+		{"a deadline after the caller stopped", stopped, &smithy.OperationError{Err: context.DeadlineExceeded}, false, false},
+		{"a network error after the caller stopped", stopped, &smithyhttp.RequestSendError{Err: &url.Error{Op: "Get", URL: "http://169.254.170.2/", Err: errors.New("connection refused")}}, false, false},
+		{"a bare HTTP 403", live, fmt.Errorf("get metadata: %w", statusOnlyError(http.StatusForbidden)), false, true},
+		{"a bare HTTP 404", live, fmt.Errorf("get metadata: %w", statusOnlyError(http.StatusNotFound)), false, true},
+		{"a bare HTTP 408", live, fmt.Errorf("get metadata: %w", statusOnlyError(http.StatusRequestTimeout)), true, false},
+		{"a bare HTTP 429", live, fmt.Errorf("get metadata: %w", statusOnlyError(http.StatusTooManyRequests)), true, false},
+		{"a permanent code with no status or fault", live, &smithy.GenericAPIError{Code: "ExpiredToken", Message: secret}, false, true},
+		{"a client fault with no status", live, &smithy.GenericAPIError{Code: "SomethingInvalid", Message: secret, Fault: smithy.FaultClient}, false, true},
+		{"an unknown fault with no status", live, &smithy.GenericAPIError{Code: "SomethingElse", Message: secret}, true, false},
+		{"a credential configuration that failed to load", live, &awsSigV4CredentialConfigError{err: errors.New("failed to load shared config: " + secret)}, false, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := NewAWSSigV4CredentialError(tc.ctx, "us-east-1", tc.cause)
+			require.ErrorIs(t, err, ErrAWSSigV4Credentials)
+			assert.ErrorIs(t, err, tc.cause, "the SDK error stays in the chain")
+			assert.Equal(t, tc.retryable, IsRetryableAWSSigV4CredentialError(err), "retryable")
+			assert.Equal(t, tc.permanent, IsPermanentAWSSigV4Error(err), "permanent")
+			assert.NotContains(t, err.Error(), secret)
+			assert.True(t, strings.HasPrefix(err.Error(), ErrAWSSigV4Credentials.Error()+" for region us-east-1"), err.Error())
+		})
 	}
 }
 
