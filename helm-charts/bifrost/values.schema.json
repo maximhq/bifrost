@@ -68,6 +68,16 @@
             }
           },
           "additionalProperties": false
+        },
+        "licenseCheck": {
+          "type": "object",
+          "properties": {
+            "create": {
+              "type": "boolean",
+              "description": "Create a ClusterRole and ClusterRoleBinding to read the kube-system namespace and OpenShift clusterversions/version. Set false if the deploying account cannot create cluster-scoped RBAC."
+            }
+          },
+          "additionalProperties": false
         }
       },
       "additionalProperties": false

@@ -42,6 +42,10 @@ rbac:
     # - bifrost.cluster.discovery.enabled=true
     # - bifrost.cluster.discovery.type=kubernetes
     enabled: true
+  licenseCheck:
+    # Lets the pod read the kube-system namespace, needed for cluster-bound Enterprise licenses.
+    # Set false if the account running helm cannot create cluster-scoped RBAC.
+    create: true
 
 # Annotations to add to the deployment metadata
 # Useful for tools like Keel (keel.sh) for automatic image updates
