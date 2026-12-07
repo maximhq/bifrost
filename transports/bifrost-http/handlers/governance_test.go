@@ -6526,17 +6526,36 @@ func TestRelayGrantRowsFollowAllowedModels(t *testing.T) {
 
 // rateLimitFlagTestGovernanceManager answers the reloads the virtual key, team and customer handlers
 // make from the store, so rate limit round trips run against a real config store without a plugin.
+// While failReloads is set every reload fails, as a re-read whose retries ran out does.
 type rateLimitFlagTestGovernanceManager struct {
 	budgetOverrideTestGovernanceManager
+	failReloads bool
 }
 
-// ReloadTeam returns the persisted team.
+// errRateLimitFlagReload is what every reload answers while failReloads is set.
+var errRateLimitFlagReload = errors.New("re-read failed after its retries")
+
+// ReloadVirtualKey returns the persisted virtual key, or fails while failReloads is set.
+func (m *rateLimitFlagTestGovernanceManager) ReloadVirtualKey(ctx context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableVirtualKey, error) {
+	if m.failReloads {
+		return nil, errRateLimitFlagReload
+	}
+	return m.budgetOverrideTestGovernanceManager.ReloadVirtualKey(ctx, id, opts...)
+}
+
+// ReloadTeam returns the persisted team, or fails while failReloads is set.
 func (m *rateLimitFlagTestGovernanceManager) ReloadTeam(ctx context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableTeam, error) {
+	if m.failReloads {
+		return nil, errRateLimitFlagReload
+	}
 	return m.store.GetTeam(ctx, id)
 }
 
-// ReloadCustomer returns the persisted customer.
+// ReloadCustomer returns the persisted customer, or fails while failReloads is set.
 func (m *rateLimitFlagTestGovernanceManager) ReloadCustomer(ctx context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableCustomer, error) {
+	if m.failReloads {
+		return nil, errRateLimitFlagReload
+	}
 	return m.store.GetCustomer(ctx, id)
 }
 
@@ -6545,8 +6564,11 @@ func (m *rateLimitFlagTestGovernanceManager) ModelConfigIndexKey(model string, p
 	return governance.CanonicalModelConfigName(model, provider)
 }
 
-// ReloadModelConfig returns the persisted model config.
+// ReloadModelConfig returns the persisted model config, or fails while failReloads is set.
 func (m *rateLimitFlagTestGovernanceManager) ReloadModelConfig(ctx context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableModelConfig, error) {
+	if m.failReloads {
+		return nil, errRateLimitFlagReload
+	}
 	return m.store.GetModelConfigByID(ctx, id)
 }
 
@@ -6573,18 +6595,23 @@ type rateLimitFlagOwner struct {
 // rateLimitFlagOwners lists every route that saves a rate limit: the virtual key, a virtual key's
 // provider config and per-model budget, a team, a customer, a model config and a provider's governance.
 func rateLimitFlagOwners(t *testing.T) map[string]rateLimitFlagOwner {
-	return rateLimitFlagOwnersWith(t, nil)
+	return rateLimitFlagOwnersWith(t, nil, nil)
 }
 
 // rateLimitFlagOwnersWith is rateLimitFlagOwners on a store wrap returns, when wrap is not nil, so a
-// test can put a step in front of a store method the routes call.
-func rateLimitFlagOwnersWith(t *testing.T, wrap func(configstore.ConfigStore) configstore.ConfigStore) map[string]rateLimitFlagOwner {
+// test can put a step in front of a store method the routes call. When managerOut is not nil it is
+// set to the routes' manager, so a test can make its reloads fail; a route called while they fail
+// must answer the saved-but-not-applied 500 rather than 200.
+func rateLimitFlagOwnersWith(t *testing.T, wrap func(configstore.ConfigStore) configstore.ConfigStore, managerOut **rateLimitFlagTestGovernanceManager) map[string]rateLimitFlagOwner {
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
 	if wrap != nil {
 		store = wrap(store)
 	}
-	manager := &rateLimitFlagTestGovernanceManager{budgetOverrideTestGovernanceManager{store: store}}
+	manager := &rateLimitFlagTestGovernanceManager{budgetOverrideTestGovernanceManager: budgetOverrideTestGovernanceManager{store: store}}
+	if managerOut != nil {
+		*managerOut = manager
+	}
 	handler := &GovernanceHandler{configStore: store, manager: manager}
 	ctx := context.Background()
 	require.NoError(t, store.AddProvider(ctx, schemas.OpenAI, configstore.ProviderConfig{}))
@@ -6595,6 +6622,11 @@ func rateLimitFlagOwnersWith(t *testing.T, wrap func(configstore.ConfigStore) co
 			rc.SetUserValue(k, v)
 		}
 		run(rc)
+		if manager.failReloads {
+			require.Equal(t, fasthttp.StatusInternalServerError, rc.Response.StatusCode(), "body=%s resp=%s", body, rc.Response.Body())
+			require.Contains(t, string(rc.Response.Body()), SavedNotAppliedCode, "the answer says the write was saved but not applied")
+			return rc.Response.Body()
+		}
 		require.Equal(t, fasthttp.StatusOK, rc.Response.StatusCode(), "body=%s resp=%s", body, rc.Response.Body())
 		return rc.Response.Body()
 	}
@@ -6804,6 +6836,155 @@ func vkModelRateLimit(t *testing.T, store configstore.ConfigStore, vkID, provide
 	return nil
 }
 
+// TestVirtualKeyUpdateAddingAProviderWithOnlyTheFlagStoresNoLimit: a virtual key update that adds a
+// provider config whose rate limit names only exclude_cached_read_tokens is a removal, as it is for
+// a config the key already has, so no limit is stored and a cap added later counts cached reads
+// unless it names the flag itself.
+func TestVirtualKeyUpdateAddingAProviderWithOnlyTheFlagStoresNoLimit(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := setupPricingOverrideHandlerStore(t)
+	handler := &GovernanceHandler{configStore: store, manager: &rateLimitFlagTestGovernanceManager{budgetOverrideTestGovernanceManager: budgetOverrideTestGovernanceManager{store: store}}}
+	ctx := context.Background()
+	require.NoError(t, store.AddProvider(ctx, schemas.OpenAI, configstore.ProviderConfig{}))
+	call := func(run func(*fasthttp.RequestCtx), body string, values map[string]string) []byte {
+		t.Helper()
+		rc := newTestRequestCtx(body)
+		for k, v := range values {
+			rc.SetUserValue(k, v)
+		}
+		run(rc)
+		require.Equal(t, fasthttp.StatusOK, rc.Response.StatusCode(), "body=%s resp=%s", body, rc.Response.Body())
+		return rc.Response.Body()
+	}
+	var created struct {
+		VirtualKey struct {
+			ID string `json:"id"`
+		} `json:"virtual_key"`
+	}
+	require.NoError(t, json.Unmarshal(call(handler.createVirtualKey, fmt.Sprintf(`{"name":"vk-flag-only-%d"}`, time.Now().UnixNano()), nil), &created))
+	id := created.VirtualKey.ID
+
+	call(handler.updateVirtualKey, `{"provider_configs":[{"provider":"openai","allowed_models":["*"],"rate_limit":{"exclude_cached_read_tokens":true}}]}`, map[string]string{"vk_id": id})
+	configs, err := store.GetModelConfigsByScopeAndScopeIDs(ctx, configstoreTables.ModelConfigScopeVirtualKey, []string{id})
+	require.NoError(t, err)
+	for _, mc := range configs {
+		if mc.Provider != nil && *mc.Provider == "openai" {
+			assert.Nil(t, mc.RateLimitID, "a flag-only rate limit on a new provider config stores no limit")
+		}
+	}
+
+	vk, err := store.GetVirtualKey(ctx, id)
+	require.NoError(t, err)
+	require.Len(t, vk.ProviderConfigs, 1)
+	call(handler.updateVirtualKey, fmt.Sprintf(`{"provider_configs":[{"id":%d,"provider":"openai","allowed_models":["*"],"rate_limit":{"token_max_limit":5000,"token_reset_duration":"1h"}}]}`, vk.ProviderConfigs[0].ID), map[string]string{"vk_id": id})
+	provider := "openai"
+	rl := vkScopedRateLimit(t, store, id, &provider)
+	require.NotNil(t, rl.TokenMaxLimit)
+	assert.Equal(t, int64(5000), *rl.TokenMaxLimit)
+	assert.False(t, storedExcludeCachedReads(t, rl), "the cap added later counts cached reads")
+}
+
+// TestRateLimitUpdateWithOnlyTheFlagStoresNoLimitOnAnyRoute: on every update that can create a rate
+// limit for an owner that has none (a virtual key's own limit, an existing or new provider config,
+// a model entry under an existing or new provider config, a team, a customer, a model config and a
+// provider's governance), a rate limit body naming only exclude_cached_read_tokens stores no limit.
+func TestRateLimitUpdateWithOnlyTheFlagStoresNoLimitOnAnyRoute(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := setupPricingOverrideHandlerStore(t)
+	handler := &GovernanceHandler{configStore: store, manager: &rateLimitFlagTestGovernanceManager{budgetOverrideTestGovernanceManager: budgetOverrideTestGovernanceManager{store: store}}}
+	ctx := context.Background()
+	for _, provider := range []schemas.ModelProvider{schemas.OpenAI, schemas.Anthropic, schemas.Gemini} {
+		require.NoError(t, store.AddProvider(ctx, provider, configstore.ProviderConfig{}))
+	}
+	call := func(t *testing.T, run func(*fasthttp.RequestCtx), body string, values map[string]string) []byte {
+		t.Helper()
+		rc := newTestRequestCtx(body)
+		for k, v := range values {
+			rc.SetUserValue(k, v)
+		}
+		run(rc)
+		require.Equal(t, fasthttp.StatusOK, rc.Response.StatusCode(), "body=%s resp=%s", body, rc.Response.Body())
+		return rc.Response.Body()
+	}
+	idOf := func(t *testing.T, body []byte, key string) string {
+		t.Helper()
+		var resp map[string]json.RawMessage
+		require.NoError(t, json.Unmarshal(body, &resp))
+		var owner struct {
+			ID string `json:"id"`
+		}
+		require.NoError(t, json.Unmarshal(resp[key], &owner), "resp=%s", body)
+		require.NotEmpty(t, owner.ID, "resp=%s", body)
+		return owner.ID
+	}
+	name := func(prefix string) string { return fmt.Sprintf("%s-%d", prefix, time.Now().UnixNano()) }
+	// noVKLimit fails when the key-scoped config for model under provider (nil for the key's own)
+	// names a rate limit.
+	noVKLimit := func(t *testing.T, vkID string, provider *string, model string) {
+		t.Helper()
+		configs, err := store.GetModelConfigsByScopeAndScopeIDs(ctx, configstoreTables.ModelConfigScopeVirtualKey, []string{vkID})
+		require.NoError(t, err)
+		for _, mc := range configs {
+			if mc.ModelName == model && (mc.Provider == nil) == (provider == nil) && (provider == nil || *mc.Provider == *provider) {
+				label := "the key's own"
+				if provider != nil {
+					label = *provider
+				}
+				assert.Nil(t, mc.RateLimitID, "no rate limit is stored for %s/%s", label, model)
+			}
+		}
+	}
+	flagOnly := `{"exclude_cached_read_tokens":true}`
+	openai, anthropic, gemini := "openai", "anthropic", "gemini"
+
+	t.Run("virtual key own limit", func(t *testing.T) {
+		vk := idOf(t, call(t, handler.createVirtualKey, fmt.Sprintf(`{"name":%q}`, name("vk")), nil), "virtual_key")
+		call(t, handler.updateVirtualKey, `{"rate_limit":`+flagOnly+`}`, map[string]string{"vk_id": vk})
+		noVKLimit(t, vk, nil, configstoreTables.ModelConfigAllModels)
+	})
+	t.Run("virtual key provider configs and model entries", func(t *testing.T) {
+		vk := idOf(t, call(t, handler.createVirtualKey, fmt.Sprintf(`{"name":%q,"provider_configs":[{"provider":"openai","allowed_models":["*"]}]}`, name("vk")), nil), "virtual_key")
+		stored, err := store.GetVirtualKey(ctx, vk)
+		require.NoError(t, err)
+		require.Len(t, stored.ProviderConfigs, 1)
+		pcID := stored.ProviderConfigs[0].ID
+		call(t, handler.updateVirtualKey, fmt.Sprintf(`{"provider_configs":[{"id":%d,"provider":"openai","allowed_models":["*"],"rate_limit":%s}]}`, pcID, flagOnly), map[string]string{"vk_id": vk})
+		noVKLimit(t, vk, &openai, configstoreTables.ModelConfigAllModels)
+		call(t, handler.updateVirtualKey, fmt.Sprintf(`{"provider_configs":[{"id":%d,"provider":"openai","allowed_models":["*"],"model_budgets":[{"model_name":"gpt-4o","rate_limit":%s}]},{"provider":"anthropic","allowed_models":["*"],"rate_limit":%s,"model_budgets":[{"model_name":"claude-sonnet-5","rate_limit":%s}]}]}`, pcID, flagOnly, flagOnly, flagOnly), map[string]string{"vk_id": vk})
+		noVKLimit(t, vk, &openai, "gpt-4o")
+		noVKLimit(t, vk, &anthropic, configstoreTables.ModelConfigAllModels)
+		noVKLimit(t, vk, &anthropic, "claude-sonnet-5")
+	})
+	t.Run("team", func(t *testing.T) {
+		team := idOf(t, call(t, handler.createTeam, fmt.Sprintf(`{"name":%q}`, name("team")), nil), "team")
+		call(t, handler.updateTeam, `{"rate_limit":`+flagOnly+`}`, map[string]string{"team_id": team})
+		stored, err := store.GetTeam(ctx, team)
+		require.NoError(t, err)
+		assert.Nil(t, stored.RateLimitID)
+	})
+	t.Run("customer", func(t *testing.T) {
+		customer := idOf(t, call(t, handler.createCustomer, fmt.Sprintf(`{"name":%q}`, name("customer")), nil), "customer")
+		call(t, handler.updateCustomer, `{"rate_limit":`+flagOnly+`}`, map[string]string{"customer_id": customer})
+		stored, err := store.GetCustomer(ctx, customer)
+		require.NoError(t, err)
+		assert.Nil(t, stored.RateLimitID)
+	})
+	t.Run("model config", func(t *testing.T) {
+		mc := idOf(t, call(t, handler.createModelConfig, fmt.Sprintf(`{"model_name":%q}`, name("model")), nil), "model_config")
+		call(t, handler.updateModelConfig, `{"rate_limit":`+flagOnly+`}`, map[string]string{"mc_id": mc})
+		stored, err := store.GetModelConfigByID(ctx, mc)
+		require.NoError(t, err)
+		assert.Nil(t, stored.RateLimitID)
+	})
+	t.Run("provider governance", func(t *testing.T) {
+		call(t, handler.updateProviderGovernance, `{"rate_limit":`+flagOnly+`}`, map[string]string{"provider_name": gemini})
+		stored, err := store.GetModelConfig(ctx, configstoreTables.ModelConfigScopeGlobal, nil, configstoreTables.ModelConfigAllModels, &gemini)
+		if err == nil && stored != nil {
+			assert.Nil(t, stored.RateLimitID)
+		}
+	})
+}
+
 // vkScopedRateLimit returns the rate limit a virtual key's governance is stored on: the key-scoped
 // all-models config for its own limit (provider nil) or for one of its provider configs.
 func vkScopedRateLimit(t *testing.T, store configstore.ConfigStore, vkID string, provider *string) *configstoreTables.TableRateLimit {
@@ -6918,7 +7099,7 @@ func TestRateLimitUpdateThatOmitsTheFlagKeepsAFlagSavedAfterItsRead(t *testing.T
 	owners := rateLimitFlagOwnersWith(t, func(store configstore.ConfigStore) configstore.ConfigStore {
 		racing.ConfigStore = store
 		return racing
-	})
+	}, nil)
 	for name, owner := range owners {
 		t.Run(name, func(t *testing.T) {
 			id := owner.create(t, `{"token_max_limit":5000,"token_reset_duration":"1h"}`)
@@ -6939,6 +7120,72 @@ func TestRateLimitUpdateThatOmitsTheFlagKeepsAFlagSavedAfterItsRead(t *testing.T
 
 			owner.update(t, id, `{"token_max_limit":9000,"token_reset_duration":"1h","exclude_cached_read_tokens":false}`)
 			assert.False(t, storedExcludeCachedReads(t, owner.stored(t, id)), "an explicit false clears the flag")
+		})
+	}
+}
+
+// TestRateLimitFlagUpdateWhoseReloadFailsKeepsTheSavedFlag: on every route, an update that sets
+// exclude_cached_read_tokens and whose re-read of the owner fails after its retries answers 500 with
+// saved_not_applied, and the committed flag stays in the database: the write is not rolled back
+// because only its re-read failed. Memory keeping the previous record is the manager's part.
+func TestRateLimitFlagUpdateWhoseReloadFailsKeepsTheSavedFlag(t *testing.T) {
+	var manager *rateLimitFlagTestGovernanceManager
+	owners := rateLimitFlagOwnersWith(t, nil, &manager)
+	for name, owner := range owners {
+		t.Run(name, func(t *testing.T) {
+			id := owner.create(t, `{"token_max_limit":5000,"token_reset_duration":"1h"}`)
+			require.False(t, storedExcludeCachedReads(t, owner.stored(t, id)))
+
+			manager.failReloads = true
+			// Reset even when the update's checks fail, so one route's failure leaves the other
+			// routes' reloads working.
+			defer func() { manager.failReloads = false }()
+			owner.update(t, id, `{"token_max_limit":5000,"token_reset_duration":"1h","exclude_cached_read_tokens":true}`)
+			manager.failReloads = false
+			assert.True(t, storedExcludeCachedReads(t, owner.stored(t, id)), "the committed flag stays in the database")
+		})
+	}
+}
+
+// TestRateLimitUpdateCapsFollowTheDocumentedRulesOnEveryRoute pins what UpdateRateLimitRequest
+// documents for each route family: an update replaces the caps, so a cap left out is cleared on
+// every route; team and customer updates keep the stored duration of a cap sent without one; and a
+// body with reset durations but no caps removes the limit on team, customer and model config
+// updates while virtual key and provider governance updates keep it, flag included.
+func TestRateLimitUpdateCapsFollowTheDocumentedRulesOnEveryRoute(t *testing.T) {
+	full := `{"token_max_limit":5000,"token_reset_duration":"1h","request_max_limit":50,"request_reset_duration":"1d","exclude_cached_read_tokens":true}`
+	removesOnDurationsOnly := map[string]bool{"team": true, "customer": true, "model config": true}
+	keepsStoredDuration := map[string]bool{"team": true, "customer": true}
+	for name, owner := range rateLimitFlagOwners(t) {
+		t.Run(name, func(t *testing.T) {
+			id := owner.create(t, full)
+			owner.update(t, id, `{"token_max_limit":6000,"token_reset_duration":"1h"}`)
+			rl := owner.stored(t, id)
+			require.NotNil(t, rl)
+			require.NotNil(t, rl.TokenMaxLimit)
+			assert.Equal(t, int64(6000), *rl.TokenMaxLimit)
+			assert.Nil(t, rl.RequestMaxLimit, "a cap left out is cleared")
+			assert.True(t, rl.ExcludeCachedReadTokens, "the omitted flag is kept")
+
+			if keepsStoredDuration[name] {
+				owner.update(t, id, `{"token_max_limit":7000,"request_max_limit":70,"request_reset_duration":"1d"}`)
+				rl = owner.stored(t, id)
+				require.NotNil(t, rl)
+				require.NotNil(t, rl.TokenResetDuration)
+				assert.Equal(t, "1h", *rl.TokenResetDuration, "a cap sent without its duration keeps the stored one")
+				assert.Equal(t, int64(7000), *rl.TokenMaxLimit)
+			}
+
+			owner.update(t, id, `{"token_reset_duration":"2h","request_reset_duration":"2d"}`)
+			rl = owner.stored(t, id)
+			if removesOnDurationsOnly[name] {
+				assert.Nil(t, rl, "reset durations with no caps remove the limit")
+				return
+			}
+			require.NotNil(t, rl, "reset durations with no caps keep the limit")
+			assert.Nil(t, rl.TokenMaxLimit)
+			assert.Nil(t, rl.RequestMaxLimit)
+			assert.True(t, rl.ExcludeCachedReadTokens)
 		})
 	}
 }
