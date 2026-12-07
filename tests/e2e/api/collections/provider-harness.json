@@ -274616,6 +274616,604 @@
       ]
     },
     {
+      "name": "Agent Gateway denial body follows the route, not the agent name (agent-denial-binding) [SERIAL]",
+      "description": "Wire-level pins for the Agent Gateway's authentication denial. [SERIAL]: the setup row sets a2a_external_client_url, which other folders expect unset, so the harness runs this folder in its own pass; the config is restored and verified at the end. Every request sends an unknown virtual key, so the gateway refuses it before any agent lookup and no agent needs to be registered. Agents named restaurant and json-rpc-proxy contain /rest and /json-rpc; the denial must still follow the route: a bare 401 on the card, the A2A REST error on REST routes, and a JSON-RPC error that echoes the request id on json-rpc. Run with FEATURE=\"agent-denial-binding\".",
+      "item": [
+        {
+          "name": "[EXPECT-200] agent-denial-binding read current config",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.unset('agentDenialClientConfig');",
+                  "pm.collectionVariables.unset('agentDenialOriginalURL');",
+                  "pm.collectionVariables.unset('agentDenialApplied');",
+                  "pm.test('agent-denial-binding: read the stored client config', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var cc = pm.response.json().client_config;",
+                  "  pm.expect(cc, pm.response.text()).to.be.an('object');",
+                  "  // The folder sends this config back, and PUT /api/config refuses log_retention_days below 1.",
+                  "  pm.expect(cc.log_retention_days >= 1, 'the saved log_retention_days is ' + cc.log_retention_days + ', which PUT /api/config refuses, so this folder cannot send the config back. Set log_retention_days to 1 or more on this profile and run again').to.equal(true);",
+                  "  pm.collectionVariables.set('agentDenialClientConfig', JSON.stringify(cc));",
+                  "  pm.collectionVariables.set('agentDenialOriginalURL', JSON.stringify(cc.a2a_external_client_url === undefined ? null : cc.a2a_external_client_url));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/config?from_db=true",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ],
+              "query": [
+                {
+                  "key": "from_db",
+                  "value": "true"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-200] agent-denial-binding set the public agent URL",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var ready = pm.collectionVariables.get('agentDenialClientConfig');",
+                  "pm.test('prerequisite: the stored client config was read - agent-denial-binding', function () { pm.expect(ready, 'the read-config step did not save the client config, so this request is not sent').to.be.a('string').and.not.empty; });",
+                  "if (!ready && pm.execution && pm.execution.skipRequest) pm.execution.skipRequest();",
+                  "var cc = JSON.parse(ready || '{}');",
+                  "cc.a2a_external_client_url = pm.variables.replaceIn('{{baseUrl}}');",
+                  "pm.variables.set('agentDenialBody', JSON.stringify({ client_config: cc }));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('agent-denial-binding: a2a_external_client_url set', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  pm.collectionVariables.set('agentDenialApplied', 'on');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/config",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{agentDenialBody}}"
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-401] agent-denial-binding GET /agents/a2a/restaurant/.well-known/agent-card.json with an unknown key answers a bare 401",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var applied = pm.collectionVariables.get('agentDenialApplied');",
+                  "pm.test('prerequisite: the public agent URL was set - agent-denial-binding', function () { pm.expect(applied, 'the setup step did not set a2a_external_client_url, so this request is not sent').to.equal('on'); });",
+                  "if (applied !== 'on' && pm.execution && pm.execution.skipRequest) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// The card route answers a bare 401 whatever the agent's name, even one that contains /rest or /json-rpc.",
+                  "var text = pm.response.text();",
+                  "pm.test('answers 401', function () { pm.expect(pm.response.code, text).to.equal(401); });",
+                  "pm.test('carries the x-bf-vk challenge', function () { pm.expect(pm.response.headers.get('WWW-Authenticate'), text).to.equal(\"ApiKey name=\\\"x-bf-vk\\\", in=\\\"header\\\"\"); });",
+                  "pm.test('has no body', function () { pm.expect(text, 'the card denial has a body: ' + text).to.equal(''); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-vk",
+                "value": "sk-bf-agent-denial-binding-unknown"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/agents/a2a/restaurant/.well-known/agent-card.json",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "agents",
+                "a2a",
+                "restaurant",
+                ".well-known",
+                "agent-card.json"
+              ]
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-401] agent-denial-binding GET /agents/a2a/restaurant/rest/tasks with an unknown key answers the REST error",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var applied = pm.collectionVariables.get('agentDenialApplied');",
+                  "pm.test('prerequisite: the public agent URL was set - agent-denial-binding', function () { pm.expect(applied, 'the setup step did not set a2a_external_client_url, so this request is not sent').to.equal('on'); });",
+                  "if (applied !== 'on' && pm.execution && pm.execution.skipRequest) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// The REST route answers the A2A REST error shape, not a JSON-RPC envelope, whatever the agent's name.",
+                  "var text = pm.response.text();",
+                  "pm.test('answers 401', function () { pm.expect(pm.response.code, text).to.equal(401); });",
+                  "pm.test('carries the x-bf-vk challenge', function () { pm.expect(pm.response.headers.get('WWW-Authenticate'), text).to.equal(\"ApiKey name=\\\"x-bf-vk\\\", in=\\\"header\\\"\"); });",
+                  "pm.test('is the REST UNAUTHENTICATED error', function () {",
+                  "  var json = pm.response.json();",
+                  "  pm.expect(json.jsonrpc, 'a JSON-RPC envelope came back: ' + text).to.equal(undefined);",
+                  "  pm.expect([json.error.code, json.error.status, json.error.message], text).to.eql([401, 'UNAUTHENTICATED', 'authentication required']);",
+                  "  pm.expect(json.error.details[0].reason, text).to.equal('UNAUTHENTICATED');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-vk",
+                "value": "sk-bf-agent-denial-binding-unknown"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/agents/a2a/restaurant/rest/tasks",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "agents",
+                "a2a",
+                "restaurant",
+                "rest",
+                "tasks"
+              ]
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-401] agent-denial-binding POST /agents/a2a/restaurant/json-rpc with an unknown key answers the JSON-RPC error",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var applied = pm.collectionVariables.get('agentDenialApplied');",
+                  "pm.test('prerequisite: the public agent URL was set - agent-denial-binding', function () { pm.expect(applied, 'the setup step did not set a2a_external_client_url, so this request is not sent').to.equal('on'); });",
+                  "if (applied !== 'on' && pm.execution && pm.execution.skipRequest) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// The JSON-RPC route answers a JSON-RPC error that echoes the request id, whatever the agent's name.",
+                  "var text = pm.response.text();",
+                  "pm.test('answers 401', function () { pm.expect(pm.response.code, text).to.equal(401); });",
+                  "pm.test('carries the x-bf-vk challenge', function () { pm.expect(pm.response.headers.get('WWW-Authenticate'), text).to.equal(\"ApiKey name=\\\"x-bf-vk\\\", in=\\\"header\\\"\"); });",
+                  "pm.test('is the JSON-RPC unauthenticated error', function () {",
+                  "  var json = pm.response.json();",
+                  "  pm.expect([json.jsonrpc, json.id, json.error.code, json.error.message], text).to.eql(['2.0', \"agent-denial-binding-restaurant\", -31401, 'authentication required']);",
+                  "  pm.expect(json.error.data[0].reason, text).to.equal('UNAUTHENTICATED');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "A2A-Version",
+                "value": "1.0"
+              },
+              {
+                "key": "x-bf-vk",
+                "value": "sk-bf-agent-denial-binding-unknown"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/agents/a2a/restaurant/json-rpc",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "agents",
+                "a2a",
+                "restaurant",
+                "json-rpc"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"jsonrpc\": \"2.0\", \"id\": \"agent-denial-binding-restaurant\", \"method\": \"SendMessage\", \"params\": {\"message\": {\"messageId\": \"agent-denial-binding-restaurant\", \"role\": \"ROLE_USER\", \"parts\": [{\"text\": \"hello\"}]}}}"
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-401] agent-denial-binding GET /agents/a2a/json-rpc-proxy/.well-known/agent-card.json with an unknown key answers a bare 401",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var applied = pm.collectionVariables.get('agentDenialApplied');",
+                  "pm.test('prerequisite: the public agent URL was set - agent-denial-binding', function () { pm.expect(applied, 'the setup step did not set a2a_external_client_url, so this request is not sent').to.equal('on'); });",
+                  "if (applied !== 'on' && pm.execution && pm.execution.skipRequest) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// The card route answers a bare 401 whatever the agent's name, even one that contains /rest or /json-rpc.",
+                  "var text = pm.response.text();",
+                  "pm.test('answers 401', function () { pm.expect(pm.response.code, text).to.equal(401); });",
+                  "pm.test('carries the x-bf-vk challenge', function () { pm.expect(pm.response.headers.get('WWW-Authenticate'), text).to.equal(\"ApiKey name=\\\"x-bf-vk\\\", in=\\\"header\\\"\"); });",
+                  "pm.test('has no body', function () { pm.expect(text, 'the card denial has a body: ' + text).to.equal(''); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-vk",
+                "value": "sk-bf-agent-denial-binding-unknown"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/agents/a2a/json-rpc-proxy/.well-known/agent-card.json",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "agents",
+                "a2a",
+                "json-rpc-proxy",
+                ".well-known",
+                "agent-card.json"
+              ]
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-401] agent-denial-binding GET /agents/a2a/json-rpc-proxy/rest/tasks with an unknown key answers the REST error",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var applied = pm.collectionVariables.get('agentDenialApplied');",
+                  "pm.test('prerequisite: the public agent URL was set - agent-denial-binding', function () { pm.expect(applied, 'the setup step did not set a2a_external_client_url, so this request is not sent').to.equal('on'); });",
+                  "if (applied !== 'on' && pm.execution && pm.execution.skipRequest) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// The REST route answers the A2A REST error shape, not a JSON-RPC envelope, whatever the agent's name.",
+                  "var text = pm.response.text();",
+                  "pm.test('answers 401', function () { pm.expect(pm.response.code, text).to.equal(401); });",
+                  "pm.test('carries the x-bf-vk challenge', function () { pm.expect(pm.response.headers.get('WWW-Authenticate'), text).to.equal(\"ApiKey name=\\\"x-bf-vk\\\", in=\\\"header\\\"\"); });",
+                  "pm.test('is the REST UNAUTHENTICATED error', function () {",
+                  "  var json = pm.response.json();",
+                  "  pm.expect(json.jsonrpc, 'a JSON-RPC envelope came back: ' + text).to.equal(undefined);",
+                  "  pm.expect([json.error.code, json.error.status, json.error.message], text).to.eql([401, 'UNAUTHENTICATED', 'authentication required']);",
+                  "  pm.expect(json.error.details[0].reason, text).to.equal('UNAUTHENTICATED');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-vk",
+                "value": "sk-bf-agent-denial-binding-unknown"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/agents/a2a/json-rpc-proxy/rest/tasks",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "agents",
+                "a2a",
+                "json-rpc-proxy",
+                "rest",
+                "tasks"
+              ]
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-401] agent-denial-binding POST /agents/a2a/json-rpc-proxy/json-rpc with an unknown key answers the JSON-RPC error",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var applied = pm.collectionVariables.get('agentDenialApplied');",
+                  "pm.test('prerequisite: the public agent URL was set - agent-denial-binding', function () { pm.expect(applied, 'the setup step did not set a2a_external_client_url, so this request is not sent').to.equal('on'); });",
+                  "if (applied !== 'on' && pm.execution && pm.execution.skipRequest) pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// The JSON-RPC route answers a JSON-RPC error that echoes the request id, whatever the agent's name.",
+                  "var text = pm.response.text();",
+                  "pm.test('answers 401', function () { pm.expect(pm.response.code, text).to.equal(401); });",
+                  "pm.test('carries the x-bf-vk challenge', function () { pm.expect(pm.response.headers.get('WWW-Authenticate'), text).to.equal(\"ApiKey name=\\\"x-bf-vk\\\", in=\\\"header\\\"\"); });",
+                  "pm.test('is the JSON-RPC unauthenticated error', function () {",
+                  "  var json = pm.response.json();",
+                  "  pm.expect([json.jsonrpc, json.id, json.error.code, json.error.message], text).to.eql(['2.0', \"agent-denial-binding-json-rpc-proxy\", -31401, 'authentication required']);",
+                  "  pm.expect(json.error.data[0].reason, text).to.equal('UNAUTHENTICATED');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "A2A-Version",
+                "value": "1.0"
+              },
+              {
+                "key": "x-bf-vk",
+                "value": "sk-bf-agent-denial-binding-unknown"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/agents/a2a/json-rpc-proxy/json-rpc",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "agents",
+                "a2a",
+                "json-rpc-proxy",
+                "json-rpc"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"jsonrpc\": \"2.0\", \"id\": \"agent-denial-binding-json-rpc-proxy\", \"method\": \"SendMessage\", \"params\": {\"message\": {\"messageId\": \"agent-denial-binding-json-rpc-proxy\", \"role\": \"ROLE_USER\", \"parts\": [{\"text\": \"hello\"}]}}}"
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-200] agent-denial-binding restore original config",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var ready = pm.collectionVariables.get('agentDenialClientConfig');",
+                  "pm.test('prerequisite: the stored client config was read - agent-denial-binding', function () { pm.expect(ready, 'the read-config step did not save the client config, so there is nothing to restore').to.be.a('string').and.not.empty; });",
+                  "if (!ready && pm.execution && pm.execution.skipRequest) pm.execution.skipRequest();",
+                  "var cc = JSON.parse(ready || '{}');",
+                  "// Sent explicitly: PUT /api/config keeps a2a_external_client_url when the field is left out, and null clears it.",
+                  "cc.a2a_external_client_url = JSON.parse(pm.collectionVariables.get('agentDenialOriginalURL') || 'null');",
+                  "pm.variables.set('agentDenialBody', JSON.stringify({ client_config: cc }));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('agent-denial-binding: original config restored', function () { pm.expect(pm.response.code, pm.response.text()).to.equal(200); });",
+                  "pm.collectionVariables.unset('agentDenialApplied');"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/config",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{agentDenialBody}}"
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-200] agent-denial-binding verify the public agent URL is back to its original value",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('agent-denial-binding: a2a_external_client_url is back to its original value', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var got = pm.response.json().client_config.a2a_external_client_url;",
+                  "  pm.expect(JSON.stringify(got === undefined ? null : got), pm.response.text()).to.equal(pm.collectionVariables.get('agentDenialOriginalURL'));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/config?from_db=true",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ],
+              "query": [
+                {
+                  "key": "from_db",
+                  "value": "true"
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
       "name": "234. Extra fields as response headers (extra-fields-in-headers) [SERIAL]",
       "description": "Pins client.extra_fields_placement = \"headers\": inference responses drop the extra_fields object from the body (and from every SSE chunk) and carry its scalar fields as x-bifrost-* response headers instead. [SERIAL]: this changes client config every other row depends on (most rows read extra_fields from the body), so the harness runs the folder alone after the parallel sweep. It reads the stored client config, sends it back with extra_fields_placement = \"headers\", runs native /v1/chat/completions (unary and stream), /v1/responses, the /openai integration and an error, then restores the original placement, checks that body mode carries extra_fields again, and verifies the stored value. Red before the change: the setting does not exist, so extra_fields stays in the body. Run with FEATURE=\"extra-fields-in-headers\".",
       "item": [
