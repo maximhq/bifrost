@@ -411,6 +411,26 @@ tokens presented and issued. A grant's earlier access tokens stay valid until
 they expire, as with a real server. Changing the configuration keeps clients
 and grants, and `faults/clear` drops queued failures.
 
+## AWS SigV4
+
+`POST /control/<s>/auth` with `{"sigv4": {...}}` makes a server accept only
+requests SigV4-signed by a credential of the fleet's fake AWS account; anything
+else is a 403 naming why, with no challenge. Fields: `region`, `service`,
+`allow` (the identities IAM lets in: `pod`, `assumed-role/<role>/<session>`),
+`expired_keys` (access key IDs refused as expired, as AWS refuses a temporary
+credential past its expiry), and `sse_endpoint_base` (the scheme, host and port
+the SSE endpoint event names instead of the stream's own, for checking a client
+refuses a message endpoint on another origin). `GET /control/<s>` gains `sigv4`:
+verified and rejected counters and a log of what each request was signed with.
+
+The fake account lives under `/aws/`: `GET /aws/credentials` is the EKS Pod
+Identity endpoint (it needs the container token `chaos-pod-identity`),
+`POST /aws/sts` answers AssumeRole, `GET /aws/state` returns
+`credential_fetches`, the AssumeRole log and `pod_access_key_id` (the key the
+next fetch issues), `POST /aws/rotate` issues the pod a new access key from the
+next fetch on (`AKIDCHAOSPOD1`, `AKIDCHAOSPOD2`, ...), and `POST /aws/reset`
+zeroes the counters and goes back to `AKIDCHAOSPOD`.
+
 ## SDK clients
 
 The fleet can also drive a real `mcp-go` OAuth client against an outside MCP

@@ -12692,10 +12692,16 @@ const sigv4Verified = (accessKey, region, service) => A.custom(`every request wa
   "pm.expect(log.length, 'sigv4: ' + JSON.stringify(s)).to.be.above(0);",
   `log.forEach(function (e) { pm.expect(e.result, JSON.stringify(e)).to.equal('ok'); pm.expect(e.region, JSON.stringify(e)).to.equal(${lit(region)}); pm.expect(e.service, JSON.stringify(e)).to.equal(${lit(service)}); pm.expect(e.session_token, JSON.stringify(e)).to.equal(true); pm.expect(e.signed_headers.split(';'), JSON.stringify(e)).to.include('x-amz-security-token'); ${accessKey === "*" ? "" : `pm.expect(e.access_key_id, JSON.stringify(e)).to.equal(${lit(accessKey)});`} });`,
 ]);
-// sigv4Failure checks the client's last_failure message carries the SigV4 refusal.
-const sigv4Failure = (text) => A.custom(`last_failure says ${displayLit(text)}`, [
-  `pm.expect(((pm.response.json().clients[0].last_failure || {}).message || ''), 'body: ' + pm.response.text()).to.include(${lit(text)});`,
+// sigv4Failure checks the client's last_failure message carries the SigV4 refusal, and none of
+// the upstream's own refusal text (absent), which can echo signed request material.
+const sigv4Failure = (text, absent) => A.custom(`last_failure says ${displayLit(text)} and not ${displayLit(absent)}`, [
+  "var failure = ((pm.response.json().clients[0].last_failure || {}).message || '');",
+  `pm.expect(failure, 'body: ' + pm.response.text()).to.include(${lit(text)});`,
+  `pm.expect(failure, 'body: ' + pm.response.text()).to.not.include(${lit(absent)});`,
 ]);
+// The fixed reasons Bifrost reports a refused signed request with, never the server's words.
+const SIGV4_SCOPE_REFUSAL = "refused the signed request with HTTP 403: the credential scope (region or service) does not match what the server expects";
+const SIGV4_DENIED_REFUSAL = "refused the signed request with HTTP 403: AccessDenied: the signing identity is not authorized to call this server";
 const AUTH67 = folder("AUTH-67 AWS SigV4 (IAM) auth", "Setup: Bifrost's default AWS credential chain is the fleet's fake account (Pod Identity endpoint and STS); fleet servers auth67 (echo_tool, add_tool) accepting only SigV4 for us-east-1/bedrock-agentcore, auth67r accepting only the role session " + AUTH67_ROLE_ID + ", and auth67o whose REST surface accepts only SigV4 for us-east-1/execute-api; auth67d serves an OpenAPI document with no auth. Clients with auth_type aws_sigv4 are created on them.", [
   awsReset("AUTH-67"),
   ...freshServer("AUTH-67", "auth67", ["echo_tool", "add_tool"]),
@@ -12730,9 +12736,9 @@ const AUTH67 = folder("AUTH-67 AWS SigV4 (IAM) auth", "Setup: Bifrost's default 
   ])]),
   deleteClient("AUTH-67", "auth67-sse"),
   createExpect("AUTH-67", "a per-call client signing for the wrong region is created, but its discovery is refused", sigv4Client("auth67-w", "auth67w", "auth67", { region: "us-west-2" }), [A.status(200)]),
-  getClient("AUTH-67", "auth67-w", "its health is unstable with the server's reason", [clientState("unstable"), sigv4Failure("refused the signed request with HTTP 403: credential scope is for us-west-2/bedrock-agentcore, expected us-east-1/bedrock-agentcore")]),
+  getClient("AUTH-67", "auth67-w", "its health is unstable with the server's reason", [clientState("unstable"), sigv4Failure(SIGV4_SCOPE_REFUSAL, "credential scope is for us-west-2/bedrock-agentcore")]),
   deleteClient("AUTH-67", "auth67-w"),
-  request("AUTH-67", "a persistent connection signing for the wrong region fails the create with the server's reason", "POST", "/api/mcp/client", { body: sigv4Client("auth67-ws", "auth67ws", "auth67", { region: "us-west-2" }, { needs_session_stickiness: true }), asserts: [A.skip(A.status(400)), A.msgContains("refused the signed request with HTTP 403: credential scope is for us-west-2/bedrock-agentcore, expected us-east-1/bedrock-agentcore")] }),
+  request("AUTH-67", "a persistent connection signing for the wrong region fails the create with the server's reason", "POST", "/api/mcp/client", { body: sigv4Client("auth67-ws", "auth67ws", "auth67", { region: "us-west-2" }, { needs_session_stickiness: true }), asserts: [A.skip(A.status(400)), A.msgContains(SIGV4_SCOPE_REFUSAL), A.msgNotContains("credential scope is for us-west-2/bedrock-agentcore")] }),
   request("AUTH-67", "a service outside the allowlist is refused before anything is signed", "POST", "/api/mcp/client", { body: sigv4Client("auth67-x", "auth67x", "auth67", { region: "us-east-1", service: "s3" }), asserts: [A.status(400), A.msgContains("aws_sigv4.service must be one of bedrock-agentcore, aws-mcp, lambda, execute-api")] }),
   request("AUTH-67", "a role from an unset env var is refused rather than signing as Bifrost's own identity", "POST", "/api/mcp/client", { body: sigv4Client("auth67-u", "auth67u", "auth67", { region: "us-east-1", role_arn: "env.BIFROST_AUTH67_UNSET_ROLE" }), asserts: [A.status(400), A.msgContains("aws_sigv4.role_arn references env.BIFROST_AUTH67_UNSET_ROLE, which does not resolve to an IAM role ARN")] }),
   request("AUTH-67", "an Authorization header on an aws_sigv4 client is refused", "POST", "/api/mcp/client", { body: sigv4Client("auth67-h", "auth67h", "auth67", { region: "us-east-1" }, { headers: { Authorization: "Bearer x" } }), asserts: [A.status(400), A.msgContains("is set by the SigV4 signer and cannot be configured")] }),
@@ -12765,7 +12771,7 @@ const AUTH67 = folder("AUTH-67 AWS SigV4 (IAM) auth", "Setup: Bifrost's default 
     "pm.expect(r[0].session_name).to.equal('bifrost-auth67');",
     "pm.expect(r[0].caller).to.equal('pod');",
   ])]),
-  request("AUTH-67", "an identity IAM does not allow fails the create with AccessDenied", "POST", "/api/mcp/client", { body: sigv4Client("auth67-d", "auth67d", "auth67r", { region: "us-east-1" }, { needs_session_stickiness: true }), asserts: [A.skip(A.status(400)), A.msgContains("refused the signed request with HTTP 403: AccessDenied: pod is not authorized")] }),
+  request("AUTH-67", "an identity IAM does not allow fails the create with AccessDenied", "POST", "/api/mcp/client", { body: sigv4Client("auth67-d", "auth67d", "auth67r", { region: "us-east-1" }, { needs_session_stickiness: true }), asserts: [A.skip(A.status(400)), A.msgContains(SIGV4_DENIED_REFUSAL), A.msgNotContains("pod is not authorized")] }),
   request("AUTH-67", "a role whose trust policy needs an external ID fails the create without one", "POST", "/api/mcp/client", { body: sigv4Client("auth67-e", "auth67e", "auth67r", { region: "us-east-1", role_arn: AUTH67_ROLE, session_name: "no-external-id" }, { needs_session_stickiness: true }), asserts: [A.skip(A.status(400)), A.msgContains("could not get AWS credentials"), A.msgContains("requires the external ID")] }),
 
   ...freshServer("AUTH-67", "auth67o", ["echo_tool"]),
@@ -12781,6 +12787,82 @@ const AUTH67 = folder("AUTH-67 AWS SigV4 (IAM) auth", "Setup: Bifrost's default 
     "calls.forEach(function (c) { pm.expect(c.headers.Authorization, JSON.stringify(c)).to.equal(undefined); pm.expect(c.headers['X-Amz-Date'], JSON.stringify(c)).to.equal(undefined); });",
   ])]),
   deleteClient("AUTH-67", "auth67-p"), deleteClient("AUTH-67", "auth67-r"), deleteClient("AUTH-67", "auth67-o"),
+]);
+
+// sigv4Log reads a fleet server's SigV4 log into `log` for an A.custom check.
+const SIGV4_LOG = "var log = (pm.response.json().sigv4 || {}).log || [];";
+// awsRotate issues the fake account's pod a new access key from the next credential fetch on.
+const awsRotate = (id, key) => request(id, `setup: rotate the pod's access key to ${key}`, "POST", "/aws/rotate", { base: CHAOS, noAuth: true, body: {}, asserts: [A.status(200), A.custom(`pod_access_key_id is ${key}`, [`pm.expect(pm.response.json().pod_access_key_id, 'body: ' + pm.response.text()).to.equal(${lit(key)});`])] });
+const credentialFetches = (n) => A.custom(`credential_fetches is ${n}`, [`pm.expect(pm.response.json().credential_fetches, 'body: ' + pm.response.text()).to.equal(${n});`]);
+const SIGV4_EXPIRED_REFUSAL = "refused the signed request with HTTP 403: the signature or security token is expired";
+const AUTH71 = folder("AUTH-71 aws_sigv4 refreshes stale credentials once when a connect is refused", "Setup: the fake AWS account reset to pod key AKIDCHAOSPOD; a fleet server auth71 (echo_tool) accepting only SigV4 for eu-west-1/bedrock-agentcore; a per-call aws_sigv4 client on it for eu-west-1. Then the pod's key is rotated and the server refuses the old key as expired, so Bifrost's cached credentials are stale; then every key is refused as expired.", [
+  awsReset("AUTH-71"),
+  ...freshServer("AUTH-71", "auth71", ["echo_tool"]),
+  sigv4Auth("AUTH-71", "auth71", { region: "eu-west-1", service: "bedrock-agentcore" }),
+  createExpect("AUTH-71", "setup: create a per-call client signing for eu-west-1", sigv4Client("auth71-p", "auth71p", "auth71", { region: "eu-west-1" }), [A.status(200)]),
+  execTool("AUTH-71", "control: execute with the first credentials", "auth71p-echo_tool", [A.status(200)]),
+  awsState("AUTH-71", "control: the credentials were fetched once", [credentialFetches(1)]),
+  awsRotate("AUTH-71", "AKIDCHAOSPOD1"),
+  sigv4Auth("AUTH-71", "auth71", { region: "eu-west-1", service: "bedrock-agentcore", expired_keys: ["AKIDCHAOSPOD"] }),
+  mockPost("AUTH-71", "auth71", "counters/reset", "setup: reset auth71's counters and SigV4 log", {}),
+  execTool("AUTH-71", "execute with stale credentials: the refused connect refreshes them and the retry succeeds", "auth71p-echo_tool", [A.status(200)]),
+  awsState("AUTH-71", "the refusal refreshed the credentials once", [credentialFetches(2)]),
+  mockGet("AUTH-71", "auth71", "the stale key was refused as expired, then only the refreshed key was used, and accepted", [A.custom("AKIDCHAOSPOD refused as expired, then AKIDCHAOSPOD1 verified on every later request", [
+    SIGV4_LOG,
+    "var stale = log.filter(function (e) { return e.access_key_id === 'AKIDCHAOSPOD'; });",
+    "var fresh = log.slice(stale.length);",
+    "pm.expect(stale.length, JSON.stringify(log)).to.be.above(0);",
+    "stale.forEach(function (e, i) { pm.expect(log[i], JSON.stringify(log)).to.eql(e); pm.expect(e.result, JSON.stringify(log)).to.equal('ExpiredTokenException: The security token included in the request is expired'); });",
+    "pm.expect(fresh.length, JSON.stringify(log)).to.be.above(0);",
+    "fresh.forEach(function (e) { pm.expect(e.access_key_id, JSON.stringify(log)).to.equal('AKIDCHAOSPOD1'); pm.expect(e.result, JSON.stringify(log)).to.equal('ok'); });",
+  ])]),
+  awsRotate("AUTH-71", "AKIDCHAOSPOD2"),
+  sigv4Auth("AUTH-71", "auth71", { region: "eu-west-1", service: "bedrock-agentcore", expired_keys: ["AKIDCHAOSPOD", "AKIDCHAOSPOD1", "AKIDCHAOSPOD2"] }),
+  mockPost("AUTH-71", "auth71", "counters/reset", "setup: reset auth71's counters and SigV4 log", {}),
+  execTool("AUTH-71", "execute when the refreshed credentials are refused too: the fixed refusal, no second refresh", "auth71p-echo_tool", [A.status(400), A.msgContains(SIGV4_EXPIRED_REFUSAL), A.msgNotContains("ExpiredTokenException")]),
+  awsState("AUTH-71", "one refresh for the call, not two", [credentialFetches(3)]),
+  mockGet("AUTH-71", "auth71", "the cached key was refused, then the one refreshed key, and nothing was verified", [A.custom("AKIDCHAOSPOD1 refused, then AKIDCHAOSPOD2 refused, no third key, nothing verified", [
+    SIGV4_LOG,
+    "var keys = log.map(function (e) { return e.access_key_id; });",
+    "var firstFresh = keys.indexOf('AKIDCHAOSPOD2');",
+    "pm.expect(keys[0], JSON.stringify(log)).to.equal('AKIDCHAOSPOD1');",
+    "pm.expect(firstFresh, JSON.stringify(log)).to.be.above(0);",
+    "keys.forEach(function (k, i) { pm.expect(k, JSON.stringify(log)).to.equal(i < firstFresh ? 'AKIDCHAOSPOD1' : 'AKIDCHAOSPOD2'); });",
+    "log.forEach(function (e) { pm.expect(e.result, JSON.stringify(log)).to.equal('ExpiredTokenException: The security token included in the request is expired'); });",
+    "pm.expect(pm.response.json().sigv4.verified, JSON.stringify(log)).to.equal(0);",
+  ])]),
+  deleteClient("AUTH-71", "auth71-p"),
+  awsReset("AUTH-71"),
+]);
+
+const AUTH72 = folder("AUTH-72 aws_sigv4 over SSE refuses a message endpoint on another origin", "Setup: a fleet server auth72 (echo_tool) accepting only SigV4 for us-east-1/bedrock-agentcore, reached through the fleet's TLS listener; aws_sigv4 SSE clients on its https URL with the listener's certificate as ca_cert_pem. The server first advertises its own https message endpoint, then the same host and port over plain http.", [
+  request("AUTH-72", "setup: read the fleet's TLS listener and its certificate", "GET", "/control", { base: CHAOS, noAuth: true, asserts: [A.status(200), A.custom("the fleet has a TLS listener", [
+    "pm.expect(pm.response.json().tls_url, 'body: ' + pm.response.text()).to.match(/^https:/);",
+  ])], extraTests: [
+    "var b = pm.response.json();",
+    "pm.collectionVariables.set('auth72_tls', b.tls_url);",
+    // The same host and port as the TLS listener, over plain http: only the scheme differs.
+    "pm.collectionVariables.set('auth72_http', b.tls_url.replace(/^https:/, 'http:'));",
+    "pm.collectionVariables.set('auth72_ca', JSON.stringify(b.tls_cert_pem).slice(1, -1));",
+  ] }),
+  ...freshServer("AUTH-72", "auth72", ["echo_tool"]),
+  sigv4Auth("AUTH-72", "auth72", { region: "us-east-1", service: "bedrock-agentcore" }),
+  createExpect("AUTH-72", "control: an SSE client whose server advertises its own https endpoint connects", sseClient("auth72-ok", "auth72ok", "auth72", { connection_string: "{{auth72_tls}}/s/auth72/sse", tls_config: { ca_cert_pem: "{{auth72_ca}}" }, auth_type: "aws_sigv4", aws_sigv4: { region: "us-east-1" }, tools_to_execute: ["*"] }), [A.status(200)]),
+  execTool("AUTH-72", "control: execute over the same-origin endpoint", "auth72ok-echo_tool", [A.status(200)]),
+  mockGet("AUTH-72", "auth72", "control: the message posts went to the https endpoint, signed", [A.custom("a verified POST to /sse/message", [
+    SIGV4_LOG,
+    "pm.expect(log.some(function (e) { return e.method === 'POST' && /\\/sse\\/message$/.test(e.path) && e.result === 'ok'; }), JSON.stringify(log)).to.equal(true);",
+  ])]),
+  deleteClient("AUTH-72", "auth72-ok"),
+  sigv4Auth("AUTH-72", "auth72", { region: "us-east-1", service: "bedrock-agentcore", sse_endpoint_base: "{{auth72_http}}" }),
+  mockPost("AUTH-72", "auth72", "counters/reset", "setup: reset auth72's counters and SigV4 log", {}),
+  request("AUTH-72", "an SSE client whose server advertises an http endpoint is refused", "POST", "/api/mcp/client", { body: sseClient("auth72-x", "auth72x", "auth72", { connection_string: "{{auth72_tls}}/s/auth72/sse", tls_config: { ca_cert_pem: "{{auth72_ca}}" }, auth_type: "aws_sigv4", aws_sigv4: { region: "us-east-1" }, tools_to_execute: ["*"] }), asserts: [A.skip(A.status(400)), A.msgContains("aws_sigv4: not signing a request to an origin other than the configured MCP server")] }),
+  mockGet("AUTH-72", "auth72", "only the signed stream reached the server: no message post, signed or not", [A.custom("the log holds the SSE GET and no POST", [
+    SIGV4_LOG,
+    "pm.expect(log.some(function (e) { return e.method === 'GET' && /\\/sse$/.test(e.path) && e.result === 'ok'; }), JSON.stringify(log)).to.equal(true);",
+    "pm.expect(log.filter(function (e) { return e.method === 'POST'; }), JSON.stringify(log)).to.eql([]);",
+  ])]),
+  request("AUTH-72", "no client auth72-x was created", "GET", "/api/mcp/clients?server=auth72-x", { asserts: [A.status(200), A.custom("no client is returned", ["pm.expect(pm.response.json().clients, 'body: ' + pm.response.text()).to.eql([]);"])] }),
 ]);
 
 // AUTH70_CFG is a pre-registered client's oauth_config on auth70 with the given authorize_url, so only that URL varies.
@@ -14488,7 +14570,7 @@ const collection = {
   ],
   item: [
     section("ADM Client admin", "Client admin tests.", [ADM01, ADM02, ADM03, ADM04, ADM05, ADM06, ADM07, ADM08, ADM10, ADM11, ADM12, ADM13, ADM14, ADM15, ADM16, ADM17, ADM18, ADM19, ADM20, ADM21, ADM22, ADM23, ADM24, ADM25, ADM26, ADM27, ADM28, ADM29, ADM30, ADM31, ADM32, ADM33, ADM34, ADM35, ADM37, ADM38, ADM39, ADM40, ADM41, ADM42, ADM43, ADM45, ADM46, ADM47, ADM50, ADM51, ADM52, ADM53, ADM54, ADM55, ADM56, ADM57, ADM58, ADM59, ADM60, ADM61, ADM62, ADM63, ADM65, ADM66, ADM67, ADM68, ADM69, ADM70, ADM71, ADM72, ADM73, ADM74, ADM75, ADM76, ADM77, ADM78, ADM80, ADM81, ADM82, ADM83, ADM84, ADM85, ADM86, ADM87, ADM88, ADM89, ADM90]),
-    section("AUTH Upstream auth", "Upstream auth tests.", [AUTH01, AUTH02, AUTH03, AUTH04, AUTH05, AUTH06, AUTH07, AUTH08, AUTH09, AUTH10, AUTH11, AUTH12, AUTH13, AUTH14, AUTH15, AUTH16, AUTH17, AUTH18, AUTH19, AUTH20, AUTH21, AUTH23, AUTH24, AUTH25, AUTH27, AUTH28, AUTH29, AUTH30, AUTH31, AUTH32, AUTH33, AUTH34, AUTH35, AUTH36, AUTH37, AUTH38, AUTH39, AUTH40, AUTH41, AUTH42, AUTH43, AUTH44, AUTH45, AUTH47, AUTH48, AUTH49, AUTH50, AUTH51, AUTH52, AUTH53, AUTH54, AUTH55, AUTH56, AUTH57, AUTH58, AUTH59, AUTH60, AUTH61, AUTH62, AUTH63, AUTH64, AUTH65, AUTH66, AUTH67, AUTH68, AUTH69, AUTH70]),
+    section("AUTH Upstream auth", "Upstream auth tests.", [AUTH01, AUTH02, AUTH03, AUTH04, AUTH05, AUTH06, AUTH07, AUTH08, AUTH09, AUTH10, AUTH11, AUTH12, AUTH13, AUTH14, AUTH15, AUTH16, AUTH17, AUTH18, AUTH19, AUTH20, AUTH21, AUTH23, AUTH24, AUTH25, AUTH27, AUTH28, AUTH29, AUTH30, AUTH31, AUTH32, AUTH33, AUTH34, AUTH35, AUTH36, AUTH37, AUTH38, AUTH39, AUTH40, AUTH41, AUTH42, AUTH43, AUTH44, AUTH45, AUTH47, AUTH48, AUTH49, AUTH50, AUTH51, AUTH52, AUTH53, AUTH54, AUTH55, AUTH56, AUTH57, AUTH58, AUTH59, AUTH60, AUTH61, AUTH62, AUTH63, AUTH64, AUTH65, AUTH66, AUTH67, AUTH68, AUTH69, AUTH70, AUTH71, AUTH72]),
     section("CONN Connection types", "Connection type tests.", [CONN01, CONN02, CONN03, CONN04, CONN05, CONN06, CONN07, CONN08, CONN09, CONN10, CONN11, CONN12, CONN17, CONN18, CONN19, CONN20, CONN21, CONN22, GO18, CONN23, CONN24, CONN25, CONN27, CONN28, CONN29, CONN30, GO34, GO36]),
     section("EP Bifrost MCP endpoint", "Bifrost MCP endpoint tests.", [EP01, EP02, EP03, EP04, EP05, EP06, EP07, EP08, EP09, EP11, EP12, EP13, EP14, EP15, EP16, EP17, EP18, EP19, EP20, EP21, EP22, EP23, EP24, EP25, EP26, EP27, EP28, EP29, EP30, EP31, EP32, EP33, EP34, EP35, EP36, EP37, EP38, EP39, EP40, EP41, EP42, EP43, EP44, EP45, EP46, EP47, EP48, EP49, EP50, EP51, EP52, EP53, EP54, EP55, EP56, EP57, EP58, EP59, EP60, EP61, EP62, EP63, EP64, EP65, EP66, EP67, EP68, EP69, EP70, EP71, EP72, EP73, EP74, EP75, EP76, EP77, EP78, EP79, EP80, EP81, EP82, EP83, EP84, EP85, EP86, GO01, GO02, GO03, GO06, GO07, GO08, GO09, GO10, GO11, GO12, GO13, GO14, GO33, GO35]),
     section("OAS Bifrost OAuth server", "Bifrost OAuth server tests.", [OAS01, OAS02, OAS03, OAS05, OAS06, OAS07, OAS08, OAS09, OAS10, OAS11, OAS12, OAS13, OAS14, OAS15, OAS16, OAS17, OAS18, OAS19, OAS20, OAS21, OAS23, OAS25, OAS27, OAS28, OAS29, OAS30, OAS31, OAS32, OAS33, OAS34, OAS35, OAS36, OAS38, OAS39, OAS40, OAS42, OAS43, OAS44, OAS45, OAS46, OAS47]),

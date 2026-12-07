@@ -66,7 +66,12 @@ func (m *MCPManager) AcquireClientConn(ctx *schemas.BifrostContext, state *schem
 // through it too, so a credential its upstream rejects is refreshed there as well.
 func (m *MCPManager) acquireClientConn(ctx *schemas.BifrostContext, state *schemas.MCPClientState) (*client.Client, func(), string, error) {
 	conn, release, instructions, err := m.dialClientConn(ctx, state)
-	if err == nil || !isAuthRequiredError(err) || !refreshesOnConnectRejection(m.credStore, state.ExecutionConfig) {
+	if err == nil {
+		return conn, release, instructions, nil
+	}
+	// An aws_sigv4 signer reports a 401/403 as its own error, which mcp-go never sees.
+	_, sigv4Rejected := errors.AsType[*utils.AWSSigV4RejectedError](err)
+	if !(isAuthRequiredError(err) || sigv4Rejected) || !refreshesOnConnectRejection(m.credStore, state.ExecutionConfig) {
 		return conn, release, instructions, err
 	}
 	if refreshErr := m.credStore.ForceRefresh(ctx, state.ExecutionConfig); refreshErr != nil {
@@ -83,7 +88,7 @@ func refreshesOnConnectRejection(credStore schemas.MCPCredentialStore, config *s
 		return false
 	}
 	switch config.AuthType {
-	case schemas.MCPAuthTypePerUserOauth, schemas.MCPAuthTypeTokenExchange, schemas.MCPAuthTypeOauth:
+	case schemas.MCPAuthTypePerUserOauth, schemas.MCPAuthTypeTokenExchange, schemas.MCPAuthTypeOauth, schemas.MCPAuthTypeAWSSigV4:
 		return true
 	}
 	return false
@@ -339,6 +344,8 @@ type perCallConn struct {
 	insecureSkipVerify  bool
 	caCertPEM           string
 	requirePublicTarget bool
+	awsSigV4            *schemas.MCPAWSSigV4Config // the signer's settings; nil when requests are not signed
+	awsSigV4Server      string                     // the server URL the signer is pinned to; "" when not signed
 
 	httpClient *http.Client
 	negotiated atomic.Pointer[negotiatedVersion]
@@ -352,7 +359,30 @@ type negotiatedVersion struct {
 
 func newPerCallConn(config *schemas.MCPClientConfig, httpClient *http.Client) *perCallConn {
 	insecure, caPEM := perCallTLSSettings(config)
-	return &perCallConn{insecureSkipVerify: insecure, caCertPEM: caPEM, requirePublicTarget: config.RequirePublicTarget, httpClient: httpClient}
+	conn := &perCallConn{insecureSkipVerify: insecure, caCertPEM: caPEM, requirePublicTarget: config.RequirePublicTarget, awsSigV4: perCallAWSSigV4(config), httpClient: httpClient}
+	if conn.awsSigV4 != nil {
+		conn.awsSigV4Server = config.ConnectionString.GetValue()
+	}
+	return conn
+}
+
+// perCallAWSSigV4 is a copy of the aws_sigv4 block config's requests are signed with, or nil.
+func perCallAWSSigV4(config *schemas.MCPClientConfig) *schemas.MCPAWSSigV4Config {
+	block := signingBlock(config)
+	if block == nil {
+		return nil
+	}
+	cfg := *block
+	return &cfg
+}
+
+// signingBlock returns the aws_sigv4 block config's requests are signed with, or nil
+// for every other auth type. It returns the record's own block, so callers only read it.
+func signingBlock(config *schemas.MCPClientConfig) *schemas.MCPAWSSigV4Config {
+	if config.AuthType != schemas.MCPAuthTypeAWSSigV4 {
+		return nil
+	}
+	return config.AWSSigV4
 }
 
 func perCallTLSSettings(config *schemas.MCPClientConfig) (insecure bool, caPEM string) {
@@ -365,7 +395,20 @@ func perCallTLSSettings(config *schemas.MCPClientConfig) (insecure bool, caPEM s
 // builtFrom reports whether p's HTTP client matches the settings config asks for.
 func (p *perCallConn) builtFrom(config *schemas.MCPClientConfig) bool {
 	insecure, caPEM := perCallTLSSettings(config)
-	return p.insecureSkipVerify == insecure && p.caCertPEM == caPEM && p.requirePublicTarget == config.RequirePublicTarget
+	// A client without signing on either side pays only the auth type check.
+	return p.insecureSkipVerify == insecure && p.caCertPEM == caPEM && p.requirePublicTarget == config.RequirePublicTarget &&
+		((p.awsSigV4 == nil && config.AuthType != schemas.MCPAuthTypeAWSSigV4) || p.signsWith(config))
+}
+
+// signsWith reports whether p's HTTP client signs with the aws_sigv4 block config asks for,
+// for the server URL config names, both nil counting as equal. O(1) field compares plus
+// O(len) string compares; it allocates nothing.
+func (p *perCallConn) signsWith(config *schemas.MCPClientConfig) bool {
+	block := signingBlock(config)
+	if !p.awsSigV4.Equal(block) {
+		return false
+	}
+	return block == nil || p.awsSigV4Server == config.ConnectionString.GetValue()
 }
 
 // knownVersion returns the version the upstream at url last negotiated, or "".
@@ -1658,7 +1701,8 @@ func (m *MCPManager) discoverWithHeaders(ctx context.Context, config *schemas.MC
 			return nil, fmt.Errorf("admin credential resolved no access token")
 		}
 		return m.verifyPerUserOAuthConnection(ctx, config, accessToken, eachList)
-	case schemas.MCPAuthTypePerUserHeaders, schemas.MCPAuthTypeHeaders, schemas.MCPAuthTypeNone:
+	case schemas.MCPAuthTypePerUserHeaders, schemas.MCPAuthTypeHeaders, schemas.MCPAuthTypeNone, schemas.MCPAuthTypeAWSSigV4:
+		// aws_sigv4 resolves no headers: the HTTP client signs each request.
 		userHeaders := make(map[string]string, len(headers))
 		for k := range headers {
 			userHeaders[k] = headers.Get(k)
@@ -2187,6 +2231,11 @@ func (m *MCPManager) UpdateClient(id string) (retErr error) {
 		if err := validateMCPTLSConfig(newConfig); err != nil {
 			return fmt.Errorf("invalid MCP client configuration: %w", err)
 		}
+		// The signing block and headers are checked as at create, so an update cannot
+		// sign for a service outside the allowlist.
+		if err := validateAWSSigV4Update(newConfig); err != nil {
+			return err
+		}
 
 		// A client is created with these and keeps them: a record that changed one is refused.
 		if newConfig.ConnectionType != "" && newConfig.ConnectionType != oldConfig.ConnectionType {
@@ -2234,8 +2283,8 @@ func (m *MCPManager) UpdateClient(id string) (retErr error) {
 		// shape as the per-call -> sticky transition below). Synthesized tool
 		// names are shortened to fit beside the client name, so a rename rebuilds
 		// too. The resolver and guarded HTTP client handed to the factory are
-		// built from the headers, extras allow-list, per-user keys and TLS
-		// settings at connect time, so an edit to any of them is also a rebuild.
+		// built from the headers, extras allow-list, per-user keys, TLS settings
+		// and aws_sigv4 block at connect time, so an edit to any of them is also a rebuild.
 		if oldConfig.ConnectionType == schemas.MCPConnectionTypeOpenAPI {
 			if err := validateOpenAPIClientConfig(newConfig); err != nil {
 				return fmt.Errorf("invalid MCP client configuration: %w", err)
@@ -2575,7 +2624,7 @@ func openAPIConfigChanged(oldCfg, newCfg *schemas.MCPOpenAPIConfig) bool {
 // openAPIConnectionInputsChanged reports whether an edit touched a client field
 // that createOpenAPIConnection bakes into the synthesized server outside
 // openapi_config: static headers, the extras allow-list, per-user header keys,
-// TLS settings and the public-target restriction on its HTTP client.
+// TLS settings, the public-target restriction and the aws_sigv4 block on its HTTP client.
 func openAPIConnectionInputsChanged(oldCfg, newCfg *schemas.MCPClientConfig) bool {
 	if oldCfg.RequirePublicTarget != newCfg.RequirePublicTarget {
 		return true
@@ -2598,7 +2647,25 @@ func openAPIConnectionInputsChanged(oldCfg, newCfg *schemas.MCPClientConfig) boo
 	if oldCfg.TLSConfig != nil && (oldCfg.TLSConfig.InsecureSkipVerify != newCfg.TLSConfig.InsecureSkipVerify || !oldCfg.TLSConfig.CACertPEM.Equals(newCfg.TLSConfig.CACertPEM)) {
 		return true
 	}
-	return false
+	// The guarded HTTP client signs with the block it was built from.
+	return !oldCfg.AWSSigV4.Equal(newCfg.AWSSigV4)
+}
+
+// validateAWSSigV4Update checks the signing block and headers of an aws_sigv4 client's
+// updated record as AddClient does, so an update cannot drop the block, sign for a
+// service outside the allowlist, or configure a header the signer sets. Other auth
+// types pass.
+func validateAWSSigV4Update(config *schemas.MCPClientConfig) error {
+	if config.AuthType != schemas.MCPAuthTypeAWSSigV4 {
+		return nil
+	}
+	if err := config.AWSSigV4.Validate(); err != nil {
+		return fmt.Errorf("invalid MCP client configuration: %w", err)
+	}
+	if err := schemas.CheckAWSSigV4Headers(config.Headers, config.AllowedExtraHeaders); err != nil {
+		return fmt.Errorf("invalid MCP client configuration: %w", err)
+	}
+	return nil
 }
 
 func derefString(s *string) string {
@@ -2646,6 +2713,10 @@ func (m *MCPManager) UpdateClientCredentials(id string) (retErr error) {
 	if newConfig == nil {
 		m.mu.RUnlock()
 		return fmt.Errorf("client %s has no configuration in the account; cannot update connection", id)
+	}
+	if err := validateAWSSigV4Update(newConfig); err != nil {
+		m.mu.RUnlock()
+		return err
 	}
 	// Per-call clients have no persistent connection to update — this covers
 	// both genuine per-user auth types (always per-call) and a shared HTTP
@@ -2734,13 +2805,23 @@ func (m *MCPManager) UpdateClientCredentials(id string) (retErr error) {
 		isDisabled := client.State == schemas.MCPConnectionStateDisabled
 		m.mu.RUnlock()
 		switch newConfig.AuthType {
-		case schemas.MCPAuthTypeOauth, schemas.MCPAuthTypeHeaders, schemas.MCPAuthTypeNone:
+		case schemas.MCPAuthTypeOauth, schemas.MCPAuthTypeHeaders, schemas.MCPAuthTypeNone, schemas.MCPAuthTypeAWSSigV4:
 			if isDisabled {
 				return fmt.Errorf("client uses per-call connections; there is no persistent connection to update: %w", schemas.ErrMCPReconnectNotApplicable)
 			}
 			discovery, discErr := m.performAdminToolDiscovery(m.ctx, newConfig, 0)
 			if discErr != nil {
 				return fmt.Errorf("credentials updated but tool discovery with them failed for MCP client %s: %w", newConfig.Name, discErr)
+			}
+			// The signing block is part of the connection, as on the sticky branch: once
+			// discovery with it succeeds the entry records it, and the per-call HTTP
+			// client is rebuilt from it on the next call (perCallConn.builtFrom).
+			if newConfig.AuthType == schemas.MCPAuthTypeAWSSigV4 {
+				m.mu.Lock()
+				if cs, exists := m.clientMap[id]; exists {
+					cs.dialed = newConfig
+				}
+				m.mu.Unlock()
 			}
 			m.SetClientDiscovery(id, discovery)
 			return nil
@@ -3679,7 +3760,36 @@ func (m *MCPManager) failConnectAttempt(entry *clientConn, config *schemas.MCPCl
 // client's life, must resolve to a public address. The registration-time
 // check in the HTTP handler only sees one DNS answer; this is what holds when
 // the name later resolves somewhere else.
+//
+// An aws_sigv4 client's requests are SigV4-signed on top of all of the above
+// (utils.NewAWSSigV4MCPClient, which also refuses any request outside the
+// connection string's scheme, host and port, a URL a connect hook rewrites
+// included); buildUnsignedTLSHTTPClient is the same client without signing,
+// for fetches that must not carry Bifrost's AWS identity.
 func (m *MCPManager) buildTLSHTTPClient(config *schemas.MCPClientConfig) (*http.Client, error) {
+	httpClient, err := m.buildUnsignedTLSHTTPClient(config)
+	if err != nil || config.AuthType != schemas.MCPAuthTypeAWSSigV4 {
+		return httpClient, err
+	}
+	if config.AWSSigV4 == nil {
+		return nil, misconfiguredError{fmt.Errorf("aws_sigv4 is required for aws_sigv4 auth type in client '%s'", config.Name)}
+	}
+	if config.ConnectionType == schemas.MCPConnectionTypeOpenAPI {
+		// An OpenAPI upstream's 401 or 403 is the API's own answer, and its calls go to
+		// the operations' URLs rather than one MCP endpoint.
+		return utils.NewAWSSigV4Client(httpClient, config.AWSSigV4, false), nil
+	}
+	// Every request is pinned to the configured server's origin, so an SSE server
+	// cannot direct a signed message post to another scheme, host or port.
+	signed, err := utils.NewAWSSigV4MCPClient(httpClient, config.AWSSigV4, config.ConnectionString.GetValue())
+	if err != nil {
+		return nil, misconfiguredError{fmt.Errorf("%w in client '%s'", err, config.Name)}
+	}
+	return signed, nil
+}
+
+// buildUnsignedTLSHTTPClient is buildTLSHTTPClient without SigV4 signing.
+func (m *MCPManager) buildUnsignedTLSHTTPClient(config *schemas.MCPClientConfig) (*http.Client, error) {
 	return m.buildTLSHTTPClientWithProxy(config, network.DefaultProxyFunc(network.ClientPurposeAPI))
 }
 
@@ -4104,10 +4214,18 @@ func (m *MCPManager) createOpenAPIConnection(ctx context.Context, config *schema
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to build HTTP client for OpenAPI upstream: %w", err)
 	}
+	// The spec URL is not the upstream API, so a signing client fetches it unsigned.
+	specClient := httpClient
+	if config.AuthType == schemas.MCPAuthTypeAWSSigV4 {
+		if specClient, err = m.buildUnsignedTLSHTTPClient(config); err != nil {
+			return nil, nil, fmt.Errorf("failed to build HTTP client for the OpenAPI spec: %w", err)
+		}
+	}
 	srv, err := factory(ctx, config, schemas.InProcessServerDeps{
-		HTTPClient: httpClient,
-		Headers:    m.openAPIHeaderResolver(config, staticHeaders),
-		Logger:     m.logger,
+		HTTPClient:     httpClient,
+		SpecHTTPClient: specClient,
+		Headers:        m.openAPIHeaderResolver(config, staticHeaders),
+		Logger:         m.logger,
 	})
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to synthesize MCP server from OpenAPI spec: %w", err)
