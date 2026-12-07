@@ -3244,6 +3244,26 @@ func TestToAnthropicChatRequest_DisplayOnly(t *testing.T) {
 			expectType: "disabled",
 		},
 		{
+			// With both set the converter sends the temperature and drops top_p, so
+			// only the temperature can clash with thinking.
+			name:  "Sonnet 4.6 with temperature 1 and top_p 0.5 is adaptive",
+			model: "claude-sonnet-4-6",
+			mutate: func(p *schemas.ChatParameters) {
+				p.Temperature = new(1.0)
+				p.TopP = new(0.5)
+			},
+			expectType:    "adaptive",
+			expectDisplay: true,
+		},
+		{
+			name:  "Sonnet 4.6 with top_p 0.5 stays disabled",
+			model: "claude-sonnet-4-6",
+			mutate: func(p *schemas.ChatParameters) {
+				p.TopP = new(0.5)
+			},
+			expectType: "disabled",
+		},
+		{
 			// Opus 5.5 never receives sampling parameters, so they cannot clash with thinking.
 			name:  "Opus 5.5 with temperature 0 is adaptive",
 			model: "claude-opus-5-5",
