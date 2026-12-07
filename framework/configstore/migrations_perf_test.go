@@ -660,6 +660,13 @@ func TestMigrationAddOauthUpstreamKindPerf(t *testing.T) {
 	for _, ndb := range dbs {
 		t.Run(ndb.name, func(t *testing.T) {
 			db, ctx := ndb.db, context.Background()
+			if ndb.name == "sqlite" {
+				t.Cleanup(func() {
+					if sqlDB, err := db.DB(); err == nil {
+						_ = sqlDB.Close()
+					}
+				})
+			}
 			seedSyntheticMCPClients(t, db, perfSyntheticClientCount)
 			bulkInsertOauthTokens(t, db, perfSharedTokenCount)
 			bulkInsertOauthUserTokens(t, db, perfPerUserTokenCount, perfSyntheticClientCount)

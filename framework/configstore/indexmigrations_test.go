@@ -644,3 +644,57 @@ func TestMigrationAddOauthUpstreamKindIndexes(t *testing.T) {
 		})
 	}
 }
+
+// TestOauthUpstreamKindRollbackKeepsEveryIndex rolls back both upstream kind
+// migrations and checks the tables keep every index they had before them, the
+// restored MCP uniques and the flows state index included: SQLite's DropColumn
+// rebuilds a table without its indexes.
+func TestOauthUpstreamKindRollbackKeepsEveryIndex(t *testing.T) {
+	for _, ndb := range indexMigrationDBs(t) {
+		t.Run(ndb.name, func(t *testing.T) {
+			db, ctx := ndb.db, context.Background()
+			require.NoError(t, db.Migrator().CreateTable(&tables.TableMCPOauthToken{}, &tables.TableMCPOauthFlow{}))
+			for _, ix := range oauthUpstreamKindReplacedIndexes {
+				require.NoError(t, ensurePartialIndexConcurrently(db, ix.table, ix.name, ix.definition, ix.where, ix.unique))
+			}
+			// The tables are built from today's structs, so agent_name's own index
+			// is the one index a database from before the migrations lacks.
+			want := map[string][]string{}
+			for _, table := range []string{"mcp_oauth_tokens", "mcp_oauth_flows"} {
+				for _, name := range tableIndexNames(t, db, table) {
+					if name != "idx_"+table+"_agent_name" {
+						want[table] = append(want[table], name)
+					}
+				}
+			}
+			require.Contains(t, want["mcp_oauth_flows"], "idx_mcp_oauth_flows_state")
+			for _, ix := range oauthUpstreamKindReplacedIndexes {
+				require.Contains(t, want[ix.table], ix.name)
+			}
+
+			require.NoError(t, migrationAddOauthUpstreamKindColumns(ctx, db, testMigrationLogger))
+			require.NoError(t, migrationAddOauthUpstreamKindIndexes(ctx, db, testMigrationLogger))
+			require.NoError(t, oauthUpstreamKindIndexesMigration(ctx, "add_oauth_upstream_kind_indexes").Rollback(db))
+			require.NoError(t, oauthUpstreamKindColumnsMigration(ctx, testMigrationLogger, "add_oauth_upstream_kind_columns").Rollback(db))
+			for table, names := range want {
+				assert.ElementsMatch(t, names, tableIndexNames(t, db, table), table)
+				for _, column := range []string{"agent_name", "upstream_kind"} {
+					assert.False(t, db.Migrator().HasColumn(table, column), "%s.%s must be dropped", table, column)
+				}
+			}
+		})
+	}
+}
+
+// tableIndexNames lists the indexes on table, leaving out SQLite's automatic
+// primary key indexes.
+func tableIndexNames(t *testing.T, db *gorm.DB, table string) []string {
+	t.Helper()
+	var names []string
+	query := "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = ? AND name NOT LIKE 'sqlite_autoindex_%'"
+	if db.Dialector.Name() == "postgres" {
+		query = "SELECT indexname FROM pg_indexes WHERE schemaname = current_schema() AND tablename = ? AND indexname NOT LIKE '%_pkey'"
+	}
+	require.NoError(t, db.Raw(query, table).Scan(&names).Error)
+	return names
+}
