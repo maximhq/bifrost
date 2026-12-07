@@ -73,6 +73,9 @@ type Store struct {
 	supportedResponseTypes *livestore.Table[string, []string]                            // model → [chat_completion, responses, …]
 	supportedParams        *livestore.Table[string, []string]                            // model → [temperature, top_p, …]
 	modelParameterKeys     slot[[]string]                                                // usable parameter rows, including empty allowlists
+	capabilityPresence     slot[capabilityPresence]                                      // providers those rows and their patches can answer for
+	capabilityPresenceAll  atomic.Pointer[capabilityPresence]                            // sheet presence plus patch providers, rebuilt whole
+	presenceRebuildMu      sync.Mutex                                                    // serializes rebuildCapabilityPresence; taken with no other lock held
 	modelParamsSyncMu      sync.Mutex                                                    // serialize DB snapshot, write, and publication
 
 	// onModelParametersApplied fires after a model-parameters reload lands, so
@@ -95,11 +98,12 @@ type Store struct {
 	// Datasheet entry overrides (entryoverrides.go): user edits merged over
 	// pricingData and the model-parameters rows on every load. Lock order is
 	// mu → entryOverridesMu.
-	entryOverridesMu      sync.RWMutex
-	entryOverridesWriteMu sync.Mutex // serializes read-modify-install of the set; taken before mu
-	entryOverrides        slot[[]EntryOverride]
-	paramsPatches         slot[map[string]paramsPatch]     // provider|model → params patches in apply order
-	paramsUpstream        slot[map[string]json.RawMessage] // provider|model → upstream blob a patch replaced
+	entryOverridesMu         sync.RWMutex
+	entryOverridesWriteMu    sync.Mutex // serializes read-modify-install of the set; taken before mu
+	entryOverrides           slot[[]EntryOverride]
+	paramsPatches            slot[map[string]paramsPatch]     // provider|model → params patches in apply order
+	patchCapabilityProviders slot[map[string]struct{}]        // lowercased providers with a params patch
+	paramsUpstream           slot[map[string]json.RawMessage] // provider|model → upstream blob a patch replaced
 
 	// Undo log for entry overrides, under mu.
 	pricingUpstream    *livestore.Table[string, configstoreTables.TableModelPricing] // upstream rows an override replaced
