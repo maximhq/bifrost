@@ -816,6 +816,9 @@ func (p *OAuth2Provider) InitiateOAuthFlow(ctx context.Context, config *schemas.
 			discover = DiscoverTokenEndpointMetadata
 		}
 		metadata, err := discover(ctx, config.ServerURL)
+		if errors.Is(err, ErrProxiedLookupUnavailable) { // a retry may succeed: no manual endpoints asked for
+			return nil, fmt.Errorf("OAuth discovery did not start: %w", err)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("%w: %w. Please provide authorize_url, token_url, and registration_url manually", ErrOAuthDiscoveryFailed, err)
 		}

@@ -2,7 +2,7 @@
 // Run directly: `node run-proxy-matrix.test.mjs`. No proxies, no gateway, no network: the
 // script's pure shell helpers are extracted and run on their own.
 import assert from "node:assert";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -347,9 +347,22 @@ await test("assert_cell_routes reads a manifest whose path holds a double quote,
   }
 });
 
+// check-egress-allowlist.sh parses the workflows with PyYAML. Without it the checker stops
+// at its import and reports on no job, so a test that runs it first asserts the module is
+// there and names how to get it. `make test-harness-runner-lib` installs it when missing.
+function requireEgressCheckPrerequisites() {
+  const probe = spawnSync("python3", ["-c", "import yaml"], { encoding: "utf8" });
+  assert.strictEqual(
+    probe.status,
+    0,
+    "check-egress-allowlist.sh needs PyYAML for python3, which is missing. Run `make test-harness-runner-lib`, or install it with: python3 -m pip install --require-hashes -r .github/workflows/requirements/pyyaml.txt",
+  );
+}
+
 // workflow-lint runs check-egress-allowlist.sh, which requires every host the harness
 // sources name to be allowlisted (or exempted) in each job that runs the harness.
 await test("the test-proxy-e2e job passes the egress allowlist check", () => {
+  requireEgressCheckPrerequisites();
   let stderr = "";
   try {
     execFileSync("bash", [path.join(REPO_ROOT, ".github/workflows/scripts/check-egress-allowlist.sh"), path.join(REPO_ROOT, ".github/workflows/release-pipeline.yml")], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
@@ -358,6 +371,114 @@ await test("the test-proxy-e2e job passes the egress allowlist check", () => {
   }
   const line = stderr.split("\n").find((l) => l.includes("job 'test-proxy-e2e'"));
   assert.ok(!line, line);
+});
+
+// proxyEgressFailure runs the egress check on a copy of release-pipeline.yml whose
+// test-proxy-e2e allowlist drops `hosts`, optionally against another copy of the harness
+// collection, and returns that job's FAIL line ("" when it passes).
+function proxyEgressFailure(hosts, collection) {
+  requireEgressCheckPrerequisites();
+  const workflow = readFileSync(path.join(REPO_ROOT, ".github/workflows/release-pipeline.yml"), "utf8");
+  const start = workflow.indexOf("\n  test-proxy-e2e:");
+  const end = workflow.indexOf("\n      - name: Checkout repository", start);
+  assert.ok(start >= 0 && end > start, "test-proxy-e2e harden-runner block not found");
+  let block = workflow.slice(start, end);
+  for (const host of hosts) {
+    const entry = `            ${host}:443\n`;
+    assert.ok(block.includes(entry), `${host} is not in the test-proxy-e2e allowlist`);
+    block = block.replace(entry, "");
+  }
+  const dir = mkdtempSync(path.join(tmpdir(), "egress-scope-"));
+  try {
+    const file = path.join(dir, "release-pipeline.yml");
+    writeFileSync(file, workflow.slice(0, start) + block + workflow.slice(end));
+    const env = { ...process.env };
+    if (collection) {
+      env.EGRESS_CHECK_COLLECTION = path.join(dir, "provider-harness.json");
+      writeFileSync(env.EGRESS_CHECK_COLLECTION, JSON.stringify(collection));
+    }
+    try {
+      execFileSync("bash", [path.join(REPO_ROOT, ".github/workflows/scripts/check-egress-allowlist.sh"), file], { encoding: "utf8", env, stdio: ["ignore", "pipe", "pipe"] });
+      return "";
+    } catch (err) {
+      return String(err.stderr).split("\n").find((l) => l.includes("job 'test-proxy-e2e'") || l.includes("::error::")) || String(err.stderr);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+// The proxy job runs only the rows proxy-smoke-manifest.json selects, so the check holds it
+// to those rows, the seeded config, the manifest's provider and token hosts and the hosts a
+// provider builds from its seeded keys (the regional Vertex host as well as the global one),
+// each as an exact host:port entry: a pattern match on a sibling host does not stand in for one.
+await test("the test-proxy-e2e egress check is scoped to the rows the proxy manifest selects", () => {
+  const block = readFileSync(path.join(REPO_ROOT, ".github/workflows/release-pipeline.yml"), "utf8").split("\n  test-proxy-e2e:")[1].split("\n      - name: Checkout repository")[0];
+  for (const host of ["cdn.jsdelivr.net", "texttospeech.googleapis.com"]) {
+    assert.ok(!block.includes(`${host}:443`), `${host} is reached by no selected row, yet test-proxy-e2e allowlists it`);
+  }
+  assert.ok(block.includes("router.huggingface.co:443"), "router.huggingface.co must stay allowlisted for the Hugging Face case below");
+  for (const host of ["api.anthropic.com", "oauth2.googleapis.com", "storage.googleapis.com", "huggingface.co", "aiplatform.googleapis.com", "us-central1-aiplatform.googleapis.com", "bedrock-runtime.us-east-1.amazonaws.com"]) {
+    const line = proxyEgressFailure([host]);
+    assert.ok(line.includes(`${host}:443`), `dropping ${host} from test-proxy-e2e passed the check: ${line}`);
+  }
+});
+
+// collectionWithProbe returns a copy of the harness collection that `mutate` changed, where
+// rows(folder, name) lists every request with that folder and name.
+function collectionWithProbe(mutate) {
+  const collection = JSON.parse(readFileSync(path.join(REPO_ROOT, "tests/e2e/api/collections/provider-harness.json"), "utf8"));
+  const rows = (folder, name) => {
+    const out = [];
+    const walk = (items, parent) => {
+      for (const it of items || []) {
+        if (Array.isArray(it.item)) walk(it.item, it.name);
+        else if (parent === folder && it.name === name) out.push(it);
+      }
+    };
+    walk(collection.item, "");
+    return out;
+  };
+  mutate(collection, rows);
+  return collection;
+}
+
+const addScript = (item, listen, line) => {
+  item.event = item.event || [];
+  item.event.push({ listen, script: { type: "text/javascript", exec: [line] } });
+};
+
+const probeRequest = (name, url, testLine) => ({
+  name,
+  event: testLine ? [{ listen: "test", script: { type: "text/javascript", exec: [testLine] } }] : [],
+  request: { method: "GET", header: [], url },
+});
+
+// The census is the runner's own selection: every row a manifest key matches, the producers
+// its scripts read, and the cleanup rows of producers that run. A host reached only through
+// one of those paths fails the check.
+await test("the test-proxy-e2e egress check requires hosts reached only through the runner's selection", () => {
+  const second = collectionWithProbe((_, rows) => {
+    const matches = rows("Gemini / GenAI (10 latest)", "gemini/gemini-2.5-flash");
+    assert.ok(matches.length > 1, "the manifest key no longer matches two rows");
+    addScript(matches[1], "test", "// https://second-row.egress-probe.dev/check");
+  });
+  const secondLine = proxyEgressFailure([], second);
+  assert.ok(secondLine.includes("second-row.egress-probe.dev:443"), `a host in the second matching row passed the check: ${secondLine}`);
+
+  const producer = collectionWithProbe((collection, rows) => {
+    addScript(rows("OpenAI (10 latest)", "openai/gpt-4o-mini")[0], "prerequest", 'pm.collectionVariables.get("egressProbeToken");');
+    collection.item.unshift({ name: "egress probe producers", item: [probeRequest("egress probe token", "https://script-producer.egress-probe.dev/token", 'pm.collectionVariables.set("egressProbeToken", "1");')] });
+  });
+  const producerLine = proxyEgressFailure([], producer);
+  assert.ok(producerLine.includes("script-producer.egress-probe.dev:443"), `a host in a script-read producer passed the check: ${producerLine}`);
+
+  const cleanup = collectionWithProbe((collection, rows) => {
+    addScript(rows("OpenAI (10 latest)", "openai/gpt-4o-mini")[0], "test", 'pm.collectionVariables.set("egressProbeObject", "1");');
+    collection.item.push({ name: "egress probe cleanups", item: [probeRequest("cleanup: egress probe object", "https://cleanup-row.egress-probe.dev/{{egressProbeObject}}")] });
+  });
+  const cleanupLine = proxyEgressFailure([], cleanup);
+  assert.ok(cleanupLine.includes("cleanup-row.egress-probe.dev:443"), `a host in an included cleanup row passed the check: ${cleanupLine}`);
 });
 
 // The manifest's hosts are regular expressions (api\.openai\.com), read into bash and
