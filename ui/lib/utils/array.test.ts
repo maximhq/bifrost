@@ -23,6 +23,11 @@ describe("parseListWithRegexEntriesFromText", () => {
 		expect(parseListWithRegexEntriesFromText(entries.join(", "))).toEqual(entries);
 	});
 
+	it("treats a brace or parenthesis inside a regex character class as a literal", () => {
+		expect(parseListWithRegexEntriesFromText("regex:x-[{(]a, x-secret, x-new")).toEqual(["regex:x-[{(]a", "x-secret", "x-new"]);
+		expect(parseListWithRegexEntriesFromText("regex:x-[a,}]b, x-c")).toEqual(["regex:x-[a,}]b", "x-c"]);
+	});
+
 	it("returns no entries for empty text", () => {
 		expect(parseListWithRegexEntriesFromText("")).toEqual([]);
 		expect(parseListWithRegexEntriesFromText(undefined)).toEqual([]);

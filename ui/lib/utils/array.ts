@@ -15,16 +15,18 @@ export const isArrayOverlapping = <T>(array1: T[], array2: T[]): boolean => {
 };
 // parseListWithRegexEntriesFromText splits a comma-separated list whose entries may be
 // `regex:<pattern>`. A comma inside an open (), [] or {} of a regex entry belongs to the
-// pattern (as in `regex:x-[a,b]` or `regex:x-a{1,3}`), so it does not end the entry.
+// pattern (as in `regex:x-[a,b]` or `regex:x-a{1,3}`), so it does not end the entry. Inside
+// a character class every character up to the closing ] is literal.
 export const parseListWithRegexEntriesFromText = (text?: string): string[] => {
 	if (!text) return [];
 	const entries: string[] = [];
 	let current = "";
 	let depth = 0;
+	let inClass = false;
 	let escaped = false;
 	for (const char of text) {
 		const inRegex = current.trimStart().startsWith("regex:");
-		if (char === "," && depth === 0) {
+		if (char === "," && depth === 0 && !inClass) {
 			entries.push(current);
 			current = "";
 			continue;
@@ -35,9 +37,13 @@ export const parseListWithRegexEntriesFromText = (text?: string): string[] => {
 			escaped = false;
 		} else if (char === "\\") {
 			escaped = true;
-		} else if (char === "(" || char === "[" || char === "{") {
+		} else if (inClass) {
+			inClass = char !== "]";
+		} else if (char === "[") {
+			inClass = true;
+		} else if (char === "(" || char === "{") {
 			depth++;
-		} else if ((char === ")" || char === "]" || char === "}") && depth > 0) {
+		} else if ((char === ")" || char === "}") && depth > 0) {
 			depth--;
 		}
 	}
