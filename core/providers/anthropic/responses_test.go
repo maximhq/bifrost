@@ -726,11 +726,10 @@ func TestToAnthropicResponsesRequest_ContextManagement_UnsupportedProviderExtraP
 	}
 }
 
-// TestContextManagement_ClearToolUsesKeepsClearAtLeast covers issue #10460: the
-// clear_tool_uses_20250919 edit's clear_at_least field was tagged clear_at_last,
-// so it was dropped on decode and never reached Anthropic. Every route that
-// decodes context_management into the typed struct must carry it to the
-// outgoing body.
+// TestContextManagement_ClearToolUsesKeepsClearAtLeast checks that the
+// clear_at_least field of a clear_tool_uses_20250919 edit survives conversion
+// from each route that decodes context_management into the typed struct to the
+// outgoing context edit.
 func TestContextManagement_ClearToolUsesKeepsClearAtLeast(t *testing.T) {
 	const cm = `{"edits":[{"type":"clear_tool_uses_20250919","trigger":{"type":"input_tokens","value":15000},"keep":{"type":"tool_uses","value":2},"clear_at_least":{"type":"input_tokens","value":35000}}]}`
 	const want = `"clear_at_least":{"type":"input_tokens","value":35000}`
