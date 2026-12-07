@@ -449,9 +449,9 @@ func InferenceOuterMiddlewares(tm *TracingMiddleware, cors *CorsMiddleware) []sc
 	return []schemas.BifrostHTTPMiddleware{tm.Middleware(), RecoveryMiddleware(cors)}
 }
 
-// corsMiddlewareConfig is an immutable snapshot of the CORS-relevant client config.
-// The slices are cloned at construction so a hot reload mutating the source
-// ClientConfig in place cannot race with in-flight requests reading these fields.
+// corsMiddlewareConfig is an immutable snapshot of the CORS-relevant client settings,
+// rebuilt by UpdateConfig when they are reloaded. The slices are cloned at construction,
+// so the snapshot never aliases the shared record.
 type corsMiddlewareConfig struct {
 	dumpErrorsInConsoleLogs bool
 	allowedOrigins          []string
@@ -477,17 +477,18 @@ func corsAllowHeaders(configured []string) string {
 	return strings.Join(headers, ", ")
 }
 
-// newCorsMiddlewareConfig builds an immutable snapshot from the live config,
-// cloning the slices so the snapshot never aliases the shared ClientConfig.
+// newCorsMiddlewareConfig builds an immutable snapshot from the client settings,
+// cloning the slices so the snapshot never aliases the shared record.
 func newCorsMiddlewareConfig(config *lib.Config) *corsMiddlewareConfig {
-	if config == nil || config.ClientConfig == nil {
+	if config == nil {
 		return nil
 	}
+	cc := config.ClientSettings()
 	return &corsMiddlewareConfig{
-		dumpErrorsInConsoleLogs: config.ClientConfig.DumpErrorsInConsoleLogs,
-		allowedOrigins:          slices.Clone(config.ClientConfig.AllowedOrigins),
-		allowedHeaders:          slices.Clone(config.ClientConfig.AllowedHeaders),
-		allowHeaders:            corsAllowHeaders(config.ClientConfig.AllowedHeaders),
+		dumpErrorsInConsoleLogs: cc.DumpErrorsInConsoleLogs,
+		allowedOrigins:          slices.Clone(cc.AllowedOrigins),
+		allowedHeaders:          slices.Clone(cc.AllowedHeaders),
+		allowHeaders:            corsAllowHeaders(cc.AllowedHeaders),
 	}
 }
 
@@ -666,8 +667,8 @@ const (
 
 // requestBodyCap is the configured request body cap in bytes, 100 MiB when unset.
 func requestBodyCap(config *lib.Config) int {
-	if config != nil && config.ClientConfig != nil && config.ClientConfig.MaxRequestBodySizeMB > 0 {
-		return config.ClientConfig.MaxRequestBodySizeMB * 1024 * 1024
+	if config != nil && config.ClientSettings().MaxRequestBodySizeMB > 0 {
+		return config.ClientSettings().MaxRequestBodySizeMB * 1024 * 1024
 	}
 	return 100 * 1024 * 1024
 }
@@ -1858,14 +1859,19 @@ type AuthMiddleware struct {
 	setupToken     atomic.Pointer[string] // the configured setup token, kept for the life of the process
 }
 
-// InitAuthMiddleware initializes the auth middleware. The tempTokens service
+// InitAuthMiddleware initializes the auth middleware. clientSettings is the client settings in
+// effect (lib.Config.ClientSettings); the whitelisted routes, allowed origins and temp-token
+// setting start from it, and each client settings reload updates them. The tempTokens service
 // is optional and still gated by client config — when nil or disabled, the
 // temp-token fallback path is skipped. configuredSetupToken is the operator-
 // provisioned bootstrap token resolved from config.json/env (see
 // lib.resolveSetupToken); pass "" when the operator hasn't configured one.
-func InitAuthMiddleware(store configstore.ConfigStore, wsTicketStore *WSTicketStore, tempTokensService *temptoken.Service, configuredSetupToken string) (*AuthMiddleware, error) {
+func InitAuthMiddleware(store configstore.ConfigStore, clientSettings *configstore.ClientConfig, wsTicketStore *WSTicketStore, tempTokensService *temptoken.Service, configuredSetupToken string) (*AuthMiddleware, error) {
 	if store == nil {
 		return nil, fmt.Errorf("store is not present")
+	}
+	if clientSettings == nil {
+		return nil, fmt.Errorf("client settings are not present")
 	}
 	authConfig, err := store.GetAuthConfig(context.Background())
 	if err != nil {
@@ -1904,17 +1910,9 @@ func InitAuthMiddleware(store configstore.ConfigStore, wsTicketStore *WSTicketSt
 		}
 	}
 
-	// Load whitelisted routes from client config
-	clientConfig, err := store.GetClientConfig(context.Background())
-	if err == nil && clientConfig != nil {
-		am.whitelistedRoutes.Store(&clientConfig.WhitelistedRoutes)
-		am.allowedOrigins.Store(&clientConfig.AllowedOrigins)
-		am.tempTokensEnabled.Store(clientConfig.MCPEnableTempTokenAuth)
-	} else {
-		emptyRoutes := []string{}
-		am.whitelistedRoutes.Store(&emptyRoutes)
-		am.tempTokensEnabled.Store(false)
-	}
+	am.UpdateWhitelistedRoutes(clientSettings.WhitelistedRoutes)
+	am.UpdateAllowedOrigins(clientSettings.AllowedOrigins)
+	am.UpdateTempTokenAuthEnabled(clientSettings.MCPEnableTempTokenAuth)
 
 	return am, nil
 }
@@ -2021,6 +2019,18 @@ func isSameOrigin(origin, host string) bool {
 	return ok && originPort == requestPort && strings.EqualFold(originHost, requestHost)
 }
 
+// isOwnOrigin reports whether origin is the origin this request was sent to: isSameOrigin on
+// the host, plus the scheme where the request's is known. http://host and https://host are
+// different origins, so a request that arrived over HTTPS does not take a plain-http page on
+// the same host for its own. The reverse is not refused: a proxy that terminates TLS without
+// reporting it leaves the request looking like http while the dashboard's origin is https.
+func isOwnOrigin(ctx *fasthttp.RequestCtx, origin string) bool {
+	if len(origin) >= 7 && strings.EqualFold(origin[:7], "http://") && lib.RequestIsHTTPS(ctx) {
+		return false
+	}
+	return isSameOrigin(origin, string(ctx.Host()))
+}
+
 // splitOriginHostPort splits a host[:port] (an IPv6 host in brackets) into the host and its port,
 // defaultPort when none is given. ok is false for an empty host or a port that is not a number.
 func splitOriginHostPort(hostport, defaultPort string) (host, port string, ok bool) {
@@ -2088,11 +2098,42 @@ func refuseCrossOriginOnOpenAPI(ctx *fasthttp.RequestCtx, allowedOrigins []strin
 	if origin == "" {
 		return false
 	}
-	if originExplicitlyAllowed(origin, allowedOrigins) || isSameOrigin(origin, string(ctx.Host())) {
+	if originExplicitlyAllowed(origin, allowedOrigins) || isOwnOrigin(ctx, origin) {
 		return false
 	}
 	SendError(ctx, fasthttp.StatusForbidden, fmt.Sprintf("Cross-origin requests to the management API from %q are refused while dashboard auth is disabled; enable dashboard authentication, or list the origin explicitly in client_config.allowed_origins (localhost origins are always allowed).", origin))
 	return true
+}
+
+// RefuseCrossOriginOnOpenInference applies to inference routes the rule the management API and
+// /mcp already follow while no credential is required. With enforce_auth_on_inference off the
+// gateway answers anyone who can route to it, on the assumption that network position is the
+// control. A web page open in a browser on that network has the same position, and the default
+// allowed_origins of "*" would let any site call the gateway, and through it any auto-executed
+// tool, from the visitor's browser. So while no credential is required, a request carrying an
+// Origin header reaches an inference route only from the gateway's own origin (the bundled
+// dashboard), a localhost origin, or an origin the operator listed by name; the bare "*" does
+// not count.
+//
+// Requests without an Origin (SDKs, CLIs, servers) are unaffected, and so is every deployment
+// that requires a credential: there allowed_origins applies exactly as configured. The settings
+// are read per request, so a change takes effect without a restart.
+func RefuseCrossOriginOnOpenInference(config *lib.Config) schemas.BifrostHTTPMiddleware {
+	return func(next fasthttp.RequestHandler) fasthttp.RequestHandler {
+		return func(ctx *fasthttp.RequestCtx) {
+			origin := string(ctx.Request.Header.Peek("Origin"))
+			if origin == "" || config == nil {
+				next(ctx)
+				return
+			}
+			settings := config.ClientSettings()
+			if settings.EnforceAuthOnInference || originExplicitlyAllowed(origin, settings.AllowedOrigins) || isOwnOrigin(ctx, origin) {
+				next(ctx)
+				return
+			}
+			SendError(ctx, fasthttp.StatusForbidden, fmt.Sprintf("Requests from origin %q are refused while enforce_auth_on_inference is off; require authentication on inference, or list the origin explicitly in client_config.allowed_origins (localhost origins are always allowed).", origin))
+		}
+	}
 }
 
 // UpdateTempTokenAuthEnabled updates whether scoped temp-token fallback auth is accepted.

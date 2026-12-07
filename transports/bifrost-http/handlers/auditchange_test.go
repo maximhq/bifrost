@@ -28,6 +28,7 @@ import (
 	"github.com/maximhq/bifrost/plugins/routing/complexity"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
+	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 	"gorm.io/gorm"
 )
@@ -158,6 +159,46 @@ func TestAuditChange_VirtualKeyUpdate(t *testing.T) {
 		t.Fatalf("before/after descriptions got %q/%q, want first/second", before.Description, after.Description)
 	}
 	requireNoSecret(t, change, value)
+}
+
+// reloadFailingAuditGovernanceManager fails ReloadVirtualKey once failReload is set.
+type reloadFailingAuditGovernanceManager struct {
+	auditTestGovernanceManager
+	failReload *bool
+}
+
+// ReloadVirtualKey fails after the test sets failReload, as a lost in-memory reload would.
+func (m reloadFailingAuditGovernanceManager) ReloadVirtualKey(ctx context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableVirtualKey, error) {
+	if *m.failReload {
+		return nil, errors.New("reload failed")
+	}
+	return m.auditTestGovernanceManager.ReloadVirtualKey(ctx, id, opts...)
+}
+
+// TestAuditChange_VirtualKeyUpdateRecordedWhenReloadFails pins that a committed key update is
+// audited even when the in-memory reload after it fails and the handler answers 500.
+func TestAuditChange_VirtualKeyUpdateRecordedWhenReloadFails(t *testing.T) {
+	h, store := newAuditVKHandler(t)
+	_, vkID, _ := createAuditVK(t, h, store)
+	failReload := true
+	h.manager = reloadFailingAuditGovernanceManager{auditTestGovernanceManager: h.manager.(auditTestGovernanceManager), failReload: &failReload}
+
+	ctx := newTestRequestCtx(`{"description":"second"}`)
+	ctx.SetUserValue("vk_id", vkID)
+	h.updateVirtualKey(ctx)
+	if code := ctx.Response.StatusCode(); code != fasthttp.StatusInternalServerError {
+		t.Fatalf("expected 500 from the reload, got %d: %s", code, ctx.Response.Body())
+	}
+	change := requireSingleAuditChange(t, ctx, "virtual_key.updated")
+	var after struct {
+		Description string `json:"description"`
+	}
+	if err := json.Unmarshal(change.After, &after); err != nil {
+		t.Fatalf("decode after: %v", err)
+	}
+	if after.Description != "second" {
+		t.Fatalf("after snapshot got description %q, want the saved second", after.Description)
+	}
 }
 
 func TestAuditChange_VirtualKeyUpdateRejectedRecordsNothing(t *testing.T) {
@@ -311,12 +352,9 @@ func TestAuditChange_MCPClientUpdateRecordedWhenVKAssignmentFails(t *testing.T) 
 		ConnectionType: schemas.MCPConnectionTypeHTTP,
 		AuthType:       schemas.MCPAuthTypeNone,
 	}
-	store := &lib.Config{
-		MCPConfig:    &schemas.MCPConfig{},
-		ClientConfig: &configstore.ClientConfig{},
-	}
+	store := libtest.WithSettings(t, &lib.Config{MCPConfig: &schemas.MCPConfig{}}, libtest.Settings{Client: &configstore.ClientConfig{}})
 	libtest.MCPClients(t, store, existing)
-	cfgStore := &auditVKUpdateStore{}
+	cfgStore := &auditVKUpdateStore{mockUpdateConfigStore{stored: mcpClientRow(existing)}}
 	store.ConfigStore = cfgStore
 	h := &MCPHandler{store: store, manager: &fakeMCPManagerVerifyOnly{}, governanceManager: pricingOverrideTestGovernanceManager{}}
 
@@ -367,7 +405,7 @@ func TestAuditChange_MCPClientDeleteRecordedWhenRuntimeRemovalFails(t *testing.T
 	}); err != nil {
 		t.Fatalf("create client: %v", err)
 	}
-	h := &MCPHandler{store: &lib.Config{LiveStore: liveStoreForTest(t), ConfigStore: cfgStore, ClientConfig: &configstore.ClientConfig{}}, manager: failingRemoveMCPManager{}, governanceManager: pricingOverrideTestGovernanceManager{}}
+	h := &MCPHandler{store: libtest.WithSettings(t, &lib.Config{LiveStore: liveStoreForTest(t), ConfigStore: cfgStore}, libtest.Settings{Client: &configstore.ClientConfig{}}), manager: failingRemoveMCPManager{}, governanceManager: pricingOverrideTestGovernanceManager{}}
 
 	var req fasthttp.Request
 	req.Header.SetMethod(fasthttp.MethodDelete)
@@ -384,20 +422,26 @@ func TestAuditChange_MCPClientDeleteRecordedWhenRuntimeRemovalFails(t *testing.T
 	}
 }
 
-// failingProxyReloadManager fails the proxy reload after the config is saved.
-type failingProxyReloadManager struct {
+// failingSettingsReloadManager fails the client and proxy reloads after the config is saved.
+type failingSettingsReloadManager struct {
 	stubConfigManager
 }
 
-func (failingProxyReloadManager) ReloadProxyConfig(context.Context, *configstoreTables.GlobalProxyConfig) error {
-	return errors.New("reload failed")
+// ReloadClientConfigFromConfigStore fails as a re-read that still fails after its retries does.
+func (failingSettingsReloadManager) ReloadClientConfigFromConfigStore(context.Context, ...livestore.RefreshOption) error {
+	return &lib.SavedNotAppliedError{Err: errors.New("reload failed")}
+}
+
+// ReloadProxyConfig fails as a re-read that still fails after its retries does.
+func (failingSettingsReloadManager) ReloadProxyConfig(context.Context, ...livestore.RefreshOption) error {
+	return &lib.SavedNotAppliedError{Err: errors.New("reload failed")}
 }
 
 // TestAuditChange_ProxyConfigRecordedWhenReloadFails pins that a saved proxy
 // config is audited even when the live reload after it fails.
 func TestAuditChange_ProxyConfigRecordedWhenReloadFails(t *testing.T) {
 	SetLogger(&mockLogger{})
-	h := &ConfigHandler{store: &lib.Config{ConfigStore: setupPricingOverrideHandlerStore(t)}, manager: failingProxyReloadManager{}, pluginManager: noopPluginManager{}}
+	h := &ConfigHandler{store: &lib.Config{ConfigStore: setupPricingOverrideHandlerStore(t)}, manager: failingSettingsReloadManager{}}
 
 	ctx := newTestRequestCtx(`{"enabled":false,"type":"http","url":"http://proxy.example:8080"}`)
 	h.updateProxyConfig(ctx)
@@ -446,7 +490,7 @@ func TestAuditChange_SnapshotReadFailureBlocksWrite(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			cfgStore := &snapshotReadFailingStore{}
-			h := &ConfigHandler{store: &lib.Config{ConfigStore: cfgStore}, manager: stubConfigManager{}, pluginManager: noopPluginManager{}}
+			h := &ConfigHandler{store: &lib.Config{ConfigStore: cfgStore}, manager: stubConfigManager{}}
 			body := `{"theme":"dark"}`
 			if name == "proxy" {
 				body = `{"enabled":false,"type":"http","url":""}`
@@ -533,7 +577,7 @@ func TestAuditChange_ProxyURLPasswordMaskedWhenURLDoesNotParse(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("seed proxy config: %v", err)
 	}
-	h := &ConfigHandler{store: &lib.Config{ConfigStore: store}, manager: &proxyReloadRecorder{}, pluginManager: noopPluginManager{}}
+	h := &ConfigHandler{store: &lib.Config{ConfigStore: store}, manager: &proxyReloadRecorder{}}
 
 	ctx := newTestRequestCtx(`{"enabled":false,"type":"http","url":"http://alice:<redacted>@proxy.example:bad"}`)
 	h.updateProxyConfig(ctx)
@@ -573,7 +617,18 @@ func (m *commitPointTestManager) ReloadVirtualKey(ctx context.Context, id string
 	return vk, err
 }
 
-func (m *commitPointTestManager) RemoveVirtualKey(context.Context, string) error { return nil }
+// RemoveVirtualKey does nothing.
+func (m *commitPointTestManager) RemoveVirtualKey(context.Context, string) error {
+	return nil
+}
+
+// RemoveModelConfig fails when fail names it.
+func (m *commitPointTestManager) RemoveModelConfig(context.Context, string) error {
+	if m.fail == "RemoveModelConfig" {
+		return errCommitPointInjected
+	}
+	return nil
+}
 
 func (m *commitPointTestManager) ReloadTeam(ctx context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableTeam, error) {
 	if m.fail == "ReloadTeam" {
@@ -921,6 +976,31 @@ func TestCommitPoint_ProviderGovernanceRecordedWhenUsageResetFails(t *testing.T)
 	}
 }
 
+// TestCommitPoint_ProviderGovernanceRemovalAnswersSavedNotLoadedWhenMemoryFails checks a provider
+// governance update that removes every limit, which deletes the provider's model config, records
+// the change and answers the saved-but-not-loaded 500 when the model config cannot leave memory.
+func TestCommitPoint_ProviderGovernanceRemovalAnswersSavedNotLoadedWhenMemoryFails(t *testing.T) {
+	h, manager, store := newCommitPointGovernanceHandler(t)
+	if err := store.AddProvider(context.Background(), schemas.OpenAI, configstore.ProviderConfig{}); err != nil {
+		t.Fatalf("add provider: %v", err)
+	}
+	seed := newTestRequestCtx(`{"budgets":[{"max_limit":10,"reset_duration":"1d"}]}`)
+	seed.SetUserValue("provider_name", "openai")
+	h.updateProviderGovernance(seed)
+	requireStatus(t, seed, fasthttp.StatusOK)
+
+	manager.fail = "RemoveModelConfig"
+	ctx := newTestRequestCtx(`{"budgets":[]}`)
+	ctx.SetUserValue("provider_name", "openai")
+	h.updateProviderGovernance(ctx)
+
+	requireSavedNotLoaded(t, ctx, "Provider governance updated")
+	requireSingleAuditChange(t, ctx, "provider_governance.updated")
+	if _, err := store.GetModelConfig(context.Background(), configstoreTables.ModelConfigScopeGlobal, nil, configstoreTables.ModelConfigAllModels, schemas.Ptr("openai")); !errors.Is(err, configstore.ErrNotFound) {
+		t.Fatalf("model config read err = %v, want it deleted", err)
+	}
+}
+
 // TestCommitPoint_ProviderGovernanceAnswersSavedNotLoadedWhenReloadFails checks a provider
 // governance save whose in-memory reload fails records the change and answers the
 // saved-but-not-loaded 500, instead of answering success with memory behind the database.
@@ -1126,28 +1206,48 @@ func TestCommitPoint_ProviderKeyUpdateRecordedWhenReadBackFails(t *testing.T) {
 
 func TestCommitPoint_DeleteProvider(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		removeErr error
-		status    int
-		recorded  bool
+		name       string
+		gone       bool  // the row is deleted elsewhere first
+		failDelete bool  // the database delete fails
+		removeErr  error // the memory step after the commit fails
+		status     int
+		recorded   bool
 	}{
-		{"success", nil, fasthttp.StatusOK, true},
-		{"already deleted", lib.ErrNotFound, fasthttp.StatusOK, false},
-		{"nothing deleted", errors.New("client refused the removal"), fasthttp.StatusInternalServerError, false},
-		{"deleted, cleanup failed", &lib.SavedNotAppliedError{Err: errors.New("pricing manager not found")}, fasthttp.StatusInternalServerError, true},
+		{name: "success", status: fasthttp.StatusOK, recorded: true},
+		{name: "already deleted", gone: true, status: fasthttp.StatusNotFound},
+		{name: "nothing deleted", failDelete: true, status: fasthttp.StatusInternalServerError},
+		{name: "deleted, cleanup failed", removeErr: &lib.SavedNotAppliedError{Err: errors.New("governance plugin not found")}, status: fasthttp.StatusInternalServerError, recorded: true},
+		{name: "deleted, memory did not follow", removeErr: errCommitPointInjected, status: fasthttp.StatusInternalServerError, recorded: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			SetLogger(&mockLogger{})
-			h := &ProviderHandler{
-				config:  libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: {}}, nil),
-				manager: &mockProviderManager{remove: func(context.Context, schemas.ModelProvider) error { return tc.removeErr }},
+			cfg := libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: {}}, nil)
+			if tc.gone {
+				if err := cfg.ConfigStore.DeleteProvider(context.Background(), schemas.OpenAI); err != nil {
+					t.Fatalf("delete elsewhere: %v", err)
+				}
 			}
-			ctx := &fasthttp.RequestCtx{}
+			cfg.ConfigStore = &providerDeleteFailStore{ConfigStore: cfg.ConfigStore, failDelete: tc.failDelete}
+			removed := 0
+			h := &ProviderHandler{
+				config: cfg,
+				manager: &mockProviderManager{remove: func(context.Context, schemas.ModelProvider) error {
+					removed++
+					return tc.removeErr
+				}},
+			}
+			ctx := newTestRequestCtx("")
 			ctx.Request.Header.SetMethod(fasthttp.MethodDelete)
 			ctx.SetUserValue("provider", string(schemas.OpenAI))
 			h.deleteProvider(ctx)
 
 			requireStatus(t, ctx, tc.status)
+			if tc.removeErr != nil {
+				requireSavedNotLoaded(t, ctx, "Provider deleted")
+			}
+			if tc.recorded != (removed == 1) {
+				t.Fatalf("manager calls = %d, want one exactly when the delete committed", removed)
+			}
 			changes := liveAuditChanges(ctx)
 			requireRecordedOrNone(t, changes, tc.recorded, "provider.deleted")
 		})
@@ -1189,11 +1289,8 @@ func TestCommitPoint_MCPClientUpdateRuntimeFailure(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			SetLogger(&mockLogger{})
 			existing := &schemas.MCPClientConfig{ID: "client-rb", Name: "rb_mcp", EndpointSlug: "rb-slug", ConnectionType: schemas.MCPConnectionTypeHTTP, AuthType: schemas.MCPAuthTypeNone}
-			store := libtest.MCPClients(t, &lib.Config{
-				MCPConfig:    &schemas.MCPConfig{},
-				ClientConfig: &configstore.ClientConfig{},
-			}, existing)
-			cfgStore := &rollbackStore{failRollback: tc.failRollback}
+			store := libtest.MCPClients(t, libtest.WithSettings(t, &lib.Config{MCPConfig: &schemas.MCPConfig{}}, libtest.Settings{Client: &configstore.ClientConfig{}}), existing)
+			cfgStore := &rollbackStore{mockUpdateConfigStore: mockUpdateConfigStore{stored: mcpClientRow(existing)}, failRollback: tc.failRollback}
 			store.ConfigStore = cfgStore
 			h := &MCPHandler{store: store, manager: &failingRuntimeUpdateMCPManager{}, governanceManager: pricingOverrideTestGovernanceManager{}}
 
@@ -1234,11 +1331,8 @@ func (*notLoadedUpdateMCPManager) UpdateMCPClient(context.Context, string, *sche
 func TestCommitPoint_MCPClientUpdateKeepsTheEditWhenOnlyTheReloadFails(t *testing.T) {
 	SetLogger(&mockLogger{})
 	existing := &schemas.MCPClientConfig{ID: "client-nl", Name: "nl_mcp", EndpointSlug: "nl-slug", ConnectionType: schemas.MCPConnectionTypeHTTP, AuthType: schemas.MCPAuthTypeNone, ConnectionString: schemas.NewSecretVar("http://upstream.invalid/mcp")}
-	store := libtest.MCPClients(t, &lib.Config{
-		MCPConfig:    &schemas.MCPConfig{},
-		ClientConfig: &configstore.ClientConfig{},
-	}, existing)
-	cfgStore := &rollbackStore{}
+	store := libtest.MCPClients(t, libtest.WithSettings(t, &lib.Config{MCPConfig: &schemas.MCPConfig{}}, libtest.Settings{Client: &configstore.ClientConfig{}}), existing)
+	cfgStore := &rollbackStore{mockUpdateConfigStore: mockUpdateConfigStore{stored: mcpClientRow(existing)}}
 	store.ConfigStore = cfgStore
 	h := &MCPHandler{store: store, manager: &notLoadedUpdateMCPManager{}, governanceManager: pricingOverrideTestGovernanceManager{}}
 
@@ -1264,20 +1358,37 @@ type storedDiscoveryRollbackStore struct {
 	rollbackStore
 }
 
-func (s *storedDiscoveryRollbackStore) GetMCPClientByID(_ context.Context, id string) (*configstoreTables.TableMCPClient, error) {
+// GetMCPClientByID returns the stored row with per_user_discovery on.
+func (s *storedDiscoveryRollbackStore) GetMCPClientByID(ctx context.Context, id string) (*configstoreTables.TableMCPClient, error) {
+	row, err := s.rollbackStore.GetMCPClientByID(ctx, id)
+	if err != nil {
+		return nil, err
+	}
 	on := true
-	return &configstoreTables.TableMCPClient{ClientID: id, PerUserDiscovery: &on}, nil
+	row.PerUserDiscovery = &on
+	return row, nil
 }
 
+// GetMCPClientConfigByID reads the client back from the stored row.
+func (s *storedDiscoveryRollbackStore) GetMCPClientConfigByID(ctx context.Context, id string) (*schemas.MCPClientConfig, error) {
+	row, err := s.GetMCPClientByID(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	config := configstore.MCPClientConfigFromTable(row)
+	return &config, nil
+}
+
+// TestCommitPoint_MCPClientUpdateRuntimeFailureKeepsStoredDiscovery: the stored row has
+// per_user_discovery on while the running client has it off. An update that omits the flag merges
+// onto the stored row, so it brings the runtime up to the stored value; when the runtime update
+// fails, the write stands, the change is recorded with the stored value, and memory keeps its own.
 func TestCommitPoint_MCPClientUpdateRuntimeFailureKeepsStoredDiscovery(t *testing.T) {
 	SetLogger(&mockLogger{})
 	off := false
-	existing := &schemas.MCPClientConfig{ID: "client-pud", Name: "pud_mcp", EndpointSlug: "pud-slug", ConnectionType: schemas.MCPConnectionTypeHTTP, AuthType: schemas.MCPAuthTypeNone, PerUserDiscovery: &off}
-	store := libtest.MCPClients(t, &lib.Config{
-		MCPConfig:    &schemas.MCPConfig{},
-		ClientConfig: &configstore.ClientConfig{},
-	}, existing)
-	store.ConfigStore = &storedDiscoveryRollbackStore{rollbackStore{failRollback: true}}
+	existing := &schemas.MCPClientConfig{ID: "client-pud", Name: "pud_mcp", EndpointSlug: "pud-slug", ConnectionType: schemas.MCPConnectionTypeHTTP, AuthType: schemas.MCPAuthTypePerUserHeaders, PerUserHeaderKeys: []string{"X-Api-Key"}, PerUserDiscovery: &off}
+	store := libtest.MCPClients(t, libtest.WithSettings(t, &lib.Config{MCPConfig: &schemas.MCPConfig{}}, libtest.Settings{Client: &configstore.ClientConfig{}}), existing)
+	store.ConfigStore = &storedDiscoveryRollbackStore{rollbackStore{mockUpdateConfigStore: mockUpdateConfigStore{stored: mcpClientRow(existing)}, failRollback: true}}
 	h := &MCPHandler{store: store, manager: withEvictions(&failingRuntimeUpdateMCPManager{}, &evictionLog{}), governanceManager: pricingOverrideTestGovernanceManager{}}
 
 	disabled := true
@@ -1383,6 +1494,8 @@ type providerDeleteFailStore struct {
 	deleteErr  error
 }
 
+// DeleteProvider fails before the delete when failDelete is set, and otherwise deletes through the
+// store and then reports deleteErr.
 func (s *providerDeleteFailStore) DeleteProvider(ctx context.Context, provider schemas.ModelProvider, tx ...*gorm.DB) error {
 	if s.failDelete {
 		return errCommitPointInjected
@@ -1422,7 +1535,7 @@ func TestCommitPoint_ProviderCreateRollback(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			SetLogger(&mockLogger{})
 			lib.SetLogger(&mockLogger{})
-			cfg := libtest.WithProviders(t, &lib.Config{ClientConfig: &configstore.ClientConfig{}}, nil, nil)
+			cfg := libtest.WithProviders(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), nil, nil)
 			store := &providerDeleteFailStore{ConfigStore: cfg.ConfigStore, failDelete: tc.failDelete, deleteErr: tc.deleteErr}
 			cfg.ConfigStore = store
 			h := &ProviderHandler{
@@ -1457,7 +1570,7 @@ func TestCommitPoint_ProviderCreateRollback(t *testing.T) {
 func TestCommitPoint_ProviderCreateKeepsTheRowWhenOnlyTheReloadFails(t *testing.T) {
 	SetLogger(&mockLogger{})
 	lib.SetLogger(&mockLogger{})
-	cfg := libtest.WithProviders(t, &lib.Config{ClientConfig: &configstore.ClientConfig{}}, nil, nil)
+	cfg := libtest.WithProviders(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), nil, nil)
 	h := &ProviderHandler{
 		config:  cfg,
 		manager: &mockProviderManager{reloadErr: &lib.SavedNotAppliedError{Err: errCommitPointInjected}},
@@ -1476,7 +1589,7 @@ func newProviderRefreshFailingConfig(t *testing.T) *lib.Config {
 	SetLogger(&mockLogger{})
 	lib.SetLogger(&mockLogger{})
 	store := libtest.WithProviders(t, &lib.Config{}, nil, nil).ConfigStore
-	cfg := libtest.FileOnly(t, &lib.Config{ClientConfig: &configstore.ClientConfig{}}, nil, nil)
+	cfg := libtest.FileOnly(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), nil, nil)
 	cfg.ConfigStore = store
 	return cfg
 }
@@ -1521,7 +1634,7 @@ func TestCommitPoint_ProviderUpsertRefreshFailure(t *testing.T) {
 func TestCommitPoint_ProviderUpsertUpdateRejectedAfterAdd(t *testing.T) {
 	SetLogger(&mockLogger{})
 	lib.SetLogger(&mockLogger{})
-	cfg := libtest.WithProviders(t, &lib.Config{ClientConfig: &configstore.ClientConfig{}}, nil, nil)
+	cfg := libtest.WithProviders(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), nil, nil)
 	cfg.ConfigStore = providerUpdateRejectingStore{ConfigStore: cfg.ConfigStore}
 	h := &ProviderHandler{config: cfg, manager: &mockProviderManager{}}
 	body := strings.Replace(string(commitPointProviderBody(t)), "{", `{"concurrency_and_buffer_size":{"concurrency":1,"buffer_size":10},`, 1)
@@ -1544,7 +1657,7 @@ func (providerUpdateRejectingStore) UpdateProvider(context.Context, schemas.Mode
 func TestCommitPoint_ProviderUpdateRejectedWriteRecordsNothing(t *testing.T) {
 	SetLogger(&mockLogger{})
 	lib.SetLogger(&mockLogger{})
-	cfg := libtest.WithProviders(t, &lib.Config{ClientConfig: &configstore.ClientConfig{}}, nil, nil)
+	cfg := libtest.WithProviders(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), nil, nil)
 	store := cfg.ConfigStore
 	h := &ProviderHandler{
 		config:  cfg,
@@ -1579,7 +1692,7 @@ func TestCommitPoint_ProviderUpdateRejectedWriteRecordsNothing(t *testing.T) {
 func TestCommitPoint_ProviderUpdateRecordedWhenRuntimeRebuildFails(t *testing.T) {
 	SetLogger(&mockLogger{})
 	lib.SetLogger(&mockLogger{})
-	cfg := libtest.WithProviders(t, &lib.Config{ClientConfig: &configstore.ClientConfig{}}, nil, nil)
+	cfg := libtest.WithProviders(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{}}), nil, nil)
 	store := cfg.ConfigStore
 	h := &ProviderHandler{
 		config:  cfg,
@@ -2096,33 +2209,9 @@ func TestCommitPoint_PluginCreate(t *testing.T) {
 	}
 }
 
-// proxyReadBackFailOnceStore commits proxy config writes and fails the first read after one.
-type proxyReadBackFailOnceStore struct {
-	configstore.ConfigStore
-	committed, failed bool
-}
-
-// UpdateProxyConfig commits the config and arms the failing read.
-func (s *proxyReadBackFailOnceStore) UpdateProxyConfig(ctx context.Context, config *configstoreTables.GlobalProxyConfig) error {
-	if err := s.ConfigStore.UpdateProxyConfig(ctx, config); err != nil {
-		return err
-	}
-	s.committed = true
-	return nil
-}
-
-// GetProxyConfig fails the first read after the write once, as a database that drops one query does.
-func (s *proxyReadBackFailOnceStore) GetProxyConfig(ctx context.Context) (*configstoreTables.GlobalProxyConfig, error) {
-	if s.committed && !s.failed {
-		s.failed = true
-		return nil, errCommitPointInjected
-	}
-	return s.ConfigStore.GetProxyConfig(ctx)
-}
-
 // TestCommitPoint_ReadBacksRetryAReadThatFailsOnce checks that a write whose read-back of the row it
 // committed fails once reads it again and answers as when the first read succeeds: a skill update or
-// version shift, a plugin create or update, and a proxy config save.
+// version shift, and a plugin create or update.
 func TestCommitPoint_ReadBacksRetryAReadThatFailsOnce(t *testing.T) {
 	SetLogger(&mockLogger{})
 	params := map[string]string{"id": "sk-1"}
@@ -2169,13 +2258,6 @@ func TestCommitPoint_ReadBacksRetryAReadThatFailsOnce(t *testing.T) {
 			h.updatePlugin(ctx)
 			return ctx
 		}, fasthttp.StatusOK},
-		{"proxy config save", func(t *testing.T) *fasthttp.RequestCtx {
-			store := &proxyReadBackFailOnceStore{ConfigStore: setupPricingOverrideHandlerStore(t)}
-			h := &ConfigHandler{store: &lib.Config{ConfigStore: store}, manager: stubConfigManager{}, pluginManager: noopPluginManager{}}
-			ctx := newTestRequestCtx(`{"enabled":false,"type":"http","url":"http://proxy.example:8080"}`)
-			h.updateProxyConfig(ctx)
-			return ctx
-		}, fasthttp.StatusOK},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			requireStatus(t, tc.run(t), tc.wantStatus)
@@ -2212,57 +2294,6 @@ func TestCommitPoint_WebhookUpdate(t *testing.T) {
 	requireCommitPointChange(t, missingCtx, "webhook.updated", "name", "audit-hook-missing")
 }
 
-func TestCommitPoint_ConfigCompatReloadFailure(t *testing.T) {
-	for _, tc := range []struct {
-		name         string
-		failRestore  bool
-		wantStatus   int
-		wantRecorded bool
-	}{
-		{"restore succeeds records nothing", false, fasthttp.StatusBadRequest, false},
-		{"failed restore keeps the event", true, fasthttp.StatusInternalServerError, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			SetLogger(&mockLogger{})
-			store := newRealOAuth2Store(t)
-			var cfgStore configstore.ConfigStore = store
-			writes := 0
-			if tc.failRestore {
-				cfgStore = failingRestoreStore{store, &writes}
-			}
-			cfg := newTestOAuth2Config(t, cfgStore, configstoreTables.MCPServerAuthModeHeaders, false)
-			cfg.ClientConfig.Compat = configstore.CompatConfig{ConvertTextToChat: true}
-			if err := store.UpdateClientConfig(context.Background(), cfg.ClientConfig); err != nil {
-				t.Fatalf("seed config: %v", err)
-			}
-			h := &ConfigHandler{store: cfg, manager: stubConfigManager{}, pluginManager: &recordingCompatPluginManager{failReload: true}}
-
-			ctx := putConfigCtx(compatAllOffPayload)
-			h.updateConfig(ctx)
-
-			requireStatus(t, ctx, tc.wantStatus)
-			changes := liveAuditChanges(ctx)
-			requireRecordedOrNone(t, changes, tc.wantRecorded, "config.updated")
-			if !tc.wantRecorded {
-				return
-			}
-			saved, err := store.GetClientConfig(context.Background())
-			if err != nil {
-				t.Fatalf("read saved config: %v", err)
-			}
-			var after struct {
-				Compat configstore.CompatConfig `json:"compat"`
-			}
-			if err := json.Unmarshal(changes[0].After, &after); err != nil {
-				t.Fatalf("decode after %s: %v", changes[0].After, err)
-			}
-			if saved.Compat.ConvertTextToChat || after.Compat != saved.Compat {
-				t.Fatalf("after compat = %+v, saved compat = %+v, want the saved all-off config", after.Compat, saved.Compat)
-			}
-		})
-	}
-}
-
 // flushFailingStore saves auth config but fails to flush sessions after it.
 type flushFailingStore struct {
 	configstore.ConfigStore
@@ -2272,12 +2303,62 @@ func (flushFailingStore) FlushSessions(context.Context) error {
 	return errCommitPointInjected
 }
 
-// authWriteFailingManager fails every auth config write.
-type authWriteFailingManager struct {
-	stubConfigManager
+// restartNoticeFailingStore saves settings but fails to save the notice that a restart is needed.
+type restartNoticeFailingStore struct {
+	configstore.ConfigStore
 }
 
-func (authWriteFailingManager) UpdateAuthConfig(context.Context, *configstore.AuthConfig) error {
+// SetRestartRequiredConfig fails with the injected error.
+func (restartNoticeFailingStore) SetRestartRequiredConfig(context.Context, *configstoreTables.RestartRequiredConfig) error {
+	return errCommitPointInjected
+}
+
+// TestASettingsSaveReportsARestartNoticeItCouldNotSave checks a settings write that needs a restart
+// answers a 500 telling the caller to restart when the notice could not be saved, with the settings
+// saved and recorded, whether or not the reload after it worked, and with the saved-not-applied code
+// exactly when it did not.
+func TestASettingsSaveReportsARestartNoticeItCouldNotSave(t *testing.T) {
+	for _, tc := range []struct {
+		name, body, event string
+		save              func(h *ConfigHandler) func(*fasthttp.RequestCtx)
+	}{
+		{"client settings", `{"client_config":{"log_retention_days":7,"max_request_body_size_mb":77}}`, "config.updated", func(h *ConfigHandler) func(*fasthttp.RequestCtx) { return h.updateConfig }},
+		{"proxy settings", `{"enabled":false}`, "proxy_config.updated", func(h *ConfigHandler) func(*fasthttp.RequestCtx) { return h.updateProxyConfig }},
+	} {
+		for _, reloadFails := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, reload fails %v", tc.name, reloadFails), func(t *testing.T) {
+				SetLogger(&mockLogger{})
+				store := newRealOAuth2Store(t)
+				cfg := newTestOAuth2Config(t, store, configstoreTables.MCPServerAuthModeHeaders, false)
+				cfg.ConfigStore = restartNoticeFailingStore{store}
+				h := &ConfigHandler{store: cfg, manager: stubConfigManager{config: cfg}}
+				if reloadFails {
+					h.manager = failingSettingsReloadManager{}
+				}
+
+				ctx := putConfigCtx(tc.body)
+				tc.save(h)(ctx)
+
+				requireStatus(t, ctx, fasthttp.StatusInternalServerError)
+				require.Contains(t, string(ctx.Response.Body()), "Restart Bifrost")
+				if reloadFails {
+					require.Contains(t, string(ctx.Response.Body()), SavedNotAppliedCode, "the answer still says memory did not follow")
+				} else {
+					require.NotContains(t, string(ctx.Response.Body()), SavedNotAppliedCode)
+				}
+				changeNamed(t, ctx, tc.event)
+			})
+		}
+	}
+}
+
+// authWriteFailingStore fails every auth config write; the rest goes to the real store.
+type authWriteFailingStore struct {
+	configstore.ConfigStore
+}
+
+// UpdateAuthConfig fails with the injected error.
+func (authWriteFailingStore) UpdateAuthConfig(context.Context, *configstore.AuthConfig) error {
 	return errCommitPointInjected
 }
 
@@ -2314,7 +2395,7 @@ func TestCommitPoint_AuthConfigRecordedWhenSessionFlushFails(t *testing.T) {
 	store := newRealOAuth2Store(t)
 	storedHash := seedStoredAdmin(t, store, "Current-Pass-1234!")
 	cfg := newTestOAuth2Config(t, flushFailingStore{store}, configstoreTables.MCPServerAuthModeHeaders, false)
-	h := &ConfigHandler{store: cfg, manager: authConfigTestManager{store: store}, pluginManager: noopPluginManager{}}
+	h := &ConfigHandler{store: cfg, manager: authConfigTestManager{store: store}}
 
 	ctx := putConfigCtx(`{"client_config":{"log_retention_days":7},"auth_config":{"is_enabled":true,"admin_username":"admin","admin_password":"` + newPass + `"}}`)
 	h.updateConfig(ctx)
@@ -2340,7 +2421,8 @@ func TestCommitPoint_FrameworkConfigRecordedWhenAuthWriteFails(t *testing.T) {
 	store := newRealOAuth2Store(t)
 	seedStoredAdmin(t, store, "Current-Pass-1234!")
 	cfg := newTestOAuth2Config(t, store, configstoreTables.MCPServerAuthModeHeaders, false)
-	h := &ConfigHandler{store: cfg, manager: authWriteFailingManager{}, pluginManager: noopPluginManager{}}
+	cfg.ConfigStore = authWriteFailingStore{store}
+	h := &ConfigHandler{store: cfg, manager: stubConfigManager{}}
 
 	ctx := putConfigCtx(`{"client_config":{"log_retention_days":7},"framework_config":{"pricing_sync_interval":7200},"auth_config":{"is_enabled":true,"admin_username":"admin","admin_password":"Replacement-Pass-5678!"}}`)
 	h.updateConfig(ctx)
@@ -2381,7 +2463,7 @@ func TestAuditFrameworkConfigUnparseableURLRedacted(t *testing.T) {
 				t.Fatalf("seed framework config: %v", err)
 			}
 			cfg := newTestOAuth2Config(t, store, configstoreTables.MCPServerAuthModeHeaders, false)
-			h := &ConfigHandler{store: cfg, manager: authConfigTestManager{store: store}, pluginManager: noopPluginManager{}}
+			h := &ConfigHandler{store: cfg, manager: authConfigTestManager{store: store}}
 
 			ctx := putConfigCtx(`{"client_config":{"log_retention_days":7},"framework_config":{"pricing_sync_interval":7200}}`)
 			h.updateConfig(ctx)
@@ -2431,7 +2513,7 @@ func TestCommitPoint_AuthConfigUnchangedSaveRecordsNothing(t *testing.T) {
 	store := newRealOAuth2Store(t)
 	seedStoredAdmin(t, store, "Current-Pass-1234!")
 	cfg := newTestOAuth2Config(t, store, configstoreTables.MCPServerAuthModeHeaders, false)
-	h := &ConfigHandler{store: cfg, manager: authConfigTestManager{store: store}, pluginManager: noopPluginManager{}}
+	h := &ConfigHandler{store: cfg, manager: authConfigTestManager{store: store}}
 
 	ctx := putConfigCtx(`{"client_config":{"log_retention_days":7},"auth_config":{"is_enabled":false}}`)
 	h.updateConfig(ctx)
@@ -2833,4 +2915,99 @@ func commitPointViolations(files map[string]string) []string {
 		}
 	}
 	return violations
+}
+
+// stepFailingManager reloads through the embedded manager, except the settings re-reads its flags
+// fail, as a re-read that still fails after its retries does.
+type stepFailingManager struct {
+	stubConfigManager
+	client, framework, auth bool
+}
+
+// ReloadClientConfigFromConfigStore fails when client is set.
+func (m stepFailingManager) ReloadClientConfigFromConfigStore(ctx context.Context, opts ...livestore.RefreshOption) error {
+	if m.client {
+		return &lib.SavedNotAppliedError{Err: errors.New("reload failed")}
+	}
+	return m.stubConfigManager.ReloadClientConfigFromConfigStore(ctx, opts...)
+}
+
+// UpdateSyncConfig fails when framework is set.
+func (m stepFailingManager) UpdateSyncConfig(ctx context.Context, opts ...livestore.RefreshOption) error {
+	if m.framework {
+		return &lib.SavedNotAppliedError{Err: errors.New("reload failed")}
+	}
+	return m.stubConfigManager.UpdateSyncConfig(ctx, opts...)
+}
+
+// ReloadAuthConfig fails when auth is set.
+func (m stepFailingManager) ReloadAuthConfig(ctx context.Context, opts ...livestore.RefreshOption) error {
+	if m.auth {
+		return &lib.SavedNotAppliedError{Err: errors.New("reload failed")}
+	}
+	return m.stubConfigManager.ReloadAuthConfig(ctx, opts...)
+}
+
+// TestASettingsSaveWritesEverySectionAndNamesEachFailure checks a save of the client, framework and
+// auth settings in one request writes and records every section when a step after a section's
+// commit fails (a re-read, the restart notice, the session flush), and answers one 500 naming each
+// failure, with the saved-not-applied code exactly when a re-read failed.
+func TestASettingsSaveWritesEverySectionAndNamesEachFailure(t *testing.T) {
+	const body = `{"client_config":{"log_retention_days":7,"max_request_body_size_mb":77},"framework_config":{"pricing_sync_interval":7200},"auth_config":{"is_enabled":true,"admin_username":"admin","admin_password":"Replacement-Pass-5678!"}}`
+	for _, tc := range []struct {
+		name                    string
+		client, framework, auth bool
+		notice, flush           bool
+		want                    []string
+	}{
+		{name: "client re-read fails", client: true, want: []string{"Client config updated in database but failed to reload in-memory state"}},
+		{name: "restart notice fails", notice: true, want: []string{"Client config updated, but the restart notice could not be saved", "Restart Bifrost"}},
+		{name: "framework re-read fails", framework: true, want: []string{"Framework config updated in database but failed to reload in-memory state"}},
+		{name: "auth re-read and session flush fail", auth: true, flush: true, want: []string{"Auth config updated in database but failed to reload in-memory state", "failed to flush existing sessions"}},
+		{name: "every step fails", client: true, framework: true, auth: true, notice: true, flush: true, want: []string{
+			"Client config updated in database", "restart notice could not be saved", "Framework config updated in database",
+			"Auth config updated in database", "failed to flush existing sessions",
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			SetLogger(&mockLogger{})
+			store := newRealOAuth2Store(t)
+			oldHash := seedStoredAdmin(t, store, "Current-Pass-1234!")
+			cfg := newTestOAuth2Config(t, store, configstoreTables.MCPServerAuthModeHeaders, false)
+			wrapped := configstore.ConfigStore(store)
+			if tc.notice {
+				wrapped = restartNoticeFailingStore{wrapped}
+			}
+			if tc.flush {
+				wrapped = flushFailingStore{wrapped}
+			}
+			cfg.ConfigStore = wrapped
+			h := &ConfigHandler{store: cfg, manager: stepFailingManager{stubConfigManager: stubConfigManager{config: cfg}, client: tc.client, framework: tc.framework, auth: tc.auth}}
+
+			ctx := putConfigCtx(body)
+			h.updateConfig(ctx)
+
+			requireStatus(t, ctx, fasthttp.StatusInternalServerError)
+			answer := string(ctx.Response.Body())
+			for _, want := range tc.want {
+				require.Contains(t, answer, want)
+			}
+			if tc.client || tc.framework || tc.auth {
+				require.Contains(t, answer, SavedNotAppliedCode, "a re-read failed")
+			} else {
+				require.NotContains(t, answer, SavedNotAppliedCode)
+			}
+			framework, err := store.GetFrameworkConfig(context.Background())
+			require.NoError(t, err)
+			require.NotNil(t, framework, "the framework section is written")
+			require.Equal(t, int64(7200), *framework.PricingSyncInterval, "the framework section is written")
+			auth, err := store.GetAuthConfig(context.Background())
+			require.NoError(t, err)
+			require.True(t, auth.IsEnabled, "the auth section is written")
+			require.NotEqual(t, oldHash, auth.AdminPassword.GetValue(), "the auth section is written")
+			for _, event := range []string{"config.updated", "framework_config.updated", "auth_config.updated"} {
+				changeNamed(t, ctx, event)
+			}
+		})
+	}
 }

@@ -421,6 +421,7 @@
                       "integrations/guardrails/repello-argus",
                       "integrations/guardrails/singulr-ai",
                       "integrations/guardrails/noma-security",
+                      "integrations/guardrails/dash-security",
                       "integrations/guardrails/a10"
                     ]
                   }
@@ -704,6 +705,7 @@
               "integrations/guardrails/repello-argus",
               "integrations/guardrails/singulr-ai",
               "integrations/guardrails/noma-security",
+              "integrations/guardrails/dash-security",
               "integrations/guardrails/a10"
             ]
           },
@@ -759,7 +761,10 @@
               "deployment-guides/fly",
               "deployment-guides/platforms/cloud-run",
               "deployment-guides/platforms/render",
-              "deployment-guides/platforms/railway"
+              "deployment-guides/platforms/railway",
+              "deployment-guides/platforms/digitalocean",
+              "deployment-guides/platforms/koyeb",
+              "deployment-guides/platforms/heroku"
             ]
           },
           {
@@ -2575,6 +2580,7 @@
             "item": "Helm",
             "icon": "box",
             "pages": [
+              "changelogs/helm-v2.1.53",
               "changelogs/helm-v2.1.52",
               "changelogs/helm-v2.1.51",
               "changelogs/helm-v2.1.50",

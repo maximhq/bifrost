@@ -129,7 +129,7 @@ func newRealtimeUpgradeRequest(path string) *fasthttp.RequestCtx {
 // shared tables, as LoadConfig builds one.
 func newRealtimeUpgradeHandler(t *testing.T, enforceAuthOnInference bool) *WSRealtimeHandler {
 	t.Helper()
-	config := libtest.FileOnly(t, &lib.Config{ClientConfig: &configstore.ClientConfig{EnforceAuthOnInference: enforceAuthOnInference}}, nil, nil)
+	config := libtest.FileOnly(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{EnforceAuthOnInference: enforceAuthOnInference}}), nil, nil)
 	return &WSRealtimeHandler{config: config, handlerStore: config}
 }
 
@@ -178,7 +178,7 @@ func (usableTestPermit) ProviderPermits() []schemas.ProviderPermit { return nil 
 func (usableTestPermit) MCPPermits() []schemas.MCPPermit           { return nil }
 func (usableTestPermit) AgentPermits() []string                    { return nil }
 func (usableTestPermit) AllowsAllProviders() bool                  { return true }
-func (usableTestPermit) RelayPermits() []string                    { return nil }
+func (usableTestPermit) RelayPermits() []schemas.RelayPermit       { return nil }
 func (usableTestPermit) Level() int                                { return 0 }
 
 // newResolvedVirtualKeyContext is a context whose presented virtual key resolved to usable
