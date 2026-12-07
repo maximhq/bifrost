@@ -71,6 +71,7 @@ Leave `token_exchange.authorization_server_url` empty for Okta: Bifrost already 
 ### Limits and revocation
 
 - Okta limits Cross App Access to **250 ID-JAGs per user, per resource app, per month**. Bifrost asks Okta for a new ID-JAG only when the one it holds for that user and upstream has expired or was refused upstream; an expired upstream token is renewed by re-presenting the held ID-JAG. The ID-JAG's lifetime, not the upstream token's, sets how many Bifrost spends.
+- Verifying an MCP client always asks Okta for a new ID-JAG for the verifying admin, so each verification counts against the same monthly limit.
 - Removing a user's assignment in Okta stops new ID-JAGs immediately. An upstream token already issued keeps working until it expires, and a held ID-JAG until the upstream server refuses it or it expires.
 
 ---
@@ -101,5 +102,6 @@ Fix these in order if you see the matching error.
 Token-exchange requests reach only public addresses by default: the identity provider's token endpoint and, for the `id_jag` profile, the upstream authorization server and its metadata. If one of them runs on the same host or inside your network, such as a self-hosted Keycloak, add its host, IP address or CIDR range to the **OAuth Private Network Allowlist** (`mcp.tool_manager_config.oauth_private_allowlist` in config.json, or `client.mcp_oauth_private_allowlist` through `PUT /api/config`). See [OAuth servers on localhost or a private network](/mcp/auth/oauth#oauth-servers-on-localhost-or-a-private-network) for the format and how to set it.
 
 - The same allowlist applies to MCP clients and to agents. An agent's token exchange does not use the Agent Gateway's `a2a_private_allowlist` or the agent's `credential_origins`; those govern the agent's own card and runtime connections.
-- An MCP client or agent registered while dashboard authentication was off stays public-only, and the allowlist does not apply to its token exchange.
+- An MCP client registered while dashboard authentication was off stays public-only for its lifetime, and the allowlist does not apply to its token exchange.
+- An agent follows its latest save instead: saved while dashboard authentication was off, its token exchange reaches only public addresses; saved again by an authenticated admin, it can also reach the addresses on the allowlist.
 - Link-local and cloud metadata addresses are always refused.

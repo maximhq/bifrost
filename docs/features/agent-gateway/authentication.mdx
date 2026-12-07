@@ -248,7 +248,7 @@ curl -X POST http://localhost:8080/api/agents \
   }'
 ```
 
-Responses mask every token-exchange secret (`client_id`, `client_secret`, `resource_client_id`, `resource_client_secret`, `resource_private_key`) as `<REDACTED>`. Send a masked value back on an update to keep the stored secret. For the ID-JAG profile, changing `audience`, `resource_token_endpoint` or `resource_assertion_audience` requires resending the resource client secret or private key, since the stored one was never paired with the new target. Secrets are encrypted at rest.
+Responses mask every token-exchange secret (`client_id`, `client_secret`, `resource_client_id`, `resource_client_secret`, `resource_private_key`) as `<REDACTED>`. Send a masked value back on an update to keep the stored secret. For the ID-JAG profile, changing `audience`, `resource_token_endpoint` or `resource_assertion_audience` requires resending the resource client secret or private key, since the stored one was never paired with the new target. Secrets are encrypted at rest when `encryption_key` or `BIFROST_ENCRYPTION_KEY` is set.
 </Tab>
 <Tab title="config.json">
 ```json
@@ -358,7 +358,7 @@ These are failed operations in **Agent Logs**, not [authentication refusals](#wh
 
 ### Things to know
 
-- **Identity provider network access.** Token-exchange requests follow the MCP **OAuth Private Network Allowlist**, not `a2a_private_allowlist` or the agent's `credential_origins`. An agent registered while dashboard authentication was off can reach only public identity-provider and authorization-server addresses. See [Identity providers on a private network](/enterprise/token-exchange-identity-providers#identity-providers-on-a-private-network).
+- **Identity provider network access.** Token-exchange requests follow the MCP **OAuth Private Network Allowlist**, not `a2a_private_allowlist` or the agent's `credential_origins`. An agent last saved while dashboard authentication was off can reach only public identity-provider and authorization-server addresses; saving it again as an authenticated admin lifts that. See [Identity providers on a private network](/enterprise/token-exchange-identity-providers#identity-providers-on-a-private-network).
 - **Push notification config reads are not checked per caller.** Bifrost answers get and list task push notification config from its own records without checking that the caller created the configuration. Any caller allowed to reach the agent who knows a task ID can read its push configurations, including callback URLs.
 - **Clusters.** Upgrade every node before registering a token-exchange agent. A node running an older version does not know the type and fails every call to that agent, without sending anything to it.
 

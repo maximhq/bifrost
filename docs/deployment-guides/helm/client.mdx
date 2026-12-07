@@ -370,4 +370,15 @@ bifrost:
           client_secret: env.EXPENSE_EXCHANGE_CLIENT_SECRET
 ```
 
-`discovery_auth` does not accept `token_exchange`. Token-exchange requests to an identity provider on a private network need `bifrost.mcp.toolManagerConfig.oauthPrivateAllowlist`, not `a2aPrivateAllowlist`. See [Agent Gateway token exchange](/features/agent-gateway/authentication#call-the-agent-as-the-caller-token-exchange). Registrations are reconciled at startup. See [source-of-truth behavior](/deployment-guides/config-json/source-of-truth) before managing the same agent through Helm and the dashboard.
+`discovery_auth` does not accept `token_exchange`. Token-exchange requests to an identity provider on a private network need `bifrost.mcp.toolManagerConfig.oauthPrivateAllowlist`, not `a2aPrivateAllowlist`. The chart renders that allowlist only with `bifrost.mcp.enabled: true`, so set it even when no MCP servers are configured:
+
+```yaml
+bifrost:
+  mcp:
+    enabled: true
+    toolManagerConfig:
+      oauthPrivateAllowlist:
+        - idp.internal
+```
+
+See [Agent Gateway token exchange](/features/agent-gateway/authentication#call-the-agent-as-the-caller-token-exchange). Registrations are reconciled at startup. See [source-of-truth behavior](/deployment-guides/config-json/source-of-truth) before managing the same agent through Helm and the dashboard.

@@ -2036,7 +2036,7 @@ bifrost:
   #       type: "headers"
   #       headers:
   #         Authorization: "env.AGENT_RUNTIME_AUTH"
-  #   # Enterprise only: call the agent as each caller with a token the identity provider issues for it.
+  #   # Enterprise only: call the agent as each caller with a token obtained on that caller's behalf.
   #   # Same fields as an MCP client's tokenExchange, in config.json names. Not allowed on discovery_auth,
   #   # or with forward_accepted_credential_overrides_auth: true.
   #   - name: "expense-agent"
@@ -2049,7 +2049,25 @@ bifrost:
   #         client_id: "env.EXPENSE_EXCHANGE_CLIENT_ID"     # Dedicated exchange app; or use_idp_credentials: true (Entra)
   #         client_secret: "env.EXPENSE_EXCHANGE_CLIENT_SECRET"
   #         scopes: ["expenses.access"]
-  #         # profile: "id_jag"                            # Cross App Access (Okta); then set resource_client_id
+  #   # Cross App Access (Okta ID-JAG) instead: the agent's authorization server issues the token.
+  #   - name: "expense-agent-xaa"
+  #     agent_card_url: "https://expenses.example.com/.well-known/agent-card.json"
+  #     runtime_auth:
+  #       type: "token_exchange"
+  #       advanced: true
+  #       token_exchange:
+  #         profile: "id_jag"
+  #         audience: "https://auth.expenses.example.com"   # The agent's authorization server issuer
+  #         scopes: ["expenses.read"]
+  #         resource_client_id: "env.EXPENSE_XAA_CLIENT_ID" # Required: Bifrost's client at that server
+  #         resource_client_secret: "env.EXPENSE_XAA_CLIENT_SECRET"  # Or resource_private_key, not both
+  #         # resource_token_endpoint: "https://auth.expenses.example.com/oauth/token"  # Default: discovered from audience
+  #         # resource_client_auth_method: "client_secret_basic"  # Or client_secret_post; needs resource_client_secret
+  #         # resource_private_key: "env.EXPENSE_XAA_PRIVATE_KEY"  # private_key_jwt instead of the secret
+  #         # resource_key_id: "key-1"                       # These three need resource_private_key
+  #         # resource_signing_algorithm: "ES256"
+  #         # resource_assertion_audience: "https://auth.expenses.example.com"
+  #         # resource: "https://api.expenses.example.com"   # Only when the identity provider's connection defines one
 
   # Relays: raw HTTP relays to non-LLM APIs, served at /relay/{name}/{path}. Bifrost injects the
   # relay's credential, prices each counted call and charges it to the caller's budgets. Rendered
