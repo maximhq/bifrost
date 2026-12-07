@@ -3766,6 +3766,7 @@ jobs:
       packages: write
     outputs:
       digest: ${{ steps.build.outputs.digest }}
+      commit: ${{ steps.tags.outputs.commit }}
     env:
       REGISTRY: docker.io
       ACCOUNT: maximhq
@@ -3832,6 +3833,7 @@ jobs:
           echo "tags=${BASE_TAG}" >> $GITHUB_OUTPUT
           echo "dockerhub-tag=${BASE_TAG}" >> $GITHUB_OUTPUT
           echo "ghcr-tag=${GHCR_TAG}" >> $GITHUB_OUTPUT
+          echo "commit=$(git rev-parse HEAD)" >> $GITHUB_OUTPUT
 
       - name: Build and push AMD64 Docker image
         id: build
@@ -4002,6 +4004,8 @@ jobs:
     permissions:
       contents: read
       packages: write
+    outputs:
+      index-digest: ${{ steps.manifest.outputs.index-digest }}
     env:
       REGISTRY: docker.io
       ACCOUNT: maximhq
@@ -4040,6 +4044,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Create and push multi-arch manifest
+        id: manifest
         run: |
           ./.github/workflows/scripts/create-docker-manifest.sh "${{ needs.detect-changes.outputs.transport-version }}" \
             "${{ needs.docker-build-amd64.outputs.digest }}" "${{ needs.docker-build-arm64.outputs.digest }}"
@@ -4082,6 +4087,7 @@ jobs:
       packages: write
     outputs:
       digest: ${{ steps.build.outputs.digest }}
+      commit: ${{ steps.tags.outputs.commit }}
     env:
       REGISTRY: docker.io
       ACCOUNT: maximhq
@@ -4150,6 +4156,7 @@ jobs:
           echo "tags=${BASE_TAG}" >> $GITHUB_OUTPUT
           echo "dockerhub-tag=${BASE_TAG}" >> $GITHUB_OUTPUT
           echo "ghcr-tag=${GHCR_TAG}" >> $GITHUB_OUTPUT
+          echo "commit=$(git rev-parse HEAD)" >> $GITHUB_OUTPUT
 
       - name: Build and push UBI9 AMD64 Docker image
         id: build
@@ -4326,6 +4333,8 @@ jobs:
     permissions:
       contents: read
       packages: write
+    outputs:
+      index-digest: ${{ steps.manifest.outputs.index-digest }}
     env:
       REGISTRY: docker.io
       ACCOUNT: maximhq
@@ -4364,9 +4373,161 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Create and push UBI9 multi-arch manifest
+        id: manifest
         run: |
           ./.github/workflows/scripts/create-docker-manifest-ubi9.sh "${{ needs.detect-changes.outputs.transport-version }}" \
             "${{ needs.docker-build-ubi9-amd64.outputs.digest }}" "${{ needs.docker-build-ubi9-arm64.outputs.digest }}"
+
+  # Signs the release index on Docker Hub and GHCR, one job per flavor. No
+  # release job waits on these. A failure shows as a failed job and leaves the
+  # release as it is; re-running the job signs the same digest.
+  # vars.REQUIRE_SIGNATURES fails the script on a missing signature;
+  # vars.SKIP_SIGNING (a reason) skips signing.
+  docker-sign:
+    needs: [detect-changes, docker-build-amd64, docker-manifest]
+    if: "always() && needs.docker-manifest.result == 'success' && needs.docker-manifest.outputs.index-digest != ''"
+    runs-on: builder-8-32
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    outputs:
+      signature: ${{ steps.sign.outputs.signature }}
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@fe104658747b27e96e4f7e80cd0a94068e53901d # v2.16.1
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            auth.docker.io:443
+            fulcio.sigstore.dev:443
+            ghcr.io:443
+            github.com:443
+            index.docker.io:443
+            pkg-containers.githubusercontent.com:443
+            production.cloudflare.docker.com:443
+            production.cloudfront.docker.com:443
+            registry-1.docker.io:443
+            rekor.sigstore.dev:443
+            release-assets.githubusercontent.com:443
+            tuf-repo-cdn.sigstore.dev:443
+
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Setup Docker Buildx
+        uses: step-security/setup-buildx-action@f931205d68723ad9589fd2a7e2ece238bf9de341 # v4.0.0
+
+      - name: Install cosign
+        run: ./.github/workflows/scripts/install-cosign.sh
+
+      - name: Log in to Docker Hub
+        uses: step-security/docker-login-action@870af644803bf9f204aed474adbad2958fec048b # v4.1.0
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      - name: Log in to GitHub Container Registry
+        uses: step-security/docker-login-action@870af644803bf9f204aed474adbad2958fec048b # v4.1.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Sign the Alpine release index
+        id: sign
+        run: ./.github/workflows/scripts/sign-docker-image.sh
+        env:
+          FLAVOR: alpine
+          VERSION: ${{ needs.detect-changes.outputs.transport-version }}
+          INDEX_DIGEST: ${{ needs.docker-manifest.outputs.index-digest }}
+          COMMIT: ${{ needs.docker-build-amd64.outputs.commit }}
+          REQUIRE_SIGNATURES: ${{ vars.REQUIRE_SIGNATURES }}
+          SKIP_SIGNING: ${{ vars.SKIP_SIGNING }}
+
+      - name: Report a missing signature
+        if: steps.sign.outputs.signature == 'missing'
+        env:
+          VERSION: ${{ needs.detect-changes.outputs.transport-version }}
+        run: |
+          echo "::error title=Image unsigned::Alpine v${VERSION} is published without a signature on every registry; re-run this job to sign the same digest"
+          exit 1
+
+  docker-sign-ubi9:
+    needs: [detect-changes, docker-build-ubi9-amd64, docker-manifest-ubi9]
+    if: "always() && needs.docker-manifest-ubi9.result == 'success' && needs.docker-manifest-ubi9.outputs.index-digest != ''"
+    runs-on: builder-8-32
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    outputs:
+      signature: ${{ steps.sign.outputs.signature }}
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@fe104658747b27e96e4f7e80cd0a94068e53901d # v2.16.1
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            auth.docker.io:443
+            fulcio.sigstore.dev:443
+            ghcr.io:443
+            github.com:443
+            index.docker.io:443
+            pkg-containers.githubusercontent.com:443
+            production.cloudflare.docker.com:443
+            production.cloudfront.docker.com:443
+            registry-1.docker.io:443
+            rekor.sigstore.dev:443
+            release-assets.githubusercontent.com:443
+            tuf-repo-cdn.sigstore.dev:443
+
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Setup Docker Buildx
+        uses: step-security/setup-buildx-action@f931205d68723ad9589fd2a7e2ece238bf9de341 # v4.0.0
+
+      - name: Install cosign
+        run: ./.github/workflows/scripts/install-cosign.sh
+
+      - name: Log in to Docker Hub
+        uses: step-security/docker-login-action@870af644803bf9f204aed474adbad2958fec048b # v4.1.0
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      - name: Log in to GitHub Container Registry
+        uses: step-security/docker-login-action@870af644803bf9f204aed474adbad2958fec048b # v4.1.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Sign the UBI9 release index
+        id: sign
+        run: ./.github/workflows/scripts/sign-docker-image.sh
+        env:
+          FLAVOR: ubi9
+          VERSION: ${{ needs.detect-changes.outputs.transport-version }}
+          INDEX_DIGEST: ${{ needs.docker-manifest-ubi9.outputs.index-digest }}
+          COMMIT: ${{ needs.docker-build-ubi9-amd64.outputs.commit }}
+          REQUIRE_SIGNATURES: ${{ vars.REQUIRE_SIGNATURES }}
+          SKIP_SIGNING: ${{ vars.SKIP_SIGNING }}
+
+      - name: Report a missing signature
+        if: steps.sign.outputs.signature == 'missing'
+        env:
+          VERSION: ${{ needs.detect-changes.outputs.transport-version }}
+        run: |
+          echo "::error title=Image unsigned::UBI9 v${VERSION} is published without a signature on every registry; re-run this job to sign the same digest"
+          exit 1
 
   # Push Mintlify changelog
   push-mintlify-changelog:

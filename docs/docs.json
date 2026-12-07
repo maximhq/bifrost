@@ -743,6 +743,7 @@
         "pages": [
           "deployment-guides/overview",
           "deployment-guides/runtime-contract",
+          "deployment-guides/verify-a-release",
           {
             "group": "Managed Kubernetes",
             "icon": "cloud",
