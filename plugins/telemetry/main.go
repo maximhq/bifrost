@@ -5,7 +5,11 @@ package telemetry
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
+	"io"
+	"net/http"
+	"net/url"
 	"os"
 	"slices"
 	"strconv"
@@ -21,7 +25,8 @@ import (
 	"github.com/maximhq/bifrost/framework/overhead"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
-	"github.com/prometheus/client_golang/prometheus/push"
+	dto "github.com/prometheus/client_model/go"
+	"github.com/prometheus/common/expfmt"
 	"github.com/valyala/fasthttp"
 )
 
@@ -229,7 +234,7 @@ type PrometheusPlugin struct {
 
 	// Push gateway fields
 	pushConfig *PushGatewayConfig
-	pusher     *push.Pusher
+	pushTarget *pushTarget
 	pushCtx    context.Context
 	pushCancel context.CancelFunc
 	pushWg     sync.WaitGroup
@@ -1782,20 +1787,20 @@ func (p *PrometheusPlugin) EnablePushGateway(config *PushGatewayConfig) error {
 		}
 	}
 
-	// Create the pusher with the registry
-	pusher := push.New(config.PushGatewayURL.GetValue(), config.JobName).
-		Gatherer(p.registry).
-		Grouping("instance", config.InstanceID)
-
+	target := &pushTarget{
+		url:     pushGatewayURL(config.PushGatewayURL.GetValue(), config.JobName, config.InstanceID),
+		timeout: max(time.Duration(config.PushInterval)*time.Second, minPushTimeout),
+	}
 	if config.BasicAuth != nil && config.BasicAuth.Username.IsSet() && config.BasicAuth.Password.IsSet() {
-		pusher = pusher.BasicAuth(config.BasicAuth.Username.GetValue(), config.BasicAuth.Password.GetValue())
+		target.basicAuth = true
+		target.username, target.password = config.BasicAuth.Username.GetValue(), config.BasicAuth.Password.GetValue()
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 
 	p.pushMu.Lock()
 	p.pushConfig = config
-	p.pusher = pusher
+	p.pushTarget = target
 	p.pushCtx = ctx
 	p.pushCancel = cancel
 	p.pushActive = true
@@ -1851,34 +1856,121 @@ func (p *PrometheusPlugin) pushLoop() {
 	defer ticker.Stop()
 
 	// Initial push
-	p.doPush()
+	p.doPush(p.pushCtx)
 
 	for {
 		select {
 		case <-p.pushCtx.Done():
-			// Final push before shutdown
+			// Final push before shutdown. pushCtx is done, so it gets a context of its own.
 			p.logger.Info("push gateway shutting down, performing final push")
-			p.doPush()
+			p.doPush(context.Background())
 			return
 		case <-ticker.C:
-			p.doPush()
+			p.doPush(p.pushCtx)
 		}
 	}
 }
 
 // doPush performs a single push to the Push Gateway
-func (p *PrometheusPlugin) doPush() {
+func (p *PrometheusPlugin) doPush(ctx context.Context) {
 	p.pushMu.RLock()
-	pusher := p.pusher
+	target := p.pushTarget
 	p.pushMu.RUnlock()
 
-	if pusher == nil {
+	if target == nil {
 		return
 	}
 
-	if err := pusher.Push(); err != nil {
+	if err := p.push(ctx, target); err != nil {
 		p.logger.Error("failed to push metrics to push gateway: %v", err)
 	}
+}
+
+// minPushTimeout is the shortest deadline a push gets, whatever the push interval.
+const minPushTimeout = 30 * time.Second
+
+// pushTarget is where one push is sent and how long it may take.
+type pushTarget struct {
+	url                string
+	basicAuth          bool
+	username, password string
+	timeout            time.Duration
+}
+
+// pushGatewayURL is the Push Gateway URL that replaces the metrics of one job and instance. A
+// value with a slash, or an empty one, is base64-encoded, as client_golang's pusher encodes it.
+func pushGatewayURL(base, job, instance string) string {
+	if !strings.Contains(base, "://") {
+		base = "http://" + base
+	}
+	pair := func(name, value string) string {
+		switch {
+		case value == "":
+			return name + "@base64/="
+		case strings.Contains(value, "/"):
+			return name + "@base64/" + base64.RawURLEncoding.EncodeToString([]byte(value))
+		}
+		return name + "/" + url.QueryEscape(value)
+	}
+	return strings.TrimSuffix(base, "/") + "/metrics/" + pair("job", job) + "/" + pair("instance", instance)
+}
+
+// push sends the plugin's metrics to the Push Gateway as gzip-compressed text, streamed, so the
+// payload is never held whole in memory. The Go and process collectors are not pushed. Text, not
+// protobuf: the gateway keeps only the last protobuf message of a family, and a streamed family
+// spans several. A 307 or 308 answer is followed with a new stream. ctx ends a push in flight.
+func (p *PrometheusPlugin) push(ctx context.Context, target *pushTarget) error {
+	ctx, cancel := context.WithTimeout(ctx, target.timeout)
+	defer cancel()
+	format := expfmt.NewFormat(expfmt.TypeTextPlain)
+	var bodies []*io.PipeReader
+	defer func() {
+		for _, pr := range bodies {
+			pr.Close() // ends the encoder if the request stopped reading
+		}
+	}()
+	// body starts one stream of the payload; the client asks for another when it is redirected.
+	body := func() (io.ReadCloser, error) {
+		var mfs []*dto.MetricFamily
+		if p.scrapeFamilies == nil { // a caller's registry is gathered whole, as a scrape of it is
+			var err error
+			if mfs, err = p.registry.Gather(); err != nil {
+				return nil, err
+			}
+		}
+		pr, pw := io.Pipe()
+		bodies = append(bodies, pr)
+		go func() {
+			_, err := encodeMetrics(pw, mfs, p.scrapeFamilies, format, true)
+			_ = pw.CloseWithError(err) // nil ends the body normally
+		}()
+		return pr, nil
+	}
+	first, err := body()
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, target.url, first)
+	if err != nil {
+		return err
+	}
+	req.GetBody = body
+	req.Header.Set("Content-Type", string(format))
+	req.Header.Set("Content-Encoding", "gzip")
+	if target.basicAuth {
+		req.SetBasicAuth(target.username, target.password)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	// Depending on its version and configuration, the gateway answers 200 or 202.
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
+		return fmt.Errorf("unexpected status code %d while pushing to %s: %s", resp.StatusCode, target.url, body)
+	}
+	return nil
 }
 
 func (p *PrometheusPlugin) Cleanup() error {
