@@ -1451,6 +1451,11 @@
 			"typePlaceholder": "Selecciona el tipo de autenticación",
 			"typeOauthClientCredentials": "Credenciales de cliente OAuth 2.0",
 			"requiredByCard": "Requerido por la tarjeta",
+			"typeTokenExchange": "Intercambio de tokens (en nombre de)",
+			"tokenExchangeAudienceTooltip": "El identificador de recurso con el que este agente está registrado en tu proveedor de identidad. Los tokens intercambiados quedan limitados a él.",
+			"tokenExchangeDedicatedAppDesc": "Una aplicación independiente del proveedor de identidad, limitada solo a este agente. Recomendada para la mayoría de los proveedores.",
+			"tokenExchangeEvictWarning": "Al guardar este agente se expulsan todos sus tokens intercambiados en caché, aunque solo cambien otros ajustes. La siguiente llamada de cada usuario intercambia un token nuevo.",
+			"tokenExchangeResourceClientIdPlaceholder": "El ID de cliente de Bifrost registrado en el servidor de autorización del agente",
 			"extraHeaders": "Encabezados adicionales"
 		},
 		"filterSidebar": {
@@ -1544,6 +1549,7 @@
 			"keepConfiguredHelp": "Si ambas usan el mismo encabezado, se conserva la credencial configurada del agente. La autenticación de Bifrost entrante se reenvía en los demás encabezados.",
 			"useIncoming": "Usar la autenticación de Bifrost entrante",
 			"useIncomingHelp": "Si ambas usan el mismo encabezado, la credencial configurada se reemplaza por la autenticación de Bifrost entrante. Para agentes que llaman a Bifrost para tráfico LLM o MCP, así el uso sigue atribuido al llamador original.",
+			"overrideUnavailableTokenExchange": "No disponible con intercambio de tokens: el agente siempre recibe el token intercambiado, nunca el token del proveedor de identidad del llamante.",
 			"callerHeaders": "Encabezados del llamador",
 			"callerHeadersHelp": "Elige qué encabezados del llamador llegan al agente. Las credenciales que envía el propio Bifrost y el encabezado A2A-Extensions nunca se filtran.",
 			"callerHeadersAll": "Reenvío predeterminado",
@@ -1557,6 +1563,7 @@
 			"callerHeadersCookieWarning": "Permitir Cookie o Proxy-Authorization envía al agente todos los valores que aporta el llamador, incluidas las cookies de sesión de Bifrost.",
 			"manual": "Configurar manualmente",
 			"manualHelp": "Ignora los requisitos anunciados por la tarjeta y define tú mismo la autenticación.",
+			"manualHelpTokenExchange": "El intercambio de tokens solo se configura manualmente. Elige otro tipo para volver a seguir la tarjeta.",
 			"access": "Acceso",
 			"accessDescription": "Qué claves virtuales pueden acceder a este agente a través del gateway.",
 			"addKey": "Añadir clave",

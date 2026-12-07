@@ -1445,6 +1445,11 @@
 			"typePlaceholder": "인증 유형 선택",
 			"typeOauthClientCredentials": "OAuth 2.0 클라이언트 자격 증명",
 			"requiredByCard": "카드에서 요구함",
+			"typeTokenExchange": "토큰 교환(대리)",
+			"tokenExchangeAudienceTooltip": "이 에이전트가 ID 공급자에 등록된 리소스 식별자예요. 교환된 토큰은 이 범위로 제한돼요.",
+			"tokenExchangeDedicatedAppDesc": "이 에이전트로만 범위가 지정된 별도의 ID 공급자 앱이에요. 대부분의 공급자에 권장돼요.",
+			"tokenExchangeEvictWarning": "이 에이전트를 저장하면 다른 설정만 바꿔도 캐시된 교환 토큰이 모두 제거됩니다. 각 호출자의 다음 호출에서 새 토큰을 교환합니다.",
+			"tokenExchangeResourceClientIdPlaceholder": "에이전트의 인증 서버에 등록된 Bifrost의 클라이언트 ID",
 			"extraHeaders": "추가 헤더"
 		},
 		"filterSidebar": {
@@ -1538,6 +1543,7 @@
 			"keepConfiguredHelp": "둘 다 같은 헤더를 사용하면 에이전트에 구성된 자격 증명을 유지해요. 다른 헤더에서는 수신된 Bifrost 인증을 전달해요.",
 			"useIncoming": "수신된 Bifrost 인증 사용",
 			"useIncomingHelp": "둘 다 같은 헤더를 사용하면 구성된 자격 증명을 수신된 Bifrost 인증으로 대체해요. LLM 또는 MCP 트래픽을 위해 Bifrost를 호출하는 에이전트의 경우 사용량이 원래 호출자에게 귀속돼요.",
+			"overrideUnavailableTokenExchange": "토큰 교환에서는 사용할 수 없어요. 에이전트는 항상 교환된 토큰을 받으며, 호출자의 ID 공급자 토큰은 절대 받지 않아요.",
 			"callerHeaders": "호출자 헤더",
 			"callerHeadersHelp": "호출자의 어떤 헤더가 에이전트에 전달될지 선택하세요. Bifrost가 직접 보내는 자격 증명과 A2A-Extensions 헤더는 필터링되지 않아요.",
 			"callerHeadersAll": "기본 전달",
@@ -1551,6 +1557,7 @@
 			"callerHeadersCookieWarning": "Cookie 또는 Proxy-Authorization을 허용하면 Bifrost 세션 쿠키를 포함해 호출자가 보낸 모든 값이 에이전트에 전송돼요.",
 			"manual": "수동으로 구성",
 			"manualHelp": "카드에 명시된 요구 사항을 무시하고 인증을 직접 설정해요.",
+			"manualHelpTokenExchange": "토큰 교환은 직접 설정할 때만 쓸 수 있어요. 카드를 다시 따르려면 다른 유형을 선택하세요.",
 			"access": "액세스",
 			"accessDescription": "게이트웨이를 통해 이 에이전트에 접근할 수 있는 가상 키예요.",
 			"addKey": "키 추가",

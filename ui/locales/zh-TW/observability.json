@@ -1476,6 +1476,11 @@
 			"typePlaceholder": "選擇驗證類型",
 			"typeOauthClientCredentials": "OAuth 2.0 用戶端憑證",
 			"requiredByCard": "代理卡要求",
+			"typeTokenExchange": "權杖交換（代表使用者）",
+			"tokenExchangeAudienceTooltip": "此代理在身分提供方註冊的資源識別符號。交換得到的權杖會限定到它。",
+			"tokenExchangeDedicatedAppDesc": "單獨的身分提供方應用，僅限定到此代理。對大多數提供方推薦。",
+			"tokenExchangeEvictWarning": "儲存此代理程式會清除其快取的所有已交換權杖，即使只變更了其他設定。每個呼叫端的下一次呼叫將交換新的權杖。",
+			"tokenExchangeResourceClientIdPlaceholder": "Bifrost 在代理的授權伺服器上註冊的用戶端 ID",
 			"extraHeaders": "額外請求標頭"
 		},
 		"filterSidebar": {
@@ -1569,6 +1574,7 @@
 			"keepConfiguredHelp": "若兩者使用相同的標頭，則保留代理已配置的憑證。在其他標頭上轉發傳入的 Bifrost 驗證。",
 			"useIncoming": "使用傳入的 Bifrost 驗證",
 			"useIncomingHelp": "若兩者使用相同的標頭，則以傳入的 Bifrost 驗證取代已配置的憑證。對於會為 LLM 或 MCP 流量呼叫 Bifrost 的代理，這能讓用量持續歸屬到原始呼叫者。",
+			"overrideUnavailableTokenExchange": "使用權杖交換時無法使用：代理一律收到交換後的權杖，絕不會收到呼叫方的身分提供方權杖。",
 			"callerHeaders": "呼叫者標頭",
 			"callerHeadersHelp": "選擇呼叫者的哪些標頭會傳給代理。Bifrost 自身傳送的憑證與 A2A-Extensions 標頭永遠不會被過濾。",
 			"callerHeadersAll": "預設轉送",
@@ -1582,6 +1588,7 @@
 			"callerHeadersCookieWarning": "允許 Cookie 或 Proxy-Authorization 會將呼叫者提供的所有值傳送給代理，包括 Bifrost 工作階段 Cookie。",
 			"manual": "手動配置",
 			"manualHelp": "忽略代理卡宣告的要求，自行設定驗證。",
+			"manualHelpTokenExchange": "權杖交換只能手動設定。選擇其他類型即可重新遵循代理卡。",
 			"access": "存取",
 			"accessDescription": "哪些虛擬金鑰可以透過網關存取此代理。",
 			"addKey": "新增金鑰",

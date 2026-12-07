@@ -1451,6 +1451,11 @@
 			"typePlaceholder": "Authentifizierungstyp auswählen",
 			"typeOauthClientCredentials": "OAuth 2.0 Client-Credentials",
 			"requiredByCard": "Von der Karte gefordert",
+			"typeTokenExchange": "Token-Austausch (On-Behalf-Of)",
+			"tokenExchangeAudienceTooltip": "Die Ressourcen-ID, unter der dieser Agent bei deinem Identitätsanbieter registriert ist. Ausgetauschte Tokens sind darauf beschränkt.",
+			"tokenExchangeDedicatedAppDesc": "Eine separate Identitätsanbieter-App, die nur für diesen Agent gilt. Für die meisten Anbieter empfohlen.",
+			"tokenExchangeEvictWarning": "Beim Speichern dieses Agenten werden alle zwischengespeicherten ausgetauschten Tokens für ihn verworfen, auch wenn sich nur andere Einstellungen ändern. Der nächste Aufruf jedes Aufrufers tauscht ein neues Token aus.",
+			"tokenExchangeResourceClientIdPlaceholder": "Client-ID von Bifrost, registriert beim Autorisierungsserver des Agents",
 			"extraHeaders": "Zusätzliche Header"
 		},
 		"filterSidebar": {
@@ -1544,6 +1549,7 @@
 			"keepConfiguredHelp": "Wenn beide denselben Header verwenden, bleiben die konfigurierten Anmeldedaten des Agents erhalten. Die eingehende Bifrost-Authentifizierung wird über andere Header weitergeleitet.",
 			"useIncoming": "Eingehende Bifrost-Authentifizierung verwenden",
 			"useIncomingHelp": "Wenn beide denselben Header verwenden, werden die konfigurierten Anmeldedaten durch die eingehende Bifrost-Authentifizierung ersetzt. Bei Agents, die Bifrost für LLM- oder MCP-Traffic aufrufen, bleibt die Nutzung so dem ursprünglichen Aufrufer zugeordnet.",
+			"overrideUnavailableTokenExchange": "Mit Token-Austausch nicht verfügbar: Der Agent erhält immer das ausgetauschte Token, nie das Token des Identitätsanbieters des Aufrufers.",
 			"callerHeaders": "Header des Aufrufers",
 			"callerHeadersHelp": "Lege fest, welche Header des Aufrufers den Agent erreichen. Anmeldedaten, die Bifrost selbst sendet, und der Header A2A-Extensions werden nie gefiltert.",
 			"callerHeadersAll": "Standardweiterleitung",
@@ -1557,6 +1563,7 @@
 			"callerHeadersCookieWarning": "Wenn du Cookie oder Proxy-Authorization erlaubst, wird jeder Wert des Aufrufers an den Agent gesendet, einschließlich der Bifrost-Sitzungscookies.",
 			"manual": "Manuell konfigurieren",
 			"manualHelp": "Ignoriere die angegebenen Anforderungen der Karte und lege die Authentifizierung selbst fest.",
+			"manualHelpTokenExchange": "Token-Exchange wird nur manuell festgelegt. Wähle einen anderen Typ, um wieder der Karte zu folgen.",
 			"access": "Zugriff",
 			"accessDescription": "Welche virtuellen Schlüssel diesen Agent über das Gateway erreichen können.",
 			"addKey": "Schlüssel hinzufügen",

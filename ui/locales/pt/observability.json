@@ -1451,6 +1451,11 @@
 			"typePlaceholder": "Selecione o tipo de autenticação",
 			"typeOauthClientCredentials": "Credenciais de cliente OAuth 2.0",
 			"requiredByCard": "Exigido pelo cartão",
+			"typeTokenExchange": "Troca de tokens (em nome do utilizador)",
+			"tokenExchangeAudienceTooltip": "O identificador de recurso com que este agente está registado no seu fornecedor de identidade. Os tokens trocados ficam limitados a ele.",
+			"tokenExchangeDedicatedAppDesc": "Uma aplicação separada do fornecedor de identidade, com âmbito apenas para este agente. Recomendado para a maioria dos fornecedores.",
+			"tokenExchangeEvictWarning": "Salvar este agente remove todos os tokens trocados em cache dele, mesmo quando só outras configurações mudam. A próxima chamada de cada chamador troca um token novo.",
+			"tokenExchangeResourceClientIdPlaceholder": "ID de cliente do Bifrost registado no servidor de autorização do agente",
 			"extraHeaders": "Cabeçalhos adicionais"
 		},
 		"filterSidebar": {
@@ -1544,6 +1549,7 @@
 			"keepConfiguredHelp": "Se ambos usarem o mesmo cabeçalho, mantém a credencial configurada do agente. Reencaminha a autenticação recebida do Bifrost nos restantes cabeçalhos.",
 			"useIncoming": "Usar a autenticação recebida do Bifrost",
 			"useIncomingHelp": "Se ambos usarem o mesmo cabeçalho, substitui a credencial configurada pela autenticação recebida do Bifrost. Para agentes que chamam o Bifrost para tráfego LLM ou MCP, isto mantém a utilização atribuída ao chamador original.",
+			"overrideUnavailableTokenExchange": "Indisponível com troca de tokens: o agente recebe sempre o token trocado, nunca o token do fornecedor de identidade do chamador.",
 			"callerHeaders": "Cabeçalhos do chamador",
 			"callerHeadersHelp": "Escolha quais cabeçalhos do chamador chegam ao agente. As credenciais que o próprio Bifrost envia e o cabeçalho A2A-Extensions nunca são filtrados.",
 			"callerHeadersAll": "Encaminhamento padrão",
@@ -1557,6 +1563,7 @@
 			"callerHeadersCookieWarning": "Permitir Cookie ou Proxy-Authorization envia ao agente todos os valores fornecidos pelo chamador, incluindo os cookies de sessão do Bifrost.",
 			"manual": "Configurar manualmente",
 			"manualHelp": "Ignore os requisitos anunciados pelo cartão e defina a autenticação por si.",
+			"manualHelpTokenExchange": "A troca de tokens só é definida manualmente. Escolha outro tipo para voltar a seguir o cartão.",
 			"access": "Acesso",
 			"accessDescription": "Que chaves virtuais podem aceder a este agente através do gateway.",
 			"addKey": "Adicionar chave",

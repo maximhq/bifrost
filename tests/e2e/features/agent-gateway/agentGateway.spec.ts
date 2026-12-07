@@ -1,3 +1,5 @@
+import { existsSync } from "fs";
+import { resolve } from "path";
 import { expect, test } from "../../core/fixtures/base.fixture";
 import { AgentGatewayPage } from "./pages/agentGateway.page";
 
@@ -65,5 +67,26 @@ test.describe("Agent caller header lists", () => {
     await expect.poll(() => updates.length).toBe(1);
     expect(updates[0]).not.toHaveProperty("allowed_caller_headers");
     expect(updates[0]).not.toHaveProperty("denied_caller_headers");
+  });
+});
+
+// The build the server under test runs: the runner sets E2E_TARGET_BUILD to the build it booted, and a
+// run against another server sets it by hand; unset, the server is taken to be built from this checkout,
+// which builds enterprise when the enterprise UI is linked in.
+const targetIsEnterprise = process.env.E2E_TARGET_BUILD
+  ? process.env.E2E_TARGET_BUILD === "enterprise"
+  : existsSync(resolve(__dirname, "../../../../ui/app/enterprise"));
+
+test.describe("Agent runtime token exchange", () => {
+  test("is not offered in an OSS build", async ({ page }) => {
+    test.skip(targetIsEnterprise, "token exchange is offered by enterprise builds");
+    const agentGatewayPage = new AgentGatewayPage(page);
+    await agentGatewayPage.goto();
+    await agentGatewayPage.createButton.click();
+    await agentGatewayPage.manualAuthSwitch.click();
+    await agentGatewayPage.runtimeAuthTypeSelect.click();
+
+    await expect(agentGatewayPage.runtimeAuthTypeOption("oauth")).toBeVisible();
+    await expect(agentGatewayPage.runtimeAuthTypeOption("token_exchange")).toHaveCount(0);
   });
 });

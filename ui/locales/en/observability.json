@@ -1482,6 +1482,11 @@
 			"typePlaceholder": "Select authentication type",
 			"typeOauthClientCredentials": "OAuth 2.0 client credentials",
 			"requiredByCard": "Required by the card",
+			"typeTokenExchange": "Token exchange (on-behalf-of)",
+			"tokenExchangeAudienceTooltip": "The resource identifier this agent is registered as at your identity provider. Exchanged tokens are scoped to it.",
+			"tokenExchangeDedicatedAppDesc": "A separate identity-provider app, scoped only to this agent. Recommended for most providers.",
+			"tokenExchangeEvictWarning": "Saving this agent evicts every cached exchanged token for it, even when only other settings change. The next call from each caller exchanges a fresh token.",
+			"tokenExchangeResourceClientIdPlaceholder": "Bifrost's client ID registered with the agent's authorization server",
 			"extraHeaders": "Extra headers"
 		},
 		"filterSidebar": {
@@ -1575,6 +1580,7 @@
 			"keepConfiguredHelp": "If both use the same header, keep the agent’s configured credential. Forward the incoming Bifrost authentication on other headers.",
 			"useIncoming": "Use the incoming Bifrost authentication",
 			"useIncomingHelp": "If both use the same header, replace the configured credential with the incoming Bifrost authentication. For agents that call Bifrost for LLM or MCP traffic, this keeps usage attributed to the original caller.",
+			"overrideUnavailableTokenExchange": "Not available with token exchange: the agent always receives the exchanged token, never the caller's identity-provider token.",
 			"callerHeaders": "Caller headers",
 			"callerHeadersHelp": "Choose which headers from the caller reach the agent. Credentials Bifrost sends itself and the A2A-Extensions header are never filtered.",
 			"callerHeadersAll": "Default forwarding",
@@ -1588,6 +1594,7 @@
 			"callerHeadersCookieWarning": "Allowing Cookie or Proxy-Authorization sends every value the caller supplies to the agent, including Bifrost session cookies.",
 			"manual": "Configure manually",
 			"manualHelp": "Ignore the card's advertised requirements and set authentication yourself.",
+			"manualHelpTokenExchange": "Token exchange is only set manually. Choose another type to follow the card again.",
 			"access": "Access",
 			"accessDescription": "Which virtual keys can reach this agent through the gateway.",
 			"addKey": "Add key",

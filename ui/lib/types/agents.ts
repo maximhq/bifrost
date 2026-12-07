@@ -1,6 +1,8 @@
+import type { TokenExchangeConfig } from "./mcp";
 import type { SecretVar } from "./schemas";
 
-export type AgentAuthType = "none" | "headers" | "oauth";
+// token_exchange is runtime auth only; card discovery never carries a caller identity.
+export type AgentAuthType = "none" | "headers" | "oauth" | "token_exchange";
 
 export interface AgentOAuthConfig {
 	provider_url?: string;
@@ -25,6 +27,7 @@ export interface AgentUpstreamAuth {
 	type: AgentAuthType;
 	headers?: Record<string, SecretVar>;
 	oauth?: AgentOAuthConfig;
+	token_exchange?: TokenExchangeConfig; // token_exchange only
 	security_schemes?: string[];
 	advanced?: boolean;
 	tls?: AgentTLSConfig;
