@@ -10,7 +10,10 @@
 #     or its checksum names another binary; with --verify-binaries also when a
 #     binary differs from its .sha256 or its header is for another platform.
 #   sign   <manifest.json>                     writes <manifest.json>.sigstore.json
-#   upload --manifest <m> --dest <s3 prefix/> [--also <s3 prefix/>]
+#   upload --manifest <m> --dest <s3 prefix/> [--also <s3 prefix/>] [--latest <s3 prefix/>]
+#     --latest is written only while that prefix holds this manifest's binaries
+#     (every <path>.sha256 there equals the manifest's entry); a prefix that
+#     holds another release is left as it is.
 #   verify --manifest <m> --bundle <b> [--dist <dir>]   exit 0 only if all verify
 #
 # A missing signature prints a ::error line and signature=missing on
@@ -29,17 +32,27 @@ usage() { echo "usage: $0 build|sign|upload|verify ... (see the header of this s
 
 # missing reports a signature that could not be made or published and ends the script.
 missing() {
-  echo "::error title=Binary signature missing::$1. The release is not affected; rerun the signing job to add the signature." >&2
+  echo "::error title=Binary signature missing::$1. The release is not affected; see \"When a signature is missing\" in docs/deployment-guides/verify-a-release.mdx for the repair." >&2
   echo "signature=missing" >> "$OUTPUT"
   [[ "${REQUIRE_SIGNATURES:-}" == "true" ]] && exit 1
   exit 0
 }
 
-# workflow_identity prints the certificate identity of the workflow that signs a product.
+# workflow_identity prints a pattern for the certificate identities that may
+# sign a product: its release workflow and, for the gateway, the repair workflow.
 workflow_identity() {
-  local -A wf=([bifrost-http]=release-pipeline.yml [bifrost]=release-cli.yml [bifrost-migration-cli]=release-bifrost-migration-cli.yml)
+  local -A wf=([bifrost-http]="(release-pipeline|gateway-binary-repair)" [bifrost]=release-cli [bifrost-migration-cli]=release-bifrost-migration-cli)
   [[ -n "${wf[$1]:-}" ]] || { echo "unknown product: $1" >&2; return 1; }
-  echo "https://github.com/maximhq/bifrost/.github/workflows/${wf[$1]}@refs/heads/main"
+  echo "^https://github\.com/maximhq/bifrost/\.github/workflows/${wf[$1]}\.yml@refs/heads/main$"
+}
+
+# skipped reports a deliberate skip and ends the script. With signatures
+# required a skip is a policy conflict, so it fails.
+skipped() {
+  echo "$1; signing skipped: ${SKIP_SIGNING}"
+  echo "signature=skipped" >> "$OUTPUT"
+  [[ "${REQUIRE_SIGNATURES:-}" != "true" ]] || { echo "::error title=Signing skipped in strict mode::SKIP_SIGNING is set while REQUIRE_SIGNATURES is true: nothing is signed, so this fails. Unset one of the two." >&2; exit 1; }
+  exit 0
 }
 
 # cmd_build writes the manifest from the dist directories' checksum files.
@@ -59,9 +72,11 @@ cmd_build() {
   [[ -n "$product" && -n "$version" && -n "$out" && ${#dists[@]} -gt 0 ]] || usage
   local tmp; tmp="$(mktemp)"
   if ! python3 - "$product" "$version" "$platforms" "$verify" "$tmp" "${dists[@]}" <<'PY'; then
-import hashlib, json, os, struct, sys
+import hashlib, json, os, re, struct, sys
 product, version, platforms, verify, out = sys.argv[1:6]
 dists, wanted, problems, entries = sys.argv[6:], sys.argv[3].split(), [], {}
+if not wanted:
+    problems.append("the platform set is empty")
 
 def header_platform(path):
     """Returns (os, arch) read from the executable header, or None."""
@@ -97,7 +112,7 @@ for dist in dists:
                 problems.append(f"{plat}: platform outside the release set ({platforms})")
                 continue
             fields = open(os.path.join(root, f)).read().split()
-            if len(fields) != 2 or len(fields[0]) != 64 or f != name + ".sha256" or fields[1].lstrip("*") != name:
+            if len(fields) != 2 or not re.fullmatch(r"[0-9A-Fa-f]{64}", fields[0]) or f != name + ".sha256" or fields[1].lstrip("*") != name:
                 problems.append(f"{plat}: checksum file {f} does not name {name}")
                 continue
             digest = fields[0].lower()
@@ -138,46 +153,89 @@ PY
   echo "wrote ${out}"
 }
 
-# cmd_sign writes the Sigstore bundle of a manifest next to it.
+# signature_verifies <manifest> <bundle> succeeds when the bundle is a valid
+# signature of the manifest by the product's signing workflow (the test key
+# when COSIGN_PUB is set).
+signature_verifies() {
+  local flags=() product identity
+  if [[ -n "${COSIGN_PUB:-}" ]]; then
+    # The key is the trust anchor; an empty trusted root keeps cosign from
+    # fetching the Sigstore one, so key verification needs no network.
+    local root; root="$(mktemp)"
+    echo '{"mediaType":"application/vnd.dev.sigstore.trustedroot+json;version=0.1","tlogs":[],"certificateAuthorities":[],"ctlogs":[],"timestampAuthorities":[]}' > "$root"
+    flags=(--key "$COSIGN_PUB" --insecure-ignore-tlog=true --trusted-root "$root")
+  else
+    product="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("product", ""))' "$1")" || return 1
+    identity="$(workflow_identity "$product")" || return 1
+    flags=(--certificate-identity-regexp "$identity" --certificate-oidc-issuer "$ISSUER")
+  fi
+  cosign verify-blob "${flags[@]}" --bundle "$2" "$1" > /dev/null 2>&1
+}
+
+# cmd_sign writes the Sigstore bundle of a manifest next to it, and reports it
+# only once the bundle verifies.
 cmd_sign() {
   local manifest="${1:-}"
   [[ -f "$manifest" ]] || usage
-  if [[ -n "${SKIP_SIGNING:-}" ]]; then
-    echo "signing skipped: ${SKIP_SIGNING}"
-    echo "signature=skipped" >> "$OUTPUT"
-    exit 0
-  fi
+  # A bundle left from an earlier signing of this path is never reused.
+  rm -f "${manifest}.sigstore.json"
+  [[ -z "${SKIP_SIGNING:-}" ]] || skipped "no signature made"
   local key_flags=() err
   [[ -n "${COSIGN_KEY:-}" ]] && key_flags=(--key "$COSIGN_KEY" --tlog-upload=false)
   err="$(mktemp)"
-  rm -f "${manifest}.sigstore.json"
-  if ! cosign sign-blob --yes "${key_flags[@]}" --bundle "${manifest}.sigstore.json" "$manifest" > /dev/null 2> "$err"; then
+  if ! cosign sign-blob --yes "${key_flags[@]}" --new-bundle-format --bundle "${manifest}.sigstore.json" "$manifest" > /dev/null 2> "$err"; then
     rm -f "${manifest}.sigstore.json"
     missing "cosign sign-blob of ${manifest} failed: $(tail -3 "$err" | tr '\n' ' ')"
   fi
   rm -f "$err"
-  echo "signed ${manifest}"
+  if ! signature_verifies "$manifest" "${manifest}.sigstore.json"; then
+    rm -f "${manifest}.sigstore.json"
+    missing "the new signature of ${manifest} does not verify for the signing workflow"
+  fi
+  echo "signed and verified ${manifest}"
   echo "signature=signed" >> "$OUTPUT"
 }
 
 # s3_cp copies one file to R2 with the endpoint and profile the other R2 scripts use.
 s3_cp() {
-  aws s3 cp "$1" "$2" --endpoint-url "$(echo "${R2_ENDPOINT:?R2_ENDPOINT is required}" | tr -d '[:space:]')" \
+  timeout "${S3_TIMEOUT:-300}" aws s3 cp "$1" "$2" --endpoint-url "$(echo "${R2_ENDPOINT:?R2_ENDPOINT is required}" | tr -d '[:space:]')" \
     --profile "${R2_AWS_PROFILE:-R2}" --no-progress
+}
+
+# manifest_sums prints "<sha256>  <path>" for every file of a manifest.
+manifest_sums() {
+  python3 -c 'import json, sys; [print(e["sha256"] + "  " + e["path"]) for e in json.load(open(sys.argv[1]))["files"]]' "$1"
+}
+
+# prefix_holds succeeds when every binary checksum under an S3 prefix is the
+# manifest's, that is when the prefix serves this release.
+prefix_holds() {
+  local sha path tmp; tmp="$(mktemp)"
+  while read -r sha path; do
+    s3_cp "${2}${path}.sha256" "$tmp" > /dev/null 2>&1 && [[ "$(cut -d' ' -f1 "$tmp")" == "$sha" ]] || return 1
+  done < <(manifest_sums "$1")
 }
 
 # cmd_upload puts the manifest and its bundle next to the binaries.
 cmd_upload() {
-  local manifest="" dests=()
+  local manifest="" dests=() latest=""
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --manifest) manifest="$2"; shift 2 ;;
       --dest|--also) dests+=("${2%/}/"); shift 2 ;;
+      --latest) latest="${2%/}/"; shift 2 ;;
       *) usage ;;
     esac
   done
   [[ -f "$manifest" && ${#dests[@]} -gt 0 ]] || usage
+  if [[ -n "$latest" ]] && prefix_holds "$manifest" "$latest"; then
+    dests+=("$latest")
+  elif [[ -n "$latest" ]]; then
+    echo "::notice::${latest} holds another release; its manifest is left as it is"
+  fi
   local bundle="${manifest}.sigstore.json" d failed=""
+  # With signing skipped nothing is published as signed, whatever sits next to the manifest.
+  [[ -z "${SKIP_SIGNING:-}" ]] || bundle="${manifest}.skipped"
   for d in "${dests[@]}"; do
     s3_cp "$manifest" "${d}release-manifest.json" || failed+=" ${d}release-manifest.json"
     if [[ -f "$bundle" ]]; then
@@ -186,11 +244,7 @@ cmd_upload() {
   done
   [[ -z "$failed" ]] || missing "upload failed:${failed}"
   if [[ ! -f "$bundle" ]]; then
-    if [[ -n "${SKIP_SIGNING:-}" ]]; then
-      echo "uploaded the unsigned manifest; signing skipped: ${SKIP_SIGNING}"
-      echo "signature=skipped" >> "$OUTPUT"
-      exit 0
-    fi
+    [[ -z "${SKIP_SIGNING:-}" ]] || skipped "uploaded the unsigned manifest"
     missing "${manifest} has no signature; uploaded it unsigned"
   fi
   echo "uploaded the manifest and its signature to ${dests[*]}"
@@ -209,24 +263,14 @@ cmd_verify() {
     esac
   done
   [[ -f "$manifest" && -f "$bundle" ]] || { echo "manifest or bundle missing" >&2; exit 1; }
-  local flags=()
-  if [[ -n "${COSIGN_PUB:-}" ]]; then
-    flags=(--key "$COSIGN_PUB" --insecure-ignore-tlog=true)
-  else
-    local product identity
-    product="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("product", ""))' "$manifest")" || exit 1
-    identity="$(workflow_identity "$product")" || exit 1
-    flags=(--certificate-identity "$identity" --certificate-oidc-issuer "$ISSUER")
-  fi
-  if ! cosign verify-blob "${flags[@]}" --bundle "$bundle" "$manifest" > /dev/null 2>&1; then
+  if ! signature_verifies "$manifest" "$bundle"; then
     echo "signature of ${manifest} does not verify" >&2
     exit 1
   fi
   echo "signature of ${manifest} verified"
   [[ -z "$dist" ]] && exit 0
   local sums; sums="$(mktemp)"
-  python3 -c 'import json, sys; [print(e["sha256"] + "  " + e["path"]) for e in json.load(open(sys.argv[1]))["files"]]' \
-    "$manifest" > "$sums" || exit 1
+  manifest_sums "$manifest" > "$sums" || exit 1
   [[ -s "$sums" ]] || { echo "${manifest} lists no files" >&2; exit 1; }
   (cd "$dist" && sha256sum --quiet -c -) < "$sums" || { echo "files of ${dist} differ from the manifest" >&2; exit 1; }
   echo "every file of ${dist} matches the manifest"

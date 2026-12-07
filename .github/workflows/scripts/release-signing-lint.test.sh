@@ -15,7 +15,13 @@ set -euo pipefail
 #         only together with vars.REQUIRE_SIGNATURES, so a failed or skipped
 #         signing job never skips it unless strict mode is on;
 #   SL-4  every action is pinned by a 40-character commit SHA with a version
-#         comment.
+#         comment;
+#   SL-5  with REQUIRE_SIGNATURES unset or "false", whether a BASELINE job that
+#         waits on a signing job runs never depends on what signing did;
+#   SL-6  with REQUIRE_SIGNATURES "true" and no signature, the gateway finalize
+#         job still runs and fails in its hold step (a skipped finalize would
+#         let the image builds publish), and the image builds do not run after
+#         a failed finalize.
 #
 # The checks run on the repository (must pass) and on fixture copies that
 # break each rule (must fail), so a pass is not vacuous.
@@ -124,7 +130,8 @@ for wf, baseline in BASELINE.items():
         if j is None or not deps:
             continue
         cond = str(j.get("if", "success()"))
-        others = [d for d in needs(j) if d not in signers]
+        # Only the needs the condition reads can change its value.
+        others = [d for d in needs(j) if d not in signers and f"needs.{d}." in cond]
         # Each need is (result, value of any output read from it).
         other_states = [("success", "true"), ("success", "false"), ("failure", ""), ("skipped", "")]
         signer_states = [("success", "signed"), ("success", "missing"), ("failure", "missing"), ("failure", ""), ("skipped", "")]
@@ -140,6 +147,34 @@ for wf, baseline in BASELINE.items():
             pass
         except ValueError as err:
             problems.append(str(err))
+    # SL-6: strict mode around the gateway finalize job.
+    fin = jobs.get("bifrost-http-release")
+    fin_signers = [d for d in needs(fin or {}) if d in signers]
+    if fin_signers:
+        def strict_eval(cond, signature, strict, finalize="success"):
+            def value(m):
+                job, kind, out = m.group(1), m.group(2), m.group(3)
+                if kind == "result":
+                    return repr(finalize if job == "bifrost-http-release" else "success")
+                if job in fin_signers:
+                    return repr(signature)
+                return repr("false" if out in ("should-skip", "tests-only") else "true")
+            e = re.sub(r"needs\.([A-Za-z0-9_-]+)\.(result|outputs)\.?([A-Za-z0-9_-]*)", value, str(cond).replace("always()", "True"))
+            e = re.sub(r"vars\.REQUIRE_SIGNATURES", repr("true" if strict else ""), e)
+            return bool(eval(e.replace("&&", " and ").replace("||", " or "), {"__builtins__": {}}, {}))
+        try:
+            if not strict_eval(fin.get("if", "True"), "missing", True):
+                problems.append(f"SL-6 {wf}: with REQUIRE_SIGNATURES on and no signature 'bifrost-http-release' is skipped, which the image builds accept as a release")
+            hold = [s for s in fin.get("steps", []) if "REQUIRE_SIGNATURES" in str(s.get("if", "")) and "exit 1" in (s.get("run") or "")]
+            states = [(sig, strict, bool(hold) and strict_eval(hold[0]["if"], sig, strict)) for sig in ("signed", "missing", "skipped", "") for strict in (True, False)]
+            if any(fails != (strict and sig != "signed") for sig, strict, fails in states):
+                problems.append(f"SL-6 {wf}: 'bifrost-http-release' needs a step that fails exactly when REQUIRE_SIGNATURES is on and the binaries are not signed")
+            for name, j in jobs.items():
+                if name.startswith("docker-build-") and "bifrost-http-release" in needs(j):
+                    if strict_eval(j.get("if", "True"), "missing", True, finalize="failure") or not strict_eval(j.get("if", "True"), "signed", False):
+                        problems.append(f"SL-6 {wf}: '{name}' publishes after a failed finalize, or no longer runs after a successful one")
+        except Exception as err:
+            problems.append(f"SL-6 {wf}: cannot evaluate: {err}")
     for i, line in enumerate(text.splitlines() if check_pins else [], 1):
         m = re.match(r"^\s*-?\s*uses:\s*(\S+)(.*)$", line)
         if not m or m.group(1).startswith("./"):
@@ -278,6 +313,25 @@ yaml.safe_dump(d, open(p, "w"), sort_keys=False)
 PY
 lint "$WORK/defaultgate" nopin > "$WORK/defaultgate.log" 2>&1 && fail "SL-5 a default-mode gate on signing passed"
 grep -q "SL-5 release-cli.yml" "$WORK/defaultgate.log" || fail "SL-5 default-mode gate: wrong finding: $(cat "$WORK/defaultgate.log")"
+
+# SL-6: strict mode holds the gateway finalize job through its `if`, so it is
+# skipped and the image builds, which accept a skipped finalize, still publish.
+fixture strictskip
+python3 - "$WORK/strictskip/release-pipeline.yml" <<'PY'
+import sys, yaml
+p = sys.argv[1]; d = yaml.safe_load(open(p))
+j = d["jobs"]["bifrost-http-release"]
+j["if"] = j["if"] + " && (vars.REQUIRE_SIGNATURES != 'true' || needs.sign-gateway-binaries.outputs.signature == 'signed')"
+j["steps"] = [s for s in j["steps"] if "REQUIRE_SIGNATURES" not in str(s.get("if", ""))]
+yaml.safe_dump(d, open(p, "w"), sort_keys=False)
+PY
+lint "$WORK/strictskip" nopin > "$WORK/strictskip.log" 2>&1 && fail "SL-6 a finalize job skipped in strict mode passed"
+grep -q "^SL-6 release-pipeline.yml: with REQUIRE_SIGNATURES on" "$WORK/strictskip.log" || fail "SL-6 strictskip: wrong finding: $(cat "$WORK/strictskip.log")"
+# SL-6: the hold step also fires in the default mode.
+fixture defaulthold
+sed -i "s/if: vars.REQUIRE_SIGNATURES == 'true' \&\& needs.sign-gateway-binaries.outputs.signature != 'signed'/if: vars.REQUIRE_SIGNATURES != 'false' \&\& needs.sign-gateway-binaries.outputs.signature != 'signed'/" "$WORK/defaulthold/release-pipeline.yml"
+lint "$WORK/defaulthold" nopin > "$WORK/defaulthold.log" 2>&1 && fail "SL-6 a hold step that fires in the default mode passed"
+grep -q "^SL-6 release-pipeline.yml: 'bifrost-http-release' needs a step" "$WORK/defaulthold.log" || fail "SL-6 defaulthold: wrong finding: $(cat "$WORK/defaulthold.log")"
 
 # SL-2: an existing job gains id-token.
 fixture idtoken
