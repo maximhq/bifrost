@@ -2,6 +2,19 @@
 # AKS Service Module - Azure Kubernetes Service for Bifrost
 # =============================================================================
 
+# Versions come from the parent module; this block only names each provider's
+# source, so it adds no constraint of its own.
+terraform {
+  required_providers {
+    azurerm = {
+      source = "hashicorp/azurerm"
+    }
+    kubernetes = {
+      source = "hashicorp/kubernetes"
+    }
+  }
+}
+
 locals {
   service_name    = "${var.name_prefix}-service"
   vm_size         = var.node_machine_type != null ? var.node_machine_type : "Standard_D2s_v3"
