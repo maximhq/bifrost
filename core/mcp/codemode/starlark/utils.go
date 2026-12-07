@@ -570,6 +570,10 @@ func stubParameters(params *schemas.ToolFunctionParameters) *schemas.ToolFunctio
 	if err != nil {
 		return params
 	}
+	// Raw parameters without a root union come back raw, with no typed properties to list.
+	if typed, err := flat.Materialize(); err == nil {
+		return typed
+	}
 	return flat
 }
 
