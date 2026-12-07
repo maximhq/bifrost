@@ -568,9 +568,10 @@ func stripClientPrefix(prefixedToolName, clientName string) string {
 func stubParameters(params *schemas.ToolFunctionParameters) *schemas.ToolFunctionParameters {
 	flat, err := schemas.FlattenRootComposition(params)
 	if err != nil {
-		return params
+		flat = params
 	}
-	// Raw parameters without a root union come back raw, with no typed properties to list.
+	// Raw parameters come back raw when they have no root union or it is too complex to
+	// flatten, and a raw schema has no typed properties to list until it is decoded.
 	if typed, err := flat.Materialize(); err == nil {
 		return typed
 	}

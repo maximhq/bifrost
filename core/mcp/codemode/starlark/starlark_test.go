@@ -2091,6 +2091,20 @@ func TestStubsShowRawParameters(t *testing.T) {
 	if !params.HasRawJSON() {
 		t.Fatal("the caller's raw schema was changed")
 	}
+
+	// Too complex to flatten: the stub falls back to the root's own properties, which a raw
+	// schema only has once it is decoded.
+	members := make([]string, 7) // 2^7 combinations exceed the flattening limit.
+	for i := range members {
+		members[i] = `{"anyOf":[{"type":"object","properties":{"left":{"type":"string"}}},{"type":"object","properties":{"right":{"type":"string"}}}]}`
+	}
+	complexParams, err := schemas.NewRawToolFunctionParameters([]byte(`{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"allOf":[` + strings.Join(members, ",") + `]}`))
+	if err != nil {
+		t.Fatalf("raw parameters: %v", err)
+	}
+	if got := formatPythonParams(stubParameters(complexParams)); got != "id: str" {
+		t.Fatalf("formatPythonParams() = %q, want the raw root's own parameters", got)
+	}
 }
 
 // A union property renders as the Python union of its members, not Any.
