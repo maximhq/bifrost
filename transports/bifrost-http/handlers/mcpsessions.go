@@ -674,8 +674,8 @@ func (h *MCPSessionsHandler) refresh(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusForbidden, "You can only refresh tools for your own MCP sessions.")
 		return
 	}
-	config, err := h.store.ConfigStore.GetMCPClientConfigByID(ctx, session.mcpClientID)
-	if err != nil || config == nil {
+	row, err := h.store.ConfigStore.GetMCPClientByID(ctx, session.mcpClientID)
+	if err != nil || row == nil {
 		if err != nil && !errors.Is(err, configstore.ErrNotFound) {
 			logger.Error("[mcp/sessions] load MCP client to refresh failed: id=%s err=%v", session.mcpClientID, err)
 			SendError(ctx, fasthttp.StatusInternalServerError, "Failed to load the session's MCP client")
@@ -684,6 +684,8 @@ func (h *MCPSessionsHandler) refresh(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusNotFound, "The session's MCP client no longer exists")
 		return
 	}
+	stored := configstore.MCPClientConfigFromTable(row)
+	config := &stored
 	switch {
 	case !perUserDiscoveryOn(config):
 		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("MCP client %s keeps one tool list for every caller; refresh it from the MCP registry instead", config.Name))
@@ -973,11 +975,13 @@ func (h *MCPSessionsHandler) connect(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusForbidden, "Connecting to an MCP server needs a signed-in user.")
 		return
 	}
-	config, err := h.store.ConfigStore.GetMCPClientConfigByID(ctx, req.MCPClientID)
-	if err != nil || config == nil || !h.manager.IsMCPAllowedForUser(ctx, config.Name, userID) {
+	row, err := h.store.ConfigStore.GetMCPClientByID(ctx, req.MCPClientID)
+	if err != nil || row == nil || !h.manager.IsMCPAllowedForUser(ctx, row.Name, userID) {
 		SendError(ctx, fasthttp.StatusNotFound, "MCP server not found")
 		return
 	}
+	stored := configstore.MCPClientConfigFromTable(row)
+	config := &stored
 	switch {
 	case config.Disabled:
 		SendError(ctx, fasthttp.StatusConflict, "This MCP server is disabled.")

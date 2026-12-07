@@ -1360,6 +1360,11 @@
                 "format": "date-time",
                 "description": "Seed value only: last time the request counter was reset, applied when the rate limit is first created. Runtime-owned thereafter, like request_current_usage."
               },
+              "exclude_cached_read_tokens": {
+                "type": "boolean",
+                "description": "Leave tokens the provider served from its prompt cache out of this limit's token count: a request is charged its total tokens minus its cached read tokens. Cache writes always count.",
+                "default": false
+              },
               "calendar_aligned": {
                 "type": "boolean",
                 "description": "Deprecated: set calendar_aligned on the owner (team / virtual key / access profile) instead. Kept for backward compatibility with older config.json files; ignored unless a reconciler promotes it to its owner.",
@@ -14650,6 +14655,11 @@
         "request_reset_duration": {
           "type": "string",
           "description": "Request reset window, e.g. \"1M\", \"1h\""
+        },
+        "exclude_cached_read_tokens": {
+          "type": "boolean",
+          "description": "Leave tokens the provider served from its prompt cache out of this limit's token count: a request is charged its total tokens minus its cached read tokens. Cache writes always count.",
+          "default": false
         },
         "calendar_aligned": {
           "type": "boolean",

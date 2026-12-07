@@ -54,7 +54,10 @@ jobs:
             api.github.com:443
             files.pythonhosted.org:443
             github.com:443
+            nodejs.org:443
+            objects.githubusercontent.com:443
             pypi.org:443
+            raw.githubusercontent.com:443
             release-assets.githubusercontent.com:443
 
       - name: Checkout repository
@@ -71,6 +74,14 @@ jobs:
         run: |
           python3 -m pip install --user --disable-pip-version-check \
             --require-hashes -r .github/workflows/requirements/pyyaml.txt
+
+      # The proxy e2e job is held to the rows its manifest selects, which the check
+      # builds with the harness runner's own augment and filter scripts (Node, no
+      # npm dependencies).
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: ".nvmrc"
 
       - name: Check egress allowlists
         run: ./.github/workflows/scripts/check-egress-allowlist.sh
