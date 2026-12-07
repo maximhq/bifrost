@@ -272,7 +272,7 @@ func TestEvaluateRoutingRules_ComplexityUnavailableNegativePredicatesDoNotMatch(
 			rule := complexityRoutingRule("complexity-unavailable-"+tt.name, tt.expression)
 			require.NoError(t, store.Put(ctx, rule))
 
-			engine, err := NewEngine(store.Store, NewMockGovernanceStore(), NewMockLogger(), schemas.Ptr(10))
+			engine, err := NewEngine(store.Store, NewMockGovernanceStore(), NewMockLogger())
 			require.NoError(t, err)
 
 			computeCalls := 0
@@ -301,7 +301,7 @@ func TestEvaluateRoutingRules_ComplexityTierLiteralDoesNotComputeComplexity(t *t
 	rule := complexityRoutingRule("complexity-tier-literal", `model == "complexity_tier"`)
 	require.NoError(t, store.Put(ctx, rule))
 
-	engine, err := NewEngine(store.Store, NewMockGovernanceStore(), NewMockLogger(), schemas.Ptr(10))
+	engine, err := NewEngine(store.Store, NewMockGovernanceStore(), NewMockLogger())
 	require.NoError(t, err)
 
 	computeCalls := 0
@@ -330,7 +330,7 @@ func TestEvaluateRoutingRules_ComplexityNegativePredicateMatchesAvailableTier(t 
 	rule := complexityRoutingRule("complexity-available-not-simple", `complexity_tier != "SIMPLE"`)
 	require.NoError(t, store.Put(ctx, rule))
 
-	engine, err := NewEngine(store.Store, NewMockGovernanceStore(), NewMockLogger(), schemas.Ptr(10))
+	engine, err := NewEngine(store.Store, NewMockGovernanceStore(), NewMockLogger())
 	require.NoError(t, err)
 
 	decision, err := engine.EvaluateRoutingRules(schemas.NewBifrostContext(ctx, time.Now()), &EvaluationContext{
@@ -363,7 +363,7 @@ func TestEvaluateRoutingRules_ComplexityNotComputedWhenOtherConditionFails(t *te
 		require.NoError(t, store.Put(ctx, rule))
 	}
 
-	engine, err := NewEngine(store.Store, NewMockGovernanceStore(), NewMockLogger(), schemas.Ptr(10))
+	engine, err := NewEngine(store.Store, NewMockGovernanceStore(), NewMockLogger())
 	require.NoError(t, err)
 
 	evaluate := func(model string) (*Decision, int) {

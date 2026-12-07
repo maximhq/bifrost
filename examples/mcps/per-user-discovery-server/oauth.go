@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"html/template"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"sort"
@@ -53,9 +54,10 @@ type tokenRecord struct {
 // authServer is a mock OAuth 2.1 authorization server for the OAuth door:
 // RFC 9728 and RFC 8414 discovery, RFC 7591 registration, the authorization
 // code grant with S256 PKCE, and rotating refresh tokens. The username typed
-// at sign-in becomes the caller's identity. State is in memory; a client_id
-// it does not know is still accepted, so restarting the fixture does not
-// break a Bifrost that registered with it before.
+// at sign-in becomes the caller's identity. State is in memory, so a restart
+// forgets registrations: a client_id it does not know is still accepted when
+// its redirect_uri is on this machine (localhost, 127.0.0.0/8 or ::1), and
+// any other client registers again.
 type authServer struct {
 	cfg       config
 	isRevoked func(identity string) bool
@@ -263,7 +265,11 @@ func (a *authServer) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !known {
-		log.Printf("[oauth] authorize for unregistered client_id=%s accepted (registrations are lost on restart)", clientID)
+		if !isLoopbackRedirect(redirect) {
+			http.Error(w, "unknown client_id: register again, or use a loopback redirect_uri", http.StatusBadRequest)
+			return
+		}
+		log.Printf("[oauth] authorize for unregistered client_id=%s accepted for a loopback redirect_uri (registrations are lost on restart)", clientID)
 	}
 
 	user := strings.ToLower(strings.TrimSpace(q.Get("user")))
@@ -298,6 +304,21 @@ func (a *authServer) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 	}
 	redirect.RawQuery = rq.Encode()
 	http.Redirect(w, r, redirect.String(), http.StatusFound)
+}
+
+// isLoopbackRedirect reports whether the redirect URI's host is this machine:
+// the name localhost in ASCII letters of any case, or an IP address in
+// 127.0.0.0/8 or ::1. It compares the parsed host name, so a name that only
+// starts with localhost or 127.0.0.1 is not loopback. The length check keeps
+// the case-insensitive match to ASCII: any non-ASCII letter that folds to one
+// in localhost (such as U+017F for s) takes more than one byte.
+func isLoopbackRedirect(u *url.URL) bool {
+	host := u.Hostname()
+	if len(host) == len("localhost") && strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // ─── Token ───────────────────────────────────────────────────────────────────

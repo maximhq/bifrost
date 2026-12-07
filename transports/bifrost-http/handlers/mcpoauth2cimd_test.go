@@ -15,7 +15,9 @@ import (
 
 	"github.com/maximhq/bifrost/core/network"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
 	configtables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -319,7 +321,7 @@ func TestHandleAuthorize_ClientIDMetadataDocument(t *testing.T) {
 	assert.Contains(t, string(ctx.Response.Header.Peek("Location")), "/oauth/consent?flow=")
 
 	// Capped below 2025-11-25, /mcp offers no metadata documents, so a new sign-in with one is refused unfetched.
-	h.store.ClientConfig.MCPServerMaxProtocolVersion = schemas.MCPProtocolVersion20250618
+	libtest.SaveClientSettings(t, h.store, func(s *configstore.ClientConfig) { s.MCPServerMaxProtocolVersion = schemas.MCPProtocolVersion20250618 })
 	clientID = host.document("/capped.json", nil, nil)
 	fetches := host.fetches.Load()
 	ctx = getCtx("/oauth2/authorize?" + query("http://127.0.0.1:3000/callback"))
@@ -364,7 +366,7 @@ func TestHandleToken_RefreshAsAMetadataDocumentClient(t *testing.T) {
 				delete(host.docs, "/client.json")
 			}
 			if tc.capped {
-				h.store.ClientConfig.MCPServerMaxProtocolVersion = schemas.MCPProtocolVersion20250618
+				libtest.SaveClientSettings(t, h.store, func(s *configstore.ClientConfig) { s.MCPServerMaxProtocolVersion = schemas.MCPProtocolVersion20250618 })
 			}
 
 			ctx := formPostCtx(url.Values{
@@ -430,7 +432,7 @@ func TestOAuth2ClientMetadataResolver_RealClientDocuments(t *testing.T) {
 			for _, uri := range doc["redirect_uris"].([]any) {
 				redirects = append(redirects, uri.(string))
 			}
-			cfg.ClientConfig.OAuth2ServerConfig.AllowedRedirectURIs = redirects
+			libtest.SaveClientSettings(t, cfg, func(s *configstore.ClientConfig) { s.OAuth2ServerConfig.AllowedRedirectURIs = redirects })
 			path := fmt.Sprintf("/real-%d.json", i)
 			host.docs[path] = func(base string) (int, http.Header, string) {
 				doc["client_id"] = base + path

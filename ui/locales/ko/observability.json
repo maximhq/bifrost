@@ -142,6 +142,10 @@
 			"noData": "이 기간 동안 사용할 수 있는 {{dimension}} 사용 데이터가 없어요.",
 			"attributedTooltipShort": "기여됨 - 요청은 자신이 속한 각 {{dimension}}에 포함되므로 실제 요청 수를 초과할 수 있어요.",
 			"attributedTooltipLong": "요청은 자신이 속한 각 {{dimension}}에 포함되므로 총 요청 수를 초과할 수 있어요.",
+			"groupBy": "그룹 기준",
+			"groupByModel": "모델",
+			"groupByModelProvider": "모델 + 공급자",
+			"servedBy": "제공: {{providers}}",
 			"newBadge": "신규",
 			"requestsCount_other": "{{formattedCount}}개 요청"
 		},
@@ -506,7 +510,8 @@
 				"perRequestFee": "요청당 수수료",
 				"reasoning": "추리",
 				"citations": "인용",
-				"webSearch": "웹 검색"
+				"webSearch": "웹 검색",
+				"avatar": "아바타"
 			},
 			"costPerSecond": "초당 ≒ {{value}}＄",
 			"costPer1k": "1k당 ≒ {{value}}＄",
@@ -967,7 +972,14 @@
 			"label": "릴레이 액세스",
 			"tooltip": "이 키가 <strong>/relay/&lt;name&gt;/...</strong>의 릴레이를 호출할 수 있도록 허용해요. 각 호출의 비용은 키의 예산에 청구돼요. 허용된 릴레이가 없으면 키는 어떤 릴레이도 호출할 수 없어요.",
 			"selectRelay": "추가할 릴레이 선택",
-			"remove": "{{name}} 제거"
+			"remove": "{{name}} 제거",
+			"allRoutes": "모든 라우트",
+			"allRoutesDescription": "이 릴레이의 모든 라우트(어떤 라우트와도 일치하지 않는 호출 포함)",
+			"selectRoutes": "라우트 선택",
+			"allRoutesAllowed": "모든 라우트 허용",
+			"noRoutesSelected": "선택된 라우트 없음",
+			"deletedRoute": "삭제된 라우트",
+			"routeCount_other": "라우트 {{count}}개"
 		}
 	},
 	"mcpLogs": {
@@ -1160,6 +1172,8 @@
 			"enableOverheadBreakdown": "오버헤드 분석 활성화",
 			"metricsEndpoint": "측정항목 끝점",
 			"metricsHeadersHelp": "공통 헤더(예: Databricks 테이블 이름) 외에 측정 항목 끝점에만 전송돼요.",
+			"customLabels": "사용자 지정 레이블",
+			"customLabelsHelp": "모든 메트릭에 추가할 레이블 이름을 쉼표로 구분한 목록입니다. 각 레이블의 값은 해당하는 x-bf-dim-* 요청 헤더 또는 플러그인이 요청에 설정한 값에서 가져옵니다.",
 			"pushInterval": "푸시 간격(초)",
 			"pushIntervalHelp": "지표를 푸시하는 빈도(1~300초)",
 			"exportRawPayloads": "원시 페이로드 내보내기",

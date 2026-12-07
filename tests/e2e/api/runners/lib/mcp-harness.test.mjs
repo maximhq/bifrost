@@ -3,7 +3,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { A, AUTH, CHAOS, MCP_ACCEPT, PU_FLOWS, consentAs, flowStart, folder, identityCalls, mockPost, puConnect, request, rpc, schemasLack, vkCreate } from "./mcp-harness.mjs";
+import { A, AUTH, CHAOS, MCP_ACCEPT, O, PU_FLOWS, asServer, clientState, consentAs, credKind, credStatus, displayLit, flowStart, folder, identityCalls, identityCallsAre, lit, locationEnds, mockPost, puConnect, request, rpc, rpcError, rpcResultEquals, schemasLack, statusIs, toolNamesAre, toolNamesInList, toolResultError, vkCreate } from "./mcp-harness.mjs";
 
 test("request defaults to the base URL, the admin header and JSON bodies", () => {
   const item = request("T-01", "create a thing", "POST", "/api/things", { body: { a: 1 }, asserts: [A.status(200)] });
@@ -88,4 +88,89 @@ test("schemasLack fails when a named tool or its schema is missing, not only whe
   assert.throws(() => runAssertion(check, [tool("chat", { model: {} }), { name: "responses" }]), /responses inputSchema: not an object/);
   assert.throws(() => runAssertion(check, [tool("chat", { stream: {} }), tool("responses", {})]), /chat: has stream/);
   assert.throws(() => runAssertion(check, [tool("chat", {}), tool("responses", { stream_options: {} })]), /responses: has stream_options/);
+});
+
+// Characters a JSON string may hold raw but that script source can read specially: "<" (an HTML
+// parser can end a script at "</script"), and the line and paragraph separators U+2028 and U+2029.
+const SCRIPT_SPECIAL = ["<", "\u2028", "\u2029"];
+
+test("lit leaves no raw angle bracket or line or paragraph separator in a script literal", () => {
+  const values = [];
+  for (const ch of SCRIPT_SPECIAL) {
+    values.push(ch, `a${ch}b`, `</script>${ch}`, [ch, [`x${ch}`]], { k: ch, nested: { list: [ch] } }, { [`key${ch}`]: 1 });
+  }
+  const raw = [];
+  for (const v of values) {
+    const out = lit(v);
+    for (const ch of SCRIPT_SPECIAL) {
+      if (out.includes(ch)) raw.push(`U+${ch.codePointAt(0).toString(16).toUpperCase().padStart(4, "0")} in ${JSON.stringify(out)}`);
+    }
+  }
+  assert.deepEqual(raw, []);
+});
+
+test("lit output parses back to the same value", () => {
+  const values = [
+    "plain",
+    'quote " and backslash \\ and both \\"',
+    "</script><!-- \u2028 \u2029 -->",
+    "",
+    0,
+    -1.5,
+    true,
+    null,
+    [],
+    {},
+    [1, "two", [3, { four: "<4>" }], null],
+    { "a\"b": { "c\\d": ["<", "\u2028", "\u2029"] }, "<k>": "\u2028\u2029", e: { f: { g: [true, false] } } },
+  ];
+  for (const v of values) assert.deepEqual(JSON.parse(lit(v)), v, `round trip of ${JSON.stringify(v)}`);
+});
+
+test("lit of undefined stays undefined", () => {
+  assert.equal(lit(undefined), undefined);
+});
+
+test("displayLit keeps title text as written while the script literal of the title escapes it", () => {
+  assert.equal(displayLit("a<b"), '"a<b"');
+  const item = request("T-09", `name ${displayLit("<x>")}`, "GET", "/x", { asserts: [A.custom(`shows ${displayLit("<y>")}`, ["pm.expect(1).to.equal(1);"])] });
+  assert.equal(item.name, 'T-09 name "<x>"');
+  const exec = item.event.find((e) => e.listen === "test").script.exec;
+  assert.equal(exec[0], 'pm.test("T-09 name \\"\\u003cx>\\": shows \\"\\u003cy>\\"", function () {');
+  assert.equal(JSON.parse(exec[0].slice("pm.test(".length, -", function () {".length)), 'T-09 name "<x>": shows "<y>"');
+});
+
+test("assertion titles and request names show their values as JSON text, quotes, backslashes and angle brackets included", () => {
+  const v = 'say "hi" \\ <b>&</b>';
+  const j = JSON.stringify(v);
+  const titles = [
+    [A.msgEquals(v), `error message is ${j}`],
+    [A.msgContains(v), `error message contains ${j}`],
+    [A.msgNotContains(v), `error message does not contain ${j}`],
+    [A.msgStartsWith(v), `error message starts with ${j}`],
+    [A.jsonEquals("field", v), `field is ${j}`],
+    [A.jsonMessage(v), `message is ${j}`],
+    [O.error(v), `error is ${j}`],
+    [O.desc(v), `error_description contains ${j}`],
+    [O.descEquals(v), `error_description is ${j}`],
+    [toolNamesAre([v, "x"]), `tools are ${JSON.stringify([v, "x"])}`],
+    [toolNamesInList([v]), `tools/list names are exactly ${JSON.stringify([v])}`],
+    [clientState(v), `state is ${j}`],
+    [rpcResultEquals({ k: v }), `result is ${JSON.stringify({ k: v })}`],
+    [rpcError(-32000, v), `error.code -32000, message ${j}`],
+    [toolResultError(v, v), `isError true, text starts ${j}, text contains ${j}`],
+    [identityCallsAre({ [v]: 1 }), `calls_by_identity is ${JSON.stringify({ [v]: 1 })}`],
+    [locationEnds(v), `Location ends ${j}`],
+    [statusIs(v), `status is ${j}`],
+    [credStatus(v), `credential status is ${j}`],
+    [credKind(v), `credential kind is ${j}`],
+  ];
+  for (const [assertion, want] of titles) {
+    assert.equal(assertion.title, want);
+    const exec = request("T-10", "titled", "GET", "/x", { asserts: [assertion] }).event[0].script.exec;
+    assert.equal(JSON.parse(exec[0].slice("pm.test(".length, -", function () {".length)), `T-10 titled: ${want}`);
+  }
+  const cfg = { issuer: v };
+  const named = asServer("T-10", "srv", cfg).at(-1);
+  assert.equal(named.name, `T-10 setup: srv is an OAuth protected resource with its own authorization server (${JSON.stringify(cfg)})`);
 });

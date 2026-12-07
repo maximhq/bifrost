@@ -53,6 +53,7 @@ type TableClientConfig struct {
 	AllowedOriginsJSON                      string                         `gorm:"type:text" json:"-"` // JSON serialized []string
 	AllowedHeadersJSON                      string                         `gorm:"type:text" json:"-"` // JSON serialized []string
 	HeaderFilterConfigJSON                  string                         `gorm:"type:text" json:"-"` // JSON serialized GlobalHeaderFilterConfig
+	ObjectStorageTagsJSON                   string                         `gorm:"type:text" json:"-"` // JSON serialized ObjectStorageTags; empty means default tags
 	MetadataJSON                            string                         `gorm:"type:text" json:"-"` // JSON serialized map[string]any for UI/admin preferences (e.g. onboarding_dismissed). Bypasses config.json sync.
 	InitialPoolSize                         int                            `gorm:"default:300" json:"initial_pool_size"`
 	EnableLogging                           *bool                          `gorm:"default:true" json:"enable_logging"`
@@ -91,7 +92,10 @@ type TableClientConfig struct {
 	RoutingChainMaxDepth                    int                            `gorm:"default:10" json:"routing_chain_max_depth"`                          // Maximum depth for routing rule chain evaluation (default: 10)
 	MCPExternalClientURL                    string                         `gorm:"type:varchar(512)" json:"mcp_external_client_url,omitempty"`         // Public base URL used as redirect_uri when Bifrost acts as an OAuth client to upstream MCP servers
 	MCPClientMetadataURL                    string                         `gorm:"type:varchar(512)" json:"mcp_client_metadata_url,omitempty"`         // Where Bifrost's Client ID Metadata Document is hosted, when not under mcp_external_client_url
-	SkillsExternalClientURL                 string                         `gorm:"type:varchar(512)" json:"skills_external_client_url,omitempty"`      // Public base URL for Skills Repository marketplaces; empty disables marketplace serving
+	MCPOAuthClientName                      string                         `gorm:"column:mcp_oauth_client_name;type:varchar(255)" json:"mcp_oauth_client_name,omitempty"`
+	MCPOAuthClientURI                       string                         `gorm:"column:mcp_oauth_client_uri;type:varchar(512)" json:"mcp_oauth_client_uri,omitempty"`
+	MCPOAuthLogoURI                         string                         `gorm:"column:mcp_oauth_logo_uri;type:varchar(512)" json:"mcp_oauth_logo_uri,omitempty"`
+	SkillsExternalClientURL                 string                         `gorm:"type:varchar(512)" json:"skills_external_client_url,omitempty"` // Public base URL for Skills Repository marketplaces; empty disables marketplace serving
 	A2AStoreRawRequestResponse              bool                           `gorm:"column:a2a_store_raw_request_response;default:false" json:"a2a_store_raw_request_response"`
 	A2AExternalClientURL                    string                         `gorm:"type:varchar(512)" json:"a2a_external_client_url,omitempty"`      // Public base URL used for Agent Gateway push-notification callback URLs and served agent card URLs
 	WhitelistedRoutesJSON                   string                         `gorm:"type:text" json:"-"`                                              // JSON serialized []string
@@ -153,6 +157,7 @@ type TableClientConfig struct {
 	HiddenRequestTypes []string                  `gorm:"-" json:"hidden_request_types,omitempty"`
 	WhitelistedRoutes  []string                  `gorm:"-" json:"whitelisted_routes,omitempty"`
 	HeaderFilterConfig *GlobalHeaderFilterConfig `gorm:"-" json:"header_filter_config,omitempty"`
+	ObjectStorageTags  ObjectStorageTags         `gorm:"-" json:"object_storage_tags,omitempty"`
 	Metadata           map[string]any            `gorm:"-" json:"metadata,omitempty"`
 	OAuth2ServerConfig *OAuth2ServerConfig       `gorm:"-" json:"oauth2_server_config,omitempty"`
 	WebhookConfig      *WebhookConfig            `gorm:"-" json:"webhook_config,omitempty"`
@@ -278,6 +283,16 @@ func (cc *TableClientConfig) BeforeSave(tx *gorm.DB) error {
 		cc.HeaderFilterConfigJSON = ""
 	}
 
+	if cc.ObjectStorageTags != nil {
+		data, err := cc.ObjectStorageTags.StorageJSON()
+		if err != nil {
+			return err
+		}
+		cc.ObjectStorageTagsJSON = data
+	} else {
+		cc.ObjectStorageTagsJSON = ""
+	}
+
 	// Metadata is preserved when nil — callers that DELETE+CREATE through
 	// UpdateClientConfig must carry MetadataJSON forward explicitly, since the
 	// API ClientConfig does not expose Metadata. A nil Metadata here means
@@ -398,6 +413,14 @@ func (cc *TableClientConfig) AfterFind(tx *gorm.DB) error {
 			return err
 		}
 		cc.HeaderFilterConfig = &headerFilterConfig
+	}
+
+	if cc.ObjectStorageTagsJSON != "" {
+		var objectStorageTags ObjectStorageTags
+		if err := json.Unmarshal([]byte(cc.ObjectStorageTagsJSON), &objectStorageTags); err != nil {
+			return err
+		}
+		cc.ObjectStorageTags = objectStorageTags
 	}
 
 	if cc.MetadataJSON != "" {
