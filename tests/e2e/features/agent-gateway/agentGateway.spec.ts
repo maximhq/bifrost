@@ -70,8 +70,9 @@ test.describe("Agent caller header lists", () => {
   });
 });
 
-// The build the server under test runs: E2E_TARGET_BUILD names it for a server started elsewhere;
-// unset, the runner boots this checkout, which builds enterprise when the enterprise UI is linked in.
+// The build the server under test runs: the runner sets E2E_TARGET_BUILD to the build it booted, and a
+// run against another server sets it by hand; unset, the server is taken to be built from this checkout,
+// which builds enterprise when the enterprise UI is linked in.
 const targetIsEnterprise = process.env.E2E_TARGET_BUILD
   ? process.env.E2E_TARGET_BUILD === "enterprise"
   : existsSync(resolve(__dirname, "../../../../ui/app/enterprise"));

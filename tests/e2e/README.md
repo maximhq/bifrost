@@ -120,7 +120,7 @@ const keyData = createProviderKeyData({ name: 'My Key' })
 Environment variables:
 - `E2E_BASE_URL` - Run everything against one existing server instead of runner-started workers
 - `E2E_BASE_PATH` - With `E2E_BASE_URL`: the `-base-path` that server was started with; enables `features/base-path/`
-- `E2E_TARGET_BUILD` - With `E2E_BASE_URL`: `oss` or `enterprise`, the build that server runs, for specs that differ between them; unset, they follow this checkout (enterprise when `ui/app/enterprise` exists)
+- `E2E_TARGET_BUILD` - With `E2E_BASE_URL`: `oss` or `enterprise`, the build that server runs, for specs that differ between them; unset, they follow this checkout (enterprise when `ui/app/enterprise` exists). The runner always sets it to the build it boots, replacing any value in the environment
 - `WORKERS` - Number of isolated Bifrost+browser workers (default: 4)
 - `BIFROST_E2E_PG_PORT` - Port for the dedicated Postgres (default: 55432)
 - `SEED_MODEL` - Model used to seed logs (default: openai/gpt-4o-mini)

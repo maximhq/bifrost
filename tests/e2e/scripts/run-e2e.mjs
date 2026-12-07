@@ -340,6 +340,8 @@ async function main() {
     env: {
       ...process.env,
       E2E_PLAN: PLAN_FILE,
+      // The build the workers run: the UI build is enterprise when the enterprise UI is linked in.
+      E2E_TARGET_BUILD: existsSync(join(REPO_ROOT, 'ui', 'app', 'enterprise')) ? 'enterprise' : 'oss',
       // Reruns are for debugging, so they keep traces and videos of failures.
       E2E_DEBUG_ARTIFACTS: opts.rerun ? '1' : (process.env.E2E_DEBUG_ARTIFACTS ?? ''),
       // Only full-file runs are representative enough to schedule the next run on.
