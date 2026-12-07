@@ -391315,7 +391315,7 @@
     },
     {
       "name": "468. Display-only reasoning turns on adaptive thinking (display-only-reasoning)",
-      "description": "A chat request whose reasoning carries only a display, with no effort and no budget, asks for thinking at the model's own default effort. Before the fix Bifrost sent thinking {\"type\":\"disabled\"}, or no thinking at all on Opus 5.5, so the display was dropped. On a model with adaptive thinking it now sends {\"type\":\"adaptive\",\"display\":...} with no effort; a model without adaptive thinking keeps thinking off. Each case checks the thinking sent upstream through x-bf-send-back-raw-request.",
+      "description": "A chat request whose reasoning carries only a display, with no effort and no budget, asks for thinking at the model's own default effort. Before the fix Bifrost sent thinking {\"type\":\"disabled\"}, or no thinking at all on Opus 5.5, so the display was dropped. On a model with adaptive thinking it now sends {\"type\":\"adaptive\",\"display\":...} with no effort; a model without adaptive thinking keeps thinking off. A request that changes sampling or forces a tool call also keeps thinking off, because thinking rejects both and the request would otherwise fail. Each case checks the thinking sent upstream through x-bf-send-back-raw-request.",
       "item": [
         {
           "name": "anthropic/claude-sonnet-4-6 /v1/chat/completions reasoning.display only turns on adaptive thinking - display-only-reasoning",
@@ -391472,6 +391472,116 @@
             "body": {
               "mode": "raw",
               "raw": "{\n  \"model\": \"anthropic/claude-haiku-4-5\",\n  \"max_completion_tokens\": 1024,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"What is 17 times 23? Answer with the number only.\"\n    }\n  ],\n  \"reasoning\": {\n    \"display\": \"summarized\"\n  },\n  \"stream\": false\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "anthropic/claude-sonnet-4-6 /v1/chat/completions reasoning.display with temperature 0 keeps thinking off - display-only-reasoning",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var text = pm.response.text();",
+                  "pm.test('The provider accepts the request', function () {",
+                  "  pm.expect(pm.response.code, text).to.equal(200);",
+                  "});",
+                  "function upstreamThinking(raw) {",
+                  "  if (raw && raw.thinking) { return { thinking: raw.thinking, outputConfig: raw.output_config }; }",
+                  "  var fields = raw && raw.additionalModelRequestFields;",
+                  "  return { thinking: fields && fields.thinking, outputConfig: fields && fields.output_config };",
+                  "}",
+                  "pm.test('Changed sampling keeps thinking off', function () {",
+                  "  var sent = upstreamThinking(pm.response.json().extra_fields.raw_request);",
+                  "  pm.expect(sent.thinking, text).to.be.an('object');",
+                  "  pm.expect(sent.thinking.type, JSON.stringify(sent.thinking)).to.equal('disabled');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"anthropic/claude-sonnet-4-6\",\n  \"max_completion_tokens\": 1024,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"What is 17 times 23? Answer with the number only.\"\n    }\n  ],\n  \"reasoning\": {\n    \"display\": \"summarized\"\n  },\n  \"temperature\": 0,\n  \"stream\": false\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "bedrock/global.anthropic.claude-sonnet-4-6 /v1/chat/completions reasoning.display with tool_choice required keeps thinking off - display-only-reasoning",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var text = pm.response.text();",
+                  "pm.test('The provider accepts the request', function () {",
+                  "  pm.expect(pm.response.code, text).to.equal(200);",
+                  "});",
+                  "function upstreamThinking(raw) {",
+                  "  if (raw && raw.thinking) { return { thinking: raw.thinking, outputConfig: raw.output_config }; }",
+                  "  var fields = raw && raw.additionalModelRequestFields;",
+                  "  return { thinking: fields && fields.thinking, outputConfig: fields && fields.output_config };",
+                  "}",
+                  "pm.test('A forced tool choice keeps thinking off', function () {",
+                  "  var sent = upstreamThinking(pm.response.json().extra_fields.raw_request);",
+                  "  pm.expect(sent.thinking, text).to.be.an('object');",
+                  "  pm.expect(sent.thinking.type, JSON.stringify(sent.thinking)).to.equal('disabled');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.anthropic.claude-sonnet-4-6\",\n  \"max_completion_tokens\": 1024,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"What is the weather in Berlin?\"\n    }\n  ],\n  \"reasoning\": {\n    \"display\": \"summarized\"\n  },\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"function\": {\n        \"name\": \"get_weather\",\n        \"description\": \"Get the current weather for a city.\",\n        \"parameters\": {\n          \"type\": \"object\",\n          \"properties\": {\n            \"city\": {\n              \"type\": \"string\"\n            }\n          },\n          \"required\": [\n            \"city\"\n          ]\n        }\n      }\n    }\n  ],\n  \"tool_choice\": \"required\",\n  \"stream\": false\n}"
             },
             "url": {
               "raw": "{{baseUrl}}/v1/chat/completions",

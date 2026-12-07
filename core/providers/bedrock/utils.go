@@ -666,13 +666,11 @@ func convertChatParameters(ctx *schemas.BifrostContext, bifrostReq *schemas.Bifr
 	}
 
 	// Display without an effort or a budget turns adaptive thinking on, and the model
-	// keeps its own default effort.
+	// keeps its own default effort. Converse always sends temperature and top_p.
 	displayOnlyThinking := bifrostReq.Params.Reasoning != nil &&
 		bifrostReq.Params.Reasoning.Display != nil &&
-		bifrostReq.Params.Reasoning.Effort == nil &&
-		bifrostReq.Params.Reasoning.MaxTokens == nil &&
-		schemas.IsAnthropicModelFamily(ctx, bifrostReq.Model) &&
-		caps.SupportsAdaptiveThinking(anthropic.DefaultSupportsAdaptiveThinking(caps.Model()))
+		anthropic.DisplayOnlyThinking(caps, bifrostReq.Params.Reasoning, bifrostReq.Params, true) &&
+		schemas.IsAnthropicModelFamily(ctx, bifrostReq.Model)
 	// Convert inference config
 	if inferenceConfig := convertInferenceConfig(bifrostReq.Params, caps); inferenceConfig != nil {
 		if inferenceConfig.MaxTokens == nil {

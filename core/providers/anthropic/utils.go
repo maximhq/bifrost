@@ -1646,6 +1646,40 @@ func DefaultSupportsAdaptiveThinking(model string) bool {
 	return strings.Contains(m, "opus") || strings.Contains(m, "sonnet")
 }
 
+// DisplayOnlyThinking reports whether reasoning that sets only a display asks for adaptive
+// thinking, with no effort so the model keeps its own default. Reasoning that names a type or
+// turns reasoning off does not. Neither does a request with something thinking rejects: a
+// forced tool choice, or sampling that is sent (samplingSent) and changed, meaning a temperature
+// or top_p other than 1, or a top_k. Thinking then stays as it was without the display, so a
+// request that worked before does not turn into a 400.
+func DisplayOnlyThinking(caps schemas.ModelCaps, reasoning *schemas.ChatReasoning, params *schemas.ChatParameters, samplingSent bool) bool {
+	if reasoning == nil || reasoning.Display == nil || reasoning.Effort != nil || reasoning.MaxTokens != nil ||
+		reasoning.Type != nil || (reasoning.Enabled != nil && !*reasoning.Enabled) ||
+		!caps.SupportsAdaptiveThinking(DefaultSupportsAdaptiveThinking(caps.Model())) {
+		return false
+	}
+	if params == nil {
+		return true
+	}
+	if params.ToolChoice.IsForced() {
+		return false
+	}
+	if !samplingSent {
+		return true
+	}
+	if t := params.Temperature; t != nil && *t != 1 {
+		return false
+	}
+	if p := params.TopP; p != nil && *p != 1 {
+		return false
+	}
+	if params.TopK != nil {
+		return false
+	}
+	_, topK := params.ExtraParams["top_k"]
+	return !topK
+}
+
 // DefaultEffortControl: the output_config.effort ladder per family, for rows that publish none.
 // Opus 4.5 takes low/medium/high, Opus/Sonnet 4.6 add max, Opus 4.7+/Sonnet 5+/Haiku 5+/Fable add xhigh.
 func DefaultEffortControl(model string) *schemas.EffortControl {

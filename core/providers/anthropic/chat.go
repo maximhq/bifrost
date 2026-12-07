@@ -442,10 +442,11 @@ func ToAnthropicChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bif
 			}
 		}
 		// Display without an effort or a budget turns adaptive thinking on, and the model
-		// keeps its own default effort.
+		// keeps its own default effort. Sampling is only sent to models that are not
+		// adaptive-only (see below), so only there can it clash with thinking.
 		displayOnlyThinking := reasoningParams != nil && reasoningParams.Display != nil &&
-			reasoningParams.Effort == nil && reasoningParams.MaxTokens == nil &&
-			caps.SupportsAdaptiveThinking(DefaultSupportsAdaptiveThinking(caps.Model()))
+			DisplayOnlyThinking(caps, reasoningParams, bifrostReq.Params,
+				!caps.AdaptiveOnlyThinking(DefaultAdaptiveOnlyThinking(caps.Model())))
 
 		if bifrostReq.Params.MaxCompletionTokens != nil {
 			anthropicReq.MaxTokens = clampToModelOutputCeiling(caps, *bifrostReq.Params.MaxCompletionTokens)
