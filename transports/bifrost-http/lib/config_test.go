@@ -29603,6 +29603,58 @@ func TestProcessProvider_RawRequestResponseMode(t *testing.T) {
 	}
 }
 
+// TestLoadConfig_AttachesFileVirtualMCPsToFileVirtualKeysOnFirstBoot pins that one boot on a
+// fresh config store links a config.json Virtual MCP to the config.json virtual keys it names.
+// The assignment row carries a foreign key to the key row, so the reconcile has to run after
+// governance creates those keys.
+func TestLoadConfig_AttachesFileVirtualMCPsToFileVirtualKeysOnFirstBoot(t *testing.T) {
+	initTestLogger()
+	tempDir := createTempDir(t)
+	configData := makeConfigDataWithProvidersAndDir(nil, tempDir)
+	configData.SourceOfTruth = SourceOfTruthConfigJSON
+	configData.MCP = &MCPFileConfig{
+		MCPConfig: schemas.MCPConfig{
+			VirtualMCPs: []schemas.VirtualMCPConfig{
+				{
+					Name:          "Docs",
+					Tools:         []schemas.MCPToolSpecConfig{{MCPClientID: "client-1", ToolNames: []string{"*"}}},
+					VirtualKeyIDs: []string{"vk-docs"},
+				},
+			},
+		},
+		ClientConfigs: []*schemas.MCPClientConfig{
+			{
+				ID:               "client-1",
+				Name:             "docs-source",
+				ConnectionType:   schemas.MCPConnectionTypeHTTP,
+				ConnectionString: schemas.NewSecretVar("http://localhost:3003/mcp"),
+				ToolsToExecute:   schemas.WhiteList{"*"},
+			},
+		},
+	}
+	configData.Governance = &configstore.GovernanceConfig{
+		VirtualKeys: []tables.TableVirtualKey{{
+			ID:       "vk-docs",
+			Name:     "docs-key",
+			Value:    *schemas.NewSecretVar("vk_docs123"),
+			IsActive: schemas.Ptr(true),
+		}},
+	}
+	createConfigFile(t, tempDir, configData)
+
+	ctx := context.Background()
+	config, err := LoadConfig(ctx, tempDir)
+	require.NoError(t, err)
+	defer config.Close(ctx)
+
+	vmcps, _, err := config.ConfigStore.GetVirtualMCPsPaginated(ctx, configstore.VirtualMCPsQueryParams{Limit: 100})
+	require.NoError(t, err)
+	require.Len(t, vmcps, 1)
+	ids, err := config.ConfigStore.GetVirtualKeyIDsForVirtualMCP(ctx, vmcps[0].ID)
+	require.NoError(t, err)
+	require.Equal(t, []string{"vk-docs"}, ids, "the Virtual MCP must be linked to the file-declared key on the first boot")
+}
+
 // storedMCPClients reads every MCP client row and converts each with
 // configstore.MCPClientConfigFromTable, in creation order, as the boot does.
 func storedMCPClients(ctx context.Context, store configstore.ConfigStore) ([]*schemas.MCPClientConfig, error) {
