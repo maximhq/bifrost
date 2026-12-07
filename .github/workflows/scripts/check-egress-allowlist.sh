@@ -346,11 +346,46 @@ def credential_dicts(node):
     return found
 
 
+def decoded(node):
+    """A parsed JSON value with every string that is itself a JSON object or array replaced
+    by what it parses to (auth_credentials holds a credential JSON as a string), so a
+    credential reads the same however its text is spaced or escaped."""
+    if isinstance(node, dict):
+        return {k: decoded(v) for k, v in node.items()}
+    if isinstance(node, list):
+        return [decoded(v) for v in node]
+    if isinstance(node, str) and node.lstrip()[:1] in ("{", "["):
+        try:
+            return decoded(json.loads(node))
+        except ValueError:
+            return node
+    return node
+
+
+def model_entry_matches(entry, model):
+    """Whether a key's models entry matches a model name, as schemas.MatchEntry does: a
+    case-insensitive exact match, or a full case-insensitive match of a "regex:" pattern.
+    The gateway matches with RE2, so a pattern Python cannot read the same way counts as a
+    match and its key is never dropped: one Python cannot compile, and one with a POSIX
+    bracket class ("[:"), which Python compiles to something else."""
+    if not isinstance(entry, str) or not entry.startswith("regex:"):
+        return str(entry).lower() == model.lower()
+    if "[:" in entry:
+        return True
+    try:
+        return re.fullmatch(entry[len("regex:"):], model, re.IGNORECASE) is not None
+    except re.error:
+        return True
+
+
 def key_serves(key, models):
-    """Whether a seeded key can serve one of the selected models: "*", the model, or one of
-    its aliases. Every key serves when models is empty (no selection)."""
+    """Whether a seeded key can serve one of the selected models: "*", an entry that matches
+    the model (model_entry_matches), or one of its aliases. Every key serves when models is
+    empty (no selection)."""
     allowed = key.get("models") or ["*"]
-    return not models or "*" in allowed or bool(models & (set(allowed) | set(key.get("aliases") or {})))
+    if not models or "*" in allowed or models & set(key.get("aliases") or {}):
+        return True
+    return any(model_entry_matches(entry, model) for entry in allowed for model in models)
 
 
 def credential_units(text, selected_models=None):
@@ -369,7 +404,7 @@ def credential_units(text, selected_models=None):
         return [text]
     if isinstance(doc, dict) and isinstance(doc.get("providers"), dict):
         return [
-            json.dumps(key)
+            json.dumps(decoded(key))
             for provider, entry in doc["providers"].items()
             for key in (entry or {}).get("keys") or []
             if selected_models is None or key_serves(key, selected_models.get(provider))
@@ -377,7 +412,7 @@ def credential_units(text, selected_models=None):
     if not isinstance(doc, dict) or "item" not in doc:
         return [text]
     variables = collection_variables(doc)
-    units = [json.dumps(resolve_variables(value, variables)) for value in variables.values()]
+    units = [json.dumps(decoded(resolve_variables(value, variables))) for value in variables.values()]
 
     def walk(node):
         if isinstance(node, list):
@@ -392,7 +427,7 @@ def credential_units(text, selected_models=None):
                     credentials = credential_dicts(json.loads(raw))
                 except ValueError:
                     credentials = []
-                units.extend(json.dumps(c) for c in credentials)
+                units.extend(json.dumps(decoded(c)) for c in credentials)
                 if not credentials:
                     units.append(resolve_variables(json.dumps(request), variables))
             for event in node.get("event") or []:
@@ -477,6 +512,9 @@ SCRIPT_COMMENT_LINE = re.compile(r"^\s*(//|/\*|\*)")
 ASSERTION_CALL = re.compile(r"\bpm\.(expect|test)\(")
 STRING_LITERAL = re.compile(r"""\s*("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`)""")
 CHAINED_MEMBER = re.compile(r"\s*\.\s*[A-Za-z_$][\w$]*")
+# A request a script sends: pm.sendRequest, the harness wrapper the augmenter rewrites it to,
+# and fetch.
+FETCH_CALL = re.compile(r"(?:\bpm\.sendRequest|\b__bfSend|\bfetch)\(")
 
 
 def call_end(text, start):
@@ -502,11 +540,62 @@ def call_end(text, start):
     return len(text)
 
 
+def string_free(text, strings=True):
+    """text with the inside of every string literal and every /* */ and // comment blanked,
+    quotes read as call_end reads them, so a search of it finds only what is code. A ${...}
+    substitution of a template literal is code and stays, with its own strings blanked; a
+    comment marker inside a string is part of the string. Offsets match text. With
+    strings=False only the comments are blanked and the string literals stay."""
+    out, quote, i = list(text), None, 0
+    while i < len(text):
+        ch = text[i]
+        if quote:
+            if ch == quote:
+                quote = None
+            elif quote == "`" and text.startswith("${", i):
+                end = call_end(text.replace("{", "(").replace("}", ")"), i + 1)
+                out[i + 2:end - 1] = string_free(text[i + 2:end - 1], strings)
+                i = end - 1
+            else:
+                out[i] = " " if strings else ch
+                if ch == "\\" and i + 1 < len(text):
+                    i += 1
+                    out[i] = " " if strings else text[i]
+        elif ch in "\"'`":
+            quote = ch
+        elif text.startswith(("/*", "//"), i):
+            end = text.find("*/", i + 2) + 2 if text[i + 1] == "*" else text.find("\n", i)
+            end = len(text) if end < i + 2 else end
+            out[i:end] = " " * (end - i)
+            i = end - 1
+        i += 1
+    return "".join(out)
+
+
+def fetch_calls(text):
+    """The request calls inside text (FETCH_CALL), each with its arguments read through
+    without_assertions: what an assertion's arguments run before the assertion does. A call
+    written inside a string literal is a value, not a call, and a comment inside a call is
+    not part of what it sends."""
+    code, out, pos = string_free(text), [], 0
+    while True:
+        m = FETCH_CALL.search(code, pos)
+        if m is None:
+            return " ".join(out)
+        pos = call_end(text, m.end() - 1)
+        out.append(without_assertions(string_free(text[m.start():pos], strings=False)))
+
+
 def executable_script(lines):
     """A script's text without what only names a host: comment lines, each pm.expect(...)
     call with the matcher chain after it, and the name argument of each pm.test(...). The
-    rest stays, so a fetch on the line of an assertion, or inside a test callback, counts."""
-    text = "\n".join(line for line in lines if isinstance(line, str) and not SCRIPT_COMMENT_LINE.search(line))
+    rest stays, so a fetch on the line of an assertion, inside a test callback, or evaluated
+    in an assertion's arguments counts."""
+    return without_assertions("\n".join(line for line in lines if isinstance(line, str) and not SCRIPT_COMMENT_LINE.search(line)))
+
+
+def without_assertions(text):
+    """text with each assertion reduced to the requests its arguments send; see executable_script."""
     out, pos = [], 0
     while True:
         m = ASSERTION_CALL.search(text, pos)
@@ -518,6 +607,7 @@ def executable_script(lines):
             pos = name.end() if name else m.end()
             continue
         pos = call_end(text, m.end() - 1)
+        out.append(fetch_calls(text[m.end():pos]))
         while True:
             member = CHAINED_MEMBER.match(text, pos)
             if member is None:
@@ -571,7 +661,10 @@ def always_dialled(raw):
         url = request_url(node.get("request"), variables)
         if url:
             url = url.strip()
-            add(url if re.match(r"https?://", url) else "http://" + url, authority_only=True)
+            url = url if re.match(r"https?://", url) else "http://" + url
+            # An authority still templated anywhere (its port included) is unknown.
+            if "{{" not in re.match(r"https?://([^/?#]*)", url).group(1):
+                add(url, authority_only=True)
         for event in node.get("event") or []:
             script = (event or {}).get("script") or {}
             lines = script.get("exec") or []

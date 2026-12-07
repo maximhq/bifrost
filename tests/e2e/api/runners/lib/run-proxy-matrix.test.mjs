@@ -563,6 +563,20 @@ function allowlistTokens(workflow, job) {
   return out.split("\n").filter(Boolean);
 }
 
+// The job-level VERTEX_AUTH_EGRESS of `job` in `workflow` ("none" when unset), and the
+// exchange hosts each value requires.
+function declaredVertexAuth(workflow, job) {
+  const script = "import sys, yaml\nprint((yaml.safe_load(open(sys.argv[1]))['jobs'][sys.argv[2]].get('env') or {}).get('VERTEX_AUTH_EGRESS') or 'none')";
+  return execFileSync("python3", ["-c", script, path.join(REPO_ROOT, ".github/workflows", workflow), job], { encoding: "utf8" }).trim();
+}
+const DECLARED_EXCHANGE_HOSTS = {
+  none: [],
+  "aws-federation": ["sts.googleapis.com"],
+  "aws-federation-impersonation": ["sts.googleapis.com", "iamcredentials.googleapis.com"],
+};
+
+// The token exchange hosts are held to what the job declares: a job whose Vertex credentials
+// federate from AWS allowlists them, and any other job does not.
 // Hosts the harness only names (doc links, namespaces, Origin headers, refused configs,
 // .invalid targets, URLs the provider fetches) are exempt, so the credential-bearing core
 // jobs carry no egress for any of them.
@@ -579,7 +593,10 @@ await test("the core test jobs get no egress for hosts the harness only names", 
   for (const [workflow, job] of CORE_TEST_JOBS) {
     const hosts = new Set(allowlistTokens(workflow, job).map((t) => t.replace(/:\d+$/, "")));
     assert.ok(hosts.has("api.openai.com"), `no allowlist read for ${job} in ${workflow}`);
-    for (const host of [...NAMED_ONLY_HOSTS, "sts.googleapis.com", "iamcredentials.googleapis.com"]) {
+    const mode = declaredVertexAuth(workflow, job);
+    assert.ok(mode in DECLARED_EXCHANGE_HOSTS, `${job} in ${workflow} declares an unknown VERTEX_AUTH_EGRESS: ${mode}`);
+    const undeclared = ["sts.googleapis.com", "iamcredentials.googleapis.com"].filter((h) => !new Set(DECLARED_EXCHANGE_HOSTS[mode]).has(h));
+    for (const host of [...NAMED_ONLY_HOSTS, ...undeclared]) {
       assert.ok(!hosts.has(host), `${job} in ${workflow} allowlists ${host}, which no runner dials`);
     }
   }
@@ -639,6 +656,51 @@ await test("a fetch on the line of its assertion fails the egress check in both 
   assert.deepStrictEqual(omitted(scoped), ["en.wikipedia.org:443"], `the scoped census: ${scoped}`);
 });
 
+// The arguments of an assertion run before it does, so a request sent there is sent; a URL
+// that is only a value the assertion compares stays a name.
+await test("a fetch evaluated in an assertion's arguments fails the egress check in both censuses", () => {
+  const line = "pm.expect(pm.sendRequest('https://en.wikipedia.org/probe', function (e) { pm.expect(e).to.eql(null); }), 'see https://docs.x.ai/a').to.exist; pm.expect(pm.response.text()).to.include('https://www.youtube.com/x');";
+  const full = collectionWithProbe((collection) => collection.item.push({ name: "egress probe fetch in an assertion", item: [probeRequest("egress probe asserted fetch", "{{baseUrl}}/health", line)] }));
+  for (const [workflow, job] of CORE_TEST_JOBS) {
+    assert.deepStrictEqual(omitted(jobEgressFailure(workflow, job, [], full)), ["en.wikipedia.org:443"], `${job}: a fetch inside pm.expect(...)`);
+  }
+  const scoped = proxyEgressFailure([], selectedProbe(null, line));
+  assert.deepStrictEqual(omitted(scoped), ["en.wikipedia.org:443"], `the scoped census: ${scoped}`);
+
+  // A call written inside a string the assertion compares is a value: nothing is sent.
+  const quoted = "pm.expect(\"fetch('https://en.wikipedia.org/probe')\").to.be.a('string'); pm.expect('pm.sendRequest(\"https://www.youtube.com/x\")', `fetch(\"https://docs.x.ai/a\")`).to.exist;";
+  const quotedFull = collectionWithProbe((collection) => collection.item.push({ name: "egress probe quoted call", item: [probeRequest("egress probe quoted call", "{{baseUrl}}/health", quoted)] }));
+  for (const [workflow, job] of CORE_TEST_JOBS) {
+    assert.strictEqual(jobEgressFailure(workflow, job, [], quotedFull), "", `${job}: a call quoted inside an assertion value was read as a request`);
+  }
+  assert.strictEqual(proxyEgressFailure([], selectedProbe(null, quoted)), "", "the scoped census read a call quoted inside an assertion value as a request");
+
+  // A call inside a /* */ or // comment is not code; a call after a comment is, and so is one
+  // beside a string that only looks like a comment marker.
+  const commented = "pm.expect(/* fetch('https://en.wikipedia.org/probe') */ true).to.be.true; pm.expect(true // pm.sendRequest('https://docs.x.ai/a')\n).to.be.true;";
+  const afterComment = "pm.expect(/* note */ fetch('https://en.wikipedia.org/probe')).to.exist; pm.expect('// not a comment', '/* nor this', pm.sendRequest('https://www.youtube.com/x', function () {})).to.exist;";
+  // A comment inside a call that is sent names a host without dialling it; the call's own URL counts.
+  const commentInCall = "pm.expect(pm.sendRequest('https://www.youtube.com/x', function (err) { /* https://en.wikipedia.org/probe */ var n = 1; // https://docs.x.ai/a\n})).to.exist;";
+  for (const [what, script, expected] of [["a call inside a comment", commented, [""]], ["a call after a comment", afterComment, ["en.wikipedia.org:443", "www.youtube.com:443"]], ["a comment inside a call", commentInCall, ["www.youtube.com:443"]]]) {
+    const full = collectionWithProbe((collection) => collection.item.push({ name: "egress probe comments", item: [probeRequest("egress probe comment in an assertion", "{{baseUrl}}/health", script)] }));
+    for (const [workflow, job] of CORE_TEST_JOBS) {
+      assert.deepStrictEqual(omitted(jobEgressFailure(workflow, job, [], full)), expected, `${job}: ${what}`);
+    }
+    const scopedLine = proxyEgressFailure([], selectedProbe(null, script));
+    assert.deepStrictEqual(omitted(scopedLine), expected, `the scoped census, ${what}: ${scopedLine}`);
+  }
+
+  // A ${...} substitution in a template literal is code: the request in it is sent, while
+  // the template's own text, and a string inside the substitution, stay values.
+  const template = "pm.expect(`sent ${pm.sendRequest('https://en.wikipedia.org/probe', function () {})} not fetch('https://docs.x.ai/a') ${\"fetch('https://www.youtube.com/x')\"}`).to.exist;";
+  const templateFull = collectionWithProbe((collection) => collection.item.push({ name: "egress probe template call", item: [probeRequest("egress probe template call", "{{baseUrl}}/health", template)] }));
+  for (const [workflow, job] of CORE_TEST_JOBS) {
+    assert.deepStrictEqual(omitted(jobEgressFailure(workflow, job, [], templateFull)), ["en.wikipedia.org:443"], `${job}: a request sent in a template substitution`);
+  }
+  const templateScoped = proxyEgressFailure([], selectedProbe(null, template));
+  assert.deepStrictEqual(omitted(templateScoped), ["en.wikipedia.org:443"], `the scoped census, a request sent in a template substitution: ${templateScoped}`);
+});
+
 // A request's destination is the authority of its URL, in whichever form Postman stores it:
 // a raw string, a url object without raw, or a {{variable}} the collection defines. A URL
 // inside the query string is a value, not a destination.
@@ -647,13 +709,16 @@ await test("a request's destination is its URL authority in every form, in both 
   const query = () => probeRequest("egress probe url in a query", "https://www.youtube.com/probe?next=https://docs.x.ai/a&ref=http%3A%2F%2Fx");
   const variable = () => probeRequest("egress probe variable url", "{{egressProbeOrigin}}/wiki/Probe");
   const withVariable = (collection) => {
-    collection.variable.push({ key: "egressProbeOrigin", value: "https://{{egressProbeHost}}:8443" }, { key: "egressProbeHost", value: "en.wikipedia.org" });
+    collection.variable.push({ key: "egressProbeOrigin", value: "https://{{egressProbeHost}}:8443" }, { key: "egressProbeHost", value: "en.wikipedia.org" }, { key: "egressProbeKnownPort", value: "9443" });
     return collection;
   };
   const cases = [
     ["a url object without raw", parts, ["en.wikipedia.org:443"]],
     ["an absolute URL in the query", query, ["www.youtube.com:443"]],
     ["a URL through collection variables", variable, ["en.wikipedia.org:8443"]],
+    ["a port the collection defines", () => probeRequest("egress probe known port", "https://en.wikipedia.org:{{egressProbeKnownPort}}/health"), ["en.wikipedia.org:9443"]],
+    // A port no collection variable defines is unknown, never the scheme's default.
+    ["a port no variable defines", () => probeRequest("egress probe unknown port", "https://en.wikipedia.org:{{egressProbeUnknownPort}}/health"), [""]],
   ];
   for (const [what, build, expected] of cases) {
     const full = withVariable(collectionWithProbe((collection) => collection.item.push({ name: "egress probe url forms", item: [build()] })));
@@ -704,6 +769,7 @@ await test("AWS workload identity needs Google STS, and IAM Credentials only wit
     ["a direct federated key beside an unrelated impersonation field", apart, [STS]],
     ["a key that impersonates through service_account_email", withRow(keyRequest(JSON.stringify(federatedKey({ audience: "a", service_account_email: SERVICE_ACCOUNT })))), [IAM, STS]],
     ["a key built in a script", withRow(scripted), [STS]],
+    ["an AWS external_account credential spaced out inside its JSON string", withRow(keyRequest(JSON.stringify({ name: "egress-probe", vertex_key_config: { project_id: "p", auth_credentials: externalAccount().replace('"environment_id":"aws1"', `"environment_id":${" ".repeat(41)}"aws1"`) } }))), [STS]],
     ["an AWS external_account credential that impersonates", withRow(keyRequest(JSON.stringify({ name: "egress-probe", vertex_key_config: { project_id: "p", auth_credentials: externalAccount({ service_account_impersonation_url: IMPERSONATION_URL }) } }))), [IAM, STS]],
   ];
   for (const [workflow, job] of CORE_TEST_JOBS) {
@@ -774,7 +840,12 @@ await test("seeded keys are classified one by one, and a scoped job reads only t
   }
   assert.deepStrictEqual(omitted(proxyEgressFailure(EXCHANGE_HOSTS, undefined, { config: seeded(direct, stray) })), [STS], "fields of two seeded keys combined in the scoped census");
   assert.strictEqual(proxyEgressFailure(EXCHANGE_HOSTS, undefined, { config: seeded(impersonating(["egress-probe-unselected-model"])) }), "", "a key no selected model can use required the exchange hosts of the scoped job");
-  assert.deepStrictEqual(omitted(proxyEgressFailure(EXCHANGE_HOSTS, undefined, { config: seeded(impersonating(["*"])) })), [IAM, STS], "a key the selection can use");
+  // The selection names vertex/gemini-2.5-flash; a key serves it by "*", by name (in any
+  // case) or by a regex: entry that fully matches, as the gateway matches a key's models.
+  for (const models of [["*"], ["gemini-2.5-flash"], ["Gemini-2.5-Flash"], ["regex:gemini-2[.]5-flash"], ["regex:[[:alnum:].-]+"], ["egress-probe-unselected-model", "regex:GEMINI-2\\.5-.*"]]) {
+    assert.deepStrictEqual(omitted(proxyEgressFailure(EXCHANGE_HOSTS, undefined, { config: seeded(impersonating(models)) })), [IAM, STS], `a key the selection can use through ${JSON.stringify(models)}`);
+  }
+  assert.strictEqual(proxyEgressFailure(EXCHANGE_HOSTS, undefined, { config: seeded(impersonating(["regex:gemini-2[.]5"])) }), "", "a regex: entry that matches only part of the model name selected the key");
 });
 
 await test("a job declaring AWS federated Vertex credentials needs the exchange hosts it declares", () => {
