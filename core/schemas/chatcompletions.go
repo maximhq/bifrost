@@ -693,13 +693,43 @@ type ToolFunctionParameters struct {
 
 	// keyOrder preserves the JSON key order from the original input so that
 	// MarshalJSON can emit keys in the same order the client sent them.
-	keyOrder JSONKeyOrder `json:"-"`
-	// explicitEmptyObject tracks a client-supplied raw {} schema.
-	explicitEmptyObject bool `json:"-"`
-	// rawJSON stores a validated schema that should be forwarded without
-	// materializing the typed representation. It is immutable after construction.
-	rawJSON          json.RawMessage `json:"-"`
-	unmodeledMembers []byte          `json:"-"` // root members of a materialized raw schema that have no typed field, as a JSON member list
+	keyOrder JSONKeyOrder         `json:"-"`
+	extra    *toolParametersExtra `json:"-"` // what the client's JSON carried beyond the typed fields; nil for most schemas
+}
+
+// toolParametersExtra holds the state of ToolFunctionParameters that only some
+// schemas have. It sits behind one pointer, so the struct, which is copied for
+// every tool of every request, stays in the same allocation size class as it
+// would without raw parameter support. A value is never changed once set, so
+// copies of the parameters share it.
+type toolParametersExtra struct {
+	explicitEmptyObject bool            // the client supplied {} as the schema
+	rawJSON             json.RawMessage // a validated raw schema, forwarded without materializing the typed fields
+	unmodeledMembers    []byte          // root members of a materialized raw schema that have no typed field, as a JSON member list
+}
+
+// explicitEmptyToolParameters marks a decoded {} schema without an allocation.
+var explicitEmptyToolParameters = &toolParametersExtra{explicitEmptyObject: true}
+
+// rawSchema returns the raw schema bytes, or nil for parameters without one.
+func (t *ToolFunctionParameters) rawSchema() json.RawMessage {
+	if t == nil || t.extra == nil {
+		return nil
+	}
+	return t.extra.rawJSON
+}
+
+// unmodeled returns the root members kept from a materialized raw schema.
+func (t *ToolFunctionParameters) unmodeled() []byte {
+	if t == nil || t.extra == nil {
+		return nil
+	}
+	return t.extra.unmodeledMembers
+}
+
+// explicitEmpty reports whether the client supplied {} as the schema.
+func (t *ToolFunctionParameters) explicitEmpty() bool {
+	return t != nil && t.extra != nil && t.extra.explicitEmptyObject
 }
 
 // toolFunctionParametersKeys holds the JSON names of the root members that
@@ -729,13 +759,13 @@ func NewRawToolFunctionParameters(data []byte) (*ToolFunctionParameters, error) 
 	}
 
 	return &ToolFunctionParameters{
-		rawJSON: append(json.RawMessage(nil), trimmed...),
+		extra: &toolParametersExtra{rawJSON: append(json.RawMessage(nil), trimmed...)},
 	}, nil
 }
 
 // HasRawJSON reports whether the parameters use the raw passthrough form.
 func (t *ToolFunctionParameters) HasRawJSON() bool {
-	return t != nil && len(t.rawJSON) > 0
+	return len(t.rawSchema()) > 0
 }
 
 // RawJSON returns the raw schema that MarshalJSON forwards unchanged, or nil when
@@ -743,10 +773,10 @@ func (t *ToolFunctionParameters) HasRawJSON() bool {
 // has filled in since. The bytes are shared with the parameters; callers must not
 // modify them.
 func (t *ToolFunctionParameters) RawJSON() []byte {
-	if t == nil || len(t.rawJSON) == 0 || t.hasDefinedSchemaFields() {
+	if len(t.rawSchema()) == 0 || t.hasDefinedSchemaFields() {
 		return nil
 	}
-	return t.rawJSON
+	return t.rawSchema()
 }
 
 // IsExplicitEmptyObject reports whether the parameters were explicitly supplied
@@ -757,11 +787,11 @@ func (t *ToolFunctionParameters) IsExplicitEmptyObject() bool {
 	if t == nil || t.hasDefinedSchemaFields() {
 		return false
 	}
-	if len(t.rawJSON) == 0 {
-		return t.explicitEmptyObject
+	if len(t.rawSchema()) == 0 {
+		return t.explicitEmpty()
 	}
 
-	trimmed := bytes.TrimSpace(t.rawJSON)
+	trimmed := bytes.TrimSpace(t.rawSchema())
 	return len(trimmed) >= 2 &&
 		trimmed[0] == '{' &&
 		trimmed[len(trimmed)-1] == '}' &&
@@ -778,12 +808,13 @@ func (t *ToolFunctionParameters) HasRootComposition() bool {
 	if len(t.OneOf) > 0 || len(t.AnyOf) > 0 || len(t.AllOf) > 0 {
 		return true
 	}
-	if len(t.rawJSON) == 0 || t.hasDefinedSchemaFields() {
+	raw := t.RawJSON()
+	if raw == nil {
 		return false
 	}
-	return gjson.GetBytes(t.rawJSON, "oneOf").Exists() ||
-		gjson.GetBytes(t.rawJSON, "anyOf").Exists() ||
-		gjson.GetBytes(t.rawJSON, "allOf").Exists()
+	return gjson.GetBytes(raw, "oneOf").Exists() ||
+		gjson.GetBytes(raw, "anyOf").Exists() ||
+		gjson.GetBytes(raw, "allOf").Exists()
 }
 
 // HasRootProperties reports whether the schema declares at least one root
@@ -797,10 +828,11 @@ func (t *ToolFunctionParameters) HasRootProperties() bool {
 	if t.Properties.Len() > 0 {
 		return true
 	}
-	if len(t.rawJSON) == 0 || t.hasDefinedSchemaFields() {
+	raw := t.RawJSON()
+	if raw == nil {
 		return false
 	}
-	properties := gjson.GetBytes(t.rawJSON, "properties")
+	properties := gjson.GetBytes(raw, "properties")
 	if !properties.IsObject() {
 		return false
 	}
@@ -819,15 +851,18 @@ func (t *ToolFunctionParameters) HasRootProperties() bool {
 // MarshalJSON, so a rewrite of the typed fields does not drop them. Decoding gives
 // up the raw passthrough, so callers use it only for a schema they must rewrite.
 func (t *ToolFunctionParameters) Materialize() (*ToolFunctionParameters, error) {
-	if t == nil || len(t.rawJSON) == 0 || t.hasDefinedSchemaFields() {
+	raw := t.RawJSON()
+	if raw == nil {
 		return t, nil
 	}
-	decode, unmodeled := splitRawRootMembers(t.rawJSON)
+	decode, unmodeled := splitRawRootMembers(raw)
 	var typed ToolFunctionParameters
 	if err := Unmarshal(decode, &typed); err != nil {
 		return nil, err
 	}
-	typed.unmodeledMembers = unmodeled
+	if len(unmodeled) > 0 {
+		typed.extra = &toolParametersExtra{unmodeledMembers: unmodeled}
+	}
 	return &typed, nil
 }
 
@@ -955,10 +990,10 @@ func appendObjectMembers(object, members []byte) []byte {
 // top-level key order when available. A client-supplied raw `{}` stays `{}`;
 // otherwise object schemas always emit `properties` as an object, never null.
 func (t ToolFunctionParameters) MarshalJSON() ([]byte, error) {
-	if len(t.rawJSON) > 0 && !t.hasDefinedSchemaFields() {
-		return t.rawJSON, nil
+	if raw := t.RawJSON(); raw != nil {
+		return raw, nil
 	}
-	if t.explicitEmptyObject && !t.hasDefinedSchemaFields() {
+	if t.explicitEmpty() && !t.hasDefinedSchemaFields() {
 		return []byte("{}"), nil
 	}
 	type Alias ToolFunctionParameters
@@ -982,8 +1017,8 @@ func (t ToolFunctionParameters) MarshalJSON() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(t.unmodeledMembers) > 0 {
-		data = appendObjectMembers(data, t.unmodeledMembers)
+	if members := t.unmodeled(); len(members) > 0 {
+		data = appendObjectMembers(data, members)
 	}
 	return t.keyOrder.Apply(data)
 }
@@ -1014,10 +1049,9 @@ func (t *ToolFunctionParameters) UnmarshalJSON(data []byte) error {
 
 	trimmed := bytes.TrimSpace(data)
 	if len(trimmed) >= 2 && trimmed[0] == '{' && trimmed[len(trimmed)-1] == '}' {
-		inner := bytes.TrimSpace(trimmed[1 : len(trimmed)-1])
-		t.explicitEmptyObject = len(inner) == 0
-	} else {
-		t.explicitEmptyObject = false
+		if inner := bytes.TrimSpace(trimmed[1 : len(trimmed)-1]); len(inner) == 0 {
+			t.extra = explicitEmptyToolParameters
+		}
 	}
 	t.keyOrder.Capture(data)
 	return nil
@@ -1090,8 +1124,10 @@ func (t *ToolFunctionParameters) Normalized() *ToolFunctionParameters {
 	case []interface{}:
 		out.Default = sortedCopySlice(v)
 	}
-	if len(t.unmodeledMembers) > 0 {
-		out.unmodeledMembers = sortedObjectMembers(t.unmodeledMembers)
+	if members := t.unmodeled(); len(members) > 0 {
+		extra := *t.extra
+		extra.unmodeledMembers = sortedObjectMembers(members)
+		out.extra = &extra
 	}
 	return &out
 }
