@@ -6,11 +6,13 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -220,7 +222,7 @@ func (m *MCPManager) dialClientConn(ctx *schemas.BifrostContext, state *schemas.
 					m.logger.Warn("%s Failed to close ephemeral client during retry: %v", MCPLogPrefix, closeErr)
 				}
 			}
-			httpTransport, err := transport.NewStreamableHTTP(targetURL, perUserOpts...)
+			httpTransport, err := transport.NewStreamableHTTP(targetURL, append(perUserOpts, signerSafeHTTPLogger(config)...)...)
 			if err != nil {
 				return fmt.Errorf("failed to create HTTP transport: %w", err)
 			}
@@ -1298,7 +1300,7 @@ func (m *MCPManager) newVerifyTransport(config *schemas.MCPClientConfig, url str
 		if tlsClient != nil {
 			opts = append(opts, transport.WithHTTPClient(tlsClient))
 		}
-		sseTransport, err := transport.NewSSE(url, opts...)
+		sseTransport, err := transport.NewSSE(url, append(opts, signerSafeSSELogger(config)...)...)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create SSE transport for verification: %w", err)
 		}
@@ -1308,7 +1310,7 @@ func (m *MCPManager) newVerifyTransport(config *schemas.MCPClientConfig, url str
 	if tlsClient != nil {
 		opts = append(opts, transport.WithHTTPBasicClient(tlsClient))
 	}
-	httpTransport, err := transport.NewStreamableHTTP(url, opts...)
+	httpTransport, err := transport.NewStreamableHTTP(url, append(opts, signerSafeHTTPLogger(config)...)...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create HTTP transport for verification: %w", err)
 	}
@@ -3789,6 +3791,104 @@ func (m *MCPManager) buildTLSHTTPClient(config *schemas.MCPClientConfig) (*http.
 	return signed, nil
 }
 
+// signerSafeHTTPLogger is the logger option of an aws_sigv4 client's streamable HTTP
+// transport: mcp-go logs errors its background listener meets (a standalone GET that met a
+// redirect) where Bifrost never sees them, so those logs go through signerSafeLogger.
+// Other clients get no option and keep mcp-go's default logger.
+func signerSafeHTTPLogger(config *schemas.MCPClientConfig) []transport.StreamableHTTPCOption {
+	if config.AuthType != schemas.MCPAuthTypeAWSSigV4 {
+		return nil
+	}
+	return []transport.StreamableHTTPCOption{transport.WithHTTPLogger(signerSafeLogger())}
+}
+
+// signerSafeSSELogger is signerSafeHTTPLogger for an SSE transport.
+func signerSafeSSELogger(config *schemas.MCPClientConfig) []transport.ClientOption {
+	if config.AuthType != schemas.MCPAuthTypeAWSSigV4 {
+		return nil
+	}
+	return []transport.ClientOption{transport.WithSSELogger(signerSafeLogger())}
+}
+
+// signerSafeLogger logs through slog.Default's handler, with every error attribute passed
+// through utils.StripSignerRequestURL, so a signer error mcp-go logs never names the URL
+// net/http wrapped it with.
+func signerSafeLogger() *slog.Logger {
+	return slog.New(signerSafeLogHandler{slog.Default().Handler()})
+}
+
+// signerSafeLogHandler is a slog.Handler that strips the signer request URL from error
+// attributes before the wrapped handler sees them.
+type signerSafeLogHandler struct{ slog.Handler }
+
+// Handle passes r on with its error attributes stripped.
+func (h signerSafeLogHandler) Handle(ctx context.Context, r slog.Record) error {
+	clean := slog.NewRecord(r.Time, r.Level, stripSignerURLText(r.Message), r.PC)
+	r.Attrs(func(a slog.Attr) bool {
+		clean.AddAttrs(stripSignerAttr(a))
+		return true
+	})
+	return h.Handler.Handle(ctx, clean)
+}
+
+// WithAttrs returns the handler with attrs added, their errors stripped.
+func (h signerSafeLogHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	clean := make([]slog.Attr, len(attrs))
+	for i, a := range attrs {
+		clean[i] = stripSignerAttr(a)
+	}
+	return signerSafeLogHandler{h.Handler.WithAttrs(clean)}
+}
+
+// WithGroup returns the handler with the group opened.
+func (h signerSafeLogHandler) WithGroup(name string) slog.Handler {
+	return signerSafeLogHandler{h.Handler.WithGroup(name)}
+}
+
+// stripSignerAttr returns a without a signer request URL: an error value is passed through
+// utils.StripSignerRequestURL, and an error or string whose text still quotes one (an error
+// already formatted, a string attribute) has it removed from the text
+// (stripSignerURLText). A group's attributes are stripped the same way.
+func stripSignerAttr(a slog.Attr) slog.Attr {
+	switch v := a.Value.Resolve(); v.Kind() {
+	case slog.KindString:
+		if text := stripSignerURLText(v.String()); text != v.String() {
+			a.Value = slog.StringValue(text)
+		}
+	case slog.KindGroup:
+		group := v.Group()
+		clean := make([]slog.Attr, len(group))
+		for i, g := range group {
+			clean[i] = stripSignerAttr(g)
+		}
+		a.Value = slog.GroupValue(clean...)
+	case slog.KindAny:
+		if err, ok := v.Any().(error); ok {
+			err = utils.StripSignerRequestURL(err)
+			if text := stripSignerURLText(err.Error()); text != err.Error() {
+				a.Value = slog.StringValue(text)
+			} else {
+				a.Value = slog.AnyValue(err)
+			}
+		}
+	}
+	return a
+}
+
+// signerURLDecoration matches the text net/http puts before an error it wraps with the
+// request URL (`Get "https://host/path?query": `) when the error is the aws_sigv4 signer's.
+var signerURLDecoration = regexp.MustCompile(`[A-Z][a-z]+ "[^"]*": (aws_sigv4: )`)
+
+// stripSignerURLText returns s without any request URL quoted before a signer error. It
+// costs one substring search for text with no signer error, and runs only on the log
+// records of aws_sigv4 transports.
+func stripSignerURLText(s string) string {
+	if !strings.Contains(s, "aws_sigv4: ") {
+		return s
+	}
+	return signerURLDecoration.ReplaceAllString(s, "$1")
+}
+
 // connectGateFailure is the error a connect whose gate failed returns: the gate's text
 // alone, except that an aws_sigv4 signer refusal (awsSigV4ConfigRefusal) is kept behind
 // it, so a caller can tell a configuration the signer refuses on every attempt from any
@@ -4144,7 +4244,7 @@ func (m *MCPManager) createHTTPConnection(ctx context.Context, config *schemas.M
 	if listenOn != "" {
 		opts = append(opts, transport.WithContinuousListening())
 	}
-	httpTransport, err := transport.NewStreamableHTTP(url, opts...)
+	httpTransport, err := transport.NewStreamableHTTP(url, append(opts, signerSafeHTTPLogger(config)...)...)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to create HTTP transport: %w", err)
 	}
@@ -4257,7 +4357,7 @@ func (m *MCPManager) createSSEConnection(ctx context.Context, config *schemas.MC
 	if sseHTTPClient != nil {
 		sseOpts = append(sseOpts, transport.WithHTTPClient(sseHTTPClient))
 	}
-	sseTransport, err := transport.NewSSE(url, sseOpts...)
+	sseTransport, err := transport.NewSSE(url, append(sseOpts, signerSafeSSELogger(config)...)...)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to create SSE transport: %w", err)
 	}
