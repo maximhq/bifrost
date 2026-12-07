@@ -173,6 +173,13 @@ type Key struct {
 	Description            string                  `json:"description,omitempty"`               // Description of key
 }
 
+// SupportsVLLMModel reports whether model resolves to the key's configured vLLM
+// served name. A key without a configured served name accepts any model here.
+func (key *Key) SupportsVLLMModel(model string) bool {
+	config := key.VLLMKeyConfig
+	return config == nil || config.ModelName == "" || config.ModelName == key.Aliases.Resolve(model)
+}
+
 // ModelFamily is a typed enum identifying the underlying model family of an alias target.
 // It enables provider routing decisions (request shape, response parsing, auth headers,
 // URL construction) without substring-sniffing the wire model ID.

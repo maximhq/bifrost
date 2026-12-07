@@ -11988,10 +11988,7 @@ func keySupportsModel(baseProviderType schemas.ModelProvider, key *schemas.Key, 
 	if !key.Models.IsAllowed(model) || key.BlacklistedModels.IsBlocked(model) {
 		return false
 	}
-	if baseProviderType == schemas.VLLM && key.VLLMKeyConfig != nil && key.VLLMKeyConfig.ModelName != "" {
-		return key.VLLMKeyConfig.ModelName == key.Aliases.Resolve(model)
-	}
-	return true
+	return baseProviderType != schemas.VLLM || key.SupportsVLLMModel(model)
 }
 
 // Shutdown gracefully stops all workers when triggered.
