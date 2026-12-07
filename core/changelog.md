@@ -22,6 +22,7 @@
 - fix: Gemini chat requests replay the thought signature of a function call from `extra_content.google.thought_signature` instead of writing skip_thought_signature_validator over it, accepting base64 strings with either alphabet and padding form. The fail-soft retry strips the signature when Gemini refuses it (#8149) [@pcbeingused33](https://github.com/pcbeingused33)
 - fix: bedrock - an encrypted reasoning detail replays for Claude on Converse too, as an empty-text `reasoningText` carrying the blob in `signature` (the form the Responses path already uses), instead of being dropped silently (#10177) [@PoisonGodv](https://github.com/PoisonGodv)
 - [fix]: anthropic - preserve optional upstream error codes in shared HTTP error parsing [@lmvdz](https://github.com/lmvdz)
+- fix: tool schemas keep an explicit `required: []` instead of dropping it on re-encode or deep copy, so strict zero-argument function tools are no longer rejected by OpenAI-compatible strict validators (OpenAI, Bedrock Mantle); the array also reaches Anthropic and Bedrock Converse unchanged, while Gemini's schema conversion still omits an empty list (#6404) (thanks [@tinco](https://github.com/tinco) and [@krazyito65](https://github.com/krazyito65)!)
 - feat: baseten - new provider for Model APIs and dedicated deployments: chat, Responses, embeddings, transcription, decisions through System One, image generation on dedicated deployments (including `/predict` URLs) and rerank on BEI deployments
 - feat: kimchi - new provider for chat, Responses, embeddings and list models (thanks [@arnasnn](https://github.com/arnasnn)!)
 - feat: machgen - new provider for image generation, image edit and async video generation (submit, retrieve, download), with model listing (thanks [@nishkarsh-machgen](https://github.com/nishkarsh-machgen)!)
@@ -79,5 +80,9 @@
   <Warning>
   Behaviour change for Go SDK users passing a `nil` `*schemas.BifrostContext`: nil-context requests no longer inherit values from `bifrost.ctx` or the `Init` parent context (`BifrostContextKeyVirtualKey`, `BifrostContextKeyAPIKeyName`, `BifrostContextKeyAPIKeyID`, `BifrostContextKeyAvailableProviders`, or custom plugin keys). Pass an explicit `*schemas.BifrostContext` when sharing key selection, governance, or custom values across calls.
   </Warning>
+- fix: code mode - `readToolFile` and `getToolDocs` accept the callable form `server.tool`, a leading `/` or `./`, a `Servers/` prefix in any case, a `.py` extension and a trailing `()`; dotted MCP client names are never split, an unknown server returns the server names instead of every tool file, and `getToolDocs` returns not-found for a tool path into another server (thanks [@Xytronix](https://github.com/Xytronix)!)
 - chore: brotli 1.2.8 and dependency updates
 - chore: upgraded Go to 1.27.4
+- fix: Gemini chat completions forward seed to generationConfig.seed instead of dropping it
+- fix: Gemini Responses rejects an extra_params seed outside int32 instead of wrapping it to a different value
+- fix: cohere - chat completion streams report cached prompt tokens in usage.prompt_tokens_details.cached_read_tokens (#8672)

@@ -153,7 +153,7 @@ func (h *WSRealtimeHandler) handleUpgrade(ctx *fasthttp.RequestCtx) {
 	// malformed model would otherwise get a completed upgrade and a way to probe which models
 	// and paths the deployment accepts, without ever presenting a credential.
 	if authErr := refuseUnauthenticatedRealtime(
-		h.config.ClientConfig.EnforceAuthOnInference,
+		h.config.ClientSettings().EnforceAuthOnInference,
 		preReqCtx,
 		setupHeaders.authorization,
 	); authErr != nil {
@@ -208,7 +208,7 @@ func (h *WSRealtimeHandler) handleUpgrade(ctx *fasthttp.RequestCtx) {
 	// a plain 401 before the upgrade, before a session slot is allocated, and before an
 	// upstream session opens on the operator's key.
 	if authErr := refuseUnresolvedRealtimeCredential(
-		h.config.ClientConfig.EnforceAuthOnInference,
+		h.config.ClientSettings().EnforceAuthOnInference,
 		preReqCtx,
 		token,
 		preMapped && preMapping.VirtualKey != "",
@@ -368,7 +368,7 @@ func (h *WSRealtimeHandler) runBootstrappedRealtimeSession(
 	// necessarily runs post-upgrade here. It still runs before the session slot and the
 	// upstream connection, so an unresolved credential spends nothing beyond the socket.
 	if authErr := refuseUnresolvedRealtimeCredential(
-		h.config.ClientConfig.EnforceAuthOnInference,
+		h.config.ClientSettings().EnforceAuthOnInference,
 		preReqCtx,
 		token,
 		mapped && mapping.VirtualKey != "",
@@ -459,7 +459,7 @@ func (h *WSRealtimeHandler) websocketUpgrader(subprotocol string) ws.FastHTTPUpg
 			if origin == "" {
 				return true
 			}
-			return IsOriginAllowed(origin, h.config.ClientConfig.AllowedOrigins)
+			return IsOriginAllowed(origin, h.config.ClientSettings().AllowedOrigins)
 		},
 	}
 	if strings.TrimSpace(subprotocol) != "" {

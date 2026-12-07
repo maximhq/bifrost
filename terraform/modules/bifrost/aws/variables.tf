@@ -77,6 +77,12 @@ variable "existing_subnet_ids" {
   description = "Existing subnet IDs. If null, new subnets will be created."
   type        = list(string)
   default     = null
+
+  validation {
+    # Terraform evaluates both operands of ||, so length(null) must never run.
+    condition     = var.existing_subnet_ids == null ? true : length(var.existing_subnet_ids) > 0
+    error_message = "existing_subnet_ids must be null or a non-empty list."
+  }
 }
 
 variable "allowed_cidr" {
@@ -129,9 +135,9 @@ variable "autoscaling_memory_threshold" {
 }
 
 variable "secret_recovery_window_days" {
-  description = "Number of days to retain deleted secrets before permanent deletion. Set to 0 for immediate deletion (useful for dev/testing)."
+  description = "Number of days to retain deleted secrets before permanent deletion. Defaults to 7 so the encryption key is recoverable as long as a final RDS snapshot may be needed. Set to 0 only for dev/testing environments where secrets can be force-deleted immediately."
   type        = number
-  default     = 0
+  default     = 7
 }
 
 variable "domain_name" {
@@ -171,4 +177,66 @@ variable "node_machine_type" {
 variable "volume_size_gb" {
   description = "Persistent volume size in GB for SQLite storage."
   type        = number
+}
+
+# --- Managed database and generated secrets (ECS only) ---
+variable "create_database" {
+  description = "Provision an RDS PostgreSQL 16 instance and wire PG_* into the ECS task."
+  type        = bool
+  default     = false
+}
+
+variable "database_name" {
+  description = "Database name created on the RDS instance."
+  type        = string
+  default     = "bifrost"
+}
+
+variable "database_user" {
+  description = "Master user created on the RDS instance."
+  type        = string
+  default     = "bifrost"
+}
+
+variable "database_instance_class" {
+  description = "RDS instance class. Defaults to db.t4g.small."
+  type        = string
+  default     = null
+}
+
+variable "database_storage_gb" {
+  description = "RDS allocated storage in GB."
+  type        = number
+  default     = 20
+}
+
+variable "database_deletion_protection" {
+  description = "Enable RDS deletion protection. Flip it back to false and apply before terraform destroy."
+  type        = bool
+  default     = false
+}
+
+variable "database_skip_final_snapshot" {
+  description = "Skip the final RDS snapshot on destroy. Set false to keep one named <name_prefix>-db-final; that name must not already exist, so delete or rename the previous snapshot before destroying again."
+  type        = bool
+  default     = true
+}
+
+variable "generate_secrets" {
+  description = "Generate BIFROST_ENCRYPTION_KEY and BIFROST_SETUP_TOKEN in Secrets Manager and inject them into the ECS task."
+  type        = bool
+  default     = false
+}
+
+variable "setup_token" {
+  description = "Bootstrap token for the first admin account. When set, it is used as-is in config_json and no token is generated or stored in Secrets Manager. When null and generate_secrets is true, a token is generated, stored in Secrets Manager as BIFROST_SETUP_TOKEN, and returned in the output."
+  type        = string
+  default     = null
+  sensitive   = true
+}
+
+variable "service_type" {
+  description = "Kubernetes Service type for EKS (ClusterIP, LoadBalancer, NodePort)."
+  type        = string
+  default     = "ClusterIP"
 }

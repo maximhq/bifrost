@@ -7,12 +7,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
-	"net/http"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
-	"time"
 	"unsafe"
 
 	"github.com/bytedance/sonic"
@@ -1602,6 +1600,15 @@ func ConvertBifrostResponsesUsageToGeminiUsageMetadata(usage *schemas.ResponsesR
 	return metadata
 }
 
+// toGeminiSeed narrows a caller-supplied seed to the int32 Gemini accepts, refusing
+// out-of-range values as a caller error instead of letting them wrap around.
+func toGeminiSeed(seed int) (*int32, error) {
+	if seed < math.MinInt32 || seed > math.MaxInt32 {
+		return nil, providerUtils.InvalidRequestErrorf("seed must be between %d and %d for Gemini generationConfig.seed, got %d", math.MinInt32, math.MaxInt32, seed)
+	}
+	return schemas.Ptr(int32(seed)), nil
+}
+
 // convertParamsToGenerationConfig converts Bifrost parameters to Gemini GenerationConfig
 func convertParamsToGenerationConfig(params *schemas.ChatParameters, responseModalities []string, provider schemas.ModelProvider, model string) (GenerationConfig, error) {
 	config := GenerationConfig{}
@@ -1624,6 +1631,13 @@ func convertParamsToGenerationConfig(params *schemas.ChatParameters, responseMod
 	}
 	if params.Stop != nil {
 		config.StopSequences = params.Stop
+	}
+	if params.Seed != nil {
+		seed, err := toGeminiSeed(*params.Seed)
+		if err != nil {
+			return config, err
+		}
+		config.Seed = seed
 	}
 	if params.MaxCompletionTokens != nil {
 		config.MaxOutputTokens = int32(*params.MaxCompletionTokens)
@@ -1771,14 +1785,27 @@ func mapBifrostServiceTierToGemini(tier schemas.BifrostServiceTier) ServiceTier 
 	}
 }
 
-// marshalGeminiToolParameters marshals tool parameters, bounding recursive maps that
-// Gemini and Vertex both reject.
+// marshalGeminiToolParameters marshals tool parameters for Gemini's parametersJsonSchema,
+// dropping an explicit empty root required and bounding recursive maps that Gemini and
+// Vertex both reject.
 func marshalGeminiToolParameters(params *schemas.ToolFunctionParameters, flattenRoot, bound bool) (json.RawMessage, error) {
-	raw, err := providerUtils.MarshalSorted(schemas.FlattenRootCompositionIf(params, flattenRoot && params.Properties.Len() == 0))
+	params = schemas.FlattenRootCompositionIf(params, flattenRoot && params.Properties.Len() == 0)
+	raw, err := providerUtils.MarshalSorted(withoutEmptyRootRequired(params))
 	if err != nil || !bound {
 		return raw, err
 	}
 	return schemas.BoundRecursiveToolSchemaMaps(raw), nil
+}
+
+// withoutEmptyRootRequired returns params without an explicit empty root required, copying
+// rather than mutating. Gemini has no strict mode that needs it, so it is omitted as before.
+func withoutEmptyRootRequired(params *schemas.ToolFunctionParameters) *schemas.ToolFunctionParameters {
+	if params == nil || params.Required == nil || len(params.Required) > 0 {
+		return params
+	}
+	cp := *params
+	cp.Required = nil
+	return &cp
 }
 
 // boundGeminiInteractionsParameters bounds recursive maps in parameters that carry definitions.
@@ -3532,38 +3559,16 @@ func encodeBytesToBase64String(bytes []byte) string {
 	return base64str
 }
 
-// downloadImageFromURL downloads an image from a URL and returns the base64-encoded string
+// downloadImageFromURL downloads an image from a URL and returns the base64-encoded string.
+// It goes through the shared resource fetcher, so the download uses the serving
+// provider's proxy, accepts http/https only, connects to public addresses only and
+// is bounded in size and time like every other remote resource Bifrost fetches.
 func downloadImageFromURL(ctx context.Context, imageURL string) (string, error) {
-	client := fasthttp.Client{
-		ReadTimeout: time.Second * 30,
-	}
-	req := fasthttp.AcquireRequest()
-	resp := fasthttp.AcquireResponse()
-	defer fasthttp.ReleaseRequest(req)
-	defer fasthttp.ReleaseResponse(resp)
-
-	req.SetRequestURI(imageURL)
-	req.Header.SetMethod(http.MethodGet)
-
-	_, bifrostErr, wait := providerUtils.MakeRequestWithContext(ctx, &client, req, resp)
-	defer wait()
-	if bifrostErr != nil {
-		return "", fmt.Errorf("failed to download image: %v", bifrostErr)
-	}
-
-	if resp.StatusCode() != fasthttp.StatusOK {
-		return "", fmt.Errorf("failed to download image: status=%d", resp.StatusCode())
-	}
-
-	body, err := providerUtils.CheckAndDecodeBody(resp)
+	_, encoded, err := providerUtils.FetchAndEncodeURL(ctx, imageURL)
 	if err != nil {
-		return "", fmt.Errorf("failed to read image data: %w", err)
+		return "", fmt.Errorf("failed to download image: %w", err)
 	}
-
-	// Copy the body to avoid use-after-free
-	imageCopy := append([]byte(nil), body...)
-
-	return encodeBytesToBase64String(imageCopy), nil
+	return encoded, nil
 }
 
 // tokenToBytes converts a token string to its UTF-8 byte representation as []int
