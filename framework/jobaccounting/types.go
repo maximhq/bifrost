@@ -330,6 +330,11 @@ type Settlement struct {
 	Model  string
 	Object schemas.RequestType
 
+	// BilledAt is the instant the settlement was priced at, when that is not the moment it was
+	// written. The aggregate row is stamped with it, so a reprice, which reads the time of day
+	// off the row, charges what the settlement charged. Zero means priced at settlement.
+	BilledAt time.Time
+
 	// ApplyDebug attaches this kind's typed detail to the aggregate row. Keeping it
 	// a closure lets logstore.Log stay fully typed while the engine stays generic.
 	ApplyDebug func(entry *logstore.Log)

@@ -19,6 +19,8 @@ import (
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/encrypt"
+	"github.com/maximhq/bifrost/framework/livestore"
+	"github.com/maximhq/bifrost/framework/livestore/livestoretest"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/plugins/governance"
 	"github.com/maximhq/bifrost/plugins/logging"
@@ -61,14 +63,13 @@ func (m *mockConfigStoreForVK) GetVirtualKeys(_ context.Context) ([]configstoreT
 
 type mockRotateConfigStore struct {
 	configstore.ConfigStore
-	virtualKeys     map[string]*configstoreTables.TableVirtualKey
-	modelConfigs    map[string]*configstoreTables.TableModelConfig
-	clientConfig    *configstore.ClientConfig
-	clientConfigErr error
-	updates         int
-	updateErr       error
-	revokedGrants   []string // "<bf_mode>:<bf_sub>" per grant-revocation call
-	revokeErr       error
+	virtualKeys   map[string]*configstoreTables.TableVirtualKey
+	modelConfigs  map[string]*configstoreTables.TableModelConfig
+	clientConfig  configstore.ClientConfig // the client settings of the live store the test hands its handler
+	updates       int
+	updateErr     error
+	revokedGrants []string // "<bf_mode>:<bf_sub>" per grant-revocation call
+	revokeErr     error
 }
 
 // ExecuteTransaction runs fn directly: the mock has no database, and its writes are
@@ -83,13 +84,6 @@ func (m *mockRotateConfigStore) RevokeOAuth2GrantsBySubject(_ context.Context, b
 	}
 	m.revokedGrants = append(m.revokedGrants, bfMode+":"+bfSub)
 	return 1, nil
-}
-
-func (m *mockRotateConfigStore) GetClientConfig(_ context.Context) (*configstore.ClientConfig, error) {
-	if m.clientConfigErr != nil {
-		return nil, m.clientConfigErr
-	}
-	return m.clientConfig, nil
 }
 
 func cloneTestVirtualKey(vk *configstoreTables.TableVirtualKey) *configstoreTables.TableVirtualKey {
@@ -185,12 +179,12 @@ type budgetOverrideTestGovernanceManager struct {
 }
 
 // ReloadVirtualKey records the reload and returns the current persisted virtual key.
-func (m *budgetOverrideTestGovernanceManager) ReloadVirtualKey(ctx context.Context, id string) (*configstoreTables.TableVirtualKey, error) {
+func (m *budgetOverrideTestGovernanceManager) ReloadVirtualKey(ctx context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableVirtualKey, error) {
 	m.reloadIDs = append(m.reloadIDs, id)
 	return m.store.GetVirtualKey(ctx, id)
 }
 
-func (m *mockRotateGovernanceManager) ReloadVirtualKey(ctx context.Context, id string) (*configstoreTables.TableVirtualKey, error) {
+func (m *mockRotateGovernanceManager) ReloadVirtualKey(ctx context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableVirtualKey, error) {
 	m.reloadIDs = append(m.reloadIDs, id)
 	if m.reloadErr != nil {
 		return nil, m.reloadErr
@@ -198,55 +192,55 @@ func (m *mockRotateGovernanceManager) ReloadVirtualKey(ctx context.Context, id s
 	return m.store.GetVirtualKey(ctx, id)
 }
 
-func (m *budgetOverrideTestGovernanceManager) ReloadVirtualMCP(ctx context.Context, id uint) (*configstoreTables.TableVirtualMCP, error) {
-	return nil, nil
+func (m *budgetOverrideTestGovernanceManager) ReloadVirtualMCP(ctx context.Context, id uint, opts ...livestore.RefreshOption) error {
+	return nil
 }
 func (m *budgetOverrideTestGovernanceManager) RemoveVirtualMCP(ctx context.Context, id uint) error {
 	return nil
 }
-func (m *budgetOverrideTestGovernanceManager) ReloadVirtualMCPAssignment(ctx context.Context, vkID string, id uint, attached bool) error {
+func (m *budgetOverrideTestGovernanceManager) ReloadVirtualMCPAssignment(ctx context.Context, vkID string, id uint, attached bool, opts ...livestore.RefreshOption) error {
 	return nil
 }
-func (m *budgetOverrideTestGovernanceManager) ReloadVirtualKeys(ctx context.Context, ids []string) error {
+func (m *budgetOverrideTestGovernanceManager) ReloadVirtualKeys(ctx context.Context, ids []string, opts ...livestore.RefreshOption) error {
 	return nil
 }
 
-func (m *mockRotateGovernanceManager) ReloadVirtualMCP(ctx context.Context, id uint) (*configstoreTables.TableVirtualMCP, error) {
-	return nil, nil
+func (m *mockRotateGovernanceManager) ReloadVirtualMCP(ctx context.Context, id uint, opts ...livestore.RefreshOption) error {
+	return nil
 }
 func (m *mockRotateGovernanceManager) RemoveVirtualMCP(ctx context.Context, id uint) error {
 	return nil
 }
-func (m *mockRotateGovernanceManager) ReloadVirtualMCPAssignment(ctx context.Context, vkID string, id uint, attached bool) error {
+func (m *mockRotateGovernanceManager) ReloadVirtualMCPAssignment(ctx context.Context, vkID string, id uint, attached bool, opts ...livestore.RefreshOption) error {
 	return nil
 }
-func (m *mockRotateGovernanceManager) ReloadVirtualKeys(ctx context.Context, ids []string) error {
+func (m *mockRotateGovernanceManager) ReloadVirtualKeys(ctx context.Context, ids []string, opts ...livestore.RefreshOption) error {
 	return nil
 }
 
-func (m pricingOverrideTestGovernanceManager) ReloadVirtualMCP(ctx context.Context, id uint) (*configstoreTables.TableVirtualMCP, error) {
-	return nil, nil
+func (m pricingOverrideTestGovernanceManager) ReloadVirtualMCP(ctx context.Context, id uint, opts ...livestore.RefreshOption) error {
+	return nil
 }
 func (m pricingOverrideTestGovernanceManager) RemoveVirtualMCP(ctx context.Context, id uint) error {
 	return nil
 }
-func (m pricingOverrideTestGovernanceManager) ReloadVirtualMCPAssignment(ctx context.Context, vkID string, id uint, attached bool) error {
+func (m pricingOverrideTestGovernanceManager) ReloadVirtualMCPAssignment(ctx context.Context, vkID string, id uint, attached bool, opts ...livestore.RefreshOption) error {
 	return nil
 }
-func (m pricingOverrideTestGovernanceManager) ReloadVirtualKeys(ctx context.Context, ids []string) error {
+func (m pricingOverrideTestGovernanceManager) ReloadVirtualKeys(ctx context.Context, ids []string, opts ...livestore.RefreshOption) error {
 	return nil
 }
 
-func (m *providerGovernanceAdoptionManager) ReloadVirtualMCP(ctx context.Context, id uint) (*configstoreTables.TableVirtualMCP, error) {
-	return nil, nil
+func (m *providerGovernanceAdoptionManager) ReloadVirtualMCP(ctx context.Context, id uint, opts ...livestore.RefreshOption) error {
+	return nil
 }
 func (m *providerGovernanceAdoptionManager) RemoveVirtualMCP(ctx context.Context, id uint) error {
 	return nil
 }
-func (m *providerGovernanceAdoptionManager) ReloadVirtualMCPAssignment(ctx context.Context, vkID string, id uint, attached bool) error {
+func (m *providerGovernanceAdoptionManager) ReloadVirtualMCPAssignment(ctx context.Context, vkID string, id uint, attached bool, opts ...livestore.RefreshOption) error {
 	return nil
 }
-func (m *providerGovernanceAdoptionManager) ReloadVirtualKeys(ctx context.Context, ids []string) error {
+func (m *providerGovernanceAdoptionManager) ReloadVirtualKeys(ctx context.Context, ids []string, opts ...livestore.RefreshOption) error {
 	return nil
 }
 
@@ -278,7 +272,7 @@ func TestVirtualKeyProviderConfigsHoldOneConfigPerProvider(t *testing.T) {
 	SetLogger(&mockLogger{})
 	ctx := context.Background()
 	store := setupPricingOverrideHandlerStore(t)
-	handler := &GovernanceHandler{configStore: store, governanceManager: &budgetOverrideTestGovernanceManager{store: store}}
+	handler := &GovernanceHandler{configStore: store, manager: &budgetOverrideTestGovernanceManager{store: store}}
 	// Configured, so the only thing wrong with each request below is the repeated provider.
 	require.NoError(t, store.AddProvider(ctx, schemas.OpenAI, configstore.ProviderConfig{}))
 
@@ -332,7 +326,7 @@ func TestVirtualKeyAgentAssignmentsHTTPContract(t *testing.T) {
 	ctx := context.Background()
 	store := setupPricingOverrideHandlerStore(t)
 	manager := &budgetOverrideTestGovernanceManager{store: store}
-	handler := &GovernanceHandler{configStore: store, governanceManager: manager}
+	handler := &GovernanceHandler{configStore: store, manager: manager}
 	agentStore, ok := store.(interface {
 		CreateAgentRegistration(context.Context, *schemas.AgentRegistration) error
 	})
@@ -441,7 +435,7 @@ func TestVirtualKeyBudgetOverrideLifecycle(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
 	manager := &budgetOverrideTestGovernanceManager{store: store}
-	handler := &GovernanceHandler{configStore: store, governanceManager: manager}
+	handler := &GovernanceHandler{configStore: store, manager: manager}
 	ctx := context.Background()
 
 	active := true
@@ -519,7 +513,7 @@ func TestVirtualKeyBudgetOverrideRejectsDirectMirrorBudget(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
 	manager := &budgetOverrideTestGovernanceManager{store: store}
-	handler := &GovernanceHandler{configStore: store, governanceManager: manager}
+	handler := &GovernanceHandler{configStore: store, manager: manager}
 	ctx := context.Background()
 
 	active := true
@@ -602,7 +596,7 @@ func TestVirtualKeyContentLoggingRoundTrip(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
 	manager := &budgetOverrideTestGovernanceManager{store: store}
-	handler := &GovernanceHandler{configStore: store, governanceManager: manager}
+	handler := &GovernanceHandler{configStore: store, manager: manager}
 	ctx := context.Background()
 
 	createCtx := newTestRequestCtx(`{"name":"vk-content-off","disable_content_logging":true}`)
@@ -657,7 +651,7 @@ type modelConfigTestGovernanceManager struct {
 	store configstore.ConfigStore
 }
 
-func (m *modelConfigTestGovernanceManager) ReloadModelConfig(ctx context.Context, id string) (*configstoreTables.TableModelConfig, error) {
+func (m *modelConfigTestGovernanceManager) ReloadModelConfig(ctx context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableModelConfig, error) {
 	return m.store.GetModelConfigByID(ctx, id)
 }
 
@@ -684,7 +678,7 @@ func (m *modelConfigTestGovernanceManager) ModelConfigIndexKey(model string, pro
 func TestModelConfig_RejectsCanonicalNameCollision(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
-	handler := &GovernanceHandler{configStore: store, governanceManager: &modelConfigTestGovernanceManager{store: store}}
+	handler := &GovernanceHandler{configStore: store, manager: &modelConfigTestGovernanceManager{store: store}}
 
 	create := func(body string) *fasthttp.RequestCtx {
 		ctx := newTestRequestCtx(body)
@@ -737,7 +731,7 @@ func TestModelConfig_RejectsCanonicalNameCollision(t *testing.T) {
 func TestModelConfig_RejectsProviderlessBaseAliasCollision(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
-	handler := &GovernanceHandler{configStore: store, governanceManager: &modelConfigTestGovernanceManager{store: store}}
+	handler := &GovernanceHandler{configStore: store, manager: &modelConfigTestGovernanceManager{store: store}}
 
 	base := newTestRequestCtx(`{"model_name":"gpt-4o","budgets":[{"max_limit":1,"reset_duration":"1h"}]}`)
 	handler.createModelConfig(base)
@@ -758,7 +752,7 @@ func TestModelConfig_RejectsProviderlessBaseAliasCollision(t *testing.T) {
 func TestCreateVirtualKeyWithNullContentLoggingInherits(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
-	handler := &GovernanceHandler{configStore: store, governanceManager: &budgetOverrideTestGovernanceManager{store: store}}
+	handler := &GovernanceHandler{configStore: store, manager: &budgetOverrideTestGovernanceManager{store: store}}
 
 	createCtx := newTestRequestCtx(`{"name":"vk-content-null","disable_content_logging":null}`)
 	handler.createVirtualKey(createCtx)
@@ -1648,7 +1642,7 @@ func TestRotateVirtualKey_OnlyChangesValueAndReloads(t *testing.T) {
 		},
 	}
 	manager := &mockRotateGovernanceManager{store: store}
-	h := &GovernanceHandler{configStore: store, governanceManager: manager}
+	h := &GovernanceHandler{configStore: store, manager: manager, live: livestoretest.WithClientSettings(t, store.clientConfig)}
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.SetUserValue("vk_id", "vk-1")
@@ -1714,12 +1708,12 @@ func TestRotateVirtualKey_CooldownStoresPreviousValue(t *testing.T) {
 				Value: *schemas.NewSecretVar("sk-bf-old"),
 			},
 		},
-		clientConfig: &configstore.ClientConfig{
+		clientConfig: configstore.ClientConfig{
 			VKRotationCooldown: schemas.Duration(5 * time.Minute),
 		},
 	}
 	manager := &mockRotateGovernanceManager{store: store}
-	h := &GovernanceHandler{configStore: store, governanceManager: manager}
+	h := &GovernanceHandler{configStore: store, manager: manager, live: livestoretest.WithClientSettings(t, store.clientConfig)}
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.SetUserValue("vk_id", "vk-1")
@@ -1767,10 +1761,10 @@ func TestRotateVirtualKey_ZeroCooldownClearsPreviousValue(t *testing.T) {
 				RotatedAt:              &rotatedEarlier,
 			},
 		},
-		// No client config row: cooldown resolves to 0 (immediate flip).
+		// No cooldown in the client settings: it resolves to 0 (immediate flip).
 	}
 	manager := &mockRotateGovernanceManager{store: store}
-	h := &GovernanceHandler{configStore: store, governanceManager: manager}
+	h := &GovernanceHandler{configStore: store, manager: manager, live: livestoretest.WithClientSettings(t, store.clientConfig)}
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.SetUserValue("vk_id", "vk-1")
@@ -1798,7 +1792,7 @@ func TestRotateVirtualKey_ZeroCooldownClearsPreviousValue(t *testing.T) {
 func rotateWithDefaultCooldownStore(store *mockRotateConfigStore, t *testing.T) *configstoreTables.TableVirtualKey {
 	t.Helper()
 	manager := &mockRotateGovernanceManager{store: store}
-	h := &GovernanceHandler{configStore: store, governanceManager: manager}
+	h := &GovernanceHandler{configStore: store, manager: manager, live: livestoretest.WithClientSettings(t, store.clientConfig)}
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.SetUserValue("vk_id", "vk-1")
@@ -1852,30 +1846,17 @@ func TestRotateVirtualKey_DefaultUnsetCooldownRevokesImmediately(t *testing.T) {
 		// A real config row with other settings populated, but the cooldown
 		// left at its zero value - the shape of a config saved by any UI page
 		// that does not touch the rotation setting.
-		clientConfig: &configstore.ClientConfig{LogRetentionDays: 30},
+		clientConfig: configstore.ClientConfig{LogRetentionDays: 30},
 	}
 	rotateWithDefaultCooldownStore(store, t)
 }
 
 // TestRotateVirtualKey_NoClientConfigRevokesImmediately covers a brand-new
-// install with no persisted client config at all.
+// install, whose client settings set no cooldown at all.
 func TestRotateVirtualKey_NoClientConfigRevokesImmediately(t *testing.T) {
 	SetLogger(&mockLogger{})
 
 	store := &mockRotateConfigStore{virtualKeys: staleGraceVirtualKeys()}
-	rotateWithDefaultCooldownStore(store, t)
-}
-
-// TestRotateVirtualKey_ClientConfigErrorRevokesImmediately pins the fail-closed
-// direction: if the cooldown cannot be read, rotation still happens and the old
-// value dies immediately rather than being granted an unbounded grace window.
-func TestRotateVirtualKey_ClientConfigErrorRevokesImmediately(t *testing.T) {
-	SetLogger(&mockLogger{})
-
-	store := &mockRotateConfigStore{
-		virtualKeys:     staleGraceVirtualKeys(),
-		clientConfigErr: errors.New("config store unavailable"),
-	}
 	rotateWithDefaultCooldownStore(store, t)
 }
 
@@ -1886,10 +1867,10 @@ func TestRotateVirtualKeys_BulkDefaultCooldownRevokesImmediately(t *testing.T) {
 
 	store := &mockRotateConfigStore{
 		virtualKeys:  staleGraceVirtualKeys(),
-		clientConfig: &configstore.ClientConfig{LogRetentionDays: 30},
+		clientConfig: configstore.ClientConfig{LogRetentionDays: 30},
 	}
 	manager := &mockRotateGovernanceManager{store: store}
-	h := &GovernanceHandler{configStore: store, governanceManager: manager}
+	h := &GovernanceHandler{configStore: store, manager: manager, live: livestoretest.WithClientSettings(t, store.clientConfig)}
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.SetBody([]byte(`{"ids":["vk-1"]}`))
@@ -1909,7 +1890,7 @@ func TestRotateVirtualKey_NotFound(t *testing.T) {
 
 	store := &mockRotateConfigStore{virtualKeys: map[string]*configstoreTables.TableVirtualKey{}}
 	manager := &mockRotateGovernanceManager{store: store}
-	h := &GovernanceHandler{configStore: store, governanceManager: manager}
+	h := &GovernanceHandler{configStore: store, manager: manager, live: livestoretest.WithClientSettings(t, store.clientConfig)}
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.SetUserValue("vk_id", "missing")
@@ -1937,7 +1918,7 @@ func TestRotateVirtualKey_UpdateFailureDoesNotReload(t *testing.T) {
 		updateErr: errors.New("database unavailable"),
 	}
 	manager := &mockRotateGovernanceManager{store: store}
-	h := &GovernanceHandler{configStore: store, governanceManager: manager}
+	h := &GovernanceHandler{configStore: store, manager: manager, live: livestoretest.WithClientSettings(t, store.clientConfig)}
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.SetUserValue("vk_id", "vk-1")
@@ -1964,7 +1945,7 @@ func TestRotateVirtualKey_ReloadFailureStillReturnsNewValue(t *testing.T) {
 		},
 	}
 	manager := &mockRotateGovernanceManager{store: store, reloadErr: errors.New("reload failed")}
-	h := &GovernanceHandler{configStore: store, governanceManager: manager}
+	h := &GovernanceHandler{configStore: store, manager: manager, live: livestoretest.WithClientSettings(t, store.clientConfig)}
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.SetUserValue("vk_id", "vk-1")
@@ -2008,7 +1989,7 @@ func TestRotateVirtualKey_ReloadFailureReturnsPlaintext(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("create model config: %v", err)
 	}
-	h := &GovernanceHandler{configStore: store, governanceManager: &mockRotateGovernanceManager{reloadErr: errors.New("reload failed")}}
+	h := &GovernanceHandler{configStore: store, manager: &mockRotateGovernanceManager{reloadErr: errors.New("reload failed")}, live: livestoretest.Loaded(t)}
 
 	ctx := newTestRequestCtx("")
 	ctx.SetUserValue("vk_id", "vk-enc")
@@ -2025,7 +2006,7 @@ func TestRotateVirtualKey_ReloadFailureReturnsPlaintext(t *testing.T) {
 		t.Fatalf("encryption status = %q, want the row encrypted", stored.EncryptionStatus)
 	}
 	var resp struct {
-		Warning    string `json:"warning"`
+		Loaded     *bool `json:"loaded"`
 		VirtualKey struct {
 			Value   string                          `json:"value"`
 			Budgets []configstoreTables.TableBudget `json:"budgets"`
@@ -2034,8 +2015,8 @@ func TestRotateVirtualKey_ReloadFailureReturnsPlaintext(t *testing.T) {
 	if err := json.Unmarshal(ctx.Response.Body(), &resp); err != nil {
 		t.Fatalf("decode response: %v", err)
 	}
-	if resp.VirtualKey.Value != stored.Value.GetValue() || resp.VirtualKey.Value == "sk-bf-old" || resp.Warning == "" {
-		t.Fatalf("response = %s, want the new plaintext value and a warning", ctx.Response.Body())
+	if resp.VirtualKey.Value != stored.Value.GetValue() || resp.VirtualKey.Value == "sk-bf-old" || resp.Loaded == nil || *resp.Loaded {
+		t.Fatalf("response = %s, want the new plaintext value and loaded false", ctx.Response.Body())
 	}
 	if len(resp.VirtualKey.Budgets) != 1 || resp.VirtualKey.Budgets[0].ID != "budget-enc" {
 		t.Fatalf("response = %s, want the key's model config budget", ctx.Response.Body())
@@ -2051,7 +2032,7 @@ func TestRotateVirtualKeys_ReloadFailureCountsAsRotated(t *testing.T) {
 		},
 	}
 	manager := &mockRotateGovernanceManager{store: store, reloadErr: errors.New("reload failed")}
-	h := &GovernanceHandler{configStore: store, governanceManager: manager}
+	h := &GovernanceHandler{configStore: store, manager: manager, live: livestoretest.WithClientSettings(t, store.clientConfig)}
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.SetBody([]byte(`{"ids":["vk-1"]}`))
@@ -2063,13 +2044,13 @@ func TestRotateVirtualKeys_ReloadFailureCountsAsRotated(t *testing.T) {
 	var resp struct {
 		VirtualKeys []json.RawMessage `json:"virtual_keys"`
 		Errors      map[string]string `json:"errors"`
-		Warnings    map[string]string `json:"warnings"`
+		Loaded      map[string]bool   `json:"loaded"`
 	}
 	if err := json.Unmarshal(ctx.Response.Body(), &resp); err != nil {
 		t.Fatalf("decode response: %v", err)
 	}
-	if len(resp.VirtualKeys) != 1 || len(resp.Errors) != 0 || resp.Warnings["vk-1"] == "" {
-		t.Fatalf("expected vk-1 rotated with a warning, got %s", string(ctx.Response.Body()))
+	if loaded, ok := resp.Loaded["vk-1"]; len(resp.VirtualKeys) != 1 || len(resp.Errors) != 0 || !ok || loaded {
+		t.Fatalf("expected vk-1 rotated with loaded false, got %s", string(ctx.Response.Body()))
 	}
 	changes, _ := ctx.UserValue(configstore.AuditChangesUserValueKey).([]configstore.AuditChange)
 	if len(changes) != 1 {
@@ -2087,7 +2068,7 @@ func TestRotateVirtualKeys_PartialSuccess(t *testing.T) {
 		},
 	}
 	manager := &mockRotateGovernanceManager{store: store}
-	h := &GovernanceHandler{configStore: store, governanceManager: manager}
+	h := &GovernanceHandler{configStore: store, manager: manager, live: livestoretest.WithClientSettings(t, store.clientConfig)}
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.SetBodyString(`{"ids":["vk-1","missing","vk-2","vk-1"]}`)
@@ -2143,7 +2124,7 @@ func TestRotateVirtualKeys_RejectsInvalidRequests(t *testing.T) {
 				},
 			}
 			manager := &mockRotateGovernanceManager{store: store}
-			h := &GovernanceHandler{configStore: store, governanceManager: manager}
+			h := &GovernanceHandler{configStore: store, manager: manager, live: livestoretest.WithClientSettings(t, store.clientConfig)}
 
 			ctx := &fasthttp.RequestCtx{}
 			ctx.Request.SetBodyString(tt.body)
@@ -2176,7 +2157,7 @@ func TestRotateVirtualKeys_TrimsAndDeduplicatesIDs(t *testing.T) {
 		},
 	}
 	manager := &mockRotateGovernanceManager{store: store}
-	h := &GovernanceHandler{configStore: store, governanceManager: manager}
+	h := &GovernanceHandler{configStore: store, manager: manager, live: livestoretest.WithClientSettings(t, store.clientConfig)}
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.SetBodyString(`{"ids":[" vk-1 ","vk-1","vk-2"]}`)
@@ -2199,7 +2180,7 @@ func TestRotateVirtualKeys_AllFailuresReturnsServerError(t *testing.T) {
 
 	store := &mockRotateConfigStore{virtualKeys: map[string]*configstoreTables.TableVirtualKey{}}
 	manager := &mockRotateGovernanceManager{store: store}
-	h := &GovernanceHandler{configStore: store, governanceManager: manager}
+	h := &GovernanceHandler{configStore: store, manager: manager, live: livestoretest.WithClientSettings(t, store.clientConfig)}
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.SetBodyString(`{"ids":["missing-1","missing-2"]}`)
@@ -3278,8 +3259,8 @@ func TestGetVirtualKeys_PaginatedEndpoint_ResponseShape(t *testing.T) {
 	SetLogger(&mockLogger{})
 
 	h := &GovernanceHandler{
-		configStore:       &mockConfigStoreForVK{},
-		governanceManager: &mockGovernanceManagerForVK{},
+		configStore: &mockConfigStoreForVK{},
+		manager:     &mockGovernanceManagerForVK{},
 	}
 
 	ctx := &fasthttp.RequestCtx{}
@@ -3351,8 +3332,8 @@ func TestGetVirtualKeys_PaginatedEndpoint_QueryParams(t *testing.T) {
 	SetLogger(&mockLogger{})
 
 	h := &GovernanceHandler{
-		configStore:       &mockConfigStoreForVK{},
-		governanceManager: &mockGovernanceManagerForVK{},
+		configStore: &mockConfigStoreForVK{},
+		manager:     &mockGovernanceManagerForVK{},
 	}
 
 	tests := []struct {
@@ -3421,8 +3402,8 @@ func TestGetVirtualKeys_FromMemoryUsesGovernanceData(t *testing.T) {
 		},
 	}
 	h := &GovernanceHandler{
-		configStore:       store,
-		governanceManager: manager,
+		configStore: store,
+		manager:     manager,
 	}
 
 	ctx := &fasthttp.RequestCtx{}
@@ -3486,8 +3467,8 @@ func TestGetVirtualKeys_FromMemoryTakesPrecedenceOverLimit(t *testing.T) {
 		},
 	}
 	h := &GovernanceHandler{
-		configStore:       store,
-		governanceManager: manager,
+		configStore: store,
+		manager:     manager,
 	}
 
 	ctx := &fasthttp.RequestCtx{}
@@ -3524,8 +3505,8 @@ func TestGetVirtualKeys_FromMemoryRejectsUserFilter(t *testing.T) {
 		},
 	}
 	h := &GovernanceHandler{
-		configStore:       store,
-		governanceManager: manager,
+		configStore: store,
+		manager:     manager,
 	}
 
 	ctx := &fasthttp.RequestCtx{}
@@ -3559,8 +3540,8 @@ func TestGetVirtualKeys_FromMemoryIgnoresOtherFilters(t *testing.T) {
 		},
 	}
 	h := &GovernanceHandler{
-		configStore:       store,
-		governanceManager: manager,
+		configStore: store,
+		manager:     manager,
 	}
 
 	ctx := &fasthttp.RequestCtx{}
@@ -4172,7 +4153,7 @@ func (m *mockCustomerGovernanceManager) AdoptCalendarAlignmentInMemory(_ context
 	return nil
 }
 
-func (m *mockCustomerGovernanceManager) ReloadCustomer(_ context.Context, _ string) (*configstoreTables.TableCustomer, error) {
+func (m *mockCustomerGovernanceManager) ReloadCustomer(_ context.Context, _ string, opts ...livestore.RefreshOption) (*configstoreTables.TableCustomer, error) {
 	return nil, nil
 }
 
@@ -4182,7 +4163,7 @@ func (m *mockCustomerGovernanceManager) ReloadCustomer(_ context.Context, _ stri
 func TestCreateCustomer_CalendarAligned_SnapsBudgetLastReset(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := newMockCustomerStore()
-	h := &GovernanceHandler{configStore: store, governanceManager: &mockCustomerGovernanceManager{}}
+	h := &GovernanceHandler{configStore: store, manager: &mockCustomerGovernanceManager{}}
 
 	body, _ := json.Marshal(map[string]any{
 		"name":             "ACME",
@@ -4225,7 +4206,7 @@ func TestCreateCustomer_CalendarAligned_SnapsBudgetLastReset(t *testing.T) {
 func TestCreateCustomer_CalendarAligned_False(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := newMockCustomerStore()
-	h := &GovernanceHandler{configStore: store, governanceManager: &mockCustomerGovernanceManager{}}
+	h := &GovernanceHandler{configStore: store, manager: &mockCustomerGovernanceManager{}}
 
 	body, _ := json.Marshal(map[string]any{
 		"name": "Globex",
@@ -4286,7 +4267,7 @@ func TestUpdateCustomer_CalendarAligned_DoesNotTouchBudgets(t *testing.T) {
 		}},
 	}
 	governanceManager := &mockCustomerGovernanceManager{}
-	h := &GovernanceHandler{configStore: store, governanceManager: governanceManager}
+	h := &GovernanceHandler{configStore: store, manager: governanceManager}
 
 	body, _ := json.Marshal(map[string]any{"calendar_aligned": true})
 	ctx := &fasthttp.RequestCtx{}
@@ -4338,7 +4319,7 @@ func TestUpdateCustomer_LegacyBudgetLeavesTheQuarterBehind(t *testing.T) {
 			LastReset:     time.Now(),
 		}},
 	}
-	h := &GovernanceHandler{configStore: store, governanceManager: &mockCustomerGovernanceManager{}}
+	h := &GovernanceHandler{configStore: store, manager: &mockCustomerGovernanceManager{}}
 
 	body, _ := json.Marshal(map[string]any{"budget": map[string]any{"reset_duration": "1M"}})
 	ctx := &fasthttp.RequestCtx{}
@@ -4387,7 +4368,7 @@ func TestUpdateCustomer_CalendarAligned_NoSnapWhenAlreadyEnabled(t *testing.T) {
 		},
 	}
 	governanceManager := &mockCustomerGovernanceManager{}
-	h := &GovernanceHandler{configStore: store, governanceManager: governanceManager}
+	h := &GovernanceHandler{configStore: store, manager: governanceManager}
 
 	body, _ := json.Marshal(map[string]any{"calendar_aligned": true})
 	ctx := &fasthttp.RequestCtx{}
@@ -4467,7 +4448,7 @@ func TestUpdateVirtualKey_AdoptsStandaloneBudgetFromConfigJSON(t *testing.T) {
 	SetLogger(&mockLogger{})
 	ctx := context.Background()
 	store := setupPricingOverrideHandlerStore(t)
-	handler := &GovernanceHandler{configStore: store, governanceManager: &budgetOverrideTestGovernanceManager{store: store}}
+	handler := &GovernanceHandler{configStore: store, manager: &budgetOverrideTestGovernanceManager{store: store}}
 
 	const vkID = "vk-from-config"
 	active := true
@@ -4557,8 +4538,8 @@ func TestProviderGovernance_DecodesEncodedProviderName(t *testing.T) {
 	ctx := context.Background()
 	store := setupPricingOverrideHandlerStore(t)
 	handler := &GovernanceHandler{
-		configStore:       store,
-		governanceManager: pricingOverrideTestGovernanceManager{},
+		configStore: store,
+		manager:     pricingOverrideTestGovernanceManager{},
 	}
 
 	// Seed a custom provider whose name contains a space.
@@ -4607,8 +4588,8 @@ func TestProviderGovernance_UnknownProviderStill404(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
 	handler := &GovernanceHandler{
-		configStore:       store,
-		governanceManager: pricingOverrideTestGovernanceManager{},
+		configStore: store,
+		manager:     pricingOverrideTestGovernanceManager{},
 	}
 
 	putCtx := newGovernanceProviderNameCtx("Nope%20Missing", `{"budgets":[{"max_limit":10,"reset_duration":"1M"}]}`)
@@ -4651,7 +4632,7 @@ func TestUpdateProviderGovernance_AdoptsReconciledBudgetsNotStaleOnes(t *testing
 	ctx := context.Background()
 	store := setupPricingOverrideHandlerStore(t)
 	manager := &providerGovernanceAdoptionManager{}
-	handler := &GovernanceHandler{configStore: store, governanceManager: manager}
+	handler := &GovernanceHandler{configStore: store, manager: manager}
 
 	const providerName = "openai"
 	require.NoError(t, store.AddProvider(ctx, schemas.ModelProvider(providerName), configstore.ProviderConfig{}))
@@ -4700,8 +4681,8 @@ func TestProviderGovernance_MalformedEncodingReturns400(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
 	handler := &GovernanceHandler{
-		configStore:       store,
-		governanceManager: pricingOverrideTestGovernanceManager{},
+		configStore: store,
+		manager:     pricingOverrideTestGovernanceManager{},
 	}
 
 	const malformedName = "OpenRouter%2"
@@ -4738,8 +4719,8 @@ func TestTeam_DecodesEncodedTeamID(t *testing.T) {
 	ctx := context.Background()
 	store := setupPricingOverrideHandlerStore(t)
 	handler := &GovernanceHandler{
-		configStore:       store,
-		governanceManager: pricingOverrideTestGovernanceManager{},
+		configStore: store,
+		manager:     pricingOverrideTestGovernanceManager{},
 	}
 
 	cases := []struct {
@@ -4818,8 +4799,8 @@ func TestTeam_MalformedEncodingReturns400(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
 	handler := &GovernanceHandler{
-		configStore:       store,
-		governanceManager: pricingOverrideTestGovernanceManager{},
+		configStore: store,
+		manager:     pricingOverrideTestGovernanceManager{},
 	}
 
 	const malformedID = "Team%2"
@@ -5222,7 +5203,7 @@ func TestUpdateVirtualKey_PutWithoutKeyIDsPreservesKeyAssociations(t *testing.T)
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
 	manager := &budgetOverrideTestGovernanceManager{store: store}
-	handler := &GovernanceHandler{configStore: store, governanceManager: manager}
+	handler := &GovernanceHandler{configStore: store, manager: manager}
 	ctx := context.Background()
 
 	const providerName = "openai"
@@ -5322,7 +5303,7 @@ func TestUpdateVirtualKey_PutWithoutKeyIDsPreservesKeyAssociations(t *testing.T)
 func TestVirtualKeyProviderConfigWeight_RejectsNegative(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
-	handler := &GovernanceHandler{configStore: store, governanceManager: &budgetOverrideTestGovernanceManager{store: store}}
+	handler := &GovernanceHandler{configStore: store, manager: &budgetOverrideTestGovernanceManager{store: store}}
 	ctx := context.Background()
 	require.NoError(t, store.AddProvider(ctx, schemas.OpenAI, configstore.ProviderConfig{}))
 	require.NoError(t, store.AddProvider(ctx, schemas.Anthropic, configstore.ProviderConfig{}))
@@ -5387,9 +5368,6 @@ type expiryCleanupTestStore struct {
 	configstore.ConfigStore
 	keys    map[string]*configstoreTables.TableVirtualKey
 	listErr error
-	// deleteExpiredByDefault is the client-wide delete_expired_virtual_keys setting.
-	deleteExpiredByDefault bool
-	clientConfigErr        error
 	// scanOverride, when set, replaces the scan result so a test can present a
 	// stale candidate list.
 	scanOverride []configstoreTables.TableVirtualKey
@@ -5398,13 +5376,6 @@ type expiryCleanupTestStore struct {
 	staleReads map[string]*configstoreTables.TableVirtualKey
 	deleted    []string
 	inFlight   *configstoreTables.TableSidekiqJob
-}
-
-func (s *expiryCleanupTestStore) GetClientConfig(_ context.Context) (*configstore.ClientConfig, error) {
-	if s.clientConfigErr != nil {
-		return nil, s.clientConfigErr
-	}
-	return &configstore.ClientConfig{DeleteExpiredVirtualKeys: s.deleteExpiredByDefault}, nil
 }
 
 func (s *expiryCleanupTestStore) ListExpiredVirtualKeysForDeletion(_ context.Context, now time.Time, includeUnset bool) ([]configstoreTables.TableVirtualKey, error) {
@@ -5440,6 +5411,7 @@ func (s *expiryCleanupTestStore) GetVirtualKey(_ context.Context, id string) (*c
 	return &copied, nil
 }
 
+// DeleteVirtualKey deletes the key and records it.
 func (s *expiryCleanupTestStore) DeleteVirtualKey(_ context.Context, id string, _ ...*gorm.DB) error {
 	if _, ok := s.keys[id]; !ok {
 		return configstore.ErrNotFound
@@ -5449,6 +5421,8 @@ func (s *expiryCleanupTestStore) DeleteVirtualKey(_ context.Context, id string, 
 	return nil
 }
 
+// DeleteExpiredVirtualKey deletes and records the key when it is expired and eligible, and returns a
+// nil row otherwise.
 func (s *expiryCleanupTestStore) DeleteExpiredVirtualKey(_ context.Context, id string, now time.Time, includeUnset bool) (*configstoreTables.TableVirtualKey, error) {
 	vk, ok := s.keys[id]
 	if !ok {
@@ -5473,12 +5447,13 @@ type expiryCleanupTestManager struct {
 	removed []string
 }
 
+// RemoveVirtualKey records the removed key.
 func (m *expiryCleanupTestManager) RemoveVirtualKey(_ context.Context, id string) error {
 	m.removed = append(m.removed, id)
 	return nil
 }
 
-func newExpiryCleanupHandler(now time.Time, keys ...*configstoreTables.TableVirtualKey) (*GovernanceHandler, *expiryCleanupTestStore, *expiryCleanupTestManager, *[]schemas.NotificationInput) {
+func newExpiryCleanupHandler(t testing.TB, now time.Time, keys ...*configstoreTables.TableVirtualKey) (*GovernanceHandler, *expiryCleanupTestStore, *expiryCleanupTestManager, *[]schemas.NotificationInput) {
 	store := &expiryCleanupTestStore{keys: map[string]*configstoreTables.TableVirtualKey{}}
 	for _, vk := range keys {
 		store.keys[vk.ID] = vk
@@ -5486,9 +5461,10 @@ func newExpiryCleanupHandler(now time.Time, keys ...*configstoreTables.TableVirt
 	manager := &expiryCleanupTestManager{}
 	published := &[]schemas.NotificationInput{}
 	h := &GovernanceHandler{
-		configStore:       store,
-		governanceManager: manager,
-		now:               func() time.Time { return now },
+		configStore: store,
+		manager:     manager,
+		live:        livestoretest.Loaded(t),
+		now:         func() time.Time { return now },
 		notify: func(_ context.Context, input schemas.NotificationInput) (*schemas.Notification, error) {
 			*published = append(*published, input)
 			return &schemas.Notification{}, nil
@@ -5514,7 +5490,7 @@ func TestRunVKExpiryCleanupJob_DeletesFlaggedExpiredKeysAndNotifiesOnce(t *testi
 	past := now.Add(-time.Hour)
 	future := now.Add(time.Hour)
 	inactive := false
-	h, store, manager, published := newExpiryCleanupHandler(now,
+	h, store, manager, published := newExpiryCleanupHandler(t, now,
 		&configstoreTables.TableVirtualKey{ID: "vk-a", Name: "alpha", ExpiresAt: &past, DeleteAfterExpire: schemas.Ptr(true)},
 		&configstoreTables.TableVirtualKey{ID: "vk-b", Name: "beta", ExpiresAt: &past, DeleteAfterExpire: schemas.Ptr(true), IsActive: &inactive},
 		&configstoreTables.TableVirtualKey{ID: "vk-c", Name: "gamma", ExpiresAt: &past},
@@ -5552,7 +5528,7 @@ func TestRunVKExpiryCleanupJob_NothingToDeleteStaysSilent(t *testing.T) {
 	SetLogger(&mockLogger{})
 	now := time.Date(2026, 9, 24, 12, 0, 0, 0, time.UTC)
 	past := now.Add(-time.Hour)
-	h, store, manager, published := newExpiryCleanupHandler(now,
+	h, store, manager, published := newExpiryCleanupHandler(t, now,
 		&configstoreTables.TableVirtualKey{ID: "vk-unflagged", Name: "unflagged", ExpiresAt: &past},
 	)
 
@@ -5568,7 +5544,7 @@ func TestRunVKExpiryCleanupJob_SkipsKeysChangedSinceScan(t *testing.T) {
 	now := time.Date(2026, 9, 24, 12, 0, 0, 0, time.UTC)
 	past := now.Add(-time.Hour)
 	future := now.Add(time.Hour)
-	h, store, manager, published := newExpiryCleanupHandler(now,
+	h, store, manager, published := newExpiryCleanupHandler(t, now,
 		&configstoreTables.TableVirtualKey{ID: "vk-extended", Name: "extended", ExpiresAt: &future, DeleteAfterExpire: schemas.Ptr(true)},
 		&configstoreTables.TableVirtualKey{ID: "vk-unflagged", Name: "unflagged", ExpiresAt: &past},
 	)
@@ -5591,7 +5567,7 @@ func TestRunVKExpiryCleanupJob_UpdateCommittedAfterRecheckKeepsKey(t *testing.T)
 	now := time.Date(2026, 9, 24, 12, 0, 0, 0, time.UTC)
 	past := now.Add(-time.Hour)
 	// The operator cleared the flag; the commit landed after the job's own read.
-	h, store, manager, published := newExpiryCleanupHandler(now,
+	h, store, manager, published := newExpiryCleanupHandler(t, now,
 		&configstoreTables.TableVirtualKey{ID: "vk-kept", Name: "kept", ExpiresAt: &past, DeleteAfterExpire: schemas.Ptr(false)},
 	)
 	store.scanOverride = []configstoreTables.TableVirtualKey{
@@ -5615,7 +5591,7 @@ func TestRunVKExpiryCleanupJob_CheckpointErrorFailsJobWithProgress(t *testing.T)
 	SetLogger(&mockLogger{})
 	now := time.Date(2026, 9, 24, 12, 0, 0, 0, time.UTC)
 	past := now.Add(-time.Hour)
-	h, store, _, published := newExpiryCleanupHandler(now,
+	h, store, _, published := newExpiryCleanupHandler(t, now,
 		&configstoreTables.TableVirtualKey{ID: "vk-a", Name: "alpha", ExpiresAt: &past, DeleteAfterExpire: schemas.Ptr(true)},
 		&configstoreTables.TableVirtualKey{ID: "vk-b", Name: "beta", ExpiresAt: &past, DeleteAfterExpire: schemas.Ptr(true)},
 	)
@@ -5636,7 +5612,7 @@ func TestRunVKExpiryCleanupJob_ResumesWithoutRepeatingHandledKeys(t *testing.T) 
 	SetLogger(&mockLogger{})
 	now := time.Date(2026, 9, 24, 12, 0, 0, 0, time.UTC)
 	past := now.Add(-time.Hour)
-	h, store, manager, published := newExpiryCleanupHandler(now,
+	h, store, manager, published := newExpiryCleanupHandler(t, now,
 		&configstoreTables.TableVirtualKey{ID: "vk-done", Name: "done", ExpiresAt: &past, DeleteAfterExpire: schemas.Ptr(true)},
 		&configstoreTables.TableVirtualKey{ID: "vk-todo", Name: "todo", ExpiresAt: &past, DeleteAfterExpire: schemas.Ptr(true)},
 	)
@@ -5660,7 +5636,7 @@ func TestRunVKExpiryCleanupJob_ResumesWithoutRepeatingHandledKeys(t *testing.T) 
 func TestRunVKExpiryCleanupJob_ListErrorFailsJob(t *testing.T) {
 	SetLogger(&mockLogger{})
 	now := time.Date(2026, 9, 24, 12, 0, 0, 0, time.UTC)
-	h, store, _, published := newExpiryCleanupHandler(now)
+	h, store, _, published := newExpiryCleanupHandler(t, now)
 	store.listErr = errors.New("db down")
 
 	_, err := h.runVKExpiryCleanupJob(context.Background(), configstoreTables.TableSidekiqJob{}, func(string) error { return nil })
@@ -5678,7 +5654,7 @@ func TestVirtualKeyDeleteAfterExpire_APIValidation(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
 	manager := &budgetOverrideTestGovernanceManager{store: store}
-	handler := &GovernanceHandler{configStore: store, governanceManager: manager}
+	handler := &GovernanceHandler{configStore: store, manager: manager}
 	ctx := context.Background()
 
 	// Create: the flag without an expiry is rejected.
@@ -5778,8 +5754,8 @@ func TestRunVKExpiryCleanupJob_ClientDefaultAppliesToUnsetKeys(t *testing.T) {
 	}
 
 	// Client default on: unset keys go, explicit false stays.
-	h, store, manager, published := newExpiryCleanupHandler(now, keys()...)
-	store.deleteExpiredByDefault = true
+	h, store, manager, published := newExpiryCleanupHandler(t, now, keys()...)
+	h.live = livestoretest.WithClientSettings(t, configstore.ClientConfig{DeleteExpiredVirtualKeys: true})
 	_, err := h.runVKExpiryCleanupJob(context.Background(), configstoreTables.TableSidekiqJob{}, func(string) error { return nil })
 	require.NoError(t, err)
 	assert.ElementsMatch(t, []string{"vk-unset", "vk-opt-in"}, store.deleted)
@@ -5787,24 +5763,12 @@ func TestRunVKExpiryCleanupJob_ClientDefaultAppliesToUnsetKeys(t *testing.T) {
 	require.Len(t, *published, 1)
 
 	// Client default off: only explicit true goes.
-	h, store, manager, published = newExpiryCleanupHandler(now, keys()...)
+	h, store, manager, published = newExpiryCleanupHandler(t, now, keys()...)
 	_, err = h.runVKExpiryCleanupJob(context.Background(), configstoreTables.TableSidekiqJob{}, func(string) error { return nil })
 	require.NoError(t, err)
 	assert.Equal(t, []string{"vk-opt-in"}, store.deleted)
 	assert.Equal(t, []string{"vk-opt-in"}, manager.removed)
 	require.Len(t, *published, 1)
-}
-
-func TestRunVKExpiryCleanupJob_ClientConfigErrorFailsJob(t *testing.T) {
-	SetLogger(&mockLogger{})
-	now := time.Date(2026, 9, 24, 12, 0, 0, 0, time.UTC)
-	h, store, _, published := newExpiryCleanupHandler(now)
-	store.clientConfigErr = errors.New("db down")
-
-	_, err := h.runVKExpiryCleanupJob(context.Background(), configstoreTables.TableSidekiqJob{}, func(string) error { return nil })
-	require.Error(t, err)
-	assert.Empty(t, store.deleted)
-	assert.Empty(t, *published)
 }
 
 // TestVirtualKeyMetadataRoundTrip drives the handlers end to end: create stores metadata, an
@@ -5813,7 +5777,7 @@ func TestRunVKExpiryCleanupJob_ClientConfigErrorFailsJob(t *testing.T) {
 func TestVirtualKeyMetadataRoundTrip(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
-	handler := &GovernanceHandler{configStore: store, governanceManager: &budgetOverrideTestGovernanceManager{store: store}}
+	handler := &GovernanceHandler{configStore: store, manager: &budgetOverrideTestGovernanceManager{store: store}}
 	ctx := context.Background()
 
 	createCtx := newTestRequestCtx(`{"name":"vk-metadata","metadata":{"cost_center":"cc-42","owner":"a@example.com"}}`)
@@ -5873,7 +5837,7 @@ func TestVirtualKeyMetadataRoundTrip(t *testing.T) {
 func TestGetVirtualKeysMetadataFilter(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
-	handler := &GovernanceHandler{configStore: store, governanceManager: &budgetOverrideTestGovernanceManager{store: store}}
+	handler := &GovernanceHandler{configStore: store, manager: &budgetOverrideTestGovernanceManager{store: store}}
 
 	for _, body := range []string{
 		`{"name":"vk-a","metadata":{"cost_center":"cc-42","env":"prod"}}`,
@@ -5933,7 +5897,7 @@ func TestGetVirtualKeysMetadataFilter(t *testing.T) {
 	for i := range keys {
 		cached[keys[i].Value.GetValue()] = &keys[i]
 	}
-	handler.governanceManager = &mockGovernanceManagerForVK{data: &governance.GovernanceData{VirtualKeys: cached}}
+	handler.manager = &mockGovernanceManagerForVK{data: &governance.GovernanceData{VirtualKeys: cached}}
 	status, names = list(t, "from_memory=true&metadata_cost_center=cc-42&metadata_env=dev")
 	require.Equal(t, fasthttp.StatusOK, status)
 	assert.Equal(t, []string{"vk-b"}, names, "from_memory must apply metadata filters")
@@ -5951,7 +5915,7 @@ func TestVirtualKeyMCPConfigCallerErrorsAre400(t *testing.T) {
 	SetLogger(&mockLogger{})
 	ctx := context.Background()
 	store := setupPricingOverrideHandlerStore(t)
-	handler := &GovernanceHandler{configStore: store, governanceManager: &budgetOverrideTestGovernanceManager{store: store}}
+	handler := &GovernanceHandler{configStore: store, manager: &budgetOverrideTestGovernanceManager{store: store}}
 	require.NoError(t, store.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{
 		ID:               "client-alpha",
 		Name:             "alpha",
@@ -6217,7 +6181,7 @@ func TestUpdateTeamNewBudgetStartsAtZero(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			SetLogger(&mockLogger{})
 			store := setupPricingOverrideHandlerStore(t)
-			handler := &GovernanceHandler{configStore: store, governanceManager: pricingOverrideTestGovernanceManager{}}
+			handler := &GovernanceHandler{configStore: store, manager: pricingOverrideTestGovernanceManager{}}
 			ctx := context.Background()
 			teamID := "team-carry"
 			require.NoError(t, store.CreateTeam(ctx, &configstoreTables.TableTeam{ID: teamID, Name: "Carry " + tc.name}))
@@ -6250,7 +6214,7 @@ func TestUpdateTeamNewBudgetStartsAtZero(t *testing.T) {
 func TestTeamContentLoggingRoundTrip(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
-	handler := &GovernanceHandler{configStore: store, governanceManager: pricingOverrideTestGovernanceManager{}}
+	handler := &GovernanceHandler{configStore: store, manager: pricingOverrideTestGovernanceManager{}}
 	ctx := context.Background()
 
 	createCtx := newTestRequestCtx(`{"name":"team-content-off","disable_content_logging":true}`)
@@ -6320,7 +6284,7 @@ func TestDeleteTeamAndCustomerDeleteTheRowBeforeRemovingTheRecord(t *testing.T) 
 	ctx := context.Background()
 	store := setupPricingOverrideHandlerStore(t)
 	manager := &deleteOrderGovernanceManager{store: store, readErr: map[string]error{}}
-	handler := &GovernanceHandler{configStore: store, governanceManager: manager}
+	handler := &GovernanceHandler{configStore: store, manager: manager}
 	require.NoError(t, store.CreateCustomer(ctx, &configstoreTables.TableCustomer{ID: "cust-1", Name: "Acme"}))
 	require.NoError(t, store.CreateTeam(ctx, &configstoreTables.TableTeam{ID: "team-1", Name: "Platform"}))
 
@@ -6351,25 +6315,25 @@ type createReloadFailureGovernanceManager struct {
 var errCreateReload = errors.New("in-memory reload failed")
 
 // ReloadVirtualKey records id and fails.
-func (m *createReloadFailureGovernanceManager) ReloadVirtualKey(_ context.Context, id string) (*configstoreTables.TableVirtualKey, error) {
+func (m *createReloadFailureGovernanceManager) ReloadVirtualKey(_ context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableVirtualKey, error) {
 	m.reloadIDs = append(m.reloadIDs, id)
 	return nil, errCreateReload
 }
 
 // ReloadTeam records id and fails.
-func (m *createReloadFailureGovernanceManager) ReloadTeam(_ context.Context, id string) (*configstoreTables.TableTeam, error) {
+func (m *createReloadFailureGovernanceManager) ReloadTeam(_ context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableTeam, error) {
 	m.reloadIDs = append(m.reloadIDs, id)
 	return nil, errCreateReload
 }
 
 // ReloadCustomer records id and fails.
-func (m *createReloadFailureGovernanceManager) ReloadCustomer(_ context.Context, id string) (*configstoreTables.TableCustomer, error) {
+func (m *createReloadFailureGovernanceManager) ReloadCustomer(_ context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableCustomer, error) {
 	m.reloadIDs = append(m.reloadIDs, id)
 	return nil, errCreateReload
 }
 
 // ReloadModelConfig records id and fails.
-func (m *createReloadFailureGovernanceManager) ReloadModelConfig(_ context.Context, id string) (*configstoreTables.TableModelConfig, error) {
+func (m *createReloadFailureGovernanceManager) ReloadModelConfig(_ context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableModelConfig, error) {
 	m.reloadIDs = append(m.reloadIDs, id)
 	return nil, errCreateReload
 }
@@ -6431,7 +6395,7 @@ func TestCreate_ReloadFailureAnswers500AfterTheWrite(t *testing.T) {
 		t.Run(tc.entity, func(t *testing.T) {
 			store := setupPricingOverrideHandlerStore(t)
 			manager := &createReloadFailureGovernanceManager{}
-			handler := &GovernanceHandler{configStore: store, governanceManager: manager}
+			handler := &GovernanceHandler{configStore: store, manager: manager}
 
 			ctx := newTestRequestCtx(tc.body)
 			tc.create(handler, ctx)
@@ -6444,4 +6408,36 @@ func TestCreate_ReloadFailureAnswers500AfterTheWrite(t *testing.T) {
 			assert.Equal(t, ids, manager.reloadIDs, "the create reloads the row it wrote")
 		})
 	}
+}
+
+// TestRelayGrantRowsFollowAllowedModels checks the API reads relay_configs as allowed_models is
+// read: an omitted or empty list allows no route, ["*"] every route, and a list only those. The
+// deprecated relay_grants grants each relay on every route, and is ignored beside relay_configs.
+func TestRelayGrantRowsFollowAllowedModels(t *testing.T) {
+	const search = "11111111-1111-4111-8111-111111111111"
+	rows, err := relayGrantRows([]relayConfigBody{
+		{RelayName: "omitted"},
+		{RelayName: "empty", Routes: schemas.WhiteList{}},
+		{RelayName: "all", Routes: schemas.WhiteList{"*"}},
+		{RelayName: "some", Routes: schemas.WhiteList{search}},
+	}, []relayGrantBody{{RelayName: "legacy"}})
+	require.NoError(t, err)
+	got := map[string]schemas.WhiteList{}
+	for _, r := range rows {
+		got[r.RelayName] = r.Routes
+	}
+	assert.Empty(t, got["omitted"], "an omitted list allows no route")
+	assert.Equal(t, schemas.WhiteList{}, got["empty"])
+	assert.Equal(t, schemas.WhiteList{"*"}, got["all"])
+	assert.Equal(t, schemas.WhiteList{search}, got["some"])
+	assert.NotContains(t, got, "legacy", "relay_grants is ignored when relay_configs is sent")
+
+	rows, err = relayGrantRows(nil, []relayGrantBody{{RelayName: "tavily"}})
+	require.NoError(t, err)
+	assert.Equal(t, []configstoreTables.TableVirtualKeyRelayGrant{{RelayName: "tavily", Routes: schemas.WhiteList{"*"}}}, rows, "relay_grants grants the whole relay")
+
+	_, err = relayGrantRows([]relayConfigBody{{RelayName: "x"}, {RelayName: "x"}}, nil)
+	assert.Error(t, err, "a relay given twice is refused")
+	_, err = relayGrantRows(nil, []relayGrantBody{{RelayName: "x"}, {RelayName: "x"}})
+	assert.Error(t, err, "a relay given twice in relay_grants is refused")
 }

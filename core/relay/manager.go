@@ -217,6 +217,7 @@ func (m *Manager) Create(ctx context.Context, cfg *schemas.RelayConfig) (*schema
 	if err := cfg.RepeatedRoute(); err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
 	}
+	schemas.FillRelayRouteIDs(cfg.Routes)
 	m.mutations.Lock()
 	defer m.mutations.Unlock()
 	if err := m.store.CreateRelay(ctx, cfg, ""); err != nil {
@@ -269,6 +270,17 @@ func (m *Manager) Update(ctx context.Context, name string, cfg *schemas.RelayCon
 	}
 	cfg.Name = name
 	cfg.MergeRedacted(previous)
+	// IDs are settled before the config goes live, so the live routes and the stored rows agree. A
+	// route sent without an ID takes the stored route's with the same method, path and headers, as on
+	// a config.json reload, so a client that predates route IDs does not drop every grant.
+	if err := schemas.ValidateRelayRouteIDs(cfg.Routes); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
+	}
+	if err := schemas.CheckRelayRouteIDsExist(previous.Routes, cfg.Routes); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
+	}
+	schemas.MatchRelayRouteIDs(previous.Routes, cfg.Routes)
+	sortRoutesAsStored(previous.Routes, cfg.Routes)
 	if err := cfg.ValidateEndpoint(); err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
 	}
@@ -285,6 +297,23 @@ func (m *Manager) Update(ctx context.Context, name string, cfg *schemas.RelayCon
 		return nil, err
 	}
 	return cfg, nil
+}
+
+// sortRoutesAsStored puts routes in the order the store keeps them: routes that already existed in
+// their previous order, then new ones in the order sent. Equal-rank routes break ties on this
+// order, so the live relay matches what peers load from the database.
+func sortRoutesAsStored(prev, routes []schemas.RelayRouteConfig) {
+	pos := make(map[string]int, len(prev))
+	for i, route := range prev {
+		pos[route.ID] = i
+	}
+	rank := func(route schemas.RelayRouteConfig) int {
+		if i, ok := pos[route.ID]; ok {
+			return i
+		}
+		return len(prev)
+	}
+	sort.SliceStable(routes, func(i, j int) bool { return rank(routes[i]) < rank(routes[j]) })
 }
 
 // Delete removes the stored row and takes the relay out of service. It returns the ids of the
@@ -309,6 +338,15 @@ func (m *Manager) Delete(ctx context.Context, name string) ([]string, error) {
 	}
 	m.RemoveRuntime(name)
 	return granted, nil
+}
+
+// GrantedVirtualKeyIDs returns the ids of the virtual keys granted the relay named, so a caller can
+// refresh them after an edit that takes routes away.
+func (m *Manager) GrantedVirtualKeyIDs(ctx context.Context, name string) ([]string, error) {
+	if m.store == nil {
+		return nil, ErrStoreDisabled
+	}
+	return m.store.GetRelayGrantedVirtualKeyIDs(ctx, name)
 }
 
 // Reload recompiles every relay from the store, under the same lock as the other mutations so a
@@ -532,7 +570,12 @@ func (m *Manager) Serve(ctx *schemas.BifrostContext, in Request) (*Result, *sche
 		Billable:   p.billing,
 		Streams:    p.stream == streamOn,
 	}
+	req.ShadowRouteIDs = p.shadowIDs
+	if p.statusJobID != "" {
+		req.StatusJob = e.statusJob(p.statusJobID, p.statusMatches)
+	}
 	if p.route != nil {
+		req.RouteID = p.route.id
 		req.RoutePath = e.cfg.Routes[p.index].Path
 		req.RouteHeaders = p.route.matchedHeaders(headers, e.operatorLogHeaders)
 	}

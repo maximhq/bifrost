@@ -1086,6 +1086,97 @@ func TestBuildTLSHTTPClientAllowsLoopback(t *testing.T) {
 	}
 }
 
+// TestBuildTLSHTTPClientRedirectsStayOnRegisteredOrigin covers the client's
+// redirect policy. A redirect within the origin the client was registered for
+// is followed, and the configured headers travel with it. A redirect to any
+// other origin is not followed: the 3xx response is handed back to the caller,
+// so the headers configured for the registered server are never sent elsewhere.
+// A plain http to https upgrade on the same host is the one cross-origin hop
+// that is followed.
+func TestBuildTLSHTTPClientRedirectsStayOnRegisteredOrigin(t *testing.T) {
+	var otherHits atomic.Int32
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		otherHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer other.Close()
+
+	var finalKey atomic.Value
+	registered := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/same":
+			http.Redirect(w, r, "/final", http.StatusTemporaryRedirect)
+		case "/cross":
+			http.Redirect(w, r, other.URL+"/landing", http.StatusTemporaryRedirect)
+		case "/final":
+			finalKey.Store(r.Header.Get("X-Api-Key"))
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer registered.Close()
+
+	httpClient, err := (&MCPManager{logger: defaultLogger}).buildTLSHTTPClient(&schemas.MCPClientConfig{})
+	require.NoError(t, err)
+
+	do := func(path string) *http.Response {
+		req, err := http.NewRequest(http.MethodPost, registered.URL+path, strings.NewReader("{}"))
+		require.NoError(t, err)
+		req.Header.Set("X-Api-Key", "configured-value")
+		resp, err := httpClient.Do(req)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = resp.Body.Close() })
+		return resp
+	}
+
+	t.Run("same origin is followed", func(t *testing.T) {
+		resp := do("/same")
+		assert.Equal(t, http.StatusOK, resp.StatusCode)
+		assert.Equal(t, "configured-value", finalKey.Load())
+	})
+
+	t.Run("another origin is not followed", func(t *testing.T) {
+		resp := do("/cross")
+		assert.Equal(t, http.StatusTemporaryRedirect, resp.StatusCode)
+		assert.Zero(t, otherHits.Load())
+	})
+
+	t.Run("policy", func(t *testing.T) {
+		mustReq := func(raw string) *http.Request {
+			u, err := url.Parse(raw)
+			require.NoError(t, err)
+			return &http.Request{URL: u}
+		}
+		first := mustReq("http://mcp.example.com/mcp")
+		assert.NoError(t, mcpCheckRedirect(mustReq("http://mcp.example.com/mcp/"), []*http.Request{first}))
+		assert.NoError(t, mcpCheckRedirect(mustReq("https://mcp.example.com/mcp"), []*http.Request{first}))
+		assert.ErrorIs(t, mcpCheckRedirect(mustReq("http://mcp.example.com:8080/mcp"), []*http.Request{first}), http.ErrUseLastResponse)
+		assert.ErrorIs(t, mcpCheckRedirect(mustReq("https://other.example.com/mcp"), []*http.Request{first}), http.ErrUseLastResponse)
+		assert.ErrorIs(t, mcpCheckRedirect(mustReq("http://mcp.example.com/mcp"), []*http.Request{mustReq("https://mcp.example.com/mcp")}), http.ErrUseLastResponse)
+		// An omitted port is the scheme's default, so naming it changes nothing.
+		explicit := mustReq("https://mcp.example.com:443/mcp")
+		assert.NoError(t, mcpCheckRedirect(mustReq("https://mcp.example.com/mcp/"), []*http.Request{explicit}))
+		assert.NoError(t, mcpCheckRedirect(mustReq("https://MCP.example.com:443/mcp/"), []*http.Request{mustReq("https://mcp.example.com/mcp")}))
+		assert.NoError(t, mcpCheckRedirect(mustReq("https://mcp.example.com:443/mcp"), []*http.Request{mustReq("http://mcp.example.com:80/mcp")}))
+		assert.ErrorIs(t, mcpCheckRedirect(mustReq("https://mcp.example.com:8443/mcp"), []*http.Request{first}), http.ErrUseLastResponse)
+		assert.ErrorIs(t, mcpCheckRedirect(mustReq("https://mcp.example.com/mcp"), []*http.Request{mustReq("http://mcp.example.com:8080/mcp")}), http.ErrUseLastResponse)
+		// Hostnames match by their ASCII form only: letters that merely fold together are different hosts.
+		assert.ErrorIs(t, mcpCheckRedirect(mustReq("https://σ.example.com/mcp"), []*http.Request{mustReq("https://ς.example.com/mcp")}), http.ErrUseLastResponse)
+
+		// via holds one entry per request already made, so the Nth redirect arrives with N entries.
+		hops := func(n int) []*http.Request {
+			via := make([]*http.Request, n)
+			for i := range via {
+				via[i] = first
+			}
+			return via
+		}
+		assert.NoError(t, mcpCheckRedirect(mustReq("http://mcp.example.com/again"), hops(mcpMaxRedirects)), "the fifth redirect is followed")
+		assert.ErrorIs(t, mcpCheckRedirect(mustReq("http://mcp.example.com/again"), hops(mcpMaxRedirects+1)), http.ErrUseLastResponse, "the sixth is not")
+	})
+}
+
 // TestBuildTLSHTTPClientRoutesThroughConfiguredProxy proves the client honors
 // the transport's proxy selector for a permitted destination, which is what a
 // deployment with no direct egress depends on: the request must reach the
@@ -2902,6 +2993,100 @@ func BenchmarkExecuteChatTool_PerCallHTTPUpstream(b *testing.B) {
 	}
 }
 
+// TestPerCallConnection_SendsParamHeadersAtModernProtocol verifies that tools/call over an
+// ephemeral per-call HTTP connection mirrors x-mcp-header annotated parameters into Mcp-Param-*
+// headers at protocol version 2026-07-28, and omits them on legacy protocol revisions (#10557).
+func TestPerCallConnection_SendsParamHeadersAtModernProtocol(t *testing.T) {
+	newAnnotatedUpstream := func() *server.MCPServer {
+		upstream := server.NewMCPServer("annotated-upstream", "1.0.0", server.WithToolCapabilities(true))
+		tool := mcpgo.NewTool("execute_action")
+		tool.InputSchema = mcpgo.ToolInputSchema{
+			Type: "object",
+			Properties: map[string]any{
+				"action": map[string]any{
+					"type":         "string",
+					"x-mcp-header": "Action",
+				},
+				"params": map[string]any{
+					"type": "object",
+				},
+			},
+			Required: []string{"action"},
+		}
+		upstream.AddTool(tool, func(_ context.Context, req mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
+			action, _ := req.GetArguments()["action"].(string)
+			return mcpgo.NewToolResultText(action), nil
+		})
+		return upstream
+	}
+
+	cases := []struct {
+		name           string
+		serverOpts     []server.StreamableHTTPOption
+		wantHeader     string
+		wantHeaderSent bool
+	}{
+		{
+			name:           "modern 2026-07-28 sends Mcp-Param-Action",
+			wantHeader:     "project.list",
+			wantHeaderSent: true,
+		},
+		{
+			name:           "legacy 2025-11-25 omits Mcp-Param-Action",
+			serverOpts:     []server.StreamableHTTPOption{server.WithStreamableHTTPProtocolVersions(mcpgo.ProtocolVersion20251125)},
+			wantHeaderSent: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var seenCallHeaders []http.Header
+			handler := server.NewStreamableHTTPServer(newAnnotatedUpstream(), tc.serverOpts...)
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, _ := io.ReadAll(r.Body)
+				r.Body = io.NopCloser(strings.NewReader(string(body)))
+				if strings.Contains(string(body), `"tools/call"`) {
+					mu.Lock()
+					seenCallHeaders = append(seenCallHeaders, r.Header.Clone())
+					mu.Unlock()
+				}
+				handler.ServeHTTP(w, r)
+			}))
+			t.Cleanup(ts.Close)
+
+			m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
+			cfg := &schemas.MCPClientConfig{
+				ID:               "percall-param-headers",
+				Name:             "gitlab",
+				AuthType:         schemas.MCPAuthTypeHeaders,
+				ConnectionType:   schemas.MCPConnectionTypeHTTP,
+				ConnectionString: schemas.NewSecretVar(ts.URL),
+				ToolsToExecute:   []string{"*"},
+			}
+			require.NoError(t, addClient(context.Background(), m, cfg))
+			t.Cleanup(func() { _ = m.RemoveClient(cfg.ID) })
+
+			msg, bErr := m.ExecuteChatTool(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), &schemas.ChatAssistantMessageToolCall{
+				ID:       schemas.Ptr("call-1"),
+				Function: schemas.ChatAssistantMessageToolCallFunction{Name: schemas.Ptr("gitlab-execute_action"), Arguments: `{"action":"project.list","params":{}}`},
+			})
+			require.Nil(t, bErr)
+			require.NotNil(t, msg)
+			require.Equal(t, "project.list", *msg.Content.ContentStr)
+
+			mu.Lock()
+			defer mu.Unlock()
+			require.Len(t, seenCallHeaders, 1)
+			if tc.wantHeaderSent {
+				assert.Equal(t, tc.wantHeader, seenCallHeaders[0].Get("Mcp-Param-Action"))
+			} else {
+				assert.Empty(t, seenCallHeaders[0].Values("Mcp-Param-Action"))
+			}
+		})
+	}
+}
+
 // TestGetClients_ListsAClientTheAccountDroppedWithItsRecord: a caller may drop a client from its
 // Account before removing it from the manager. Until it does, the list still carries the client
 // with the record it was built from, never without a configuration, so the caller finds it by ID
@@ -2954,4 +3139,29 @@ func TestAddClientRefusesTheInternalClientName(t *testing.T) {
 	_, added := m.clientMap["user-client"]
 	m.mu.RUnlock()
 	assert.False(t, added, "the refused client is not added")
+}
+
+// BenchmarkMCPCheckRedirect measures the redirect policy. It runs once per redirect an
+// MCP server answers with, never on a request that is not redirected.
+func BenchmarkMCPCheckRedirect(b *testing.B) {
+	parse := func(raw string) *http.Request {
+		u, err := url.Parse(raw)
+		if err != nil {
+			b.Fatal(err)
+		}
+		return &http.Request{URL: u}
+	}
+	via := []*http.Request{parse("https://mcp.example.com/mcp")}
+	cases := map[string]*http.Request{
+		"same origin":    parse("https://mcp.example.com:443/mcp/"),
+		"another origin": parse("https://other.example.com/mcp"),
+	}
+	for name, next := range cases {
+		b.Run(name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = mcpCheckRedirect(next, via)
+			}
+		})
+	}
 }

@@ -370,6 +370,39 @@ func TestNewRealtimeRelayContextCarriesRequestGrant(t *testing.T) {
 	}
 }
 
+// A session on an errors_only provider must carry the mode to every turn, through the relay too,
+// so the logging plugin keeps raw payloads off successful turns.
+func TestRealtimeRawModeReachesTurnContexts(t *testing.T) {
+	for _, tt := range []struct {
+		name                 string
+		storeRaw, errorsOnly bool
+		want                 bool
+	}{
+		{"errors_only with store", true, true, true},
+		{"all with store", true, false, false},
+		{"errors_only without store", false, true, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			requestCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			applyRealtimeRawStorageContext(requestCtx, tt.storeRaw)
+			applyRealtimeRawModeContext(requestCtx, tt.errorsOnly)
+
+			relayCtx, relayCancel := newRealtimeRelayContext(requestCtx)
+			defer relayCancel()
+			for _, base := range []*schemas.BifrostContext{requestCtx, relayCtx} {
+				turn := newRealtimeTurnContext(base, "turn", "session", "", "", "", nil)
+				applyRealtimeRawStorageContext(turn, shouldStoreRealtimeRawPayloads(base))
+				if got, _ := turn.Value(schemas.BifrostContextKeyCaptureRawErrorsOnly).(bool); got != tt.want {
+					t.Fatalf("%s = %v, want %v", schemas.BifrostContextKeyCaptureRawErrorsOnly, got, tt.want)
+				}
+				if got, _ := turn.Value(schemas.BifrostContextKeyCaptureRawRequest).(bool); got != tt.storeRaw {
+					t.Fatalf("turn capture = %v, want %v: realtime input history is built from the raw request", got, tt.storeRaw)
+				}
+			}
+		})
+	}
+}
+
 // The SDP exchange runs on the relay, so the resolved alias must reach it for per-alias provider
 // overrides such as Azure's use_voice_live_endpoints.
 func TestNewRealtimeRelayContextCarriesResolvedAlias(t *testing.T) {

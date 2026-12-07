@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"sync"
@@ -240,8 +241,8 @@ func TestEntryOverride_IDlessTargetsWithSlashesStayDistinct(t *testing.T) {
 	})
 	assert.Equal(t, 5.0, *s.Get("team/model", "acme", schemas.ChatCompletionRequest).InputCostPerToken)
 	assert.Equal(t, 6.0, *s.Get("model", "acme/team", schemas.ChatCompletionRequest).InputCostPerToken, "the second target is not dropped as a duplicate")
-	a := s.FindEntryOverride("acme", "team/model", "chat")
-	b := s.FindEntryOverride("acme/team", "model", "chat")
+	a := s.findEntryOverride("acme", "team/model", "chat")
+	b := s.findEntryOverride("acme/team", "model", "chat")
 	require.NotNil(t, a)
 	require.NotNil(t, b)
 	assert.NotEqual(t, a.ID, b.ID)
@@ -265,7 +266,7 @@ func TestEntryOverride_OneOverridePerTarget(t *testing.T) {
 	require.Len(t, entries[0].Overrides, 1, "duplicates of a target are dropped")
 	assert.Equal(t, "first", entries[0].Overrides[0].ID)
 
-	found := s.FindEntryOverride("openai", "GPT-4o", "chat")
+	found := s.findEntryOverride("openai", "GPT-4o", "chat")
 	require.NotNil(t, found, "a target lookup ignores case")
 	assert.Equal(t, "first", found.ID)
 
@@ -331,7 +332,7 @@ func TestEntryOverride_BedrockAndMantleStayDistinct(t *testing.T) {
 			require.NoError(t, err)
 			require.NotNil(t, mantle, "the bedrock_mantle override is not dropped as a duplicate")
 			assert.Equal(t, 200, *mantle.MaxOutputTokens)
-			b, m := s.FindEntryOverride("bedrock", "m", "chat"), s.FindEntryOverride("bedrock_mantle", "m", "chat")
+			b, m := s.findEntryOverride("bedrock", "m", "chat"), s.findEntryOverride("bedrock_mantle", "m", "chat")
 			require.NotNil(t, b)
 			require.NotNil(t, m)
 			assert.NotEqual(t, b.ID, m.ID)
@@ -372,7 +373,7 @@ func TestEntryOverride_PricingPatchesMustNotCollideAfterFolding(t *testing.T) {
 		{ID: "b", Provider: "bedrock_mantle", Model: "m", Mode: "chat", PricingPatch: json.RawMessage(`{"input_cost_per_token": 6}`)},
 	})
 	assert.Equal(t, 5.0, *s.Get("m", schemas.Bedrock, schemas.ChatCompletionRequest).InputCostPerToken, "a stored collision keeps the first override")
-	assert.Nil(t, s.FindEntryOverride("bedrock_mantle", "m", "chat"), "the colliding override is skipped")
+	assert.Nil(t, s.findEntryOverride("bedrock_mantle", "m", "chat"), "the colliding override is skipped")
 }
 
 // The detail view reads params for the provider asked about, not the provider
@@ -393,7 +394,7 @@ func TestGetDatasheetEntry_ParamsUseRequestedProvider(t *testing.T) {
 
 // A mixed-case provider alias in the listing filter folds like the override's
 // provider does, so it finds the canonical row, and the detail lookup through
-// that filter resolves the same target as FindEntryOverride.
+// that filter resolves the same target as findEntryOverride.
 func TestEntryOverride_ListProviderFilterFoldsMixedCaseAlias(t *testing.T) {
 	ctx := context.Background()
 	s := newTestStore(t)
@@ -497,10 +498,10 @@ func TestEntryOverride_DeleteRestoresUpstream(t *testing.T) {
 	})
 	assert.Contains(t, s.DeprecatedDatasheetModelsForProvider(schemas.OpenAI), "gpt-4o")
 
-	found := s.FindEntryOverride("openai", "gpt-4o", "chat")
+	found := s.findEntryOverride("openai", "gpt-4o", "chat")
 	require.NotNil(t, found)
 	assert.Equal(t, edit.ID, found.ID)
-	assert.Nil(t, s.FindEntryOverride("openai", "gpt-4o", "responses"))
+	assert.Nil(t, s.findEntryOverride("openai", "gpt-4o", "responses"))
 
 	s.DeleteEntryOverride(ctx, edit.ID)
 	s.DeleteEntryOverride(ctx, custom.ID)
@@ -531,13 +532,13 @@ func TestEntryOverride_ModeWideAndModeSpecificPrecedence(t *testing.T) {
 
 	// Applying mode-wide first must not detach an override from its saved row:
 	// the editor resets and deletes by the ID it gets back here.
-	require.NotNil(t, s.FindEntryOverride("openai", "m", "chat"))
-	assert.Equal(t, "chat", s.FindEntryOverride("openai", "m", "chat").ID)
-	assert.Equal(t, "all", s.FindEntryOverride("openai", "m", "").ID)
+	require.NotNil(t, s.findEntryOverride("openai", "m", "chat"))
+	assert.Equal(t, "chat", s.findEntryOverride("openai", "m", "chat").ID)
+	assert.Equal(t, "all", s.findEntryOverride("openai", "m", "").ID)
 	s.DeleteEntryOverride(context.Background(), "chat")
-	assert.Nil(t, s.FindEntryOverride("openai", "m", "chat"))
-	require.NotNil(t, s.FindEntryOverride("openai", "m", ""))
-	assert.Equal(t, "all", s.FindEntryOverride("openai", "m", "").ID)
+	assert.Nil(t, s.findEntryOverride("openai", "m", "chat"))
+	require.NotNil(t, s.findEntryOverride("openai", "m", ""))
+	assert.Equal(t, "all", s.findEntryOverride("openai", "m", "").ID)
 }
 
 // Concurrent saves for different targets all stay applied in memory.
@@ -559,7 +560,7 @@ func TestEntryOverride_ConcurrentUpsertsKeepEveryOverride(t *testing.T) {
 		}
 		wg.Wait()
 		for i := 0; i < n; i++ {
-			require.NotNil(t, s.FindEntryOverride("openai", fmt.Sprintf("m%d", i), "chat"), "round %d lost override o%d", round, i)
+			require.NotNil(t, s.findEntryOverride("openai", fmt.Sprintf("m%d", i), "chat"), "round %d lost override o%d", round, i)
 		}
 	}
 }
@@ -569,8 +570,10 @@ func TestEntryOverride_ConcurrentUpsertsKeepEveryOverride(t *testing.T) {
 func TestEntryOverride_ModeWideBaselineDoesNotFlagOtherModes(t *testing.T) {
 	ctx := context.Background()
 	s := newTestStore(t)
-	s.pricingData.Put(makeKey("m", "openai", "chat"), configstoreTables.TableModelPricing{Model: "m", Provider: "openai", Mode: "chat", InputCostPerToken: bifrost.Ptr(1.0)})
-	s.pricingData.Put(makeKey("m", "openai", "responses"), configstoreTables.TableModelPricing{Model: "m", Provider: "openai", Mode: "responses", InputCostPerToken: bifrost.Ptr(2.0)})
+	s.SetPricingRowsForTest([]configstoreTables.TableModelPricing{
+		{Model: "m", Provider: "openai", Mode: "chat", InputCostPerToken: bifrost.Ptr(1.0)},
+		{Model: "m", Provider: "openai", Mode: "responses", InputCostPerToken: bifrost.Ptr(2.0)},
+	})
 	row := configstoreTables.TableDatasheetOverride{ID: "all", Provider: "openai", Model: "m", PricingPatch: json.RawMessage(`{"input_cost_per_token": 5}`)}
 	parsed, err := ParseEntryOverride(&row)
 	require.NoError(t, err)
@@ -713,6 +716,22 @@ func TestEntryOverride_ParamsPatchMergesIntoQualifiedUpstreamRow(t *testing.T) {
 	})
 	assert.Contains(t, s.GetSupportedParameters("gpt-4o"), "tools", "the bare row is built from the qualified upstream row, not the patch alone")
 	assert.Contains(t, s.GetSupportedParameters("openai/gpt-4o"), "tools")
+}
+
+// A patch also reaches the provider's own qualified row, so a lookup by
+// "<provider>/<model>" sees the saved flags rather than the upstream ones.
+func TestEntryOverride_ParamsPatchReachesProviderQualifiedRow(t *testing.T) {
+	s := newTestStore(t)
+	s.SetEntryOverrides(context.Background(), []configstoreTables.TableDatasheetOverride{
+		{ID: "tools", Provider: "openrouter", Model: "openai/gpt-6-luna", Mode: "chat", ParamsPatch: json.RawMessage(`{"supports_function_calling": true}`)},
+	})
+	s.applyModelParameters(map[string]json.RawMessage{
+		"openrouter/openai/gpt-6-luna": json.RawMessage(`{"provider":"openrouter","mode":"chat","supports_function_calling":false}`),
+		"openai/gpt-4.1":               json.RawMessage(`{"provider":"openai","mode":"image_generation"}`),
+	})
+	assert.Contains(t, s.GetSupportedParameters("openai/gpt-6-luna"), "tools")
+	assert.Contains(t, s.GetSupportedParameters("openrouter/openai/gpt-6-luna"), "tools", "the qualified row carries the provider's patch")
+	assert.NotContains(t, s.GetSupportedParameters("openai/gpt-4.1"), "tools", "rows without a patch are untouched")
 }
 
 // Without a config store the parameter indexes are rebuilt from the in-memory
@@ -969,4 +988,167 @@ func BenchmarkCalculateCostWithEntryOverrides(b *testing.B) {
 			}
 		})
 	}
+}
+
+// modeWideOverrides returns n mode-wide overrides on openai models model-0 … model-(n-1), each
+// lowering the input price, with a pricing baseline so the listing reports their drift.
+func modeWideOverrides(model string, n int) []configstoreTables.TableDatasheetOverride {
+	rows := make([]configstoreTables.TableDatasheetOverride, 0, n)
+	for i := range n {
+		rows = append(rows, configstoreTables.TableDatasheetOverride{
+			ID:           fmt.Sprintf("wide-%d", i),
+			Provider:     "openai",
+			Model:        fmt.Sprintf("%s-%d", model, i),
+			PricingPatch: json.RawMessage(`{"input_cost_per_token": 9e-06}`),
+			Baseline:     json.RawMessage(`{"pricing": {"input_cost_per_token": 1e-06}}`),
+		})
+	}
+	return rows
+}
+
+// targetRows returns a chat and an embedding row for each of n openai models model-0 … model-(n-1).
+func targetRows(model string, n int) []configstoreTables.TableModelPricing {
+	rows := make([]configstoreTables.TableModelPricing, 0, 2*n)
+	for i := range n {
+		name := fmt.Sprintf("%s-%d", model, i)
+		rows = append(rows,
+			configstoreTables.TableModelPricing{Model: name, Provider: "openai", Mode: "chat", InputCostPerToken: bifrost.Ptr(1e-06)},
+			configstoreTables.TableModelPricing{Model: name, Provider: "openai", Mode: "embedding", InputCostPerToken: bifrost.Ptr(2e-06)},
+		)
+	}
+	return rows
+}
+
+// bytesPerCall returns the heap bytes one call of f allocates, averaged over runs calls.
+func bytesPerCall(runs int, f func()) uint64 {
+	f()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	for range runs {
+		f()
+	}
+	runtime.ReadMemStats(&after)
+	return (after.TotalAlloc - before.TotalAlloc) / uint64(runs)
+}
+
+// Mode-wide overrides find the rows they patch in one pass over the pricing table, however many
+// there are: applying them runs under the write lock every cost calculation waits on.
+func TestEntryOverride_ModeWideOverridesShareOnePricingWalk(t *testing.T) {
+	ctx := context.Background()
+	s := testStore(t, nil)
+	s.SetPricingRowsForTest(capabilityRows(2000))
+	applyAllocs := func(n int) float64 {
+		// The overrides name models the sheet does not list, so applying them patches nothing and
+		// what is measured is finding the rows.
+		s.SetEntryOverrides(ctx, modeWideOverrides("absent", n))
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return testing.AllocsPerRun(5, s.applyPricingEntryOverridesUnsafe)
+	}
+	one, twenty := applyAllocs(1), applyAllocs(20)
+	if twenty > 2*one {
+		t.Fatalf("applying 20 mode-wide overrides allocates %.0f times against %.0f for one: each override walks the pricing table", twenty, one)
+	}
+}
+
+// A mode-wide override patches every mode of its own model on its own provider, and no row of a
+// model whose name it prefixes or of another provider.
+func TestEntryOverride_ModeWidePatchStaysOnItsModel(t *testing.T) {
+	ctx := context.Background()
+	s := testStore(t, nil)
+	s.SetPricingRowsForTest(append(targetRows("target", 1),
+		configstoreTables.TableModelPricing{Model: "target-0-mini", Provider: "openai", Mode: "chat", InputCostPerToken: bifrost.Ptr(1e-06)},
+		configstoreTables.TableModelPricing{Model: "target-0", Provider: "azure", Mode: "chat", InputCostPerToken: bifrost.Ptr(1e-06)},
+	))
+	s.SetEntryOverrides(ctx, modeWideOverrides("target", 1))
+
+	for _, tc := range []struct {
+		model    string
+		provider schemas.ModelProvider
+		mode     schemas.RequestType
+		want     float64
+	}{
+		{"target-0", schemas.OpenAI, schemas.ChatCompletionRequest, 9e-06},
+		{"target-0", schemas.OpenAI, schemas.EmbeddingRequest, 9e-06},
+		{"target-0-mini", schemas.OpenAI, schemas.ChatCompletionRequest, 1e-06},
+		{"target-0", schemas.Azure, schemas.ChatCompletionRequest, 1e-06},
+	} {
+		row := s.Get(tc.model, tc.provider, tc.mode)
+		require.NotNil(t, row, "%s/%s %s", tc.provider, tc.model, tc.mode)
+		assert.Equal(t, tc.want, *row.InputCostPerToken, "%s/%s %s", tc.provider, tc.model, tc.mode)
+	}
+}
+
+// A filtered listing reads only the rows that match: it walks an index of the pricing keys rather
+// than copying every pricing row, and a mode-wide override's drift baseline is found the same way.
+func TestListDatasheetEntries_DoesNotCopyThePricingTable(t *testing.T) {
+	ctx := context.Background()
+	s := testStore(t, nil)
+	s.SetPricingRowsForTest(capabilityRows(2000, targetRows("target", 5)...))
+	s.SetEntryOverrides(ctx, modeWideOverrides("target", 5))
+
+	entries, total := s.ListDatasheetEntries(DatasheetEntryQuery{Search: "target"})
+	require.Equal(t, 10, total)
+	for _, e := range entries {
+		require.Len(t, e.Overrides, 1, "%s/%s %s", e.Provider, e.Model, e.Mode)
+		assert.Equal(t, 9e-06, *e.Effective.InputCostPerToken, "%s/%s %s", e.Provider, e.Model, e.Mode)
+		// The baseline was taken from the chat row, the first mode in sort order, so nothing drifted.
+		assert.Empty(t, e.DriftedFields, "%s/%s %s", e.Provider, e.Model, e.Mode)
+	}
+
+	perCall := bytesPerCall(10, func() { s.ListDatasheetEntries(DatasheetEntryQuery{Search: "target"}) })
+	// One copy of the 2,010 rows alone would be about 2.6 MB.
+	if perCall > 1<<20 {
+		t.Fatalf("a listing of 10 rows out of 2,010 allocates %d KB per call, want at most 1 MB", perCall>>10)
+	}
+}
+
+// BenchmarkListDatasheetEntries measures the datasheet editor's listing over a catalog the size of
+// a synced datasheet, with five mode-wide overrides whose drift it reports.
+func BenchmarkListDatasheetEntries(b *testing.B) {
+	s := testStore(b, nil)
+	s.SetPricingRowsForTest(capabilityRows(5000, targetRows("target", 5)...))
+	s.SetEntryOverrides(context.Background(), modeWideOverrides("target", 5))
+	for _, bc := range []struct {
+		name  string
+		query DatasheetEntryQuery
+	}{
+		{"first_page", DatasheetEntryQuery{Limit: 50}},
+		{"search", DatasheetEntryQuery{Search: "target", Limit: 50}},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				s.ListDatasheetEntries(bc.query)
+			}
+		})
+	}
+}
+
+// BenchmarkApplyPricingEntryOverrides measures re-applying twenty mode-wide overrides, the work a
+// sync or an override save does under the pricing write lock.
+func BenchmarkApplyPricingEntryOverrides(b *testing.B) {
+	s := testStore(b, nil)
+	s.SetPricingRowsForTest(capabilityRows(5000, targetRows("target", 20)...))
+	s.SetEntryOverrides(context.Background(), modeWideOverrides("target", 20))
+	b.ReportAllocs()
+	for b.Loop() {
+		s.mu.Lock()
+		s.applyPricingEntryOverridesUnsafe()
+		s.mu.Unlock()
+	}
+}
+
+// findEntryOverride returns the override memory holds for a target, matched ignoring case.
+func (s *Store) findEntryOverride(provider, model, mode string) *configstoreTables.TableDatasheetOverride {
+	s.entryOverridesMu.RLock()
+	defer s.entryOverridesMu.RUnlock()
+	target := entryOverrideTarget(provider, model, mode)
+	for _, o := range s.entryOverrides.load() {
+		if entryOverrideTarget(o.Provider, o.Model, o.Mode) == target {
+			row := o.Row
+			return &row
+		}
+	}
+	return nil
 }
