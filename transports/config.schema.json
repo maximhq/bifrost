@@ -2678,6 +2678,17 @@
             "items": { "type": "string", "pattern": "^https?://[^@/?#\\s]+$" },
             "description": "Additional HTTP(S) origins permitted to receive runtime credentials and client certificates. Include scheme and optional port, without paths, queries, fragments, or userinfo. The agent card origin is permitted automatically."
           },
+          "allowed_caller_headers": {
+            "type": "array",
+            "items": { "type": "string" },
+            "default": ["*"],
+            "description": "Caller-supplied headers forwarded to the upstream agent. Entries match case-insensitively; a \"regex:<pattern>\" entry matches header names the pattern fully matches; [\"*\"] (the default) forwards every caller header and [] forwards none. A plain \"cookie\" or \"proxy-authorization\" entry lifts Bifrost's default block on that header. Hop-by-hop headers and x-bf-vk cannot be listed."
+          },
+          "denied_caller_headers": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Caller-supplied headers never forwarded to the upstream agent, even if allowed_caller_headers names them. Same matching as allowed_caller_headers; [\"*\"] blocks every caller header. Defaults to empty. Neither list affects A2A-Extensions or the credentials Bifrost sends itself."
+          },
           "virtual_key_ids": {
             "type": "array",
             "items": {

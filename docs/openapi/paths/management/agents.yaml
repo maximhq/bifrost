@@ -136,7 +136,8 @@ agent:
     operationId: agent_put
     summary: Replace agent
     description: Replace the full registration. agent_card_url and enabled must be supplied. Omitted optional
-      fields are cleared. A masked secret placeholder preserves its stored value.
+      fields are cleared, except allowed_caller_headers and denied_caller_headers, which keep their stored
+      values. A masked secret placeholder preserves its stored value.
     tags:
     - Agent Gateway
     security:

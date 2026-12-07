@@ -2025,6 +2025,8 @@ bifrost:
   #     forward_accepted_credential: false             # Forward the accepted Bifrost credential upstream as x-bf-vk
   #     forward_accepted_credential_overrides_auth: false # Forward it as Authorization, replacing configured runtime auth
   #     credential_origins: ["https://research.internal:9000"] # Additional origins permitted for runtime requests; card origin is automatic
+  #     allowed_caller_headers: ["*"]                  # Caller headers forwarded upstream; ["*"] (default) for all, [] for none
+  #     denied_caller_headers: ["authorization"]       # Caller headers never forwarded, even if allowed; defaults to none
   #     virtual_key_ids: []                            # Virtual key IDs granted access to this agent
   #     discovery_auth:                                # Auth for fetching the agent card (types: none, headers, oauth)
   #       type: "headers"

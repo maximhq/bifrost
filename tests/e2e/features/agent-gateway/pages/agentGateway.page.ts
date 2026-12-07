@@ -1,0 +1,32 @@
+import { Locator, Page } from "@playwright/test";
+import { BasePage } from "../../../core/pages/base.page";
+
+/** Page object for /workspace/agent-gateway and its registration sheet. */
+export class AgentGatewayPage extends BasePage {
+  readonly createButton: Locator;
+  readonly callerHeadersToggle: Locator;
+  readonly allowedCallerHeadersInput: Locator;
+  readonly deniedCallerHeadersInput: Locator;
+  readonly callerHeadersCookieWarning: Locator;
+  readonly saveButton: Locator;
+
+  constructor(page: Page) {
+    super(page);
+    this.createButton = page.getByTestId("create-agent-btn").first();
+    this.callerHeadersToggle = page.getByTestId("agent-caller-headers-toggle");
+    this.allowedCallerHeadersInput = page.getByTestId("agent-allowed-caller-headers-input");
+    this.deniedCallerHeadersInput = page.getByTestId("agent-denied-caller-headers-input");
+    this.callerHeadersCookieWarning = page.getByTestId("agent-caller-headers-cookie-warning");
+    this.saveButton = page.getByTestId("agent-save-button");
+  }
+
+  async goto(): Promise<void> {
+    await this.page.goto("/workspace/agent-gateway");
+  }
+
+  /** Opens the edit sheet of a listed agent. */
+  async editAgent(name: string): Promise<void> {
+    await this.page.getByTestId(`agent-actions-${name}-btn`).click();
+    await this.page.getByTestId(`agent-edit-${name}-menu-item`).click();
+  }
+}

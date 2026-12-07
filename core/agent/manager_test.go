@@ -34,6 +34,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
@@ -797,6 +798,55 @@ func TestManagerForwardsToGRPCUpstream(t *testing.T) {
 	require.Equal(t, "", gotBifrostKey.Load())
 }
 
+// The allowlist defaults to ["*"] on create; an update that omits a list keeps
+// the stored one, and an explicit [] is stored as written.
+func TestCallerHeaderListsDefaultAndSurviveOmittingUpdates(t *testing.T) {
+	m, err := NewManager(context.Background(), &memoryStore{regs: map[string]schemas.AgentRegistration{}}, nil, "http://gateway", nil, ManagerConfig{})
+	require.NoError(t, err)
+	t.Cleanup(m.Close)
+	disabled, cardURL := false, "https://example.com/card"
+	view, err := m.Create(context.Background(), CreateRequest{Name: "lists", AgentCardURL: cardURL, Enabled: &disabled})
+	require.NoError(t, err)
+	require.Equal(t, schemas.WhiteList{"*"}, view.AllowedCallerHeaders)
+	require.Empty(t, view.DeniedCallerHeaders)
+
+	update := func(allowed *schemas.WhiteList, denied *schemas.BlackList) schemas.AgentRegistrationView {
+		t.Helper()
+		view, err := m.Update(context.Background(), "lists", UpdateRequest{AgentCardURL: &cardURL, Enabled: &disabled, AllowedCallerHeaders: allowed, DeniedCallerHeaders: denied})
+		require.NoError(t, err)
+		return view
+	}
+	view = update(&schemas.WhiteList{"x-tenant"}, &schemas.BlackList{"authorization"})
+	require.Equal(t, schemas.WhiteList{"x-tenant"}, view.AllowedCallerHeaders)
+	require.Equal(t, schemas.BlackList{"authorization"}, view.DeniedCallerHeaders)
+
+	view = update(nil, nil)
+	require.Equal(t, schemas.WhiteList{"x-tenant"}, view.AllowedCallerHeaders, "an omitted list keeps its stored value")
+	require.Equal(t, schemas.BlackList{"authorization"}, view.DeniedCallerHeaders)
+
+	view = update(&schemas.WhiteList{}, &schemas.BlackList{})
+	require.NotNil(t, view.AllowedCallerHeaders)
+	require.Empty(t, view.AllowedCallerHeaders, "an explicit empty allowlist forwards no caller headers")
+	require.Empty(t, view.DeniedCallerHeaders)
+
+	_, err = m.Update(context.Background(), "lists", UpdateRequest{AgentCardURL: &cardURL, Enabled: &disabled, AllowedCallerHeaders: &schemas.WhiteList{"x-bf-vk"}})
+	require.ErrorContains(t, err, "allowed_caller_headers cannot include x-bf-vk")
+
+	// On the wire, an omitted list and an explicit [] stay distinguishable.
+	var omitted, empty UpdateRequest
+	require.NoError(t, json.Unmarshal([]byte(`{}`), &omitted))
+	require.NoError(t, json.Unmarshal([]byte(`{"allowed_caller_headers": [], "denied_caller_headers": []}`), &empty))
+	require.Nil(t, omitted.AllowedCallerHeaders)
+	require.Nil(t, omitted.DeniedCallerHeaders)
+	require.Equal(t, &schemas.WhiteList{}, empty.AllowedCallerHeaders)
+	require.Equal(t, &schemas.BlackList{}, empty.DeniedCallerHeaders)
+	var created CreateRequest
+	require.NoError(t, json.Unmarshal([]byte(`{"allowed_caller_headers": []}`), &created))
+	reg, err := normalize(CreateRequest{Name: "lists", AgentCardURL: cardURL, AllowedCallerHeaders: created.AllowedCallerHeaders})
+	require.NoError(t, err)
+	require.Equal(t, schemas.WhiteList{}, reg.AllowedCallerHeaders, "an explicit [] on create is not defaulted")
+}
+
 func TestNormalizeRequiresURLSafeName(t *testing.T) {
 	for _, name := range []string{"accounting-agent", "agent1", "a2a-agent-2"} {
 		t.Run("accept_"+name, func(t *testing.T) {
@@ -1220,7 +1270,7 @@ func TestAuthCompositionAndPassthroughHeaders(t *testing.T) {
 	card, err := agentcard.NewResolver(http.DefaultClient).Resolve(context.Background(), cardServer.URL)
 	require.NoError(t, err)
 	require.Equal(t, a2a.SecurityRequirementsOptions{{"upstreamKey": make(a2a.SecuritySchemeScopes, 0)}, {"upstreamBearer": make(a2a.SecuritySchemeScopes, 0)}}, card.SecurityRequirements)
-	headers := http.Header{"x-bf-vk": {"bf-secret"}, "x-api-key": {"upstream-secret"}, "Authorization": {"Bearer client-token"}, "x-client-trace": {"trace"}, "Cookie": {"private=1"}, "Proxy-Authorization": {"private"}, "Connection": {"x-hop"}, "x-hop": {"drop"}, "Upgrade": {"drop"}}
+	headers := http.Header{"x-bf-vk": {"bf-secret"}, "x-api-key": {"upstream-secret"}, "Authorization": {"Bearer client-token"}, "x-client-trace": {"trace"}, "Cookie": {"private=1"}, "Proxy-Authorization": {"private"}, "Connection": {"x-hop"}, "x-hop": {"drop"}, "Upgrade": {"drop"}, "Keep-Alive": {"timeout=5"}, "Proxy-Connection": {"keep-alive"}, "Te": {"trailers"}, "Trailer": {"x-trailer"}}
 	sendThrough(t, m, view.Name, context.Background(), headers)
 	gotMu.Lock()
 	defer gotMu.Unlock()
@@ -1231,7 +1281,12 @@ func TestAuthCompositionAndPassthroughHeaders(t *testing.T) {
 	require.Empty(t, got.Get("Cookie"))
 	require.Empty(t, got.Get("Proxy-Authorization"))
 	require.Empty(t, got.Get("Connection"))
+	require.Empty(t, got.Get("x-hop"))
 	require.Empty(t, got.Get("Upgrade"))
+	require.Empty(t, got.Get("Keep-Alive"))
+	require.Empty(t, got.Get("Proxy-Connection"))
+	require.Empty(t, got.Get("Te"))
+	require.Empty(t, got.Get("Trailer"))
 }
 
 func TestCredentialTransportPreservesManagedAcceptedCredential(t *testing.T) {
@@ -1260,7 +1315,7 @@ func TestSanitizeUpstreamHeadersRemovesConnectionNominatedHeaders(t *testing.T) 
 		"x-end-to-end": {"keep"},
 		"x-bf-vk":      {"private"},
 	}
-	got := sanitizeUpstreamHeaders(headers, nil)
+	got := sanitizeUpstreamHeaders(headers, nil, nil)
 	require.Empty(t, got.Get("Connection"))
 	require.Empty(t, got.Get("x-hop"))
 	require.Empty(t, got.Get("x-bf-vk"))
@@ -1275,7 +1330,7 @@ func TestSanitizeUpstreamHeadersKeepsA2AVersion(t *testing.T) {
 		"A2a-Version":  {"1.0"},
 		"x-end-to-end": {"keep"},
 	}
-	got := sanitizeUpstreamHeaders(headers, nil)
+	got := sanitizeUpstreamHeaders(headers, nil, nil)
 	require.Equal(t, "1.0", got.Get("A2A-Version"), "the SDK client's own version stamp must reach the upstream")
 	require.Equal(t, "keep", got.Get("x-end-to-end"))
 }
@@ -1286,10 +1341,203 @@ func TestUpstreamContextDropsTransportOwnedHeaders(t *testing.T) {
 		"Accept":       {"text/event-stream"},
 		"X-End-To-End": {"keep"},
 	}))
-	got := upstreamServiceParams(ctx, nil)
+	got := upstreamServiceParams(ctx, nil, nil)
 	require.Empty(t, got.Get(a2a.SvcParamVersion), "the gateway's own client stamps the upstream protocol version")
 	require.Empty(t, got.Get("Accept"), "the selected upstream transport owns content negotiation")
 	require.Equal(t, "keep", got.Get("X-End-To-End"))
+}
+
+// headerRecordingUpstream serves fixtureExecutor over one upstream transport and
+// returns its card URL, its origin and a function that takes the headers of the
+// latest protocol call, so each read sees only calls made since the last one.
+func headerRecordingUpstream(t *testing.T, transport a2a.TransportProtocol) (string, string, func() http.Header) {
+	t.Helper()
+	var got atomic.Value
+	got.Store(http.Header{})
+	handler := a2asrv.NewHandler(&fixtureExecutor{})
+	record := func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { got.Store(r.Header.Clone()); next.ServeHTTP(w, r) })
+	}
+	mux := http.NewServeMux()
+	cardServer := httptest.NewServer(mux)
+	t.Cleanup(cardServer.Close)
+	var iface *a2a.AgentInterface
+	origin := cardServer.URL
+	switch transport {
+	case a2a.TransportProtocolJSONRPC:
+		mux.Handle("/rpc", record(a2asrv.NewJSONRPCHandler(handler)))
+		iface = a2a.NewAgentInterface(cardServer.URL+"/rpc", transport)
+	case a2a.TransportProtocolHTTPJSON:
+		mux.Handle("/rest/", record(http.StripPrefix("/rest", a2asrv.NewRESTHandler(handler))))
+		iface = a2a.NewAgentInterface(cardServer.URL+"/rest", transport)
+	case a2a.TransportProtocolGRPC:
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		recordMetadata := func(ctx context.Context) {
+			md, _ := metadata.FromIncomingContext(ctx)
+			headers := http.Header{}
+			for key, values := range md {
+				headers[http.CanonicalHeaderKey(key)] = values
+			}
+			got.Store(headers)
+		}
+		grpcServer := grpc.NewServer(
+			grpc.ChainUnaryInterceptor(func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, next grpc.UnaryHandler) (any, error) {
+				recordMetadata(ctx)
+				return next(ctx, req)
+			}),
+			grpc.ChainStreamInterceptor(func(srv any, stream grpc.ServerStream, _ *grpc.StreamServerInfo, next grpc.StreamHandler) error {
+				recordMetadata(stream.Context())
+				return next(srv, stream)
+			}),
+		)
+		a2apb.RegisterA2AServiceServer(grpcServer, a2agrpc.NewHandler(handler))
+		go grpcServer.Serve(listener) //nolint:errcheck
+		t.Cleanup(grpcServer.Stop)
+		origin = "http://" + listener.Addr().String()
+		iface = a2a.NewAgentInterface(origin, transport)
+	}
+	card := &a2a.AgentCard{Name: "headers", Version: "1", SupportedInterfaces: []*a2a.AgentInterface{iface}, Capabilities: a2a.AgentCapabilities{Streaming: true}}
+	mux.Handle(agentCardPath, a2asrv.NewStaticAgentCardHandler(card))
+	return cardServer.URL + agentCardPath, origin, func() http.Header { return got.Swap(http.Header{}).(http.Header) }
+}
+
+// An agent's caller header lists apply to every downstream binding and every
+// upstream transport, unary and streaming: the denylist wins, the allowlist
+// filters, a plain allowlist entry lifts the global denylist and the runtime
+// credential is never filtered.
+func TestCallerHeaderListsApplyOnEveryBindingAndUpstreamTransport(t *testing.T) {
+	caller := a2aclient.ServiceParams{
+		"x-tenant":            {"acme"},
+		"x-trace-id":          {"trace"},
+		"x-trace-secret":      {"secret"},
+		"x-other":             {"other"},
+		"cookie":              {"session=1; theme=dark"},
+		"proxy-authorization": {"Basic cHJveHk="},
+		"x-bf-vk":             {"sk-bf-secret"},
+	}
+	for _, upstreamTransport := range []a2a.TransportProtocol{a2a.TransportProtocolJSONRPC, a2a.TransportProtocolHTTPJSON, a2a.TransportProtocolGRPC} {
+		cardURL, origin, received := headerRecordingUpstream(t, upstreamTransport)
+		m, err := NewManager(context.Background(), &memoryStore{regs: map[string]schemas.AgentRegistration{}}, nil, "http://gateway", nil, ManagerConfig{PrivateAllowlistProvider: func() []string { return []string{"127.0.0.1"} }})
+		require.NoError(t, err)
+		t.Cleanup(m.Close)
+		_, err = m.Create(context.Background(), CreateRequest{
+			Name:                 "tasks",
+			AgentCardURL:         cardURL,
+			CredentialOrigins:    []string{origin},
+			RuntimeAuth:          &schemas.UpstreamAuth{Type: schemas.MCPAuthTypeHeaders, Headers: map[string]schemas.SecretVar{"Authorization": *schemas.NewSecretVar("Bearer upstream-secret")}},
+			AllowedCallerHeaders: schemas.WhiteList{"x-tenant", "cookie", "regex:^x-trace-.*$"},
+			DeniedCallerHeaders:  schemas.BlackList{"x-trace-secret", "authorization"},
+		})
+		require.NoError(t, err)
+		protocol, ok := m.ProtocolHandler("tasks")
+		require.True(t, ok)
+		jsonProxy := httptest.NewServer(protocol)
+		t.Cleanup(jsonProxy.Close)
+		jsonClient, err := a2aclient.NewFromEndpoints(context.Background(), []*a2a.AgentInterface{a2a.NewAgentInterface(jsonProxy.URL, a2a.TransportProtocolJSONRPC)}, a2aclient.WithJSONRPCTransport(http.DefaultClient))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = jsonClient.Destroy() })
+		requestHandler, ok := m.A2ARequestHandler("tasks")
+		require.True(t, ok)
+		grpcListener, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		grpcProxy := grpc.NewServer()
+		a2apb.RegisterA2AServiceServer(grpcProxy, a2agrpc.NewHandler(requestHandler))
+		go grpcProxy.Serve(grpcListener) //nolint:errcheck
+		t.Cleanup(grpcProxy.Stop)
+		grpcClient, err := a2aclient.NewFromEndpoints(context.Background(), []*a2a.AgentInterface{a2a.NewAgentInterface(grpcListener.Addr().String(), a2a.TransportProtocolGRPC)}, a2agrpc.WithGRPCTransport(grpc.WithTransportCredentials(insecure.NewCredentials())))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = grpcClient.Destroy() })
+
+		for binding, client := range map[string]*a2aclient.Client{"JSON-RPC": jsonClient, "HTTP+JSON": restGatewayClient(t, m), "gRPC": grpcClient} {
+			for _, streaming := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s to %s streaming=%v", binding, upstreamTransport, streaming), func(t *testing.T) {
+					ctx := a2aclient.AttachServiceParams(context.Background(), caller)
+					request := &a2a.SendMessageRequest{Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hello"))}
+					if streaming {
+						events := 0
+						for _, streamErr := range client.SendStreamingMessage(ctx, request) {
+							require.NoError(t, streamErr)
+							events++
+						}
+						require.Positive(t, events)
+					} else {
+						_, err := client.SendMessage(ctx, request)
+						require.NoError(t, err)
+					}
+					got := received()
+					require.NotEmpty(t, got, "the upstream saw this call")
+					require.Equal(t, "acme", got.Get("X-Tenant"))
+					require.Equal(t, "trace", got.Get("X-Trace-Id"))
+					require.Equal(t, "session=1; theme=dark", got.Get("Cookie"), "a plain allowlist entry forwards the whole cookie header")
+					require.Equal(t, "Bearer upstream-secret", got.Get("Authorization"), "the denylist never removes the runtime credential")
+					require.Empty(t, got.Get("X-Trace-Secret"), "the denylist wins over the allowlist")
+					require.Empty(t, got.Get("X-Other"), "headers outside the allowlist are not forwarded")
+					require.Empty(t, got.Get("Proxy-Authorization"), "the global denylist still applies to headers the allowlist does not name")
+					require.Empty(t, got.Get("X-Bf-Vk"))
+				})
+			}
+		}
+	}
+}
+
+// An empty allowlist forwards no caller headers, but the gateway still sends the
+// runtime credential and the SDK's own headers.
+func TestEmptyCallerHeaderAllowlistKeepsGatewayCredentials(t *testing.T) {
+	var got atomic.Value
+	upstream, _, _ := fixture(t, nil, func(r *http.Request) { got.Store(r.Header.Clone()) })
+	t.Cleanup(upstream.Close)
+	m, err := NewManager(context.Background(), &memoryStore{regs: map[string]schemas.AgentRegistration{}}, nil, "http://gateway", nil, ManagerConfig{PrivateAllowlistProvider: func() []string { return []string{"127.0.0.1"} }})
+	require.NoError(t, err)
+	t.Cleanup(m.Close)
+	_, err = m.Create(context.Background(), CreateRequest{
+		Name:                 "fixture",
+		AgentCardURL:         upstream.URL + agentCardPath,
+		RuntimeAuth:          &schemas.UpstreamAuth{Type: schemas.MCPAuthTypeHeaders, Headers: map[string]schemas.SecretVar{"X-Api-Key": *schemas.NewSecretVar("runtime-secret")}},
+		AllowedCallerHeaders: schemas.WhiteList{},
+	})
+	require.NoError(t, err)
+	sendThrough(t, m, "fixture", context.Background(), http.Header{"X-Tenant": {"acme"}, "Authorization": {"Bearer caller"}})
+	headers := got.Load().(http.Header)
+	require.Equal(t, "runtime-secret", headers.Get("X-Api-Key"))
+	require.Empty(t, headers.Get("X-Tenant"))
+	require.Empty(t, headers.Get("Authorization"))
+	require.NotEmpty(t, headers.Get(a2a.SvcParamVersion), "the SDK's own headers are not caller headers")
+}
+
+// The policy never removes gateway-managed headers, and hop-by-hop headers and
+// x-bf-vk never pass even when the policy would forward everything.
+func TestSanitizeUpstreamHeadersAppliesThePolicyToCallerHeadersOnly(t *testing.T) {
+	source := http.Header{"Authorization": {"Bearer caller"}, "X-Tenant": {"acme"}, "Keep-Alive": {"timeout=5"}, "X-Bf-Vk": {"sk-bf"}}
+	managed := http.Header{"Authorization": {"Bearer accepted"}, "X-Api-Key": {"runtime"}}
+
+	got := sanitizeUpstreamHeaders(source, managed, newCallerHeaderPolicy(schemas.WhiteList{"*"}, schemas.BlackList{"authorization", "x-api-key"}))
+	require.Equal(t, http.Header{"Authorization": {"Bearer accepted"}, "X-Api-Key": {"runtime"}, "X-Tenant": {"acme"}}, got)
+
+	got = sanitizeUpstreamHeaders(source, managed, newCallerHeaderPolicy(schemas.WhiteList{}, nil))
+	require.Equal(t, managed, got)
+}
+
+func BenchmarkUpstreamServiceParams(b *testing.B) {
+	ctx, _ := a2asrv.NewCallContext(context.Background(), a2asrv.NewServiceParams(http.Header{
+		"Authorization": {"Bearer caller"},
+		"X-Tenant":      {"acme"},
+		"X-Trace-Id":    {"trace"},
+		"Cookie":        {"session=1"},
+		"Content-Type":  {"application/json"},
+	}))
+	managed := http.Header{"X-Api-Key": {"runtime"}}
+	for name, policy := range map[string]*callerHeaderPolicy{
+		"default":    newCallerHeaderPolicy(schemas.WhiteList{"*"}, nil),
+		"restricted": newCallerHeaderPolicy(schemas.WhiteList{"x-tenant", "regex:^x-trace-.*$"}, schemas.BlackList{"authorization"}),
+	} {
+		b.Run(name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				upstreamServiceParams(ctx, managed, policy)
+			}
+		})
+	}
 }
 
 func TestAcceptedCredentialForwardingOptionAndPrecedence(t *testing.T) {
@@ -2725,6 +2973,27 @@ func TestExtensionPassthroughAndValidationAcrossBindings(t *testing.T) {
 			uris, metadata := upstream.extensionRequest()
 			require.Equal(t, []string{extensionURI}, uris)
 			require.Equal(t, request.Metadata, metadata)
+		})
+	}
+
+	// A2A-Extensions is a protocol header, so neither caller header list affects it.
+	for name, lists := range map[string]UpdateRequest{
+		"empty allowlist": {AllowedCallerHeaders: &schemas.WhiteList{}},
+		"deny all":        {DeniedCallerHeaders: &schemas.BlackList{"*"}},
+	} {
+		t.Run("extensions are forwarded with "+name, func(t *testing.T) {
+			upstream, _, manager := extensionGatewayManager(t, []a2a.AgentExtension{{URI: extensionURI, Required: true}})
+			reg, err := manager.store.GetAgentRegistration(context.Background(), "tasks")
+			require.NoError(t, err)
+			lists.AgentCardURL, lists.Enabled = &reg.AgentCardURL, &reg.Enabled
+			_, err = manager.Update(context.Background(), "tasks", lists)
+			require.NoError(t, err)
+			client := restGatewayClient(t, manager)
+			ctx := a2aclient.AttachServiceParams(context.Background(), a2aclient.ServiceParams{a2a.SvcParamExtensions: {extensionURI}})
+			_, err = client.SendMessage(ctx, &a2a.SendMessageRequest{Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hi"))})
+			require.NoError(t, err)
+			uris, _ := upstream.extensionRequest()
+			require.Equal(t, []string{extensionURI}, uris)
 		})
 	}
 

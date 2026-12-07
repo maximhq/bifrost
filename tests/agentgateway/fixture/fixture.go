@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
@@ -223,6 +224,7 @@ type Server struct {
 	server  *http.Server
 	gate    chan struct{}
 	once    sync.Once
+	headers atomic.Pointer[http.Header]
 }
 
 // ReleaseCheckpoint lets a held stream proceed to its second checkpoint. Call
@@ -254,12 +256,26 @@ func Start(bind, host string) (*Server, error) {
 			push.NewHTTPPushSender(&push.HTTPSenderConfig{AllowPrivateNetworks: true, Timeout: 10 * time.Second}),
 		),
 	)
+	server := &Server{CardURL: baseURL + a2asrv.WellKnownAgentCardPath, gate: gate}
+	jsonrpc := a2asrv.NewJSONRPCHandler(handler)
 	mux := http.NewServeMux()
 	mux.Handle(a2asrv.WellKnownAgentCardPath, a2asrv.NewStaticAgentCardHandler(publicCard))
-	mux.Handle("/jsonrpc", a2asrv.NewJSONRPCHandler(handler))
-	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
-	go func() { _ = srv.Serve(listener) }()
-	return &Server{CardURL: baseURL + a2asrv.WellKnownAgentCardPath, server: srv, gate: gate}, nil
+	mux.Handle("/jsonrpc", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		headers := r.Header.Clone()
+		server.headers.Store(&headers)
+		jsonrpc.ServeHTTP(w, r)
+	}))
+	server.server = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	go func() { _ = server.server.Serve(listener) }()
+	return server, nil
+}
+
+// LastHeaders returns the headers of the latest protocol request the fixture received.
+func (s *Server) LastHeaders() http.Header {
+	if headers := s.headers.Load(); headers != nil {
+		return *headers
+	}
+	return nil
 }
 
 // Close stops the fixture server and drops open connections.

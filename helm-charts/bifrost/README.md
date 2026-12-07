@@ -11,6 +11,7 @@ Official Helm charts for deploying [Bifrost](https://github.com/maximhq/bifrost)
 ### Upcoming
 
 - Added `rbac.licenseCheck.create` (default `true`): a ClusterRole and ClusterRoleBinding (`<release>-license-check-<hash>`, unique per namespace and release) that let the pod `get` the `kube-system` namespace and the OpenShift `ClusterVersion` `version`. Bifrost Enterprise licenses bound to a Kubernetes or OpenShift cluster need them. **Upgrade note:** these are the chart's first cluster-scoped objects, so `helm upgrade` now needs rights to create ClusterRoles. If the deploying account cannot, set `rbac.licenseCheck.create=false`; a cluster-bound license then needs the same rule applied by hand, or it reports a mismatch.
+- Added `bifrost.agents[].allowed_caller_headers` and `bifrost.agents[].denied_caller_headers` (`agents[].allowed_caller_headers`, `agents[].denied_caller_headers`): which caller-supplied headers Agent Gateway forwards to the upstream agent. The allowlist defaults to `["*"]` and the denylist, which wins over it, to empty, so existing agents forward the same headers as before.
 
 ### 2.1.53
 

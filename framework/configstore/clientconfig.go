@@ -2916,6 +2916,25 @@ func GenerateAgentRegistrationHash(r *schemas.AgentRegistration) (string, error)
 	for _, id := range ids {
 		writeHashField(hash, "virtual_key_id", id)
 	}
+	// The caller header lists contribute only when they differ from the
+	// defaults (allow ["*"], deny nothing), so existing hashes are unchanged.
+	// JSON keeps entry boundaries: ["a,b"] and ["a","b"] hash apart.
+	for _, list := range []struct {
+		name  string
+		value []string
+		set   bool
+	}{
+		{"allowed_caller_headers", r.AllowedCallerHeaders, r.AllowedCallerHeaders != nil && !r.AllowedCallerHeaders.IsUnrestricted()},
+		{"denied_caller_headers", r.DeniedCallerHeaders, len(r.DeniedCallerHeaders) > 0},
+	} {
+		if list.set {
+			data, err := sonic.Marshal(list.value)
+			if err != nil {
+				return "", err
+			}
+			writeHashField(hash, list.name, string(data))
+		}
+	}
 	hashAgentUpstreamAuth(hash, "discovery_auth", r.DiscoveryAuth)
 	hashAgentUpstreamAuth(hash, "runtime_auth", r.RuntimeAuth)
 	return hex.EncodeToString(hash.Sum(nil)), nil

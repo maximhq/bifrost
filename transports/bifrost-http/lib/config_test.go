@@ -24560,6 +24560,42 @@ func TestLoadAgentsConfigInvalidDeclarationKeepsRegistration(t *testing.T) {
 	assert.Contains(t, agentNamesInStore(t, store), "keep-me", "an invalid declaration must not prune its existing registration")
 }
 
+// config.json stores an agent's caller header lists, defaults an omitted
+// allowlist to ["*"], keeps an explicit [] and skips a declaration whose lists
+// are invalid.
+func TestLoadAgentsConfigCallerHeaderLists(t *testing.T) {
+	initTestLogger()
+	store := createTestSQLiteConfigStore(t, t.TempDir())
+	config := &Config{ConfigStore: store}
+
+	configData := parseConfigData(t, `{
+		"agents": [
+			{"name": "defaults", "agent_card_url": "https://example.com/card"},
+			{"name": "restricted", "agent_card_url": "https://example.com/card", "allowed_caller_headers": ["x-tenant", "cookie"], "denied_caller_headers": ["regex:^x-user-.*$"]},
+			{"name": "closed", "agent_card_url": "https://example.com/card", "allowed_caller_headers": []},
+			{"name": "invalid", "agent_card_url": "https://example.com/card", "allowed_caller_headers": ["x-bf-vk"]}
+		]
+	}`)
+	loadAgentsConfig(context.Background(), config, configData)
+
+	defaults, err := store.GetAgentRegistration(context.Background(), "defaults")
+	require.NoError(t, err)
+	assert.Equal(t, schemas.WhiteList{"*"}, defaults.AllowedCallerHeaders)
+	assert.Empty(t, defaults.DeniedCallerHeaders)
+
+	restricted, err := store.GetAgentRegistration(context.Background(), "restricted")
+	require.NoError(t, err)
+	assert.Equal(t, schemas.WhiteList{"x-tenant", "cookie"}, restricted.AllowedCallerHeaders)
+	assert.Equal(t, schemas.BlackList{"regex:^x-user-.*$"}, restricted.DeniedCallerHeaders)
+
+	closed, err := store.GetAgentRegistration(context.Background(), "closed")
+	require.NoError(t, err)
+	assert.NotNil(t, closed.AllowedCallerHeaders)
+	assert.Empty(t, closed.AllowedCallerHeaders)
+
+	assert.NotContains(t, agentNamesInStore(t, store), "invalid")
+}
+
 func TestLoadAgentsConfigWithoutSection(t *testing.T) {
 	initTestLogger()
 	store := createTestSQLiteConfigStore(t, t.TempDir())
