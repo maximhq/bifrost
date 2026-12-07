@@ -1257,7 +1257,7 @@ func refusedA2AOperation(ctx *fasthttp.RequestCtx, binding agentBinding) (schema
 			return schemas.A2ARequestTypeSubscribeToTask, true
 		case strings.HasSuffix(segments[1], ":cancel") && method == fasthttp.MethodPost:
 			return schemas.A2ARequestTypeCancelTask, true
-		case !strings.Contains(segments[1], ":") && method == fasthttp.MethodGet:
+		case method == fasthttp.MethodGet:
 			return schemas.A2ARequestTypeGetTask, true
 		}
 	case len(segments) == 3 && segments[0] == "tasks" && segments[2] == "pushNotificationConfigs":
