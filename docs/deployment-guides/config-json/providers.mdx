@@ -93,6 +93,23 @@ Leave `value` empty and set `oauth_key_config` to have Bifrost request the acces
 
 The full field reference with the JWT bearer example is in [Custom Providers → Authentication](/providers/custom-providers#authentication-oauth-minted-keys).
 
+Local agents work through the same mechanism: an agent daemon on the same host that speaks OpenAI Chat Completions (for example AtomCode on `127.0.0.1:8080`) only needs `base_url` pointed at it, with `default_request_timeout_in_seconds` raised well above the default — agent turns regularly run past 60 seconds, which a gateway timeout would cut off mid-generation.
+
+```json
+{
+  "providers": {
+    "atomcode": {
+      "type": "openai",
+      "keys": [{ "name": "atomcode-local", "models": ["*"], "weight": 1.0 }],
+      "network_config": {
+        "base_url": "http://127.0.0.1:8080/v1",
+        "default_request_timeout_in_seconds": 600
+      }
+    }
+  }
+}
+```
+
 Per-provider `network_config` options (applies to all standard providers):
 
 | Field | Type | Description |
