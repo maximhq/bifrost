@@ -5144,8 +5144,10 @@ func TestValidateConfigSchema_InjectedTools(t *testing.T) {
 	if err := json.Unmarshal(schema, &doc); err != nil {
 		t.Fatalf("parse schema: %v", err)
 	}
-	if _, ok := doc.Properties.Governance.Properties.Providers.Items.Properties["injected_tools"]; ok {
-		t.Error("governance.providers must not declare injected_tools: its loader never reads it")
+	for _, field := range []string{"injected_tools", "safeguards_classifier"} {
+		if _, ok := doc.Properties.Governance.Properties.Providers.Items.Properties[field]; ok {
+			t.Errorf("governance.providers must not declare %s: its loader never reads it", field)
+		}
 	}
 
 	openaiBase := `{"providers": {"openai": {"keys": [{"name": "k", "value": "v", "weight": 1.0}]}}}`
