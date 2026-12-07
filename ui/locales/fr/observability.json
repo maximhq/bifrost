@@ -1454,7 +1454,7 @@
 			"typeTokenExchange": "Échange de jetons (au nom de l’utilisateur)",
 			"tokenExchangeAudienceTooltip": "L’identifiant de ressource sous lequel cet agent est enregistré chez votre fournisseur d’identité. Les jetons échangés y sont limités.",
 			"tokenExchangeDedicatedAppDesc": "Une application distincte du fournisseur d’identité, limitée à cet agent. Recommandé pour la plupart des fournisseurs.",
-			"tokenExchangeEvictWarning": "L'enregistrement d'une modification d'un champ d'échange de jetons supprime tous les jetons échangés en cache pour cet agent. Le prochain appel de chaque appelant échange un nouveau jeton.",
+			"tokenExchangeEvictWarning": "L'enregistrement de cet agent supprime tous ses jetons échangés en cache, même si seuls d'autres paramètres changent. Le prochain appel de chaque appelant échange un nouveau jeton.",
 			"tokenExchangeResourceClientIdPlaceholder": "ID client de Bifrost enregistré auprès du serveur d’autorisation de l’agent",
 			"extraHeaders": "En-têtes supplémentaires"
 		},
@@ -1563,6 +1563,7 @@
 			"callerHeadersCookieWarning": "Autoriser Cookie ou Proxy-Authorization envoie à l’agent toutes les valeurs fournies par l’appelant, y compris les cookies de session Bifrost.",
 			"manual": "Configurer manuellement",
 			"manualHelp": "Ignorez les exigences annoncées par la fiche et définissez vous-même l’authentification.",
+			"manualHelpTokenExchange": "L’échange de jetons se définit uniquement manuellement. Choisissez un autre type pour suivre de nouveau la fiche.",
 			"access": "Accès",
 			"accessDescription": "Les clés virtuelles qui peuvent accéder à cet agent via la passerelle.",
 			"addKey": "Ajouter une clé",

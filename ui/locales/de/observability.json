@@ -1454,7 +1454,7 @@
 			"typeTokenExchange": "Token-Austausch (On-Behalf-Of)",
 			"tokenExchangeAudienceTooltip": "Die Ressourcen-ID, unter der dieser Agent bei deinem Identitätsanbieter registriert ist. Ausgetauschte Tokens sind darauf beschränkt.",
 			"tokenExchangeDedicatedAppDesc": "Eine separate Identitätsanbieter-App, die nur für diesen Agent gilt. Für die meisten Anbieter empfohlen.",
-			"tokenExchangeEvictWarning": "Wenn Sie eine Änderung an einem Token-Exchange-Feld speichern, werden alle zwischengespeicherten ausgetauschten Tokens für diesen Agenten verworfen. Der nächste Aufruf jedes Aufrufers tauscht ein neues Token aus.",
+			"tokenExchangeEvictWarning": "Beim Speichern dieses Agenten werden alle zwischengespeicherten ausgetauschten Tokens für ihn verworfen, auch wenn sich nur andere Einstellungen ändern. Der nächste Aufruf jedes Aufrufers tauscht ein neues Token aus.",
 			"tokenExchangeResourceClientIdPlaceholder": "Client-ID von Bifrost, registriert beim Autorisierungsserver des Agents",
 			"extraHeaders": "Zusätzliche Header"
 		},
@@ -1563,6 +1563,7 @@
 			"callerHeadersCookieWarning": "Wenn du Cookie oder Proxy-Authorization erlaubst, wird jeder Wert des Aufrufers an den Agent gesendet, einschließlich der Bifrost-Sitzungscookies.",
 			"manual": "Manuell konfigurieren",
 			"manualHelp": "Ignoriere die angegebenen Anforderungen der Karte und lege die Authentifizierung selbst fest.",
+			"manualHelpTokenExchange": "Token-Exchange wird nur manuell festgelegt. Wähle einen anderen Typ, um wieder der Karte zu folgen.",
 			"access": "Zugriff",
 			"accessDescription": "Welche virtuellen Schlüssel diesen Agent über das Gateway erreichen können.",
 			"addKey": "Schlüssel hinzufügen",

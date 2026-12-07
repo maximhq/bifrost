@@ -1479,7 +1479,7 @@
 			"typeTokenExchange": "權杖交換（代表使用者）",
 			"tokenExchangeAudienceTooltip": "此代理在身分提供方註冊的資源識別符號。交換得到的權杖會限定到它。",
 			"tokenExchangeDedicatedAppDesc": "單獨的身分提供方應用，僅限定到此代理。對大多數提供方推薦。",
-			"tokenExchangeEvictWarning": "儲存對任何權杖交換欄位的變更都會清除此代理程式快取的所有已交換權杖。每個呼叫端的下一次呼叫將交換新的權杖。",
+			"tokenExchangeEvictWarning": "儲存此代理程式會清除其快取的所有已交換權杖，即使只變更了其他設定。每個呼叫端的下一次呼叫將交換新的權杖。",
 			"tokenExchangeResourceClientIdPlaceholder": "Bifrost 在代理的授權伺服器上註冊的用戶端 ID",
 			"extraHeaders": "額外請求標頭"
 		},
@@ -1588,6 +1588,7 @@
 			"callerHeadersCookieWarning": "允許 Cookie 或 Proxy-Authorization 會將呼叫者提供的所有值傳送給代理，包括 Bifrost 工作階段 Cookie。",
 			"manual": "手動配置",
 			"manualHelp": "忽略代理卡宣告的要求，自行設定驗證。",
+			"manualHelpTokenExchange": "權杖交換只能手動設定。選擇其他類型即可重新遵循代理卡。",
 			"access": "存取",
 			"accessDescription": "哪些虛擬金鑰可以透過網關存取此代理。",
 			"addKey": "新增金鑰",

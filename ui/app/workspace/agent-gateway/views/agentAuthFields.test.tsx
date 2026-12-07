@@ -207,9 +207,9 @@ describe("AuthFields", () => {
 		expect(markup).not.toContain("MCP");
 	});
 
-	it("warns that an edit evicts the agent's cached tokens only when asked to", () => {
+	it("warns that saving evicts the agent's cached tokens only when asked to", () => {
 		const values = agentTokenExchangeFormValues(tokenExchange);
-		const warning = "evicts every cached exchanged token for this agent";
+		const warning = "Saving this agent evicts every cached exchanged token for it";
 		expect(renderToStaticMarkup(<TokenExchangeHarness values={values} showEvictWarning />)).toContain(warning);
 		expect(renderToStaticMarkup(<TokenExchangeHarness values={values} />)).not.toContain(warning);
 	});

@@ -1447,7 +1447,7 @@
 			"typeTokenExchange": "トークン交換（委任による）",
 			"tokenExchangeAudienceTooltip": "このエージェントがアイデンティティプロバイダーに登録されているリソース識別子。交換されたトークンはそれにスコープされます。",
 			"tokenExchangeDedicatedAppDesc": "このエージェントのみに限定された、別のアイデンティティプロバイダーアプリ。ほとんどのプロバイダーには推奨されます。",
-			"tokenExchangeEvictWarning": "トークン交換のフィールドへの変更を保存すると、このエージェント用にキャッシュされた交換済みトークンはすべて破棄されます。各呼び出し元の次の呼び出しで新しいトークンが交換されます。",
+			"tokenExchangeEvictWarning": "このエージェントを保存すると、他の設定だけを変更した場合でも、キャッシュされた交換済みトークンはすべて破棄されます。各呼び出し元の次の呼び出しで新しいトークンが交換されます。",
 			"tokenExchangeResourceClientIdPlaceholder": "エージェントの認可サーバーに登録された Bifrost のクライアント ID",
 			"extraHeaders": "追加ヘッダー"
 		},
@@ -1556,6 +1556,7 @@
 			"callerHeadersCookieWarning": "Cookie または Proxy-Authorization を許可すると、Bifrost のセッション Cookie を含め、呼び出し元が送ったすべての値がエージェントに送信されます。",
 			"manual": "手動で設定",
 			"manualHelp": "カードが公開している要件を無視し、認証を自分で設定します。",
+			"manualHelpTokenExchange": "トークン交換は手動でのみ設定できます。カードに従うには別の種類を選択してください。",
 			"access": "アクセス",
 			"accessDescription": "ゲートウェイ経由でこのエージェントにアクセスできる仮想キーです。",
 			"addKey": "キーを追加",

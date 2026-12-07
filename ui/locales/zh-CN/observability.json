@@ -1448,7 +1448,7 @@
 			"typeTokenExchange": "令牌交换（代表用户）",
 			"tokenExchangeAudienceTooltip": "此代理在身份提供方注册的资源标识符。交换得到的令牌会限定到它。",
 			"tokenExchangeDedicatedAppDesc": "单独的身份提供方应用，仅限定到此代理。对大多数提供方推荐。",
-			"tokenExchangeEvictWarning": "保存对任何令牌交换字段的更改都会清除此代理缓存的所有已交换令牌。每个调用方的下一次调用将交换新令牌。",
+			"tokenExchangeEvictWarning": "保存此代理会清除其缓存的所有已交换令牌，即使只更改了其他设置。每个调用方的下一次调用将交换新令牌。",
 			"tokenExchangeResourceClientIdPlaceholder": "Bifrost 在代理的授权服务器上注册的 client ID",
 			"extraHeaders": "额外请求头"
 		},
@@ -1557,6 +1557,7 @@
 			"callerHeadersCookieWarning": "允许 Cookie 或 Proxy-Authorization 会把调用方提供的所有值发送给代理，包括 Bifrost 会话 Cookie。",
 			"manual": "手动配置",
 			"manualHelp": "忽略卡片声明的要求，自行设置认证。",
+			"manualHelpTokenExchange": "令牌交换只能手动设置。选择其他类型即可重新遵循卡片。",
 			"access": "访问",
 			"accessDescription": "哪些虚拟密钥可以通过网关访问此代理。",
 			"addKey": "添加密钥",
