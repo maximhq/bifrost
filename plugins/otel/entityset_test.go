@@ -215,4 +215,27 @@ func BenchmarkBuildMetricLabels(b *testing.B) {
 			_ = buildContextAttrs(ctx, nil, nil)
 		}
 	})
+	// custom_labels: off must cost nothing over "span"; on costs one grown slice.
+	trace := &schemas.Trace{Attributes: map[string]any{schemas.TraceAttrDimensions: map[string]string{"app_id": "billing", "environment": "prod"}}}
+	b.Run("span_custom_off", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			_ = append(buildSpanAttrs(span), customLabelAttrs(trace, nil)...)
+		}
+	})
+	labels := []string{"app_id", "environment"}
+	b.Run("span_custom_on", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			_ = append(buildSpanAttrs(span), customLabelAttrs(trace, labels)...)
+		}
+	})
+	p := &OtelPlugin{customLabelKeys: labels}
+	ctx.SetValue(schemas.BifrostContextKey("app_id"), "billing")
+	b.Run("bridge", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			p.bridgeCustomLabels(ctx)
+		}
+	})
 }

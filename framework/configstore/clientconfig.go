@@ -104,6 +104,7 @@ type ClientConfig struct {
 	EnableLogging                           *bool                                 `json:"enable_logging"`                             // Enable logging of requests and responses
 	DisableContentLogging                   bool                                  `json:"disable_content_logging"`                    // Disable logging of content
 	RetainContentInObjectStorage            bool                                  `json:"retain_content_in_object_storage"`           // When content logging is disabled (config or header), still offload content to object storage as hidden instead of dropping it
+	ObjectStorageTags                       tables.ObjectStorageTags              `json:"object_storage_tags,omitempty"`              // Tags on stored log objects per log table; a table left out keeps the default tags
 	AllowPerRequestContentStorageOverride   bool                                  `json:"allow_per_request_content_storage_override"` // Allow per-request override of content storage via x-bf-disable-content-logging header/context
 	AllowPerRequestRawOverride              bool                                  `json:"allow_per_request_raw_override"`             // Allow per-request override of raw request/response visibility via x-bf-send-back-raw-request and x-bf-send-back-raw-response headers
 	AllowDirectKeys                         bool                                  `json:"allow_direct_keys"`                          // Allow callers to bypass the registered key pool via x-bf-direct-key: true header
@@ -502,6 +503,16 @@ func (c *ClientConfig) GenerateClientConfigHash() (string, error) {
 		hash.Write(data)
 	}
 
+	// Only hashed when set so existing config hashes do not churn on upgrade.
+	if c.ObjectStorageTags != nil {
+		data, err := objectStorageTagsHashJSON(c.ObjectStorageTags)
+		if err != nil {
+			return "", err
+		}
+		hash.Write([]byte("objectStorageTags:"))
+		hash.Write(data)
+	}
+
 	// Hash UsageEstimationTokenizers (sorted for deterministic hashing). Only
 	// hashed when set so existing config hashes do not churn on upgrade.
 	if len(c.UsageEstimationTokenizers) > 0 {
@@ -766,7 +777,64 @@ func (c *ClientConfig) Redacted() ClientConfig {
 		out.BifrostURL = c.BifrostURL.Redacted()
 	}
 	out.OAuth2ServerConfig = c.OAuth2ServerConfig.Redacted()
+	out.ObjectStorageTags = redactObjectStorageTags(c.ObjectStorageTags)
 	return out
+}
+
+// redactObjectStorageTags copies tags with env-backed values masked.
+func redactObjectStorageTags(in tables.ObjectStorageTags) tables.ObjectStorageTags {
+	if in == nil {
+		return nil
+	}
+	out := make(tables.ObjectStorageTags, len(in))
+	for table, specs := range in {
+		copied := make([]tables.ObjectStorageTagSpec, len(specs))
+		for i, spec := range specs {
+			copied[i] = spec
+			if spec.Value != nil && spec.Value.IsFromSecret() {
+				copied[i].Value = spec.Value.Redacted()
+			}
+		}
+		out[table] = copied
+	}
+	return out
+}
+
+// ObjectStorageTagsEqual reports whether two tag configs are the same, comparing env refs rather than their values.
+func ObjectStorageTagsEqual(a, b tables.ObjectStorageTags) bool {
+	left, errA := objectStorageTagsHashJSON(a)
+	right, errB := objectStorageTagsHashJSON(b)
+	return errA == nil && errB == nil && string(left) == string(right)
+}
+
+// objectStorageTagsHashJSON encodes tags for hashing, using env refs rather than their resolved values.
+func objectStorageTagsHashJSON(in tables.ObjectStorageTags) ([]byte, error) {
+	type hashedSpec struct {
+		Key   string `json:"k"`
+		Field string `json:"f,omitempty"`
+		Value string `json:"v,omitempty"`
+	}
+	tableNames := make([]string, 0, len(in))
+	for table := range in {
+		tableNames = append(tableNames, table)
+	}
+	sort.Strings(tableNames)
+	ordered := make([][]any, 0, len(in))
+	for _, table := range tableNames {
+		specs := make([]hashedSpec, len(in[table]))
+		for i, spec := range in[table] {
+			specs[i] = hashedSpec{Key: spec.Key, Field: spec.Field}
+			if spec.Value != nil {
+				if spec.Value.IsFromSecret() {
+					specs[i].Value = "ref:" + spec.Value.GetRawRef()
+				} else {
+					specs[i].Value = "val:" + spec.Value.GetValue()
+				}
+			}
+		}
+		ordered = append(ordered, []any{table, specs})
+	}
+	return sonic.Marshal(ordered)
 }
 
 // ProviderConfig is a provider's configuration: network, concurrency, proxy and the rest of its
@@ -781,6 +849,7 @@ type ProviderConfig struct {
 	SendBackRawResponse      bool                              `json:"send_back_raw_response"`                // Include raw response in BifrostResponse
 	StoreRawRequestResponse  bool                              `json:"store_raw_request_response"`            // Capture raw request/response for internal logging only; strip from API responses returned to clients
 	IgnoreProviderCost       bool                              `json:"ignore_provider_cost"`                  // Ignore provider-reported usage.cost and price from Bifrost's catalog
+	RawRequestResponseMode   schemas.RawRequestResponseMode    `json:"raw_request_response_mode,omitempty"`   // Which requests the raw toggles apply to: "all" (default) or "errors_only"
 	CustomProviderConfig     *schemas.CustomProviderConfig     `json:"custom_provider_config,omitempty"`      // Custom provider configuration
 	OpenAIConfig             *schemas.OpenAIConfig             `json:"openai_config,omitempty"`               // OpenAI-specific configuration
 	PromptCache              *schemas.PromptCacheConfig        `json:"prompt_cache,omitempty"`                // Prompt-cache breakpoint injection
@@ -806,6 +875,7 @@ func (p *ProviderConfig) Redacted() *ProviderConfig {
 		SendBackRawResponse:      p.SendBackRawResponse,
 		StoreRawRequestResponse:  p.StoreRawRequestResponse,
 		IgnoreProviderCost:       p.IgnoreProviderCost,
+		RawRequestResponseMode:   p.RawRequestResponseMode,
 		CustomProviderConfig:     p.CustomProviderConfig,
 		OpenAIConfig:             p.OpenAIConfig,
 		PromptCache:              p.PromptCache,
@@ -1284,6 +1354,11 @@ func (p *ProviderConfig) generateConfigHash(providerName string, customProviderC
 		hash.Write([]byte("ignoreProviderCost"))
 	}
 
+	// Hash RawRequestResponseMode; "all" hashes like unset so existing hashes stay stable
+	if p.RawRequestResponseMode == schemas.RawRequestResponseModeErrorsOnly {
+		hash.Write([]byte("rawRequestResponseMode:errors_only"))
+	}
+
 	return hex.EncodeToString(hash.Sum(nil)), nil
 }
 
@@ -1736,15 +1811,15 @@ func GenerateVirtualKeyHash(vk tables.TableVirtualKey) (string, error) {
 		hash.Write([]byte("metadata:"))
 		hash.Write(data)
 	}
-	// Hash relay grants only when the key declares them, so every key that predates
-	// relays keeps its hash. Grant names are sorted so file order cannot move it.
-	if vk.RelayGrants != nil {
-		names := make([]string, 0, len(vk.RelayGrants))
-		for _, g := range vk.RelayGrants {
-			names = append(names, g.RelayName)
+	// Hash relay access only when the key declares it, so every key that predates relays keeps its
+	// hash, and by what it grants: whole relays hash as relay_grants did before routes existed.
+	if configs := vk.DeclaredRelayConfigs(); configs != nil {
+		prefix := "relayConfigs:"
+		entries, wholeRelays := RelayAccessHashEntries(configs)
+		if wholeRelays {
+			prefix = "relayGrants:"
 		}
-		sort.Strings(names)
-		hash.Write([]byte("relayGrants:" + strings.Join(names, ",")))
+		hash.Write([]byte(prefix + strings.Join(entries, ",")))
 	}
 	// Hash ExpiresAt only when set, so rows created before expiry existed keep their hash
 	if vk.ExpiresAt != nil {
@@ -2822,6 +2897,32 @@ func GenerateAgentRegistrationHash(r *schemas.AgentRegistration) (string, error)
 	hashAgentUpstreamAuth(hash, "discovery_auth", r.DiscoveryAuth)
 	hashAgentUpstreamAuth(hash, "runtime_auth", r.RuntimeAuth)
 	return hex.EncodeToString(hash.Sum(nil)), nil
+}
+
+// RelayAccessHashEntries renders a holder's relay access for a config hash, sorted, by what it
+// grants. When every relay is granted on every route it renders the relay names alone, as
+// relay_grants hashed before routes existed, so those declarations keep their hash whether they
+// move to relay_configs or not; otherwise each relay renders with its sorted routes.
+func RelayAccessHashEntries[G tables.RelayGrant](configs []G) (entries []string, wholeRelays bool) {
+	wholeRelays = true
+	for _, g := range configs {
+		if !g.GetRoutes().IsUnrestricted() {
+			wholeRelays = false
+			break
+		}
+	}
+	entries = make([]string, 0, len(configs))
+	for _, g := range configs {
+		if wholeRelays {
+			entries = append(entries, g.GetRelayName())
+			continue
+		}
+		ids := slices.Clone([]string(g.GetRoutes()))
+		sort.Strings(ids)
+		entries = append(entries, g.GetRelayName()+"="+strings.Join(ids, "|"))
+	}
+	sort.Strings(entries)
+	return entries, wholeRelays
 }
 
 // GenerateRelayHash generates a SHA256 hash of a relay as config.json declares it, the way

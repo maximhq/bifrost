@@ -29,7 +29,8 @@ type GrantSet struct {
 	// VirtualMCPIDs are the virtual MCPs assigned to the owner, ascending.
 	VirtualMCPIDs []uint
 	Agents        []string
-	Relays        []string
+	// Relays are the owner's relay grants, each with the routes it allows.
+	Relays []schemas.RelayPermit
 }
 
 // ProviderGrant is one provider config's grant: the provider, its weight, which models it allows
@@ -160,7 +161,11 @@ func SealGrantSet(g *GrantSet) *GrantSet {
 		w.Num(uint64(id))
 	}
 	w.Strs(g.Agents)
-	w.Strs(g.Relays)
+	w.Count(len(g.Relays), g.Relays == nil)
+	for i := range g.Relays {
+		w.Str(g.Relays[i].Relay)
+		w.Strs(g.Relays[i].Routes)
+	}
 	g.ID = w.Sum()
 	return g
 }

@@ -85,3 +85,4 @@
 - fix: Gemini chat completions forward seed to generationConfig.seed instead of dropping it
 - fix: Gemini Responses rejects an extra_params seed outside int32 instead of wrapping it to a different value
 - fix: cohere - chat completion streams report cached prompt tokens in usage.prompt_tokens_details.cached_read_tokens (#8672)
+- feat: anthropic - `/anthropic/v1/models` returns a `description` per model and a cleaner `display_name`, so Claude Code's `/model` picker shows them. Both come from the model catalog (`description` and a new `display_name` attribute) before the provider values; a name generated from the ID ("Claude Fable 5 1") loses to the catalog base-model name ("Claude Fable 5.1"). Rows that share an ID after the provider prefix is stripped are merged into one [@impoiler](https://github.com/impoiler)
