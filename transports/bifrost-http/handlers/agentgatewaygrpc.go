@@ -355,7 +355,7 @@ func (s *AgentGatewayGRPCServer) authenticate(ctx context.Context) (context.Cont
 
 	enforceAuth := s.config.ClientSettings().EnforceAuthOnInference
 
-	var userID string
+	var userID, subjectToken string
 	var acceptedCredential *schemas.AcceptedBifrostCredential
 	if rawVirtualKey != "" {
 		if s.validator == nil {
@@ -374,6 +374,7 @@ func (s *AgentGatewayGRPCServer) authenticate(ctx context.Context) (context.Cont
 		authorization := firstGRPCMetadataValue(md, "authorization")
 		if resolvedUserID, ok := s.identityResolver(ctx, authorization); ok {
 			userID = resolvedUserID
+			subjectToken = extractRealtimeBearerTokenFromHeader(authorization)
 			acceptedCredential = &schemas.AcceptedBifrostCredential{Header: "authorization", Value: authorization}
 			credentialKey = "authorization"
 		}
@@ -396,6 +397,11 @@ func (s *AgentGatewayGRPCServer) authenticate(ctx context.Context) (context.Cont
 	}
 	if userID != "" {
 		bifrostCtx.SetValue(schemas.BifrostContextKeyUserID, userID)
+	}
+	// The identity-provider token that authenticated the caller is what
+	// token_exchange runtime auth exchanges, as HTTP's identity middleware does.
+	if subjectToken != "" {
+		bifrostCtx.SetValue(schemas.BifrostContextKeyExchangeSubjectToken, subjectToken)
 	}
 	if rawVirtualKey != "" {
 		bifrostCtx.SetValue(schemas.BifrostContextKeyVirtualKey, rawVirtualKey)

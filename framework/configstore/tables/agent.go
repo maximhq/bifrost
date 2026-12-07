@@ -95,6 +95,9 @@ func transformUpstreamAuthSecrets(auth *schemas.UpstreamAuth, transform func(str
 	if auth.OAuth != nil {
 		refs = append(refs, auth.OAuth.ClientID, auth.OAuth.ClientSecret)
 	}
+	if exchange := auth.TokenExchange; exchange != nil {
+		refs = append(refs, exchange.ClientID, exchange.ClientSecret, exchange.ResourceClientID, exchange.ResourceClientSecret, exchange.ResourcePrivateKey)
+	}
 	if auth.TLS != nil {
 		refs = append(refs, auth.TLS.CACertPEM, auth.TLS.ClientCertPEM, auth.TLS.ClientKeyPEM)
 	}

@@ -473,7 +473,8 @@ var agentFileNamePattern = regexp.MustCompile(`^[a-z0-9]+(?:-[a-z0-9]+)*$`)
 // validate applies the minimal subset of the agent manager's create-time
 // validation that a file declaration must pass before touching the store.
 // The manager re-validates everything else when the gateway is initialized.
-func (a *AgentRegistrationFileConfig) validate() error {
+// token_exchange runtime auth needs an Enterprise deployment.
+func (a *AgentRegistrationFileConfig) validate(isEnterprise bool) error {
 	name := strings.TrimSpace(a.Name)
 	if name == "" || len(name) > 255 || !agentFileNamePattern.MatchString(name) {
 		return errors.New("name must be 1-255 lowercase ASCII letters, numbers, or single hyphens, and must start and end with a letter or number")
@@ -483,6 +484,12 @@ func (a *AgentRegistrationFileConfig) validate() error {
 		return errors.New("agent_card_url must be an absolute HTTP(S) URL without user info")
 	}
 	if _, err = agent.ValidateCredentialOrigins(a.CredentialOrigins); err != nil {
+		return err
+	}
+	if a.RuntimeAuth != nil && a.RuntimeAuth.Type == schemas.MCPAuthTypeTokenExchange && !isEnterprise {
+		return errors.New("auth_type 'token_exchange' is not supported")
+	}
+	if err = agent.ValidateTokenExchangeAuth(a.DiscoveryAuth, a.RuntimeAuth, a.ForwardAcceptedCredentialOverridesAuth); err != nil {
 		return err
 	}
 	return agent.ValidateCallerHeaderLists(a.AllowedCallerHeaders, a.DeniedCallerHeaders)
@@ -4147,6 +4154,7 @@ func loadAgentsConfig(ctx context.Context, config *Config, configData *ConfigDat
 			nameCounts[name]++
 		}
 	}
+	isEnterprise, _ := ctx.Value(schemas.BifrostContextKeyIsEnterprise).(bool)
 	for _, declared := range configData.Agents {
 		if declared == nil {
 			continue
@@ -4156,7 +4164,7 @@ func loadAgentsConfig(ctx context.Context, config *Config, configData *ConfigDat
 			logger.Warn("skipping duplicate agent registration %q from config file", name)
 			continue
 		}
-		if err := declared.validate(); err != nil {
+		if err := declared.validate(isEnterprise); err != nil {
 			logger.Warn("skipping agent registration %q from config file: %v", declared.Name, err)
 			continue
 		}

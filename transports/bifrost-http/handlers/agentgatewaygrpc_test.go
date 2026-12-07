@@ -240,6 +240,7 @@ func TestAgentGatewayGRPCAuthenticate(t *testing.T) {
 			defer cancel()
 			require.Equal(t, "sk-bf-one", authedCtx.Value(schemas.BifrostContextKeyVirtualKey))
 			require.Equal(t, schemas.AcceptedBifrostCredential{Header: tc.header, Value: tc.value}, authedCtx.Value(schemas.BifrostContextKeyAcceptedCredential))
+			require.Nil(t, authedCtx.Value(schemas.BifrostContextKeyExchangeSubjectToken), "a virtual key is never an identity to exchange")
 			md, ok := metadata.FromIncomingContext(authedCtx)
 			require.True(t, ok)
 			require.Empty(t, md.Get(tc.header))
@@ -263,9 +264,20 @@ func TestAgentGatewayGRPCAuthenticate(t *testing.T) {
 		defer cancel()
 		require.Equal(t, "user-1", authedCtx.Value(schemas.BifrostContextKeyUserID))
 		require.Equal(t, schemas.AcceptedBifrostCredential{Header: "authorization", Value: "Bearer valid-jwt"}, authedCtx.Value(schemas.BifrostContextKeyAcceptedCredential))
+		require.Equal(t, "valid-jwt", authedCtx.Value(schemas.BifrostContextKeyExchangeSubjectToken), "the accepted identity token is the token-exchange subject")
 		md, ok := metadata.FromIncomingContext(authedCtx)
 		require.True(t, ok)
 		require.Empty(t, md.Get("authorization"))
+	})
+
+	t.Run("virtual key with an identity token exchanges nothing", func(t *testing.T) {
+		server := newServer(true)
+		server.identityResolver = func(context.Context, string) (string, bool) { return "user-1", true }
+		authedCtx, cancel, err := server.authenticate(grpcTestContext(metadata.Pairs("x-bf-vk", "sk-bf-one", "authorization", "Bearer valid-jwt")))
+		require.NoError(t, err)
+		defer cancel()
+		require.Equal(t, "sk-bf-one", authedCtx.Value(schemas.BifrostContextKeyVirtualKey))
+		require.Nil(t, authedCtx.Value(schemas.BifrostContextKeyExchangeSubjectToken))
 	})
 
 	t.Run("explicit invalid virtual key never falls back to resolver", func(t *testing.T) {

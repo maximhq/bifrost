@@ -31,6 +31,7 @@ type UpstreamAuth struct {
 	Type            MCPAuthType          `json:"type"`
 	Headers         map[string]SecretVar `json:"headers,omitempty"`
 	OAuth           *UpstreamOAuthConfig `json:"oauth,omitempty"`
+	TokenExchange   *TokenExchangeConfig `json:"token_exchange,omitempty"` // runtime auth only
 	SecuritySchemes []string             `json:"security_schemes,omitempty"`
 	Advanced        bool                 `json:"advanced,omitempty"`
 	TLS             *UpstreamTLSConfig   `json:"tls,omitempty"`
@@ -71,6 +72,15 @@ func (a *UpstreamAuth) Redacted() *UpstreamAuth {
 		oauth.ClientSecret = a.OAuth.ClientSecret.FullyRedacted()
 		oauth.Scopes = slices.Clone(a.OAuth.Scopes)
 		copy.OAuth = &oauth
+	}
+	if a.TokenExchange != nil {
+		tokenExchange := a.TokenExchange.Clone()
+		tokenExchange.ClientID = a.TokenExchange.ClientID.FullyRedacted()
+		tokenExchange.ClientSecret = a.TokenExchange.ClientSecret.FullyRedacted()
+		tokenExchange.ResourceClientID = a.TokenExchange.ResourceClientID.FullyRedacted()
+		tokenExchange.ResourceClientSecret = a.TokenExchange.ResourceClientSecret.FullyRedacted()
+		tokenExchange.ResourcePrivateKey = a.TokenExchange.ResourcePrivateKey.FullyRedacted()
+		copy.TokenExchange = tokenExchange
 	}
 	if a.TLS != nil {
 		tlsConfig := *a.TLS

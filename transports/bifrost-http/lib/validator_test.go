@@ -5607,3 +5607,89 @@ func TestValidateConfigSchema_AuditLogConnectors(t *testing.T) {
 		})
 	}
 }
+
+// tokenExchangeBlockCases are token_exchange blocks and whether config.schema.json
+// accepts them, wherever the block appears.
+var tokenExchangeBlockCases = []struct {
+	name  string
+	block string
+	valid bool
+}{
+	{"direct exchange", `{"audience":"api://a","client_id":"exchange-app"}`, true},
+	{"SSO application credentials", `{"audience":"api://a","use_idp_credentials":true}`, true},
+	{"every direct field", `{"audience":"api://a","client_id":"env.EXCHANGE_ID","client_secret":"vault.exchange-secret","scopes":["read"],"authorization_server_url":"https://as.example","profile":""}`, true},
+	{"id_jag with a client secret", `{"audience":"https://as.example","profile":"id_jag","resource":"urn:r","resource_token_endpoint":"https://as.example/token","resource_client_id":"resource-app","resource_client_secret":"s","resource_client_auth_method":"client_secret_post"}`, true},
+	{"id_jag with a private key", `{"audience":"https://as.example","profile":"id_jag","resource_client_id":"resource-app","resource_private_key":"env.KEY","resource_key_id":"kid","resource_signing_algorithm":"ES256","resource_assertion_audience":"https://as.example"}`, true},
+	{"missing audience", `{"client_id":"exchange-app"}`, false},
+	{"empty audience", `{"audience":"","client_id":"exchange-app"}`, false},
+	{"missing client_id", `{"audience":"api://a"}`, false},
+	{"empty client_id", `{"audience":"api://a","client_id":""}`, false},
+	{"id_jag without resource_client_id", `{"audience":"https://as.example","profile":"id_jag"}`, false},
+	{"resource secret and key together", `{"audience":"https://as.example","profile":"id_jag","resource_client_id":"r","resource_client_secret":"s","resource_private_key":"k"}`, false},
+	{"unknown profile", `{"audience":"api://a","client_id":"c","profile":"saml"}`, false},
+	{"unknown signing algorithm", `{"audience":"https://as.example","profile":"id_jag","resource_client_id":"r","resource_private_key":"k","resource_signing_algorithm":"HS256"}`, false},
+	{"unknown field", `{"audience":"api://a","client_id":"c","client_secert":"s"}`, false},
+}
+
+// TestValidateConfigSchema_MCPTokenExchangeBlock pins what an MCP client's
+// token_exchange block accepts.
+func TestValidateConfigSchema_MCPTokenExchangeBlock(t *testing.T) {
+	schema := loadLocalSchema(t)
+	for _, tc := range tokenExchangeBlockCases {
+		t.Run(tc.name, func(t *testing.T) {
+			config := `{"mcp": {"client_configs": [{"name": "notes", "connection_type": "http", "connection_string": "https://mcp.example.com", "auth_type": "token_exchange", "token_exchange": ` + tc.block + `}]}}`
+			err := ValidateConfigSchema([]byte(config), schema)
+			if tc.valid && err != nil {
+				t.Fatalf("expected the block to be accepted, got: %v", err)
+			}
+			if !tc.valid && err == nil {
+				t.Fatal("expected the block to be rejected")
+			}
+		})
+	}
+}
+
+// TestValidateConfigSchema_AgentTokenExchange pins token_exchange agent auth:
+// the block validates as it does on MCP clients, is required by the type and
+// refused on any other, is refused for discovery, and cannot be replaced by
+// the forwarded caller credential.
+func TestValidateConfigSchema_AgentTokenExchange(t *testing.T) {
+	schema := loadLocalSchema(t)
+	agentConfig := func(fields string) string {
+		return `{"agents": [{"name": "exchange", "agent_card_url": "https://agent.example/card", ` + fields + `}]}`
+	}
+	for _, tc := range tokenExchangeBlockCases {
+		t.Run("block/"+tc.name, func(t *testing.T) {
+			err := ValidateConfigSchema([]byte(agentConfig(`"runtime_auth": {"type": "token_exchange", "token_exchange": `+tc.block+`}`)), schema)
+			if tc.valid && err != nil {
+				t.Fatalf("expected the block to be accepted, got: %v", err)
+			}
+			if !tc.valid && err == nil {
+				t.Fatal("expected the block to be rejected")
+			}
+		})
+	}
+	const block = `{"audience": "api://agent", "client_id": "exchange-app"}`
+	for _, tc := range []struct {
+		name   string
+		fields string
+		valid  bool
+	}{
+		{"forwarding alongside", `"forward_accepted_credential": true, "runtime_auth": {"type": "token_exchange", "token_exchange": ` + block + `}`, true},
+		{"missing block", `"runtime_auth": {"type": "token_exchange"}`, false},
+		{"block on another type", `"runtime_auth": {"type": "none", "token_exchange": ` + block + `}`, false},
+		{"discovery", `"discovery_auth": {"type": "token_exchange", "token_exchange": ` + block + `}`, false},
+		{"overridden by the caller credential", `"forward_accepted_credential": true, "forward_accepted_credential_overrides_auth": true, "runtime_auth": {"type": "token_exchange", "token_exchange": ` + block + `}`, false},
+		{"override with other auth", `"forward_accepted_credential": true, "forward_accepted_credential_overrides_auth": true, "runtime_auth": {"type": "headers", "headers": {"X-Key": "k"}}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateConfigSchema([]byte(agentConfig(tc.fields)), schema)
+			if tc.valid && err != nil {
+				t.Fatalf("expected the agent to be accepted, got: %v", err)
+			}
+			if !tc.valid && err == nil {
+				t.Fatal("expected the agent to be rejected")
+			}
+		})
+	}
+}
