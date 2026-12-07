@@ -43,6 +43,11 @@ func (m *mockGovernanceManagerForVK) GetGovernanceData(ctx context.Context) *gov
 	return m.data
 }
 
+// OverlayLiveUsage changes nothing: the mock has no governance store.
+func (m *mockGovernanceManagerForVK) OverlayLiveUsage(context.Context, [][]configstoreTables.TableBudget, []*configstoreTables.TableRateLimit) bool {
+	return false
+}
+
 // mockConfigStoreForVK embeds the interface so unimplemented methods panic.
 // Only GetVirtualKeysPaginated is called in the paginated path.
 type mockConfigStoreForVK struct {
@@ -169,6 +174,21 @@ type mockRotateGovernanceManager struct {
 	store     *mockRotateConfigStore
 	reloadIDs []string
 	reloadErr error
+	// liveBudgetUsage stands in for a governance store's usage, by budget ID; nil means none is loaded.
+	liveBudgetUsage map[string]float64
+}
+
+// OverlayLiveUsage gives each budget the usage liveBudgetUsage holds for its ID, as a governance
+// store would, and changes nothing when liveBudgetUsage is nil.
+func (m *mockRotateGovernanceManager) OverlayLiveUsage(_ context.Context, budgets [][]configstoreTables.TableBudget, _ []*configstoreTables.TableRateLimit) bool {
+	for _, group := range budgets {
+		for i := range group {
+			if usage, ok := m.liveBudgetUsage[group[i].ID]; ok {
+				group[i].CurrentUsage = usage
+			}
+		}
+	}
+	return m.liveBudgetUsage != nil
 }
 
 // budgetOverrideTestGovernanceManager records reloads after budget override mutations.
@@ -176,6 +196,11 @@ type budgetOverrideTestGovernanceManager struct {
 	GovernanceManager
 	store     configstore.ConfigStore
 	reloadIDs []string
+}
+
+// OverlayLiveUsage changes nothing: the fake has no governance store.
+func (*budgetOverrideTestGovernanceManager) OverlayLiveUsage(context.Context, [][]configstoreTables.TableBudget, []*configstoreTables.TableRateLimit) bool {
+	return false
 }
 
 // ReloadVirtualKey records the reload and returns the current persisted virtual key.
@@ -649,6 +674,11 @@ func TestVirtualKeyContentLoggingRoundTrip(t *testing.T) {
 type modelConfigTestGovernanceManager struct {
 	GovernanceManager
 	store configstore.ConfigStore
+}
+
+// OverlayLiveUsage changes nothing: the fake has no governance store.
+func (*modelConfigTestGovernanceManager) OverlayLiveUsage(context.Context, [][]configstoreTables.TableBudget, []*configstoreTables.TableRateLimit) bool {
+	return false
 }
 
 func (m *modelConfigTestGovernanceManager) ReloadModelConfig(ctx context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableModelConfig, error) {
@@ -2055,6 +2085,48 @@ func TestRotateVirtualKeys_ReloadFailureCountsAsRotated(t *testing.T) {
 	changes, _ := ctx.UserValue(configstore.AuditChangesUserValueKey).([]configstore.AuditChange)
 	if len(changes) != 1 {
 		t.Fatalf("expected one audit change, got %#v", changes)
+	}
+}
+
+// TestRotateVirtualKeys_ReloadFailureShowsLiveUsage checks that a bulk rotation whose reload fails
+// still answers the key's budgets with the usage the governance store counts, not the stored usage.
+func TestRotateVirtualKeys_ReloadFailureShowsLiveUsage(t *testing.T) {
+	SetLogger(&mockLogger{})
+
+	store := &mockRotateConfigStore{
+		virtualKeys: map[string]*configstoreTables.TableVirtualKey{
+			"vk-1": {
+				ID: "vk-1", Name: "One", Value: *schemas.NewSecretVar("sk-bf-old"),
+				Budgets: []configstoreTables.TableBudget{{ID: "budget-1", CurrentUsage: 1}},
+			},
+		},
+	}
+	manager := &mockRotateGovernanceManager{store: store, reloadErr: errors.New("reload failed"), liveBudgetUsage: map[string]float64{"budget-1": 7}}
+	h := &GovernanceHandler{configStore: store, manager: manager, live: livestoretest.WithClientSettings(t, store.clientConfig)}
+
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Request.SetBody([]byte(`{"ids":["vk-1"]}`))
+	h.rotateVirtualKeys(ctx)
+
+	if ctx.Response.StatusCode() != 200 {
+		t.Fatalf("expected status 200, got %d: %s", ctx.Response.StatusCode(), string(ctx.Response.Body()))
+	}
+	var resp struct {
+		VirtualKeys []struct {
+			Budgets []struct {
+				CurrentUsage float64 `json:"current_usage"`
+			} `json:"budgets"`
+		} `json:"virtual_keys"`
+		Loaded map[string]bool `json:"loaded"`
+	}
+	if err := json.Unmarshal(ctx.Response.Body(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if loaded, ok := resp.Loaded["vk-1"]; !ok || loaded {
+		t.Fatalf("expected vk-1 rotated with loaded false, got %s", string(ctx.Response.Body()))
+	}
+	if len(resp.VirtualKeys) != 1 || len(resp.VirtualKeys[0].Budgets) != 1 || resp.VirtualKeys[0].Budgets[0].CurrentUsage != 7 {
+		t.Fatalf("expected the budget to show the live usage 7, got %s", string(ctx.Response.Body()))
 	}
 }
 
@@ -4147,6 +4219,11 @@ type mockCustomerGovernanceManager struct {
 	adoptCalls       int
 }
 
+// OverlayLiveUsage changes nothing: the fake has no governance store.
+func (*mockCustomerGovernanceManager) OverlayLiveUsage(context.Context, [][]configstoreTables.TableBudget, []*configstoreTables.TableRateLimit) bool {
+	return false
+}
+
 func (m *mockCustomerGovernanceManager) AdoptCalendarAlignmentInMemory(_ context.Context, _ BudgetUsageResetOwner, budgetIDs []string, _ []string) error {
 	m.adoptCalls++
 	m.adoptedBudgetIDs = append(m.adoptedBudgetIDs, budgetIDs...)
@@ -5895,7 +5972,7 @@ func TestGetVirtualKeysMetadataFilter(t *testing.T) {
 	require.NoError(t, err)
 	cached := make(map[string]*configstoreTables.TableVirtualKey, len(keys))
 	for i := range keys {
-		cached[keys[i].Value.GetValue()] = &keys[i]
+		cached[keys[i].ID] = &keys[i]
 	}
 	handler.manager = &mockGovernanceManagerForVK{data: &governance.GovernanceData{VirtualKeys: cached}}
 	status, names = list(t, "from_memory=true&metadata_cost_center=cc-42&metadata_env=dev")
@@ -5922,7 +5999,7 @@ func TestVirtualKeyMCPConfigCallerErrorsAre400(t *testing.T) {
 		ConnectionType:   schemas.MCPConnectionTypeHTTP,
 		ConnectionString: schemas.NewSecretVar("http://127.0.0.1:0/mcp"),
 		ToolsToExecute:   []string{"*"},
-	}))
+	}, nil))
 	require.NoError(t, store.AddProvider(ctx, schemas.OpenAI, configstore.ProviderConfig{}))
 
 	create := func(body string) *fasthttp.RequestCtx {
@@ -6311,6 +6388,11 @@ type createReloadFailureGovernanceManager struct {
 	reloadIDs []string
 }
 
+// OverlayLiveUsage changes nothing: the fake has no governance store.
+func (*createReloadFailureGovernanceManager) OverlayLiveUsage(context.Context, [][]configstoreTables.TableBudget, []*configstoreTables.TableRateLimit) bool {
+	return false
+}
+
 // errCreateReload is what every reload of createReloadFailureGovernanceManager answers.
 var errCreateReload = errors.New("in-memory reload failed")
 
@@ -6408,4 +6490,36 @@ func TestCreate_ReloadFailureAnswers500AfterTheWrite(t *testing.T) {
 			assert.Equal(t, ids, manager.reloadIDs, "the create reloads the row it wrote")
 		})
 	}
+}
+
+// TestRelayGrantRowsFollowAllowedModels checks the API reads relay_configs as allowed_models is
+// read: an omitted or empty list allows no route, ["*"] every route, and a list only those. The
+// deprecated relay_grants grants each relay on every route, and is ignored beside relay_configs.
+func TestRelayGrantRowsFollowAllowedModels(t *testing.T) {
+	const search = "11111111-1111-4111-8111-111111111111"
+	rows, err := relayGrantRows([]relayConfigBody{
+		{RelayName: "omitted"},
+		{RelayName: "empty", Routes: schemas.WhiteList{}},
+		{RelayName: "all", Routes: schemas.WhiteList{"*"}},
+		{RelayName: "some", Routes: schemas.WhiteList{search}},
+	}, []relayGrantBody{{RelayName: "legacy"}})
+	require.NoError(t, err)
+	got := map[string]schemas.WhiteList{}
+	for _, r := range rows {
+		got[r.RelayName] = r.Routes
+	}
+	assert.Empty(t, got["omitted"], "an omitted list allows no route")
+	assert.Equal(t, schemas.WhiteList{}, got["empty"])
+	assert.Equal(t, schemas.WhiteList{"*"}, got["all"])
+	assert.Equal(t, schemas.WhiteList{search}, got["some"])
+	assert.NotContains(t, got, "legacy", "relay_grants is ignored when relay_configs is sent")
+
+	rows, err = relayGrantRows(nil, []relayGrantBody{{RelayName: "tavily"}})
+	require.NoError(t, err)
+	assert.Equal(t, []configstoreTables.TableVirtualKeyRelayGrant{{RelayName: "tavily", Routes: schemas.WhiteList{"*"}}}, rows, "relay_grants grants the whole relay")
+
+	_, err = relayGrantRows([]relayConfigBody{{RelayName: "x"}, {RelayName: "x"}}, nil)
+	assert.Error(t, err, "a relay given twice is refused")
+	_, err = relayGrantRows(nil, []relayGrantBody{{RelayName: "x"}, {RelayName: "x"}})
+	assert.Error(t, err, "a relay given twice in relay_grants is refused")
 }

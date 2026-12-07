@@ -4,10 +4,13 @@ import (
 	"context"
 	"maps"
 	"slices"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 )
 
 // limitDigest is what the loader decides for one limit: the holder it names and its calendar flag.
@@ -363,4 +366,75 @@ func TestBuildOwnersWithAParentNameTheirHolder(t *testing.T) {
 		_, err := LimitReads{BudgetOwners: owners}.BudgetLinks()
 		require.Error(t, err, name)
 	}
+}
+
+// TestNumericHolderIDsKeepTheirFullWidth checks that a numeric holder's ID is read at the width of
+// the platform's uint where a limit names its holder (buildParent) and where a link reads the
+// limits its holders hold (readChildIDs). Where uint is 64 bits, an ID past the 32-bit range names
+// its own holder and reads its own limits, not those of the holder it would wrap to. Where uint is
+// 32 bits, the same ID does not fit and is refused as not a number, before any query runs. On
+// every build, an ID that is not a number, or is past the 64-bit range, is refused before any
+// query runs. The wide IDs are decimal strings, parsed only where a uint is needed, so the test
+// builds for every width.
+func TestNumericHolderIDsKeepTheirFullWidth(t *testing.T) {
+	ctx := context.Background()
+	owners := []LimitOwner{{From: "build_gadgets o", Column: "o.rate_limit_id", Parent: "build_gadget", HolderID: "o.id", NumericHolder: true}}
+	wide := []string{"4294967296", "4294967297", "18446744073709551615"}
+	fullWidth := strconv.IntSize == 64
+
+	t.Run("buildParent", func(t *testing.T) {
+		for _, id := range wide {
+			found := []map[string]limitHolder{{"rl": {LimitID: "rl", HolderID: id}}}
+			p, err := buildParent(found, owners, "rl")
+			if !fullWidth {
+				require.ErrorContains(t, err, "is not a number", id)
+				continue
+			}
+			require.NoError(t, err, id)
+			require.Equal(t, limitParent{owner: 1, id: strings.Repeat("0", 20-len(id)) + id}, p, id)
+		}
+		for _, id := range []string{"gadget", "-1", "18446744073709551616", "99999999999999999999"} {
+			found := []map[string]limitHolder{{"rl": {LimitID: "rl", HolderID: id}}}
+			_, err := buildParent(found, owners, "rl")
+			require.ErrorContains(t, err, "is not a number", id)
+		}
+	})
+
+	t.Run("readChildIDs", func(t *testing.T) {
+		db := newProviderDB(t, nil).DB()
+		parentReads(t, db)
+		for _, stmt := range []struct {
+			id    uint64
+			limit string
+		}{{4294967296, "rl-wide"}, {0, "rl-zero"}, {1, "rl-one"}} {
+			require.NoError(t, db.Exec("INSERT INTO build_gadgets (id, rate_limit_id, calendar_aligned) VALUES (?, ?, ?)", stmt.id, stmt.limit, false).Error)
+		}
+		read := func(parentIDs ...string) []string {
+			ids, err := readChildIDs(ctx, db, owners, "build_gadget", parentIDs)
+			require.NoError(t, err, parentIDs)
+			slices.Sort(ids)
+			return ids
+		}
+		refused := []string{"gadget", "-1", "18446744073709551616"}
+		if fullWidth {
+			n, err := strconv.ParseUint(wide[0], 10, strconv.IntSize)
+			require.NoError(t, err)
+			require.Equal(t, []string{"rl-wide"}, read(NumericID(uint(n))), "an ID past 32 bits reads its own holder")
+			require.Equal(t, []string{"rl-wide"}, read(wide[0]), "an unpadded ID reads the same holder")
+			require.Equal(t, []string{"rl-one", "rl-wide"}, read(NumericID(1), NumericID(uint(n))))
+		} else {
+			refused = append(refused, wide...)
+		}
+
+		rec := &sqlRecorder{Interface: logger.Default}
+		quiet := db.Session(&gorm.Session{Logger: rec})
+		for _, id := range refused {
+			_, err := readChildIDs(ctx, quiet, owners, "build_gadget", []string{NumericID(1), id})
+			require.ErrorContains(t, err, "is not a number", id)
+		}
+		require.Empty(t, rec.sqls, "a refused ID runs no query")
+		_, err := readChildIDs(ctx, quiet, owners, "build_gadget", []string{NumericID(1)})
+		require.NoError(t, err)
+		require.NotEmpty(t, rec.sqls, "the recorder sees the query a valid ID runs")
+	})
 }

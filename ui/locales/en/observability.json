@@ -517,7 +517,8 @@
 				"perRequestFee": "Per-request fee",
 				"reasoning": "Reasoning",
 				"citations": "Citations",
-				"webSearch": "Web search"
+				"webSearch": "Web search",
+				"avatar": "Avatar"
 			},
 			"costPerSecond": "≈ {{value}}＄ per second",
 			"costPer1k": "≈ {{value}}＄ per 1k",
@@ -976,7 +977,15 @@
 			"label": "Relay access",
 			"tooltip": "Let this key call relays at <strong>/relay/&lt;name&gt;/...</strong>. Each call's cost is charged to the key's budgets. With no relay granted the key may call none.",
 			"selectRelay": "Select a relay to add",
-			"remove": "Remove {{name}}"
+			"remove": "Remove {{name}}",
+			"allRoutes": "All routes",
+			"allRoutesDescription": "Every route of this relay, including calls no route matches",
+			"selectRoutes": "Select routes",
+			"allRoutesAllowed": "All routes allowed",
+			"noRoutesSelected": "No routes selected",
+			"deletedRoute": "Deleted route",
+			"routeCount_one": "{{count}} route",
+			"routeCount_other": "{{count}} routes"
 		}
 	},
 	"mcpLogs": {
@@ -1169,6 +1178,8 @@
 			"enableOverheadBreakdown": "Enable overhead breakdown",
 			"metricsEndpoint": "Metrics Endpoint",
 			"metricsHeadersHelp": "Sent only to the metrics endpoint, in addition to the common headers (e.g. a Databricks table name).",
+			"customLabels": "Custom Labels",
+			"customLabelsHelp": "Comma-separated list of label names to add to every metric. Each label takes its value from the matching x-bf-dim-* request header, or from a value a plugin sets on the request.",
 			"pushInterval": "Push Interval (seconds)",
 			"pushIntervalHelp": "How often to push metrics (1-300 seconds)",
 			"exportRawPayloads": "Export Raw Payloads",

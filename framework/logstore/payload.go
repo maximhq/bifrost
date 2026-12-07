@@ -260,7 +260,12 @@ func ClearPayload(l *Log) {
 	l.RoutingEngineLogs = ""
 	l.PluginLogs = ""
 
-	// Clear Parsed virtual fields so GORM's SerializeFields won't re-serialize them.
+	clearParsedPayload(l)
+}
+
+// clearParsedPayload clears the Parsed virtual fields so SerializeFields
+// won't re-serialize them over the TEXT columns.
+func clearParsedPayload(l *Log) {
 	l.InputHistoryParsed = nil
 	l.ResponsesInputHistoryParsed = nil
 	l.OutputMessageParsed = nil
@@ -436,6 +441,55 @@ func MergePayloadFromJSON(l *Log, data []byte) error {
 	// corrupted DB value (e.g. from client/server encoding mismatch).
 	l.ContentSummary = l.BuildContentSummary()
 	return nil
+}
+
+// payloadTextBytes is the size of l's payload columns, the large TEXT fields
+// listed in payloadFields. It is what a retained row costs in memory beyond a
+// fixed overhead, and it allocates nothing.
+func payloadTextBytes(l *Log) int64 {
+	if l == nil {
+		return 0
+	}
+	return int64(len(l.InputHistory) +
+		len(l.ResponsesInputHistory) +
+		len(l.OutputMessage) +
+		len(l.ResponsesOutput) +
+		len(l.EmbeddingInput) +
+		len(l.EmbeddingOutput) +
+		len(l.RerankOutput) +
+		len(l.OCRInput) +
+		len(l.OCROutput) +
+		len(l.Params) +
+		len(l.Tools) +
+		len(l.ToolCalls) +
+		len(l.SpeechInput) +
+		len(l.TranscriptionInput) +
+		len(l.ImageGenerationInput) +
+		len(l.ImageEditInput) +
+		len(l.ImageVariationInput) +
+		len(l.VideoGenerationInput) +
+		len(l.VideoEditInput) +
+		len(l.SpeechOutput) +
+		len(l.TranscriptionOutput) +
+		len(l.ImageGenerationOutput) +
+		len(l.ListModelsOutput) +
+		len(l.VideoGenerationOutput) +
+		len(l.VideoRetrieveOutput) +
+		len(l.VideoDownloadOutput) +
+		len(l.VideoListOutput) +
+		len(l.VideoDeleteOutput) +
+		len(l.LiveSession) +
+		len(l.CacheDebug) +
+		len(l.GuardrailDebug) +
+		len(l.RoutingMetadata) +
+		len(l.TokenUsage) +
+		len(l.ErrorDetails) +
+		len(l.RawRequest) +
+		len(l.RawResponse) +
+		len(l.PassthroughRequestBody) +
+		len(l.PassthroughResponseBody) +
+		len(l.RoutingEngineLogs) +
+		len(l.PluginLogs))
 }
 
 // ExtractPayloadFiltered is like ExtractPayload but omits fields present in
@@ -660,7 +714,7 @@ func MarshalMCPToolLogPayload(l *MCPToolLog) ([]byte, error) {
 // MergeMCPToolLogPayloadFromJSON replaces an MCP tool log with the full object
 // storage copy while preserving DB-local hydration state.
 func MergeMCPToolLogPayloadFromJSON(l *MCPToolLog, data []byte) error {
-	hasObject := l.HasObject
+	hasObject, objectStoreID := l.HasObject, l.ObjectStoreID
 	virtualKey := l.VirtualKey
 	redactionMapping := l.RedactionMapping
 
@@ -672,7 +726,7 @@ func MergeMCPToolLogPayloadFromJSON(l *MCPToolLog, data []byte) error {
 		return err
 	}
 	*l = payload
-	l.HasObject = hasObject
+	l.HasObject, l.ObjectStoreID = hasObject, objectStoreID
 	l.VirtualKey = virtualKey
 	l.RedactionMapping = redactionMapping
 	return nil
@@ -1016,114 +1070,24 @@ func findLastUserResponsesMessageIndex(msgs []schemas.ResponsesMessage) int {
 	return -1
 }
 
-// BuildTags creates the S3 object tag map from a Log's index fields.
-// S3 allows max 10 tags per object; chosen for lifecycle rules and
-// S3 Metadata Tables queryability.
+// BuildTags returns the object tags for a log row, as configured for the logs table.
 func BuildTags(l *Log) map[string]string {
-	tags := make(map[string]string, 10)
-	if l.Provider != "" {
-		tags["provider"] = l.Provider
-	}
-	if l.Model != "" {
-		tags["model"] = truncateTag(l.Model, 256)
-	}
-	if l.Status != "" {
-		tags["status"] = l.Status
-	}
-	if l.Object != "" {
-		tags["object_type"] = l.Object
-	}
-	if l.VirtualKeyID != nil && *l.VirtualKeyID != "" {
-		tags["virtual_key_id"] = truncateTag(*l.VirtualKeyID, 256)
-	}
-	if l.SelectedKeyID != "" {
-		tags["selected_key_id"] = truncateTag(l.SelectedKeyID, 256)
-	}
-	if l.RoutingRuleID != nil && *l.RoutingRuleID != "" {
-		tags["routing_rule_id"] = truncateTag(*l.RoutingRuleID, 256)
-	}
-	if l.Stream {
-		tags["stream"] = "true"
-	} else {
-		tags["stream"] = "false"
-	}
-	tags["has_error"] = "false"
-	if l.Status == "error" {
-		tags["has_error"] = "true"
-	}
-	tags["date"] = l.Timestamp.UTC().Format("2006-01-02")
-	return tags
+	return applyObjectTags(currentObjectTags().logs, l)
 }
 
-// BuildMCPToolTags creates the object tag map from an MCP tool log's index
-// fields. S3 allows max 10 tags per object.
+// BuildMCPToolTags returns the object tags for an MCP tool log row.
 func BuildMCPToolTags(l *MCPToolLog) map[string]string {
-	tags := make(map[string]string, 6)
-	if l.ToolName != "" {
-		tags["tool_name"] = truncateTag(l.ToolName, 256)
-	}
-	if l.ServerLabel != "" {
-		tags["server_label"] = truncateTag(l.ServerLabel, 256)
-	}
-	if l.Status != "" {
-		tags["status"] = l.Status
-	}
-	if l.VirtualKeyID != nil && *l.VirtualKeyID != "" {
-		tags["virtual_key_id"] = truncateTag(*l.VirtualKeyID, 256)
-	}
-	tags["has_error"] = "false"
-	if l.Status == "error" {
-		tags["has_error"] = "true"
-	}
-	tags["date"] = l.Timestamp.UTC().Format("2006-01-02")
-	return tags
+	return applyObjectTags(currentObjectTags().mcp, l)
 }
 
+// BuildAgentLogTags returns the object tags for an agent log row.
 func BuildAgentLogTags(l *AgentLog) map[string]string {
-	tags := make(map[string]string, 7)
-	if l.AgentName != "" {
-		tags["agent_name"] = truncateTag(l.AgentName, 256)
-	}
-	if l.Operation != "" {
-		tags["operation"] = truncateTag(l.Operation, 256)
-	}
-	if l.RecordKind != "" {
-		tags["record_kind"] = truncateTag(l.RecordKind, 256)
-	}
-	if l.Status != "" {
-		tags["status"] = truncateTag(l.Status, 256)
-	}
-	if l.VirtualKeyID != nil && *l.VirtualKeyID != "" {
-		tags["virtual_key_id"] = truncateTag(*l.VirtualKeyID, 256)
-	}
-	tags["has_error"] = "false"
-	if l.Status == "error" {
-		tags["has_error"] = "true"
-	}
-	tags["date"] = l.Timestamp.UTC().Format("2006-01-02")
-	return tags
+	return applyObjectTags(currentObjectTags().agent, l)
 }
 
+// BuildRelayLogTags returns the object tags for a relay log row.
 func BuildRelayLogTags(l *RelayLog) map[string]string {
-	tags := make(map[string]string, 6)
-	if l.RelayName != "" {
-		tags["relay_name"] = truncateTag(l.RelayName, 256)
-	}
-	if l.Kind != "" {
-		tags["kind"] = truncateTag(l.Kind, 256)
-	}
-	if l.Status != "" {
-		tags["status"] = truncateTag(l.Status, 256)
-	}
-	if l.VirtualKeyID != nil && *l.VirtualKeyID != "" {
-		tags["virtual_key_id"] = truncateTag(*l.VirtualKeyID, 256)
-	}
-	tags["has_error"] = "false"
-	if l.Status == "error" {
-		tags["has_error"] = "true"
-	}
-	tags["date"] = l.Timestamp.UTC().Format("2006-01-02")
-	return tags
+	return applyObjectTags(currentObjectTags().relay, l)
 }
 
 // Object key suffixes. The suffix records how the object is encoded, so a
@@ -1193,12 +1157,12 @@ func fieldsNeedHydration(fields []string) bool {
 	return false
 }
 
-// ensureHydrationFields appends id, timestamp, has_object, and content_hidden
-// to the projection if not already present, so hydrateLog can function
+// ensureHydrationFields appends id, timestamp, has_object, content_hidden and
+// object_store_id to the projection if not already present, so hydrateLog can function
 // correctly. content_hidden must always be selected: a projection that omits
 // it would zero-value the flag and hydrate a hidden log.
 func ensureHydrationFields(fields []string) []string {
-	required := [4]string{"id", "timestamp", "has_object", "content_hidden"}
+	required := [5]string{"id", "timestamp", "has_object", "content_hidden", "object_store_id"}
 	have := make(map[string]struct{}, len(fields))
 	for _, f := range fields {
 		have[f] = struct{}{}

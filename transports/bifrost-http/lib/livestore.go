@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"sync"
 
 	"github.com/maximhq/bifrost/core/schemas"
@@ -29,6 +30,12 @@ func SetLiveStore(store *livestore.Store) {
 	presetStoreMu.Lock()
 	presetStore = store
 	presetStoreMu.Unlock()
+}
+
+// RoleLabel is the live-store label of what a table holds for the callers of one role, so a change to
+// the role's permissions clears it with one Store.DeleteByLabel.
+func RoleLabel(roleID uint) string {
+	return livestore.EncodeKey("role", strconv.FormatUint(uint64(roleID), 10))
 }
 
 // LiveStoreLoadHook runs once LoadConfig has written everything it writes to the config store,
@@ -269,30 +276,36 @@ func (b *bootConfig) uniqueKeyIDs() error {
 	return nil
 }
 
-// AdminRetry is the refresh options for an admin write re-reading the rows it just wrote:
-// RetryErrorsWithin with livestore's DefaultWriteRetryBudget and DefaultWriteRetryWait, the bounds
-// every writer shares. A failed read is retried until the context's deadline or, when it has none,
-// as a *fasthttp.RequestCtx does not, for a few seconds. A missing row is not retried: this node
-// just wrote it, so a row it cannot find was deleted since, and its record is removed as on any
-// refresh. When the retries run out the refresh returns the read's error, the previous record
-// stays, and the write answers 500. A peer applying a change made elsewhere has no one waiting and
-// uses DBLookupRetry's longer run. Callers spread it: Refresh(ctx, refs, AdminRetry()...).
-func AdminRetry() []livestore.RefreshOption {
-	return []livestore.RefreshOption{livestore.RetryErrorsWithin(livestore.DefaultWriteRetryBudget, livestore.DefaultWriteRetryWait)}
+// RefreshRetry is the one set of refresh options every write's re-read uses, on the node that took
+// the write and on a peer applying its message, and that a read of a row before a reload or of a
+// whole table uses too: a read that fails with an error is retried
+// livestore.DefaultWriteRetryWait apart until the context's deadline or, when it has none, as a
+// *fasthttp.RequestCtx does not, for livestore.DefaultWriteRetryBudget; and a row the read does
+// not find is read again DBLookupMaxRetries times, DBLookupDelay apart, when memory holds no record
+// for it (a row written elsewhere may not be readable here yet), then its record is removed. A row
+// whose record memory holds and that the read does not find was deleted, and its record is removed
+// at once (livestore.RetryMissing). When the retries run out the refresh returns the read's error,
+// the previous record stays, and the write answers 500. Callers spread it:
+// Refresh(ctx, refs, RefreshRetry()...).
+func RefreshRetry() []livestore.RefreshOption {
+	return []livestore.RefreshOption{
+		livestore.RetryMissing(DBLookupMaxRetries, DBLookupDelay),
+		livestore.RetryErrorsWithin(livestore.DefaultWriteRetryBudget, livestore.DefaultWriteRetryWait),
+	}
 }
 
 // RefreshLiveStore brings the rows a write just committed into the live store, with what refreshes
-// with them: one Refresh of refs, retried with AdminRetry unless opts are given, which then apply
+// with them: one Refresh of refs, retried with RefreshRetry unless opts are given, which then apply
 // instead. When the read still fails, memory keeps the previous records and the error says the
-// write was saved but not loaded: it is a *SavedNotAppliedError, and for a row that is missing it
-// also matches configstore.ErrNotFound. A nil live store is that error too: the write stands either
+// write was saved but not loaded: it is a *SavedNotAppliedError, and for a row a livestore.KeepMissing
+// refresh did not find it also matches configstore.ErrNotFound. A nil live store is that error too: the write stands either
 // way.
 func RefreshLiveStore(ctx context.Context, live *livestore.Store, refs []livestore.Ref, opts ...livestore.RefreshOption) error {
 	if live == nil {
 		return &SavedNotAppliedError{Err: livestore.ErrNoLiveStore}
 	}
 	if len(opts) == 0 {
-		opts = AdminRetry()
+		opts = RefreshRetry()
 	}
 	err := live.Refresh(ctx, refs, opts...)
 	if err == nil {
@@ -302,18 +315,6 @@ func RefreshLiveStore(ctx context.Context, live *livestore.Store, refs []livesto
 		err = fmt.Errorf("%w: %w", configstore.ErrNotFound, err)
 	}
 	return &SavedNotAppliedError{Err: err}
-}
-
-// DBLookupRetry is the refresh options for applying a change made elsewhere, whose row may not be
-// readable yet and whose failed read has no caller to report to: a row not found, or a read that
-// fails with an error, is retried DBLookupMaxRetries times, 2*DBLookupDelay apart, the same wait
-// the reload wrappers give their own row reads, and a missing row is never removed. Callers spread
-// it: Refresh(ctx, refs, DBLookupRetry()...).
-func DBLookupRetry() []livestore.RefreshOption {
-	return []livestore.RefreshOption{
-		livestore.RetryMissing(DBLookupMaxRetries, 2*DBLookupDelay),
-		livestore.RetryErrors(DBLookupMaxRetries, 2*DBLookupDelay),
-	}
 }
 
 // mcpClientExists reports whether b holds an MCP client with this name.
