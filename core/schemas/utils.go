@@ -1,6 +1,7 @@
 package schemas
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"math/rand/v2"
@@ -10,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode"
 )
 
 // Ptr creates a pointer to any value.
@@ -3063,4 +3065,53 @@ func SameBaseModel(a, b string) bool {
 
 	// Compare normalized base names.
 	return BaseModelName(a) == BaseModelName(b)
+}
+
+// ProviderModel identifies a model on a configured provider. Model is the full upstream ID.
+type ProviderModel struct {
+	Provider ModelProvider `json:"provider"`
+	Model    string        `json:"model"`
+}
+
+// ParseQualifiedModel reads a provider/model header.
+func ParseQualifiedModel(value string) ProviderModel {
+	provider, model, _ := strings.Cut(value, "/")
+	return ProviderModel{Provider: ModelProvider(provider), Model: model}
+}
+
+// Valid matches the config schema: no whitespace anywhere and no slash in the provider.
+func (m ProviderModel) Valid() bool {
+	return m.Provider != "" && m.Model != "" && !strings.Contains(string(m.Provider), "/") &&
+		!strings.ContainsFunc(string(m.Provider), unicode.IsSpace) && !strings.ContainsFunc(m.Model, unicode.IsSpace)
+}
+
+func (m ProviderModel) QualifiedName() string {
+	return string(m.Provider) + "/" + m.Model
+}
+
+// SafeguardsClassifier configures both roles of gateway tool-use review.
+type SafeguardsClassifier struct {
+	Classifier ProviderModel `json:"classifier"`
+	Reviewer   ProviderModel `json:"reviewer"`
+}
+
+func (c *SafeguardsClassifier) Valid() bool {
+	return c == nil || c.Classifier.Valid() && c.Reviewer.Valid()
+}
+
+// UnmarshalJSON requires a complete model selection for both roles.
+func (c *SafeguardsClassifier) UnmarshalJSON(data []byte) error {
+	type fields SafeguardsClassifier
+	var decoded fields
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&decoded); err != nil {
+		return err
+	}
+	pair := SafeguardsClassifier(decoded)
+	if !pair.Valid() {
+		return fmt.Errorf("classifier and reviewer each require a provider and model")
+	}
+	*c = pair
+	return nil
 }

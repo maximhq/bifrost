@@ -323,6 +323,7 @@ func (s *RDBConfigStore) UpdateClientConfig(ctx context.Context, config *ClientC
 		LogRetentionDays:                          config.LogRetentionDays,
 		EnforceAuthOnInference:                    config.EnforceAuthOnInference,
 		DualCredentialConflictBehavior:            config.DualCredentialConflictBehavior,
+		SafeguardsClassifier:                      config.SafeguardsClassifier,
 		ExtraFieldsPlacement:                      config.ExtraFieldsPlacement,
 		EnforceGovernanceHeader:                   config.EnforceGovernanceHeader,
 		EnforceSCIMAuth:                           config.EnforceSCIMAuth,
@@ -655,6 +656,7 @@ func (s *RDBConfigStore) GetClientConfig(ctx context.Context) (*ClientConfig, er
 		LogRetentionDays:               dbConfig.LogRetentionDays,
 		EnforceAuthOnInference:         dbConfig.EnforceAuthOnInference,
 		DualCredentialConflictBehavior: dbConfig.DualCredentialConflictBehavior,
+		SafeguardsClassifier:           dbConfig.SafeguardsClassifier,
 		ExtraFieldsPlacement:           dbConfig.ExtraFieldsPlacement,
 		EnforceGovernanceHeader:        dbConfig.EnforceGovernanceHeader,
 		EnforceSCIMAuth:                dbConfig.EnforceSCIMAuth,
@@ -837,6 +839,7 @@ func (s *RDBConfigStore) UpdateProvidersConfig(ctx context.Context, providers ma
 			RawRequestResponseMode:   string(providerConfig.RawRequestResponseMode),
 			CustomProviderConfig:     providerConfig.CustomProviderConfig,
 			OpenAIConfig:             providerConfig.OpenAIConfig,
+			SafeguardsClassifier:     providerConfig.SafeguardsClassifier,
 			PromptCache:              providerConfig.PromptCache,
 			InjectedTools:            providerConfig.InjectedTools,
 			Passthrough:              providerConfig.Passthrough,
@@ -1135,6 +1138,7 @@ func (s *RDBConfigStore) UpdateProvider(ctx context.Context, provider schemas.Mo
 	dbProvider.RawRequestResponseMode = string(configCopy.RawRequestResponseMode)
 	dbProvider.CustomProviderConfig = configCopy.CustomProviderConfig
 	dbProvider.OpenAIConfig = configCopy.OpenAIConfig
+	dbProvider.SafeguardsClassifier = configCopy.SafeguardsClassifier
 	dbProvider.PromptCache = configCopy.PromptCache
 	dbProvider.InjectedTools = configCopy.InjectedTools
 	dbProvider.Passthrough = configCopy.Passthrough
@@ -1341,6 +1345,7 @@ func (s *RDBConfigStore) AddProvider(ctx context.Context, provider schemas.Model
 		RawRequestResponseMode:   string(configCopy.RawRequestResponseMode),
 		CustomProviderConfig:     configCopy.CustomProviderConfig,
 		OpenAIConfig:             configCopy.OpenAIConfig,
+		SafeguardsClassifier:     configCopy.SafeguardsClassifier,
 		PromptCache:              configCopy.PromptCache,
 		InjectedTools:            configCopy.InjectedTools,
 		Passthrough:              configCopy.Passthrough,
@@ -1532,6 +1537,7 @@ func (s *RDBConfigStore) GetProvidersConfig(ctx context.Context) (map[schemas.Mo
 			RawRequestResponseMode:   schemas.RawRequestResponseMode(dbProvider.RawRequestResponseMode),
 			CustomProviderConfig:     dbProvider.CustomProviderConfig,
 			OpenAIConfig:             dbProvider.OpenAIConfig,
+			SafeguardsClassifier:     dbProvider.SafeguardsClassifier,
 			PromptCache:              dbProvider.PromptCache,
 			InjectedTools:            dbProvider.InjectedTools,
 			Passthrough:              dbProvider.Passthrough,
@@ -1570,6 +1576,7 @@ func (s *RDBConfigStore) GetProviderConfig(ctx context.Context, provider schemas
 		RawRequestResponseMode:   schemas.RawRequestResponseMode(dbProvider.RawRequestResponseMode),
 		CustomProviderConfig:     dbProvider.CustomProviderConfig,
 		OpenAIConfig:             dbProvider.OpenAIConfig,
+		SafeguardsClassifier:     dbProvider.SafeguardsClassifier,
 		PromptCache:              dbProvider.PromptCache,
 		InjectedTools:            dbProvider.InjectedTools,
 		Passthrough:              dbProvider.Passthrough,

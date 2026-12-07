@@ -2016,6 +2016,13 @@ func TestListModels_DecisionsAzureListsDecisionModels(t *testing.T) {
 	catalog.SetKeyConfigForProvider(schemas.Azure, []schemas.Key{key})
 	h.inMemoryStore.ModelCatalog = catalog
 
+	if !h.inMemoryStore.SupportsClassifierScore(schemas.Azure, "Microsoft-Decision-1") {
+		t.Error("Microsoft decision model alias must be eligible for the ten-level severity rubric")
+	}
+	if !h.inMemoryStore.SupportsClassifierScore(schemas.Azure, "gpt-6-luna") {
+		t.Error("Azure's OpenAI decision route must remain eligible")
+	}
+
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.SetMethod("GET")
 	ctx.Request.SetRequestURI("/api/models?provider=azure&decisions=true&limit=10")
