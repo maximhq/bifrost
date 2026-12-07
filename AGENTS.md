@@ -235,6 +235,8 @@ Client HTTP Request
   6. For a collection, on a gateway without a config store, add its records to `bootConfig.records` (settings kinds through `bootConfig.settingsRecords`), or say there that it is skipped and keep the loader's early return and warning. A settings kind also gets its accessor on `lib.Config` and its singleton in `Store.Singletons`.
   7. Extend `TestConfigJSONContentPerMode` (`lib/configcontent_test.go`), which pins what each mode loads for every kind `bootConfig` holds.
 
+  Every field config.json can set on an entry that boot compares by hash (a provider key, an MCP client, a relay, a virtual key and the other `Generate...Hash` kinds in `framework/configstore/clientconfig.go`) is written into that hash, or an edit to it in config.json reads as unchanged and is never synced. Each new field gets a case in the kind's hash test (`TestGenerateRelayHash`, `TestGenerateMCPClientHash_*`, ...), and a merge keeps the blocks both sides added to a hash function.
+
   `TestRepositoryKeepsDataInTheLiveStore` (`tests/rawmaps`, a module of its own; run it with `cd tests/rawmaps && GOWORK=off go test -count=1 ./...`; without `-count=1` Go reports a cached pass, since it does not notice changed files outside the test module) fails on a new `sync.Map` field or package-level `sync.Map`, a map on a struct with a mutex, maps behind an atomic pointer, or a package-level map a function writes; when one genuinely cannot go in the store, add it to `tests/rawmaps/allowlist.txt` with its group and reason.
 
 - **Writes reach memory the same way for every entity**: after a database write, the live store is updated by one of three rules, whatever the entity:

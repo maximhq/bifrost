@@ -2623,6 +2623,28 @@ func GenerateMCPClientHash(m tables.TableMCPClient) (string, error) {
 		hash.Write(data)
 	}
 
+	// Same for the client_credentials block.
+	if m.ClientCredentialsJSON != nil && *m.ClientCredentialsJSON != "" {
+		hash.Write([]byte(*m.ClientCredentialsJSON))
+	} else if m.ClientCredentials != nil {
+		data, err := json.Marshal(m.ClientCredentials)
+		if err != nil {
+			return "", err
+		}
+		hash.Write(data)
+	}
+
+	// Same for the aws_sigv4 block.
+	if m.AWSSigV4JSON != nil && *m.AWSSigV4JSON != "" {
+		hash.Write([]byte(*m.AWSSigV4JSON))
+	} else if m.AWSSigV4 != nil {
+		data, err := json.Marshal(m.AWSSigV4)
+		if err != nil {
+			return "", err
+		}
+		hash.Write(data)
+	}
+
 	// Hash openapi_config so a changed spec, upstream, credential set or option
 	// in config.json drifts the hash and triggers reconciliation. The spec is
 	// hashed by content (or by its file reference when the content was not
@@ -3015,7 +3037,7 @@ func GenerateRelayHash(cfg *schemas.RelayConfig) (string, error) {
 		hash.Write(data)
 	}
 
-	// Hash Routes in file order (the first match wins); route headers are a map, so sort keys
+	// Hash Routes in file order (order still breaks ties between equally specific routes); route headers are a map, so sort keys
 	if len(cfg.Routes) > 0 {
 		data, err := providerUtils.MarshalSorted(cfg.Routes)
 		if err != nil {
@@ -3033,6 +3055,16 @@ func GenerateRelayHash(cfg *schemas.RelayConfig) (string, error) {
 	// Hash IgnoreUpstreamCost
 	if cfg.IgnoreUpstreamCost {
 		hash.Write([]byte("ignoreUpstreamCost"))
+	}
+
+	// Hash BodyOverrides; a map, so sort keys
+	if len(cfg.BodyOverrides) > 0 {
+		data, err := providerUtils.MarshalSorted(cfg.BodyOverrides)
+		if err != nil {
+			return "", err
+		}
+		hash.Write([]byte("bodyOverrides:"))
+		hash.Write(data)
 	}
 
 	return hex.EncodeToString(hash.Sum(nil)), nil

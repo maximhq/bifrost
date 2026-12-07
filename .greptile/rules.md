@@ -34,6 +34,7 @@ When reviewing a PR, first identify which Bifrost area is touched:
 - `AllowedRequests == nil` means all operations are allowed. Non-nil values only allow explicitly true fields.
 - Do not set Bifrost reserved context keys from handlers or plugins.
 - `transports/config.schema.json` is the source of truth for config fields.
+- Every field config.json can set on an entry boot compares by hash goes into that kind's `Generate...Hash` in `framework/configstore/clientconfig.go`, with a case in its hash test, or an edit to it in config.json is never synced. Flag a new config field the hash skips, and in a merge, a hash function that lost a block either side has.
 - Config duration fields serialized as JSON must use milliseconds even when represented as `time.Duration` in Go. Mutable config maps such as `ExtraHeaders` must be defensively copied.
 - Whenever a migration is added or changed, verify it avoids deadlocks and long blocking locks on large tables. Index creation in migrations must be concurrent where the database supports it.
 - If a migration cannot be rolled back, explicitly flag it as non-rollbackable.
