@@ -2133,6 +2133,13 @@ func (request *BedrockConverseRequest) ToBifrostResponsesRequest(ctx *schemas.Bi
 		}
 	}
 
+	// Carry the requested service tier; the Converse egress sends it on only
+	// when the model's datasheet row lists it (bedrockServiceTierForModel).
+	if request.ServiceTier != nil && request.ServiceTier.Type != "" {
+		tier := mapBedrockServiceTierToBifrost(request.ServiceTier.Type)
+		bifrostReq.Params.ServiceTier = &tier
+	}
+
 	// Convert tool config
 	if request.ToolConfig != nil && len(request.ToolConfig.Tools) > 0 {
 		for _, tool := range request.ToolConfig.Tools {
@@ -3269,6 +3276,16 @@ func ToBedrockConverseResponseWithContext(bifrostCtx *schemas.BifrostContext, bi
 	// Set metrics
 	if bifrostResp.ExtraFields.Latency > 0 {
 		bedrockResp.Metrics.LatencyMs = bifrostResp.ExtraFields.Latency
+	}
+
+	// Echo the tier that served the request, as Bedrock does. Only Bedrock's
+	// own tiers are echoed: "auto" and other providers' tiers have no Converse
+	// spelling.
+	if bifrostResp.ServiceTier != nil && *bifrostResp.ServiceTier != schemas.BifrostServiceTierAuto {
+		switch tier := mapBifrostServiceTierToBedrock(*bifrostResp.ServiceTier); tier {
+		case BedrockServiceTierTypePriority, BedrockServiceTierTypeDefault, BedrockServiceTierTypeFlex, BedrockServiceTierTypeReserved:
+			bedrockResp.ServiceTier = &BedrockServiceTier{Type: tier}
+		}
 	}
 
 	// Restore guardrail trace from provider extra fields

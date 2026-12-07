@@ -5,6 +5,7 @@
   <Warning>
   Breaking for Bedrock keys that list no buckets and serve virtual-key file, batch or `s3://` media requests. To keep accepting any bucket, set `"batch_s3_config": {"allow_any_bucket": true}` on the key, or list the buckets. In a cluster, upgrade every serving node before relying on the refusal: nodes on the old version keep accepting any bucket.
   </Warning>
+- [fix]: `/bedrock/model/{id}/converse` and `/converse-stream` carry the request's `serviceTier` to Bedrock (through the datasheet tier gate) instead of dropping it, and the converse response echoes the tier that served the request (#9535) [@Manoj7ar](https://github.com/Manoj7ar)
 - [fix]: warn once when the Bedrock HTTP client blocks a private endpoint
 - fix: anthropic - a non-streaming Claude response with thinking between server-tool calls keeps each thinking run where the model produced it, as its own reasoning item in /v1/responses output and in place on /anthropic/v1/messages when the raw response is not sent back, so sending that output back as the next input is no longer rejected with "thinking blocks ... cannot be modified"; a response that ends in thinking (a max_tokens stop) keeps that last thinking block (#10451) [@sangram-neubird](https://github.com/sangram-neubird)
 - fix: a retry or fallback stream that panics now ends with an error chunk and an error post-hook, even after an earlier attempt failed on its first chunk (#10202) (thanks [@ahmedabdou14](https://github.com/ahmedabdou14)!)
