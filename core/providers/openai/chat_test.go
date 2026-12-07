@@ -4297,11 +4297,29 @@ func assertRawToolParameters(t *testing.T, params *schemas.ToolFunctionParameter
 		t.Fatal("expected raw-backed tool parameters")
 	}
 
+	raw, err := params.MarshalJSON()
+	if err != nil {
+		t.Fatalf("marshal raw tool parameters: %v", err)
+	}
+	if string(raw) != want {
+		t.Fatalf("unexpected raw tool parameters:\n got: %s\nwant: %s", raw, want)
+	}
+
+	// The tinygo/wasm encoder compacts what MarshalJSON returns ({ } becomes {}), so the
+	// wrapper's output is compared with the expected schema encoded the same way.
+	expectedParams, err := schemas.NewRawToolFunctionParameters([]byte(want))
+	if err != nil {
+		t.Fatalf("create expected tool parameters: %v", err)
+	}
+	expected, err := schemas.Marshal(expectedParams)
+	if err != nil {
+		t.Fatalf("marshal expected tool parameters: %v", err)
+	}
 	marshaled, err := schemas.Marshal(params)
 	if err != nil {
 		t.Fatalf("marshal tool parameters: %v", err)
 	}
-	if string(marshaled) != want {
-		t.Fatalf("unexpected tool parameters:\n got: %s\nwant: %s", marshaled, want)
+	if string(marshaled) != string(expected) {
+		t.Fatalf("unexpected tool parameters:\n got: %s\nwant: %s", marshaled, expected)
 	}
 }
