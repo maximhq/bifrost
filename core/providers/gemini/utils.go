@@ -1827,7 +1827,18 @@ func withoutEmptyRootRequired(params *schemas.ToolFunctionParameters) *schemas.T
 }
 
 // boundGeminiInteractionsParameters bounds recursive maps in parameters that carry definitions.
+// Raw parameters are bounded as bytes and stay raw.
 func boundGeminiInteractionsParameters(params *schemas.ToolFunctionParameters) (*schemas.ToolFunctionParameters, error) {
+	if raw := params.RawJSON(); raw != nil {
+		if !gjson.GetBytes(raw, `\$defs`).Exists() && !gjson.GetBytes(raw, "definitions").Exists() {
+			return params, nil
+		}
+		out := schemas.BoundRecursiveToolSchemaMaps(raw)
+		if bytes.Equal(out, raw) {
+			return params, nil
+		}
+		return schemas.NewRawToolFunctionParameters(out)
+	}
 	if params == nil || (params.Defs.Len() == 0 && params.Definitions.Len() == 0) {
 		return params, nil
 	}

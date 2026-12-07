@@ -2078,6 +2078,21 @@ func TestStubsFallBackWhenTheUnionIsTooComplex(t *testing.T) {
 	}
 }
 
+// A Go caller can register a tool with raw parameters, which have no typed fields; the stub
+// still lists their arguments.
+func TestStubsShowRawParameters(t *testing.T) {
+	params, err := schemas.NewRawToolFunctionParameters([]byte(`{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}`))
+	if err != nil {
+		t.Fatalf("raw parameters: %v", err)
+	}
+	if got := formatPythonParams(stubParameters(params)); got != "id: str" {
+		t.Fatalf("formatPythonParams() = %q, want the raw schema's parameters", got)
+	}
+	if !params.HasRawJSON() {
+		t.Fatal("the caller's raw schema was changed")
+	}
+}
+
 // A union property renders as the Python union of its members, not Any.
 func TestJSONSchemaToPythonRendersUnions(t *testing.T) {
 	for _, tc := range []struct {
