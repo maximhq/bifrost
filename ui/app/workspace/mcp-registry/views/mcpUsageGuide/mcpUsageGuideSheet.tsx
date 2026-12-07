@@ -155,13 +155,15 @@ export function MCPUsageGuideSheet() {
 	// Keep the URL honest when the stored method is not one the gateway accepts
 	// (config changed, or a shared link from a differently configured instance).
 	// Waits for both sources availability is derived from, so a link carrying a
-	// still-valid method is not rewritten while the config is in flight, or after the
-	// provider lookup failed without an answer.
+	// still-valid method is not rewritten while the config is in flight. After the
+	// provider lookup failed without an answer, only an idp_token the gateway's auth
+	// mode would accept is kept, since the lookup could have made it valid.
 	useEffect(() => {
-		if (!open || !bifrostConfig || idpStatusPending || idpStatusFailed) return;
+		if (!open || !bifrostConfig || idpStatusPending) return;
+		if (idpStatusFailed && urlState.auth === "idp_token" && serverAuthMode !== "oauth") return;
 		if (availableAuthMethods.length === 0 || availableAuthMethods.includes(urlState.auth)) return;
 		setUrlState({ auth: availableAuthMethods[0] });
-	}, [availableAuthMethods, bifrostConfig, idpStatusFailed, idpStatusPending, open, setUrlState, urlState.auth]);
+	}, [availableAuthMethods, bifrostConfig, idpStatusFailed, idpStatusPending, open, serverAuthMode, setUrlState, urlState.auth]);
 
 	// Resolve the persisted virtual-key id into its full object, otherwise
 	// fall back to auto-selecting the first active key. Auto-selection is kept
