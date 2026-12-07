@@ -11,6 +11,7 @@
 // Not to be confused with relay-matrix.mjs, the pure half of run-relay-matrix.mjs.
 
 import { injectChainedVarGuards } from "./chained-vars.mjs";
+import { lit } from "./mcp-harness.mjs";
 import { routeScriptCallsThroughSetupToken } from "./setup-token.mjs";
 
 // Every request name ends with this, so a report row is recognisable as a relay case.
@@ -98,7 +99,7 @@ export const folder = (name, description, items) => ({ name, description, item: 
 // A fresh id per request, sent as x-request-id and as ?tag=.
 export const mint = (suffix) => [
   "// A fresh id per request: sent as x-request-id (the Relay Logs row id) and as ?tag= (the upstream fixture's hit counter).",
-  `pm.variables.set('relayReqId', 'relay-' + Date.now() + '-' + Math.floor(Math.random() * 1e6) + '-${suffix}');`,
+  `pm.variables.set('relayReqId', 'relay-' + Date.now() + '-' + Math.floor(Math.random() * 1e6) + ${sq(`-${suffix}`)});`,
 ];
 
 const headerList = (h) => Object.entries(h || {}).map(([key, value]) => ({ key, value }));
@@ -151,8 +152,15 @@ const J = { "Content-Type": "application/json" };
 const withData = (r) => (r.body && typeof r.body === "object" && !Array.isArray(r.body) && !("data" in r.body) ? { ...r, body: { ...r.body, data: [] } } : r);
 // A request body carrying the fixture's __reply program, plus any top-level fields.
 const reply = (r, extra = {}) => JSON.stringify({ ...extra, __reply: withData(r) });
-const sq = (s) => `'${s.replace(/\\/g, "\\\\").replace(/'/g, "\\'")}'`;
-const refusedLines = (label, text) => [`pm.test('${label}: the refusal explains why', function () { pm.expect(errMsg(), pm.response.text()).to.include(${JSON.stringify(text)}); });`, `neverRelayed('${label}');`];
+// SQ_ESCAPES are the characters sq writes as escapes: the quote and backslash, line breaks, and the
+// characters an inline script reads specially ("<" can end it at "</script", U+2028 and U+2029).
+const SQ_ESCAPES = { "\\": "\\\\", "'": "\\'", "\n": "\\n", "\r": "\\r", "<": "\\u003c", "\u2028": "\\u2028", "\u2029": "\\u2029" };
+
+// sq returns s as a single-quoted JavaScript string literal to splice into generated script source,
+// for test titles and labels: it evaluates to s wherever it lands, and text with none of SQ_ESCAPES
+// is written as is, so reports read the title as written.
+export const sq = (s) => `'${String(s).replace(/[\\'\n\r<\u2028\u2029]/g, (c) => SQ_ESCAPES[c])}'`;
+const refusedLines = (label, text) => [`pm.test(${sq(`${label}: the refusal explains why`)}, function () { pm.expect(errMsg(), pm.response.text()).to.include(${lit(text)}); });`, `neverRelayed(${sq(label)});`];
 
 // ---- Management API: one refused create per validation rule ----
 
@@ -239,7 +247,7 @@ function validationCase([desc, patch, want], i) {
     test: [
       "if (pm.response.code === 201) { api('DELETE', '/api/relays/' + encodeURIComponent(json().name), undefined, function (err, res) { pm.test('refused: the wrongly saved relay is deleted again', function () { pm.expect(err ? String(err) : res.code, err ? '' : res.text()).to.eql(204); }); }); }",
       "expectStatus(400, 'refused');",
-      `pm.test('refused: the message names the rule', function () { pm.expect(errMsg(), pm.response.text()).to.include(${JSON.stringify(want)}); });`,
+      `pm.test('refused: the message names the rule', function () { pm.expect(errMsg(), pm.response.text()).to.include(${lit(want)}); });`,
     ],
   });
 }
@@ -285,7 +293,7 @@ function previewCase({ name, status = 200, config = PREVIEW_CFG, sample, expect,
     method: "POST",
     path: "/api/relays/usage-preview",
     body: body || (config === null ? { sample } : { config, sample }),
-    test: body ? [`expectStatus(${status}, '${label}');`] : [`expectStatus(${status}, '${label}');`, "var out = json(); var dump = pm.response.text();", expect],
+    test: body ? [`expectStatus(${status}, ${sq(label)});`] : [`expectStatus(${status}, ${sq(label)});`, "var out = json(); var dump = pm.response.text();", expect],
   });
 }
 
@@ -334,10 +342,10 @@ export const PRICING_AFTER_CHARS = [
 // Asserts the call row's cost and units (null for none).
 const rowCheck = (label, cost, units, more = []) => [
   "relayLog(function (row) {",
-  `  pm.test('${label}: Relay Logs row', function () {`,
+  `  pm.test(${sq(`${label}: Relay Logs row`)}, function () {`,
   "    var dump = JSON.stringify(row);",
-  cost === null ? "    pm.expect(row.cost === undefined || row.cost === null, 'no cost: ' + dump).to.be.true;" : `    pm.expect(near(row.cost, ${cost}), 'cost should be ${cost}: ' + dump).to.be.true;`,
-  units === null ? "    pm.expect(row.units === undefined || row.units === null, 'no units: ' + dump).to.be.true;" : `    pm.expect(near(row.units, ${units}), 'units should be ${units}: ' + dump).to.be.true;`,
+  cost === null ? "    pm.expect(row.cost === undefined || row.cost === null, 'no cost: ' + dump).to.be.true;" : `    pm.expect(near(row.cost, ${cost}), ${sq(`cost should be ${cost}: `)} + dump).to.be.true;`,
+  units === null ? "    pm.expect(row.units === undefined || row.units === null, 'no units: ' + dump).to.be.true;" : `    pm.expect(near(row.units, ${units}), ${sq(`units should be ${units}: `)} + dump).to.be.true;`,
   ...more.map((l) => "    " + l),
   "  });",
   "});",
@@ -358,7 +366,7 @@ function pricingCase(r, tag) {
     headers: callHeaders(r),
     body: callBody(r),
     noRedirect: r.noRedirect,
-    test: [`expectStatus(${r.status || 200}, '${r.label}');`, ...(r.also || []), ...(r.refused ? refusedLines(r.label, r.refused) : []), ...(r.cost !== undefined ? rowCheck(r.label, r.cost, r.units, r.rowMore) : [])],
+    test: [`expectStatus(${r.status || 200}, ${sq(r.label)});`, ...(r.also || []), ...(r.refused ? refusedLines(r.label, r.refused) : []), ...(r.cost !== undefined ? rowCheck(r.label, r.cost, r.units, r.rowMore) : [])],
   });
 }
 
@@ -396,14 +404,14 @@ export const ROUTING_CASES = [
 function routingCase(r, tag) {
   const test = r.route
     ? [
-        `expectStatus(200, '${r.label}');`,
-        `relayLog(function (row) { pm.test('${r.label}: the ${r.route} route priced the call', function () { var dump = JSON.stringify(row); pm.expect(row.route_path, dump).to.eql(${JSON.stringify(r.route)}); pm.expect(near(row.cost, ${r.cost}), 'cost should be ${r.cost}: ' + dump).to.be.true; }); });`,
-        ...(r.upstreamPath ? [`pm.test('${r.label}: the upstream received ${r.upstreamPath}', function () { pm.expect(json().path, pm.response.text()).to.eql(${JSON.stringify(r.upstreamPath)}); });`] : []),
+        `expectStatus(200, ${sq(r.label)});`,
+        `relayLog(function (row) { pm.test(${sq(`${r.label}: the ${r.route} route priced the call`)}, function () { var dump = JSON.stringify(row); pm.expect(row.route_path, dump).to.eql(${lit(r.route)}); pm.expect(near(row.cost, ${r.cost}), ${sq(`cost should be ${r.cost}: `)} + dump).to.be.true; }); });`,
+        ...(r.upstreamPath ? [`pm.test(${sq(`${r.label}: the upstream received ${r.upstreamPath}`)}, function () { pm.expect(json().path, pm.response.text()).to.eql(${lit(r.upstreamPath)}); });`] : []),
       ]
     : [
-        `expectStatus(${r.status}, '${r.label}');`,
-        ...(r.error ? [`pm.test('${r.label}: ${r.error[0]}', function () { pm.expect(errMsg(), pm.response.text()).to.include(${sq(r.error[1])}); });`] : []),
-        ...(r.relayed ? [] : [`neverRelayed('${r.label}');`]),
+        `expectStatus(${r.status}, ${sq(r.label)});`,
+        ...(r.error ? [`pm.test(${sq(`${r.label}: ${r.error[0]}`)}, function () { pm.expect(errMsg(), pm.response.text()).to.include(${sq(r.error[1])}); });`] : []),
+        ...(r.relayed ? [] : [`neverRelayed(${sq(r.label)});`]),
       ];
   return relayCall({ name: r.name, tag, method: r.method, relay: r.relay || ROUTES, path: r.path, headers: r.headers, body: r.body, test: [...test, ...(r.also || [])] });
 }
@@ -439,9 +447,9 @@ const BODY_SHAPES = [
 ];
 
 const expectForced = (label, extra = "") => [
-  `pm.test('${label}: every forced value reached the upstream with its JSON type', function () {`,
+  `pm.test(${sq(`${label}: every forced value reached the upstream with its JSON type`)}, function () {`,
   "  var b = sentBody();",
-  `  var want = ${JSON.stringify(FORCED)};`,
+  `  var want = ${lit(FORCED)};`,
   "  Object.keys(want).forEach(function (k) { pm.expect(b[k], k + ': ' + pm.response.text()).to.eql(want[k]); });",
   "  pm.expect(b.deep && b.deep.er && b.deep.er.leaf, 'deep.er.leaf: ' + pm.response.text()).to.eql(true);",
   extra,
@@ -449,10 +457,10 @@ const expectForced = (label, extra = "") => [
 ];
 
 const viaClient = (label, spec, lines) => [
-  `var spec = ${JSON.stringify(spec)};`,
+  `var spec = ${lit(spec)};`,
   "spec.url = BASE + '/relay/' + pm.collectionVariables.get('relayGapBody') + '/v1/echo';",
   "pm.sendRequest({ url: UPSTREAM + '/__relay/send', method: 'POST', header: { 'Content-Type': 'application/json' }, body: { mode: 'raw', raw: JSON.stringify(spec) } }, function (err, res) {",
-  `  pm.test('${label}: the fixture client reached the relay', function () { pm.expect(err ? String(err) : res.code, err ? '' : res.text()).to.eql(200); });`,
+  `  pm.test(${sq(`${label}: the fixture client reached the relay`)}, function () { pm.expect(err ? String(err) : res.code, err ? '' : res.text()).to.eql(200); });`,
   "  var out = res.json(); var echo = {}; try { echo = JSON.parse(out.body); } catch (e) {}",
   "  var b = {}; try { b = JSON.parse(echo.body || '{}'); } catch (e) {}",
   ...lines.map((l) => "  " + l),
@@ -461,7 +469,7 @@ const viaClient = (label, spec, lines) => [
 
 function bodyCase(r, tag) {
   if (r.kind === "client") return check({ name: r.name, test: viaClient(r.label, r.spec, r.lines) });
-  const test = r.kind === "forced" ? [`expectStatus(200, '${r.label}');`, ...expectForced(r.label, r.extra)] : [`expectStatus(400, '${r.label}');`, ...refusedLines(r.label, r.refused)];
+  const test = r.kind === "forced" ? [`expectStatus(200, ${sq(r.label)});`, ...expectForced(r.label, r.extra)] : [`expectStatus(400, ${sq(r.label)});`, ...refusedLines(r.label, r.refused)];
   return relayCall({ name: r.name, tag, method: r.method, relay: BODY, path: "/v1/echo", headers: r.headers, body: r.body, pre: r.pre, test });
 }
 
@@ -487,45 +495,65 @@ export const ROUTE_GRANT_CASES = [
     name: "the relay API returns each route's pinned ID",
     label: "route ids",
     api: `/api/relays/${ROUTE_RELAY}`,
-    check: `var ids = (json().routes || []).map(function (r) { return r.id; }); pm.expect(ids, pm.response.text()).to.eql(['${ROUTE_ALLOWED_ID}', '${ROUTE_DENIED_ID}']);`,
+    check: `var ids = (json().routes || []).map(function (r) { return r.id; }); pm.expect(ids, pm.response.text()).to.eql([${sq(ROUTE_ALLOWED_ID)}, ${sq(ROUTE_DENIED_ID)}]);`,
   },
   {
     name: "the virtual key API returns the routes a grant names",
     label: "grant routes",
     api: "/api/governance/virtual-keys/vk-harness-relay-route",
-    check: `var vk = json().virtual_key || json(); var g = (vk.relay_configs || []).filter(function (x) { return x.relay_name === '${ROUTE_RELAY}'; })[0] || {}; pm.expect(g.routes, pm.response.text()).to.eql(['${ROUTE_ALLOWED_ID}']); pm.expect((vk.relay_grants || []).map(function (x) { return x.relay_name; }), 'relay_grants lists only whole relays').to.not.include('${ROUTE_RELAY}');`,
+    check: `var vk = json().virtual_key || json(); var g = (vk.relay_configs || []).filter(function (x) { return x.relay_name === ${sq(ROUTE_RELAY)}; })[0] || {}; pm.expect(g.routes, pm.response.text()).to.eql([${sq(ROUTE_ALLOWED_ID)}]); pm.expect((vk.relay_grants || []).map(function (x) { return x.relay_name; }), 'relay_grants lists only whole relays').to.not.include(${sq(ROUTE_RELAY)});`,
   },
   {
     name: "the virtual key API still lists a whole-relay grant under the deprecated relay_grants",
     label: "relay_grants view",
     api: "/api/governance/virtual-keys/vk-harness-relay-all",
-    check: `var vk = json().virtual_key || json(); pm.expect((vk.relay_grants || []).map(function (x) { return x.relay_name; }), pm.response.text()).to.include('${ROUTE_RELAY}'); var g = (vk.relay_configs || []).filter(function (x) { return x.relay_name === '${ROUTE_RELAY}'; })[0] || {}; pm.expect(g.routes).to.eql(['*']);`,
+    check: `var vk = json().virtual_key || json(); pm.expect((vk.relay_grants || []).map(function (x) { return x.relay_name; }), pm.response.text()).to.include(${sq(ROUTE_RELAY)}); var g = (vk.relay_configs || []).filter(function (x) { return x.relay_name === ${sq(ROUTE_RELAY)}; })[0] || {}; pm.expect(g.routes).to.eql(['*']);`,
   },
 ];
 
 function routeGrantCase(r, tag) {
   if (r.api) {
-    return apiCall({ name: r.name, path: r.api, test: [`expectStatus(200, '${r.label}');`, `pm.test(${sq(`${r.label}: ${r.name}`)}, function () { ${r.check} });`] });
+    return apiCall({ name: r.name, path: r.api, test: [`expectStatus(200, ${sq(r.label)});`, `pm.test(${sq(`${r.label}: ${r.name}`)}, function () { ${r.check} });`] });
   }
   const test = r.status
-    ? [`expectStatus(${r.status}, '${r.label}');`, ...refusedLines(r.label, r.error)]
-    : [`expectStatus(200, '${r.label}');`];
+    ? [`expectStatus(${r.status}, ${sq(r.label)});`, ...refusedLines(r.label, r.error)]
+    : [`expectStatus(200, ${sq(r.label)});`];
   return relayCall({ name: r.name, tag, relay: ROUTE_RELAY, path: r.path, headers: { "x-bf-vk": r.key, ...J }, body: "{}", test });
 }
 
 // ---- Table blocks ----
 
 // tag prefixes the per-request id so a Relay Logs row can be traced back to its row here.
+// NUMERIC_FIELDS are the row fields written into scripts as bare numbers: an HTTP status, a cost and
+// a unit count. A cost or unit count may also be null, meaning none is expected.
+const NUMERIC_FIELDS = { status: (v) => Number.isInteger(v) && v >= 100 && v <= 599, cost: Number.isFinite, units: Number.isFinite };
+
+// checkedRow returns row unchanged after checking that every numeric field it sets holds a number,
+// and throws naming the row and field otherwise, so a mistyped table value fails the generator
+// instead of changing a generated script. Array rows (the validation rules) carry no such field.
+export function checkedRow(row) {
+  if (Array.isArray(row)) return row;
+  for (const [field, ok] of Object.entries(NUMERIC_FIELDS)) {
+    const v = row[field];
+    if (v === undefined || (v === null && field !== "status")) continue;
+    if (!ok(v)) throw new Error(`relay-harness: row ${JSON.stringify(row.name)} has ${field} ${typeof v === "number" ? String(v) : JSON.stringify(v)}, which must be ${field === "status" ? "an HTTP status code" : "a finite number"}`);
+  }
+  return row;
+}
+
+// checked wraps a row builder so every row is checked by checkedRow before it is built.
+const checked = (build) => (row, ...rest) => build(checkedRow(row), ...rest);
+
 export const RELAY_MATRIX_BLOCKS = [
-  { tag: "rgrant", rows: ROUTE_GRANT_CASES, build: routeGrantCase },
-  { tag: "route", rows: ROUTING_CASES, build: routingCase },
-  { tag: "price", rows: PRICING_BEFORE_CHARS, build: pricingCase },
-  { tag: "price-b", rows: PRICING_AFTER_CHARS, build: pricingCase },
-  { tag: "body", rows: BODY_TYPES, build: bodyCase },
-  { tag: "body-empty", rows: BODY_EMPTY, build: bodyCase },
-  { tag: "body-shape", rows: BODY_SHAPES, build: bodyCase },
+  { tag: "rgrant", rows: ROUTE_GRANT_CASES, build: checked(routeGrantCase) },
+  { tag: "route", rows: ROUTING_CASES, build: checked(routingCase) },
+  { tag: "price", rows: PRICING_BEFORE_CHARS, build: checked(pricingCase) },
+  { tag: "price-b", rows: PRICING_AFTER_CHARS, build: checked(pricingCase) },
+  { tag: "body", rows: BODY_TYPES, build: checked(bodyCase) },
+  { tag: "body-empty", rows: BODY_EMPTY, build: checked(bodyCase) },
+  { tag: "body-shape", rows: BODY_SHAPES, build: checked(bodyCase) },
   { tag: "invalid", rows: VALIDATION_RULES, build: (r, _tag, i) => validationCase(r, i) },
-  { tag: "preview", rows: PREVIEW_CASES, build: previewCase },
+  { tag: "preview", rows: PREVIEW_CASES, build: checked(previewCase) },
 ];
 
 // The requests of one block, in order.
@@ -548,7 +576,7 @@ export const SETUP_TOKEN_VAR = "setupToken";
 // Sends the setup token on every request. While dashboard auth is not active, OSS refuses each /api
 // call without it; relay and health routes ignore it.
 export const COLLECTION_PRE = [
-  `var __setupToken = pm.variables.get('${SETUP_TOKEN_VAR}');`,
+  `var __setupToken = pm.variables.get(${sq(SETUP_TOKEN_VAR)});`,
   "if (__setupToken) {",
   "  pm.request.headers.upsert({ key: 'X-Bifrost-Setup-Token', value: __setupToken });",
   "}",
