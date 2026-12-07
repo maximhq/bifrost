@@ -79,6 +79,8 @@ CHAOS_PORT="8494"
 CHAOS_TLS_PORT=""
 INPUT_PORT="8496"
 APPS_PORT="8497"
+PROXY_PORT="8498"
+WELLKNOWN_AS_PORT="8499"
 FOLDER=""
 REPORTERS="cli"
 VERBOSE=""
@@ -96,6 +98,8 @@ while [[ $# -gt 0 ]]; do
         --chaos-tls-port) CHAOS_TLS_PORT="$2"; shift 2 ;;
         --input-port) INPUT_PORT="$2"; shift 2 ;;
         --apps-port) APPS_PORT="$2"; shift 2 ;;
+        --proxy-port) PROXY_PORT="$2"; shift 2 ;;
+        --wellknown-as-port) WELLKNOWN_AS_PORT="$2"; shift 2 ;;
         --folder) FOLDER="$2"; shift 2 ;;
         --html) REPORTERS="${REPORTERS},html"; shift ;;
         --json) REPORTERS="${REPORTERS},json"; shift ;;
@@ -111,6 +115,8 @@ while [[ $# -gt 0 ]]; do
             echo "  --chaos-tls-port <p>  HTTPS fleet port (default: fleet port + 1)"
             echo "  --input-port <p>  Port for the input-required MCP server (default: 8496)"
             echo "  --apps-port <p>   Port for the MCP Apps server (default: 8497)"
+            echo "  --proxy-port <p>  Port for the mcpchaos forward proxy (default: 8498)"
+            echo "  --wellknown-as-port <p>  Port for the Auth0 and Entra token endpoint stand-ins (default: 8499)"
             echo "  --folder <name>   Run only this collection folder (e.g. \"ADM\" or \"ADM-05 ...\")"
             echo "  --html            Generate HTML report"
             echo "  --json            Generate JSON report"
@@ -153,9 +159,10 @@ CHAOS_PID=""
 CHAOS_DIR=""
 INPUT_PID=""
 APPS_PID=""
+WELLKNOWN_AS_PID=""
 
 cleanup() {
-    for pid in "$SERVER_PID" "$CHAOS_PID" "$INPUT_PID" "$APPS_PID"; do
+    for pid in "$SERVER_PID" "$CHAOS_PID" "$INPUT_PID" "$APPS_PID" "$WELLKNOWN_AS_PID"; do
         if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
             kill "$pid" 2>/dev/null || true
             wait "$pid" 2>/dev/null || true
@@ -193,12 +200,28 @@ if port_in_use "$CHAOS_TLS_PORT"; then
     echo "Error: TLS port $CHAOS_TLS_PORT is already in use; pass --chaos-tls-port"
     exit 1
 fi
-if [[ "$INPUT_PORT" == "$CHAOS_PORT" || "$INPUT_PORT" == "$CHAOS_TLS_PORT" ]]; then
-    echo -e "${RED}Error: --input-port $INPUT_PORT is also an mcpchaos fleet port; pass another${NC}"
+if [[ "$INPUT_PORT" == "$CHAOS_PORT" || "$INPUT_PORT" == "$CHAOS_TLS_PORT" || "$INPUT_PORT" == "$PORT" ]]; then
+    echo -e "${RED}Error: --input-port $INPUT_PORT is also an mcpchaos fleet port or the gateway port; pass another${NC}"
     exit 1
 fi
-if [[ "$APPS_PORT" == "$CHAOS_PORT" || "$APPS_PORT" == "$CHAOS_TLS_PORT" || "$APPS_PORT" == "$INPUT_PORT" ]]; then
+if [[ "$APPS_PORT" == "$CHAOS_PORT" || "$APPS_PORT" == "$CHAOS_TLS_PORT" || "$APPS_PORT" == "$INPUT_PORT" || "$APPS_PORT" == "$PORT" ]]; then
     echo -e "${RED}Error: --apps-port $APPS_PORT is already another server's port; pass another${NC}"
+    exit 1
+fi
+if port_in_use "$PROXY_PORT"; then
+    echo -e "${RED}Error: port $PROXY_PORT is already in use; pass --proxy-port to use another${NC}"
+    exit 1
+fi
+if port_in_use "$WELLKNOWN_AS_PORT"; then
+    echo -e "${RED}Error: port $WELLKNOWN_AS_PORT is already in use; pass --wellknown-as-port to use another${NC}"
+    exit 1
+fi
+if [[ "$WELLKNOWN_AS_PORT" == "$CHAOS_PORT" || "$WELLKNOWN_AS_PORT" == "$CHAOS_TLS_PORT" || "$WELLKNOWN_AS_PORT" == "$INPUT_PORT" || "$WELLKNOWN_AS_PORT" == "$APPS_PORT" || "$WELLKNOWN_AS_PORT" == "$PROXY_PORT" || "$WELLKNOWN_AS_PORT" == "$PORT" ]]; then
+    echo -e "${RED}Error: --wellknown-as-port $WELLKNOWN_AS_PORT is already another server's port; pass another${NC}"
+    exit 1
+fi
+if [[ "$PROXY_PORT" == "$CHAOS_PORT" || "$PROXY_PORT" == "$CHAOS_TLS_PORT" || "$PROXY_PORT" == "$INPUT_PORT" || "$PROXY_PORT" == "$APPS_PORT" || "$PROXY_PORT" == "$PORT" ]]; then
+    echo -e "${RED}Error: --proxy-port $PROXY_PORT is already another server's port; pass another${NC}"
     exit 1
 fi
 
@@ -242,17 +265,17 @@ start_chaos() {
         echo -e "${RED}Error: failed to build mcpchaos${NC}"; exit 1; }
     local log="$API_DIR/$REPORT_DIR/mcpchaos.log"
     write_chaos_seed "$CHAOS_DIR/seed.json"
-    "$CHAOS_DIR/mcpchaos" -addr "127.0.0.1:$CHAOS_PORT" -seed "$CHAOS_DIR/seed.json" -tls-addr "127.0.0.1:$CHAOS_TLS_PORT" > "$log" 2>&1 &
+    "$CHAOS_DIR/mcpchaos" -addr "127.0.0.1:$CHAOS_PORT" -seed "$CHAOS_DIR/seed.json" -tls-addr "127.0.0.1:$CHAOS_TLS_PORT" -proxy-addr "127.0.0.1:$PROXY_PORT" > "$log" 2>&1 &
     CHAOS_PID=$!
     local waited=0
     while [ $waited -lt 40 ]; do
-        port_in_use "$CHAOS_PORT" && port_in_use "$CHAOS_TLS_PORT" && break
+        port_in_use "$CHAOS_PORT" && port_in_use "$CHAOS_TLS_PORT" && port_in_use "$PROXY_PORT" && break
         if ! kill -0 "$CHAOS_PID" 2>/dev/null; then
             echo -e "${RED}mcpchaos exited during startup${NC}"; cat "$log"; exit 1
         fi
         sleep 0.5; waited=$((waited + 1))
     done
-    if ! port_in_use "$CHAOS_PORT" || ! port_in_use "$CHAOS_TLS_PORT"; then
+    if ! port_in_use "$CHAOS_PORT" || ! port_in_use "$CHAOS_TLS_PORT" || ! port_in_use "$PROXY_PORT"; then
         echo -e "${RED}mcpchaos did not become ready${NC}"; cat "$log"; exit 1
     fi
     echo -e "${GREEN}mcpchaos ready on :$CHAOS_PORT${NC}"
@@ -280,6 +303,26 @@ start_example_server() {
         echo -e "${RED}$name did not become ready${NC}" >&2; cat "$log" >&2; kill "$pid" 2>/dev/null; exit 1
     fi
     echo -e "${GREEN}$name ready on :$port${NC}" >&2
+    echo "$pid"
+}
+
+# start_wellknown_as starts the Auth0 and Entra token endpoint stand-ins (AUTH-68) and prints their pid.
+start_wellknown_as() {
+    local log="$API_DIR/$REPORT_DIR/wellknown-as-fixture.log"
+    node "$API_DIR/runners/wellknown-as-fixture.mjs" --port "$WELLKNOWN_AS_PORT" > "$log" 2>&1 &
+    local pid=$!
+    local waited=0
+    while [ $waited -lt 40 ]; do
+        port_in_use "$WELLKNOWN_AS_PORT" && break
+        if ! kill -0 "$pid" 2>/dev/null; then
+            echo -e "${RED}wellknown-as-fixture exited during startup${NC}" >&2; cat "$log" >&2; exit 1
+        fi
+        sleep 0.5; waited=$((waited + 1))
+    done
+    if ! port_in_use "$WELLKNOWN_AS_PORT"; then
+        echo -e "${RED}wellknown-as-fixture did not become ready${NC}" >&2; cat "$log" >&2; kill "$pid" 2>/dev/null; exit 1
+    fi
+    echo -e "${GREEN}wellknown-as-fixture ready on :$WELLKNOWN_AS_PORT${NC}" >&2
     echo "$pid"
 }
 
@@ -312,6 +355,7 @@ write_config() {
     { "client_id": "adm86-c", "name": "adm86_c", "connection_type": "http", "connection_string": "http://127.0.0.1:$CHAOS_PORT/s/adm86h/mcp", "auth_type": "headers", "headers": { "x-key": "good" }, "tool_sync_interval": "5s", "tools_to_execute": ["*"] },
     { "client_id": "adm85-h", "name": "adm85_h", "connection_type": "http", "connection_string": "http://127.0.0.1:$CHAOS_PORT/s/adm85/mcp", "auth_type": "per_user_headers", "per_user_header_keys": ["x-key"], "tools_to_execute": ["*"] },
     { "client_id": "auth47-t", "name": "auth47_t", "connection_type": "http", "connection_string": "http://127.0.0.1:$CHAOS_PORT/s/auth47/mcp", "auth_type": "token_exchange", "token_exchange": { "audience": "auth47" }, "tools_to_execute": ["*"] },
+    { "client_id": "auth66-b", "name": "auth66_b", "connection_type": "http", "connection_string": "http://127.0.0.1:$CHAOS_PORT/s/auth66/mcp", "auth_type": "client_credentials", "client_credentials": { "client_id": "C1", "client_secret": "S1", "token_url": "http://127.0.0.1:$CHAOS_PORT/s/auth66/as/token" }, "tools_to_execute": ["*"] },
     { "client_id": "pud10-h", "name": "pud10_h", "connection_type": "http", "connection_string": "http://127.0.0.1:$CHAOS_PORT/s/pud10/mcp", "auth_type": "per_user_headers", "per_user_header_keys": ["x-api-key"], "per_user_discovery": true, "tools_to_execute": ["*"] },
     { "client_id": "pud10-x", "name": "pud10_x", "connection_type": "http", "connection_string": "http://127.0.0.1:$CHAOS_PORT/s/pud10/mcp", "auth_type": "headers", "headers": { "X-Api-Key": "admin-key" }, "per_user_discovery": true, "tools_to_execute": ["*"] },
     { "client_id": "pud11-p", "name": "pud11_p", "connection_type": "http", "connection_string": "http://127.0.0.1:$CHAOS_PORT/s/pud11p/mcp", "auth_type": "per_user_headers", "per_user_header_keys": ["x-api-key"], "per_user_discovery": true, "tools_to_execute": ["*"] },
@@ -343,6 +387,12 @@ start_bifrost() {
     # SET-23 reads a header value from this variable; MCP_E2E_UNSET_KEY stays unset.
     # The admin password and setup token are well-known test values, so the server must not
     # inherit a wider BIFROST_HOST (such as 0.0.0.0) from the caller's environment.
+    # AUTH-67: the default AWS credential chain is the fleet's fake account (Pod Identity and STS), never the caller's.
+    AWS_ACCESS_KEY_ID="" AWS_SECRET_ACCESS_KEY="" AWS_ACCESS_KEY="" AWS_SECRET_KEY="" AWS_SESSION_TOKEN="" AWS_PROFILE="" AWS_ROLE_ARN="" AWS_WEB_IDENTITY_TOKEN_FILE="" \
+    AWS_CONFIG_FILE=/dev/null AWS_SHARED_CREDENTIALS_FILE=/dev/null AWS_EC2_METADATA_DISABLED=true \
+    AWS_CONTAINER_CREDENTIALS_RELATIVE_URI="" AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE="" \
+    AWS_CONTAINER_CREDENTIALS_FULL_URI="http://127.0.0.1:$CHAOS_PORT/aws/credentials" AWS_CONTAINER_AUTHORIZATION_TOKEN="chaos-pod-identity" \
+    AWS_ENDPOINT_URL_STS="http://127.0.0.1:$CHAOS_PORT/aws/sts" AWS_IGNORE_CONFIGURED_ENDPOINT_URLS=false \
     MCP_E2E_HEADER_KEY="mcp-e2e-header-key" BIFROST_SETUP_TOKEN="$SETUP_TOKEN" BIFROST_HARNESS_CLIENT_METADATA_PRIVATE_ALLOWLIST="127.0.0.1" "$BIFROST_BINARY" --app-dir "$SERVER_DIR" --host 127.0.0.1 --port "$PORT" --log-level info > "$log" 2>&1 &
     SERVER_PID=$!
     local elapsed=0
@@ -374,6 +424,7 @@ enable_dashboard_auth() {
 start_chaos
 INPUT_PID=$(start_example_server input-required-server "$INPUT_PORT") || exit 1
 APPS_PID=$(start_example_server apps-server "$APPS_PORT") || exit 1
+WELLKNOWN_AS_PID=$(start_wellknown_as) || exit 1
 start_bifrost
 enable_dashboard_auth
 
@@ -386,6 +437,7 @@ cmd=(newman run "$COLLECTION"
     --env-var "chaos_bin=$CHAOS_DIR/mcpchaos"
     --env-var "input_url=http://127.0.0.1:$INPUT_PORT"
     --env-var "apps_url=http://127.0.0.1:$APPS_PORT"
+    --env-var "wellknown_as_url=http://127.0.0.1:$WELLKNOWN_AS_PORT"
     --env-var "setup_token=$SETUP_TOKEN"
     --timeout-script 60000 --timeout-request 120000
     -r "$REPORTERS")

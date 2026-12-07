@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -48,6 +49,23 @@ func SecurityHeadersMiddleware() schemas.BifrostHTTPMiddleware {
 		return func(ctx *fasthttp.RequestCtx) {
 			applySecurityHeaders(ctx)
 			next(ctx)
+		}
+	}
+}
+
+// RequireConfigStoreMiddleware answers 503 on a configuration route when the config store is
+// disabled (store is nil). Configuration then comes only from config.json and changes only on a
+// restart, so every configuration route, reads included, refuses here instead of checking the
+// store itself. The store is fixed at boot, so the choice is made once, when the route is
+// registered. It goes after the auth middlewares, so an unauthenticated caller is refused before
+// it learns whether the store is enabled.
+func RequireConfigStoreMiddleware(store configstore.ConfigStore) schemas.BifrostHTTPMiddleware {
+	return func(next fasthttp.RequestHandler) fasthttp.RequestHandler {
+		if store != nil {
+			return next
+		}
+		return func(ctx *fasthttp.RequestCtx) {
+			SendError(ctx, fasthttp.StatusServiceUnavailable, "config store not available")
 		}
 	}
 }
@@ -171,7 +189,146 @@ func webSocketPeer(conn *ws.Conn) (remote string) {
 // base-path middleware is added outermost only when server.base_path is
 // configured, so the default chain is unchanged.
 func ServerRootHandler(cors *CorsMiddleware, config *lib.Config, router fasthttp.RequestHandler) fasthttp.RequestHandler {
-	return BasePathRootHandler(config, SecurityHeadersMiddleware()(cors.Middleware()(RecoveryMiddleware(cors)(RequestDecompressionMiddleware(config)(router)))))
+	return RequestBodyMiddleware(config)(BasePathRootHandler(config, SecurityHeadersMiddleware()(cors.Middleware()(RecoveryMiddleware(cors)(RequestDecompressionMiddleware(config)(router))))))
+}
+
+// drainRequestBodyStream discards what the handler left unread of a streamed request body, so the
+// connection can serve another request. The stream ends at the request's Content-Length, so this
+// reads at most that much, through io.Discard's pooled buffer; a fully read body costs one read
+// that returns EOF. It reports false when the body could not be drained, including a stream that
+// something else already released, since what that left unread is unknown.
+func drainRequestBodyStream(ctx *fasthttp.RequestCtx) bool {
+	stream := ctx.RequestBodyStream()
+	if stream == nil {
+		return false
+	}
+	_, err := io.Copy(io.Discard, stream)
+	return err == nil
+}
+
+// streamedRequestBodyPool reuses buffers when RequestBodyMiddleware materializes
+// known-length streamed request bodies instead of calling Request.Body() directly.
+var streamedRequestBodyPool = sync.Pool{
+	New: func() any { return new(bytes.Buffer) },
+}
+
+// initialStreamedBodyReserve bounds the upfront bytes.Buffer.Grow reservation
+// before reading a known-length streamed request body. fasthttp dispatches
+// streamed handlers after pre-reading at most 8 KiB, so capping the initial
+// reservation prevents a client declaring a huge Content-Length and stalling
+// from forcing a multi-megabyte allocation before bytes arrive; larger bodies
+// grow incrementally as BodyWriteTo reads chunks from the stream.
+const initialStreamedBodyReserve = 8 << 10
+
+// releaseStreamedBodyBuffer resets and returns buf to streamedRequestBodyPool unless
+// its capacity exceeds poolLimit.
+func releaseStreamedBodyBuffer(buf *bytes.Buffer, poolLimit int) {
+	if poolLimit != lib.BodyBufferPoolLimitDisabled && buf.Cap() > poolLimit {
+		return
+	}
+	buf.Reset()
+	streamedRequestBodyPool.Put(buf)
+}
+
+// RequestBodyMiddleware enforces the request body limit and decides which bodies stay streamed
+// when the server streams request bodies (fasthttp StreamRequestBody, which the gateway turns on
+// so multipart uploads are not buffered). On a server that does not stream it does nothing.
+//
+// Only a plain multipart upload of known length stays a stream: the handler parses it from the
+// connection with an 8 KB in-memory limit, so files go straight to temp files. fasthttp's own
+// parse while reading the request buffered the first 16 MB of every file (~64 MB allocated per
+// upload) before spilling. Every other body is read here into the request's pooled buffer, which
+// leaves the request exactly as a buffering server would: no body stream, Body() in memory. Code
+// that reads a body stream as a large payload (GenAI request-type detection, streaming
+// decompression) therefore sees no change.
+//
+// A streaming server does not reject a body over MaxRequestBodySize (it streams it instead), so
+// the limit is enforced here with the same 413 the server's error handler sends: from
+// Content-Length, or while reading a chunked body.
+//
+// A streaming server also does not drain a body the handler left unread: the rest of it stays on
+// the keep-alive connection and is parsed as the next request. An upload answered before its form
+// is read (an auth failure, a rate limit) is therefore drained here after the handler, at most its
+// Content-Length, which is within the limit: a buffering server read it all before the handler, so
+// the client still gets the response and keeps the connection. A refused oversized body is not
+// drained; the response closes the connection, as the buffering server's 413 did.
+func RequestBodyMiddleware(config *lib.Config) schemas.BifrostHTTPMiddleware {
+	limit := requestBodyCap(config)
+	var serverCfg *lib.ServerConfig
+	if config != nil {
+		serverCfg = config.ServerConfig
+	}
+	poolLimit := lib.ResolveBodyBufferPoolLimit(serverCfg, limit)
+	tooLarge := lib.RequestErrorHandler(limit>>20, func(format string, args ...any) {
+		if logger != nil {
+			logger.Warn(format, args...)
+		}
+	})
+	return func(next fasthttp.RequestHandler) fasthttp.RequestHandler {
+		return func(ctx *fasthttp.RequestCtx) {
+			if !ctx.Request.IsBodyStream() {
+				next(ctx)
+				return
+			}
+			contentLength := ctx.Request.Header.ContentLength()
+			if contentLength > limit {
+				tooLarge(ctx, fasthttp.ErrBodyTooLarge)
+				ctx.SetConnectionClose()
+				return
+			}
+			if contentLength >= 0 && len(ctx.Request.Header.MultipartFormBoundary()) > 0 && len(ctx.Request.Header.ContentEncoding()) == 0 {
+				next(ctx)
+				if !drainRequestBodyStream(ctx) {
+					ctx.SetConnectionClose()
+				}
+				return
+			}
+			if contentLength < 0 {
+				// Chunked: read at most one byte past the limit, so an oversized body is
+				// refused without being held.
+				body, err := io.ReadAll(io.LimitReader(ctx.RequestBodyStream(), int64(limit)+1))
+				if err != nil {
+					SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("failed to read request body: %v", err))
+					ctx.SetConnectionClose()
+					return
+				}
+				if len(body) > limit {
+					tooLarge(ctx, fasthttp.ErrBodyTooLarge)
+					ctx.SetConnectionClose()
+					return
+				}
+				ctx.Request.SetBodyRaw(body)
+			} else {
+				// Materialize via BodyWriteTo into a pooled buffer instead of calling Request.Body()
+				// on an active stream (which logs a fasthttp warning and masks read errors), then
+				// hand ownership of the buffer slice to ctx.Request so handlers/streams may retain
+				// Request.Body() slices after next(ctx) returns.
+				buf := streamedRequestBodyPool.Get().(*bytes.Buffer)
+				buf.Reset()
+				buf.Grow(min(contentLength, initialStreamedBodyReserve))
+				if err := ctx.Request.BodyWriteTo(buf); err != nil {
+					releaseStreamedBodyBuffer(buf, poolLimit)
+					SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("failed to read request body: %v", err))
+					ctx.SetConnectionClose()
+					return
+				}
+				if buf.Len() != contentLength {
+					releaseStreamedBodyBuffer(buf, poolLimit)
+					SendError(ctx, fasthttp.StatusBadRequest, "failed to read request body: incomplete body")
+					ctx.SetConnectionClose()
+					return
+				}
+				body := buf.Bytes()
+				if body == nil {
+					body = []byte{}
+				}
+				old := ctx.Request.SwapBody(body)
+				*buf = *bytes.NewBuffer(old[:0])
+				releaseStreamedBodyBuffer(buf, poolLimit)
+			}
+			next(ctx)
+		}
+	}
 }
 
 // BasePathRootHandler wraps a server's root handler with the base-path strip
@@ -292,9 +449,9 @@ func InferenceOuterMiddlewares(tm *TracingMiddleware, cors *CorsMiddleware) []sc
 	return []schemas.BifrostHTTPMiddleware{tm.Middleware(), RecoveryMiddleware(cors)}
 }
 
-// corsMiddlewareConfig is an immutable snapshot of the CORS-relevant client config.
-// The slices are cloned at construction so a hot reload mutating the source
-// ClientConfig in place cannot race with in-flight requests reading these fields.
+// corsMiddlewareConfig is an immutable snapshot of the CORS-relevant client settings,
+// rebuilt by UpdateConfig when they are reloaded. The slices are cloned at construction,
+// so the snapshot never aliases the shared record.
 type corsMiddlewareConfig struct {
 	dumpErrorsInConsoleLogs bool
 	allowedOrigins          []string
@@ -320,17 +477,18 @@ func corsAllowHeaders(configured []string) string {
 	return strings.Join(headers, ", ")
 }
 
-// newCorsMiddlewareConfig builds an immutable snapshot from the live config,
-// cloning the slices so the snapshot never aliases the shared ClientConfig.
+// newCorsMiddlewareConfig builds an immutable snapshot from the client settings,
+// cloning the slices so the snapshot never aliases the shared record.
 func newCorsMiddlewareConfig(config *lib.Config) *corsMiddlewareConfig {
-	if config == nil || config.ClientConfig == nil {
+	if config == nil {
 		return nil
 	}
+	cc := config.ClientSettings()
 	return &corsMiddlewareConfig{
-		dumpErrorsInConsoleLogs: config.ClientConfig.DumpErrorsInConsoleLogs,
-		allowedOrigins:          slices.Clone(config.ClientConfig.AllowedOrigins),
-		allowedHeaders:          slices.Clone(config.ClientConfig.AllowedHeaders),
-		allowHeaders:            corsAllowHeaders(config.ClientConfig.AllowedHeaders),
+		dumpErrorsInConsoleLogs: cc.DumpErrorsInConsoleLogs,
+		allowedOrigins:          slices.Clone(cc.AllowedOrigins),
+		allowedHeaders:          slices.Clone(cc.AllowedHeaders),
+		allowHeaders:            corsAllowHeaders(cc.AllowedHeaders),
 	}
 }
 
@@ -509,8 +667,8 @@ const (
 
 // requestBodyCap is the configured request body cap in bytes, 100 MiB when unset.
 func requestBodyCap(config *lib.Config) int {
-	if config != nil && config.ClientConfig != nil && config.ClientConfig.MaxRequestBodySizeMB > 0 {
-		return config.ClientConfig.MaxRequestBodySizeMB * 1024 * 1024
+	if config != nil && config.ClientSettings().MaxRequestBodySizeMB > 0 {
+		return config.ClientSettings().MaxRequestBodySizeMB * 1024 * 1024
 	}
 	return 100 * 1024 * 1024
 }
@@ -579,7 +737,14 @@ func RequestDecompressionMiddleware(config *lib.Config) schemas.BifrostHTTPMiddl
 			}
 
 			if shouldStreamDecompress(config, ctx) {
-				cleanup, applied, err := streamingDecompress(ctx, allowed)
+				cleanup, applied, err := streamingDecompress(ctx, allowed, maxRequestBodyBytes)
+				if errors.Is(err, errCompressedBodyTooLarge) {
+					// Refused from its length without being read: close the connection so the
+					// unread body is not parsed as the next request.
+					ctx.SetConnectionClose()
+					SendError(ctx, fasthttp.StatusRequestEntityTooLarge, fmt.Sprintf("compressed request body exceeds max allowed size of %d bytes", maxRequestBodyBytes))
+					return
+				}
 				if providerUtils.IsDecompressionSizeLimitError(err) {
 					SendError(ctx, fasthttp.StatusRequestEntityTooLarge, fmt.Sprintf("compressed request body declares a size beyond the max allowed %d bytes: %v", maxRequestBodyBytes, err))
 					return
@@ -647,27 +812,39 @@ func shouldStreamDecompress(config *lib.Config, ctx *fasthttp.RequestCtx) bool {
 	return int64(contentLength) > threshold
 }
 
-// streamingDecompress wraps the request body stream with a streaming decompression
-// reader, avoiding full body materialization for large compressed requests.
-// The decompressed stream is capped at maxRequestBodyBytes: once a handler has
-// read past the cap the stream fails with errRequestBodyTooLarge, so a
-// decompression bomb cannot expand beyond the configured request limit.
+// streamingDecompress replaces the request body with a streaming decompression reader, so a
+// large compressed request is never held in memory decompressed. The decompressed stream is
+// capped at maxRequestBodyBytes: once a handler has read past the cap the stream fails with
+// errRequestBodyTooLarge, so a decompression bomb cannot expand beyond the configured limit.
+//
+// The compressed bytes are read into memory first, up to maxCompressedBytes. The reader cannot
+// wrap the request's own body stream: under StreamRequestBody that stream is fasthttp's
+// connection reader, and SetBodyStream releases it, so the next read panicked with
+// "BUG: reading released body stream". Holding the compressed body is what the buffered path
+// costs too; only the decompressed body is streamed.
+//
 // Returns (cleanup, applied, err):
-//   - applied=true: body stream was wrapped; caller must invoke cleanup after the
+//   - applied=true: the body stream was replaced; caller must invoke cleanup after the
 //     handler chain completes and the body is fully consumed.
 //   - applied=false: no body stream available (StreamRequestBody not enabled on the
 //     server). Caller should fall back to the buffered decompression path.
-func streamingDecompress(ctx *fasthttp.RequestCtx, maxRequestBodyBytes int) (cleanup func(), applied bool, err error) {
+//   - err wraps errCompressedBodyTooLarge when the compressed body is over maxCompressedBytes.
+func streamingDecompress(ctx *fasthttp.RequestCtx, maxRequestBodyBytes, maxCompressedBytes int) (cleanup func(), applied bool, err error) {
 	bodyStream := ctx.RequestBodyStream()
 	if bodyStream == nil {
 		return func() {}, false, nil
+	}
+
+	compressed, err := readCompressedBody(bodyStream, ctx.Request.Header.ContentLength(), maxCompressedBytes)
+	if err != nil {
+		return nil, false, err
 	}
 
 	encoding := strings.ToLower(strings.TrimSpace(
 		string(ctx.Request.Header.ContentEncoding()),
 	))
 
-	decompReader, cleanup, err := newDecompressReader(bodyStream, encoding)
+	decompReader, cleanup, err := newDecompressReader(compressed, encoding)
 	if err != nil {
 		return nil, false, err
 	}
@@ -677,6 +854,122 @@ func streamingDecompress(ctx *fasthttp.RequestCtx, maxRequestBodyBytes int) (cle
 	ctx.Request.Header.Del(fasthttp.HeaderContentLength)
 
 	return cleanup, true, nil
+}
+
+var errCompressedBodyTooLarge = errors.New("compressed request body exceeds max allowed size")
+
+// compressedBodyChunkSize is the size of the pooled chunks a known-length compressed body is read
+// into, and so the most memory a client that declares a large body but sends little can pin.
+const compressedBodyChunkSize = 1 << 20
+
+type compressedBodyChunk [compressedBodyChunkSize]byte
+
+// compressedBodyChunkPool holds the chunks of known-length compressed bodies. Bodies on this path
+// are over the large-payload threshold, so reusing chunks avoids a fresh allocation of the whole
+// body per request. A chunk's bytes are not cleared on release: only the part a body filled is read.
+var compressedBodyChunkPool = sync.Pool{New: func() any { return new(compressedBodyChunk) }}
+
+// readCompressedBody reads a compressed request body of contentLength bytes (-1 when chunked)
+// from its stream, refusing one over maxBytes, and returns a reader over it. A known length is
+// read into pooled chunks of compressedBodyChunkSize, so a client that declares a large body but
+// sends little holds one chunk, not a buffer of the declared size, and each byte is copied once
+// (from the stream into its chunk). The reader returns each chunk to the pool once it has handed
+// out the chunk's last byte (see pooledChunkReader).
+func readCompressedBody(stream io.Reader, contentLength, maxBytes int) (io.Reader, error) {
+	if contentLength > maxBytes {
+		return nil, errCompressedBodyTooLarge
+	}
+	if contentLength >= 0 {
+		r := &pooledChunkReader{
+			chunks: make([]*compressedBodyChunk, 0, (contentLength+compressedBodyChunkSize-1)/compressedBodyChunkSize),
+			size:   contentLength,
+		}
+		for remaining := contentLength; remaining > 0; {
+			chunk := compressedBodyChunkPool.Get().(*compressedBodyChunk)
+			n := min(remaining, compressedBodyChunkSize)
+			if _, err := io.ReadFull(stream, chunk[:n]); err != nil {
+				compressedBodyChunkPool.Put(chunk)
+				r.release()
+				if err == io.EOF {
+					err = io.ErrUnexpectedEOF
+				}
+				return nil, fmt.Errorf("read compressed request body: %w", err)
+			}
+			r.chunks = append(r.chunks, chunk)
+			remaining -= n
+		}
+		return r, nil
+	}
+	b, err := io.ReadAll(io.LimitReader(stream, int64(maxBytes)+1))
+	if err != nil {
+		return nil, fmt.Errorf("read compressed request body: %w", err)
+	}
+	if len(b) > maxBytes {
+		return nil, errCompressedBodyTooLarge
+	}
+	return bytes.NewReader(b), nil
+}
+
+// pooledChunkReader reads size bytes held in pooled chunks, in order: every chunk is full except
+// the last. It returns a chunk to compressedBodyChunkPool as soon as the chunk's last byte has been
+// read or written out. Nothing else holds a chunk (Read copies out of it and an io.Writer must not
+// retain what it is given), so a chunk is never reused while it can still be read. A body that is
+// not read to the end keeps its unread chunks until the garbage collector frees them.
+type pooledChunkReader struct {
+	chunks []*compressedBodyChunk
+	off    int // read offset in chunks[0]
+	size   int // bytes not yet read
+}
+
+// current returns the unread bytes of the first chunk.
+func (r *pooledChunkReader) current() []byte {
+	return r.chunks[0][r.off:min(compressedBodyChunkSize, r.off+r.size)]
+}
+
+// advance marks n bytes of the first chunk read and releases the chunk once it is used up.
+func (r *pooledChunkReader) advance(n int) {
+	r.off += n
+	r.size -= n
+	if r.off == compressedBodyChunkSize || r.size == 0 {
+		compressedBodyChunkPool.Put(r.chunks[0])
+		r.chunks[0] = nil
+		r.chunks = r.chunks[1:]
+		r.off = 0
+	}
+}
+
+func (r *pooledChunkReader) Read(p []byte) (int, error) {
+	if r.size == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, r.current())
+	r.advance(n)
+	return n, nil
+}
+
+// WriteTo writes the unread bytes to w chunk by chunk, without an intermediate buffer.
+func (r *pooledChunkReader) WriteTo(w io.Writer) (int64, error) {
+	var total int64
+	for r.size > 0 {
+		n, err := w.Write(r.current())
+		total += int64(n)
+		if n > 0 {
+			r.advance(n)
+		}
+		if err != nil {
+			return total, err
+		}
+	}
+	return total, nil
+}
+
+// release returns every chunk the reader still holds, on the error path before it is handed out.
+func (r *pooledChunkReader) release() {
+	for i, chunk := range r.chunks {
+		compressedBodyChunkPool.Put(chunk)
+		r.chunks[i] = nil
+	}
+	r.chunks, r.off, r.size = nil, 0, 0
 }
 
 var errRequestBodyTooLarge = errors.New("decompressed request body exceeds max allowed size")
@@ -1211,9 +1504,25 @@ func fasthttpToHTTPRequest(ctx *fasthttp.RequestCtx, req *schemas.HTTPRequest) {
 	req.Method = string(ctx.Method())
 	req.Path = string(ctx.Request.URI().PathOriginal())
 
-	// Copy headers
+	// Copy headers, collecting repeated values so each combined string is built once.
+	var extraHeaderValues map[string][]string
 	for key, value := range ctx.Request.Header.All() {
-		req.Headers[string(key)] = string(value)
+		keyStr := string(key)
+		if _, ok := req.Headers[keyStr]; ok {
+			if extraHeaderValues == nil {
+				extraHeaderValues = make(map[string][]string)
+			}
+			extraValues, repeated := extraHeaderValues[keyStr]
+			if !repeated {
+				req.MarkHeaderCombined(keyStr)
+			}
+			extraHeaderValues[keyStr] = append(extraValues, string(value))
+			continue
+		}
+		req.Headers[keyStr] = string(value)
+	}
+	for key, values := range extraHeaderValues {
+		req.Headers[key] += ", " + strings.Join(values, ", ")
 	}
 
 	// Copy query params
@@ -1242,18 +1551,11 @@ func fasthttpToHTTPRequest(ctx *fasthttp.RequestCtx, req *schemas.HTTPRequest) {
 		req.PathParams[keyStr] = valueStr
 	})
 
-	// Skip body copy for large payloads.
-	// Check threshold first (set by RequestThresholdMiddleware before this middleware runs)
-	// because the large-payload-mode flag is only set later inside the handler hook.
-	if threshold, ok := ctx.UserValue(schemas.BifrostContextKeyLargePayloadRequestThreshold).(int64); ok && threshold > 0 {
-		cl := int64(ctx.Request.Header.ContentLength())
-		// Skip body copy when CL exceeds threshold OR CL is unknown (streaming/
-		// chunked, e.g. after streaming decompression deletes the header).
-		if cl > threshold || cl < 0 {
-			return
-		}
-	}
-	if isLargePayload, ok := ctx.UserValue(schemas.BifrostContextKeyLargePayloadMode).(bool); ok && isLargePayload {
+	switch pluginRequestBodyMode(ctx) {
+	case pluginBodySkip:
+		return
+	case pluginBodySource:
+		req.BodySource = multipartFormBodySource{ctx: ctx}
 		return
 	}
 	body := ctx.Request.Body()
@@ -1261,6 +1563,68 @@ func fasthttpToHTTPRequest(ctx *fasthttp.RequestCtx, req *schemas.HTTPRequest) {
 		req.Body = make([]byte, len(body))
 		copy(req.Body, body)
 	}
+}
+
+// pluginBodyMode is how fasthttpToHTTPRequest gives the request body to transport plugins.
+type pluginBodyMode int
+
+const (
+	pluginBodyCopy   pluginBodyMode = iota // copied into HTTPRequest.Body
+	pluginBodySkip                         // a large payload streamed to the provider: not given
+	pluginBodySource                       // a multipart form: given as HTTPRequest.BodySource
+)
+
+// pluginRequestBodyMode picks how transport plugins see the request body.
+//
+// Large payloads are not given at all. The threshold is checked first (set by
+// RequestThresholdMiddleware before this middleware runs) because the large-payload-mode flag is
+// only set later inside the handler hook. A body over the threshold, or of unknown length
+// (streaming/chunked, e.g. after streaming decompression deletes the header), is skipped.
+//
+// Multipart forms are given as a stream. fasthttp parses a multipart body while reading the
+// request and keeps files over 16 MB in temp files, so copying it into HTTPRequest.Body means
+// rebuilding the whole form in memory, once per transport phase, and writing that copy back
+// deletes the temp files and makes the handler parse the form again fully in memory. A 55 MB
+// Files API upload cost ~500 MiB that way.
+func pluginRequestBodyMode(ctx *fasthttp.RequestCtx) pluginBodyMode {
+	if threshold, ok := ctx.UserValue(schemas.BifrostContextKeyLargePayloadRequestThreshold).(int64); ok && threshold > 0 {
+		cl := int64(ctx.Request.Header.ContentLength())
+		if cl > threshold || cl < 0 {
+			return pluginBodySkip
+		}
+	}
+	if isLargePayload, ok := ctx.UserValue(schemas.BifrostContextKeyLargePayloadMode).(bool); ok && isLargePayload {
+		return pluginBodySkip
+	}
+	if len(ctx.Request.Header.MultipartFormBoundary()) > 0 {
+		return pluginBodySource
+	}
+	return pluginBodyCopy
+}
+
+// multipartFormBodySource streams a request's multipart form for transport plugins, through
+// schemas.NewMultipartFormBodySource: the parsed form is serialized as it is read, its files from
+// their temp files, so it is never held in memory as one body. The form is the request's shared
+// parse (lib.SharedMultipartForm): the one fasthttp parsed while reading the request, the one the
+// passthrough route already parsed, or one parsed on the first Open and cached on the request,
+// where the handler reuses it. Nothing is parsed until a plugin opens the body, so Size is unknown
+// (-1).
+type multipartFormBodySource struct {
+	ctx *fasthttp.RequestCtx
+}
+
+func (s multipartFormBodySource) Size() int64 { return -1 }
+
+func (s multipartFormBodySource) Open() (io.ReadCloser, error) {
+	form, types, err := lib.SharedMultipartForm(s.ctx)
+	if err != nil {
+		return nil, err
+	}
+	src, err := schemas.NewMultipartFormBodySource(form, string(s.ctx.Request.Header.MultipartFormBoundary()), types)
+	if err != nil {
+		return nil, err
+	}
+	return src.Open()
 }
 
 // applyHTTPRequestToCtx applies modifications from HTTPRequest back to fasthttp context.
@@ -1273,17 +1637,30 @@ func applyHTTPRequestToCtx(ctx *fasthttp.RequestCtx, req *schemas.HTTPRequest) b
 		SendError(ctx, fasthttp.StatusConflict, "request method/path was modified by a plugin, this is not allowed")
 		return false
 	}
+	// How the body reached the plugins, decided before their headers are applied: a plugin that
+	// rewrites Content-Type must not turn a multipart upload into a body compared byte by byte.
+	bodyMode := pluginRequestBodyMode(ctx)
 	// Apply headers
 	for key, value := range req.Headers {
+		// Set replaces only the first ordinary header value. Remove all original values
+		// only when conversion combined them into a single plugin-visible value.
+		if req.HeaderWasCombined(key) {
+			ctx.Request.Header.Del(key)
+		}
 		ctx.Request.Header.Set(key, value)
 	}
 	// Apply query params
 	for key, value := range req.Query {
 		ctx.Request.URI().QueryArgs().Set(key, value)
 	}
-	// Apply body if set
-	if req.Body != nil {
+	// Apply the body only when a plugin changed it: rewriting an unchanged body is a full copy,
+	// and on a multipart request it deletes the parsed form's temp files. Where the body was not
+	// copied into req.Body, a non-nil Body can only have been set by a plugin, and comparing
+	// would read the very body the copy was skipped for.
+	if req.Body != nil && (bodyMode != pluginBodyCopy || !bytes.Equal(req.Body, ctx.Request.Body())) {
 		ctx.Request.SetBody(req.Body)
+		// A form parsed from the old body (a plugin read the upload) describes bytes that are gone.
+		lib.ResetMultipartForm(ctx)
 	}
 	return true
 }
@@ -1482,14 +1859,19 @@ type AuthMiddleware struct {
 	setupToken     atomic.Pointer[string] // the configured setup token, kept for the life of the process
 }
 
-// InitAuthMiddleware initializes the auth middleware. The tempTokens service
+// InitAuthMiddleware initializes the auth middleware. clientSettings is the client settings in
+// effect (lib.Config.ClientSettings); the whitelisted routes, allowed origins and temp-token
+// setting start from it, and each client settings reload updates them. The tempTokens service
 // is optional and still gated by client config — when nil or disabled, the
 // temp-token fallback path is skipped. configuredSetupToken is the operator-
 // provisioned bootstrap token resolved from config.json/env (see
 // lib.resolveSetupToken); pass "" when the operator hasn't configured one.
-func InitAuthMiddleware(store configstore.ConfigStore, wsTicketStore *WSTicketStore, tempTokensService *temptoken.Service, configuredSetupToken string) (*AuthMiddleware, error) {
+func InitAuthMiddleware(store configstore.ConfigStore, clientSettings *configstore.ClientConfig, wsTicketStore *WSTicketStore, tempTokensService *temptoken.Service, configuredSetupToken string) (*AuthMiddleware, error) {
 	if store == nil {
 		return nil, fmt.Errorf("store is not present")
+	}
+	if clientSettings == nil {
+		return nil, fmt.Errorf("client settings are not present")
 	}
 	authConfig, err := store.GetAuthConfig(context.Background())
 	if err != nil {
@@ -1528,17 +1910,9 @@ func InitAuthMiddleware(store configstore.ConfigStore, wsTicketStore *WSTicketSt
 		}
 	}
 
-	// Load whitelisted routes from client config
-	clientConfig, err := store.GetClientConfig(context.Background())
-	if err == nil && clientConfig != nil {
-		am.whitelistedRoutes.Store(&clientConfig.WhitelistedRoutes)
-		am.allowedOrigins.Store(&clientConfig.AllowedOrigins)
-		am.tempTokensEnabled.Store(clientConfig.MCPEnableTempTokenAuth)
-	} else {
-		emptyRoutes := []string{}
-		am.whitelistedRoutes.Store(&emptyRoutes)
-		am.tempTokensEnabled.Store(false)
-	}
+	am.UpdateWhitelistedRoutes(clientSettings.WhitelistedRoutes)
+	am.UpdateAllowedOrigins(clientSettings.AllowedOrigins)
+	am.UpdateTempTokenAuthEnabled(clientSettings.MCPEnableTempTokenAuth)
 
 	return am, nil
 }
@@ -1645,6 +2019,18 @@ func isSameOrigin(origin, host string) bool {
 	return ok && originPort == requestPort && strings.EqualFold(originHost, requestHost)
 }
 
+// isOwnOrigin reports whether origin is the origin this request was sent to: isSameOrigin on
+// the host, plus the scheme where the request's is known. http://host and https://host are
+// different origins, so a request that arrived over HTTPS does not take a plain-http page on
+// the same host for its own. The reverse is not refused: a proxy that terminates TLS without
+// reporting it leaves the request looking like http while the dashboard's origin is https.
+func isOwnOrigin(ctx *fasthttp.RequestCtx, origin string) bool {
+	if len(origin) >= 7 && strings.EqualFold(origin[:7], "http://") && lib.RequestIsHTTPS(ctx) {
+		return false
+	}
+	return isSameOrigin(origin, string(ctx.Host()))
+}
+
 // splitOriginHostPort splits a host[:port] (an IPv6 host in brackets) into the host and its port,
 // defaultPort when none is given. ok is false for an empty host or a port that is not a number.
 func splitOriginHostPort(hostport, defaultPort string) (host, port string, ok bool) {
@@ -1712,11 +2098,42 @@ func refuseCrossOriginOnOpenAPI(ctx *fasthttp.RequestCtx, allowedOrigins []strin
 	if origin == "" {
 		return false
 	}
-	if originExplicitlyAllowed(origin, allowedOrigins) || isSameOrigin(origin, string(ctx.Host())) {
+	if originExplicitlyAllowed(origin, allowedOrigins) || isOwnOrigin(ctx, origin) {
 		return false
 	}
 	SendError(ctx, fasthttp.StatusForbidden, fmt.Sprintf("Cross-origin requests to the management API from %q are refused while dashboard auth is disabled; enable dashboard authentication, or list the origin explicitly in client_config.allowed_origins (localhost origins are always allowed).", origin))
 	return true
+}
+
+// RefuseCrossOriginOnOpenInference applies to inference routes the rule the management API and
+// /mcp already follow while no credential is required. With enforce_auth_on_inference off the
+// gateway answers anyone who can route to it, on the assumption that network position is the
+// control. A web page open in a browser on that network has the same position, and the default
+// allowed_origins of "*" would let any site call the gateway, and through it any auto-executed
+// tool, from the visitor's browser. So while no credential is required, a request carrying an
+// Origin header reaches an inference route only from the gateway's own origin (the bundled
+// dashboard), a localhost origin, or an origin the operator listed by name; the bare "*" does
+// not count.
+//
+// Requests without an Origin (SDKs, CLIs, servers) are unaffected, and so is every deployment
+// that requires a credential: there allowed_origins applies exactly as configured. The settings
+// are read per request, so a change takes effect without a restart.
+func RefuseCrossOriginOnOpenInference(config *lib.Config) schemas.BifrostHTTPMiddleware {
+	return func(next fasthttp.RequestHandler) fasthttp.RequestHandler {
+		return func(ctx *fasthttp.RequestCtx) {
+			origin := string(ctx.Request.Header.Peek("Origin"))
+			if origin == "" || config == nil {
+				next(ctx)
+				return
+			}
+			settings := config.ClientSettings()
+			if settings.EnforceAuthOnInference || originExplicitlyAllowed(origin, settings.AllowedOrigins) || isOwnOrigin(ctx, origin) {
+				next(ctx)
+				return
+			}
+			SendError(ctx, fasthttp.StatusForbidden, fmt.Sprintf("Requests from origin %q are refused while enforce_auth_on_inference is off; require authentication on inference, or list the origin explicitly in client_config.allowed_origins (localhost origins are always allowed).", origin))
+		}
+	}
 }
 
 // UpdateTempTokenAuthEnabled updates whether scoped temp-token fallback auth is accepted.
@@ -2204,9 +2621,8 @@ func (m *AuthMiddleware) middleware(shouldSkip func(*configstore.AuthConfig, str
 					SendError(ctx, fasthttp.StatusUnauthorized, "Unauthorized")
 					return
 				}
-				// The admin's own credentials, marked as the Bearer branch below marks them:
-				// OSS admin-only handlers (Warp's settings, notifications) check this.
-				ctx.SetUserValue(schemas.IsLocalAdminContextKey, true)
+				// Basic authenticates the caller but does not mark the local admin: admin-only
+				// handlers need a session or the Bearer-encoded credentials.
 				next(ctx)
 				return
 			}

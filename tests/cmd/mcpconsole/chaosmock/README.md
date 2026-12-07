@@ -232,6 +232,7 @@ sent to a client.
 | `reply` | the CallToolResult tools/call returns, verbatim: several content blocks, `structuredContent`, `isError`. An empty result is `{"content":[]}`; clients reject a missing `content`. |
 | `reply_error` | the JSON-RPC error tools/call answers with, `{"code","message","data"}` as given, e.g. `{"code":-32021,"message":"missing capability","data":{"capability":"elicitation"}}` |
 | `reply_env` | answer with this variable from the stdio bridge's registered environment |
+| `progress` | `[{"progress","total","message"}]`, sent in order as `notifications/progress` ahead of the result, under the call's `_meta.progressToken`, and only to a call that sent one. A streamable HTTP call is then answered as an SSE stream; the stdio bridge writes each message as its own line. `progress` must increase with every step |
 | `fault` | a fault set that replaces the server-wide one for calls to this tool (see below) |
 
 Without `reply`, `reply_error` or `reply_env`, a call echoes
@@ -379,11 +380,13 @@ default `user`). That identity is what calls are attributed to, so
 | `challenge` | `"bare"` sends a challenge without `resource_metadata` |
 | `resource` | the resource the metadata publishes (default: the endpoint's URL) |
 | `registration` | `false` removes dynamic registration |
+| `authorization_endpoint` | replaces the `authorization_endpoint` the metadata publishes, verbatim and unchecked (e.g. `javascript:alert(1)`); default: the server's own `/authorize` |
 | `clients` | pre-registered clients `{client_id, client_secret, redirect_uris}` |
 | `approve_as` | the identity that approves without a `login_hint` |
 | `deny` | every authorization ends in `access_denied` |
 | `access_ttl` | access token lifetime (default `1h`) |
 | `rotate_refresh` | a refresh issues a new refresh token and retires the old one |
+| `revoke_on_reuse` | with `rotate_refresh`, presenting a retired refresh token revokes the whole grant (counted in `reuse_revocations`), as Notion's MCP server does |
 | `metadata_documents` | `"advertised"` or `"accepted"`: an https `client_id` is a Client ID Metadata Document, fetched at its first authorization; `"advertised"` also sets `client_id_metadata_document_supported` in the metadata |
 | `metadata_documents_via` | the base URL documents are fetched through, sending the document's own host and scheme as `Host` and `X-Forwarded-Proto` (default: the document URL itself) |
 
@@ -401,7 +404,7 @@ session needs only its id, and mcp-go sends it without credentials.
 
 `GET /control/<s>` gains `oauth`: clients, grants with their current tokens,
 counters (`prm`, `metadata`, `register`, `authorize`, `token_code`,
-`token_refresh`, `token_errors`, `rejected`, `metadata_document_fetches`),
+`token_refresh`, `token_errors`, `rejected`, `reuse_revocations`, `metadata_document_fetches`),
 queued failures, and a log of the
 last 500 requests with the raw secrets, verifier result (`pkce`), resource and
 tokens presented and issued. A grant's earlier access tokens stay valid until
@@ -466,7 +469,7 @@ upstream actually looks like.
 | Layer | Fields |
 |---|---|
 | Transport | `refuse`, `reset`, `drop_sse` |
-| HTTP | `status`, `status_once`, `retry_after`, `www_auth` |
+| HTTP | `status`, `status_once`, `retry_after`, `www_auth`, `redirect_to`, `redirect_status` |
 | Protocol | `init_fail`, `bad_version`, `no_ping`, `ping_fail`, `list_fail` (every list method), `kill_session` |
 | Timing | `hang`, `latency`, `jitter` (duration strings, e.g. `"1500ms"`) |
 | Call | `err_rate`, `err_kind`, `malformed` (tools/call and every list method) |
@@ -481,6 +484,14 @@ and `err_kind` http (sent as plain text, since a client may read a JSON object
 as a JSON-RPC response), the JSON-RPC error of `err_kind` protocol,
 `init_fail`, `ping_fail` and `list_fail`, and the text of an `err_kind` tool
 result. `err_kind` needs `err_rate` above 0 to fire.
+
+`redirect_to` answers every request in scope with a redirect to that URL
+(`Location`), using `redirect_status` (a 3xx, 307 when unset, so a POST keeps
+its method and body). It is checked before `status`. Point it at another fleet
+server for a same-origin redirect, or at the TLS listener or `localhost` for a
+cross-origin one; `headers_seen` on the target shows what a following client
+sent there. A `redirect_status` outside 3xx, or without `redirect_to`, is
+refused with 400.
 
 `err_kind` distinguishes failures that are not interchangeable: `tool` is a
 successful exchange reporting a failed tool, `protocol` is a failed exchange,
@@ -516,10 +527,12 @@ something other than one call (`methods`, `init_fail`, `bad_version`,
 |---|---|
 | `calls` | keyed by the tool the server **resolved** the request to, not the name the caller sent. A call stopped in front of the tool, by an injected status, a 401 or a 404, is not counted here but is in `methods`. A client that maps a caller-facing name to the wrong upstream tool returns a correct-looking response and a wrong counter, and nothing else catches it. |
 | `calls_by_identity` | that revoking one caller's credential did not affect another's |
+| `progress_calls` | by tool, the calls that carried a `progressToken` and were sent progress, so a test can prove a client asked an upstream for progress only when its own caller did |
 | `sessions` | the reconnect signal for HTTP (see below) |
 | `open_streams` / `max_streams` | stream-level leak detection |
 | `methods` | every JSON-RPC request received, counted as it arrives, before any fault, credential or session check can answer it. A call answered with an injected status, a 401 or a 404 still counts, so retries are countable. Unimplemented methods count too, so a surprise surfaces. |
 | `methods_by_identity` | the same count split by the identity that sent each request, identity first (`{"alice":{"tools/list":1}}`), so a test can prove which credential a discovery used. A request from no identity is only in `methods`. |
+| `headers_seen` | every distinct value of every request header an MCP request carried, by canonical name, sorted (`{"X-Api-Key":["k"]}`), so a test can prove which credentials reached this server and that one never did. Cleared by `counters/reset`. |
 | `faulted` | how many responses were injected failures rather than real ones |
 | `handshakes` | every `initialize` and `server/discover` the server answered, in order, with the version the client `requested` and the one it was answered with (`negotiated`), which is how a client's version cap is checked |
 

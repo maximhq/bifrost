@@ -44,7 +44,10 @@ func ToGeminiChatCompletionRequestWithImageURLSchemes(ctx *schemas.BifrostContex
 		}
 		// Handle tool-related parameters
 		if len(bifrostReq.Params.Tools) > 0 {
-			geminiReq.Tools, err = convertBifrostToolsToGemini(bifrostReq.Params.Tools)
+			// Gemini 2.x sees no parameters in a root oneOf/anyOf/allOf, and Gemini 3 reads one
+			// only in AUTO mode (ANY and VALIDATED answer 400), so it is flattened by default.
+			flattenRoot := !schemas.ResolveModelCaps(bifrostReq.Provider, capModel).SupportsRootSchemaComposition(false)
+			geminiReq.Tools, err = convertBifrostToolsToGemini(bifrostReq.Params.Tools, flattenRoot, true)
 			if err != nil {
 				return nil, err
 			}
@@ -389,6 +392,7 @@ func (response *GenerateContentResponse) ToBifrostChatResponse() *schemas.Bifros
 type GeminiStreamState struct {
 	nextToolCallIndex int
 	hadToolCalls      bool // true if any tool calls were seen in this stream
+	streamedCall      geminiStreamedCall
 }
 
 // NewGeminiStreamState returns initialised stream state for one streaming response.
@@ -582,6 +586,11 @@ func (response *GenerateContentResponse) toBifrostChatCompletionStreamDelta(stat
 			if part == nil {
 				continue
 			}
+			if state.streamedCall.open && geminiPartEndsStreamedCall(part) {
+				state.streamedCall.end()
+				toolCalls = appendGeminiStreamedArgsDelta(toolCalls, &state.streamedCall)
+				state.streamedCall.reset()
+			}
 			switch {
 			case part.Text != "" && part.Thought:
 				// Thought/reasoning content - add to reasoning details
@@ -594,6 +603,14 @@ func (response *GenerateContentResponse) toBifrostChatCompletionStreamDelta(stat
 			case part.Text != "":
 				// Regular text content
 				textContent += part.Text
+
+			case part.FunctionCall != nil && state.streamedCall.open:
+				// Streamed arguments of the open call; the call closes once its JSON ends.
+				state.streamedCall.add(part.FunctionCall)
+				toolCalls = appendGeminiStreamedArgsDelta(toolCalls, &state.streamedCall)
+				if state.streamedCall.ended {
+					state.streamedCall.reset()
+				}
 
 			case part.FunctionCall != nil:
 				// Function call
@@ -616,6 +633,15 @@ func (response *GenerateContentResponse) toBifrostChatCompletionStreamDelta(stat
 
 				toolCallIdx := state.nextToolCallIndex
 				state.nextToolCallIndex++
+
+				if isGeminiStreamedCallStart(part.FunctionCall) {
+					state.streamedCall.begin(toolCallIdx, callID, part.FunctionCall.Name)
+					state.streamedCall.add(part.FunctionCall)
+					jsonArgs = state.streamedCall.delta()
+					if state.streamedCall.ended {
+						state.streamedCall.reset()
+					}
+				}
 
 				toolCall := schemas.ChatAssistantMessageToolCall{
 					Index: uint16(toolCallIdx),
@@ -711,6 +737,16 @@ func (response *GenerateContentResponse) toBifrostChatCompletionStreamDelta(stat
 			delta.ToolCalls = toolCalls
 			state.hadToolCalls = true
 		}
+	}
+
+	// A clean finish completes a call whose arguments were still streaming; a truncated one
+	// leaves them partial, as OpenAI does under finish_reason "length".
+	if candidate.FinishReason != "" && state.streamedCall.open {
+		if candidate.FinishReason == FinishReasonStop {
+			state.streamedCall.end()
+			delta.ToolCalls = appendGeminiStreamedArgsDelta(delta.ToolCalls, &state.streamedCall)
+		}
+		state.streamedCall.reset()
 	}
 
 	// Map Google Search grounding supports to OpenAI url_citation annotations.

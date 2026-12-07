@@ -62,7 +62,8 @@ const (
 //   - Duration string: "500ms", "5s", "1m" — parsed via time.ParseDuration (preferred)
 //   - Integer: treated as milliseconds (legacy format, e.g. 500 means 500ms)
 type NetworkConfig struct {
-	// BaseURL is supported for OpenAI, Anthropic, Cohere, Mistral, and Ollama providers (required for Ollama)
+	// BaseURL is supported for OpenAI, Anthropic, Cohere, Mistral, and Ollama providers (required for Ollama).
+	// Bedrock uses only its host, as the bedrock-runtime host for all inference.
 	BaseURL                        string               `json:"base_url,omitempty"`                       // Base URL for the provider (optional)
 	ExtraHeaders                   map[string]SecretVar `json:"extra_headers,omitempty"`                  // Additional headers to include in requests (optional; values support env.* and vault.* references)
 	DefaultRequestTimeoutInSeconds int                  `json:"default_request_timeout_in_seconds"`       // Default timeout for requests
@@ -636,6 +637,19 @@ func (cpc *CustomProviderConfig) IsOperationAllowed(operation RequestType) bool 
 	return cpc.AllowedRequests.IsOperationAllowed(operation)
 }
 
+// RawRequestResponseMode selects which requests a provider's raw request/response toggles apply to.
+type RawRequestResponseMode string
+
+const (
+	RawRequestResponseModeAll        RawRequestResponseMode = "all"         // every request (default)
+	RawRequestResponseModeErrorsOnly RawRequestResponseMode = "errors_only" // only attempts that reached the provider and failed
+)
+
+// IsValid reports whether m is a known mode; empty means the default ("all").
+func (m RawRequestResponseMode) IsValid() bool {
+	return m == "" || m == RawRequestResponseModeAll || m == RawRequestResponseModeErrorsOnly
+}
+
 // ProviderConfig represents the complete configuration for a provider.
 // An array of ProviderConfig needs to be provided in GetConfigForProvider
 // in your account interface implementation.
@@ -643,17 +657,18 @@ type ProviderConfig struct {
 	NetworkConfig            NetworkConfig            `json:"network_config"`              // Network configuration
 	ConcurrencyAndBufferSize ConcurrencyAndBufferSize `json:"concurrency_and_buffer_size"` // Concurrency settings
 	// Logger instance, can be provided by the user or bifrost default logger is used if not provided
-	Logger                  Logger                `json:"-"`
-	ProxyConfig             *ProxyConfig          `json:"proxy_config,omitempty"`     // Proxy configuration
-	SendBackRawRequest      bool                  `json:"send_back_raw_request"`      // Send raw request back in the bifrost response (default: false)
-	SendBackRawResponse     bool                  `json:"send_back_raw_response"`     // Send raw response back in the bifrost response (default: false)
-	StoreRawRequestResponse bool                  `json:"store_raw_request_response"` // Capture raw request/response for internal logging only; strip from API responses returned to clients (default: false)
-	IgnoreProviderCost      bool                  `json:"ignore_provider_cost"`       // Ignore provider-reported usage.cost and price the request from Bifrost's catalog and overrides (default: false)
-	CustomProviderConfig    *CustomProviderConfig `json:"custom_provider_config,omitempty"`
-	OpenAIConfig            *OpenAIConfig         `json:"openai_config,omitempty"`
-	PromptCache             *PromptCacheConfig    `json:"prompt_cache,omitempty"`
-	InjectedTools           []InjectedTool        `json:"injected_tools,omitempty"`
-	Passthrough             *PassthroughPolicy    `json:"passthrough,omitempty"` // Routes the HTTP passthrough endpoints may forward; nil forwards every route
+	Logger                  Logger                 `json:"-"`
+	ProxyConfig             *ProxyConfig           `json:"proxy_config,omitempty"`              // Proxy configuration
+	SendBackRawRequest      bool                   `json:"send_back_raw_request"`               // Send raw request back in the bifrost response (default: false)
+	SendBackRawResponse     bool                   `json:"send_back_raw_response"`              // Send raw response back in the bifrost response (default: false)
+	StoreRawRequestResponse bool                   `json:"store_raw_request_response"`          // Capture raw request/response for internal logging only; strip from API responses returned to clients (default: false)
+	RawRequestResponseMode  RawRequestResponseMode `json:"raw_request_response_mode,omitempty"` // Which requests the raw toggles above apply to: "all" (default) or "errors_only"
+	IgnoreProviderCost      bool                   `json:"ignore_provider_cost"`                // Ignore provider-reported usage.cost and price the request from Bifrost's catalog and overrides (default: false)
+	CustomProviderConfig    *CustomProviderConfig  `json:"custom_provider_config,omitempty"`
+	OpenAIConfig            *OpenAIConfig          `json:"openai_config,omitempty"`
+	PromptCache             *PromptCacheConfig     `json:"prompt_cache,omitempty"`
+	InjectedTools           []InjectedTool         `json:"injected_tools,omitempty"`
+	Passthrough             *PassthroughPolicy     `json:"passthrough,omitempty"` // Routes the HTTP passthrough endpoints may forward; nil forwards every route
 }
 
 // PromptCacheConfig opts a provider into synthesizing prompt-cache breakpoints for
@@ -784,6 +799,13 @@ func (config *ProviderConfig) CheckAndSetDefaults() {
 }
 
 type PostHookRunner func(ctx *BifrostContext, result *BifrostResponse, err *BifrostError) (*BifrostResponse, *BifrostError)
+
+// FileSourceUploader is implemented by providers whose FileUpload streams
+// BifrostFileUploadRequest.FileSource. For any other provider Bifrost reads FileSource into
+// File before calling FileUpload, so providers that need the bytes keep working unchanged.
+type FileSourceUploader interface {
+	UploadsFileSource()
+}
 
 // Provider defines the interface for AI model providers.
 type Provider interface {

@@ -31,6 +31,20 @@ const (
 	ExtraFieldsPlacementHeaders ExtraFieldsPlacement = "headers"
 )
 
+// EntityAccessProfileMode controls how the access profiles of the entities a caller belongs to
+// (teams, business units, customers) combine with the caller's own access. The values match a
+// project's access rule, since they are the same choice.
+type EntityAccessProfileMode string
+
+const (
+	// EntityAccessProfileModeUnion lets those profiles add to what the caller may reach
+	// (default when unset). Shown as "Extend".
+	EntityAccessProfileModeUnion EntityAccessProfileMode = "union"
+	// EntityAccessProfileModeIntersect makes each level holding a profile cap what the caller
+	// may reach: the caller keeps only what every such level also allows. Shown as "Restrict".
+	EntityAccessProfileModeIntersect EntityAccessProfileMode = "intersect"
+)
+
 // TableClientConfig represents global client configuration in the database
 type TableClientConfig struct {
 	ID                                      uint                           `gorm:"primaryKey;autoIncrement" json:"id"`
@@ -39,6 +53,7 @@ type TableClientConfig struct {
 	AllowedOriginsJSON                      string                         `gorm:"type:text" json:"-"` // JSON serialized []string
 	AllowedHeadersJSON                      string                         `gorm:"type:text" json:"-"` // JSON serialized []string
 	HeaderFilterConfigJSON                  string                         `gorm:"type:text" json:"-"` // JSON serialized GlobalHeaderFilterConfig
+	ObjectStorageTagsJSON                   string                         `gorm:"type:text" json:"-"` // JSON serialized ObjectStorageTags; empty means default tags
 	MetadataJSON                            string                         `gorm:"type:text" json:"-"` // JSON serialized map[string]any for UI/admin preferences (e.g. onboarding_dismissed). Bypasses config.json sync.
 	InitialPoolSize                         int                            `gorm:"default:300" json:"initial_pool_size"`
 	EnableLogging                           *bool                          `gorm:"default:true" json:"enable_logging"`
@@ -52,12 +67,14 @@ type TableClientConfig struct {
 	EnforceSCIMAuth                         bool                           `gorm:"default:false" json:"enforce_scim_auth"`
 	DualCredentialConflictBehavior          DualCredentialConflictBehavior `gorm:"column:dual_credential_conflict_behavior;type:varchar(20);not null;default:'prefer_idp'" json:"dual_credential_conflict_behavior"`
 	ExtraFieldsPlacement                    ExtraFieldsPlacement           `gorm:"column:extra_fields_placement;type:varchar(20);not null;default:'body'" json:"extra_fields_placement"`
+	EntityAccessProfileMode                 EntityAccessProfileMode        `gorm:"column:entity_access_profile_mode;type:varchar(20);not null;default:'union'" json:"entity_access_profile_mode"`
 	MaxRequestBodySizeMB                    int                            `gorm:"default:100" json:"max_request_body_size_mb"`
 	MCPAgentDepth                           int                            `gorm:"default:10" json:"mcp_agent_depth"`
 	MCPToolExecutionTimeout                 int                            `gorm:"default:30" json:"mcp_tool_execution_timeout"`                       // Timeout for individual tool execution in seconds (default: 30)
 	MCPCodeModeBindingLevel                 string                         `gorm:"default:server" json:"mcp_code_mode_binding_level"`                  // How tools are exposed in VFS: "server" or "tool"
 	MCPToolSyncInterval                     int                            `gorm:"default:10" json:"mcp_tool_sync_interval"`                           // Global tool sync interval in minutes (default: 10, 0 = built-in default)
 	MCPMaxProtocolVersion                   string                         `gorm:"type:varchar(20);default:''" json:"mcp_max_protocol_version"`        // Global cap on the MCP protocol version ("" or "auto" = newest)
+	MCPServerMaxProtocolVersion             string                         `gorm:"type:varchar(20);default:''" json:"mcp_server_max_protocol_version"` // Cap on the MCP protocol version Bifrost's /mcp serves ("" or "auto" = newest)
 	MCPDisableAutoToolInject                bool                           `gorm:"default:false" json:"mcp_disable_auto_tool_inject"`                  // When true, MCP tools are not injected into requests by default
 	MCPMaxInstructionsPerClient             int                            `gorm:"default:0" json:"mcp_max_instructions_per_client"`                   // Byte bound on one server's forwarded instructions; 0 is the default
 	MCPMaxInstructionsTotal                 int                            `gorm:"default:0" json:"mcp_max_instructions_total"`                        // Byte bound on the whole aggregate; 0 is the default
@@ -75,7 +92,10 @@ type TableClientConfig struct {
 	RoutingChainMaxDepth                    int                            `gorm:"default:10" json:"routing_chain_max_depth"`                          // Maximum depth for routing rule chain evaluation (default: 10)
 	MCPExternalClientURL                    string                         `gorm:"type:varchar(512)" json:"mcp_external_client_url,omitempty"`         // Public base URL used as redirect_uri when Bifrost acts as an OAuth client to upstream MCP servers
 	MCPClientMetadataURL                    string                         `gorm:"type:varchar(512)" json:"mcp_client_metadata_url,omitempty"`         // Where Bifrost's Client ID Metadata Document is hosted, when not under mcp_external_client_url
-	SkillsExternalClientURL                 string                         `gorm:"type:varchar(512)" json:"skills_external_client_url,omitempty"`      // Public base URL for Skills Repository marketplaces; empty disables marketplace serving
+	MCPOAuthClientName                      string                         `gorm:"column:mcp_oauth_client_name;type:varchar(255)" json:"mcp_oauth_client_name,omitempty"`
+	MCPOAuthClientURI                       string                         `gorm:"column:mcp_oauth_client_uri;type:varchar(512)" json:"mcp_oauth_client_uri,omitempty"`
+	MCPOAuthLogoURI                         string                         `gorm:"column:mcp_oauth_logo_uri;type:varchar(512)" json:"mcp_oauth_logo_uri,omitempty"`
+	SkillsExternalClientURL                 string                         `gorm:"type:varchar(512)" json:"skills_external_client_url,omitempty"` // Public base URL for Skills Repository marketplaces; empty disables marketplace serving
 	A2AStoreRawRequestResponse              bool                           `gorm:"column:a2a_store_raw_request_response;default:false" json:"a2a_store_raw_request_response"`
 	A2AExternalClientURL                    string                         `gorm:"type:varchar(512)" json:"a2a_external_client_url,omitempty"`      // Public base URL used for Agent Gateway push-notification callback URLs and served agent card URLs
 	WhitelistedRoutesJSON                   string                         `gorm:"type:text" json:"-"`                                              // JSON serialized []string
@@ -137,6 +157,7 @@ type TableClientConfig struct {
 	HiddenRequestTypes []string                  `gorm:"-" json:"hidden_request_types,omitempty"`
 	WhitelistedRoutes  []string                  `gorm:"-" json:"whitelisted_routes,omitempty"`
 	HeaderFilterConfig *GlobalHeaderFilterConfig `gorm:"-" json:"header_filter_config,omitempty"`
+	ObjectStorageTags  ObjectStorageTags         `gorm:"-" json:"object_storage_tags,omitempty"`
 	Metadata           map[string]any            `gorm:"-" json:"metadata,omitempty"`
 	OAuth2ServerConfig *OAuth2ServerConfig       `gorm:"-" json:"oauth2_server_config,omitempty"`
 	WebhookConfig      *WebhookConfig            `gorm:"-" json:"webhook_config,omitempty"`
@@ -262,6 +283,16 @@ func (cc *TableClientConfig) BeforeSave(tx *gorm.DB) error {
 		cc.HeaderFilterConfigJSON = ""
 	}
 
+	if cc.ObjectStorageTags != nil {
+		data, err := cc.ObjectStorageTags.StorageJSON()
+		if err != nil {
+			return err
+		}
+		cc.ObjectStorageTagsJSON = data
+	} else {
+		cc.ObjectStorageTagsJSON = ""
+	}
+
 	// Metadata is preserved when nil — callers that DELETE+CREATE through
 	// UpdateClientConfig must carry MetadataJSON forward explicitly, since the
 	// API ClientConfig does not expose Metadata. A nil Metadata here means
@@ -275,11 +306,11 @@ func (cc *TableClientConfig) BeforeSave(tx *gorm.DB) error {
 	}
 
 	if cc.OAuth2ServerConfig != nil {
-		data, err := json.Marshal(cc.OAuth2ServerConfig)
+		data, err := cc.OAuth2ServerConfig.StorageJSON()
 		if err != nil {
 			return err
 		}
-		cc.OAuth2ServerConfigJSON = string(data)
+		cc.OAuth2ServerConfigJSON = data
 	} else {
 		cc.OAuth2ServerConfigJSON = ""
 	}
@@ -382,6 +413,14 @@ func (cc *TableClientConfig) AfterFind(tx *gorm.DB) error {
 			return err
 		}
 		cc.HeaderFilterConfig = &headerFilterConfig
+	}
+
+	if cc.ObjectStorageTagsJSON != "" {
+		var objectStorageTags ObjectStorageTags
+		if err := json.Unmarshal([]byte(cc.ObjectStorageTagsJSON), &objectStorageTags); err != nil {
+			return err
+		}
+		cc.ObjectStorageTags = objectStorageTags
 	}
 
 	if cc.MetadataJSON != "" {

@@ -2,15 +2,24 @@ package anthropic
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/tidwall/gjson"
+	"github.com/valyala/fasthttp"
 )
 
 // Anthropic's Messages stream carries no [DONE] sentinel: message_stop is the
@@ -273,59 +282,27 @@ func TestAnthropicChatStreamCompleteUnaffected(t *testing.T) {
 	}
 }
 
-// Anthropic reports cache_read_input_tokens and cache_creation_input_tokens
-// exclusive of input_tokens - total input is the sum of all three
-// (https://platform.claude.com/docs/en/build-with-claude/prompt-caching). The
-// stream accumulator therefore folds the cache counters into PromptTokens/
-// TotalTokens exactly once at stream end. SendStreamTruncatedError snapshots the
-// usage handle when it bills, so the fold must happen before the send: otherwise a
-// cache-heavy request that dies mid-stream bills only the post-breakpoint tokens.
-
-const (
-	truncationCacheInputTokens  = 5
-	truncationCacheReadTokens   = 100
-	truncationCacheWriteTokens  = 20
-	truncationCacheFoldedTokens = truncationCacheInputTokens + truncationCacheReadTokens + truncationCacheWriteTokens
-)
-
+// A stream Anthropic cuts off before message_stop is a failed turn the provider
+// does not charge for, so the truncation error bills nothing even though
+// message_start already reported input and cache tokens.
 const anthropicCachedMessageStart = "event: message_start\n" +
 	`data: {"type":"message_start","message":{"id":"msg_repro","type":"message","role":"assistant","model":"claude-repro","content":[],` +
 	`"usage":{"input_tokens":5,"output_tokens":0,"cache_read_input_tokens":100,"cache_creation_input_tokens":20}}}` + "\n\n" +
 	"event: content_block_start\n" +
 	`data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}` + "\n\n"
 
-// assertCacheFoldedBilledUsage pins the billed snapshot carried by a truncation
-// error: the cache counters must survive intact *and* already be folded into the
-// top-level prompt/total, which is what the cost calculation downstream charges on.
-func assertCacheFoldedBilledUsage(t *testing.T, err *schemas.BifrostError) {
+// assertTruncationBillsNothing pins that a truncation error carries no billed usage.
+func assertTruncationBillsNothing(t *testing.T, err *schemas.BifrostError) {
 	t.Helper()
 	if err == nil {
-		t.Fatal("expected a truncation error carrying billed usage, got nil")
+		t.Fatal("expected a truncation error, got nil")
 	}
-	billed := err.ExtraFields.BilledUsage
-	if billed == nil {
-		t.Fatal("truncated stream must bill for tokens the provider already reported")
-	}
-	if billed.PromptTokens != truncationCacheFoldedTokens {
-		t.Errorf("PromptTokens = %d, want %d (input %d + cache read %d + cache write %d)",
-			billed.PromptTokens, truncationCacheFoldedTokens,
-			truncationCacheInputTokens, truncationCacheReadTokens, truncationCacheWriteTokens)
-	}
-	if billed.TotalTokens != truncationCacheFoldedTokens {
-		t.Errorf("TotalTokens = %d, want %d", billed.TotalTokens, truncationCacheFoldedTokens)
-	}
-	if billed.PromptTokensDetails == nil {
-		t.Fatal("expected the cache breakdown to survive onto the billed snapshot")
-	}
-	if billed.PromptTokensDetails.CachedReadTokens != truncationCacheReadTokens {
-		t.Errorf("CachedReadTokens = %d, want %d", billed.PromptTokensDetails.CachedReadTokens, truncationCacheReadTokens)
-	}
-	if billed.PromptTokensDetails.CachedWriteTokens != truncationCacheWriteTokens {
-		t.Errorf("CachedWriteTokens = %d, want %d", billed.PromptTokensDetails.CachedWriteTokens, truncationCacheWriteTokens)
+	if billed := err.ExtraFields.BilledUsage; billed != nil {
+		t.Fatalf("a stream the provider truncated billed %+v", billed)
 	}
 }
 
-func TestAnthropicChatStreamTruncatedBillsCachedTokens(t *testing.T) {
+func TestAnthropicChatStreamTruncatedBillsNothing(t *testing.T) {
 	server := anthropicSSEServer(t, anthropicCachedMessageStart+anthropicTextDelta, true)
 	defer server.Close()
 
@@ -343,10 +320,10 @@ func TestAnthropicChatStreamTruncatedBillsCachedTokens(t *testing.T) {
 	}
 	final := chunks[len(chunks)-1]
 	assertAnthropicTruncationError(t, final.BifrostError)
-	assertCacheFoldedBilledUsage(t, final.BifrostError)
+	assertTruncationBillsNothing(t, final.BifrostError)
 }
 
-func TestAnthropicResponsesStreamTruncatedBillsCachedTokens(t *testing.T) {
+func TestAnthropicResponsesStreamTruncatedBillsNothing(t *testing.T) {
 	server := anthropicSSEServer(t, anthropicCachedMessageStart+anthropicTextDelta, true)
 	defer server.Close()
 
@@ -373,7 +350,7 @@ func TestAnthropicResponsesStreamTruncatedBillsCachedTokens(t *testing.T) {
 	}
 	final := chunks[len(chunks)-1]
 	assertAnthropicTruncationError(t, final.BifrostError)
-	assertCacheFoldedBilledUsage(t, final.BifrostError)
+	assertTruncationBillsNothing(t, final.BifrostError)
 }
 
 // A turn the provider cut short at its output-token cap arrives on the Responses
@@ -463,6 +440,91 @@ func TestAnthropicEgressFailedEmitsErrorEvent(t *testing.T) {
 	if events[0].Error == nil || events[0].Error.Message != "upstream generation failed" {
 		t.Error("error event must carry the upstream failure message")
 	}
+}
+
+// TestAnthropicStreamErrorEventCarriesRawPayloadsInErrorsOnlyMode pins that an error event after
+// content keeps the request body and the event itself under raw_request_response_mode errors_only,
+// where the earlier chunks captured nothing, and attaches neither when capture is off.
+func TestAnthropicStreamErrorEventCarriesRawPayloadsInErrorsOnlyMode(t *testing.T) {
+	prelude := "event: message_start\n" +
+		`data: {"type":"message_start","message":{"id":"msg_err","type":"message","role":"assistant","model":"claude-sonnet-4-5","content":[],"usage":{"input_tokens":5,"output_tokens":0}}}` + "\n\n" +
+		"event: content_block_start\n" +
+		`data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}` + "\n\n" +
+		"event: content_block_delta\n" +
+		`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial"}}` + "\n\n" +
+		"event: error\n" +
+		`data: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}` + "\n\n"
+	body := []byte(`{"model":"claude-sonnet-4-5","max_tokens":64,"messages":[{"role":"user","content":"hi"}],"stream":true}`)
+	headers := map[string]string{"Accept": "text/event-stream", "Cache-Control": "no-cache"}
+
+	type streamFn func(ctx *schemas.BifrostContext, url string) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError)
+	handlers := map[string]streamFn{
+		"chat": func(ctx *schemas.BifrostContext, url string) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+			client, _ := newAnthropicTestStreamingClient(8, 30*time.Second)
+			return HandleAnthropicChatCompletionStreaming(ctx, client, url, body, headers, nil, 30, nil,
+				false, false, schemas.Anthropic, truncationPassthroughPostHook, nil, nil, truncationTestLogger{}, nil)
+		},
+		"responses": func(ctx *schemas.BifrostContext, url string) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+			client, _ := newAnthropicTestStreamingClient(8, 30*time.Second)
+			return HandleAnthropicResponsesStream(ctx, client, url, body, headers, nil, 30, nil,
+				false, false, schemas.Anthropic, truncationPassthroughPostHook, nil, nil, truncationTestLogger{}, nil)
+		},
+	}
+	for name, run := range handlers {
+		for _, errorsOnly := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s errors_only=%v", name, errorsOnly), func(t *testing.T) {
+				srv := anthropicSSEServer(t, prelude, false)
+				defer srv.Close()
+				ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+				ctx.SetValue(schemas.BifrostContextKeyCaptureRawRequest, errorsOnly)
+				ctx.SetValue(schemas.BifrostContextKeyCaptureRawResponse, errorsOnly)
+				ctx.SetValue(schemas.BifrostContextKeyCaptureRawErrorsOnly, errorsOnly)
+
+				stream, setupErr := run(ctx, srv.URL)
+				if setupErr != nil {
+					t.Fatalf("setup failed: %+v", setupErr)
+				}
+				var streamErr *schemas.BifrostError
+				for _, chunk := range collectTruncationChunks(t, stream) {
+					if chunk.BifrostError != nil {
+						streamErr = chunk.BifrostError
+						continue
+					}
+					if extra := chunkExtraFields(chunk); extra != nil && (extra.RawRequest != nil || extra.RawResponse != nil) {
+						t.Fatalf("a successful chunk carried raw payloads: %+v", extra)
+					}
+				}
+				if streamErr == nil {
+					t.Fatal("expected the stream to end with the error event")
+				}
+				rawRequest, _ := streamErr.ExtraFields.RawRequest.(json.RawMessage)
+				rawResponse, _ := streamErr.ExtraFields.RawResponse.(json.RawMessage)
+				if !errorsOnly {
+					if streamErr.ExtraFields.RawRequest != nil || streamErr.ExtraFields.RawResponse != nil {
+						t.Fatalf("capture is off, got raw request %v and raw response %v", streamErr.ExtraFields.RawRequest, streamErr.ExtraFields.RawResponse)
+					}
+					return
+				}
+				if !strings.Contains(string(rawRequest), `"claude-sonnet-4-5"`) {
+					t.Fatalf("raw request = %q, want the request body", rawRequest)
+				}
+				if !strings.Contains(string(rawResponse), "overloaded_error") {
+					t.Fatalf("raw response = %q, want the error event", rawResponse)
+				}
+			})
+		}
+	}
+}
+
+// chunkExtraFields returns the extra fields of whichever response a stream chunk carries.
+func chunkExtraFields(chunk *schemas.BifrostStreamChunk) *schemas.BifrostResponseExtraFields {
+	switch {
+	case chunk.BifrostChatResponse != nil:
+		return &chunk.BifrostChatResponse.ExtraFields
+	case chunk.BifrostResponsesStreamResponse != nil:
+		return &chunk.BifrostResponsesStreamResponse.ExtraFields
+	}
+	return nil
 }
 
 // An SSE error event rides a committed HTTP 200, so the error carries no status of its
@@ -735,4 +797,703 @@ func TestAnthropicStreamMarksProvisionalUsage(t *testing.T) {
 			})
 		}
 	}
+}
+
+// Anthropic stops reading after its terminal error event even if the HTTP
+// body remains open. Cleanup must finish and preserve the upstream error.
+func TestAnthropicChatStreamTerminalErrorClosesParkedBody(t *testing.T) {
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, "event: error\ndata: "+`{"type":"error","error":{"type":"overloaded_error","message":"terminal failure"}}`+"\n\n")
+		w.(http.Flusher).Flush()
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer server.Close()
+	defer close(release)
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyStreamIdleTimeout, 100*time.Millisecond)
+	hook := func(_ *schemas.BifrostContext, response *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+		time.Sleep(300 * time.Millisecond)
+		return response, err
+	}
+	stream, err := newTruncationTestProvider(server.URL).ChatCompletionStream(ctx, hook, nil,
+		schemas.Key{Value: *schemas.NewSecretVar("test-key")}, truncationChatRequest())
+	if err != nil {
+		t.Fatalf("stream setup: %v", err)
+	}
+
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	select {
+	case chunk := <-stream:
+		if chunk == nil || chunk.BifrostError == nil || chunk.BifrostError.Error == nil || chunk.BifrostError.Error.Message != "terminal failure" {
+			t.Fatalf("expected original provider error, got %+v", chunk)
+		}
+	case <-timer.C:
+		t.Fatal("never received the upstream terminal error")
+	}
+	select {
+	case _, ok := <-stream:
+		if ok {
+			t.Fatal("unexpected chunk after the terminal error")
+		}
+	case <-timer.C:
+		t.Fatal("terminal error stream did not close while upstream body remained open")
+	}
+}
+
+// anthropicConnCounter tracks dialed and closed upstream TCP sockets, matching
+// the connCounter / countedConn pattern in core/providers/utils/streampoison_test.go.
+type anthropicConnCounter struct {
+	mu     sync.Mutex
+	dialed int
+	closed int
+}
+
+func (c *anthropicConnCounter) open() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.dialed - c.closed
+}
+
+func (c *anthropicConnCounter) totalDialed() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.dialed
+}
+
+type anthropicCountedConn struct {
+	net.Conn
+	counter *anthropicConnCounter
+	once    sync.Once
+}
+
+func (c *anthropicCountedConn) Close() error {
+	c.once.Do(func() {
+		c.counter.mu.Lock()
+		c.counter.closed++
+		c.counter.mu.Unlock()
+	})
+	return c.Conn.Close()
+}
+
+func newAnthropicTestStreamingClient(maxConnsPerHost int, idleDuration time.Duration) (*fasthttp.Client, *anthropicConnCounter) {
+	base := &fasthttp.Client{
+		ReadTimeout:         30 * time.Second,
+		WriteTimeout:        30 * time.Second,
+		MaxConnsPerHost:     maxConnsPerHost,
+		MaxIdleConnDuration: idleDuration,
+		MaxConnWaitTimeout:  30 * time.Second,
+		MaxConnDuration:     300 * time.Second,
+		ConnPoolStrategy:    fasthttp.FIFO,
+	}
+	base = providerUtils.ConfigureDialer(base, true)
+
+	counter := &anthropicConnCounter{}
+	inner := base.Dial
+	base.Dial = func(addr string) (net.Conn, error) {
+		conn, err := inner(addr)
+		if err != nil {
+			return nil, err
+		}
+		counter.mu.Lock()
+		counter.dialed++
+		counter.mu.Unlock()
+		return &anthropicCountedConn{Conn: conn, counter: counter}, nil
+	}
+	return providerUtils.BuildStreamingClient(base), counter
+}
+
+// TestAnthropicStreamingSequentialConnectionReuse verifies that sequential SSE
+// streams through HandleAnthropicChatCompletionStreaming and
+// HandleAnthropicResponsesStream reuse a single pooled keep-alive connection
+// and never send "Connection: close".
+func TestAnthropicStreamingSequentialConnectionReuse(t *testing.T) {
+	const iterations = 15
+
+	newServer := func(t *testing.T, connCloseSeen *atomic.Int32, reqCount *atomic.Int32) *httptest.Server {
+		t.Helper()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := reqCount.Add(1)
+			if r.Close || strings.EqualFold(r.Header.Get("Connection"), "close") {
+				connCloseSeen.Add(1)
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.Header().Set("Cache-Control", "no-cache")
+			w.WriteHeader(http.StatusOK)
+			flusher, ok := w.(http.Flusher)
+			if !ok {
+				t.Error("ResponseWriter does not implement http.Flusher")
+				return
+			}
+			flusher.Flush()
+
+			events := []string{
+				"event: message_start\n" +
+					`data: {"type":"message_start","message":{"id":"msg_reuse","type":"message","role":"assistant","model":"claude-sonnet-4-5","content":[],"usage":{"input_tokens":5,"output_tokens":0}}}` + "\n\n",
+				"event: content_block_start\n" +
+					`data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}` + "\n\n",
+				fmt.Sprintf("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"turn-%d\"}}\n\n", n),
+				"event: content_block_stop\n" +
+					`data: {"type":"content_block_stop","index":0}` + "\n\n",
+				"event: message_delta\n" +
+					`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}` + "\n\n",
+				"event: message_stop\n" +
+					`data: {"type":"message_stop"}` + "\n\n",
+			}
+			for _, ev := range events {
+				if _, err := w.Write([]byte(ev)); err != nil {
+					return
+				}
+				flusher.Flush()
+			}
+		}))
+		t.Cleanup(srv.Close)
+		return srv
+	}
+
+	body := []byte(`{"model":"claude-sonnet-4-5","max_tokens":64,"messages":[{"role":"user","content":"hi"}],"stream":true}`)
+	headers := map[string]string{
+		"Accept":        "text/event-stream",
+		"Cache-Control": "no-cache",
+	}
+
+	t.Run("HandleAnthropicChatCompletionStreaming", func(t *testing.T) {
+		var connCloseSeen, reqCount atomic.Int32
+		srv := newServer(t, &connCloseSeen, &reqCount)
+		client, counter := newAnthropicTestStreamingClient(8, 30*time.Second)
+
+		for i := 1; i <= iterations; i++ {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			stream, bifrostErr := HandleAnthropicChatCompletionStreaming(
+				ctx, client, srv.URL, body, headers, nil, 30, nil,
+				false, false, schemas.Anthropic, truncationPassthroughPostHook,
+				nil, nil, truncationTestLogger{}, nil,
+			)
+			if bifrostErr != nil {
+				t.Fatalf("iteration %d setup failed: %v", i, bifrostErr)
+			}
+			chunks := collectTruncationChunks(t, stream)
+			for idx, c := range chunks {
+				if c.BifrostError != nil {
+					t.Fatalf("iteration %d chunk %d error: %+v", i, idx, c.BifrostError)
+				}
+			}
+			wantText := fmt.Sprintf("turn-%d", i)
+			if !chunksContainContent(chunks, wantText) {
+				t.Fatalf("iteration %d missing expected delta %q in %d chunks", i, wantText, len(chunks))
+			}
+			final := chunks[len(chunks)-1].BifrostChatResponse
+			if final == nil || final.Usage == nil || final.Usage.TotalTokens != 8 {
+				t.Fatalf("iteration %d unexpected terminal chunk: %+v", i, final)
+			}
+		}
+
+		if got := reqCount.Load(); got != iterations {
+			t.Fatalf("server received %d requests, want %d", got, iterations)
+		}
+		if got := connCloseSeen.Load(); got != 0 {
+			t.Fatalf("server observed Connection: close on %d requests, want 0", got)
+		}
+		if got := counter.totalDialed(); got != 1 {
+			t.Fatalf("totalDialed = %d across %d sequential streams, want 1", got, iterations)
+		}
+		if got := counter.open(); got != 1 {
+			t.Fatalf("open pooled connections = %d, want 1", got)
+		}
+	})
+
+	t.Run("HandleAnthropicResponsesStream", func(t *testing.T) {
+		var connCloseSeen, reqCount atomic.Int32
+		srv := newServer(t, &connCloseSeen, &reqCount)
+		client, counter := newAnthropicTestStreamingClient(8, 30*time.Second)
+
+		for i := 1; i <= iterations; i++ {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			stream, bifrostErr := HandleAnthropicResponsesStream(
+				ctx, client, srv.URL, body, headers, nil, 30, nil,
+				false, false, schemas.Anthropic, truncationPassthroughPostHook,
+				nil, nil, truncationTestLogger{}, nil,
+			)
+			if bifrostErr != nil {
+				t.Fatalf("iteration %d setup failed: %v", i, bifrostErr)
+			}
+			chunks := collectTruncationChunks(t, stream)
+			var gotDelta strings.Builder
+			sawCompleted := false
+			for idx, c := range chunks {
+				if c.BifrostError != nil {
+					t.Fatalf("iteration %d chunk %d error: %+v", i, idx, c.BifrostError)
+				}
+				resp := c.BifrostResponsesStreamResponse
+				if resp == nil {
+					continue
+				}
+				if resp.Type == schemas.ResponsesStreamResponseTypeOutputTextDelta && resp.Delta != nil {
+					gotDelta.WriteString(*resp.Delta)
+				}
+				if resp.Type == schemas.ResponsesStreamResponseTypeCompleted {
+					sawCompleted = true
+					if resp.Response == nil || resp.Response.Usage == nil || resp.Response.Usage.TotalTokens != 8 {
+						t.Fatalf("iteration %d unexpected completed response usage: %+v", i, resp.Response)
+					}
+				}
+			}
+			wantText := fmt.Sprintf("turn-%d", i)
+			if gotDelta.String() != wantText {
+				t.Fatalf("iteration %d delta = %q, want %q", i, gotDelta.String(), wantText)
+			}
+			if !sawCompleted {
+				t.Fatalf("iteration %d missing response.completed event", i)
+			}
+		}
+
+		if got := reqCount.Load(); got != iterations {
+			t.Fatalf("server received %d requests, want %d", got, iterations)
+		}
+		if got := connCloseSeen.Load(); got != 0 {
+			t.Fatalf("server observed Connection: close on %d requests, want 0", got)
+		}
+		if got := counter.totalDialed(); got != 1 {
+			t.Fatalf("totalDialed = %d across %d sequential streams, want 1", got, iterations)
+		}
+		if got := counter.open(); got != 1 {
+			t.Fatalf("open pooled connections = %d, want 1", got)
+		}
+	})
+
+	// When BifrostContextKeyLargeResponseThreshold is set, PrepareResponseStreaming
+	// builds a one-shot per-request client clone with its own empty pool; both
+	// handlers must set Connection: close so sockets are closed at EOS instead of
+	// sitting idle in a disposable pool until MaxIdleConnDuration.
+	t.Run("HandleAnthropicChatCompletionStreaming_LargeResponseThresholdClosesConn", func(t *testing.T) {
+		const thresholdStreams = 20
+		var connCloseSeen, reqCount atomic.Int32
+		srv := newServer(t, &connCloseSeen, &reqCount)
+		client, counter := newAnthropicTestStreamingClient(32, 30*time.Second)
+
+		for i := 1; i <= thresholdStreams; i++ {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			ctx.SetValue(schemas.BifrostContextKeyLargeResponseThreshold, int64(1024))
+			stream, bifrostErr := HandleAnthropicChatCompletionStreaming(
+				ctx, client, srv.URL, body, headers, nil, 30, nil,
+				false, false, schemas.Anthropic, truncationPassthroughPostHook,
+				nil, nil, truncationTestLogger{}, nil,
+			)
+			if bifrostErr != nil {
+				t.Fatalf("iteration %d setup failed: %v", i, bifrostErr)
+			}
+			chunks := collectTruncationChunks(t, stream)
+			for idx, c := range chunks {
+				if c.BifrostError != nil {
+					t.Fatalf("iteration %d chunk %d error: %+v", i, idx, c.BifrostError)
+				}
+			}
+			wantText := fmt.Sprintf("turn-%d", i)
+			if !chunksContainContent(chunks, wantText) {
+				t.Fatalf("iteration %d missing expected delta %q in %d chunks", i, wantText, len(chunks))
+			}
+		}
+
+		if got := reqCount.Load(); got != thresholdStreams {
+			t.Fatalf("server received %d requests, want %d", got, thresholdStreams)
+		}
+		if got := connCloseSeen.Load(); got != thresholdStreams {
+			t.Fatalf("server observed Connection: close on %d requests, want %d", got, thresholdStreams)
+		}
+		if got := counter.totalDialed(); got != thresholdStreams {
+			t.Fatalf("totalDialed = %d, want %d", got, thresholdStreams)
+		}
+		if got := counter.open(); got != 0 {
+			t.Fatalf("open connections = %d after large-response streams, want 0 (leaked into per-request client pools)", got)
+		}
+	})
+
+	t.Run("HandleAnthropicResponsesStream_LargeResponseThresholdClosesConn", func(t *testing.T) {
+		const thresholdStreams = 20
+		var connCloseSeen, reqCount atomic.Int32
+		srv := newServer(t, &connCloseSeen, &reqCount)
+		client, counter := newAnthropicTestStreamingClient(32, 30*time.Second)
+
+		for i := 1; i <= thresholdStreams; i++ {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			ctx.SetValue(schemas.BifrostContextKeyLargeResponseThreshold, int64(1024))
+			stream, bifrostErr := HandleAnthropicResponsesStream(
+				ctx, client, srv.URL, body, headers, nil, 30, nil,
+				false, false, schemas.Anthropic, truncationPassthroughPostHook,
+				nil, nil, truncationTestLogger{}, nil,
+			)
+			if bifrostErr != nil {
+				t.Fatalf("iteration %d setup failed: %v", i, bifrostErr)
+			}
+			chunks := collectTruncationChunks(t, stream)
+			for idx, c := range chunks {
+				if c.BifrostError != nil {
+					t.Fatalf("iteration %d chunk %d error: %+v", i, idx, c.BifrostError)
+				}
+			}
+		}
+
+		if got := reqCount.Load(); got != thresholdStreams {
+			t.Fatalf("server received %d requests, want %d", got, thresholdStreams)
+		}
+		if got := connCloseSeen.Load(); got != thresholdStreams {
+			t.Fatalf("server observed Connection: close on %d requests, want %d", got, thresholdStreams)
+		}
+		if got := counter.totalDialed(); got != thresholdStreams {
+			t.Fatalf("totalDialed = %d, want %d", got, thresholdStreams)
+		}
+		if got := counter.open(); got != 0 {
+			t.Fatalf("open connections = %d after large-response streams, want 0 (leaked into per-request client pools)", got)
+		}
+	})
+}
+
+func newAnthropicMultiChunkSSEServer(t *testing.T, deltaCount int, interval time.Duration) *httptest.Server {
+	t.Helper()
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		holdForCancel := r.Header.Get("X-Hold-For-Cancel") == "1"
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.WriteHeader(http.StatusOK)
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			return
+		}
+		if _, err := w.Write([]byte(anthropicMessageStart)); err != nil {
+			return
+		}
+		flusher.Flush()
+
+		emitCount := deltaCount
+		if holdForCancel && emitCount > 4 {
+			emitCount = 4
+		}
+		for i := range emitCount {
+			frame := fmt.Sprintf("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"[%d]\"}}\n\n", i)
+			if _, err := w.Write([]byte(frame)); err != nil {
+				return
+			}
+			flusher.Flush()
+			select {
+			case <-release:
+				return
+			case <-r.Context().Done():
+				return
+			case <-time.After(interval):
+			}
+		}
+		if holdForCancel {
+			select {
+			case <-release:
+			case <-r.Context().Done():
+			}
+			return
+		}
+
+		if _, err := w.Write([]byte(anthropicMessageStop)); err != nil {
+			return
+		}
+		flusher.Flush()
+	}))
+	t.Cleanup(srv.Close)
+	t.Cleanup(func() { close(release) })
+	return srv
+}
+
+func anthropicFixtureSaturated(bErr *schemas.BifrostError) bool {
+	if bErr == nil || bErr.Error == nil || bErr.Error.Error == nil {
+		return false
+	}
+	err := bErr.Error.Error
+	var opErr *net.OpError
+	if !errors.As(err, &opErr) || opErr.Op != "dial" {
+		return false
+	}
+	return errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.Is(err, syscall.EADDRNOTAVAIL) || opErr.Timeout()
+}
+
+var errRetrySaturated = errors.New("loopback fixture saturated")
+
+// TestAnthropicStreamingConcurrentCancellationStress shares one streamingClient
+// across concurrent HandleAnthropicChatCompletionStreaming and
+// HandleAnthropicResponsesStream workers while cancelling a parallel stream load
+// mid-body, confirming #6143 stays fixed (no reader-pool double-put panic or
+// stream corruption) and open connections stay bounded.
+func TestAnthropicStreamingConcurrentCancellationStress(t *testing.T) {
+	const (
+		deltaCount    = 24
+		chunkGap      = 2 * time.Millisecond
+		streamBudget  = 5 * time.Second
+		maxConns      = 64
+		cleanWorkers  = 8
+		cleanPerWork  = 20
+		cancelStreams = 240
+		cancelConc    = 24
+	)
+
+	var wantBuilder strings.Builder
+	for i := range deltaCount {
+		fmt.Fprintf(&wantBuilder, "[%d]", i)
+	}
+	wantText := wantBuilder.String()
+
+	srv := newAnthropicMultiChunkSSEServer(t, deltaCount, chunkGap)
+	client, counter := newAnthropicTestStreamingClient(maxConns, 300*time.Millisecond)
+
+	body := []byte(`{"model":"claude-sonnet-4-5","max_tokens":64,"messages":[{"role":"user","content":"hi"}],"stream":true}`)
+	headers := map[string]string{
+		"Accept":        "text/event-stream",
+		"Cache-Control": "no-cache",
+	}
+	cancelHeaders := map[string]string{
+		"Accept":            "text/event-stream",
+		"Cache-Control":     "no-cache",
+		"X-Hold-For-Cancel": "1",
+	}
+
+	runCleanOnce := func(useResponses bool) (err error) {
+		ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+		defer cancel()
+
+		done := make(chan error, 1)
+		go func() {
+			if !useResponses {
+				stream, bErr := HandleAnthropicChatCompletionStreaming(
+					ctx, client, srv.URL, body, headers, nil, 30, nil,
+					false, false, schemas.Anthropic, truncationPassthroughPostHook,
+					nil, nil, truncationTestLogger{}, nil,
+				)
+				if bErr != nil {
+					if anthropicFixtureSaturated(bErr) {
+						done <- errRetrySaturated
+						return
+					}
+					done <- fmt.Errorf("chat setup error: %v", bErr.Error)
+					return
+				}
+				var got strings.Builder
+				var sawFinal bool
+				for c := range stream {
+					if c == nil {
+						continue
+					}
+					if c.BifrostError != nil {
+						done <- fmt.Errorf("chat chunk error: %+v", c.BifrostError.Error)
+						return
+					}
+					if c.BifrostChatResponse != nil {
+						for _, choice := range c.BifrostChatResponse.Choices {
+							if choice.ChatStreamResponseChoice != nil && choice.Delta != nil && choice.Delta.Content != nil {
+								got.WriteString(*choice.Delta.Content)
+							}
+						}
+						if c.BifrostChatResponse.Usage != nil && c.BifrostChatResponse.Usage.TotalTokens == 8 {
+							sawFinal = true
+						}
+					}
+				}
+				if got.String() != wantText {
+					done <- fmt.Errorf("chat corrupted text: got %q, want %q", got.String(), wantText)
+					return
+				}
+				if !sawFinal {
+					done <- errors.New("chat missing terminal usage chunk")
+					return
+				}
+				done <- nil
+				return
+			}
+
+			stream, bErr := HandleAnthropicResponsesStream(
+				ctx, client, srv.URL, body, headers, nil, 30, nil,
+				false, false, schemas.Anthropic, truncationPassthroughPostHook,
+				nil, nil, truncationTestLogger{}, nil,
+			)
+			if bErr != nil {
+				if anthropicFixtureSaturated(bErr) {
+					done <- errRetrySaturated
+					return
+				}
+				done <- fmt.Errorf("responses setup error: %v", bErr.Error)
+				return
+			}
+			var got strings.Builder
+			var sawCompleted bool
+			for c := range stream {
+				if c == nil {
+					continue
+				}
+				if c.BifrostError != nil {
+					done <- fmt.Errorf("responses chunk error: %+v", c.BifrostError.Error)
+					return
+				}
+				resp := c.BifrostResponsesStreamResponse
+				if resp == nil {
+					continue
+				}
+				if resp.Type == schemas.ResponsesStreamResponseTypeOutputTextDelta && resp.Delta != nil {
+					got.WriteString(*resp.Delta)
+				}
+				if resp.Type == schemas.ResponsesStreamResponseTypeCompleted && resp.Response != nil &&
+					resp.Response.Usage != nil && resp.Response.Usage.TotalTokens == 8 {
+					sawCompleted = true
+				}
+			}
+			if got.String() != wantText {
+				done <- fmt.Errorf("responses corrupted text: got %q, want %q", got.String(), wantText)
+				return
+			}
+			if !sawCompleted {
+				done <- errors.New("responses missing completed chunk with usage")
+				return
+			}
+			done <- nil
+		}()
+
+		select {
+		case resErr := <-done:
+			return resErr
+		case <-time.After(streamBudget):
+			cancel()
+			return errors.New("clean stream timed out (stuck)")
+		}
+	}
+
+	runClean := func(useResponses bool) error {
+		for retry := range 50 {
+			err := runCleanOnce(useResponses)
+			if !errors.Is(err, errRetrySaturated) || retry == 49 {
+				return err
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		return nil
+	}
+
+	var (
+		mu             sync.Mutex
+		failures       []string
+		midBodyCancels atomic.Int32
+		cancelWG       sync.WaitGroup
+		cleanWG        sync.WaitGroup
+	)
+
+	cancelWG.Add(1)
+	go func() {
+		defer cancelWG.Done()
+		var wg sync.WaitGroup
+		sem := make(chan struct{}, cancelConc)
+		for i := range cancelStreams {
+			wg.Add(1)
+			sem <- struct{}{}
+			useResponses := i%2 == 1
+			go func() {
+				defer wg.Done()
+				defer func() { <-sem }()
+				ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+				drained := make(chan struct{})
+				started := make(chan struct{})
+				var startOnce sync.Once
+				go func() {
+					defer close(drained)
+					var stream chan *schemas.BifrostStreamChunk
+					var bErr *schemas.BifrostError
+					if useResponses {
+						stream, bErr = HandleAnthropicResponsesStream(
+							ctx, client, srv.URL, body, cancelHeaders, nil, 30, nil,
+							false, false, schemas.Anthropic, truncationPassthroughPostHook,
+							nil, nil, truncationTestLogger{}, nil,
+						)
+					} else {
+						stream, bErr = HandleAnthropicChatCompletionStreaming(
+							ctx, client, srv.URL, body, cancelHeaders, nil, 30, nil,
+							false, false, schemas.Anthropic, truncationPassthroughPostHook,
+							nil, nil, truncationTestLogger{}, nil,
+						)
+					}
+					if bErr != nil {
+						if ctx.Err() == nil && !anthropicFixtureSaturated(bErr) {
+							mu.Lock()
+							failures = append(failures, fmt.Sprintf("cancel worker setup error: %v", bErr.Error))
+							mu.Unlock()
+						}
+						return
+					}
+					for c := range stream {
+						if c != nil {
+							startOnce.Do(func() { close(started) })
+						}
+					}
+				}()
+				select {
+				case <-started:
+					select {
+					case <-drained:
+					default:
+						cancel()
+						midBodyCancels.Add(1)
+					}
+				case <-drained:
+				}
+				cancel()
+				<-drained
+			}()
+		}
+		wg.Wait()
+	}()
+
+	for w := range cleanWorkers {
+		cleanWG.Add(1)
+		workerIdx := w
+		go func() {
+			defer cleanWG.Done()
+			for i := range cleanPerWork {
+				useResponses := (workerIdx+i)%2 == 1
+				if err := runClean(useResponses); err != nil {
+					mu.Lock()
+					failures = append(failures, err.Error())
+					mu.Unlock()
+				}
+			}
+		}()
+	}
+
+	cleanWG.Wait()
+	cancelWG.Wait()
+
+	if len(failures) > 0 {
+		t.Fatalf("%d stream failures alongside cancellations; first few: %v",
+			len(failures), failures[:min(len(failures), 5)])
+	}
+	if got := midBodyCancels.Load(); got < cancelStreams/2 {
+		t.Fatalf("only %d of %d cancellations landed after body start; mid-body cancellation path was not exercised",
+			got, cancelStreams)
+	}
+
+	for i := range 20 {
+		if err := runClean(i%2 == 1); err != nil {
+			t.Fatalf("post-load clean stream %d failed: %v", i, err)
+		}
+	}
+
+	if open := counter.open(); open < 0 || open > maxConns {
+		t.Fatalf("open connections = %d after workers finished, want within [0, %d]", open, maxConns)
+	}
+	client.CloseIdleConnections()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if counter.open() == 0 {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("%d of %d dialed connections still open after idle cleanup", counter.open(), counter.totalDialed())
 }

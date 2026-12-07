@@ -23,6 +23,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/temptoken"
 )
 
@@ -36,7 +37,7 @@ type Provider struct {
 	configStore configstore.ConfigStore
 	logger      schemas.Logger
 
-	// tempTokens, when non-nil and enabled in client config, is used by
+	// tempTokens, when non-nil and enabled by mcpTempTokenAuthEnabled, is used by
 	// InitiateUserSubmissionFlow to mint a short-lived mcp_headers_auth
 	// token and embed it in the returned auth-page URL as a fragment.
 	// Optional — when nil or disabled, the URL is returned without a
@@ -45,6 +46,8 @@ type Provider struct {
 	// once at startup and read lock-free on the request path. Mirrors
 	// oauth2.OAuth2Provider.tempTokens exactly.
 	tempTokens atomic.Pointer[temptoken.Service]
+
+	clientSettings *livestore.Singleton[configstore.ClientConfig]
 
 	// credentials caches per-user header credential lookups keyed by
 	// (auth mode, identity, mcp client). It owns its own locking; the
@@ -62,18 +65,21 @@ type Provider struct {
 	onCredentialWritten atomic.Pointer[func(ctx context.Context, credentialID string)]
 }
 
-// NewProvider constructs a configstore-backed MCPHeadersProvider. Mirrors
-// oauth2.NewOAuth2Provider so the wiring in transports/bifrost-http stays
+// NewProvider constructs a configstore-backed MCPHeadersProvider, with its credential cache in live,
+// which is required. Mirrors oauth2.NewOAuth2Provider so the wiring in transports/bifrost-http stays
 // symmetric between the two per-user auth surfaces.
-func NewProvider(configStore configstore.ConfigStore, logger schemas.Logger) *Provider {
+func NewProvider(configStore configstore.ConfigStore, live *livestore.Store, logger schemas.Logger) (*Provider, error) {
+	if live == nil {
+		return nil, fmt.Errorf("mcp headers: %w", livestore.ErrNoLiveStore)
+	}
 	if logger == nil {
 		logger = bifrost.NewDefaultLogger(schemas.LogLevelInfo)
 	}
-	return &Provider{
-		configStore: configStore,
-		logger:      logger,
-		credentials: newHeaderCredentialCache(defaultCredentialCacheCapacity),
+	credentials, err := newHeaderCredentialCache(live)
+	if err != nil {
+		return nil, err
 	}
+	return &Provider{configStore: configStore, logger: logger, clientSettings: live.Singletons.ClientSettings, credentials: credentials}, nil
 }
 
 // SetTempTokenService installs the temp-token service used by
@@ -92,19 +98,12 @@ func (p *Provider) tempTokenService() *temptoken.Service {
 }
 
 // mcpTempTokenAuthEnabled reports whether MCP per-user-headers auth links may
-// include temp-token auth. Reads the same MCPEnableTempTokenAuth client-config
-// toggle the OAuth surface uses so the UI switch controls both per-user auth
+// include temp-token auth. It reads the same MCPEnableTempTokenAuth client
+// setting the OAuth surface uses so the UI switch controls both per-user auth
 // kinds uniformly. Mirrors oauth2.OAuth2Provider.mcpTempTokenAuthEnabled.
-func (p *Provider) mcpTempTokenAuthEnabled(ctx context.Context) bool {
-	if p.configStore == nil {
-		return false
-	}
-	clientConfig, err := p.configStore.GetClientConfig(ctx)
-	if err != nil {
-		p.logger.Warn("Failed to read MCP temp-token auth setting: %v", err)
-		return false
-	}
-	return clientConfig != nil && clientConfig.MCPEnableTempTokenAuth
+func (p *Provider) mcpTempTokenAuthEnabled() bool {
+	settings := p.clientSettings.Get()
+	return settings != nil && settings.MCPEnableTempTokenAuth
 }
 
 // GetCredentialByMode looks up the active credential row for the given
@@ -471,7 +470,7 @@ func (p *Provider) InitiateUserSubmissionFlow(ctx context.Context, mode schemas.
 	// Gated by the same MCPEnableTempTokenAuth client-config toggle the
 	// OAuth surface reads, so the UI switch controls both per-user auth
 	// kinds uniformly.
-	if svc := p.tempTokenService(); svc != nil && p.mcpTempTokenAuthEnabled(ctx) && mode != schemas.MCPAuthModeUser {
+	if svc := p.tempTokenService(); svc != nil && p.mcpTempTokenAuthEnabled() && mode != schemas.MCPAuthModeUser {
 		ttl := time.Until(flow.ExpiresAt)
 		if ttl > 0 {
 			plaintext, mintErr := svc.Mint(ctx, temptoken.MCPHeadersAuthScopeName, flow.ID, ttl)

@@ -46,6 +46,7 @@ Every key object supports these fields:
 | `enabled` | boolean | Set to `false` to keep the key configured but skip it during key selection. Same as the **Enabled** toggle in the UI. New keys default to `true`; omitting it on an existing key keeps the stored value (for example a UI toggle) |
 | `aliases` | object | Map logical name → actual model name for this key |
 | `use_for_batch_api` | boolean | Mark key as eligible for batch API calls |
+| `service_tier` | string | Service tier sent on chat completions and responses requests this key serves, in place of any `service_tier` the request sets; the request's own tier applies only when neither the key nor the alias sets one. An alias's `service_tier` overrides the key's. Allowed values by provider: openai `auto`, `default`, `flex`, `priority`, `fast`, `ultrafast`; azure `auto`, `default`, `flex`, `priority`; anthropic `auto`, `default`; vertex and gemini `default`, `flex`, `priority`. Other providers reject it. A provider still drops a tier the requested model does not support |
 | `oauth_key_config` | object | Mint the bearer from an OAuth token endpoint instead of carrying a static `value`. `openai` and custom providers on the `openai` base only. See below |
 
 ### OAuth-minted keys (`oauth_key_config`)
@@ -666,6 +667,29 @@ Omit `service_account_email` to call Vertex AI as the federated principal direct
 
 </Tab>
 </Tabs>
+
+**Files and Batch API - GCS bucket list:**
+
+`batch_gcs_config` lists the Cloud Storage buckets a key serves for file and batch operations. A key that lists buckets serves only those buckets, and only objects inside an entry's `prefix` when one is set. A `prefix` names a folder: `jobs` and `jobs/` both mean objects under `jobs/`. A request for any other location is refused with a `403` before Bifrost reads or writes Cloud Storage. Batch results first look up the job on Vertex to learn its output folder. The list also covers every value that starts with `gs://` in a request Bifrost sends to a Gemini, Veo, Imagen or embeddings model, such as a file input on chat, Responses, Interactions or embeddings, a Veo or Imagen input, and a Veo or Imagen output folder. A batch job's input file is read and each of its lines is checked the same way; an input over 100 MiB, or one named with a wildcard, is refused with a `400`. Large payload mode streams the request body to Vertex without reading it, so `gs://` URIs in that body are not checked. The raw `/vertex` passthrough route is not checked either. A key that lists no buckets accepts whichever bucket the request names.
+
+```json
+{
+  "vertex_key_config": {
+    "project_id": "my-gcp-project",
+    "region": "us-central1",
+    "batch_gcs_config": {
+      "buckets": [
+        {
+          "bucket_name": "my-vertex-batch-bucket",
+          "prefix": "batch/"
+        }
+      ]
+    }
+  }
+}
+```
+
+The list applies to file upload, list, retrieve, delete and content, to a batch job's input and output locations, and to a `gs://` file or image named in a chat or Responses request: one Bifrost reads itself for a Claude model, and one it forwards for Vertex to read for a Gemini model. A `gs://` URI inside a request sent through the GenAI route as written is not checked.
 
 </Tab>
 

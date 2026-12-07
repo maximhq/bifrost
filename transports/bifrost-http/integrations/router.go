@@ -201,6 +201,9 @@ type AsyncChatResponseConverter func(ctx *schemas.BifrostContext, resp *schemas.
 // It takes a BifrostResponsesResponse and returns the format expected by the specific integration.
 type ResponsesResponseConverter func(ctx *schemas.BifrostContext, resp *schemas.BifrostResponsesResponse) (interface{}, error)
 
+// ResponsesDeleteResponseConverter renders a Responses delete result in an integration's shape.
+type ResponsesDeleteResponseConverter func(ctx *schemas.BifrostContext, resp *schemas.BifrostResponsesDeleteResponse) (interface{}, error)
+
 // AsyncResponsesResponseConverter is a function that converts an async job response to an integration-specific format.
 // It takes an async job response and a method to convert the responses response, and returns the integration-specific format, extra headers, and an error.
 type AsyncResponsesResponseConverter func(ctx *schemas.BifrostContext, resp *schemas.AsyncJobResponse, responsesResponseConverter ResponsesResponseConverter) (interface{}, map[string]string, error)
@@ -518,6 +521,7 @@ type RouteConfig struct {
 	ChatResponseConverter                  ChatResponseConverter                  // Function to convert BifrostChatResponse to integration format (SHOULD NOT BE NIL)
 	AsyncChatResponseConverter             AsyncChatResponseConverter             // Function to convert AsyncJobResponse to integration format (SHOULD NOT BE NIL)
 	ResponsesResponseConverter             ResponsesResponseConverter             // Function to convert BifrostResponsesResponse to integration format (SHOULD NOT BE NIL)
+	ResponsesDeleteResponseConverter       ResponsesDeleteResponseConverter       // Optional: converts a Responses delete result; the Bifrost shape is sent when nil
 	AsyncResponsesResponseConverter        AsyncResponsesResponseConverter        // Function to convert AsyncJobResponse to integration format (SHOULD NOT BE NIL)
 	EmbeddingResponseConverter             EmbeddingResponseConverter             // Function to convert BifrostEmbeddingResponse to integration format (SHOULD NOT BE NIL)
 	RerankResponseConverter                RerankResponseConverter                // Function to convert BifrostRerankResponse to integration format
@@ -733,7 +737,9 @@ func (g *GenericRouter) RegisterRoutes(r *router.Router, middlewares ...schemas.
 	}
 
 	if g.passthroughCfg != nil {
-		catchAll := lib.ChainMiddlewares(g.handlePassthrough, middlewares...)
+		// Marked before the middlewares run, so a transport plugin reading the upload gets the
+		// passthrough parse (lib.SharedMultipartForm).
+		catchAll := lib.MarkPassthroughRoute(lib.ChainMiddlewares(g.handlePassthrough, middlewares...))
 		if len(g.passthroughCfg.AllowedRoutes) > 0 {
 			// Restricted mode: only the explicitly allowed method+path pairs are forwarded.
 			for _, allowed := range g.passthroughCfg.AllowedRoutes {
@@ -1724,7 +1730,11 @@ func (g *GenericRouter) handleNonStreamingRequest(ctx *fasthttp.RequestCtx, conf
 			g.sendError(ctx, bifrostCtx, config.ErrorConverter, newBifrostError(nil, "Bifrost response is nil after post-request callback"))
 			return
 		}
-		response = responsesDeleteResponse
+		if config.ResponsesDeleteResponseConverter != nil {
+			response, err = config.ResponsesDeleteResponseConverter(bifrostCtx, responsesDeleteResponse)
+		} else {
+			response = responsesDeleteResponse
+		}
 		bifrostExtraFields = responsesDeleteResponse.ExtraFields
 
 	case bifrostReq.ResponsesCancelRequest != nil:
@@ -1918,6 +1928,12 @@ func (g *GenericRouter) handleAsyncCreate(
 		if errors.Is(err, logstore.ErrInvalidWebhookReference) {
 			g.sendError(ctx, bifrostCtx, config.ErrorConverter,
 				newBifrostErrorWithCode(err, "failed to create async job", fasthttp.StatusBadRequest))
+			return
+		}
+		// The deployment requires a credential and the submit carried none.
+		if errors.Is(err, logstore.ErrAsyncJobNotAdmitted) {
+			g.sendError(ctx, bifrostCtx, config.ErrorConverter,
+				newBifrostErrorWithCode(err, "authentication is required to create an async job", fasthttp.StatusUnauthorized))
 			return
 		}
 		g.sendError(ctx, bifrostCtx, config.ErrorConverter,
@@ -3676,6 +3692,56 @@ func isJSONMediaType(mediaType string) bool {
 	return mediaType == "application/json" || strings.HasSuffix(mediaType, "+json")
 }
 
+// passthroughMultipartBody returns a multipart request's parsed form and an exact-length stream
+// of it. It returns nils for a request that is not multipart; the caller reads the body as bytes.
+// A multipart body whose form does not parse is an error: the body is streamed and the failed parse
+// has read part of it, so Body() would return only the unread rest. A form that parses but cannot
+// be streamed (a boundary multipart.Writer does not accept) returns nils too: Body() then rebuilds
+// the whole parsed form.
+func passthroughMultipartBody(ctx *fasthttp.RequestCtx) (*multipart.Form, map[string][]string, schemas.BodySource, error) {
+	boundary := ctx.Request.Header.MultipartFormBoundary()
+	if len(boundary) == 0 {
+		return nil, nil, nil, nil
+	}
+	form, types, err := lib.PassthroughMultipartForm(ctx)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("invalid multipart/form-data body: %w", err)
+	}
+	source, err := schemas.NewMultipartFormBodySource(form, string(boundary), types)
+	if err != nil {
+		return nil, nil, nil, nil
+	}
+	return form, types, source, nil
+}
+
+// multipartFormModelAndStream reads the model and stream fields of a parsed multipart form. The
+// model field is as strict as a JSON body's model key (passthroughObjectKey): at most one, spelled
+// "model", since the forwarded body carries every value and the upstream may read another one than
+// routing and governance checked.
+func multipartFormModelAndStream(form *multipart.Form) (model string, isStream bool, err error) {
+	var values []string
+	spelled := false
+	for name, v := range form.Value {
+		if strings.EqualFold(name, "model") {
+			values = append(values, v...)
+			spelled = spelled || name == "model"
+		}
+	}
+	switch {
+	case len(values) > 1:
+		return "", false, errors.New("passthrough request body must carry the model field at most once")
+	case len(values) == 1 && !spelled:
+		return "", false, fmt.Errorf("passthrough request body model field must be spelled %q", "model")
+	case len(values) == 1:
+		model = strings.TrimSpace(values[0])
+	}
+	if v := form.Value["stream"]; len(v) > 0 {
+		s := strings.TrimSpace(strings.ToLower(v[0]))
+		isStream = s == "true" || s == "1"
+	}
+	return model, isStream, nil
+}
+
 // parseMultipartPassthroughBody scans multipart parts and extracts model and stream.
 //   - Form fields (Content-Disposition name="model"/"stream"): read as plain text.
 func parseMultipartPassthroughBody(body []byte, boundary string) (model string, isStream bool) {
@@ -3740,11 +3806,12 @@ func applyPassthroughCallerAuth(bifrostCtx *schemas.BifrostContext, safeHeaders 
 }
 
 // PassthroughSafeHeaders returns the client headers a passthrough call may send upstream, lowercased,
-// and the caller's Authorization value separately: the caller's credentials, cookies, hop-by-hop
-// headers and Bifrost's own x-bf-* headers never leave the gateway. Authorization is returned on its
-// own because whether it is forwarded depends on the upstream (applyPassthroughCallerAuth).
+// and the caller's Authorization value separately. Headers excluded by the passthrough policy never
+// leave the gateway. Authorization is returned on its own because whether it is forwarded depends on
+// the upstream (applyPassthroughCallerAuth).
 func PassthroughSafeHeaders(ctx *fasthttp.RequestCtx) (map[string]string, string) {
 	safeHeaders := make(map[string]string)
+	var extraHeaderValues map[string][]string
 	var callerAuth string
 	ctx.Request.Header.All()(func(key, value []byte) bool {
 		keyStr := strings.ToLower(string(key))
@@ -3757,10 +3824,20 @@ func PassthroughSafeHeaders(ctx *fasthttp.RequestCtx) (map[string]string, string
 			if strings.HasPrefix(keyStr, "x-bf-") {
 				return true // drop internal gateway headers
 			}
+			if _, ok := safeHeaders[keyStr]; ok {
+				if extraHeaderValues == nil {
+					extraHeaderValues = make(map[string][]string)
+				}
+				extraHeaderValues[keyStr] = append(extraHeaderValues[keyStr], string(value))
+				return true
+			}
 			safeHeaders[keyStr] = string(value)
 		}
 		return true
 	})
+	for key, values := range extraHeaderValues {
+		safeHeaders[key] += ", " + strings.Join(values, ", ")
+	}
 	return safeHeaders, callerAuth
 }
 
@@ -3787,13 +3864,31 @@ func (g *GenericRouter) handlePassthrough(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	body := ctx.Request.Body()
-	// Parse body once to get both model and stream flag.
-	contentType := string(ctx.Request.Header.ContentType())
-	bodyModel, bodyStream, err := parsePassthroughBody(contentType, body)
+	// A multipart upload is passed on as its parsed form and a stream of it, never as bytes:
+	// fasthttp parsed it while reading the request and keeps large files in temp files, and
+	// Body() would rebuild the whole form in memory. Anything else is read as bytes.
+	form, formTypes, bodySource, err := passthroughMultipartBody(ctx)
 	if err != nil {
 		g.sendError(ctx, nil, passthroughErr, newBifrostErrorWithCode(err, err.Error(), fasthttp.StatusBadRequest))
 		return
+	}
+	var body []byte
+	var bodyModel string
+	var bodyStream bool
+	if form != nil {
+		bodyModel, bodyStream, err = multipartFormModelAndStream(form)
+		if err != nil {
+			g.sendError(ctx, nil, passthroughErr, newBifrostErrorWithCode(err, err.Error(), fasthttp.StatusBadRequest))
+			return
+		}
+	} else {
+		body = ctx.Request.Body()
+		// Parse body once to get both model and stream flag.
+		bodyModel, bodyStream, err = parsePassthroughBody(string(ctx.Request.Header.ContentType()), body)
+		if err != nil {
+			g.sendError(ctx, nil, passthroughErr, newBifrostErrorWithCode(err, err.Error(), fasthttp.StatusBadRequest))
+			return
+		}
 	}
 	if cfg.BodyModelKey != nil {
 		if key := cfg.BodyModelKey(string(ctx.Method()), path); key != "" {
@@ -3855,6 +3950,9 @@ func (g *GenericRouter) handlePassthrough(ctx *fasthttp.RequestCtx) {
 		RawQuery:     string(ctx.URI().QueryString()),
 		UpstreamURL:  cfg.UpstreamURL,
 		Body:         body,
+		BodySource:   bodySource,
+		Form:         form,
+		FormTypes:    formTypes,
 		SafeHeaders:  safeHeaders,
 		Provider:     provider,
 		BaseProvider: baseProvider,

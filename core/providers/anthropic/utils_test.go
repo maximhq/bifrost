@@ -888,6 +888,60 @@ func TestAddMissingBetaHeadersToContext_PerProvider(t *testing.T) {
 			},
 			unexpectHeaders: []string{AnthropicThinkingDisplayUpdatesBetaHeader},
 		},
+		// thinking.block_binding tests
+		{
+			name:     "Anthropic gets thinking binding controls header",
+			provider: schemas.Anthropic,
+			req: &AnthropicMessageRequest{
+				Model:    "claude-opus-5-5",
+				Thinking: &AnthropicThinking{Type: "adaptive", BlockBinding: &AnthropicThinkingBlockBinding{PrefixMismatchBehavior: new("drop_block")}},
+			},
+			expectHeaders: []string{AnthropicThinkingBindingControlsBetaHeader},
+		},
+		{
+			name:     "Azure gets thinking binding controls header",
+			provider: schemas.Azure,
+			req: &AnthropicMessageRequest{
+				Model:    "claude-sonnet-5-5",
+				Thinking: &AnthropicThinking{Type: "adaptive", BlockBinding: &AnthropicThinkingBlockBinding{PrefixMismatchBehavior: new("drop_block")}},
+			},
+			expectHeaders: []string{AnthropicThinkingBindingControlsBetaHeader},
+		},
+		{
+			name:     "Vertex gets thinking binding controls header",
+			provider: schemas.Vertex,
+			req: &AnthropicMessageRequest{
+				Model:    "claude-opus-5-5",
+				Thinking: &AnthropicThinking{Type: "adaptive", BlockBinding: &AnthropicThinkingBlockBinding{PrefixMismatchBehavior: new("drop_block")}},
+			},
+			expectHeaders: []string{AnthropicThinkingBindingControlsBetaHeader},
+		},
+		{
+			name:     "Bedrock Mantle gets thinking binding controls header",
+			provider: schemas.BedrockMantle,
+			req: &AnthropicMessageRequest{
+				Model:    "claude-opus-5-5",
+				Thinking: &AnthropicThinking{Type: "adaptive", BlockBinding: &AnthropicThinkingBlockBinding{PrefixMismatchBehavior: new("drop_block")}},
+			},
+			expectHeaders: []string{AnthropicThinkingBindingControlsBetaHeader},
+		},
+		{
+			name:     "Bedrock gets thinking binding controls header",
+			provider: schemas.Bedrock,
+			req: &AnthropicMessageRequest{
+				Model:    "claude-opus-5-5",
+				Thinking: &AnthropicThinking{Type: "adaptive", BlockBinding: &AnthropicThinkingBlockBinding{PrefixMismatchBehavior: new("drop_block")}},
+			},
+			expectHeaders: []string{AnthropicThinkingBindingControlsBetaHeader},
+		},
+		{
+			name:     "Anthropic skips thinking binding controls header when thinking is disabled",
+			provider: schemas.Anthropic,
+			req: &AnthropicMessageRequest{
+				Thinking: &AnthropicThinking{Type: "disabled", BlockBinding: &AnthropicThinkingBlockBinding{PrefixMismatchBehavior: new("drop_block")}},
+			},
+			unexpectHeaders: []string{AnthropicThinkingBindingControlsBetaHeader},
+		},
 		// Interleaved thinking tests
 		{
 			name:     "Anthropic gets interleaved thinking header for enabled",
@@ -4024,6 +4078,47 @@ func TestDiagnostics_ResponseRoundTrip(t *testing.T) {
 	}
 }
 
+// input_transformations (thinking-binding-controls-2026-08-01) lists the thinking blocks the
+// API dropped or let through. It survives the typed round trip: entries as sent, an empty
+// array as an empty array (the API's "nothing dropped", which clients check for), and an
+// absent field stays absent.
+func TestInputTransformations_ResponseRoundTrip(t *testing.T) {
+	cases := map[string]string{
+		"entries": `[{"type":"thinking_dropped","path":"messages.3.content.0","reason":"prefix_binding_mismatch"}]`,
+		"empty":   `[]`,
+		"absent":  ``,
+	}
+	for name, field := range cases {
+		t.Run(name, func(t *testing.T) {
+			raw := `{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-5-5","content":[{"type":"text","text":"hi"}]`
+			if field != "" {
+				raw += `,"input_transformations":` + field
+			}
+			raw += `}`
+			var resp AnthropicMessageResponse
+			if err := sonic.Unmarshal([]byte(raw), &resp); err != nil {
+				t.Fatalf("unmarshal: %v", err)
+			}
+			ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+			back := ToAnthropicResponsesResponse(ctx, resp.ToBifrostResponsesResponse(ctx))
+			out, err := sonic.Marshal(back)
+			if err != nil {
+				t.Fatalf("marshal: %v", err)
+			}
+			got := gjson.GetBytes(out, "input_transformations")
+			if field == "" {
+				if got.Exists() {
+					t.Fatalf("input_transformations = %s, want it absent; body=%s", got.Raw, out)
+				}
+				return
+			}
+			if got.Raw != field {
+				t.Fatalf("input_transformations = %q, want %q; body=%s", got.Raw, field, out)
+			}
+		})
+	}
+}
+
 func TestDiagnostics_ChatResponseRoundTrip(t *testing.T) {
 	// Chat path promotes the diagnostics opt-in on the request, so the response
 	// payload must round-trip too rather than be silently dropped.
@@ -4465,6 +4560,7 @@ func TestStripEmptyThinkingBlocks(t *testing.T) {
 	tests := []struct {
 		name          string
 		input         string
+		keepUnsigned  bool
 		wantUnchanged bool
 		wantMsgConts  []int // expected content-array length per message; -1 = string content, skip
 	}{
@@ -4484,10 +4580,56 @@ func TestStripEmptyThinkingBlocks(t *testing.T) {
 			wantMsgConts: []int{1},
 		},
 		{
-			// Blocks where thinking="" are also stripped — Anthropic rejects them with
-			// "each thinking block must contain thinking", even if the signature is valid.
-			name:         "strips block with empty thinking even if signature is non-empty",
-			input:        `{"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"","signature":"abc123"}]}]}`,
+			// thinking.display "omitted" (default on Opus 4.7+ and Claude 5.x) returns signed blocks with empty text.
+			name:          "keeps signed block with empty thinking (display omitted)",
+			input:         `{"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"","signature":"abc123"}]}]}`,
+			wantUnchanged: true,
+			wantMsgConts:  []int{1},
+		},
+		{
+			name: "keeps signed omitted block across a multi-turn replay",
+			input: `{"messages":[` +
+				`{"role":"user","content":"What is 27 * 453?"},` +
+				`{"role":"assistant","content":[{"type":"thinking","thinking":"","signature":"EpYBCkYIBxgCKkD..."},{"type":"text","text":"12231"}]},` +
+				`{"role":"user","content":"Now divide that by 9."}]}`,
+			wantUnchanged: true,
+			wantMsgConts:  []int{-1, 2, -1},
+		},
+		{
+			// Anthropic never omits the field; a signed block without it is a converter artifact (Gemini thought signature).
+			name:         "strips signed block with no thinking field",
+			input:        `{"messages":[{"role":"assistant","content":[{"type":"thinking","signature":"gemini-thought-sig"},{"type":"text","text":"hi"}]}]}`,
+			wantMsgConts: []int{1},
+		},
+		{
+			name:         "strips signed block with null thinking",
+			input:        `{"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":null,"signature":"abc123"}]}]}`,
+			wantMsgConts: []int{0},
+		},
+		{
+			name:         "keepUnsigned: strips signed block with no thinking field",
+			input:        `{"messages":[{"role":"assistant","content":[{"type":"thinking","signature":"gemini-thought-sig"}]}]}`,
+			keepUnsigned: true,
+			wantMsgConts: []int{0},
+		},
+		{
+			name:          "keepUnsigned: keeps signed block with empty thinking",
+			input:         `{"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"","signature":"abc123"}]}]}`,
+			keepUnsigned:  true,
+			wantUnchanged: true,
+			wantMsgConts:  []int{1},
+		},
+		{
+			name:          "keepUnsigned: keeps unsigned block with thinking text",
+			input:         `{"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"reasoning","signature":""}]}]}`,
+			keepUnsigned:  true,
+			wantUnchanged: true,
+			wantMsgConts:  []int{1},
+		},
+		{
+			name:         "keepUnsigned: still strips unsigned block with empty thinking",
+			input:        `{"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"","signature":""}]}]}`,
+			keepUnsigned: true,
 			wantMsgConts: []int{0},
 		},
 		{
@@ -4529,7 +4671,7 @@ func TestStripEmptyThinkingBlocks(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			out, err := StripEmptyThinkingBlocks([]byte(tt.input), false)
+			out, err := StripEmptyThinkingBlocks([]byte(tt.input), tt.keepUnsigned)
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
@@ -4562,6 +4704,25 @@ func TestStripEmptyThinkingBlocks(t *testing.T) {
 				if len(blocks) != wantLen {
 					t.Errorf("messages[%d] content block count: got %d, want %d\noutput: %s",
 						mi, len(blocks), wantLen, string(out))
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkStripEmptyThinkingBlocks(b *testing.B) {
+	for _, bc := range []struct {
+		name string
+		body []byte
+	}{
+		{"no thinking", []byte(`{"messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}]}`)},
+		{"signed omitted thinking", []byte(`{"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"","signature":"abc123"},{"type":"text","text":"hi"}]}]}`)},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := StripEmptyThinkingBlocks(bc.body, false); err != nil {
+					b.Fatal(err)
 				}
 			}
 		})
@@ -4795,6 +4956,10 @@ func betaHeaderCorpus() map[string]string {
 		"thinking display summarized (must NOT trigger)":   `{"model":"claude-opus-5-5","thinking":{"type":"adaptive","display":"summarized"},"messages":[{"role":"user","content":"hi"}]}`,
 		"thinking display updates but disabled (must NOT)": `{"model":"claude-opus-4-6","thinking":{"type":"disabled","display":"updates"},"messages":[{"role":"user","content":"hi"}]}`,
 
+		// thinking.block_binding is read off the same decoded thinking object.
+		"thinking block binding":                         `{"model":"claude-opus-5-5","thinking":{"type":"adaptive","block_binding":{"prefix_mismatch_behavior":"drop_block"}},"messages":[{"role":"user","content":"hi"}]}`,
+		"thinking block binding but disabled (must NOT)": `{"model":"claude-opus-4-6","thinking":{"type":"disabled","block_binding":{"prefix_mismatch_behavior":"drop_block"}},"messages":[{"role":"user","content":"hi"}]}`,
+
 		// --- everything at once, to catch ordering/dedup divergence ---
 		"kitchen sink": `{"model":"` + model + `","thinking":{"type":"enabled","budget_tokens":1024},` +
 			`"tools":[{"type":"computer_20250124","name":"computer"},{"name":"t","input_schema":{"type":"object"},"strict":true,"defer_loading":true,"input_examples":[{"a":1}],"allowed_callers":["assistant"],"eager_input_streaming":true}],` +
@@ -4919,7 +5084,7 @@ func TestFastMode_StreamingForwardsSpeed(t *testing.T) {
 func TestAccumulateResponsesUsage_BillsWebSearch(t *testing.T) {
 	usage := &schemas.ResponsesResponseUsage{}
 	billed := &schemas.BifrostLLMUsage{}
-	accumulateAnthropicResponsesUsage(usage, billed, &AnthropicUsage{
+	accumulateResponsesUsageFromStruct(usage, billed, &AnthropicUsage{
 		InputTokens:   105,
 		OutputTokens:  6039,
 		ServerToolUse: &AnthropicServerToolUseUsage{WebSearchRequests: 2},
@@ -5063,7 +5228,7 @@ func TestResponsesStream_TerminalChunkCarriesServedModifiers(t *testing.T) {
 			usageToProcess = event.Message.Usage
 		}
 		if usageToProcess != nil {
-			accumulateAnthropicResponsesUsage(usage, billed, usageToProcess)
+			accumulateResponsesUsageFromStruct(usage, billed, usageToProcess)
 			if usageToProcess.Speed != nil {
 				servedSpeed = usageToProcess.Speed
 			}
@@ -5285,7 +5450,7 @@ func TestHandleAnthropicResponsesStream_PreservesEncodedPath(t *testing.T) {
 	}
 	requestURL := server.URL + "/model/" + url.PathEscape(encodedARNModel) + "/invoke-with-response-stream"
 
-	stream, bifrostErr := HandleAnthropicResponsesStream(ctx, &fasthttp.Client{DisablePathNormalizing: true}, requestURL, jsonData,
+	stream, bifrostErr := HandleAnthropicResponsesStream(ctx, providerUtils.BuildStreamingClient(&fasthttp.Client{DisablePathNormalizing: true}), requestURL, jsonData,
 		map[string]string{}, nil, 30, nil, false, false, schemas.Bedrock,
 		truncationPassthroughPostHook, nil, nil, truncationTestLogger{}, nil)
 	if bifrostErr != nil {
@@ -5314,7 +5479,7 @@ func TestHandleAnthropicChatCompletionStreaming_PreservesEncodedPath(t *testing.
 	}
 	requestURL := server.URL + "/model/" + url.PathEscape(encodedARNModel) + "/invoke-with-response-stream"
 
-	stream, bifrostErr := HandleAnthropicChatCompletionStreaming(ctx, &fasthttp.Client{DisablePathNormalizing: true}, requestURL, jsonData,
+	stream, bifrostErr := HandleAnthropicChatCompletionStreaming(ctx, providerUtils.BuildStreamingClient(&fasthttp.Client{DisablePathNormalizing: true}), requestURL, jsonData,
 		map[string]string{}, nil, 30, nil, false, false, schemas.Bedrock,
 		truncationPassthroughPostHook, nil, nil, truncationTestLogger{}, nil)
 	if bifrostErr != nil {
@@ -5386,7 +5551,7 @@ func TestSafeguardsStreamHandler(t *testing.T) {
 		if buildErr != nil {
 			t.Fatal(buildErr)
 		}
-		stream, err := HandleAnthropicResponsesStream(ctx, &fasthttp.Client{}, server.URL, body, nil, nil, 30, nil, false, raw, schemas.Anthropic, truncationPassthroughPostHook, nil, nil, truncationTestLogger{}, nil)
+		stream, err := HandleAnthropicResponsesStream(ctx, providerUtils.BuildStreamingClient(&fasthttp.Client{}), server.URL, body, nil, nil, 30, nil, false, raw, schemas.Anthropic, truncationPassthroughPostHook, nil, nil, truncationTestLogger{}, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -6043,6 +6208,8 @@ func TestDefaultSupportsMidConversationSystem_ModelList(t *testing.T) {
 		{"claude-opus-5-5", true},
 		{"claude-sonnet-5-5", true},
 		{"claude-fable-5-1", true},
+		{"claude-haiku-5-5", true},
+		{"claude-haiku-5-5-20261101", true},
 		{"claude-sonnet-5", false},
 		{"claude-opus-4-7", false},
 		{"claude-haiku-4-5", false},
@@ -6126,7 +6293,7 @@ func TestHandleAnthropicResponsesStream_KeepsBedrockInvokeGuardrailOutcome(t *te
 		if bifrostErr != nil {
 			t.Fatalf("build: %s", bifrostErr.Error.Message)
 		}
-		stream, bifrostErr := HandleAnthropicResponsesStream(ctx, &fasthttp.Client{}, server.URL+"/model/m/invoke-with-response-stream"+plain, jsonData,
+		stream, bifrostErr := HandleAnthropicResponsesStream(ctx, providerUtils.BuildStreamingClient(&fasthttp.Client{}), server.URL+"/model/m/invoke-with-response-stream"+plain, jsonData,
 			map[string]string{}, nil, 30, nil, false, false, schemas.Bedrock,
 			truncationPassthroughPostHook, nil, nil, truncationTestLogger{}, nil)
 		if bifrostErr != nil {
@@ -6384,6 +6551,70 @@ func TestParseJSONInput(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			if got := string(parseJSONInput(tc.in)); got != tc.want {
 				t.Errorf("parseJSONInput(%q) = %s, want %s", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+// ConvertBifrostFinishReasonToAnthropic is the shared egress mapping for Anthropic-shaped
+// responses. Only reasons Anthropic defines may leave it: a policy block (content_filter,
+// Bedrock's guardrail_intervened) is refusal, any other unknown reason is end_turn.
+func TestConvertBifrostFinishReasonToAnthropic(t *testing.T) {
+	tests := []struct {
+		name     string
+		reason   string
+		expected AnthropicStopReason
+	}{
+		{"stop", "stop", AnthropicStopReasonEndTurn},
+		{"length", "length", AnthropicStopReasonMaxTokens},
+		{"tool_calls", "tool_calls", AnthropicStopReasonToolUse},
+		{"content_filter", "content_filter", AnthropicStopReasonRefusal},
+		{"refusal passes through", "refusal", AnthropicStopReasonRefusal},
+		{"model_context_window_exceeded passes through", "model_context_window_exceeded", AnthropicStopReasonModelContextWindowExceeded},
+		{"guardrail_intervened becomes refusal", "guardrail_intervened", AnthropicStopReasonRefusal},
+		{"malformed_model_output becomes end_turn", "malformed_model_output", AnthropicStopReasonEndTurn},
+		{"unset stays empty", "", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := ConvertBifrostFinishReasonToAnthropic(tt.reason); got != tt.expected {
+				t.Errorf("ConvertBifrostFinishReasonToAnthropic(%q) = %q, want %q", tt.reason, got, tt.expected)
+			}
+		})
+	}
+}
+
+// A Bedrock guardrail block reaching /anthropic/v1/messages has no guardrail header to carry
+// the signal, so it must surface as refusal rather than an ordinary end_turn.
+func TestToAnthropicResponsesResponse_GuardrailInterventionIsRefusal(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+	resp := ToAnthropicResponsesResponse(ctx, &schemas.BifrostResponsesResponse{
+		ID:         schemas.Ptr("resp_1"),
+		Model:      "global.anthropic.claude-haiku-4-5-20251001-v1:0",
+		StopReason: schemas.Ptr("guardrail_intervened"),
+		IncompleteDetails: &schemas.ResponsesResponseIncompleteDetails{
+			Reason: schemas.ResponsesResponseIncompleteReasonContentFilter,
+		},
+		Output: []schemas.ResponsesMessage{{
+			Type:    schemas.Ptr(schemas.ResponsesMessageTypeMessage),
+			Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleAssistant),
+			Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("Sorry, the model cannot answer this question.")},
+		}},
+	})
+	if resp == nil {
+		t.Fatal("ToAnthropicResponsesResponse returned nil")
+	}
+	if resp.StopReason != AnthropicStopReasonRefusal {
+		t.Errorf("stop_reason = %q, want %q", resp.StopReason, AnthropicStopReasonRefusal)
+	}
+}
+
+func BenchmarkConvertBifrostFinishReasonToAnthropic(b *testing.B) {
+	for _, reason := range []string{"stop", "refusal", "guardrail_intervened", "malformed_model_output"} {
+		b.Run(reason, func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				_ = ConvertBifrostFinishReasonToAnthropic(reason)
 			}
 		})
 	}

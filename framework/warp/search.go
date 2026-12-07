@@ -300,6 +300,7 @@ func unsupportedSemanticFilters(filters *logstore.SearchFilters) []string {
 	add(filters.GroupSessions, "group_sessions")
 	add(len(filters.SelectedKeyIDs) > 0, "selected_key_ids")
 	add(len(filters.RoutingRuleIDs) > 0, "routing_rule_ids")
+	add(len(filters.ModelRouterIDs) > 0, "model_router_ids")
 	add(len(filters.ComplexityTiers) > 0, "complexity_tiers")
 	add(len(filters.ComplexityMechanisms) > 0, "complexity_mechanisms")
 	add(len(filters.AgentNames) > 0, "agent_names")
@@ -316,6 +317,10 @@ func unsupportedSemanticFilters(filters *logstore.SearchFilters) []string {
 	add(len(filters.ErrorCodes) > 0, "error_codes")
 	add(len(filters.StatusCodes) > 0, "status_codes")
 	add(len(filters.GuardrailOutcomes) > 0, "guardrail_outcomes")
+	add(len(filters.GuardrailActions) > 0, "guardrail_actions")
+	add(len(filters.GuardrailRuleIDs) > 0, "guardrail_rule_ids")
+	add(len(filters.GuardrailProfileIDs) > 0, "guardrail_profile_ids")
+	add(len(filters.GuardrailPhases) > 0, "guardrail_phases")
 	add(len(filters.MetadataFilters) > 0, "metadata_filters")
 	add(filters.RealtimeInputItemID != "", "realtime_input_item_id")
 	return names

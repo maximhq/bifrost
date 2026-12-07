@@ -117,7 +117,7 @@ func newWSCodexPassthroughHandler(client *bifrost.Bifrost, config *lib.Config, h
 				if origin == "" {
 					return true
 				}
-				return config != nil && config.ClientConfig != nil && IsOriginAllowed(origin, config.ClientConfig.AllowedOrigins)
+				return config != nil && IsOriginAllowed(origin, config.ClientSettings().AllowedOrigins)
 			},
 		},
 		upstreamURL:   integrations.ChatGPTCodexResponsesWebSocketURL,
@@ -345,7 +345,7 @@ func (h *WSCodexPassthroughHandler) handleUpgrade(ctx *fasthttp.RequestCtx) {
 }
 
 func (h *WSCodexPassthroughHandler) enforceAuthOnInference() bool {
-	return h.config != nil && h.config.ClientConfig != nil && h.config.ClientConfig.EnforceAuthOnInference
+	return h.config != nil && h.config.ClientSettings().EnforceAuthOnInference
 }
 
 // dialUpstream opens the chatgpt.com socket with the caller's token. On failure it returns the
@@ -355,7 +355,8 @@ func (h *WSCodexPassthroughHandler) dialUpstream(safeHeaders map[string]string, 
 	headers := http.Header{}
 	var proxyConfig *schemas.ProxyConfig
 	if h.config != nil {
-		if providerCfg, err := h.config.GetProviderConfigRaw(schemas.OpenAI); err == nil && providerCfg != nil {
+		if stored, ok := h.config.LiveStore.Collections.Providers.Get(string(schemas.OpenAI)); ok {
+			providerCfg := &stored.Config // read only: the record is shared
 			proxyConfig = providerCfg.ProxyConfig
 			// Operator headers go first so the client's own win, as on the HTTP route.
 			if providerCfg.NetworkConfig != nil {
@@ -705,6 +706,7 @@ func (r *codexRelay) startTurn(frame []byte) error {
 	req := &schemas.BifrostRequest{RequestType: schemas.PassthroughStreamRequest, PassthroughRequest: passthroughReq}
 	h := r.handler
 	applyRealtimeRawStorageContext(turnCtx, h.client.ComputeRawStorageForProvider(turnCtx, schemas.OpenAI))
+	applyRealtimeRawModeContext(turnCtx, h.client.RawErrorsOnlyForProvider(schemas.OpenAI))
 	h.client.RunPreRequestHooks(turnCtx, req)
 	hooks, preErr := h.client.RunStreamPreHooks(turnCtx, req)
 	if preErr != nil {

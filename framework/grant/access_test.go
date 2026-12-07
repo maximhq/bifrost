@@ -339,7 +339,7 @@ func TestAccess_ModelNamesResolveThroughTheMatcher(t *testing.T) {
 	// "every string", so the same permit answers differently with and without one. Without a
 	// matcher, entries are matched by name.
 	unrestricted := permitWithModels(PermitVirtualKey, "vk1", "Caller Key", "openai", "*")
-	catalog := modelcatalog.NewTestCatalog(nil)
+	catalog := catalogForTest(t, nil)
 	matcher := catalogMatcher(catalog, &fakeProviderConfigSource{})
 
 	byName := NewAccess(held(unrestricted), "", nil, "", nil)
@@ -964,7 +964,7 @@ func TestAccess_GrantedProvidersForIgnoresTheMatcher(t *testing.T) {
 	// This coarse gate must not resolve model names even when a matcher is available: the layers
 	// consuming it run their own resolution.
 	base := permitWithModels(PermitVirtualKey, "vk1", "Caller Key", "openai", "*")
-	catalog := modelcatalog.NewTestCatalog(nil)
+	catalog := catalogForTest(t, nil)
 	matcher := catalogMatcher(catalog, &fakeProviderConfigSource{})
 
 	access := NewAccess(held(base), "", nil, "", matcher)
@@ -1712,7 +1712,7 @@ func TestAccess_CandidatesAreOfferedByPermitsForModel(t *testing.T) {
 		for _, model := range models {
 			var offers []offer
 			access.eachProviderPermit(func(owner schemas.Permit, pp *schemas.ProviderPermit, _ bool) bool {
-				if !access.IsModelAllowed(pp.Provider, model) || blacklistsModel(owner, pp.Provider, model) || !access.permitsModel(pp, model) {
+				if !access.IsModelAllowed(pp.Provider, model) || blacklistsModel(owner, pp.Provider, model) || !access.permitsModel(pp, model, pp.KeyIDs) {
 					return false
 				}
 				offers = append(offers, offer{provider: pp.Provider, owner: owner})
@@ -1753,29 +1753,225 @@ func assertPermitsAre(t *testing.T, got []schemas.Permit, want ...schemas.Permit
 }
 
 func TestIsRelayAllowed(t *testing.T) {
-	named := NewPermit(PermitVirtualKey, "vk-1", "named", true, false, nil, nil, WithRelayPermits([]string{"tavily"}))
+	named := NewPermit(PermitVirtualKey, "vk-1", "named", true, false, nil, nil, WithRelayPermits(allRoutes("tavily")))
 	// Relays have no allow-all on any holder, as agents have none: a wide permit names every relay.
-	all := NewPermit(PermitAccessProfile, "ap-2", "all", true, false, nil, nil, WithRelayPermits([]string{"tavily", "textract"}))
+	all := NewPermit(PermitAccessProfile, "ap-2", "all", true, false, nil, nil, WithRelayPermits(allRoutes("tavily", "textract")))
 	none := NewPermit(PermitVirtualKey, "vk-3", "none", true, false, nil, nil)
 
 	access := NewAccess(held(named), "", nil, "", nil)
-	if !access.IsRelayAllowed("tavily") || access.IsRelayAllowed("textract") {
+	if !access.IsRelayAllowed("tavily", "") || access.IsRelayAllowed("textract", "") {
 		t.Fatalf("a named grant allows exactly that endpoint")
 	}
-	if denied := access.DeniedPermitsForRelay("textract"); len(denied) != 1 || denied[0] != named {
+	if denied := access.DeniedPermitsForRelay("textract", ""); len(denied) != 1 || denied[0] != named {
 		t.Fatalf("the refusal names the permit that denied it, got %v", denied)
 	}
-	if !NewAccess(held(all), "", nil, "", nil).IsRelayAllowed("textract") {
+	if !NewAccess(held(all), "", nil, "", nil).IsRelayAllowed("textract", "") {
 		t.Fatalf("a permit naming the endpoint grants it")
 	}
-	if NewAccess(held(none), "", nil, "", nil).IsRelayAllowed("tavily") {
+	if NewAccess(held(none), "", nil, "", nil).IsRelayAllowed("tavily", "") {
 		t.Fatalf("no grant denies by default")
 	}
-	if NewAccess(held(all), "", none, Intersect, nil).IsRelayAllowed("tavily") {
+	if NewAccess(held(all), "", none, Intersect, nil).IsRelayAllowed("tavily", "") {
 		t.Fatalf("an intersecting scope without the endpoint denies it")
 	}
-	if !NewAccess(held(none), "", named, Union, nil).IsRelayAllowed("tavily") {
+	if !NewAccess(held(none), "", named, Union, nil).IsRelayAllowed("tavily", "") {
 		t.Fatalf("a union scope with the endpoint allows it")
+	}
+}
+
+// A blacklist wins over a key alias: naming a blocked model through an alias does not get it past
+// the permit, whether the alias is admitted by a pattern or by its own name.
+func TestAccess_AliasTargetHeldToBlacklist(t *testing.T) {
+	allowAll := func(string, string, []string) bool { return true }
+	bestToOpus := func(provider, model string, _ []string, visit func(string)) {
+		if provider == "bedrock" && model == "best-model" {
+			visit("claude-opus-4-6")
+		}
+	}
+	otherTarget := func(provider, model string, _ []string, visit func(string)) {
+		if model == "best-model" {
+			visit("claude-sonnet-4-6")
+		}
+	}
+	regexPermit := func() *Permit {
+		return permitWithBlacklist(PermitVirtualKey, "vk1", "VK", "bedrock", []string{"regex:^claude-.*"}, "claude-opus-4-6")
+	}
+
+	t.Run("an alias of a blacklisted model is refused and the permit is named", func(t *testing.T) {
+		access := NewAccess(held(regexPermit()), "", nil, Intersect, allowAll).WithAliasTargets(bestToOpus)
+		assert.False(t, access.IsModelAllowed("bedrock", "best-model"))
+		assert.Len(t, access.DeniedPermitsForModel("bedrock", "best-model"), 1)
+		assert.False(t, access.IsModelAllowed("bedrock", "claude-opus-4-6"), "the literal blacklist still holds")
+	})
+	t.Run("without a source, or with another target, the alias is admitted", func(t *testing.T) {
+		assert.True(t, NewAccess(held(regexPermit()), "", nil, Intersect, allowAll).IsModelAllowed("bedrock", "best-model"))
+		assert.True(t, NewAccess(held(regexPermit()), "", nil, Intersect, allowAll).WithAliasTargets(otherTarget).IsModelAllowed("bedrock", "best-model"))
+	})
+	t.Run("an alias allowed by its own name is refused when its target is blacklisted", func(t *testing.T) {
+		p := permitWithBlacklist(PermitVirtualKey, "vk1", "VK", "bedrock", []string{"best-model"}, "claude-opus-4-6")
+		access := NewAccess(held(p), "", nil, Intersect, nil).WithAliasTargets(bestToOpus)
+		assert.False(t, access.IsModelAllowed("bedrock", "best-model"))
+	})
+	t.Run("a permit that blacklists nothing never consults the source", func(t *testing.T) {
+		calls := 0
+		counting := func(string, string, []string, func(string)) { calls++ }
+		access := NewAccess(held(permitWithModels(PermitVirtualKey, "vk1", "VK", "bedrock", "regex:^claude-.*")), "", nil, Intersect, allowAll).WithAliasTargets(counting)
+		assert.True(t, access.IsModelAllowed("bedrock", "best-model"))
+		assert.Zero(t, calls)
+	})
+	t.Run("a blacklist on an unrelated model admits the alias and consults the source once", func(t *testing.T) {
+		calls := 0
+		counting := func(provider, model string, _ []string, visit func(string)) {
+			calls++
+			bestToOpus(provider, model, nil, visit)
+		}
+		p := permitWithBlacklist(PermitVirtualKey, "vk1", "VK", "bedrock", []string{"regex:^claude-.*"}, "claude-haiku-4-5")
+		access := NewAccess(held(p), "", nil, Intersect, allowAll).WithAliasTargets(counting)
+		assert.True(t, access.IsModelAllowed("bedrock", "best-model"))
+		assert.Equal(t, 1, calls)
+	})
+	t.Run("two base permits, only one blacklisting the target: the other still admits (any base permitting)", func(t *testing.T) {
+		open := permitWithModels(PermitVirtualKey, "vk2", "Open", "bedrock", "regex:^claude-.*")
+		access := NewAccess(held(regexPermit(), open), "", nil, Intersect, allowAll).WithAliasTargets(bestToOpus)
+		assert.True(t, access.IsModelAllowed("bedrock", "best-model"))
+	})
+}
+
+// The key-scoped matcher and the alias-target source are told which keys the permit lets serve the
+// request, so a key the permit excludes neither vetoes an alias nor adds a target (#6620 review). A
+// permit holding several provider permits for one provider is served by all of their keys, so it
+// reports every key.
+func TestAccess_KeyScopedMatcherAndAliasTargetsSeeThePermitsKeys(t *testing.T) {
+	keyed := func(pps ...schemas.ProviderPermit) *Permit {
+		return NewPermit(PermitVirtualKey, "vk1", "VK", true, false, pps, nil)
+	}
+	var seen [][]string
+	matcher := func(_, model string, allowed, keyIDs []string) bool {
+		seen = append(seen, keyIDs)
+		return model == "best-model" && slices.Equal(keyIDs, []string{"aliased"})
+	}
+	t.Run("one provider permit: its own keys", func(t *testing.T) {
+		seen = nil
+		access := NewAccess(held(keyed(schemas.ProviderPermit{Provider: "bedrock", AllowedModels: []string{"claude-sonnet-4-6"}, KeyIDs: []string{"aliased"}})), "", nil, Intersect, nil).WithKeyScopedMatcher(matcher)
+		assert.True(t, access.IsModelAllowed("bedrock", "best-model"))
+		require.NotEmpty(t, seen)
+		assert.Equal(t, []string{"aliased"}, seen[0])
+		for _, c := range access.ProvidersForModel("best-model") {
+			assert.ElementsMatch(t, []string{"aliased"}, c.KeyIDs)
+		}
+	})
+	t.Run("two provider permits for the provider: the union of their keys", func(t *testing.T) {
+		seen = nil
+		access := NewAccess(held(keyed(
+			schemas.ProviderPermit{Provider: "bedrock", AllowedModels: []string{"claude-sonnet-4-6"}, KeyIDs: []string{"aliased"}},
+			schemas.ProviderPermit{Provider: "bedrock", AllowedModels: []string{"titan-*"}, KeyIDs: []string{"plain"}},
+		)), "", nil, Intersect, nil).WithKeyScopedMatcher(matcher)
+		assert.False(t, access.IsModelAllowed("bedrock", "best-model"), "the plain permit's key could serve the name as written")
+		require.NotEmpty(t, seen)
+		assert.ElementsMatch(t, []string{"aliased", "plain"}, seen[0])
+	})
+	t.Run("two restricted provider permits: a key neither allows does not veto the alias", func(t *testing.T) {
+		// Keys a and b map the alias to an allowed model; key c has no alias, but no permit lets it serve.
+		aliasedOnAB := func(_, model string, _, keyIDs []string) bool {
+			if model != "best-model" || len(keyIDs) == 0 {
+				return false
+			}
+			for _, id := range keyIDs {
+				if id != "a" && id != "b" {
+					return false
+				}
+			}
+			return true
+		}
+		access := NewAccess(held(keyed(
+			schemas.ProviderPermit{Provider: "bedrock", AllowedModels: []string{"claude-sonnet-4-6"}, KeyIDs: []string{"a"}},
+			schemas.ProviderPermit{Provider: "bedrock", AllowedModels: []string{"claude-sonnet-4-6"}, KeyIDs: []string{"b"}},
+		)), "", nil, Intersect, nil).WithKeyScopedMatcher(aliasedOnAB)
+		assert.True(t, access.IsModelAllowed("bedrock", "best-model"))
+		withC := NewAccess(held(keyed(
+			schemas.ProviderPermit{Provider: "bedrock", AllowedModels: []string{"claude-sonnet-4-6"}, KeyIDs: []string{"a"}},
+			schemas.ProviderPermit{Provider: "bedrock", AllowedModels: []string{"claude-sonnet-4-6"}, KeyIDs: []string{"b", "c"}},
+		)), "", nil, Intersect, nil).WithKeyScopedMatcher(aliasedOnAB)
+		assert.False(t, withC.IsModelAllowed("bedrock", "best-model"), "key c can serve the request and has no alias")
+	})
+	t.Run("an unrestricted provider permit among several: every key", func(t *testing.T) {
+		seen = nil
+		access := NewAccess(held(keyed(
+			schemas.ProviderPermit{Provider: "bedrock", AllowedModels: []string{"claude-sonnet-4-6"}, KeyIDs: []string{"aliased"}},
+			schemas.ProviderPermit{Provider: "bedrock", AllowedModels: []string{"titan-*"}, KeyIDs: []string{"*"}},
+		)), "", nil, Intersect, nil).WithKeyScopedMatcher(matcher)
+		assert.False(t, access.IsModelAllowed("bedrock", "best-model"))
+		require.NotEmpty(t, seen)
+		assert.Equal(t, []string{"*"}, seen[0])
+	})
+	t.Run("the key-scoped matcher replaces the plain matcher", func(t *testing.T) {
+		never := func(string, string, []string) bool { return false }
+		access := NewAccess(held(keyed(schemas.ProviderPermit{Provider: "bedrock", AllowedModels: []string{"claude-sonnet-4-6"}, KeyIDs: []string{"aliased"}})), "", nil, Intersect, never).WithKeyScopedMatcher(matcher)
+		assert.True(t, access.IsModelAllowed("bedrock", "best-model"))
+	})
+	t.Run("the alias-target source is told the permit's keys", func(t *testing.T) {
+		var got []string
+		source := func(_, model string, keyIDs []string, visit func(string)) {
+			got = keyIDs
+			if slices.Contains(keyIDs, "*") || slices.Contains(keyIDs, "opus-key") {
+				visit("claude-opus-4-6")
+			}
+		}
+		pp := schemas.ProviderPermit{Provider: "bedrock", AllowedModels: []string{"regex:^claude-.*", "best-model"}, BlacklistedModels: []string{"claude-opus-4-6"}, KeyIDs: []string{"sonnet-key"}}
+		assert.True(t, NewAccess(held(keyed(pp)), "", nil, Intersect, nil).WithAliasTargets(source).IsModelAllowed("bedrock", "best-model"),
+			"the key mapping the name to the blacklisted model is not one the permit may use")
+		assert.Equal(t, []string{"sonnet-key"}, got)
+		pp.KeyIDs = []string{"*"}
+		assert.False(t, NewAccess(held(keyed(pp)), "", nil, Intersect, nil).WithAliasTargets(source).IsModelAllowed("bedrock", "best-model"))
+	})
+}
+
+func TestAccess_RestrictsKeys(t *testing.T) {
+	all := permitWithModels(PermitVirtualKey, "vk1", "VK", "bedrock", "*")
+	some := NewPermit(PermitVirtualKey, "vk2", "VK2", true, false, []schemas.ProviderPermit{{Provider: "bedrock", AllowedModels: []string{"*"}, KeyIDs: []string{"k1"}}}, nil)
+	none := NewPermit(PermitVirtualKey, "vk3", "VK3", true, false, []schemas.ProviderPermit{{Provider: "bedrock", AllowedModels: []string{"*"}, KeyIDs: []string{}}}, nil)
+	var nilAccess *Access
+	assert.False(t, nilAccess.RestrictsKeys("bedrock"))
+	assert.False(t, NewAccess(held(all), "", nil, "", nil).RestrictsKeys("bedrock"))
+	assert.False(t, NewAccess(held(some), "", nil, "", nil).RestrictsKeys("openai"), "another provider's restriction does not count")
+	assert.True(t, NewAccess(held(some), "", nil, "", nil).RestrictsKeys("bedrock"))
+	assert.True(t, NewAccess(held(none), "", nil, "", nil).RestrictsKeys("bedrock"), "allowing no key is a restriction")
+	assert.True(t, NewAccess(held(all), "", some, Intersect, nil).RestrictsKeys("bedrock"), "the scoping permit counts")
+	// Whenever it answers false, KeysForModel reports no restriction.
+	_, restricted := NewAccess(held(all), "", nil, "", nil).KeysForModel("bedrock", "any-model")
+	assert.False(t, restricted)
+}
+
+func BenchmarkAccess_IsModelAllowed_AliasTargets(b *testing.B) {
+	allowAll := func(string, string, []string) bool { return true }
+	source := func(provider, model string, _ []string, visit func(string)) {
+		if model == "best-model" {
+			visit("claude-opus-4-6")
+		}
+	}
+	plain := func() *Permit {
+		return permitWithModels(PermitVirtualKey, "vk1", "VK", "bedrock", "regex:^claude-.*")
+	}
+	blocking := func() *Permit {
+		return permitWithBlacklist(PermitVirtualKey, "vk1", "VK", "bedrock", []string{"regex:^claude-.*"}, "claude-haiku-4-5")
+	}
+	for _, bc := range []struct {
+		name   string
+		access *Access
+	}{
+		{"no_source", NewAccess(held(plain()), "", nil, Intersect, allowAll)},
+		{"source_no_blacklist", NewAccess(held(plain()), "", nil, Intersect, allowAll).WithAliasTargets(source)},
+		{"source_blacklist_alias", NewAccess(held(blocking()), "", nil, Intersect, allowAll).WithAliasTargets(source)},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			if !bc.access.IsModelAllowed("bedrock", "best-model") {
+				b.Fatal("best-model should be allowed")
+			}
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				bc.access.IsModelAllowed("bedrock", "best-model")
+			}
+		})
 	}
 }
 
@@ -1823,6 +2019,26 @@ func TestAccessLevels_AHigherLevelTakesAwayWhatTheCallerHolds(t *testing.T) {
 	assert.Empty(t, access.ProvidersForModel("model-c"), "a capping level never offers a candidate")
 	assertPermitsAre(t, access.DeniedPermitsForModel("openai", "model-a"), team)
 	assertPermitsAre(t, access.DeniedPermitsForModel("openai", "model-c"), caller)
+}
+
+// WithModelMatcher swaps how names are matched and nothing else: the copy keeps every level, so a
+// literal-name check is capped exactly as the access it was made from. Rebuilding from Bases, which
+// is only the granting level, would drop the cap and allow more than the access does.
+func TestAccessLevels_WithModelMatcherKeepsTheLevels(t *testing.T) {
+	caller := permitWithModels(PermitAccessProfile, "ap1", "Member", "openai", "model-a", "model-b")
+	team := atLevel(permitWithModels(PermitTeamAccessProfile, "t1", "Team", "openai", "model-a"), 1)
+	byName := func(_, model string, allowed []string) bool { return schemas.WhiteList(allowed).IsAllowed(model) }
+
+	access := NewAccess(held(caller, team), Intersect, nil, "", byName)
+	literal := access.WithModelMatcher(byName)
+
+	for _, a := range []*Access{access, literal} {
+		assert.True(t, a.IsModelAllowed("openai", "model-a"))
+		assert.False(t, a.IsModelAllowed("openai", "model-b"), "the level above caps model-b")
+	}
+	assert.Equal(t, access.LevelMode(), literal.LevelMode())
+	assert.Len(t, literal.Bases(), len(access.Bases()))
+	assert.Nil(t, (*Access)(nil).WithModelMatcher(byName))
 }
 
 func TestAccessLevels_ALevelIsReadAsOne(t *testing.T) {
@@ -2043,9 +2259,9 @@ func TestAccessLevels_MCPTools(t *testing.T) {
 // Relays are capped; agents are decided by the granting level alone.
 func TestAccessLevels_AgentsAndRelays(t *testing.T) {
 	caller := NewPermit(PermitAccessProfile, "ap1", "Member", true, false, nil, nil,
-		WithAgentPermits([]string{"agent-a", "agent-b"}), WithRelayPermits([]string{"relay-a", "relay-b"}))
+		WithAgentPermits([]string{"agent-a", "agent-b"}), WithRelayPermits(allRoutes("relay-a", "relay-b")))
 	team := atLevel(NewPermit(PermitTeamAccessProfile, "t1", "Team", true, false, nil, nil,
-		WithAgentPermits([]string{"agent-a"}), WithRelayPermits([]string{"relay-b"})), 1)
+		WithAgentPermits([]string{"agent-a"}), WithRelayPermits(allRoutes("relay-b"))), 1)
 
 	access := NewAccess(held(caller, team), Intersect, nil, "", nil)
 
@@ -2053,9 +2269,9 @@ func TestAccessLevels_AgentsAndRelays(t *testing.T) {
 	assert.True(t, access.IsAgentAllowed("agent-b"), "the team does not vote on agents")
 	assert.False(t, access.IsAgentAllowed("agent-c"))
 	assertPermitsAre(t, access.DeniedPermitsForAgent("agent-c"), caller)
-	assert.False(t, access.IsRelayAllowed("relay-a"))
-	assert.True(t, access.IsRelayAllowed("relay-b"))
-	assertPermitsAre(t, access.DeniedPermitsForRelay("relay-a"), team)
+	assert.False(t, access.IsRelayAllowed("relay-a", ""))
+	assert.True(t, access.IsRelayAllowed("relay-b", ""))
+	assertPermitsAre(t, access.DeniedPermitsForRelay("relay-a", ""), team)
 }
 
 func TestAccessLevels_ComposeWithAScope(t *testing.T) {
@@ -2123,7 +2339,7 @@ func (m matrixPermit) build(kind PermitType, level int, id string) *Permit {
 	return NewPermit(kind, id, id, true, false,
 		[]schemas.ProviderPermit{{Provider: "openai", AllowedModels: []string{model}, KeyIDs: m.keys}},
 		[]schemas.MCPPermit{{Client: "github-id", ClientName: "github", Tools: []string{tool}}},
-		WithAgentPermits([]string{agent}), WithRelayPermits([]string{relay}), WithLevel(level))
+		WithAgentPermits([]string{agent}), WithRelayPermits(allRoutes(relay)), WithLevel(level))
 }
 
 // matrixLevelKinds is the permit kind at each matrix level.
@@ -2368,7 +2584,7 @@ func TestAccessLevelsMatrix(t *testing.T) {
 			// Every capped dimension answers to the same rule; agents answer to the granting level.
 			assert.Equal(t, want, access.IsModelAllowed("openai", "gpt-4o"), "model")
 			assert.Equal(t, c.oracleAgent(), access.IsAgentAllowed("agent-a"), "agent")
-			assert.Equal(t, want, access.IsRelayAllowed("relay-a"), "relay")
+			assert.Equal(t, want, access.IsRelayAllowed("relay-a", ""), "relay")
 			assert.Equal(t, want, access.IsMCPToolAllowed("github-read_file"), "tool")
 			assert.Equal(t, want, slices.Contains(access.MCPToolIncludeList(), "github-read_file"), "tool include list")
 
@@ -2434,6 +2650,51 @@ func TestAccessLevelsMatrix(t *testing.T) {
 	}
 }
 
+// Under a union the scoping permit may admit a model the base permit blacklists; the base permit must
+// then not serve it, whether named literally or through an alias whose target it blacklists.
+func TestAccess_UnionCandidateHeldToBaseBlacklistOfAliasTarget(t *testing.T) {
+	allowAll := func(string, string, []string) bool { return true }
+	bestToOpus := func(_, model string, _ []string, visit func(string)) {
+		if model == "best-model" {
+			visit("claude-opus-4-6")
+		}
+	}
+	base := NewPermit(PermitVirtualKey, "vk1", "VK", true, false, []schemas.ProviderPermit{{
+		Provider: "bedrock", AllowedModels: []string{"regex:^claude-.*"}, BlacklistedModels: []string{"claude-opus-4-6"}, KeyIDs: []string{"base-key"},
+	}}, nil)
+	scoping := NewPermit("other", "o1", "Other", true, false, []schemas.ProviderPermit{{
+		Provider: "bedrock", AllowedModels: []string{"*"}, KeyIDs: []string{"scope-key"},
+	}}, nil)
+	access := NewAccess(held(base), "", scoping, Union, allowAll).WithAliasTargets(bestToOpus)
+	for _, model := range []string{"best-model", "claude-opus-4-6"} {
+		assert.True(t, access.IsModelAllowed("bedrock", model), model)
+		for _, c := range access.ProvidersForModel(model) {
+			assert.NotContains(t, c.KeyIDs, "base-key", "%s must not be served through the base permit that blacklists it", model)
+		}
+	}
+}
+
+// A scoping permit that blacklists the alias's target refuses the alias under an intersection.
+func TestAccess_IntersectScopingBlacklistHoldsAliasTarget(t *testing.T) {
+	allowAll := func(string, string, []string) bool { return true }
+	bestToOpus := func(_, model string, _ []string, visit func(string)) {
+		if model == "best-model" {
+			visit("claude-opus-4-6")
+		}
+	}
+	base := permitWithModels(PermitVirtualKey, "vk1", "VK", "bedrock", "*")
+	scoping := permitWithBlacklist("other", "o1", "Other", "bedrock", []string{"regex:^claude-.*"}, "claude-opus-4-6")
+	access := NewAccess(held(base), "", scoping, Intersect, allowAll).WithAliasTargets(bestToOpus)
+	assert.False(t, access.IsModelAllowed("bedrock", "best-model"))
+	assert.False(t, access.IsModelAllowed("bedrock", "claude-opus-4-6"))
+	assert.True(t, NewAccess(held(base), "", scoping, Intersect, allowAll).IsModelAllowed("bedrock", "best-model"), "no source, no alias target")
+}
+
+func TestAccess_RestrictsKeysAllocatesNothing(t *testing.T) {
+	access := NewAccess(held(permitWithModels(PermitVirtualKey, "vk1", "VK", "bedrock", "*")), "", nil, "", nil)
+	assert.Zero(t, testing.AllocsPerRun(100, func() { _ = access.RestrictsKeys("bedrock") }))
+}
+
 // permitIDs lists permit ids, in order.
 func permitIDs(permits []schemas.Permit) []string {
 	ids := make([]string, 0, len(permits))
@@ -2441,4 +2702,70 @@ func permitIDs(permits []schemas.Permit) []string {
 		ids = append(ids, p.ID())
 	}
 	return ids
+}
+
+// catalogForTest returns a test model catalog that is cleaned up when the test
+// ends, failing the test if it cannot be built.
+func catalogForTest(t testing.TB, baseModelIndex map[string]string) *modelcatalog.ModelCatalog {
+	t.Helper()
+	catalog, err := modelcatalog.NewTestCatalog(baseModelIndex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = catalog.Cleanup() })
+	return catalog
+}
+
+// allRoutes grants every route of each named relay.
+func allRoutes(names ...string) []schemas.RelayPermit {
+	out := make([]schemas.RelayPermit, len(names))
+	for i, name := range names {
+		out[i] = schemas.RelayPermit{Relay: name, Routes: schemas.WhiteList{"*"}}
+	}
+	return out
+}
+
+// TestIsRelayAllowedPerRoute covers route-level relay grants: an all-routes grant allows every route
+// and calls no route matched, a route list allows only those routes, and the first grant for a
+// relay decides it.
+func TestIsRelayAllowedPerRoute(t *testing.T) {
+	const search, extract = "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"
+	held := func(p schemas.Permit) []schemas.Permit { return []schemas.Permit{p} }
+	every := NewPermit(PermitVirtualKey, "vk-1", "every", true, false, nil, nil, WithRelayPermits(allRoutes("tavily")))
+	some := NewPermit(PermitVirtualKey, "vk-2", "some", true, false, nil, nil,
+		WithRelayPermits([]schemas.RelayPermit{{Relay: "tavily", Routes: schemas.WhiteList{search}}, {Relay: "tavily", Routes: schemas.WhiteList{"*"}}}))
+
+	everyAccess := NewAccess(held(every), "", nil, "", nil)
+	assert.True(t, everyAccess.IsRelayAllowed("tavily", search))
+	assert.True(t, everyAccess.IsRelayAllowed("tavily", extract))
+	assert.True(t, everyAccess.IsRelayAllowed("tavily", ""), "all routes covers a call no route matched")
+
+	someAccess := NewAccess(held(some), "", nil, "", nil)
+	assert.True(t, someAccess.IsRelayAllowed("tavily", search))
+	assert.False(t, someAccess.IsRelayAllowed("tavily", extract), "the first grant for the relay decides; a later one cannot widen it")
+	assert.False(t, someAccess.IsRelayAllowed("tavily", ""), "a route list never covers an unmatched call")
+	assertPermitsAre(t, someAccess.DeniedPermitsForRelay("tavily", extract), some)
+
+	// A scoping permit naming routes narrows an all-routes caller under intersection.
+	assert.False(t, NewAccess(held(every), "", some, Intersect, nil).IsRelayAllowed("tavily", extract))
+	assert.True(t, NewAccess(held(every), "", some, Intersect, nil).IsRelayAllowed("tavily", search))
+}
+
+// BenchmarkAccessIsRelayAllowed measures the relay check every relay call makes, for a key granted a
+// few relays with route lists.
+func BenchmarkAccessIsRelayAllowed(b *testing.B) {
+	const search, extract = "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"
+	permit := NewPermit(PermitVirtualKey, "vk-1", "vk", true, false, nil, nil, WithRelayPermits([]schemas.RelayPermit{
+		{Relay: "exa", Routes: schemas.WhiteList{"*"}},
+		{Relay: "firecrawl", Routes: schemas.WhiteList{search, extract}},
+		{Relay: "tavily", Routes: schemas.WhiteList{search, extract}},
+	}))
+	access := NewAccess([]schemas.Permit{permit}, "", nil, "", nil)
+	if !access.IsRelayAllowed("tavily", extract) {
+		b.Fatal("extract should be allowed")
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		access.IsRelayAllowed("tavily", extract)
+	}
 }
