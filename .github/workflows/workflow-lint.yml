@@ -163,7 +163,7 @@ jobs:
   # Release script tests that need pinned tools and a local registry:2. A job of
   # its own, so they run even when a step of check-egress-allowlist fails.
   release-script-tests:
-    name: Release scripts (Helm publish and signing, signing guards)
+    name: Release scripts (Helm, image index, signing guards)
     environment: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.fork || !contains(fromJSON('["OWNER","MEMBER"]'), github.event.pull_request.author_association)) && 'pr-testing' || 'ci-trusted-branch' }}
     runs-on: builder-8-32
     timeout-minutes: 15
@@ -226,6 +226,9 @@ jobs:
 
       - name: Check the egress allowlist guards
         run: bash ./.github/workflows/scripts/check-egress-allowlist.test.sh
+
+      - name: Check the multi-arch image index scripts
+        run: bash ./.github/workflows/scripts/create-docker-manifest.test.sh
 
       # A chart change that keeps a released version fails here, not on main.
       - name: Check the chart version against its released archive
