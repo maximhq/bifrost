@@ -10,6 +10,27 @@ on:
       - ".github/workflows/**"
       - "**/go.mod"
       - "**/version"
+      - "transports/docker-entrypoint.sh"
+      - "transports/docker-entrypoint.test.sh"
+      - "transports/docker-healthcheck.test.sh"
+      - "transports/Dockerfile"
+      - "transports/Dockerfile.local"
+      - "transports/Dockerfile.redhat"
+      - "deploy/**"
+      - ".do/**"
+      - "app.json"
+      - "heroku.yml"
+      - "render.yaml"
+      - "README.md"
+      - "docs/quickstart/gateway/setting-up.mdx"
+      - "docs/deployment-guides/platforms/koyeb.mdx"
+      - "docs/deployment-guides/platforms/digitalocean.mdx"
+      - "docs/deployment-guides/platforms/heroku.mdx"
+      - "docs/deployment-guides/ecs.mdx"
+      - "docs/deployment-guides/platforms/cloud-run.mdx"
+      - "docs/deployment-guides/platforms/eks.mdx"
+      - "docs/deployment-guides/platforms/gke.mdx"
+      - "docs/deployment-guides/platforms/aks.mdx"
 
 permissions:
   contents: read
@@ -33,7 +54,10 @@ jobs:
             api.github.com:443
             files.pythonhosted.org:443
             github.com:443
+            nodejs.org:443
+            objects.githubusercontent.com:443
             pypi.org:443
+            raw.githubusercontent.com:443
             release-assets.githubusercontent.com:443
 
       - name: Checkout repository
@@ -51,6 +75,14 @@ jobs:
           python3 -m pip install --user --disable-pip-version-check \
             --require-hashes -r .github/workflows/requirements/pyyaml.txt
 
+      # The proxy e2e job is held to the rows its manifest selects, which the check
+      # builds with the harness runner's own augment and filter scripts (Node, no
+      # npm dependencies).
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: ".nvmrc"
+
       - name: Check egress allowlists
         run: ./.github/workflows/scripts/check-egress-allowlist.sh
 
@@ -63,6 +95,9 @@ jobs:
       - name: Check test-ref resolver
         run: ./.github/workflows/scripts/resolve-test-ref.test.sh
 
+      - name: Check vLLM RunPod setup and teardown
+        run: ./.github/workflows/scripts/setup-vllm-runpod.test.sh
+
       - name: Check Docker Compose installer
         run: bash ./.github/workflows/scripts/install-docker-compose.test.sh
 
@@ -71,3 +106,39 @@ jobs:
 
       - name: Check apt HTTPS source rewriter
         run: bash ./.github/workflows/scripts/apt-sources-https.test.sh
+
+      - name: Check deploy template tag bump
+        run: bash ./.github/workflows/scripts/bump-deploy-image-tags.test.sh
+
+      - name: Check Docker entrypoint config bootstrap
+        run: bash ./transports/docker-entrypoint.test.sh
+
+      - name: Check Docker image health-check port selection
+        run: bash ./transports/docker-healthcheck.test.sh
+
+      - name: Check the AWS one-click deploy script
+        run: bash ./deploy/aws/deploy.test.sh
+
+      - name: Check the GCP one-click deploy script
+        run: bash ./deploy/gcp/deploy.test.sh
+
+      - name: Check the Azure one-click deploy script
+        run: bash ./deploy/azure/deploy.test.sh
+
+      - name: Check the Fly.io one-click deploy script
+        run: bash ./deploy/fly/deploy.test.sh
+
+      - name: Check the Heroku, DigitalOcean and Koyeb templates
+        run: bash ./deploy/templates.test.sh
+
+      - name: Check the Cloud Shell checkout one-liners
+        run: bash ./deploy/checkout.test.sh
+
+      - name: Check the EKS one-click deploy script
+        run: bash ./deploy/eks/deploy.test.sh
+
+      - name: Check the GKE one-click deploy script
+        run: bash ./deploy/gke/deploy.test.sh
+
+      - name: Check the AKS one-click deploy script
+        run: bash ./deploy/aks/deploy.test.sh

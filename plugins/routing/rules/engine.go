@@ -12,6 +12,7 @@ import (
 	"github.com/google/cel-go/common/types"
 	"github.com/maximhq/bifrost/core/schemas"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/routing"
 	"github.com/maximhq/bifrost/plugins/governance"
 	"github.com/maximhq/bifrost/plugins/routing/complexity"
@@ -90,14 +91,13 @@ type GovernanceStore interface {
 }
 
 type Engine struct {
-	rules         Store
-	governance    GovernanceStore
-	logger        schemas.Logger
-	chainMaxDepth *int // pointer to live config value; changes are reflected immediately
+	rules      *Store
+	governance GovernanceStore
+	logger     schemas.Logger
 }
 
-// NewEngine creates a new Engine
-func NewEngine(rules Store, governanceStore GovernanceStore, logger schemas.Logger, chainMaxDepth *int) (*Engine, error) {
+// NewEngine creates a new Engine.
+func NewEngine(rules *Store, governanceStore GovernanceStore, logger schemas.Logger) (*Engine, error) {
 	if rules == nil {
 		return nil, fmt.Errorf("rule store cannot be nil")
 	}
@@ -107,18 +107,18 @@ func NewEngine(rules Store, governanceStore GovernanceStore, logger schemas.Logg
 	if logger == nil {
 		return nil, fmt.Errorf("logger cannot be nil")
 	}
-	if chainMaxDepth == nil {
-		return nil, fmt.Errorf("chainMaxDepth cannot be nil")
+	settings := rules.LiveStore().Singletons.ClientSettings.Get()
+	if settings == nil {
+		return nil, fmt.Errorf("routing engine: %w", livestore.ErrNoClientSettings)
 	}
-	if *chainMaxDepth <= 0 {
-		return nil, fmt.Errorf("chainMaxDepth must be greater than 0")
+	if settings.RoutingChainMaxDepth <= 0 {
+		return nil, fmt.Errorf("the routing chain max depth must be greater than 0")
 	}
 
 	return &Engine{
-		rules:         rules,
-		governance:    governanceStore,
-		logger:        logger,
-		chainMaxDepth: chainMaxDepth,
+		rules:      rules,
+		governance: governanceStore,
+		logger:     logger,
 	}, nil
 }
 
@@ -129,7 +129,7 @@ func NewEngine(rules Store, governanceStore GovernanceStore, logger schemas.Logg
 //  1. No rule matches the current context
 //  2. A terminal rule matches (chain_rule=false, the default)
 //  3. Every chain-rule that could match has already fired once (all candidates exhausted)
-//  4. The chain exceeds the configured max depth (chainMaxDepth, default 10)
+//  4. The chain exceeds the max depth in the client settings (RoutingChainMaxDepth)
 func (re *Engine) EvaluateRoutingRules(ctx *schemas.BifrostContext, routingCtx *EvaluationContext) (*Decision, error) {
 	if routingCtx == nil {
 		return nil, fmt.Errorf("routing context cannot be nil")
@@ -177,7 +177,7 @@ func (re *Engine) EvaluateRoutingRules(ctx *schemas.BifrostContext, routingCtx *
 
 	for chainStep := 0; ; chainStep++ {
 		// TERMINATION 4: Chain exceeded configured max depth.
-		maxDepth := *re.chainMaxDepth
+		maxDepth := re.rules.LiveStore().Singletons.ClientSettings.Get().RoutingChainMaxDepth
 		if chainStep >= maxDepth {
 			re.logger.Warn("[Engine] Routing rule chain exceeded max depth (%d), stopping", maxDepth)
 			ctx.AppendRoutingEngineLog(schemas.RoutingEngineRoutingRule, schemas.LogLevelWarn, fmt.Sprintf("Chain exceeded max depth (%d) at step %d, stopping. Final resolved: provider=%s, model=%s", maxDepth, chainStep, currentProvider, currentModel))
@@ -235,9 +235,7 @@ func (re *Engine) EvaluateRoutingRules(ctx *schemas.BifrostContext, routingCtx *
 				}
 				re.logger.Debug("[Engine] Evaluating rule: name=%s, expression=%s", rule.Name, rule.CelExpression)
 
-				referencesComplexity := celExpressionReferencesIdentifier(rule.CelExpression, "complexity_tier")
-
-				program, err := re.rules.GetProgram(ctx, rule)
+				compiled, err := re.rules.compile(rule)
 				if err != nil {
 					re.logger.Warn("[Engine] Failed to compile rule %s: %v", rule.Name, err)
 					ctx.AppendRoutingEngineLog(schemas.RoutingEngineRoutingRule, schemas.LogLevelError, fmt.Sprintf("Rule '%s' skipped: compile error: %v", rule.Name, err))
@@ -245,6 +243,7 @@ func (re *Engine) EvaluateRoutingRules(ctx *schemas.BifrostContext, routingCtx *
 				}
 
 				// Lazy complexity: compute only when the rule's outcome depends on complexity and it hasn't been computed yet
+				program, referencesComplexity := compiled.program, compiled.referencesComplexity
 				if complexityResult == nil && ComputeComplexity != nil && referencesComplexity && celOutcomeDependsOn(program, variables, "complexity_tier") {
 					complexityResult = ComputeComplexity()
 					ComputeComplexity = nil // compute at most once

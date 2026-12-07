@@ -15,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/mark3labs/mcp-go/mcp"
+	mcputils "github.com/maximhq/bifrost/core/mcp/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -475,7 +476,8 @@ func (e *Executor) Execute(ctx context.Context, tool *Tool, args map[string]any)
 	}
 	resp, err := e.clientFor(req).Do(req)
 	if err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("request to upstream failed: %v", sanitizeURLError(err))), nil
+		// A signer refusal is reported in its own fixed text, without the request URL.
+		return mcp.NewToolResultError(fmt.Sprintf("request to upstream failed: %v", sanitizeURLError(mcputils.StripSignerRequestURL(err)))), nil
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, int64(e.maxBytes)+1))

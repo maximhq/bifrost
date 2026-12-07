@@ -165,7 +165,7 @@ func (h *RoutingHandler) registerComplexitySuggestionRoutes(r *router.Router, mi
 // suggestionManager returns the suggestion manager and its store, or answers
 // 503 and returns false.
 func (h *RoutingHandler) suggestionManager(ctx *fasthttp.RequestCtx) (ComplexitySuggestionManager, logstore.ComplexitySuggestionStore, bool) {
-	manager, ok := h.routingManager.(ComplexitySuggestionManager)
+	manager, ok := h.manager.(ComplexitySuggestionManager)
 	if !ok {
 		SendError(ctx, fasthttp.StatusServiceUnavailable, "phrase suggestions are not available on this deployment")
 		return nil, nil, false
@@ -725,10 +725,6 @@ func (h *RoutingHandler) addModelRouterPhrases(ctx *fasthttp.RequestCtx) {
 	if !decodeStrictJSON(ctx, &req) {
 		return
 	}
-	if h.configStore == nil {
-		SendError(ctx, fasthttp.StatusServiceUnavailable, "config store not available")
-		return
-	}
 	var suggestions []logstore.ComplexitySuggestion
 	var store logstore.ComplexitySuggestionStore
 	if ids := uniqueTrimmed(req.SuggestionIDs); len(ids) > 0 {
@@ -778,7 +774,7 @@ func (h *RoutingHandler) addModelRouterPhrases(ctx *fasthttp.RequestCtx) {
 			refusal = &phraseAppendRefusal{status: fasthttp.StatusBadRequest, err: err}
 			return false, refusal
 		}
-		if err := h.routingManager.ValidateComplexityAnalyzerConfig(ctx, normalized); err != nil {
+		if err := h.manager.ValidateComplexityAnalyzerConfig(ctx, normalized); err != nil {
 			status := fasthttp.StatusBadRequest
 			if errors.Is(err, ErrRoutingPluginUnavailable) {
 				status = fasthttp.StatusInternalServerError
@@ -802,12 +798,11 @@ func (h *RoutingHandler) addModelRouterPhrases(ctx *fasthttp.RequestCtx) {
 		// still fail: the save stands either way.
 		lib.RecordAuditChange(ctx, "model_router.phrases_added", "model_router", before.ID, before.Name, &before, edited)
 	}
-	if !h.reloadModelRouter(ctx, routerID) {
+	if !h.reloadModelRouter(ctx, routerID, "Model router updated") {
 		return
 	}
-	saved, err := h.configStore.GetModelRouter(ctx, routerID)
-	if err != nil {
-		sendModelRouterLoadError(ctx, routerID, err)
+	saved, ok := h.savedModelRouter(ctx, routerID, "Model router updated")
+	if !ok {
 		return
 	}
 	accepted := []string{}
@@ -855,10 +850,6 @@ func uniqueTrimmed(ids []string) []string {
 // loadModelRouterForPhrases reads a router's saved config, whose phrases an
 // impact check or an add builds on, answering the error otherwise.
 func (h *RoutingHandler) loadModelRouterForPhrases(ctx *fasthttp.RequestCtx, routerID string) (*configstore.ModelRouter, bool) {
-	if h.configStore == nil {
-		SendError(ctx, fasthttp.StatusServiceUnavailable, "config store not available")
-		return nil, false
-	}
 	router, err := h.configStore.GetModelRouter(ctx, routerID)
 	if err != nil {
 		sendModelRouterLoadError(ctx, routerID, err)

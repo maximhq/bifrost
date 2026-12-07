@@ -171,15 +171,39 @@ type SearchFilters struct {
 	// GuardrailOutcomes keeps requests a guardrail acted on: "blocked" matches
 	// a guardrail_intervention error or a recorded intervention, "detected" a
 	// detect-only match in guardrail_debug. Several values are OR-ed together.
-	GuardrailOutcomes []string          `json:"guardrail_outcomes,omitempty"`
-	ContentSearch     string            `json:"content_search,omitempty"`
-	MetadataFilters   MetadataFilterMap `json:"metadata_filters,omitempty"` // metadata key to accepted values: any value per key, every key
+	GuardrailOutcomes []string `json:"guardrail_outcomes,omitempty"`
+	// GuardrailActions, GuardrailRuleIDs, GuardrailProfileIDs and GuardrailPhases
+	// keep requests with one recorded guardrail match that meets every one of
+	// them that is set: what the guardrail did (GuardrailMatchAction*), the rule
+	// and profile ids, and the phase. Values within one are OR-ed; no action
+	// means any of them.
+	GuardrailActions    []string          `json:"guardrail_actions,omitempty"`
+	GuardrailRuleIDs    []string          `json:"guardrail_rule_ids,omitempty"`
+	GuardrailProfileIDs []string          `json:"guardrail_profile_ids,omitempty"`
+	GuardrailPhases     []string          `json:"guardrail_phases,omitempty"`
+	ContentSearch       string            `json:"content_search,omitempty"`
+	MetadataFilters     MetadataFilterMap `json:"metadata_filters,omitempty"` // metadata key to accepted values: any value per key, every key
 	// RankingLimit caps the number of rows returned by the ranking queries
 	// (GetModelRankings / GetUserRankings / GetDimensionRankings). nil means
 	// "use the store default" (defaultMaxRankingsLimit); a value <= 0 means
 	// "return every ranked entity", which is what the dashboard export uses.
 	RankingLimit *int `json:"ranking_limit,omitempty"`
+	// ModelGroupBy picks how GetModelRankings and GetModelHistogram group rows.
+	ModelGroupBy ModelGroupBy `json:"model_group_by,omitempty"`
 }
+
+// ModelGroupBy is the grouping for model rankings and the model histogram.
+type ModelGroupBy string
+
+const (
+	// ModelGroupByModelProvider groups by wire model and provider (the default).
+	ModelGroupByModelProvider ModelGroupBy = ""
+	// ModelGroupByModel groups by canonical model name, falling back to the wire model, across providers.
+	ModelGroupByModel ModelGroupBy = "model"
+)
+
+// modelGroupKeyExpr is the SQL grouping key for ModelGroupByModel; it works on logs and mv_logs_hourly.
+const modelGroupKeyExpr = "COALESCE(NULLIF(canonical_model_name, ''), model)"
 
 // MaxMetadataFilterValuesPerKey caps the accepted values for one metadata key. Each value is one
 // OR term in the search, and SQLite fails a query whose expression tree is deeper than 1000.
@@ -473,6 +497,7 @@ type Log struct {
 	IsLargePayloadRequest   bool                 `gorm:"default:false" json:"is_large_payload_request"`
 	IsLargePayloadResponse  bool                 `gorm:"default:false" json:"is_large_payload_response"`
 	HasObject               bool                 `gorm:"default:false" json:"-"`              // True when payload is stored in object storage
+	ObjectStoreID           *string              `gorm:"type:varchar(64)" json:"-"`           // Which configured object store holds the payload; nil means the local one
 	ContentHidden           bool                 `gorm:"default:false" json:"content_hidden"` // True when content logging was disabled for the request, so the payload must never be served back through the API/UI (whether it was retained in object storage or dropped entirely)
 
 	// Aggregates over this log's child rows (rows whose parent_request_id equals
@@ -1762,6 +1787,7 @@ type AgentLogDetail struct {
 	hasObject        bool
 	contentHidden    bool
 	payloadReference *string
+	objectStoreID    *string
 }
 
 // AgentLogOperation is one request row with the event rows produced by that request.
@@ -1792,6 +1818,7 @@ func NewAgentLogDetail(entry *AgentLog) AgentLogDetail {
 		RequestBody: entry.RequestBody, ResponseBody: entry.ResponseBody, EventBody: entry.EventBody,
 		PluginLogs: entry.PluginLogs, ErrorDetails: entry.ErrorDetailsParsed,
 		hasObject: entry.HasObject, contentHidden: entry.ContentHidden, payloadReference: entry.PayloadReference,
+		objectStoreID: entry.ObjectStoreID,
 	}
 }
 
@@ -1880,6 +1907,7 @@ type AgentLog struct {
 
 	PayloadReference *string `gorm:"type:varchar(1024)" json:"payload_reference,omitempty"`
 	HasObject        bool    `gorm:"default:false" json:"has_object"`
+	ObjectStoreID    *string `gorm:"type:varchar(64)" json:"-"` // Which configured object store holds the payload; nil means the local one
 	ContentHidden    bool    `gorm:"default:false" json:"-"`
 
 	ErrorDetailsParsed      *schemas.BifrostError `gorm:"-" json:"error_details,omitempty"`
@@ -2037,6 +2065,7 @@ type MCPToolLog struct {
 	Metadata           string    `gorm:"type:text" json:"-"`                                                          // JSON serialized map[string]interface{}
 	PluginLogs         string    `gorm:"type:text" json:"plugin_logs,omitempty"`                                      // JSON serialized plugin logs grouped by plugin name
 	HasObject          bool      `gorm:"default:false" json:"-"`                                                      // True when payload is stored in object storage
+	ObjectStoreID      *string   `gorm:"type:varchar(64)" json:"-"`                                                   // Which configured object store holds the payload; nil means the local one
 	CreatedAt          time.Time `gorm:"index;not null" json:"created_at"`
 
 	RedactionData          *schemas.RedactionData        `gorm:"-" json:"-"`                           // Transient guardrail redaction data consumed by enterprise logstore wrappers
@@ -3015,11 +3044,13 @@ type ModelRankingEntry struct {
 	Model              string  `json:"model"`
 	CanonicalModelName *string `json:"canonical_model_name,omitempty"`
 	Provider           string  `json:"provider"`
-	TotalRequests      int64   `json:"total_requests"`
-	SuccessCount       int64   `json:"success_count"`
-	SuccessRate        float64 `json:"success_rate"`
-	TotalTokens        int64   `json:"total_tokens"`
-	TotalCost          float64 `json:"total_cost"`
+	// Providers lists every provider in a ModelGroupByModel row, sorted; Provider is empty then.
+	Providers     []string `json:"providers,omitempty"`
+	TotalRequests int64    `json:"total_requests"`
+	SuccessCount  int64    `json:"success_count"`
+	SuccessRate   float64  `json:"success_rate"`
+	TotalTokens   int64    `json:"total_tokens"`
+	TotalCost     float64  `json:"total_cost"`
 	// Per-category cost split; sums to TotalCost. AdditionalCost holds internal
 	// sidecar costs with no input/output token category (guardrail, MCP).
 	InputCost      float64 `json:"input_cost"`
@@ -3270,6 +3301,19 @@ type DashboardResult struct {
 	ModelRankings     DashboardModelRankings             `json:"model_rankings"`
 	DimensionRankings map[string]*DimensionRankingResult `json:"dimension_rankings"`
 	MCP               DashboardMCP                       `json:"mcp"`
+}
+
+// NodeUsageWindows holds actual-reset cutoffs in Unix nanoseconds, independently
+// for budgets, tokens and requests. Missing or zero values mean no known reset.
+// Callers own the maps and must not mutate them during a read.
+// ExcludeCachedReadTokens names the rate limits that leave prompt cache reads out
+// of their token count: a row adds its total minus its cached reads to them,
+// never below zero.
+type NodeUsageWindows struct {
+	Budgets                 map[string]int64
+	Tokens                  map[string]int64
+	Requests                map[string]int64
+	ExcludeCachedReadTokens map[string]bool
 }
 
 // NodeUsageCursor identifies the last log row included in a node usage scan.

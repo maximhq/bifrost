@@ -2,8 +2,8 @@
 // Run directly: `node run-proxy-matrix.test.mjs`. No proxies, no gateway, no network: the
 // script's pure shell helpers are extracted and run on their own.
 import assert from "node:assert";
-import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -284,9 +284,85 @@ echo "calls=$(tr '\\n' ' ' < "$calls")"
   assert.match(out, /^result=pass$/m, `a record written after the first read failed the cell: ${out}`);
 });
 
+// runManifestRoutes runs assert_cell_routes for a global http cell whose proxy log holds the
+// given host:port lines, reading the manifest at manifestPath, and returns bash's exit status and
+// stderr. The manifest path reaches the script as the MANIFEST environment variable, never as
+// script text.
+function runManifestRoutes(manifestPath, log) {
+  const fn = ["cell_proxy_hosts", "assert_cell_routes"].map(shellFunction).join("\n");
+  assert.ok(shellFunction("assert_cell_routes"), "assert_cell_routes() not found");
+  const dir = mkdtempSync(path.join(tmpdir(), "proxy-matrix-routes-"));
+  writeFileSync(path.join(dir, "seen"), log.join("\n") + "\n");
+  const script = `set -euo pipefail
+: "\${MANIFEST:?}"
+SEEN="$1/seen"; PROXY_HTTP_PORT=3128; PROXY_INFRA_PORT=3129
+proxy_hosts_on_port() { if [ "$1" = 3128 ]; then cat "$SEEN"; fi; }
+proxy_hosts_on_port_since() { :; }
+${fn}
+assert_cell_routes global http
+`;
+  try {
+    execFileSync("bash", ["-c", script, "bash", dir], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, MANIFEST: manifestPath } });
+    return { status: 0, stderr: "" };
+  } catch (err) {
+    return { status: err.status, stderr: String(err.stderr) };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+// assertManifestRoutes runs assert_cell_routes against a proxy log that holds one concrete host
+// for every pattern in the manifest at manifestPath, and fails unless the routes pass.
+function assertManifestRoutes(manifestPath) {
+  const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+  const concrete = (pattern) =>
+    pattern.replace(/^\\\./, "gw.").replace(/\(([^|)]+)\|[^)]*\)/g, "$1").replace(/\[a-z0-9-\]\+/g, "us-east-1").replace(/\\\./g, ".");
+  const log = [...new Set(manifest.pillars.flatMap((p) => [...p.hosts, ...(p.token_hosts || [])].map(concrete)))].map((h) => `${h}:443`);
+  const result = runManifestRoutes(manifestPath, log);
+  assert.strictEqual(result.status, 0, `every manifest host is in the proxy log, yet the routes failed: ${result.stderr}`);
+}
+
+// The scripts read file paths from environment variables, so a path holding shell syntax reaches
+// the helper as data. The manifest sits under a directory whose name holds a double quote, a space
+// and a command substitution ($(ir)); spliced into the script text, the quote would end the string
+// and the substitution would break the script. The manifest names one host the repo manifest does
+// not, so the check passes only when it read this file: with the host in the proxy log the routes
+// pass, and without it they fail naming that host. A missing or unread manifest yields no hosts, so
+// bash exits 0 in both runs and the second run fails the test.
+await test("assert_cell_routes reads a manifest whose path holds a double quote, a space and a command substitution", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "proxy-matrix-quoted-path-"));
+  try {
+    const quoted = path.join(dir, 'q"uote d$(ir)');
+    mkdirSync(quoted);
+    const manifestPath = path.join(quoted, "manifest.json");
+    const host = "quoted-path-pillar\\.example";
+    writeFileSync(manifestPath, JSON.stringify({ pillars: [{ key: "quoted_path", hosts: [host] }] }));
+    const present = runManifestRoutes(manifestPath, ["quoted-path-pillar.example:443"]);
+    assert.strictEqual(present.status, 0, `the manifest's host is in the proxy log, yet the routes failed: ${present.stderr}`);
+    const absent = runManifestRoutes(manifestPath, ["api.openai.com:443"]);
+    assert.notStrictEqual(absent.status, 0, "the manifest's host is not in the proxy log, yet the routes passed");
+    assert.ok(absent.stderr.includes(`quoted_path(${host})`), `the failure does not name the manifest's host: ${absent.stderr}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// check-egress-allowlist.sh parses the workflows with PyYAML. Without it the checker stops
+// at its import and reports on no job, so a test that runs it first asserts the module is
+// there and names how to get it. `make test-harness-runner-lib` installs it when missing.
+function requireEgressCheckPrerequisites() {
+  const probe = spawnSync("python3", ["-c", "import yaml"], { encoding: "utf8" });
+  assert.strictEqual(
+    probe.status,
+    0,
+    "check-egress-allowlist.sh needs PyYAML for python3, which is missing. Run `make test-harness-runner-lib`, or install it with: python3 -m pip install --require-hashes -r .github/workflows/requirements/pyyaml.txt",
+  );
+}
+
 // workflow-lint runs check-egress-allowlist.sh, which requires every host the harness
 // sources name to be allowlisted (or exempted) in each job that runs the harness.
 await test("the test-proxy-e2e job passes the egress allowlist check", () => {
+  requireEgressCheckPrerequisites();
   let stderr = "";
   try {
     execFileSync("bash", [path.join(REPO_ROOT, ".github/workflows/scripts/check-egress-allowlist.sh"), path.join(REPO_ROOT, ".github/workflows/release-pipeline.yml")], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
@@ -297,35 +373,119 @@ await test("the test-proxy-e2e job passes the egress allowlist check", () => {
   assert.ok(!line, line);
 });
 
+// proxyEgressFailure runs the egress check on a copy of release-pipeline.yml whose
+// test-proxy-e2e allowlist drops `hosts`, optionally against another copy of the harness
+// collection, and returns that job's FAIL line ("" when it passes).
+function proxyEgressFailure(hosts, collection) {
+  requireEgressCheckPrerequisites();
+  const workflow = readFileSync(path.join(REPO_ROOT, ".github/workflows/release-pipeline.yml"), "utf8");
+  const start = workflow.indexOf("\n  test-proxy-e2e:");
+  const end = workflow.indexOf("\n      - name: Checkout repository", start);
+  assert.ok(start >= 0 && end > start, "test-proxy-e2e harden-runner block not found");
+  let block = workflow.slice(start, end);
+  for (const host of hosts) {
+    const entry = `            ${host}:443\n`;
+    assert.ok(block.includes(entry), `${host} is not in the test-proxy-e2e allowlist`);
+    block = block.replace(entry, "");
+  }
+  const dir = mkdtempSync(path.join(tmpdir(), "egress-scope-"));
+  try {
+    const file = path.join(dir, "release-pipeline.yml");
+    writeFileSync(file, workflow.slice(0, start) + block + workflow.slice(end));
+    const env = { ...process.env };
+    if (collection) {
+      env.EGRESS_CHECK_COLLECTION = path.join(dir, "provider-harness.json");
+      writeFileSync(env.EGRESS_CHECK_COLLECTION, JSON.stringify(collection));
+    }
+    try {
+      execFileSync("bash", [path.join(REPO_ROOT, ".github/workflows/scripts/check-egress-allowlist.sh"), file], { encoding: "utf8", env, stdio: ["ignore", "pipe", "pipe"] });
+      return "";
+    } catch (err) {
+      return String(err.stderr).split("\n").find((l) => l.includes("job 'test-proxy-e2e'") || l.includes("::error::")) || String(err.stderr);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+// The proxy job runs only the rows proxy-smoke-manifest.json selects, so the check holds it
+// to those rows, the seeded config, the manifest's provider and token hosts and the hosts a
+// provider builds from its seeded keys (the regional Vertex host as well as the global one),
+// each as an exact host:port entry: a pattern match on a sibling host does not stand in for one.
+await test("the test-proxy-e2e egress check is scoped to the rows the proxy manifest selects", () => {
+  const block = readFileSync(path.join(REPO_ROOT, ".github/workflows/release-pipeline.yml"), "utf8").split("\n  test-proxy-e2e:")[1].split("\n      - name: Checkout repository")[0];
+  for (const host of ["cdn.jsdelivr.net", "texttospeech.googleapis.com"]) {
+    assert.ok(!block.includes(`${host}:443`), `${host} is reached by no selected row, yet test-proxy-e2e allowlists it`);
+  }
+  assert.ok(block.includes("router.huggingface.co:443"), "router.huggingface.co must stay allowlisted for the Hugging Face case below");
+  for (const host of ["api.anthropic.com", "oauth2.googleapis.com", "storage.googleapis.com", "huggingface.co", "aiplatform.googleapis.com", "us-central1-aiplatform.googleapis.com", "bedrock-runtime.us-east-1.amazonaws.com"]) {
+    const line = proxyEgressFailure([host]);
+    assert.ok(line.includes(`${host}:443`), `dropping ${host} from test-proxy-e2e passed the check: ${line}`);
+  }
+});
+
+// collectionWithProbe returns a copy of the harness collection that `mutate` changed, where
+// rows(folder, name) lists every request with that folder and name.
+function collectionWithProbe(mutate) {
+  const collection = JSON.parse(readFileSync(path.join(REPO_ROOT, "tests/e2e/api/collections/provider-harness.json"), "utf8"));
+  const rows = (folder, name) => {
+    const out = [];
+    const walk = (items, parent) => {
+      for (const it of items || []) {
+        if (Array.isArray(it.item)) walk(it.item, it.name);
+        else if (parent === folder && it.name === name) out.push(it);
+      }
+    };
+    walk(collection.item, "");
+    return out;
+  };
+  mutate(collection, rows);
+  return collection;
+}
+
+const addScript = (item, listen, line) => {
+  item.event = item.event || [];
+  item.event.push({ listen, script: { type: "text/javascript", exec: [line] } });
+};
+
+const probeRequest = (name, url, testLine) => ({
+  name,
+  event: testLine ? [{ listen: "test", script: { type: "text/javascript", exec: [testLine] } }] : [],
+  request: { method: "GET", header: [], url },
+});
+
+// The census is the runner's own selection: every row a manifest key matches, the producers
+// its scripts read, and the cleanup rows of producers that run. A host reached only through
+// one of those paths fails the check.
+await test("the test-proxy-e2e egress check requires hosts reached only through the runner's selection", () => {
+  const second = collectionWithProbe((_, rows) => {
+    const matches = rows("Gemini / GenAI (10 latest)", "gemini/gemini-2.5-flash");
+    assert.ok(matches.length > 1, "the manifest key no longer matches two rows");
+    addScript(matches[1], "test", "// https://second-row.egress-probe.dev/check");
+  });
+  const secondLine = proxyEgressFailure([], second);
+  assert.ok(secondLine.includes("second-row.egress-probe.dev:443"), `a host in the second matching row passed the check: ${secondLine}`);
+
+  const producer = collectionWithProbe((collection, rows) => {
+    addScript(rows("OpenAI (10 latest)", "openai/gpt-4o-mini")[0], "prerequest", 'pm.collectionVariables.get("egressProbeToken");');
+    collection.item.unshift({ name: "egress probe producers", item: [probeRequest("egress probe token", "https://script-producer.egress-probe.dev/token", 'pm.collectionVariables.set("egressProbeToken", "1");')] });
+  });
+  const producerLine = proxyEgressFailure([], producer);
+  assert.ok(producerLine.includes("script-producer.egress-probe.dev:443"), `a host in a script-read producer passed the check: ${producerLine}`);
+
+  const cleanup = collectionWithProbe((collection, rows) => {
+    addScript(rows("OpenAI (10 latest)", "openai/gpt-4o-mini")[0], "test", 'pm.collectionVariables.set("egressProbeObject", "1");');
+    collection.item.push({ name: "egress probe cleanups", item: [probeRequest("cleanup: egress probe object", "https://cleanup-row.egress-probe.dev/{{egressProbeObject}}")] });
+  });
+  const cleanupLine = proxyEgressFailure([], cleanup);
+  assert.ok(cleanupLine.includes("cleanup-row.egress-probe.dev:443"), `a host in an included cleanup row passed the check: ${cleanupLine}`);
+});
+
 // The manifest's hosts are regular expressions (api\.openai\.com), read into bash and
 // matched with grep -E, so they must reach grep unescaped: one concrete host per pattern
 // in the proxy's log must satisfy every pillar.
 await test("assert_cell_routes matches the manifest's host patterns against the proxy log", () => {
-  const fn = ["cell_proxy_hosts", "assert_cell_routes"].map(shellFunction).join("\n");
-  assert.ok(shellFunction("assert_cell_routes"), "assert_cell_routes() not found");
-  const manifest = JSON.parse(readFileSync(path.join(REPO_ROOT, "tests/e2e/api/collections/proxy-smoke-manifest.json"), "utf8"));
-  const concrete = (pattern) =>
-    pattern.replace(/^\\\./, "gw.").replace(/\(([^|)]+)\|[^)]*\)/g, "$1").replace(/\[a-z0-9-\]\+/g, "us-east-1").replace(/\\\./g, ".");
-  const log = [...new Set(manifest.pillars.flatMap((p) => [...p.hosts, ...(p.token_hosts || [])].map(concrete)))].map((h) => `${h}:443`).join("\n");
-  const dir = mkdtempSync(path.join(tmpdir(), "proxy-matrix-routes-"));
-  writeFileSync(path.join(dir, "seen"), log + "\n");
-  const script = `set -euo pipefail
-MANIFEST="${path.join(REPO_ROOT, "tests/e2e/api/collections/proxy-smoke-manifest.json")}"
-SEEN="$1/seen"; PROXY_HTTP_PORT=3128; PROXY_INFRA_PORT=3129
-proxy_hosts_on_port() { if [ "$1" = 3128 ]; then cat "$SEEN"; fi; }
-proxy_hosts_on_port_since() { :; }
-${fn}
-assert_cell_routes global http
-`;
-  let result = { status: 0, stderr: "" };
-  try {
-    execFileSync("bash", ["-c", script, "bash", dir], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
-  } catch (err) {
-    result = { status: err.status, stderr: String(err.stderr) };
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-  assert.strictEqual(result.status, 0, `every manifest host is in the proxy log, yet the routes failed: ${result.stderr}`);
+  assertManifestRoutes(path.join(REPO_ROOT, "tests/e2e/api/collections/proxy-smoke-manifest.json"));
 });
 
 // The cells boot the python profile, whose vector store is a Weaviate on localhost:9000.
@@ -339,9 +499,10 @@ await test("seed_cell turns off the profile's vector store in every mode", () =>
   for (const mode of ["global", "provider", "env"]) {
     const dir = mkdtempSync(path.join(tmpdir(), "proxy-matrix-seed-"));
     const script = `set -euo pipefail
+: "\${PROFILE:?}"
 APP_DIR="$1/app"; PROXY_DIR="$1"; NO_PROXY_LIST=localhost; INFRA_PROXY=http://127.0.0.1:3129; CA_BUNDLE=""
 PROXY_USER=u; PROXY_PASS=p
-harness_seed_app_dir() { mkdir -p "$1"; cp "${profile}" "$1/config.json"; }
+harness_seed_app_dir() { mkdir -p "$1"; cp "$PROFILE" "$1/config.json"; }
 cell_proxy_url() { echo "http://127.0.0.1:3128"; }
 ${fn}
 seed_cell ${mode} http
@@ -349,7 +510,7 @@ jq -c '.vector_store.enabled' "$APP_DIR/config.json"
 `;
     let out;
     try {
-      out = execFileSync("bash", ["-c", script, "bash", dir], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+      out = execFileSync("bash", ["-c", script, "bash", dir], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, PROFILE: profile } });
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -408,8 +569,8 @@ await test("a token exchange made only at gateway startup still counts for its p
   const dir = mkdtempSync(path.join(tmpdir(), "proxy-matrix-startup-"));
   writeFileSync(path.join(dir, "inference"), inference.join("\n") + "\n");
   const script = `set -euo pipefail
+: "\${MANIFEST:?}"
 WORK_DIR="$1"; APP_DIR="$1/app"; REPO_ROOT="$1"; PROXY_DIR="$1/proxies"; PORT=0; RERUN_ATTEMPTS=0
-MANIFEST="${path.join(REPO_ROOT, "tests/e2e/api/collections/proxy-smoke-manifest.json")}"
 PROXY_HTTP_PORT=3128; PROXY_INFRA_PORT=3129; PROXY_LOG_SETTLE_SECONDS=1
 mkdir -p "$REPO_ROOT/tmp" "$PROXY_DIR"
 SOCKS_LOG="$PROXY_DIR/microsocks.log"
@@ -431,7 +592,7 @@ echo "result=$(get_cell_result provider-socks5)"
 `;
   let out = "";
   try {
-    out = execFileSync("bash", ["-c", script, "bash", dir], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+    out = execFileSync("bash", ["-c", script, "bash", dir], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, MANIFEST: path.join(REPO_ROOT, "tests/e2e/api/collections/proxy-smoke-manifest.json") } });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -457,8 +618,8 @@ await test("a provider connection opened at startup and reused counts only in a 
     const dir = mkdtempSync(path.join(tmpdir(), "proxy-matrix-reuse-"));
     writeFileSync(path.join(dir, "smoke"), smoke.join("\n") + "\n");
     const script = `set -euo pipefail
+: "\${MANIFEST:?}"
 WORK_DIR="$1"; APP_DIR="$1/app"; REPO_ROOT="$1"; PROXY_DIR="$1/proxies"; PORT=0; RERUN_ATTEMPTS=0; OVERALL=0
-MANIFEST="${path.join(REPO_ROOT, "tests/e2e/api/collections/proxy-smoke-manifest.json")}"
 PROXY_HTTP_PORT=3128; PROXY_INFRA_PORT=3129; PROXY_LOG_SETTLE_SECONDS=1
 mkdir -p "$REPO_ROOT/tmp" "$PROXY_DIR"
 LOG="$PROXY_DIR/cell.log"
@@ -479,7 +640,7 @@ run_cell ${cell} 2>&1
 echo "result=$(get_cell_result ${cell})"
 `;
     try {
-      return execFileSync("bash", ["-c", script, "bash", dir], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+      return execFileSync("bash", ["-c", script, "bash", dir], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, MANIFEST: path.join(REPO_ROOT, "tests/e2e/api/collections/proxy-smoke-manifest.json") } });
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -610,8 +771,8 @@ await test("an infra tunnel opened before the reset is not a leak, one opened af
     const dir = mkdtempSync(path.join(tmpdir(), "proxy-matrix-infra-"));
     writeFileSync(path.join(dir, "smoke"), smoke.join("\n") + "\n");
     const script = `set -euo pipefail
+: "\${MANIFEST:?}"
 WORK_DIR="$1"; APP_DIR="$1/app"; REPO_ROOT="$1"; PROXY_DIR="$1/proxies"; PORT=0; RERUN_ATTEMPTS=0; OVERALL=0
-MANIFEST="${path.join(REPO_ROOT, "tests/e2e/api/collections/proxy-smoke-manifest.json")}"
 PROXY_HTTP_PORT=3128; PROXY_INFRA_PORT=3130; PROXY_LOG_SETTLE_SECONDS=1
 mkdir -p "$REPO_ROOT/tmp" "$PROXY_DIR"
 LOG="$PROXY_DIR/squid-access.log"
@@ -635,7 +796,7 @@ run_cell global-http 2>&1
 echo "result=$(get_cell_result global-http)"
 `;
     try {
-      return execFileSync("bash", ["-c", script, "bash", dir], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+      return execFileSync("bash", ["-c", script, "bash", dir], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, MANIFEST: path.join(REPO_ROOT, "tests/e2e/api/collections/proxy-smoke-manifest.json") } });
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -756,9 +917,10 @@ await test("seed_cell gives the relays the cell's proxy and the fixture's addres
   for (const mode of Object.keys(want)) {
     const dir = mkdtempSync(path.join(tmpdir(), "proxy-matrix-relays-"));
     const script = `set -euo pipefail
+: "\${PROFILE:?}"
 APP_DIR="$1/app"; PROXY_DIR="$1"; NO_PROXY_LIST=localhost; INFRA_PROXY=http://127.0.0.1:3129; CA_BUNDLE=""
 PROXY_USER=u; PROXY_PASS=p; RELAY_UPSTREAM_IP=10.1.2.3
-harness_seed_app_dir() { mkdir -p "$1"; cp "${profile}" "$1/config.json"; }
+harness_seed_app_dir() { mkdir -p "$1"; cp "$PROFILE" "$1/config.json"; }
 cell_proxy_url() { echo "http://127.0.0.1:3128"; }
 ${fn}
 seed_cell ${mode} http
@@ -766,7 +928,7 @@ jq -c '.relays' "$APP_DIR/config.json"
 `;
     let out;
     try {
-      out = execFileSync("bash", ["-c", script, "bash", dir], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+      out = execFileSync("bash", ["-c", script, "bash", dir], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, PROFILE: profile } });
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -789,7 +951,7 @@ await test("assert_cell_routes resolves RELAY_UPSTREAM to the relay fixture's ad
   const run = (seen) => {
     writeFileSync(path.join(dir, "seen"), seen);
     const script = `set -euo pipefail
-MANIFEST="${manifest}"; RELAY_UPSTREAM_IP=10.1.2.3
+MANIFEST="$1/manifest.json"; RELAY_UPSTREAM_IP=10.1.2.3
 SEEN="$1/seen"; PROXY_HTTP_PORT=3128; PROXY_INFRA_PORT=3130
 proxy_hosts_on_port() { if [ "$1" = 3128 ]; then cat "$SEEN"; fi; }
 proxy_hosts_on_port_since() { :; }
@@ -821,6 +983,139 @@ await test("the relay fixture health probes bypass inherited proxies", () => {
   assert.ok(probes.length >= 2, "expected the polling probe and the final check");
   for (const probe of probes) {
     assert.ok(probe.includes("--noproxy '*'"), `probe does not bypass inherited proxies: ${probe.trim()}`);
+  }
+});
+
+// release-pipeline.yml jobs keyed by name, each with its raw block, needs list and if condition.
+function releasePipelineJobs() {
+  const workflow = readFileSync(path.join(REPO_ROOT, ".github/workflows/release-pipeline.yml"), "utf8");
+  const body = workflow.slice(workflow.indexOf("\njobs:\n") + "\njobs:\n".length);
+  const jobs = new Map();
+  for (const block of body.split(/\n(?=  [A-Za-z0-9_-]+:\n)/)) {
+    const name = block.match(/^  ([A-Za-z0-9_-]+):\n/)?.[1];
+    if (!name) continue;
+    const needsRaw = block.match(/^    needs:\s*(\[[^\]]*\]|[A-Za-z0-9_-]+)/m)?.[1] ?? "";
+    const needs = needsRaw.replace(/[[\]]/g, "").split(/[\s,]+/).filter(Boolean);
+    const cond = block.match(/^    if:\s*(?:[|>]\n((?:      .*\n?)+)|(.*))/m);
+    jobs.set(name, { block, needs, cond: cond ? (cond[1] ?? cond[2]).replace(/\s+/g, " ").trim() : "" });
+  }
+  return jobs;
+}
+
+// Runs check-skip's "Resolve tests_only" step with the given trigger and returns its exit code and outputs.
+function runResolveTestsOnly({ event, testsOnly, skipTests }) {
+  const step = releasePipelineJobs().get("check-skip").block.match(/- name: Resolve tests_only\n[\s\S]*?run: \|\n((?:          .*\n?)+)/);
+  assert.ok(step, "Resolve tests_only step not found in check-skip");
+  const script = step[1]
+    .replace(/^ {10}/gm, "")
+    .replaceAll("${{ github.event_name }}", event)
+    .replaceAll("${{ inputs.tests_only }}", testsOnly)
+    .replaceAll("${{ inputs.skip_tests }}", skipTests);
+  assert.ok(!script.includes("${{"), `unsubstituted expression left in the step:\n${script}`);
+  const dir = mkdtempSync(path.join(tmpdir(), "tests-only-"));
+  const output = path.join(dir, "output");
+  writeFileSync(output, "");
+  try {
+    let code = 0;
+    try {
+      execFileSync("bash", ["-e", "-c", script], { env: { ...process.env, GITHUB_OUTPUT: output }, stdio: ["ignore", "pipe", "pipe"] });
+    } catch (err) {
+      code = err.status;
+    }
+    return { code, output: readFileSync(output, "utf8") };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+const TESTS_ONLY_OFF = "needs.check-skip.outputs.tests-only != 'true'";
+
+await test("tests_only=true on a dispatch selects the tests-only path", () => {
+  const { code, output } = runResolveTestsOnly({ event: "workflow_dispatch", testsOnly: "true", skipTests: "false" });
+  assert.strictEqual(code, 0, output);
+  assert.strictEqual(output.trim(), "tests-only=true");
+});
+
+await test("tests_only=true with skip_tests=true fails check-skip", () => {
+  const { code, output } = runResolveTestsOnly({ event: "workflow_dispatch", testsOnly: "true", skipTests: "true" });
+  assert.notStrictEqual(code, 0, "conflicting inputs must fail the step");
+  assert.ok(!output.includes("tests-only="), `no output may be written on failure: ${output}`);
+});
+
+await test("push and default dispatch runs stay off the tests-only path", () => {
+  for (const trigger of [
+    { event: "push", testsOnly: "", skipTests: "" },
+    { event: "push", testsOnly: "true", skipTests: "" },
+    { event: "workflow_dispatch", testsOnly: "false", skipTests: "false" },
+    { event: "workflow_dispatch", testsOnly: "false", skipTests: "true" },
+  ]) {
+    const { code, output } = runResolveTestsOnly(trigger);
+    assert.strictEqual(code, 0, `${JSON.stringify(trigger)}: ${output}`);
+    assert.strictEqual(output.trim(), "tests-only=false", JSON.stringify(trigger));
+  }
+});
+
+await test("tests_only applies the same exclusions as --skip-core-test", () => {
+  const jobs = releasePipelineJobs();
+  assert.ok(jobs.get("check-skip").block.includes("skip-core-test: ${{ steps.tests_only.outputs.tests-only == 'true' && 'true' || steps.check.outputs.skip-core-test }}"));
+  const excluded = [...jobs].filter(([, job]) => job.cond.includes("needs.check-skip.outputs.skip-core-test != 'true'"));
+  assert.deepStrictEqual(excluded.map(([name]) => name).sort(), ["test-core", "test-core-integrations", "test-proxy-e2e"]);
+});
+
+// Every test job is gated on a module's needs-release flag, so tests-only must force all of them on,
+// and otherwise pass detect-all-changes.sh's value through untouched.
+await test("tests-only forces every module's test selection on and leaves it unchanged otherwise", () => {
+  const jobs = releasePipelineJobs();
+  assert.match(jobs.get("check-skip").block, /^      tests-only: \$\{\{ steps\.tests_only\.outputs\.tests-only \}\}$/m);
+  const detect = jobs.get("detect-changes").block;
+  const flags = [...detect.matchAll(/^      ([a-z-]+-needs?-release):/gm)].map((m) => m[1]);
+  assert.deepStrictEqual(flags.sort(), ["bifrost-http-needs-release", "core-needs-release", "docker-needs-release", "framework-needs-release", "plugins-need-release"]);
+  for (const flag of flags) {
+    const line = detect.match(new RegExp(`^      ${flag}: (.*)$`, "m"))[1];
+    assert.strictEqual(line, `\${{ needs.check-skip.outputs.tests-only == 'true' && 'true' || steps.detect.outputs.${flag} }}`, flag);
+  }
+  assert.ok(jobs.get("detect-changes").needs.includes("check-skip"), "detect-changes must need check-skip to read tests-only");
+});
+
+// Anything that is not a test or the shared setup publishes something or waits on a release override,
+// so it must be gated off directly or only run after a job that is.
+await test("tests-only suppresses every release override, release, Docker, changelog and notify job", () => {
+  const jobs = releasePipelineJobs();
+  const isTestPath = (name) => /^(check-skip|approve-run|detect-changes|build-gateway|resolve-cli-versions|test-.+)$/.test(name);
+  const gated = new Set();
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const [name, job] of jobs) {
+      if (isTestPath(name) || gated.has(name)) continue;
+      if (job.cond.includes(TESTS_ONLY_OFF) || job.needs.some((n) => gated.has(n) && job.cond.includes(`needs.${n}.result == 'success'`))) {
+        gated.add(name);
+        changed = true;
+      }
+    }
+  }
+  const ungated = [...jobs.keys()].filter((name) => !isTestPath(name) && !gated.has(name));
+  assert.deepStrictEqual(ungated, [], "jobs that would still run under tests_only");
+  for (const name of ["approve-flaky-test-core", "approve-memory-regression", "core-release", "framework-release", "plugins-release", "bifrost-http-prep", "bifrost-http-release", "docker-manifest", "docker-manifest-ubi9", "push-mintlify-changelog", "notify"]) {
+    assert.ok(gated.has(name), `${name} is not gated off under tests_only`);
+  }
+  for (const name of jobs.keys()) {
+    if (isTestPath(name)) assert.ok(!jobs.get(name).cond.includes("tests-only"), `${name} changes behavior under tests-only`);
+  }
+});
+
+// The R2 report prefix is keyed by the transport version the release notes link to; a tests-only run
+// must not overwrite a published release's reports.
+await test("tests-only skips every R2 test report upload", () => {
+  const uploads = [];
+  for (const [name, job] of releasePipelineJobs()) {
+    for (const step of job.block.split(/\n(?=\s+- (?:name|uses):)/)) {
+      if (step.includes("upload-test-reports-to-r2.sh")) uploads.push({ name, step });
+    }
+  }
+  assert.ok(uploads.length >= 2, "expected the provider and CLI harness report uploads");
+  for (const { name, step } of uploads) {
+    assert.ok(step.includes(TESTS_ONLY_OFF), `${name} uploads to R2 under tests_only:\n${step}`);
   }
 });
 

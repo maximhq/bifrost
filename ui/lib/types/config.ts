@@ -50,6 +50,9 @@ export const ModelFamilyValues: ModelFamily[] = [
 	"titan",
 ];
 
+// ServiceTier matching the request-side values of Go's schemas.BifrostServiceTier.
+export type ServiceTier = "auto" | "default" | "flex" | "priority" | "fast" | "ultrafast";
+
 // AliasConfig matching Go's schemas.AliasConfig.
 // Go embeds AzureAliasCfg/VertexAliasCfg/BedrockAliasCfg/ReplicateAliasCfg as
 // pointer structs which flatten on the wire — sub-config fields live at the
@@ -82,6 +85,7 @@ export interface AliasConfig {
 	deployment_url?: SecretVar;
 	use_anthropic_endpoints?: boolean;
 	use_openai_endpoints?: boolean;
+	service_tier?: ServiceTier;
 }
 
 export interface VertexEndpoint {
@@ -121,6 +125,18 @@ export interface VertexAWSWorkloadIdentityConfig {
 	aws_role_arn?: SecretVar;
 }
 
+// GCSBucketConfig matching Go's schemas.GCSBucketConfig
+export interface GCSBucketConfig {
+	bucket_name: string;
+	prefix?: string;
+}
+
+// BatchGCSConfig matching Go's schemas.BatchGCSConfig: the Cloud Storage buckets a Vertex key
+// serves for file and batch operations. A key that lists none accepts any bucket.
+export interface BatchGCSConfig {
+	buckets?: GCSBucketConfig[];
+}
+
 // VertexKeyConfig matching Go's schemas.VertexKeyConfig
 export interface VertexKeyConfig {
 	project_id: SecretVar;
@@ -130,6 +146,7 @@ export interface VertexKeyConfig {
 	force_single_region?: boolean;
 	use_session_routing?: boolean;
 	aws_workload_identity?: VertexAWSWorkloadIdentityConfig;
+	batch_gcs_config?: BatchGCSConfig;
 }
 
 // Seed for the "Workload Identity (AWS)" tab. The lifetime is left unset so the server default
@@ -143,6 +160,7 @@ export const DefaultVertexAWSWorkloadIdentityConfig: VertexAWSWorkloadIdentityCo
 
 // aws_workload_identity is deliberately absent here: an empty block would otherwise be sent to
 // the API on every save. The tab seeds it from DefaultVertexAWSWorkloadIdentityConfig on demand.
+// batch_gcs_config is absent for the same reason: a key without a bucket list stays without one.
 export const DefaultVertexKeyConfig: VertexKeyConfig = {
 	project_id: { value: "", ref: "" },
 	project_number: { value: "", ref: "" },
@@ -150,7 +168,7 @@ export const DefaultVertexKeyConfig: VertexKeyConfig = {
 	auth_credentials: { value: "", ref: "" },
 	force_single_region: false,
 	use_session_routing: false,
-} as const satisfies Required<Omit<VertexKeyConfig, "aws_workload_identity">>;
+} as const satisfies Required<Omit<VertexKeyConfig, "aws_workload_identity" | "batch_gcs_config">>;
 
 export interface S3BucketConfig {
 	bucket_name: string;
@@ -447,8 +465,11 @@ export interface ModelProviderKey {
 	weight: number;
 	enabled?: boolean;
 	use_for_batch_api?: boolean;
+	// The key's own content-logging decision: absent/null inherits, true forces content off, false forces it on.
+	disable_content_logging?: boolean | null;
 	use_anthropic_endpoints?: boolean;
 	use_openai_endpoints?: boolean;
+	service_tier?: ServiceTier | null;
 	aliases?: Record<string, AliasConfig>;
 	azure_key_config?: AzureKeyConfig;
 	vertex_key_config?: VertexKeyConfig;
@@ -682,6 +703,9 @@ export interface PassthroughPolicy {
 	allowed_routes: PassthroughRouteRule[];
 }
 
+// Which requests the raw request/response toggles apply to
+export type RawRequestResponseMode = "all" | "errors_only";
+
 // ProviderConfig matching Go's lib.ProviderConfig
 export interface ModelProviderConfig {
 	network_config?: NetworkConfig;
@@ -691,6 +715,7 @@ export interface ModelProviderConfig {
 	send_back_raw_response?: boolean;
 	store_raw_request_response?: boolean;
 	ignore_provider_cost?: boolean;
+	raw_request_response_mode?: RawRequestResponseMode;
 	custom_provider_config?: CustomProviderConfig;
 	openai_config?: OpenAIConfig;
 	prompt_cache?: PromptCacheConfig;
@@ -723,6 +748,7 @@ export interface AddProviderRequest {
 	send_back_raw_response?: boolean;
 	store_raw_request_response?: boolean;
 	ignore_provider_cost?: boolean;
+	raw_request_response_mode?: RawRequestResponseMode;
 	custom_provider_config?: CustomProviderConfig;
 	openai_config?: OpenAIConfig;
 	prompt_cache?: PromptCacheConfig;
@@ -739,6 +765,7 @@ export interface UpdateProviderRequest {
 	send_back_raw_response?: boolean;
 	store_raw_request_response?: boolean;
 	ignore_provider_cost?: boolean;
+	raw_request_response_mode?: RawRequestResponseMode;
 	custom_provider_config?: CustomProviderConfig;
 	openai_config?: OpenAIConfig;
 	prompt_cache?: PromptCacheConfig;
@@ -872,6 +899,23 @@ export interface PluginSpanFilter {
 	plugins: string[];
 }
 
+export type ObjectStorageTagTable = "logs" | "mcp_logs" | "agent_logs" | "relay_logs";
+
+// One tag on a stored log object: its value comes from a log field, or is the literal or env.VAR in value.
+export interface ObjectStorageTagSpec {
+	key: string;
+	field?: string;
+	value?: SecretVar;
+}
+
+// A table left out keeps its default tags; an empty list writes no tags.
+export type ObjectStorageTags = Partial<Record<ObjectStorageTagTable, ObjectStorageTagSpec[]>>;
+
+export interface ObjectStorageTagCatalogEntry {
+	fields: { name: string; enterprise?: boolean }[];
+	defaults: ObjectStorageTagSpec[];
+}
+
 export interface BifrostConfig {
 	client_config: CoreConfig;
 	framework_config: FrameworkConfig;
@@ -882,6 +926,7 @@ export interface BifrostConfig {
 	is_cache_connected: boolean;
 	is_logs_connected: boolean;
 	is_object_storage_connected?: boolean;
+	object_storage_tag_catalog?: Record<ObjectStorageTagTable, ObjectStorageTagCatalogEntry>;
 	is_git_available: boolean;
 	skills_marketplace_base_url?: string;
 	auth_token?: string;
@@ -925,6 +970,7 @@ export interface CoreConfig {
 	enable_logging: boolean;
 	disable_content_logging: boolean;
 	retain_content_in_object_storage: boolean;
+	object_storage_tags?: ObjectStorageTags;
 	allow_per_request_content_storage_override: boolean;
 	allow_per_request_raw_override: boolean;
 	allow_direct_keys: boolean;
@@ -985,12 +1031,18 @@ export interface CoreConfig {
 	header_filter_config?: GlobalHeaderFilterConfig;
 	mcp_external_client_url?: SecretVar;
 	mcp_client_metadata_url?: SecretVar;
+	// How Bifrost names itself to upstream MCP authorization servers; empty uses the defaults.
+	mcp_oauth_client_name?: string;
+	mcp_oauth_client_uri?: string;
+	mcp_oauth_logo_uri?: string;
 	skills_external_client_url?: SecretVar;
 	a2a_external_client_url?: SecretVar;
 	a2a_store_raw_request_response?: boolean;
 	mcp_server_auth_mode?: "headers" | "both" | "oauth";
 	oauth2_server_config?: {
 		issuer_url?: SecretVar;
+		browser_base_url?: SecretVar; // where browsers sign in when MCP clients use another hostname; unset means issuer_url
+		additional_issuer_urls?: SecretVar[]; // further issuers, each picked by the request's hostname
 		auth_code_ttl?: number;
 		access_token_ttl?: number;
 		allowed_redirect_uris?: string[];

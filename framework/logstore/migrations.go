@@ -358,6 +358,9 @@ var logstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"logs_add_model_routing_suggestion_tables"}, run: migrationAddComplexitySuggestionTables},
 	{IDs: []string{"logs_add_model_routing_columns"}, run: migrationAddModelRoutingColumns},
 	{IDs: []string{"logs_tune_retention_autovacuum"}, run: migrationTuneRetentionAutovacuum},
+	{IDs: []string{"relay_logs_add_job_debug_widen_job_status"}, run: migrationRelayLogJobColumns},
+	{IDs: []string{"logs_add_object_store_id_column"}, run: migrationAddObjectStoreIDColumn},
+	{IDs: []string{"relay_logs_widen_job_id"}, run: migrationRelayLogWidenJobID},
 }
 
 // areThereAnyPendingMigrations returns true if there are any pending migrations to be applied.
@@ -6230,6 +6233,62 @@ func migrationAddRelayLogSessionID(ctx context.Context, db *gorm.DB, logger sche
 	return m.Migrate()
 }
 
+// migrationRelayLogJobColumns adds job_debug (how a job row's job was polled) and widens job_status
+// to text (a job's status is any string the upstream reports; one past 64 characters failed the job
+// row's insert, so the job was polled again forever). Both are metadata-only on Postgres: a nullable
+// column with no default or index, and varchar to text with no rewrite. One migration, so
+// relay_logs is locked once. SQLite does not enforce the length, so only the column is added there.
+func migrationRelayLogJobColumns(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	opts := *migrator.DefaultOptions
+	opts.UseTransaction = true
+	m := migrator.New(db, &opts, []*migrator.Migration{{
+		ID: "relay_logs_add_job_debug_widen_job_status",
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := boundDDLLockWait(tx); err != nil {
+				return err
+			}
+			if err := addColumnIfNotExists(tx, logger, &RelayLog{}, "JobDebug"); err != nil {
+				return err
+			}
+			if tx.Dialector.Name() != "postgres" {
+				return nil
+			}
+			return tx.Exec("ALTER TABLE relay_logs ALTER COLUMN job_status TYPE TEXT").Error
+		},
+		Rollback: func(*gorm.DB) error {
+			return fmt.Errorf("relay_logs_add_job_debug_widen_job_status is non-rollbackable: dropping job_debug or narrowing job_status would lose recorded job details")
+		},
+	}})
+	return m.Migrate()
+}
+
+// migrationRelayLogWidenJobID makes relay_logs.job_id text, as batch_jobs keeps the id: an upstream
+// job id has no length cap, and one past 255 bytes failed the start and job rows' inserts on
+// Postgres, so the job never finished settling. varchar to text is metadata-only on Postgres (no
+// rewrite, index kept); SQLite does not enforce the length.
+func migrationRelayLogWidenJobID(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	opts := *migrator.DefaultOptions
+	opts.UseTransaction = true
+	m := migrator.New(db, &opts, []*migrator.Migration{{
+		ID: "relay_logs_widen_job_id",
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if tx.Dialector.Name() != "postgres" {
+				return nil
+			}
+			if err := boundDDLLockWait(tx); err != nil {
+				return err
+			}
+			return tx.Exec("ALTER TABLE relay_logs ALTER COLUMN job_id TYPE TEXT").Error
+		},
+		Rollback: func(*gorm.DB) error {
+			return fmt.Errorf("relay_logs_widen_job_id is non-rollbackable: narrowing job_id would cut recorded job ids")
+		},
+	}})
+	return m.Migrate()
+}
+
 // migrationAddRelayLogCorrelationColumns adds parent_request_id and agent_correlation_id, so a
 // relay call carries the same caller correlation an LLM row records: the baggage session-id that
 // names its parent, and x-bf-agent-correlation-id. As relay_logs_add_session_id does, Postgres
@@ -6581,6 +6640,42 @@ func retentionAutovacuumMigration(ctx context.Context, logger schemas.Logger) *m
 			return eachTable(tx, func(table string) string {
 				return "ALTER TABLE " + table + " RESET (" + strings.Join(retentionAutovacuumOptionNames(), ", ") + ")"
 			})
+		},
+	}
+}
+
+// objectStoreIDColumnModels are the tables whose payloads can be offloaded to object storage.
+var objectStoreIDColumnModels = []any{&Log{}, &MCPToolLog{}, &AgentLog{}, &RelayLog{}}
+
+// migrationAddObjectStoreIDColumn adds object_store_id, naming the bucket a row's payload went to.
+func migrationAddObjectStoreIDColumn(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	opts := *migrator.DefaultOptions
+	opts.UseTransaction = true
+	return migrator.New(db, &opts, []*migrator.Migration{objectStoreIDColumnMigration(ctx, logger)}).Migrate()
+}
+
+func objectStoreIDColumnMigration(ctx context.Context, logger schemas.Logger) *migrator.Migration {
+	eachTable := func(tx *gorm.DB, apply func(*gorm.DB, schemas.Logger, interface{}, string) error) error {
+		tx = tx.WithContext(ctx)
+		if err := boundDDLLockWait(tx); err != nil {
+			return err
+		}
+		for _, model := range objectStoreIDColumnModels {
+			if err := apply(tx, logger, model, "ObjectStoreID"); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return &migrator.Migration{
+		ID:      "logs_add_object_store_id_column",
+		Migrate: func(tx *gorm.DB) error { return eachTable(tx, addColumnIfNotExists) },
+		Rollback: func(tx *gorm.DB) error {
+			// Dropping recorded ids would send every peer row's reads to the local bucket.
+			if err := refuseRollbackWhileRecorded(tx.WithContext(ctx), "logs_add_object_store_id_column", objectStoreIDColumnModels, "object_store_id"); err != nil {
+				return err
+			}
+			return eachTable(tx, dropColumnIfExists)
 		},
 	}
 }

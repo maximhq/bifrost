@@ -504,10 +504,10 @@ type OpenAIChatAssistantMessage struct {
 	// ReasoningAlias and ReasoningDetails capture the other two spellings callers use to
 	// replay assistant reasoning: OpenRouter-style "reasoning" and "reasoning_details".
 	//
-	// These are inbound-only. ConvertBifrostMessagesToOpenAIMessages is the sole
-	// construction site on the outbound path and never populates them, so they stay nil
-	// there and omitempty keeps them off the wire for every provider. Read them via
-	// ConvertOpenAIMessagesToBifrostMessages, which folds them into the Bifrost schema.
+	// ConvertBifrostMessagesToOpenAIMessages never populates them, so omitempty keeps them
+	// off the wire; the one exception is ToOpenAIChatRequest setting signed or encrypted
+	// ReasoningDetails for OpenRouter, which replays them upstream. Read them via ConvertOpenAIMessagesToBifrostMessages,
+	// which folds them into the Bifrost schema.
 	ReasoningAlias   *string                        `json:"reasoning,omitempty"`
 	ReasoningDetails []schemas.ChatReasoningDetails `json:"reasoning_details,omitempty"`
 
@@ -531,11 +531,13 @@ func (req *OpenAIChatRequest) MarshalJSON() ([]byte, error) {
 	// file types, Anthropic server tools, Anthropic-only tool flags) is still
 	// stripped — OpenRouter is otherwise an OpenAI-format endpoint.
 	keepCacheControl := req.Provider == schemas.OpenRouter
+	// Databricks needs a Gemini tool call's thoughtSignature replayed; no other target knows the field.
+	keepThoughtSignature := req.Provider == schemas.Databricks
 
 	// First pass: check if we need to modify any messages
 	needsCopy := false
 	for _, msg := range req.Messages {
-		if hasFieldsToStripInChatMessage(msg, keepCacheControl) {
+		if hasFieldsToStripInChatMessage(msg, keepCacheControl, keepThoughtSignature) {
 			needsCopy = true
 			break
 		}
@@ -546,7 +548,7 @@ func (req *OpenAIChatRequest) MarshalJSON() ([]byte, error) {
 	if needsCopy {
 		processedMessages = make([]OpenAIMessage, len(req.Messages))
 		for i, msg := range req.Messages {
-			if !hasFieldsToStripInChatMessage(msg, keepCacheControl) {
+			if !hasFieldsToStripInChatMessage(msg, keepCacheControl, keepThoughtSignature) {
 				// No modification needed, use original
 				processedMessages[i] = msg
 				continue
@@ -567,12 +569,10 @@ func (req *OpenAIChatRequest) MarshalJSON() ([]byte, error) {
 					}
 				}
 				needsToolCallStrip := false
-				if !keepCacheControl {
-					for _, toolCall := range msg.OpenAIChatAssistantMessage.ToolCalls {
-						if toolCall.CacheControl != nil {
-							needsToolCallStrip = true
-							break
-						}
+				for _, toolCall := range msg.OpenAIChatAssistantMessage.ToolCalls {
+					if (toolCall.CacheControl != nil && !keepCacheControl) || (toolCall.ThoughtSignature != nil && !keepThoughtSignature) {
+						needsToolCallStrip = true
+						break
 					}
 				}
 				if needsAnnotationStrip || needsToolCallStrip {
@@ -588,7 +588,12 @@ func (req *OpenAIChatRequest) MarshalJSON() ([]byte, error) {
 					if needsToolCallStrip {
 						assistantCopy.ToolCalls = slices.Clone(msg.OpenAIChatAssistantMessage.ToolCalls)
 						for j := range assistantCopy.ToolCalls {
-							assistantCopy.ToolCalls[j].CacheControl = nil
+							if !keepCacheControl {
+								assistantCopy.ToolCalls[j].CacheControl = nil
+							}
+							if !keepThoughtSignature {
+								assistantCopy.ToolCalls[j].ThoughtSignature = nil
+							}
 						}
 					}
 					processedMessages[i].OpenAIChatAssistantMessage = &assistantCopy
@@ -604,6 +609,7 @@ func (req *OpenAIChatRequest) MarshalJSON() ([]byte, error) {
 					if dropEmptyTextFiles && isEmptyChatTextFile(block.File) {
 						continue
 					}
+					block = openAIChatFileContentBlock(block)
 					stripBlockCacheControl := block.CacheControl != nil && !keepCacheControl
 					needsBlockCopy := stripBlockCacheControl || block.Citations != nil || (block.File != nil && (block.File.FileURL != nil || fileNeedsWireRewrite(block.File.FileData, block.File.Filename, block.File.FileType)))
 					if needsBlockCopy {
@@ -945,6 +951,10 @@ func (r *OpenAIResponsesRequestInput) MarshalJSON() ([]byte, error) {
 						hasContentModification = true
 						continue
 					}
+					if rewritten, changed := openAIResponsesFileContentBlock(block); changed {
+						block = rewritten
+						hasContentModification = true
+					}
 
 					needsBlockCopy := block.CacheControl != nil || block.Citations != nil || block.MediaResolution != nil || (block.ResponsesInputMessageContentBlockFile != nil && fileNeedsWireRewrite(block.ResponsesInputMessageContentBlockFile.FileData, block.ResponsesInputMessageContentBlockFile.Filename, block.ResponsesInputMessageContentBlockFile.FileType)) || (block.ResponsesOutputMessageContentText != nil && len(block.ResponsesOutputMessageContentText.Annotations) > 0)
 					if needsBlockCopy {
@@ -1038,6 +1048,8 @@ func (r *OpenAIResponsesRequestInput) MarshalJSON() ([]byte, error) {
 				if msg.ResponsesToolMessage.Output != nil {
 					outputBlocks, hadToolReferences = withoutToolReferenceBlocks(msg.ResponsesToolMessage.Output.ResponsesFunctionToolCallOutputBlocks)
 				}
+				// Custom documents become text before the flatten check below.
+				outputBlocks, rewroteFileContent := rewriteResponsesFileContentBlocks(outputBlocks)
 				if hadToolReferences && len(outputBlocks) == 0 {
 					empty := ""
 					outputCopy := *msg.ResponsesToolMessage.Output
@@ -1054,9 +1066,9 @@ func (r *OpenAIResponsesRequestInput) MarshalJSON() ([]byte, error) {
 					toolMsgModified = true
 				} else if outputBlocks != nil {
 					// Strip CacheControl and FileType from tool message output blocks if needed
-					hasToolModification := hadToolReferences
+					hasToolModification := hadToolReferences || rewroteFileContent
 					for _, block := range outputBlocks {
-						if block.CacheControl != nil || block.Citations != nil || block.MediaResolution != nil || (block.ResponsesInputMessageContentBlockFile != nil && fileNeedsWireRewrite(block.ResponsesInputMessageContentBlockFile.FileData, block.ResponsesInputMessageContentBlockFile.Filename, block.ResponsesInputMessageContentBlockFile.FileType)) {
+						if block.CacheControl != nil || block.Citations != nil || block.MediaResolution != nil || responsesBlockHasFileContent(&block) || (block.ResponsesInputMessageContentBlockFile != nil && fileNeedsWireRewrite(block.ResponsesInputMessageContentBlockFile.FileData, block.ResponsesInputMessageContentBlockFile.Filename, block.ResponsesInputMessageContentBlockFile.FileType)) {
 							hasToolModification = true
 							break
 						}
@@ -1269,7 +1281,7 @@ func isAnthropicOnlyResponsesToolType(t schemas.ResponsesTool) bool {
 		t.Type == schemas.ResponsesToolTypeMemory
 }
 
-func hasFieldsToStripInChatMessage(msg OpenAIMessage, keepCacheControl bool) bool {
+func hasFieldsToStripInChatMessage(msg OpenAIMessage, keepCacheControl, keepThoughtSignature bool) bool {
 	if msg.Content != nil && msg.Content.ContentBlocks != nil {
 		for _, block := range msg.Content.ContentBlocks {
 			if block.CacheControl != nil && !keepCacheControl {
@@ -1279,6 +1291,9 @@ func hasFieldsToStripInChatMessage(msg OpenAIMessage, keepCacheControl bool) boo
 				return true
 			}
 			if block.File != nil && fileNeedsWireRewrite(block.File.FileData, block.File.Filename, block.File.FileType) {
+				return true
+			}
+			if chatBlockHasFileContent(&block) {
 				return true
 			}
 		}
@@ -1293,11 +1308,9 @@ func hasFieldsToStripInChatMessage(msg OpenAIMessage, keepCacheControl bool) boo
 				return true
 			}
 		}
-		if !keepCacheControl {
-			for _, toolCall := range msg.OpenAIChatAssistantMessage.ToolCalls {
-				if toolCall.CacheControl != nil {
-					return true
-				}
+		for _, toolCall := range msg.OpenAIChatAssistantMessage.ToolCalls {
+			if (toolCall.CacheControl != nil && !keepCacheControl) || (toolCall.ThoughtSignature != nil && !keepThoughtSignature) {
+				return true
 			}
 		}
 	}
@@ -1323,6 +1336,9 @@ func hasFieldsToStripInResponsesMessage(msg schemas.ResponsesMessage) bool {
 				return true
 			}
 			if block.ResponsesInputMessageContentBlockFile != nil && fileNeedsWireRewrite(block.ResponsesInputMessageContentBlockFile.FileData, block.ResponsesInputMessageContentBlockFile.Filename, block.ResponsesInputMessageContentBlockFile.FileType) {
+				return true
+			}
+			if responsesBlockHasFileContent(&block) {
 				return true
 			}
 			if block.ResponsesOutputMessageContentText != nil && len(block.ResponsesOutputMessageContentText.Annotations) > 0 {
@@ -1372,6 +1388,9 @@ func hasFieldsToStripInResponsesMessage(msg schemas.ResponsesMessage) bool {
 					return true
 				}
 				if block.ResponsesInputMessageContentBlockFile != nil && fileNeedsWireRewrite(block.ResponsesInputMessageContentBlockFile.FileData, block.ResponsesInputMessageContentBlockFile.Filename, block.ResponsesInputMessageContentBlockFile.FileType) {
+					return true
+				}
+				if responsesBlockHasFileContent(&block) {
 					return true
 				}
 			}
@@ -1788,6 +1807,37 @@ func (r *OpenAIImageEditRequest) GetExtraParams() map[string]interface{} {
 func (r *OpenAIImageEditRequest) SetExtraParams(params map[string]interface{}) {
 	r.ExtraParams = params
 	r.ImageEditParameters.ExtraParams = params
+}
+
+// OpenAIImageReference is one image or mask in the application/json form of /v1/images/edits.
+type OpenAIImageReference struct {
+	ImageURL string `json:"image_url,omitempty"` // http(s) URL or base64 data URL
+	FileID   string `json:"file_id,omitempty"`
+}
+
+// OpenAIImageEditJSONRequest is the application/json body of /v1/images/edits, the only form that takes image URLs.
+type OpenAIImageEditJSONRequest struct {
+	Model             string                 `json:"model"`
+	Prompt            string                 `json:"prompt"`
+	Images            []OpenAIImageReference `json:"images"`
+	Mask              *OpenAIImageReference  `json:"mask,omitempty"`
+	Stream            *bool                  `json:"stream,omitempty"`
+	N                 *int                   `json:"n,omitempty"`
+	Size              *string                `json:"size,omitempty"`
+	ResponseFormat    *string                `json:"response_format,omitempty"`
+	Quality           *string                `json:"quality,omitempty"`
+	Background        *string                `json:"background,omitempty"`
+	InputFidelity     *string                `json:"input_fidelity,omitempty"`
+	PartialImages     *int                   `json:"partial_images,omitempty"`
+	OutputFormat      *string                `json:"output_format,omitempty"`
+	OutputCompression *int                   `json:"output_compression,omitempty"`
+	User              *string                `json:"user,omitempty"`
+	Fallbacks         []string               `json:"fallbacks,omitempty"`
+	ExtraParams       map[string]interface{} `json:"-"`
+}
+
+func (r *OpenAIImageEditJSONRequest) GetExtraParams() map[string]interface{} {
+	return r.ExtraParams
 }
 
 // OpenAIImageVariationRequest is the struct for Image Variation requests in OpenAI format.

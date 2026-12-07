@@ -157,9 +157,18 @@ func ToGeminiResponsesRequestWithImageURLSchemes(ctx *schemas.BifrostContext, bi
 	// Canonical model for capability gating only; wire model is untouched.
 	capModel := NormalizeModelName(schemas.ResolveCanonicalModel(ctx, bifrostReq.Model))
 
+	// A client tool_search goes upstream as a function; see lowerGeminiClientToolSearch.
+	var requestTools []schemas.ResponsesTool
+	if bifrostReq.Params != nil {
+		requestTools = bifrostReq.Params.Tools
+	}
+	requestTools, input, _, err := lowerGeminiClientToolSearch(requestTools, bifrostReq.Input)
+	if err != nil {
+		return nil, err
+	}
+
 	// Convert parameters to generation config
 	if bifrostReq.Params != nil {
-		var err error
 		geminiReq.GenerationConfig, err = geminiReq.convertParamsToGenerationConfigResponses(bifrostReq.Params, bifrostReq.Provider, capModel)
 		if err != nil {
 			return nil, err
@@ -167,8 +176,10 @@ func ToGeminiResponsesRequestWithImageURLSchemes(ctx *schemas.BifrostContext, bi
 		geminiReq.ExtraParams = responsesExtraParamsWithoutGenerationConfigKeys(bifrostReq.Params.ExtraParams)
 		includeServerSideToolInvocations := bifrostReq.Params.IncludeServerSideToolInvocations != nil && *bifrostReq.Params.IncludeServerSideToolInvocations
 		// Handle tool-related parameters
-		if len(bifrostReq.Params.Tools) > 0 {
-			geminiReq.Tools, err = convertResponsesToolsToGemini(bifrostReq.Params.Tools, includeServerSideToolInvocations, bifrostReq.Provider, bifrostReq.Model)
+		if len(requestTools) > 0 {
+			// Flattened by default: see ToGeminiChatCompletionRequest.
+			flattenRoot := !schemas.ResolveModelCaps(bifrostReq.Provider, capModel).SupportsRootSchemaComposition(false)
+			geminiReq.Tools, err = convertResponsesToolsToGemini(requestTools, includeServerSideToolInvocations, bifrostReq.Provider, bifrostReq.Model, flattenRoot)
 			if err != nil {
 				return nil, err
 			}
@@ -230,8 +241,8 @@ func ToGeminiResponsesRequestWithImageURLSchemes(ctx *schemas.BifrostContext, bi
 	}
 
 	// Convert ResponsesInput messages to Gemini contents
-	if bifrostReq.Input != nil {
-		contents, systemInstruction, err := convertResponsesMessagesToGeminiContents(bifrostReq.Input, capModel, bifrostReq.Provider, allowedImageURLSchemes...)
+	if input != nil {
+		contents, systemInstruction, err := convertResponsesMessagesToGeminiContents(input, capModel, bifrostReq.Provider, allowedImageURLSchemes...)
 		if err != nil {
 			return nil, err
 		}
@@ -1069,6 +1080,10 @@ type BifrostToGeminiStreamState struct {
 	// Tool call tracking (for FunctionCallArgumentsDone events that don't include Item)
 	ToolCallNames map[int]string // Maps output_index to tool name
 	ToolCallIDs   map[int]string // Maps output_index to tool call ID
+
+	StreamFunctionCallArguments bool                // the client asked for partialArgs (streamFunctionCallArguments)
+	streamedCalls               []*geminiEgressCall // calls not yet ended, in output order
+	heldParts                   []*Part             // other parts that arrived while a call was on the wire
 }
 
 // NewBifrostToGeminiStreamState creates a new state for Bifrost→Gemini streaming
@@ -1126,6 +1141,7 @@ func ToGeminiResponsesStreamResponse(bifrostResp *schemas.BifrostResponsesStream
 	switch bifrostResp.Type {
 	case schemas.ResponsesStreamResponseTypePing,
 		schemas.ResponsesStreamResponseTypeSafeguardsUpdate,
+		schemas.ResponsesStreamResponseTypeInteractionEvent,
 		schemas.ResponsesStreamResponseTypeProviderRawEvent,
 		schemas.ResponsesStreamResponseTypeCreated,
 		schemas.ResponsesStreamResponseTypeInProgress,
@@ -1153,6 +1169,11 @@ func ToGeminiResponsesStreamResponse(bifrostResp *schemas.BifrostResponsesStream
 	}
 
 	candidate := streamResp.Candidates[0]
+	// A part of another item waits while a call is on the wire, so the call's parts stay together
+	// as Vertex sends them; it goes out after the call's end part, or when the stream ends.
+	terminal := bifrostResp.Type == schemas.ResponsesStreamResponseTypeCompleted ||
+		bifrostResp.Type == schemas.ResponsesStreamResponseTypeIncomplete || bifrostResp.Type == schemas.ResponsesStreamResponseTypeFailed
+	hold := len(state.streamedCalls) > 0 && !terminal && state.streamedCallAt(bifrostResp.OutputIndex) == nil
 
 	switch bifrostResp.Type {
 	case schemas.ResponsesStreamResponseTypeOutputTextDelta:
@@ -1179,12 +1200,26 @@ func ToGeminiResponsesStreamResponse(bifrostResp *schemas.BifrostResponsesStream
 		}
 
 	case schemas.ResponsesStreamResponseTypeFunctionCallArgumentsDelta:
-		// For streaming, we'll accumulate these, but Gemini typically sends complete calls
-		// We'll return nil here and let the done event handle it
-		return nil
+		// A client that asked for partialArgs gets the arguments as they arrive. Otherwise
+		// Gemini sends complete calls, so the done event emits the whole call.
+		call := state.streamedCallAt(bifrostResp.OutputIndex)
+		if call == nil || bifrostResp.Delta == nil {
+			return nil
+		}
+		candidate.Content.Parts = append(candidate.Content.Parts, state.streamedArgsDelta(call, *bifrostResp.Delta)...)
 
 	// Function call completed
 	case schemas.ResponsesStreamResponseTypeFunctionCallArgumentsDone:
+		if call := state.streamedCallAt(bifrostResp.OutputIndex); call != nil {
+			args := ""
+			if bifrostResp.Arguments != nil {
+				args = *bifrostResp.Arguments
+			} else if bifrostResp.Item != nil && bifrostResp.Item.ResponsesToolMessage != nil && bifrostResp.Item.ResponsesToolMessage.Arguments != nil {
+				args = *bifrostResp.Item.ResponsesToolMessage.Arguments
+			}
+			candidate.Content.Parts = append(candidate.Content.Parts, state.streamedArgsEnd(call, args, true)...)
+			break
+		}
 		// Handle arguments from either Item.ResponsesToolMessage or directly from Arguments field
 		var argsStr *string
 		var name *string
@@ -1292,12 +1327,32 @@ func ToGeminiResponsesStreamResponse(bifrostResp *schemas.BifrostResponsesStream
 			if bifrostResp.Item.ResponsesToolMessage.CallID != nil {
 				state.ToolCallIDs[outputIndex] = *bifrostResp.Item.ResponsesToolMessage.CallID
 			}
+			if state.StreamFunctionCallArguments {
+				var name, callID string
+				if bifrostResp.Item.ResponsesToolMessage.Name != nil {
+					name = *bifrostResp.Item.ResponsesToolMessage.Name
+				}
+				if bifrostResp.Item.ResponsesToolMessage.CallID != nil {
+					callID = *bifrostResp.Item.ResponsesToolMessage.CallID
+				}
+				candidate.Content.Parts = append(candidate.Content.Parts, state.streamedCallAdded(bifrostResp.OutputIndex, name, callID)...)
+			}
 		}
 		// Fall through to the emptiness check below rather than returning unconditionally:
 		// this case builds reasoning/native parts above, and returning nil here discarded
 		// them, so thoughtSignatures never reached a /genai SSE client at all.
 
 	case schemas.ResponsesStreamResponseTypeOutputItemDone:
+		if call := state.streamedCallAt(bifrostResp.OutputIndex); call != nil && bifrostResp.Item != nil && bifrostResp.Item.ResponsesToolMessage != nil {
+			// A call that closes without arguments.done was cut off, unless the item says otherwise.
+			complete := bifrostResp.Item.Status == nil || *bifrostResp.Item.Status != "incomplete"
+			args := ""
+			if bifrostResp.Item.ResponsesToolMessage.Arguments != nil {
+				args = *bifrostResp.Item.ResponsesToolMessage.Arguments
+			}
+			candidate.Content.Parts = append(candidate.Content.Parts, state.streamedArgsEnd(call, args, complete)...)
+			break
+		}
 		if bifrostResp.Item == nil || bifrostResp.Item.Type == nil ||
 			*bifrostResp.Item.Type != schemas.ResponsesMessageTypeCodeInterpreterCall || bifrostResp.Item.ResponsesToolMessage == nil {
 			return nil
@@ -1395,6 +1450,20 @@ func ToGeminiResponsesStreamResponse(bifrostResp *schemas.BifrostResponsesStream
 		return nil
 	}
 
+	if hold && len(candidate.Content.Parts) > 0 {
+		state.heldParts = append(state.heldParts, candidate.Content.Parts...)
+		candidate.Content.Parts = nil
+	} else if terminal && (len(state.streamedCalls) > 0 || len(state.heldParts) > 0) {
+		// A call still open when the stream ends was cut off: it goes out without an end part,
+		// and the calls and parts queued behind it follow.
+		for _, call := range state.streamedCalls {
+			call.finished = true
+		}
+		parts := append(state.drainStreamedCalls(), state.heldParts...)
+		candidate.Content.Parts = append(parts, candidate.Content.Parts...)
+		state.heldParts = nil
+	}
+
 	// If we didn't add any parts and there's no metadata, return nil
 	if len(candidate.Content.Parts) == 0 && streamResp.UsageMetadata == nil &&
 		streamResp.PromptFeedback == nil && candidate.FinishReason == "" {
@@ -1421,6 +1490,11 @@ type GeminiResponsesStreamState struct {
 	ToolCallIDs         map[int]string // Maps output_index to tool call ID
 	ToolCallNames       map[int]string // Maps output_index to tool name
 	ToolArgumentBuffers map[int]string // Accumulates tool arguments as JSON
+	streamedCall        geminiStreamedCall
+
+	// ClientToolSearchName is the function a client tool_search went upstream as; the model's
+	// call to it streams as a client tool_search_call.
+	ClientToolSearchName string
 
 	// OutputItems maps output_index to the completed output item, for response.completed's
 	// Output array. Recorded as items close, since an item closed mid-stream is not
@@ -1527,6 +1601,8 @@ func ReleaseGeminiResponsesStreamState(state *GeminiResponsesStreamState) {
 }
 
 func (state *GeminiResponsesStreamState) flush() {
+	state.ClientToolSearchName = ""
+	state.streamedCall.reset()
 	// Clear maps
 	if state.ItemIDs == nil {
 		state.ItemIDs = make(map[int]string)
@@ -1645,6 +1721,7 @@ func (response *GenerateContentResponse) toBifrostResponsesStream(sequenceNumber
 	var responses []*schemas.BifrostResponsesStreamResponse
 
 	// First event: Emit response.created and response.in_progress
+	startEventCount := 0
 	if !state.HasEmittedCreated {
 		// Set model and response ID from Gemini
 		if response.ModelVersion != "" && state.Model == nil {
@@ -1654,12 +1731,22 @@ func (response *GenerateContentResponse) toBifrostResponsesStream(sequenceNumber
 			state.ResponseID = &response.ResponseID
 		}
 		responses = append(responses, state.startEvents(sequenceNumber)...)
+		startEventCount = len(responses)
 	}
 
 	// A blocked prompt arrives as one candidate-less chunk; close the stream on it.
 	if blockErr := response.promptBlockError(); blockErr != nil {
 		state.PromptBlockError = blockErr
 		return append(responses, closeGeminiOpenItems(state, nil, response.UsageMetadata, sequenceNumber+len(responses), "", "")...), nil
+	}
+
+	// A malformed turn that has produced no output items yet can still fail cleanly,
+	// so the caller retries instead of receiving an empty completed response. Once
+	// items have been streamed it closes like any other error finish reason.
+	if len(state.ItemIDs) == 0 {
+		if malformedErr := response.MalformedOutputError(); malformedErr != nil {
+			return nil, malformedErr
+		}
 	}
 
 	// Process candidates
@@ -1720,12 +1807,27 @@ func (response *GenerateContentResponse) toBifrostResponsesStream(sequenceNumber
 		}
 	}
 
+	// Hold response.created / response.in_progress back until a chunk emits something
+	// after them. The retry loop commits a stream on its first successful chunk, so a
+	// lifecycle-only first chunk would commit the attempt and leave a later malformed
+	// chunk with no retry or fallback. The next chunk, or FinalizeGeminiResponsesStream,
+	// emits them at the same sequence number.
+	if startEventCount > 0 && len(responses) == startEventCount {
+		state.HasEmittedCreated = false
+		state.HasEmittedInProgress = false
+		return nil, nil
+	}
+
 	return responses, nil
 }
 
 // processGeminiPart processes a single Gemini part and returns appropriate lifecycle events
 func processGeminiPart(part *Part, state *GeminiResponsesStreamState, sequenceNumber int) []*schemas.BifrostResponsesStreamResponse {
 	var responses []*schemas.BifrostResponsesStreamResponse
+	if state.streamedCall.open && geminiPartEndsStreamedCall(part) {
+		responses = closeGeminiStreamedCall(state, true, sequenceNumber)
+		sequenceNumber += len(responses)
+	}
 
 	switch {
 	case part.Thought && part.Text != "":
@@ -1734,6 +1836,10 @@ func processGeminiPart(part *Part, state *GeminiResponsesStreamState, sequenceNu
 	case part.Text != "" && !part.Thought:
 		// Regular text content
 		responses = append(responses, processGeminiTextPart(part, state, sequenceNumber)...)
+
+	case part.FunctionCall != nil && (state.streamedCall.open || isGeminiStreamedCallStart(part.FunctionCall)):
+		// Function call whose arguments Vertex streams
+		responses = append(responses, processGeminiStreamedFunctionCallPart(part, state, sequenceNumber)...)
 
 	case part.FunctionCall != nil:
 		// Function call
@@ -2101,7 +2207,9 @@ func processGeminiFunctionCallPart(part *Part, state *GeminiResponsesStreamState
 		toolUseID = part.FunctionCall.Name // Fallback to name as ID
 	}
 
-	state.ItemIDs[outputIndex] = toolUseID
+	// The item id stays short; the thought signature rides only on call_id.
+	itemID := "fc_" + schemas.GetRandomString(50)
+	state.ItemIDs[outputIndex] = itemID
 	state.ToolCallIDs[outputIndex] = toolUseID
 	state.ToolCallNames[outputIndex] = part.FunctionCall.Name
 
@@ -2124,9 +2232,9 @@ func processGeminiFunctionCallPart(part *Part, state *GeminiResponsesStreamState
 		Type:           schemas.ResponsesStreamResponseTypeOutputItemAdded,
 		SequenceNumber: sequenceNumber + len(responses),
 		OutputIndex:    &outputIndex,
-		ItemID:         &toolUseID,
+		ItemID:         &itemID,
 		Item: &schemas.ResponsesMessage{
-			ID:     &toolUseID,
+			ID:     &itemID,
 			Type:   schemas.Ptr(schemas.ResponsesMessageTypeFunctionCall),
 			Status: &status,
 			ResponsesToolMessage: &schemas.ResponsesToolMessage{
@@ -2139,23 +2247,47 @@ func processGeminiFunctionCallPart(part *Part, state *GeminiResponsesStreamState
 
 	responses = append(responses, addedEvent)
 
-	// Generate synthetic argument deltas to simulate streaming behavior
-	if argsJSON != "" {
-		deltaEvents := generateSyntheticFunctionCallArgumentDeltas(
-			argsJSON,
-			&outputIndex,
-			&toolUseID,
-			sequenceNumber+len(responses),
-		)
-		responses = append(responses, deltaEvents...)
+	if state.ClientToolSearchName != "" && part.FunctionCall.Name == state.ClientToolSearchName {
+		// A call to the caller's tool_search is a client tool_search_call, which carries its
+		// arguments whole, so none stream as deltas (as on the Interactions stream).
+		toClientToolSearchCall(addedEvent.Item)
+		addedEvent.Item.Arguments = nil
+		args := argsJSON
+		doneItem := &schemas.ResponsesMessage{
+			ID:                   &itemID,
+			Type:                 schemas.Ptr(schemas.ResponsesMessageTypeFunctionCall),
+			Status:               schemas.Ptr("completed"),
+			ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: &toolUseID, Name: &part.FunctionCall.Name, Arguments: &args},
+		}
+		toClientToolSearchCall(doneItem)
+		responses = append(responses, &schemas.BifrostResponsesStreamResponse{
+			Type:           schemas.ResponsesStreamResponseTypeOutputItemDone,
+			SequenceNumber: sequenceNumber + len(responses),
+			OutputIndex:    &outputIndex,
+			ItemID:         &itemID,
+			Item:           doneItem,
+		})
+		delete(state.ToolArgumentBuffers, outputIndex)
+		state.HasStartedToolCall = true
+		return responses
 	}
 
-	// Gemini sends complete function calls, so emit done event after synthetic deltas
+	// Gemini sends each function call whole, so its arguments go out in one delta.
+	if argsJSON != "" {
+		responses = append(responses, &schemas.BifrostResponsesStreamResponse{
+			Type:           schemas.ResponsesStreamResponseTypeFunctionCallArgumentsDelta,
+			SequenceNumber: sequenceNumber + len(responses),
+			OutputIndex:    &outputIndex,
+			ItemID:         &itemID,
+			Delta:          &argsJSON,
+		})
+	}
+
 	doneEvent := &schemas.BifrostResponsesStreamResponse{
 		Type:           schemas.ResponsesStreamResponseTypeFunctionCallArgumentsDone,
 		SequenceNumber: sequenceNumber + len(responses),
 		OutputIndex:    &outputIndex,
-		ItemID:         &toolUseID,
+		ItemID:         &itemID,
 		Arguments:      &argsJSON,
 	}
 
@@ -2165,9 +2297,9 @@ func processGeminiFunctionCallPart(part *Part, state *GeminiResponsesStreamState
 		Type:           schemas.ResponsesStreamResponseTypeOutputItemDone,
 		SequenceNumber: sequenceNumber + len(responses),
 		OutputIndex:    &outputIndex,
-		ItemID:         &toolUseID,
+		ItemID:         &itemID,
 		Item: &schemas.ResponsesMessage{
-			ID:     &toolUseID,
+			ID:     &itemID,
 			Type:   schemas.Ptr(schemas.ResponsesMessageTypeFunctionCall),
 			Status: schemas.Ptr("completed"),
 			ResponsesToolMessage: &schemas.ResponsesToolMessage{
@@ -2635,6 +2767,10 @@ func closeGeminiOpenItems(state *GeminiResponsesStreamState, groundingMetadata *
 	if closeResponses := state.closeCodeExecItemIfOpen(nil, sequenceNumber+len(responses)); closeResponses != nil {
 		responses = append(responses, closeResponses...)
 	}
+
+	// Close a call whose arguments were still streaming: complete on a clean finish,
+	// incomplete when the turn was cut off.
+	responses = append(responses, closeGeminiStreamedCall(state, finishReason == FinishReasonStop, sequenceNumber+len(responses))...)
 
 	// Close any open tool calls
 	for outputIndex := range state.ToolArgumentBuffers {
@@ -3149,6 +3285,7 @@ func geminiContentsMissCallIDs(contents []Content) bool {
 func convertGeminiContentsToResponsesMessages(contents []Content) []schemas.ResponsesMessage {
 	var messages []schemas.ResponsesMessage
 
+	contents = mergeGeminiStreamedCalls(contents)
 	pairer := newGeminiCallIDPairer(contents)
 
 	for _, content := range contents {
@@ -4706,7 +4843,11 @@ func (r *GeminiGenerationRequest) convertParamsToGenerationConfigResponses(param
 		}
 		if seed, ok := params.ExtraParams["seed"]; ok {
 			if val, success := schemas.SafeExtractInt(seed); success {
-				config.Seed = schemas.Ptr(int32(val))
+				geminiSeed, err := toGeminiSeed(val)
+				if err != nil {
+					return config, err
+				}
+				config.Seed = geminiSeed
 			}
 		}
 	}
@@ -4792,7 +4933,7 @@ func modelSupportsToolCombination(model string) bool {
 // combination at all — Gemini 3 and newer. Sending both kinds to an older Vertex model is
 // rejected outright with "Multiple tools are supported only when they are all search tools",
 // so the drop still applies there: a degraded answer beats a 400.
-func convertResponsesToolsToGemini(tools []schemas.ResponsesTool, includeServerSideToolInvocations bool, provider schemas.ModelProvider, model string) ([]Tool, error) {
+func convertResponsesToolsToGemini(tools []schemas.ResponsesTool, includeServerSideToolInvocations bool, provider schemas.ModelProvider, model string, flattenRoot bool) ([]Tool, error) {
 	var functionDeclarations []*FunctionDeclaration
 	var googleSearch *GoogleSearch
 	var codeExecution *ToolCodeExecution
@@ -4829,11 +4970,11 @@ func convertResponsesToolsToGemini(tools []schemas.ResponsesTool, includeServerS
 					}(),
 				}
 				if tool.ResponsesToolFunction != nil && tool.ResponsesToolFunction.Parameters != nil {
-					raw, err := providerUtils.MarshalSorted(tool.ResponsesToolFunction.Parameters)
+					raw, err := marshalGeminiToolParameters(tool.ResponsesToolFunction.Parameters, flattenRoot, true)
 					if err != nil {
 						return []Tool{}, fmt.Errorf("marshal tool %q parameters: %w", *tool.Name, err)
 					}
-					funcDecl.ParametersJSONSchema = json.RawMessage(raw)
+					funcDecl.ParametersJSONSchema = raw
 				}
 				functionDeclarations = append(functionDeclarations, funcDecl)
 			}
@@ -5012,19 +5153,92 @@ func isAssistantPrefillMessage(msg *schemas.ResponsesMessage) bool {
 	return true
 }
 
-// trimTrailingAssistantPrefill drops the trailing run of assistant prefill turns so the
-// conversation ends on a user turn. Returns messages unchanged when the model declares prefill
-// support via the datasheet (ModelCaps.SupportsAssistantPrefill), which no Gemini model does
-// today -- the hook exists so a future model can opt back in without a code change.
+// isUnsignedTrailingReasoning reports whether msg is a standalone reasoning item carrying no
+// thought signature. During streaming, Bifrost emits a completed reasoning item per thought
+// part before the turn finishes; if the stream drops mid-thought, a Responses client that
+// persisted those output_item.done items retries with input ending on unsigned reasoning items.
+// Unlike signed thought blocks (which carry EncryptedContent / Signature and must be replayed
+// verbatim), trailing unsigned reasoning has no signature and no following user or tool turn,
+// so Gemini/Vertex rejects the request with 400 "Requests ending with a model turn are not
+// supported."
+func isUnsignedTrailingReasoning(msg *schemas.ResponsesMessage) bool {
+	if msg.Type == nil || *msg.Type != schemas.ResponsesMessageTypeReasoning {
+		return false
+	}
+	if msg.ResponsesToolMessage != nil {
+		return false
+	}
+	if msg.ResponsesReasoning != nil && msg.ResponsesReasoning.EncryptedContent != nil && *msg.ResponsesReasoning.EncryptedContent != "" {
+		return false
+	}
+	if msg.Content != nil {
+		for _, block := range msg.Content.ContentBlocks {
+			if block.Signature != nil && *block.Signature != "" {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// trimTrailingAssistantPrefill drops the trailing run of assistant prefill turns and unsigned
+// trailing reasoning items so the conversation ends on a user or tool turn. Signed reasoning
+// turns and trailing function calls are preserved. Returns messages unchanged when the model
+// declares prefill support via the datasheet (ModelCaps.SupportsAssistantPrefill), which no
+// Gemini model does today -- the hook exists so a future model can opt back in without a code
+// change.
 func trimTrailingAssistantPrefill(messages []schemas.ResponsesMessage, caps schemas.ModelCaps) []schemas.ResponsesMessage {
 	if caps.SupportsAssistantPrefill(false) {
 		return messages
 	}
 	trimmed := len(messages)
-	for trimmed > 0 && isAssistantPrefillMessage(&messages[trimmed-1]) {
-		trimmed--
+	trimmedReasoning := false
+	for trimmed > 0 {
+		last := &messages[trimmed-1]
+		if isAssistantPrefillMessage(last) {
+			trimmed--
+			continue
+		}
+		if isUnsignedTrailingReasoning(last) {
+			trimmed--
+			trimmedReasoning = true
+			continue
+		}
+		break
+	}
+	// Never trim a reasoning-only input down to an empty slice; fall back to plain prefill trim.
+	if trimmed == 0 && trimmedReasoning {
+		trimmed = len(messages)
+		for trimmed > 0 && isAssistantPrefillMessage(&messages[trimmed-1]) {
+			trimmed--
+		}
 	}
 	return messages[:trimmed]
+}
+
+// trimVertexOrphanedReasoning resumes an interrupted turn from its user input
+// or tool result. A function call can own the following reasoning signature,
+// so a suffix immediately following a call must survive.
+func trimVertexOrphanedReasoning(messages []schemas.ResponsesMessage, caps schemas.ModelCaps) []schemas.ResponsesMessage {
+	end := len(messages)
+	for end > 0 {
+		item := &messages[end-1]
+		if item.Type == nil || *item.Type != schemas.ResponsesMessageTypeReasoning || item.ResponsesReasoning == nil {
+			break
+		}
+		end--
+	}
+	if end == 0 || end == len(messages) || caps.SupportsAssistantPrefill(false) {
+		return messages
+	}
+	previous := &messages[end-1]
+	if previous.Type != nil && *previous.Type == schemas.ResponsesMessageTypeFunctionCallOutput && previous.ResponsesToolMessage != nil {
+		return messages[:end]
+	}
+	if previous.Role != nil && *previous.Role == schemas.ResponsesInputMessageRoleUser && previous.Content != nil {
+		return messages[:end]
+	}
+	return messages
 }
 
 // inlineGeminiSystemReminder renders a mid-conversation role:"system" turn as a user turn wrapped
@@ -5107,6 +5321,9 @@ func convertResponsesMessagesToGeminiContents(messages []schemas.ResponsesMessag
 	// IsAnthropicModelFamily because a Bedrock target may be a Claude model, which is never true
 	// here, so the default is a flat false and only a datasheet record can turn it back on.
 	messages = trimTrailingAssistantPrefill(messages, caps)
+	if provider == schemas.Vertex {
+		messages = trimVertexOrphanedReasoning(messages, caps)
+	}
 
 	// if only system / developer message is there, convert it to user message (since openai allows it)
 	if len(messages) == 1 && messages[0].Role != nil && (*messages[0].Role == schemas.ResponsesInputMessageRoleSystem || *messages[0].Role == schemas.ResponsesInputMessageRoleDeveloper) {
@@ -5215,6 +5432,11 @@ func convertResponsesMessagesToGeminiContents(messages []schemas.ResponsesMessag
 			}
 
 			if len(parts) > 0 {
+				// Flush pending function responses before appending a model reasoning turn
+				// so tool outputs stay paired immediately after their function calls.
+				if len(pendingFunctionResponseParts) > 0 {
+					flushFunctionResponses()
+				}
 				contents = append(contents, Content{
 					Parts: parts,
 					Role:  "model",
@@ -5475,11 +5697,6 @@ func convertResponsesMessagesToGeminiContents(messages []schemas.ResponsesMessag
 					}
 					pendingFunctionResponseParts = append(pendingFunctionResponseParts, part)
 
-					// If this is the last message, flush pending responses
-					if i == len(messages)-1 && len(pendingFunctionResponseParts) > 0 {
-						flushFunctionResponses()
-					}
-
 					continue // Skip normal content handling
 				}
 			}
@@ -5510,8 +5727,19 @@ func convertResponsesMessagesToGeminiContents(messages []schemas.ResponsesMessag
 		}
 
 		if len(content.Parts) > 0 {
+			if content.Role == "" {
+				if msg.Type != nil && *msg.Type == schemas.ResponsesMessageTypeFunctionCall {
+					content.Role = "model"
+				} else {
+					content.Role = "user"
+				}
+			}
 			contents = append(contents, content)
 		}
+	}
+
+	if len(pendingFunctionResponseParts) > 0 {
+		flushFunctionResponses()
 	}
 
 	return contents, systemInstruction, nil
@@ -6118,31 +6346,4 @@ func emitAnnotationsFromGroundingSupports(
 	}
 
 	return responses
-}
-
-// generateSyntheticFunctionCallArgumentDeltas creates synthetic FunctionCallArgumentsDelta events
-// from complete JSON arguments to simulate streaming behavior for providers that don't natively stream
-func generateSyntheticFunctionCallArgumentDeltas(argumentsJSON string, outputIndex *int, itemID *string, baseSequenceNumber int) []*schemas.BifrostResponsesStreamResponse {
-	var events []*schemas.BifrostResponsesStreamResponse
-
-	// Chunk size for synthetic streaming (matching realistic streaming patterns)
-	chunkSize := 8 // Small chunks to simulate realistic streaming
-
-	// Break the JSON into chunks
-	runes := []rune(argumentsJSON)
-	for i := 0; i < len(runes); i += chunkSize {
-		end := min(i+chunkSize, len(runes))
-
-		chunk := string(runes[i:end])
-		deltaEvent := &schemas.BifrostResponsesStreamResponse{
-			Type:           schemas.ResponsesStreamResponseTypeFunctionCallArgumentsDelta,
-			SequenceNumber: baseSequenceNumber + len(events),
-			OutputIndex:    outputIndex,
-			ItemID:         itemID,
-			Delta:          &chunk,
-		}
-		events = append(events, deltaEvent)
-	}
-
-	return events
 }

@@ -104,6 +104,7 @@ type ClientConfig struct {
 	EnableLogging                           *bool                                 `json:"enable_logging"`                             // Enable logging of requests and responses
 	DisableContentLogging                   bool                                  `json:"disable_content_logging"`                    // Disable logging of content
 	RetainContentInObjectStorage            bool                                  `json:"retain_content_in_object_storage"`           // When content logging is disabled (config or header), still offload content to object storage as hidden instead of dropping it
+	ObjectStorageTags                       tables.ObjectStorageTags              `json:"object_storage_tags,omitempty"`              // Tags on stored log objects per log table; a table left out keeps the default tags
 	AllowPerRequestContentStorageOverride   bool                                  `json:"allow_per_request_content_storage_override"` // Allow per-request override of content storage via x-bf-disable-content-logging header/context
 	AllowPerRequestRawOverride              bool                                  `json:"allow_per_request_raw_override"`             // Allow per-request override of raw request/response visibility via x-bf-send-back-raw-request and x-bf-send-back-raw-response headers
 	AllowDirectKeys                         bool                                  `json:"allow_direct_keys"`                          // Allow callers to bypass the registered key pool via x-bf-direct-key: true header
@@ -151,6 +152,9 @@ type ClientConfig struct {
 	RoutingChainMaxDepth                    int                                   `json:"routing_chain_max_depth"`                       // Maximum depth for routing rule chain evaluation (default: 10)
 	MCPExternalClientURL                    *schemas.SecretVar                    `json:"mcp_external_client_url,omitempty"`             // Public base URL used as redirect_uri when Bifrost acts as an OAuth client to upstream MCP servers. Supports env var syntax ("env.MY_VAR")
 	MCPClientMetadataURL                    *schemas.SecretVar                    `json:"mcp_client_metadata_url,omitempty"`             // Full URL where Bifrost's Client ID Metadata Document is hosted; empty serves it under mcp_external_client_url
+	MCPOAuthClientName                      string                                `json:"mcp_oauth_client_name,omitempty"`               // client_name Bifrost presents to upstream MCP authorization servers; empty uses the default
+	MCPOAuthClientURI                       string                                `json:"mcp_oauth_client_uri,omitempty"`                // client_uri Bifrost presents; empty uses the MCP external client URL
+	MCPOAuthLogoURI                         string                                `json:"mcp_oauth_logo_uri,omitempty"`                  // logo_uri Bifrost presents; empty sends none
 	SkillsExternalClientURL                 *schemas.SecretVar                    `json:"skills_external_client_url,omitempty"`          // Public base URL for Skills Repository marketplaces; empty disables marketplace serving
 	A2AStoreRawRequestResponse              bool                                  `json:"a2a_store_raw_request_response"`
 	A2AExternalClientURL                    *schemas.SecretVar                    `json:"a2a_external_client_url,omitempty"` // Public base URL used for Agent Gateway push-notification callback URLs and served agent card URLs. Supports env var syntax ("env.MY_VAR") and vault refs
@@ -499,6 +503,16 @@ func (c *ClientConfig) GenerateClientConfigHash() (string, error) {
 		hash.Write(data)
 	}
 
+	// Only hashed when set so existing config hashes do not churn on upgrade.
+	if c.ObjectStorageTags != nil {
+		data, err := objectStorageTagsHashJSON(c.ObjectStorageTags)
+		if err != nil {
+			return "", err
+		}
+		hash.Write([]byte("objectStorageTags:"))
+		hash.Write(data)
+	}
+
 	// Hash UsageEstimationTokenizers (sorted for deterministic hashing). Only
 	// hashed when set so existing config hashes do not churn on upgrade.
 	if len(c.UsageEstimationTokenizers) > 0 {
@@ -581,6 +595,16 @@ func (c *ClientConfig) GenerateClientConfigHash() (string, error) {
 			hash.Write([]byte("clientMetadataURL:val:" + c.MCPClientMetadataURL.GetValue()))
 		}
 	}
+	// Only hashed when set to avoid hash churn on existing configs that predate the fields.
+	if c.MCPOAuthClientName != "" {
+		writeLengthPrefixed(hash, "mcpOAuthClientName:", c.MCPOAuthClientName)
+	}
+	if c.MCPOAuthClientURI != "" {
+		writeLengthPrefixed(hash, "mcpOAuthClientURI:", c.MCPOAuthClientURI)
+	}
+	if c.MCPOAuthLogoURI != "" {
+		writeLengthPrefixed(hash, "mcpOAuthLogoURI:", c.MCPOAuthLogoURI)
+	}
 	if c.SkillsExternalClientURL != nil {
 		if c.SkillsExternalClientURL.IsFromSecret() {
 			hash.Write([]byte("skillsExternalClientURL:ref:" + c.SkillsExternalClientURL.GetRawRef()))
@@ -629,6 +653,14 @@ func (c *ClientConfig) GenerateClientConfigHash() (string, error) {
 			} else {
 				hash.Write([]byte("oauth2IssuerURL:val:" + oc.IssuerURL.GetValue()))
 			}
+		}
+		// Each is hashed only when set, so configs without them keep their hash. The NUL
+		// ends the unframed issuer URL, which cannot hold control characters.
+		if oc.BrowserBaseURL.IsSet() {
+			writeLengthPrefixed(hash, "\x00oauth2BrowserBaseURL:", secretVarHashForm(oc.BrowserBaseURL))
+		}
+		for _, issuer := range oc.AdditionalIssuerURLs {
+			writeLengthPrefixed(hash, "\x00oauth2AdditionalIssuerURL:", secretVarHashForm(issuer))
 		}
 		hash.Write([]byte("oauth2AuthCodeTTL:" + strconv.Itoa(oc.AuthCodeTTL)))
 		hash.Write([]byte("oauth2AccessTokenTTL:" + strconv.Itoa(oc.AccessTokenTTL)))
@@ -745,13 +777,71 @@ func (c *ClientConfig) Redacted() ClientConfig {
 		out.BifrostURL = c.BifrostURL.Redacted()
 	}
 	out.OAuth2ServerConfig = c.OAuth2ServerConfig.Redacted()
+	out.ObjectStorageTags = redactObjectStorageTags(c.ObjectStorageTags)
 	return out
 }
 
-// ProviderConfig represents the configuration for a specific AI model provider.
-// It includes API keys, network settings, and concurrency settings.
+// redactObjectStorageTags copies tags with env-backed values masked.
+func redactObjectStorageTags(in tables.ObjectStorageTags) tables.ObjectStorageTags {
+	if in == nil {
+		return nil
+	}
+	out := make(tables.ObjectStorageTags, len(in))
+	for table, specs := range in {
+		copied := make([]tables.ObjectStorageTagSpec, len(specs))
+		for i, spec := range specs {
+			copied[i] = spec
+			if spec.Value != nil && spec.Value.IsFromSecret() {
+				copied[i].Value = spec.Value.Redacted()
+			}
+		}
+		out[table] = copied
+	}
+	return out
+}
+
+// ObjectStorageTagsEqual reports whether two tag configs are the same, comparing env refs rather than their values.
+func ObjectStorageTagsEqual(a, b tables.ObjectStorageTags) bool {
+	left, errA := objectStorageTagsHashJSON(a)
+	right, errB := objectStorageTagsHashJSON(b)
+	return errA == nil && errB == nil && string(left) == string(right)
+}
+
+// objectStorageTagsHashJSON encodes tags for hashing, using env refs rather than their resolved values.
+func objectStorageTagsHashJSON(in tables.ObjectStorageTags) ([]byte, error) {
+	type hashedSpec struct {
+		Key   string `json:"k"`
+		Field string `json:"f,omitempty"`
+		Value string `json:"v,omitempty"`
+	}
+	tableNames := make([]string, 0, len(in))
+	for table := range in {
+		tableNames = append(tableNames, table)
+	}
+	sort.Strings(tableNames)
+	ordered := make([][]any, 0, len(in))
+	for _, table := range tableNames {
+		specs := make([]hashedSpec, len(in[table]))
+		for i, spec := range in[table] {
+			specs[i] = hashedSpec{Key: spec.Key, Field: spec.Field}
+			if spec.Value != nil {
+				if spec.Value.IsFromSecret() {
+					specs[i].Value = "ref:" + spec.Value.GetRawRef()
+				} else {
+					specs[i].Value = "val:" + spec.Value.GetValue()
+				}
+			}
+		}
+		ordered = append(ordered, []any{table, specs})
+	}
+	return sonic.Marshal(ordered)
+}
+
+// ProviderConfig is a provider's configuration: network, concurrency, proxy and the rest of its
+// settings. It holds no keys: a provider's keys are rows of their own, and inside Bifrost they
+// travel as a separate []schemas.Key, read where they are kept, and passed only where they are
+// needed. A format that nests keys inside a provider (config.json) splits them off as it is read.
 type ProviderConfig struct {
-	Keys                     []schemas.Key                     `json:"keys"`                                  // API keys for the provider with UUIDs
 	NetworkConfig            *schemas.NetworkConfig            `json:"network_config,omitempty"`              // Network-related settings
 	ConcurrencyAndBufferSize *schemas.ConcurrencyAndBufferSize `json:"concurrency_and_buffer_size,omitempty"` // Concurrency settings
 	ProxyConfig              *schemas.ProxyConfig              `json:"proxy_config,omitempty"`                // Proxy configuration
@@ -759,6 +849,7 @@ type ProviderConfig struct {
 	SendBackRawResponse      bool                              `json:"send_back_raw_response"`                // Include raw response in BifrostResponse
 	StoreRawRequestResponse  bool                              `json:"store_raw_request_response"`            // Capture raw request/response for internal logging only; strip from API responses returned to clients
 	IgnoreProviderCost       bool                              `json:"ignore_provider_cost"`                  // Ignore provider-reported usage.cost and price from Bifrost's catalog
+	RawRequestResponseMode   schemas.RawRequestResponseMode    `json:"raw_request_response_mode,omitempty"`   // Which requests the raw toggles apply to: "all" (default) or "errors_only"
 	CustomProviderConfig     *schemas.CustomProviderConfig     `json:"custom_provider_config,omitempty"`      // Custom provider configuration
 	OpenAIConfig             *schemas.OpenAIConfig             `json:"openai_config,omitempty"`               // OpenAI-specific configuration
 	PromptCache              *schemas.PromptCacheConfig        `json:"prompt_cache,omitempty"`                // Prompt-cache breakpoint injection
@@ -767,11 +858,12 @@ type ProviderConfig struct {
 	ConfigHash               string                            `json:"config_hash,omitempty"`                 // Hash of config.json version, used for change detection
 	Status                   string                            `json:"status,omitempty"`                      // Model discovery status for keyless providers
 	Description              string                            `json:"description,omitempty"`                 // Model discovery error message for keyless providers
+	Keys                     []schemas.Key                     `json:"keys,omitempty"`                        // Provider keys; used for in-memory provider lookup and alias resolution
 }
 
-// Redacted returns a redacted copy of the provider configuration.
+// Redacted returns a redacted copy of the provider configuration: network and proxy secrets
+// masked, every other field carried as is. Keys are redacted on their own by RedactedKeys.
 func (p *ProviderConfig) Redacted() *ProviderConfig {
-	// Create redacted config with same structure but redacted values
 	var redactedNetworkConfig *schemas.NetworkConfig
 	if p.NetworkConfig != nil {
 		redactedNetworkConfig = p.NetworkConfig.Redacted()
@@ -783,6 +875,7 @@ func (p *ProviderConfig) Redacted() *ProviderConfig {
 		SendBackRawResponse:      p.SendBackRawResponse,
 		StoreRawRequestResponse:  p.StoreRawRequestResponse,
 		IgnoreProviderCost:       p.IgnoreProviderCost,
+		RawRequestResponseMode:   p.RawRequestResponseMode,
 		CustomProviderConfig:     p.CustomProviderConfig,
 		OpenAIConfig:             p.OpenAIConfig,
 		PromptCache:              p.PromptCache,
@@ -792,258 +885,276 @@ func (p *ProviderConfig) Redacted() *ProviderConfig {
 		Status:                   p.Status,
 		Description:              p.Description,
 	}
-
 	if p.ProxyConfig != nil {
 		redactedConfig.ProxyConfig = p.ProxyConfig.Redacted()
 	}
+	return &redactedConfig
+}
 
-	// Create redacted keys
-	redactedConfig.Keys = make([]schemas.Key, len(p.Keys))
-	for i, key := range p.Keys {
-		models := key.Models
-		if models == nil {
-			models = []string{} // Ensure models is never nil in JSON response
-		}
-		blacklistedModels := key.BlacklistedModels
-		if blacklistedModels == nil {
-			blacklistedModels = []string{} // Match models: empty JSON array, not null
-		}
-		redactedConfig.Keys[i] = schemas.Key{
-			ID:                key.ID,
-			Name:              key.Name,
-			Models:            models,
-			BlacklistedModels: blacklistedModels,
-			Weight:            key.Weight,
-			ConfigHash:        key.ConfigHash,
-		}
-		if key.Enabled != nil {
-			enabled := *key.Enabled
-			redactedConfig.Keys[i].Enabled = &enabled
-		}
-		if key.Aliases != nil {
-			redactedConfig.Keys[i].Aliases = make(schemas.KeyAliases, len(key.Aliases))
-			for name, alias := range key.Aliases {
-				redactedConfig.Keys[i].Aliases[name] = alias.Redacted()
-			}
-		}
-		redactedConfig.Keys[i].Value = *key.Value.Redacted()
-		// Add back use for batch api
-		if key.UseForBatchAPI != nil {
-			redactedConfig.Keys[i].UseForBatchAPI = key.UseForBatchAPI
-		} else {
-			redactedConfig.Keys[i].UseForBatchAPI = new(false)
-		}
-		// Add back use anthropic endpoints
-		if key.UseAnthropicEndpoints != nil {
-			redactedConfig.Keys[i].UseAnthropicEndpoints = key.UseAnthropicEndpoints
-		} else {
-			redactedConfig.Keys[i].UseAnthropicEndpoints = new(false)
-		}
-		// Add back use openai endpoints
-		if key.UseOpenAIEndpoints != nil {
-			redactedConfig.Keys[i].UseOpenAIEndpoints = key.UseOpenAIEndpoints
-		} else {
-			redactedConfig.Keys[i].UseOpenAIEndpoints = new(false)
-		}
-
-		// Add model discovery status and error
-		redactedConfig.Keys[i].Status = key.Status
-		redactedConfig.Keys[i].Description = key.Description
-
-		// Redact Azure key config if present
-		if key.AzureKeyConfig != nil {
-			azureConfig := &schemas.AzureKeyConfig{}
-			// The endpoint is a hostname, not a credential — surface it in plaintext.
-			azureConfig.Endpoint = *key.AzureKeyConfig.Endpoint.RedactedIfSecret()
-			if key.AzureKeyConfig.ClientID != nil {
-				azureConfig.ClientID = key.AzureKeyConfig.ClientID.Redacted()
-			}
-			if key.AzureKeyConfig.ClientSecret != nil {
-				azureConfig.ClientSecret = key.AzureKeyConfig.ClientSecret.Redacted()
-			}
-			if key.AzureKeyConfig.TenantID != nil {
-				azureConfig.TenantID = key.AzureKeyConfig.TenantID.Redacted()
-			}
-			if len(key.AzureKeyConfig.Scopes) > 0 {
-				azureConfig.Scopes = key.AzureKeyConfig.Scopes
-			}
-			azureConfig.UseSpeechEndpoints = key.AzureKeyConfig.UseSpeechEndpoints
-			azureConfig.UseVoiceLiveEndpoints = key.AzureKeyConfig.UseVoiceLiveEndpoints
-			redactedConfig.Keys[i].AzureKeyConfig = azureConfig
-		}
-
-		// Redact Vertex key config if present
-		if key.VertexKeyConfig != nil {
-			vertexConfig := &schemas.VertexKeyConfig{}
-			vertexConfig.ProjectID = *key.VertexKeyConfig.ProjectID.Redacted()
-			vertexConfig.ProjectNumber = *key.VertexKeyConfig.ProjectNumber.Redacted()
-			// The region is a public identifier, not a credential — surface it in plaintext.
-			vertexConfig.Region = *key.VertexKeyConfig.Region.RedactedIfSecret()
-			vertexConfig.AuthCredentials = *key.VertexKeyConfig.AuthCredentials.Redacted()
-			vertexConfig.ForceSingleRegion = key.VertexKeyConfig.ForceSingleRegion
-			vertexConfig.UseSessionRouting = key.VertexKeyConfig.UseSessionRouting
-			vertexConfig.AWSWorkloadIdentity = key.VertexKeyConfig.AWSWorkloadIdentity.Redacted()
-			redactedConfig.Keys[i].VertexKeyConfig = vertexConfig
-		}
-
-		// Redact Bedrock key config if present
-		if key.BedrockKeyConfig != nil {
-			bedrockConfig := &schemas.BedrockKeyConfig{}
-			bedrockConfig.AccessKey = *key.BedrockKeyConfig.AccessKey.Redacted()
-			bedrockConfig.SecretKey = *key.BedrockKeyConfig.SecretKey.Redacted()
-			if key.BedrockKeyConfig.SessionToken != nil {
-				bedrockConfig.SessionToken = key.BedrockKeyConfig.SessionToken.Redacted()
-			}
-			// The region is a public identifier, not a credential — surface it in plaintext.
-			if key.BedrockKeyConfig.Region != nil {
-				bedrockConfig.Region = key.BedrockKeyConfig.Region.RedactedIfSecret()
-			}
-			if key.BedrockKeyConfig.ARN != nil {
-				bedrockConfig.ARN = key.BedrockKeyConfig.ARN.Redacted()
-			}
-			if key.BedrockKeyConfig.RoleARN != nil {
-				bedrockConfig.RoleARN = key.BedrockKeyConfig.RoleARN.Redacted()
-			}
-			if key.BedrockKeyConfig.ExternalID != nil {
-				bedrockConfig.ExternalID = key.BedrockKeyConfig.ExternalID.Redacted()
-			}
-			if key.BedrockKeyConfig.RoleSessionName != nil {
-				bedrockConfig.RoleSessionName = key.BedrockKeyConfig.RoleSessionName.Redacted()
-			}
-			if key.BedrockKeyConfig.BatchRoleARN != nil {
-				bedrockConfig.BatchRoleARN = key.BedrockKeyConfig.BatchRoleARN.Redacted()
-			}
-			// Preserve literal identifiers, but mask resolved secret references.
-			if key.BedrockKeyConfig.ProjectID != nil {
-				bedrockConfig.ProjectID = key.BedrockKeyConfig.ProjectID.RedactedIfSecret()
-			}
-			// Add back s3 config
-			if key.BedrockKeyConfig.BatchS3Config != nil {
-				bedrockConfig.BatchS3Config = key.BedrockKeyConfig.BatchS3Config
-			}
-			bedrockConfig.Endpoints = key.BedrockKeyConfig.Endpoints.Redacted()
-			redactedConfig.Keys[i].BedrockKeyConfig = bedrockConfig
-		}
-
-		// Redact Bedrock Mantle key config if present
-		if key.BedrockMantleKeyConfig != nil {
-			mantleConfig := &schemas.BedrockMantleKeyConfig{}
-			mantleConfig.AccessKey = *key.BedrockMantleKeyConfig.AccessKey.Redacted()
-			mantleConfig.SecretKey = *key.BedrockMantleKeyConfig.SecretKey.Redacted()
-			if key.BedrockMantleKeyConfig.SessionToken != nil {
-				mantleConfig.SessionToken = key.BedrockMantleKeyConfig.SessionToken.Redacted()
-			}
-			// The region is a public identifier, not a credential — surface it in plaintext.
-			if key.BedrockMantleKeyConfig.Region != nil {
-				mantleConfig.Region = key.BedrockMantleKeyConfig.Region.RedactedIfSecret()
-			}
-			if key.BedrockMantleKeyConfig.RoleARN != nil {
-				mantleConfig.RoleARN = key.BedrockMantleKeyConfig.RoleARN.Redacted()
-			}
-			if key.BedrockMantleKeyConfig.ExternalID != nil {
-				mantleConfig.ExternalID = key.BedrockMantleKeyConfig.ExternalID.Redacted()
-			}
-			if key.BedrockMantleKeyConfig.RoleSessionName != nil {
-				mantleConfig.RoleSessionName = key.BedrockMantleKeyConfig.RoleSessionName.Redacted()
-			}
-			// Preserve literal identifiers, but mask resolved secret references.
-			if key.BedrockMantleKeyConfig.ProjectID != nil {
-				mantleConfig.ProjectID = key.BedrockMantleKeyConfig.ProjectID.RedactedIfSecret()
-			}
-			mantleConfig.Endpoints = key.BedrockMantleKeyConfig.Endpoints.Redacted()
-			redactedConfig.Keys[i].BedrockMantleKeyConfig = mantleConfig
-		}
-
-		// Redact SageMaker key config if present
-		if key.SageMakerKeyConfig != nil {
-			smConfig := &schemas.SageMakerKeyConfig{}
-			smConfig.AccessKey = *key.SageMakerKeyConfig.AccessKey.Redacted()
-			smConfig.SecretKey = *key.SageMakerKeyConfig.SecretKey.Redacted()
-			if key.SageMakerKeyConfig.SessionToken != nil {
-				smConfig.SessionToken = key.SageMakerKeyConfig.SessionToken.Redacted()
-			}
-			if key.SageMakerKeyConfig.Region != nil {
-				smConfig.Region = key.SageMakerKeyConfig.Region.RedactedIfSecret()
-			}
-			if key.SageMakerKeyConfig.RoleARN != nil {
-				smConfig.RoleARN = key.SageMakerKeyConfig.RoleARN.Redacted()
-			}
-			if key.SageMakerKeyConfig.ExternalID != nil {
-				smConfig.ExternalID = key.SageMakerKeyConfig.ExternalID.Redacted()
-			}
-			if key.SageMakerKeyConfig.RoleSessionName != nil {
-				smConfig.RoleSessionName = key.SageMakerKeyConfig.RoleSessionName.Redacted()
-			}
-			smConfig.Endpoints = key.SageMakerKeyConfig.Endpoints.Redacted()
-			redactedConfig.Keys[i].SageMakerKeyConfig = smConfig
-		}
-
-		if key.VLLMKeyConfig != nil {
-			vllmConfig := &schemas.VLLMKeyConfig{
-				ModelName: key.VLLMKeyConfig.ModelName,
-			}
-			// The URL is a service address, not a credential — surface it in plaintext.
-			vllmConfig.URL = *key.VLLMKeyConfig.URL.RedactedIfSecret()
-			redactedConfig.Keys[i].VLLMKeyConfig = vllmConfig
-		}
-
-		if key.ReplicateKeyConfig != nil {
-			replicateConfig := &schemas.ReplicateKeyConfig{
-				UseDeploymentsEndpoint: key.ReplicateKeyConfig.UseDeploymentsEndpoint,
-			}
-			redactedConfig.Keys[i].ReplicateKeyConfig = replicateConfig
-		}
-
-		if key.OllamaKeyConfig != nil {
-			ollamaConfig := &schemas.OllamaKeyConfig{}
-			// The URL is a service address, not a credential — surface it in plaintext.
-			ollamaConfig.URL = *key.OllamaKeyConfig.URL.RedactedIfSecret()
-			redactedConfig.Keys[i].OllamaKeyConfig = ollamaConfig
-		}
-
-		if key.SGLKeyConfig != nil {
-			sglConfig := &schemas.SGLKeyConfig{}
-			// The URL is a service address, not a credential — surface it in plaintext.
-			sglConfig.URL = *key.SGLKeyConfig.URL.RedactedIfSecret()
-			redactedConfig.Keys[i].SGLKeyConfig = sglConfig
-		}
-
-		if key.CloudflareKeyConfig != nil {
-			cloudflareConfig := &schemas.CloudflareKeyConfig{}
-			// The account ID is an identifier, not a credential — surface it in plaintext.
-			cloudflareConfig.AccountID = *key.CloudflareKeyConfig.AccountID.RedactedIfSecret()
-			redactedConfig.Keys[i].CloudflareKeyConfig = cloudflareConfig
-		}
-
-		if key.AnthropicKeyConfig != nil {
-			// Identifiers readable unless secret-backed; the identity token always masked.
-			redactedConfig.Keys[i].AnthropicKeyConfig = key.AnthropicKeyConfig.Redacted()
-		}
-
-		// Redact Databricks key config if present
-		if key.DatabricksKeyConfig != nil {
-			databricksConfig := &schemas.DatabricksKeyConfig{
-				APIFormat:          key.DatabricksKeyConfig.APIFormat,
-				ForwardGatewayTags: key.DatabricksKeyConfig.ForwardGatewayTags,
-				Scopes:             slices.Clone(key.DatabricksKeyConfig.Scopes),
-			}
-			// The workspace URL is a hostname, not a credential — surface it in
-			// plaintext so the UI can round-trip it, mirroring the Azure endpoint.
-			databricksConfig.WorkspaceURL = *key.DatabricksKeyConfig.WorkspaceURL.RedactedIfSecret()
-			if key.DatabricksKeyConfig.ClientID != nil {
-				databricksConfig.ClientID = key.DatabricksKeyConfig.ClientID.Redacted()
-			}
-			if key.DatabricksKeyConfig.ClientSecret != nil {
-				databricksConfig.ClientSecret = key.DatabricksKeyConfig.ClientSecret.Redacted()
-			}
-			redactedConfig.Keys[i].DatabricksKeyConfig = databricksConfig
-		}
-
-		if key.OAuthKeyConfig != nil {
-			redactedConfig.Keys[i].OAuthKeyConfig = key.OAuthKeyConfig.Redacted()
+// RedactedKey returns a copy of key as the API shows it: identifiers readable, credentials masked,
+// Models and BlacklistedModels never nil (an empty JSON array, not null), and Enabled copied rather
+// than shared. key itself, which may be shared, is left untouched.
+func RedactedKey(key schemas.Key) schemas.Key {
+	models := key.Models
+	if models == nil {
+		models = []string{} // Ensure models is never nil in JSON response
+	}
+	blacklistedModels := key.BlacklistedModels
+	if blacklistedModels == nil {
+		blacklistedModels = []string{} // Match models: empty JSON array, not null
+	}
+	redacted := schemas.Key{
+		ID:                key.ID,
+		Name:              key.Name,
+		Models:            models,
+		BlacklistedModels: blacklistedModels,
+		Weight:            key.Weight,
+		ConfigHash:        key.ConfigHash,
+	}
+	if key.Enabled != nil {
+		enabled := *key.Enabled
+		redacted.Enabled = &enabled
+	}
+	if key.Aliases != nil {
+		redacted.Aliases = make(schemas.KeyAliases, len(key.Aliases))
+		for name, alias := range key.Aliases {
+			redacted.Aliases[name] = alias.Redacted()
 		}
 	}
-	return &redactedConfig
+	redacted.Value = *key.Value.Redacted()
+	// Carried as is: nil is inherit, so it must not be defaulted like the flags below.
+	redacted.DisableContentLogging = key.DisableContentLogging
+	redacted.ServiceTier = key.ServiceTier
+	// Add back use for batch api
+	if key.UseForBatchAPI != nil {
+		redacted.UseForBatchAPI = key.UseForBatchAPI
+	} else {
+		redacted.UseForBatchAPI = new(false)
+	}
+	// Add back use anthropic endpoints
+	if key.UseAnthropicEndpoints != nil {
+		redacted.UseAnthropicEndpoints = key.UseAnthropicEndpoints
+	} else {
+		redacted.UseAnthropicEndpoints = new(false)
+	}
+	// Add back use openai endpoints
+	if key.UseOpenAIEndpoints != nil {
+		redacted.UseOpenAIEndpoints = key.UseOpenAIEndpoints
+	} else {
+		redacted.UseOpenAIEndpoints = new(false)
+	}
+
+	// Add model discovery status and error
+	redacted.Status = key.Status
+	redacted.Description = key.Description
+
+	// Redact Azure key config if present
+	if key.AzureKeyConfig != nil {
+		azureConfig := &schemas.AzureKeyConfig{}
+		// The endpoint is a hostname, not a credential: surface it in plaintext.
+		azureConfig.Endpoint = *key.AzureKeyConfig.Endpoint.RedactedIfSecret()
+		if key.AzureKeyConfig.ClientID != nil {
+			azureConfig.ClientID = key.AzureKeyConfig.ClientID.Redacted()
+		}
+		if key.AzureKeyConfig.ClientSecret != nil {
+			azureConfig.ClientSecret = key.AzureKeyConfig.ClientSecret.Redacted()
+		}
+		if key.AzureKeyConfig.TenantID != nil {
+			azureConfig.TenantID = key.AzureKeyConfig.TenantID.Redacted()
+		}
+		if len(key.AzureKeyConfig.Scopes) > 0 {
+			azureConfig.Scopes = key.AzureKeyConfig.Scopes
+		}
+		azureConfig.UseSpeechEndpoints = key.AzureKeyConfig.UseSpeechEndpoints
+		azureConfig.UseVoiceLiveEndpoints = key.AzureKeyConfig.UseVoiceLiveEndpoints
+		redacted.AzureKeyConfig = azureConfig
+	}
+
+	// Redact Vertex key config if present
+	if key.VertexKeyConfig != nil {
+		vertexConfig := &schemas.VertexKeyConfig{}
+		vertexConfig.ProjectID = *key.VertexKeyConfig.ProjectID.Redacted()
+		vertexConfig.ProjectNumber = *key.VertexKeyConfig.ProjectNumber.Redacted()
+		// The region is a public identifier, not a credential: surface it in plaintext.
+		vertexConfig.Region = *key.VertexKeyConfig.Region.RedactedIfSecret()
+		vertexConfig.AuthCredentials = *key.VertexKeyConfig.AuthCredentials.Redacted()
+		vertexConfig.ForceSingleRegion = key.VertexKeyConfig.ForceSingleRegion
+		vertexConfig.UseSessionRouting = key.VertexKeyConfig.UseSessionRouting
+		vertexConfig.AWSWorkloadIdentity = key.VertexKeyConfig.AWSWorkloadIdentity.Redacted()
+		// Add back gcs config
+		if key.VertexKeyConfig.BatchGCSConfig != nil {
+			vertexConfig.BatchGCSConfig = key.VertexKeyConfig.BatchGCSConfig
+		}
+		redacted.VertexKeyConfig = vertexConfig
+	}
+
+	// Redact Bedrock key config if present
+	if key.BedrockKeyConfig != nil {
+		bedrockConfig := &schemas.BedrockKeyConfig{}
+		bedrockConfig.AccessKey = *key.BedrockKeyConfig.AccessKey.Redacted()
+		bedrockConfig.SecretKey = *key.BedrockKeyConfig.SecretKey.Redacted()
+		if key.BedrockKeyConfig.SessionToken != nil {
+			bedrockConfig.SessionToken = key.BedrockKeyConfig.SessionToken.Redacted()
+		}
+		// The region is a public identifier, not a credential: surface it in plaintext.
+		if key.BedrockKeyConfig.Region != nil {
+			bedrockConfig.Region = key.BedrockKeyConfig.Region.RedactedIfSecret()
+		}
+		if key.BedrockKeyConfig.ARN != nil {
+			bedrockConfig.ARN = key.BedrockKeyConfig.ARN.Redacted()
+		}
+		if key.BedrockKeyConfig.RoleARN != nil {
+			bedrockConfig.RoleARN = key.BedrockKeyConfig.RoleARN.Redacted()
+		}
+		if key.BedrockKeyConfig.ExternalID != nil {
+			bedrockConfig.ExternalID = key.BedrockKeyConfig.ExternalID.Redacted()
+		}
+		if key.BedrockKeyConfig.RoleSessionName != nil {
+			bedrockConfig.RoleSessionName = key.BedrockKeyConfig.RoleSessionName.Redacted()
+		}
+		if key.BedrockKeyConfig.BatchRoleARN != nil {
+			bedrockConfig.BatchRoleARN = key.BedrockKeyConfig.BatchRoleARN.Redacted()
+		}
+		// Preserve literal identifiers, but mask resolved secret references.
+		if key.BedrockKeyConfig.ProjectID != nil {
+			bedrockConfig.ProjectID = key.BedrockKeyConfig.ProjectID.RedactedIfSecret()
+		}
+		// Add back s3 config
+		if key.BedrockKeyConfig.BatchS3Config != nil {
+			bedrockConfig.BatchS3Config = key.BedrockKeyConfig.BatchS3Config
+		}
+		bedrockConfig.Endpoints = key.BedrockKeyConfig.Endpoints.Redacted()
+		redacted.BedrockKeyConfig = bedrockConfig
+	}
+
+	// Redact Bedrock Mantle key config if present
+	if key.BedrockMantleKeyConfig != nil {
+		mantleConfig := &schemas.BedrockMantleKeyConfig{}
+		mantleConfig.AccessKey = *key.BedrockMantleKeyConfig.AccessKey.Redacted()
+		mantleConfig.SecretKey = *key.BedrockMantleKeyConfig.SecretKey.Redacted()
+		if key.BedrockMantleKeyConfig.SessionToken != nil {
+			mantleConfig.SessionToken = key.BedrockMantleKeyConfig.SessionToken.Redacted()
+		}
+		// The region is a public identifier, not a credential: surface it in plaintext.
+		if key.BedrockMantleKeyConfig.Region != nil {
+			mantleConfig.Region = key.BedrockMantleKeyConfig.Region.RedactedIfSecret()
+		}
+		if key.BedrockMantleKeyConfig.RoleARN != nil {
+			mantleConfig.RoleARN = key.BedrockMantleKeyConfig.RoleARN.Redacted()
+		}
+		if key.BedrockMantleKeyConfig.ExternalID != nil {
+			mantleConfig.ExternalID = key.BedrockMantleKeyConfig.ExternalID.Redacted()
+		}
+		if key.BedrockMantleKeyConfig.RoleSessionName != nil {
+			mantleConfig.RoleSessionName = key.BedrockMantleKeyConfig.RoleSessionName.Redacted()
+		}
+		// Preserve literal identifiers, but mask resolved secret references.
+		if key.BedrockMantleKeyConfig.ProjectID != nil {
+			mantleConfig.ProjectID = key.BedrockMantleKeyConfig.ProjectID.RedactedIfSecret()
+		}
+		mantleConfig.Endpoints = key.BedrockMantleKeyConfig.Endpoints.Redacted()
+		redacted.BedrockMantleKeyConfig = mantleConfig
+	}
+
+	// Redact SageMaker key config if present
+	if key.SageMakerKeyConfig != nil {
+		smConfig := &schemas.SageMakerKeyConfig{}
+		smConfig.AccessKey = *key.SageMakerKeyConfig.AccessKey.Redacted()
+		smConfig.SecretKey = *key.SageMakerKeyConfig.SecretKey.Redacted()
+		if key.SageMakerKeyConfig.SessionToken != nil {
+			smConfig.SessionToken = key.SageMakerKeyConfig.SessionToken.Redacted()
+		}
+		if key.SageMakerKeyConfig.Region != nil {
+			smConfig.Region = key.SageMakerKeyConfig.Region.RedactedIfSecret()
+		}
+		if key.SageMakerKeyConfig.RoleARN != nil {
+			smConfig.RoleARN = key.SageMakerKeyConfig.RoleARN.Redacted()
+		}
+		if key.SageMakerKeyConfig.ExternalID != nil {
+			smConfig.ExternalID = key.SageMakerKeyConfig.ExternalID.Redacted()
+		}
+		if key.SageMakerKeyConfig.RoleSessionName != nil {
+			smConfig.RoleSessionName = key.SageMakerKeyConfig.RoleSessionName.Redacted()
+		}
+		smConfig.Endpoints = key.SageMakerKeyConfig.Endpoints.Redacted()
+		redacted.SageMakerKeyConfig = smConfig
+	}
+
+	if key.VLLMKeyConfig != nil {
+		vllmConfig := &schemas.VLLMKeyConfig{
+			ModelName: key.VLLMKeyConfig.ModelName,
+		}
+		// The URL is a service address, not a credential: surface it in plaintext.
+		vllmConfig.URL = *key.VLLMKeyConfig.URL.RedactedIfSecret()
+		redacted.VLLMKeyConfig = vllmConfig
+	}
+
+	if key.ReplicateKeyConfig != nil {
+		replicateConfig := &schemas.ReplicateKeyConfig{
+			UseDeploymentsEndpoint: key.ReplicateKeyConfig.UseDeploymentsEndpoint,
+		}
+		redacted.ReplicateKeyConfig = replicateConfig
+	}
+
+	if key.OllamaKeyConfig != nil {
+		ollamaConfig := &schemas.OllamaKeyConfig{}
+		// The URL is a service address, not a credential: surface it in plaintext.
+		ollamaConfig.URL = *key.OllamaKeyConfig.URL.RedactedIfSecret()
+		redacted.OllamaKeyConfig = ollamaConfig
+	}
+
+	if key.SGLKeyConfig != nil {
+		sglConfig := &schemas.SGLKeyConfig{}
+		// The URL is a service address, not a credential: surface it in plaintext.
+		sglConfig.URL = *key.SGLKeyConfig.URL.RedactedIfSecret()
+		redacted.SGLKeyConfig = sglConfig
+	}
+
+	if key.CloudflareKeyConfig != nil {
+		cloudflareConfig := &schemas.CloudflareKeyConfig{}
+		// The account ID is an identifier, not a credential: surface it in plaintext.
+		cloudflareConfig.AccountID = *key.CloudflareKeyConfig.AccountID.RedactedIfSecret()
+		redacted.CloudflareKeyConfig = cloudflareConfig
+	}
+
+	if key.AnthropicKeyConfig != nil {
+		// Identifiers readable unless secret-backed; the identity token always masked.
+		redacted.AnthropicKeyConfig = key.AnthropicKeyConfig.Redacted()
+	}
+
+	// Redact Databricks key config if present
+	if key.DatabricksKeyConfig != nil {
+		databricksConfig := &schemas.DatabricksKeyConfig{
+			APIFormat:          key.DatabricksKeyConfig.APIFormat,
+			ForwardGatewayTags: key.DatabricksKeyConfig.ForwardGatewayTags,
+			Scopes:             slices.Clone(key.DatabricksKeyConfig.Scopes),
+		}
+		// The workspace URL is a hostname, not a credential: surface it in
+		// plaintext so the UI can round-trip it, mirroring the Azure endpoint.
+		databricksConfig.WorkspaceURL = *key.DatabricksKeyConfig.WorkspaceURL.RedactedIfSecret()
+		if key.DatabricksKeyConfig.ClientID != nil {
+			databricksConfig.ClientID = key.DatabricksKeyConfig.ClientID.Redacted()
+		}
+		if key.DatabricksKeyConfig.ClientSecret != nil {
+			databricksConfig.ClientSecret = key.DatabricksKeyConfig.ClientSecret.Redacted()
+		}
+		redacted.DatabricksKeyConfig = databricksConfig
+	}
+
+	if key.OAuthKeyConfig != nil {
+		redacted.OAuthKeyConfig = key.OAuthKeyConfig.Redacted()
+	}
+	return redacted
+}
+
+// RedactedKeys returns RedactedKey of each of keys, in order. It is the key half of what the API
+// redacts; ProviderConfig.Redacted is the provider half.
+func RedactedKeys(keys []schemas.Key) []schemas.Key {
+	redactedKeys := make([]schemas.Key, len(keys))
+	for i, key := range keys {
+		redactedKeys[i] = RedactedKey(key)
+	}
+	return redactedKeys
 }
 
 // GenerateConfigHash generates a SHA256 hash of the provider configuration.
@@ -1241,6 +1352,11 @@ func (p *ProviderConfig) generateConfigHash(providerName string, customProviderC
 	// Hash IgnoreProviderCost
 	if p.IgnoreProviderCost {
 		hash.Write([]byte("ignoreProviderCost"))
+	}
+
+	// Hash RawRequestResponseMode; "all" hashes like unset so existing hashes stay stable
+	if p.RawRequestResponseMode == schemas.RawRequestResponseModeErrorsOnly {
+		hash.Write([]byte("rawRequestResponseMode:errors_only"))
 	}
 
 	return hex.EncodeToString(hash.Sum(nil)), nil
@@ -1581,6 +1697,15 @@ func generateKeyHash(key schemas.Key, aliases []byte) (string, error) {
 	if key.Enabled != nil && *key.Enabled {
 		hash.Write([]byte("enabled:true"))
 	}
+	// Hash DisableContentLogging only when the key says something, so every key that predates the
+	// field keeps the hash it already has and config sync sees no drift on upgrade.
+	if key.DisableContentLogging != nil {
+		if *key.DisableContentLogging {
+			hash.Write([]byte("disableContentLogging:true"))
+		} else {
+			hash.Write([]byte("disableContentLogging:false"))
+		}
+	}
 	// Hash UseForBatchAPI (nil = default false for new keys)
 	useForBatchAPI := false
 	if key.UseForBatchAPI != nil {
@@ -1596,6 +1721,9 @@ func generateKeyHash(key schemas.Key, aliases []byte) (string, error) {
 	}
 	if useAnthropicEndpoints {
 		hash.Write([]byte("useAnthropicEndpoints:true"))
+	}
+	if key.ServiceTier != nil {
+		hash.Write([]byte("serviceTier:" + string(*key.ServiceTier)))
 	}
 	return hex.EncodeToString(hash.Sum(nil)), nil
 }
@@ -1683,15 +1811,15 @@ func GenerateVirtualKeyHash(vk tables.TableVirtualKey) (string, error) {
 		hash.Write([]byte("metadata:"))
 		hash.Write(data)
 	}
-	// Hash relay grants only when the key declares them, so every key that predates
-	// relays keeps its hash. Grant names are sorted so file order cannot move it.
-	if vk.RelayGrants != nil {
-		names := make([]string, 0, len(vk.RelayGrants))
-		for _, g := range vk.RelayGrants {
-			names = append(names, g.RelayName)
+	// Hash relay access only when the key declares it, so every key that predates relays keeps its
+	// hash, and by what it grants: whole relays hash as relay_grants did before routes existed.
+	if configs := vk.DeclaredRelayConfigs(); configs != nil {
+		prefix := "relayConfigs:"
+		entries, wholeRelays := RelayAccessHashEntries(configs)
+		if wholeRelays {
+			prefix = "relayGrants:"
 		}
-		sort.Strings(names)
-		hash.Write([]byte("relayGrants:" + strings.Join(names, ",")))
+		hash.Write([]byte(prefix + strings.Join(entries, ",")))
 	}
 	// Hash ExpiresAt only when set, so rows created before expiry existed keep their hash
 	if vk.ExpiresAt != nil {
@@ -1883,6 +2011,12 @@ func GenerateRateLimitHash(rl tables.TableRateLimit) (string, error) {
 		hash.Write([]byte(*rl.RequestResetDuration))
 	}
 
+	// Hash ExcludeCachedReadTokens only when set, under its own tag, so a limit
+	// that leaves it off keeps the hash it had before the flag existed.
+	if rl.ExcludeCachedReadTokens {
+		hash.Write([]byte("exclude_cached_read_tokens:true"))
+	}
+
 	return hex.EncodeToString(hash.Sum(nil)), nil
 }
 
@@ -1998,6 +2132,15 @@ func GenerateTeamHash(t tables.TableTeam) (string, error) {
 	// Only when set, so a team declaring none keeps the hash it had before the field existed.
 	if t.AccessProfile != "" {
 		hash.Write([]byte("accessProfile:" + t.AccessProfile))
+	}
+	// Hash DisableContentLogging only when the team says something, so every team that predates
+	// the column keeps the hash it already has and config sync sees no drift on upgrade.
+	if t.DisableContentLogging != nil {
+		if *t.DisableContentLogging {
+			hash.Write([]byte("disableContentLogging:true"))
+		} else {
+			hash.Write([]byte("disableContentLogging:false"))
+		}
 	}
 
 	return hex.EncodeToString(hash.Sum(nil)), nil
@@ -2486,6 +2629,28 @@ func GenerateMCPClientHash(m tables.TableMCPClient) (string, error) {
 		hash.Write(data)
 	}
 
+	// Same for the client_credentials block.
+	if m.ClientCredentialsJSON != nil && *m.ClientCredentialsJSON != "" {
+		hash.Write([]byte(*m.ClientCredentialsJSON))
+	} else if m.ClientCredentials != nil {
+		data, err := json.Marshal(m.ClientCredentials)
+		if err != nil {
+			return "", err
+		}
+		hash.Write(data)
+	}
+
+	// Same for the aws_sigv4 block.
+	if m.AWSSigV4JSON != nil && *m.AWSSigV4JSON != "" {
+		hash.Write([]byte(*m.AWSSigV4JSON))
+	} else if m.AWSSigV4 != nil {
+		data, err := json.Marshal(m.AWSSigV4)
+		if err != nil {
+			return "", err
+		}
+		hash.Write(data)
+	}
+
 	// Hash openapi_config so a changed spec, upstream, credential set or option
 	// in config.json drifts the hash and triggers reconciliation. The spec is
 	// hashed by content (or by its file reference when the content was not
@@ -2545,6 +2710,17 @@ func GenerateMCPClientHash(m tables.TableMCPClient) (string, error) {
 		}
 	}
 
+	// Hash the per-client tool sync interval and tool execution timeout (whole
+	// seconds) so editing only these in config.json drifts the hash. 0 means
+	// "use the global setting" and contributes nothing, so entries that omit
+	// them keep matching hashes stored before these fields were hashed.
+	if m.ToolSyncInterval != 0 {
+		hash.Write([]byte("tool_sync_interval:" + strconv.Itoa(m.ToolSyncInterval)))
+	}
+	if m.ToolExecutionTimeout != 0 {
+		hash.Write([]byte("tool_execution_timeout:" + strconv.Itoa(m.ToolExecutionTimeout)))
+	}
+
 	// Hash PerUserDiscovery so flipping it in config.json drifts the hash. Only
 	// true contributes: false is the default every row and every file entry
 	// written before the field existed already has, and a stored hash from
@@ -2553,19 +2729,43 @@ func GenerateMCPClientHash(m tables.TableMCPClient) (string, error) {
 		hash.Write([]byte("per_user_discovery:true"))
 	}
 
+	// Hash tool_pricing in tool order, so a price edited in config.json drifts the hash and syncs like any
+	// other field. Each entry is length-framed. An empty map contributes nothing, so a client without prices
+	// keeps its earlier hash; MCPClientHashMatchesLegacy recognises a priced client's earlier hash.
+	for _, tool := range slices.Sorted(maps.Keys(m.ToolPricing)) {
+		price := strconv.FormatFloat(m.ToolPricing[tool], 'g', -1, 64)
+		fmt.Fprintf(hash, "tool_pricing:%d:%s=%s;", len(tool), tool, price)
+	}
+
 	// will enable it in the future with a migration
 	// hash.Write([]byte("disabled:" + strconv.FormatBool(m.Disabled)))
 	return hex.EncodeToString(hash.Sum(nil)), nil
 }
 
-// MCPClientHashMatchesLegacyCodeMode reports whether storedHash is this client's hash under the formula of
-// builds that did not hash is_code_mode_client. GenerateMCPClientHash now does when it is true, so the
-// first restart after the upgrade sees a mismatch for every such client even when config.json is untouched;
-// reconciliation calls this before treating that mismatch as a file edit, so UI and API edits survive.
-// storedCodeMode must be true too: without code mode both formulas agree, so a stored client without it
-// that now declares it is a file edit, not an old hash.
-func MCPClientHashMatchesLegacyCodeMode(m tables.TableMCPClient, storedHash string, storedCodeMode bool) (bool, error) {
-	if storedHash == "" || !m.IsCodeModeClient || !storedCodeMode {
+// MCPClientHashMatchesLegacy reports whether storedHash is this client's hash under the formula of an older
+// build. Builds before tool_pricing was hashed left out the prices, and builds before is_code_mode_client was
+// hashed left out code mode as well; no build hashed prices without code mode, so that form is never tried.
+// The first restart after each change sees a mismatch for every affected client even when config.json is
+// untouched, so reconciliation calls this before treating a mismatch as a file edit: UI and API edits
+// survive, and the caller adds the file's prices for tools the stored row does not price, since those builds
+// never stored a file client's prices at create. The code-mode form also needs storedCodeMode: without code
+// mode both formulas agree, so a stored client without it that now declares it is a file edit, not an old hash.
+func MCPClientHashMatchesLegacy(m tables.TableMCPClient, storedHash string, storedCodeMode bool) (bool, error) {
+	if storedHash == "" {
+		return false, nil
+	}
+	priced := len(m.ToolPricing) > 0
+	m.ToolPricing = nil
+	if priced {
+		legacy, err := GenerateMCPClientHash(m)
+		if err != nil {
+			return false, err
+		}
+		if legacy == storedHash {
+			return true, nil
+		}
+	}
+	if !m.IsCodeModeClient || !storedCodeMode {
 		return false, nil
 	}
 	m.IsCodeModeClient = false
@@ -2727,6 +2927,32 @@ func GenerateAgentRegistrationHash(r *schemas.AgentRegistration) (string, error)
 	return hex.EncodeToString(hash.Sum(nil)), nil
 }
 
+// RelayAccessHashEntries renders a holder's relay access for a config hash, sorted, by what it
+// grants. When every relay is granted on every route it renders the relay names alone, as
+// relay_grants hashed before routes existed, so those declarations keep their hash whether they
+// move to relay_configs or not; otherwise each relay renders with its sorted routes.
+func RelayAccessHashEntries[G tables.RelayGrant](configs []G) (entries []string, wholeRelays bool) {
+	wholeRelays = true
+	for _, g := range configs {
+		if !g.GetRoutes().IsUnrestricted() {
+			wholeRelays = false
+			break
+		}
+	}
+	entries = make([]string, 0, len(configs))
+	for _, g := range configs {
+		if wholeRelays {
+			entries = append(entries, g.GetRelayName())
+			continue
+		}
+		ids := slices.Clone([]string(g.GetRoutes()))
+		sort.Strings(ids)
+		entries = append(entries, g.GetRelayName()+"="+strings.Join(ids, "|"))
+	}
+	sort.Strings(entries)
+	return entries, wholeRelays
+}
+
 // GenerateRelayHash generates a SHA256 hash of a relay as config.json declares it, the way
 // ProviderConfig.GenerateConfigHash hashes a provider: each field is written on its own and each
 // optional block only when set, so a field added to RelayConfig does not move the hash of every
@@ -2817,7 +3043,7 @@ func GenerateRelayHash(cfg *schemas.RelayConfig) (string, error) {
 		hash.Write(data)
 	}
 
-	// Hash Routes in file order (the first match wins); route headers are a map, so sort keys
+	// Hash Routes in file order (order still breaks ties between equally specific routes); route headers are a map, so sort keys
 	if len(cfg.Routes) > 0 {
 		data, err := providerUtils.MarshalSorted(cfg.Routes)
 		if err != nil {
@@ -2835,6 +3061,16 @@ func GenerateRelayHash(cfg *schemas.RelayConfig) (string, error) {
 	// Hash IgnoreUpstreamCost
 	if cfg.IgnoreUpstreamCost {
 		hash.Write([]byte("ignoreUpstreamCost"))
+	}
+
+	// Hash BodyOverrides; a map, so sort keys
+	if len(cfg.BodyOverrides) > 0 {
+		data, err := providerUtils.MarshalSorted(cfg.BodyOverrides)
+		if err != nil {
+			return "", err
+		}
+		hash.Write([]byte("bodyOverrides:"))
+		hash.Write(data)
 	}
 
 	return hex.EncodeToString(hash.Sum(nil)), nil
@@ -3067,6 +3303,82 @@ func ValidatePublicBaseURL(value string) error {
 	}
 	if parsed.User != nil || parsed.RawQuery != "" || parsed.ForceQuery || parsed.Fragment != "" || strings.Contains(value, "#") {
 		return fmt.Errorf("must not contain userinfo, query, or fragment components")
+	}
+	return nil
+}
+
+// MaxAdditionalIssuerURLs caps oauth2_server_config.additional_issuer_urls.
+const MaxAdditionalIssuerURLs = 10
+
+// ValidateOAuth2AdditionalIssuers checks oauth2_server_config.additional_issuer_urls:
+// they need issuer_url, each is an absolute HTTP(S) base URL, and no two issuers,
+// the primary included, share a hostname, since the hostname picks the issuer.
+func ValidateOAuth2AdditionalIssuers(oc *tables.OAuth2ServerConfig) error {
+	if oc == nil || len(oc.AdditionalIssuerURLs) == 0 {
+		return nil
+	}
+	if len(oc.AdditionalIssuerURLs) > MaxAdditionalIssuerURLs {
+		return fmt.Errorf("oauth2_server_config.additional_issuer_urls allows at most %d entries", MaxAdditionalIssuerURLs)
+	}
+	primary := oc.IssuerURL.GetValue()
+	if primary == "" {
+		return fmt.Errorf("oauth2_server_config.additional_issuer_urls requires issuer_url")
+	}
+	hosts := map[string]bool{IssuerHost(primary): true}
+	for i, issuer := range oc.AdditionalIssuerURLs {
+		value := issuer.GetValue()
+		if value == "" && issuer.IsFromSecret() {
+			return fmt.Errorf("oauth2_server_config.additional_issuer_urls[%d] references %s, which resolves to an empty value", i, issuer.GetRawRef())
+		}
+		if value == "" {
+			return fmt.Errorf("oauth2_server_config.additional_issuer_urls[%d] is empty", i)
+		}
+		if err := ValidatePublicBaseURL(value); err != nil {
+			return fmt.Errorf("oauth2_server_config.additional_issuer_urls[%d] %w", i, err)
+		}
+		if _, rest, _ := strings.Cut(value, "://"); strings.Contains(strings.SplitN(rest, "/", 2)[0], "%") {
+			return fmt.Errorf("oauth2_server_config.additional_issuer_urls[%d] host must not be percent-encoded", i)
+		}
+		host := IssuerHost(value)
+		if hosts[host] {
+			return fmt.Errorf("oauth2_server_config.additional_issuer_urls[%d] repeats the hostname of another issuer", i)
+		}
+		hosts[host] = true
+	}
+	return nil
+}
+
+// IssuerHost is the lowercased host of an issuer URL, without a default port, so
+// it compares equal to the Host a request for that issuer arrives with.
+func IssuerHost(issuer string) string {
+	u, err := url.Parse(strings.TrimSpace(issuer))
+	if err != nil {
+		return ""
+	}
+	return NormalizeHost(u.Host)
+}
+
+// NormalizeHost lowercases host and drops a default port (443 or 80). The scheme
+// is left out on purpose: behind a proxy a request's scheme is not reliable.
+func NormalizeHost(host string) string {
+	host = strings.ToLower(strings.TrimSpace(host))
+	if strings.HasSuffix(host, ":443") || strings.HasSuffix(host, ":80") {
+		host = host[:strings.LastIndexByte(host, ':')]
+	}
+	return host
+}
+
+// ValidateOAuth2BrowserBaseURL checks oauth2_server_config.browser_base_url, which
+// must be an absolute HTTP(S) base URL when set, and a reference must resolve.
+func ValidateOAuth2BrowserBaseURL(oc *tables.OAuth2ServerConfig) error {
+	if oc == nil || !oc.BrowserBaseURL.IsSet() {
+		return nil
+	}
+	if oc.BrowserBaseURL.IsFromSecret() && oc.BrowserBaseURL.GetValue() == "" {
+		return fmt.Errorf("oauth2_server_config.browser_base_url references %s, which resolves to an empty value", oc.BrowserBaseURL.GetRawRef())
+	}
+	if err := ValidatePublicBaseURL(oc.BrowserBaseURL.GetValue()); err != nil {
+		return fmt.Errorf("oauth2_server_config.browser_base_url %w", err)
 	}
 	return nil
 }

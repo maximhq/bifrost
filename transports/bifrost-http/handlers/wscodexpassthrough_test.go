@@ -24,6 +24,7 @@ import (
 	"github.com/maximhq/bifrost/plugins/governance"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/integrations"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
@@ -232,8 +233,15 @@ type codexFixtureOptions struct {
 
 func newCodexRelayFixtureWith(t *testing.T, config *lib.Config, opts codexFixtureOptions) *codexRelayFixture {
 	t.Helper()
+	if config == nil {
+		config = &lib.Config{}
+	}
+	if config.LiveStore == nil {
+		// The relay reads OpenAI's proxy and network config from the live store, and a config the
+		// test built without client settings reads them as all off.
+		config = libtest.FileOnly(t, libtest.WithSettings(t, config, libtest.Settings{Client: &configstore.ClientConfig{}}), nil, nil)
+	}
 	plugins := opts.plugins
-	SetLogger(bifrost.NewDefaultLogger(schemas.LogLevelError))
 	recorder := &codexPipelineRecorder{}
 	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
 		Account:    wsTwoKeyAccount{baseURL: "http://127.0.0.1:1"},
@@ -361,7 +369,7 @@ func TestCodexWebSocketRefusesBeforeUpgrade(t *testing.T) {
 // inference, the ChatGPT token alone is not a Bifrost credential, so the upgrade is refused before
 // chatgpt.com is dialed.
 func TestCodexWebSocketRefusesAnonymousCallerWhenAuthIsEnforced(t *testing.T) {
-	f := newCodexRelayFixture(t, &lib.Config{ClientConfig: &configstore.ClientConfig{EnforceAuthOnInference: true}})
+	f := newCodexRelayFixture(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{EnforceAuthOnInference: true}}))
 	headers := codexHeaders()
 	headers.Del("x-bf-vk")
 	_, resp, err := websocket.DefaultDialer.Dial(f.url, headers)
@@ -744,7 +752,7 @@ func TestCodexWebSocketCallerLimitIgnoresUnresolvedVirtualKeys(t *testing.T) {
 // virtual key that does not resolve is refused at the upgrade, before chatgpt.com is dialed, as
 // realtime refuses it.
 func TestCodexWebSocketRefusesAnUnresolvedVirtualKeyWhenAuthIsEnforced(t *testing.T) {
-	f := newCodexRelayFixture(t, &lib.Config{ClientConfig: &configstore.ClientConfig{EnforceAuthOnInference: true}})
+	f := newCodexRelayFixture(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{EnforceAuthOnInference: true}}))
 	_, resp, err := websocket.DefaultDialer.Dial(f.url, codexHeaders())
 	require.ErrorIs(t, err, websocket.ErrBadHandshake)
 	require.NotNil(t, resp)
@@ -788,12 +796,6 @@ func TestCodexCallerKey(t *testing.T) {
 // that may use OpenAI.
 func codexGovernedFixture(t *testing.T, enforceAuth, allowDirectKeys bool) *codexRelayFixture {
 	t.Helper()
-	config := &lib.Config{
-		ClientConfig: &configstore.ClientConfig{EnforceAuthOnInference: enforceAuth},
-		Providers: map[schemas.ModelProvider]configstore.ProviderConfig{
-			schemas.OpenAI: {Keys: []schemas.Key{{ID: "openai-key", Models: schemas.WhiteList{"*"}, Value: *schemas.NewSecretVar("sk-openai"), Weight: 1}}},
-		},
-	}
 	virtualKey := func(name string) configtables.TableVirtualKey {
 		return configtables.TableVirtualKey{
 			ID: name, Name: name, Value: *schemas.NewSecretVar("sk-bf-" + name), IsActive: new(true),
@@ -805,8 +807,12 @@ func codexGovernedFixture(t *testing.T, enforceAuth, allowDirectKeys bool) *code
 	expired := virtualKey("codex-expired")
 	expiredAt := time.Now().Add(-time.Hour)
 	expired.ExpiresAt = &expiredAt
-	plugin, err := governance.Init(t.Context(), nil, bifrost.NewNoOpLogger(), nil,
-		&configstore.GovernanceConfig{VirtualKeys: []configtables.TableVirtualKey{virtualKey("codex-a"), virtualKey("codex-b"), inactive, expired}}, nil, nil, scribeInMemoryStore{config})
+	config := libtest.FileOnlyGovernance(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{EnforceAuthOnInference: enforceAuth}}), map[schemas.ModelProvider]configstore.ProviderConfig{
+		schemas.OpenAI: {},
+	}, map[schemas.ModelProvider][]schemas.Key{
+		schemas.OpenAI: {{ID: "openai-key", Models: schemas.WhiteList{"*"}, Value: *schemas.NewSecretVar("sk-openai"), Weight: 1}},
+	}, &configstore.GovernanceConfig{VirtualKeys: []configtables.TableVirtualKey{virtualKey("codex-a"), virtualKey("codex-b"), inactive, expired}})
+	plugin, err := governance.Init(t.Context(), nil, bifrost.NewNoOpLogger(), nil, config.LiveStore, nil, nil)
 	require.NoError(t, err)
 	return newCodexRelayFixtureWith(t, config, codexFixtureOptions{store: testWSHandlerStore{allowDirectKeys: allowDirectKeys}, plugins: []schemas.LLMPlugin{plugin}})
 }

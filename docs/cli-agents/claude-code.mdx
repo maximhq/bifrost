@@ -443,6 +443,10 @@ Settings files apply in this order, highest first: managed settings, `--settings
 Claude Code sends `x-claude-code-session-id` on every request, so a session sticks to the provider and key that served it and keeps hitting the same prompt cache, with nothing to configure. See [Session Affinity](/providers/session-affinity).
 </Tip>
 
+<Tip>
+When a [model router](/features/routers) classifies Claude Code's requests, set `CLAUDE_CODE_GATEWAY_HINT_HEADERS=1` in the same `env` block. Claude Code then labels each request with `x-claude-code-request-class`, and the router keeps side requests (compaction, titles, suggestions, auto mode classifier checks) from changing the conversation's tier. See [Claude Code side requests](/features/routers#session-aware-routing).
+</Tip>
+
 Claude Code maps its `sonnet`, `opus`, and `haiku` aliases through `ANTHROPIC_DEFAULT_SONNET_MODEL`, `ANTHROPIC_DEFAULT_OPUS_MODEL`, and `ANTHROPIC_DEFAULT_HAIKU_MODEL`. `ANTHROPIC_MODEL` or `--model` selects the session model. A `model` value in settings that names a specific model ID overrides the alias mapping for new sessions, so remove it or set it to an alias when you manage models through these variables.
 
 The `env` snippets below show only the model variables. Add them to the same `env` block as your base URL and credential.
@@ -555,6 +559,37 @@ claude --model bedrock/global.anthropic.claude-sonnet-4-6
 Inside a session, `/model <name>` switches to any provider and model configured in Bifrost, for example `/model vertex/claude-haiku-4-5` or `/model openai/gpt-5.5`. Run `/model` without arguments to see the current model.
 
 Claude Code can also add Bifrost's models to the `/model` picker. Set `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1`; Claude Code then reads `/anthropic/v1/models` at startup and lists IDs that contain `claude` or `anthropic`. Bifrost CLI enables this automatically for sessions it launches.
+
+### Names and descriptions in the `/model` picker
+
+Each model Bifrost lists has an `id`, a `display_name` and an optional `description`. Claude Code shows the name on the left of the picker and the description on the right. A model without a description reads "From gateway".
+
+Bifrost picks the name in this order:
+
+1. A `display_name` attribute set on the model in the model catalog.
+2. The name the provider reports, unless Bifrost generated it from the ID (for example "Claude Fable 5 1").
+3. The catalog name for the base model, such as "Claude Fable 5.1".
+
+The description comes from the catalog `description` attribute first, then from the provider.
+
+To set them, open **Model Catalog**, pick the model and click **Edit Model Attributes**. Fill in **Description**, and add a row under **Other Attributes** with the key `display_name` for a custom name. You can also write both through the API. `PUT /api/models/catalog` replaces the model's whole `additional_attributes` map, so include every attribute you want to keep, such as existing tags, in the request:
+
+```bash
+curl -X PUT http://localhost:8080/api/models/catalog \
+  -H "Content-Type: application/json" \
+  -d '[{
+    "model": "claude-opus-5-5",
+    "provider": "anthropic",
+    "additional_attributes": {
+      "display_name": "Opus 5.5",
+      "description": "Best for long refactors and hard debugging"
+    }
+  }]'
+```
+
+Bifrost reloads the catalog after each save, so the next `/v1/models` call returns the new values. Claude Code caches the list in `~/.claude/cache/gateway-models.json` and refreshes it at startup, so restart Claude Code to see a change.
+
+Attributes are stored per provider. When several providers serve the same model ID, Bifrost returns one row for that ID. A catalog `display_name` or `description` on any of those providers beats the provider-reported values, so setting them on one provider is enough. If you set different values on two providers, the one listed first wins, so keep them the same or set them on one provider only.
 
 ## Auto mode classifier compatibility
 

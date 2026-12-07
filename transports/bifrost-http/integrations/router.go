@@ -201,6 +201,9 @@ type AsyncChatResponseConverter func(ctx *schemas.BifrostContext, resp *schemas.
 // It takes a BifrostResponsesResponse and returns the format expected by the specific integration.
 type ResponsesResponseConverter func(ctx *schemas.BifrostContext, resp *schemas.BifrostResponsesResponse) (interface{}, error)
 
+// ResponsesDeleteResponseConverter renders a Responses delete result in an integration's shape.
+type ResponsesDeleteResponseConverter func(ctx *schemas.BifrostContext, resp *schemas.BifrostResponsesDeleteResponse) (interface{}, error)
+
 // AsyncResponsesResponseConverter is a function that converts an async job response to an integration-specific format.
 // It takes an async job response and a method to convert the responses response, and returns the integration-specific format, extra headers, and an error.
 type AsyncResponsesResponseConverter func(ctx *schemas.BifrostContext, resp *schemas.AsyncJobResponse, responsesResponseConverter ResponsesResponseConverter) (interface{}, map[string]string, error)
@@ -518,6 +521,7 @@ type RouteConfig struct {
 	ChatResponseConverter                  ChatResponseConverter                  // Function to convert BifrostChatResponse to integration format (SHOULD NOT BE NIL)
 	AsyncChatResponseConverter             AsyncChatResponseConverter             // Function to convert AsyncJobResponse to integration format (SHOULD NOT BE NIL)
 	ResponsesResponseConverter             ResponsesResponseConverter             // Function to convert BifrostResponsesResponse to integration format (SHOULD NOT BE NIL)
+	ResponsesDeleteResponseConverter       ResponsesDeleteResponseConverter       // Optional: converts a Responses delete result; the Bifrost shape is sent when nil
 	AsyncResponsesResponseConverter        AsyncResponsesResponseConverter        // Function to convert AsyncJobResponse to integration format (SHOULD NOT BE NIL)
 	EmbeddingResponseConverter             EmbeddingResponseConverter             // Function to convert BifrostEmbeddingResponse to integration format (SHOULD NOT BE NIL)
 	RerankResponseConverter                RerankResponseConverter                // Function to convert BifrostRerankResponse to integration format
@@ -1726,7 +1730,11 @@ func (g *GenericRouter) handleNonStreamingRequest(ctx *fasthttp.RequestCtx, conf
 			g.sendError(ctx, bifrostCtx, config.ErrorConverter, newBifrostError(nil, "Bifrost response is nil after post-request callback"))
 			return
 		}
-		response = responsesDeleteResponse
+		if config.ResponsesDeleteResponseConverter != nil {
+			response, err = config.ResponsesDeleteResponseConverter(bifrostCtx, responsesDeleteResponse)
+		} else {
+			response = responsesDeleteResponse
+		}
 		bifrostExtraFields = responsesDeleteResponse.ExtraFields
 
 	case bifrostReq.ResponsesCancelRequest != nil:
@@ -1920,6 +1928,12 @@ func (g *GenericRouter) handleAsyncCreate(
 		if errors.Is(err, logstore.ErrInvalidWebhookReference) {
 			g.sendError(ctx, bifrostCtx, config.ErrorConverter,
 				newBifrostErrorWithCode(err, "failed to create async job", fasthttp.StatusBadRequest))
+			return
+		}
+		// The deployment requires a credential and the submit carried none.
+		if errors.Is(err, logstore.ErrAsyncJobNotAdmitted) {
+			g.sendError(ctx, bifrostCtx, config.ErrorConverter,
+				newBifrostErrorWithCode(err, "authentication is required to create an async job", fasthttp.StatusUnauthorized))
 			return
 		}
 		g.sendError(ctx, bifrostCtx, config.ErrorConverter,
@@ -3792,11 +3806,12 @@ func applyPassthroughCallerAuth(bifrostCtx *schemas.BifrostContext, safeHeaders 
 }
 
 // PassthroughSafeHeaders returns the client headers a passthrough call may send upstream, lowercased,
-// and the caller's Authorization value separately: the caller's credentials, cookies, hop-by-hop
-// headers and Bifrost's own x-bf-* headers never leave the gateway. Authorization is returned on its
-// own because whether it is forwarded depends on the upstream (applyPassthroughCallerAuth).
+// and the caller's Authorization value separately. Headers excluded by the passthrough policy never
+// leave the gateway. Authorization is returned on its own because whether it is forwarded depends on
+// the upstream (applyPassthroughCallerAuth).
 func PassthroughSafeHeaders(ctx *fasthttp.RequestCtx) (map[string]string, string) {
 	safeHeaders := make(map[string]string)
+	var extraHeaderValues map[string][]string
 	var callerAuth string
 	ctx.Request.Header.All()(func(key, value []byte) bool {
 		keyStr := strings.ToLower(string(key))
@@ -3809,10 +3824,20 @@ func PassthroughSafeHeaders(ctx *fasthttp.RequestCtx) (map[string]string, string
 			if strings.HasPrefix(keyStr, "x-bf-") {
 				return true // drop internal gateway headers
 			}
+			if _, ok := safeHeaders[keyStr]; ok {
+				if extraHeaderValues == nil {
+					extraHeaderValues = make(map[string][]string)
+				}
+				extraHeaderValues[keyStr] = append(extraHeaderValues[keyStr], string(value))
+				return true
+			}
 			safeHeaders[keyStr] = string(value)
 		}
 		return true
 	})
+	for key, values := range extraHeaderValues {
+		safeHeaders[key] += ", " + strings.Join(values, ", ")
+	}
 	return safeHeaders, callerAuth
 }
 

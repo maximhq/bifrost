@@ -1,3 +1,10 @@
+[fix]: preserve repeated passthrough request headers [@Zzzisey](https://github.com/Zzzisey)
+
+## 🔒 Security
+
+- **Go 1.27.4** - Security release with fixes to `net/http` (a possible HTTP server crash, CVE-2026-97054), cgo, the go command, the compiler and the linker. Bifrost now builds with Go 1.27.4, and the Docker images (`Dockerfile`, `Dockerfile.local`, `Dockerfile.redhat`) move to `golang:1.27.4-alpine3.24`. Custom Go plugins must be rebuilt with Go 1.27.4 to load.
+- **Dependency security updates** - `golang.org/x/net` 0.62.0 (CVE-2026-78661 excessive resource use parsing HTML, CVE-2026-97045 incorrect HTML rendering), `github.com/klauspost/compress` 1.20.3 (CVE-2026-116591 crash processing compressed data) and `github.com/andybalholm/brotli` 1.2.8 (CVE-2026-111497 excessive memory use decompressing data).
+
 ## ✨ Features
 
 - **Model Routers** - Named model routers classify each request into SIMPLE, MEDIUM or COMPLEX with a semantic, decision-model or LLM classifier, and send each tier to its own weighted provider/model/key targets with fallbacks. A router takes the requests its routing matches (global, team, customer, virtual key or user scope, an optional CEL condition and a priority) after the routing rules run. Routers are managed from the new Routers section in the dashboard, under `/api/routing/model-routers`, or in config.json, and request logs record which router routed each request. The existing Complexity Router config keeps filling `complexity_tier` for routing rules unchanged, and the router page warns about routing rules that still read `complexity_tier`
@@ -42,6 +49,9 @@
 
 ## 🐞 Fixed
 
+- **Anthropic Passthrough Header Forwarding** - Claude Code API-key requests on `/v1/messages` now merge whitelisted Anthropic passthrough headers (`anthropic-beta`, `anthropic-version`, `anthropic-dangerous-direct-browser-access`) into existing `BifrostContextKeyExtraHeaders` instead of overwriting them, preserving headers forwarded via `header_filter_config.allowlist` (such as `User-Agent`) or `x-bf-eh-*`
+- **A2A Push Relay Startup** - The HTTP server initializes tracing before the relay's first cleanup, fixing a startup data race for programs that embed Bifrost
+- **Custom Provider Prefixes on Create** - A provider created through the API resolves by its `name/model` prefix as soon as its configuration is stored, so requests sent during the post-create reload and model discovery are no longer load balanced to another provider. A create that is rolled back also stops any workers such a request started
 - **Mid-Conversation System Reminders** - Claude Code's trailing system reminder now keeps one form (native or `<system-reminder>`) across turns, decided from the messages actually sent. On Bedrock InvokeModel the changing form had invalidated the prompt cache every turn, cutting cached input and raising cost. The `<system-reminder>` envelope also drops its trailing newline, and the cache breakpoint stays on the marked block. Native placement is now controlled by the `supports_native_mid_conversation_system` datasheet field
 - **Vertex Prompt Cache Misses** - Vertex Claude request bodies always end with `tools`, `system`, `messages`, so turn-to-turn cache reads no longer miss when a client sends `messages` first
 - **Cached Tokens Counted Twice** - Anthropic streaming usage, on chat and Responses streams and on the passthrough route, counts each cached prompt token once, including upstreams such as kimi-code that report the cache split on `message_delta` (thanks [@is911](https://github.com/is911) and [@wangkanai](https://github.com/wangkanai)!)
@@ -82,6 +92,7 @@
   </Note>
 - **Large File Uploads** - Multipart uploads are streamed to temp files and on to the provider instead of being held in memory, on the Files API (OpenAI, Azure), passthrough routes and transport plugins. Body size limits and their 413 still apply
 - **Virtual Key Budgets** - Updating the budget of a config.json virtual key no longer fails with `invalid reset duration format` (thanks [@High-PO](https://github.com/High-PO)!). Moving a quarterly budget to another window, or updating a team's or customer's rate-limit maximum alone, no longer fails with a 500, and a budget window added with Reset Usage starts at zero
+- **Virtual Key Active Defaults** - Editing a config.json key with `is_active` omitted preserves its stored state. The dashboard shows keys with a missing or null `is_active` as active (thanks [@Constantine3](https://github.com/Constantine3)!)
 - **Team and Customer Saves** - Saving a customer or team no longer rewrites its teams, virtual keys or customer, and a team's virtual keys are charged to its new customer right after the change
 - **Duplicate Provider Configs** - A virtual key naming the same provider twice is refused with a 400
 - **MCP OAuth Consent** - The consent page no longer gets stuck when an expired SSO session is refreshed mid-flow, and abandoned client registrations are kept long enough for clients to retry
@@ -104,6 +115,7 @@
 
 ## 🗄️ Database Migrations
 
+- `normalize_virtual_key_is_active` sets legacy NULL active states to `true` during startup. The migration is irreversible because repaired keys and previously active keys have the same stored value.
 <Warning>
 This release adds columns to the `logs` table (`logs_add_model_routing_columns`) and the `agent_logs` table (`agent_logs_add_caller_correlation_id_column`). Bifrost handles concurrent access on the application side, but on large log tables the change still takes locks and adds load. Deploy during a low-traffic window.
 </Warning>
@@ -131,8 +143,9 @@ This release adds columns to the `logs` table (`logs_add_model_routing_columns`)
 - **logs_add_model_routing_suggestion_tables** - Creates the log-store tables for phrase suggestions. Reversible: rolls back by dropping the tables.
 - **logs_add_model_routing_columns** - Adds model router columns to `logs`. Non-reversible once any log records a router: the router a request was routed by cannot be recaptured, so the rollback refuses while one does.
 - **logs_tune_retention_autovacuum** - Sets `autovacuum_vacuum_scale_factor=0.01` and `autovacuum_vacuum_threshold=10000` on the Postgres retention tables. Reversible: rolls back by resetting the options.
+- **MCP client config hash includes tool pricing** (boot-time data update, no schema change) - On the first boot, each config.json MCP client that declares `tool_pricing` and whose config.json entry is unchanged keeps its stored row, including dashboard edits, gets any tool price the row lacks filled from config.json (a stored price wins), and has its stored config hash moved to the new form once. Clients without `tool_pricing` are not touched. Rolling back, or a node on an earlier release booting after an upgraded node has, re-applies those clients from config.json once, because the earlier hash no longer matches, which overwrites dashboard edits to their other fields. From this release, changing a price a config.json MCP client already declares in `tool_pricing` counts as a change to that client, so the next boot applies the client from config.json, as for any other field. Adding `tool_pricing` to a config.json client that declared none only adds the prices the stored client lacks: a price already set from the dashboard or API is kept, as in earlier releases.
 
-All new migrations add tables, nullable columns or indexes and never rewrite existing rows, so they are safe for a rolling deploy.
+All new migrations add tables, nullable columns or indexes and never rewrite existing rows, so they are safe for a rolling deploy. The MCP client hash update above is the one boot-time row write: on the first boot, each such client with a tool price to fill gets one row update, through the normal MCP client update, that carries its stored fields, the filled prices and the new hash; a client with nothing to fill only has its stored hash moved.
 
 ## 🐙 Closed GitHub Issues
 

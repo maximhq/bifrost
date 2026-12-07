@@ -1645,3 +1645,113 @@ func TestMigrationTuneRetentionAutovacuum_SQLite(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, migrationTuneRetentionAutovacuum(context.Background(), db, testLogger{}))
 }
+
+// relay_logs.job_id becomes text, so a job id of any length fits the start and job rows; run again it
+// changes nothing.
+func TestMigrationRelayLogWidenJobID_Postgres(t *testing.T) {
+	db := trySetupPostgresDB(t)
+	if db == nil {
+		t.Skip("postgres not available")
+	}
+	db.Exec("DROP TABLE IF EXISTS relay_logs CASCADE")
+	t.Cleanup(func() { db.Exec("DROP TABLE IF EXISTS relay_logs CASCADE") })
+	require.NoError(t, db.Exec(`CREATE TABLE relay_logs (id VARCHAR(255) PRIMARY KEY, job_id VARCHAR(255))`).Error)
+	require.NoError(t, db.Exec(`CREATE INDEX idx_relay_logs_job_id ON relay_logs (job_id)`).Error)
+	db.Exec(`DELETE FROM migrations WHERE id = 'relay_logs_widen_job_id'`)
+	long := strings.Repeat("j", 600)
+	insert := `INSERT INTO relay_logs (id, job_id) VALUES (?, ?)`
+	require.Error(t, db.Exec(insert, "a", long).Error, "varchar(255) refuses it before the migration")
+	require.NoError(t, migrationRelayLogWidenJobID(context.Background(), db, testLogger{}))
+	require.NoError(t, db.Exec(insert, "a", long).Error)
+	var found int64
+	require.NoError(t, db.Raw(`SELECT COUNT(*) FROM relay_logs WHERE job_id = ?`, long).Scan(&found).Error)
+	assert.Equal(t, int64(1), found, "the row is found by its full job id")
+	db.Exec(`DELETE FROM migrations WHERE id = 'relay_logs_widen_job_id'`)
+	require.NoError(t, migrationRelayLogWidenJobID(context.Background(), db, testLogger{}), "running it again is a no-op")
+}
+
+// One migration adds job_debug and makes job_status text, so a status past 64 characters fits; run
+// again it changes nothing.
+func TestMigrationRelayLogJobColumns_Postgres(t *testing.T) {
+	db := trySetupPostgresDB(t)
+	if db == nil {
+		t.Skip("postgres not available")
+	}
+	db.Exec("DROP TABLE IF EXISTS relay_logs CASCADE")
+	t.Cleanup(func() { db.Exec("DROP TABLE IF EXISTS relay_logs CASCADE") })
+	require.NoError(t, db.Exec(`CREATE TABLE relay_logs (id VARCHAR(255) PRIMARY KEY, job_status VARCHAR(64))`).Error)
+	db.Exec(`DELETE FROM migrations WHERE id = 'relay_logs_add_job_debug_widen_job_status'`)
+	long := strings.Repeat("s", 200)
+	insert := `INSERT INTO relay_logs (id, job_status) VALUES ('a', ?)`
+	require.Error(t, db.Exec(insert, long).Error, "varchar(64) refuses it before the migration")
+	require.NoError(t, migrationRelayLogJobColumns(context.Background(), db, testLogger{}))
+	require.NoError(t, db.Exec(insert, long).Error)
+	assert.True(t, db.Migrator().HasColumn(&RelayLog{}, "job_debug"), "job_debug is added in the same step")
+	db.Exec(`DELETE FROM migrations WHERE id = 'relay_logs_add_job_debug_widen_job_status'`)
+	require.NoError(t, migrationRelayLogJobColumns(context.Background(), db, testLogger{}), "running it again is a no-op")
+}
+
+// TestObjectStoreIDColumnMigration pins logs_add_object_store_id_column: every offloading table gains object_store_id,
+// a rerun is a no-op, and rollback drops it.
+func TestObjectStoreIDColumnMigration(t *testing.T) {
+	ctx := context.Background()
+	store, err := newSqliteLogStore(ctx, &SQLiteConfig{Path: filepath.Join(t.TempDir(), "object-store-id.db")}, testLogger{})
+	require.NoError(t, err)
+	db := store.db
+	for _, model := range objectStoreIDColumnModels {
+		require.True(t, db.Migrator().HasColumn(model, "object_store_id"), "%T.object_store_id is created", model)
+		require.NoError(t, db.Migrator().DropColumn(model, "object_store_id"))
+	}
+	require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", "logs_add_object_store_id_column").Error)
+	require.NoError(t, migrationAddObjectStoreIDColumn(ctx, db, testLogger{}))
+	for _, model := range objectStoreIDColumnModels {
+		assert.True(t, db.Migrator().HasColumn(model, "object_store_id"), "%T.object_store_id is added to an existing table", model)
+	}
+	require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", "logs_add_object_store_id_column").Error)
+	require.NoError(t, migrationAddObjectStoreIDColumn(ctx, db, testLogger{}), "a rerun over an existing column succeeds")
+
+	require.NoError(t, objectStoreIDColumnMigration(ctx, testLogger{}).Rollback(db))
+	for _, model := range objectStoreIDColumnModels {
+		assert.False(t, db.Migrator().HasColumn(model, "object_store_id"), "%T.object_store_id is dropped on rollback", model)
+	}
+}
+
+// TestObjectStoreIDColumnMigration_NonRollbackable pins that the rollback is refused while any row names a store:
+// dropping the column would send that row's reads and deletes to the local bucket.
+func TestObjectStoreIDColumnMigration_NonRollbackable(t *testing.T) {
+	ctx := context.Background()
+	store, err := newSqliteLogStore(ctx, &SQLiteConfig{Path: filepath.Join(t.TempDir(), "object-store-id.db")}, testLogger{})
+	require.NoError(t, err)
+	db := store.db
+	now := time.Now().UTC()
+	require.NoError(t, db.Create(&RelayLog{ID: "relay-1", RequestID: "relay-1", RelayName: "r", Status: RelayLogStatusSuccess, Timestamp: now, CreatedAt: now}).Error)
+	require.NoError(t, db.Model(&RelayLog{}).Where("id = ?", "relay-1").Update("object_store_id", "eu").Error)
+
+	err = objectStoreIDColumnMigration(ctx, testLogger{}).Rollback(db)
+	require.Error(t, err, "rollback must refuse while object_store_id holds a value")
+	assert.Contains(t, err.Error(), "non-rollbackable")
+	for _, model := range objectStoreIDColumnModels {
+		assert.True(t, db.Migrator().HasColumn(model, "object_store_id"), "%T.object_store_id survives a refused rollback", model)
+	}
+}
+
+// TestObjectStoreIDColumnMigration_Postgres runs the migration on Postgres tables that predate it.
+func TestObjectStoreIDColumnMigration_Postgres(t *testing.T) {
+	db := trySetupPostgresDB(t)
+	if db == nil {
+		t.Skip("Postgres not available")
+	}
+	ctx := context.Background()
+	for _, model := range objectStoreIDColumnModels {
+		require.NoError(t, db.Migrator().AutoMigrate(model))
+		if db.Migrator().HasColumn(model, "object_store_id") {
+			require.NoError(t, db.Migrator().DropColumn(model, "object_store_id"))
+		}
+	}
+	require.NoError(t, db.Exec("CREATE TABLE IF NOT EXISTS migrations (id VARCHAR(255) PRIMARY KEY)").Error)
+	require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", "logs_add_object_store_id_column").Error)
+	require.NoError(t, migrationAddObjectStoreIDColumn(ctx, db, testLogger{}))
+	for _, model := range objectStoreIDColumnModels {
+		assert.True(t, db.Migrator().HasColumn(model, "object_store_id"), "%T.object_store_id is added on Postgres", model)
+	}
+}
