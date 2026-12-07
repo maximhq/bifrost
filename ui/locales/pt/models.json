@@ -1178,7 +1178,8 @@
 			"1d": "Diário",
 			"1w": "Semanal",
 			"1M": "Mensal",
-			"1Q": "Trimestralmente"
+			"1Q": "Trimestralmente",
+			"never": "Nunca"
 		},
 		"searchHintWithUser": "nome, utilizador, equipa, cliente ou metadados",
 		"searchHintWithoutUser": "nome, equipa, cliente ou metadados",
@@ -1227,6 +1228,8 @@
 		"budgetOverrides": "Sobreposições de orçamento",
 		"budgetOverridesHelp": "Adicione capacidade temporária sem alterar os orçamentos base configurados acima.",
 		"resetsEvery": "repor a cada {{period}}",
+		"neverResets": "nunca é reposto",
+		"lifetimeWindow": "vitalício",
 		"baseAmount": "Base de {{amount}}",
 		"effectiveAmount": "efetivo {{amount}}",
 		"reassignTeamTitle": "Reatribuir a uma equipa diferente?",

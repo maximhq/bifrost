@@ -646,6 +646,7 @@
 	},
 	"duration": {
 		"unknown": "Unbekannt",
+		"never": "nie",
 		"second_one": "{{count}} Sekunde",
 		"second_other": "{{count}} Sekunden",
 		"minute_one": "{{count}} Minute",

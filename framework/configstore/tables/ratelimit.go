@@ -13,13 +13,13 @@ type TableRateLimit struct {
 
 	// Token limits with flexible duration
 	TokenMaxLimit      *int64    `gorm:"default:null" json:"token_max_limit,omitempty"`          // Maximum tokens allowed
-	TokenResetDuration *string   `gorm:"type:varchar(50)" json:"token_reset_duration,omitempty"` // e.g., "30s", "5m", "1h", "1d", "1w", "1M", "1Y"
+	TokenResetDuration *string   `gorm:"type:varchar(50)" json:"token_reset_duration,omitempty"` // e.g., "30s", "5m", "1h", "1d", "1w", "1M", "1Y", or "never"
 	TokenCurrentUsage  int64     `gorm:"default:0" json:"token_current_usage"`                   // Current token usage
 	TokenLastReset     time.Time `gorm:"index" json:"token_last_reset"`                          // Last time token counter was reset
 
 	// Request limits with flexible duration
 	RequestMaxLimit      *int64    `gorm:"default:null" json:"request_max_limit,omitempty"`          // Maximum requests allowed
-	RequestResetDuration *string   `gorm:"type:varchar(50)" json:"request_reset_duration,omitempty"` // e.g., "30s", "5m", "1h", "1d", "1w", "1M", "1Y"
+	RequestResetDuration *string   `gorm:"type:varchar(50)" json:"request_reset_duration,omitempty"` // e.g., "30s", "5m", "1h", "1d", "1w", "1M", "1Y", or "never"
 	RequestCurrentUsage  int64     `gorm:"default:0" json:"request_current_usage"`                   // Current request usage
 	RequestLastReset     time.Time `gorm:"index" json:"request_last_reset"`                          // Last time request counter was reset
 
@@ -47,7 +47,7 @@ func (TableRateLimit) TableName() string { return "governance_rate_limits" }
 // BeforeSave hook for RateLimit to validate reset duration formats
 func (rl *TableRateLimit) BeforeSave(tx *gorm.DB) error {
 	// Validate token reset duration if provided
-	if rl.TokenResetDuration != nil {
+	if rl.TokenResetDuration != nil && !IsNeverResetDuration(*rl.TokenResetDuration) {
 		if d, err := ParseDuration(*rl.TokenResetDuration); err != nil {
 			return fmt.Errorf("invalid token reset duration format: %s", *rl.TokenResetDuration)
 		} else if d <= 0 {
@@ -56,7 +56,7 @@ func (rl *TableRateLimit) BeforeSave(tx *gorm.DB) error {
 	}
 
 	// Validate request reset duration if provided
-	if rl.RequestResetDuration != nil {
+	if rl.RequestResetDuration != nil && !IsNeverResetDuration(*rl.RequestResetDuration) {
 		if d, err := ParseDuration(*rl.RequestResetDuration); err != nil {
 			return fmt.Errorf("invalid request reset duration format: %s", *rl.RequestResetDuration)
 		} else if d <= 0 {

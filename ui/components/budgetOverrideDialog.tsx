@@ -5,8 +5,15 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { getErrorMessage } from "@/lib/store/apis/baseApi";
 import { Budget, BudgetOverrideRequest } from "@/lib/types/governance";
+import { isNeverResetDuration } from "@/lib/constants/governance";
 import { budgetOverrideFormSchema } from "@/lib/types/schemas";
-import { formatCurrency, getBudgetOverrideValidUntil, getEffectiveBudgetLimit, hasActiveBudgetOverride } from "@/lib/utils/governance";
+import {
+	formatCurrency,
+	getBudgetOverrideValidUntil,
+	getEffectiveBudgetLimit,
+	hasActiveBudgetOverride,
+	offersCyclesOverride,
+} from "@/lib/utils/governance";
 import { Pencil, Plus } from "lucide-react";
 import { FormEvent, useEffect, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
@@ -25,6 +32,9 @@ interface BudgetOverrideDialogProps {
 export function BudgetOverrideDialog({ budget, onSave, onRemove, disabled, calendarAligned }: BudgetOverrideDialogProps) {
 	const { t } = useTranslation("governance");
 	const active = hasActiveBudgetOverride(budget);
+	// A never-resetting budget closes no cycles, so new overrides on it default to forever.
+	const neverResets = isNeverResetDuration(budget.reset_duration);
+	const showCycles = offersCyclesOverride(budget);
 	const [open, setOpen] = useState(false);
 	const [amount, setAmount] = useState("");
 	const [mode, setMode] = useState<"cycles" | "forever">("cycles");
@@ -36,10 +46,10 @@ export function BudgetOverrideDialog({ budget, onSave, onRemove, disabled, calen
 	useEffect(() => {
 		if (!open) return;
 		setAmount(active ? String(budget.override_amount) : "");
-		setMode(active && budget.override_mode ? budget.override_mode : "cycles");
+		setMode(active && budget.override_mode ? budget.override_mode : neverResets ? "forever" : "cycles");
 		setCycles(active && budget.override_mode === "cycles" ? String(budget.override_cycles_remaining ?? 1) : "1");
 		setError(null);
-	}, [active, budget.override_amount, budget.override_cycles_remaining, budget.override_mode, open]);
+	}, [active, budget.override_amount, budget.override_cycles_remaining, budget.override_mode, neverResets, open]);
 
 	const handleSubmit = async (event: FormEvent) => {
 		event.preventDefault();
@@ -136,7 +146,7 @@ export function BudgetOverrideDialog({ budget, onSave, onRemove, disabled, calen
 									<SelectValue />
 								</SelectTrigger>
 								<SelectContent className="rounded-sm">
-									<SelectItem value="cycles">{t("budgetOverride.modeCycles")}</SelectItem>
+									{showCycles ? <SelectItem value="cycles">{t("budgetOverride.modeCycles")}</SelectItem> : null}
 									<SelectItem value="forever">{t("budgetOverride.modeForever")}</SelectItem>
 								</SelectContent>
 							</Select>

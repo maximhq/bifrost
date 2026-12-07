@@ -1,4 +1,4 @@
-import { supportsCalendarAlignment } from "@/lib/constants/governance";
+import { isNeverResetDuration, supportsCalendarAlignment } from "@/lib/constants/governance";
 import i18n from "@/lib/i18n";
 import type { ParseKeys } from "i18next";
 
@@ -18,6 +18,7 @@ const RESET_UNIT_KEYS: Record<string, ParseKeys<"common">> = {
  */
 export function parseResetPeriod(duration: string): string {
 	if (!duration) return i18n.t("duration.unknown");
+	if (isNeverResetDuration(duration)) return i18n.t("duration.never");
 
 	const timeValue = parseInt(duration.slice(0, -1));
 	const timeUnit = duration.slice(-1);
@@ -47,6 +48,15 @@ export interface BudgetOverrideFields {
 export function hasActiveBudgetOverride(budget: BudgetOverrideFields): boolean {
 	if (!budget.override_amount || budget.override_amount <= 0) return false;
 	return budget.override_mode === "forever" || (budget.override_mode === "cycles" && (budget.override_cycles_remaining ?? 0) > 0);
+}
+
+/**
+ * Returns whether the override dialogs offer cycles mode. A never budget closes no
+ * cycles, so new grants on it are forever; a cycles grant it already holds lasts until
+ * removed and stays selectable so the dialog can show it.
+ */
+export function offersCyclesOverride(budget: BudgetOverrideFields & { reset_duration?: string }): boolean {
+	return !isNeverResetDuration(budget.reset_duration) || (hasActiveBudgetOverride(budget) && budget.override_mode === "cycles");
 }
 
 /** Returns the base limit plus the active additive override. */
@@ -165,6 +175,7 @@ const shortDurationLabels: Record<string, string> = {
 	"1d": "/day",
 	"1w": "/wk",
 	"1M": "/mo",
+	never: "/lifetime",
 };
 
 /**

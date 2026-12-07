@@ -1178,7 +1178,8 @@
 			"1d": "每天",
 			"1w": "每週",
 			"1M": "每月",
-			"1Q": "每季度"
+			"1Q": "每季度",
+			"never": "永不重置"
 		},
 		"searchHintWithUser": "名稱、使用者、團隊、客戶或元數據",
 		"searchHintWithoutUser": "名稱、團隊、客戶或元數據",
@@ -1227,6 +1228,8 @@
 		"budgetOverrides": "預算覆蓋",
 		"budgetOverridesHelp": "在不更改上方基礎預算的情況下增加臨時額度。",
 		"resetsEvery": "每 {{period}} 重置",
+		"neverResets": "永不重置",
+		"lifetimeWindow": "永久",
 		"baseAmount": "基礎 {{amount}}",
 		"effectiveAmount": "有效 {{amount}}",
 		"reassignTeamTitle": "重新分配到另一個團隊？",

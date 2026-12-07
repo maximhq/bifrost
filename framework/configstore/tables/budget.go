@@ -40,7 +40,7 @@ type BudgetResetConfig struct {
 type TableBudget struct {
 	ID            string    `gorm:"primaryKey;type:varchar(255)" json:"id"`
 	MaxLimit      float64   `gorm:"not null" json:"max_limit"`                       // Maximum budget in dollars
-	ResetDuration string    `gorm:"type:varchar(50);not null" json:"reset_duration"` // e.g., "30s", "5m", "1h", "1d", "1w", "1M", "1Y"
+	ResetDuration string    `gorm:"type:varchar(50);not null" json:"reset_duration"` // e.g., "30s", "5m", "1h", "1d", "1w", "1M", "1Y", or "never"
 	LastReset     time.Time `gorm:"index" json:"last_reset"`                         // Last time budget was reset
 	CurrentUsage  float64   `gorm:"default:0" json:"current_usage"`                  // Current usage in dollars
 
@@ -218,13 +218,13 @@ func (b *TableBudget) AfterFind(tx *gorm.DB) error {
 // happens for budgets that were loaded straight from a config file and never
 // round-tripped through the database. Such a budget still resets on a stable
 // cadence; it just anchors on its own last reset rather than its creation.
-// Returns LastReset unchanged when the duration is missing, unparseable or
-// non-positive, so callers comparing against LastReset see "not due".
+// Returns LastReset unchanged when the duration is missing, "never", unparseable
+// or non-positive, so callers comparing against LastReset see "not due".
 func (b *TableBudget) WindowStart(now time.Time) time.Time {
 	if b == nil {
 		return time.Time{}
 	}
-	if b.ResetDuration == "" {
+	if b.ResetDuration == "" || IsNeverResetDuration(b.ResetDuration) {
 		return b.LastReset
 	}
 	if b.IsCalendarAligned && IsCalendarAlignableDuration(b.ResetDuration) {
@@ -398,7 +398,8 @@ const boundaryJitterTolerance = time.Millisecond
 // anchored grant or when LastReset has not advanced past the anchor, so a node
 // whose LastReset briefly lags the anchor never reports negative consumption.
 func (b *TableBudget) WindowsSinceAnchor() int {
-	if b == nil || b.OverrideAnchorReset == nil || b.ResetDuration == "" {
+	// A never budget closes no windows, so a cycles override on it lasts until removed.
+	if b == nil || b.OverrideAnchorReset == nil || b.ResetDuration == "" || IsNeverResetDuration(b.ResetDuration) {
 		return 0
 	}
 	anchor := *b.OverrideAnchorReset
@@ -529,11 +530,13 @@ func (b *TableBudget) BeforeSave(tx *gorm.DB) error {
 	if owners > 1 {
 		return fmt.Errorf("budget cannot have more than one owner (team/virtual key/provider config/model config/customer/business unit)")
 	}
-	// Validate that ResetDuration is in correct format (e.g., "30s", "5m", "1h", "1d", "1w", "1M", "1Q", "1Y")
-	if d, err := ParseDuration(b.ResetDuration); err != nil {
-		return fmt.Errorf("invalid reset duration format: %s", b.ResetDuration)
-	} else if d <= 0 {
-		return fmt.Errorf("reset duration must be > 0: %s", b.ResetDuration)
+	// Validate that ResetDuration is in correct format (e.g., "30s", "5m", "1h", "1d", "1w", "1M", "1Q", "1Y", "never")
+	if !IsNeverResetDuration(b.ResetDuration) {
+		if d, err := ParseDuration(b.ResetDuration); err != nil {
+			return fmt.Errorf("invalid reset duration format: %s", b.ResetDuration)
+		} else if d <= 0 {
+			return fmt.Errorf("reset duration must be > 0: %s", b.ResetDuration)
+		}
 	}
 	// Validate that MaxLimit is not negative (budgets should be positive)
 	if b.MaxLimit < 0 {

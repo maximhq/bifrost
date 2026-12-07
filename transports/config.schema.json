@@ -1108,7 +1108,7 @@
               },
               "reset_duration": {
                 "type": "string",
-                "description": "Budget reset duration (e.g., '30s', '5m', '1h', '1d', '1w', '1M', '1Q', '1Y')"
+                "description": "Budget reset duration (e.g., '30s', '5m', '1h', '1d', '1w', '1M', '1Q', '1Y'), or 'never' for a budget that never resets on its own"
               },
               "reset_config": {
                 "type": "object",
@@ -1331,7 +1331,7 @@
               },
               "token_reset_duration": {
                 "type": "string",
-                "description": "Token reset duration (e.g., '30s', '5m', '1h', '1d', '1w', '1M', '1Y')"
+                "description": "Token reset duration (e.g., '30s', '5m', '1h', '1d', '1w', '1M', '1Y'), or 'never' for a counter that never resets on its own"
               },
               "token_current_usage": {
                 "type": "integer",
@@ -1349,7 +1349,7 @@
               },
               "request_reset_duration": {
                 "type": "string",
-                "description": "Request reset duration (e.g., '30s', '5m', '1h', '1d', '1w', '1M', '1Y')"
+                "description": "Request reset duration (e.g., '30s', '5m', '1h', '1d', '1w', '1M', '1Y'), or 'never' for a counter that never resets on its own"
               },
               "request_current_usage": {
                 "type": "integer",
@@ -14603,7 +14603,7 @@
         },
         "reset_duration": {
           "type": "string",
-          "description": "Reset window, e.g. \"1M\", \"1h\", \"1Q\""
+          "description": "Reset window, e.g. \"1M\", \"1h\", \"1Q\", or \"never\""
         },
         "reset_config": {
           "type": "object",
@@ -14644,7 +14644,7 @@
         },
         "token_reset_duration": {
           "type": "string",
-          "description": "Token reset window, e.g. \"1M\", \"1h\""
+          "description": "Token reset window, e.g. \"1M\", \"1h\", or \"never\""
         },
         "request_max_limit": {
           "type": "integer",
@@ -14652,7 +14652,7 @@
         },
         "request_reset_duration": {
           "type": "string",
-          "description": "Request reset window, e.g. \"1M\", \"1h\""
+          "description": "Request reset window, e.g. \"1M\", \"1h\", or \"never\""
         },
         "calendar_aligned": {
           "type": "boolean",
@@ -15106,7 +15106,7 @@
         },
         "reset_duration": {
           "type": "string",
-          "description": "Reset window, e.g. \"1M\", \"1h\", \"1Q\". Also what pairs a declared budget with its stored row on a change."
+          "description": "Reset window, e.g. \"1M\", \"1h\", \"1Q\", or \"never\". Also what pairs a declared budget with its stored row on a change."
         },
         "reset_config": {
           "type": "object",
@@ -15139,7 +15139,7 @@
         },
         "token_reset_duration": {
           "type": "string",
-          "description": "Token reset window, e.g. \"1M\", \"1h\""
+          "description": "Token reset window, e.g. \"1M\", \"1h\", or \"never\""
         },
         "request_max_limit": {
           "type": "integer",
@@ -15148,7 +15148,7 @@
         },
         "request_reset_duration": {
           "type": "string",
-          "description": "Request reset window, e.g. \"1M\", \"1h\""
+          "description": "Request reset window, e.g. \"1M\", \"1h\", or \"never\""
         }
       },
       "dependentRequired": {

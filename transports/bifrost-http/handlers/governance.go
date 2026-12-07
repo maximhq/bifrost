@@ -755,20 +755,24 @@ func resetBudgetUsageIfRequested(budget *configstoreTables.TableBudget, reset bo
 	budget.LastReset = budgetLastReset(calendarAligned, budget)
 }
 
+// compareBudgetRequestDurations orders budget requests shortest window first,
+// with "never" last, falling back to the raw string.
 func compareBudgetRequestDurations(left, right CreateBudgetRequest) bool {
-	leftDuration, leftErr := configstoreTables.ParseDuration(left.ResetDuration)
-	rightDuration, rightErr := configstoreTables.ParseDuration(right.ResetDuration)
+	leftDuration, leftErr := configstoreTables.ResetDurationRank(left.ResetDuration)
+	rightDuration, rightErr := configstoreTables.ResetDurationRank(right.ResetDuration)
 	if leftErr == nil && rightErr == nil && leftDuration != rightDuration {
 		return leftDuration < rightDuration
 	}
 	return left.ResetDuration < right.ResetDuration
 }
 
+// inheritUsageFromClosestShorterBudget seeds a new budget with the usage of the
+// longest existing budget shorter than it, so adding a longer window keeps spend.
 func inheritUsageFromClosestShorterBudget(budget *configstoreTables.TableBudget, existing []configstoreTables.TableBudget, reset bool) {
 	if reset {
 		return
 	}
-	targetDuration, err := configstoreTables.ParseDuration(budget.ResetDuration)
+	targetDuration, err := configstoreTables.ResetDurationRank(budget.ResetDuration)
 	if err != nil {
 		return
 	}
@@ -777,7 +781,7 @@ func inheritUsageFromClosestShorterBudget(budget *configstoreTables.TableBudget,
 	var closestDuration time.Duration
 	for i := range existing {
 		candidate := &existing[i]
-		candidateDuration, err := configstoreTables.ParseDuration(candidate.ResetDuration)
+		candidateDuration, err := configstoreTables.ResetDurationRank(candidate.ResetDuration)
 		if err != nil || candidateDuration >= targetDuration {
 			continue
 		}
@@ -1040,8 +1044,8 @@ func ReconcileOwnedBudgets(ctx context.Context, store configstore.ConfigStore, t
 		if b.MaxLimit <= 0 {
 			return nil, &badRequestError{err: fmt.Errorf("budget max_limit must be greater than zero: %.2f", b.MaxLimit)}
 		}
-		if d, err := configstoreTables.ParseDuration(b.ResetDuration); err != nil || d <= 0 {
-			return nil, &badRequestError{err: fmt.Errorf("invalid reset duration (must be a positive duration): %s", b.ResetDuration)}
+		if err := configstoreTables.ValidateResetDuration(b.ResetDuration); err != nil {
+			return nil, &badRequestError{err: fmt.Errorf("invalid reset duration (must be a positive duration or 'never'): %s", b.ResetDuration)}
 		}
 		if seenDurations[b.ResetDuration] {
 			return nil, &badRequestError{err: fmt.Errorf("duplicate reset_duration in budgets: %s", b.ResetDuration)}
@@ -2338,8 +2342,8 @@ func (h *GovernanceHandler) createVirtualKey(ctx *fasthttp.RequestCtx) {
 				SendError(ctx, 400, fmt.Sprintf("Budget max_limit cannot be negative: %.2f", b.MaxLimit))
 				return
 			}
-			if d, err := configstoreTables.ParseDuration(b.ResetDuration); err != nil || d <= 0 {
-				SendError(ctx, 400, fmt.Sprintf("Invalid reset duration (must be a positive duration): %s", b.ResetDuration))
+			if err := configstoreTables.ValidateResetDuration(b.ResetDuration); err != nil {
+				SendError(ctx, 400, fmt.Sprintf("Invalid reset duration (must be a positive duration or 'never'): %s", b.ResetDuration))
 				return
 			}
 			if seenDurations[b.ResetDuration] {
@@ -3621,8 +3625,8 @@ func (h *GovernanceHandler) createTeam(ctx *fasthttp.RequestCtx) {
 			if b.MaxLimit < 0 {
 				return &badRequestError{err: fmt.Errorf("budget max_limit cannot be negative: %.2f", b.MaxLimit)}
 			}
-			if d, err := configstoreTables.ParseDuration(b.ResetDuration); err != nil || d <= 0 {
-				return &badRequestError{err: fmt.Errorf("invalid reset duration (must be a positive duration): %s", b.ResetDuration)}
+			if err := configstoreTables.ValidateResetDuration(b.ResetDuration); err != nil {
+				return &badRequestError{err: fmt.Errorf("invalid reset duration (must be a positive duration or 'never'): %s", b.ResetDuration)}
 			}
 			if seenDurations[b.ResetDuration] {
 				return &badRequestError{err: fmt.Errorf("duplicate reset_duration in budgets: %s", b.ResetDuration)}
@@ -4376,8 +4380,8 @@ func validateRateLimit(rateLimit *configstoreTables.TableRateLimit) error {
 		if rateLimit.TokenResetDuration == nil {
 			return fmt.Errorf("rate limit token reset duration is required")
 		}
-		if d, err := configstoreTables.ParseDuration(*rateLimit.TokenResetDuration); err != nil || d <= 0 {
-			return fmt.Errorf("invalid rate limit token reset duration (must be a positive duration): %s", *rateLimit.TokenResetDuration)
+		if err := configstoreTables.ValidateResetDuration(*rateLimit.TokenResetDuration); err != nil {
+			return fmt.Errorf("invalid rate limit token reset duration (must be a positive duration or 'never'): %s", *rateLimit.TokenResetDuration)
 		}
 	}
 	if rateLimit.RequestMaxLimit != nil && (*rateLimit.RequestMaxLimit < 0 || *rateLimit.RequestMaxLimit == 0) {
@@ -4388,8 +4392,8 @@ func validateRateLimit(rateLimit *configstoreTables.TableRateLimit) error {
 		if rateLimit.RequestResetDuration == nil {
 			return fmt.Errorf("rate limit request reset duration is required")
 		}
-		if d, err := configstoreTables.ParseDuration(*rateLimit.RequestResetDuration); err != nil || d <= 0 {
-			return fmt.Errorf("invalid rate limit request reset duration (must be a positive duration): %s", *rateLimit.RequestResetDuration)
+		if err := configstoreTables.ValidateResetDuration(*rateLimit.RequestResetDuration); err != nil {
+			return fmt.Errorf("invalid rate limit request reset duration (must be a positive duration or 'never'): %s", *rateLimit.RequestResetDuration)
 		}
 	}
 	return nil
@@ -4419,8 +4423,8 @@ func validateBudget(budget *configstoreTables.TableBudget) error {
 	if budget.ResetDuration == "" {
 		return fmt.Errorf("budget reset duration is required")
 	}
-	if d, err := configstoreTables.ParseDuration(budget.ResetDuration); err != nil || d <= 0 {
-		return fmt.Errorf("invalid budget reset duration (must be a positive duration): %s", budget.ResetDuration)
+	if err := configstoreTables.ValidateResetDuration(budget.ResetDuration); err != nil {
+		return fmt.Errorf("invalid budget reset duration (must be a positive duration or 'never'): %s", budget.ResetDuration)
 	}
 	if budget.ResetConfig != nil {
 		if !configstoreTables.IsQuarterlyDuration(budget.ResetDuration) {
@@ -4788,6 +4792,7 @@ func (h *GovernanceHandler) rejectModelConfigSpellingCollision(ctx *fasthttp.Req
 	return false
 }
 
+// createModelConfig handles POST /api/governance/model-configs.
 func (h *GovernanceHandler) createModelConfig(ctx *fasthttp.RequestCtx) {
 	var req CreateModelConfigRequest
 	if err := json.Unmarshal(ctx.PostBody(), &req); err != nil {
@@ -4862,8 +4867,8 @@ func (h *GovernanceHandler) createModelConfig(ctx *fasthttp.RequestCtx) {
 			SendError(ctx, 400, fmt.Sprintf("Budget max_limit cannot be negative: %.2f", req.Budgets[i].MaxLimit))
 			return
 		}
-		if d, err := configstoreTables.ParseDuration(req.Budgets[i].ResetDuration); err != nil || d <= 0 {
-			SendError(ctx, 400, fmt.Sprintf("Invalid reset duration (must be a positive duration): %s", req.Budgets[i].ResetDuration))
+		if err := configstoreTables.ValidateResetDuration(req.Budgets[i].ResetDuration); err != nil {
+			SendError(ctx, 400, fmt.Sprintf("Invalid reset duration (must be a positive duration or 'never'): %s", req.Budgets[i].ResetDuration))
 			return
 		}
 		if seenDurations[req.Budgets[i].ResetDuration] {
