@@ -582,17 +582,23 @@ func (s *testConfigStore) CreateOauthToken(_ context.Context, token *tables.Tabl
 	return nil
 }
 
-func (s *testConfigStore) GetMCPClientConfigByID(_ context.Context, id string) (*schemas.MCPClientConfig, error) {
+// GetMCPClientByID answers the row of the seeded client config, with the columns the provider reads.
+func (s *testConfigStore) GetMCPClientByID(_ context.Context, id string) (*tables.TableMCPClient, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.mcpClients == nil {
-		return nil, nil
-	}
 	cfg := s.mcpClients[id]
 	if cfg == nil {
 		return nil, nil
 	}
-	return cfg, nil
+	return &tables.TableMCPClient{
+		ClientID:            cfg.ID,
+		Name:                cfg.Name,
+		AuthType:            string(cfg.AuthType),
+		ConnectionString:    cfg.ConnectionString,
+		OauthConfigID:       cfg.OauthConfigID,
+		RequirePublicTarget: cfg.RequirePublicTarget,
+		TokenExchange:       cfg.TokenExchange,
+	}, nil
 }
 
 func (s *testConfigStore) GetMCPClientByOauthConfigID(_ context.Context, oauthConfigID string) (*tables.TableMCPClient, error) {

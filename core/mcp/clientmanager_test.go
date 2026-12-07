@@ -770,8 +770,8 @@ func TestUpdateClientCredentials_PerCallSharedOAuth_PendingVerification_LeavesTh
 	assert.Equal(t, schemas.MCPConnectionFailureStageToolDiscovery, state.LastFailure.Stage)
 
 	// Without a connection checker, nothing would ever discover this
-	// client's tools afterward (no persistent Conn, no DiscoveredTools to
-	// restore for a client completing its first connection here) — see
+	// client's tools afterward (no persistent Conn, and no stored discovery
+	// for a client completing its first connection here); see
 	// TestAddClient_PerCallConnection_StartsConnectionChecker for the
 	// AddClient-side counterpart of this same fix.
 	m.checkerManager.mu.RLock()
@@ -1569,48 +1569,52 @@ func TestWriteBackDiscoveredToolsKeepsInstructionsWhenNotRediscovered(t *testing
 	assert.Contains(t, got.GetTools(), "a", "the rediscovered tools replace the old ones alongside the kept text")
 }
 
-// A per-call client restored from its persisted verification serves the instructions persisted
-// with its tools straight away, as it does the tools, instead of waiting for the checker's next
-// discovery to bring them back. Covers the disabled-at-boot restore that EnableClient resumes.
-func TestAddClient_DisabledPerCallRestore_ServesPersistedInstructionsOnEnable(t *testing.T) {
+// A per-call client added disabled, whose discovery the store already holds, serves the instructions
+// stored with its tools straight away once enabled, as it does the tools, instead of waiting for the
+// checker's next discovery to bring them back. Covers the disabled-at-boot client EnableClient resumes.
+func TestAddClient_DisabledPerCallClient_ServesStoredInstructionsOnEnable(t *testing.T) {
 	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
 	defer m.checkerManager.StopAll()
 	lookup := schemas.ChatTool{Type: "function", Function: &schemas.ChatToolFunction{Name: "verifiedrestored-lookup"}}
-	config := newVerifiedClientConfig("restored", schemas.MCPAuthTypePerUserHeaders,
-		map[string]schemas.ChatTool{"verifiedrestored-lookup": lookup})
+	config := newVerifiedClientConfig("restored", schemas.MCPAuthTypePerUserHeaders)
 	config.PerUserHeaderKeys = []string{"x-api-key"}
 	config.ToolsToExecute = []string{"*"}
-	config.DiscoveredInstructions = "Restored rule."
 	config.Disabled = true
+	require.NoError(t, m.discoveryStore.SetDiscovery(context.Background(), config, &schemas.MCPDiscovery{
+		Tools:        map[string]schemas.ChatTool{"verifiedrestored-lookup": lookup},
+		Instructions: "Restored rule.",
+	}))
 
 	require.NoError(t, addClient(context.Background(), m, config))
 	assert.Equal(t, "Restored rule.", m.discoveryStore.GetDiscovery(context.Background(), config).GetInstructions(),
-		"the restore must bring back the instructions persisted with the tools")
+		"adding the client disabled must keep the instructions stored with its tools")
 
 	require.NoError(t, editClient(m, config.ID, func(c *schemas.MCPClientConfig) { c.Disabled = false }))
 	assert.Equal(t, []schemas.MCPServerInstructions{{ClientName: config.Name, Instructions: "Restored rule."}},
 		m.GetCallerDiscovery(context.Background(), true).Instructions)
 }
 
-// The pending_verification restore in UpdateClientCredentials installs the persisted
-// instructions alongside the persisted tools, mirroring AddClient's own restore.
-func TestUpdateClientCredentials_PendingVerificationRestore_InstallsPersistedInstructions(t *testing.T) {
+// A client completing its first connection in UpdateClientCredentials keeps serving the tools and
+// instructions the discovery store holds for it.
+func TestUpdateClientCredentials_PendingVerification_ServesStoredInstructions(t *testing.T) {
 	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
 	defer m.checkerManager.StopAll()
 	config := &schemas.MCPClientConfig{
-		ID:                     "client-pending-restore",
-		Name:                   "pendingrestore",
-		AuthType:               schemas.MCPAuthTypeHeaders,
-		ConnectionType:         schemas.MCPConnectionTypeHTTP,
-		ConnectionString:       schemas.NewSecretVar("http://127.0.0.1:0/mcp"),
-		DiscoveredTools:        map[string]schemas.ChatTool{"pendingrestore-echo": {Type: "function"}},
-		DiscoveredInstructions: "Pending rule.",
+		ID:               "client-pending-restore",
+		Name:             "pendingrestore",
+		AuthType:         schemas.MCPAuthTypeHeaders,
+		ConnectionType:   schemas.MCPConnectionTypeHTTP,
+		ConnectionString: schemas.NewSecretVar("http://127.0.0.1:0/mcp"),
 	}
 	putClient(m, &schemas.MCPClientState{
 		Name:            config.Name,
 		ExecutionConfig: config,
 		State:           schemas.MCPConnectionStatePendingVerification,
 	})
+	require.NoError(t, m.discoveryStore.SetDiscovery(context.Background(), config, &schemas.MCPDiscovery{
+		Tools:        map[string]schemas.ChatTool{"pendingrestore-echo": {Type: "function"}},
+		Instructions: "Pending rule.",
+	}))
 
 	require.NoError(t, m.UpdateClientCredentials(config.ID))
 
@@ -2098,7 +2102,7 @@ func TestUpdateClient_KeepsPerUserDiscovery(t *testing.T) {
 	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
 	defer m.checkerManager.StopAll()
 
-	config := newVerifiedClientConfig("client", schemas.MCPAuthTypePerUserHeaders, map[string]schemas.ChatTool{})
+	config := newVerifiedClientConfig("client", schemas.MCPAuthTypePerUserHeaders)
 	config.PerUserHeaderKeys = []string{"x-api-key"}
 	config.PerUserDiscovery = schemas.Ptr(true)
 	putClient(m, &schemas.MCPClientState{
@@ -2128,7 +2132,7 @@ func TestUpdateClient_RefusesPerUserDiscoveryWhereItCannotApply(t *testing.T) {
 	t.Run("shared auth type", func(t *testing.T) {
 		m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
 		defer m.checkerManager.StopAll()
-		config := newVerifiedClientConfig("client", schemas.MCPAuthTypeHeaders, map[string]schemas.ChatTool{})
+		config := newVerifiedClientConfig("client", schemas.MCPAuthTypeHeaders)
 		putClient(m, &schemas.MCPClientState{Name: config.Name, ExecutionConfig: config, State: schemas.MCPConnectionStateHealthy})
 
 		err := editClient(m, config.ID, func(c *schemas.MCPClientConfig) { c.PerUserDiscovery = schemas.Ptr(true) })
@@ -2407,7 +2411,6 @@ func TestRefreshClientTools_PerUserHeadersDiscoversWithTheAdminCredential(t *tes
 		ConnectionString:  schemas.NewSecretVar(ts.URL),
 		PerUserHeaderKeys: []string{"x-api-key"},
 		ToolsToExecute:    schemas.WhiteList{"*"},
-		DiscoveredTools:   map[string]schemas.ChatTool{}, // verified at create
 	}
 	require.NoError(t, addClient(context.Background(), m, config))
 	t.Cleanup(func() { _ = m.RemoveClient(config.ID) })

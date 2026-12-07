@@ -1545,7 +1545,7 @@ func (s *RDBConfigStore) UpdateStatus(ctx context.Context, provider schemas.Mode
 }
 
 // GetMCPConfig retrieves the global MCP settings from the database. The clients themselves are
-// read with GetMCPClientConfigs.
+// read with GetMCPClients.
 func (s *RDBConfigStore) GetMCPConfig(ctx context.Context) (*schemas.MCPConfig, error) {
 	var clientConfig tables.TableClientConfig
 	if err := s.DB().WithContext(ctx).First(&clientConfig).Error; err != nil {
@@ -1583,22 +1583,17 @@ func (s *RDBConfigStore) GetMCPConfig(ctx context.Context) (*schemas.MCPConfig, 
 	}, nil
 }
 
-// GetMCPClientConfigs retrieves every stored MCP client's configuration, in the order the
-// clients were created.
-func (s *RDBConfigStore) GetMCPClientConfigs(ctx context.Context) ([]*schemas.MCPClientConfig, error) {
+// GetMCPClients retrieves every stored MCP client row, in the order the clients were created.
+func (s *RDBConfigStore) GetMCPClients(ctx context.Context) ([]tables.TableMCPClient, error) {
 	var rows []tables.TableMCPClient
 	if err := s.DB().WithContext(ctx).Order("id").Find(&rows).Error; err != nil {
 		return nil, err
 	}
-	out := make([]*schemas.MCPClientConfig, 0, len(rows))
-	for i := range rows {
-		config := MCPClientConfigFromTable(&rows[i])
-		out = append(out, &config)
-	}
-	return out, nil
+	return rows, nil
 }
 
-// MCPClientConfigFromTable builds an MCP client's runtime configuration from its stored row.
+// MCPClientConfigFromTable builds an MCP client's runtime configuration from its stored row. The
+// configuration has no field for what the client discovered; MCPDiscoveryFromTable reads that.
 func MCPClientConfigFromTable(dbClient *tables.TableMCPClient) schemas.MCPClientConfig {
 	return schemas.MCPClientConfig{
 		ID:                     dbClient.ClientID,
@@ -1630,8 +1625,6 @@ func MCPClientConfigFromTable(dbClient *tables.TableMCPClient) schemas.MCPClient
 		AllowByDefault:         dbClient.AllowByDefault,
 		Disabled:               dbClient.Disabled,
 		ToolPricing:            dbClient.ToolPricing,
-		DiscoveredTools:        dbClient.DiscoveredTools,
-		DiscoveredInstructions: dbClient.DiscoveredInstructions,
 		PerUserHeaderKeys:      dbClient.PerUserHeaderKeys,
 		TokenExchange:          dbClient.TokenExchange,
 		ClientCredentials:      dbClient.ClientCredentials,
@@ -1643,10 +1636,19 @@ func MCPClientConfigFromTable(dbClient *tables.TableMCPClient) schemas.MCPClient
 		// reads as "changed" and re-syncs every client on every boot,
 		// clobbering server-side auth state.
 		ConfigHash: dbClient.ConfigHash,
+	}
+}
 
-		DiscoveredResources:         dbClient.DiscoveredResources,
-		DiscoveredResourceTemplates: dbClient.DiscoveredResourceTemplates,
-		DiscoveredPrompts:           dbClient.DiscoveredPrompts,
+// MCPDiscoveryFromTable builds the discovery an MCP client's stored row holds: its tools,
+// instructions, resources, resource templates and prompts, sharing the row's maps and slices.
+// Never nil; DiscoveredAt is zero, since the row does not record when the upstream answered.
+func MCPDiscoveryFromTable(row *tables.TableMCPClient) *schemas.MCPDiscovery {
+	return &schemas.MCPDiscovery{
+		Tools:             row.DiscoveredTools,
+		Instructions:      row.DiscoveredInstructions,
+		Resources:         row.DiscoveredResources,
+		ResourceTemplates: row.DiscoveredResourceTemplates,
+		Prompts:           row.DiscoveredPrompts,
 	}
 }
 
@@ -2034,6 +2036,7 @@ func (s *RDBConfigStore) GetProtectedMCPLibrarySlugs(ctx context.Context) ([]str
 	return slugs, nil
 }
 
+// GetMCPClientByID retrieves an MCP client's stored row by its client ID.
 func (s *RDBConfigStore) GetMCPClientByID(ctx context.Context, id string) (*tables.TableMCPClient, error) {
 	var mcpClient tables.TableMCPClient
 	if err := s.DB().WithContext(ctx).Where("client_id = ?", id).First(&mcpClient).Error; err != nil {
@@ -2043,58 +2046,6 @@ func (s *RDBConfigStore) GetMCPClientByID(ctx context.Context, id string) (*tabl
 		return nil, err
 	}
 	return &mcpClient, nil
-}
-
-// GetMCPClientConfigByID retrieves an MCP client by ID and converts it to a schemas.MCPClientConfig.
-// Unlike GetMCPClientByID, this includes DiscoveredTools.
-func (s *RDBConfigStore) GetMCPClientConfigByID(ctx context.Context, id string) (*schemas.MCPClientConfig, error) {
-	dbClient, err := s.GetMCPClientByID(ctx, id)
-	if err != nil {
-		return nil, err
-	}
-	return &schemas.MCPClientConfig{
-		ID:                     dbClient.ClientID,
-		Name:                   dbClient.Name,
-		EndpointSlug:           dbClient.EndpointSlug,
-		IsCodeModeClient:       dbClient.IsCodeModeClient,
-		ServerTypeOnSlug:       dbClient.ServerTypeOnSlug,
-		ConnectionType:         schemas.MCPConnectionType(dbClient.ConnectionType),
-		ConnectionString:       dbClient.ConnectionString,
-		StdioConfig:            dbClient.StdioConfig,
-		TLSConfig:              dbClient.TLSConfig,
-		AuthType:               schemas.MCPAuthType(dbClient.AuthType),
-		OauthConfigID:          dbClient.OauthConfigID,
-		ToolsToExecute:         dbClient.ToolsToExecute,
-		ToolsToAutoExecute:     dbClient.ToolsToAutoExecute,
-		PromptsToExpose:        dbClient.PromptsToExpose,
-		ResourcesToExpose:      dbClient.ResourcesToExpose,
-		Headers:                dbClient.Headers,
-		AllowedExtraHeaders:    dbClient.AllowedExtraHeaders,
-		IsPingAvailable:        dbClient.IsPingAvailable,
-		NeedsSessionStickiness: dbClient.NeedsSessionStickiness,
-		RequirePublicTarget:    dbClient.RequirePublicTarget,
-		PerUserDiscovery:       dbClient.PerUserDiscovery,
-		PendingVerification:    dbClient.AwaitsAdminVerification(),
-		ToolSyncInterval:       time.Duration(dbClient.ToolSyncInterval) * time.Second,
-		MaxProtocolVersion:     dbClient.MaxProtocolVersion,
-		ToolExecutionTimeout:   time.Duration(dbClient.ToolExecutionTimeout) * time.Second,
-		MaxInstructionsLength:  dbClient.MaxInstructionsLength,
-		AllowByDefault:         dbClient.AllowByDefault,
-		Disabled:               dbClient.Disabled,
-		ToolPricing:            dbClient.ToolPricing,
-		DiscoveredTools:        dbClient.DiscoveredTools,
-		DiscoveredInstructions: dbClient.DiscoveredInstructions,
-		PerUserHeaderKeys:      dbClient.PerUserHeaderKeys,
-		TokenExchange:          dbClient.TokenExchange,
-		ClientCredentials:      dbClient.ClientCredentials,
-		AWSSigV4:               dbClient.AWSSigV4,
-		PendingOAuthConfig:     dbClient.PendingOAuthConfig,
-		OpenAPIConfig:          dbClient.OpenAPIConfig,
-
-		DiscoveredResources:         dbClient.DiscoveredResources,
-		DiscoveredResourceTemplates: dbClient.DiscoveredResourceTemplates,
-		DiscoveredPrompts:           dbClient.DiscoveredPrompts,
-	}, nil
 }
 
 // GetMCPClientByName retrieves an MCP client by name from the database.
@@ -2221,8 +2172,11 @@ func (s *RDBConfigStore) ClearMCPClientPendingVerification(ctx context.Context, 
 	return nil
 }
 
-// CreateMCPClientConfig creates a new MCP client configuration in the database.
-func (s *RDBConfigStore) CreateMCPClientConfig(ctx context.Context, clientConfig *schemas.MCPClientConfig) error {
+// CreateMCPClientConfig creates a new MCP client configuration in the database. discovery, what
+// verifying the client found, is stored on the same row in the same insert; nil stores none. Its
+// tools are stored as given, so a verification that found no tools stores an empty tool list,
+// which the row reads back as verified.
+func (s *RDBConfigStore) CreateMCPClientConfig(ctx context.Context, clientConfig *schemas.MCPClientConfig, discovery *schemas.MCPDiscovery) error {
 	// Derive the slug (caller's, else name) and reject a cross-entity collision. Immutable after create.
 	// Checked before the transaction so the read isn't on the write connection (matters for SQLite tests).
 	base := clientConfig.EndpointSlug
@@ -2285,9 +2239,6 @@ func (s *RDBConfigStore) CreateMCPClientConfig(ctx context.Context, clientConfig
 			ToolExecutionTimeout:  toolExecutionTimeoutSec,
 			MaxInstructionsLength: clientConfigCopy.MaxInstructionsLength,
 			AllowByDefault:        clientConfigCopy.AllowByDefault,
-			// DiscoveredTools has json:"-" so deepCopy loses it; use original clientConfig
-			DiscoveredTools:        clientConfig.DiscoveredTools,
-			DiscoveredInstructions: clientConfig.DiscoveredInstructions,
 			// PerUserHeaderKeys is the admin-declared schema for
 			// MCPAuthTypePerUserHeaders. Without this copy the BeforeSave
 			// hook persists an empty column, and on restart AddClient's
@@ -2308,10 +2259,13 @@ func (s *RDBConfigStore) CreateMCPClientConfig(ctx context.Context, clientConfig
 			// config-file clients so the next boot's reconciliation sees
 			// the row as in-sync instead of re-writing it.
 			ConfigHash: clientConfig.ConfigHash,
-
-			DiscoveredResources:         clientConfig.DiscoveredResources,
-			DiscoveredResourceTemplates: clientConfig.DiscoveredResourceTemplates,
-			DiscoveredPrompts:           clientConfig.DiscoveredPrompts,
+		}
+		if discovery != nil {
+			dbClient.DiscoveredTools = discovery.Tools
+			dbClient.DiscoveredInstructions = discovery.Instructions
+			dbClient.DiscoveredResources = discovery.Resources
+			dbClient.DiscoveredResourceTemplates = discovery.ResourceTemplates
+			dbClient.DiscoveredPrompts = discovery.Prompts
 		}
 		if err := tx.WithContext(ctx).Create(&dbClient).Error; err != nil {
 			return s.parseGormError(err)

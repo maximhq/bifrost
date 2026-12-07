@@ -67,7 +67,7 @@ func newTestDB(t testing.TB) *testDB {
 	for _, c := range []*schemas.MCPClientConfig{notesClient(), docsClient()} {
 		c.ConnectionType = schemas.MCPConnectionTypeHTTP
 		c.ConnectionString = schemas.NewSecretVar("http://upstream.invalid/mcp")
-		require.NoError(t, store.CreateMCPClientConfig(ctx, c))
+		require.NoError(t, store.CreateMCPClientConfig(ctx, c, nil))
 	}
 	return db
 }

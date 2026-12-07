@@ -1538,7 +1538,7 @@ func sleepIfNotLastAttempt(ctx context.Context, attempt int, baseDelay time.Dura
 // Anything unresolvable is public-only.
 func (p *OAuth2Provider) requirePublicTargetFor(ctx context.Context, mcpClientID string, oauthConfig *tables.TableOauthConfig) bool {
 	if mcpClientID != "" {
-		client, err := p.configStore.GetMCPClientConfigByID(ctx, mcpClientID)
+		client, err := p.configStore.GetMCPClientByID(ctx, mcpClientID)
 		if client != nil && err == nil {
 			return client.RequirePublicTarget
 		}
