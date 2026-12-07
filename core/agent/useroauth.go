@@ -112,6 +112,9 @@ func (m *Manager) signInRequired(call runtimeCall, mode schemas.MCPAuthMode) err
 	if errors.Is(err, schemas.ErrAgentOAuthRedirectChanged) {
 		return a2a.NewError(a2a.ErrInternalError, fmt.Sprintf("the OAuth client for agent %s was registered for a different Bifrost URL: an admin must re-register it", name))
 	}
+	if errors.Is(err, schemas.ErrAgentOAuthSettingsChanged) {
+		return a2a.NewError(a2a.ErrUnauthenticated, fmt.Sprintf("the settings of agent %s changed while its sign-in was prepared: retry the request", name))
+	}
 	if err != nil {
 		if m.logger != nil {
 			m.logger.Warn("failed to start a sign-in at agent %s: %v", name, err)

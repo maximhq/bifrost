@@ -259,6 +259,7 @@ func TestUserOAuthSignInRefusals(t *testing.T) {
 		{"no external URL", asVirtualKey("vk-a"), "", nil, nil, a2a.ErrInternalError, "agent tasks needs callers to sign in, but this gateway has no external URL to receive the sign-in", 0},
 		{"token lookup failed", asVirtualKey("vk-a"), "http://gateway", errors.New("database is down"), nil, a2a.ErrInternalError, "per-user OAuth for agent tasks failed", 0},
 		{"client registered for another URL", asVirtualKey("vk-a"), "http://gateway", nil, schemas.ErrAgentOAuthRedirectChanged, a2a.ErrInternalError, "the OAuth client for agent tasks was registered for a different Bifrost URL: an admin must re-register it", 1},
+		{"settings changed while the client was prepared", asVirtualKey("vk-a"), "http://gateway", nil, schemas.ErrAgentOAuthSettingsChanged, a2a.ErrUnauthenticated, "the settings of agent tasks changed while its sign-in was prepared: retry the request", 1},
 		{"client preparation failed", asVirtualKey("vk-a"), "http://gateway", nil, errors.New("registration refused by https://as.example/register"), a2a.ErrInternalError, "the sign-in to agent tasks could not be started: the gateway logs say why", 1},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -411,6 +412,7 @@ func TestValidateCallerBoundAuthPerUserOAuth(t *testing.T) {
 		}, "per_user_oauth.authorization_server_metadata_url must be an absolute HTTP(S) URL without user info or fragment"},
 		{"non-HTTP resource", func(c *schemas.AgentPerUserOAuth) { c.Resource = "urn:agent" }, "per_user_oauth.resource must be an absolute HTTP(S) URL without user info or fragment"},
 		{"scope with a space", func(c *schemas.AgentPerUserOAuth) { c.Scopes = []string{"a b"} }, "per_user_oauth.scopes cannot contain an empty scope or whitespace"},
+		{"scope with a carriage return", func(c *schemas.AgentPerUserOAuth) { c.Scopes = []string{"tasks.read\rtasks.write"} }, "per_user_oauth.scopes cannot contain an empty scope or whitespace"},
 		{"secret without a client", func(c *schemas.AgentPerUserOAuth) { c.ClientID = nil }, "per_user_oauth.client_secret needs per_user_oauth.client_id"},
 		{"client document with a client", func(c *schemas.AgentPerUserOAuth) { c.UseClientMetadataDocument = true }, "per_user_oauth.use_client_metadata_document cannot be combined with per_user_oauth.client_id: the document's URL is the client ID"},
 	} {
