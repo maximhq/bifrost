@@ -32,6 +32,10 @@ describe("parseListWithRegexEntriesFromText", () => {
 		expect(parseListWithRegexEntriesFromText("regex:x-[[:alpha:],]+, x-b")).toEqual(["regex:x-[[:alpha:],]+", "x-b"]);
 	});
 
+	it("keeps a negated POSIX class inside a character class in its entry", () => {
+		expect(parseListWithRegexEntriesFromText("regex:x-[[:^alpha:],]+, x-b")).toEqual(["regex:x-[[:^alpha:],]+", "x-b"]);
+	});
+
 	it("reads [: as a plain class character when no letters-only POSIX class follows", () => {
 		expect(parseListWithRegexEntriesFromText("regex:x-[[:], x-b, x-c:]")).toEqual(["regex:x-[[:]", "x-b", "x-c:]"]);
 	});
