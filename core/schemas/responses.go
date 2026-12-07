@@ -42,12 +42,14 @@ import (
 // =============================================================================
 
 type BifrostResponsesRequest struct {
-	Provider       ModelProvider        `json:"provider"`
-	Model          string               `json:"model"`
-	Input          []ResponsesMessage   `json:"input,omitempty"`
-	Params         *ResponsesParameters `json:"params,omitempty"`
-	Fallbacks      []Fallback           `json:"fallbacks,omitempty"`
-	RawRequestBody []byte               `json:"-"` // set bifrost-use-raw-request-body to true in ctx to use the raw request body. Bifrost will directly send this to the downstream provider.
+	GatewaySafeguardLog    func(func(map[string]string)) `json:"-"` // Transport completion callback for the generation log.
+	GatewaySafeguardReview bool                          `json:"-"` // Strip native fields only on unsupported attempts when gateway review is configured.
+	Provider               ModelProvider                 `json:"provider"`
+	Model                  string                        `json:"model"`
+	Input                  []ResponsesMessage            `json:"input,omitempty"`
+	Params                 *ResponsesParameters          `json:"params,omitempty"`
+	Fallbacks              []Fallback                    `json:"fallbacks,omitempty"`
+	RawRequestBody         []byte                        `json:"-"` // set bifrost-use-raw-request-body to true in ctx to use the raw request body. Bifrost will directly send this to the downstream provider.
 
 	// NamespaceToolAliases maps each flattened tool name back to the namespace and
 	// function the caller sent. Core dispatch sets it on the prepared copy when the

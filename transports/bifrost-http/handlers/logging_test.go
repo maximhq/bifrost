@@ -2389,6 +2389,7 @@ func TestSearchLogsRefusesBadRequestsBeforeSearching(t *testing.T) {
 		"query=refunds&min_tokens=many",
 		"query=refunds&max_tokens=1.5",
 		"query=refunds&missing_cost_only=maybe",
+		"query=refunds&safeguard_classifier_only=maybe",
 		"query=refunds&period=last_quarter",
 		"query=refunds&min_latency=NaN",
 		"query=refunds&max_latency=nan",
@@ -2435,6 +2436,9 @@ func TestSearchLogsRefusesBadRequestsBeforeSearching(t *testing.T) {
 	require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
 	require.InDelta(t, 0.5, *search.filters.MaxCost, 1e-9)
 	require.NotNil(t, search.filters.StartTime)
+	ctx = get("/api/logs/search?query=refunds&safeguard_classifier_only=true")
+	require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+	require.True(t, search.filters.SafeguardClassifierOnly)
 }
 
 // BenchmarkSearchLogs measures the route's own cost around a search: parsing
