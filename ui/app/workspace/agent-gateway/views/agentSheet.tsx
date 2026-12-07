@@ -132,6 +132,7 @@ function SettingRow({
 	description,
 	checked,
 	onCheckedChange,
+	disabled,
 	testId,
 	children,
 }: {
@@ -139,6 +140,7 @@ function SettingRow({
 	description?: string;
 	checked: boolean;
 	onCheckedChange: (checked: boolean) => void;
+	disabled?: boolean;
 	testId?: string;
 	children?: React.ReactNode;
 }) {
@@ -149,7 +151,7 @@ function SettingRow({
 					<Label>{label}</Label>
 					{description && <p className="text-muted-foreground text-xs">{description}</p>}
 				</div>
-				<Switch checked={checked} onCheckedChange={onCheckedChange} data-testid={testId} />
+				<Switch checked={checked} onCheckedChange={onCheckedChange} disabled={disabled} data-testid={testId} />
 			</div>
 			{children && <div className="bg-muted/30 flex flex-col gap-2 border-t p-3">{children}</div>}
 		</div>
@@ -235,15 +237,12 @@ export default function AgentSheet({ agent, onClose, onSaved }: AgentSheetProps)
 	});
 	const storedTokenExchangeScopesText = (storedTokenExchange?.scopes ?? []).join(", ");
 	const [tokenExchangeScopesText, setTokenExchangeScopesText] = useState(storedTokenExchangeScopesText);
-	// Every saved edit of the block evicts the agent's cached exchanged tokens.
-	const tokenExchangeEdited =
-		!!storedTokenExchange && (tokenExchangeForm.formState.isDirty || tokenExchangeScopesText !== storedTokenExchangeScopesText);
 	const { idpConfigured, isEntraIdp } = useIdentityProviderStatus();
 	const overridesAuthAllowed = canForwardedCredentialOverrideAuth(runtimeAuth);
 	const [inspection, setInspection] = useState<InspectAgentCardResponse | null>(null);
 	const [inspectionError, setInspectionError] = useState<string | null>(null);
 	const [selectedRequirement, setSelectedRequirement] = useState(0);
-	const [manualMode, setManualMode] = useState(agent?.runtime_auth?.advanced ?? false);
+	const [manualMode, setManualMode] = useState(!!agent?.runtime_auth?.advanced || agent?.runtime_auth?.type === "token_exchange");
 	const [cardOptionsOpen, setCardOptionsOpen] = useState(
 		(agent?.discovery_auth?.type ?? "none") !== "none" || hasTLS(agent?.discovery_auth?.tls),
 	);
@@ -349,6 +348,8 @@ export default function AgentSheet({ agent, onClose, onSaved }: AgentSheetProps)
 		expectedSchemes.length > 0 &&
 		(expectedSchemes.length !== runtimeAuth.security_schemes?.length ||
 			expectedSchemes.some((name) => !runtimeAuth.security_schemes?.includes(name)));
+	// The card never asks for token exchange, so manual mode stays on while it is selected.
+	const tokenExchangeManual = manualMode && runtimeAuth.type === "token_exchange";
 	const isBlocked = !manualMode && ((!isEditing && !inspection) || unsupportedRequirement);
 	const authLocked = isEditing && !inspection && !manualMode;
 
@@ -605,7 +606,7 @@ export default function AgentSheet({ agent, onClose, onSaved }: AgentSheetProps)
 											scopesText={tokenExchangeScopesText}
 											onScopesTextChange={setTokenExchangeScopesText}
 											isEntraIdp={isEntraIdp}
-											showEvictWarning={tokenExchangeEdited}
+											showEvictWarning={!!storedTokenExchange}
 											disabled={authLocked}
 										/>
 									)
@@ -845,8 +846,9 @@ export default function AgentSheet({ agent, onClose, onSaved }: AgentSheetProps)
 						</OptionGroup>
 						<SettingRow
 							label={t("agentGateway.sheet.manual")}
-							description={t("agentGateway.sheet.manualHelp")}
+							description={t(tokenExchangeManual ? "agentGateway.sheet.manualHelpTokenExchange" : "agentGateway.sheet.manualHelp")}
 							checked={manualMode}
+							disabled={tokenExchangeManual}
 							onCheckedChange={(checked) => {
 								setManualMode(checked);
 								setRuntimeAuth((current) => ({ ...current, advanced: checked }));
