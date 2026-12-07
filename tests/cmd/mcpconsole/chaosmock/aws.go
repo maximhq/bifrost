@@ -20,6 +20,7 @@ import (
 //	GET  /aws/state        counters and the AssumeRole log
 //	POST /aws/rotate       issue the pod a new access key from the next fetch on
 //	POST /aws/fail-credentials {"count": n}  answer the next n credential fetches 500
+//	POST /aws/credential-life {"seconds": n} issue pod credentials that expire after n seconds
 //	POST /aws/reset        zero them, forget the rotated pod keys and go back to the first one
 //
 // Trust policies: a role whose name contains "external" needs ExternalId
@@ -57,6 +58,7 @@ type fakeAWSAccount struct {
 	identities map[string]string // access key ID -> identity
 	generation int               // how many times the pod's key was rotated since the last reset
 	failNext   int64             // how many of the next credential fetches are answered 500
+	life       time.Duration     // how long the pod credentials last; zero is awsCredentialLife
 	d          AWSState
 }
 
@@ -125,6 +127,18 @@ func (a *fakeAWSAccount) routeAWS(w http.ResponseWriter, r *http.Request) {
 		a.failNext = body.Count
 		a.mu.Unlock()
 		writeJSON(w, http.StatusOK, map[string]int64{"count": body.Count})
+	case path == "credential-life" && r.Method == http.MethodPost:
+		var body struct {
+			Seconds int64 `json:"seconds"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Seconds <= 0 {
+			http.Error(w, "credential-life needs a positive seconds", http.StatusBadRequest)
+			return
+		}
+		a.mu.Lock()
+		a.life = time.Duration(body.Seconds) * time.Second
+		a.mu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]int64{"seconds": body.Seconds})
 	case path == "reset" && r.Method == http.MethodPost:
 		a.mu.Lock()
 		a.d = AWSState{}
@@ -134,6 +148,7 @@ func (a *fakeAWSAccount) routeAWS(w http.ResponseWriter, r *http.Request) {
 		}
 		a.generation = 0
 		a.failNext = 0
+		a.life = 0
 		a.mu.Unlock()
 		writeJSON(w, http.StatusOK, map[string]bool{"reset": true})
 	default:
@@ -150,6 +165,10 @@ func (a *fakeAWSAccount) serveCredentials(w http.ResponseWriter, r *http.Request
 	a.mu.Lock()
 	a.d.CredentialFetches++
 	key := podAccessKeyID(a.generation)
+	life := a.life
+	if life == 0 {
+		life = awsCredentialLife
+	}
 	failing := a.failNext > 0
 	if failing {
 		a.failNext--
@@ -164,7 +183,7 @@ func (a *fakeAWSAccount) serveCredentials(w http.ResponseWriter, r *http.Request
 		"AccessKeyId":     key,
 		"SecretAccessKey": awsSecretFor(key),
 		"Token":           awsTokenFor(key),
-		"Expiration":      time.Now().Add(awsCredentialLife).UTC().Format(time.RFC3339),
+		"Expiration":      time.Now().Add(life).UTC().Format(time.RFC3339),
 	})
 }
 

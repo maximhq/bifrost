@@ -12925,6 +12925,64 @@ const AUTH74 = folder("AUTH-74 aws_sigv4 retries a transient credential-fetch fa
   awsReset("AUTH-74"),
 ]);
 
+// sigv4Readback checks a client's stored aws_sigv4 block reads back with region and, when given, service.
+const sigv4Readback = (region, service) => A.custom(`aws_sigv4 reads back with region ${region}${service ? ` and service ${service}` : ""}`, [
+  "var c = pm.response.json().clients[0].config;",
+  "pm.expect(c.auth_type, 'body: ' + pm.response.text()).to.equal('aws_sigv4');",
+  `pm.expect(c.aws_sigv4.region.value, 'body: ' + pm.response.text()).to.equal(${lit(region)});`,
+  ...(service ? [`pm.expect(c.aws_sigv4.service, 'body: ' + pm.response.text()).to.equal(${lit(service)});`] : []),
+]);
+const AUTH75 = folder("AUTH-75 aws_sigv4 clients declared in config.json", "Setup: config.json declares three aws_sigv4 clients signing for us-west-1, a region no other test signs for, with tools_to_execute [] so no other test sees their tools: auth75-h (http, per-call) and auth75-s (sse) on fleet server auth75, and auth75-o (openapi, document from the spec_file auth75-pets.json, service execute-api) on auth75o's REST surface. The fleet seeds auth75 and auth75o with SigV4 for us-west-1 already on, so the clients connect signed from boot. The test reads each block back, widens each client to every tool, calls through it and deletes the three. A reload of config.json is a restart, which this harness (one Bifrost per run) cannot do.", [
+  mockPost("AUTH-75", "auth75", "counters/reset", "setup: reset auth75's counters and SigV4 log", {}),
+  mockPost("AUTH-75", "auth75o", "counters/reset", "setup: reset auth75o's counters and SigV4 log", {}),
+  getClient("AUTH-75", "auth75-h", "the http client's aws_sigv4 block from config.json reads back", [sigv4Readback("us-west-1")]),
+  getClient("AUTH-75", "auth75-s", "the SSE client is healthy from boot, and its aws_sigv4 block from config.json reads back", [clientState("healthy"), sigv4Readback("us-west-1")], { pre: waitForClient("auth75-s", "c.state === 'healthy'", 160) }),
+  getClient("AUTH-75", "auth75-o", "the OpenAPI client's aws_sigv4 block from config.json reads back", [sigv4Readback("us-west-1", "execute-api")]),
+  clientPut("AUTH-75", "setup: auth75-h exposes every tool", "auth75-h", { tools_to_execute: ["*"] }, [A.status(200)]),
+  clientPut("AUTH-75", "setup: auth75-s exposes every tool", "auth75-s", { tools_to_execute: ["*"] }, [A.status(200)]),
+  clientPut("AUTH-75", "setup: auth75-o exposes every tool", "auth75-o", { tools_to_execute: ["*"] }, [A.status(200)]),
+  execTool("AUTH-75", "execute auth75h-echo_tool: the per-call connection is signed", "auth75h-echo_tool", [A.status(200), toolContent('echo_tool:{"text":"hi"}')]),
+  getClient("AUTH-75", "auth75-s", "the SSE client is healthy after the edit", [clientState("healthy")], { pre: waitForClient("auth75-s", "c.state === 'healthy'", 160) }),
+  execTool("AUTH-75", "execute auth75s-echo_tool over SSE", "auth75s-echo_tool", [A.status(200), toolContent('echo_tool:{"text":"hi"}')]),
+  mockGet("AUTH-75", "auth75", "both clients' calls ran as the pod, every request signed for us-west-1/bedrock-agentcore", [callsIs("echo_tool", 2), identityCalls("pod", 2), sigv4Verified("AKIDCHAOSPOD", "us-west-1", "bedrock-agentcore")]),
+  execArgs("AUTH-75", "execute getPetById: the API call is signed", "auth75o-getPetById", { petId: "7" }, [A.status(200), toolContent(echoOf("GET", "/pets/7", "", ""))]),
+  mockGet("AUTH-75", "auth75o", "the API call was verified for us-west-1/execute-api", [sigv4Verified("AKIDCHAOSPOD", "us-west-1", "execute-api")]),
+  // Later sections share this Bifrost, and an anonymous tools/list there must not see these clients' tools.
+  deleteClient("AUTH-75", "auth75-h"), deleteClient("AUTH-75", "auth75-s"), deleteClient("AUTH-75", "auth75-o"),
+  request("AUTH-75", "teardown: no auth75 client is left", "GET", "/api/mcp/clients?search=auth75", { asserts: [A.status(200), A.custom("no client named auth75* is returned", ["pm.expect((pm.response.json().clients || []).filter(function (c) { return /^auth75/.test(c.config.client_id); }), 'body: ' + pm.response.text()).to.eql([]);"])] }),
+]);
+
+const awsFailCredentials = (id, count) => request(id, `setup: the Pod Identity endpoint answers the next ${count} credential fetches 500`, "POST", "/aws/fail-credentials", { base: CHAOS, noAuth: true, body: { count }, asserts: [A.status(200)] });
+const awsShortLife = (id) => request(id, "setup: the Pod Identity endpoint issues credentials that last 1 second, so every signed request fetches again", "POST", "/aws/credential-life", { base: CHAOS, noAuth: true, body: { seconds: 1 }, asserts: [A.status(200)] });
+const credentialFailures = (n) => A.custom(`credential_failures is ${n}`, [`pm.expect(pm.response.json().credential_failures, 'body: ' + pm.response.text()).to.equal(${n});`]);
+// AUTH76_STEPS runs one connected client through a tool call whose credential fetch fails once
+// (three fetches, the AWS SDK's attempts for one) and recovers, then one that keeps failing.
+// before is credential_failures when the steps start, failure the exact error the failing call answers.
+const AUTH76_STEPS = (client, tool, label, before, failure) => [
+  mockPost("AUTH-76", "auth76", "counters/reset", "setup: reset auth76's counters", {}),
+  awsFailCredentials("AUTH-76", 3),
+  execTool("AUTH-76", `${label}: a tool call whose credential fetch fails once is retried before anything is sent, and succeeds`, tool, [A.status(200), toolContent('echo_tool:{"text":"hi"}')]),
+  awsState("AUTH-76", `${label}: the three failed fetches were spent, and later fetches succeeded`, [credentialFailures(before + 3)]),
+  mockGet("AUTH-76", "auth76", `${label}: the tool call reached the server once, signed by the pod`, [callsIs("echo_tool", 1), identityCalls("pod", 1)]),
+  getClient("AUTH-76", client, `${label}: the client is still healthy`, [clientState("healthy")]),
+  awsFailCredentials("AUTH-76", 9),
+  execTool("AUTH-76", `${label}: a tool call whose credential fetch keeps failing fails with the fixed reason`, tool, [A.status(400), A.msgEquals(failure)]),
+  awsState("AUTH-76", `${label}: the failing call spent its nine fetches`, [credentialFailures(before + 12)]),
+  mockGet("AUTH-76", "auth76", `${label}: the failing call never reached the server`, [callsIs("echo_tool", 1)]),
+];
+const AUTH76 = folder("AUTH-76 aws_sigv4 credential fetch failing during a tool call", "Setup: a fleet server auth76 (echo_tool) accepting only SigV4 for eu-central-1/bedrock-agentcore, a region no other test signs for; a persistent HTTP and an SSE aws_sigv4 client on it. The fake AWS account issues credentials that last 1 second, so every signed request fetches credentials, and its Pod Identity endpoint fails a set number of fetches after the clients connect. Per-call clients fetch credentials while they connect, which AUTH-74 covers, so they are not driven here.", [
+  awsReset("AUTH-76"),
+  ...freshServer("AUTH-76", "auth76", ["echo_tool"]),
+  sigv4Auth("AUTH-76", "auth76", { region: "eu-central-1", service: "bedrock-agentcore" }),
+  awsShortLife("AUTH-76"),
+  createExpect("AUTH-76", "setup: create a persistent HTTP client", sigv4Client("auth76-s", "auth76s", "auth76", { region: "eu-central-1" }, { needs_session_stickiness: true }), [A.status(200)]),
+  createExpect("AUTH-76", "setup: create an SSE client", sseClient("auth76-e", "auth76e", "auth76", { auth_type: "aws_sigv4", aws_sigv4: { region: "eu-central-1" }, tools_to_execute: ["*"] }), [A.status(200)]),
+  ...AUTH76_STEPS("auth76-s", "auth76s-echo_tool", "HTTP", 0, "MCP tool call failed for auth76s-echo_tool: transport error: failed to send request: failed to send request: aws_sigv4: could not get AWS credentials for region eu-central-1 (ServiceUnavailable): mcp tool call failed"),
+  ...AUTH76_STEPS("auth76-e", "auth76e-echo_tool", "SSE", 12, "MCP tool call failed for auth76e-echo_tool: transport error: failed to send request: aws_sigv4: could not get AWS credentials for region eu-central-1 (ServiceUnavailable): mcp tool call failed"),
+  awsReset("AUTH-76"),
+  deleteClient("AUTH-76", "auth76-s"), deleteClient("AUTH-76", "auth76-e"),
+]);
+
 // AUTH70_CFG is a pre-registered client's oauth_config on auth70 with the given authorize_url, so only that URL varies.
 const AUTH70_CFG = (authorizeURL) => ({ oauth_config: { client_id: "C1", client_secret: "S1", authorize_url: authorizeURL, token_url: `${CHAOS}/s/auth70/as/token`, scopes: ["a"] } });
 const AUTH70_NO_CLIENT = (name) => request("AUTH-70", `no client ${name} was created`, "GET", `/api/mcp/clients?server=${name}`, { asserts: [A.status(200), A.custom("no client is returned", ["pm.expect(pm.response.json().clients, 'body: ' + pm.response.text()).to.eql([]);"])] });
@@ -14630,7 +14688,7 @@ const collection = {
   ],
   item: [
     section("ADM Client admin", "Client admin tests.", [ADM01, ADM02, ADM03, ADM04, ADM05, ADM06, ADM07, ADM08, ADM10, ADM11, ADM12, ADM13, ADM14, ADM15, ADM16, ADM17, ADM18, ADM19, ADM20, ADM21, ADM22, ADM23, ADM24, ADM25, ADM26, ADM27, ADM28, ADM29, ADM30, ADM31, ADM32, ADM33, ADM34, ADM35, ADM37, ADM38, ADM39, ADM40, ADM41, ADM42, ADM43, ADM45, ADM46, ADM47, ADM50, ADM51, ADM52, ADM53, ADM54, ADM55, ADM56, ADM57, ADM58, ADM59, ADM60, ADM61, ADM62, ADM63, ADM65, ADM66, ADM67, ADM68, ADM69, ADM70, ADM71, ADM72, ADM73, ADM74, ADM75, ADM76, ADM77, ADM78, ADM80, ADM81, ADM82, ADM83, ADM84, ADM85, ADM86, ADM87, ADM88, ADM89, ADM90]),
-    section("AUTH Upstream auth", "Upstream auth tests.", [AUTH01, AUTH02, AUTH03, AUTH04, AUTH05, AUTH06, AUTH07, AUTH08, AUTH09, AUTH10, AUTH11, AUTH12, AUTH13, AUTH14, AUTH15, AUTH16, AUTH17, AUTH18, AUTH19, AUTH20, AUTH21, AUTH23, AUTH24, AUTH25, AUTH27, AUTH28, AUTH29, AUTH30, AUTH31, AUTH32, AUTH33, AUTH34, AUTH35, AUTH36, AUTH37, AUTH38, AUTH39, AUTH40, AUTH41, AUTH42, AUTH43, AUTH44, AUTH45, AUTH47, AUTH48, AUTH49, AUTH50, AUTH51, AUTH52, AUTH53, AUTH54, AUTH55, AUTH56, AUTH57, AUTH58, AUTH59, AUTH60, AUTH61, AUTH62, AUTH63, AUTH64, AUTH65, AUTH66, AUTH67, AUTH68, AUTH69, AUTH70, AUTH71, AUTH72, AUTH73, AUTH74]),
+    section("AUTH Upstream auth", "Upstream auth tests.", [AUTH01, AUTH02, AUTH03, AUTH04, AUTH05, AUTH06, AUTH07, AUTH08, AUTH09, AUTH10, AUTH11, AUTH12, AUTH13, AUTH14, AUTH15, AUTH16, AUTH17, AUTH18, AUTH19, AUTH20, AUTH21, AUTH23, AUTH24, AUTH25, AUTH27, AUTH28, AUTH29, AUTH30, AUTH31, AUTH32, AUTH33, AUTH34, AUTH35, AUTH36, AUTH37, AUTH38, AUTH39, AUTH40, AUTH41, AUTH42, AUTH43, AUTH44, AUTH45, AUTH47, AUTH48, AUTH49, AUTH50, AUTH51, AUTH52, AUTH53, AUTH54, AUTH55, AUTH56, AUTH57, AUTH58, AUTH59, AUTH60, AUTH61, AUTH62, AUTH63, AUTH64, AUTH65, AUTH66, AUTH67, AUTH68, AUTH69, AUTH70, AUTH71, AUTH72, AUTH73, AUTH74, AUTH75, AUTH76]),
     section("CONN Connection types", "Connection type tests.", [CONN01, CONN02, CONN03, CONN04, CONN05, CONN06, CONN07, CONN08, CONN09, CONN10, CONN11, CONN12, CONN17, CONN18, CONN19, CONN20, CONN21, CONN22, GO18, CONN23, CONN24, CONN25, CONN27, CONN28, CONN29, CONN30, GO34, GO36]),
     section("EP Bifrost MCP endpoint", "Bifrost MCP endpoint tests.", [EP01, EP02, EP03, EP04, EP05, EP06, EP07, EP08, EP09, EP11, EP12, EP13, EP14, EP15, EP16, EP17, EP18, EP19, EP20, EP21, EP22, EP23, EP24, EP25, EP26, EP27, EP28, EP29, EP30, EP31, EP32, EP33, EP34, EP35, EP36, EP37, EP38, EP39, EP40, EP41, EP42, EP43, EP44, EP45, EP46, EP47, EP48, EP49, EP50, EP51, EP52, EP53, EP54, EP55, EP56, EP57, EP58, EP59, EP60, EP61, EP62, EP63, EP64, EP65, EP66, EP67, EP68, EP69, EP70, EP71, EP72, EP73, EP74, EP75, EP76, EP77, EP78, EP79, EP80, EP81, EP82, EP83, EP84, EP85, EP86, GO01, GO02, GO03, GO06, GO07, GO08, GO09, GO10, GO11, GO12, GO13, GO14, GO33, GO35]),
     section("OAS Bifrost OAuth server", "Bifrost OAuth server tests.", [OAS01, OAS02, OAS03, OAS05, OAS06, OAS07, OAS08, OAS09, OAS10, OAS11, OAS12, OAS13, OAS14, OAS15, OAS16, OAS17, OAS18, OAS19, OAS20, OAS21, OAS23, OAS25, OAS27, OAS28, OAS29, OAS30, OAS31, OAS32, OAS33, OAS34, OAS35, OAS36, OAS38, OAS39, OAS40, OAS42, OAS43, OAS44, OAS45, OAS46, OAS47]),

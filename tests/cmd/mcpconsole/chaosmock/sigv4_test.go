@@ -467,3 +467,48 @@ func TestFakeAWS_FailCredentials(t *testing.T) {
 		t.Fatalf("state = %+v, want 3 fetches and 2 failures", state)
 	}
 }
+
+// TestFakeAWS_CredentialLife: credential-life sets how long the pod credentials last, and
+// reset goes back to the default life.
+func TestFakeAWS_CredentialLife(t *testing.T) {
+	ts := httptest.NewServer(NewFleet().Handler())
+	t.Cleanup(ts.Close)
+	expiry := func() time.Duration {
+		t.Helper()
+		r, _ := http.NewRequest(http.MethodGet, ts.URL+"/aws/credentials", nil)
+		r.Header.Set("Authorization", AWSContainerToken)
+		resp, err := http.DefaultClient.Do(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var creds map[string]string
+		_ = json.NewDecoder(resp.Body).Decode(&creds)
+		at, err := time.Parse(time.RFC3339, creds["Expiration"])
+		if err != nil {
+			t.Fatalf("expiration %q: %v", creds["Expiration"], err)
+		}
+		return time.Until(at)
+	}
+	post := func(path, body string) int {
+		t.Helper()
+		resp, err := http.Post(ts.URL+path, "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	t.Cleanup(func() { post("/aws/reset", "{}") })
+	if got := post("/aws/credential-life", `{"seconds":0}`); got != http.StatusBadRequest {
+		t.Fatalf("seconds 0: status %d, want 400", got)
+	}
+	post("/aws/credential-life", `{"seconds":2}`)
+	if d := expiry(); d > 3*time.Second {
+		t.Fatalf("credentials last %s, want about 2s", d)
+	}
+	post("/aws/reset", "{}")
+	if d := expiry(); d < 50*time.Minute {
+		t.Fatalf("after reset credentials last %s, want about an hour", d)
+	}
+}

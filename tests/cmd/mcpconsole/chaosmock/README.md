@@ -430,7 +430,9 @@ Identity endpoint (it needs the container token `chaos-pod-identity`),
 next fetch issues), `POST /aws/rotate` issues the pod a new access key from the
 next fetch on (`AKIDCHAOSPOD1`, `AKIDCHAOSPOD2`, ...), `POST /aws/fail-credentials`
 with `{"count": n}` answers the next n credential fetches 500 (counted in
-`credential_failures`), and `POST /aws/reset` zeroes the counters, drops pending failures,
+`credential_failures`), `POST /aws/credential-life` with `{"seconds": n}` issues pod
+credentials that expire after n seconds (so a client fetches again on each request), and
+`POST /aws/reset` zeroes the counters, drops pending failures, restores the hour-long credential life,
 forgets the rotated pod keys and goes back to `AKIDCHAOSPOD`.
 
 ## SDK clients
