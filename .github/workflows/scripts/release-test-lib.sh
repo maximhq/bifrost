@@ -34,6 +34,24 @@ finish() {
   echo "${name}: all ${CASES_RUN} cases passed"
 }
 
+# cosign_offline: makes the test's cosign calls independent of the network, as
+# the lint job's egress allowlist requires. Call it after require_tool COSIGN.
+# COSIGN becomes a wrapper that runs cosign with an empty TUF cache and a dead
+# proxy, so a call that needs Sigstore's trust root fails here too, and
+# TRUSTED_ROOT names an empty trusted root for key verification of bundles
+# (`cosign verify-blob --key ... --trusted-root "$TRUSTED_ROOT"`).
+cosign_offline() {
+  mkdir -p "$WORK/offline-bin" "$WORK/tuf-empty"
+  cat > "$WORK/offline-bin/cosign" <<WRAP
+#!/usr/bin/env bash
+exec env TUF_ROOT="$WORK/tuf-empty" NO_PROXY=127.0.0.1,localhost HTTPS_PROXY=http://127.0.0.1:1 HTTP_PROXY=http://127.0.0.1:1 "$COSIGN" "\$@"
+WRAP
+  chmod +x "$WORK/offline-bin/cosign"
+  COSIGN="$WORK/offline-bin/cosign"
+  TRUSTED_ROOT="$WORK/trusted-root.json"
+  echo '{"mediaType":"application/vnd.dev.sigstore.trustedroot+json;version=0.1","tlogs":[],"certificateAuthorities":[],"ctlogs":[],"timestampAuthorities":[]}' > "$TRUSTED_ROOT"
+}
+
 # require_tool <var> <binary> <env override>: resolves a tool into <var> or
 # exits the test with a failure. A test that silently skips proves nothing.
 require_tool() {
@@ -97,7 +115,8 @@ stop_registry() {
 #       1 and "release not found" when absent, 1 and "no assets to download"
 #       for a release without assets, 1 and "no assets match the file pattern"
 #       when nothing matches, 1 and "HTTP 502" when $root/fail-download exists
-#       or $root/fail-download-tags lists the tag.
+#       or $root/fail-download-tags lists the tag or $root/fail-download-patterns
+#       lists the pattern.
 #   gh release create <tag> [files...] [--title t] [--notes n] [--target sha] [...]
 #       1 when the tag exists; 1 when $root/fail-create exists.
 #   gh release upload <tag> files... [--clobber]
@@ -142,7 +161,8 @@ PY
     pattern="*"; dir="."; output=""
     while [[ $# -gt 0 ]]; do
       case "$1" in
-        -p|--pattern) pattern="$2"; shift 2 ;;
+        -p|--pattern) pattern="$2"; shift 2
+          if grep -qxF "$pattern" "$root/fail-download-patterns" 2>/dev/null; then echo "HTTP 502: Bad Gateway" >&2; exit 1; fi ;;
         -D|--dir) dir="$2"; shift 2 ;;
         -O|--output) output="$2"; shift 2 ;;
         --clobber|--skip-existing) shift ;;

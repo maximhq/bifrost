@@ -254,4 +254,5 @@ index_tool write "$INDEX" "$NAME" "$OUT_DIR/index.yaml" "$VERSION" "$DIGEST" \
 cp "$ARCHIVE" "$OUT_DIR/$ASSET"
 cp -R "$CHART_DIR" "$OUT_DIR/$NAME"
 echo "version=${VERSION}" >> "${GITHUB_OUTPUT:-/dev/null}"
+echo "sha256=${DIGEST}" >> "${GITHUB_OUTPUT:-/dev/null}"
 echo "published ${NAME} ${VERSION} (sha256 ${DIGEST})"

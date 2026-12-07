@@ -164,6 +164,7 @@ else
   [[ -f "$ASSET" ]] || fail "HI-01 first run created no release asset"
   D1="$(entry "$CASE/out/index.yaml" 2.1.60 digest)"
   [[ "$D1" == "$(sha256_of "$ASSET")" ]] || fail "HI-01 index digest $D1 is not the release asset's"
+  grep -qx "sha256=$D1" "$WORK/hi01-run1.out" || fail "HI-01 the published archive's SHA-256 is not a step output for the signing job"
   [[ "$(oci_sha 2.1.60)" == "$(sha256_of "$ASSET")" ]] || fail "HI-01 OCI archive is not the release asset"
   C1="$(entry "$CASE/out/index.yaml" 2.1.60 created)"
   # Second run: a fresh checkout (new mtimes) and the Pages content the first run wrote.
@@ -574,7 +575,7 @@ text = open(os.path.join(root, ".github/workflows/helm-release.yml")).read()
 jobs = hr["jobs"]
 if "concurrency" not in hr and not any("concurrency" in j for j in jobs.values()):
     problems.append("helm-release.yml has no concurrency group")
-conc = hr.get("concurrency") or {}
+conc = hr.get("concurrency") or jobs["release"].get("concurrency") or {}
 if not isinstance(conc, dict) or conc.get("queue") != "max" or conc.get("cancel-in-progress") is not False:
     problems.append("the concurrency group does not queue every pending run (queue: max, cancel-in-progress: false)")
 rel_steps = jobs["release"].get("steps", [])
