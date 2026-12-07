@@ -1029,6 +1029,22 @@ func TestToGeminiInteractionsToolsBoundRecursiveParameters(t *testing.T) {
 	}
 }
 
+// A rewrite decodes numbers as float64, so a raw schema with a number that would not
+// read the same afterwards is sent as the caller wrote it rather than with a changed value.
+func TestToGeminiInteractionsToolsKeepRawNumbers(t *testing.T) {
+	const recursive = `{"type":"object","properties":{"id":{"const":9007199254740993.0},"filter":{"$ref":"#/$defs/Filter"}},"$defs":{"Filter":{"anyOf":[{"type":"string"},{"type":"object","additionalProperties":{"$ref":"#/$defs/Filter"}}]}}}`
+	raw, err := schemas.NewRawToolFunctionParameters([]byte(recursive))
+	require.NoError(t, err)
+	tools, err := toGeminiInteractionsTools([]schemas.ResponsesTool{{
+		Type: schemas.ResponsesToolTypeFunction, Name: schemas.Ptr("search_records"),
+		ResponsesToolFunction: &schemas.ResponsesToolFunction{Parameters: raw},
+	}})
+	require.NoError(t, err)
+	wire, err := providerUtils.MarshalSorted(tools[0].Parameters)
+	require.NoError(t, err)
+	assert.Equal(t, recursive, string(wire))
+}
+
 func TestToGeminiInteractionsToolsComputerUse(t *testing.T) {
 	tools, err := toGeminiInteractionsTools([]schemas.ResponsesTool{{
 		Type:                            schemas.ResponsesToolTypeComputerUsePreview,
