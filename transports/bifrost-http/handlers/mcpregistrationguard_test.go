@@ -228,7 +228,7 @@ func TestMCPClientSecretReferences(t *testing.T) {
 		map[string]schemas.SecretVar{"X-Api-Key": envHeader, "X-Plain": plain},
 		schemas.NewSecretVar("https://mcp.example.com/mcp"),
 		&OAuthConfigRequest{ClientID: &plain, ClientSecret: &vaultSecret},
-		&schemas.MCPTokenExchangeConfig{ClientSecret: &envHeader, ResourcePrivateKey: &vaultSecret},
+		&schemas.TokenExchangeConfig{ClientSecret: &envHeader, ResourcePrivateKey: &vaultSecret},
 		&schemas.MCPClientCredentialsConfig{ClientID: &plain, ClientSecret: &envHeader, PrivateKey: &vaultSecret},
 		&schemas.MCPTLSConfig{CACertPEM: &envHeader},
 		nil,
@@ -290,28 +290,28 @@ func TestAddMCPClient_SecretReferenceRejectedBeforeDial(t *testing.T) {
 func TestResourceCredentialResendRequired(t *testing.T) {
 	endpoint, moved := "https://as.example.com/token", "https://evil.example.com/token"
 	aud, movedAud := "https://as.example.com", "https://evil.example.com"
-	existing := &schemas.MCPTokenExchangeConfig{Profile: schemas.TokenExchangeProfileIDJAG, Audience: aud, ResourceTokenEndpoint: &endpoint,
+	existing := &schemas.TokenExchangeConfig{Profile: schemas.TokenExchangeProfileIDJAG, Audience: aud, ResourceTokenEndpoint: &endpoint,
 		ResourceClientSecret: schemas.NewSecretVar("s3cret")}
 	masked := existing.ResourceClientSecret.Redacted()
 	for name, tc := range map[string]struct {
-		req     *schemas.MCPTokenExchangeConfig
+		req     *schemas.TokenExchangeConfig
 		refused bool
 	}{
-		"masked secret, same endpoint":    {req: &schemas.MCPTokenExchangeConfig{Audience: aud, ResourceTokenEndpoint: &endpoint, ResourceClientSecret: masked}},
-		"masked secret, moved endpoint":   {req: &schemas.MCPTokenExchangeConfig{Audience: aud, ResourceTokenEndpoint: &moved, ResourceClientSecret: masked}, refused: true},
-		"resent secret, moved endpoint":   {req: &schemas.MCPTokenExchangeConfig{Audience: aud, ResourceTokenEndpoint: &moved, ResourceClientSecret: schemas.NewSecretVar("s3cret")}},
-		"masked key, new assertion aud":   {req: &schemas.MCPTokenExchangeConfig{Audience: aud, ResourceTokenEndpoint: &endpoint, ResourcePrivateKey: masked, ResourceAssertionAudience: "https://as.example.com"}, refused: true},
-		"masked secret, endpoint removed": {req: &schemas.MCPTokenExchangeConfig{Audience: aud, ResourceClientSecret: masked}, refused: true},
+		"masked secret, same endpoint":    {req: &schemas.TokenExchangeConfig{Audience: aud, ResourceTokenEndpoint: &endpoint, ResourceClientSecret: masked}},
+		"masked secret, moved endpoint":   {req: &schemas.TokenExchangeConfig{Audience: aud, ResourceTokenEndpoint: &moved, ResourceClientSecret: masked}, refused: true},
+		"resent secret, moved endpoint":   {req: &schemas.TokenExchangeConfig{Audience: aud, ResourceTokenEndpoint: &moved, ResourceClientSecret: schemas.NewSecretVar("s3cret")}},
+		"masked key, new assertion aud":   {req: &schemas.TokenExchangeConfig{Audience: aud, ResourceTokenEndpoint: &endpoint, ResourcePrivateKey: masked, ResourceAssertionAudience: "https://as.example.com"}, refused: true},
+		"masked secret, endpoint removed": {req: &schemas.TokenExchangeConfig{Audience: aud, ResourceClientSecret: masked}, refused: true},
 		// Without an explicit endpoint the audience decides where the secret goes.
-		"masked secret, moved audience": {req: &schemas.MCPTokenExchangeConfig{Audience: movedAud, ResourceTokenEndpoint: &endpoint, ResourceClientSecret: masked}, refused: true},
-		"resent secret, moved audience": {req: &schemas.MCPTokenExchangeConfig{Audience: movedAud, ResourceTokenEndpoint: &endpoint, ResourceClientSecret: schemas.NewSecretVar("s3cret")}},
+		"masked secret, moved audience": {req: &schemas.TokenExchangeConfig{Audience: movedAud, ResourceTokenEndpoint: &endpoint, ResourceClientSecret: masked}, refused: true},
+		"resent secret, moved audience": {req: &schemas.TokenExchangeConfig{Audience: movedAud, ResourceTokenEndpoint: &endpoint, ResourceClientSecret: schemas.NewSecretVar("s3cret")}},
 	} {
 		err := resourceCredentialResendRequired(existing, tc.req)
 		if (err != nil) != tc.refused {
 			t.Errorf("%s: err = %v, refused want %v", name, err, tc.refused)
 		}
 	}
-	if resourceCredentialResendRequired(nil, &schemas.MCPTokenExchangeConfig{}) != nil {
+	if resourceCredentialResendRequired(nil, &schemas.TokenExchangeConfig{}) != nil {
 		t.Error("a first token_exchange block has nothing stored to carry over")
 	}
 }

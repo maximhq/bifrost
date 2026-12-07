@@ -1360,7 +1360,7 @@ type refusingExchangeResolver struct {
 func (refusingExchangeResolver) Available() bool { return true }
 
 // ValidateTokenExchangeConfig refuses the settings with a synthetic reason.
-func (refusingExchangeResolver) ValidateTokenExchangeConfig(context.Context, *schemas.MCPTokenExchangeConfig) error {
+func (refusingExchangeResolver) ValidateTokenExchangeConfig(context.Context, *schemas.TokenExchangeConfig) error {
 	return errors.New("synthetic refusal of these token_exchange settings")
 }
 
@@ -1401,7 +1401,7 @@ func TestUpdateMCPClient_TokenExchangeSettingsRefused(t *testing.T) {
 		ID: "client-1", Name: "exchange", ConnectionType: schemas.MCPConnectionTypeHTTP,
 		ConnectionString: schemas.NewSecretVar("http://127.0.0.1:1/mcp"),
 		AuthType:         schemas.MCPAuthTypeTokenExchange,
-		TokenExchange:    &schemas.MCPTokenExchangeConfig{Audience: "api://exchange", UseIdPCredentials: true},
+		TokenExchange:    &schemas.TokenExchangeConfig{Audience: "api://exchange", UseIdPCredentials: true},
 	}
 	require.NoError(t, store.CreateMCPClientConfig(context.Background(), existing, nil))
 	manager := &capturingUpdateMCPManager{}
@@ -3216,7 +3216,7 @@ type exchangeIdP struct{ tokenEndpoint string }
 
 func (exchangeIdP) Available() bool { return true }
 
-func (e exchangeIdP) Resolve(context.Context, *schemas.MCPClientConfig) (*schemas.TokenExchangeIdP, error) {
+func (e exchangeIdP) Resolve(context.Context, *schemas.TokenExchangeConfig) (*schemas.TokenExchangeIdP, error) {
 	return &schemas.TokenExchangeIdP{TokenEndpoint: e.tokenEndpoint, GrantShape: schemas.TokenExchangeGrantRFC8693}, nil
 }
 
@@ -3313,7 +3313,7 @@ func newVerificationRuntime(t *testing.T, clients ...*schemas.MCPClientConfig) *
 func withInboundBearer(t *testing.T, ctx *fasthttp.RequestCtx, token string) {
 	t.Helper()
 	bctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	bctx.SetValue(schemas.BifrostContextKeyMCPInboundBearer, token)
+	bctx.SetValue(schemas.BifrostContextKeyExchangeSubjectToken, token)
 	ctx.SetUserValue(lib.FastHTTPUserValueBifrostContext, bctx)
 	ctx.SetUserValue(lib.FastHTTPUserValueBifrostCancel, context.CancelFunc(func() {}))
 }
@@ -3367,7 +3367,7 @@ func TestAdminVerification_RecordsTheStepAndKeepsOnlyWhatTheClientUses(t *testin
 			client := &schemas.MCPClientConfig{
 				ID: "client-jira", Name: "jira", ConnectionType: schemas.MCPConnectionTypeHTTP,
 				ConnectionString: schemas.NewSecretVar("http://upstream.invalid/mcp"), AuthType: schemas.MCPAuthTypeTokenExchange,
-				TokenExchange:  &schemas.MCPTokenExchangeConfig{Audience: "api://jira", ClientID: schemas.NewSecretVar("exchange-app")},
+				TokenExchange:  &schemas.TokenExchangeConfig{Audience: "api://jira", ClientID: schemas.NewSecretVar("exchange-app")},
 				ToolsToExecute: []string{"*"}, PendingVerification: true, PerUserDiscovery: schemas.Ptr(perUser),
 			}
 			require.NoError(t, h.store.ConfigStore.CreateMCPClientConfig(ctx, client, nil))
@@ -3471,7 +3471,7 @@ func TestVerifyMCPClient_PrivateTargetNeedsAnAuthenticatedCaller(t *testing.T) {
 	exchangeClient := &schemas.MCPClientConfig{
 		ID: "client-private-jira", Name: "private_jira", ConnectionType: schemas.MCPConnectionTypeHTTP,
 		ConnectionString: schemas.NewSecretVar("http://127.0.0.1:3002/mcp"), AuthType: schemas.MCPAuthTypeTokenExchange,
-		TokenExchange:  &schemas.MCPTokenExchangeConfig{Audience: "api://jira", ClientID: schemas.NewSecretVar("exchange-app")},
+		TokenExchange:  &schemas.TokenExchangeConfig{Audience: "api://jira", ClientID: schemas.NewSecretVar("exchange-app")},
 		ToolsToExecute: []string{"*"}, PendingVerification: true,
 	}
 
@@ -3861,7 +3861,7 @@ func TestAdminVerification_ARecordNotReloadedStillActivatesTheClient(t *testing.
 					client = &schemas.MCPClientConfig{
 						ID: "client-jira", Name: "jira", ConnectionType: schemas.MCPConnectionTypeHTTP,
 						ConnectionString: schemas.NewSecretVar("http://upstream.invalid/mcp"), AuthType: schemas.MCPAuthTypeTokenExchange,
-						TokenExchange:  &schemas.MCPTokenExchangeConfig{Audience: "api://jira", ClientID: schemas.NewSecretVar("exchange-app")},
+						TokenExchange:  &schemas.TokenExchangeConfig{Audience: "api://jira", ClientID: schemas.NewSecretVar("exchange-app")},
 						ToolsToExecute: []string{"*"}, PendingVerification: true, PerUserDiscovery: schemas.Ptr(perUser),
 					}
 					h, recorder = newVerificationHandler(t, newVerificationRuntime(t))
@@ -3983,7 +3983,7 @@ func TestAdminVerification_ToolsNotReloadedStillActivatesTheClient(t *testing.T)
 				client = &schemas.MCPClientConfig{
 					ID: "client-jira", Name: "jira", ConnectionType: schemas.MCPConnectionTypeHTTP,
 					ConnectionString: schemas.NewSecretVar("http://upstream.invalid/mcp"), AuthType: schemas.MCPAuthTypeTokenExchange,
-					TokenExchange:  &schemas.MCPTokenExchangeConfig{Audience: "api://jira", ClientID: schemas.NewSecretVar("exchange-app")},
+					TokenExchange:  &schemas.TokenExchangeConfig{Audience: "api://jira", ClientID: schemas.NewSecretVar("exchange-app")},
 					ToolsToExecute: []string{"*"}, PendingVerification: true, PerUserDiscovery: schemas.Ptr(false),
 				}
 				h, recorder = newVerificationHandler(t, newVerificationRuntime(t))
@@ -4067,7 +4067,7 @@ func TestAdminCredentialRoutes_RefuseAVerifiedPerUserDiscoveryClient(t *testing.
 		client := &schemas.MCPClientConfig{
 			ID: "client-jira", Name: "jira", ConnectionType: schemas.MCPConnectionTypeHTTP,
 			ConnectionString: schemas.NewSecretVar("http://upstream.invalid/mcp"), AuthType: schemas.MCPAuthTypeTokenExchange,
-			TokenExchange:  &schemas.MCPTokenExchangeConfig{Audience: "api://jira", ClientID: schemas.NewSecretVar("exchange-app")},
+			TokenExchange:  &schemas.TokenExchangeConfig{Audience: "api://jira", ClientID: schemas.NewSecretVar("exchange-app")},
 			ToolsToExecute: []string{"*"}, PerUserDiscovery: schemas.Ptr(true),
 		}
 		require.NoError(t, h.store.ConfigStore.CreateMCPClientConfig(ctx, client, nil))
@@ -4266,7 +4266,7 @@ func TestAddMCPClient_WithPerUserDiscoveryKeepsNothingFromVerification(t *testin
 		h, recorder := newVerificationHandler(t, newVerificationRuntime(t))
 		status, body := create(t, h, `{"name":"jira","connection_type":"http","connection_string":"http://upstream.invalid/mcp","auth_type":"token_exchange",`+
 			`"token_exchange":{"audience":"api://jira","client_id":"exchange-app"},"tools_to_execute":["*"],"per_user_discovery":true}`,
-			map[schemas.BifrostContextKey]any{schemas.BifrostContextKeyIsEnterprise: true, schemas.BifrostContextKeyMCPInboundBearer: "admin-idp-token"})
+			map[schemas.BifrostContextKey]any{schemas.BifrostContextKeyIsEnterprise: true, schemas.BifrostContextKeyExchangeSubjectToken: "admin-idp-token"})
 		require.Equal(t, fasthttp.StatusOK, status, body)
 
 		require.Len(t, recorder.added, 1)

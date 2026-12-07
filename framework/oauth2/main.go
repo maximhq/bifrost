@@ -113,11 +113,13 @@ type OAuth2Provider struct {
 	// see SetOnTokenWritten. Same atomic-pointer rationale as tempTokens.
 	onTokenWritten atomic.Pointer[func(ctx context.Context, tokenID string)]
 
-	// resourceEndpoints caches discovered upstream token endpoints for
-	// id_jag token-exchange clients, keyed by MCP client ID (one entry each).
-	resourceEndpoints *livestore.Table[string, *resourceEndpoint]
+	// resourceEndpoints and agentResourceEndpoints cache discovered upstream
+	// token endpoints for id_jag token-exchange targets, keyed by MCP client ID
+	// and by agent name (one entry each); see resourceEndpointsFor.
+	resourceEndpoints      *livestore.Table[string, *resourceEndpoint]
+	agentResourceEndpoints *livestore.Table[string, *resourceEndpoint]
 
-	// idjagGrants holds the ID-JAG last issued per (user, MCP client) for
+	// idjagGrants holds the ID-JAG last issued per (user, target) for
 	// re-presentation until it expires; bounded like userTokens. See idjagGrant.
 	idjagGrants *idjagGrantCache
 
@@ -149,7 +151,11 @@ func NewOAuth2Provider(configStore configstore.ConfigStore, live *livestore.Stor
 	if err != nil {
 		return nil, err
 	}
-	p := &OAuth2Provider{configStore: configStore, clientSettings: live.Singletons.ClientSettings, retryBaseDelay: time.Second, userTokens: tokens, idjagGrants: grants, resourceEndpoints: endpoints}
+	agentEndpoints, err := live.NewTable[string, *resourceEndpoint](context.Background(), agentResourceEndpointsTable, livestore.KeyedBy(livestore.KindAgent), livestore.WithTTL(resourceEndpointTTL))
+	if err != nil {
+		return nil, err
+	}
+	p := &OAuth2Provider{configStore: configStore, clientSettings: live.Singletons.ClientSettings, retryBaseDelay: time.Second, userTokens: tokens, idjagGrants: grants, resourceEndpoints: endpoints, agentResourceEndpoints: agentEndpoints}
 	if configStore != nil {
 		p.refreshLocks = configstore.NewDistributedLockManager(
 			configStore,
@@ -593,13 +599,12 @@ func (p *OAuth2Provider) ForceRefreshAccessToken(ctx *schemas.BifrostContext, co
 		// force-refresh is evict + re-exchange: drop the cached copy for
 		// this binding and perform a fresh exchange so the retry that
 		// follows sends a token the identity provider just minted.
-		mode := ctx.MCPAuthMode()
-		identity := ctx.MCPIdentity(mode)
-		if identity == "" {
+		if ctx.MCPIdentity(ctx.MCPAuthMode()) == "" {
 			return schemas.ErrExchangeSubjectTokenMissing
 		}
-		p.EvictExchangedToken(mode, identity, config.ID)
-		_, err := p.GetExchangedAccessToken(ctx, config)
+		target := config.TokenExchangeTarget()
+		p.EvictExchangedToken(ctx, target)
+		_, err := p.GetExchangedAccessToken(ctx, target)
 		return err
 	case schemas.MCPAuthTypeClientCredentials:
 		return p.forceRefreshClientCredentials(ctx, config)
@@ -1408,6 +1413,14 @@ func (e *TokenEndpointError) Error() string {
 	return fmt.Sprintf("token request failed with status %d: %s", e.StatusCode, e.Body)
 }
 
+// Is matches schemas.ErrTokenExchangeRefused when the endpoint refused the
+// request with a 4xx that no retry of the same request can change.
+func (e *TokenEndpointError) Is(target error) bool {
+	return target == schemas.ErrTokenExchangeRefused &&
+		e.StatusCode >= 400 && e.StatusCode < 500 &&
+		classifyTokenRejection(e.StatusCode, []byte(e.Body)) == rejectionRequest
+}
+
 // tokenRejection is how callTokenEndpoint treats a response that carried no
 // access token.
 type tokenRejection int
@@ -2162,7 +2175,7 @@ func (p *OAuth2Provider) CompleteUserOAuthFlow(ctx context.Context, state string
 // lookups are never cached, so a caller completing OAuth (or a token being
 // reactivated) becomes visible on the very next call.
 func (p *OAuth2Provider) GetUserAccessTokenByMode(ctx context.Context, mode schemas.MCPAuthMode, identity, mcpClientID string) (string, error) {
-	key := userTokenCacheKey(mode, identity, mcpClientID, "")
+	key := userTokenCacheKey(mode, identity, schemas.TokenExchangeTargetMCPClient, mcpClientID, "")
 	if cached, ok := p.userTokens.Get(key); ok {
 		return cached.accessToken, nil
 	}
@@ -2215,7 +2228,7 @@ func (p *OAuth2Provider) EvictUserToken(mode schemas.MCPAuthMode, identity, mcpC
 	if p == nil {
 		return
 	}
-	p.userTokens.Evict(userTokenCacheKey(mode, identity, mcpClientID, ""))
+	p.userTokens.Evict(userTokenCacheKey(mode, identity, schemas.TokenExchangeTargetMCPClient, mcpClientID, ""))
 }
 
 // EvictUserTokenByID drops the cached access token backed by the given token
@@ -2419,7 +2432,24 @@ func (p *OAuth2Provider) EvictUserTokensByMCPClient(mcpClientID string) {
 	if p == nil {
 		return
 	}
-	p.userTokens.EvictByMCPClient(mcpClientID)
-	p.idjagGrants.evictByMCPClient(mcpClientID)
-	p.resourceEndpoints.Delete(mcpClientID)
+	p.evictTarget(schemas.TokenExchangeTargetMCPClient, mcpClientID)
+}
+
+// EvictUserTokensByAgent drops every token exchanged for the named agent,
+// across all auth modes and identities, with its held ID-JAG grants and
+// discovered upstream token endpoint. Used after the agent is updated,
+// reloaded or removed. Side-effect only and safe to call when the cache is
+// absent.
+func (p *OAuth2Provider) EvictUserTokensByAgent(name string) {
+	if p == nil {
+		return
+	}
+	p.evictTarget(schemas.TokenExchangeTargetAgent, name)
+}
+
+// evictTarget drops everything cached for one target.
+func (p *OAuth2Provider) evictTarget(kind schemas.TokenExchangeTargetKind, id string) {
+	p.userTokens.EvictByTarget(kind, id)
+	p.idjagGrants.evictByTarget(kind, id)
+	p.resourceEndpointsFor(kind).Delete(id)
 }

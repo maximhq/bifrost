@@ -28632,7 +28632,7 @@ func TestLoadMCPConfig_UpgradeFillKeepsEveryStoredField(t *testing.T) {
 		Spec:    `{"openapi":"3.0.0","info":{"title":"billing","version":"1"},"paths":{}}`,
 		BaseURL: schemas.Ptr("https://billing.example.com"),
 	}
-	stored.TokenExchange = &schemas.MCPTokenExchangeConfig{
+	stored.TokenExchange = &schemas.TokenExchangeConfig{
 		Audience: "api://billing", ClientID: schemas.NewSecretVar("exchange-app"),
 		ClientSecret: schemas.NewSecretVar("exchange-secret"), Scopes: []string{"billing.read"},
 	}
@@ -28957,37 +28957,37 @@ func (s *reauthRecordingStore) MarkAdminExchangeTokenNeedsReauthByMCPClientID(_ 
 func TestRotateMCPTokenExchangeConfigFromFile_IDJAGFields(t *testing.T) {
 	SetLogger(&testLogger{})
 	endpoint := "https://as.example.com/token"
-	idjag := func() *schemas.MCPTokenExchangeConfig {
-		return &schemas.MCPTokenExchangeConfig{
+	idjag := func() *schemas.TokenExchangeConfig {
+		return &schemas.TokenExchangeConfig{
 			Profile: schemas.TokenExchangeProfileIDJAG, Audience: "https://as.example.com", Scopes: []string{"read"},
 			Resource: "https://mcp.example.com", ResourceTokenEndpoint: &endpoint,
 			ResourceClientID: schemas.NewSecretVar("bifrost-at-upstream"), ResourceClientSecret: schemas.NewSecretVar("s3cret"),
 		}
 	}
-	direct := func() *schemas.MCPTokenExchangeConfig {
-		return &schemas.MCPTokenExchangeConfig{Audience: "api://mcp", ClientID: schemas.NewSecretVar("exchange-app"), Scopes: []string{"mcp"}}
+	direct := func() *schemas.TokenExchangeConfig {
+		return &schemas.TokenExchangeConfig{Audience: "api://mcp", ClientID: schemas.NewSecretVar("exchange-app"), Scopes: []string{"mcp"}}
 	}
 	moved := "https://other.example.com/token"
 	for name, tc := range map[string]struct {
-		existing, file *schemas.MCPTokenExchangeConfig
+		existing, file *schemas.TokenExchangeConfig
 		reauth         bool
 	}{
 		"unchanged direct block":        {existing: direct(), file: direct()},
 		"unchanged id_jag block":        {existing: idjag(), file: idjag()},
 		"direct switched to id_jag":     {existing: direct(), file: idjag(), reauth: true},
-		"resource changed":              {existing: idjag(), file: func() *schemas.MCPTokenExchangeConfig { c := idjag(); c.Resource = "https://x.example.com"; return c }(), reauth: true},
-		"resource token endpoint moved": {existing: idjag(), file: func() *schemas.MCPTokenExchangeConfig { c := idjag(); c.ResourceTokenEndpoint = &moved; return c }(), reauth: true},
-		"resource client ID changed": {existing: idjag(), file: func() *schemas.MCPTokenExchangeConfig {
+		"resource changed":              {existing: idjag(), file: func() *schemas.TokenExchangeConfig { c := idjag(); c.Resource = "https://x.example.com"; return c }(), reauth: true},
+		"resource token endpoint moved": {existing: idjag(), file: func() *schemas.TokenExchangeConfig { c := idjag(); c.ResourceTokenEndpoint = &moved; return c }(), reauth: true},
+		"resource client ID changed": {existing: idjag(), file: func() *schemas.TokenExchangeConfig {
 			c := idjag()
 			c.ResourceClientID = schemas.NewSecretVar("other")
 			return c
 		}(), reauth: true},
-		"resource secret rotated": {existing: idjag(), file: func() *schemas.MCPTokenExchangeConfig {
+		"resource secret rotated": {existing: idjag(), file: func() *schemas.TokenExchangeConfig {
 			c := idjag()
 			c.ResourceClientSecret = schemas.NewSecretVar("rotated")
 			return c
 		}(), reauth: true},
-		"secret switched to a key": {existing: idjag(), file: func() *schemas.MCPTokenExchangeConfig {
+		"secret switched to a key": {existing: idjag(), file: func() *schemas.TokenExchangeConfig {
 			c := idjag()
 			c.ResourceClientSecret = nil
 			c.ResourcePrivateKey = schemas.NewSecretVar("pem")

@@ -2440,7 +2440,7 @@ type MCPClientUpdateRequest struct {
 	ResourcesToExpose      *schemas.WhiteList                  `json:"resources_to_expose,omitempty"`
 	PerUserHeaderKeys      *[]string                           `json:"per_user_header_keys,omitempty"`
 	PerUserDiscovery       *bool                               `json:"per_user_discovery,omitempty"`
-	TokenExchange          *schemas.MCPTokenExchangeConfig     `json:"token_exchange,omitempty"`
+	TokenExchange          *schemas.TokenExchangeConfig        `json:"token_exchange,omitempty"`
 	ClientCredentials      *schemas.MCPClientCredentialsConfig `json:"client_credentials,omitempty"`
 	AWSSigV4               *schemas.MCPAWSSigV4Config          `json:"aws_sigv4,omitempty"`
 	TLSConfig              *schemas.MCPTLSConfig               `json:"tls_config,omitempty"`
@@ -2604,16 +2604,11 @@ func rejectAWSSigV4IfAuthBypassed(ctx *fasthttp.RequestCtx, authType string, blo
 // the stored secret or key through a masked
 // placeholder: the stored credential was never paired with the new target.
 // Mirrors oauth_config's rule for client_secret.
-func resourceCredentialResendRequired(existing, req *schemas.MCPTokenExchangeConfig) error {
-	if existing == nil || req == nil {
+func resourceCredentialResendRequired(existing, req *schemas.TokenExchangeConfig) error {
+	if req == nil {
 		return nil
 	}
-	// The audience counts too: without resource_token_endpoint the token
-	// endpoint is discovered from it, so it decides where the secret goes.
-	targetChanged := req.ResourceTokenEndpointURL() != existing.ResourceTokenEndpointURL() ||
-		strings.TrimSpace(req.ResourceAssertionAudience) != strings.TrimSpace(existing.ResourceAssertionAudience) ||
-		strings.TrimSpace(req.Audience) != strings.TrimSpace(existing.Audience)
-	if credentialResendRequired(targetChanged, req.ResourceClientSecret, req.ResourcePrivateKey) {
+	if credentialResendRequired(req.ResourceTargetChangedFrom(existing), req.ResourceClientSecret, req.ResourcePrivateKey) {
 		return fmt.Errorf("token_exchange.resource_client_secret and resource_private_key must be resent explicitly when audience, resource_token_endpoint or resource_assertion_audience changes")
 	}
 	return nil
@@ -2650,7 +2645,7 @@ func credentialResendRequired(targetChanged bool, creds ...*schemas.SecretVar) b
 // mcpClientSecretReferences lists the credential-bearing fields of an MCP
 // client request whose value is an env./vault. reference rather than a literal.
 // Keys are wire field names so a refusal can name what to change.
-func mcpClientSecretReferences(headers map[string]schemas.SecretVar, connectionString *schemas.SecretVar, oauth *OAuthConfigRequest, tokenExchange *schemas.MCPTokenExchangeConfig, clientCredentials *schemas.MCPClientCredentialsConfig, tlsConfig *schemas.MCPTLSConfig, openAPI *schemas.MCPOpenAPIConfig) []string {
+func mcpClientSecretReferences(headers map[string]schemas.SecretVar, connectionString *schemas.SecretVar, oauth *OAuthConfigRequest, tokenExchange *schemas.TokenExchangeConfig, clientCredentials *schemas.MCPClientCredentialsConfig, tlsConfig *schemas.MCPTLSConfig, openAPI *schemas.MCPOpenAPIConfig) []string {
 	var refs []string
 	isRef := func(v *schemas.SecretVar) bool { return v != nil && v.Type() != schemas.SecretTypePlainText }
 	for name, value := range headers {
@@ -3992,23 +3987,7 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 		// masked value means "keep the stored one", mirroring the header
 		// and TLS redacted-merge behavior above. An env/vault reference is
 		// never a placeholder, so switching a credential to one is written.
-		if existingConfig.TokenExchange != nil {
-			if req.TokenExchange.ClientID.IsMaskedPlaceholder() {
-				req.TokenExchange.ClientID = existingConfig.TokenExchange.ClientID
-			}
-			if req.TokenExchange.ClientSecret.IsMaskedPlaceholder() {
-				req.TokenExchange.ClientSecret = existingConfig.TokenExchange.ClientSecret
-			}
-			if req.TokenExchange.ResourceClientID.IsMaskedPlaceholder() {
-				req.TokenExchange.ResourceClientID = existingConfig.TokenExchange.ResourceClientID
-			}
-			if req.TokenExchange.ResourceClientSecret.IsMaskedPlaceholder() {
-				req.TokenExchange.ResourceClientSecret = existingConfig.TokenExchange.ResourceClientSecret
-			}
-			if req.TokenExchange.ResourcePrivateKey.IsMaskedPlaceholder() {
-				req.TokenExchange.ResourcePrivateKey = existingConfig.TokenExchange.ResourcePrivateKey
-			}
-		}
+		req.TokenExchange.RestoreMaskedSecretsFrom(existingConfig.TokenExchange)
 		if !req.TokenExchange.ExchangesAsSSOApplication() && strings.TrimSpace(req.TokenExchange.ClientID.GetValue()) == "" && !req.TokenExchange.ClientID.IsFromSecret() {
 			SendError(ctx, fasthttp.StatusBadRequest, "token_exchange.client_id must be non-empty unless use_idp_credentials is set")
 			return

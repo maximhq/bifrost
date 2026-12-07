@@ -23,7 +23,7 @@ const (
 	grantTypeJWTBearer     = "urn:ietf:params:oauth:grant-type:jwt-bearer"
 	// subjectTokenTypeAccessToken is the RFC 8693 subject_token_type declared
 	// for delegated exchanges. The raw bearer stamped as the caller's
-	// identity token (BifrostContextKeyMCPInboundBearer) must be a genuine
+	// identity token (BifrostContextKeyExchangeSubjectToken) must be a genuine
 	// OAuth access token, not an ID token: identity-provider token-exchange
 	// endpoints reject an ID token both as a type mismatch when declared
 	// access_token (observed as Okta's "'subject_token' is invalid") and
@@ -86,18 +86,18 @@ func (p *OAuth2Provider) TokenExchangeAvailable() bool {
 }
 
 // TokenExchangeConfigValidator is optionally implemented by a
-// TokenExchangeIdPResolver to check an MCP client's token_exchange settings
-// when the client is created or edited, without exchanging a token. An error
+// TokenExchangeIdPResolver to check token_exchange settings when they are
+// created or edited, without exchanging a token. An error
 // refuses the save, and its text is returned to the editor.
 type TokenExchangeConfigValidator interface {
-	ValidateTokenExchangeConfig(ctx context.Context, cfg *schemas.MCPTokenExchangeConfig) error
+	ValidateTokenExchangeConfig(ctx context.Context, cfg *schemas.TokenExchangeConfig) error
 }
 
 // ValidateTokenExchangeConfig checks cfg with the installed resolver when it
 // implements TokenExchangeConfigValidator, so the create and edit paths can
 // refuse settings before they are saved. With no resolver, or one that does
 // not validate, it returns nil.
-func (p *OAuth2Provider) ValidateTokenExchangeConfig(ctx context.Context, cfg *schemas.MCPTokenExchangeConfig) error {
+func (p *OAuth2Provider) ValidateTokenExchangeConfig(ctx context.Context, cfg *schemas.TokenExchangeConfig) error {
 	v, ok := p.tokenExchangeIdPResolver().(TokenExchangeConfigValidator)
 	if !ok {
 		return nil
@@ -105,21 +105,21 @@ func (p *OAuth2Provider) ValidateTokenExchangeConfig(ctx context.Context, cfg *s
 	return v.ValidateTokenExchangeConfig(ctx, cfg)
 }
 
-// GetExchangedAccessToken returns an upstream access token for a
-// token_exchange client, exchanging the caller's identity-provider token for
-// one scoped to the client's audience. A request that carried no such token
-// but was authenticated through the user's own sign-in exchanges the token
-// stored from that sign-in instead (storedSubjectAllowed). Cached per (auth
-// mode, identity, mcp client) binding in the same in-memory cache as per-user
-// OAuth lookups — exchanged tokens have no database row, so the cached entry
-// (with the expiry-as-miss validator) is the only local state, and a miss
-// simply performs a fresh exchange.
-func (p *OAuth2Provider) GetExchangedAccessToken(ctx *schemas.BifrostContext, config *schemas.MCPClientConfig) (string, error) {
-	if err := validateExchangeConfig(config); err != nil {
+// GetExchangedAccessToken returns an upstream access token for target,
+// exchanging the caller's identity-provider token for one scoped to the
+// target's audience. A request that carried no such token but was
+// authenticated through the user's own sign-in exchanges the token stored from
+// that sign-in instead (storedSubjectAllowed). Cached per (auth mode, identity,
+// target) binding in the same in-memory cache as per-user OAuth lookups:
+// exchanged tokens have no database row, so the cached entry (with the
+// expiry-as-miss validator) is the only local state, and a miss simply
+// performs a fresh exchange.
+func (p *OAuth2Provider) GetExchangedAccessToken(ctx *schemas.BifrostContext, target schemas.TokenExchangeTarget) (string, error) {
+	if err := validateExchangeTarget(target); err != nil {
 		return "", err
 	}
-	if config.TokenExchange.IsIDJAG() {
-		return p.getIDJAGAccessToken(ctx, config)
+	if target.Config.IsIDJAG() {
+		return p.getIDJAGAccessToken(ctx, target)
 	}
 	mode := ctx.MCPAuthMode()
 	// Session identities are caller-asserted opaque strings with no
@@ -137,21 +137,21 @@ func (p *OAuth2Provider) GetExchangedAccessToken(ctx *schemas.BifrostContext, co
 
 	var key string
 	var fill func() (cachedUserToken, error)
-	subjectToken, _ := ctx.Value(schemas.BifrostContextKeyMCPInboundBearer).(string)
+	subjectToken, _ := ctx.Value(schemas.BifrostContextKeyExchangeSubjectToken).(string)
 	switch {
 	case subjectToken != "":
 		// subjectTokenFingerprint binds the cache entry to the actual bearer
 		// credential validated on this request, not just the (mode, identity)
 		// binding — see userTokenCacheKey's doc comment on subjectDiscriminator
 		// for why MCPAuthModeVK's identity alone isn't enough here.
-		key = userTokenCacheKey(mode, identity, config.ID, subjectTokenFingerprint(subjectToken))
+		key = userTokenCacheKey(mode, identity, target.Kind, target.ID, subjectTokenFingerprint(subjectToken))
 		fill = func() (cachedUserToken, error) {
-			return p.performExchange(ctx, config, subjectExchangeForm(config, subjectToken))
+			return p.performExchange(ctx, target, subjectExchangeForm(target.Config, subjectToken))
 		}
 	case mode == schemas.MCPAuthModeUser && storedSubjectAllowed(ctx, identity):
-		key = userTokenCacheKey(mode, identity, config.ID, storedSubjectDiscriminator)
+		key = userTokenCacheKey(mode, identity, target.Kind, target.ID, storedSubjectDiscriminator)
 		fill = func() (cachedUserToken, error) {
-			response, err := p.exchangeStoredSubject(ctx, config, identity)
+			response, err := p.exchangeStoredSubject(ctx, target, identity)
 			if err != nil {
 				return cachedUserToken{}, err
 			}
@@ -182,23 +182,24 @@ func (p *OAuth2Provider) GetExchangedAccessToken(ctx *schemas.BifrostContext, co
 // ErrExchangeSubjectTokenMissing; one whose stored sign-in has lapsed gets
 // ErrStoredSignInExpired.
 func (p *OAuth2Provider) ExchangeAdminCredential(ctx *schemas.BifrostContext, config *schemas.MCPClientConfig) (*schemas.OAuth2TokenExchangeResponse, error) {
-	subjectToken, _ := ctx.Value(schemas.BifrostContextKeyMCPInboundBearer).(string)
+	subjectToken, _ := ctx.Value(schemas.BifrostContextKeyExchangeSubjectToken).(string)
 	subjectToken = strings.TrimSpace(subjectToken)
 	mode := ctx.MCPAuthMode()
 	userID := ctx.MCPIdentity(mode)
 	if subjectToken == "" && (mode != schemas.MCPAuthModeUser || userID == "" || !storedSubjectAllowed(ctx, userID)) {
 		return nil, schemas.ErrExchangeSubjectTokenMissing
 	}
-	if err := validateExchangeConfig(config); err != nil {
+	if err := validateExchangeClient(config); err != nil {
 		return nil, err
 	}
-	if config.TokenExchange.IsIDJAG() {
-		return p.exchangeIDJAGAdminCredential(ctx, config, userID)
+	target := config.TokenExchangeTarget()
+	if target.Config.IsIDJAG() {
+		return p.exchangeIDJAGAdminCredential(ctx, target, userID)
 	}
 	if subjectToken != "" {
-		return p.rawExchange(ctx, config, subjectExchangeForm(config, subjectToken))
+		return p.rawExchange(ctx, target, subjectExchangeForm(target.Config, subjectToken))
 	}
-	return p.exchangeStoredSubject(ctx, config, userID)
+	return p.exchangeStoredSubject(ctx, target, userID)
 }
 
 // RetainExchangeAdminCredential persists the outcome of a successful admin
@@ -264,18 +265,19 @@ func (p *OAuth2Provider) refreshExchangeAdminToken(ctx context.Context, token *t
 	}
 	stored := configstore.MCPClientConfigFromTable(row)
 	clientConfig := &stored
-	if err := validateExchangeConfig(clientConfig); err != nil {
+	if err := validateExchangeClient(clientConfig); err != nil {
 		return err
 	}
-	if clientConfig.TokenExchange.IsIDJAG() {
-		return p.refreshIDJAGAdminToken(ctx, token, clientConfig)
+	target := clientConfig.TokenExchangeTarget()
+	if target.Config.IsIDJAG() {
+		return p.refreshIDJAGAdminToken(ctx, token, target)
 	}
 
 	if strings.TrimSpace(token.RefreshToken) == "" {
 		return p.markExchangeAdminNeedsReauth(token, fmt.Errorf("admin exchange credential has no refresh token to renew with"))
 	}
 	form := func(idp *schemas.TokenExchangeIdP) (url.Values, error) {
-		clientID, clientSecret, err := exchangeClientCredentials(idp, clientConfig.TokenExchange)
+		clientID, clientSecret, err := exchangeClientCredentials(idp, target.Config)
 		if err != nil {
 			return nil, err
 		}
@@ -289,7 +291,7 @@ func (p *OAuth2Provider) refreshExchangeAdminToken(ctx context.Context, token *t
 		return data, nil
 	}
 
-	response, err := p.rawExchange(ctx, clientConfig, form)
+	response, err := p.rawExchange(ctx, target, form)
 	if err != nil {
 		var rejected *schemas.TokenExchangeRejectedError
 		if errors.As(err, &rejected) {
@@ -332,24 +334,27 @@ func (p *OAuth2Provider) markExchangeAdminNeedsReauth(token *tables.TableMCPOaut
 	return fmt.Errorf("admin exchange credential requires re-verification: %v: %w", cause, schemas.ErrOAuth2TokenExpired)
 }
 
-// EvictExchangedToken removes every cached exchanged token for one binding,
-// regardless of which subject bearer token each entry was cached under (see
-// userTokenCacheKey's doc comment on subjectDiscriminator) — the caller here
-// (ForceRefreshAccessToken) knows the binding but not a specific token's
-// fingerprint.
-func (p *OAuth2Provider) EvictExchangedToken(mode schemas.MCPAuthMode, identity, mcpClientID string) {
-	p.userTokens.EvictByBinding(mode, identity, mcpClientID)
-	// A forced refresh follows an upstream rejection: drop the held ID-JAG too
-	// so the identity provider re-evaluates its policy on the next call.
-	if mode == schemas.MCPAuthModeUser {
-		p.idjagGrants.delete(idjagGrantKey{userID: identity, clientID: mcpClientID})
+// EvictExchangedToken removes every cached exchanged token for the request's
+// binding to target, (auth mode, identity) taken from ctx, regardless of which
+// subject bearer token each entry was cached under (see userTokenCacheKey's
+// doc comment on subjectDiscriminator): a caller whose upstream call was
+// rejected knows the binding but not a specific token's fingerprint. A request
+// with no identity has nothing cached to evict.
+func (p *OAuth2Provider) EvictExchangedToken(ctx *schemas.BifrostContext, target schemas.TokenExchangeTarget) {
+	mode := ctx.MCPAuthMode()
+	identity := ctx.MCPIdentity(mode)
+	p.userTokens.EvictByBinding(mode, identity, target.Kind, target.ID)
+	// Eviction follows an upstream rejection: drop the held ID-JAG too so the
+	// identity provider re-evaluates its policy on the next call.
+	if mode == schemas.MCPAuthModeUser && identity != "" {
+		p.idjagGrants.delete(idjagGrantKey{kind: target.Kind, userID: identity, id: target.ID})
 	}
 }
 
 // subjectTokenFingerprint derives a stable, non-reversible cache-key
 // component from a caller's bearer token: a truncated SHA-256 hex digest.
 // Never store or log the raw token; the fingerprint is only used to keep
-// distinct subject tokens sharing a (mode, identity, mcpClientID) binding
+// distinct subject tokens sharing a (mode, identity, target) binding
 // from colliding onto the same cache entry (see userTokenCacheKey's doc
 // comment). Truncated to 16 hex chars (64 bits) — this only needs to avoid
 // accidental collisions within one binding's small entry set, not resist a
@@ -376,7 +381,7 @@ func subjectTokenFingerprint(subjectToken string) string {
 // along with another credential; the authenticating middleware's own record
 // still names that credential.
 func storedSubjectAllowed(ctx *schemas.BifrostContext, userID string) bool {
-	if reason, _ := ctx.Value(schemas.BifrostContextKeyMCPInboundBearerOmitted).(schemas.MCPInboundBearerOmittedReason); reason != "" {
+	if reason, _ := ctx.Value(schemas.BifrostContextKeyExchangeSubjectTokenOmitted).(schemas.ExchangeSubjectTokenOmittedReason); reason != "" {
 		return false
 	}
 	recorded, _ := ctx.Value(schemas.BifrostContextKeyAuthCredential).(schemas.Credential)
@@ -405,7 +410,7 @@ func signedInAs(credential schemas.Credential, userID string) bool {
 // the user's token cannot fix it, and a resolver that returns no token is
 // treated as an expired sign-in. The full response is returned: a caller's
 // tool use caches it, and an admin verification retains it.
-func (p *OAuth2Provider) exchangeStoredSubject(ctx *schemas.BifrostContext, config *schemas.MCPClientConfig, userID string) (*schemas.OAuth2TokenExchangeResponse, error) {
+func (p *OAuth2Provider) exchangeStoredSubject(ctx *schemas.BifrostContext, target schemas.TokenExchangeTarget, userID string) (*schemas.OAuth2TokenExchangeResponse, error) {
 	resolver := p.tokenExchangeIdPResolver()
 	if resolver == nil || !resolver.Available() {
 		return nil, schemas.ErrTokenExchangeUnavailable
@@ -417,8 +422,8 @@ func (p *OAuth2Provider) exchangeStoredSubject(ctx *schemas.BifrostContext, conf
 	if subjectToken == "" {
 		return nil, schemas.ErrStoredSignInExpired
 	}
-	logger.Debug("token exchange: no subject token on the request; exchanging the stored sign-in of user %s for mcp_client=%s", userID, config.ID)
-	response, err := p.rawExchange(ctx, config, subjectExchangeForm(config, subjectToken))
+	logger.Debug("token exchange: no subject token on the request; exchanging the stored sign-in of user %s for %s", userID, target.Kind.Label(target.Name))
+	response, err := p.rawExchange(ctx, target, subjectExchangeForm(target.Config, subjectToken))
 	var rejected *schemas.TokenExchangeRejectedError
 	if !errors.As(err, &rejected) || !rejected.SubjectRejected {
 		return response, err
@@ -433,20 +438,20 @@ func (p *OAuth2Provider) exchangeStoredSubject(ctx *schemas.BifrostContext, conf
 	if refreshed == subjectToken {
 		return nil, err
 	}
-	return p.rawExchange(ctx, config, subjectExchangeForm(config, refreshed))
+	return p.rawExchange(ctx, target, subjectExchangeForm(target.Config, refreshed))
 }
 
 // rawExchange resolves the identity provider and posts the grant built by
 // form. Provider rejections (PermanentOAuthError) surface as
 // *schemas.TokenExchangeRejectedError so callers can distinguish "fix the
 // credential" from transient failures.
-func (p *OAuth2Provider) rawExchange(ctx context.Context, config *schemas.MCPClientConfig, form func(*schemas.TokenExchangeIdP) (url.Values, error)) (*schemas.OAuth2TokenExchangeResponse, error) {
-	ctx = withRequirePublicTarget(ctx, config == nil || config.RequirePublicTarget)
+func (p *OAuth2Provider) rawExchange(ctx context.Context, target schemas.TokenExchangeTarget, form func(*schemas.TokenExchangeIdP) (url.Values, error)) (*schemas.OAuth2TokenExchangeResponse, error) {
+	ctx = withRequirePublicTarget(ctx, target.RequirePublicTarget)
 	resolver := p.tokenExchangeIdPResolver()
 	if resolver == nil || !resolver.Available() {
 		return nil, schemas.ErrTokenExchangeUnavailable
 	}
-	idp, err := resolver.Resolve(ctx, config)
+	idp, err := resolver.Resolve(ctx, target.Config)
 	if err != nil {
 		return nil, fmt.Errorf("failed to resolve identity provider for token exchange: %w", err)
 	}
@@ -467,7 +472,7 @@ func (p *OAuth2Provider) rawExchange(ctx context.Context, config *schemas.MCPCli
 				SubjectRejected: classifyTokenRejection(permanent.StatusCode, []byte(permanent.Body)) == rejectionGrant,
 			}
 		}
-		return nil, fmt.Errorf("token exchange for MCP client %s failed: %w", config.Name, err)
+		return nil, fmt.Errorf("token exchange for %s failed: %w", target.Kind.Label(target.Name), err)
 	}
 	return response, nil
 }
@@ -493,8 +498,8 @@ func sanitizeTokenExchangeRejection(rawBody string) string {
 
 // performExchange shapes a rawExchange result into a cache entry; see
 // cachedExchangedToken.
-func (p *OAuth2Provider) performExchange(ctx context.Context, config *schemas.MCPClientConfig, form func(*schemas.TokenExchangeIdP) (url.Values, error)) (cachedUserToken, error) {
-	response, err := p.rawExchange(ctx, config, form)
+func (p *OAuth2Provider) performExchange(ctx context.Context, target schemas.TokenExchangeTarget, form func(*schemas.TokenExchangeIdP) (url.Values, error)) (cachedUserToken, error) {
+	response, err := p.rawExchange(ctx, target, form)
 	if err != nil {
 		return cachedUserToken{}, err
 	}
@@ -516,20 +521,32 @@ func cachedExchangedToken(response *schemas.OAuth2TokenExchangeResponse) cachedU
 	return cachedUserToken{accessToken: response.AccessToken, expiresAt: &expiresAt}
 }
 
-// validateExchangeConfig guards the invariants the create/update path
-// enforces, so a stale or hand-built config fails cleanly here too.
-func validateExchangeConfig(config *schemas.MCPClientConfig) error {
+// validateExchangeClient is validateExchangeTarget for an MCP client, which
+// must also use token_exchange auth.
+func validateExchangeClient(config *schemas.MCPClientConfig) error {
 	if config.AuthType != schemas.MCPAuthTypeTokenExchange {
 		return fmt.Errorf("MCP client %s does not use token exchange auth", config.Name)
 	}
-	if config.TokenExchange == nil || config.TokenExchange.Audience == "" {
-		return fmt.Errorf("MCP client %s is missing its token_exchange audience", config.Name)
+	return validateExchangeTarget(config.TokenExchangeTarget())
+}
+
+// validateExchangeTarget guards the invariants the create/update path
+// enforces, so a stale or hand-built config fails cleanly here too.
+func validateExchangeTarget(target schemas.TokenExchangeTarget) error {
+	if target.Kind != schemas.TokenExchangeTargetMCPClient && target.Kind != schemas.TokenExchangeTargetAgent {
+		return fmt.Errorf("token exchange target kind %q is not supported", target.Kind)
 	}
-	if config.TokenExchange.ExchangesAsSSOApplication() {
+	if target.ID == "" {
+		return fmt.Errorf("%s has no ID to bind its exchanged tokens to", target.Kind.Label(target.Name))
+	}
+	if target.Config == nil || target.Config.Audience == "" {
+		return fmt.Errorf("%s is missing its token_exchange audience", target.Kind.Label(target.Name))
+	}
+	if target.Config.ExchangesAsSSOApplication() {
 		return nil
 	}
-	if strings.TrimSpace(config.TokenExchange.ClientID.GetValue()) == "" {
-		return fmt.Errorf("MCP client %s is missing its token_exchange client_id", config.Name)
+	if strings.TrimSpace(target.Config.ClientID.GetValue()) == "" {
+		return fmt.Errorf("%s is missing its token_exchange client_id", target.Kind.Label(target.Name))
 	}
 	return nil
 }
@@ -538,12 +555,12 @@ func validateExchangeConfig(config *schemas.MCPClientConfig) error {
 // When cfg.UseIdPCredentials is true, this is the SSO login application's
 // own client ID/secret (idp.IdPClientID/IdPClientSecret) — see that field's
 // doc comment for why some providers require this. Otherwise it's the
-// client's own token_exchange block (validateExchangeConfig guarantees a
+// target's own token_exchange block (validateExchangeTarget guarantees a
 // client ID is present in that case). Returns an error when
 // UseIdPCredentials is true but the resolver couldn't supply a client ID —
 // without this check the caller would silently send client_id= (empty) to
 // the identity provider instead of a clear, actionable failure.
-func exchangeClientCredentials(idp *schemas.TokenExchangeIdP, cfg *schemas.MCPTokenExchangeConfig) (clientID, clientSecret string, err error) {
+func exchangeClientCredentials(idp *schemas.TokenExchangeIdP, cfg *schemas.TokenExchangeConfig) (clientID, clientSecret string, err error) {
 	if cfg.ExchangesAsSSOApplication() {
 		if idp == nil || strings.TrimSpace(idp.IdPClientID) == "" {
 			return "", "", fmt.Errorf("token_exchange.use_idp_credentials is set, but the identity-provider integration has no client ID configured")
@@ -559,15 +576,15 @@ func exchangeClientCredentials(idp *schemas.TokenExchangeIdP, cfg *schemas.MCPTo
 
 // subjectExchangeForm defers buildSubjectExchangeForm for subjectToken until
 // rawExchange has resolved the identity provider.
-func subjectExchangeForm(config *schemas.MCPClientConfig, subjectToken string) func(*schemas.TokenExchangeIdP) (url.Values, error) {
+func subjectExchangeForm(cfg *schemas.TokenExchangeConfig, subjectToken string) func(*schemas.TokenExchangeIdP) (url.Values, error) {
 	return func(idp *schemas.TokenExchangeIdP) (url.Values, error) {
-		return buildSubjectExchangeForm(idp, config.TokenExchange, subjectToken)
+		return buildSubjectExchangeForm(idp, cfg, subjectToken)
 	}
 }
 
 // buildSubjectExchangeForm builds the delegated-exchange request body for the
 // identity provider's grant shape.
-func buildSubjectExchangeForm(idp *schemas.TokenExchangeIdP, cfg *schemas.MCPTokenExchangeConfig, subjectToken string) (url.Values, error) {
+func buildSubjectExchangeForm(idp *schemas.TokenExchangeIdP, cfg *schemas.TokenExchangeConfig, subjectToken string) (url.Values, error) {
 	clientID, clientSecret, err := exchangeClientCredentials(idp, cfg)
 	if err != nil {
 		return nil, err
@@ -625,7 +642,7 @@ func buildSubjectExchangeForm(idp *schemas.TokenExchangeIdP, cfg *schemas.MCPTok
 // replacement, not combined: Microsoft's rule above forbids combining
 // .default with genuinely custom scopes, so the caller has opted into
 // naming exactly what they want and .default must not be added alongside it.
-func scopeParam(cfg *schemas.MCPTokenExchangeConfig, defaultToAudience bool) string {
+func scopeParam(cfg *schemas.TokenExchangeConfig, defaultToAudience bool) string {
 	audienceDefault := strings.TrimSuffix(cfg.Audience, "/") + "/.default"
 	if defaultToAudience && len(cfg.Scopes) == 1 && strings.TrimSpace(cfg.Scopes[0]) == "offline_access" {
 		return audienceDefault + " offline_access"
