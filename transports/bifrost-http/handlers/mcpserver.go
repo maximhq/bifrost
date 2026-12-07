@@ -23,6 +23,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/livestore/registry"
+	"github.com/maximhq/bifrost/plugins/governance"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/tidwall/gjson"
 	"github.com/valyala/fasthttp"
@@ -190,6 +191,7 @@ func (h *MCPServerHandler) RegisterRoutes(r *router.Router, middlewares ...schem
 // applies the rules of whichever protocol revision the client speaks. Requests that cannot open a
 // stream are answered inline; GET and subscriptions/listen are served as SSE streams.
 func (h *MCPServerHandler) handleMCPServer(ctx *fasthttp.RequestCtx) {
+	markAuthenticationStepReached(ctx)
 	if h.refuseOrigin(ctx) {
 		return
 	}
@@ -201,6 +203,7 @@ func (h *MCPServerHandler) handleMCPServer(ctx *fasthttp.RequestCtx) {
 		sendMCPRefusal(ctx, refusal)
 		return
 	}
+	markAuthenticationAdmitted(ctx)
 	if h.refuseVersionAboveCap(ctx) {
 		cancel()
 		return
@@ -833,6 +836,45 @@ type mcpRefusal struct {
 	err     *schemas.BifrostError
 }
 
+// MCPAuthenticationRefusalRecorder records a tool call the MCP gateway refused for its
+// credentials. The tool manager implements it to record refusals on /mcp.
+type MCPAuthenticationRefusalRecorder interface {
+	RecordMCPAuthenticationRefusal(ctx *schemas.BifrostContext, toolName string, refusal schemas.AuthenticationRefusal)
+}
+
+// AuthenticationRefusalMiddleware records tools/call requests to /mcp and /mcp/{slug} refused
+// for their credentials, by admission or by any authentication before it, as MCP Logs rows
+// with operation spans and metrics. It belongs at the point in the chain where authentication
+// starts. Other methods are not recorded: MCP Logs never record them, and an unauthenticated
+// initialize is the normal start of OAuth discovery.
+func (h *MCPServerHandler) AuthenticationRefusalMiddleware() schemas.BifrostHTTPMiddleware {
+	return authenticationRefusalObserver(func(ctx *fasthttp.RequestCtx, refusal schemas.AuthenticationRefusal) {
+		recorder, ok := h.toolExecutor.(MCPAuthenticationRefusalRecorder)
+		if !ok {
+			return
+		}
+		toolName := refusedMCPToolCall(ctx)
+		if toolName == "" {
+			return
+		}
+		recorder.RecordMCPAuthenticationRefusal(httpAuthenticationRefusalContext(ctx), toolName, refusal)
+	})
+}
+
+// refusedMCPToolCall returns the tool a refused /mcp request called, or "" unless the request
+// is a POST of a single JSON-RPC tools/call message (a batch has no top-level method). Only the
+// method and tool name are read.
+func refusedMCPToolCall(ctx *fasthttp.RequestCtx) string {
+	if !ctx.IsPost() {
+		return ""
+	}
+	body := refusalBody(ctx)
+	if gjson.GetBytes(body, "method").Str != string(mcp.MethodToolsCall) {
+		return ""
+	}
+	return gjson.GetBytes(body, "params.name").Str
+}
+
 // sendMCPRefusal writes a refusal: the governance error as it came, with the refusal's status, or
 // a plain error carrying the status and message.
 func sendMCPRefusal(ctx *fasthttp.RequestCtx, refusal *mcpRefusal) {
@@ -870,6 +912,14 @@ func (h *MCPServerHandler) admit(ctx *fasthttp.RequestCtx, bifrostCtx *schemas.B
 		// failure is, with the pointer to where one can be obtained.
 		if status == fasthttp.StatusUnauthorized && h.discoveryEnabled() {
 			ctx.Response.Header.Set("WWW-Authenticate", wwwAuthenticateValue(ctx, h.config))
+		}
+		if status == fasthttp.StatusUnauthorized && refused.Type != nil {
+			switch *refused.Type {
+			case governance.ErrorTypeVirtualKeyRequired:
+				SetAuthenticationRefusalReason(ctx, schemas.AuthenticationRefusalCredentialRequired)
+			case string(governance.DecisionAccessNotFound):
+				SetAuthenticationRefusalReason(ctx, schemas.AuthenticationRefusalCredentialInvalid)
+			}
 		}
 		sent := *refused
 		sent.StatusCode = &status
@@ -1049,7 +1099,7 @@ func (h *MCPServerHandler) authenticate(ctx *fasthttp.RequestCtx, bifrostCtx *sc
 		// would otherwise leak onto the context and be attributed to the request.
 		if headerVK := getVKFromRequest(ctx); headerVK != "" {
 			ctx.Response.Header.Set("WWW-Authenticate", wwwAuthenticateValue(ctx, h.config))
-			return fmt.Errorf("conflicting credentials: an OAuth token and a virtual key header were both provided; send only the OAuth token")
+			return refuseCredentials(ctx, schemas.AuthenticationRefusalConflictingCredentials, fmt.Errorf("conflicting credentials: an OAuth token and a virtual key header were both provided; send only the OAuth token"))
 		}
 
 		// Load the signing key (cached for the process lifetime). A failure here is
@@ -1060,7 +1110,7 @@ func (h *MCPServerHandler) authenticate(ctx *fasthttp.RequestCtx, bifrostCtx *sc
 		if err != nil {
 			logger.Error("mcp: failed to load oauth2 signing key for jwt verification: %v", err)
 			ctx.Response.Header.Set("WWW-Authenticate", wwwAuthenticateValue(ctx, h.config))
-			return fmt.Errorf("signing key unavailable")
+			return refuseCredentials(ctx, schemas.AuthenticationRefusalAuthenticationUnavailable, fmt.Errorf("signing key unavailable"))
 		}
 		claims, err := verifyMCPJWT(ctx, rawJWT, h.config, signingKey)
 		if err != nil {
@@ -1069,12 +1119,15 @@ func (h *MCPServerHandler) authenticate(ctx *fasthttp.RequestCtx, bifrostCtx *sc
 			// token failure ("invalid token: ...") precisely, while its config
 			// faults ("signing key unavailable", ...) must not be mislabeled as
 			// the client's token being bad.
-			return err
+			if errors.Is(err, errOAuth2TokenRejected) {
+				return refuseCredentials(ctx, schemas.AuthenticationRefusalTokenInvalid, err)
+			}
+			return refuseCredentials(ctx, schemas.AuthenticationRefusalAuthenticationUnavailable, err)
 		}
 		if h.tokenValidator != nil {
 			if err := h.tokenValidator(ctx, claims.public(rawJWT)); err != nil {
 				ctx.Response.Header.Set("WWW-Authenticate", wwwAuthenticateValue(ctx, h.config))
-				return err
+				return refuseCredentials(ctx, schemas.AuthenticationRefusalTokenInvalid, err)
 			}
 		}
 
@@ -1088,19 +1141,19 @@ func (h *MCPServerHandler) authenticate(ctx *fasthttp.RequestCtx, bifrostCtx *sc
 			sessionUserID, _ := ctx.UserValue(schemas.BifrostContextKeyUserID).(string)
 			if sessionUserID != "" && sessionUserID != claims.Subject {
 				ctx.Response.Header.Set("WWW-Authenticate", wwwAuthenticateValue(ctx, h.config))
-				return fmt.Errorf("session user does not match the authenticated token")
+				return refuseCredentials(ctx, schemas.AuthenticationRefusalConflictingCredentials, fmt.Errorf("session user does not match the authenticated token"))
 			}
 			// Reject deleted or deactivated users at request time rather than letting an
 			// already-issued access token keep working until it expires. Whether the user
 			// still exists is an identity question; what they may reach is governance's.
 			if h.identityResolver != nil {
 				if active, err := h.identityResolver.IsUserActive(ctx, claims.Subject); err != nil {
-					return fmt.Errorf("failed to verify user: %w", err)
+					return refuseCredentials(ctx, schemas.AuthenticationRefusalAuthenticationUnavailable, fmt.Errorf("failed to verify user: %w", err))
 				} else if !active {
-					return fmt.Errorf("user is no longer active")
+					return refuseCredentials(ctx, schemas.AuthenticationRefusalUserInactive, fmt.Errorf("user is no longer active"))
 				}
 			}
-			return injectJWTContext(bifrostCtx, claims, "")
+			return injectVerifiedClaims(ctx, bifrostCtx, claims, "")
 
 		case schemas.MCPAuthModeSession:
 			// Session-mode tokens carry no verified identity. When the operator
@@ -1110,9 +1163,9 @@ func (h *MCPServerHandler) authenticate(ctx *fasthttp.RequestCtx, bifrostCtx *sc
 			// with a VK or user-mode token.
 			if enforceAuth {
 				ctx.Response.Header.Set("WWW-Authenticate", wwwAuthenticateValue(ctx, h.config))
-				return fmt.Errorf("authentication required; session-mode tokens are not accepted when authentication is enforced - re-authenticate with a virtual key or user identity")
+				return refuseCredentials(ctx, schemas.AuthenticationRefusalCredentialNotAccepted, fmt.Errorf("authentication required; session-mode tokens are not accepted when authentication is enforced - re-authenticate with a virtual key or user identity"))
 			}
-			return injectJWTContext(bifrostCtx, claims, "")
+			return injectVerifiedClaims(ctx, bifrostCtx, claims, "")
 
 		case schemas.MCPAuthModeVK:
 			// Live virtual-key identity cutoff: when virtual-key identity has been
@@ -1126,25 +1179,29 @@ func (h *MCPServerHandler) authenticate(ctx *fasthttp.RequestCtx, bifrostCtx *sc
 			if oauth2ServerCfg(h.config).DisableVKIdentity &&
 				h.identityResolver != nil && h.identityResolver.IsUserModeAvailable() {
 				ctx.Response.Header.Set("WWW-Authenticate", wwwAuthenticateValue(ctx, h.config))
-				return fmt.Errorf("virtual-key identity is no longer accepted; re-authenticate")
+				return refuseCredentials(ctx, schemas.AuthenticationRefusalCredentialNotAccepted, fmt.Errorf("virtual-key identity is no longer accepted; re-authenticate"))
 			}
 			// The token names the key by row ID; governance resolves keys by value, so the
 			// row is read to stamp the value. Nothing else about the key is decided here.
 			vkValue, err := virtualKeyValueByID(h.config.LiveStore, claims.Subject)
 			if err != nil {
-				return err
+				return refuseCredentials(ctx, schemas.AuthenticationRefusalCredentialInvalid, err)
 			}
-			return injectJWTContext(bifrostCtx, claims, vkValue)
+			return injectVerifiedClaims(ctx, bifrostCtx, claims, vkValue)
 
 		default:
-			return injectJWTContext(bifrostCtx, claims, "")
+			return injectVerifiedClaims(ctx, bifrostCtx, claims, "")
 		}
 	}
 
 	// --- oauth strict mode: reject non-JWT requests ---
 	if authMode == tables.MCPServerAuthModeOAuth {
 		ctx.Response.Header.Set("WWW-Authenticate", wwwAuthenticateValue(ctx, h.config))
-		return fmt.Errorf("this server requires OAuth JWT authentication; header credentials are not accepted in oauth mode")
+		reason := schemas.AuthenticationRefusalCredentialNotAccepted
+		if len(ctx.Request.Header.Peek(fasthttp.HeaderAuthorization)) == 0 && getVKFromRequest(ctx) == "" {
+			reason = schemas.AuthenticationRefusalCredentialRequired
+		}
+		return refuseCredentials(ctx, reason, fmt.Errorf("this server requires OAuth JWT authentication; header credentials are not accepted in oauth mode"))
 	}
 
 	// --- Header credentials, or an identity an upstream auth layer already authenticated ---
@@ -1162,7 +1219,23 @@ func (h *MCPServerHandler) authenticate(ctx *fasthttp.RequestCtx, bifrostCtx *sc
 	if discoveryEnabled {
 		ctx.Response.Header.Set("WWW-Authenticate", wwwAuthenticateValue(ctx, h.config))
 	}
-	return fmt.Errorf("virtual key required to access mcp server; set one of x-bf-vk, Authorization: Bearer <vk>, x-api-key, or x-goog-api-key in your MCP client config")
+	return refuseCredentials(ctx, schemas.AuthenticationRefusalCredentialRequired, fmt.Errorf("virtual key required to access mcp server; set one of x-bf-vk, Authorization: Bearer <vk>, x-api-key, or x-goog-api-key in your MCP client config"))
+}
+
+// injectVerifiedClaims stamps a verified token's identity on bifrostCtx; a token whose claims
+// name no usable identity is refused as an invalid token.
+func injectVerifiedClaims(ctx *fasthttp.RequestCtx, bifrostCtx *schemas.BifrostContext, claims *jwtMCPClaims, vkValue string) error {
+	if err := injectJWTContext(bifrostCtx, claims, vkValue); err != nil {
+		return refuseCredentials(ctx, schemas.AuthenticationRefusalTokenInvalid, err)
+	}
+	return nil
+}
+
+// refuseCredentials records why authenticate refused the request's credentials, for the
+// authentication refusal observer, and returns err unchanged as the refusal's message.
+func refuseCredentials(ctx *fasthttp.RequestCtx, reason schemas.AuthenticationRefusalReason, err error) error {
+	SetAuthenticationRefusalReason(ctx, reason)
+	return err
 }
 
 // getVKFromRequest extracts a virtual key from the request headers, checking

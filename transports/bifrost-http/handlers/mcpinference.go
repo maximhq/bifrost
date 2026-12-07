@@ -8,6 +8,7 @@ import (
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	"github.com/tidwall/gjson"
 	"github.com/valyala/fasthttp"
 )
 
@@ -36,8 +37,30 @@ func (h *MCPInferenceHandler) RegisterRoutes(r *router.Router, middlewares ...sc
 	r.POST("/v1/mcp/tool/execute", lib.ChainMiddlewares(h.executeTool, middlewares...))
 }
 
+// AuthenticationRefusalMiddleware records tool executions refused for their credentials by
+// the authentication before this handler, as MCP Logs rows with operation spans and metrics.
+// It belongs at the point in the chain where authentication starts. The handler has no
+// authentication of its own: once it runs, a refusal comes from the plugin pipeline, which
+// records it itself.
+func (h *MCPInferenceHandler) AuthenticationRefusalMiddleware() schemas.BifrostHTTPMiddleware {
+	return authenticationRefusalObserver(func(ctx *fasthttp.RequestCtx, refusal schemas.AuthenticationRefusal) {
+		var toolName string
+		switch strings.ToLower(string(ctx.QueryArgs().Peek("format"))) {
+		case "chat", "":
+			toolName = gjson.GetBytes(refusalBody(ctx), "function.name").Str
+		case "responses":
+			toolName = gjson.GetBytes(refusalBody(ctx), "name").Str
+		}
+		if toolName == "" {
+			return
+		}
+		h.client.RecordMCPAuthenticationRefusal(httpAuthenticationRefusalContext(ctx), toolName, refusal)
+	})
+}
+
 // executeTool handles POST /v1/mcp/tool/execute - Execute MCP tool
 func (h *MCPInferenceHandler) executeTool(ctx *fasthttp.RequestCtx) {
+	markAuthenticationAdmitted(ctx)
 	// Check format query parameter
 	format := strings.ToLower(string(ctx.QueryArgs().Peek("format")))
 	switch format {
