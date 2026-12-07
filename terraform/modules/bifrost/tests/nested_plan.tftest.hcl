@@ -101,3 +101,50 @@ run "aks_subnet_role_with_computed_subnet_list" {
   command = plan
   module { source = "./tests/computed_subnets" }
 }
+
+# --- EKS API endpoint inputs through the root module ---
+
+run "root_eks_endpoint_inputs_omitted" {
+  command = plan
+  variables {
+    cloud_provider = "aws"
+    service        = "eks"
+    region         = "us-east-1"
+    config_json    = jsonencode({})
+  }
+}
+
+run "root_eks_endpoint_public_off" {
+  command = plan
+  variables {
+    cloud_provider         = "aws"
+    service                = "eks"
+    region                 = "us-east-1"
+    config_json            = jsonencode({})
+    endpoint_public_access = false
+  }
+}
+
+run "root_eks_endpoint_public_cidrs" {
+  command = plan
+  variables {
+    cloud_provider         = "aws"
+    service                = "eks"
+    region                 = "us-east-1"
+    config_json            = jsonencode({})
+    endpoint_public_access = true
+    public_access_cidrs    = ["203.0.113.0/24", "198.51.100.7/32"]
+  }
+}
+
+run "root_eks_endpoint_rejects_host_bits" {
+  command = plan
+  variables {
+    cloud_provider      = "aws"
+    service             = "eks"
+    region              = "us-east-1"
+    config_json         = jsonencode({})
+    public_access_cidrs = ["203.0.113.7/24"]
+  }
+  expect_failures = [var.public_access_cidrs]
+}
