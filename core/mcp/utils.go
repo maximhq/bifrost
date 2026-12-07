@@ -23,6 +23,7 @@ import (
 	"github.com/mark3labs/mcp-go/client"
 	"github.com/mark3labs/mcp-go/client/transport"
 	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/maximhq/bifrost/core/mcp/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -415,9 +416,15 @@ func (e misconfiguredError) Unwrap() error { return e.err }
 
 // isPermanentConnectError reports connect failures that no retry can fix: a
 // misconfigured client, an upstream speaking only protocol versions this client
-// does not support, and a server certificate this client does not trust. Each
-// is matched by type, so it holds through any wrapping that keeps the chain.
+// does not support, a server certificate this client does not trust, and an
+// aws_sigv4 signer failure that repeats on every attempt (a refused origin,
+// redirect or signature, or a credential failure that is not retryable; see
+// utils.IsPermanentAWSSigV4Error). Each is matched by type, so it holds through
+// any wrapping that keeps the chain.
 func isPermanentConnectError(err error) bool {
+	if utils.IsPermanentAWSSigV4Error(err) {
+		return true
+	}
 	if _, ok := errors.AsType[misconfiguredError](err); ok {
 		return true
 	}
@@ -490,6 +497,16 @@ func isTransientError(err error) bool {
 	errStr := err.Error()
 	if errors.Is(err, ErrMCPProtocolVersionAboveMax) || isAuthRequiredError(err) || isPermanentConnectError(err) {
 		return false
+	}
+
+	// An aws_sigv4 credential failure has fixed text, so the decision the signer recorded
+	// from the SDK error it carries is final, both ways. It is checked ahead of the context
+	// rule below: a credential fetch's own deadline (the SDK's metadata client times out on
+	// its own) is retryable, while a fetch the request's context stopped (the caller's or a
+	// per-attempt one) is not, and ExecuteWithRetry also stops on the caller's context
+	// before the next attempt and during the backoff.
+	if credErr, ok := errors.AsType[*utils.AWSSigV4CredentialError](err); ok {
+		return credErr.Retryable
 	}
 
 	// Context errors are NEVER retryable - they indicate the operation exceeded its deadline
@@ -656,6 +673,12 @@ var transientErrorSubstrings = []string{
 func isTransientToolCallError(err error) bool {
 	if err == nil {
 		return false
+	}
+	// An aws_sigv4 credential fetch fails in the signer before the request is sent, so
+	// the upstream never saw this round; the signer's typed decision says whether a
+	// later attempt can succeed (its text is fixed and names no cause).
+	if credErr, ok := errors.AsType[*utils.AWSSigV4CredentialError](err); ok {
+		return credErr.Retryable
 	}
 	errStr := strings.ToLower(err.Error())
 	// Auth failures, and any error that reads like one, are checked first,

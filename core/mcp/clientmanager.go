@@ -225,11 +225,12 @@ func (m *MCPManager) dialClientConn(ctx *schemas.BifrostContext, state *schemas.
 				return fmt.Errorf("failed to create HTTP transport: %w", err)
 			}
 			request := initRequest
+			perCallTransport := signerSafeTransport(config, httpTransport)
 			if pinned != "" {
 				request.Params.ProtocolVersion = pinned
-				tempClient = client.NewClient(httpTransport, manualInputRoundTrips, client.WithProtocolVersion(pinned))
+				tempClient = client.NewClient(perCallTransport, manualInputRoundTrips, client.WithProtocolVersion(pinned))
 			} else {
-				tempClient = client.NewClient(httpTransport, manualInputRoundTrips)
+				tempClient = client.NewClient(perCallTransport, manualInputRoundTrips)
 			}
 			if err := tempClient.Start(ctx); err != nil {
 				return err
@@ -1301,7 +1302,7 @@ func (m *MCPManager) newVerifyTransport(config *schemas.MCPClientConfig, url str
 		if err != nil {
 			return nil, fmt.Errorf("failed to create SSE transport for verification: %w", err)
 		}
-		return sseTransport, nil
+		return signerSafeTransport(config, sseTransport), nil
 	}
 	opts := []transport.StreamableHTTPCOption{transport.WithHTTPHeaders(headers)}
 	if tlsClient != nil {
@@ -1311,7 +1312,7 @@ func (m *MCPManager) newVerifyTransport(config *schemas.MCPClientConfig, url str
 	if err != nil {
 		return nil, fmt.Errorf("failed to create HTTP transport for verification: %w", err)
 	}
-	return httpTransport, nil
+	return signerSafeTransport(config, httpTransport), nil
 }
 
 // VerifyPerUserOAuthConnection creates a temporary MCP connection using the
@@ -3788,6 +3789,68 @@ func (m *MCPManager) buildTLSHTTPClient(config *schemas.MCPClientConfig) (*http.
 	return signed, nil
 }
 
+// signerSafeTransport returns t, wrapped for an aws_sigv4 client so that an error the
+// signer raises reaches mcp-go without the URL net/http names it with
+// (utils.StripSignerRequestURL): an SSE server chooses the URL its messages are posted
+// to. Other clients get t as it is. The wrapper embeds the transport, so every
+// optional interface mcp-go looks for is kept.
+func signerSafeTransport(config *schemas.MCPClientConfig, t transport.Interface) transport.Interface {
+	if config.AuthType != schemas.MCPAuthTypeAWSSigV4 {
+		return t
+	}
+	switch v := t.(type) {
+	case *transport.SSE:
+		return &signedSSETransport{SSE: v}
+	case *transport.StreamableHTTP:
+		return &signedStreamableHTTPTransport{StreamableHTTP: v}
+	}
+	return t
+}
+
+// signedSSETransport is an aws_sigv4 client's SSE transport; see signerSafeTransport.
+type signedSSETransport struct{ *transport.SSE }
+
+// Start starts the stream, reporting a signer error without its URL.
+func (t *signedSSETransport) Start(ctx context.Context) error {
+	return utils.StripSignerRequestURL(t.SSE.Start(ctx))
+}
+
+// SendRequest posts request, reporting a signer error without its URL.
+func (t *signedSSETransport) SendRequest(ctx context.Context, request transport.JSONRPCRequest) (*transport.JSONRPCResponse, error) {
+	resp, err := t.SSE.SendRequest(ctx, request)
+	return resp, utils.StripSignerRequestURL(err)
+}
+
+// SendNotification posts notification, reporting a signer error without its URL.
+func (t *signedSSETransport) SendNotification(ctx context.Context, notification mcp.JSONRPCNotification) error {
+	return utils.StripSignerRequestURL(t.SSE.SendNotification(ctx, notification))
+}
+
+// SetConnectionLostHandler hands handler the stream's errors without a signer URL.
+func (t *signedSSETransport) SetConnectionLostHandler(handler func(error)) {
+	t.SSE.SetConnectionLostHandler(func(err error) { handler(utils.StripSignerRequestURL(err)) })
+}
+
+// signedStreamableHTTPTransport is an aws_sigv4 client's streamable HTTP transport; see
+// signerSafeTransport.
+type signedStreamableHTTPTransport struct{ *transport.StreamableHTTP }
+
+// Start starts the transport, reporting a signer error without its URL.
+func (t *signedStreamableHTTPTransport) Start(ctx context.Context) error {
+	return utils.StripSignerRequestURL(t.StreamableHTTP.Start(ctx))
+}
+
+// SendRequest posts request, reporting a signer error without its URL.
+func (t *signedStreamableHTTPTransport) SendRequest(ctx context.Context, request transport.JSONRPCRequest) (*transport.JSONRPCResponse, error) {
+	resp, err := t.StreamableHTTP.SendRequest(ctx, request)
+	return resp, utils.StripSignerRequestURL(err)
+}
+
+// SendNotification posts notification, reporting a signer error without its URL.
+func (t *signedStreamableHTTPTransport) SendNotification(ctx context.Context, notification mcp.JSONRPCNotification) error {
+	return utils.StripSignerRequestURL(t.StreamableHTTP.SendNotification(ctx, notification))
+}
+
 // buildUnsignedTLSHTTPClient is buildTLSHTTPClient without SigV4 signing.
 func (m *MCPManager) buildUnsignedTLSHTTPClient(config *schemas.MCPClientConfig) (*http.Client, error) {
 	return m.buildTLSHTTPClientWithProxy(config, network.DefaultProxyFunc(network.ClientPurposeAPI))
@@ -4050,9 +4113,9 @@ func (m *MCPManager) createHTTPConnection(ctx context.Context, config *schemas.M
 		ConnectionURL: &url,
 	}
 	if listenOn != "" {
-		return client.NewClient(httpTransport, manualInputRoundTrips, client.WithProtocolVersion(listenOn)), connectionInfo, nil
+		return client.NewClient(signerSafeTransport(config, httpTransport), manualInputRoundTrips, client.WithProtocolVersion(listenOn)), connectionInfo, nil
 	}
-	return client.NewClient(httpTransport, manualInputRoundTrips), connectionInfo, nil
+	return client.NewClient(signerSafeTransport(config, httpTransport), manualInputRoundTrips), connectionInfo, nil
 }
 
 // createSTDIOConnection creates a STDIO-based MCP client connection without holding locks.
@@ -4163,7 +4226,7 @@ func (m *MCPManager) createSSEConnection(ctx context.Context, config *schemas.MC
 		Type:          config.ConnectionType,
 		ConnectionURL: &url,
 	}
-	return client.NewClient(sseTransport), connectionInfo, nil
+	return client.NewClient(signerSafeTransport(config, sseTransport)), connectionInfo, nil
 }
 
 // createInProcessConnection creates an in-process MCP client connection without holding locks.
