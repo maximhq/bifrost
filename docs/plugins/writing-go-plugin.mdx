@@ -984,11 +984,16 @@ Key points:
 - For tool-execute requests, use `req.GetToolName()` to read the tool name regardless of which deprecated sub-request shape is populated (chat-tool-call vs responses-tool-call vs the future unified execute-tool)
 - Return `(req, &MCPPluginShortCircuit{Error: ...}, nil)` to block the call
 - Return `(req, &MCPPluginShortCircuit{Response: ...}, nil)` to short-circuit with a synthetic result
+- A tool call the MCP gateway refused for its credentials is recorded through the same hooks, with `BifrostContextKeyAuthenticationRefusal` set to `true` on the context. That call carries the tool name only: no caller identity and no arguments. The gateway has already refused it, so a plugin that enforces policy or calls an external service should return `(req, nil, nil)` when the key is set. A2A hooks receive refused Agent Gateway requests the same way.
 
 ```go
 func PreMCPHook(ctx *schemas.BifrostContext, req *schemas.BifrostMCPRequest) (*schemas.BifrostMCPRequest, *schemas.MCPPluginShortCircuit, error) {
     // Only gate execute-tool envelopes; let ping/list_tools through.
     if !req.RequestType.IsExecuteTool() {
+        return req, nil, nil
+    }
+    // The gateway already refused this call for its credentials; it is only being recorded.
+    if refused, _ := ctx.Value(schemas.BifrostContextKeyAuthenticationRefusal).(bool); refused {
         return req, nil, nil
     }
 

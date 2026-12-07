@@ -3696,6 +3696,120 @@ const LOG43 = folder("LOG-43 Prometheus metric on success", `Setup: ${ALPHA_TOOL
   vkDelete("LOG-43", "teardown: delete the VK", "log43_vk"), deleteClient("LOG-43", "log-43-a"),
 ]);
 
+// A refused tools/call is logged under an id Bifrost generates; its request_id holds the call's x-request-id.
+// pollRefusalRow re-reads the error rows for up to about 15s until one carries request_id R.
+const pollRefusalRow = (R) => [
+  "var left = 30;",
+  "function poll() {",
+  "  pm.sendRequest({ url: pm.variables.get('base_url') + '/api/mcp-logs?status=error&limit=100', method: 'GET', header: { Authorization: pm.variables.get('admin_auth_header') } }, function (err, res) {",
+  `    if ((!err && res.code === 200 && res.json().logs.some(function (l) { return l.request_id === ${lit(R)}; })) || --left <= 0) { return; }`,
+  "    setTimeout(poll, 500);",
+  "  });",
+  "}",
+  "poll();",
+];
+// refusalRow asserts the single error row for request_id R: alpha's echo_tool, the status and reason the caller was
+// refused with, its own id, and no caller identity or arguments.
+const refusalRow = (id, title, R, status, reason) => request(id, title, "GET", "/api/mcp-logs?status=error&limit=100", { pre: pollRefusalRow(R), asserts: [A.status(200), A.custom(`one error row for request_id ${R}: alpha echo_tool, ${status} ${reason}, no identity or arguments`, [
+  `var rows = pm.response.json().logs.filter(function (l) { return l.request_id === ${lit(R)}; });`,
+  "pm.expect(rows.length, 'body: ' + pm.response.text()).to.equal(1);",
+  "var row = rows[0];",
+  "pm.expect(row.server_label).to.equal('alpha');",
+  "pm.expect(row.tool_name).to.equal('echo_tool');",
+  "pm.expect(row.status).to.equal('error');",
+  "pm.expect(row.id, 'the row id').to.be.a('string').and.not.empty;",
+  `pm.expect(row.id, 'the row id is generated, not the request id').to.not.equal(${lit(R)});`,
+  `pm.expect(row.error_details.status_code).to.equal(${status});`,
+  `pm.expect(row.error_details.type).to.equal(${lit(reason)});`,
+  "['virtual_key_id', 'virtual_key_name', 'user_id', 'team_id'].forEach(function (f) { pm.expect(row[f], f).to.not.be.ok; });",
+  "pm.expect(row.arguments, 'arguments').to.not.be.ok;",
+])] });
+// noRefusalRows asserts no error row carries any of the request ids.
+const noRefusalRows = (id, title, ids) => request(id, title, "GET", "/api/mcp-logs?status=error&limit=100", { asserts: [A.status(200), A.custom(`no error row for ${ids.join(", ")}`, [
+  `var ids = ${JSON.stringify(ids)};`,
+  "var found = pm.response.json().logs.filter(function (l) { return ids.indexOf(l.request_id) >= 0; }).map(function (l) { return l.request_id; });",
+  "pm.expect(found, 'body: ' + pm.response.text()).to.eql([]);",
+])] });
+const GARBAGE_JWT = "eyJnYXJiYWdl.bm90LWEtand0.c2ln";
+const REFUSED_CALL = (id, title, path, R, headers, asserts) => rpc(id, title, call("alpha-echo_tool", { text: R }), { path, headers: [MCP_ACCEPT, reqId(R), ...headers], asserts });
+
+const LOG50 = folder("LOG-50 A refused tools/call writes an error row with its reason", `Setup: ${ALPHA_TOOLS_TEXT}; tools/call alpha-echo_tool refused in each way: no credential in headers mode with enforce_auth_on_inference on (log50-none), an unknown VK in headers mode with enforcement off (log50-unknown), a VK in oauth mode (log50-oauth), a malformed token in both mode on /mcp (log50-token) and on /mcp/alpha (log50-slug).`, [
+  ...setClient("LOG-50", {}), readConfig("LOG-50"),
+  authMode("LOG-50", "H", true),
+  REFUSED_CALL("LOG-50", "headers, enforcement on: no credential (response unchanged)", "/mcp", "log50-none", [], [A.status(401), A.msgContains(NO_VK_MSG), noWww()]),
+  refusalRow("LOG-50", "the row for no credential", "log50-none", 401, "credential_required"),
+  authMode("LOG-50", "H", false),
+  REFUSED_CALL("LOG-50", "headers: an unknown VK (response unchanged)", "/mcp", "log50-unknown", [{ key: "x-bf-vk", value: "sk-bf-log50-no-such-key" }], [A.status(401), A.msgEquals("access not found. The provided credential does not exist or has been revoked."), noWww()]),
+  refusalRow("LOG-50", "the row for the unknown VK", "log50-unknown", 401, "credential_invalid"),
+  authMode("LOG-50", "O", false),
+  REFUSED_CALL("LOG-50", "oauth: a VK header (response unchanged)", "/mcp", "log50-oauth", [{ key: "x-bf-vk", value: "sk-bf-log50-no-such-key" }], [A.status(401), A.msgEquals(OAUTH_MODE_MSG), wwwPresent()]),
+  refusalRow("LOG-50", "the row for the header credential in oauth mode", "log50-oauth", 401, "credential_not_accepted"),
+  authMode("LOG-50", "B", false),
+  REFUSED_CALL("LOG-50", "both: a malformed token on /mcp (response unchanged)", "/mcp", "log50-token", [bearer(GARBAGE_JWT)], [A.status(401), A.msgStartsWith("invalid token"), wwwPresent()]),
+  refusalRow("LOG-50", "the row for the malformed token", "log50-token", 401, "token_invalid"),
+  REFUSED_CALL("LOG-50", "both: a malformed token on /mcp/alpha (response unchanged)", "/mcp/alpha", "log50-slug", [bearer(GARBAGE_JWT)], [A.status(401), A.msgStartsWith("invalid token"), wwwPresent()]),
+  refusalRow("LOG-50", "the row for the malformed token on the slug", "log50-slug", 401, "token_invalid"),
+  restoreConfig("LOG-50"), deleteClient("LOG-50", "log-50-a"),
+]);
+
+const LOG51 = folder("LOG-51 Refusals that are not tool calls of an exposed tool write no row", `Setup: ${ALPHA_TOOLS_TEXT}; headers mode, enforce_auth_on_inference on; with no credential: initialize (log51-init), tools/list (log51-list), tools/call of alpha-nope (log51-unknown), a batch holding a tools/call (log51-batch); then a recorded refusal (log51-ctl) shows rows are being written.`, [
+  ...setClient("LOG-51", {}), readConfig("LOG-51"), authMode("LOG-51", "H", true),
+  rpc("LOG-51", "initialize with no credential", { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "log51", version: "1" } } }, { headers: [MCP_ACCEPT, reqId("log51-init")], asserts: [A.status(401), A.msgContains(NO_VK_MSG)] }),
+  rpc("LOG-51", "tools/list with no credential", listMsg, { headers: [MCP_ACCEPT, reqId("log51-list")], asserts: [A.status(401), A.msgContains(NO_VK_MSG)] }),
+  rpc("LOG-51", "tools/call of a tool alpha does not expose", call("alpha-nope", {}), { headers: [MCP_ACCEPT, reqId("log51-unknown")], asserts: [A.status(401), A.msgContains(NO_VK_MSG)] }),
+  request("LOG-51", "a batch holding a tools/call", "POST", "/mcp", { noAuth: true, raw: JSON.stringify([call("alpha-echo_tool", { text: "log51" })]), headers: [MCP_ACCEPT, reqId("log51-batch")], asserts: [A.status(401), A.msgContains(NO_VK_MSG)] }),
+  REFUSED_CALL("LOG-51", "control: a refused tools/call of alpha-echo_tool", "/mcp", "log51-ctl", [], [A.status(401)]),
+  refusalRow("LOG-51", "control: its row was written", "log51-ctl", 401, "credential_required"),
+  noRefusalRows("LOG-51", "no row for the other refusals", ["log51-init", "log51-list", "log51-unknown", "log51-batch"]),
+  restoreConfig("LOG-51"), deleteClient("LOG-51", "log-51-a"),
+]);
+
+const LOG53 = folder("LOG-53 A refused call cannot take the log id of a later call", `Setup: ${ALPHA_TOOLS_TEXT}; a VK granting alpha; headers mode, enforce_auth_on_inference on; a refused tools/call with x-request-id log53-r, then an admitted one with the VK and the same x-request-id, which writes a success row and no second error row.`, [
+  ...setClient("LOG-53", {}), logVK("LOG-53", "log53_vk"), readConfig("LOG-53"), authMode("LOG-53", "H", true),
+  REFUSED_CALL("LOG-53", "a refused tools/call with x-request-id log53-r", "/mcp", "log53-r", [], [A.status(401)]),
+  refusalRow("LOG-53", "the refusal's row", "log53-r", 401, "credential_required"),
+  rpcR("LOG-53", "an admitted tools/call with the same x-request-id", "/mcp", "log53-r", "log53", [A.status(200)], [vkH("log53_vk")]),
+  logRow("LOG-53", "the admitted call's row is written under its request id", "log53-r", ECHO_ROW),
+  refusalRow("LOG-53", "the admitted call added no error row", "log53-r", 401, "credential_required"),
+  restoreConfig("LOG-53"), vkDelete("LOG-53", "teardown: delete the VK", "log53_vk"), deleteClient("LOG-53", "log-53-a"),
+]);
+
+// LOG54_COUNT reads the duration-count series for refused calls of alpha's echo_tool. A failed call's mcp_tool_name is
+// the prefixed name the call was made with (alpha-echo_tool), as for every failed tool call; an absent series counts 0.
+const LOG55_ORIGIN = "https://log55.example.com";
+const LOG55 = folder("LOG-55 A tools/call refused for its browser origin writes no row", `Setup: ${ALPHA_TOOLS_TEXT}; headers mode, enforce_auth_on_inference off; a tools/call with no credential from Origin ${LOG55_ORIGIN} (log55-origin), refused by the origin check; then enforce_auth_on_inference on and a refused tools/call with no credential (log55-ctl) shows rows are being written.`, [
+  ...setClient("LOG-55", {}), readConfig("LOG-55"), authMode("LOG-55", "H", false),
+  REFUSED_CALL("LOG-55", "a tools/call from another site's origin is refused (response unchanged)", "/mcp", "log55-origin", [{ key: "Origin", value: LOG55_ORIGIN }], [A.status(403), A.msgEquals(`Requests from origin "${LOG55_ORIGIN}" are refused while enforce_auth_on_inference is off; require authentication on inference, or list the origin explicitly in client_config.allowed_origins (localhost origins are always allowed).`)]),
+  authMode("LOG-55", "H", true),
+  REFUSED_CALL("LOG-55", "control: a tools/call with no credential is refused", "/mcp", "log55-ctl", [], [A.status(401), A.msgContains(NO_VK_MSG)]),
+  refusalRow("LOG-55", "control: its row was written", "log55-ctl", 401, "credential_required"),
+  noRefusalRows("LOG-55", "no row for the origin refusal", ["log55-origin"]),
+  restoreConfig("LOG-55"), deleteClient("LOG-55", "log-55-a"),
+]);
+
+const LOG54_COUNT = "function log54Count(text) { var line = text.split('\\n').filter(function (l) { return l.indexOf('bifrost_mcp_client_operation_duration_seconds_count{') === 0 && l.indexOf('mcp_client=\"alpha\"') >= 0 && l.indexOf('mcp_tool_name=\"alpha-echo_tool\"') >= 0 && l.indexOf('error_type=\"unauthenticated\"') >= 0 && l.indexOf('virtual_key_id=\"\"') >= 0; })[0]; return line ? Number(line.split(/\\s+/).pop()) : 0; }";
+const LOG54_POLL = [
+  LOG54_COUNT,
+  "var left = 20, want = Number(pm.collectionVariables.get('log54_before')) + 1;",
+  "function poll() {",
+  "  pm.sendRequest({ url: pm.variables.get('base_url') + '/metrics', method: 'GET', header: { Authorization: pm.variables.get('admin_auth_header') } }, function (err, res) {",
+  "    if ((!err && res.code === 200 && log54Count(res.text()) >= want) || --left <= 0) { return; }",
+  "    setTimeout(poll, 250);",
+  "  });",
+  "}",
+  "poll();",
+];
+const LOG54 = folder("LOG-54 Prometheus counts a refused call as unauthenticated", `Setup: ${ALPHA_TOOLS_TEXT}; telemetry on (the default); headers mode, enforce_auth_on_inference on; the count of refused alpha-echo_tool calls is read, one tools/call with no credential is sent, then GET /metrics.`, [
+  ...setClient("LOG-54", {}), readConfig("LOG-54"), authMode("LOG-54", "H", true),
+  request("LOG-54", "setup: read the count of refused calls before the call", "GET", "/metrics", { asserts: [A.status(200)], extraTests: [LOG54_COUNT, "pm.collectionVariables.set('log54_before', String(log54Count(pm.response.text())));"] }),
+  REFUSED_CALL("LOG-54", "a refused tools/call", "/mcp", "log54-r", [], [A.status(401)]),
+  request("LOG-54", "GET /metrics", "GET", "/metrics", { pre: LOG54_POLL, asserts: [A.status(200), A.custom("the refused alpha-echo_tool count with error_type \"unauthenticated\" rose by exactly one", [
+    LOG54_COUNT,
+    "pm.expect(log54Count(pm.response.text()), pm.response.text().split('\\n').filter(function (l) { return l.indexOf('error_type=\"unauthenticated\"') >= 0; }).join(' | ')).to.equal(Number(pm.collectionVariables.get('log54_before')) + 1);",
+  ])] }),
+  restoreConfig("LOG-54"), deleteClient("LOG-54", "log-54-a"),
+]);
+
 // ================================================================ tests on the mock's instructions, annotations, replies and scoped faults
 
 const setInstructions = (id, server, text, label) => mockPost(id, server, "instructions", `setup: ${server} sends ${label} as its instructions`, { text });
@@ -14496,7 +14610,7 @@ const collection = {
     section("GOV Governance", "Virtual MCP and virtual key governance tests.", [GOV01, GOV02, GOV03, GOV04, GOV05, GOV06, GOV07, GOV08, GOV09, GOV10, GOV11, GOV12, GOV14, GOV15, GOV16, GOV17, GOV18, GOV19, GOV20, GOV21, GOV22, GOV23, GOV24, GOV25, GOV26, GOV28, GOV29, GOV30, GOV31, GOV32, GOV33, GOV34, GOV35, GOV36, GOV37, GOV38, GOV39]),
     section("INF Inference", "Inference tests.", [INF01, INF02, INF03, INF04, INF06, INF07, INF08, INF09, INF10, INF11, INF12, INF14, INF15, INF16, INF17, INF18, INF19, INF20, INF21, INF22, INF23, INF24, INF25, INF26, INF27, INF28, INF29, INF30, INF31, INF32, INF33, INF34, INF35, INF36, INF37, INF38, INF39, INF40, INF41, INF42, INF43, INF44, INF45, INF46, INF47, INF48, INF49, INF50, INF51, INF52, INF53, INF54, INF55, INF56, INF57, INF58, INF59, INF60, INF61, INF62, INF63, INF64, INF65, INF66, INF76, INF77, INF67, INF78, INF79, INF80, INF81, INF82, INF83]),
     section("LIB MCP library", "MCP library tests.", [LIB01, LIB02, LIB03, LIB05, LIB06, LIB07, LIB08, LIB09, LIB10, LIB11, LIB12, LIB13, LIB14, LIB15, LIB16, LIB17, LIB18, LIB19, LIB20, LIB21, LIB22, LIB23, LIB24, LIB25, LIB26, LIB27, LIB32, LIB33, LIB34, LIB36, LIB37, LIB38]),
-    section("LOG Logs and telemetry", "Logs and telemetry tests.", [LOG01, LOG02, LOG03, LOG04, LOG05, LOG06, LOG07, LOG08, LOG09, LOG10, LOG11, LOG12, LOG13, LOG14, LOG16, LOG17, LOG18, LOG19, LOG20, LOG21, LOG22, LOG23, LOG26, LOG27, LOG28, LOG29, LOG30, LOG31, LOG32, LOG33, LOG34, LOG35, LOG37, LOG38, LOG39, LOG40, LOG41, LOG43, LOG49]),
+    section("LOG Logs and telemetry", "Logs and telemetry tests.", [LOG01, LOG02, LOG03, LOG04, LOG05, LOG06, LOG07, LOG08, LOG09, LOG10, LOG11, LOG12, LOG13, LOG14, LOG16, LOG17, LOG18, LOG19, LOG20, LOG21, LOG22, LOG23, LOG26, LOG27, LOG28, LOG29, LOG30, LOG31, LOG32, LOG33, LOG34, LOG35, LOG37, LOG38, LOG39, LOG40, LOG41, LOG43, LOG49, LOG50, LOG51, LOG53, LOG54, LOG55]),
     section("FAIL Failure handling", "Failure handling tests.", [FAIL01, FAIL02, FAIL04, FAIL05, FAIL06, FAIL07, FAIL09, FAIL10, FAIL12, FAIL14, FAIL16, FAIL18, FAIL19, FAIL23, FAIL24, FAIL25, FAIL27, FAIL28]),
     section("PUD Per-user discovery", "Per-user discovery tests.", [PUD01, PUD02, PUD03, PUD04, PUD05, PUD06, PUD07, PUD08, PUD09, PUD10, PUD11, PUD12, PUD13, PUD14, PUD15, PUD16, PUD17, PUD18, PUD19, PUD20, PUD21, PUD22, PUD23, PUD24, PUD25, PUD26, PUD27, PUD28, PUD29, PUD30, PUD31, PUD32, PUD33, PUD34, PUD35, PUD36, PUD37, PUD38, PUD39, PUD40, PUD41, PUD42, PUD43, PUD44, PUD45, PUD46, PUD47, PUD48, PUD49, PUD50, PUD51, PUD52, PUD53, PUD54, PUD55, PUD56, PUD57, PUD58, PUD59, PUD60, PUD61, PUD62, PUD63, PUD64, PUD65, PUD66, PUD67, PUD68, PUD69, PUD70, PUD71, PUD72, PUD73, PUD74, PUD75, PUD76, PUD77, PUD78, PUD79, PUD80, PUD81, PUD82, PUD83, PUD84, PUD85, PUD86, PUD87, PUD88, PUD89, PUD90, PUD91, GO37]),
     section("SYNC Tool sync", "Upstream tool changes reaching every client type: the sync interval, a tools/list_changed push and refresh-tools.", SYNC),
