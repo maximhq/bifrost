@@ -90,7 +90,7 @@ func refreshesOnConnectRejection(credStore schemas.MCPCredentialStore, config *s
 		return false
 	}
 	switch config.AuthType {
-	case schemas.MCPAuthTypePerUserOauth, schemas.MCPAuthTypeTokenExchange, schemas.MCPAuthTypeOauth, schemas.MCPAuthTypeAWSSigV4:
+	case schemas.MCPAuthTypePerUserOauth, schemas.MCPAuthTypeTokenExchange, schemas.MCPAuthTypeOauth, schemas.MCPAuthTypeClientCredentials, schemas.MCPAuthTypeAWSSigV4:
 		return true
 	}
 	return false
@@ -189,7 +189,7 @@ func (m *MCPManager) dialClientConn(ctx *schemas.BifrostContext, state *schemas.
 		initRequest := mcp.InitializeRequest{
 			Params: mcp.InitializeParams{
 				ProtocolVersion: mcp.LATEST_PROTOCOL_VERSION,
-				Capabilities:    bifrostClientCapabilities,
+				Capabilities:    clientCapabilitiesFor(config),
 				ClientInfo: mcp.Implementation{
 					Name:    fmt.Sprintf("Bifrost-%s-user", config.Name),
 					Version: "1.0.0",
@@ -330,6 +330,9 @@ func (m *MCPManager) dialClientConn(ctx *schemas.BifrostContext, state *schemas.
 		// Plugin short-circuited connect with a synthetic success response and
 		// no live transport — we have nothing to execute against.
 		return nil, nil, "", fmt.Errorf("ephemeral MCP connection was short-circuited by plugin for %s", config.Name)
+	}
+	if ctx.Value(schemas.BifrostContextKeyMCPProgressReporter) != nil {
+		relayProgress(tempClient)
 	}
 
 	release := func() {
@@ -1409,7 +1412,7 @@ func (m *MCPManager) verifyPerUserOAuthConnection(ctx context.Context, config *s
 		initRequest := mcp.InitializeRequest{
 			Params: mcp.InitializeParams{
 				ProtocolVersion: mcp.LATEST_PROTOCOL_VERSION,
-				Capabilities:    bifrostClientCapabilities,
+				Capabilities:    clientCapabilitiesFor(config),
 				ClientInfo: mcp.Implementation{
 					Name:    fmt.Sprintf("Bifrost-%s-verify", config.Name),
 					Version: "1.0.0",
@@ -1595,7 +1598,7 @@ func (m *MCPManager) verifyHeadersConnection(ctx context.Context, config *schema
 		initRequest := mcp.InitializeRequest{
 			Params: mcp.InitializeParams{
 				ProtocolVersion: mcp.LATEST_PROTOCOL_VERSION,
-				Capabilities:    bifrostClientCapabilities,
+				Capabilities:    clientCapabilitiesFor(config),
 				ClientInfo: mcp.Implementation{
 					Name:    fmt.Sprintf("Bifrost-%s-verify", config.Name),
 					Version: "1.0.0",
@@ -1694,11 +1697,11 @@ func (m *MCPManager) discoverWithHeaders(ctx context.Context, config *schemas.MC
 		authType = schemas.MCPAuthTypeHeaders
 	}
 	switch authType {
-	case schemas.MCPAuthTypePerUserOauth, schemas.MCPAuthTypeTokenExchange, schemas.MCPAuthTypeOauth:
-		// All three resolve to a bearer credential (the retained bootstrap
-		// token, a client-credentials token for token exchange, or the
-		// shared oauth token), so they share the bearer-based one-shot
-		// verification path.
+	case schemas.MCPAuthTypePerUserOauth, schemas.MCPAuthTypeTokenExchange, schemas.MCPAuthTypeOauth, schemas.MCPAuthTypeClientCredentials:
+		// All resolve to a bearer credential (the retained bootstrap token,
+		// a client-credentials token for token exchange, the shared oauth
+		// token, or a client_credentials grant token), so they share the
+		// bearer-based one-shot verification path.
 		accessToken := strings.TrimPrefix(headers.Get("Authorization"), "Bearer ")
 		if accessToken == "" {
 			return nil, fmt.Errorf("admin credential resolved no access token")
@@ -2808,7 +2811,7 @@ func (m *MCPManager) UpdateClientCredentials(id string) (retErr error) {
 		isDisabled := client.State == schemas.MCPConnectionStateDisabled
 		m.mu.RUnlock()
 		switch newConfig.AuthType {
-		case schemas.MCPAuthTypeOauth, schemas.MCPAuthTypeHeaders, schemas.MCPAuthTypeNone, schemas.MCPAuthTypeAWSSigV4:
+		case schemas.MCPAuthTypeOauth, schemas.MCPAuthTypeHeaders, schemas.MCPAuthTypeNone, schemas.MCPAuthTypeClientCredentials, schemas.MCPAuthTypeAWSSigV4:
 			if isDisabled {
 				return fmt.Errorf("client uses per-call connections; there is no persistent connection to update: %w", schemas.ErrMCPReconnectNotApplicable)
 			}
@@ -3276,7 +3279,7 @@ func (m *MCPManager) connectToMCPClientWithin(dialCtx, requestCtx context.Contex
 		extInitRequest := mcp.InitializeRequest{
 			Params: mcp.InitializeParams{
 				ProtocolVersion: mcp.LATEST_PROTOCOL_VERSION,
-				Capabilities:    bifrostClientCapabilities,
+				Capabilities:    clientCapabilitiesFor(config),
 				ClientInfo: mcp.Implementation{
 					Name:    fmt.Sprintf("Bifrost-%s", config.Name),
 					Version: "1.0.0",
@@ -3368,6 +3371,7 @@ func (m *MCPManager) connectToMCPClientWithin(dialCtx, requestCtx context.Contex
 		if listChanges(initResult) {
 			toolChanges = m.newToolChangeListener(config.ID, externalClient)
 		}
+		relayProgress(externalClient)
 		// Retrieve tools from the external server through the list_tools plugin gate.
 		// Use a bounded timeout context to prevent indefinite hangs during tool retrieval.
 		// For STDIO/SSE, ctx is longLivedCtx (no timeout), so we create a separate one here.
