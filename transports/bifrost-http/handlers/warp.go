@@ -73,10 +73,6 @@ type WarpResolvers struct {
 	// caller's reads. Nil leaves Warp reading that off the request's own
 	// query scope, which is all an OSS deployment has.
 	CallerRestriction warp.CallerRestrictionResolver
-	// VirtualKeys serves the by-ID lookup of Warp's own virtual key from
-	// governance's in-memory store. A func because that store exists only once
-	// the server has bootstrapped; nil, or a nil result, falls back to a store read.
-	VirtualKeys func() VirtualKeyCache
 }
 
 // warpVirtualKeyDecorator builds the overlay describe_virtual_key applies to a

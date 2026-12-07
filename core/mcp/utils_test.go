@@ -1740,9 +1740,6 @@ func BenchmarkPrepareToolExecution(b *testing.B) {
 
 	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
 	putClient(m, &schemas.MCPClientState{
-	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, nil, &MockLogger{}, nil)
-	m.mu.Lock()
-	m.clientMap["bench-id"] = &schemas.MCPClientState{
 		Name:  "bench",
 		State: schemas.MCPConnectionStateHealthy,
 		Conn:  cl,
@@ -1753,7 +1750,6 @@ func BenchmarkPrepareToolExecution(b *testing.B) {
 			ToolsToExecute: []string{"*"},
 		},
 	})
-	}
 	m.discoveryStore.SetDiscovery(context.Background(), &schemas.MCPClientConfig{ID: "bench-id"}, &schemas.MCPDiscovery{
 		Tools: map[string]schemas.ChatTool{
 			"bench-echo": {
@@ -1765,7 +1761,6 @@ func BenchmarkPrepareToolExecution(b *testing.B) {
 			},
 		},
 	})
-	m.mu.Unlock()
 
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	toolName := "bench-echo"

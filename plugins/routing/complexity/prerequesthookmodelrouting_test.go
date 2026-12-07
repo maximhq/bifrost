@@ -1770,10 +1770,6 @@ func BenchmarkPreRequestHookModelRouters(b *testing.B) {
 			var config *routing.Config
 			if tc.headers != nil {
 				config, _ = sessionConfigForTest(b)
-				store, err := kvstore.New(kvstore.Config{CleanupInterval: time.Hour})
-				require.NoError(b, err)
-				b.Cleanup(func() { require.NoError(b, store.Close()) })
-				config = &routing.Config{KVStore: store}
 			}
 			plugin := modelRoutingTestPluginWithConfig(b, config, newQuietGovernance(), decide, nil, tc.routers)
 			req := llmComplexityChatRequest(complexText)
