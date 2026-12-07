@@ -93,3 +93,15 @@ apply:ecs_apply_https_off | module.ecs[0].aws_lb_listener.http[0] | action | <no
 # Switching the load balancer egress mode replaces its rule; the new rule is
 # created before the old one is deleted, so the load balancer keeps egress.
 apply:ecs_apply_restrict_egress | aws_vpc_security_group_egress_rule.load_balancer_all_outbound[0] Create | before | aws_vpc_security_group_egress_rule.load_balancer_all_outbound[0] Delete
+
+# The root module and the AKS examples pass network_policy down to the cluster;
+# unset, none is sent and the provider decides.
+root_aks_network_policy_omitted | module.azure[0].module.aks[0].azurerm_kubernetes_cluster.this[0] | network_profile.0.network_plugin | "azure"
+root_aks_network_policy_omitted | module.azure[0].module.aks[0].azurerm_kubernetes_cluster.this[0] | network_profile.0.network_policy | <unknown>
+root_aks_network_policy_set | module.azure[0].module.aks[0].azurerm_kubernetes_cluster.this[0] | network_profile.0.network_policy | "calico"
+example_aks_postgres_network_policy_omitted | module.bifrost.module.aks[0].azurerm_kubernetes_cluster.this[0] | network_profile.0.network_plugin | "azure"
+example_aks_postgres_network_policy_omitted | module.bifrost.module.aks[0].azurerm_kubernetes_cluster.this[0] | network_profile.0.network_policy | <unknown>
+example_aks_postgres_network_policy_set | module.bifrost.module.aks[0].azurerm_kubernetes_cluster.this[0] | network_profile.0.network_policy | "calico"
+example_aks_network_policy_omitted | module.bifrost.module.azure[0].module.aks[0].azurerm_kubernetes_cluster.this[0] | network_profile.0.network_plugin | "azure"
+example_aks_network_policy_omitted | module.bifrost.module.azure[0].module.aks[0].azurerm_kubernetes_cluster.this[0] | network_profile.0.network_policy | <unknown>
+example_aks_network_policy_set | module.bifrost.module.azure[0].module.aks[0].azurerm_kubernetes_cluster.this[0] | network_profile.0.network_policy | "calico"

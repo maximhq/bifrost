@@ -136,6 +136,14 @@ These apply to `service = "ecs"` with `create_load_balancer = true`. With the de
 
 The internet-facing ALB, the HTTP listener while `ecs_enable_https` is off, open egress (the load balancer's while `restrict_load_balancer_egress` is off, and the task's, which calls provider APIs) and the public IPs of the module's own subnets are written as accepted findings for scanners. The ALB, the ECS tasks or EKS nodes, and the RDS subnet group share one subnet list (the module's own subnets or `existing_subnet_ids`). Because the ALB is internet-facing, that list must hold public subnets on ECS with a load balancer; private task subnets behind a public ALB are not supported.
 
+### AKS network policy
+
+| Variable | Default | Effect |
+|----------|---------|--------|
+| `network_policy` | `null` | AKS only, for a cluster the module creates. `azure` or `calico` turns on that Kubernetes network policy engine; `null` sends none and leaves the choice to AKS. Turning it on for a cluster that has none updates the cluster in place; changing or removing a policy the cluster already has replaces the cluster, with its nodes and workloads, so choose it before the first apply where you can and check the plan before applying. The `azure-aks` and `azure-aks-postgres` examples expose it as a variable, shown commented in their `terraform.tfvars.example`. |
+
+Accepted findings outside AWS: the missing AKS network policy (opt-in, above) on the cluster resource; the Key Vault ACL set to Allow and the subnet NSG rules open to `allowed_cidr` for the example callers that set them (`azure-aci-postgres`, `azure-aks-postgres`, `azure-aks`), as exact lines in `terraform/trivy-accepted-findings.txt` (caller, rule, resource and the argument that identifies it: the NSG rule's name or the vault ACL's default action) because an ignore above a module call would accept every resource in it; those findings stay reported by a plain `trivy config` scan (`.github/workflows/scripts/trivy-acceptances.test.sh --root <example root>` scans one root and compares it with the list), and another caller, another rule or another vault is not covered; the Cloud SQL public address and SSL mode only for an instance with a public address (Cloud Run, reached through the connector); and the Heroku Dockerfile's user, in `deploy/.trivyignore.yaml`, since the image inherits the non-root user of `maximhq/bifrost`.
+
 ### EKS API endpoint access
 
 A cluster the module creates (`create_cluster = true`) keeps its Kubernetes API endpoint public, with private access on, unless you set one of these. With the defaults the cluster is sent public access on, private access on and no CIDR list. With `create_cluster = false` both are accepted and change nothing.
@@ -228,9 +236,10 @@ Test files are in `tests/` and cover all 7 deployment targets:
 | `aws_load_balancer.tftest.hcl` | ECS: ALB security group admits allowed_cidr, tasks admit only the ALB |
 | `aws_ecs_https.tftest.hcl` | ECS: HTTP-only defaults, HTTPS listener and redirect to the hostname, hostname and certificate validation, HTTPS URLs, scoped ALB egress, caller security groups untouched |
 | `aws_eks_endpoint.tftest.hcl` | EKS: API endpoint public by default, restricted CIDRs, public access off, CIDR validation, external cluster untouched |
-| `nested_plan.tftest.hcl` with `nested_plan.test.sh` | Resources planned inside nested modules, read from the plan JSON: the AKS subnet role assignment for every network input shape, the EKS endpoint, ECS HTTPS and load balancer egress inputs passed through the root module, a certificate ARN computed in the same apply, and the order the ECS HTTPS resources are applied in when the input is turned on and off again (`nested_apply.tftest.hcl`, consecutive applies on mocked state) |
+| `nested_plan.tftest.hcl` with `nested_plan.test.sh` | Resources planned inside nested modules, read from the plan JSON: the AKS subnet role assignment for every network input shape, the EKS endpoint, ECS HTTPS and load balancer egress inputs passed through the root module, the AKS network policy passed through the root module and the two AKS examples, a certificate ARN computed in the same apply, and the order the ECS HTTPS resources are applied in when the input is turned on and off again (`nested_apply.tftest.hcl`, consecutive applies on mocked state) |
 | `azure_database.tftest.hcl` | Flexible Server: version, storage tiers, firewall marker, delete lock, Key Vault ACL |
 | `azure_aci_container.tftest.hcl` | ACI: managed env and secure env on the container, registry credentials |
+| `azure_aks_network_policy.tftest.hcl` | AKS: network profile unchanged by default, network_policy reaches the cluster, validation, external cluster untouched |
 | `gcp_database.tftest.hcl` | Cloud SQL: TLS-only private IP for GKE, connector for Cloud Run, Secret Manager copies for Cloud Run only |
 | `kubernetes_services.tftest.hcl` | EKS/GKE/AKS: Service type, loadBalancerSourceRanges from allowed_cidr, Secret-hash rollout annotation, Secret-backed env; AKS NSG Service port |
 

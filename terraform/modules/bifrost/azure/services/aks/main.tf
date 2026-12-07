@@ -30,6 +30,10 @@ locals {
 # AKS Cluster (optional)
 # =============================================================================
 
+# No network policy unless network_policy is set. Turning one on for a cluster
+# that has none is an in-place update; changing or removing a policy the
+# cluster already has replaces the cluster, so it stays an opt-in input.
+#trivy:ignore:AZU-0043
 resource "azurerm_kubernetes_cluster" "this" {
   count               = var.create_cluster ? 1 : 0
   name                = local.cluster_name
@@ -58,6 +62,7 @@ resource "azurerm_kubernetes_cluster" "this" {
 
   network_profile {
     network_plugin = "azure"
+    network_policy = var.network_policy
     service_cidr   = "10.1.0.0/16"
     dns_service_ip = "10.1.0.10"
   }

@@ -94,6 +94,7 @@ variable "endpoint_public_access" { default = true }
 variable "public_access_cidrs" { default = null }
 variable "kubernetes_namespace" { default = "bifrost" }
 variable "node_count" { default = 3 }
+variable "network_policy" { default = null }
 variable "node_machine_type" { default = null }
 variable "volume_size_gb" { default = 10 }
 variable "gcp_project_id" { default = null }
