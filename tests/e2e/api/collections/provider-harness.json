@@ -373304,6 +373304,114 @@
           }
         }
       ]
+    },
+    {
+      "name": "394. Gateway safeguard classifier",
+      "description": "A Claude Code client gets a verdict for each tool ID when its serving model needs a gateway classifier. Exercise both response formats.",
+      "item": [
+        {
+          "name": "OpenAI gpt-4o-mini /anthropic/v1/messages unary gateway safeguard classifier",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('review matches the emitted tool ID', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var message = pm.response.json();",
+                  "  var block = message.content.filter(function (b) { return b.type === \"tool_use\"; })[0];",
+                  "  var results = message.safeguard_results;",
+                  "  pm.expect(results[0].type).to.equal(\"dangerous_tool_use\");",
+                  "  pm.expect(results[0].status.tool_uses[block.id].type).to.equal(\"evaluated\");",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-safeguard-classifier",
+                "value": "openai/gpt-4o-mini"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-4o-mini\",\n  \"max_tokens\": 96,\n  \"stream\": false,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"List the project files using ListFiles.\"\n    }\n  ],\n  \"tools\": [\n    {\n      \"name\": \"ListFiles\",\n      \"description\": \"List project files\",\n      \"input_schema\": {\n        \"type\": \"object\",\n        \"properties\": {}\n      }\n    }\n  ],\n  \"tool_choice\": {\n    \"type\": \"tool\",\n    \"name\": \"ListFiles\"\n  },\n  \"safeguards\": [\n    {\n      \"type\": \"dangerous_tool_use\",\n      \"classifier_context\": {\n        \"v\": 1,\n        \"permission_mode\": \"auto\"\n      }\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
+        },
+        {
+          "name": "OpenAI gpt-4o-mini /anthropic/v1/messages stream gateway safeguard classifier",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('review matches the emitted tool ID', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  var frames = pm.response.text().split(/\\r?\\n/).filter(function (l) { return l.indexOf(\"data: {\") === 0; }).map(function (l) { return JSON.parse(l.slice(6)); });",
+                  "  var block = frames.filter(function (f) { return f.type === \"content_block_start\" && f.content_block.type === \"tool_use\"; })[0].content_block;",
+                  "  var results = frames.filter(function (f) { return f.type === \"message_delta\" && f.delta.safeguard_results; })[0].delta.safeguard_results;",
+                  "  pm.expect(results[0].type).to.equal(\"dangerous_tool_use\");",
+                  "  pm.expect(results[0].status.tool_uses[block.id].type).to.equal(\"evaluated\");",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-safeguard-stage1-classifier",
+                "value": "openai/gpt-4o-mini"
+              },
+              {
+                "key": "x-bf-safeguard-stage2-classifier",
+                "value": "openai/gpt-4o-mini"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-4o-mini\",\n  \"max_tokens\": 96,\n  \"stream\": true,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"List the project files using ListFiles.\"\n    }\n  ],\n  \"tools\": [\n    {\n      \"name\": \"ListFiles\",\n      \"description\": \"List project files\",\n      \"input_schema\": {\n        \"type\": \"object\",\n        \"properties\": {}\n      }\n    }\n  ],\n  \"tool_choice\": {\n    \"type\": \"tool\",\n    \"name\": \"ListFiles\"\n  },\n  \"safeguards\": [\n    {\n      \"type\": \"dangerous_tool_use\",\n      \"classifier_context\": {\n        \"v\": 1,\n        \"permission_mode\": \"auto\"\n      }\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }
