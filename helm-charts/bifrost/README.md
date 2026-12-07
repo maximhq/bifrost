@@ -8,10 +8,6 @@ Official Helm charts for deploying [Bifrost](https://github.com/maximhq/bifrost)
 
 ## Changelog
 
-### Upcoming
-
-- Added `rbac.licenseCheck.create` (default `true`): a ClusterRole and ClusterRoleBinding (`<release>-license-check-<hash>`, unique per namespace and release) that let the pod `get` the `kube-system` namespace and the OpenShift `ClusterVersion` `version`. Bifrost Enterprise licenses bound to a Kubernetes or OpenShift cluster need them. **Upgrade note:** these are the chart's first cluster-scoped objects, so `helm upgrade` now needs rights to create ClusterRoles. If the deploying account cannot, set `rbac.licenseCheck.create=false`; a cluster-bound license then needs the same rule applied by hand, or it reports a mismatch.
-
 ### 2.1.53
 
 - Added `relay_configs` to `bifrost.governance.virtualKeys[]`, `bifrost.governance.projects[]` and `bifrost.accessProfiles[]` (`relay_configs`): each entry names a relay and its allowed `routes`, `["*"]` for all, route IDs for only those, `[]` or omitted for none.
@@ -22,6 +18,7 @@ Official Helm charts for deploying [Bifrost](https://github.com/maximhq/bifrost)
 - Added `bifrost.warp.virtualKeyId` (`warp.virtual_key_id`): the virtual key Warp's model calls present when the caller has no user identity (the local admin, or no identity provider). An empty string clears the stored key.
 - Added `bifrost.client.objectStorageTags` (`client.object_storage_tags`): tags on log objects in object storage per table (`logs`, `mcp_logs`, `agent_logs`, `relay_logs`), each from a log field or a static/`env.VAR` value, at most 10 per table.
 - Added `bifrost.client.mcpOAuthClientName`, `mcpOAuthClientUri` and `mcpOAuthLogoUri` (`client.mcp_oauth_client_name`, `mcp_oauth_client_uri`, `mcp_oauth_logo_uri`): the name, website and logo Bifrost presents to upstream MCP authorization servers.
+- Added `rbac.licenseCheck.create` (default `true`): a ClusterRole and ClusterRoleBinding granting the release service account `get` on the `kube-system` namespace and on OpenShift `clusterversions/version`. These are the chart's first cluster-scoped objects; set it to `false` if the account running `helm upgrade` cannot create them.
 - `appVersion` is now `2.9.0`.
 
 ### 2.1.52
