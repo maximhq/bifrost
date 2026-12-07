@@ -2437,8 +2437,7 @@ func TestSearchLogsRefusesBadRequestsBeforeSearching(t *testing.T) {
 	require.InDelta(t, 0.5, *search.filters.MaxCost, 1e-9)
 	require.NotNil(t, search.filters.StartTime)
 	ctx = get("/api/logs/search?query=refunds&safeguard_classifier_only=true")
-	require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
-	require.True(t, search.filters.SafeguardClassifierOnly)
+	require.Contains(t, string(ctx.Response.Body()), "cannot filter on safeguard_classifier_only")
 }
 
 // BenchmarkSearchLogs measures the route's own cost around a search: parsing

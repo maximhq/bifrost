@@ -87,8 +87,8 @@ type reviewLifetime struct{ context.Context }
 
 func (reviewLifetime) Value(any) any { return nil }
 
-func newReviewContext(parent *schemas.BifrostContext) (*schemas.BifrostContext, context.CancelFunc) {
-	child, cancel := schemas.NewBifrostContextWithTimeout(reviewLifetime{parent}, 30*time.Second)
+func newReviewContext(parent *schemas.BifrostContext, timeout time.Duration) (*schemas.BifrostContext, context.CancelFunc) {
+	child, cancel := schemas.NewBifrostContextWithTimeout(reviewLifetime{parent}, timeout)
 	bifrost.ClearContextForInternalRequest(child)
 	for _, key := range []schemas.BifrostContextKey{
 		schemas.BifrostContextKeyVirtualKey, schemas.BifrostContextKeyAuthCredential, schemas.BifrostContextKeyAcceptedCredential,
@@ -460,7 +460,11 @@ func (r *safeguardReview) text(ctx *schemas.BifrostContext, stage int, transcrip
 		return 0, "", false
 	}
 	req, structured := r.stageRequest(ctx, stage, transcript)
-	child, cancel := newReviewContext(ctx)
+	timeout := stage1Timeout
+	if stage == 2 {
+		timeout = reviewTurnTimeout // The reviewer reasons at length; the turn deadline still bounds it.
+	}
+	child, cancel := newReviewContext(ctx, timeout)
 	defer cancel()
 	response, err := r.chat(child, req)
 	if err != nil || response == nil || len(response.Choices) == 0 || child.Err() != nil {
@@ -649,9 +653,11 @@ type reviewTurn struct {
 }
 
 // reviewTurnTimeout bounds a turn's review from its first queued work, so generation time
-// does not count; calls still pending at the deadline report unavailable. Each classifier
-// call keeps its own 30s cap.
+// does not count; calls still pending at the deadline report unavailable. A stage 1 call
+// keeps its own 30s cap; a stage 2 call may use the rest of the turn.
 var reviewTurnTimeout = 90 * time.Second
+
+const stage1Timeout = 30 * time.Second
 
 // Build the bounded transcript only after a worker picks the call up.
 // Pending calls share the immutable earlier lines instead of copying the whole transcript.
@@ -836,7 +842,7 @@ func (t *reviewTurn) scoreDecisions() {
 	actions := strings.TrimPrefix(input.String(), "\n")
 	req.Input.Text = schemas.Ptr(t.review.policy + "\n<user_claude_md>" + t.review.instructions + "</user_claude_md>\n<transcript>\n" + boundedHistory(t.history, actions) + "\n</transcript>")
 	t.begin()
-	child, cancel := newReviewContext(t.ctx)
+	child, cancel := newReviewContext(t.ctx, stage1Timeout)
 	defer cancel()
 	req.SafeguardStage = 1
 	if override, _ := t.ctx.Value(schemas.BifrostContextKeyCompatConvertDecisionToResponses).(bool); override {
