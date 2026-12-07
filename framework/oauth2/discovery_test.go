@@ -2,6 +2,7 @@ package oauth2
 
 import (
 	"context"
+	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -380,10 +381,10 @@ func TestOAuthTransportKeepsItsProxyDecisionWhenTheProxyChanges(t *testing.T) {
 
 // TestOAuthTransportReachesAnHTTPSProxyWithTheProxyDialer pins the hop to an
 // https global proxy: it is dialed with the same proxy dialer as an http or
-// socks5 proxy, asked for the proxy's address only, the CONNECT for the target
-// goes over TLS verified with the proxy CA, and the destination is never
-// dialed. A proxy address the production proxy dialer refuses (link-local) is
-// never contacted.
+// socks5 proxy, asked for the proxy's address only, over TLS verified with the
+// proxy CA, and the destination is never dialed. A plain http target is sent in
+// absolute form; an https target is tunnelled with CONNECT. A proxy address the
+// production proxy dialer refuses (link-local) is never contacted.
 func TestOAuthTransportReachesAnHTTPSProxyWithTheProxyDialer(t *testing.T) {
 	recorder := proxytest.NewHTTPSRecorder(t, "https-proxy")
 	network.SetDefaultHTTPClientFactory(network.NewHTTPClientFactory(&network.GlobalProxyConfig{
@@ -410,6 +411,15 @@ func TestOAuthTransportReachesAnHTTPSProxyWithTheProxyDialer(t *testing.T) {
 	require.Equal(t, []string{"127.0.0.1:" + recorder.Port()}, dialed, "the proxy dialer is asked for the proxy only")
 	require.Equal(t, []proxytest.Hit{{Target: "auth.example.com:80"}}, recorder.Seen())
 
+	// The recorder answers a tunnel in plain http, so the TLS to the target fails; the CONNECT is what counts.
+	recorder.Reset()
+	dialed = nil
+	if resp, err := (&http.Client{Transport: transport, Timeout: 3 * time.Second}).Get("https://auth.example.com/token"); err == nil {
+		resp.Body.Close()
+	}
+	require.Equal(t, []string{"127.0.0.1:" + recorder.Port()}, dialed, "the proxy dialer is asked for the proxy only")
+	require.Equal(t, []proxytest.Hit{{Target: "auth.example.com:443"}}, recorder.Seen(), "an https target is tunnelled")
+
 	network.SetDefaultHTTPClientFactory(network.NewHTTPClientFactory(&network.GlobalProxyConfig{
 		Enabled: true, Type: network.GlobalProxyTypeHTTP, URL: "https://169.254.169.254:443", EnableForAPI: true,
 	}, nil))
@@ -417,6 +427,66 @@ func TestOAuthTransportReachesAnHTTPSProxyWithTheProxyDialer(t *testing.T) {
 	_, err = (&http.Client{Transport: guarded, Timeout: 3 * time.Second}).Get("https://auth.example.com/token")
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "blocked connection to link-local address", "an https proxy on a link-local address is refused like any other proxy")
+}
+
+// TestOAuthSendsPlainHTTPToAnHTTPSProxyInAbsoluteForm pins how a plain http
+// OAuth endpoint is reached through an https global proxy that forwards http
+// requests and refuses CONNECT: the request goes to the proxy in absolute form
+// over a TLS connection verified with the proxy CA and opened by the proxy
+// dialer, never as a tunnel and never directly. Discovery GETs and the
+// registration and token POSTs all get through.
+func TestOAuthSendsPlainHTTPToAnHTTPSProxyInAbsoluteForm(t *testing.T) {
+	var mu sync.Mutex
+	var seen []string
+	proxy := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seen = append(seen, r.Method+" "+r.URL.String())
+		mu.Unlock()
+		if r.Method == http.MethodConnect {
+			http.Error(w, "CONNECT refused", http.StatusForbidden)
+			return
+		}
+		_, _ = io.WriteString(w, "forwarded")
+	}))
+	defer proxy.Close()
+	caPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: proxy.Certificate().Raw}))
+	network.SetDefaultHTTPClientFactory(network.NewHTTPClientFactory(&network.GlobalProxyConfig{
+		Enabled: true, Type: network.GlobalProxyTypeHTTP, URL: proxy.URL, EnableForAPI: true, CACertPEM: caPEM,
+	}, nil))
+	t.Cleanup(func() { network.SetDefaultHTTPClientFactory(nil) })
+
+	direct := func(context.Context, string, string) (net.Conn, error) {
+		t.Error("a request routed to the proxy must never be dialed directly")
+		return nil, errors.New("direct dial")
+	}
+	var dialed atomic.Int32
+	viaDial := func(ctx context.Context, netw, addr string) (net.Conn, error) {
+		dialed.Add(1)
+		require.Equal(t, proxy.Listener.Addr().String(), addr, "the proxy dialer is asked for the proxy only")
+		return (&net.Dialer{}).DialContext(ctx, netw, addr)
+	}
+	transport := newOAuthTransport(defaultOAuthRoute, direct, viaDial, strictProxiedDestination(proxiedTestResolver))
+	client := &http.Client{Transport: transport, Timeout: 3 * time.Second}
+	send := func(method, raw string) {
+		t.Helper()
+		req, err := http.NewRequest(method, raw, strings.NewReader("grant_type=authorization_code"))
+		require.NoError(t, err)
+		resp, err := client.Do(req)
+		require.NoError(t, err, "%s %s through an https proxy that refuses CONNECT", method, raw)
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		require.Equal(t, "forwarded", string(body))
+	}
+	send(http.MethodGet, "http://auth.example.com/.well-known/oauth-authorization-server")
+	send(http.MethodPost, "http://auth.example.com/register")
+	send(http.MethodPost, "http://auth.example.com/token")
+	require.Equal(t, []string{
+		"GET http://auth.example.com/.well-known/oauth-authorization-server",
+		"POST http://auth.example.com/register",
+		"POST http://auth.example.com/token",
+	}, seen, "each request reached the proxy in absolute form, none as CONNECT")
+	require.Positive(t, dialed.Load())
 }
 
 // TestOAuthTransportFollowsGlobalProxyChanges pins the proxied transport across
@@ -584,11 +654,14 @@ func TestOAuthProxiedTransportRefusesARouteForAnotherConfig(t *testing.T) {
 
 // TestOAuthTransportNeverReusesATunnelThroughAnotherHTTPSProxy pins that a
 // tunnel opened through one https proxy serves only requests routed to that
-// proxy: with a tunnel through proxy A still open in the pool, a request to
-// the same destination routed to proxy B opens a tunnel through B.
+// proxy: with a tunnel through proxy A to an https destination still open in
+// the pool, a request to the same destination routed to proxy B opens a tunnel
+// through B.
 func TestOAuthTransportNeverReusesATunnelThroughAnotherHTTPSProxy(t *testing.T) {
-	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) }))
+	target := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) }))
 	defer target.Close()
+	targetRoots := x509.NewCertPool()
+	targetRoots.AddCert(target.Certificate())
 	proxyA, tunnelsA := tlsTunnelProxy(t, target.Listener.Addr().String())
 	proxyB, tunnelsB := tlsTunnelProxy(t, target.Listener.Addr().String())
 	urlA, err := url.Parse(proxyA.URL)
@@ -600,14 +673,14 @@ func TestOAuthTransportNeverReusesATunnelThroughAnotherHTTPSProxy(t *testing.T) 
 	config := &network.GlobalProxyConfig{SkipTLSVerify: true}
 	selected := urlA
 	route := func(*http.Request) (network.ProxyRoute, error) {
-		return network.ProxyRoute{URL: selected, Global: config}, nil
+		return network.ProxyRoute{URL: selected, Global: config, Roots: targetRoots}, nil
 	}
 	direct := func(context.Context, string, string) (net.Conn, error) { return nil, errors.New("direct dial") }
-	transport := newOAuthTransport(route, direct, (&net.Dialer{}).DialContext, strictProxiedDestination(proxiedTestResolver))
+	transport := newOAuthTransport(route, direct, (&net.Dialer{}).DialContext, strictProxiedDestination(fakeResolver{"example.com": {net.ParseIP("203.0.113.9")}}))
 	client := &http.Client{Transport: transport, Timeout: 3 * time.Second}
 	get := func() {
 		t.Helper()
-		resp, err := client.Get("http://auth.example.com/token")
+		resp, err := client.Get("https://example.com/token")
 		require.NoError(t, err)
 		_, _ = io.Copy(io.Discard, resp.Body)
 		resp.Body.Close() // the tunnel goes back to the pool, still open

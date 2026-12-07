@@ -14748,6 +14748,37 @@ const NET16 = folder("NET-16 OAuth requests of a client created without a creden
   ...netTeardown("NET-16"),
 ]);
 
+// NET-17 reaches the mock's proxy over TLS: its port also speaks TLS with a certificate for localhost from the proxy's
+// CA, so https://localhost:<proxy port> names the same proxy. With refuse_connect it answers CONNECT with 403, as a proxy
+// that only forwards plain http does.
+const net17NoConnect = "pm.expect(log.filter(function (e) { return e.method === 'CONNECT'; }).length, 'log: ' + JSON.stringify(log)).to.equal(0);";
+const NET17 = folder("NET-17 Plain http OAuth through an https proxy that refuses CONNECT", `Setup: ${NET_TEXT.replace("type http", "type http, URL https://localhost:<proxy port>, the proxy's CA as ca_cert_pem")}; the mock proxy refuses CONNECT; fleet server net17 as an OAuth protected resource reached as ${PROXIED}/s/net17/mcp; an OAuth client net17-c on it, consent as id1. Then the proxy inspects TLS instead and an OAuth client net17-t is created on ${PROXIED_TLS}/s/net17/mcp.`, [
+  netSetup("NET-17"), ...asServer("NET-17", "net17"),
+  request("NET-17", "setup: name the mock's proxy over TLS", "GET", "/control", { base: CHAOS, noAuth: true, asserts: [A.status(200)], extraTests: [
+    "pm.collectionVariables.set('net_proxy_tls_url', pm.response.json().proxy.url.replace(/^http:\\/\\/127\\.0\\.0\\.1:/, 'https://localhost:'));",
+  ] }),
+  proxyMode("NET-17", "setup: the mock proxy refuses CONNECT, log cleared", { refuse_connect: true }),
+  proxyOn("NET-17", "setup: global proxy on as https://localhost:<proxy port> with the proxy's CA", { url: "{{net_proxy_tls_url}}", ca_cert_pem: "{{net_proxy_ca_json}}" }),
+  createOAuth("NET-17", "create the OAuth client on plain http: discovery and registration are forwarded, not tunnelled", oauthBody("net17-c", "net17", "net17", { connection_string: `${PROXIED}/s/net17/mcp` }), "net17", [statusIs("pending_oauth"),
+    A.jsonEquals("mcp_client_id", "net17-c"),
+    A.custom("authorize_url is the server's own on the proxy-only name, for a registered client", ["pm.expect(pm.response.json().authorize_url, 'body: ' + pm.response.text()).to.match(/^http:\\/\\/chaos\\.proxy\\.test:\\d+\\/s\\/net17\\/as\\/authorize\\?client_id=dcr-/);"])]),
+  request("NET-17", "consent as id1", "GET", "", {
+    base: "{{net17_au_local}}&login_hint=id1", noAuth: true, noRedirect: true, noCookies: true, headers: [{ key: "Host", value: PROXIED_HOST }],
+    pre: ["pm.collectionVariables.set('net17_au_local', pm.collectionVariables.get('net17_au').replace(/^https?:\\/\\/[^/]+/, pm.variables.get('chaos_url')));"],
+    asserts: [A.status(302)], extraTests: ["pm.collectionVariables.set('net17_cb', pm.response.headers.get('Location'));"],
+  }),
+  followCallback("NET-17", "follow the callback: the code exchange is forwarded too", "net17", callbackSuccess()),
+  proxyLog("NET-17", "discovery, registration and the code exchange reached the proxy in absolute form and none as CONNECT", [allProxied, net17NoConnect,
+    logHas("GET", "/^\\/\\.well-known\\/oauth-protected-resource/"), logHas("GET", "/oauth-authorization-server|openid-configuration/"),
+    logHas("POST", "/^\\/s\\/net17\\/as\\/register$/", 201), logHas("POST", "/^\\/s\\/net17\\/as\\/token$/")]),
+  proxyMode("NET-17", "setup: the mock proxy inspects TLS instead, log cleared", { intercept: true }),
+  createOAuth("NET-17", "create an OAuth client on https: its requests are tunnelled with CONNECT", oauthBody("net17-t", "net17t", "net17", { connection_string: `${PROXIED_TLS}/s/net17/mcp` }), "net17t", [statusIs("pending_oauth"),
+    A.jsonEquals("mcp_client_id", "net17-t")]),
+  proxyLog("NET-17", "the https OAuth requests went through CONNECT tunnels", [allProxied,
+    "pm.expect(log.filter(function (e) { return e.method === 'CONNECT' && e.status === 200; }).length, 'log: ' + JSON.stringify(log)).to.be.at.least(1);"]),
+  ...netTeardown("NET-17"),
+]);
+
 const collection = {
   info: {
     _postman_id: "bifrost-mcp-harness",
@@ -14776,7 +14807,7 @@ const collection = {
     section("SYNC Tool sync", "Upstream tool changes reaching every client type: the sync interval, a tools/list_changed push and refresh-tools.", SYNC),
     section("BMC Bifrost MCP on /v1/mcp", "Bifrost's own HTTP API as MCP tools on /v1/mcp: protocol, who may call it, what is served and how it is annotated, tool calls, what a call carries, settings, and the required bifrost_url.", [BMC01, BMC02, BMC03, BMC04, BMC05, BMC06, BMC07, BMC08]),
     section("WMG Warp and the Bifrost MCP", "Warp while it is not coupled to the Bifrost MCP: it offers no management tool and runs no write, whatever its settings allow. The coupled cases (WMG_COUPLED) return here when it is.", [WMG12]),
-    section("NET Network paths", "Bifrost on a restricted network: MCP and OAuth traffic through an outbound proxy, no_proxy, a proxy that is down or asks for credentials, which proxy setting covers MCP, and what firewalls do: dropped traffic, a proxy's block policy, TLS inspection, an upstream that cannot reach Bifrost, a client document host that refuses or hangs, idle cuts, a discovered endpoint that resolves to a private address, and the OAuth requests of a client created without a credential.", [NET01, NET02, NET03, NET04, NET05, NET06, NET07, NET08, NET09, NET10, NET11, NET12, NET13, NET14, NET15, NET16]),
+    section("NET Network paths", "Bifrost on a restricted network: MCP and OAuth traffic through an outbound proxy, no_proxy, a proxy that is down or asks for credentials, which proxy setting covers MCP, and what firewalls do: dropped traffic, a proxy's block policy, TLS inspection, an upstream that cannot reach Bifrost, a client document host that refuses or hangs, idle cuts, a discovered endpoint that resolves to a private address, the OAuth requests of a client created without a credential, and plain http OAuth through an https proxy that refuses CONNECT.", [NET01, NET02, NET03, NET04, NET05, NET06, NET07, NET08, NET09, NET10, NET11, NET12, NET13, NET14, NET15, NET16, NET17]),
   ],
 };
 
