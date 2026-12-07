@@ -4443,9 +4443,9 @@ jobs:
           fetch-depth: 0
           token: ${{ secrets.GH_TOKEN }}
 
-      - name: Pin one-click deploy templates to this release
+      - name: Pin deploy templates and examples to this release
         run: |
-          ./.github/workflows/scripts/bump-deploy-image-tags.sh "${{ needs.detect-changes.outputs.transport-version }}"
+          ./.github/workflows/scripts/bump-deploy-image-tags.sh "${{ needs.detect-changes.outputs.transport-version }}" main
 
   # Notification
   notify:
