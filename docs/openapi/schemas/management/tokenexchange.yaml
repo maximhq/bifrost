@@ -19,8 +19,7 @@ TokenExchangeConfig:
         SSO application, so a separate exchange application can never
         receive a usable one.
     client_id:
-      type: string
-      minLength: 1
+      $ref: ./common.yaml#/EnvVar
       description: |
         The identity-provider application authorized to perform exchanges for
         this audience — typically a dedicated registration carrying the
@@ -28,7 +27,7 @@ TokenExchangeConfig:
         application. Required unless use_idp_credentials is true. Supports
         env.VAR_NAME and vault.path references. Redacted in API responses.
     client_secret:
-      type: string
+      $ref: ./common.yaml#/EnvVar
       description: |
         Secret for the exchange application; omit for public clients. Ignored
         when use_idp_credentials is true. Supports env.VAR_NAME and
@@ -77,19 +76,19 @@ TokenExchangeConfig:
         advertises), whose issuer must equal the audience and which must list
         the jwt-bearer grant.
     resource_client_id:
-      type: string
+      $ref: ./common.yaml#/EnvVar
       description: |
         id_jag only, required: Bifrost's client ID registered at the upstream
         authorization server. Can use env. or vault. prefix. Redacted in API
         responses.
     resource_client_secret:
-      type: string
+      $ref: ./common.yaml#/EnvVar
       description: |
         id_jag only: secret for resource_client_id; omit for a public client or
         when resource_private_key is set. Can use env. or vault. prefix.
         Redacted in API responses.
     resource_private_key:
-      type: string
+      $ref: ./common.yaml#/EnvVar
       description: |
         id_jag only: PEM RSA or EC private key. When set, Bifrost authenticates
         to the upstream authorization server with private_key_jwt (a client
@@ -152,6 +151,31 @@ TokenExchangeConfig:
         client_id is required unless use_idp_credentials is true or the profile
         is id_jag, in which cases the exchange uses the SSO login application's
         own credentials instead.
+    - if:
+        anyOf:
+          - properties:
+              resource_key_id:
+                minLength: 1
+            required: [resource_key_id]
+          - properties:
+              resource_signing_algorithm:
+                minLength: 1
+            required: [resource_signing_algorithm]
+          - properties:
+              resource_assertion_audience:
+                minLength: 1
+            required: [resource_assertion_audience]
+      then:
+        required: [resource_private_key]
+      description: The client assertion settings apply only to private_key_jwt, so they need resource_private_key.
+    - if:
+        properties:
+          resource_client_auth_method:
+            minLength: 1
+        required: [resource_client_auth_method]
+      then:
+        required: [resource_client_secret]
+      description: resource_client_auth_method says how resource_client_secret is sent, so it needs one.
   additionalProperties: false
   description: |
     Delegated token-exchange scoping and credentials, used by MCP clients
