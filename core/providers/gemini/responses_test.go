@@ -1718,12 +1718,11 @@ func geminiSignedFunctionCallFixture(sig []byte, argsLen int) (*GenerateContentR
 }
 
 // Gemini returns each functionCall whole, so the Responses stream carries its arguments in a
-// single function_call_arguments.delta. Every event of the item names it by an fc_ item id;
-// the thought signature rides only on call_id, so the size of each event does not grow with
-// the signature, and replaying the call_id still hands Gemini the signature.
+// single function_call_arguments.delta. Every event of the item names it by an fc_ item id,
+// and neither that id nor call_id carries the thought signature, so the size of each event
+// does not grow with the signature.
 func TestGeminiResponsesStreamFunctionCallSingleDeltaAndShortItemID(t *testing.T) {
 	sig := bytes.Repeat([]byte{0xA5}, 45*1024)
-	signedCallID := "call_a" + thoughtSignatureSeparator + base64.RawURLEncoding.EncodeToString(sig)
 	resp, wantArgs := geminiSignedFunctionCallFixture(sig, 40*1024)
 	state := &GeminiResponsesStreamState{}
 	state.flush()
@@ -1775,7 +1774,7 @@ func TestGeminiResponsesStreamFunctionCallSingleDeltaAndShortItemID(t *testing.T
 	assert.Less(t, deltaBytes, 2*len(wantArgs[0]), "delta events total %d bytes for %d bytes of arguments", deltaBytes, len(wantArgs[0]))
 
 	require.Len(t, doneItems, 2)
-	for i, wantCallID := range []string{signedCallID, "call_b"} {
+	for i, wantCallID := range []string{"call_a", "call_b"} {
 		tm := doneItems[i].ResponsesToolMessage
 		require.NotNil(t, tm)
 		require.NotNil(t, tm.CallID)
@@ -1784,24 +1783,363 @@ func TestGeminiResponsesStreamFunctionCallSingleDeltaAndShortItemID(t *testing.T
 		assert.Equal(t, wantArgs[i], *tm.Arguments)
 		assert.Equal(t, wantArgs[i], strings.Join(deltas[order[i]], ""))
 	}
+}
 
-	// Replaying the streamed items sends the signature back on its functionCall part.
-	input := make([]schemas.ResponsesMessage, 0, len(doneItems))
-	for _, item := range doneItems {
-		input = append(input, *item)
+// geminiSignedCallOutputChecks asserts the Responses output of geminiSignedFunctionCallFixture:
+// the signed call keeps Gemini's call id, a reasoning item right after it carries the signature
+// as encrypted_content, and the unsigned call has no reasoning item.
+func geminiSignedCallOutputChecks(t *testing.T, output []schemas.ResponsesMessage, sig []byte) {
+	t.Helper()
+	require.Len(t, output, 3)
+	for i, wantCallID := range map[int]string{0: "call_a", 2: "call_b"} {
+		require.NotNil(t, output[i].Type)
+		require.Equal(t, schemas.ResponsesMessageTypeFunctionCall, *output[i].Type, "output %d", i)
+		require.NotNil(t, output[i].ResponsesToolMessage)
+		require.NotNil(t, output[i].CallID)
+		assert.Equal(t, wantCallID, *output[i].CallID)
 	}
-	out, err := ToGeminiResponsesRequest(nil, &schemas.BifrostResponsesRequest{Provider: schemas.Gemini, Model: "gemini-3-flash-preview", Input: input})
+	require.NotNil(t, output[1].Type)
+	require.Equal(t, schemas.ResponsesMessageTypeReasoning, *output[1].Type)
+	require.NotNil(t, output[1].ID)
+	assert.NotEmpty(t, *output[1].ID)
+	require.NotNil(t, output[1].ResponsesReasoning)
+	require.NotNil(t, output[1].ResponsesReasoning.EncryptedContent)
+	assert.Equal(t, base64.StdEncoding.EncodeToString(sig), *output[1].ResponsesReasoning.EncryptedContent)
+	wire, err := schemas.Marshal(output[1])
 	require.NoError(t, err)
+	assert.Contains(t, string(wire), `"summary":[]`)
+}
+
+// geminiFunctionCallParts returns the functionCall parts of a native response and fails on
+// a part that carries only a thought signature.
+func geminiFunctionCallParts(t *testing.T, responses ...*GenerateContentResponse) []*Part {
+	t.Helper()
 	var calls []*Part
-	for _, content := range out.Contents {
-		for _, p := range content.Parts {
-			if p.FunctionCall != nil {
-				calls = append(calls, p)
+	for _, resp := range responses {
+		if resp == nil {
+			continue
+		}
+		for _, candidate := range resp.Candidates {
+			if candidate.Content == nil {
+				continue
+			}
+			for _, p := range candidate.Content.Parts {
+				if p.FunctionCall != nil {
+					calls = append(calls, p)
+					continue
+				}
+				assert.Empty(t, p.ThoughtSignature, "the signature goes out on its functionCall part only")
 			}
 		}
 	}
-	require.Len(t, calls, 2)
-	assert.Equal(t, sig, calls[0].ThoughtSignature)
+	return calls
+}
+
+// A signed function call keeps a short call_id on the Responses wire. Its thought signature
+// rides on the reasoning item that follows it, which the Responses replay and the native
+// Gemini egress both put back on the functionCall part, once.
+func TestGeminiResponsesFunctionCallSignatureStaysOffCallID(t *testing.T) {
+	sig := bytes.Repeat([]byte{0xA5}, 400)
+	fixture := func() *GenerateContentResponse {
+		resp, _ := geminiSignedFunctionCallFixture(sig, 64)
+		return resp
+	}
+	streamEvents := func(t *testing.T) []*schemas.BifrostResponsesStreamResponse {
+		t.Helper()
+		state := &GeminiResponsesStreamState{}
+		state.flush()
+		events, bErr := fixture().ToBifrostResponsesStream(0, state)
+		require.Nil(t, bErr)
+		return events
+	}
+	replayedCalls := func(t *testing.T, output []schemas.ResponsesMessage) []*Part {
+		t.Helper()
+		input := append([]schemas.ResponsesMessage{}, output...)
+		for _, id := range []string{"call_a", "call_b"} {
+			input = append(input, schemas.ResponsesMessage{
+				Type: schemas.Ptr(schemas.ResponsesMessageTypeFunctionCallOutput),
+				ResponsesToolMessage: &schemas.ResponsesToolMessage{
+					CallID: schemas.Ptr(id),
+					Output: &schemas.ResponsesToolMessageOutputStruct{ResponsesToolCallOutputStr: schemas.Ptr("ok")},
+				},
+			})
+		}
+		out, err := ToGeminiResponsesRequest(nil, &schemas.BifrostResponsesRequest{Provider: schemas.Gemini, Model: "gemini-3-flash-preview", Input: input})
+		require.NoError(t, err)
+		var calls []*Part
+		for _, content := range out.Contents {
+			for _, p := range content.Parts {
+				if p.FunctionCall != nil {
+					calls = append(calls, p)
+					continue
+				}
+				assert.Empty(t, p.ThoughtSignature, "the signature goes back on its functionCall part only")
+			}
+		}
+		return calls
+	}
+	checkCalls := func(t *testing.T, calls []*Part) {
+		t.Helper()
+		require.Len(t, calls, 2)
+		assert.Equal(t, "call_a", calls[0].FunctionCall.ID)
+		assert.Equal(t, sig, calls[0].ThoughtSignature)
+		assert.Equal(t, "call_b", calls[1].FunctionCall.ID)
+		assert.NotEqual(t, sig, calls[1].ThoughtSignature)
+	}
+
+	t.Run("non-streaming response and its replay", func(t *testing.T) {
+		resp := fixture().ToResponsesBifrostResponsesResponse()
+		require.NotNil(t, resp)
+		geminiSignedCallOutputChecks(t, resp.Output, sig)
+		checkCalls(t, replayedCalls(t, resp.Output))
+	})
+
+	t.Run("replay with the signature item before its call", func(t *testing.T) {
+		// Anthropic clients send thinking blocks ahead of the tool_use they belong to.
+		resp := fixture().ToResponsesBifrostResponsesResponse()
+		require.NotNil(t, resp)
+		require.Len(t, resp.Output, 3)
+		checkCalls(t, replayedCalls(t, []schemas.ResponsesMessage{resp.Output[1], resp.Output[0], resp.Output[2]}))
+	})
+
+	t.Run("stream closes the call before its reasoning item and replays", func(t *testing.T) {
+		events := streamEvents(t)
+		var done []schemas.ResponsesMessage
+		for _, ev := range events {
+			if ev.Item != nil && ev.Item.ResponsesToolMessage != nil && ev.Item.CallID != nil {
+				assert.LessOrEqual(t, len(*ev.Item.CallID), 64, "%s call_id", ev.Type)
+			}
+			if ev.Type == schemas.ResponsesStreamResponseTypeOutputItemDone {
+				require.NotNil(t, ev.Item)
+				done = append(done, *ev.Item)
+			}
+		}
+		geminiSignedCallOutputChecks(t, done, sig)
+		checkCalls(t, replayedCalls(t, done))
+	})
+
+	t.Run("anthropic messages route keeps short tool_use ids and replays", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		resp := fixture().ToResponsesBifrostResponsesResponse()
+		require.NotNil(t, resp)
+		blocks := anthropic.ToAnthropicResponsesResponse(ctx, resp).Content
+		var ids []string
+		for i := range blocks {
+			if blocks[i].Type == anthropic.AnthropicContentBlockTypeToolUse {
+				require.NotNil(t, blocks[i].ID)
+				ids = append(ids, *blocks[i].ID)
+			}
+		}
+		assert.Equal(t, []string{"call_a", "call_b"}, ids)
+
+		results := make([]anthropic.AnthropicContentBlock, 0, len(ids))
+		for _, id := range ids {
+			results = append(results, anthropic.AnthropicContentBlock{
+				Type:      anthropic.AnthropicContentBlockTypeToolResult,
+				ToolUseID: schemas.Ptr(id),
+				Content:   &anthropic.AnthropicContent{ContentStr: schemas.Ptr("ok")},
+			})
+		}
+		out := buildGeminiRequestFromAnthropic(t, []anthropic.AnthropicMessage{
+			anthropicTextMessage(anthropic.AnthropicMessageRoleUser, "write then read"),
+			{Role: anthropic.AnthropicMessageRoleAssistant, Content: anthropic.AnthropicContent{ContentBlocks: blocks}},
+			{Role: anthropic.AnthropicMessageRoleUser, Content: anthropic.AnthropicContent{ContentBlocks: results}},
+		}, nil)
+		var calls []*Part
+		for _, content := range out.Contents {
+			for _, p := range content.Parts {
+				if p.FunctionCall != nil {
+					calls = append(calls, p)
+					continue
+				}
+				assert.Empty(t, p.ThoughtSignature, "the signature goes back on its functionCall part only")
+			}
+		}
+		checkCalls(t, calls)
+	})
+
+	t.Run("anthropic messages stream sends the signature as redacted_thinking after its tool_use", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		var blocks []string
+		for _, ev := range streamEvents(t) {
+			for _, out := range anthropic.ToAnthropicResponsesStreamResponse(ctx, ev) {
+				if out.ContentBlock == nil {
+					continue
+				}
+				switch out.ContentBlock.Type {
+				case anthropic.AnthropicContentBlockTypeToolUse:
+					require.NotNil(t, out.ContentBlock.ID)
+					blocks = append(blocks, "tool_use:"+*out.ContentBlock.ID)
+				case anthropic.AnthropicContentBlockTypeRedactedThinking:
+					require.NotNil(t, out.ContentBlock.Data)
+					blocks = append(blocks, "redacted_thinking:"+*out.ContentBlock.Data)
+				}
+			}
+		}
+		assert.Equal(t, []string{"tool_use:call_a", "redacted_thinking:" + base64.StdEncoding.EncodeToString(sig), "tool_use:call_b"}, blocks)
+	})
+
+	t.Run("native egress of a non-streaming response", func(t *testing.T) {
+		resp := fixture().ToResponsesBifrostResponsesResponse()
+		require.NotNil(t, resp)
+		checkCalls(t, geminiFunctionCallParts(t, ToGeminiResponsesResponse(resp)))
+	})
+
+	t.Run("native egress of a stream", func(t *testing.T) {
+		for _, streamArgs := range []bool{false, true} {
+			state := NewBifrostToGeminiStreamState()
+			state.StreamFunctionCallArguments = streamArgs
+			var native []*GenerateContentResponse
+			for _, ev := range streamEvents(t) {
+				native = append(native, ToGeminiResponsesStreamResponse(ev, state))
+			}
+			var calls []*Part
+			for _, p := range geminiFunctionCallParts(t, native...) {
+				// A call streamed as partialArgs spans a start part and continuation parts.
+				if p.FunctionCall.Name != "" {
+					calls = append(calls, p)
+				}
+			}
+			checkCalls(t, calls)
+		}
+	})
+}
+
+// geminiDoneItems returns the items of a stream's output_item.done events, in order.
+func geminiDoneItems(events []*schemas.BifrostResponsesStreamResponse) []schemas.ResponsesMessage {
+	var done []schemas.ResponsesMessage
+	for _, ev := range events {
+		if ev.Type == schemas.ResponsesStreamResponseTypeOutputItemDone && ev.Item != nil {
+			done = append(done, *ev.Item)
+		}
+	}
+	return done
+}
+
+// A call Gemini returns without an id gets an id of its own on every Responses conversion
+// path, so two calls to one function stay apart and each result pairs with its call on replay.
+// An id Gemini issued is kept.
+func TestGeminiResponsesIDLessCallsGetDistinctCallIDs(t *testing.T) {
+	whole := func() *GenerateContentResponse {
+		return &GenerateContentResponse{ModelVersion: "gemini-2.5-flash", Candidates: []*Candidate{{
+			Content: &Content{Role: "model", Parts: []*Part{
+				{FunctionCall: &FunctionCall{Name: "write_note", Args: json.RawMessage(`{"title":"a"}`)}, ThoughtSignature: []byte("signature")},
+				{FunctionCall: &FunctionCall{Name: "write_note", Args: json.RawMessage(`{"title":"b"}`)}},
+				{FunctionCall: &FunctionCall{ID: "issued_c", Name: "write_note", Args: json.RawMessage(`{"title":"c"}`)}},
+			}},
+			FinishReason: FinishReasonStop,
+		}}}
+	}
+	paths := []struct {
+		name   string
+		output func(t *testing.T) []schemas.ResponsesMessage
+		issued []string // ids Gemini issued, by call position; "" where it sent none
+	}{
+		{"non-streaming", func(t *testing.T) []schemas.ResponsesMessage {
+			return whole().ToResponsesBifrostResponsesResponse().Output
+		}, []string{"", "", "issued_c"}},
+		{"streaming", func(t *testing.T) []schemas.ResponsesMessage {
+			state := &GeminiResponsesStreamState{}
+			state.flush()
+			events, bErr := whole().ToBifrostResponsesStream(0, state)
+			require.Nil(t, bErr)
+			return geminiDoneItems(events)
+		}, []string{"", "", "issued_c"}},
+		{"streamed arguments", func(t *testing.T) []schemas.ResponsesMessage {
+			sse := strings.NewReplacer(`"id":"YERkipbh",`, "", `"id":"8iqlKFVR",`, "").Replace(geminiStreamedArgsParallelCalls)
+			require.NotContains(t, sse, `"id"`)
+			return geminiDoneItems(replayGeminiResponsesStream(t, sse, ""))
+		}, []string{"", ""}},
+	}
+	for _, path := range paths {
+		t.Run(path.name, func(t *testing.T) {
+			output := path.output(t)
+			var ids []string
+			seen := map[string]bool{}
+			for _, item := range output {
+				if item.Type == nil || *item.Type != schemas.ResponsesMessageTypeFunctionCall {
+					continue
+				}
+				require.NotNil(t, item.CallID)
+				assert.NotEmpty(t, *item.CallID)
+				assert.LessOrEqual(t, len(*item.CallID), 64)
+				assert.False(t, seen[*item.CallID], "call_id %q names two calls", *item.CallID)
+				seen[*item.CallID] = true
+				ids = append(ids, *item.CallID)
+			}
+			require.Len(t, ids, len(path.issued))
+			for i, issued := range path.issued {
+				if issued != "" {
+					assert.Equal(t, issued, ids[i], "an id Gemini issued is kept")
+				}
+			}
+
+			// Results sent back in reverse still reach Gemini paired with their own call.
+			input := append([]schemas.ResponsesMessage{}, output...)
+			for i := len(ids) - 1; i >= 0; i-- {
+				input = append(input, schemas.ResponsesMessage{
+					Type: schemas.Ptr(schemas.ResponsesMessageTypeFunctionCallOutput),
+					ResponsesToolMessage: &schemas.ResponsesToolMessage{
+						CallID: schemas.Ptr(ids[i]),
+						Output: &schemas.ResponsesToolMessageOutputStruct{ResponsesToolCallOutputStr: schemas.Ptr(fmt.Sprintf("result-%d", i))},
+					},
+				})
+			}
+			out, err := ToGeminiResponsesRequest(nil, &schemas.BifrostResponsesRequest{Provider: schemas.Gemini, Model: "gemini-2.5-flash", Input: input})
+			require.NoError(t, err)
+			var callIDs, responseIDs []string
+			for _, content := range out.Contents {
+				for _, p := range content.Parts {
+					if p.FunctionCall != nil {
+						callIDs = append(callIDs, p.FunctionCall.ID)
+					}
+					if p.FunctionResponse != nil {
+						responseIDs = append(responseIDs, p.FunctionResponse.ID)
+						assert.Equal(t, "write_note", p.FunctionResponse.Name)
+						assert.Contains(t, string(p.FunctionResponse.Response), fmt.Sprintf("result-%d", len(responseIDs)-1))
+					}
+				}
+			}
+			assert.Equal(t, ids, callIDs)
+			assert.Equal(t, ids, responseIDs, "each result follows its own call")
+		})
+	}
+}
+
+// A turn cut short after a signed function call marks the call incomplete, not the reasoning
+// item that carries its signature.
+func TestGeminiResponsesTruncatedSignedCallIsIncomplete(t *testing.T) {
+	fixture := func() *GenerateContentResponse {
+		return &GenerateContentResponse{ModelVersion: "gemini-3-flash-preview", Candidates: []*Candidate{{
+			Content: &Content{Role: "model", Parts: []*Part{
+				{FunctionCall: &FunctionCall{ID: "call_a", Name: "write_file", Args: json.RawMessage(`{"path":"a"}`)}, ThoughtSignature: []byte("signature")},
+			}},
+			FinishReason: FinishReasonMaxTokens,
+		}}}
+	}
+	check := func(t *testing.T, output []schemas.ResponsesMessage) {
+		t.Helper()
+		require.Len(t, output, 2)
+		require.Equal(t, schemas.ResponsesMessageTypeFunctionCall, *output[0].Type)
+		require.NotNil(t, output[0].Status)
+		assert.Equal(t, schemas.ResponsesResponseStatusIncomplete, *output[0].Status)
+		require.Equal(t, schemas.ResponsesMessageTypeReasoning, *output[1].Type)
+		if output[1].Status != nil {
+			assert.NotEqual(t, schemas.ResponsesResponseStatusIncomplete, *output[1].Status)
+		}
+	}
+	t.Run("non-streaming", func(t *testing.T) {
+		check(t, fixture().ToResponsesBifrostResponsesResponse().Output)
+	})
+	t.Run("stream terminal event", func(t *testing.T) {
+		state := &GeminiResponsesStreamState{}
+		state.flush()
+		events, bErr := fixture().ToBifrostResponsesStream(0, state)
+		require.Nil(t, bErr)
+		last := events[len(events)-1]
+		require.Equal(t, schemas.ResponsesStreamResponseTypeIncomplete, last.Type)
+		check(t, last.Response.Output)
+	})
 }
 
 // BenchmarkGeminiResponsesStreamFunctionCall measures converting a candidate with a signed
