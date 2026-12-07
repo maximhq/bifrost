@@ -1447,7 +1447,7 @@
 			"typeTokenExchange": "トークン交換（委任による）",
 			"tokenExchangeAudienceTooltip": "このエージェントがアイデンティティプロバイダーに登録されているリソース識別子。交換されたトークンはそれにスコープされます。",
 			"tokenExchangeDedicatedAppDesc": "このエージェントのみに限定された、別のアイデンティティプロバイダーアプリ。ほとんどのプロバイダーには推奨されます。",
-			"tokenExchangeEvictWarning": "トークン交換のフィールドを変更すると、このエージェント用にキャッシュされた交換済みトークンはすべて直ちに破棄されます。各呼び出し元の次の呼び出しで新しいトークンが交換されます。",
+			"tokenExchangeEvictWarning": "トークン交換のフィールドへの変更を保存すると、このエージェント用にキャッシュされた交換済みトークンはすべて破棄されます。各呼び出し元の次の呼び出しで新しいトークンが交換されます。",
 			"tokenExchangeResourceClientIdPlaceholder": "エージェントの認可サーバーに登録された Bifrost のクライアント ID",
 			"extraHeaders": "追加ヘッダー"
 		},

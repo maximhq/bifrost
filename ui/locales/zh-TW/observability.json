@@ -1479,7 +1479,7 @@
 			"typeTokenExchange": "權杖交換（代表使用者）",
 			"tokenExchangeAudienceTooltip": "此代理在身分提供方註冊的資源識別符號。交換得到的權杖會限定到它。",
 			"tokenExchangeDedicatedAppDesc": "單獨的身分提供方應用，僅限定到此代理。對大多數提供方推薦。",
-			"tokenExchangeEvictWarning": "變更任何權杖交換欄位都會立即清除此代理程式快取的所有已交換權杖。每個呼叫端的下一次呼叫將交換新的權杖。",
+			"tokenExchangeEvictWarning": "儲存對任何權杖交換欄位的變更都會清除此代理程式快取的所有已交換權杖。每個呼叫端的下一次呼叫將交換新的權杖。",
 			"tokenExchangeResourceClientIdPlaceholder": "Bifrost 在代理的授權伺服器上註冊的用戶端 ID",
 			"extraHeaders": "額外請求標頭"
 		},

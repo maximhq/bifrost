@@ -1485,7 +1485,7 @@
 			"typeTokenExchange": "Token exchange (on-behalf-of)",
 			"tokenExchangeAudienceTooltip": "The resource identifier this agent is registered as at your identity provider. Exchanged tokens are scoped to it.",
 			"tokenExchangeDedicatedAppDesc": "A separate identity-provider app, scoped only to this agent. Recommended for most providers.",
-			"tokenExchangeEvictWarning": "Changing any token exchange field immediately evicts every cached exchanged token for this agent. The next call from each caller exchanges a fresh token.",
+			"tokenExchangeEvictWarning": "Saving a change to any token exchange field evicts every cached exchanged token for this agent. The next call from each caller exchanges a fresh token.",
 			"tokenExchangeResourceClientIdPlaceholder": "Bifrost's client ID registered with the agent's authorization server",
 			"extraHeaders": "Extra headers"
 		},

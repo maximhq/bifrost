@@ -1448,7 +1448,7 @@
 			"typeTokenExchange": "令牌交换（代表用户）",
 			"tokenExchangeAudienceTooltip": "此代理在身份提供方注册的资源标识符。交换得到的令牌会限定到它。",
 			"tokenExchangeDedicatedAppDesc": "单独的身份提供方应用，仅限定到此代理。对大多数提供方推荐。",
-			"tokenExchangeEvictWarning": "更改任何令牌交换字段都会立即清除此代理缓存的所有已交换令牌。每个调用方的下一次调用将交换新令牌。",
+			"tokenExchangeEvictWarning": "保存对任何令牌交换字段的更改都会清除此代理缓存的所有已交换令牌。每个调用方的下一次调用将交换新令牌。",
 			"tokenExchangeResourceClientIdPlaceholder": "Bifrost 在代理的授权服务器上注册的 client ID",
 			"extraHeaders": "额外请求头"
 		},

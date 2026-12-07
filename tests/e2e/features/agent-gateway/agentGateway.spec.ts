@@ -70,9 +70,15 @@ test.describe("Agent caller header lists", () => {
   });
 });
 
+// The build the server under test runs: E2E_TARGET_BUILD names it for a server started elsewhere;
+// unset, the runner boots this checkout, which builds enterprise when the enterprise UI is linked in.
+const targetIsEnterprise = process.env.E2E_TARGET_BUILD
+  ? process.env.E2E_TARGET_BUILD === "enterprise"
+  : existsSync(resolve(__dirname, "../../../../ui/app/enterprise"));
+
 test.describe("Agent runtime token exchange", () => {
   test("is not offered in an OSS build", async ({ page }) => {
-    test.skip(existsSync(resolve(__dirname, "../../../../ui/app/enterprise")), "token exchange is offered by enterprise builds");
+    test.skip(targetIsEnterprise, "token exchange is offered by enterprise builds");
     const agentGatewayPage = new AgentGatewayPage(page);
     await agentGatewayPage.goto();
     await agentGatewayPage.createButton.click();

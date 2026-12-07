@@ -2262,7 +2262,7 @@ export const tokenExchangeConfigSchema = z
 export const agentTokenExchangeFormSchema = z
 	.object({ token_exchange: tokenExchangeConfigSchema })
 	.superRefine(({ token_exchange: te }, ctx) => {
-		if (te.use_idp_credentials || te.profile === "id_jag" || te.client_id?.value || te.client_id?.ref) return;
+		if (te.use_idp_credentials || te.profile === "id_jag" || isSecretVarSet(te.client_id)) return;
 		ctx.addIssue({
 			code: "custom",
 			path: ["token_exchange", "client_id"],

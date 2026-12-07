@@ -1454,7 +1454,7 @@
 			"typeTokenExchange": "Scambio di token (per conto dell'utente)",
 			"tokenExchangeAudienceTooltip": "L'identificatore di risorsa con cui questo agente è registrato presso il tuo provider di identità. I token scambiati sono limitati a questo ambito.",
 			"tokenExchangeDedicatedAppDesc": "Un'app separata del provider di identità, limitata solo a questo agente. Consigliata per la maggior parte dei provider.",
-			"tokenExchangeEvictWarning": "La modifica di qualsiasi campo di scambio token rimuove immediatamente tutti i token scambiati memorizzati nella cache per questo agente. La chiamata successiva di ogni chiamante scambia un nuovo token.",
+			"tokenExchangeEvictWarning": "Il salvataggio di una modifica a qualsiasi campo di scambio token rimuove tutti i token scambiati memorizzati nella cache per questo agente. La chiamata successiva di ogni chiamante scambia un nuovo token.",
 			"tokenExchangeResourceClientIdPlaceholder": "Il client ID di Bifrost registrato presso il server di autorizzazione dell'agente",
 			"extraHeaders": "Header aggiuntivi"
 		},

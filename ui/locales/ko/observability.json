@@ -1448,7 +1448,7 @@
 			"typeTokenExchange": "토큰 교환(대리)",
 			"tokenExchangeAudienceTooltip": "이 에이전트가 ID 공급자에 등록된 리소스 식별자예요. 교환된 토큰은 이 범위로 제한돼요.",
 			"tokenExchangeDedicatedAppDesc": "이 에이전트로만 범위가 지정된 별도의 ID 공급자 앱이에요. 대부분의 공급자에 권장돼요.",
-			"tokenExchangeEvictWarning": "토큰 교환 필드를 변경하면 이 에이전트에 대해 캐시된 교환 토큰이 모두 즉시 제거됩니다. 각 호출자의 다음 호출에서 새 토큰을 교환합니다.",
+			"tokenExchangeEvictWarning": "토큰 교환 필드의 변경 사항을 저장하면 이 에이전트에 대해 캐시된 교환 토큰이 모두 제거됩니다. 각 호출자의 다음 호출에서 새 토큰을 교환합니다.",
 			"tokenExchangeResourceClientIdPlaceholder": "에이전트의 인증 서버에 등록된 Bifrost의 클라이언트 ID",
 			"extraHeaders": "추가 헤더"
 		},

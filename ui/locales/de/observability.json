@@ -1454,7 +1454,7 @@
 			"typeTokenExchange": "Token-Austausch (On-Behalf-Of)",
 			"tokenExchangeAudienceTooltip": "Die Ressourcen-ID, unter der dieser Agent bei deinem Identitätsanbieter registriert ist. Ausgetauschte Tokens sind darauf beschränkt.",
 			"tokenExchangeDedicatedAppDesc": "Eine separate Identitätsanbieter-App, die nur für diesen Agent gilt. Für die meisten Anbieter empfohlen.",
-			"tokenExchangeEvictWarning": "Jede Änderung an einem Token-Exchange-Feld verwirft sofort alle zwischengespeicherten ausgetauschten Tokens für diesen Agenten. Der nächste Aufruf jedes Aufrufers tauscht ein neues Token aus.",
+			"tokenExchangeEvictWarning": "Wenn Sie eine Änderung an einem Token-Exchange-Feld speichern, werden alle zwischengespeicherten ausgetauschten Tokens für diesen Agenten verworfen. Der nächste Aufruf jedes Aufrufers tauscht ein neues Token aus.",
 			"tokenExchangeResourceClientIdPlaceholder": "Client-ID von Bifrost, registriert beim Autorisierungsserver des Agents",
 			"extraHeaders": "Zusätzliche Header"
 		},
