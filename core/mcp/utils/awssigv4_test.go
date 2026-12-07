@@ -1033,3 +1033,56 @@ func BenchmarkAWSSigV4Transport(b *testing.B) {
 		})
 	}
 }
+
+// TestAWSSigV4Client_CredentialLoadFailureIsPermanentOnlyWhenTheEndpointIsRejected: a
+// failed load of the AWS credential configuration is permanent only when the container
+// credentials endpoint is one the SDK refuses from the setting alone (no host, an http IP
+// outside loopback and the container addresses); an http host name the SDK could not
+// resolve, which a later lookup can resolve, is retried. The text stays the fixed reason.
+func TestAWSSigV4Client_CredentialLoadFailureIsPermanentOnlyWhenTheEndpointIsRejected(t *testing.T) {
+	for _, tc := range []struct {
+		relative, full string
+		rejected       bool
+	}{
+		{"", "", false},
+		{"", "http://127.0.0.1:9/creds", false},
+		{"", "http://169.254.170.23/v1/credentials", false},
+		{"", "http://[fd00:ec2::23]/v1/credentials", false},
+		{"", "https://creds.example.com/creds", false},
+		{"", "http://creds.example.com/creds", false},
+		{"", "http://10.1.2.3/creds", true},
+		{"", "http:///creds", true},
+		{"", "http://[::1/creds", true},
+		{"/v2/credentials", "http://10.1.2.3/creds", false},
+	} {
+		assert.Equal(t, tc.rejected, containerEndpointRejected(tc.relative, tc.full), "%q %q", tc.relative, tc.full)
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	t.Cleanup(server.Close)
+	send := func(t *testing.T, endpoint string) error {
+		t.Helper()
+		withEnvCredentials(t, "")
+		t.Setenv("AWS_ACCESS_KEY_ID", "")
+		t.Setenv("AWS_SECRET_ACCESS_KEY", "")
+		t.Setenv("AWS_CONTAINER_CREDENTIALS_FULL_URI", endpoint)
+		client, err := NewAWSSigV4MCPClient(&http.Client{}, &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar(testRegion("load"))}, server.URL+"/mcp")
+		require.NoError(t, err)
+		resp, err := client.Post(server.URL+"/mcp", "application/json", strings.NewReader(`{}`))
+		if resp != nil {
+			resp.Body.Close()
+		}
+		require.ErrorIs(t, err, ErrAWSSigV4Credentials)
+		assert.NotContains(t, err.Error(), endpoint)
+		return err
+	}
+	t.Run("an http IP the SDK refuses", func(t *testing.T) {
+		err := send(t, "http://10.1.2.3/creds")
+		assert.True(t, IsPermanentAWSSigV4Error(err), "%v", err)
+	})
+	t.Run("an http host name the SDK could not resolve", func(t *testing.T) {
+		err := send(t, "http://creds.bifrost-test.invalid/creds")
+		assert.True(t, IsRetryableAWSSigV4CredentialError(err), "%v", err)
+		assert.False(t, IsPermanentAWSSigV4Error(err), "%v", err)
+	})
+}

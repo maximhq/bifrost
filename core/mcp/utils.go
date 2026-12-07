@@ -674,6 +674,11 @@ func isTransientToolCallError(err error) bool {
 	if err == nil {
 		return false
 	}
+	// A later round's failure is never retried from the first round, which the upstream
+	// already processed (see retryUnsentRound).
+	if _, later := errors.AsType[*laterRoundError](err); later {
+		return false
+	}
 	// An aws_sigv4 credential fetch fails in the signer before the request is sent, so
 	// the upstream never saw this round; the signer's typed decision says whether a
 	// later attempt can succeed (its text is fixed and names no cause).
@@ -1229,6 +1234,9 @@ func CallUpstreamTool(ctx context.Context, conn *client.Client, call mcp.CallToo
 	}
 	for round := 1; ; round++ {
 		result, err := CallToolWithin(ctx, conn, call)
+		if err != nil && round > 1 {
+			result, err = retryUnsentRound(ctx, conn, call, err)
+		}
 		if err != nil || !result.NeedsInput() {
 			return result, err
 		}
@@ -1242,6 +1250,40 @@ func CallUpstreamTool(ctx context.Context, conn *client.Client, call mcp.CallToo
 		call.Params.RequestState = result.RequestState
 	}
 }
+
+// retryUnsentRound handles a failed round after the first. When its aws_sigv4 credential
+// fetch failed (before anything was sent) and a later attempt can succeed, the same round,
+// RequestState included, is sent again, up to ToolCallRetryConfig's retries and backoff. A
+// credential failure that remains is returned as a laterRoundError, so the tool-call retry
+// never starts the call over from its first round, which the upstream already processed.
+// Any other error is returned as it is. It runs only on a failed round.
+func retryUnsentRound(ctx context.Context, conn *client.Client, call mcp.CallToolRequest, err error) (*mcp.CallToolResult, error) {
+	for attempt := 0; attempt < ToolCallRetryConfig.MaxRetries && utils.IsRetryableAWSSigV4CredentialError(err); attempt++ {
+		select {
+		case <-ctx.Done():
+			return nil, &laterRoundError{err: err}
+		case <-time.After(ToolCallRetryConfig.InitialBackoff):
+		}
+		var result *mcp.CallToolResult
+		if result, err = CallToolWithin(ctx, conn, call); err == nil {
+			return result, nil
+		}
+	}
+	if _, credential := errors.AsType[*utils.AWSSigV4CredentialError](err); credential {
+		return nil, &laterRoundError{err: err}
+	}
+	return nil, err
+}
+
+// laterRoundError marks a credential failure of a tool call's later round: the upstream
+// processed an earlier round, so the call is not retried from the start.
+type laterRoundError struct{ err error }
+
+// Error returns the wrapped error's text.
+func (e *laterRoundError) Error() string { return e.err.Error() }
+
+// Unwrap returns the wrapped error.
+func (e *laterRoundError) Unwrap() error { return e.err }
 
 // canAnswer reports whether a caller declaring answerable can answer every request. An empty set asks
 // only for a retry, which any caller can do.
