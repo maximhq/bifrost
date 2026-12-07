@@ -1660,6 +1660,12 @@ bifrost:
       # # 5m-7d; default 30m. Applies with SCIM on or off.
       # minSessionDuration: "30m"
       #
+      # # Disable claim merge (Enterprise). Shared across every provider above: treat the IdP's tokens
+      # # as complete. An attribute a token leaves out is removed instead of keeping its last known
+      # # value, and a missing role attribute, in a token or a directory sync record, removes the role.
+      # # Attributes a failed provider lookup could not read are still kept. Default false.
+      # disableClaimMerge: false
+      #
       # # Token exchange hosts (Enterprise). Shared across every provider above: hosts besides the
       # # issuer's own that an MCP client's token exchange may be sent to through its
       # # tokenExchange.authorizationServerUrl. Bare host names, with a port only when needed.
