@@ -489,9 +489,13 @@ func TestTokenExchangeFailuresMapToNativeErrors(t *testing.T) {
 			t.Run(test.name+" on "+binding, func(t *testing.T) {
 				_, err := client.SendMessage(context.Background(), &a2a.SendMessageRequest{Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hi"))})
 				require.ErrorIs(t, err, test.want)
-				for _, streamErr := range client.SendStreamingMessage(context.Background(), &a2a.SendMessageRequest{Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hi"))}) {
-					require.ErrorIs(t, streamErr, test.want)
+				var streamErr error
+				for _, err := range client.SendStreamingMessage(context.Background(), &a2a.SendMessageRequest{Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hi"))}) {
+					if err != nil {
+						streamErr = err
+					}
 				}
+				require.ErrorIs(t, streamErr, test.want, "the stream ends with the exchange failure")
 				require.Empty(t, upstream.take(), "no token, no upstream call")
 				_, _, evicted := exchanger.take()
 				require.Empty(t, evicted, "an exchange failure evicts nothing")
