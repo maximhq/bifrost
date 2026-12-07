@@ -84,7 +84,7 @@ func (provider *SCXAIProvider) ListModels(ctx *schemas.BifrostContext, keys []sc
 	)
 }
 
-// TextCompletion is not supported by the SCX.ai provider. SCX.ai's models are served through chat completions only.
+// TextCompletion is not supported by the SCX.ai provider.
 func (provider *SCXAIProvider) TextCompletion(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostTextCompletionRequest) (*schemas.BifrostTextCompletionResponse, *schemas.BifrostError) {
 	return nil, providerUtils.NewUnsupportedOperationError(schemas.TextCompletionRequest, provider.GetProviderKey())
 }
@@ -164,7 +164,7 @@ func (provider *SCXAIProvider) ResponsesStream(ctx *schemas.BifrostContext, post
 	)
 }
 
-// Embedding is not supported by the SCX.ai provider. SCX.ai's model catalog has no embedding models.
+// Embedding is not supported by the SCX.ai provider.
 func (provider *SCXAIProvider) Embedding(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostEmbeddingRequest) (*schemas.BifrostEmbeddingResponse, *schemas.BifrostError) {
 	return nil, providerUtils.NewUnsupportedOperationError(schemas.EmbeddingRequest, provider.GetProviderKey())
 }

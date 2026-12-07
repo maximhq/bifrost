@@ -1892,6 +1892,12 @@
             "weight": 1.0
           },
           {
+            "provider": "scx-ai",
+            "allowed_models": ["*"],
+            "key_ids": ["*"],
+            "weight": 1.0
+          },
+          {
             "provider": "openrouter",
             "allowed_models": ["*"],
             "key_ids": ["*"],

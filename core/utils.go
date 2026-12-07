@@ -53,6 +53,7 @@ var dynamicallyConfigurableProviders = []schemas.ModelProvider{
 	schemas.Parasail,
 	schemas.Perplexity,
 	schemas.Sarvam,
+	schemas.SCXAI,
 	schemas.Soniox,
 	schemas.Vertex,
 	schemas.Wafer,

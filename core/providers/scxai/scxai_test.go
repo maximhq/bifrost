@@ -36,7 +36,7 @@ func TestSCXAI(t *testing.T) {
 		ChatModel:      "GLM-5.3",
 		ReasoningModel: "DeepSeek-V4.1-flash-1017",
 		Scenarios: llmtests.TestScenarios{
-			TextCompletion:        false, // SCX.ai serves chat completions only
+			TextCompletion:        false, // not supported by the SCX.ai provider
 			SimpleChat:            true,
 			CompletionStream:      true,
 			MultiTurnConversation: true,
@@ -49,7 +49,7 @@ func TestSCXAI(t *testing.T) {
 			ImageBase64:           false,
 			MultipleImages:        false,
 			CompleteEnd2End:       true,
-			Embedding:             false, // SCX.ai's catalog has no embedding models
+			Embedding:             false, // not supported by the SCX.ai provider
 			ListModels:            true,
 			Reasoning:             true,
 		},

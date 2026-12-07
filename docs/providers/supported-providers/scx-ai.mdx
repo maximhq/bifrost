@@ -29,7 +29,7 @@ icon: "s"
 | Batch | ❌ | ❌ | - |
 
 <Note>
-**Unsupported Operations** (❌): Text Completions, Embeddings, Image Generation, Speech, Transcriptions, Files, and Batch return `UnsupportedOperationError`. SCX.ai serves its models through chat completions.
+**Unsupported Operations** (❌): Text Completions, Embeddings, Image Generation, Speech, Transcriptions, Files, and Batch return `UnsupportedOperationError`. The SCX.ai provider serves chat completions, Responses (through chat completions) and list models.
 </Note>
 
 ### Models
@@ -162,11 +162,11 @@ Lists the models your key can use from SCX.ai's `/v1/models`, prefixed with `scx
 
 | Feature | Reason |
 |---------|--------|
-| Text Completions | Not offered by SCX.ai API |
-| Embeddings | Not offered by SCX.ai API |
+| Text Completions | Not supported by the SCX.ai provider |
+| Embeddings | Not supported by the SCX.ai provider |
 | Image Generation | Not offered by SCX.ai API |
-| Speech/TTS | Not offered by SCX.ai API |
-| Transcription/STT | Not offered by SCX.ai API |
+| Speech/TTS | Not supported by the SCX.ai provider |
+| Transcription/STT | Not supported by the SCX.ai provider |
 | Batch Operations | Not supported by the SCX.ai provider |
 | File Management | Not supported by the SCX.ai provider |
 
