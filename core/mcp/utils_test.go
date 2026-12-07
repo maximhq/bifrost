@@ -1,21 +1,26 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/aws/smithy-go"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/mark3labs/mcp-go/client"
+	"github.com/mark3labs/mcp-go/client/transport"
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 	"github.com/maximhq/bifrost/core/internal/mcpvouch"
@@ -1939,4 +1944,75 @@ func TestIsTransientToolCallError_AWSSigV4CredentialFailure(t *testing.T) {
 	}, ToolCallRetryConfig, &MockLogger{})
 	require.Error(t, err)
 	assert.Equal(t, 1, attempts, "a denied credential is not retried")
+}
+
+// continuationCredentialFailure fails the first send of a tools/call carrying requestState
+// the way the aws_sigv4 signer does when a credential fetch a later attempt can get past
+// fails: before anything reaches the upstream. Every other request goes through.
+type continuationCredentialFailure struct {
+	next   http.RoundTripper
+	failed atomic.Bool
+}
+
+// RoundTrip fails the first continuation once and sends everything else.
+func (t *continuationCredentialFailure) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Body != nil {
+		body, err := io.ReadAll(req.Body)
+		if err != nil {
+			return nil, err
+		}
+		req.Body = io.NopCloser(bytes.NewReader(body))
+		if bytes.Contains(body, []byte(`"requestState"`)) && t.failed.CompareAndSwap(false, true) {
+			return nil, utils.NewAWSSigV4CredentialError(req.Context(), "us-east-1", &smithyhttp.RequestSendError{Err: errors.New("connection refused")})
+		}
+	}
+	return t.next.RoundTrip(req)
+}
+
+// TestCallUpstreamTool_ContinuationCredentialFailureRetriesTheUnsentRound: when the second
+// round of a tool call fails its credential fetch before it is sent, that round is sent
+// again with its RequestState, and the first round, which the upstream already processed,
+// is not repeated; a credential failure that remains is never retried from the start.
+func TestCallUpstreamTool_ContinuationCredentialFailureRetriesTheUnsentRound(t *testing.T) {
+	var initial, continuation atomic.Int32
+	s := server.NewMCPServer("continuation-upstream", "1.0.0", server.WithToolCapabilities(true))
+	s.AddTool(mcp.NewTool("busy_once"), func(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		if req.Params.RequestState == "s1" {
+			continuation.Add(1)
+			return mcp.NewToolResultText("done"), nil
+		}
+		initial.Add(1)
+		return server.NewInputRequestBuilder("").RequestState("s1").ToolResult(), nil
+	})
+	ts := httptest.NewServer(server.NewStreamableHTTPServer(s))
+	t.Cleanup(ts.Close)
+	failing := &continuationCredentialFailure{next: http.DefaultTransport}
+	httpTransport, err := transport.NewStreamableHTTP(ts.URL, transport.WithHTTPBasicClient(&http.Client{Transport: failing}))
+	require.NoError(t, err)
+	conn := client.NewClient(httpTransport, manualInputRoundTrips)
+	require.NoError(t, conn.Start(context.Background()))
+	t.Cleanup(func() { _ = conn.Close() })
+	_, err = conn.Initialize(context.Background(), mcp.InitializeRequest{Params: mcp.InitializeParams{ProtocolVersion: mcp.LATEST_PROTOCOL_VERSION, ClientInfo: mcp.Implementation{Name: "test", Version: "1"}}})
+	require.NoError(t, err)
+
+	var call mcp.CallToolRequest
+	call.Params.Name = "busy_once"
+	attempts := 0
+	var result *mcp.CallToolResult
+	err = ExecuteWithRetry(context.Background(), func() error {
+		attempts++
+		var callErr error
+		result, callErr = CallUpstreamTool(context.Background(), conn, call, false)
+		return callErr
+	}, ToolCallRetryConfig, &MockLogger{})
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	assert.Equal(t, "done", result.Content[0].(mcp.TextContent).Text)
+	assert.True(t, failing.failed.Load(), "the continuation's credential fetch failed once")
+	assert.Equal(t, 1, attempts, "the call is not started over")
+	assert.Equal(t, int32(1), initial.Load(), "the first round reached the upstream once")
+	assert.Equal(t, int32(1), continuation.Load(), "the continuation reached it once")
+
+	later := &laterRoundError{err: utils.NewAWSSigV4CredentialError(context.Background(), "us-east-1", &smithyhttp.RequestSendError{Err: errors.New("connection refused")})}
+	assert.False(t, isTransientToolCallError(fmt.Errorf("transport error: %w", later)), "a later round's remaining credential failure is not retried from the start")
 }

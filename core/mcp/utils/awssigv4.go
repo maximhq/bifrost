@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"sync/atomic"
 
@@ -424,6 +426,39 @@ func isASCII(s string) bool {
 	return true
 }
 
+// credentialLoadError is err from loading the AWS credential configuration. It is marked
+// a configuration error, which the same configuration repeats, only when the container
+// credentials endpoint is one the AWS SDK rejects from the setting alone
+// (containerEndpointRejected). Any other load failure, a name lookup that failed for a
+// while included (the SDK formats its cause into text), is left to the cause
+// classification, which retries it within the caller's budget.
+func credentialLoadError(err error) error {
+	if containerEndpointRejected(os.Getenv("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"), os.Getenv("AWS_CONTAINER_CREDENTIALS_FULL_URI")) {
+		return &awsSigV4CredentialConfigError{err: err}
+	}
+	return err
+}
+
+// containerEndpointRejected reports whether the AWS SDK refuses the container credentials
+// endpoint from its setting alone, as it does for a URL that does not parse, one with no
+// host, or an http URL whose host is an IP address other than loopback and the ECS and EKS
+// container addresses. An http host name is resolved by the SDK, so it is not judged here.
+// The relative URI, when set, takes precedence and names the ECS address.
+func containerEndpointRejected(relative, full string) bool {
+	if relative != "" || full == "" {
+		return false
+	}
+	u, err := url.Parse(full)
+	if err != nil || u.Hostname() == "" {
+		return true
+	}
+	if u.Scheme != "http" {
+		return false
+	}
+	ip := net.ParseIP(u.Hostname())
+	return ip != nil && !ip.IsLoopback() && !ip.Equal(net.IPv4(169, 254, 170, 2)) && !ip.Equal(net.IPv4(169, 254, 170, 23)) && !ip.Equal(net.ParseIP("fd00:ec2::23"))
+}
+
 // isRedirect reports whether resp is a redirect net/http would follow: a redirect status
 // with a Location, valid or not. Without one net/http returns the response as it is.
 func isRedirect(resp *http.Response) bool {
@@ -510,7 +545,7 @@ func (t *awsSigV4Transport) credentials(req *http.Request) (aws.Credentials, err
 	if held == nil {
 		provider, err := awsauth.CredentialsProvider(req.Context(), t.creds, t.region)
 		if err != nil {
-			return aws.Credentials{}, &awsSigV4CredentialConfigError{err: err}
+			return aws.Credentials{}, credentialLoadError(err)
 		}
 		held = &provider
 		t.provider.Store(held)
