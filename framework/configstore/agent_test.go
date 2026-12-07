@@ -758,8 +758,13 @@ func TestAgentOauthClientSecretLeavesTheVault(t *testing.T) {
 	require.NotNil(t, client, "fixture check: the failed update rolled the client back")
 	require.NotContains(t, *removed, secretPath, "a rolled-back clear keeps the secret")
 
+	// A client stored again under the same ID owns the vault path, so a late cleanup leaves it.
+	store.removeAgentClientSecrets(ctx, "tasks", []tables.TableOauthConfig{*client})
+	require.NotContains(t, *removed, secretPath, "a stored client keeps its secret")
+
 	require.NoError(t, store.DeleteAgentRegistration(ctx, "tasks"))
 	require.Contains(t, *removed, secretPath)
+	require.ErrorIs(t, store.DeleteAgentRegistration(ctx, "tasks"), ErrNotFound)
 }
 
 // CreateAgentOauthClient stores a prepared client only while the agent has
