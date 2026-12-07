@@ -1081,9 +1081,6 @@ type ConfigStore interface {
 	ReconcileOauthAfterMCPChange(ctx context.Context, mcpClientID string) error
 	ReconcileMCPHeadersAfterMCPChange(ctx context.Context, mcpClientID string) error
 
-	// Not found retry wrapper
-	RetryOnNotFound(ctx context.Context, fn func(ctx context.Context) (any, error), maxRetries int, retryDelay time.Duration) (any, error)
-
 	// Prompt Repository - Folders
 	GetFolders(ctx context.Context) ([]tables.TableFolder, error)
 	GetFolderByID(ctx context.Context, id string) (*tables.TableFolder, error)

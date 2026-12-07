@@ -8914,7 +8914,7 @@ func (c *Config) liveProviderKey(provider schemas.ModelProvider, keyID string) (
 
 // refreshRef brings one record a write just changed into the live store through RefreshLiveStore;
 // noun names the record's kind in the error it returns, which is a *SavedNotAppliedError. opts,
-// when given, replace AdminRetry for the read.
+// when given, replace RefreshRetry for the read.
 func (c *Config) refreshRef(ctx context.Context, noun string, ref livestore.Ref, opts ...livestore.RefreshOption) error {
 	if err := RefreshLiveStore(ctx, c.LiveStore, []livestore.Ref{ref}, opts...); err != nil {
 		return fmt.Errorf("failed to refresh %s %s: %w", noun, ref.ID, err)
@@ -8928,7 +8928,7 @@ func (c *Config) liveMCPClient(id string) (*registry.MCPClient, bool) {
 }
 
 // refreshMCPClient re-reads an MCP client's row into the live store; a row that is gone removes it.
-// opts, when given, replace AdminRetry for the read.
+// opts, when given, replace RefreshRetry for the read.
 func (c *Config) refreshMCPClient(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
 	return c.refreshRef(ctx, "MCP client", livestore.Ref{Kind: livestore.KindMCPClient, ID: id}, opts...)
 }
