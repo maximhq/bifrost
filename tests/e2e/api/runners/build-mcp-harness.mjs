@@ -14688,6 +14688,66 @@ const NET14 = folder("NET-14 A middlebox that cuts idle connections", `Setup: ${
   deleteClient("NET-14", "net14-c"), ...netTeardown("NET-14"),
 ]);
 
+// NET-15's authorization server publishes its registration endpoint on private.proxy.test. The harness starts Bifrost
+// with BIFROST_HARNESS_OAUTH_HOSTS mapping that name to 127.0.0.1 and chaos.proxy.test to no address, so Bifrost's own
+// lookup answers loopback for the one and not found for the other on every machine, while the mock proxy forwards both
+// names to the fleet like every *.proxy.test name.
+const NET15_REG_HOST = "private.proxy.test";
+const NET15_REG = `http://${NET15_REG_HOST}:{{net_chaos_port}}/s/net15/as/register`;
+const net15Forwarded = (n) => `pm.expect(log.filter(function (e) { return e.host === ${lit(NET15_REG_HOST)}; }).length, 'log: ' + JSON.stringify(log)).to.equal(${n});`;
+// net15Denied asserts the complete refusal; the registration URL carries the fleet's port, read at run time.
+const net15Denied = A.custom("the error is the complete refusal of the private registration endpoint", [
+  `var reg = 'http://${NET15_REG_HOST}:' + pm.collectionVariables.get('net_chaos_port') + '/s/net15/as/register';`,
+  `var want = 'Failed to initiate OAuth flow: dynamic client registration failed: registration request failed: Post "' + reg + '": blocked proxied connection: blocked connection to non-public address 127.0.0.1 (host ${NET15_REG_HOST}). Please provide client_id manually';`,
+  "var b = pm.response.json();",
+  "pm.expect(b.error && b.error.message, 'body: ' + pm.response.text()).to.equal(want);",
+]);
+const NET15 = folder("NET-15 A discovered endpoint that resolves to a private address", `Setup: ${NET_TEXT}; fleet server net15 as an OAuth protected resource whose authorization server publishes its registration endpoint as ${NET15_REG}, a name Bifrost resolves to 127.0.0.1 (BIFROST_HARNESS_OAUTH_HOSTS) and the mock proxy forwards to the fleet; OAuth clients created on it by its proxy-only name, first with no mcp_oauth_private_allowlist, then with mcp_oauth_private_allowlist ["${NET15_REG_HOST}"].`, [
+  netSetup("NET-15"), ...asServer("NET-15", "net15", { registration_endpoint: NET15_REG }),
+  readConfig("NET-15"), putConfig("NET-15", "setup: no mcp_oauth_private_allowlist", ["cc.mcp_oauth_private_allowlist = [];"], [A.status(200)]),
+  proxyMode("NET-15", "setup: the mock proxy accepts everything, log cleared"), proxyOn("NET-15", "setup: turn the global proxy on for API traffic"),
+  request("NET-15", "create an OAuth client: the registration POST to a private address is refused before the proxy", "POST", "/api/mcp/client", {
+    body: oauthBody("net15-a", "net15a", "net15", { connection_string: `${PROXIED}/s/net15/mcp` }),
+    asserts: [A.status(400), net15Denied],
+  }),
+  proxyLog("NET-15", "discovery went through the proxy and the registration POST never reached it", [
+    allProxied, logHas("GET", "/oauth-authorization-server|openid-configuration/"), net15Forwarded(0)]),
+  putConfig("NET-15", `setup: mcp_oauth_private_allowlist ["${NET15_REG_HOST}"]`, [`cc.mcp_oauth_private_allowlist = [${lit(NET15_REG_HOST)}];`], [A.status(200)]),
+  proxyMode("NET-15", "setup: log cleared"),
+  createOAuth("NET-15", "create an OAuth client with the name allowlisted: registration goes through the proxy and succeeds", oauthBody("net15-b", "net15b", "net15", { connection_string: `${PROXIED}/s/net15/mcp` }), "net15", [statusIs("pending_oauth"),
+    A.jsonEquals("mcp_client_id", "net15-b"),
+    A.custom("authorize_url is the server's own on the proxy-only name, for the registered client", ["pm.expect(pm.response.json().authorize_url, 'body: ' + pm.response.text()).to.match(/^http:\\/\\/chaos\\.proxy\\.test:\\d+\\/s\\/net15\\/as\\/authorize\\?client_id=dcr-/);"])]),
+  proxyLog("NET-15", "the allowlisted registration POST was forwarded through the proxy and registered", [logHas("POST", "/^\\/s\\/net15\\/as\\/register$/", 201), net15Forwarded(1)]),
+  restoreConfig("NET-15"), ...netTeardown("NET-15"),
+]);
+
+// NET-16 reaches its server on 203.0.113.10, a public documentation address the mock proxy is told to forward to the
+// fleet: Bifrost's create gate requires a target that resolves to a public address when the caller passed no credential
+// check, and an IP literal needs no DNS. The authorization server publishes its registration endpoint on chaos.proxy.test,
+// which BIFROST_HARNESS_OAUTH_HOSTS makes unresolvable for Bifrost while the mock proxy forwards it.
+const NET16_PUBLIC = "203.0.113.10";
+const NET16_CONN = `http://${NET16_PUBLIC}:{{net_chaos_port}}/s/net16/mcp`;
+const NET16_REG = "http://chaos.proxy.test:{{net_chaos_port}}/s/net16/as/register";
+const net16Registered = (n) => `pm.expect(log.filter(function (e) { return e.method === 'POST' && /\\/s\\/net16\\/as\\/register$/.test(e.path); }).length, 'log: ' + JSON.stringify(log)).to.equal(${n});`;
+const NET16 = folder("NET-16 OAuth requests of a client created without a credential", `Setup: ${NET_TEXT}; the mock proxy also forwards ${NET16_PUBLIC} to the fleet; fleet server net16 as an OAuth protected resource reached as ${NET16_CONN}, whose authorization server publishes its registration endpoint as ${NET16_REG}, a name Bifrost cannot resolve (BIFROST_HARNESS_OAUTH_HOSTS). First /api/mcp/client is in whitelisted_routes, so the create carries no credential and its client may reach public destinations only; then the same create with admin credentials.`, [
+  netSetup("NET-16"), ...asServer("NET-16", "net16", { registration_endpoint: NET16_REG }),
+  proxyMode("NET-16", `setup: the mock proxy also forwards ${NET16_PUBLIC}, log cleared`, { forward: [NET16_PUBLIC] }), proxyOn("NET-16", "setup: turn the global proxy on for API traffic"),
+  readConfig("NET-16"), whitelist("NET-16", ["/api/mcp/client"]),
+  unauthReq("NET-16", "create an OAuth client without a credential: the registration endpoint Bifrost cannot resolve is refused before the proxy", "POST", "/api/mcp/client", oauthBody("net16-a", "net16a", "net16", { connection_string: NET16_CONN }), [A.status(400), A.custom("the error is the complete refusal of the unresolvable registration endpoint", [
+    "var reg = 'http://chaos.proxy.test:' + pm.collectionVariables.get('net_chaos_port') + '/s/net16/as/register';",
+    "var want = 'Failed to initiate OAuth flow: dynamic client registration failed: registration request failed: Post \"' + reg + '\": blocked proxied connection: DNS lookup failed: lookup chaos.proxy.test: no such host. Please provide client_id manually';",
+    "pm.expect(pm.response.json().error.message, 'body: ' + pm.response.text()).to.equal(want);",
+  ])]),
+  proxyLog("NET-16", "discovery went through the proxy and the registration POST never reached it", [
+    `pm.expect(log.filter(function (e) { return e.host === ${lit(NET16_PUBLIC)} && e.method === 'GET'; }).length, 'log: ' + JSON.stringify(log)).to.be.at.least(1);`, net16Registered(0)]),
+  restoreConfig("NET-16"),
+  proxyMode("NET-16", "setup: log cleared", { forward: [NET16_PUBLIC] }),
+  createOAuth("NET-16", "the same create with admin credentials: the name is left to the proxy and registration succeeds", oauthBody("net16-b", "net16b", "net16", { connection_string: NET16_CONN }), "net16", [statusIs("pending_oauth"),
+    A.jsonEquals("mcp_client_id", "net16-b")]),
+  proxyLog("NET-16", "the admin's registration POST was forwarded through the proxy and registered", [logHas("POST", "/\\/s\\/net16\\/as\\/register$/", 201), net16Registered(1)]),
+  ...netTeardown("NET-16"),
+]);
+
 const collection = {
   info: {
     _postman_id: "bifrost-mcp-harness",
@@ -14716,7 +14776,7 @@ const collection = {
     section("SYNC Tool sync", "Upstream tool changes reaching every client type: the sync interval, a tools/list_changed push and refresh-tools.", SYNC),
     section("BMC Bifrost MCP on /v1/mcp", "Bifrost's own HTTP API as MCP tools on /v1/mcp: protocol, who may call it, what is served and how it is annotated, tool calls, what a call carries, settings, and the required bifrost_url.", [BMC01, BMC02, BMC03, BMC04, BMC05, BMC06, BMC07, BMC08]),
     section("WMG Warp and the Bifrost MCP", "Warp while it is not coupled to the Bifrost MCP: it offers no management tool and runs no write, whatever its settings allow. The coupled cases (WMG_COUPLED) return here when it is.", [WMG12]),
-    section("NET Network paths", "Bifrost on a restricted network: MCP and OAuth traffic through an outbound proxy, no_proxy, a proxy that is down or asks for credentials, which proxy setting covers MCP, and what firewalls do: dropped traffic, a proxy's block policy, TLS inspection, an upstream that cannot reach Bifrost, a client document host that refuses or hangs, and idle cuts.", [NET01, NET02, NET03, NET04, NET05, NET06, NET07, NET08, NET09, NET10, NET11, NET12, NET13, NET14]),
+    section("NET Network paths", "Bifrost on a restricted network: MCP and OAuth traffic through an outbound proxy, no_proxy, a proxy that is down or asks for credentials, which proxy setting covers MCP, and what firewalls do: dropped traffic, a proxy's block policy, TLS inspection, an upstream that cannot reach Bifrost, a client document host that refuses or hangs, idle cuts, a discovered endpoint that resolves to a private address, and the OAuth requests of a client created without a credential.", [NET01, NET02, NET03, NET04, NET05, NET06, NET07, NET08, NET09, NET10, NET11, NET12, NET13, NET14, NET15, NET16]),
   ],
 };
 

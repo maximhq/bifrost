@@ -381,6 +381,7 @@ default `user`). That identity is what calls are attributed to, so
 | `resource` | the resource the metadata publishes (default: the endpoint's URL) |
 | `registration` | `false` removes dynamic registration |
 | `authorization_endpoint` | replaces the `authorization_endpoint` the metadata publishes, verbatim and unchecked (e.g. `javascript:alert(1)`); default: the server's own `/authorize` |
+| `registration_endpoint` | replaces the `registration_endpoint` the metadata publishes while registration is on, verbatim and unchecked (e.g. an address on another host); default: the server's own `/register` |
 | `clients` | pre-registered clients `{client_id, client_secret, redirect_uris}` |
 | `approve_as` | the identity that approves without a `login_hint` |
 | `deny` | every authorization ends in `access_denied` |
