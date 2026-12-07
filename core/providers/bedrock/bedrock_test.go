@@ -3969,6 +3969,8 @@ func TestAnthropicReasoningConfigUsesThinkingField(t *testing.T) {
 		maxTokens                 *int
 		display                   *string
 		temperature               *float64
+		topK                      *int
+		extraParams               map[string]any
 		toolChoice                *string // declares a function tool and sets this choice
 		enabled                   *bool
 		reasoningType             *string
@@ -4121,6 +4123,51 @@ func TestAnthropicReasoningConfigUsesThinkingField(t *testing.T) {
 			expectNoOutputConfig:      true,
 		},
 		{
+			// Converse has no top_k field and drops the neutral one, so it cannot clash with thinking.
+			name:                 "Sonnet4.6_DisplayOnlyWithTopK_Adaptive",
+			model:                "anthropic.claude-sonnet-4-6",
+			display:              schemas.Ptr("summarized"),
+			topK:                 schemas.Ptr(40),
+			expectedFieldName:    "thinking",
+			expectedType:         "adaptive",
+			expectDisplay:        "summarized",
+			expectNoOutputConfig: true,
+		},
+		{
+			// additionalModelRequestFieldPaths is how a Converse request does send top_k.
+			name:                 "Sonnet4.6_DisplayOnlyWithTopKInAdditionalFields_StaysDisabled",
+			model:                "anthropic.claude-sonnet-4-6",
+			display:              schemas.Ptr("summarized"),
+			extraParams:          map[string]any{"additionalModelRequestFieldPaths": map[string]any{"top_k": 40}},
+			expectedFieldName:    "thinking",
+			expectedType:         "disabled",
+			expectNoOutputConfig: true,
+		},
+		{
+			// Converse has no "none": only the pinned structured-output tool keeps the model off
+			// the caller's tools, so thinking stays off and the pin stays.
+			name:                      "Sonnet4.6_DisplayOnlyWithToolChoiceNone_KeepsStructuredOutputToolPinned",
+			model:                     "anthropic.claude-sonnet-4-6",
+			display:                   schemas.Ptr("summarized"),
+			toolChoice:                schemas.Ptr("none"),
+			syntheticStructuredOutput: true,
+			expectedFieldName:         "thinking",
+			expectedType:              "disabled",
+			expectPinnedTool:          true,
+			expectNoOutputConfig:      true,
+		},
+		{
+			// Without the structured-output tool there is no pin to keep.
+			name:                 "Sonnet4.6_DisplayOnlyWithToolChoiceNone_Adaptive",
+			model:                "anthropic.claude-sonnet-4-6",
+			display:              schemas.Ptr("summarized"),
+			toolChoice:           schemas.Ptr("none"),
+			expectedFieldName:    "thinking",
+			expectedType:         "adaptive",
+			expectDisplay:        "summarized",
+			expectNoOutputConfig: true,
+		},
+		{
 			name:                 "Anthropic_DisabledReasoning_UsesThinkingField",
 			model:                "anthropic.claude-3-7-sonnet-v1",
 			effort:               schemas.Ptr("none"),
@@ -4146,6 +4193,8 @@ func TestAnthropicReasoningConfigUsesThinkingField(t *testing.T) {
 			params := &schemas.ChatParameters{
 				Reasoning:   reasoning,
 				Temperature: tt.temperature,
+				TopK:        tt.topK,
+				ExtraParams: tt.extraParams,
 			}
 			if tt.toolChoice != nil {
 				params.Tools = []schemas.ChatTool{{
