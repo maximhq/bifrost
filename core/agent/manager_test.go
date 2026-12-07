@@ -1567,9 +1567,6 @@ func BenchmarkUpstreamContextTokenExchange(b *testing.B) {
 	}))
 	gateCtx := schemas.NewBifrostContext(serviceCtx, schemas.NoDeadline)
 	gateCtx.SetValue(schemas.BifrostContextKeyGovernanceVirtualKeyID, "vk-1")
-	// As in forwardUpstream, the call context is a cancelable child of the gate context.
-	callCtx, cancel := context.WithCancel(gateCtx)
-	b.Cleanup(cancel)
 	generation := &clientGeneration{resourceURL: "https://agent.example/a2a"}
 	for name, auth := range map[string]*schemas.UpstreamAuth{
 		"headers":        {Type: schemas.MCPAuthTypeHeaders, Headers: map[string]schemas.SecretVar{"X-Api-Key": *schemas.NewSecretVar("runtime")}},
@@ -1581,7 +1578,11 @@ func BenchmarkUpstreamContextTokenExchange(b *testing.B) {
 			h := &proxyRequestHandler{manager: &Manager{tokenExchanger: cachedTokenExchanger{}, userOAuth: cachedUserOAuth{}}, config: config}
 			b.ReportAllocs()
 			for b.Loop() {
-				if _, _, err := h.upstreamContext(callCtx, generation); err != nil {
+				// As in forwardUpstream, each call context is a cancelable child of the gate context.
+				callCtx, cancel := context.WithCancel(gateCtx)
+				_, _, err := h.upstreamContext(callCtx, generation)
+				cancel()
+				if err != nil {
 					b.Fatal(err)
 				}
 			}

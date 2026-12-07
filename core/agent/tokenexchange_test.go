@@ -633,6 +633,11 @@ func TestAgentChangesEvictExchangedTokens(t *testing.T) {
 	evicts("runtime removal", func() error { m.RemoveRuntime("tasks"); return nil })
 
 	before := len(exchanger.agentEvictions())
+	_, err = m.ReloadRegistration(context.Background(), "missing")
+	require.Error(t, err)
+	require.Equal(t, []string{"missing"}, exchanger.agentEvictions()[before:], "a reload whose read fails still evicts")
+
+	before = len(exchanger.agentEvictions())
 	require.NoError(t, m.Delete(context.Background(), "tasks"))
 	require.Equal(t, []string{"tasks"}, exchanger.agentEvictions()[before:], "delete of a registration with no runtime left")
 }

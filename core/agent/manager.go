@@ -23,6 +23,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2aclient"
@@ -663,6 +664,8 @@ func (m *Manager) Reload(ctx context.Context) error {
 // ReloadRegistration replaces one runtime from its durable registration.
 // Disabled registrations are unpublished.
 func (m *Manager) ReloadRegistration(ctx context.Context, name string) (schemas.AgentRegistrationView, error) {
+	// The write committed before this reload, so its tokens go even when the read fails.
+	defer m.evictCallerTokens(name)
 	m.mutations.Lock()
 	reg, err := m.store.GetAgentRegistration(ctx, name)
 	if err != nil {
@@ -676,7 +679,6 @@ func (m *Manager) ReloadRegistration(ctx context.Context, name string) (schemas.
 		m.runtimes.delete(name)
 	}
 	m.mutations.Unlock()
-	m.evictCallerTokens(name)
 	m.closeInBackground(old)
 	return reg.Redacted(), nil
 }
@@ -2356,7 +2358,7 @@ func validatePerUserOAuth(config *schemas.AgentPerUserOAuth) error {
 		}
 	}
 	for _, scope := range config.Scopes {
-		if strings.TrimSpace(scope) == "" || strings.ContainsAny(scope, " \t\n") {
+		if scope == "" || strings.ContainsFunc(scope, unicode.IsSpace) {
 			return errors.New("per_user_oauth.scopes cannot contain an empty scope or whitespace")
 		}
 	}

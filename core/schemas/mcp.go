@@ -42,6 +42,9 @@ var (
 	// uses: the authorization server would refuse the sign-in, so the client
 	// has to be registered again.
 	ErrAgentOAuthRedirectChanged = errors.New("the agent's OAuth client was registered for another Bifrost URL; re-register its OAuth client")
+	// ErrAgentOAuthSettingsChanged is returned when an agent's OAuth client was
+	// prepared from settings a registration write has since replaced.
+	ErrAgentOAuthSettingsChanged = errors.New("the agent's settings changed while its OAuth client was prepared")
 	// ErrMCPReconnectNotApplicable signals that the reconnect operation is not
 	// meaningful for this client type — e.g. per-user OAuth clients, where
 	// each user manages their own auth and there is no shared upstream
