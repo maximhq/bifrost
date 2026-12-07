@@ -5622,3 +5622,16 @@ func TestValidateConfigSchema_RapidMLXBaseProvider(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateConfigSchema_RapidMLXRawRequestResponseMode(t *testing.T) {
+	schema := loadLocalSchema(t)
+	for _, mode := range []string{"errors_only", "bogus"} {
+		t.Run(mode, func(t *testing.T) {
+			config := fmt.Sprintf(`{"providers":{"rapidmlx":{"keys":[{"name":"local","weight":1,"rapidmlx_key_config":{"url":"http://localhost:8000"}}],"store_raw_request_response":true,"raw_request_response_mode":%q}}}`, mode)
+			err := ValidateConfigSchema([]byte(config), schema)
+			if (err != nil) != (mode == "bogus") {
+				t.Fatalf("raw_request_response_mode %s: %v", mode, err)
+			}
+		})
+	}
+}
