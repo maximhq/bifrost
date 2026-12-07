@@ -3,6 +3,7 @@
 package ollama
 
 import (
+	"bytes"
 	"context"
 	"net/http"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"github.com/maximhq/bifrost/core/providers/typesafe"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	schemas "github.com/maximhq/bifrost/core/schemas"
+	"github.com/tidwall/gjson"
 	"github.com/valyala/fasthttp"
 )
 
@@ -99,6 +101,25 @@ func (provider *OllamaProvider) listModelsByKey(ctx *schemas.BifrostContext, key
 	if bifrostErr != nil {
 		return nil, bifrostErr
 	}
+
+	// A caller-provided path already selects the exact upstream shape to query.
+	if _, overridden := ctx.Value(schemas.BifrostContextKeyURLPath).(string); overridden {
+		return provider.listOpenAIModelsByKey(ctx, key, request, baseURL)
+	}
+
+	response, bifrostErr, allowFallback := provider.listNativeModelsByKey(ctx, key, request, baseURL)
+	if bifrostErr == nil {
+		return response, nil
+	}
+	if allowFallback {
+		return provider.listOpenAIModelsByKey(ctx, key, request, baseURL)
+	}
+	return nil, bifrostErr
+}
+
+// listOpenAIModelsByKey queries the OpenAI-compatible model catalog used by
+// Ollama-compatible proxies and by callers that override the request path.
+func (provider *OllamaProvider) listOpenAIModelsByKey(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostListModelsRequest, baseURL string) (*schemas.BifrostListModelsResponse, *schemas.BifrostError) {
 	url := baseURL + providerUtils.GetPathFromContext(ctx, "/v1/models")
 	return openai.ListModelsByKey(
 		ctx,
@@ -111,6 +132,76 @@ func (provider *OllamaProvider) listModelsByKey(ctx *schemas.BifrostContext, key
 		providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest),
 		providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse),
 	)
+}
+
+// listNativeModelsByKey queries Ollama's native model catalog. Compared with
+// the OpenAI-compatible endpoint, it carries modification time, context length,
+// and capability metadata for locally installed models.
+func (provider *OllamaProvider) listNativeModelsByKey(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostListModelsRequest, baseURL string) (*schemas.BifrostListModelsResponse, *schemas.BifrostError, bool) {
+	req := fasthttp.AcquireRequest()
+	resp := fasthttp.AcquireResponse()
+	defer fasthttp.ReleaseRequest(req)
+	defer fasthttp.ReleaseResponse(resp)
+
+	providerUtils.SetExtraHeaders(ctx, req, provider.networkConfig.ExtraHeaders, nil)
+	req.SetRequestURI(baseURL + providerUtils.GetPathFromContext(ctx, "/api/tags"))
+	req.Header.SetMethod(http.MethodGet)
+	req.Header.SetContentType("application/json")
+	if key.Value.GetValue() != "" {
+		req.Header.Set("Authorization", "Bearer "+key.Value.GetValue())
+	}
+
+	latency, bifrostErr, wait := providerUtils.MakeRequestWithContext(ctx, provider.client, req, resp)
+	defer wait()
+	if bifrostErr != nil {
+		return nil, bifrostErr, false
+	}
+
+	providerResponseHeaders := providerUtils.ExtractProviderResponseHeaders(resp)
+	ctx.SetValue(schemas.BifrostContextKeyProviderResponseHeaders, providerResponseHeaders)
+
+	if resp.StatusCode() != fasthttp.StatusOK {
+		statusCode := resp.StatusCode()
+		allowFallback := statusCode == fasthttp.StatusNotFound || statusCode == fasthttp.StatusMethodNotAllowed || statusCode == fasthttp.StatusNotImplemented
+		return nil, providerUtils.SetErrorLatency(parseOllamaError(resp), latency), allowFallback
+	}
+
+	body, err := providerUtils.CheckAndDecodeBody(resp)
+	if err != nil {
+		return nil, providerUtils.SetErrorLatency(providerUtils.NewBifrostOperationError(schemas.ErrProviderResponseDecode, err), latency), false
+	}
+
+	trimmedBody := bytes.Trim(body, " \t\r\n")
+	missingModelsArray := bytes.Equal(trimmedBody, []byte("null"))
+	if !missingModelsArray && bytes.HasPrefix(trimmedBody, []byte("{")) {
+		modelsField := gjson.GetBytes(body, "models")
+		missingModelsArray = (!modelsField.Exists() || !modelsField.IsArray()) && gjson.ValidBytes(body)
+	}
+	if missingModelsArray {
+		operationErr := providerUtils.NewBifrostOperationError("ollama native model catalog response is missing the models array", nil)
+		return nil, providerUtils.SetErrorLatency(operationErr, latency), true
+	}
+
+	sendBackRawRequest := providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest)
+	sendBackRawResponse := providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse)
+
+	var ollamaResponse OllamaListModelsResponse
+	rawRequest, rawResponse, bifrostErr := providerUtils.HandleProviderResponse(body, &ollamaResponse, nil, sendBackRawRequest, sendBackRawResponse)
+	if bifrostErr != nil {
+		return nil, providerUtils.SetErrorLatency(bifrostErr, latency), false
+	}
+
+	response := ollamaResponse.ToBifrostListModelsResponse(provider.GetProviderKey(), key.Models, key.BlacklistedModels, key.Aliases, request.Unfiltered)
+	response.ExtraFields.Latency = latency.Milliseconds()
+	response.ExtraFields.ProviderResponseHeaders = providerResponseHeaders
+	if sendBackRawRequest {
+		response.ExtraFields.RawRequest = rawRequest
+	}
+	if sendBackRawResponse {
+		response.ExtraFields.RawResponse = rawResponse
+	}
+
+	return response, nil, false
 }
 
 // ListModels performs a list models request to Ollama's API.
@@ -358,7 +449,7 @@ func (provider *OllamaProvider) Decision(ctx *schemas.BifrostContext, key schema
 	ctx.SetValue(schemas.BifrostContextKeyProviderResponseHeaders, providerResponseHeaders)
 
 	if resp.StatusCode() != fasthttp.StatusOK {
-		return nil, providerUtils.EnrichError(ctx, parseOllamaDecisionError(resp), jsonData, nil, sendBackRawRequest, sendBackRawResponse, latency)
+		return nil, providerUtils.EnrichError(ctx, parseOllamaError(resp), jsonData, nil, sendBackRawRequest, sendBackRawResponse, latency)
 	}
 
 	respBody, err := providerUtils.CheckAndDecodeBody(resp)

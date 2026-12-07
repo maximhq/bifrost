@@ -381148,6 +381148,63 @@
       ]
     },
     {
+      "name": "451. Ollama native model catalog metadata (#10804 / PR #10817)",
+      "description": "Issue #10804: Ollama's OpenAI-compatible /v1/models listing exposes only id/created/owned_by, while the native /api/tags catalog exposes modified_at, details.context_length, and capabilities. GET /v1/models?provider=ollama reaches OllamaProvider.listNativeModelsByKey, which now reads /api/tags and maps context length into context_length, callable capabilities into supported_methods, tool/thinking capabilities into supported_parameters, and vision into input modalities before the gateway serializes the client response.\n\nThis case is [PREVIEW]: it needs a local Ollama v0.35.0 or later on localhost:11434 with tev1:0.8b-q8_0 pulled (`ollama pull tev1:0.8b-q8_0`), matching the shared harness profile. Run with INCLUDE_PREVIEW=1. The fallback to /v1/models is covered by Go unit tests because a live native Ollama server always serves /api/tags.",
+      "item": [
+        {
+          "name": "[PREVIEW] /v1/models - native catalog exposes context length and capabilities - ollama/tev1:0.8b-q8_0 - #10804",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Ollama native catalog metadata reaches the gateway model list', function () {",
+                  "  var text = pm.response.text() || '';",
+                  "  pm.expect(pm.response.code, 'failed: ' + text).to.eql(200);",
+                  "  var data = pm.response.json().data || [];",
+                  "  var byId = {};",
+                  "  data.forEach(function (model) { byId[model.id] = model; });",
+                  "  var model = byId['ollama/tev1:0.8b-q8_0'];",
+                  "  pm.expect(model, 'ollama/tev1:0.8b-q8_0 missing: ' + text).to.exist;",
+                  "  pm.expect(model.context_length, 'context length missing: ' + text).to.be.a('number').and.to.be.above(0);",
+                  "  pm.expect(model.supported_methods, 'callable methods missing: ' + text).to.be.an('array').that.is.not.empty;",
+                  "  pm.expect(model.supported_methods.indexOf('text_completion'), 'text completion method missing: ' + text).to.not.eql(-1);",
+                  "  ['completion', 'vision', 'tools', 'thinking'].forEach(function (capability) {",
+                  "    pm.expect(model.supported_methods.indexOf(capability), capability + ' exposed as a callable method: ' + text).to.eql(-1);",
+                  "  });",
+                  "  pm.expect(model.created, 'modified time missing: ' + text).to.be.a('number').and.to.be.above(0);",
+                  "  pm.expect(model.owned_by, 'owner missing: ' + text).to.eql('library');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/v1/models?provider=ollama",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "ollama"
+                }
+              ]
+            }
+          },
+          "response": []
+        }
+      ]
+    },
+    {
       "name": "438. Compat keeps chat params on the provider-qualified lookup (PR #9382)",
       "description": "The plain OpenAI gpt-4.1 chat row accepts seed; a narrower qualified image-generation row must not remove it. OpenRouter openai/gpt-6-luna (#9356) must keep tools under should_drop_params on /v1/chat/completions and /v1/responses.",
       "item": [
