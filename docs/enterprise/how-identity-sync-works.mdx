@@ -60,7 +60,7 @@ Every time someone signs in, Bifrost:
 
 1. **Verifies the sign-in** with your IdP.
 2. **Finds the user**, or creates them if they're new (not in SCIM-only mode).
-3. **Combines the token with what it remembers.** Bifrost keeps a memory of the last value your IdP sent for each attribute. If this token **leaves an attribute out**, the remembered value is used. If the token **includes the attribute**, even as an empty value, the new value replaces the old one. This stops a slimmed-down token from accidentally stripping someone's access, while still letting your IdP remove access deliberately.
+3. **Combines the token with what it remembers.** Bifrost keeps a memory of the last value your IdP sent for each attribute. If this token **leaves an attribute out**, the remembered value is used. If the token **includes the attribute**, even as an empty value, the new value replaces the old one. This stops a slimmed-down token from accidentally stripping someone's access, while still letting your IdP remove access deliberately. You can turn this off; see [Turning off claim merge](#turning-off-claim-merge).
 4. **Decides the user's role** from your attribute mappings for roles. If no role can be decided, the sign-in is refused (see below).
 5. **Updates teams, business units, projects, and access profiles** from your mapping rules.
 
@@ -76,7 +76,7 @@ Whether a returning user keeps their role depends on why the sign-in was refused
 | --- | --- | --- |
 | The token (or memory) has a role attribute that matches an attribute mapping for roles | Yes | Set from the matching mapping |
 | You have no attribute mappings for roles, the IdP sends no role claim, and the user already has a role | Yes | **Kept** |
-| Neither the token nor memory has any attribute your attribute mappings for roles look at | **Refused** | **Kept.** The token is not applied, so nothing about the user changes. |
+| Neither the token nor memory has any attribute your attribute mappings for roles look at | **Refused** | **Kept.** The token is not applied, so nothing about the user changes. With claim merge turned off, memory is not checked and the role is **removed**. |
 | The token has a role attribute, but its value matches no attribute mapping for roles | **Refused** | **Removed** |
 | An attribute mapping for roles matches, but names a role that doesn't exist in Bifrost | **Refused** | **Removed** |
 | SCIM-only mode, and what SCIM last sent for the user resolves no role | **Refused** | **Kept, but not used.** The user can't sign in until SCIM sends data that resolves a role. |
@@ -90,6 +90,32 @@ When a role is **removed**:
 Admins with **User Provisioning: Update** permission get a **Sign-in refused** notification explaining why, at most once an hour per user and reason.
 
 To set up your first admin, map an IdP group or attribute to the Admin role before anyone signs in.
+
+---
+
+## Turning off claim merge
+
+By default, Bifrost fills in an attribute a token leaves out with the last value it remembers (step 3 of [What happens at sign-in](#what-happens-at-sign-in)). Turn on **Disable claim merge** to treat what your IdP sends as complete instead. You'll find it under **Advanced settings** on the provider's configuration, or set `disableClaimMerge: true` in `config.json`.
+
+A role attribute below is one your attribute mappings for roles read. Without attribute mappings for roles, those rows don't apply and the role is kept.
+
+| What happens | Claim merge on (default) | Claim merge off |
+| --- | --- | --- |
+| A sign-in or refreshed token leaves out an attribute | The remembered value is used | The attribute counts as empty, so whatever it granted is removed |
+| A sign-in token has no role attribute | The remembered value decides the role. If memory has none either, the sign-in is refused and the role is kept. | The sign-in is refused and the role is **removed**. Memory is not checked. |
+| A refreshed token has no role attribute | The role is kept | The role is **removed**. The user stays signed in, without dashboard access until a token gives them a role again. |
+| A directory sync record has no role attribute | The role is kept | The role is **removed** |
+| Identity-aware proxy (full mode) sends no role attribute | The role is kept | The request is refused and the role is **removed** |
+| Identity-aware proxy (login only mode) | No change | No change |
+
+Things to know:
+
+- **A failed lookup doesn't remove access, except on a refused sign-in.** When Bifrost can't read an attribute because a call to your IdP's directory API failed, it keeps the last value either way.
+- **A refused sign-in during a lookup failure.** When a returning user's sign-in is refused because their role attribute maps to no role, and a call to your IdP's userinfo or directory API fails during that sign-in, the token is applied as complete. Teams, business units and access profiles from attributes only that call supplies are removed along with the role. They come back at the user's next successful sign-in.
+- **SCIM memberships can be removed at sign-in.** In **both** mode, a membership SCIM created is removed at the next sign-in or refresh if the token doesn't carry the attribute or group that grants it. Send the same data in the token as over SCIM.
+- **Roles from token-only claims.** Directory sync reads your IdP's directory API. If your role mappings read a claim that API can't return, such as a custom claim a token mapper adds, each directory sync removes the role, and the user gets it back at their next sign-in. Map roles from attributes the directory also returns, or keep claim merge on. Entra app roles and Keycloak realm and client roles are read from the directory, and Okta keeps claims it only sends at sign-in, so those roles are not removed.
+- **Identity-aware proxy in full mode.** The proxy's token must pass through every claim your mapping rules read.
+- **SCIM only mode.** The setting has no effect, because sign-in claims are ignored.
 
 ---
 
@@ -114,7 +140,7 @@ A user's role always follows your IdP. Each time your IdP sends new data for a u
 | --- | --- | --- |
 | A value that matches an attribute mapping for roles | The user gets that role, **replacing** their current one | The user gets that role, **replacing** their current one |
 | The attribute, with a value that matches no attribute mapping for roles | The role is **removed**, and the sign-in is refused | The role is **removed**. In SCIM only mode, the user's sign-ins are refused until SCIM sends a value that matches. In both mode, their next sign-in decides the role from the token. |
-| Nothing about the role at all (attribute left out of a refreshed token) | The role is **kept** | - |
+| Nothing about the role at all (attribute left out of a refreshed token) | The role is **kept**, or **removed** with [claim merge turned off](#turning-off-claim-merge) | - |
 | Bifrost couldn't read your roles or the user's data | Nothing changes | Nothing changes |
 
 When a role is removed:
@@ -201,7 +227,7 @@ Service accounts are never removed this way.
 	change, including removals. Check that your IdP's SCIM connector has deprovisioning turned on.
 </Warning>
 
-A refresh token can carry fewer claims than the original sign-in token. Because Bifrost remembers each attribute and only treats an attribute as changed when it is actually present, a slim refresh token never strips anyone's access.
+A refresh token can carry fewer claims than the original sign-in token. Because Bifrost remembers each attribute and only treats an attribute as changed when it is actually present, a slim refresh token never strips anyone's access. With [claim merge turned off](#turning-off-claim-merge), a refreshed token is treated as complete, so make sure your IdP sends the same claims on refresh as at sign-in.
 
 ### Which token Bifrost reads
 

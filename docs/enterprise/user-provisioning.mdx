@@ -156,6 +156,7 @@ Shared fields across providers:
 | `claimsSyncMode` | Optional | Only used when SCIM Provisioning is on. `both` (default): sign-in claims and SCIM both update users. `scim`: SCIM alone; sign-in claims are ignored and new users must be pushed over SCIM. See [Choosing a sync mode](/enterprise/how-identity-sync-works#choosing-a-sync-mode). |
 | `bulkSyncInterval` | Optional | How often directory sync runs, e.g. `12h` or `7d` (default `24h`, from `1h` to `30d`). Not used when SCIM Provisioning is on or without directory API credentials. |
 | `minSessionDuration` | Optional | Shortest lifetime of a sign-in session before Bifrost re-checks it with the IdP, e.g. `30m`, `8h` or `1d` (default `30m`, from `5m` to `7d`). A session lasts the longer of this and the IdP token's lifetime. Applies with SCIM Provisioning on or off. |
+| `disableClaimMerge` | Optional | `false` (default): an attribute a sign-in or refreshed token leaves out keeps its last known value. `true`: tokens are treated as complete, so an attribute a token leaves out removes what it granted. A missing role attribute removes the role, whether a token or a directory sync record leaves it out. No effect in SCIM only mode. See [Turning off claim merge](/enterprise/how-identity-sync-works#turning-off-claim-merge). |
 | `claimScimAttributes` | Optional | Map of claim name -> `{ attributeType, attributeValue }`, defining per-claim SCIM interpretation. See [`claimScimAttributes`](#claimscimattributes-field). |
 
 Provider-specific fields (domain, tenant ID, server URL, service-account credentials) are documented in each IdP's setup guide.
@@ -278,8 +279,9 @@ Fields marked **env.\* supported** accept `"env.VAR_NAME"` in addition to a lite
 </Frame>
 
 4. Click **Verify** to test credentials end-to-end. Bifrost will reach the provider's JWKS / directory endpoint and report any failures.
-5. Configure **Attribute → Role / Team / Business Unit / Access Profile** mappings as needed.
-6. Toggle **Enabled** and click **Save Configuration**.
+5. Optionally open **Advanced settings** to change the directory sync interval, the minimum session lifetime, or **Disable claim merge** (see [Turning off claim merge](/enterprise/how-identity-sync-works#turning-off-claim-merge)).
+6. Configure **Attribute → Role / Team / Business Unit / Access Profile** mappings as needed.
+7. Toggle **Enabled** and click **Save Configuration**.
 
 <Warning>
   After enabling a new provider, the next dashboard load redirects to your IdP for login. Test in an incognito window first to avoid being locked out of your current session.
