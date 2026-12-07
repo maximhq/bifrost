@@ -628,37 +628,20 @@ func (s *BifrostHTTPServer) removeGoverned(ctx context.Context, kind livestore.K
 	return err
 }
 
-// overlayBudgetUsage gives budget, a row just read from the database, the usage, last reset and
-// reset evidence memory counts it from, then re-derives its override cycles from the result: the
-// fields a reload's response carries from memory. It writes nothing.
-func overlayBudgetUsage(ctx context.Context, store governance.GovernanceStore, budget *tables.TableBudget) {
-	if budget == nil {
-		return
+// OverlayLiveUsage gives the budgets and rate limits a response shows the usage the governance
+// plugin's store counts for them, through the store's OverlayLiveUsage, and reports whether that
+// store was loaded; without the plugin or its store nothing changes and it reports false.
+func (s *BifrostHTTPServer) OverlayLiveUsage(ctx context.Context, budgets [][]tables.TableBudget, rateLimits []*tables.TableRateLimit) bool {
+	governancePlugin, err := s.getGovernancePlugin()
+	if err != nil {
+		return false
 	}
-	if live := store.LoadBudget(ctx, budget.ID); live != nil {
-		budget.CurrentUsage = live.CurrentUsage
-		budget.LastReset = live.LastReset
-		budget.UsageResetEpoch = live.UsageResetEpoch
+	store := governancePlugin.GetGovernanceStore()
+	if store == nil {
+		return false
 	}
-	budget.RefreshOverrideCyclesRemaining()
-}
-
-// overlayRateLimitUsage gives rateLimit, a row just read from the database, the token and request
-// usage, last resets and reset evidence memory counts it from. It writes nothing.
-func overlayRateLimitUsage(ctx context.Context, store governance.GovernanceStore, rateLimit *tables.TableRateLimit) {
-	if rateLimit == nil {
-		return
-	}
-	live := store.LoadRateLimit(ctx, rateLimit.ID)
-	if live == nil {
-		return
-	}
-	rateLimit.TokenCurrentUsage = live.TokenCurrentUsage
-	rateLimit.RequestCurrentUsage = live.RequestCurrentUsage
-	rateLimit.TokenLastReset = live.TokenLastReset
-	rateLimit.RequestLastReset = live.RequestLastReset
-	rateLimit.TokenUsageResetEpoch = live.TokenUsageResetEpoch
-	rateLimit.RequestUsageResetEpoch = live.RequestUsageResetEpoch
+	store.OverlayLiveUsage(ctx, budgets, rateLimits)
+	return true
 }
 
 // heldUnaligned reports whether the live store holds the owner of this kind and ID with calendar
@@ -691,8 +674,10 @@ func (s *BifrostHTTPServer) heldUnaligned(kind livestore.Kind, id string) bool {
 // refresh brings the limits in with the owner's flag, since brought in first an open window would
 // read as overdue and a sweep or charge would clear its usage. A limit memory does not hold, or an
 // owner it does not hold yet, has nothing to move. Memory holds each limit's previous settings
-// until the refresh, so a window whose duration the same write changes is moved by governance once
-// the refresh brings the new duration in.
+// until the refresh, so a window whose duration the same write changes is moved here on the
+// previous duration's grid, and by governance onto the new duration's once the refresh brings it in
+// when that boundary is later. A window never moves back, so its next reset is the new duration's
+// next boundary either way.
 func adoptCalendarBeforeRefresh(ctx context.Context, store governance.GovernanceStore, switchedOn bool, budgets []tables.TableBudget, rateLimitID *string) {
 	if !switchedOn {
 		return
@@ -714,7 +699,7 @@ func adoptCalendarBeforeRefresh(ctx context.Context, store governance.Governance
 // refreshRows runs one live store refresh of refs through lib.RefreshLiveStore: its callers answer
 // for a write they just made, so when the retries run out, or there is no live store, it returns a
 // saved-but-not-loaded error for the caller to report, the refresh keeping the previous records.
-// opts, when given, replace lib.AdminRetry.
+// opts, when given, replace lib.RefreshRetry.
 func (s *BifrostHTTPServer) refreshRows(ctx context.Context, refs []livestore.Ref, opts ...livestore.RefreshOption) error {
 	live, err := s.liveStore()
 	if err != nil {
@@ -723,41 +708,40 @@ func (s *BifrostHTTPServer) refreshRows(ctx context.Context, refs []livestore.Re
 	return lib.RefreshLiveStore(ctx, live, refs, opts...)
 }
 
-// evictVirtualKeyCaches drops the OAuth tokens, header credentials and per-user discoveries bound
-// to a key, after the key changed or was deleted.
-func (s *BifrostHTTPServer) evictVirtualKeyCaches(id string) {
-	s.Config.OAuthProvider.EvictUserTokensByVirtualKey(id)
-	s.Config.MCPHeadersProvider.EvictCredentialsByVirtualKey(id)
-	s.Config.MCPPerUserDiscoveryStore.EvictDiscoveriesByVirtualKey(id)
-}
-
-// ReloadVirtualKey brings a written virtual key into memory and returns its row. The row is read
-// first through lib.ReadDBRowWithRetries, each read waiting while the row is not visible yet
-// (lib.DBLookupMaxRetries reads, 2*lib.DBLookupDelay apart); the key is then refreshed in the
-// live store, which re-reads its budgets, rate limit and key-scoped model configs with it, so a
-// model config the write removed stops enforcing too, and the token, credential and discovery
-// caches bound to the key are dropped. The row returned carries the usage and last resets counted
-// in memory for its limits and its provider configs' limits. The live store is refreshed even
-// without the governance plugin, whose absence is still the error returned.
-// A write switching calendar alignment on has its limits' open windows moved first; see
-// adoptCalendarBeforeRefresh.
+// ReloadVirtualKey brings a written virtual key into memory and returns its row as the database
+// holds it; a response shows live usage on it through the governance store's OverlayLiveUsage. The
+// row is read first through lib.ReadDBRowWithRetries with opts (lib.RefreshRetry when none are
+// given), which waits while the row is not visible yet, since the read can run before the write it
+// follows is visible to it. With the governance plugin so are the key's
+// tiers, its key-scoped model configs; the key is then refreshed in the live store, which re-reads
+// its budgets, rate limit and key-scoped model configs with it, so a model config the write
+// removed stops enforcing too. The caches bound to the key are dropped on every exit, a failed
+// read or refresh included, since the write it follows committed (see dropCallerCaches), and its
+// per-user discoveries, which are records, are read again once the key was. The live store is
+// refreshed even without the governance plugin, whose absence is still the error returned.
+// A write switching calendar alignment on, for the key or for any of its tiers, has their limits'
+// open windows moved first; see adoptCalendarBeforeRefresh.
 func (s *BifrostHTTPServer) ReloadVirtualKey(ctx context.Context, id string, opts ...livestore.RefreshOption) (*tables.TableVirtualKey, error) {
+	defer s.dropCallerCaches(schemas.MCPAuthModeVK, id)
 	if s.Config == nil || s.Config.ConfigStore == nil {
 		return nil, fmt.Errorf("config store not found")
 	}
 	virtualKey, err := lib.ReadDBRowWithRetries(ctx, func(ctx context.Context) (*tables.TableVirtualKey, error) {
-		row, err := s.Config.ConfigStore.RetryOnNotFound(ctx, func(ctx context.Context) (any, error) {
-			return s.Config.ConfigStore.GetVirtualKey(ctx, id)
-		}, lib.DBLookupMaxRetries, 2*lib.DBLookupDelay)
-		vk, _ := row.(*tables.TableVirtualKey)
-		return vk, err
-	})
+		return s.Config.ConfigStore.GetVirtualKey(ctx, id)
+	}, opts...)
 	if err != nil {
 		logger.Error("failed to load virtual key: %v", err)
 		return nil, err
 	}
 	governancePlugin, pluginErr := s.getGovernancePlugin()
 	if pluginErr == nil {
+		tiers, err := lib.ReadDBRowWithRetries(ctx, func(ctx context.Context) ([]tables.TableModelConfig, error) {
+			return s.Config.ConfigStore.GetModelConfigsByScopeAndScopeIDs(ctx, tables.ModelConfigScopeVirtualKey, []string{id})
+		}, opts...)
+		if err != nil {
+			logger.Error("failed to load the model configs of virtual key %s: %v", id, err)
+			return nil, err
+		}
 		store := governancePlugin.GetGovernanceStore()
 		switchedOn := virtualKey.CalendarAligned && s.heldUnaligned(livestore.KindVirtualKey, id)
 		adoptCalendarBeforeRefresh(ctx, store, switchedOn, virtualKey.Budgets, virtualKey.RateLimitID)
@@ -765,36 +749,33 @@ func (s *BifrostHTTPServer) ReloadVirtualKey(ctx context.Context, id string, opt
 			pc := &virtualKey.ProviderConfigs[i]
 			adoptCalendarBeforeRefresh(ctx, store, switchedOn, pc.Budgets, pc.RateLimitID)
 		}
+		// Each tier holds its limits with its own flag.
+		for i := range tiers {
+			tier := &tiers[i]
+			adoptCalendarBeforeRefresh(ctx, store, tier.CalendarAligned && s.heldUnaligned(livestore.KindModelConfig, tier.ID), tier.Budgets, tier.RateLimitID)
+		}
 	}
 	refreshErr := s.refreshRow(ctx, livestore.KindVirtualKey, id, opts...)
+	if refreshErr == nil {
+		s.Config.MCPPerUserDiscoveryStore.EvictDiscoveriesByVirtualKey(id)
+	}
 	if pluginErr != nil {
 		return nil, pluginErr
 	}
 	if refreshErr != nil {
 		return virtualKey, fmt.Errorf("failed to reload VK-scoped model configs for VK %s: %w", id, refreshErr)
 	}
-	store := governancePlugin.GetGovernanceStore()
-	for i := range virtualKey.Budgets {
-		overlayBudgetUsage(ctx, store, &virtualKey.Budgets[i])
-	}
-	overlayRateLimitUsage(ctx, store, virtualKey.RateLimit)
-	for i := range virtualKey.ProviderConfigs {
-		pc := &virtualKey.ProviderConfigs[i]
-		for j := range pc.Budgets {
-			overlayBudgetUsage(ctx, store, &pc.Budgets[j])
-		}
-		overlayRateLimitUsage(ctx, store, pc.RateLimit)
-	}
-	s.evictVirtualKeyCaches(id)
 	return virtualKey, nil
 }
 
 // ReloadVirtualKeys reloads many virtual keys the way ReloadVirtualKey reloads one, in a single
 // live store refresh that reads the keys, and what follows them, once for all ids. Its callers
-// list keys whose rows they have just read, so a key with no row is not waited for: its row was
-// deleted meanwhile, and its record is dropped. It returns an error, having changed nothing, only
+// list keys whose rows they have just read, so a key memory holds whose row is gone was deleted
+// meanwhile, and its record is dropped at once; a key memory does not hold is read again as the
+// options say (lib.RefreshRetry when none are given). It returns an error, having changed nothing, only
 // when a read fails, so the caller can fall back to ReloadVirtualKey per key, and, after
-// refreshing, the governance plugin's error when it is not loaded.
+// refreshing, the governance plugin's error when it is not loaded. The caches bound to every key
+// are dropped, and their discoveries read again, as ReloadVirtualKey does.
 func (s *BifrostHTTPServer) ReloadVirtualKeys(ctx context.Context, ids []string, opts ...livestore.RefreshOption) error {
 	seen := make(map[string]struct{}, len(ids))
 	refs := make([]livestore.Ref, 0, len(ids))
@@ -808,16 +789,23 @@ func (s *BifrostHTTPServer) ReloadVirtualKeys(ctx context.Context, ids []string,
 	if len(refs) == 0 {
 		return nil
 	}
+	defer func() {
+		for _, ref := range refs {
+			s.dropCallerCaches(schemas.MCPAuthModeVK, ref.ID)
+		}
+	}()
 	_, pluginErr := s.getGovernancePlugin()
 	err := s.refreshRows(ctx, refs, opts...)
+	if err == nil {
+		for _, ref := range refs {
+			s.Config.MCPPerUserDiscoveryStore.EvictDiscoveriesByVirtualKey(ref.ID)
+		}
+	}
 	if pluginErr != nil {
 		return pluginErr
 	}
 	if err != nil {
 		return fmt.Errorf("failed to reload virtual keys: %w", err)
-	}
-	for id := range seen {
-		s.evictVirtualKeyCaches(id)
 	}
 	return nil
 }
@@ -835,10 +823,17 @@ func (s *BifrostHTTPServer) RemoveVirtualMCP(ctx context.Context, id uint) error
 }
 
 // ReloadVirtualMCPAssignment brings a VK -> Virtual MCP assignment the caller wrote (attached) or
-// removed into memory. Assignments live on the key's record, so the key is refreshed either way;
-// id and attached let an implementation that propagates the change tell which one it was.
+// removed into memory. Assignments live on the key's record, so the key is refreshed either way,
+// and, as for any change to what the key may reach, its caller-keyed caches are dropped on every
+// exit and its per-user discoveries once the refresh succeeded. id and attached let an
+// implementation that propagates the change tell which one it was.
 func (s *BifrostHTTPServer) ReloadVirtualMCPAssignment(ctx context.Context, vkID string, id uint, attached bool, opts ...livestore.RefreshOption) error {
-	return s.refreshRow(ctx, livestore.KindVirtualKey, vkID, opts...)
+	defer s.dropCallerCaches(schemas.MCPAuthModeVK, vkID)
+	if err := s.refreshRow(ctx, livestore.KindVirtualKey, vkID, opts...); err != nil {
+		return err
+	}
+	s.Config.MCPPerUserDiscoveryStore.EvictDiscoveriesByVirtualKey(vkID)
+	return nil
 }
 
 // ResetBudgetUsageInMemory clears usage for the given budgets in the governance
@@ -906,20 +901,19 @@ func (s *BifrostHTTPServer) AdoptCalendarAlignmentInMemory(ctx context.Context, 
 
 // RemoveVirtualKey drops a deleted virtual key from memory without reading its row, with its
 // budgets, rate limit, key-scoped model configs and vk-mode per-user discoveries, which the live
-// store removes with it, and evicts the OAuth tokens and header credentials bound to the key on
-// every exit; see removeGoverned.
+// store removes with it, and evicts the caches bound to the key on every exit; see
+// dropCallerCaches and removeGoverned.
 func (s *BifrostHTTPServer) RemoveVirtualKey(ctx context.Context, id string) error {
-	defer func() {
-		s.Config.OAuthProvider.EvictUserTokensByVirtualKey(id)
-		s.Config.MCPHeadersProvider.EvictCredentialsByVirtualKey(id)
-	}()
+	defer s.dropCallerCaches(schemas.MCPAuthModeVK, id)
 	return s.removeGoverned(ctx, livestore.KindVirtualKey, id)
 }
 
-// ReloadTeam brings a written team into memory and returns its row. The team is refreshed in the
-// live store, which re-reads its budgets, rate limit and the keys under it with it. The row
-// returned carries the usage and last resets counted in memory for its limits. The live store is
-// refreshed even without the governance plugin, whose absence is still the error returned.
+// ReloadTeam brings a written team into memory and returns its row as the database holds it, as
+// ReloadVirtualKey returns a key's. The row is read first through lib.ReadDBRowWithRetries with
+// opts, so a caller whose refresh waits for a row not readable yet waits for it there too. The team
+// is then refreshed in the live store, which re-reads its budgets, rate limit and the keys under it
+// with it. The live store is refreshed even without the governance plugin, whose absence is still
+// the error returned.
 // A write switching calendar alignment on has its limits' open windows moved first; see
 // adoptCalendarBeforeRefresh.
 func (s *BifrostHTTPServer) ReloadTeam(ctx context.Context, id string, opts ...livestore.RefreshOption) (*tables.TableTeam, error) {
@@ -928,7 +922,7 @@ func (s *BifrostHTTPServer) ReloadTeam(ctx context.Context, id string, opts ...l
 	}
 	preloadedTeam, err := lib.ReadDBRowWithRetries(ctx, func(ctx context.Context) (*tables.TableTeam, error) {
 		return s.Config.ConfigStore.GetTeam(ctx, id)
-	})
+	}, opts...)
 	if err != nil {
 		logger.Error("failed to load relationships for created team: %v", err)
 		return nil, err
@@ -945,13 +939,6 @@ func (s *BifrostHTTPServer) ReloadTeam(ctx context.Context, id string, opts ...l
 		logger.Error("failed to reload team %s: %v", id, refreshErr)
 		return nil, refreshErr
 	}
-	if preloadedTeam != nil {
-		store := governancePlugin.GetGovernanceStore()
-		for i := range preloadedTeam.Budgets {
-			overlayBudgetUsage(ctx, store, &preloadedTeam.Budgets[i])
-		}
-		overlayRateLimitUsage(ctx, store, preloadedTeam.RateLimit)
-	}
 	return preloadedTeam, nil
 }
 
@@ -961,10 +948,11 @@ func (s *BifrostHTTPServer) RemoveTeam(ctx context.Context, id string) error {
 	return s.removeGoverned(ctx, livestore.KindTeam, id)
 }
 
-// ReloadCustomer brings a written customer into memory and returns its row. The customer is
-// refreshed in the live store, which re-reads its budgets and rate limit with it. The row returned
-// carries the usage and last resets counted in memory for its limits. The live store is refreshed
-// even without the governance plugin, whose absence is still the error returned.
+// ReloadCustomer brings a written customer into memory and returns its row as the database holds
+// it, as ReloadVirtualKey returns a key's. The row is read first through lib.ReadDBRowWithRetries
+// with opts, as ReloadTeam reads its own. The customer is then refreshed in the live store, which
+// re-reads its budgets and rate limit with it. The live store is refreshed even without the
+// governance plugin, whose absence is still the error returned.
 // A write switching calendar alignment on has its limits' open windows moved first; see
 // adoptCalendarBeforeRefresh.
 func (s *BifrostHTTPServer) ReloadCustomer(ctx context.Context, id string, opts ...livestore.RefreshOption) (*tables.TableCustomer, error) {
@@ -973,7 +961,7 @@ func (s *BifrostHTTPServer) ReloadCustomer(ctx context.Context, id string, opts 
 	}
 	preloadedCustomer, err := lib.ReadDBRowWithRetries(ctx, func(ctx context.Context) (*tables.TableCustomer, error) {
 		return s.Config.ConfigStore.GetCustomer(ctx, id)
-	})
+	}, opts...)
 	if err != nil {
 		return nil, err
 	}
@@ -988,13 +976,6 @@ func (s *BifrostHTTPServer) ReloadCustomer(ctx context.Context, id string, opts 
 	if refreshErr != nil {
 		logger.Error("failed to reload customer %s: %v", id, refreshErr)
 		return nil, refreshErr
-	}
-	if preloadedCustomer != nil {
-		store := governancePlugin.GetGovernanceStore()
-		for i := range preloadedCustomer.Budgets {
-			overlayBudgetUsage(ctx, store, &preloadedCustomer.Budgets[i])
-		}
-		overlayRateLimitUsage(ctx, store, preloadedCustomer.RateLimit)
 	}
 	return preloadedCustomer, nil
 }
@@ -1021,7 +1002,8 @@ func (s *BifrostHTTPServer) ModelConfigIndexKey(model string, provider *string) 
 const modelConfigReloadReadTimeout = 30 * time.Second
 
 // ReloadModelConfig brings a written model config into memory, with its budgets and rate limit,
-// and returns its row carrying the usage and last resets counted in memory for them.
+// and returns its row as the database holds it, as ReloadVirtualKey returns a key's. The row is
+// read first through lib.ReadDBRowWithRetries with opts, as ReloadTeam reads its own.
 // The live store is refreshed even without the governance plugin, whose absence is still the
 // error returned.
 // A write switching calendar alignment on has its limits' open windows moved first; see
@@ -1045,7 +1027,7 @@ func (s *BifrostHTTPServer) ReloadModelConfig(ctx context.Context, id string, op
 		ctx, cancel := context.WithTimeout(ctx, modelConfigReloadReadTimeout)
 		defer cancel()
 		return s.Config.ConfigStore.GetModelConfigByID(ctx, id)
-	})
+	}, opts...)
 	if err != nil {
 		logger.Error("failed to load model config: %v", err)
 		return nil, err
@@ -1062,13 +1044,6 @@ func (s *BifrostHTTPServer) ReloadModelConfig(ctx context.Context, id string, op
 		logger.Error("failed to reload model config %s: %v", id, refreshErr)
 		return nil, refreshErr
 	}
-	if preloadedMC != nil {
-		store := governancePlugin.GetGovernanceStore()
-		for i := range preloadedMC.Budgets {
-			overlayBudgetUsage(ctx, store, &preloadedMC.Budgets[i])
-		}
-		overlayRateLimitUsage(ctx, store, preloadedMC.RateLimit)
-	}
 	return preloadedMC, nil
 }
 
@@ -1078,7 +1053,8 @@ func (s *BifrostHTTPServer) RemoveModelConfig(ctx context.Context, id string) er
 	return s.removeGoverned(ctx, livestore.KindModelConfig, id)
 }
 
-// ReloadProvider reloads persisted provider settings into the live client. isNew says whether the
+// ReloadProvider reloads persisted provider settings into the live client. The row is read first
+// through lib.ReadDBRowWithRetries with opts, as ReloadTeam reads its own. isNew says whether the
 // write that called it added the provider rather than edited one; the reload is the same either
 // way, and a server that wraps this one can tell an operator's edit apart by it.
 func (s *BifrostHTTPServer) ReloadProvider(ctx context.Context, provider schemas.ModelProvider, isNew bool, opts ...livestore.RefreshOption) (*tables.TableProvider, error) {
@@ -1096,32 +1072,18 @@ func (s *BifrostHTTPServer) ReloadProvider(ctx context.Context, provider schemas
 	// Load provider from DB
 	providerInfo, err := lib.ReadDBRowWithRetries(ctx, func(ctx context.Context) (*tables.TableProvider, error) {
 		return s.Config.ConfigStore.GetProvider(ctx, provider)
-	})
+	}, opts...)
 	if err != nil {
 		logger.Error("failed to load provider: %v", err)
 		return nil, err
 	}
 
 	// Refresh the provider, which re-reads its budget and rate limit with it while keeping the
-	// usage and last resets counted in memory; with governance enabled, answer with them. A failed
-	// refresh fails the reload with or without governance, as every reload does: memory did not
-	// follow the write.
+	// usage and last resets counted in memory. A failed refresh fails the reload with or without
+	// governance, as every reload does: memory did not follow the write.
 	if err := s.refreshRow(ctx, livestore.KindProvider, string(provider), opts...); err != nil {
 		logger.Error("failed to reload provider %s: %v", provider, err)
 		return nil, err
-	}
-	var governanceStore governance.GovernanceStore
-	if s.Config.IsPluginLoaded(s.getGovernancePluginName()) {
-		governancePlugin, err := s.getGovernancePlugin()
-		if err != nil {
-			logger.Warn("governance plugin found but failed to get: %v", err)
-		} else {
-			governanceStore = governancePlugin.GetGovernanceStore()
-		}
-	}
-	if governanceStore != nil {
-		overlayBudgetUsage(ctx, governanceStore, providerInfo.Budget)
-		overlayRateLimitUsage(ctx, governanceStore, providerInfo.RateLimit)
 	}
 	updatedProvider := providerInfo
 
@@ -1352,43 +1314,43 @@ func setKeyConfig(catalog *modelcatalog.ModelCatalog, provider schemas.ModelProv
 	catalog.SetKeyConfigForProvider(provider, keys)
 }
 
-// GetGovernanceData returns the governance snapshot admin reads serve: every key, team, customer,
-// model config and provider row as the config store holds it, with live budget and rate-limit usage,
-// plus what the governance store adds. Without a config store, or if the rows cannot be read, it is
-// the governance store's own snapshot.
+// GetGovernanceData returns the governance snapshot the from_memory admin reads serve: every key,
+// team, customer and model config row as the config store holds it, with the live budget and
+// rate-limit usage the governance store holds. It is nil, which those reads answer with 500, when
+// the governance plugin is not loaded, there is no config store or a row read fails: a listing
+// served from memory shows the database's rows or nothing, never the governance store's records,
+// which lack columns the rows carry.
 func (s *BifrostHTTPServer) GetGovernanceData(ctx context.Context) *governance.GovernanceData {
-	// Use type-safe finder from Config
 	governancePlugin, err := lib.FindPluginAs[governance.BaseGovernancePlugin](s.Config, s.getGovernancePluginName())
-	if err != nil {
+	if err != nil || s.Config.ConfigStore == nil {
 		return nil
 	}
-	data := governancePlugin.GetGovernanceStore().GetGovernanceData(ctx)
-	if data == nil || s.Config.ConfigStore == nil {
-		return data
+	snapshot := governancePlugin.GetGovernanceStore().GetGovernanceData(ctx)
+	if snapshot == nil {
+		return nil
 	}
-	rows, err := governance.GovernanceDataFromRows(ctx, s.Config.ConfigStore, data.Budgets, data.RateLimits)
+	rows, err := governance.GovernanceDataFromRows(ctx, s.Config.ConfigStore, snapshot.Budgets, snapshot.RateLimits)
 	if err != nil {
-		logger.Warn("failed to read governance rows for the governance snapshot: %v", err)
-		return data
+		logger.Error("failed to read governance rows for the governance snapshot: %v", err)
+		return nil
 	}
-	rows.Users = data.Users
 	return rows
 }
 
-// GetVirtualKey answers the async job executor's key lookups: it resolves a presented key value
-// the way governance resolves it for a request, rotation grace period included. The executor
-// only ties a job to the key that submitted it, so the row carries the key's ID and name and
-// nothing else. It reports false when the governance plugin is not loaded or the key is unknown.
-func (s *BifrostHTTPServer) GetVirtualKey(ctx context.Context, value string) (*tables.TableVirtualKey, bool) {
+// VirtualKeyID answers the async job executor's key lookups: it returns the ID of the loaded key
+// whose value, or previous value during a rotation's grace period, is value, resolving it the way
+// governance resolves a key presented on a request. It reports false when the governance plugin is
+// not loaded or no loaded key has the value.
+func (s *BifrostHTTPServer) VirtualKeyID(ctx context.Context, value string) (string, bool) {
 	governancePlugin, err := lib.FindPluginAs[governance.BaseGovernancePlugin](s.Config, s.getGovernancePluginName())
 	if err != nil || governancePlugin == nil {
-		return nil, false
+		return "", false
 	}
 	vk, ok := governancePlugin.GetGovernanceStore().GetVirtualKey(ctx, value)
 	if !ok || vk == nil {
-		return nil, false
+		return "", false
 	}
-	return &tables.TableVirtualKey{ID: vk.ID, Name: vk.Name}, true
+	return vk.ID, true
 }
 
 // getRoutingPlugin safely retrieves the routing plugin, or an error.
@@ -1468,8 +1430,7 @@ func (s *BifrostHTTPServer) GetComplexityLLMStatus(_ context.Context) (complexit
 }
 
 // ReloadComplexityAnalyzerConfig re-reads the complexity settings record after its rows were
-// written, through lib.RefreshLiveStore (AdminRetry unless opts are given; a peer passes
-// DBLookupRetry), then hands the record to the routing plugin. A read that still fails keeps the
+// written, through lib.RefreshLiveStore (RefreshRetry unless opts are given), then hands the record to the routing plugin. A read that still fails keeps the
 // previous record, leaves the plugin as it was and returns a *lib.SavedNotAppliedError; a plugin
 // that is missing or refuses the record returns its error with the record already applied.
 func (s *BifrostHTTPServer) ReloadComplexityAnalyzerConfig(ctx context.Context, opts ...livestore.RefreshOption) error {
@@ -1557,27 +1518,6 @@ func (s *BifrostHTTPServer) EvictOauthTokenCacheByMCPClient(ctx context.Context,
 	s.Config.OAuthProvider.EvictUserTokensByMCPClient(mcpClientID)
 }
 
-// EvictOauthTokenCacheByVirtualKey drops every cached vk-mode MCP OAuth
-// access token bound to the given virtual key from the in-memory cache. A
-// clustered deployment overrides this to also notify peers.
-func (s *BifrostHTTPServer) EvictOauthTokenCacheByVirtualKey(ctx context.Context, virtualKeyID string) {
-	if s.Config == nil || s.Config.OAuthProvider == nil {
-		return
-	}
-	s.Config.OAuthProvider.EvictUserTokensByVirtualKey(virtualKeyID)
-}
-
-// FlushOauthTokenCache drops every cached per-user MCP OAuth access token
-// from the in-memory cache. The coarse fallback for mutations whose blast
-// radius cannot be scoped to one client or virtual key. A clustered
-// deployment overrides this to also notify peers.
-func (s *BifrostHTTPServer) FlushOauthTokenCache(ctx context.Context) {
-	if s.Config == nil || s.Config.OAuthProvider == nil {
-		return
-	}
-	s.Config.OAuthProvider.FlushUserTokenCache()
-}
-
 // EvictMCPHeaderCredentialCacheByID drops the cached per-user MCP header
 // credential backed by the given credential row ID from the in-memory cache
 // after a database write. A clustered deployment overrides this to also
@@ -1597,16 +1537,6 @@ func (s *BifrostHTTPServer) EvictMCPHeaderCredentialCacheByMCPClient(ctx context
 		return
 	}
 	s.Config.MCPHeadersProvider.EvictCredentialsByMCPClient(mcpClientID)
-}
-
-// EvictMCPHeaderCredentialCacheByVirtualKey drops every cached vk-mode MCP
-// header credential bound to the given virtual key from the in-memory cache.
-// A clustered deployment overrides this to also notify peers.
-func (s *BifrostHTTPServer) EvictMCPHeaderCredentialCacheByVirtualKey(ctx context.Context, virtualKeyID string) {
-	if s.Config == nil || s.Config.MCPHeadersProvider == nil {
-		return
-	}
-	s.Config.MCPHeadersProvider.EvictCredentialsByVirtualKey(virtualKeyID)
 }
 
 // EvictMCPPerUserDiscoveryCache drops one caller's cached per-user discovery
@@ -1633,6 +1563,37 @@ func (s *BifrostHTTPServer) EvictMCPPerUserDiscoveryCacheByMCPClient(ctx context
 	s.resyncMCPGatewayPerCallerEntries()
 }
 
+// EvictCallerCaches drops everything held in memory for one caller, a user or a virtual key, after a
+// write removed it or changed what it may reach: what dropCallerCaches drops, and its per-user
+// discoveries, which are read again. Other modes hold nothing per caller.
+func (s *BifrostHTTPServer) EvictCallerCaches(ctx context.Context, mode schemas.MCPAuthMode, identity string) {
+	s.dropCallerCaches(mode, identity)
+	if s.Config == nil {
+		return
+	}
+	switch mode {
+	case schemas.MCPAuthModeVK:
+		s.Config.MCPPerUserDiscoveryStore.EvictDiscoveriesByVirtualKey(identity)
+	case schemas.MCPAuthModeUser:
+		s.Config.MCPPerUserDiscoveryStore.EvictDiscoveriesByUser(identity)
+	}
+}
+
+// dropCallerCaches drops what memory holds for one caller without reading anything: every table and
+// cache labeled with the caller (registry.CallerLabel: its MCP OAuth tokens and, for a user, its Cross
+// App Access grants, its header credentials, the gateway tokens verified for it, the logs filter data
+// built for it). A caller whose record a link re-reads keeps them: they hold what was read or verified
+// for it, which a change to another record leaves as it was, and each request checks access against
+// the record. Other modes hold nothing per caller.
+func (s *BifrostHTTPServer) dropCallerCaches(mode schemas.MCPAuthMode, identity string) {
+	if identity == "" || (mode != schemas.MCPAuthModeVK && mode != schemas.MCPAuthModeUser) {
+		return
+	}
+	if live, err := s.liveStore(); err == nil {
+		live.DeleteByLabel(registry.CallerLabel(mode, identity))
+	}
+}
+
 // resyncMCPGatewayPerCallerEntries registers on the MCP gateway the names a
 // changed per-user discovery added, and drops those no discovery holds any
 // more, off the caller's path: it reads the config store.
@@ -1647,19 +1608,8 @@ func (s *BifrostHTTPServer) resyncMCPGatewayPerCallerEntries() {
 	}()
 }
 
-// FlushMCPHeaderCredentialCache drops every cached per-user MCP header
-// credential from the in-memory cache. The coarse fallback for mutations
-// whose blast radius cannot be scoped to one client or virtual key. A
-// clustered deployment overrides this to also notify peers.
-func (s *BifrostHTTPServer) FlushMCPHeaderCredentialCache(ctx context.Context) {
-	if s.Config == nil || s.Config.MCPHeadersProvider == nil {
-		return
-	}
-	s.Config.MCPHeadersProvider.FlushCredentialCache()
-}
-
 // ReloadClientConfigFromConfigStore re-reads the client settings record after its row was written,
-// through lib.RefreshLiveStore (AdminRetry unless opts are given; a peer passes DBLookupRetry), and
+// through lib.RefreshLiveStore (RefreshRetry unless opts are given), and
 // applies the record to everything that holds a copy: the logs cleaner, the compat plugin, the Bifrost
 // MCP and /mcp, the OAuth allowlist, the auth and CORS middleware, the core client (drop_excess_requests and the
 // usage tokenizers) and its MCP tool manager. The compiled header matcher follows the record by
@@ -1688,6 +1638,10 @@ func (s *BifrostHTTPServer) ReloadClientConfigFromConfigStore(ctx context.Contex
 	// reaches every node's OAuth client.
 	if err := lib.ApplyMCPOAuthPrivateAllowlist(config.MCPOAuthPrivateAllowlist); err != nil {
 		logger.Warn("ignoring invalid mcp_oauth_private_allowlist during client config reload: %v", err)
+	}
+	// Cluster peers reload here too, so a tag edit on one node reaches every node's uploads.
+	if err := logstore.ApplyObjectStorageTags(config.ObjectStorageTags, logger); err != nil {
+		logger.Warn("ignoring invalid object_storage_tags during client config reload: %v", err)
 	}
 	// Reloading whitelisted routes from the client config
 	if s.AuthMiddleware != nil {
@@ -1746,7 +1700,7 @@ func (s *BifrostHTTPServer) ReloadClientConfigFromConfigStore(ctx context.Contex
 }
 
 // ReloadAuthConfig re-reads the auth settings record after its rows were written, through
-// lib.RefreshLiveStore (AdminRetry unless opts are given; a peer passes DBLookupRetry), and hands the
+// lib.RefreshLiveStore (RefreshRetry unless opts are given), and hands the
 // record to the auth middleware, which then permanently clears the one-time bootstrap setup token: an
 // admin account exists from here on. A read that still fails keeps the previous record and middleware
 // and returns a *lib.SavedNotAppliedError.
@@ -1793,7 +1747,7 @@ func (s *BifrostHTTPServer) reloadObservabilityPlugins() {
 }
 
 // UpdateSyncConfig re-reads the framework settings record after its row was written, through
-// lib.RefreshLiveStore (AdminRetry unless opts are given; a peer passes DBLookupRetry), then
+// lib.RefreshLiveStore (RefreshRetry unless opts are given), then
 // rebuilds /v1/mcp and restarts the pricing and live model refreshers from the record, on the node
 // that saved the settings and on every node that re-reads them. A read that still fails keeps the
 // previous record, restarts nothing and returns a *lib.SavedNotAppliedError. The sync the pricing
@@ -2391,7 +2345,7 @@ func (s *BifrostHTTPServer) UpsertModelPricingAttributes(ctx context.Context, en
 }
 
 // ReloadProxyConfig re-reads the global proxy settings record after its row was written, through
-// lib.RefreshLiveStore (AdminRetry unless opts are given; a peer passes DBLookupRetry), points
+// lib.RefreshLiveStore (RefreshRetry unless opts are given), points
 // every outbound client factory at the record, and rebuilds the providers and relays that inherit
 // the proxy. A read that still fails keeps the previous record, changes nothing and returns a
 // *lib.SavedNotAppliedError.
@@ -2719,6 +2673,10 @@ func (s *BifrostHTTPServer) RemovePlugin(ctx context.Context, displayName string
 	// 2. Update Bifrost client
 	if err := s.Client.RemovePlugin(name, InferPluginTypes(plugin)); err != nil {
 		logger.Warn("failed to reload bifrost config after plugin removal: %v", err)
+	}
+	// The relay sweeper holds the governance reporter, so it restarts without the removed plugin.
+	if s.Ctx != nil && name == s.getGovernancePluginName() {
+		s.startEndpointJobSweeper(s.endpointUsageReporter())
 	}
 
 	// 2a. Routing's captured request vectors have no owner without it. After

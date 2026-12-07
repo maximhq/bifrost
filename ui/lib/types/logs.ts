@@ -520,6 +520,7 @@ export interface OutputCostDetails {
 	reasoning_cost?: number;
 	citation_cost?: number;
 	search_queries_cost?: number;
+	avatar_cost?: number; // Azure Voice Live avatar time
 }
 
 export interface AdditionalCostDetails {

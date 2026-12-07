@@ -515,7 +515,8 @@
 				"perRequestFee": "Gebühr pro Anfrage",
 				"reasoning": "Reasoning",
 				"citations": "Zitate",
-				"webSearch": "Websuche"
+				"webSearch": "Websuche",
+				"avatar": "Avatar"
 			},
 			"costPerSecond": "≈ {{value}}＄ pro Sekunde",
 			"costPer1k": "≈ {{value}}＄ pro 1k",
@@ -976,7 +977,15 @@
 			"label": "Relay-Zugriff",
 			"tooltip": "Erlaube diesem Schlüssel, Relays unter <strong>/relay/&lt;name&gt;/...</strong> aufzurufen. Die Kosten jedes Aufrufs werden den Budgets des Schlüssels belastet. Ohne freigegebenes Relay darf der Schlüssel keines aufrufen.",
 			"selectRelay": "Relay zum Hinzufügen auswählen",
-			"remove": "{{name}} entfernen"
+			"remove": "{{name}} entfernen",
+			"allRoutes": "Alle Routen",
+			"allRoutesDescription": "Jede Route dieses Relays, auch Aufrufe, die keiner Route entsprechen",
+			"selectRoutes": "Routen auswählen",
+			"allRoutesAllowed": "Alle Routen erlaubt",
+			"noRoutesSelected": "Keine Routen ausgewählt",
+			"deletedRoute": "Gelöschte Route",
+			"routeCount_one": "{{count}} Route",
+			"routeCount_other": "{{count}} Routen"
 		}
 	},
 	"mcpLogs": {
@@ -1169,6 +1178,8 @@
 			"enableOverheadBreakdown": "Overhead-Aufschlüsselung aktivieren",
 			"metricsEndpoint": "Metrik-Endpunkt",
 			"metricsHeadersHelp": "Wird zusätzlich zu den allgemeinen Headern nur an den Metrik-Endpunkt gesendet (z. B. ein Databricks-Tabellenname).",
+			"customLabels": "Benutzerdefinierte Labels",
+			"customLabelsHelp": "Kommagetrennte Liste von Label-Namen, die jeder Metrik hinzugefügt werden. Jedes Label erhält seinen Wert aus dem passenden x-bf-dim-*-Request-Header oder aus einem Wert, den ein Plugin für die Anfrage setzt.",
 			"pushInterval": "Push-Intervall (Sekunden)",
 			"pushIntervalHelp": "Wie oft Metriken gesendet werden sollen (1–300 Sekunden)",
 			"exportRawPayloads": "Rohe Payloads exportieren",

@@ -140,7 +140,23 @@ reviews:
           settings save starts is not a step of the save: its failure is logged and the next sync retries it.
         - Records hold only what their loader fills: flag a record type reused with fields its loader never sets, and
           settings and provider keys merged back into one value (functions that need keys take them as a parameter).
+          Flag a snapshot or adapter that builds table-typed views filling only some columns from records (hand out
+          the records, as GovernanceSnapshot does, or the one value the reader needs, as VirtualKeyID does), a
+          hand-copied row converter beside the loader's (use configstore.MCPClientConfigFromTable and its peers), and
+          a new record type whose godoc does not say what its loader fills.
+        - Discovered MCP data travels as schemas.MCPDiscovery: flag a field added to schemas.MCPClientConfig or to a
+          live-store record for what discovering a client found (tools, instructions, resources, resource templates,
+          prompts), and code that copies a discovery onto a config to carry it. A create passes it to
+          CreateMCPClientConfig, a row becomes one through configstore.MCPDiscoveryFromTable, and the runtime gets it
+          from the discovery store.
+        - A listing served from memory (from_memory=true) shows the database's rows with live usage, each row once, or
+          answers 500; flag a partial memory fallback: a listing built from live-store records, which lack columns the rows carry.
         - UniqueIndex only where the database also keeps the key unique.
+        - A store holding something for a caller (a user, a virtual key, or a token issued to one)
+          carries a "// caller-keyed: <store>" comment above its NewTable or NewCache call and a row in a
+          callerkeyedcaches_test.go, and labels its entries registry.CallerLabel (livestore.WithLabels on a table,
+          livestore.WithCacheLabels on a cache) (AGENTS.md
+          "Caller-keyed caches follow their caller"). Flag a new one without them.
         Request path:
         - Reads go through typed handles (Get, GetBy, List, a view's Get); flag a collection looked up by name.
         - Values read from the store are shared and read-only: flag code that modifies a slice or record it got from the store.
@@ -155,7 +171,7 @@ reviews:
         Review only write paths the PR adds or changes. For every database write that changes configuration, check:
         - Delete: the route deletes the row, records the audit event, then makes one manager call with the deleted ID,
           which removes the record with one Remove ref (no database read); the live store follows the record's links in
-          that refresh, dropping what it owns and re-reading the records naming it with lib.AdminRetry(). Bound caches are
+          that refresh, dropping what it owns and re-reading the records naming it with lib.RefreshRetry(). Bound caches are
           evicted on every exit (deferred). A failed re-read answers handlers.SendReloadFailure and the delete stays; a row
           already gone answers 404 with no manager call and no audit event. Flag a read of the deleted row before its
           Remove ref, a delete or handler that lists the records a delete affects (holder lists, a pre-read of the
@@ -175,7 +191,7 @@ reviews:
           a once-shown value (rotated key, webhook secret) answers 2xx with the value and loaded: false, and a bulk
           rotation answers loaded as a map from each rotated key's ID to whether memory followed it. Flag a rollback
           after a failed re-read, an unretried pre-read or read-back and a withheld secret.
-        - Create or update: the written rows are re-read through lib.RefreshLiveStore (AdminRetry by default; refreshRef and
+        - Create or update: the written rows are re-read through lib.RefreshLiveStore (RefreshRetry by default; refreshRef and
           refreshRows wrap it). On failure memory keeps the previous record, the error is a lib.SavedNotAppliedError (the
           only saved-but-not-loaded marker), and the handler answers handlers.SendReloadFailure (code saved_not_applied). Flag a re-read without
           retries, a new marker error, a failure answered 200 or with error text, or memory updated from the request body
@@ -191,11 +207,38 @@ reviews:
           delegate, a broadcast) made before the database write commits, so a failed write would leave memory or a peer
           ahead of the database. Node-owned state (usage, reset times and epochs, discovery status) is exempt. A new partial
           update adds a row to TestEveryPartialUpdateMergesOntoTheDatabase.
+        - Limit owners behave alike (AGENTS.md "Limit owners behave alike"): every owner of budgets and rate limits (a
+          virtual key and each of its tiers, team, customer, model config, provider governance, a holder a build adds)
+          takes one adoption step and one overlay. A write that switches calendar alignment on moves the open windows of
+          the owner's limits before the refresh (adoptCalendarBeforeRefresh, a key's tiers included), and the governance
+          store adopts the rest for any holder registry.SameBudgetHolder / SameRateLimitHolder calls unchanged. A switch
+          writes the flag on every tier the owner holds, both directions, as one column in the write's transaction, never
+          through the budget reconcile, so the write itself resets no usage. Reload* return the row as stored;
+          a write's response that shows a limit overlays it with the governance store's OverlayLiveUsage (the store's usage,
+          last resets, reset epochs) after the reload and its usage reset and calendar adoption. Flag an owner or tier a
+          switch does not reach, a flag written through a path that can reset usage, a response computing a limit's usage
+          another way, showing the stored figure or overlaid before a usage reset the same write makes, and a new
+          owner or write route with no row or stated skip in limitownercontract_test.go.
         - Only an explicit delete removes a record without reading it. A reload or reconcile that lists rows itself and
           finds a held record missing from that list must re-read that record (a plain ref), not remove it. RefreshKind
           lists and publishes under every record lock, so its listing is never older than a held record and its
           removals stand; do not flag them.
-        - A change another process made is applied with lib.DBLookupRetry().
+        - Every re-read and pre-read uses the one lib.RefreshRetry(), on the node that took the write and on a peer:
+          a failed read is retried, and a missing row memory holds no record for is read again then removed. Flag a
+          per-path variant of it; only the client and framework settings keep a missing row (livestore.KeepMissing, added to the preset). A
+          collection's load on a miss (Collection.Load) is not a re-read of a write: it passes KeepMissing alone, with no
+          retries, so do not ask it for the preset.
+        - Caller-keyed caches: a cache or table holding something for a caller (a user, a virtual key, or a token
+          issued to one) is cleared on every path that removes the owner or changes its own record (an update, a rotation, a delete),
+          whatever its TTL, with the eviction deferred so it runs on every exit. An entry that only names the credential
+          an issued token or ticket stands for (a realtime client secret, a WebSocket ticket) is not one: the credential
+          is checked on every use. An owner a link re-reads (a key whose
+          team or provider was deleted) keeps them: they hold what was read or verified for the caller, and each request
+          checks access against its record. Flag a caller-keyed cache that an owner
+          removal or access change (delete, update, rotation, expiry, a grant or membership change) does not
+          evict, an eviction placed after a step that can fail (a read, a refresh, a plugin lookup) instead of deferred,
+          a store holding something for a caller not labeled registry.CallerLabel, and a new caller-keyed store without a
+          "// caller-keyed: <store>" comment and a row in a callerkeyedcaches_test.go.
         - The audit change is recorded right after the write commits, before the reload that can still fail.
         Tests: each new or changed write path that re-reads needs a test where that re-read fails, showing the retry and the
         exhausted case (previous record kept, 500); a delete needs a test that it removes without reading. A new config.json
@@ -408,6 +451,7 @@ reviews:
         Apply standard Go review practices: explicit error handling, correct context cancellation, bounded resource usage, race-safe maps/slices, and tests that cover edge cases and failure paths.
         Apply security practices for persistence and storage: parameterized queries, safe file permissions, secret redaction, encryption key handling, path traversal prevention, and least-privilege access to external stores.
         Preserve Bifrost configstore/logstore patterns: duration JSON fields are milliseconds, mutable map config such as ExtraHeaders must be defensively copied, and migration/runtime hash generation must stay parity-tested.
+        Config hashes: every field config.json can set on an entry boot compares by hash goes into that kind's `Generate...Hash` (framework/configstore/clientconfig.go), with a case in its hash test. Flag a new config field the hash skips, and in a merge, a hash function that lost a block either side has.
         For logstore/configstore changes, check migration behavior, duration serialization, and map-copy race prevention.
         When migrations are added or changed, verify they avoid deadlocks on large tables and create indexes concurrently.
         If a migration cannot be rolled back, explicitly flag it as non-rollbackable.
