@@ -14533,7 +14533,7 @@ const NET10 = folder("NET-10 Hosts the proxy's policy blocks", `Setup: ${NET_TEX
 // NET-11 reaches the fleet as https://chaos.proxy.test; the proxy decrypts the tunnel and relays plain http.
 const PROXIED_TLS = "https://{{net_proxied_host}}";
 const tlsClient = (clientId, name, server, over = {}) => ({ client_id: clientId, name, connection_type: "http", connection_string: `${PROXIED_TLS}/s/${server}/mcp`, auth_type: "none", tools_to_execute: ["*"], ...over });
-const NET11 = folder("NET-11 A TLS-inspecting proxy", `Setup: ${NET_TEXT}; the mock proxy decrypts CONNECT tunnels with certificates from its own CA; fleet server net11 reached as https://chaos.proxy.test. First the proxy's CA is set as proxy_config.ca_cert_pem, then not at all, then only as the client's tls_config.ca_cert_pem; last an OAuth client over https with the proxy CA set.`, [
+const NET11 = folder("NET-11 A TLS-inspecting proxy", `Setup: ${NET_TEXT}; the mock proxy decrypts CONNECT tunnels with certificates from its own CA; fleet server net11 reached as https://chaos.proxy.test. First the proxy's CA is set as proxy_config.ca_cert_pem, then not at all, then only as the client's tls_config.ca_cert_pem; then an OAuth client over https with the proxy CA set; last, with mcp_oauth_private_allowlist ["127.0.0.1"] and the fleet TLS listener's certificate as proxy_config.ca_cert_pem, an OAuth client on that listener's loopback URL, which never goes through the proxy.`, [
   netSetup("NET-11"), ...freshServer("NET-11", "net11", ["echo_tool", "add_tool"]), ...asServer("NET-11", "net11o"),
   proxyMode("NET-11", "setup: the mock proxy inspects TLS, log cleared", { intercept: true }),
   proxyOn("NET-11", "setup: global proxy on with the inspecting proxy's CA", { ca_cert_pem: "{{net_proxy_ca_json}}" }),
@@ -14548,11 +14548,25 @@ const NET11 = folder("NET-11 A TLS-inspecting proxy", `Setup: ${NET_TEXT}; the m
   }),
   getClient("NET-11", "net11-c", "the client is healthy with both tools", [clientState("healthy"), toolNamesAre(["add_tool", "echo_tool"])], { extraTests: TIMING }),
   proxyOn("NET-11", "global proxy on with the inspecting proxy's CA again", { ca_cert_pem: "{{net_proxy_ca_json}}" }),
-  request("NET-11", "create an OAuth client over https with the proxy CA set globally", "POST", "/api/mcp/client", {
-    body: oauthBody("net11-o", "net11o", "net11o", { connection_string: `${PROXIED_TLS}/s/net11o/mcp` }),
-    asserts: [A.skip(A.status(200)), A.skip(statusIs("pending_oauth")),
-      A.custom("today: discovery refuses the proxy's certificate", ["pm.expect(pm.response.text()).to.include('certificate signed by unknown authority');"])], extraTests: TIMING,
+  createOAuth("NET-11", "create an OAuth client over https with the proxy CA set globally: discovery and registration trust the proxy's CA", oauthBody("net11-o", "net11o", "net11o", { connection_string: `${PROXIED_TLS}/s/net11o/mcp` }), "net11o", [statusIs("pending_oauth"),
+    A.jsonEquals("mcp_client_id", "net11-o"),
+    A.custom("authorize_url is the server's own on the proxy-only name, for a registered client", ["pm.expect(pm.response.json().authorize_url, 'body: ' + pm.response.text()).to.match(/^https:\\/\\/chaos\\.proxy\\.test:\\d+\\/s\\/net11o\\/as\\/authorize\\?client_id=dcr-/);"])]),
+  request("NET-11", "setup: read the fleet's TLS listener and its certificate", "GET", "/control", { base: CHAOS, noAuth: true, asserts: [A.status(200), A.custom("the fleet has a TLS listener", [
+    "pm.expect(pm.response.json().tls_url, 'body: ' + pm.response.text()).to.match(/^https:\\/\\/127\\.0\\.0\\.1:/);",
+  ])], extraTests: [
+    "var b = pm.response.json();",
+    "pm.collectionVariables.set('net11_tls', b.tls_url);",
+    "pm.collectionVariables.set('net11_tls_ca_json', JSON.stringify(b.tls_cert_pem).slice(1, -1));",
+  ] }),
+  readConfig("NET-11"), putConfig("NET-11", 'setup: mcp_oauth_private_allowlist ["127.0.0.1"]', ["cc.mcp_oauth_private_allowlist = ['127.0.0.1'];"], [A.status(200)]),
+  proxyOn("NET-11", "setup: global proxy on with the fleet TLS listener's certificate as its CA", { ca_cert_pem: "{{net11_tls_ca_json}}" }),
+  request("NET-11", "create an OAuth client on the loopback TLS listener: a direct request gains no trust from the global proxy CA", "POST", "/api/mcp/client", {
+    body: oauthBody("net11-d", "net11d", "net11o", { connection_string: "{{net11_tls}}/s/net11o/mcp" }),
+    asserts: [A.status(400), A.custom("discovery refuses the listener's certificate", [
+      "pm.expect(pm.response.json().error.message, 'body: ' + pm.response.text()).to.match(/^Failed to initiate OAuth flow: .*x509: certificate signed by unknown authority/);",
+    ])], extraTests: TIMING,
   }),
+  restoreConfig("NET-11"),
   deleteClient("NET-11", "net11-g"), deleteClient("NET-11", "net11-n"), deleteClient("NET-11", "net11-c"), ...netTeardown("NET-11"),
 ]);
 
