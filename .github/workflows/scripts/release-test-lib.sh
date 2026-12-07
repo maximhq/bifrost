@@ -121,6 +121,13 @@ stop_registry() {
 #       1 when the tag exists; 1 when $root/fail-create exists.
 #   gh release upload <tag> files... [--clobber]
 #       1 when $root/fail-upload exists, 1 when an asset exists and no --clobber.
+#   gh api [--paginate] <path> [--jq <expr>]
+#       0 and the content of $root/api/<path, every character outside
+#       [A-Za-z0-9] replaced by _> (through `jq -c` with --jq); 1 and
+#       "Not Found (HTTP 404)" without it; 1 and "HTTP 502" when the file's
+#       content is the single word FAIL. With --paginate the files
+#       <name>.page2, <name>.page3, ... follow, as further pages; without it
+#       only the first page is returned, as the real CLI does.
 # Every call is appended to $root/calls, one line each.
 make_gh_stub() {
   GH_STUB_ROOT="$1"
@@ -131,6 +138,25 @@ make_gh_stub() {
 set -euo pipefail
 root="${GH_STUB_ROOT:?}"
 echo "gh $*" >> "$root/calls"
+if [[ "${1:-}" == "api" ]]; then
+  shift; paginate=0; path=""; expr=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --paginate) paginate=1; shift ;;
+      --jq) expr="$2"; shift 2 ;;
+      *) path="$1"; shift ;;
+    esac
+  done
+  f="$root/api/$(printf '%s' "$path" | tr -c 'A-Za-z0-9' '_')"
+  [[ -f "$f" ]] || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
+  pages=("$f")
+  if [[ "$paginate" -eq 1 ]]; then for extra in "$f".page*; do [[ -e "$extra" ]] && pages+=("$extra"); done; fi
+  for page in "${pages[@]}"; do
+    [[ "$(cat "$page")" != "FAIL" ]] || { echo "gh: Bad Gateway (HTTP 502)" >&2; exit 1; }
+    if [[ -n "$expr" ]]; then jq -c -r "$expr" "$page"; else cat "$page"; fi
+  done
+  exit 0
+fi
 [[ "${1:-}" == "release" ]] || { echo "gh stub: unsupported command: $*" >&2; exit 2; }
 sub="${2:-}"; shift 2 || true
 tag="${1:-}"; shift || true

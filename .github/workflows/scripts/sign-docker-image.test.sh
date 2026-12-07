@@ -440,6 +440,27 @@ run_sign is16 FLAVOR=alpine VERSION=9.9.9 INDEX_DIGEST="$A1" PATH="$WORK/fasttim
 [[ "$RC" -eq 4 && "$SECONDS" -lt 60 ]] || fail "IS-16 exit $RC after ${SECONDS}s; a hanging registry call was not cut off"
 
 # ---------------------------------------------------------------------------
+# IS-15: repair signs what the release run recorded, not what the tag holds
+# now. An index put under the version tag after the release is refused, and
+# neither it nor anything else is signed.
+# ---------------------------------------------------------------------------
+case_start "IS-15 an index replaced under the release tag is refused"
+A9="$(release 9.9.50 alpine)"
+env GITHUB_REPOSITORY=maximhq/bifrost VERSION=9.9.50 FLAVOR=alpine INDEX_DIGEST="$A9" COMMIT="$FIXTURE_COMMIT" \
+  bash "$SCRIPT_DIR/release-record.sh" write "$WORK/record-9.9.50.json" >/dev/null
+OTHER="$(release 9.9.51 alpine)"
+docker buildx imagetools create -t "$HUB:v9.9.50" "$HUB@$OTHER" >/dev/null 2>&1
+REPLACED="$(ref_digest "$HUB_REPO" v9.9.50)"
+[[ -n "$REPLACED" && "$REPLACED" != "$A9" ]] || fail "IS-15 fixture: the tag was not replaced"
+env GITHUB_REPOSITORY=maximhq/bifrost VERSION=9.9.50 FLAVOR=alpine GITHUB_OUTPUT="$WORK/record.out" \
+  bash "$SCRIPT_DIR/release-record.sh" load "$WORK/record-9.9.50.json" >/dev/null
+RD="$(sed -n 's/^index-digest=//p' "$WORK/record.out")"; RCOMMIT="$(sed -n 's/^commit=//p' "$WORK/record.out")"
+run_sign is15 MODE=repair FLAVOR=alpine VERSION=9.9.50 INDEX_DIGEST="$RD" COMMIT="$RCOMMIT"
+[[ "$RD" == "$A9" && "$RC" -eq 4 ]] || fail "IS-15 expected the recorded digest and exit 4, got '$RD' and exit $RC"
+verifies "$HUB_REPO" "$A9" "$PUB" && fail "IS-15 signed the recorded index although the tag no longer holds it"
+verifies "$HUB_REPO" "$REPLACED" "$PUB" && fail "IS-15 signed the index that replaced the release under its tag"
+
+# ---------------------------------------------------------------------------
 # IS-06: the skip switch logs its reason and signs nothing.
 # ---------------------------------------------------------------------------
 case_start "IS-06 skip switch"
@@ -572,15 +593,9 @@ for strict_mode, signature, want_pin, want_strict in ((False, "", True, False), 
 for n in promoters + ["pin-deploy-templates-signed"]:
     if not isinstance((jobs.get(n) or {}).get("timeout-minutes"), int):
         problems.append(f"{n}: no timeout-minutes")
-repair = False
-for path in glob.glob(os.path.join(root, ".github/workflows/*.yml")):
-    w = yaml.safe_load(open(path))
-    on = w.get(True) or w.get("on") or {}
-    inputs = ((on.get("workflow_dispatch") or {}) if isinstance(on, dict) else {}).get("inputs") or {}
-    if any("digest" in k for k in inputs) and "MODE" in open(path).read() and "sign-docker-image.sh" in open(path).read():
-        repair = True
-if not repair:
-    problems.append("no workflow_dispatch entry point with a digest input runs sign-docker-image.sh in repair mode")
+rtext = open(os.path.join(root, ".github/workflows/docker-image-repair.yml")).read()
+if "sign-docker-image.sh" not in rtext or "MODE: repair" not in rtext:
+    problems.append("docker-image-repair.yml does not run sign-docker-image.sh in repair mode")
 rw = yaml.safe_load(open(os.path.join(root, ".github/workflows/docker-image-repair.yml")))
 if any(not isinstance(j.get("timeout-minutes"), int) for j in rw["jobs"].values()):
     problems.append("docker-image-repair.yml: a job has no timeout-minutes")
