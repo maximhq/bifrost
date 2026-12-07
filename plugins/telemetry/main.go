@@ -194,28 +194,28 @@ type PrometheusPlugin struct {
 	HTTPRequestDuration            *prometheus.HistogramVec
 	HTTPRequestSizeBytes           *prometheus.HistogramVec
 	HTTPResponseSizeBytes          *prometheus.HistogramVec
-	UpstreamRequestsTotal          *prometheus.CounterVec
-	UpstreamLatencySeconds         *prometheus.HistogramVec
-	QueueWaitSeconds               *prometheus.HistogramVec
-	OverheadLatencyMicros          *prometheus.HistogramVec
-	OverheadComponentMicros        *prometheus.HistogramVec
-	SuccessRequestsTotal           *prometheus.CounterVec
-	ErrorRequestsTotal             *prometheus.CounterVec
-	InputTokensTotal               *prometheus.CounterVec
-	OutputTokensTotal              *prometheus.CounterVec
-	CacheHitsTotal                 *prometheus.CounterVec
-	CacheReadInputTokensTotal      *prometheus.CounterVec
-	CacheWriteInputTokensTotal     *prometheus.CounterVec
-	CacheWriteInputTokens5mTotal   *prometheus.CounterVec
-	CacheWriteInputTokens1hTotal   *prometheus.CounterVec
-	CostTotal                      *prometheus.CounterVec
+	UpstreamRequestsTotal          *groupCounter
+	UpstreamLatencySeconds         *groupHistogram
+	QueueWaitSeconds               *groupHistogram
+	OverheadLatencyMicros          *groupHistogram
+	OverheadComponentMicros        *groupHistogram
+	SuccessRequestsTotal           *groupCounter
+	ErrorRequestsTotal             *groupCounter
+	InputTokensTotal               *groupCounter
+	OutputTokensTotal              *groupCounter
+	CacheHitsTotal                 *groupCounter
+	CacheReadInputTokensTotal      *groupCounter
+	CacheWriteInputTokensTotal     *groupCounter
+	CacheWriteInputTokens5mTotal   *groupCounter
+	CacheWriteInputTokens1hTotal   *groupCounter
+	CostTotal                      *groupCounter
 	RoutingEmbeddingRequestsTotal  *prometheus.CounterVec
 	RoutingEmbeddingCostTotal      *prometheus.CounterVec
 	RoutingLLMRequestsTotal        *prometheus.CounterVec
 	RoutingLLMCostTotal            *prometheus.CounterVec
-	StreamInterTokenLatencySeconds *prometheus.HistogramVec
-	StreamFirstTokenLatencySeconds *prometheus.HistogramVec
-	RequestRetries                 *prometheus.HistogramVec
+	StreamInterTokenLatencySeconds *groupHistogram
+	StreamFirstTokenLatencySeconds *groupHistogram
+	RequestRetries                 *groupHistogram
 	KeyRotationEventsTotal         *prometheus.CounterVec
 	ActiveRequests                 *prometheus.GaugeVec
 	ProviderKeyUp                  *prometheus.GaugeVec
@@ -354,6 +354,10 @@ var userLabelNames = func() []string {
 // ones are opt-in via user_labels_enabled.
 var defaultBifrostLabelNames = schemas.MetricSafeEnrichmentDimNames()
 
+// perKeyLabelNames are the labels whose values are close to unique per label set, which a
+// metric group stores apart from the values many label sets share.
+var perKeyLabelNames = append([]string{"virtual_key_id", "virtual_key_name"}, userLabelNames...)
+
 // defaultMCPLabelNames is the label set for bifrost_mcp_* metrics: the MCP semconv
 // dimensions available in the hook plus the governance identity. No network_transport
 // (core stamps it on the span, not context) and no provider/model.
@@ -451,6 +455,8 @@ func Init(config *Config, pricingManager *modelcatalog.ModelCatalog, logger sche
 	}
 
 	factory := newMetricFactory(registry)
+	// The bifrost_* metrics share one label list, so they share one record per label set.
+	bifrostGroup := newMetricGroup(bifrostLabels(), len(defaultBifrostLabels), perKeyLabelNames...)
 
 	httpRequestsTotal := factory.NewCounterVec(
 		prometheus.CounterOpts{
@@ -491,148 +497,50 @@ func Init(config *Config, pricingManager *modelcatalog.ModelCatalog, logger sche
 	)
 
 	// Bifrost Upstream Metrics
-	bifrostUpstreamRequestsTotal := factory.NewCounterVec(
-		prometheus.CounterOpts{
-			Name: "bifrost_upstream_requests_total",
-			Help: "Total number of requests forwarded to upstream providers by Bifrost.",
-		},
-		bifrostLabels(),
-	)
+	bifrostUpstreamRequestsTotal := factory.GroupCounter(bifrostGroup, "bifrost_upstream_requests_total", "Total number of requests forwarded to upstream providers by Bifrost.")
 
-	bifrostUpstreamLatencySeconds := factory.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Name:    "bifrost_upstream_latency_seconds",
-			Help:    "Time one attempt spent in outbound HTTP calls and in reading the provider's stream, in seconds, retries included. Media URL fetches made for the request count too. Excludes provider queue wait (see bifrost_provider_queue_wait_seconds), retry backoff, key selection, plugin hooks and cost calculation. Not observed for an attempt that made no such call. WebSocket and realtime turns, which skip the provider queue, are timed from the pre-hook to the post-hook.",
-			Buckets: upstreamLatencyBuckets, // Extended range for AI model inference times
-		},
-		bifrostLabels("is_success"),
-	)
+	bifrostUpstreamLatencySeconds := factory.GroupHistogram(bifrostGroup, "bifrost_upstream_latency_seconds", "Time one attempt spent in outbound HTTP calls and in reading the provider's stream, in seconds, retries included. Media URL fetches made for the request count too. Excludes provider queue wait (see bifrost_provider_queue_wait_seconds), retry backoff, key selection, plugin hooks and cost calculation. Not observed for an attempt that made no such call. WebSocket and realtime turns, which skip the provider queue, are timed from the pre-hook to the post-hook.", upstreamLatencyBuckets, "is_success")
 
 	// Labelled without is_success: the wait ends before the provider answers, so it
 	// cannot depend on the outcome.
-	bifrostQueueWaitSeconds := factory.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Name:    "bifrost_provider_queue_wait_seconds",
-			Help:    "Time one attempt waited for a provider worker, in seconds: from the start of its enqueue (which blocks while the provider queue is full) until a worker took it. Not observed for an attempt that never reached a worker.",
-			Buckets: queueWaitBuckets,
-		},
-		bifrostLabels(),
-	)
+	bifrostQueueWaitSeconds := factory.GroupHistogram(bifrostGroup, "bifrost_provider_queue_wait_seconds", "Time one attempt waited for a provider worker, in seconds: from the start of its enqueue (which blocks while the provider queue is full) until a worker took it. Not observed for an attempt that never reached a worker.", queueWaitBuckets)
 
 	// Labelled without is_success: unlike upstream latency, overhead is dominated by
 	// payload marshalling and is not expected to differ between success and failure,
 	// and a failed request often has no response to marshal at all.
-	bifrostOverheadLatencyMicros := factory.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Name:    "bifrost_overhead_latency_microseconds",
-			Help:    "Latency added by Bifrost itself, in microseconds: total request time minus time blocked on upstream providers.",
-			Buckets: overheadLatencyBuckets,
-		},
-		bifrostLabels(),
-	)
+	bifrostOverheadLatencyMicros := factory.GroupHistogram(bifrostGroup, "bifrost_overhead_latency_microseconds", "Latency added by Bifrost itself, in microseconds: total request time minus time blocked on upstream providers.", overheadLatencyBuckets)
 
 	// Same overhead as above, split by overhead_component (the UI's categories; see
 	// framework/overhead). Same base labels + buckets, so the components sum to
 	// bifrost_overhead_latency_microseconds per label set. Observed only when enabled
 	// and the request is traced.
-	overheadComponentLabels := make([]string, 0, len(defaultBifrostLabels)+len(filteredCustomLabels)+1)
-	overheadComponentLabels = append(overheadComponentLabels, defaultBifrostLabels...)
-	overheadComponentLabels = append(overheadComponentLabels, filteredCustomLabels...)
-	overheadComponentLabels = append(overheadComponentLabels, "overhead_component")
-	bifrostOverheadComponentMicros := factory.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Name:    "bifrost_overhead_component_microseconds",
-			Help:    "Bifrost overhead latency broken down by internal component (overhead_component label), in microseconds. Off by default; enable with overhead_breakdown_enabled. Requires tracing to be active.",
-			Buckets: overheadLatencyBuckets,
-		},
-		overheadComponentLabels,
-	)
+	bifrostOverheadComponentMicros := factory.GroupHistogram(bifrostGroup, "bifrost_overhead_component_microseconds", "Bifrost overhead latency broken down by internal component (overhead_component label), in microseconds. Off by default; enable with overhead_breakdown_enabled. Requires tracing to be active.", overheadLatencyBuckets, "overhead_component")
 
-	bifrostSuccessRequestsTotal := factory.NewCounterVec(
-		prometheus.CounterOpts{
-			Name: "bifrost_success_requests_total",
-			Help: "Total number of successful requests forwarded to upstream providers by Bifrost.",
-		},
-		bifrostLabels(),
-	)
+	bifrostSuccessRequestsTotal := factory.GroupCounter(bifrostGroup, "bifrost_success_requests_total", "Total number of successful requests forwarded to upstream providers by Bifrost.")
 
 	// status_code is the status the failure resolves to, not always the wire status:
 	// an error sent inside a committed stream reached the caller as a 200.
 	// Cardinality is bounded: error_type is near-determined by status_code for
 	// upstream failures, so it splits few series that were not already split.
-	bifrostErrorRequestsTotal := factory.NewCounterVec(
-		prometheus.CounterOpts{
-			Name: "bifrost_error_requests_total",
-			Help: "Total number of failed requests, by effective status_code and normalized error_type.",
-		},
-		bifrostLabels("status_code", "error_type"),
-	)
+	bifrostErrorRequestsTotal := factory.GroupCounter(bifrostGroup, "bifrost_error_requests_total", "Total number of failed requests, by effective status_code and normalized error_type.", "status_code", "error_type")
 
-	bifrostInputTokensTotal := factory.NewCounterVec(
-		prometheus.CounterOpts{
-			Name: "bifrost_input_tokens_total",
-			Help: "Total number of input tokens forwarded to upstream providers by Bifrost.",
-		},
-		bifrostLabels(),
-	)
+	bifrostInputTokensTotal := factory.GroupCounter(bifrostGroup, "bifrost_input_tokens_total", "Total number of input tokens forwarded to upstream providers by Bifrost.")
 
-	bifrostOutputTokensTotal := factory.NewCounterVec(
-		prometheus.CounterOpts{
-			Name: "bifrost_output_tokens_total",
-			Help: "Total number of output tokens forwarded to upstream providers by Bifrost.",
-		},
-		bifrostLabels(),
-	)
+	bifrostOutputTokensTotal := factory.GroupCounter(bifrostGroup, "bifrost_output_tokens_total", "Total number of output tokens forwarded to upstream providers by Bifrost.")
 
-	bifrostCacheHitsTotal := factory.NewCounterVec(
-		prometheus.CounterOpts{
-			Name: "bifrost_cache_hits_total",
-			Help: "Total number of cache hits forwarded to upstream providers by Bifrost, separated by cache type (direct/semantic).",
-		},
-		bifrostLabels("cache_type"),
-	)
+	bifrostCacheHitsTotal := factory.GroupCounter(bifrostGroup, "bifrost_cache_hits_total", "Total number of cache hits forwarded to upstream providers by Bifrost, separated by cache type (direct/semantic).", "cache_type")
 
 	// Provider-side prompt cache tokens (Anthropic/OpenAI/Gemini prompt caching). Distinct
 	// from bifrost_cache_hits_total, which counts Bifrost's own semantic-cache hits.
-	bifrostCacheReadInputTokensTotal := factory.NewCounterVec(
-		prometheus.CounterOpts{
-			Name: "bifrost_cache_read_input_tokens_total",
-			Help: "Total provider-side prompt-cache read (cached) input tokens. Billed at a reduced rate by the provider.",
-		},
-		bifrostLabels(),
-	)
+	bifrostCacheReadInputTokensTotal := factory.GroupCounter(bifrostGroup, "bifrost_cache_read_input_tokens_total", "Total provider-side prompt-cache read (cached) input tokens. Billed at a reduced rate by the provider.")
 
-	bifrostCacheWriteInputTokensTotal := factory.NewCounterVec(
-		prometheus.CounterOpts{
-			Name: "bifrost_cache_write_input_tokens_total",
-			Help: "Total provider-side prompt-cache creation (write) input tokens.",
-		},
-		bifrostLabels(),
-	)
+	bifrostCacheWriteInputTokensTotal := factory.GroupCounter(bifrostGroup, "bifrost_cache_write_input_tokens_total", "Total provider-side prompt-cache creation (write) input tokens.")
 
-	bifrostCacheWriteInputTokens5mTotal := factory.NewCounterVec(
-		prometheus.CounterOpts{
-			Name: "bifrost_cache_write_input_tokens_5m_total",
-			Help: "Provider-side prompt-cache write input tokens with a 5-minute TTL (Anthropic only). Subset of bifrost_cache_write_input_tokens_total — do not sum with it.",
-		},
-		bifrostLabels(),
-	)
+	bifrostCacheWriteInputTokens5mTotal := factory.GroupCounter(bifrostGroup, "bifrost_cache_write_input_tokens_5m_total", "Provider-side prompt-cache write input tokens with a 5-minute TTL (Anthropic only). Subset of bifrost_cache_write_input_tokens_total — do not sum with it.")
 
-	bifrostCacheWriteInputTokens1hTotal := factory.NewCounterVec(
-		prometheus.CounterOpts{
-			Name: "bifrost_cache_write_input_tokens_1h_total",
-			Help: "Provider-side prompt-cache write input tokens with a 1-hour TTL (Anthropic only). Subset of bifrost_cache_write_input_tokens_total — do not sum with it.",
-		},
-		bifrostLabels(),
-	)
+	bifrostCacheWriteInputTokens1hTotal := factory.GroupCounter(bifrostGroup, "bifrost_cache_write_input_tokens_1h_total", "Provider-side prompt-cache write input tokens with a 1-hour TTL (Anthropic only). Subset of bifrost_cache_write_input_tokens_total — do not sum with it.")
 
-	bifrostCostTotal := factory.NewCounterVec(
-		prometheus.CounterOpts{
-			Name: "bifrost_cost_total",
-			Help: "Total cost in USD for requests to upstream providers.",
-		},
-		bifrostLabels(),
-	)
+	bifrostCostTotal := factory.GroupCounter(bifrostGroup, "bifrost_cost_total", "Total cost in USD for requests to upstream providers.")
 
 	// Routing-classification overhead (semantic complexity router embeddings).
 	// Standalone label set on purpose: these count Bifrost's own routing
@@ -678,32 +586,11 @@ func Init(config *Config, pricingManager *modelcatalog.ModelCatalog, logger sche
 		[]string{"provider", "model"},
 	)
 
-	bifrostStreamInterTokenLatencySeconds := factory.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Name:    "bifrost_stream_inter_token_latency_seconds",
-			Help:    "Latency of the intermediate tokens of a stream response.",
-			Buckets: interTokenLatencyBuckets,
-		},
-		bifrostLabels(),
-	)
+	bifrostStreamInterTokenLatencySeconds := factory.GroupHistogram(bifrostGroup, "bifrost_stream_inter_token_latency_seconds", "Latency of the intermediate tokens of a stream response.", interTokenLatencyBuckets)
 
-	bifrostStreamFirstTokenLatencySeconds := factory.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Name:    "bifrost_stream_first_token_latency_seconds",
-			Help:    "Latency of the first token of a stream response.",
-			Buckets: firstTokenLatencyBuckets,
-		},
-		bifrostLabels(),
-	)
+	bifrostStreamFirstTokenLatencySeconds := factory.GroupHistogram(bifrostGroup, "bifrost_stream_first_token_latency_seconds", "Latency of the first token of a stream response.", firstTokenLatencyBuckets)
 
-	bifrostRequestRetries := factory.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Name:    "bifrost_request_retries",
-			Help:    "Number of retries used per request (observed once per request).",
-			Buckets: []float64{0, 1, 2, 3, 5, 10},
-		},
-		bifrostLabels(),
-	)
+	bifrostRequestRetries := factory.GroupHistogram(bifrostGroup, "bifrost_request_retries", "Number of retries used per request (observed once per request).", []float64{0, 1, 2, 3, 5, 10})
 
 	// bifrostKeyRotationEventsTotal counts key-swap events from the attempt trail.
 	// One observation is emitted only when a failed attempt triggered rotation to a different key
@@ -1027,9 +914,7 @@ func (p *PrometheusPlugin) Inject(_ context.Context, trace *schemas.Trace) error
 		return nil
 	}
 	for component, micros := range components {
-		labels := make([]string, 0, len(baseLabels)+1)
-		labels = append(labels, baseLabels...)
-		labels = append(labels, component)
+		labels := spliceLabelValues(baseLabels, len(p.defaultBifrostLabels), component)
 		p.OverheadComponentMicros.WithLabelValues(labels...).Observe(micros)
 	}
 	return nil
