@@ -126,6 +126,12 @@ describe("agentTokenExchangeFormSchema", () => {
 		expect(noClient.error?.issues.map((issue) => [issue.path.join("."), issue.message])).toEqual([
 			["token_exchange.client_id", "Exchange client ID is required for token exchange"],
 		]);
+		for (const blank of [{ value: "  " }, { ref: "  " }]) {
+			const whitespace = agentTokenExchangeFormSchema.safeParse(
+				agentTokenExchangeFormValues({ audience: "api://planner", client_id: blank }),
+			);
+			expect(whitespace.error?.issues.map((issue) => issue.path.join(".")), JSON.stringify(blank)).toEqual(["token_exchange.client_id"]);
+		}
 		const ssoApp = agentTokenExchangeFormValues({ audience: "api://planner", use_idp_credentials: true });
 		expect(agentTokenExchangeFormSchema.safeParse(ssoApp).success).toBe(true);
 	});
