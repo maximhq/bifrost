@@ -489,6 +489,40 @@ func TestUpdateClientCredentials_PerCallShared_Healthy_RefreshesToolsSynchronous
 	assert.Contains(t, state.ToolMap, "shared-percall-client-refresh-echo", "tools must be refreshed synchronously, not deferred to the periodic checker")
 }
 
+// TestUpdateClientCredentials_PerCallClientCredentials_RediscoversTools checks that a
+// credential update on a healthy per-call client_credentials client runs discovery with
+// the admin credential and stores the tools, instead of answering that there is no
+// connection to update.
+func TestUpdateClientCredentials_PerCallClientCredentials_RediscoversTools(t *testing.T) {
+	ts, rec := buildAdminDiscoveryHTTPServer(t)
+	cred := &fakeAdminCredStore{headers: http.Header{"Authorization": []string{"Bearer minted-token"}}}
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), cred, nil, nil)
+	t.Cleanup(func() { _ = m.Cleanup() })
+	config := &schemas.MCPClientConfig{
+		ID:               "client-cc-percall-refresh",
+		Name:             "cc-percall-client",
+		AuthType:         schemas.MCPAuthTypeClientCredentials,
+		ConnectionType:   schemas.MCPConnectionTypeHTTP,
+		ConnectionString: schemas.NewSecretVar(ts.URL),
+	}
+	putClient(m, &schemas.MCPClientState{
+		Name:            config.Name,
+		ExecutionConfig: config,
+		State:           schemas.MCPConnectionStateHealthy,
+	})
+
+	require.NoError(t, m.UpdateClientCredentials(config.ID))
+
+	state, _ := snapshotClientState(m, config.ID)
+	assert.Contains(t, state.ToolMap, "cc-percall-client-echo")
+	assert.Equal(t, 1, cred.callCount(), "discovery resolved the admin credential once")
+	auths := rec.headerValues("Authorization")
+	require.NotEmpty(t, auths)
+	for _, v := range auths {
+		assert.Equal(t, "Bearer minted-token", v)
+	}
+}
+
 // TestAcquireClientConn_AWSSigV4RejectionRefreshesOnce: a per-call aws_sigv4
 // connection the upstream refuses on connect has its cached credentials dropped
 // and is dialed once more, which succeeds here; a second refusal is reported.
