@@ -1,0 +1,106 @@
+name: Repair Docker Image Signatures
+
+# Signs, verifies and mirrors an image index that a release already pushed,
+# when signing or the GHCR copy failed during that release. The script first
+# binds the digest to the release (version tag, both platforms, provenance
+# commit) and refuses a digest that does not belong to it. A build that never
+# pushed is recovered by re-running the failed job of the original release run.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version without the leading v (for example 2.9.0)"
+        required: true
+        type: string
+      flavor:
+        description: "Image flavor"
+        required: true
+        type: choice
+        options:
+          - alpine
+          - ubi9
+      index_digest:
+        description: "Index digest of the release (sha256:...), from the docker-manifest job"
+        required: true
+        type: string
+      commit:
+        description: "Commit the release images were built from"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-image-repair
+  cancel-in-progress: false
+
+jobs:
+  repair:
+    if: github.ref == 'refs/heads/main'
+    runs-on: builder-8-32
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@fe104658747b27e96e4f7e80cd0a94068e53901d # v2.16.1
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            auth.docker.io:443
+            fulcio.sigstore.dev:443
+            ghcr.io:443
+            github.com:443
+            index.docker.io:443
+            pkg-containers.githubusercontent.com:443
+            production.cloudflare.docker.com:443
+            production.cloudfront.docker.com:443
+            registry-1.docker.io:443
+            rekor.sigstore.dev:443
+            release-assets.githubusercontent.com:443
+            tuf-repo-cdn.sigstore.dev:443
+
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Setup Docker Buildx
+        uses: step-security/setup-buildx-action@f931205d68723ad9589fd2a7e2ece238bf9de341 # v4.0.0
+
+      - name: Install cosign
+        run: ./.github/workflows/scripts/install-cosign.sh
+
+      - name: Log in to Docker Hub
+        uses: step-security/docker-login-action@870af644803bf9f204aed474adbad2958fec048b # v4.1.0
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      - name: Log in to GitHub Container Registry
+        uses: step-security/docker-login-action@870af644803bf9f204aed474adbad2958fec048b # v4.1.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Repair the release index
+        id: sign
+        run: ./.github/workflows/scripts/sign-docker-image.sh
+        env:
+          MODE: repair
+          FLAVOR: ${{ inputs.flavor }}
+          VERSION: ${{ inputs.version }}
+          INDEX_DIGEST: ${{ inputs.index_digest }}
+          COMMIT: ${{ inputs.commit }}
+          REQUIRE_SIGNATURES: "true"
+
+      - name: Summary
+        if: always()
+        env:
+          SIGNATURE: ${{ steps.sign.outputs.signature }}
+          GHCR: ${{ steps.sign.outputs.ghcr }}
+        run: echo "signature=${SIGNATURE:-none} ghcr=${GHCR:-none}" >> "$GITHUB_STEP_SUMMARY"

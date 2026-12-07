@@ -66,7 +66,7 @@ mkdir -p "$WORK/keys/good" "$WORK/keys/other"
 (cd "$WORK/keys/other" && COSIGN_PASSWORD=test "$COSIGN" generate-key-pair >/dev/null 2>&1)
 KEY="$WORK/keys/good/cosign.key"; PUB="$WORK/keys/good/cosign.pub"; OTHER_PUB="$WORK/keys/other/cosign.pub"
 
-for s in "$SUT"; do [[ -f "$s" ]] || fail "$(basename "$s") does not exist"; done
+for s in "$SUT" "$PROMOTE"; do [[ -f "$s" ]] || fail "$(basename "$s") does not exist"; done
 for s in create-docker-manifest.sh create-docker-manifest-ubi9.sh; do
   grep -q 'IMAGE:-' "$SCRIPT_DIR/$s" || { fail "$s does not read IMAGE from the environment; cannot build release indexes locally"; finish sign-docker-image.test.sh; }
 done
@@ -152,6 +152,162 @@ run_sign is03 FLAVOR=alpine VERSION=9.9.20 INDEX_DIGEST="$A2" COSIGN_KEY="$WORK/
 grep -qiE '^::error.*signature' "$WORK/is03.log" || fail "IS-03 no ::error:: line for the missing signature"
 [[ "$(ref_digest "$HUB_REPO" latest)" == "$A2" ]] || fail "IS-03 latest did not move to the release"
 [[ "$(ref_digest "$GHCR_REPO" latest)" == "$A2" ]] || fail "IS-03 GHCR latest did not move to the release"
+
+# ---------------------------------------------------------------------------
+# IS-04: REQUIRE_SIGNATURES on: latest holds until the index is signed, then
+# promote-docker-latest.sh moves it.
+# ---------------------------------------------------------------------------
+case_start "IS-04 strict mode holds latest"
+A3="$(release 9.9.21 alpine true)"
+[[ "$(ref_digest "$HUB_REPO" latest)" == "$A2" ]] || fail "IS-04 HOLD_LATEST=true still moved latest"
+run_sign is04a FLAVOR=alpine VERSION=9.9.21 INDEX_DIGEST="$A3" COSIGN_KEY="$WORK/keys/missing.key" REQUIRE_SIGNATURES=true
+[[ "$RC" -eq 1 ]] || fail "IS-04a strict failed signing: expected exit 1, got $RC"
+[[ "$(ref_digest "$HUB_REPO" latest)" == "$A2" ]] || fail "IS-04a latest moved without a signature"
+run_sign is04b FLAVOR=alpine VERSION=9.9.21 INDEX_DIGEST="$A3" REQUIRE_SIGNATURES=true
+[[ "$RC" -eq 0 ]] || fail "IS-04b strict signing exited $RC"
+set +e
+env IMAGE="$HUB" GHCR_IMAGE="$GHCR" FLAVOR=alpine VERSION=9.9.21 INDEX_DIGEST="$A3" bash "$PROMOTE" > "$WORK/is04c.log" 2>&1
+RC=$?; set -e
+[[ "$RC" -eq 0 ]] || fail "IS-04c promote exited $RC"
+[[ "$(ref_digest "$HUB_REPO" latest)" == "$A3" ]] || fail "IS-04c latest not moved after signing"
+[[ "$(ref_digest "$GHCR_REPO" latest)" == "$A3" ]] || fail "IS-04c GHCR latest not moved after signing"
+set +e
+env IMAGE="$HUB" GHCR_IMAGE="$GHCR" FLAVOR=ubi9 VERSION=9.9.9 INDEX_DIGEST="$U1" bash "$PROMOTE" > "$WORK/is04d.log" 2>&1
+RC=$?; set -e
+[[ "$RC" -eq 0 && "$(ref_digest "$HUB_REPO" latest-ubi9)" == "$U1" ]] || fail "IS-04d ubi9 promote did not move latest-ubi9"
+PRE="$(release 9.9.22-rc1 alpine true)"
+set +e
+env IMAGE="$HUB" GHCR_IMAGE="$GHCR" FLAVOR=alpine VERSION=9.9.22-rc1 INDEX_DIGEST="$PRE" bash "$PROMOTE" > "$WORK/is04e.log" 2>&1
+set -e
+[[ "$(ref_digest "$HUB_REPO" latest)" == "$A3" ]] || fail "IS-04e a prerelease promote moved latest"
+
+# ---------------------------------------------------------------------------
+# IS-17: a promotion that runs late never moves latest back. latest serves
+# 9.9.21; the recovery of the older 9.9.20 (repaired, then promoted) leaves it
+# on both registries. A tag whose index names no version is moved as before.
+# ---------------------------------------------------------------------------
+case_start "IS-17 a late promotion of an older release leaves latest alone"
+set +e
+env IMAGE="$HUB" GHCR_IMAGE="$GHCR" FLAVOR=alpine VERSION=9.9.20 INDEX_DIGEST="$A2" bash "$PROMOTE" > "$WORK/is17a.log" 2>&1
+RC=$?; set -e
+[[ "$RC" -eq 0 ]] || fail "IS-17a exited $RC: $(tail -2 "$WORK/is17a.log")"
+[[ "$(ref_digest "$HUB_REPO" latest)" == "$A3" && "$(ref_digest "$GHCR_REPO" latest)" == "$A3" ]] || fail "IS-17a the recovery of 9.9.20 moved latest back from 9.9.21"
+grep -q '^::notice.*newer than 9.9.20' "$WORK/is17a.log" || fail "IS-17a the skipped promotion was not reported"
+docker buildx imagetools create -t "$HUB:latest" "$HUB:v9.9.20-amd64" >/dev/null 2>&1
+UNVERSIONED="$(ref_digest "$HUB_REPO" latest)"
+set +e
+env IMAGE="$HUB" GHCR_IMAGE="$GHCR" FLAVOR=alpine VERSION=9.9.21 INDEX_DIGEST="$A3" bash "$PROMOTE" > "$WORK/is17b.log" 2>&1
+RC=$?; set -e
+[[ "$RC" -eq 0 && "$UNVERSIONED" != "$A3" && "$(ref_digest "$HUB_REPO" latest)" == "$A3" ]] || fail "IS-17b latest on an index without a version was not moved (exit $RC)"
+
+# ---------------------------------------------------------------------------
+# IS-19: the guard fails closed. When the current latest cannot be read (a
+# registry error, or an answer that is not a manifest) the tag is held and the
+# script fails with the recovery step; a tag that does not exist yet is moved.
+# ---------------------------------------------------------------------------
+case_start "IS-19 latest is held when its current release cannot be read"
+REAL_DOCKER="$(command -v docker)"
+mkdir -p "$WORK/noread" "$WORK/garbage"
+printf '#!/usr/bin/env bash\nif [[ "$*" == *"imagetools inspect --raw"*":latest"* ]]; then echo "ERROR: unexpected status from HEAD request: 500 Internal Server Error" >&2; exit 1; fi\nexec %s "$@"\n' "$REAL_DOCKER" > "$WORK/noread/docker"
+printf '#!/usr/bin/env bash\nif [[ "$*" == *"imagetools inspect --raw"*":latest"* ]]; then echo "<html>bad gateway</html>"; exit 0; fi\nexec %s "$@"\n' "$REAL_DOCKER" > "$WORK/garbage/docker"
+chmod +x "$WORK/noread/docker" "$WORK/garbage/docker"
+docker buildx imagetools create -t "$HUB:latest" "$HUB@$A2" >/dev/null 2>&1
+for kind in noread garbage; do
+  set +e
+  env PATH="$WORK/$kind:$PATH" IMAGE="$HUB" GHCR_IMAGE="$GHCR" FLAVOR=alpine VERSION=9.9.21 INDEX_DIGEST="$A3" bash "$PROMOTE" > "$WORK/is19-$kind.log" 2>&1
+  RC=$?; set -e
+  [[ "$RC" -ne 0 && "$(ref_digest "$HUB_REPO" latest)" == "$A2" ]] || fail "IS-19 ($kind) latest was moved although its current release could not be read (exit $RC)"
+  grep -q '^::error.*held.*Re-run this job' "$WORK/is19-$kind.log" || fail "IS-19 ($kind) the held tag was not reported with its recovery step"
+done
+docker exec "$REGISTRY_CONTAINER" rm -r "/var/lib/registry/docker/registry/v2/repositories/${HUB_REPO}/_manifests/tags/latest" >/dev/null
+set +e
+env IMAGE="$HUB" GHCR_IMAGE="$GHCR" FLAVOR=alpine VERSION=9.9.21 INDEX_DIGEST="$A3" bash "$PROMOTE" > "$WORK/is19-absent.log" 2>&1
+RC=$?; set -e
+[[ "$RC" -eq 0 && "$(ref_digest "$HUB_REPO" latest)" == "$A3" ]] || fail "IS-19 a latest tag that does not exist yet was not created (exit $RC): $(tail -2 "$WORK/is19-absent.log")"
+
+# ---------------------------------------------------------------------------
+# IS-18: the strict-mode pin job decides from the branch as it is now. Its
+# steps are run, as written in the workflow, in a checkout of the commit that
+# started the release run. After a newer release pinned the templates, a late
+# run for the older release changes nothing and succeeds; without a newer pin
+# it pins its version.
+# ---------------------------------------------------------------------------
+case_start "IS-18 the strict pin job on a stale checkout"
+python3 - "$REPO_ROOT" > "$WORK/pin-steps.sh" <<'PY'
+import os, sys, yaml
+job = yaml.safe_load(open(os.path.join(sys.argv[1], ".github/workflows/release-pipeline.yml")))["jobs"].get("pin-deploy-templates-signed") or {}
+print("set -euo pipefail")
+for s in job.get("steps", []):
+    if s.get("run"):
+        print(s["run"].replace("${{ needs.detect-changes.outputs.transport-version }}", "$PIN_VERSION"))
+PY
+G=(git -c user.name=t -c user.email=t@example.com)
+# pin_fixture <name> <pinned tag>: origin whose templates pin a tag, and the commit of that state.
+pin_fixture() {
+  local d="$WORK/$1"
+  git init -q --bare -b main "$d-origin.git"
+  git clone -q "$d-origin.git" "$d-seed" 2>/dev/null
+  mkdir -p "$d-seed/.do" "$d-seed/deploy/heroku" "$d-seed/.github/workflows/scripts"
+  cp "$SCRIPT_DIR/bump-deploy-image-tags.sh" "$d-seed/.github/workflows/scripts/"
+  printf 'services:\n  - image: maximhq/bifrost:%s\n' "$2" > "$d-seed/render.yaml"
+  printf 'image:\n  repository: bifrost\n  tag: %s\n' "$2" > "$d-seed/.do/deploy.template.yaml"
+  printf 'FROM maximhq/bifrost:%s\n' "$2" > "$d-seed/deploy/heroku/Dockerfile"
+  "${G[@]}" -C "$d-seed" add -A; "${G[@]}" -C "$d-seed" commit -qm seed; "${G[@]}" -C "$d-seed" push -q origin HEAD:main
+}
+# run_pin <name> <version>: the job's steps in a clone that sits on the fixture's first commit.
+run_pin() {
+  local d="$WORK/$1"
+  git clone -q "$d-origin.git" "$d-job" 2>/dev/null
+  git -C "$d-job" reset -q --hard "$(git -C "$d-seed" rev-list --max-parents=0 HEAD)"
+  set +e
+  (cd "$d-job" && env BRANCH=main GITHUB_REF_NAME=main PIN_VERSION="$2" GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.com GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.com bash "$WORK/pin-steps.sh") > "$WORK/$1.log" 2>&1
+  RC=$?; set -e
+}
+pin_fixture stale v2.8.0
+sed -i 's/v2.8.0/v2.9.1/' "$WORK/stale-seed/render.yaml" "$WORK/stale-seed/.do/deploy.template.yaml" "$WORK/stale-seed/deploy/heroku/Dockerfile"
+"${G[@]}" -C "$WORK/stale-seed" commit -qam "pins v2.9.1"; "${G[@]}" -C "$WORK/stale-seed" push -q origin HEAD:main
+NEWER="$(git -C "$WORK/stale-seed" rev-parse HEAD)"
+run_pin stale 2.9.0
+[[ "$RC" -eq 0 ]] || fail "IS-18a a late pin run after a newer release exited $RC: $(tail -2 "$WORK/stale.log")"
+[[ "$(git --git-dir="$WORK/stale-origin.git" rev-parse main)" == "$NEWER" ]] || fail "IS-18a a late pin run for 2.9.0 pushed over the v2.9.1 pins"
+pin_fixture fresh v2.8.0
+run_pin fresh 2.9.0
+[[ "$RC" -eq 0 ]] && git --git-dir="$WORK/fresh-origin.git" show main:render.yaml | grep -q 'maximhq/bifrost:v2.9.0' || fail "IS-18b a normal strict pin run did not pin v2.9.0 (exit $RC)"
+
+# ---------------------------------------------------------------------------
+# IS-20: the two flavors' latest promotions are independent. The promote step
+# runs as written in the workflow, under the runner's bash -eo pipefail, with
+# a stub promote script. When the Alpine promotion fails, the UBI9 promotion
+# still runs and the step fails; when only UBI9 fails, Alpine has moved and
+# the step fails; when both succeed, the step succeeds.
+# ---------------------------------------------------------------------------
+case_start "IS-20 one flavor's failed promotion does not hold the other"
+python3 - "$REPO_ROOT" > "$WORK/promote-step.sh" <<'PY'
+import os, sys, yaml
+jobs = yaml.safe_load(open(os.path.join(sys.argv[1], ".github/workflows/release-pipeline.yml")))["jobs"]
+steps = [s["run"] for j in jobs.values() for s in j.get("steps", []) if "promote-docker-latest.sh" in (s.get("run") or "")]
+print("\n".join(steps))
+PY
+mkdir -p "$WORK/promote-stub/.github/workflows/scripts"
+printf '#!/usr/bin/env bash\necho "$FLAVOR $INDEX_DIGEST" >> "$PROMOTE_CALLS"\n[[ ",$PROMOTE_FAIL," != *",$FLAVOR,"* ]]\n' > "$WORK/promote-stub/.github/workflows/scripts/promote-docker-latest.sh"
+chmod +x "$WORK/promote-stub/.github/workflows/scripts/promote-docker-latest.sh"
+# run_promote <name> <failing flavors>: the step with both indexes signed.
+run_promote() {
+  : > "$WORK/$1.calls"
+  set +e
+  (cd "$WORK/promote-stub" && env PROMOTE_CALLS="$WORK/$1.calls" PROMOTE_FAIL="$2" VERSION=9.9.40 \
+    ALPINE_SIGNATURE=signed ALPINE_DIGEST=sha256:aaaa UBI9_SIGNATURE=signed UBI9_DIGEST=sha256:bbbb \
+    bash --noprofile --norc -eo pipefail "$WORK/promote-step.sh") > "$WORK/$1.log" 2>&1
+  RC=$?; set -e
+}
+[[ -s "$WORK/promote-step.sh" ]] || fail "IS-20 no workflow step runs promote-docker-latest.sh"
+run_promote is20a alpine
+grep -qx 'ubi9 sha256:bbbb' "$WORK/is20a.calls" || fail "IS-20a a failed Alpine promotion kept the UBI9 promotion from running"
+[[ "$RC" -ne 0 ]] || fail "IS-20a a failed Alpine promotion was not reported as a failed step"
+run_promote is20b ubi9
+grep -qx 'alpine sha256:aaaa' "$WORK/is20b.calls" && [[ "$RC" -ne 0 ]] || fail "IS-20b a failed UBI9 promotion was not reported as a failed step (exit $RC)"
+run_promote is20c ""
+[[ "$RC" -eq 0 && "$(wc -l < "$WORK/is20c.calls")" -eq 2 ]] || fail "IS-20c both promotions succeeding did not give a passing step (exit $RC)"
 
 # ---------------------------------------------------------------------------
 # IS-05: repair signs an existing digest and mirrors a missing GHCR copy, and
@@ -380,6 +536,58 @@ for n in signers:
     for st in jobs[n].get("steps", []):
         if "${{" in (st.get("run") or ""):
             problems.append(f"{n}: step '{st.get('name')}' pastes an expression into its script instead of passing it through env")
+for n in ("docker-manifest", "docker-manifest-ubi9"):
+    t = yaml.safe_dump(jobs[n])
+    if "HOLD_LATEST" not in t or "REQUIRE_SIGNATURES" not in t:
+        problems.append(f"{n}: HOLD_LATEST is not set from vars.REQUIRE_SIGNATURES")
+promoters = [n for n, j in jobs.items() if "promote-docker-latest.sh" in runs(j)]
+if not promoters:
+    problems.append("no job runs promote-docker-latest.sh")
+for n in promoters:
+    cond = str(jobs[n].get("if", ""))
+    if "REQUIRE_SIGNATURES" not in cond:
+        problems.append(f"{n}: promote runs without checking REQUIRE_SIGNATURES")
+# The deploy pins never wait on a signing job in the default mode; strict mode
+# has its own job that does. Both conditions are evaluated for a signer that
+# timed out (no outputs) and for one that signed.
+pin, strict = jobs["pin-deploy-templates"], jobs.get("pin-deploy-templates-signed") or {}
+if set(signers) & set(pin.get("needs") or []):
+    problems.append("pin-deploy-templates waits on a signing job, so a stuck signer delays the pins in the default mode")
+if "docker-sign" not in (strict.get("needs") or []):
+    problems.append("no pin-deploy-templates-signed job waits on docker-sign for strict mode")
+elif [s.get("run") for s in strict["steps"] if s.get("run")][-1:] != [s.get("run") for s in pin["steps"] if s.get("run")][-1:] \
+        or not any("git pull --ff-only origin" in (s.get("run") or "") for s in strict["steps"][:-1]):
+    problems.append("pin-deploy-templates-signed does not move to the branch tip and then run the same pin step")
+def holds(cond, strict_mode, signature):
+    ctx = {"vars.REQUIRE_SIGNATURES": "true" if strict_mode else "", "needs.docker-sign.outputs.signature": signature,
+           "needs.docker-sign.result": "success" if signature else "failure",
+           "needs.check-skip.outputs.should-skip": "false", "needs.detect-changes.outputs.docker-needs-release": "true"}
+    expr = re.sub(r"(needs|vars)\.[\w.-]+", lambda m: repr(ctx.get(m.group(0), "success")), str(cond))
+    return not eval(expr.replace("always()", "True").replace("&&", " and ").replace("||", " or "))
+for strict_mode, signature, want_pin, want_strict in ((False, "", True, False), (False, "signed", True, False),
+                                                      (True, "", False, False), (True, "skipped", False, False), (True, "signed", False, True)):
+    got = (not holds(pin.get("if"), strict_mode, signature), bool(strict) and not holds(strict.get("if"), strict_mode, signature))
+    if got != (want_pin, want_strict):
+        problems.append(f"REQUIRE_SIGNATURES={strict_mode}, docker-sign signature '{signature}': pin jobs run {got}, want {(want_pin, want_strict)}")
+for n in promoters + ["pin-deploy-templates-signed"]:
+    if not isinstance((jobs.get(n) or {}).get("timeout-minutes"), int):
+        problems.append(f"{n}: no timeout-minutes")
+repair = False
+for path in glob.glob(os.path.join(root, ".github/workflows/*.yml")):
+    w = yaml.safe_load(open(path))
+    on = w.get(True) or w.get("on") or {}
+    inputs = ((on.get("workflow_dispatch") or {}) if isinstance(on, dict) else {}).get("inputs") or {}
+    if any("digest" in k for k in inputs) and "MODE" in open(path).read() and "sign-docker-image.sh" in open(path).read():
+        repair = True
+if not repair:
+    problems.append("no workflow_dispatch entry point with a digest input runs sign-docker-image.sh in repair mode")
+rw = yaml.safe_load(open(os.path.join(root, ".github/workflows/docker-image-repair.yml")))
+if any(not isinstance(j.get("timeout-minutes"), int) for j in rw["jobs"].values()):
+    problems.append("docker-image-repair.yml: a job has no timeout-minutes")
+doc_text = open(os.path.join(root, "docs/deployment-guides/verify-a-release.mdx")).read()
+for want in ("REQUIRE_SIGNATURES", "SKIP_SIGNING", "does not move `latest`", "re-run the failed `docker-sign` job"):
+    if want not in doc_text:
+        problems.append(f"the docs do not explain strict mode and its recovery: missing '{want}'")
 docs = os.path.join(root, "docs/deployment-guides/verify-a-release.mdx")
 if not os.path.exists(docs):
     problems.append("docs/deployment-guides/verify-a-release.mdx does not exist")

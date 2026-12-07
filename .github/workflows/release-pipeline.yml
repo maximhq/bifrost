@@ -4081,6 +4081,9 @@ jobs:
 
       - name: Create and push multi-arch manifest
         id: manifest
+        env:
+          # With REQUIRE_SIGNATURES on, latest moves only once the index is signed.
+          HOLD_LATEST: ${{ vars.REQUIRE_SIGNATURES == 'true' }}
         run: |
           ./.github/workflows/scripts/create-docker-manifest.sh "${{ needs.detect-changes.outputs.transport-version }}" \
             "${{ needs.docker-build-amd64.outputs.digest }}" "${{ needs.docker-build-arm64.outputs.digest }}"
@@ -4412,15 +4415,21 @@ jobs:
 
       - name: Create and push UBI9 multi-arch manifest
         id: manifest
+        env:
+          # With REQUIRE_SIGNATURES on, latest moves only once the index is signed.
+          HOLD_LATEST: ${{ vars.REQUIRE_SIGNATURES == 'true' }}
         run: |
           ./.github/workflows/scripts/create-docker-manifest-ubi9.sh "${{ needs.detect-changes.outputs.transport-version }}" \
             "${{ needs.docker-build-ubi9-amd64.outputs.digest }}" "${{ needs.docker-build-ubi9-arm64.outputs.digest }}"
 
-  # Signs the release index on Docker Hub and GHCR, one job per flavor. No
-  # release job waits on these. A failure shows as a failed job and leaves the
-  # release as it is; re-running the job signs the same digest.
-  # vars.REQUIRE_SIGNATURES fails the script on a missing signature;
-  # vars.SKIP_SIGNING (a reason) skips signing.
+  # Signs the release index on Docker Hub and GHCR, one job per flavor. In the
+  # default mode no release job waits on these. With vars.REQUIRE_SIGNATURES
+  # "true", latest and the deploy pins move only once the index is signed
+  # (docker-promote-latest, pin-deploy-templates-signed). A failure shows as a
+  # failed job and is repaired with docker-image-repair.yml; in strict mode,
+  # re-run this job afterwards so the held latest and pins move.
+  # vars.SKIP_SIGNING (a reason) skips signing; with REQUIRE_SIGNATURES it holds
+  # latest and the pins for as long as it is set, since nothing is signed.
   docker-sign:
     needs: [detect-changes, docker-build-amd64, docker-manifest, release-commit]
     if: "always() && needs.docker-manifest.result == 'success' && needs.docker-manifest.outputs.index-digest != ''"
@@ -4491,7 +4500,7 @@ jobs:
         env:
           VERSION: ${{ needs.detect-changes.outputs.transport-version }}
         run: |
-          echo "::error title=Image unsigned::Alpine v${VERSION} is published without a signature on every registry; re-run this job to sign the same digest"
+          echo "::error title=Image unsigned::Alpine v${VERSION} is published without a signature on every registry; run docker-image-repair.yml for this version, then re-run this job if REQUIRE_SIGNATURES holds latest and the pins"
           exit 1
 
   docker-sign-ubi9:
@@ -4564,8 +4573,75 @@ jobs:
         env:
           VERSION: ${{ needs.detect-changes.outputs.transport-version }}
         run: |
-          echo "::error title=Image unsigned::UBI9 v${VERSION} is published without a signature on every registry; re-run this job to sign the same digest"
+          echo "::error title=Image unsigned::UBI9 v${VERSION} is published without a signature on every registry; run docker-image-repair.yml for this version, then re-run this job if REQUIRE_SIGNATURES holds latest and the pins"
           exit 1
+
+  # With REQUIRE_SIGNATURES on, the manifest jobs leave latest and latest-ubi9
+  # where they are; this job moves them once each index is signed.
+  docker-promote-latest:
+    needs: [detect-changes, docker-manifest, docker-manifest-ubi9, docker-sign, docker-sign-ubi9]
+    if: "always() && vars.REQUIRE_SIGNATURES == 'true' && (needs.docker-sign.outputs.signature == 'signed' || needs.docker-sign-ubi9.outputs.signature == 'signed')"
+    runs-on: builder-8-32
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@fe104658747b27e96e4f7e80cd0a94068e53901d # v2.16.1
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            auth.docker.io:443
+            ghcr.io:443
+            github.com:443
+            pkg-containers.githubusercontent.com:443
+            production.cloudflare.docker.com:443
+            production.cloudfront.docker.com:443
+            registry-1.docker.io:443
+
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Setup Docker Buildx
+        uses: step-security/setup-buildx-action@f931205d68723ad9589fd2a7e2ece238bf9de341 # v4.0.0
+
+      - name: Log in to Docker Hub
+        uses: step-security/docker-login-action@870af644803bf9f204aed474adbad2958fec048b # v4.1.0
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      - name: Log in to GitHub Container Registry
+        uses: step-security/docker-login-action@870af644803bf9f204aed474adbad2958fec048b # v4.1.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Move latest to the signed indexes
+        env:
+          VERSION: ${{ needs.detect-changes.outputs.transport-version }}
+          ALPINE_SIGNATURE: ${{ needs.docker-sign.outputs.signature }}
+          ALPINE_DIGEST: ${{ needs.docker-manifest.outputs.index-digest }}
+          UBI9_SIGNATURE: ${{ needs.docker-sign-ubi9.outputs.signature }}
+          UBI9_DIGEST: ${{ needs.docker-manifest-ubi9.outputs.index-digest }}
+        run: |
+          # Each flavor is promoted on its own: a failure on one still lets the
+          # other move, and the step fails afterwards if either failed.
+          failed=""
+          if [[ "$ALPINE_SIGNATURE" == "signed" ]]; then
+            FLAVOR=alpine INDEX_DIGEST="$ALPINE_DIGEST" ./.github/workflows/scripts/promote-docker-latest.sh || failed="$failed latest"
+          fi
+          if [[ "$UBI9_SIGNATURE" == "signed" ]]; then
+            FLAVOR=ubi9 INDEX_DIGEST="$UBI9_DIGEST" ./.github/workflows/scripts/promote-docker-latest.sh || failed="$failed latest-ubi9"
+          fi
+          if [[ -n "$failed" ]]; then
+            echo "::error title=Promotion failed::v${VERSION}: could not move${failed}; re-run this job"
+            exit 1
+          fi
 
   # Push Mintlify changelog
   push-mintlify-changelog:
@@ -4649,7 +4725,7 @@ jobs:
   # "tag already exists" detection does not block the retry).
   pin-deploy-templates:
     needs: [check-skip, detect-changes, docker-manifest, push-mintlify-changelog]
-    if: "always() && needs.check-skip.outputs.should-skip != 'true' && needs.detect-changes.outputs.docker-needs-release == 'true' && needs.docker-manifest.result == 'success' && (needs.push-mintlify-changelog.result == 'success' || needs.push-mintlify-changelog.result == 'failure' || needs.push-mintlify-changelog.result == 'skipped')"
+    if: "always() && needs.check-skip.outputs.should-skip != 'true' && needs.detect-changes.outputs.docker-needs-release == 'true' && needs.docker-manifest.result == 'success' && (needs.push-mintlify-changelog.result == 'success' || needs.push-mintlify-changelog.result == 'failure' || needs.push-mintlify-changelog.result == 'skipped') && vars.REQUIRE_SIGNATURES != 'true'"
     runs-on: builder-8-32
     timeout-minutes: 10
     steps:
@@ -4670,6 +4746,41 @@ jobs:
         run: |
           ./.github/workflows/scripts/bump-deploy-image-tags.sh "${{ needs.detect-changes.outputs.transport-version }}" main
 
+  # The same pin for strict mode: with vars.REQUIRE_SIGNATURES "true" the pins
+  # move only once the Alpine index is signed. It waits on docker-sign, which
+  # the default-mode job above never does, so a slow or stuck signer cannot
+  # delay the pins unless signatures are required.
+  pin-deploy-templates-signed:
+    needs: [check-skip, detect-changes, docker-manifest, push-mintlify-changelog, docker-sign]
+    if: "always() && needs.check-skip.outputs.should-skip != 'true' && needs.detect-changes.outputs.docker-needs-release == 'true' && needs.docker-manifest.result == 'success' && (needs.push-mintlify-changelog.result == 'success' || needs.push-mintlify-changelog.result == 'failure' || needs.push-mintlify-changelog.result == 'skipped') && vars.REQUIRE_SIGNATURES == 'true' && needs.docker-sign.outputs.signature == 'signed'"
+    runs-on: builder-8-32
+    timeout-minutes: 10
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@fe104658747b27e96e4f7e80cd0a94068e53901d # v2.16.1
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            github.com:443
+
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GH_TOKEN }}
+
+      # This job can run long after its release (a re-run once the signature
+      # was repaired). The pins are decided from the branch as it is now, not
+      # from the commit that started the run, so a newer pin is never rolled back.
+      - name: Move to the branch tip
+        env:
+          BRANCH: ${{ github.ref_name }}
+        run: git pull --ff-only origin "$BRANCH"
+
+      - name: Pin deploy templates and examples to this release
+        run: |
+          ./.github/workflows/scripts/bump-deploy-image-tags.sh "${{ needs.detect-changes.outputs.transport-version }}" main
+
   # dev is the branch a clone checks out, so its deploy pins follow the release
   # too: the same script and rules, with dev as the destination. A job of its
   # own, after the bump on the release branch, so nothing here can fail that
@@ -4679,6 +4790,37 @@ jobs:
   pin-deploy-templates-dev:
     needs: [check-skip, detect-changes, pin-deploy-templates]
     if: "always() && needs.check-skip.outputs.should-skip != 'true' && needs.pin-deploy-templates.result == 'success'"
+    runs-on: builder-8-32
+    timeout-minutes: 10
+    continue-on-error: true
+    outputs:
+      result: ${{ steps.bump.outputs.result }}
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@fe104658747b27e96e4f7e80cd0a94068e53901d # v2.16.1
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            github.com:443
+
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GH_TOKEN }}
+
+      - name: Pin deploy templates and examples on dev to this release
+        id: bump
+        run: |
+          ./.github/workflows/scripts/bump-deploy-image-tags-optional.sh "${{ needs.detect-changes.outputs.transport-version }}" dev
+
+  # The dev pin bump for strict mode: the same job, after the strict pin job
+  # instead of the default one, so dev's pins follow a release whose pins
+  # waited on its signature. Nothing waits on it, so a slow or stuck signer
+  # cannot delay the release notification in either mode.
+  pin-deploy-templates-dev-signed:
+    needs: [check-skip, detect-changes, pin-deploy-templates-signed]
+    if: "always() && needs.check-skip.outputs.should-skip != 'true' && needs.pin-deploy-templates-signed.result == 'success'"
     runs-on: builder-8-32
     timeout-minutes: 10
     continue-on-error: true

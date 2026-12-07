@@ -106,6 +106,19 @@ for wf, baseline in BASELINE.items():
         ref, rest = m.group(1), m.group(2)
         if not re.match(r"^[^@]+@[0-9a-f]{40}$", ref) or not re.search(r"#\s*v?\d", rest):
             problems.append(f"SL-4 {wf}:{i}: '{line.strip()}' is not pinned by SHA with a version comment")
+# Workflows that are not release workflows but sign: no workflow-level
+# id-token, every action pinned.
+for wf in ("docker-image-repair.yml",):
+    path = os.path.join(wf_dir, wf)
+    if not os.path.exists(path):
+        continue
+    text = open(path).read()
+    if (yaml.safe_load(text).get("permissions") or {}).get("id-token"):
+        problems.append(f"SL-2 {wf}: id-token granted at workflow level")
+    for i, line in enumerate(text.splitlines() if check_pins else [], 1):
+        m = re.match(r"^\s*-?\s*uses:\s*(\S+)(.*)$", line)
+        if m and not m.group(1).startswith("./") and (not re.match(r"^[^@]+@[0-9a-f]{40}$", m.group(1)) or not re.search(r"#\s*v?\d", m.group(2))):
+            problems.append(f"SL-4 {wf}:{i}: '{line.strip()}' is not pinned by SHA with a version comment")
 print("\n".join(problems))
 sys.exit(1 if problems else 0)
 PY
@@ -231,6 +244,17 @@ add_job "$WORK/tagpin/release-cli.yml" '  sign-cli:
       - uses: sigstore/cosign-installer@v3'
 lint "$WORK/tagpin" > "$WORK/tagpin.log" 2>&1 && fail "SL-4 a tag-pinned action passed"
 grep -q "^SL-4 " "$WORK/tagpin.log" || fail "SL-4 tagpin: wrong finding: $(cat "$WORK/tagpin.log")"
+
+# SL-2 and SL-4 on the repair workflow.
+fixture repairperm
+cp "$WF_DIR/docker-image-repair.yml" "$WORK/repairperm/"
+sed -i 's/^permissions:$/permissions:\n  id-token: write/' "$WORK/repairperm/docker-image-repair.yml"
+lint "$WORK/repairperm" > "$WORK/repairperm.log" 2>&1 && fail "SL-2 workflow-level id-token on the repair workflow passed"
+grep -q "^SL-2 docker-image-repair.yml" "$WORK/repairperm.log" || fail "SL-2 repair workflow: wrong finding: $(cat "$WORK/repairperm.log")"
+fixture repairpin
+sed 's|uses: actions/checkout@[0-9a-f]* # v[0-9.]*|uses: actions/checkout@v6|' "$WF_DIR/docker-image-repair.yml" > "$WORK/repairpin/docker-image-repair.yml"
+lint "$WORK/repairpin" > "$WORK/repairpin.log" 2>&1 && fail "SL-4 a tag-pinned action in the repair workflow passed"
+grep -q "^SL-4 docker-image-repair.yml" "$WORK/repairpin.log" || fail "SL-4 repair workflow: wrong finding: $(cat "$WORK/repairpin.log")"
 
 if [[ "$FAILED" -ne 0 ]]; then echo "release-signing-lint.test.sh: FAILED" >&2; exit 1; fi
 echo "release-signing-lint.test.sh: all cases passed"

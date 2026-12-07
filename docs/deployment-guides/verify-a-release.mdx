@@ -26,6 +26,8 @@ Both registries hold the same multi-arch index (linux/amd64 and linux/arm64) und
 | Issuer | `https://token.actions.githubusercontent.com` |
 | Identity | `https://github.com/maximhq/bifrost/.github/workflows/release-pipeline.yml@refs/heads/main` |
 
+A signature added later by the maintainers' repair workflow (when signing failed during the release) carries the identity `https://github.com/maximhq/bifrost/.github/workflows/docker-image-repair.yml@refs/heads/main` instead. Both are workflows of `maximhq/bifrost` on `main`.
+
 ## Verify an image
 
 Alpine:
@@ -47,6 +49,12 @@ cosign verify \
   "docker.io/maximhq/bifrost:v${VERSION}-ubi9"
 ```
 
+To accept a signature from either the release pipeline or the repair workflow, replace `--certificate-identity` with:
+
+```bash
+--certificate-identity-regexp '^https://github\.com/maximhq/bifrost/\.github/workflows/(release-pipeline|docker-image-repair)\.yml@refs/heads/main$'
+```
+
 The same commands work for `ghcr.io/maximhq/bifrost`. The output names the verified digest. Deploy by that digest (`docker.io/maximhq/bifrost@sha256:<digest>`) so the runtime pulls exactly the signed index; a tag can move, a digest cannot.
 
 ## Read the SBOM and provenance
@@ -60,6 +68,23 @@ The provenance names the `maximhq/bifrost` commit each platform image was built 
 
 ## When a signature is missing
 
-Signing never blocks a release: if it fails, the release is published as usual and the pipeline reports the missing signature. The maintainers then sign the same digest later. Until a release verifies, do not treat it as signed.
+By default signing never blocks a release: if it fails, the release is published as usual, the pipeline reports the missing signature, and the maintainers sign the same digest later with the repair workflow. Until a release verifies, do not treat it as signed.
 
 Only releases run from `main` are signed. A release dispatched from another branch publishes its images as before, but its signing identity is not the one given above, so it is reported as unsigned and does not verify.
+
+### Release modes (for maintainers)
+
+The repository variable `REQUIRE_SIGNATURES` selects what a missing signature does:
+
+| Artifact | Default (variable unset) | Strict (`REQUIRE_SIGNATURES=true`) |
+|---|---|---|
+| Image tags `v<version>` and `v<version>-ubi9` | published | published |
+| `latest` and `latest-ubi9` | move with the release | move only after that flavor's index is signed on every registry |
+| One-click deploy pins | move with the release | move only after the Alpine index is signed |
+
+`SKIP_SIGNING` (a reason) turns signing off. In strict mode that holds `latest` and the pins for as long as it is set, because nothing gets signed; unset one of the two variables to release.
+
+To recover an unsigned image release:
+
+1. Run the **Repair Docker Image Signatures** workflow from `main` for the version and flavor. It signs the index the release published on both registries and restores a missing GHCR copy. It does not move `latest` or the deploy pins.
+2. In strict mode, then re-run the failed `docker-sign` job (or `docker-sign-ubi9`) of the original release run. It finds the repaired signature, and the jobs that wait on it (`docker-promote-latest`, `pin-deploy-templates-signed`) move `latest` and the pins.
