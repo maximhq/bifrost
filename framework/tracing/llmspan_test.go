@@ -1240,3 +1240,58 @@ func TestResponsesReasoningPrefersSummaryOverContentBlocks(t *testing.T) {
 		t.Fatalf("got = %+v, want only the summary", got)
 	}
 }
+
+// responsesReasoningBenchResponse is a Responses output with one reasoning item
+// and one answer message. withSummary sets the reasoning summary as OpenAI
+// does; without it the thinking is only in reasoning_text content blocks, as
+// Anthropic, Gemini and Bedrock return it.
+func responsesReasoningBenchResponse(withSummary bool) *schemas.BifrostResponse {
+	reasoning := &schemas.ResponsesReasoning{Summary: []schemas.ResponsesReasoningSummary{}}
+	if withSummary {
+		reasoning.Summary = []schemas.ResponsesReasoningSummary{{
+			Type: schemas.ResponsesReasoningContentBlockTypeSummaryText,
+			Text: "The number factors as 13 times 17.",
+		}}
+	}
+	return &schemas.BifrostResponse{ResponsesResponse: &schemas.BifrostResponsesResponse{
+		ID:    schemas.Ptr("resp_bench"),
+		Model: "claude-haiku-5-5",
+		Output: []schemas.ResponsesMessage{
+			{
+				Type: schemas.Ptr(schemas.ResponsesMessageTypeReasoning),
+				Role: schemas.Ptr(schemas.ResponsesInputMessageRoleAssistant),
+				Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{
+					{Type: schemas.ResponsesOutputMessageContentTypeReasoning, Text: schemas.Ptr("221 factors as 13 times 17, ")},
+					{Type: schemas.ResponsesOutputMessageContentTypeReasoning, Text: schemas.Ptr("so it is not prime.")},
+				}},
+				ResponsesReasoning: reasoning,
+			},
+			{
+				Type: schemas.Ptr(schemas.ResponsesMessageTypeMessage),
+				Role: schemas.Ptr(schemas.ResponsesInputMessageRoleAssistant),
+				Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{{
+					Type: schemas.ResponsesOutputMessageContentTypeText,
+					Text: schemas.Ptr("No, 221 = 13 x 17."),
+				}}},
+			},
+		},
+	}}
+}
+
+func benchmarkResponsesReasoningSpan(b *testing.B, withSummary bool) {
+	resp := responsesReasoningBenchResponse(withSummary)
+	req := &schemas.BifrostRequest{RequestType: schemas.ResponsesRequest}
+	opts := SpanBuildOptions{WantContent: true}
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = BuildLLMSpanData(req, resp, nil, opts).Attributes()
+	}
+}
+
+func BenchmarkBuildLLMSpanDataResponsesReasoningTextBlocks(b *testing.B) {
+	benchmarkResponsesReasoningSpan(b, false)
+}
+
+func BenchmarkBuildLLMSpanDataResponsesReasoningSummary(b *testing.B) {
+	benchmarkResponsesReasoningSpan(b, true)
+}
