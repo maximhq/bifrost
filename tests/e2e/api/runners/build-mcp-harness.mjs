@@ -12892,12 +12892,11 @@ const AUTH73 = folder("AUTH-73 aws_sigv4 refuses a redirect without repeating it
   sigv4Auth("AUTH-73", "auth73o", { region: "us-east-1", service: "execute-api" }),
   mockPost("AUTH-73", "auth73o", "routes/add", `setup: auth73o answers GET /pets/7 with a 307 to auth73b with ${AUTH73_SECRET} in the query`, { route: { method: "GET", path: "/pets/7", status: 307, headers: { Location: `${CHAOS}/s/auth73b/rest/pets/7?token=${AUTH73_SECRET}` } } }),
   createExpect("AUTH-73", "setup: create an aws_sigv4 OpenAPI client on auth73o's REST surface", oasClient("auth73-o", "auth73o", "auth73o", { auth_type: "aws_sigv4", aws_sigv4: { region: "us-east-1", service: "execute-api" } }), [A.status(200)]),
-  execArgs("AUTH-73", "an OpenAPI call answered with a redirect fails with the fixed refusal and never names the redirect target", "auth73o-getPetById", { petId: "7" }, [A.status(200), A.custom("the tool result is an error naming the fixed refusal, not the redirect target", [
+  execArgs("AUTH-73", "an OpenAPI call answered with a redirect fails with the fixed refusal and no URL", "auth73o-getPetById", { petId: "7" }, [A.status(200), A.custom("the tool result is an error with the fixed refusal alone", [
     "var b = pm.response.json();",
     "pm.expect(b.is_error, 'body: ' + pm.response.text()).to.equal(true);",
-    "pm.expect(b.content.indexOf('request to upstream failed: Get \"'), 'body: ' + pm.response.text()).to.equal(0);",
-    "pm.expect(b.content, 'body: ' + pm.response.text()).to.include('/s/auth73o/rest/pets/7\": ');",
-    `pm.expect(b.content.endsWith(${lit(AUTH73_REDIRECT)}), 'body: ' + pm.response.text()).to.equal(true);`,
+    `pm.expect(b.content, 'body: ' + pm.response.text()).to.equal(${lit("request to upstream failed: " + AUTH73_REDIRECT)});`,
+    "pm.expect(b.content).to.not.include('/pets/7');",
     `pm.expect(b.content).to.not.include(${lit(AUTH73_SECRET)});`,
     "pm.expect(b.content).to.not.include('/s/auth73b/');",
   ])]),

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"maps"
 	"net"
 	"net/http"
@@ -754,6 +755,120 @@ func TestConnectGateFailure_KeepsOnlyTheSignerRefusal(t *testing.T) {
 	t.Cleanup(func() { _ = m.RemoveClient(config.ID) })
 	require.Error(t, err)
 	assert.ErrorIs(t, err, utils.ErrAWSSigV4OriginMismatch, "the create's error carries the signer's refusal")
+}
+
+// TestAWSSigV4ListenStreamRedirect_LogsNoURL: when the standalone GET stream of a
+// 2025-era aws_sigv4 connection meets a redirect, mcp-go logs the failure from its
+// background listener, where Bifrost never sees the error; the line names the signer's
+// fixed refusal and never the configured URL, whose query carries a marker.
+func TestAWSSigV4ListenStreamRedirect_LogsNoURL(t *testing.T) {
+	const marker = "listen-stream-marker-0123456789"
+	var logs syncBuffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
+	s := server.NewMCPServer("sigv4-listen", "1.0.0", server.WithToolCapabilities(true))
+	s.AddTool(mcpgo.NewTool("echo", mcpgo.WithDescription("echo")), func(context.Context, mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
+		return mcpgo.NewToolResultText("ok"), nil
+	})
+	streamable := server.NewStreamableHTTPServer(s, server.WithStreamableHTTPProtocolVersions(mcpgo.ProtocolVersion20250618))
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			http.Redirect(w, r, "http://127.0.0.1:1/elsewhere", http.StatusTemporaryRedirect)
+			return
+		}
+		streamable.ServeHTTP(w, r)
+	}))
+	t.Cleanup(upstream.Close)
+
+	withStaticAWSEnv(t)
+	config := &schemas.MCPClientConfig{
+		ID: "client-sigv4-listen", Name: "sigv4_listen", AuthType: schemas.MCPAuthTypeAWSSigV4, ConnectionType: schemas.MCPConnectionTypeHTTP,
+		ConnectionString: schemas.NewSecretVar(upstream.URL + "/mcp?marker=" + marker), NeedsSessionStickiness: schemas.Ptr(true), ToolsToExecute: schemas.WhiteList{"*"},
+		AWSSigV4: &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("us-mcp-test-31")},
+	}
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(config), nil, &recordingLogger{}, nil)
+	require.NoError(t, m.AddClient(context.Background(), config.ID))
+	t.Cleanup(func() { _ = m.RemoveClient(config.ID) })
+
+	require.Eventually(t, func() bool { return strings.Contains(logs.String(), utils.ErrAWSSigV4Redirect.Error()) }, 5*time.Second, 50*time.Millisecond, "the listener logged the refusal: %s", logs.String())
+	assert.NotContains(t, logs.String(), marker)
+	assert.NotContains(t, logs.String(), upstream.URL)
+}
+
+// TestSignerSafeLogHandler_StripsEveryForm: whatever form a signer refusal takes in a log
+// record (the message, a string attribute, an error formatted into another error, a typed
+// error, an attribute in a group or added with WithAttrs), the request URL net/http quoted
+// before it is removed and the signer's text is kept; other fields are left as they are.
+func TestSignerSafeLogHandler_StripsEveryForm(t *testing.T) {
+	const marker = "log-form-marker-0123456789"
+	typed := &url.Error{Op: "Get", URL: "http://127.0.0.1:9/mcp?marker=" + marker, Err: utils.ErrAWSSigV4Redirect}
+	text := typed.Error()
+	var out syncBuffer
+	logger := slog.New(signerSafeLogHandler{slog.NewTextHandler(&out, nil)})
+	logger.With("added", text).Error("failed to listen: "+text,
+		"err", typed,
+		"formatted", fmt.Errorf("failed to send request: %v", typed),
+		"error", text,
+		slog.Group("nested", "error", text),
+		"status", 307,
+	)
+	got := out.String()
+	assert.NotContains(t, got, marker)
+	assert.NotContains(t, got, "127.0.0.1:9")
+	assert.Equal(t, 6, strings.Count(got, utils.ErrAWSSigV4Redirect.Error()), "the signer's text stays in every field: %s", got)
+	assert.Contains(t, got, "status=307")
+}
+
+// TestAWSSigV4SSEStreamRedirect_LogsNoURL: an aws_sigv4 SSE client whose stream meets a
+// redirect logs nothing that names the configured URL, whose query carries a marker, and
+// neither does the create's error.
+func TestAWSSigV4SSEStreamRedirect_LogsNoURL(t *testing.T) {
+	const marker = "sse-stream-marker-0123456789"
+	var logs syncBuffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://127.0.0.1:1/elsewhere", http.StatusTemporaryRedirect)
+	}))
+	t.Cleanup(upstream.Close)
+	withStaticAWSEnv(t)
+	config := &schemas.MCPClientConfig{
+		ID: "client-sigv4-sse-listen", Name: "sigv4_sse_listen", AuthType: schemas.MCPAuthTypeAWSSigV4, ConnectionType: schemas.MCPConnectionTypeSSE,
+		ConnectionString: schemas.NewSecretVar(upstream.URL + "/sse?marker=" + marker), ToolsToExecute: schemas.WhiteList{"*"},
+		AWSSigV4: &schemas.MCPAWSSigV4Config{Region: schemas.NewSecretVar("us-mcp-test-32")},
+	}
+	recorder := &recordingLogger{}
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(config), nil, recorder, nil)
+	err := m.AddClient(context.Background(), config.ID)
+	t.Cleanup(func() { _ = m.RemoveClient(config.ID) })
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), utils.ErrAWSSigV4Redirect.Error())
+	for _, text := range []string{err.Error(), logs.String(), recorder.all()} {
+		assert.NotContains(t, text, marker)
+	}
+}
+
+// syncBuffer is a bytes.Buffer safe for concurrent writes and reads.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+// Write appends p.
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+// String returns what was written so far.
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }
 
 // TestAWSSigV4SignerFailures_NameNoURLOrCredentialText: a redirect whose Location carries
