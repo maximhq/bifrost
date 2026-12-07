@@ -1939,6 +1939,8 @@ func footprintContext(reqType schemas.RequestType, i int) *schemas.BifrostContex
 	ctx.SetValue(activeRequestTypeKey, reqType)
 	ctx.SetValue(schemas.BifrostContextKeyGovernanceVirtualKeyID, fmt.Sprintf("%s%012d", footprintKeyPrefix, i))
 	ctx.SetValue(schemas.BifrostContextKeyGovernanceVirtualKeyName, "user-"+strconv.Itoa(i)+"-key")
+	ctx.SetValue(schemas.BifrostContextKeyUserID, fmt.Sprintf("%s%012d", footprintKeyPrefix, i)) // counted by footprintSink too
+	ctx.SetValue(schemas.BifrostContextKeyUserName, "Example User "+strconv.Itoa(i))
 	ctx.SetValue(schemas.BifrostContextKeySelectedKeyID, "11111111-0000-4000-8000-000000000001")
 	ctx.SetValue(schemas.BifrostContextKeySelectedKeyName, "openai-primary")
 	ctx.SetValue(schemas.BifrostContextKeyGovernanceTeamID, "22222222-0000-4000-8000-000000000002")

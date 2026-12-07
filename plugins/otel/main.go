@@ -121,6 +121,12 @@ type Profile struct {
 	// CustomLabels names extra metric labels, resolved per request from the x-bf-dim-*
 	// dimensions or a context key of the same name. Needs MetricsEnabled.
 	CustomLabels []string `json:"custom_labels,omitempty"`
+	// Adds virtual_key_id and virtual_key_name to the metrics. Off by default: series then
+	// grow with the number of virtual keys.
+	VirtualKeyLabelsEnabled bool `json:"virtual_key_labels_enabled,omitempty"`
+	// Adds user_id and user_name to the LLM metrics. Off by default: series then grow with
+	// the number of users.
+	UserLabelsEnabled bool `json:"user_labels_enabled,omitempty"`
 
 	// RequestHeaders lists request-header name patterns (exact or wildcard like "x-custom-*"
 	// or "*") whose captured values are attached to the root span as attributes.
@@ -309,6 +315,8 @@ type profileForStorage struct {
 	MetricsPushInterval              int               `json:"metrics_push_interval,omitempty"`
 	OverheadBreakdownEnabled         bool              `json:"overhead_breakdown_enabled,omitempty"`
 	CustomLabels                     []string          `json:"custom_labels,omitempty"`
+	VirtualKeyLabelsEnabled          bool              `json:"virtual_key_labels_enabled,omitempty"`
+	UserLabelsEnabled                bool              `json:"user_labels_enabled,omitempty"`
 	RequestHeaders                   []string          `json:"request_headers,omitempty"`
 	DisableContentLogging            bool              `json:"disable_content_logging,omitempty"`
 	ApplyTraceDimensionsToChildSpans bool              `json:"apply_trace_dimensions_to_child_spans,omitempty"`
@@ -357,6 +365,8 @@ func (c *Config) MarshalForStorage() ([]byte, error) {
 			MetricsPushInterval:              p.MetricsPushInterval,
 			OverheadBreakdownEnabled:         p.OverheadBreakdownEnabled,
 			CustomLabels:                     p.CustomLabels,
+			VirtualKeyLabelsEnabled:          p.VirtualKeyLabelsEnabled,
+			UserLabelsEnabled:                p.UserLabelsEnabled,
 			RequestHeaders:                   p.RequestHeaders,
 			DisableContentLogging:            p.DisableContentLogging,
 			ApplyTraceDimensionsToChildSpans: p.ApplyTraceDimensionsToChildSpans,
@@ -716,6 +726,9 @@ func (p *OtelPlugin) buildTarget(index int, profile *Profile) (*otelTarget, erro
 			TLSCACert:    profile.TLSCACert,
 			Insecure:     profile.Insecure,
 			PushInterval: pushInterval,
+
+			VirtualKeyLabels: profile.VirtualKeyLabelsEnabled,
+			UserLabels:       profile.UserLabelsEnabled,
 		}
 		target.metricsExporter, err = NewMetricsExporter(p.ctx, metricsConfig)
 		if err != nil {
@@ -872,17 +885,19 @@ func (p *OtelPlugin) PostLLMHook(ctx *schemas.BifrostContext, resp *schemas.Bifr
 	// Same dimensions as the trace-derived metrics (so the cache-hit counter shares labels
 	// with every other bifrost_* OTEL metric), but sourced from context — a short-circuited
 	// cache hit has no span to read.
-	attrs := append(buildContextAttrs(ctx, resp, bifrostErr), attribute.String("cache_type", cacheType))
-
+	// Built per target: each profile applies its own label settings and custom labels.
 	for _, t := range p.targets {
-		if t.metricsExporter == nil {
+		m := t.metricsExporter
+		if m == nil {
 			continue
 		}
-		targetAttrs := attrs
+		attrs := m.userAttrs(m.labels(buildContextAttrs(ctx, resp, bifrostErr)),
+			bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyUserID), bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyUserName))
+		attrs = append(attrs, attribute.String("cache_type", cacheType))
 		if len(t.customLabels) > 0 {
-			targetAttrs = append(attrs[:len(attrs):len(attrs)], customLabelAttrsFromContext(ctx, t.customLabels)...)
+			attrs = append(attrs, customLabelAttrsFromContext(ctx, t.customLabels)...)
 		}
-		t.metricsExporter.RecordCacheHit(ctx, targetAttrs...)
+		m.RecordCacheHit(ctx, attrs...)
 	}
 
 	return resp, bifrostErr, nil
@@ -1274,6 +1289,14 @@ func buildSpanAttrs(span *schemas.Span) []attribute.KeyValue {
 	})
 }
 
+// spanLabels is buildSpanAttrs with the exporter's label settings applied.
+func (m *MetricsExporter) spanLabels(span *schemas.Span) []attribute.KeyValue {
+	e, attrs := span.Enrichment, span.Attributes
+	return m.userAttrs(m.labels(buildSpanAttrs(span)),
+		enrichedStr(e, attrs, schemas.AttrBifrostUserID, func(e *schemas.SpanEnrichment) string { return e.UserID }),
+		enrichedStr(e, attrs, schemas.AttrBifrostUserName, func(e *schemas.SpanEnrichment) string { return e.UserName }))
+}
+
 // enrichedStr prefers the typed dimension, falling back to the attribute key.
 func enrichedStr(e *schemas.SpanEnrichment, attrs map[string]any, key string, pick func(*schemas.SpanEnrichment) string) string {
 	if e != nil {
@@ -1432,7 +1455,7 @@ func (p *OtelPlugin) recordMCPMetricsFromTrace(ctx context.Context, exporter *Me
 		if schemas.GetStringAttr(span.Attributes, schemas.AttrMCPMethodName) == "" {
 			continue
 		}
-		mcpAttrs := append(buildMCPSpanAttrs(span), custom...)
+		mcpAttrs := append(exporter.labels(buildMCPSpanAttrs(span)), custom...)
 		if span.Status == schemas.SpanStatusError {
 			errorType := schemas.GetStringAttr(span.Attributes, schemas.AttrErrorTypeSpec)
 			if errorType == "" {
@@ -1489,7 +1512,7 @@ func (p *OtelPlugin) recordA2AMetricsFromTrace(ctx context.Context, exporter *Me
 		if schemas.GetStringAttr(span.Attributes, schemas.AttrBifrostA2AOperationName) == "" {
 			continue
 		}
-		a2aAttrs := append(buildA2ASpanAttrs(span), custom...)
+		a2aAttrs := append(exporter.labels(buildA2ASpanAttrs(span)), custom...)
 		if span.Status == schemas.SpanStatusError {
 			errorType := schemas.GetStringAttr(span.Attributes, schemas.AttrErrorTypeSpec)
 			if errorType == "" {
@@ -1545,7 +1568,7 @@ func (p *OtelPlugin) recordRelayMetricsFromTrace(ctx context.Context, exporter *
 		if schemas.GetStringAttr(span.Attributes, schemas.AttrBifrostRelayName) == "" {
 			continue
 		}
-		relayAttrs := append(buildRelaySpanAttrs(span), custom...)
+		relayAttrs := append(exporter.labels(buildRelaySpanAttrs(span)), custom...)
 		// A settled job's charge counts toward relay cost, but it is no call: no duration or overhead.
 		if settled, _ := span.Attributes[schemas.AttrBifrostRelayJobSettlement].(bool); settled {
 			if cost, ok := schemas.GetFloat64AttrOK(span.Attributes, schemas.AttrBifrostRelayCost); ok && cost > 0 {
@@ -1610,7 +1633,7 @@ func (p *OtelPlugin) recordMetricsFromTrace(ctx context.Context, exporter *Metri
 			continue
 		}
 
-		spanAttrs := append(buildSpanAttrs(span), custom...)
+		spanAttrs := append(exporter.spanLabels(span), custom...)
 
 		exporter.RecordUpstreamRequest(ctx, spanAttrs...)
 
@@ -1654,13 +1677,13 @@ func (p *OtelPlugin) recordMetricsFromTrace(ctx context.Context, exporter *Metri
 		if labelSpan == nil {
 			labelSpan = trace.RootSpan
 		}
-		exporter.RecordOverheadLatency(ctx, overheadMicros, append(buildSpanAttrs(labelSpan), custom...)...)
+		exporter.RecordOverheadLatency(ctx, overheadMicros, append(exporter.spanLabels(labelSpan), custom...)...)
 
 		// Same overhead, split by overhead_component. Same base attrs as the scalar above,
 		// so the components sum to it per label set.
 		if recordOverheadBreakdown {
 			for component, micros := range overhead.ComputeForMetrics(trace) {
-				attrs := append(append(buildSpanAttrs(labelSpan), custom...), attribute.String("overhead_component", component))
+				attrs := append(append(exporter.spanLabels(labelSpan), custom...), attribute.String("overhead_component", component))
 				exporter.RecordOverheadComponent(ctx, micros, attrs...)
 			}
 		}
@@ -1681,7 +1704,7 @@ func (p *OtelPlugin) recordMetricsFromTrace(ctx context.Context, exporter *Metri
 		return
 	}
 
-	otelAttrs := append(buildSpanAttrs(finalSpan), custom...)
+	otelAttrs := append(exporter.spanLabels(finalSpan), custom...)
 
 	// Record retries used for this request. Read off the final span (the last attempt's
 	// attempt index) so the value is "total retries used", matching the Prometheus side.

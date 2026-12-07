@@ -1948,6 +1948,8 @@ export const otelConfigSchema = z
 		metrics_enabled: z.boolean().default(false),
 		// Export per-component Bifrost overhead latency as a histogram.
 		overhead_breakdown_enabled: z.boolean().default(false),
+		virtual_key_labels_enabled: z.boolean().default(false),
+		user_labels_enabled: z.boolean().default(false),
 		metrics_endpoint: secretVarSchema.optional(),
 		metrics_push_interval: z.number().int().min(1).max(300).default(15),
 		// Extra metric labels, resolved per request from x-bf-dim-* or a plugin-set value.

@@ -7070,6 +7070,16 @@
           },
           "description": "Extra label names to add to the metrics this profile exports, except the http_* metrics. Each label takes its value from the matching x-bf-dim-<name> request header, or from a request context value of the same name set by a plugin; it is empty when neither is present. Names that Bifrost already emits are ignored. Requires metrics_enabled."
         },
+        "virtual_key_labels_enabled": {
+          "type": "boolean",
+          "description": "Add virtual_key_id and virtual_key_name to this profile's metrics. Off by default: the metrics SDK keeps a limited number of label sets per metric (2,000 by default) and merges every further one into a single series with no labels, so with many virtual keys the per-provider and per-model breakdowns are lost as well.",
+          "default": false
+        },
+        "user_labels_enabled": {
+          "type": "boolean",
+          "description": "Add user_id and user_name to this profile's LLM metrics. Off by default, for the same reason as virtual_key_labels_enabled: label sets then grow with the number of users.",
+          "default": false
+        },
         "request_headers": {
           "type": "array",
           "items": {
