@@ -33,4 +33,5 @@ for plugin_dir in ./plugins/*/; do
     go work use "$plugin_dir"
   fi
 done
+./.github/workflows/scripts/bridge-weaviate-workspace.sh
 echo "✅ Go workspace initialized"

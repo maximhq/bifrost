@@ -2,14 +2,12 @@ package vectorstore
 
 import (
 	"context"
-	"net/http"
 	"slices"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/weaviate/weaviate-go-client/v5/weaviate/fault"
 )
 
 // upsertTestProperties is the schema the replace-on-existing-id tests write.
@@ -140,70 +138,6 @@ func TestVectorStoreAddReplacesExistingID(t *testing.T) {
 			t.Cleanup(func() {
 				_ = store.Delete(ctx, namespace, id)
 			})
-		})
-	}
-}
-
-// TestIsWeaviateAlreadyExists guards the narrow condition Add retries on. A 422
-// is also how Weaviate reports a property that does not fit the class schema,
-// and retrying that as a replace would swap a precise validation failure for a
-// vaguer one.
-func TestIsWeaviateAlreadyExists(t *testing.T) {
-	tests := []struct {
-		name string
-		err  error
-		want bool
-	}{
-		{
-			name: "duplicate id",
-			err: &fault.WeaviateClientError{
-				IsUnexpectedStatusCode: true,
-				StatusCode:             http.StatusUnprocessableEntity,
-				Msg:                    "id 'a1b2c3d4-0000-0000-0000-000000000000' already exists",
-			},
-			want: true,
-		},
-		{
-			name: "schema violation shares the status code",
-			err: &fault.WeaviateClientError{
-				IsUnexpectedStatusCode: true,
-				StatusCode:             http.StatusUnprocessableEntity,
-				Msg:                    "invalid object: no such prop with name 'marker' found in class",
-			},
-			want: false,
-		},
-		{
-			name: "not found",
-			err: &fault.WeaviateClientError{
-				IsUnexpectedStatusCode: true,
-				StatusCode:             http.StatusNotFound,
-				Msg:                    "object not found",
-			},
-			want: false,
-		},
-		{
-			name: "transport failure carries no status code",
-			err: &fault.WeaviateClientError{
-				DerivedFromError: context.DeadlineExceeded,
-				Msg:              "connection failed",
-			},
-			want: false,
-		},
-		{
-			name: "unrelated error",
-			err:  context.Canceled,
-			want: false,
-		},
-		{
-			name: "no error",
-			err:  nil,
-			want: false,
-		},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			assert.Equal(t, test.want, isWeaviateAlreadyExists(test.err))
 		})
 	}
 }

@@ -29517,3 +29517,35 @@ func storedMCPClient(ctx context.Context, store configstore.ConfigStore, id stri
 	config := configstore.MCPClientConfigFromTable(row)
 	return &config, nil
 }
+
+// GetVectorStoreConfigRedacted reads the Weaviate config the config store
+// holds as JSON text, as boot writes it, and hides every credential in it.
+func TestGetVectorStoreConfigRedactedParsesTheStoredWeaviateConfig(t *testing.T) {
+	ctx := context.Background()
+	store := sqliteConfigStore(t)
+	require.NoError(t, store.UpdateVectorStoreConfig(ctx, &vectorstore.Config{
+		Enabled: true,
+		Type:    vectorstore.VectorStoreTypeWeaviate,
+		Config: vectorstore.WeaviateConfig{
+			Scheme:  "https",
+			Host:    schemas.NewSecretVar("abc.weaviate.cloud"),
+			APIKey:  schemas.NewSecretVar("wcd-api-key-0123456789"),
+			Headers: map[string]string{"X-OpenAI-Api-Key": "sk-provider-key"},
+		},
+	}))
+
+	c := &Config{ConfigStore: store}
+	got, err := c.GetVectorStoreConfigRedacted(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	weaviateConfig, ok := got.Config.(*vectorstore.WeaviateConfig)
+	require.True(t, ok, "config is %T", got.Config)
+	assert.Equal(t, "abc.weaviate.cloud", weaviateConfig.Host.GetValue())
+	assert.NotContains(t, weaviateConfig.APIKey.GetValue(), "api-key")
+	assert.Equal(t, "<REDACTED>", weaviateConfig.Headers["X-OpenAI-Api-Key"])
+
+	require.NoError(t, store.UpdateVectorStoreConfig(ctx, &vectorstore.Config{Enabled: true, Type: vectorstore.VectorStoreTypeChromem, Config: vectorstore.ChromemConfig{}}))
+	got, err = c.GetVectorStoreConfigRedacted(ctx)
+	require.NoError(t, err)
+	assert.Nil(t, got, "only Weaviate configs are returned")
+}

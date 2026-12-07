@@ -1,7 +1,12 @@
 package vectorstore
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -9,14 +14,18 @@ import (
 	"testing"
 	"time"
 
-	"github.com/go-openapi/strfmt"
+	"github.com/google/uuid"
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/weaviate/weaviate-go-client/v5/weaviate"
-	"github.com/weaviate/weaviate-go-client/v5/weaviate/filters"
-	"github.com/weaviate/weaviate/entities/models"
+	weaviate "github.com/weaviate/weaviate-go-client/v6"
+	"github.com/weaviate/weaviate-go-client/v6/collections"
+	"github.com/weaviate/weaviate-go-client/v6/collections/compression"
+	"github.com/weaviate/weaviate-go-client/v6/collections/vectorindex"
+	"github.com/weaviate/weaviate-go-client/v6/data"
+	"github.com/weaviate/weaviate-go-client/v6/query/filter"
+	"github.com/weaviate/weaviate-go-client/v6/types"
 )
 
 // Test constants
@@ -55,6 +64,11 @@ func NewTestSetup(t *testing.T) *TestSetup {
 		Host:    host,
 		APIKey:  schemas.NewSecretVar("env.WEAVIATE_API_KEY"),
 		Timeout: schemas.Duration(timeout),
+	}
+	// Without WEAVIATE_GRPC_HOST the store derives the gRPC endpoint from the
+	// host (port 50051), which the compose stack exposes.
+	if grpcHost := getEnvWithDefault("WEAVIATE_GRPC_HOST", ""); grpcHost != "" {
+		config.GrpcConfig = &WeaviateGrpcConfig{Host: schemas.NewSecretVar(grpcHost), Secured: scheme == "https"}
 	}
 
 	logger := bifrost.NewDefaultLogger(schemas.LogLevelInfo)
@@ -96,53 +110,51 @@ func (ts *TestSetup) Cleanup(t *testing.T) {
 	}
 }
 
-// ensureClassExists creates the test class in Weaviate
+// ensureClassExists creates the test class in Weaviate. It is created through
+// the REST schema API in the layout classes had before named vectors (one
+// unnamed vector, word-tokenized text), so every integration test that uses it
+// also checks that the store reads and writes classes created by earlier versions.
 func (ts *TestSetup) ensureClassExists(t *testing.T) {
-	// Try to get class schema first
-	exists, err := ts.Store.client.Schema().ClassGetter().
-		WithClassName(TestClassName).
-		Do(ts.ctx)
-
-	if err == nil && exists != nil {
+	exists, err := ts.Store.client.Collections.Exists(ts.ctx, TestClassName)
+	if err == nil && exists {
 		t.Logf("Class %s already exists", TestClassName)
 		return
 	}
-
-	// Create class with minimal schema - let Weaviate auto-create properties
-	class := &models.Class{
-		Class: TestClassName,
-		Properties: []*models.Property{
-			{
-				Name:     "key",
-				DataType: []string{"text"},
-			},
-			{
-				Name:     "test_type",
-				DataType: []string{"text"},
-			},
-			{
-				Name:     "size",
-				DataType: []string{"int"},
-			},
-			{
-				Name:     "public",
-				DataType: []string{"boolean"},
-			},
-		},
-		VectorIndexConfig: map[string]interface{}{
+	createLegacyWeaviateClass(t, ts.ctx, ts.Config, map[string]any{
+		"class":           TestClassName,
+		"vectorizer":      "none",
+		"vectorIndexType": "hnsw",
+		"vectorIndexConfig": map[string]any{
 			"distance": "cosine",
 		},
+		"properties": []map[string]any{
+			{"name": "key", "dataType": []string{"text"}},
+			{"name": "test_type", "dataType": []string{"text"}},
+			{"name": "size", "dataType": []string{"int"}},
+			{"name": "public", "dataType": []string{"boolean"}},
+		},
+	})
+}
+
+// createLegacyWeaviateClass posts a class definition to the REST schema API.
+// The v6 client creates only named-vector collections, so this is how a test
+// builds a class the way earlier Bifrost versions did.
+func createLegacyWeaviateClass(t *testing.T, ctx context.Context, cfg WeaviateConfig, class map[string]any) {
+	t.Helper()
+	body, err := json.Marshal(class)
+	require.NoError(t, err)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("%s://%s/v1/schema", cfg.Scheme, cfg.Host.GetValue()), bytes.NewReader(body))
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json")
+	if key := secretValue(cfg.APIKey); key != "" {
+		req.Header.Set("Authorization", "Bearer "+key)
 	}
-
-	err = ts.Store.client.Schema().ClassCreator().
-		WithClass(class).
-		Do(ts.ctx)
-
-	if err != nil {
-		t.Logf("Warning: Failed to create test class %s: %v", TestClassName, err)
-		t.Logf("This might be due to auto-schema creation. Continuing...")
-	} else {
-		t.Logf("Created test class: %s", TestClassName)
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	respBody, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK && !strings.Contains(string(respBody), "already exists") {
+		t.Fatalf("create legacy class %v: %d %s", class["class"], resp.StatusCode, respBody)
 	}
 }
 
@@ -169,175 +181,396 @@ func (ts *TestSetup) cleanupTestData(t *testing.T) {
 // UNIT TESTS
 // ============================================================================
 
+// TestWeaviateConfig_Validation pins the configs the store refuses before it
+// dials anything: each case fails in weaviateClientOptions or weaviateVectorConfig.
 func TestWeaviateConfig_Validation(t *testing.T) {
-	logger := bifrost.NewDefaultLogger(schemas.LogLevelInfo)
+	logger := bifrost.NewDefaultLogger(schemas.LogLevelError)
 	ctx := context.Background()
 
 	tests := []struct {
-		name        string
-		config      WeaviateConfig
-		expectError bool
-		errorMsg    string
+		name     string
+		config   WeaviateConfig
+		errorMsg string
 	}{
+		{"missing scheme", WeaviateConfig{Host: schemas.NewSecretVar("localhost:8080")}, "scheme and host are required"},
+		{"missing host", WeaviateConfig{Scheme: "http"}, "scheme and host are required"},
+		{"unknown scheme", WeaviateConfig{Scheme: "grpc", Host: schemas.NewSecretVar("localhost:8080")}, "scheme must be http or https"},
+		{"invalid port", WeaviateConfig{Scheme: "http", Host: schemas.NewSecretVar("localhost:http")}, "invalid weaviate host"},
 		{
-			name: "valid config",
-			config: WeaviateConfig{
-				Scheme: "http",
-				Host:   schemas.NewSecretVar("localhost:8080"),
-			},
-			expectError: false,
+			"secured gRPC over http",
+			WeaviateConfig{Scheme: "http", Host: schemas.NewSecretVar("localhost:8080"), GrpcConfig: &WeaviateGrpcConfig{Host: schemas.NewSecretVar("localhost:50051"), Secured: true}},
+			"requires scheme https",
+		},
+		{"negative timeout", WeaviateConfig{Scheme: "http", Host: schemas.NewSecretVar("localhost:8080"), Timeout: schemas.Duration(-time.Second)}, "must not be negative"},
+		{
+			"api key and auth",
+			WeaviateConfig{Scheme: "http", Host: schemas.NewSecretVar("localhost:8080"), APIKey: schemas.NewSecretVar("key"), Auth: &WeaviateAuthConfig{BearerToken: schemas.NewSecretVar("token")}},
+			"api_key and auth are exclusive",
 		},
 		{
-			name: "missing scheme",
-			config: WeaviateConfig{
-				Host: schemas.NewSecretVar("localhost:8080"),
-			},
-			expectError: true,
-			errorMsg:    "scheme and host are required",
+			"bearer token with OIDC credentials",
+			WeaviateConfig{Scheme: "http", Host: schemas.NewSecretVar("localhost:8080"), Auth: &WeaviateAuthConfig{BearerToken: schemas.NewSecretVar("token"), ClientSecret: schemas.NewSecretVar("secret")}},
+			"cannot be combined",
 		},
 		{
-			name: "missing host",
-			config: WeaviateConfig{
-				Scheme: "http",
-			},
-			expectError: true,
-			errorMsg:    "scheme and host are required",
+			"username without password",
+			WeaviateConfig{Scheme: "http", Host: schemas.NewSecretVar("localhost:8080"), Auth: &WeaviateAuthConfig{Username: schemas.NewSecretVar("user")}},
+			"must be set together",
 		},
-		{
-			name: "with api key",
-			config: WeaviateConfig{
-				Scheme: "https",
-				Host:   schemas.NewSecretVar("cluster.weaviate.network"),
-				APIKey: schemas.NewSecretVar("test-key"),
-			},
-			expectError: false,
-		},
-		{
-			name: "with custom headers",
-			config: WeaviateConfig{
-				Scheme: "http",
-				Host:   schemas.NewSecretVar("localhost:8080"),
-				Headers: map[string]string{
-					"Custom-Header": "value",
-				},
-			},
-			expectError: false,
-		},
+		{"empty auth block", WeaviateConfig{Scheme: "http", Host: schemas.NewSecretVar("localhost:8080"), Auth: &WeaviateAuthConfig{}}, "auth needs"},
+		{"unknown index type", WeaviateConfig{Scheme: "http", Host: schemas.NewSecretVar("localhost:8080"), VectorIndex: &WeaviateVectorIndexConfig{Type: "ivf"}}, "must be hnsw or flat"},
+		{"hnsw settings on flat", WeaviateConfig{Scheme: "http", Host: schemas.NewSecretVar("localhost:8080"), VectorIndex: &WeaviateVectorIndexConfig{Type: "flat", Ef: 64}}, "apply to hnsw only"},
+		{"negative ef_construction", WeaviateConfig{Scheme: "http", Host: schemas.NewSecretVar("localhost:8080"), VectorIndex: &WeaviateVectorIndexConfig{EfConstruction: -1}}, "must not be negative"},
+		{"unknown compression", WeaviateConfig{Scheme: "http", Host: schemas.NewSecretVar("localhost:8080"), Compression: &WeaviateCompressionConfig{Type: "lz4"}}, "compression.type must be"},
+		{"field of another compression", WeaviateConfig{Scheme: "http", Host: schemas.NewSecretVar("localhost:8080"), Compression: &WeaviateCompressionConfig{Type: "bq", Bits: 8}}, "compression.bits does not apply to bq"},
+		{"pq on a flat index", WeaviateConfig{Scheme: "http", Host: schemas.NewSecretVar("localhost:8080"), VectorIndex: &WeaviateVectorIndexConfig{Type: "flat"}, Compression: &WeaviateCompressionConfig{Type: "pq"}}, "requires an hnsw index"},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			store, err := newWeaviateStore(ctx, &tt.config, logger)
-
-			if tt.expectError {
-				assert.Error(t, err)
-				assert.Nil(t, store)
-				if tt.errorMsg != "" {
-					assert.Contains(t, err.Error(), tt.errorMsg)
-				}
-			} else {
-				// Note: This will fail with connection error in unit tests
-				// but should pass config validation
-				assert.Nil(t, store) // Expected due to no real Weaviate instance
-				assert.Error(t, err) // Connection error expected
-			}
+			require.Error(t, err)
+			assert.Nil(t, store)
+			assert.Contains(t, err.Error(), tt.errorMsg)
 		})
 	}
+}
+
+// An unreachable server fails at startup, within the configured timeout.
+func TestWeaviateConfig_UnreachableServerFailsAtStartup(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	host := strings.TrimPrefix(srv.URL, "http://")
+	srv.Close()
+
+	started := time.Now()
+	_, err := newWeaviateStore(context.Background(), &WeaviateConfig{
+		Scheme:  "http",
+		Host:    schemas.NewSecretVar(host),
+		Timeout: schemas.Duration(2 * time.Second),
+	}, bifrost.NewDefaultLogger(schemas.LogLevelError))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "failed to connect to weaviate")
+	assert.Less(t, time.Since(started), 5*time.Second)
+}
+
+func TestWeaviateEndpoints(t *testing.T) {
+	tests := []struct {
+		name               string
+		config             WeaviateConfig
+		httpHost, httpPort string
+		grpcHost, grpcPort string
+	}{
+		{
+			name:     "self-hosted defaults gRPC to the REST host on 50051",
+			config:   WeaviateConfig{Scheme: "http", Host: schemas.NewSecretVar("localhost:9000")},
+			httpHost: "localhost", httpPort: "9000", grpcHost: "localhost", grpcPort: "50051",
+		},
+		{
+			name:     "a host without a port uses the scheme's port",
+			config:   WeaviateConfig{Scheme: "https", Host: schemas.NewSecretVar("weaviate.internal")},
+			httpHost: "weaviate.internal", httpPort: "443", grpcHost: "weaviate.internal", grpcPort: "50051",
+		},
+		{
+			name:     "Weaviate Cloud uses grpc-<host> on 443",
+			config:   WeaviateConfig{Scheme: "https", Host: schemas.NewSecretVar("abc123.c0.europe-west3.gcp.weaviate.cloud")},
+			httpHost: "abc123.c0.europe-west3.gcp.weaviate.cloud", httpPort: "443", grpcHost: "grpc-abc123.c0.europe-west3.gcp.weaviate.cloud", grpcPort: "443",
+		},
+		{
+			name:     "legacy Weaviate Cloud domain",
+			config:   WeaviateConfig{Scheme: "https", Host: schemas.NewSecretVar("cluster.weaviate.network")},
+			httpHost: "cluster.weaviate.network", httpPort: "443", grpcHost: "grpc-cluster.weaviate.network", grpcPort: "443",
+		},
+		{
+			name: "grpc_config host wins",
+			config: WeaviateConfig{Scheme: "http", Host: schemas.NewSecretVar("localhost:8080"),
+				GrpcConfig: &WeaviateGrpcConfig{Host: schemas.NewSecretVar("grpc.internal:6000")}},
+			httpHost: "localhost", httpPort: "8080", grpcHost: "grpc.internal", grpcPort: "6000",
+		},
+		{
+			name: "grpc_config host without a port uses the scheme's port",
+			config: WeaviateConfig{Scheme: "https", Host: schemas.NewSecretVar("weaviate.internal"),
+				GrpcConfig: &WeaviateGrpcConfig{Host: schemas.NewSecretVar("grpc.internal"), Secured: true}},
+			httpHost: "weaviate.internal", httpPort: "443", grpcHost: "grpc.internal", grpcPort: "443",
+		},
+		{
+			// Helm renders grpc_config with only secured when grpcHost is unset.
+			name: "grpc_config without a host uses the default endpoint",
+			config: WeaviateConfig{Scheme: "http", Host: schemas.NewSecretVar("weaviate:8080"),
+				GrpcConfig: &WeaviateGrpcConfig{Secured: false}},
+			httpHost: "weaviate", httpPort: "8080", grpcHost: "weaviate", grpcPort: "50051",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			secure := tt.config.Scheme == "https"
+			httpHost, httpPort, err := splitWeaviateHost(tt.config.Host.GetValue(), secure)
+			require.NoError(t, err)
+			assert.Equal(t, tt.httpHost, httpHost)
+			assert.Equal(t, tt.httpPort, httpPort)
+			grpcHost, grpcPort, err := weaviateGRPCEndpoint(&tt.config, httpHost, secure, nil)
+			require.NoError(t, err)
+			assert.Equal(t, tt.grpcHost, grpcHost)
+			assert.Equal(t, tt.grpcPort, grpcPort)
+			_, err = weaviateClientOptions(&tt.config, "unknown", nil)
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestWeaviateAuthOption(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cfg  WeaviateConfig
+		want bool
+	}{
+		{"anonymous", WeaviateConfig{}, false},
+		{"api key", WeaviateConfig{APIKey: schemas.NewSecretVar("key")}, true},
+		{"bearer token", WeaviateConfig{Auth: &WeaviateAuthConfig{BearerToken: schemas.NewSecretVar("token")}}, true},
+		{"client credentials", WeaviateConfig{Auth: &WeaviateAuthConfig{ClientSecret: schemas.NewSecretVar("secret"), Scopes: []string{"openid"}}}, true},
+		{"password", WeaviateConfig{Auth: &WeaviateAuthConfig{Username: schemas.NewSecretVar("u"), Password: schemas.NewSecretVar("p")}}, true},
+		{"empty api key is anonymous", WeaviateConfig{APIKey: schemas.NewSecretVar("")}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opt, err := weaviateAuthOption(&tc.cfg)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, opt != nil)
+		})
+	}
+}
+
+func TestWeaviateVectorConfig(t *testing.T) {
+	t.Run("defaults to HNSW, cosine, self-provided vectors and the server's compression", func(t *testing.T) {
+		vc, err := weaviateVectorConfig(&WeaviateConfig{})
+		require.NoError(t, err)
+		assert.Equal(t, vectorindex.HNSW{Distance: vectorindex.DistanceCosine}, vc.Index)
+		assert.Nil(t, vc.Compression)
+		assert.False(t, vc.SkipDefaultCompression)
+		assert.Equal(t, "none", vc.Vectorizer.Name())
+	})
+	t.Run("HNSW settings and RQ", func(t *testing.T) {
+		vc, err := weaviateVectorConfig(&WeaviateConfig{
+			VectorIndex: &WeaviateVectorIndexConfig{Type: "HNSW", Ef: 128, EfConstruction: 256, MaxConnections: 32},
+			Compression: &WeaviateCompressionConfig{Type: "rq", Bits: 8, RescoreLimit: 50},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, vectorindex.HNSW{Distance: vectorindex.DistanceCosine, Ef: 128, EfConstruction: 256, MaxConnections: 32}, vc.Index)
+		assert.Equal(t, compression.RQ{Bits: 8, RescoreLimit: 50}, vc.Compression)
+	})
+	t.Run("flat with BQ", func(t *testing.T) {
+		vc, err := weaviateVectorConfig(&WeaviateConfig{
+			VectorIndex: &WeaviateVectorIndexConfig{Type: "flat", VectorCacheMaxObjects: 1000},
+			Compression: &WeaviateCompressionConfig{Type: "bq", RescoreLimit: 10},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, vectorindex.Flat{VectorCacheMaxObjects: 1000}, vc.Index)
+		assert.Equal(t, compression.BQ{RescoreLimit: 10}, vc.Compression)
+	})
+	t.Run("none skips the server's default compression", func(t *testing.T) {
+		vc, err := weaviateVectorConfig(&WeaviateConfig{Compression: &WeaviateCompressionConfig{Type: "none"}})
+		require.NoError(t, err)
+		assert.True(t, vc.SkipDefaultCompression)
+		assert.Nil(t, vc.Compression)
+	})
+	t.Run("PQ and SQ", func(t *testing.T) {
+		vc, err := weaviateVectorConfig(&WeaviateConfig{Compression: &WeaviateCompressionConfig{Type: "pq", Segments: 96, Centroids: 256, TrainingLimit: 10000}})
+		require.NoError(t, err)
+		assert.Equal(t, compression.PQ{Segments: 96, Centroids: 256, TrainingLimit: 10000}, vc.Compression)
+		vc, err = weaviateVectorConfig(&WeaviateConfig{Compression: &WeaviateCompressionConfig{Type: "sq", RescoreLimit: 20, TrainingLimit: 5000}})
+		require.NoError(t, err)
+		assert.Equal(t, compression.SQ{RescoreLimit: 20, TrainingLimit: 5000}, vc.Compression)
+	})
+}
+
+// Redacted hides every credential and shares no pointer or map with the config.
+func TestWeaviateConfigRedacted(t *testing.T) {
+	cfg := WeaviateConfig{
+		Scheme:     "https",
+		Host:       schemas.NewSecretVar("abc.weaviate.cloud"),
+		GrpcConfig: &WeaviateGrpcConfig{Host: schemas.NewSecretVar("grpc-abc.weaviate.cloud:443"), Secured: true},
+		APIKey:     schemas.NewSecretVar("wcd-api-key-0123456789"),
+		Auth: &WeaviateAuthConfig{
+			BearerToken:  schemas.NewSecretVar("bearer-token-0123456789"),
+			ClientSecret: schemas.NewSecretVar("client-secret-0123456789"),
+			Username:     schemas.NewSecretVar("alice"),
+			Password:     schemas.NewSecretVar("hunter2"),
+			Scopes:       []string{"openid"},
+		},
+		Headers:     map[string]string{"X-OpenAI-Api-Key": "sk-provider-key"},
+		VectorIndex: &WeaviateVectorIndexConfig{Ef: 64},
+		Compression: &WeaviateCompressionConfig{Type: "rq", Bits: 8},
+	}
+	red := cfg.Redacted()
+
+	assert.Equal(t, "abc.weaviate.cloud", red.Host.GetValue(), "a literal host is not a secret")
+	assert.Equal(t, "grpc-abc.weaviate.cloud:443", red.GrpcConfig.Host.GetValue())
+	for name, secret := range map[string]string{
+		"api_key":       red.APIKey.GetValue(),
+		"bearer_token":  red.Auth.BearerToken.GetValue(),
+		"client_secret": red.Auth.ClientSecret.GetValue(),
+		"password":      red.Auth.Password.GetValue(),
+		"header":        red.Headers["X-OpenAI-Api-Key"],
+	} {
+		for _, plain := range []string{"api-key", "bearer-token", "client-secret", "hunter2", "sk-provider"} {
+			assert.NotContains(t, secret, plain, name)
+		}
+	}
+	assert.Equal(t, "alice", red.Auth.Username.GetValue())
+
+	red.Auth.Scopes[0] = "changed"
+	red.Headers["X-OpenAI-Api-Key"] = "changed"
+	red.VectorIndex.Ef = 1
+	red.GrpcConfig.Secured = false
+	assert.Equal(t, "openid", cfg.Auth.Scopes[0])
+	assert.Equal(t, "sk-provider-key", cfg.Headers["X-OpenAI-Api-Key"])
+	assert.Equal(t, 64, cfg.VectorIndex.Ef)
+	assert.True(t, cfg.GrpcConfig.Secured)
+	assert.Equal(t, "wcd-api-key-0123456789", cfg.APIKey.GetValue())
+
+	empty := WeaviateConfig{}.Redacted()
+	assert.Nil(t, empty.APIKey)
+	assert.Nil(t, empty.Auth)
 }
 
 func TestDefaultClassName(t *testing.T) {
-	config := WeaviateConfig{
-		Scheme: "http",
-		Host:   schemas.NewSecretVar("localhost:8080"),
+	assert.NoError(t, validateClassName(DefaultClassName))
+	assert.Error(t, validateClassName("bifrostStore"))
+}
+
+// The client removes the keys it encodes from the map it is given, so the
+// caller's metadata must come back unchanged, and a []interface{} of strings
+// is sent as a text array.
+func TestWeaviateWritePropertiesLeavesTheCallerMapAlone(t *testing.T) {
+	metadata := map[string]interface{}{
+		"chunks": []interface{}{"a", "b"},
+		"tags":   []string{"x"},
+		"size":   3,
 	}
+	props := weaviateWriteProperties(metadata)
+	assert.Equal(t, []string{"a", "b"}, props["chunks"])
+	assert.Equal(t, []string{"x"}, props["tags"])
+	props["tags"] = nil
+	delete(props, "size")
+	assert.Equal(t, []interface{}{"a", "b"}, metadata["chunks"])
+	assert.Equal(t, []string{"x"}, metadata["tags"])
+	assert.Equal(t, 3, metadata["size"])
+	assert.Nil(t, weaviateWriteProperties(nil))
+}
 
-	// This will fail to connect but should set default class name
-	logger := bifrost.NewDefaultLogger(schemas.LogLevelInfo)
-	_, err := newWeaviateStore(context.Background(), &config, logger)
-
-	// Should fail with connection error, but we can't test the default class name
-	// without mocking the client, which would be more complex
-	assert.Error(t, err)
+// Reads return values in the shapes the REST and GraphQL reads did.
+func TestWeaviateReadPropertiesKeepsTheEarlierShapes(t *testing.T) {
+	props := weaviateReadProperties(map[string]any{
+		"size":   int64(1024),
+		"chunks": []string{"a", "b"},
+		"counts": []int64{1, 2},
+		"public": true,
+		"type":   "pdf",
+	})
+	assert.Equal(t, float64(1024), props["size"])
+	assert.Equal(t, []interface{}{"a", "b"}, props["chunks"])
+	assert.Equal(t, []interface{}{float64(1), float64(2)}, props["counts"])
+	assert.Equal(t, true, props["public"])
+	assert.Equal(t, "pdf", props["type"])
+	assert.NotNil(t, weaviateReadProperties(nil))
 }
 
 func TestBuildWeaviateFilter(t *testing.T) {
-	tests := []struct {
-		name     string
-		queries  []Query
-		expected *filters.WhereBuilder // We'll test the structure, not exact equality
-		isNil    bool
-	}{
-		{
-			name:     "empty queries",
-			queries:  []Query{},
-			expected: nil,
-			isNil:    true,
-		},
-		{
-			name: "single string query",
-			queries: []Query{
-				{Field: "category", Operator: QueryOperatorEqual, Value: "tech"},
-			},
-			isNil: false,
-		},
-		{
-			name: "single numeric query",
-			queries: []Query{
-				{Field: "size", Operator: QueryOperatorGreaterThan, Value: 1000},
-			},
-			isNil: false,
-		},
-		{
-			name: "multiple queries (AND)",
-			queries: []Query{
-				{Field: "category", Operator: QueryOperatorEqual, Value: "tech"},
-				{Field: "public", Operator: QueryOperatorEqual, Value: true},
-			},
-			isNil: false,
-		},
-		{
-			name: "mixed types",
-			queries: []Query{
-				{Field: "name", Operator: QueryOperatorLike, Value: "test%"},
-				{Field: "count", Operator: QueryOperatorLessThan, Value: int64(100)},
-				{Field: "active", Operator: QueryOperatorEqual, Value: true},
-				{Field: "score", Operator: QueryOperatorGreaterThanOrEqual, Value: 95.5},
-			},
-			isNil: false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := buildWeaviateFilter(tt.queries)
-
-			if tt.isNil {
-				assert.Nil(t, result)
-			} else {
-				assert.NotNil(t, result)
-				// We can't easily test the internal structure without reflection
-				// or implementing String() methods, but we verify it's not nil
-			}
+	t.Run("empty queries", func(t *testing.T) {
+		expr, err := buildWeaviateFilter(nil)
+		require.NoError(t, err)
+		assert.Nil(t, expr)
+	})
+	t.Run("single query is a bare condition", func(t *testing.T) {
+		expr, err := buildWeaviateFilter([]Query{{Field: "category", Operator: QueryOperatorEqual, Value: "tech"}})
+		require.NoError(t, err)
+		assert.Equal(t, filter.Cond{Target: "category", Operator: filter.Equal, Value: "tech"}, expr)
+	})
+	t.Run("several queries are joined with AND", func(t *testing.T) {
+		expr, err := buildWeaviateFilter([]Query{
+			{Field: "name", Operator: QueryOperatorLike, Value: "test*"},
+			{Field: "count", Operator: QueryOperatorLessThan, Value: int64(100)},
+			{Field: "active", Operator: QueryOperatorEqual, Value: true},
+			{Field: "score", Operator: QueryOperatorGreaterThanOrEqual, Value: 95.5},
+			{Field: "deleted_at", Operator: QueryOperatorIsNull},
+			{Field: "owner", Operator: QueryOperatorIsNotNull},
+			{Field: "provider", Operator: QueryOperatorNotEqual, Value: "openai"},
 		})
+		require.NoError(t, err)
+		assert.Equal(t, filter.And{
+			filter.Cond{Target: "name", Operator: filter.Like, Value: "test*"},
+			filter.Cond{Target: "count", Operator: filter.LessThan, Value: int64(100)},
+			filter.Cond{Target: "active", Operator: filter.Equal, Value: true},
+			filter.Cond{Target: "score", Operator: filter.GreaterThanEqual, Value: 95.5},
+			filter.Cond{Target: "deleted_at", Operator: filter.IsNull, Value: true},
+			filter.Cond{Target: "owner", Operator: filter.IsNull, Value: false},
+			filter.Cond{Target: "provider", Operator: weaviateNotEqual, Value: "openai"},
+		}, expr)
+	})
+	t.Run("dotted paths use the client's separator", func(t *testing.T) {
+		expr, err := buildWeaviateFilter([]Query{{Field: "ref.name", Operator: QueryOperatorEqual, Value: "x"}})
+		require.NoError(t, err)
+		assert.Equal(t, "ref/name", expr.(filter.Cond).Target)
+	})
+	t.Run("list values become typed slices", func(t *testing.T) {
+		for _, tc := range []struct {
+			in   []interface{}
+			want any
+		}{
+			{[]interface{}{"a", "b"}, []string{"a", "b"}},
+			{[]interface{}{1, int64(2), 3.0}, []int64{1, 2, 3}},
+			{[]interface{}{1, 2.5}, []float64{1, 2.5}},
+			{[]interface{}{true, false}, []bool{true, false}},
+		} {
+			expr, err := buildWeaviateFilter([]Query{{Field: "f", Operator: QueryOperatorContainsAny, Value: tc.in}})
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, expr.(filter.Cond).Value)
+		}
+	})
+	t.Run("other values compare as strings", func(t *testing.T) {
+		type label string
+		expr, err := buildWeaviateFilter([]Query{{Field: "f", Operator: QueryOperatorEqual, Value: label("x")}})
+		require.NoError(t, err)
+		assert.Equal(t, "x", expr.(filter.Cond).Value)
+	})
+	t.Run("a mixed list or a missing value is a query error", func(t *testing.T) {
+		_, err := buildWeaviateFilter([]Query{{Field: "f", Operator: QueryOperatorContainsAny, Value: []interface{}{true, "x"}}})
+		assert.ErrorIs(t, err, ErrQuerySyntax)
+		_, err = buildWeaviateFilter([]Query{{Field: "f", Operator: QueryOperatorEqual}})
+		assert.ErrorIs(t, err, ErrQuerySyntax)
+	})
+}
+
+func BenchmarkBuildWeaviateFilter(b *testing.B) {
+	queries := []Query{
+		{Field: "cache_key", Operator: QueryOperatorEqual, Value: "k"},
+		{Field: "provider", Operator: QueryOperatorEqual, Value: "openai"},
+		{Field: "model", Operator: QueryOperatorEqual, Value: "gpt-4o"},
+		{Field: "params_hash", Operator: QueryOperatorEqual, Value: "abc"},
+		{Field: "from_bifrost_semantic_cache_plugin", Operator: QueryOperatorEqual, Value: true},
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := buildWeaviateFilter(queries); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
 
 func TestConvertOperator(t *testing.T) {
 	tests := []struct {
 		input    QueryOperator
-		expected filters.WhereOperator
+		expected filter.Operator
 	}{
-		{QueryOperatorEqual, filters.Equal},
-		{QueryOperatorNotEqual, filters.NotEqual},
-		{QueryOperatorLessThan, filters.LessThan},
-		{QueryOperatorLessThanOrEqual, filters.LessThanEqual},
-		{QueryOperatorGreaterThan, filters.GreaterThan},
-		{QueryOperatorGreaterThanOrEqual, filters.GreaterThanEqual},
-		{QueryOperatorLike, filters.Like},
-		{QueryOperatorContainsAny, filters.ContainsAny},
-		{QueryOperatorContainsAll, filters.ContainsAll},
-		{QueryOperatorIsNull, filters.IsNull},
-		{QueryOperatorIsNotNull, filters.IsNull},
+		{QueryOperatorEqual, filter.Equal},
+		{QueryOperatorNotEqual, weaviateNotEqual},
+		{QueryOperatorLessThan, filter.LessThan},
+		{QueryOperatorLessThanOrEqual, filter.LessThanEqual},
+		{QueryOperatorGreaterThan, filter.GreaterThan},
+		{QueryOperatorGreaterThanOrEqual, filter.GreaterThanEqual},
+		{QueryOperatorLike, filter.Like},
+		{QueryOperatorContainsAny, filter.ContainsAny},
+		{QueryOperatorContainsAll, filter.ContainsAll},
+		{QueryOperatorIsNull, filter.IsNull},
+		{QueryOperatorIsNotNull, filter.IsNull},
 	}
 
 	for _, tt := range tests {
@@ -931,41 +1164,294 @@ func TestWeaviateStore_MissingClassIsNotFound(t *testing.T) {
 	assert.NotErrorIs(t, err, ErrNotFound, "an unknown field on a class that exists is not a missing class")
 }
 
-// A Weaviate with no classes at all has no GraphQL provider, and answers every
-// read with a 422 instead of a GraphQL error, so the class lookup never runs.
-// That is still nothing stored yet. Any other 422 stays a plain error.
-func TestWeaviateStore_EmptySchemaReadIsNotFound(t *testing.T) {
-	for _, tc := range []struct {
-		name     string
-		message  string
-		notFound bool
-	}{
-		{"no schema", "no graphql provider present, this is most likely because no schema is present. Import a schema first!", true},
-		{"other 422", "invalid query", false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusUnprocessableEntity)
-				_, _ = w.Write([]byte(`{"error":[{"message":"` + tc.message + `"}]}`))
-			}))
-			defer srv.Close()
-			client, err := weaviate.NewClient(weaviate.Config{Scheme: "http", Host: strings.TrimPrefix(srv.URL, "http://")})
-			require.NoError(t, err)
-			store := &WeaviateStore{client: client, config: &WeaviateConfig{}, logger: bifrost.NewDefaultLogger(schemas.LogLevelError)}
-			ctx := context.Background()
+// A read's error is ErrNotFound only when the collection is missing: Weaviate
+// answers a gRPC read of a missing collection with a generic error, so the
+// store looks the collection up on that path. A failed read of a collection
+// that exists stays a plain error. The REST side is faked; no gRPC call is made.
+func TestWeaviateStore_ReadErrorIsNotFoundOnlyForAMissingCollection(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/meta":
+			_, _ = w.Write([]byte(`{"hostname":"http://[::]:8080","version":"1.41.1","modules":{},"grpcMaxMessageSize":104858000}`))
+		case "/v1/schema/BifrostPresent":
+			_, _ = w.Write([]byte(`{"class":"BifrostPresent","properties":[]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
 
-			_, _, getAllErr := store.GetAll(ctx, "BifrostAnyClass", nil, []string{"type"}, nil, 10)
-			_, nearestErr := store.GetNearest(ctx, "BifrostAnyClass", make([]float32, 3), nil, []string{"type"}, 0, 10)
-			for _, err := range []error{getAllErr, nearestErr} {
-				require.Error(t, err)
-				if tc.notFound {
-					assert.ErrorIs(t, err, ErrNotFound)
-				} else {
-					assert.NotErrorIs(t, err, ErrNotFound)
-				}
-			}
+	ctx := context.Background()
+	store, err := newWeaviateStore(ctx, &WeaviateConfig{Scheme: "http", Host: schemas.NewSecretVar(strings.TrimPrefix(srv.URL, "http://"))}, bifrost.NewDefaultLogger(schemas.LogLevelError))
+	require.NoError(t, err)
+
+	readErr := fmt.Errorf("could not find class in schema")
+	assert.ErrorIs(t, store.readError(ctx, "BifrostMissing", readErr), ErrNotFound)
+	err = store.readError(ctx, "BifrostPresent", readErr)
+	assert.NotErrorIs(t, err, ErrNotFound)
+	assert.Equal(t, readErr, err)
+}
+
+func TestIsWeaviateNotFound(t *testing.T) {
+	assert.True(t, isWeaviateNotFound(fmt.Errorf("delete object: %w", &weaviate.HTTPError{Code: http.StatusNotFound})))
+	assert.False(t, isWeaviateNotFound(&weaviate.HTTPError{Code: http.StatusUnprocessableEntity}))
+	assert.False(t, isWeaviateNotFound(context.Canceled))
+	assert.False(t, isWeaviateNotFound(nil))
+}
+
+// The store reads and writes a class created before named vectors (one
+// unnamed vector) and creates its own collections with the "default" named
+// vector, and both answer vector reads the same way.
+func TestWeaviateStore_LegacyAndNamedVectorClasses(t *testing.T) {
+	if testing.Short() {
+		t.Skip("Skipping integration tests in short mode")
+	}
+	setup := NewTestSetup(t)
+	defer setup.Cleanup(t)
+
+	const legacyClass = "TestLegacyVectorClass"
+	const namedClass = "TestNamedVectorClass"
+	for _, name := range []string{legacyClass, namedClass} {
+		_ = setup.Store.DeleteNamespace(setup.ctx, name)
+		defer func() { _ = setup.Store.DeleteNamespace(context.Background(), name) }()
+	}
+	createLegacyWeaviateClass(t, setup.ctx, setup.Config, map[string]any{
+		"class":             legacyClass,
+		"vectorizer":        "none",
+		"vectorIndexType":   "hnsw",
+		"vectorIndexConfig": map[string]any{"distance": "cosine"},
+		"properties":        []map[string]any{{"name": "label", "dataType": []string{"text"}}},
+	})
+	require.NoError(t, setup.Store.CreateNamespace(setup.ctx, namedClass, 4, map[string]VectorStoreProperties{"label": {DataType: VectorStorePropertyTypeString}}))
+
+	config, err := setup.Store.client.Collections.GetConfig(setup.ctx, namedClass)
+	require.NoError(t, err)
+	require.Contains(t, config.Vectors, weaviateVectorName)
+	assert.Equal(t, vectorindex.DistanceCosine, config.Vectors[weaviateVectorName].Index.(vectorindex.HNSW).Distance)
+
+	for _, className := range []string{legacyClass, namedClass} {
+		t.Run(className, func(t *testing.T) {
+			id := generateUUID()
+			vector := []float32{1, 0, 0, 0}
+			require.NoError(t, setup.Store.Add(setup.ctx, className, id, vector, map[string]interface{}{"label": "first"}))
+			// A second Add of the same id replaces the object.
+			require.NoError(t, setup.Store.Add(setup.ctx, className, id, vector, map[string]interface{}{"label": "second"}))
+
+			chunk, err := setup.Store.GetChunk(setup.ctx, className, id)
+			require.NoError(t, err)
+			assert.Equal(t, "second", chunk.Properties["label"])
+
+			all, _, err := setup.Store.GetAll(WithIncludeVectors(setup.ctx), className, nil, []string{"label"}, nil, 10)
+			require.NoError(t, err)
+			require.Len(t, all, 1)
+			assert.Equal(t, id, all[0].ID)
+			assert.Equal(t, vector, all[0].Vector)
+
+			nearest, err := setup.Store.GetNearest(setup.ctx, className, vector, nil, []string{"label"}, 0.99, 10)
+			require.NoError(t, err)
+			require.Len(t, nearest, 1)
+			assert.InDelta(t, 1.0, *nearest[0].Score, 1e-4)
+
+			require.NoError(t, setup.Store.CreateNamespace(setup.ctx, className, 4, nil), "reopening at the stored dimension")
+			assert.ErrorIs(t, setup.Store.CreateNamespace(setup.ctx, className, 8, nil), ErrDimensionMismatch)
 		})
+	}
+}
+
+// Collections the store creates hold text with field tokenization, so Equal
+// matches the whole value and never a token of it, and ints, booleans and text
+// arrays come back in the shapes callers read.
+func TestWeaviateStore_CreatedCollectionsMatchWholeValues(t *testing.T) {
+	if testing.Short() {
+		t.Skip("Skipping integration tests in short mode")
+	}
+	setup := NewTestSetup(t)
+	defer setup.Cleanup(t)
+
+	const className = "TestFieldTokenization"
+	_ = setup.Store.DeleteNamespace(setup.ctx, className)
+	defer func() { _ = setup.Store.DeleteNamespace(context.Background(), className) }()
+	require.NoError(t, setup.Store.CreateNamespace(setup.ctx, className, 2, map[string]VectorStoreProperties{
+		"model":      {DataType: VectorStorePropertyTypeString},
+		"chunks":     {DataType: VectorStorePropertyTypeStringArray},
+		"expires_at": {DataType: VectorStorePropertyTypeInteger},
+		"stream":     {DataType: VectorStorePropertyTypeBoolean},
+	}))
+
+	full := generateUUID()
+	require.NoError(t, setup.Store.Add(setup.ctx, className, full, []float32{1, 0}, map[string]interface{}{
+		"model":      "openai/gpt-4o-mini",
+		"chunks":     []interface{}{"a b", "c"},
+		"expires_at": int64(1893456000),
+		"stream":     true,
+	}))
+	require.NoError(t, setup.Store.Add(setup.ctx, className, generateUUID(), []float32{0, 1}, map[string]interface{}{"model": "gpt-4o"}))
+
+	for _, value := range []string{"gpt", "gpt-4o-mini", "openai"} {
+		res, _, err := setup.Store.GetAll(setup.ctx, className, []Query{{Field: "model", Operator: QueryOperatorEqual, Value: value}}, []string{"model"}, nil, 10)
+		require.NoError(t, err)
+		assert.Empty(t, res, "a token of a value is not the value: %q", value)
+	}
+	res, _, err := setup.Store.GetAll(setup.ctx, className, []Query{{Field: "model", Operator: QueryOperatorEqual, Value: "openai/gpt-4o-mini"}}, []string{"model", "chunks", "expires_at", "stream"}, nil, 10)
+	require.NoError(t, err)
+	require.Len(t, res, 1)
+	assert.Equal(t, full, res[0].ID)
+	assert.Equal(t, []interface{}{"a b", "c"}, res[0].Properties["chunks"])
+	assert.Equal(t, float64(1893456000), res[0].Properties["expires_at"])
+	assert.Equal(t, true, res[0].Properties["stream"])
+
+	res, _, err = setup.Store.GetAll(setup.ctx, className, []Query{{Field: "model", Operator: QueryOperatorNotEqual, Value: "gpt-4o"}}, []string{"model"}, nil, 10)
+	require.NoError(t, err)
+	require.Len(t, res, 1)
+	assert.Equal(t, full, res[0].ID)
+
+	res, _, err = setup.Store.GetAll(setup.ctx, className, []Query{{Field: "chunks", Operator: QueryOperatorContainsAny, Value: []interface{}{"a b"}}}, []string{"model"}, nil, 10)
+	require.NoError(t, err)
+	assert.Len(t, res, 1, "a text array element matches whole")
+}
+
+// The configured index and compression reach the collections the store creates.
+func TestWeaviateStore_CreateNamespaceAppliesIndexSettings(t *testing.T) {
+	if testing.Short() {
+		t.Skip("Skipping integration tests in short mode")
+	}
+	setup := NewTestSetup(t)
+	defer setup.Cleanup(t)
+
+	cfg := setup.Config
+	cfg.VectorIndex = &WeaviateVectorIndexConfig{Ef: 96, EfConstruction: 192, MaxConnections: 24}
+	cfg.Compression = &WeaviateCompressionConfig{Type: "rq", Bits: 8}
+	store, err := newWeaviateStore(setup.ctx, &cfg, setup.Logger)
+	require.NoError(t, err)
+
+	const className = "TestIndexSettings"
+	_ = store.DeleteNamespace(setup.ctx, className)
+	defer func() { _ = store.DeleteNamespace(context.Background(), className) }()
+	require.NoError(t, store.CreateNamespace(setup.ctx, className, 8, map[string]VectorStoreProperties{"label": {DataType: VectorStorePropertyTypeString}}))
+
+	got, err := store.client.Collections.GetConfig(setup.ctx, className)
+	require.NoError(t, err)
+	vc := got.Vectors[weaviateVectorName]
+	hnsw, ok := vc.Index.(vectorindex.HNSW)
+	require.True(t, ok, "index is %T", vc.Index)
+	assert.Equal(t, vectorindex.DistanceCosine, hnsw.Distance)
+	assert.Equal(t, 96, hnsw.Ef)
+	assert.Equal(t, 192, hnsw.EfConstruction)
+	assert.Equal(t, 24, hnsw.MaxConnections)
+	// The client decodes the first compression block in the config whether or
+	// not it is enabled, so compression is read from the schema itself.
+	req, err := http.NewRequestWithContext(setup.ctx, http.MethodGet, fmt.Sprintf("%s://%s/v1/schema/%s", cfg.Scheme, cfg.Host.GetValue(), className), nil)
+	require.NoError(t, err)
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	var schema struct {
+		VectorConfig map[string]struct {
+			VectorIndexConfig map[string]json.RawMessage `json:"vectorIndexConfig"`
+		} `json:"vectorConfig"`
+	}
+	require.NoError(t, json.NewDecoder(resp.Body).Decode(&schema))
+	var rq struct {
+		Enabled bool `json:"enabled"`
+		Bits    int  `json:"bits"`
+	}
+	require.NoError(t, json.Unmarshal(schema.VectorConfig[weaviateVectorName].VectorIndexConfig["rq"], &rq))
+	assert.True(t, rq.Enabled)
+	assert.Equal(t, 8, rq.Bits)
+	for _, p := range got.Properties {
+		if p.Name == "label" {
+			assert.Equal(t, collections.DataTypeText, p.DataType)
+			assert.Equal(t, collections.TokenizationField, p.Tokenization)
+		}
+	}
+}
+
+// GetChunks reads every id in one call and leaves out the ones with no object.
+func TestWeaviateStore_GetChunksSkipsMissingIDs(t *testing.T) {
+	if testing.Short() {
+		t.Skip("Skipping integration tests in short mode")
+	}
+	setup := NewTestSetup(t)
+	defer setup.Cleanup(t)
+
+	a, b := generateUUID(), generateUUID()
+	require.NoError(t, setup.Store.Add(setup.ctx, TestClassName, a, generateTestEmbedding(TestEmbeddingDim), map[string]interface{}{"key": "a"}))
+	require.NoError(t, setup.Store.Add(setup.ctx, TestClassName, b, generateTestEmbedding(TestEmbeddingDim), map[string]interface{}{"key": "b"}))
+
+	got, err := setup.Store.GetChunks(setup.ctx, TestClassName, []string{b, generateUUID(), "not-a-uuid", a})
+	require.NoError(t, err)
+	require.Len(t, got, 2)
+	assert.Equal(t, b, got[0].ID)
+	assert.Equal(t, "b", got[0].Properties["key"])
+	assert.Equal(t, a, got[1].ID)
+
+	_, err = setup.Store.GetChunk(setup.ctx, TestClassName, generateUUID())
+	assert.ErrorIs(t, err, ErrNotFound)
+	_, err = setup.Store.GetChunk(setup.ctx, TestClassName, "not-a-uuid")
+	assert.ErrorIs(t, err, ErrNotFound)
+}
+
+func BenchmarkWeaviateGetChunks(b *testing.B) {
+	if testing.Short() {
+		b.Skip("Skipping integration benchmark in short mode")
+	}
+	setup := NewTestSetup(&testing.T{})
+	defer setup.cancel()
+	ids := make([]string, 20)
+	for i := range ids {
+		ids[i] = generateUUID()
+		if err := setup.Store.Add(setup.ctx, TestClassName, ids[i], generateTestEmbedding(TestEmbeddingDim), map[string]interface{}{"key": "bench"}); err != nil {
+			b.Skipf("weaviate unavailable: %v", err)
+		}
+	}
+	ctx := context.Background()
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := setup.Store.GetChunks(ctx, TestClassName, ids); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkWeaviateGetNearest(b *testing.B) {
+	if testing.Short() {
+		b.Skip("Skipping integration benchmark in short mode")
+	}
+	setup := NewTestSetup(&testing.T{})
+	defer setup.cancel()
+	embedding := generateTestEmbedding(TestEmbeddingDim)
+	for i := 0; i < 200; i++ {
+		if err := setup.Store.Add(setup.ctx, TestClassName, generateUUID(), generateTestEmbedding(TestEmbeddingDim), map[string]interface{}{"key": "bench", "test_type": "nearest"}); err != nil {
+			b.Skipf("weaviate unavailable: %v", err)
+		}
+	}
+	queries := []Query{{Field: "test_type", Operator: QueryOperatorEqual, Value: "nearest"}}
+	ctx := context.Background()
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := setup.Store.GetNearest(ctx, TestClassName, embedding, queries, []string{"key"}, 0.0, 5); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkWeaviateAdd(b *testing.B) {
+	if testing.Short() {
+		b.Skip("Skipping integration benchmark in short mode")
+	}
+	setup := NewTestSetup(&testing.T{})
+	defer setup.cancel()
+	id := generateUUID()
+	embedding := generateTestEmbedding(TestEmbeddingDim)
+	metadata := map[string]interface{}{"key": "bench", "size": 1}
+	ctx := context.Background()
+	b.ReportAllocs()
+	for b.Loop() {
+		// The same id every time: the second and later writes replace it.
+		if err := setup.Store.Add(ctx, TestClassName, id, embedding, metadata); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
 
@@ -985,23 +1471,19 @@ func TestWeaviateStore_DeleteAllPastTheBatchLimit(t *testing.T) {
 	defer func() { _ = setup.Store.DeleteNamespace(context.Background(), className) }()
 
 	const n = 10_050
+	handle := setup.Store.client.Collections.Use(className)
 	for start := 0; start < n; start += 1000 {
-		batch := setup.Store.client.Batch().ObjectsBatcher()
+		objects := make([]*data.Object, 0, 1000)
 		for i := start; i < min(start+1000, n); i++ {
-			batch = batch.WithObjects(&models.Object{
-				Class:      className,
-				ID:         strfmt.UUID(generateUUID()),
+			id := uuid.New()
+			objects = append(objects, &data.Object{
+				UUID:       &id,
 				Properties: map[string]any{"kind": "sweep"},
-				Vector:     []float32{1, 0, 0, 0},
+				Vectors:    []types.Vector{{Name: weaviateVectorName, Single: []float32{1, 0, 0, 0}}},
 			})
 		}
-		res, err := batch.Do(ctx)
-		require.NoError(t, err)
-		for _, obj := range res {
-			if obj.Result != nil && obj.Result.Errors != nil {
-				require.Empty(t, obj.Result.Errors.Error, "batch insert")
-			}
-		}
+		_, err := handle.Data.Insert(ctx, objects...)
+		require.NoError(t, err, "batch insert")
 	}
 
 	query := []Query{{Field: "kind", Operator: QueryOperatorEqual, Value: "sweep"}}
@@ -1010,4 +1492,50 @@ func TestWeaviateStore_DeleteAllPastTheBatchLimit(t *testing.T) {
 	left, _, err := setup.Store.GetAll(ctx, className, query, nil, nil, 10)
 	require.NoError(t, err)
 	assert.Empty(t, left, "every match is deleted, past the first batch")
+}
+
+// TestWeaviateStoreSendsIntegrationHeader pins the X-Weaviate-Client-Integration
+// header the store sends, and that a configured header of that name wins.
+func TestWeaviateStoreSendsIntegrationHeader(t *testing.T) {
+	logger := bifrost.NewDefaultLogger(schemas.LogLevelInfo)
+	withVersion := context.WithValue(context.Background(), schemas.BifrostContextKeyRuntimeVersion, "v2.3.1")
+
+	tests := []struct {
+		name    string
+		ctx     context.Context
+		headers map[string]string
+		want    string
+	}{
+		{name: "runtime version from the bootstrap context", ctx: withVersion, want: "bifrost/2.3.1"},
+		{name: "no runtime version", ctx: context.Background(), want: "bifrost/unknown"},
+		{name: "configured header wins", ctx: withVersion, headers: map[string]string{"x-weaviate-client-integration": "custom/1.0"}, want: "custom/1.0"},
+		{name: "other configured headers are kept", ctx: withVersion, headers: map[string]string{"X-Custom": "value"}, want: "bifrost/2.3.1"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var got, custom string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				got = r.Header.Get(weaviateIntegrationHeader)
+				custom = r.Header.Get("X-Custom")
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"version":"1.41.1"}`))
+			}))
+			defer server.Close()
+
+			config := WeaviateConfig{
+				Scheme:  "http",
+				Host:    schemas.NewSecretVar(strings.TrimPrefix(server.URL, "http://")),
+				Headers: tt.headers,
+			}
+			var before map[string]string
+			if tt.headers != nil {
+				before = maps.Clone(tt.headers)
+			}
+			_, err := newWeaviateStore(tt.ctx, &config, logger)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+			assert.Equal(t, tt.headers["X-Custom"], custom)
+			assert.Equal(t, before, config.Headers, "configured headers must not be modified")
+		})
+	}
 }

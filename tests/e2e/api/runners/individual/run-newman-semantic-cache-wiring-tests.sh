@@ -40,6 +40,7 @@ PORT="8096"
 STORE="both"
 REDIS_ADDR="${REDIS_ADDR:-localhost:6379}"
 WEAVIATE_HOST="${WEAVIATE_HOST:-localhost:9000}"
+WEAVIATE_GRPC_HOST="${WEAVIATE_GRPC_HOST:-localhost:50051}"
 PGVECTOR_HOST="${PGVECTOR_HOST:-localhost}"
 PGVECTOR_PORT="${PGVECTOR_PORT:-5432}"
 PGVECTOR_USER="${PGVECTOR_USER:-bifrost}"
@@ -92,7 +93,8 @@ while [[ $# -gt 0 ]]; do
             echo "  ${REQUIRED_ENV[*]}"
             echo "                    provider credentials, all required"
             echo "  REDIS_ADDR        default localhost:6379 (Redis Stack, for the search module)"
-            echo "  WEAVIATE_HOST     default localhost:9000 (HTTP only)"
+            echo "  WEAVIATE_HOST     default localhost:9000 (REST)"
+            echo "  WEAVIATE_GRPC_HOST default localhost:50051 (gRPC, which Bifrost reads and writes over)"
             echo "  PGVECTOR_HOST, PGVECTOR_PORT, PGVECTOR_USER, PGVECTOR_PASSWORD"
             echo "                    default localhost, 5432, bifrost, bifrost_password: a Postgres with"
             echo "                    pgvector 0.8.0 or later available, where the user may create databases"
@@ -234,7 +236,7 @@ json_str() {
 vector_store_block() {
     case "$1" in
         redis) printf '%s\n' "{ \"enabled\": true, \"type\": \"redis\", \"config\": { \"addr\": $(json_str "$REDIS_ADDR") } }" ;;
-        weaviate) printf '%s\n' "{ \"enabled\": true, \"type\": \"weaviate\", \"config\": { \"scheme\": \"http\", \"host\": $(json_str "$WEAVIATE_HOST") } }" ;;
+        weaviate) printf '%s\n' "{ \"enabled\": true, \"type\": \"weaviate\", \"config\": { \"scheme\": \"http\", \"host\": $(json_str "$WEAVIATE_HOST"), \"grpc_config\": { \"host\": $(json_str "$WEAVIATE_GRPC_HOST") } } }" ;;
         pgvector) printf '%s\n' "{ \"enabled\": true, \"type\": \"pgvector\", \"config\": { \"host\": $(json_str "$PGVECTOR_HOST"), \"port\": $(json_str "$PGVECTOR_PORT"), \"user\": $(json_str "$PGVECTOR_USER"), \"password\": $(json_str "$PGVECTOR_PASSWORD"), \"db_name\": $(json_str "$PGVECTOR_DB"), \"ssl_mode\": \"disable\" } }" ;;
     esac
 }

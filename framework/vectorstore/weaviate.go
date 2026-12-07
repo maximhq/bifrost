@@ -4,19 +4,26 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/maximhq/bifrost/core/schemas"
-	"github.com/weaviate/weaviate-go-client/v5/weaviate"
-	"github.com/weaviate/weaviate-go-client/v5/weaviate/auth"
-	"github.com/weaviate/weaviate-go-client/v5/weaviate/fault"
-	"github.com/weaviate/weaviate-go-client/v5/weaviate/filters"
-	"github.com/weaviate/weaviate-go-client/v5/weaviate/graphql"
-	"github.com/weaviate/weaviate-go-client/v5/weaviate/grpc"
-	"github.com/weaviate/weaviate/entities/models"
+	weaviate "github.com/weaviate/weaviate-go-client/v6"
+	"github.com/weaviate/weaviate-go-client/v6/collections"
+	"github.com/weaviate/weaviate-go-client/v6/collections/compression"
+	"github.com/weaviate/weaviate-go-client/v6/collections/vectorindex"
+	"github.com/weaviate/weaviate-go-client/v6/data"
+	"github.com/weaviate/weaviate-go-client/v6/modules/selfprovided"
+	"github.com/weaviate/weaviate-go-client/v6/query"
+	"github.com/weaviate/weaviate-go-client/v6/query/filter"
+	"github.com/weaviate/weaviate-go-client/v6/types"
+	"golang.org/x/oauth2"
 )
 
 // Default values for Weaviate vector index configuration
@@ -25,238 +32,359 @@ const (
 	DefaultClassName = "BifrostStore"
 )
 
+const (
+	// weaviateVectorName is the one named vector every collection this store
+	// creates holds. Weaviate also maps it onto the unnamed vector of a class
+	// created before named vectors, so reads and writes use it for both.
+	weaviateVectorName = "default"
+	// weaviateDefaultGRPCPort is Weaviate's gRPC port when grpc_config does not name one.
+	weaviateDefaultGRPCPort = "50051"
+	// weaviateDefaultStartupTimeout bounds the client's startup checks when no timeout is configured.
+	weaviateDefaultStartupTimeout = 10 * time.Second
+	// weaviateNotEqual is the server's not-equal operator (Filters_OPERATOR_NOT_EQUAL
+	// in Weaviate's gRPC protocol), which the client does not export.
+	weaviateNotEqual = filter.Operator(2)
+)
+
+// weaviateCloudDomains are the Weaviate Cloud domains, whose gRPC endpoint is
+// "grpc-<host>" on port 443 rather than the REST host on 50051.
+var weaviateCloudDomains = []string{"weaviate.cloud", "weaviate.network", "weaviate.io", "semi.technology"}
+
 // WeaviateConfig represents the configuration for the Weaviate vector store.
 type WeaviateConfig struct {
 	// Connection settings
 	Scheme     string              `json:"scheme"`                // "http" or "https" - REQUIRED
 	Host       *schemas.SecretVar  `json:"host"`                  // "localhost:8080" - REQUIRED
-	GrpcConfig *WeaviateGrpcConfig `json:"grpc_config,omitempty"` // grpc config for weaviate (optional)
+	GrpcConfig *WeaviateGrpcConfig `json:"grpc_config,omitempty"` // gRPC endpoint (optional, defaults from host)
 
 	// Authentication settings (optional)
-	APIKey  *schemas.SecretVar `json:"api_key,omitempty"` // API key for authentication
-	Headers map[string]string  `json:"headers,omitempty"` // Additional headers
+	APIKey  *schemas.SecretVar  `json:"api_key,omitempty"` // API key for authentication
+	Auth    *WeaviateAuthConfig `json:"auth,omitempty"`    // OIDC or bearer token authentication
+	Headers map[string]string   `json:"headers,omitempty"` // Additional headers
 
 	// Connection settings
 	// Timeout accepts either a Go duration string (e.g. "5s", "30s") or an
 	// integer nanosecond value for backward compatibility.
 	Timeout schemas.Duration `json:"timeout,omitempty"` // Request timeout (optional)
+
+	// Index settings for collections this store creates (optional)
+	VectorIndex *WeaviateVectorIndexConfig `json:"vector_index,omitempty"`
+	Compression *WeaviateCompressionConfig `json:"compression,omitempty"`
 }
 
+// WeaviateGrpcConfig names the gRPC endpoint. Every read and write goes over
+// gRPC, so a store always has one: without this block it is the REST host on
+// port 50051, or "grpc-<host>" on 443 for a Weaviate Cloud host.
 type WeaviateGrpcConfig struct {
-	// Host is the host of the weaviate server (host:port).
-	// If host is without a port number then the 80 port for insecured and 443 port for secured connections will be used.
+	// Host is the gRPC endpoint (host:port). A host without a port uses 443
+	// when the scheme is https and 80 otherwise; an empty host uses the default.
 	Host *schemas.SecretVar `json:"host"`
-	// Secured is a boolean flag indicating if the connection is secured
+	// Secured must agree with the scheme: gRPC uses TLS exactly when the scheme is https.
 	Secured bool `json:"secured"`
+}
+
+// WeaviateAuthConfig authenticates with a token instead of an API key. Set one
+// of: bearer_token; username and password (OIDC resource owner password, with
+// an optional client_secret); or client_secret alone (OIDC client credentials).
+type WeaviateAuthConfig struct {
+	BearerToken  *schemas.SecretVar `json:"bearer_token,omitempty"`  // Static access token
+	ClientSecret *schemas.SecretVar `json:"client_secret,omitempty"` // OIDC client secret
+	Username     *schemas.SecretVar `json:"username,omitempty"`      // OIDC username
+	Password     *schemas.SecretVar `json:"password,omitempty"`      // OIDC password
+	Scopes       []string           `json:"scopes,omitempty"`        // OIDC scopes
+}
+
+// WeaviateVectorIndexConfig tunes the vector index of new collections. The
+// distance is always cosine, the scale GetNearest's threshold and scores use.
+type WeaviateVectorIndexConfig struct {
+	Type                  string `json:"type,omitempty"`                     // "hnsw" (default) or "flat"
+	Ef                    int    `json:"ef,omitempty"`                       // HNSW query-time list size
+	EfConstruction        int    `json:"ef_construction,omitempty"`          // HNSW build-time list size
+	MaxConnections        int    `json:"max_connections,omitempty"`          // HNSW edges per node
+	VectorCacheMaxObjects int64  `json:"vector_cache_max_objects,omitempty"` // Vectors kept in memory
+}
+
+// WeaviateCompressionConfig sets vector compression for new collections. An
+// absent block leaves the choice to the server's default.
+type WeaviateCompressionConfig struct {
+	Type          string `json:"type"`                     // "none", "rq", "pq", "bq" or "sq"
+	Bits          int    `json:"bits,omitempty"`           // RQ bits per dimension
+	RescoreLimit  int    `json:"rescore_limit,omitempty"`  // RQ, BQ, SQ
+	TrainingLimit int    `json:"training_limit,omitempty"` // PQ, SQ
+	Segments      int    `json:"segments,omitempty"`       // PQ
+	Centroids     int    `json:"centroids,omitempty"`      // PQ
+}
+
+// Redacted returns a copy safe to show: credentials are redacted, the host
+// only when it comes from a secret reference, and nothing aliases c.
+func (c WeaviateConfig) Redacted() WeaviateConfig {
+	out := c
+	out.Host = c.Host.RedactedIfSecret()
+	out.APIKey = c.APIKey.Redacted()
+	if c.GrpcConfig != nil {
+		grpc := *c.GrpcConfig
+		grpc.Host = c.GrpcConfig.Host.RedactedIfSecret()
+		out.GrpcConfig = &grpc
+	}
+	if c.Auth != nil {
+		auth := *c.Auth
+		auth.BearerToken = c.Auth.BearerToken.Redacted()
+		auth.ClientSecret = c.Auth.ClientSecret.Redacted()
+		auth.Username = c.Auth.Username.RedactedIfSecret()
+		auth.Password = c.Auth.Password.FullyRedacted()
+		auth.Scopes = slices.Clone(c.Auth.Scopes)
+		out.Auth = &auth
+	}
+	if c.Headers != nil {
+		// Header values often carry credentials (provider keys for modules).
+		out.Headers = make(map[string]string, len(c.Headers))
+		for key := range c.Headers {
+			out.Headers[key] = "<REDACTED>"
+		}
+	}
+	if c.VectorIndex != nil {
+		index := *c.VectorIndex
+		out.VectorIndex = &index
+	}
+	if c.Compression != nil {
+		comp := *c.Compression
+		out.Compression = &comp
+	}
+	return out
 }
 
 // WeaviateStore represents the Weaviate vector store.
 type WeaviateStore struct {
-	client *weaviate.Client
-	config *WeaviateConfig
-	logger schemas.Logger
+	client      *weaviate.Client
+	config      *WeaviateConfig
+	vectorIndex collections.VectorConfig
+	logger      schemas.Logger
 }
 
-// Ping checks if the Weaviate server is reachable.
+// Ping checks if the Weaviate server is ready.
 func (s *WeaviateStore) Ping(ctx context.Context) error {
-	_, err := s.client.Misc().MetaGetter().Do(ctx)
-	return err
-}
-
-// Add stores a new object (with or without embedding), replacing any object
-// already stored under the same id.
-//
-// Weaviate is the only backend whose create path is not itself an upsert:
-// Creator() is a POST, which Weaviate rejects with 422 when the id exists,
-// while Qdrant, Pinecone and Redis all overwrite. Callers write deterministic,
-// content-derived ids (the complexity router derives one per exemplar from its
-// configuration fingerprint), so a repeated Add is an ordinary retry or a
-// second writer racing on identical content, not a caller error. Falling back
-// to a replacing update keeps that uniform across backends.
-func (s *WeaviateStore) Add(ctx context.Context, className string, id string, embedding []float32, metadata map[string]interface{}) error {
-	if strings.TrimSpace(id) == "" {
-		return fmt.Errorf("id is required")
-	}
-
-	obj := &models.Object{
-		Class:      className,
-		Properties: metadata,
-	}
-
-	creator := s.client.Data().Creator().
-		WithClassName(className).
-		WithID(id).
-		WithProperties(obj.Properties)
-	if len(embedding) > 0 {
-		creator = creator.WithVector(embedding)
-	}
-
-	_, err := creator.Do(ctx)
-	if err == nil {
+	ready, err := s.client.IsReady(ctx)
+	if err != nil {
 		return err
 	}
-	if !isWeaviateAlreadyExists(err) {
-		return err
-	}
-
-	// PUT rather than PATCH: the object is replaced, so a rewritten record
-	// cannot inherit properties from whatever it supersedes.
-	updater := s.client.Data().Updater().
-		WithClassName(className).
-		WithID(id).
-		WithProperties(obj.Properties)
-	if len(embedding) > 0 {
-		updater = updater.WithVector(embedding)
-	}
-	if updateErr := updater.Do(ctx); updateErr != nil {
-		// Report both: the create is what the caller asked for, and losing its
-		// error would hide the reason the update path was taken at all.
-		return fmt.Errorf("failed to replace existing object %s: %w (create reported: %v)", id, updateErr, err)
+	if !ready {
+		return fmt.Errorf("weaviate is not ready")
 	}
 	return nil
 }
 
-// GetChunk returns the "metadata" for a single key
-func (s *WeaviateStore) GetChunk(ctx context.Context, className string, id string) (SearchResult, error) {
-	obj, err := s.client.Data().ObjectsGetter().
-		WithClassName(className).
-		WithID(id).
-		Do(ctx)
+// Add stores an object (with or without embedding), replacing any object
+// already stored under the same id. Weaviate's batch insert overwrites by id,
+// so this is one round trip whether or not the id exists.
+func (s *WeaviateStore) Add(ctx context.Context, className string, id string, embedding []float32, metadata map[string]interface{}) error {
+	if strings.TrimSpace(id) == "" {
+		return fmt.Errorf("id is required")
+	}
+	objectID, err := uuid.Parse(id)
 	if err != nil {
-		if isWeaviateNotFound(err) {
-			return SearchResult{}, fmt.Errorf("%w: %s", ErrNotFound, id)
-		}
-		return SearchResult{}, err
-	}
-	if len(obj) == 0 {
-		return SearchResult{}, fmt.Errorf("%w: %s", ErrNotFound, id)
+		return fmt.Errorf("weaviate ids must be UUIDs: %q: %w", id, err)
 	}
 
-	props, ok := obj[0].Properties.(map[string]interface{})
-	if !ok {
-		return SearchResult{}, fmt.Errorf("invalid properties")
+	obj := &data.Object{
+		UUID:       &objectID,
+		Properties: weaviateWriteProperties(metadata),
+	}
+	if len(embedding) > 0 {
+		obj.Vectors = []types.Vector{{Name: weaviateVectorName, Single: embedding}}
 	}
 
-	return SearchResult{
-		ID:         id,
-		Score:      nil,
-		Properties: props,
-	}, nil
-}
-
-// isWeaviateNotFound reports whether err is the client's 404 for an object that
-// does not exist. The client returns this as a normal error, so callers that
-// treat "absent" differently from "failed" must unwrap it themselves.
-func isWeaviateNotFound(err error) bool {
-	var clientErr *fault.WeaviateClientError
-	return errors.As(err, &clientErr) && clientErr.StatusCode == http.StatusNotFound
-}
-
-// isWeaviateAlreadyExists reports whether err is Weaviate's refusal to create an
-// object whose id is taken. The message is matched as well as the status code
-// because 422 is also how Weaviate reports a property that does not fit the
-// class schema — retrying that as an update would replace a real validation
-// failure with a second, less informative one.
-func isWeaviateAlreadyExists(err error) bool {
-	var clientErr *fault.WeaviateClientError
-	if !errors.As(err, &clientErr) || clientErr.StatusCode != http.StatusUnprocessableEntity {
-		return false
-	}
-	return strings.Contains(strings.ToLower(clientErr.Error()), "already exists")
-}
-
-// weaviateNoSchemaMessage is how Weaviate answers any GraphQL read while it
-// holds no classes at all: it has no GraphQL provider yet, so it replies 422
-// before resolving the query, and the class lookup in graphQLError never runs.
-const weaviateNoSchemaMessage = "no graphql provider present"
-
-// readError maps a GraphQL read's transport error. An empty schema is
-// ErrNotFound, like a missing class; every other error, including other 422s,
-// is returned unchanged. The GraphQL client wraps the 422 in a derived error
-// (status -1) and its error type has no Unwrap, so DerivedFromError is walked.
-func readError(className string, err error) error {
-	var clientErr *fault.WeaviateClientError
-	for e := err; errors.As(e, &clientErr); e = clientErr.DerivedFromError {
-		if clientErr.StatusCode == http.StatusUnprocessableEntity &&
-			strings.Contains(strings.ToLower(clientErr.Error()), weaviateNoSchemaMessage) {
-			return fmt.Errorf("%w: class %s: %v", ErrNotFound, className, err)
-		}
+	_, err = s.client.Collections.Use(className).Data.Insert(ctx, obj)
+	var insertErr data.InsertError
+	if errors.As(err, &insertErr) {
+		return fmt.Errorf("failed to add object %s: %s", id, insertErr.Errors[0])
 	}
 	return err
 }
 
-// graphQLError reports a read's GraphQL errors. Weaviate answers a read of a
-// class that does not exist (never created, or dropped) with a GraphQL error
-// rather than a status, so on that error path the class is looked up: a
-// missing one is ErrNotFound, as on Chromem, which callers treat as nothing
-// stored yet. Successful reads pay nothing for it.
-func (s *WeaviateStore) graphQLError(ctx context.Context, className string, errs []*models.GraphQLError) error {
-	messages := make([]string, 0, len(errs))
-	for _, e := range errs {
-		if e != nil {
-			messages = append(messages, e.Message)
-		}
+// weaviateWriteProperties copies metadata for an insert. The client removes
+// the keys it encodes from the map it is given, so the caller's map is never
+// passed, and a []interface{} of strings becomes []string, which the client
+// sends as a text array instead of a generic list.
+func weaviateWriteProperties(metadata map[string]interface{}) map[string]any {
+	if len(metadata) == 0 {
+		return nil
 	}
-	exists, checkErr := s.client.Schema().ClassExistenceChecker().WithClassName(className).Do(ctx)
-	if checkErr == nil && !exists {
-		return fmt.Errorf("%w: class %s: graphql errors: %v", ErrNotFound, className, messages)
-	}
-	return fmt.Errorf("graphql errors: %v", messages)
-}
-
-// GetChunks returns multiple objects by ID
-func (s *WeaviateStore) GetChunks(ctx context.Context, className string, ids []string) ([]SearchResult, error) {
-	out := make([]SearchResult, 0, len(ids))
-	for _, id := range ids {
-		obj, err := s.client.Data().ObjectsGetter().
-			WithClassName(className).
-			WithID(id).
-			Do(ctx)
-		if err != nil {
-			// A missing object is an absent result, not a failure: Weaviate
-			// answers 404 where Qdrant, Pinecone, and Redis simply return
-			// nothing for the id. Surfacing it as an error breaks callers that
-			// probe for an id before writing it.
-			if isWeaviateNotFound(err) {
+	props := make(map[string]any, len(metadata))
+	for key, value := range metadata {
+		if list, ok := value.([]interface{}); ok {
+			if strs, ok := stringSlice(list); ok {
+				props[key] = strs
 				continue
 			}
-			return nil, err
 		}
-		if len(obj) > 0 {
-			props, ok := obj[0].Properties.(map[string]interface{})
-			if !ok {
-				return nil, fmt.Errorf("invalid properties")
-			}
-			out = append(out, SearchResult{
-				ID:         id,
-				Score:      nil,
-				Properties: props,
-			})
+		props[key] = value
+	}
+	return props
+}
+
+// stringSlice returns list as []string when every element is a string.
+func stringSlice(list []interface{}) ([]string, bool) {
+	strs := make([]string, len(list))
+	for i, item := range list {
+		s, ok := item.(string)
+		if !ok {
+			return nil, false
 		}
+		strs[i] = s
+	}
+	return strs, true
+}
+
+// weaviateReadProperties returns the properties gRPC decoded in the shapes the
+// REST and GraphQL reads returned: numbers as float64 and arrays as
+// []interface{}, so callers see the same values on every Weaviate version.
+func weaviateReadProperties(props map[string]any) map[string]interface{} {
+	if props == nil {
+		return map[string]interface{}{}
+	}
+	for key, value := range props {
+		switch v := value.(type) {
+		case int64:
+			props[key] = float64(v)
+		case []string:
+			props[key] = toInterfaceSlice(v)
+		case []int64:
+			props[key] = toFloatInterfaceSlice(v)
+		case []float64:
+			props[key] = toInterfaceSlice(v)
+		case []bool:
+			props[key] = toInterfaceSlice(v)
+		}
+	}
+	return props
+}
+
+func toInterfaceSlice[T any](values []T) []interface{} {
+	out := make([]interface{}, len(values))
+	for i, v := range values {
+		out[i] = v
+	}
+	return out
+}
+
+func toFloatInterfaceSlice(values []int64) []interface{} {
+	out := make([]interface{}, len(values))
+	for i, v := range values {
+		out[i] = float64(v)
+	}
+	return out
+}
+
+// GetChunk returns the properties of a single object.
+func (s *WeaviateStore) GetChunk(ctx context.Context, className string, id string) (SearchResult, error) {
+	objectID, err := uuid.Parse(id)
+	if err != nil {
+		// A string that is not a UUID cannot name a Weaviate object.
+		return SearchResult{}, fmt.Errorf("%w: %s", ErrNotFound, id)
+	}
+	res, err := s.client.Collections.Use(className).Query.OverAll(ctx, query.OverAll{
+		Filter: filter.Cond{Target: filter.UUID, Operator: filter.Equal, Value: objectID},
+		Limit:  1,
+	})
+	if err != nil {
+		return SearchResult{}, s.readError(ctx, className, err)
+	}
+	if len(res.Objects) == 0 {
+		return SearchResult{}, fmt.Errorf("%w: %s", ErrNotFound, id)
+	}
+	return SearchResult{
+		ID:         id,
+		Properties: weaviateReadProperties(res.Objects[0].Properties),
+	}, nil
+}
+
+// GetChunks returns the objects with the given ids in one read. Ids with no
+// object are left out, as on the other backends.
+func (s *WeaviateStore) GetChunks(ctx context.Context, className string, ids []string) ([]SearchResult, error) {
+	objectIDs := make([]uuid.UUID, 0, len(ids))
+	for _, id := range ids {
+		if objectID, err := uuid.Parse(id); err == nil {
+			objectIDs = append(objectIDs, objectID)
+		}
+	}
+	if len(objectIDs) == 0 {
+		return []SearchResult{}, nil
+	}
+	res, err := s.client.Collections.Use(className).Query.OverAll(ctx, query.OverAll{
+		Filter: filter.Cond{Target: filter.UUID, Operator: filter.ContainsAny, Value: objectIDs},
+		Limit:  len(objectIDs),
+	})
+	if err != nil {
+		return nil, s.readError(ctx, className, err)
+	}
+
+	// Keep the caller's order, which the filtered read does not preserve.
+	byID := make(map[uuid.UUID]map[string]any, len(res.Objects))
+	for _, obj := range res.Objects {
+		byID[obj.UUID] = obj.Properties
+	}
+	out := make([]SearchResult, 0, len(res.Objects))
+	for _, objectID := range objectIDs {
+		props, ok := byID[objectID]
+		if !ok {
+			continue
+		}
+		delete(byID, objectID)
+		out = append(out, SearchResult{ID: objectID.String(), Properties: weaviateReadProperties(props)})
 	}
 	return out, nil
 }
 
+// readError maps a read's error. Weaviate answers a read of a collection that
+// does not exist (never created, or dropped) with a generic gRPC error, so on
+// that path the collection is looked up: a missing one is ErrNotFound, as on
+// Chromem, which callers treat as nothing stored yet. Successful reads pay
+// nothing for it.
+func (s *WeaviateStore) readError(ctx context.Context, className string, err error) error {
+	exists, checkErr := s.client.Collections.Exists(ctx, className)
+	if checkErr == nil && !exists {
+		return fmt.Errorf("%w: class %s: %v", ErrNotFound, className, err)
+	}
+	return err
+}
+
+// returnProperties is the property projection for a read. An empty selection
+// returns no properties, as the GraphQL reads did, rather than all of them.
+func returnProperties(selectFields []string) []string {
+	if selectFields == nil {
+		return []string{}
+	}
+	return selectFields
+}
+
+// objectVector returns the store's vector from a read that asked for vectors.
+func objectVector(vectors types.Vectors) []float32 {
+	if v, ok := vectors[weaviateVectorName]; ok {
+		return v.Single
+	}
+	if len(vectors) == 1 {
+		for _, v := range vectors {
+			return v.Single
+		}
+	}
+	return nil
+}
+
 // GetAll with filtering + pagination
 func (s *WeaviateStore) GetAll(ctx context.Context, className string, queries []Query, selectFields []string, cursor *string, limit int64) ([]SearchResult, *string, error) {
-	where := buildWeaviateFilter(queries)
+	where, err := buildWeaviateFilter(queries)
+	if err != nil {
+		return nil, nil, err
+	}
 
-	additional := []graphql.Field{{Name: "id"}}
 	includeVectors := IncludeVectorsRequested(ctx)
+	req := query.OverAll{
+		Limit:            int(limit),
+		ReturnProperties: returnProperties(selectFields),
+	}
 	if includeVectors {
-		additional = append(additional, graphql.Field{Name: "vector"})
+		req.ReturnVectors = []string{}
 	}
-	fields := []graphql.Field{
-		{Name: "_additional", Fields: additional},
-	}
-	for _, field := range selectFields {
-		fields = append(fields, graphql.Field{Name: field})
-	}
-
-	search := s.client.GraphQL().Get().
-		WithClassName(className).
-		WithLimit(int(limit)).
-		WithFields(fields...)
 
 	// Weaviate's cursor walks a whole class and refuses a filter beside it, so
 	// a filtered read pages by offset instead and its cursor says so. An offset
@@ -264,68 +392,36 @@ func (s *WeaviateStore) GetAll(ctx context.Context, className string, queries []
 	// that selects more than that has to be narrowed by the caller.
 	offset := 0
 	if where != nil {
-		search = search.WithWhere(where)
+		req.Filter = where
 		if cursor != nil && *cursor != "" {
 			if _, err := fmt.Sscanf(*cursor, weaviateOffsetCursorPrefix+"%d", &offset); err != nil || offset < 0 {
 				return nil, nil, fmt.Errorf("%w: invalid cursor %q for a filtered read", ErrQuerySyntax, *cursor)
 			}
-			search = search.WithOffset(offset)
+			req.Offset = offset
 		}
-	} else if cursor != nil {
-		search = search.WithAfter(*cursor)
+	} else if cursor != nil && *cursor != "" {
+		after, err := uuid.Parse(*cursor)
+		if err != nil {
+			return nil, nil, fmt.Errorf("%w: invalid cursor %q", ErrQuerySyntax, *cursor)
+		}
+		req.After = after
 	}
 
-	resp, err := search.Do(ctx)
+	res, err := s.client.Collections.Use(className).Query.OverAll(ctx, req)
 	if err != nil {
-		return nil, nil, readError(className, err)
+		return nil, nil, s.readError(ctx, className, err)
 	}
 
-	if len(resp.Errors) > 0 {
-		return nil, nil, s.graphQLError(ctx, className, resp.Errors)
-	}
-
-	data, ok := resp.Data["Get"].(map[string]interface{})
-	if !ok {
-		return nil, nil, fmt.Errorf("invalid graphql response: missing 'Get' key, got: %+v", resp.Data)
-	}
-
-	objsRaw, exists := data[className]
-	if !exists {
-		// No results for this class - this is normal, not an error
-		s.logger.Debug(fmt.Sprintf("No results found for class '%s', available classes: %+v", className, data))
-		return nil, nil, nil
-	}
-
-	objs, ok := objsRaw.([]interface{})
-	if !ok {
-		s.logger.Debug(fmt.Sprintf("Class '%s' exists but data is not an array: %+v", className, objsRaw))
-		return nil, nil, nil
-	}
-
-	results := make([]SearchResult, 0, len(objs))
+	results := make([]SearchResult, 0, len(res.Objects))
 	var nextCursor *string
-	for _, o := range objs {
-		obj, ok := o.(map[string]interface{})
-		if !ok {
-			continue
+	for _, obj := range res.Objects {
+		id := obj.UUID.String()
+		result := SearchResult{ID: id, Properties: weaviateReadProperties(obj.Properties)}
+		if includeVectors {
+			result.Vector = objectVector(obj.Vectors)
 		}
-
-		// Convert to SearchResult format for consistency
-		searchResult := SearchResult{
-			Properties: obj,
-		}
-
-		if additional, ok := obj["_additional"].(map[string]interface{}); ok {
-			if id, ok := additional["id"].(string); ok {
-				searchResult.ID = id
-				nextCursor = &id
-			}
-			if includeVectors {
-				searchResult.Vector = VectorFromAdditional(additional["vector"])
-			}
-		}
-
-		results = append(results, searchResult)
+		results = append(results, result)
+		nextCursor = &id
 	}
 
 	if where != nil {
@@ -356,201 +452,118 @@ func (s *WeaviateStore) GetNearest(
 	threshold float64,
 	limit int64,
 ) ([]SearchResult, error) {
-	where := buildWeaviateFilter(queries)
-
-	fields := []graphql.Field{
-		{Name: "_additional", Fields: []graphql.Field{
-			{Name: "id"},
-			{Name: "distance"},
-		}},
-	}
-
-	for _, field := range selectFields {
-		fields = append(fields, graphql.Field{Name: field})
-	}
-
-	// threshold and the returned score are cosine similarity, the scale every store uses. Classes
-	// use Weaviate's default cosine distance, which is 1 - cosine similarity. Its certainty is
-	// (1 + cosine) / 2, so filtering by certainty would admit cosine 0.6 under a 0.8 threshold.
-	nearVector := s.client.GraphQL().NearVectorArgBuilder().
-		WithVector(vector).
-		WithDistance(float32(1 - threshold))
-
-	search := s.client.GraphQL().Get().
-		WithClassName(className).
-		WithNearVector(nearVector).
-		WithLimit(int(limit)).
-		WithFields(fields...)
-
-	if where != nil {
-		search = search.WithWhere(where)
-	}
-
-	resp, err := search.Do(ctx)
+	where, err := buildWeaviateFilter(queries)
 	if err != nil {
-		return nil, readError(className, err)
+		return nil, err
 	}
 
-	if len(resp.Errors) > 0 {
-		return nil, s.graphQLError(ctx, className, resp.Errors)
+	// threshold and the returned score are cosine similarity, the scale every store uses. Collections
+	// use cosine distance, which is 1 - cosine similarity. Its certainty is (1 + cosine) / 2, so
+	// filtering by certainty would admit cosine 0.6 under a 0.8 threshold.
+	req := query.NearVector{
+		Target:           types.Vector{Single: vector},
+		Similarity:       query.Distance(1 - threshold),
+		Limit:            int(limit),
+		ReturnProperties: returnProperties(selectFields),
+		ReturnMetadata:   query.ReturnMetadata{Distance: true},
+	}
+	if where != nil {
+		req.Filter = where
 	}
 
-	data, ok := resp.Data["Get"].(map[string]interface{})
-	if !ok {
-		return nil, fmt.Errorf("invalid graphql response: missing 'Get' key, got: %+v", resp.Data)
+	res, err := s.client.Collections.Use(className).Query.NearVector(ctx, req)
+	if err != nil {
+		return nil, s.readError(ctx, className, err)
 	}
 
-	objsRaw, exists := data[className]
-	if !exists {
-		// No results for this class - this is normal, not an error
-		s.logger.Debug(fmt.Sprintf("No results found for class '%s', available classes: %+v", className, data))
-		return nil, nil
-	}
-
-	objs, ok := objsRaw.([]interface{})
-	if !ok {
-		s.logger.Debug(fmt.Sprintf("Class '%s' exists but data is not an array: %+v", className, objsRaw))
-		return nil, nil
-	}
-
-	results := make([]SearchResult, 0, len(objs))
-	for _, o := range objs {
-		obj, ok := o.(map[string]interface{})
-		if !ok {
-			continue
-		}
-
-		additional, ok := obj["_additional"].(map[string]interface{})
-		if !ok {
-			continue
-		}
-
-		// Safely extract ID
-		idRaw, exists := additional["id"]
-		if !exists || idRaw == nil {
-			continue
-		}
-		id, ok := idRaw.(string)
-		if !ok {
-			continue
-		}
-
-		// Score is cosine similarity, 1 - cosine distance; 0 if the distance is missing or unreadable.
+	results := make([]SearchResult, 0, len(res.Objects))
+	for _, obj := range res.Objects {
+		// Score is cosine similarity, 1 - cosine distance; 0 if the distance is missing.
 		var score float64
-		if distanceRaw, exists := additional["distance"]; exists && distanceRaw != nil {
-			switch v := distanceRaw.(type) {
-			case float64:
-				score = 1 - v
-			case float32:
-				score = 1 - float64(v)
-			case int:
-				score = 1 - float64(v)
-			case int64:
-				score = 1 - float64(v)
-			}
+		if d := obj.Metadata.Distance; d != nil {
+			score = 1 - float64(*d)
 		}
-
 		results = append(results, SearchResult{
-			ID:         id,
+			ID:         obj.UUID.String(),
 			Score:      &score,
-			Properties: obj,
+			Properties: weaviateReadProperties(obj.Properties),
 		})
 	}
-
 	return results, nil
 }
 
-// Delete removes multiple objects by ID
+// isWeaviateNotFound reports whether err is Weaviate's 404 for an object or
+// collection that does not exist.
+func isWeaviateNotFound(err error) bool {
+	var httpErr *weaviate.HTTPError
+	return errors.As(err, &httpErr) && httpErr.Code == http.StatusNotFound
+}
+
 // Delete removes one object. Deleting one that is not there is not an error,
 // as on the other backends: Weaviate answers 404, and a caller clearing out
 // an id it may never have written has nothing to act on.
 func (s *WeaviateStore) Delete(ctx context.Context, className string, id string) error {
-	err := s.client.Data().Deleter().
-		WithClassName(className).
-		WithID(id).
-		Do(ctx)
+	objectID, err := uuid.Parse(id)
+	if err != nil {
+		return nil // A string that is not a UUID names no object.
+	}
+	err = s.client.Collections.Use(className).Data.Delete(ctx, objectID)
 	if isWeaviateNotFound(err) {
 		return nil
 	}
 	return err
 }
 
+// DeleteAll removes every object matching queries and reports the objects it
+// failed to delete. Weaviate refuses a delete without a filter, so queries is required.
 func (s *WeaviateStore) DeleteAll(ctx context.Context, className string, queries []Query) ([]DeleteResult, error) {
-	// Check if class exists first to avoid 500 errors from Weaviate
-	exists, err := s.client.Schema().ClassExistenceChecker().
-		WithClassName(className).
-		Do(ctx)
+	where, err := buildWeaviateFilter(queries)
+	if err != nil {
+		return nil, err
+	}
+	if where == nil {
+		return nil, fmt.Errorf("%w: weaviate deletes require at least one query", ErrQuerySyntax)
+	}
+
+	// Check if class exists first: a delete in a missing class is an error, not nothing to do.
+	exists, err := s.client.Collections.Exists(ctx, className)
 	if err != nil {
 		return nil, fmt.Errorf("failed to check class existence: %w", err)
 	}
 	if !exists {
-		return []DeleteResult{}, nil // Class doesn't exist, nothing to delete
+		return []DeleteResult{}, nil
 	}
 
-	where := buildWeaviateFilter(queries)
-
-	// One batch delete removes at most QUERY_MAXIMUM_RESULTS objects (10,000
-	// by default), so it is repeated while a batch fills that limit and still
-	// deletes something. The counts decide it: Weaviate returns an empty
-	// Results.Objects even on successful deletes.
-	var results []DeleteResult
+	// One delete removes at most QUERY_MAXIMUM_RESULTS objects (10,000 by
+	// default), and the reply does not say whether that limit was hit, so the
+	// delete repeats until a round matches nothing. A round that fails to
+	// delete something stops the loop, which would otherwise match it forever.
+	results := []DeleteResult{}
+	handle := s.client.Collections.Use(className)
 	for {
-		res, err := s.client.Batch().ObjectsBatchDeleter().
-			WithClassName(className).
-			WithWhere(where).
-			Do(ctx)
+		res, err := handle.Data.DeleteSelected(ctx, data.DeleteSelected{Filter: where, Verbose: true})
+		var deleteErr data.DeleteError
+		if errors.As(err, &deleteErr) {
+			for id, failure := range deleteErr.Errors {
+				results = append(results, DeleteResult{ID: id.String(), Status: DeleteStatusError, Error: failure.Error()})
+			}
+			return results, nil
+		}
 		if err != nil {
 			return results, err
 		}
-		results = appendWeaviateDeleteResults(results, res)
-		if res.Results == nil || res.Results.Successful == 0 || res.Results.Matches < res.Results.Limit {
-			break
+		if res == nil || res.Matches == 0 {
+			return results, nil
 		}
 		if err := ctx.Err(); err != nil {
 			return results, err
 		}
 	}
-	if results == nil {
-		results = []DeleteResult{}
-	}
-	return results, nil
 }
 
-// appendWeaviateDeleteResults appends one batch delete's per-object results.
-func appendWeaviateDeleteResults(results []DeleteResult, res *models.BatchDeleteResponse) []DeleteResult {
-	if res == nil || res.Results == nil {
-		return results
-	}
-	for _, obj := range res.Results.Objects {
-		result := DeleteResult{
-			ID: obj.ID.String(),
-		}
-
-		if obj.Status != nil {
-			switch *obj.Status {
-			case "SUCCESS":
-				result.Status = DeleteStatusSuccess
-			case "FAILED":
-				result.Status = DeleteStatusError
-
-				if obj.Errors != nil {
-					var errorMsgs []string
-					for _, err := range obj.Errors.Error {
-						errorMsgs = append(errorMsgs, err.Message)
-					}
-
-					result.Error = strings.Join(errorMsgs, ", ")
-				}
-			}
-		}
-
-		results = append(results, result)
-	}
-	return results
-}
-
+// Close leaves the client open: one store serves every namespace, and closing
+// a namespace must not close the connection the others share.
 func (s *WeaviateStore) Close(ctx context.Context, className string) error {
-	// nothing to close
 	return nil
 }
 
@@ -562,87 +575,345 @@ func (s *WeaviateStore) RequiresVectors() bool {
 
 // newWeaviateStore creates a new Weaviate vector store.
 func newWeaviateStore(ctx context.Context, config *WeaviateConfig, logger schemas.Logger) (*WeaviateStore, error) {
-	// Validate required config
-	if config.Scheme == "" || (config.Host == nil || config.Host.GetValue() == "") {
-		return nil, fmt.Errorf("weaviate scheme and host are required")
-	}
-	// Build client configuration
-	cfg := weaviate.Config{
-		Scheme: config.Scheme,
-		Host:   config.Host.GetValue(),
-	}
-
-	// Add authentication if provided
-	if config.APIKey != nil && config.APIKey.GetValue() != "" {
-		cfg.AuthConfig = auth.ApiKey{Value: config.APIKey.GetValue()}
-	}
-
-	// Add grpc config if provided
-	if config.GrpcConfig != nil {
-		if config.GrpcConfig.Host == nil || config.GrpcConfig.Host.GetValue() == "" {
-			return nil, fmt.Errorf("weaviate grpc host is required")
-		}
-		cfg.GrpcConfig = &grpc.Config{
-			Host:    config.GrpcConfig.Host.GetValue(),
-			Secured: config.GrpcConfig.Secured,
-		}
-	}
-
-	// Add custom headers if provided
-	if len(config.Headers) > 0 {
-		cfg.Headers = config.Headers
-	}
-
-	// Create client
-	client, err := weaviate.NewClient(cfg)
+	opts, err := weaviateClientOptions(config, weaviateRuntimeVersion(ctx), logger)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create weaviate client: %w", err)
+		return nil, err
+	}
+	vectorConfig, err := weaviateVectorConfig(config)
+	if err != nil {
+		return nil, err
 	}
 
-	// Test connection with meta endpoint
-	testCtx := ctx
+	// The client reads the server's metadata (and fetches a first token for
+	// OIDC) while it is built; gRPC connects on the first call.
+	startupTimeout := weaviateDefaultStartupTimeout
 	if config.Timeout > 0 {
-		var cancel context.CancelFunc
-		testCtx, cancel = context.WithTimeout(ctx, time.Duration(config.Timeout))
-		defer cancel()
+		startupTimeout = time.Duration(config.Timeout)
 	}
+	startupCtx, cancel := context.WithTimeout(ctx, startupTimeout)
+	defer cancel()
 
-	_, err = client.Misc().MetaGetter().Do(testCtx)
+	client, err := weaviate.NewClient(startupCtx, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to connect to weaviate: %w", err)
 	}
 
-	store := &WeaviateStore{
-		client: client,
-		config: config,
-		logger: logger,
+	return &WeaviateStore{
+		client:      client,
+		config:      config,
+		vectorIndex: vectorConfig,
+		logger:      logger,
+	}, nil
+}
+
+// weaviateClientOptions turns the config into client options, refusing a
+// config the client cannot honour.
+func weaviateClientOptions(config *WeaviateConfig, runtimeVersion string, logger schemas.Logger) ([]weaviate.Option, error) {
+	if config.Scheme == "" || config.Host == nil || config.Host.GetValue() == "" {
+		return nil, fmt.Errorf("weaviate scheme and host are required")
+	}
+	scheme := strings.ToLower(config.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return nil, fmt.Errorf("weaviate scheme must be http or https, got %q", config.Scheme)
+	}
+	secure := scheme == "https"
+
+	httpHost, httpPort, err := splitWeaviateHost(config.Host.GetValue(), secure)
+	if err != nil {
+		return nil, fmt.Errorf("invalid weaviate host: %w", err)
+	}
+	grpcHost, grpcPort, err := weaviateGRPCEndpoint(config, httpHost, secure, logger)
+	if err != nil {
+		return nil, err
 	}
 
-	return store, nil
+	opts := []weaviate.Option{
+		weaviate.WithScheme(scheme),
+		weaviate.WithHTTPHost(httpHost),
+		weaviate.WithHTTPPort(httpPort),
+		weaviate.WithGRPCHost(grpcHost),
+		weaviate.WithGRPCPort(grpcPort),
+	}
+
+	authOpt, err := weaviateAuthOption(config)
+	if err != nil {
+		return nil, err
+	}
+	if authOpt != nil {
+		opts = append(opts, authOpt)
+	}
+
+	// The client sends these headers on every REST request and as gRPC metadata.
+	opts = append(opts, weaviate.WithHeader(weaviateClientHeaders(config.Headers, runtimeVersion)))
+
+	// A zero timeout would give every call an expired deadline, so it is
+	// passed only when set; otherwise the client's defaults apply.
+	if config.Timeout < 0 {
+		return nil, fmt.Errorf("weaviate timeout must not be negative")
+	}
+	if config.Timeout > 0 {
+		opts = append(opts, weaviate.WithTimeout(time.Duration(config.Timeout)))
+	}
+	return opts, nil
+}
+
+// weaviateIntegrationHeader tells the Weaviate server which integration sent a request.
+const weaviateIntegrationHeader = "X-Weaviate-Client-Integration"
+
+// weaviateRuntimeVersion returns the build version the server puts on the
+// bootstrap context, without a leading "v", or "unknown" when it is absent.
+func weaviateRuntimeVersion(ctx context.Context) string {
+	if ctx != nil {
+		if v, ok := ctx.Value(schemas.BifrostContextKeyRuntimeVersion).(string); ok {
+			if v = strings.TrimPrefix(strings.TrimSpace(v), "v"); v != "" {
+				return v
+			}
+		}
+	}
+	return "unknown"
+}
+
+// weaviateClientHeaders returns a new header holding the configured headers
+// and X-Weaviate-Client-Integration: bifrost/<version>. A configured header of
+// that name, in any case, is kept as given. The configured map is not modified.
+func weaviateClientHeaders(configured map[string]string, runtimeVersion string) http.Header {
+	header := make(http.Header, len(configured)+1)
+	for key, value := range configured {
+		header.Set(key, value)
+	}
+	if header.Get(weaviateIntegrationHeader) == "" {
+		header.Set(weaviateIntegrationHeader, "bifrost/"+runtimeVersion)
+	}
+	return header
+}
+
+// splitWeaviateHost splits "host:port"; a host without a port uses the
+// scheme's default port.
+func splitWeaviateHost(hostport string, secure bool) (string, string, error) {
+	hostport = strings.TrimSpace(hostport)
+	defaultPort := "80"
+	if secure {
+		defaultPort = "443"
+	}
+	if !strings.Contains(hostport, ":") || (strings.HasPrefix(hostport, "[") && strings.HasSuffix(hostport, "]")) {
+		return strings.Trim(hostport, "[]"), defaultPort, nil
+	}
+	host, port, err := net.SplitHostPort(hostport)
+	if err != nil {
+		return "", "", err
+	}
+	if host == "" {
+		return "", "", fmt.Errorf("%q has no host", hostport)
+	}
+	if _, err := strconv.ParseUint(port, 10, 16); err != nil {
+		return "", "", fmt.Errorf("%q has an invalid port", hostport)
+	}
+	return host, port, nil
+}
+
+// weaviateGRPCEndpoint returns the gRPC host and port: grpc_config's host when
+// it names one, otherwise "grpc-<host>:443" for Weaviate Cloud and the REST
+// host on 50051 for any other server. gRPC uses TLS exactly when the scheme is
+// https, so secured cannot ask for TLS over an http scheme.
+func weaviateGRPCEndpoint(config *WeaviateConfig, httpHost string, secure bool, logger schemas.Logger) (string, string, error) {
+	if grpc := config.GrpcConfig; grpc != nil {
+		if grpc.Secured && !secure {
+			return "", "", fmt.Errorf("weaviate grpc_config.secured requires scheme https: gRPC uses TLS exactly when the scheme is https")
+		}
+		if !grpc.Secured && secure && logger != nil && grpc.Host != nil && grpc.Host.GetValue() != "" {
+			logger.Warn("weaviate grpc_config.secured is false but the scheme is https: gRPC uses TLS")
+		}
+		if grpc.Host != nil && strings.TrimSpace(grpc.Host.GetValue()) != "" {
+			host, port, err := splitWeaviateHost(grpc.Host.GetValue(), secure)
+			if err != nil {
+				return "", "", fmt.Errorf("invalid weaviate grpc host: %w", err)
+			}
+			return host, port, nil
+		}
+	}
+	if isWeaviateCloudHost(httpHost) {
+		if strings.HasPrefix(httpHost, "grpc-") {
+			return httpHost, "443", nil
+		}
+		return "grpc-" + httpHost, "443", nil
+	}
+	return httpHost, weaviateDefaultGRPCPort, nil
+}
+
+// isWeaviateCloudHost reports whether host is a Weaviate Cloud cluster.
+func isWeaviateCloudHost(host string) bool {
+	host = strings.ToLower(host)
+	for _, domain := range weaviateCloudDomains {
+		if host == domain || strings.HasSuffix(host, "."+domain) {
+			return true
+		}
+	}
+	return false
+}
+
+// weaviateAuthOption returns the client's authentication option, or nil for
+// anonymous access. An API key and an auth block are exclusive.
+func weaviateAuthOption(config *WeaviateConfig) (weaviate.Option, error) {
+	apiKey := secretValue(config.APIKey)
+	a := config.Auth
+	if a == nil {
+		if apiKey != "" {
+			return weaviate.WithAPIKey(apiKey), nil
+		}
+		return nil, nil
+	}
+
+	bearer := secretValue(a.BearerToken)
+	clientSecret := secretValue(a.ClientSecret)
+	username := secretValue(a.Username)
+	password := secretValue(a.Password)
+
+	if apiKey != "" && (bearer != "" || clientSecret != "" || username != "" || password != "") {
+		return nil, fmt.Errorf("weaviate api_key and auth are exclusive: set one")
+	}
+	switch {
+	case bearer != "":
+		if clientSecret != "" || username != "" || password != "" {
+			return nil, fmt.Errorf("weaviate auth.bearer_token cannot be combined with OIDC credentials")
+		}
+		return weaviate.WithTokenSource(oauth2.StaticTokenSource(&oauth2.Token{AccessToken: bearer, TokenType: "Bearer"})), nil
+	case username != "" || password != "":
+		if username == "" || password == "" {
+			return nil, fmt.Errorf("weaviate auth.username and auth.password must be set together")
+		}
+		return weaviate.WithResourceOwnerPasswordCredentials(clientSecret, username, password, a.Scopes), nil
+	case clientSecret != "":
+		return weaviate.WithClientCredentials(clientSecret, a.Scopes), nil
+	case apiKey != "":
+		return weaviate.WithAPIKey(apiKey), nil
+	default:
+		return nil, fmt.Errorf("weaviate auth needs bearer_token, client_secret, or username and password")
+	}
+}
+
+func secretValue(v *schemas.SecretVar) string {
+	if v == nil {
+		return ""
+	}
+	return strings.TrimSpace(v.GetValue())
+}
+
+// weaviateVectorConfig builds the vector config new collections get: self
+// provided vectors, cosine distance, and the configured index and compression.
+func weaviateVectorConfig(config *WeaviateConfig) (collections.VectorConfig, error) {
+	vc := collections.VectorConfig{Vectorizer: selfprovided.Vectorizer}
+
+	idx := config.VectorIndex
+	indexType := "hnsw"
+	if idx != nil && idx.Type != "" {
+		indexType = strings.ToLower(idx.Type)
+	}
+	switch indexType {
+	case "hnsw":
+		hnsw := vectorindex.HNSW{Distance: vectorindex.DistanceCosine}
+		if idx != nil {
+			if idx.Ef < -1 || idx.EfConstruction < 0 || idx.MaxConnections < 0 || idx.VectorCacheMaxObjects < 0 {
+				return vc, fmt.Errorf("weaviate vector_index values must not be negative (ef may be -1 for dynamic)")
+			}
+			hnsw.Ef = idx.Ef
+			hnsw.EfConstruction = idx.EfConstruction
+			hnsw.MaxConnections = idx.MaxConnections
+			hnsw.VectorCacheMaxObjects = idx.VectorCacheMaxObjects
+		}
+		vc.Index = hnsw
+	case "flat":
+		if idx.Ef != 0 || idx.EfConstruction != 0 || idx.MaxConnections != 0 {
+			return vc, fmt.Errorf("weaviate vector_index ef, ef_construction and max_connections apply to hnsw only")
+		}
+		if idx.VectorCacheMaxObjects < 0 {
+			return vc, fmt.Errorf("weaviate vector_index.vector_cache_max_objects must not be negative")
+		}
+		// Flat has no distance field of its own; the server defaults it to cosine.
+		vc.Index = vectorindex.Flat{VectorCacheMaxObjects: idx.VectorCacheMaxObjects}
+	default:
+		return vc, fmt.Errorf("weaviate vector_index.type must be hnsw or flat, got %q", idx.Type)
+	}
+
+	c := config.Compression
+	if c == nil {
+		return vc, nil
+	}
+	if c.Bits < 0 || c.RescoreLimit < 0 || c.TrainingLimit < 0 || c.Segments < 0 || c.Centroids < 0 {
+		return vc, fmt.Errorf("weaviate compression values must not be negative")
+	}
+	only := func(name string, allowed ...string) error {
+		set := map[string]bool{
+			"bits":           c.Bits != 0,
+			"rescore_limit":  c.RescoreLimit != 0,
+			"training_limit": c.TrainingLimit != 0,
+			"segments":       c.Segments != 0,
+			"centroids":      c.Centroids != 0,
+		}
+		for _, field := range allowed {
+			delete(set, field)
+		}
+		for field, isSet := range set {
+			if isSet {
+				return fmt.Errorf("weaviate compression.%s does not apply to %s", field, name)
+			}
+		}
+		return nil
+	}
+	var err error
+	switch strings.ToLower(c.Type) {
+	case "none":
+		err = only("none")
+		vc.SkipDefaultCompression = true
+	case "rq":
+		err = only("rq", "bits", "rescore_limit")
+		vc.Compression = compression.RQ{Bits: c.Bits, RescoreLimit: c.RescoreLimit}
+	case "bq":
+		err = only("bq", "rescore_limit")
+		vc.Compression = compression.BQ{RescoreLimit: c.RescoreLimit}
+	case "sq":
+		if indexType != "hnsw" {
+			return vc, fmt.Errorf("weaviate compression sq requires an hnsw index")
+		}
+		err = only("sq", "rescore_limit", "training_limit")
+		vc.Compression = compression.SQ{RescoreLimit: c.RescoreLimit, TrainingLimit: c.TrainingLimit}
+	case "pq":
+		if indexType != "hnsw" {
+			return vc, fmt.Errorf("weaviate compression pq requires an hnsw index")
+		}
+		err = only("pq", "training_limit", "segments", "centroids")
+		vc.Compression = compression.PQ{TrainingLimit: c.TrainingLimit, Segments: c.Segments, Centroids: c.Centroids}
+	default:
+		return vc, fmt.Errorf("weaviate compression.type must be none, rq, pq, bq or sq, got %q", c.Type)
+	}
+	return vc, err
 }
 
 // checkStoredVectorDimension refuses to reopen a class at a dimension other than the one its
-// vectors already have, as every store does. Weaviate keeps no dimension on the class itself (the
-// HNSW config ignores a vectorDimensions key), so one stored vector is sampled instead. An empty
-// class has nothing to compare and passes. A failed sample is logged and the check skipped, as
-// Qdrant does when it cannot inspect a collection, so a transient read error never blocks startup.
+// vectors already have, as every store does. Weaviate keeps no dimension on the class itself, so
+// one stored vector is sampled instead. An empty class has nothing to compare and passes. A failed
+// sample is logged and the check skipped, as Qdrant does when it cannot inspect a collection, so a
+// transient read error never blocks startup.
 func (s *WeaviateStore) checkStoredVectorDimension(ctx context.Context, className string, dimension int) error {
 	if dimension <= 0 {
 		return nil
 	}
-	objects, err := s.client.Data().ObjectsGetter().
-		WithClassName(className).
-		WithLimit(1).
-		WithVector().
-		Do(ctx)
+	res, err := s.client.Collections.Use(className).Query.OverAll(ctx, query.OverAll{
+		Limit:            1,
+		ReturnProperties: []string{},
+		ReturnVectors:    []string{},
+	})
 	if err != nil {
 		s.logger.Warn(fmt.Sprintf("could not sample class %q for dimension validation (check skipped): %v", className, err))
 		return nil
 	}
-	if len(objects) == 0 || objects[0] == nil || len(objects[0].Vector) == 0 {
+	if len(res.Objects) == 0 {
 		return nil
 	}
-	if existing := len(objects[0].Vector); existing != dimension {
+	vector := objectVector(res.Objects[0].Vectors)
+	if len(vector) == 0 {
+		return nil
+	}
+	if existing := len(vector); existing != dimension {
 		return dimensionMismatchError(className, existing, dimension, "class")
 	}
 	return nil
@@ -650,66 +921,57 @@ func (s *WeaviateStore) checkStoredVectorDimension(ctx context.Context, classNam
 
 func (s *WeaviateStore) CreateNamespace(ctx context.Context, className string, dimension int, properties map[string]VectorStoreProperties) error {
 	// Reject names Weaviate would silently auto-capitalize: writes via REST
-	// route fine, but the GraphQL read path is case-strict and breaks.
+	// route fine, but reads are case-strict and break.
 	if err := validateClassName(className); err != nil {
 		return err
 	}
 
-	// Check if class exists
-	exists, err := s.client.Schema().ClassExistenceChecker().
-		WithClassName(className).
-		Do(ctx)
+	exists, err := s.client.Collections.Exists(ctx, className)
 	if err != nil {
 		return fmt.Errorf("failed to check class existence: %w", err)
 	}
-
 	if exists {
 		return s.checkStoredVectorDimension(ctx, className, dimension)
 	}
 
-	// Create properties
-	weaviateProperties := []*models.Property{}
-	for name, prop := range properties {
-		var dataType []string
+	names := make([]string, 0, len(properties))
+	for name := range properties {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	weaviateProperties := make([]collections.Property, 0, len(properties))
+	for _, name := range names {
+		prop := properties[name]
+		p := collections.Property{Name: name, Description: prop.Description}
 		switch prop.DataType {
 		case VectorStorePropertyTypeString:
-			dataType = []string{"string"}
-		case VectorStorePropertyTypeInteger:
-			dataType = []string{"int"}
-		case VectorStorePropertyTypeBoolean:
-			dataType = []string{"boolean"}
+			// Field tokenization keeps Equal an exact match on the whole value.
+			p.DataType, p.Tokenization = collections.DataTypeText, collections.TokenizationField
 		case VectorStorePropertyTypeStringArray:
-			dataType = []string{"string[]"}
+			p.DataType, p.Tokenization = collections.DataTypeTextArray, collections.TokenizationField
+		case VectorStorePropertyTypeInteger:
+			p.DataType = collections.DataTypeInt
+		case VectorStorePropertyTypeBoolean:
+			p.DataType = collections.DataTypeBool
+		default:
+			return fmt.Errorf("unsupported property type %q for %s", prop.DataType, name)
 		}
-
-		weaviateProperties = append(weaviateProperties, &models.Property{
-			Name:        name,
-			DataType:    dataType,
-			Description: prop.Description,
-		})
+		weaviateProperties = append(weaviateProperties, p)
 	}
 
-	// Create class schema with all fields we need
-	classSchema := &models.Class{
-		Class:           className,
-		Properties:      weaviateProperties,
-		VectorIndexType: "hnsw",
-		Vectorizer:      "none", // We provide our own vectors
-	}
-
-	if dimension > 0 {
-		classSchema.VectorIndexConfig = map[string]interface{}{
-			"vectorDimensions": dimension,
-		}
-	}
-
-	err = s.client.Schema().ClassCreator().
-		WithClass(classSchema).
-		Do(ctx)
+	_, err = s.client.Collections.Create(ctx, collections.Collection{
+		Name:       className,
+		Properties: weaviateProperties,
+		Vectors:    map[string]collections.VectorConfig{weaviateVectorName: s.vectorIndex},
+	})
 	if err != nil {
+		// Another writer may have created it between the check and the create.
+		if exists, checkErr := s.client.Collections.Exists(ctx, className); checkErr == nil && exists {
+			return s.checkStoredVectorDimension(ctx, className, dimension)
+		}
 		return fmt.Errorf("failed to create class schema: %w", err)
 	}
-
 	return nil
 }
 
@@ -717,20 +979,14 @@ func (s *WeaviateStore) CreateNamespace(ctx context.Context, className string, d
 // serves the whole schema in one read and has no server-side name filter, so
 // the prefix is applied here.
 func (s *WeaviateStore) ListNamespaces(ctx context.Context, prefix string) ([]string, error) {
-	schema, err := s.client.Schema().Getter().Do(ctx)
+	all, err := s.client.Collections.List(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get schema: %w", err)
 	}
-	if schema == nil {
-		return []string{}, nil
-	}
-	namespaces := make([]string, 0, len(schema.Classes))
-	for _, class := range schema.Classes {
-		if class == nil {
-			continue
-		}
-		if strings.HasPrefix(class.Class, prefix) {
-			namespaces = append(namespaces, class.Class)
+	namespaces := make([]string, 0, len(all))
+	for _, collection := range all {
+		if strings.HasPrefix(collection.Name, prefix) {
+			namespaces = append(namespaces, collection.Name)
 		}
 	}
 	sort.Strings(namespaces)
@@ -738,106 +994,139 @@ func (s *WeaviateStore) ListNamespaces(ctx context.Context, prefix string) ([]st
 }
 
 func (s *WeaviateStore) DeleteNamespace(ctx context.Context, className string) error {
-	exists, err := s.client.Schema().ClassExistenceChecker().
-		WithClassName(className).
-		Do(ctx)
+	exists, err := s.client.Collections.Exists(ctx, className)
 	if err != nil {
 		return fmt.Errorf("failed to check class existence: %w", err)
 	}
 	if !exists {
 		return nil // Schema already does not exist
-	} else {
-		return s.client.Schema().ClassDeleter().
-			WithClassName(className).
-			Do(ctx)
 	}
-}
-
-// buildWeaviateFilter converts []Query → Weaviate WhereFilter
-func buildWeaviateFilter(queries []Query) *filters.WhereBuilder {
-	if len(queries) == 0 {
+	err = s.client.Collections.Delete(ctx, className)
+	if isWeaviateNotFound(err) {
 		return nil
 	}
+	return err
+}
 
-	var operands []*filters.WhereBuilder
+// buildWeaviateFilter converts []Query into a filter expression; nil when
+// there are no queries.
+func buildWeaviateFilter(queries []Query) (filter.Expr, error) {
+	if len(queries) == 0 {
+		return nil, nil
+	}
+
+	operands := make(filter.And, 0, len(queries))
 	for _, q := range queries {
-		// Convert string operator to filters operator
-		operator := convertOperator(q.Operator)
+		// Paths are written with dots by callers; the client separates with slashes.
+		target := strings.ReplaceAll(q.Field, ".", "/")
+		cond := filter.Cond{Target: target, Operator: convertOperator(q.Operator)}
 
-		fieldPath := strings.Split(q.Field, ".")
-
-		whereClause := filters.Where().
-			WithPath(fieldPath).
-			WithOperator(operator)
-
-		// Special handling for IsNull and IsNotNull
 		switch q.Operator {
 		case QueryOperatorIsNull:
-			whereClause = whereClause.WithValueBoolean(true)
+			cond.Value = true
 		case QueryOperatorIsNotNull:
-			whereClause = whereClause.WithValueBoolean(false)
+			// Weaviate has no IsNotNull: IsNull with false matches the set values.
+			cond.Value = false
 		default:
-			// Set value based on type
-			switch v := q.Value.(type) {
-			case string:
-				whereClause = whereClause.WithValueString(v)
-			case int:
-				whereClause = whereClause.WithValueInt(int64(v))
-			case int64:
-				whereClause = whereClause.WithValueInt(v)
-			case float32:
-				whereClause = whereClause.WithValueNumber(float64(v))
-			case float64:
-				whereClause = whereClause.WithValueNumber(v)
-			case bool:
-				whereClause = whereClause.WithValueBoolean(v)
-			default:
-				// Fallback to string conversion
-				whereClause = whereClause.WithValueString(fmt.Sprintf("%v", v))
+			value, err := weaviateFilterValue(q.Value)
+			if err != nil {
+				return nil, fmt.Errorf("%w: field %s: %v", ErrQuerySyntax, q.Field, err)
 			}
+			cond.Value = value
 		}
-
-		operands = append(operands, whereClause)
+		operands = append(operands, cond)
 	}
 
 	if len(operands) == 1 {
-		return operands[0]
+		return operands[0], nil
 	}
-
-	// Create AND filter for multiple operands
-	return filters.Where().
-		WithOperator(filters.And).
-		WithOperands(operands)
+	return operands, nil
 }
 
-// convertOperator converts string operator to filters operator
-func convertOperator(op QueryOperator) filters.WhereOperator {
+// weaviateFilterValue converts a query value to a type the client encodes.
+// Lists become typed slices; any other type is compared as its string form.
+func weaviateFilterValue(v interface{}) (any, error) {
+	switch value := v.(type) {
+	case string, bool, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64,
+		[]string, []bool, []int, []int64, []float64, uuid.UUID, time.Time:
+		return value, nil
+	case []interface{}:
+		if len(value) == 0 {
+			return []string{}, nil
+		}
+		if strs, ok := stringSlice(value); ok {
+			return strs, nil
+		}
+		switch value[0].(type) {
+		case bool:
+			out := make([]bool, len(value))
+			for i, item := range value {
+				b, ok := item.(bool)
+				if !ok {
+					return nil, fmt.Errorf("mixed types in list value")
+				}
+				out[i] = b
+			}
+			return out, nil
+		case int, int64, float64:
+			out := make([]float64, len(value))
+			allInts := true
+			for i, item := range value {
+				switch n := item.(type) {
+				case int:
+					out[i] = float64(n)
+				case int64:
+					out[i] = float64(n)
+				case float64:
+					out[i] = n
+					allInts = allInts && n == float64(int64(n))
+				default:
+					return nil, fmt.Errorf("mixed types in list value")
+				}
+			}
+			if allInts {
+				ints := make([]int64, len(out))
+				for i, n := range out {
+					ints[i] = int64(n)
+				}
+				return ints, nil
+			}
+			return out, nil
+		}
+		return nil, fmt.Errorf("unsupported list element type %T", value[0])
+	case nil:
+		return nil, fmt.Errorf("value is required")
+	default:
+		return fmt.Sprintf("%v", value), nil
+	}
+}
+
+// convertOperator converts a query operator to Weaviate's.
+func convertOperator(op QueryOperator) filter.Operator {
 	switch op {
 	case QueryOperatorEqual:
-		return filters.Equal
+		return filter.Equal
 	case QueryOperatorNotEqual:
-		return filters.NotEqual
+		return weaviateNotEqual
 	case QueryOperatorLessThan:
-		return filters.LessThan
+		return filter.LessThan
 	case QueryOperatorLessThanOrEqual:
-		return filters.LessThanEqual
+		return filter.LessThanEqual
 	case QueryOperatorGreaterThan:
-		return filters.GreaterThan
+		return filter.GreaterThan
 	case QueryOperatorGreaterThanOrEqual:
-		return filters.GreaterThanEqual
+		return filter.GreaterThanEqual
 	case QueryOperatorLike:
-		return filters.Like
+		return filter.Like
 	case QueryOperatorContainsAny:
-		return filters.ContainsAny
+		return filter.ContainsAny
 	case QueryOperatorContainsAll:
-		return filters.ContainsAll
-	case QueryOperatorIsNull:
-		return filters.IsNull
-	case QueryOperatorIsNotNull: // IsNotNull is not supported by Weaviate, so we use IsNull and negate it.
-		return filters.IsNull
+		return filter.ContainsAll
+	case QueryOperatorIsNull, QueryOperatorIsNotNull: // IsNotNull is IsNull with a false value.
+		return filter.IsNull
 	default:
 		// Default to Equal if unknown
-		return filters.Equal
+		return filter.Equal
 	}
 }
 
@@ -845,8 +1134,7 @@ func convertOperator(op QueryOperator) filters.WhereOperator {
 // character must be an uppercase ASCII letter. Weaviate's REST endpoints
 // silently auto-capitalize a lowercase first character on class creation,
 // which means writes appear to succeed under the user-supplied name but
-// GraphQL reads (which are case-strict) then fail with "Did you mean
-// <Capitalized>?". Surface this at config-save time instead.
+// reads (which are case-strict) then fail. Surface this at config-save time instead.
 func validateClassName(name string) error {
 	if name == "" {
 		return nil

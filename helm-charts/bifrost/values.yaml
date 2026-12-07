@@ -2545,20 +2545,56 @@ vectorStore:
       scheme: http
       host: ""
       apiKey: ""
+      # gRPC endpoint (host:port). Bifrost reads and writes over gRPC, so it must be
+      # reachable. Empty uses the REST host on port 50051, or grpc-<host>:443 for a
+      # Weaviate Cloud host.
       grpcHost: ""
-      grpcSecured: false
+      # grpcSecured: true       # Must match the scheme: gRPC uses TLS exactly when scheme is https
       # timeout: "5s"           # Timeout for operations (e.g., "5s", "30s")
       # className: ""           # Class name for vector store
       # Use existing Kubernetes secret for API key (takes precedence over apiKey field)
       existingSecret: ""
       apiKeyKey: "api-key"
+      # Token authentication instead of an API key (cannot be combined with apiKey or
+      # existingSecret). Set bearerToken; or username and password (OIDC resource owner
+      # password, optional clientSecret); or clientSecret alone (OIDC client credentials).
+      # auth:
+      #   bearerToken: ""
+      #   clientSecret: ""
+      #   username: ""
+      #   password: ""
+      #   scopes: ["openid"]
+      #   # Read the secrets from an existing Kubernetes secret instead; each *Key names
+      #   # the secret key holding that value.
+      #   existingSecret: ""
+      #   bearerTokenKey: "bearer-token"
+      #   clientSecretKey: "client-secret"
+      #   passwordKey: "password"
+
+    # Vector index for collections Bifrost creates (existing collections keep theirs).
+    # The distance is always cosine.
+    # vectorIndex:
+    #   type: hnsw              # hnsw or flat
+    #   ef: -1                  # HNSW query-time candidate list (-1 for dynamic)
+    #   efConstruction: 128
+    #   maxConnections: 32
+    #   vectorCacheMaxObjects: 1000000
+
+    # Vector compression for collections Bifrost creates. Without it the server default applies.
+    # compression:
+    #   type: rq                # none, rq, pq, bq or sq (pq and sq need an hnsw index)
+    #   bits: 8                 # rq
+    #   rescoreLimit: 20        # rq, bq, sq
+    #   trainingLimit: 100000   # pq, sq
+    #   segments: 0             # pq
+    #   centroids: 256          # pq
 
     # Weaviate subchart configuration (when weaviate.enabled is true)
     replicas: 1
 
     image:
       repository: semitechnologies/weaviate
-      tag: "1.24.1"
+      tag: "1.41.1"
 
     persistence:
       enabled: true

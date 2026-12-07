@@ -734,11 +734,17 @@ A vector store is required for [semantic caching](/features/semantic-caching). C
 
 | Field | Required | Description |
 |-------|----------|-------------|
-| `scheme` | Yes | `"http"` or `"https"` |
-| `host` | Yes | Weaviate server host and port |
-| `api_key` | No | Weaviate API key (supports `env.` prefix) |
-| `grpc_config.host` | No | gRPC host for faster vector operations |
-| `grpc_config.secured` | No | Use TLS for gRPC connection |
+| `scheme` | Yes | `"http"` or `"https"`. gRPC uses TLS exactly when this is `https` |
+| `host` | Yes | Weaviate server host and port (80 or 443 by scheme when the port is left out) |
+| `api_key` | No | Weaviate API key (supports `env.` prefix). Cannot be combined with `auth` |
+| `auth` | No | Token auth instead of an API key: `bearer_token`; `username` and `password` (optional `client_secret`); or `client_secret` alone, with optional `scopes`. Secrets support the `env.` prefix |
+| `grpc_config.host` | No | gRPC endpoint. Defaults to the REST host on port 50051, or `grpc-<host>:443` for a Weaviate Cloud host |
+| `grpc_config.secured` | No | Must match the scheme; `true` with `http` is refused at startup |
+| `timeout` | No | Per-operation timeout, also bounding the startup check (e.g. `"10s"`) |
+| `vector_index` | No | Index for collections Bifrost creates: `type` (`hnsw` or `flat`), `ef`, `ef_construction`, `max_connections`, `vector_cache_max_objects` |
+| `compression` | No | Compression for collections Bifrost creates: `type` (`none`, `rq`, `pq`, `bq`, `sq`), `bits`, `rescore_limit`, `training_limit`, `segments`, `centroids` |
+
+Bifrost reads and writes Weaviate over gRPC and needs Weaviate 1.27 or later, with its gRPC port (50051 by default) reachable. `vector_index` and `compression` apply only when Bifrost creates a collection; existing collections keep their settings.
 
 ### Redis / Valkey
 

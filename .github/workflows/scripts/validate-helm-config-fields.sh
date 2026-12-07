@@ -97,6 +97,31 @@ print('FOUND')
 
 # Assert a JSON path equals a specific value
 # Usage: assert_field_value "test name" ".path.to.field" "expected_value"
+# Assert a JSON path is absent from config.json
+# Usage: assert_field_missing "test name" ".path.to.field"
+assert_field_missing() {
+  local test_name=$1
+  local jq_path=$2
+  local result
+  result=$(python3 -c "
+import json, sys
+obj = json.load(open('$TMPDIR/config.json'))
+for p in '$jq_path'.strip('.').split('.'):
+    if isinstance(obj, dict) and p in obj:
+        obj = obj[p]
+    else:
+        print('MISSING')
+        sys.exit(0)
+print(json.dumps(obj))
+" 2>/dev/null)
+  if [ "$result" = "MISSING" ]; then
+    report_result "$test_name" 0
+  else
+    report_result "$test_name" 1
+    echo -e "${YELLOW}    Expected '$jq_path' to be absent, got: $result${NC}"
+  fi
+}
+
 assert_field_value() {
   local test_name=$1
   local jq_path=$2
@@ -1290,6 +1315,80 @@ assert_field_value 'weaviate config.grpc_config.host' '.vector_store.config.grpc
 assert_field_value 'weaviate config.grpc_config.secured' '.vector_store.config.grpc_config.secured' 'true'
 assert_field_value 'weaviate config.timeout' '.vector_store.config.timeout' '"10s"'
 assert_field_value 'weaviate config.class_name' '.vector_store.config.class_name' '"BifrostCache"'
+
+# Weaviate token auth from an existing secret, index and compression settings
+cat > "$TMPDIR/values-vs-weaviate-auth.yaml" << 'VALS'
+image:
+  tag: v1.0.0
+vectorStore:
+  enabled: true
+  type: weaviate
+  weaviate:
+    external:
+      enabled: true
+      scheme: https
+      host: "abc.weaviate.cloud"
+      auth:
+        username: "alice"
+        scopes: ["openid", "offline_access"]
+        existingSecret: "weaviate-auth"
+        passwordKey: "password"
+        clientSecretKey: "client-secret"
+    vectorIndex:
+      type: hnsw
+      ef: -1
+      efConstruction: 128
+      maxConnections: 32
+      vectorCacheMaxObjects: 100000
+    compression:
+      type: rq
+      bits: 8
+      rescoreLimit: 20
+VALS
+
+render_config "$TMPDIR/values-vs-weaviate-auth.yaml"
+assert_field_value 'weaviate auth.username' '.vector_store.config.auth.username' '"alice"'
+assert_field_value 'weaviate auth.password from secret' '.vector_store.config.auth.password' '"env.BIFROST_WEAVIATE_PASSWORD"'
+assert_field_value 'weaviate auth.client_secret from secret' '.vector_store.config.auth.client_secret' '"env.BIFROST_WEAVIATE_CLIENT_SECRET"'
+assert_field_missing 'weaviate auth.bearer_token unset' '.vector_store.config.auth.bearer_token'
+assert_field_value 'weaviate auth.scopes.[1]' '.vector_store.config.auth.scopes.[1]' '"offline_access"'
+assert_field_missing 'weaviate no api_key with auth' '.vector_store.config.api_key'
+assert_field_missing 'weaviate no grpc_config by default' '.vector_store.config.grpc_config'
+assert_field_value 'weaviate vector_index.type' '.vector_store.config.vector_index.type' '"hnsw"'
+assert_field_value 'weaviate vector_index.ef' '.vector_store.config.vector_index.ef' '-1'
+assert_field_value 'weaviate vector_index.ef_construction' '.vector_store.config.vector_index.ef_construction' '128'
+assert_field_value 'weaviate vector_index.max_connections' '.vector_store.config.vector_index.max_connections' '32'
+assert_field_value 'weaviate vector_index.vector_cache_max_objects' '.vector_store.config.vector_index.vector_cache_max_objects' '100000'
+assert_field_value 'weaviate compression.type' '.vector_store.config.compression.type' '"rq"'
+assert_field_value 'weaviate compression.bits' '.vector_store.config.compression.bits' '8'
+assert_field_value 'weaviate compression.rescore_limit' '.vector_store.config.compression.rescore_limit' '20'
+for env_name in BIFROST_WEAVIATE_PASSWORD BIFROST_WEAVIATE_CLIENT_SECRET; do
+  if grep -q "name: $env_name" "$TMPDIR/rendered.yaml"; then
+    report_result "weaviate auth env $env_name" 0
+  else
+    report_result "weaviate auth env $env_name" 1
+  fi
+done
+if grep -q "name: BIFROST_WEAVIATE_BEARER_TOKEN" "$TMPDIR/rendered.yaml"; then
+  report_result "weaviate auth env BIFROST_WEAVIATE_BEARER_TOKEN absent" 1
+else
+  report_result "weaviate auth env BIFROST_WEAVIATE_BEARER_TOKEN absent" 0
+fi
+
+# The chart's own Weaviate is reached on its service port
+cat > "$TMPDIR/values-vs-weaviate-bundled.yaml" << 'VALS'
+image:
+  tag: v1.0.0
+vectorStore:
+  enabled: true
+  type: weaviate
+  weaviate:
+    enabled: true
+VALS
+
+render_config "$TMPDIR/values-vs-weaviate-bundled.yaml"
+assert_field_value 'weaviate bundled host has service port' '.vector_store.config.host' '"bifrost-weaviate:8080"'
+assert_field_value 'weaviate bundled scheme' '.vector_store.config.scheme' '"http"'
 
 # Redis with all fields
 cat > "$TMPDIR/values-vs-redis.yaml" << 'VALS'

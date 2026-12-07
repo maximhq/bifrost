@@ -7166,6 +7166,22 @@
                 },
                 "apiKeyKey": {
                   "type": "string"
+                },
+                "auth": {
+                  "type": "object",
+                  "description": "Token authentication instead of an API key: bearerToken; username and password (with optional clientSecret); or clientSecret alone",
+                  "properties": {
+                    "bearerToken": { "type": "string", "description": "Static access token" },
+                    "clientSecret": { "type": "string", "description": "OIDC client secret" },
+                    "username": { "type": "string", "description": "OIDC username, used with password" },
+                    "password": { "type": "string", "description": "OIDC password, used with username" },
+                    "scopes": { "type": "array", "items": { "type": "string" }, "description": "OIDC scopes to request" },
+                    "existingSecret": { "type": "string", "description": "Kubernetes secret holding the auth secrets" },
+                    "bearerTokenKey": { "type": "string", "description": "Key in existingSecret holding the bearer token" },
+                    "clientSecretKey": { "type": "string", "description": "Key in existingSecret holding the client secret" },
+                    "passwordKey": { "type": "string", "description": "Key in existingSecret holding the password" }
+                  },
+                  "additionalProperties": false
                 }
               },
               "if": {
@@ -7178,6 +7194,32 @@
               "then": {
                 "required": ["scheme", "host"]
               }
+            },
+            "vectorIndex": {
+              "type": "object",
+              "description": "Vector index for collections Bifrost creates; existing collections keep theirs",
+              "properties": {
+                "type": { "type": "string", "enum": ["hnsw", "flat"] },
+                "ef": { "type": "integer", "minimum": -1 },
+                "efConstruction": { "type": "integer", "minimum": 0 },
+                "maxConnections": { "type": "integer", "minimum": 0 },
+                "vectorCacheMaxObjects": { "type": "integer", "minimum": 0 }
+              },
+              "additionalProperties": false
+            },
+            "compression": {
+              "type": "object",
+              "description": "Vector compression for collections Bifrost creates; without it the server default applies",
+              "properties": {
+                "type": { "type": "string", "enum": ["none", "rq", "pq", "bq", "sq"] },
+                "bits": { "type": "integer", "minimum": 0 },
+                "rescoreLimit": { "type": "integer", "minimum": 0 },
+                "trainingLimit": { "type": "integer", "minimum": 0 },
+                "segments": { "type": "integer", "minimum": 0 },
+                "centroids": { "type": "integer", "minimum": 0 }
+              },
+              "required": ["type"],
+              "additionalProperties": false
             },
             "replicas": {
               "type": "integer",

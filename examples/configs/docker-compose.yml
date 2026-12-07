@@ -1,6 +1,6 @@
 services:
   weaviate:
-      image: cr.weaviate.io/semitechnologies/weaviate:1.32.4
+      image: cr.weaviate.io/semitechnologies/weaviate:1.41.1
       command:
           - --host
           - 0.0.0.0
@@ -21,6 +21,7 @@ services:
           - LOG_LEVEL=info
       ports:
           - "9000:8080"
+          - "50051:50051" # gRPC: Bifrost reads and writes Weaviate over gRPC
       volumes:
           - weaviate_data:/var/lib/weaviate
       networks:

@@ -251,7 +251,7 @@ env.BIFROST_PGVECTOR_PASSWORD
 {{- if .Values.vectorStore.weaviate.external.enabled }}
 {{- .Values.vectorStore.weaviate.external.host }}
 {{- else }}
-{{- printf "%s-weaviate" (include "bifrost.fullname" .) }}
+{{- printf "%s-weaviate:8080" (include "bifrost.fullname" .) }}
 {{- end }}
 {{- end }}
 
@@ -264,7 +264,7 @@ http
 {{- end -}}
 
 {{- define "bifrost.weaviate.apiKey" -}}
-{{- if .Values.vectorStore.weaviate.external.enabled -}}
+{{- if and .Values.vectorStore.weaviate.external.enabled (not .Values.vectorStore.weaviate.external.auth) -}}
 {{- if .Values.vectorStore.weaviate.external.existingSecret -}}
 env.BIFROST_WEAVIATE_API_KEY
 {{- else -}}
@@ -1524,6 +1524,49 @@ false
 {{- end }}
 {{- if .Values.vectorStore.weaviate.external.className }}
 {{- $_ := set $weaviateConfig "class_name" .Values.vectorStore.weaviate.external.className }}
+{{- end }}
+{{- with .Values.vectorStore.weaviate.external.auth }}
+{{- $auth := dict }}
+{{- $authSecret := .existingSecret }}
+{{- range $field, $env := dict "bearerToken" "BIFROST_WEAVIATE_BEARER_TOKEN" "clientSecret" "BIFROST_WEAVIATE_CLIENT_SECRET" "password" "BIFROST_WEAVIATE_PASSWORD" }}
+{{- $key := snakecase $field }}
+{{- if and $authSecret (get $.Values.vectorStore.weaviate.external.auth (printf "%sKey" $field)) }}
+{{- $_ := set $auth $key (printf "env.%s" $env) }}
+{{- else if get $.Values.vectorStore.weaviate.external.auth $field }}
+{{- $_ := set $auth $key (get $.Values.vectorStore.weaviate.external.auth $field) }}
+{{- end }}
+{{- end }}
+{{- if .username }}
+{{- $_ := set $auth "username" .username }}
+{{- end }}
+{{- if .scopes }}
+{{- $_ := set $auth "scopes" .scopes }}
+{{- end }}
+{{- if $auth }}
+{{- $_ := set $weaviateConfig "auth" $auth }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- with .Values.vectorStore.weaviate.vectorIndex }}
+{{- $index := dict }}
+{{- range $field, $key := dict "type" "type" "ef" "ef" "efConstruction" "ef_construction" "maxConnections" "max_connections" "vectorCacheMaxObjects" "vector_cache_max_objects" }}
+{{- if hasKey $.Values.vectorStore.weaviate.vectorIndex $field }}
+{{- $_ := set $index $key (get $.Values.vectorStore.weaviate.vectorIndex $field) }}
+{{- end }}
+{{- end }}
+{{- if $index }}
+{{- $_ := set $weaviateConfig "vector_index" $index }}
+{{- end }}
+{{- end }}
+{{- with .Values.vectorStore.weaviate.compression }}
+{{- if .type }}
+{{- $compression := dict }}
+{{- range $field, $key := dict "type" "type" "bits" "bits" "rescoreLimit" "rescore_limit" "trainingLimit" "training_limit" "segments" "segments" "centroids" "centroids" }}
+{{- if hasKey $.Values.vectorStore.weaviate.compression $field }}
+{{- $_ := set $compression $key (get $.Values.vectorStore.weaviate.compression $field) }}
+{{- end }}
+{{- end }}
+{{- $_ := set $weaviateConfig "compression" $compression }}
 {{- end }}
 {{- end }}
 {{- $_ := set $vectorStore "config" $weaviateConfig }}
@@ -2932,6 +2975,9 @@ Call this template at the beginning of deployment/stateful templates
 {{- end }}
 {{- if not .Values.vectorStore.weaviate.external.host }}
 {{- fail "ERROR: vectorStore.weaviate.external.host is required when using external Weaviate." }}
+{{- end }}
+{{- if and .Values.vectorStore.weaviate.external.auth (or .Values.vectorStore.weaviate.external.apiKey .Values.vectorStore.weaviate.external.existingSecret) }}
+{{- fail "ERROR: vectorStore.weaviate.external.auth cannot be combined with apiKey or existingSecret; put the auth secrets in vectorStore.weaviate.external.auth.existingSecret." }}
 {{- end }}
 {{- end }}
 {{- end }}

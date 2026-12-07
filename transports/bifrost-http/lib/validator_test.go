@@ -4610,6 +4610,58 @@ func TestSchemaVectorStoreTypes(t *testing.T) {
 		}
 	})
 
+	// The Weaviate index, compression and auth settings the store reads are
+	// accepted, and a misspelled key or value in them is refused rather than
+	// silently ignored at boot.
+	t.Run("weaviate index, compression and auth settings", func(t *testing.T) {
+		compiled := compileSchema(t)
+		weaviate := func(extra string) string {
+			return `{"vector_store": {"enabled": true, "type": "weaviate", "config": {"scheme": "https", "host": "abc.weaviate.cloud", ` + extra + `}}}`
+		}
+
+		for name, extra := range map[string]string{
+			"hnsw and rq":          `"vector_index": {"type": "hnsw", "ef": -1, "ef_construction": 128, "max_connections": 32, "vector_cache_max_objects": 100000}, "compression": {"type": "rq", "bits": 8, "rescore_limit": 20}`,
+			"flat and bq":          `"vector_index": {"type": "flat"}, "compression": {"type": "bq"}`,
+			"pq":                   `"compression": {"type": "pq", "segments": 96, "centroids": 256, "training_limit": 10000}`,
+			"no compression":       `"compression": {"type": "none"}`,
+			"bearer token":         `"auth": {"bearer_token": "env.WEAVIATE_TOKEN"}`,
+			"oidc password":        `"auth": {"username": "u", "password": "env.WEAVIATE_PASSWORD", "scopes": ["openid"]}`,
+			"oidc client secret":   `"auth": {"client_secret": "env.WEAVIATE_CLIENT_SECRET"}`,
+			"grpc without a host":  `"grpc_config": {"secured": true}`,
+			"grpc host and secure": `"grpc_config": {"host": "grpc-abc.weaviate.cloud:443", "secured": true}`,
+		} {
+			if err := validateConfig(t, compiled, weaviate(extra)); err != nil {
+				t.Errorf("%s must be valid, got: %v", name, err)
+			}
+		}
+
+		for name, extra := range map[string]string{
+			"unknown index type":       `"vector_index": {"type": "ivf"}`,
+			"misspelled index key":     `"vector_index": {"efConstruction": 128}`,
+			"unknown compression":      `"compression": {"type": "lz4"}`,
+			"compression without type": `"compression": {"bits": 8}`,
+			"misspelled auth key":      `"auth": {"token": "t"}`,
+			"negative max connections": `"vector_index": {"max_connections": -1}`,
+		} {
+			if err := validateConfig(t, compiled, weaviate(extra)); err == nil {
+				t.Errorf("%s must be rejected", name)
+			}
+		}
+
+		// Every key the Go config reads in these blocks is one the schema accepts.
+		index, err := json.Marshal(vectorstore.WeaviateVectorIndexConfig{Type: "hnsw", Ef: 1, EfConstruction: 1, MaxConnections: 1, VectorCacheMaxObjects: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		compression, err := json.Marshal(vectorstore.WeaviateCompressionConfig{Type: "rq", Bits: 1, RescoreLimit: 1, TrainingLimit: 1, Segments: 1, Centroids: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := validateConfig(t, compiled, weaviate(`"vector_index": `+string(index)+`, "compression": `+string(compression))); err != nil {
+			t.Errorf("schema refuses a field the Go config reads: %v", err)
+		}
+	})
+
 	// NewVectorStore rejects a nil config for every service-backed type
 	// ("<type> config is required"), because each needs an endpoint to dial.
 	// Chromem is the sole exception: a nil config there means memory-only mode.

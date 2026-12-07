@@ -11,6 +11,10 @@ Official Helm charts for deploying [Bifrost](https://github.com/maximhq/bifrost)
 ### Upcoming
 
 - Added `rbac.licenseCheck.create` (default `true`): a ClusterRole and ClusterRoleBinding (`<release>-license-check-<hash>`, unique per namespace and release) that let the pod `get` the `kube-system` namespace and the OpenShift `ClusterVersion` `version`. Bifrost Enterprise licenses bound to a Kubernetes or OpenShift cluster need them. **Upgrade note:** these are the chart's first cluster-scoped objects, so `helm upgrade` now needs rights to create ClusterRoles. If the deploying account cannot, set `rbac.licenseCheck.create=false`; a cluster-bound license then needs the same rule applied by hand, or it reports a mismatch.
+- Added `vectorStore.weaviate.vectorIndex` (`vector_store.config.vector_index`: `type` hnsw or flat, `ef`, `ef_construction`, `max_connections`, `vector_cache_max_objects`) and `vectorStore.weaviate.compression` (`vector_store.config.compression`: `type` none, rq, pq, bq or sq, with `bits`, `rescore_limit`, `training_limit`, `segments`, `centroids`). Both apply only to collections Bifrost creates.
+- Added `vectorStore.weaviate.external.auth` (`vector_store.config.auth`): a bearer token, OIDC username and password, or an OIDC client secret, with `scopes`. `auth.existingSecret` with `bearerTokenKey`, `clientSecretKey` and `passwordKey` reads the secrets from a Kubernetes secret. It cannot be combined with `apiKey` or `existingSecret`.
+- The bundled Weaviate image is now `1.41.1` (was `1.24.1`), and Bifrost reaches it on its service port `8080` (it dialed port 80 before). Bifrost now reads and writes Weaviate over gRPC, so an external instance's gRPC port must be reachable; without `grpcHost` it is the REST host on 50051, or `grpc-<host>:443` for a Weaviate Cloud host.
+- `vectorStore.weaviate.external.grpcSecured` no longer defaults to `false`, so no `grpc_config` is rendered unless it or `grpcHost` is set. gRPC uses TLS exactly when `scheme` is https.
 
 ### 2.1.53
 

@@ -25,3 +25,7 @@
 - fix: jobaccounting - Seedance video settlements record output tokens
 - fix: openapimcp - every tool argument gets a name clients accept
 - chore: upgraded Go to 1.27.4 and core to v1.16.0
+- feat: vectorstore - Weaviate store moves to weaviate-go-client v6 (gRPC reads and batched upsert writes; needs Weaviate 1.27+ with its gRPC port reachable, defaulting to the REST host on 50051 or `grpc-<host>:443` on Weaviate Cloud)
+- feat: vectorstore - Weaviate `vector_index`, `compression` and `auth` (bearer token, OIDC password and client credentials) settings
+- fix: vectorstore - Weaviate creates text properties as `text` with field tokenization instead of the deprecated `string` type, and `GetChunks` reads every id in one request
+- feat: vectorstore - Weaviate store sends `X-Weaviate-Client-Integration: bifrost/<version>` on REST and gRPC requests; a configured header of that name takes precedence
