@@ -111,6 +111,63 @@ func TestFlattenRootCompositionRawSchemas(t *testing.T) {
 		}
 	})
 
+	// A boolean schema is a valid union member, which the typed fields cannot hold: false never
+	// matches, so it adds no alternative, and true matches anything, so it requires nothing.
+	t.Run("boolean union members are flattened", func(t *testing.T) {
+		const branch = `{"type":"object","properties":{"q":{"type":"string"}},"required":["q"]}`
+		for name, tc := range map[string]struct {
+			schema   string
+			required string
+		}{
+			"false in anyOf": {`{"type":"object","anyOf":[false,` + branch + `]}`, `["q"]`},
+			"true in oneOf":  {`{"type":"object","oneOf":[true,` + branch + `]}`, ``},
+			"true in allOf":  {`{"type":"object","allOf":[true,` + branch + `]}`, `["q"]`},
+		} {
+			t.Run(name, func(t *testing.T) {
+				params, err := NewRawToolFunctionParameters([]byte(tc.schema))
+				if err != nil {
+					t.Fatalf("raw parameters: %v", err)
+				}
+				flat, err := FlattenRootComposition(params)
+				if err != nil {
+					t.Fatalf("flatten: %v", err)
+				}
+				data, err := Marshal(flat)
+				if err != nil {
+					t.Fatalf("marshal: %v", err)
+				}
+				if got := gjson.GetBytes(data, "properties.q.type").String(); got != "string" {
+					t.Fatalf("property q missing after flattening: %s", data)
+				}
+				if got := gjson.GetBytes(data, "required").Raw; got != tc.required {
+					t.Fatalf("required = %s, want %s: %s", got, tc.required, data)
+				}
+			})
+		}
+	})
+
+	// enum values need not be strings; one the typed field cannot hold is kept as written.
+	t.Run("a root enum of objects is kept", func(t *testing.T) {
+		params, err := NewRawToolFunctionParameters([]byte(`{"type":"object","enum":[{"q":"x"}],"anyOf":[{"properties":{"q":{"type":"string"}}}]}`))
+		if err != nil {
+			t.Fatalf("raw parameters: %v", err)
+		}
+		flat, err := FlattenRootComposition(params)
+		if err != nil {
+			t.Fatalf("flatten: %v", err)
+		}
+		data, err := Marshal(flat)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		if got := gjson.GetBytes(data, "enum").Raw; got != `[{"q":"x"}]` || gjson.GetBytes(data, "anyOf").Exists() {
+			t.Fatalf("enum = %s, want the caller's enum and no anyOf: %s", got, data)
+		}
+		if got := gjson.GetBytes(data, "properties.q.type").String(); got != "string" {
+			t.Fatalf("property q missing after flattening: %s", data)
+		}
+	})
+
 	t.Run("a raw schema that does not decode is an error", func(t *testing.T) {
 		params, err := NewRawToolFunctionParameters([]byte(`{"required":"kind","oneOf":[{"type":"object"}]}`))
 		if err != nil {
