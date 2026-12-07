@@ -58,6 +58,7 @@ type openAPIRecordingManager struct {
 	refreshed   []string
 	reconnected []*schemas.MCPClientConfig
 	updateErr   error // when set, UpdateMCPClient fails with it and records nothing
+	addErr      error // when set, AddMCPClient records the client and fails with it
 }
 
 func (m *openAPIRecordingManager) UpdateMCPClientCredentials(_ context.Context, _ string, c *schemas.MCPClientConfig, _ ...livestore.RefreshOption) error {
@@ -80,9 +81,13 @@ func (m *openAPIRecordingManager) RefreshMCPClientTools(_ context.Context, id st
 	return 0, nil
 }
 
-// AddMCPClient records the client and loads its row, as the server does once the runtime has it.
+// AddMCPClient records the client and loads its row, as the server does once the runtime has
+// it, or fails with addErr when set.
 func (m *openAPIRecordingManager) AddMCPClient(ctx context.Context, c *schemas.MCPClientConfig, opts ...livestore.RefreshOption) error {
 	m.added = append(m.added, c)
+	if m.addErr != nil {
+		return m.addErr
+	}
 	return m.loadRow(ctx, c.ID)
 }
 

@@ -3581,7 +3581,7 @@ func (h *MCPHandler) addMCPClient(ctx *fasthttp.RequestCtx) {
 				return
 			}
 		}
-		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to connect MCP client: %v", err))
+		SendError(ctx, mcpConnectFailureStatus(err), fmt.Sprintf("Failed to connect MCP client: %v", err))
 		return
 	}
 	h.relinkConfigVirtualMCPs(ctx, schemasConfig.Name)
@@ -3591,6 +3591,17 @@ func (h *MCPHandler) addMCPClient(ctx *fasthttp.RequestCtx) {
 		"status":  "success",
 		"message": "MCP client connected successfully",
 	})
+}
+
+// mcpConnectFailureStatus is the status a create answers when the new client could not
+// connect: 400 when the aws_sigv4 signer refused a request the configured server led it to
+// (a message endpoint on another origin, a redirect), which the same configuration repeats
+// on every attempt; 500 for any other failure.
+func mcpConnectFailureStatus(err error) int {
+	if errors.Is(err, mcputils.ErrAWSSigV4OriginMismatch) || errors.Is(err, mcputils.ErrAWSSigV4Redirect) {
+		return fasthttp.StatusBadRequest
+	}
+	return fasthttp.StatusInternalServerError
 }
 
 // storedMCPClientConfig reads MCP client id's stored row and converts it with the live store's
