@@ -12,7 +12,7 @@ import (
 )
 
 // Converse has no typed top_k slot, so a Claude caller's top_k must reach Bedrock as
-// additionalModelRequestFields.top_k, the way the invoke route already sends it (#9930).
+// additionalModelRequestFields.top_k, the way the invoke route sends it.
 
 const topKClaudeModel = "us.anthropic.claude-sonnet-4-6"
 
@@ -34,8 +34,8 @@ func requireNoTopK(t *testing.T, req *BedrockConverseRequest) {
 	}
 }
 
-// The reporter's path: POST /anthropic/v1/messages with a bedrock/ model is converted
-// Anthropic -> Bifrost Responses -> Converse, and top_k used to be dropped on the way.
+// POST /anthropic/v1/messages with a bedrock/ model is converted
+// Anthropic -> Bifrost Responses -> Converse, and top_k must survive each step.
 func TestAnthropicIngressTopKReachesConverse(t *testing.T) {
 	body, err := json.Marshal(map[string]any{
 		"model":       "bedrock/" + topKClaudeModel,
