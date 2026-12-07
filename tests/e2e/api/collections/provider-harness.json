@@ -373412,6 +373412,382 @@
           }
         }
       ]
+    },
+    {
+      "name": "433. GenAI short functionCall id with thoughtSignature (genai short call id)",
+      "description": "Bifrost carries a Gemini thought signature inside the tool call id as <id>_ts_<signature> so OpenAI-shaped clients send it back. The /genai route has a native thoughtSignature field, but its response converters still copied the joined string into functionCall.id, so Gemini CLI received a 500-2,500 character id and crashed with ENAMETOOLONG when it used that id in a file name. Fix: the /genai egress (generateContent, streamGenerateContent, and the streamed-arguments path) strips the signature from functionCall.id and functionResponse.id; the /genai ingress joins a replayed thoughtSignature back onto the call id and onto the functionResponse that names it, so providers that read the signature from the id (Databricks) or pair results by exact id (Anthropic) behave as before. Case 1 pins the non-streaming id, case 2 the streaming id, case 3 replays the short id with thoughtSignature the way Gemini CLI does, and case 4 replays the same turn to Anthropic, where tool_result must still pair with tool_use.",
+      "item": [
+        {
+          "name": "gemini-3.8-flash /genai generateContent signed functionCall id carries no _ts_ signature - genai short call id",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"contents\": [\n    {\n      \"role\": \"user\",\n      \"parts\": [\n        {\n          \"text\": \"Read src/main.ts using the read_file tool, then tell me in one short sentence what it exports.\"\n        }\n      ]\n    }\n  ],\n  \"tools\": [\n    {\n      \"functionDeclarations\": [\n        {\n          \"name\": \"read_file\",\n          \"description\": \"Read a file from disk and return its contents.\",\n          \"parameters\": {\n            \"type\": \"object\",\n            \"properties\": {\n              \"path\": {\n                \"type\": \"string\"\n              }\n            },\n            \"required\": [\n              \"path\"\n            ]\n          }\n        }\n      ]\n    }\n  ],\n  \"toolConfig\": {\n    \"functionCallingConfig\": {\n      \"mode\": \"ANY\",\n      \"allowedFunctionNames\": [\n        \"read_file\"\n      ]\n    }\n  },\n  \"generationConfig\": {\n    \"maxOutputTokens\": 1024\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/genai/v1beta/models/gemini-3.8-flash:generateContent",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "genai",
+                "v1beta",
+                "models",
+                "gemini-3.8-flash:generateContent"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.unset('genaiShortCallIdTurn2Contents433');",
+                  "var text = pm.response.text();",
+                  "pm.test('status is 200', function () { pm.expect(pm.response.code, 'failed: ' + text).to.eql(200); });",
+                  "var content = pm.response.code === 200 ? (((pm.response.json().candidates || [])[0] || {}).content || {}) : {};",
+                  "var calls = (content.parts || []).filter(function (p) { return p.functionCall; });",
+                  "pm.test('a signed functionCall came back', function () {",
+                  "  pm.expect(calls, 'no functionCall part, so the id check would test nothing: ' + text.slice(0, 800)).to.be.an('array').that.is.not.empty;",
+                  "  pm.expect(calls.some(function (p) { return typeof p.thoughtSignature === 'string' && p.thoughtSignature.length > 0; }), 'no functionCall part carries thoughtSignature: ' + JSON.stringify(calls).slice(0, 800)).to.eql(true);",
+                  "});",
+                  "pm.test('every functionCall.id is the bare id, the signature rides only in thoughtSignature', function () {",
+                  "  calls.forEach(function (p) {",
+                  "    var id = (p.functionCall && p.functionCall.id) || '';",
+                  "    pm.expect(p.functionCall && p.functionCall.id, 'functionCall.id is missing: ' + JSON.stringify(p).slice(0, 300)).to.be.a('string').that.is.not.empty;",
+                  "    pm.expect(id.indexOf('_ts_'), 'functionCall.id carries the thought signature (' + id.length + ' chars): ' + id.slice(0, 80)).to.eql(-1);",
+                  "    pm.expect(id.length, 'functionCall.id is too long to use as a file name: ' + id.slice(0, 80)).to.be.below(128);",
+                  "  });",
+                  "});",
+                  "if (calls.length) {",
+                  "  var contents = [",
+                  "    { role: 'user', parts: [{ text: \"Read src/main.ts using the read_file tool, then tell me in one short sentence what it exports.\" }] },",
+                  "    content,",
+                  "    { role: 'user', parts: calls.map(function (p) { return { functionResponse: { id: p.functionCall.id, name: p.functionCall.name, response: { content: 'export const main = 1;' } } }; }) }",
+                  "  ];",
+                  "  pm.collectionVariables.set('genaiShortCallIdTurn2Contents433', JSON.stringify(contents));",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "gemini-3.8-flash /genai streamGenerateContent signed functionCall id carries no _ts_ signature - genai short call id",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"contents\": [\n    {\n      \"role\": \"user\",\n      \"parts\": [\n        {\n          \"text\": \"Read src/main.ts using the read_file tool, then tell me in one short sentence what it exports.\"\n        }\n      ]\n    }\n  ],\n  \"tools\": [\n    {\n      \"functionDeclarations\": [\n        {\n          \"name\": \"read_file\",\n          \"description\": \"Read a file from disk and return its contents.\",\n          \"parameters\": {\n            \"type\": \"object\",\n            \"properties\": {\n              \"path\": {\n                \"type\": \"string\"\n              }\n            },\n            \"required\": [\n              \"path\"\n            ]\n          }\n        }\n      ]\n    }\n  ],\n  \"toolConfig\": {\n    \"functionCallingConfig\": {\n      \"mode\": \"ANY\",\n      \"allowedFunctionNames\": [\n        \"read_file\"\n      ]\n    }\n  },\n  \"generationConfig\": {\n    \"maxOutputTokens\": 1024\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/genai/v1beta/models/gemini-3.8-flash:streamGenerateContent?alt=sse",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "genai",
+                "v1beta",
+                "models",
+                "gemini-3.8-flash:streamGenerateContent"
+              ],
+              "query": [
+                {
+                  "key": "alt",
+                  "value": "sse"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var text = pm.response.text();",
+                  "pm.test('status is 200', function () { pm.expect(pm.response.code, 'failed: ' + text).to.eql(200); });",
+                  "var calls = [];",
+                  "var genaiBadFrames = [];",
+                  "text.split('\\n').forEach(function (line) {",
+                  "  var t = line.trim();",
+                  "  if (t.indexOf('data:') !== 0) { return; }",
+                  "  var payload = t.slice(5).trim();",
+                  "  if (!payload || payload === '[DONE]') { return; }",
+                  "  var chunk;",
+                  "  try { chunk = JSON.parse(payload); } catch (e) { genaiBadFrames.push('malformed: ' + payload.slice(0, 300)); return; }",
+                  "  if (chunk && chunk.error) { genaiBadFrames.push('error: ' + JSON.stringify(chunk.error).slice(0, 300)); return; }",
+                  "  (chunk.candidates || []).forEach(function (cand) {",
+                  "    ((cand.content || {}).parts || []).forEach(function (p) { if (p.functionCall && p.functionCall.name) { calls.push(p); } });",
+                  "  });",
+                  "});",
+                  "pm.test('every SSE data frame is valid JSON without an error', function () { pm.expect(genaiBadFrames, 'bad SSE frames: ' + genaiBadFrames.join(' | ')).to.be.empty; });",
+                  "pm.test('a signed functionCall came back', function () {",
+                  "  pm.expect(calls, 'no functionCall part, so the id check would test nothing: ' + text.slice(0, 800)).to.be.an('array').that.is.not.empty;",
+                  "  pm.expect(calls.some(function (p) { return typeof p.thoughtSignature === 'string' && p.thoughtSignature.length > 0; }), 'no functionCall part carries thoughtSignature: ' + JSON.stringify(calls).slice(0, 800)).to.eql(true);",
+                  "});",
+                  "pm.test('every functionCall.id is the bare id, the signature rides only in thoughtSignature', function () {",
+                  "  calls.forEach(function (p) {",
+                  "    var id = (p.functionCall && p.functionCall.id) || '';",
+                  "    pm.expect(p.functionCall && p.functionCall.id, 'functionCall.id is missing: ' + JSON.stringify(p).slice(0, 300)).to.be.a('string').that.is.not.empty;",
+                  "    pm.expect(id.indexOf('_ts_'), 'functionCall.id carries the thought signature (' + id.length + ' chars): ' + id.slice(0, 80)).to.eql(-1);",
+                  "    pm.expect(id.length, 'functionCall.id is too long to use as a file name: ' + id.slice(0, 80)).to.be.below(128);",
+                  "  });",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "gemini-3.8-flash /genai turn 2 replays the short functionCall id with thoughtSignature - genai short call id",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"contents\": {{genaiShortCallIdTurn2Contents433}},\n  \"tools\": [{\"functionDeclarations\":[{\"name\":\"read_file\",\"description\":\"Read a file from disk and return its contents.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}]}],\n  \"generationConfig\": {\"maxOutputTokens\": 256}\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/genai/v1beta/models/gemini-3.8-flash:generateContent",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "genai",
+                "v1beta",
+                "models",
+                "gemini-3.8-flash:generateContent"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var text = pm.response.text();",
+                  "pm.test('Gemini accepts the short id replayed with its thoughtSignature', function () {",
+                  "  pm.expect(pm.response.code, 'turn 2 failed: ' + text).to.eql(200);",
+                  "  pm.expect(pm.response.json().candidates, 'expected a candidate: ' + text).to.be.an('array').that.is.not.empty;",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "gemini -> anthropic/claude-haiku-4-5 /genai turn 2 replays the short functionCall id, tool_result pairs with tool_use - genai short call id",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"contents\": {{genaiShortCallIdTurn2Contents433}},\n  \"tools\": [{\"functionDeclarations\":[{\"name\":\"read_file\",\"description\":\"Read a file from disk and return its contents.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}]}],\n  \"generationConfig\": {\"maxOutputTokens\": 256}\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/genai/v1beta/models/anthropic/claude-haiku-4-5:generateContent",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "genai",
+                "v1beta",
+                "models",
+                "anthropic",
+                "claude-haiku-4-5:generateContent"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var text = pm.response.text();",
+                  "pm.test('Anthropic accepts the replay with every tool_result paired to its tool_use', function () {",
+                  "  pm.expect(pm.response.code, 'turn 2 failed: ' + text).to.eql(200);",
+                  "  pm.expect(pm.response.json().candidates, 'expected a candidate: ' + text).to.be.an('array').that.is.not.empty;",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "vertex/gemini-2.5-flash /genai id-less parallel calls of one function get distinct functionCall ids - genai short call id",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"contents\": [\n    {\n      \"role\": \"user\",\n      \"parts\": [\n        {\n          \"text\": \"Read src/a.ts AND src/b.ts with read_file, issuing both calls in parallel in this one turn, then say in one sentence what each exports.\"\n        }\n      ]\n    }\n  ],\n  \"tools\": [\n    {\n      \"functionDeclarations\": [\n        {\n          \"name\": \"read_file\",\n          \"description\": \"Read a file from disk.\",\n          \"parameters\": {\n            \"type\": \"object\",\n            \"properties\": {\n              \"path\": {\n                \"type\": \"string\"\n              }\n            },\n            \"required\": [\n              \"path\"\n            ]\n          }\n        }\n      ]\n    }\n  ],\n  \"toolConfig\": {\n    \"functionCallingConfig\": {\n      \"mode\": \"ANY\",\n      \"allowedFunctionNames\": [\n        \"read_file\"\n      ]\n    }\n  },\n  \"generationConfig\": {\n    \"maxOutputTokens\": 1024\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/genai/v1beta/models/vertex/gemini-2.5-flash:generateContent",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "genai",
+                "v1beta",
+                "models",
+                "vertex",
+                "gemini-2.5-flash:generateContent"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.unset('genaiIdlessTurn2Contents433');",
+                  "var text = pm.response.text();",
+                  "pm.test('status is 200', function () { pm.expect(pm.response.code, 'failed: ' + text).to.eql(200); });",
+                  "var content = pm.response.code === 200 ? (((pm.response.json().candidates || [])[0] || {}).content || {}) : {};",
+                  "var calls = (content.parts || []).filter(function (p) { return p.functionCall && p.functionCall.name; });",
+                  "pm.test('the model made a read_file call', function () { pm.expect(calls.length, 'expected a call: ' + text.slice(0, 800)).to.be.at.least(1); });",
+                  "pm.test('same-name calls carry distinct bare ids', function () {",
+                  "  var ids = calls.map(function (p) { return p.functionCall.id || ''; });",
+                  "  ids.forEach(function (id, i) { pm.expect(id, 'functionCall ' + i + ' has no id: ' + JSON.stringify(calls[i]).slice(0, 300)).to.be.a('string').that.is.not.empty; });",
+                  "  ids.forEach(function (id) { pm.expect(id.indexOf('_ts_'), 'id carries the signature: ' + id.slice(0, 80)).to.eql(-1); });",
+                  "  pm.expect(ids.filter(function (id, i) { return ids.indexOf(id) === i; }), 'duplicate ids: ' + JSON.stringify(ids)).to.have.lengthOf(ids.length);",
+                  "});",
+                  "if (calls.length >= 1) {",
+                  "  var contents = [",
+                  "    { role: 'user', parts: [{ text: \"Read src/a.ts AND src/b.ts with read_file, issuing both calls in parallel in this one turn, then say in one sentence what each exports.\" }] },",
+                  "    content,",
+                  "    { role: 'user', parts: calls.map(function (p, i) { return { functionResponse: { id: p.functionCall.id, name: p.functionCall.name, response: { content: 'export const v' + i + ' = ' + i + ';' } } }; }) }",
+                  "  ];",
+                  "  pm.collectionVariables.set('genaiIdlessTurn2Contents433', JSON.stringify(contents));",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "vertex -> anthropic/claude-haiku-4-5 /genai turn 2 answers each id-less parallel call by its own id - genai short call id",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"contents\": {{genaiIdlessTurn2Contents433}},\n  \"tools\": [{\"functionDeclarations\":[{\"name\":\"read_file\",\"description\":\"Read a file from disk.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}]}],\n  \"generationConfig\": {\"maxOutputTokens\": 256}\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/genai/v1beta/models/anthropic/claude-haiku-4-5:generateContent",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "genai",
+                "v1beta",
+                "models",
+                "anthropic",
+                "claude-haiku-4-5:generateContent"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var text = pm.response.text();",
+                  "pm.test('Anthropic accepts one tool_result per tool_use', function () {",
+                  "  pm.expect(pm.response.code, 'turn 2 failed: ' + text).to.eql(200);",
+                  "  pm.expect(pm.response.json().candidates, 'expected a candidate: ' + text).to.be.an('array').that.is.not.empty;",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "anthropic/claude-haiku-4-5 /genai two rounds reusing one functionCall id, signed then unsigned, pair each response with its own call - genai short call id",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"contents\": [\n    {\n      \"role\": \"user\",\n      \"parts\": [\n        {\n          \"text\": \"Read src/a.ts, then src/b.ts, then say in one sentence what each exports.\"\n        }\n      ]\n    },\n    {\n      \"role\": \"model\",\n      \"parts\": [\n        {\n          \"functionCall\": {\n            \"id\": \"read_file\",\n            \"name\": \"read_file\",\n            \"args\": {\n              \"path\": \"src/a.ts\"\n            }\n          },\n          \"thoughtSignature\": \"c2lnbmF0dXJlLWJ5dGVz\"\n        }\n      ]\n    },\n    {\n      \"role\": \"user\",\n      \"parts\": [\n        {\n          \"functionResponse\": {\n            \"id\": \"read_file\",\n            \"name\": \"read_file\",\n            \"response\": {\n              \"content\": \"export const a = 1;\"\n            }\n          }\n        }\n      ]\n    },\n    {\n      \"role\": \"model\",\n      \"parts\": [\n        {\n          \"functionCall\": {\n            \"id\": \"read_file\",\n            \"name\": \"read_file\",\n            \"args\": {\n              \"path\": \"src/b.ts\"\n            }\n          }\n        }\n      ]\n    },\n    {\n      \"role\": \"user\",\n      \"parts\": [\n        {\n          \"functionResponse\": {\n            \"id\": \"read_file\",\n            \"name\": \"read_file\",\n            \"response\": {\n              \"content\": \"export const b = 2;\"\n            }\n          }\n        }\n      ]\n    }\n  ],\n  \"tools\": [\n    {\n      \"functionDeclarations\": [\n        {\n          \"name\": \"read_file\",\n          \"description\": \"Read a file from disk.\",\n          \"parameters\": {\n            \"type\": \"object\",\n            \"properties\": {\n              \"path\": {\n                \"type\": \"string\"\n              }\n            },\n            \"required\": [\n              \"path\"\n            ]\n          }\n        }\n      ]\n    }\n  ],\n  \"generationConfig\": {\n    \"maxOutputTokens\": 256\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/genai/v1beta/models/anthropic/claude-haiku-4-5:generateContent",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "genai",
+                "v1beta",
+                "models",
+                "anthropic",
+                "claude-haiku-4-5:generateContent"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var text = pm.response.text();",
+                  "pm.test('Anthropic finds a tool_use for every tool_result', function () {",
+                  "  pm.expect(pm.response.code, 'round 2 result was paired with the round 1 call: ' + text).to.eql(200);",
+                  "  pm.expect(pm.response.json().candidates, 'expected a candidate: ' + text).to.be.an('array').that.is.not.empty;",
+                  "});"
+                ]
+              }
+            }
+          ]
+        }
+      ]
     }
   ]
 }
