@@ -992,6 +992,10 @@ func PreMCPHook(ctx *schemas.BifrostContext, req *schemas.BifrostMCPRequest) (*s
     if !req.RequestType.IsExecuteTool() {
         return req, nil, nil
     }
+    // The gateway already refused this call for its credentials; it is only being recorded.
+    if refused, _ := ctx.Value(schemas.BifrostContextKeyAuthenticationRefusal).(bool); refused {
+        return req, nil, nil
+    }
 
     toolName := req.GetToolName()
     if isBlocked(toolName) {
