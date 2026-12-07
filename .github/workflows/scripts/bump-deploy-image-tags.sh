@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
-# Pins the one-click deploy templates to a freshly released transport version.
+# Pins the deploy templates and examples to a freshly released transport version.
 #
 # render.yaml (Render Blueprint), .do/deploy.template.yaml (DigitalOcean App
-# Platform) and deploy/heroku/Dockerfile (Heroku container build) pin the tag.
-# The Railway template, the Koyeb button and the Fly.io config track :latest
-# and need nothing here.
+# Platform), deploy/heroku/Dockerfile (Heroku container build), deploy/image-tag
+# (the tag the deploy scripts use for a first deploy), deploy/fly/fly.toml, the
+# two Kubernetes ingress example values files, the nginx compose example and
+# the commented `# image_tag = "vX.Y.Z"` line of the Terraform examples'
+# terraform.tfvars.example files pin the tag. The Railway template and the
+# Koyeb button track :latest and need nothing here. A listed file that does not
+# exist on the branch the bump runs on is skipped with a notice.
 #
 # Only stable versions are pinned, matching create-docker-manifest.sh which
 # only moves the :latest tag for stable versions.
@@ -23,25 +27,31 @@ if [[ "$VERSION" == *-* ]]; then
 fi
 
 TAG="v$VERSION"
-FILES=(render.yaml .do/deploy.template.yaml deploy/heroku/Dockerfile)
+FILES=(render.yaml .do/deploy.template.yaml deploy/heroku/Dockerfile deploy/image-tag deploy/fly/fly.toml examples/k8s/examples/values-ingress-named.yaml examples/k8s/examples/values-ingress-legacy.yaml examples/configs/withnginxreverseproxy/docker-compose.yml terraform/examples/aws-ecs/terraform.tfvars.example terraform/examples/aws-ecs-postgres/terraform.tfvars.example terraform/examples/aws-eks-postgres/terraform.tfvars.example terraform/examples/azure-aci-postgres/terraform.tfvars.example terraform/examples/azure-aks/terraform.tfvars.example terraform/examples/azure-aks-postgres/terraform.tfvars.example terraform/examples/gcp-cloud-run-postgres/terraform.tfvars.example terraform/examples/gcp-gke/terraform.tfvars.example terraform/examples/gcp-gke-postgres/terraform.tfvars.example terraform/examples/kubernetes/terraform.tfvars.example)
 CHANGED=()
 
 for file in "${FILES[@]}"; do
-  if ! grep -qE 'maximhq/bifrost:v[0-9][0-9A-Za-z.+-]*|^ *tag: v[0-9][0-9A-Za-z.+-]*' "$file"; then
+  if [ ! -e "$file" ]; then
+    echo "::notice::$file does not exist on this branch; skipping"
+    continue
+  fi
+  if ! grep -qE 'maximhq/bifrost:v[0-9][0-9A-Za-z.+-]*|^ *tag: v[0-9][0-9A-Za-z.+-]*|^v[0-9][0-9A-Za-z.+-]*$|^# *image_tag *= *"v[0-9][0-9A-Za-z.+-]*"' "$file"; then
     echo "::warning::$file has no pinned maximhq/bifrost tag; skipping"
     continue
   fi
   # Exact tag only: a pinned prerelease such as v2.5.0-rc1 must not count as
   # v2.5.0 being pinned, so escape the dots and require the tag to end here.
-  # Covers both the image reference form and DigitalOcean's `tag:` field.
-  if grep -qE "(maximhq/bifrost:|^ *tag: )${TAG//./\\.}([^0-9A-Za-z.+-]|\$)" "$file"; then
+  # Covers the image reference form, the `tag:` field (DigitalOcean, the
+  # Kubernetes values), the bare tag line of deploy/image-tag and the commented
+  # image_tag line of the Terraform tfvars samples.
+  if grep -qE "(maximhq/bifrost:|^ *tag: |^# *image_tag *= *\"|^)${TAG//./\\.}([^0-9A-Za-z.+-]|\$)" "$file"; then
     echo "$file already pins $TAG"
     continue
   fi
   # Extract the currently pinned version. If it is a newer stable release than
   # TAG, do not roll it back — a stale release re-run must not overwrite a newer
   # stable pin. Prerelease pins are always replaced by a stable release.
-  CURRENT_PIN="$(sed -n -e 's/.*maximhq\/bifrost:v\([^ ]*\).*/\1/p' -e 's/^ *tag: v\([^ ]*\).*/\1/p' "$file" | head -1)"
+  CURRENT_PIN="$(sed -n -e 's/.*maximhq\/bifrost:v\([^ "]*\).*/\1/p' -e 's/^ *tag: v\([^ ]*\).*/\1/p' -e 's/^v\([0-9][0-9A-Za-z.+-]*\)$/\1/p' -e 's/^# *image_tag *= *"v\([^"]*\)".*/\1/p' "$file" | head -1)"
   if [ -n "$CURRENT_PIN" ] && [[ "$CURRENT_PIN" != *-* ]]; then
     # sort -V returns versions in ascending order; head -1 gives the smallest.
     # If VERSION sorts first (is the minimum), the current pin is newer → skip.
@@ -52,7 +62,7 @@ for file in "${FILES[@]}"; do
     fi
   fi
   # Write through a temp file: BSD sed treats "-i -E" as a backup suffix.
-  sed -E "s#(maximhq/bifrost:)v[0-9][0-9A-Za-z.+-]*#\1$TAG#g; s#^( *tag: )v[0-9][0-9A-Za-z.+-]*#\1$TAG#" "$file" > "$file.tmp"
+  sed -E "s#(maximhq/bifrost:)v[0-9][0-9A-Za-z.+-]*#\1$TAG#g; s#^( *tag: )v[0-9][0-9A-Za-z.+-]*#\1$TAG#; s#^v[0-9][0-9A-Za-z.+-]*\$#$TAG#; s|^(# *image_tag *= *\")v[0-9][0-9A-Za-z.+-]*|\1$TAG|" "$file" > "$file.tmp"
   mv "$file.tmp" "$file"
   CHANGED+=("$file")
   echo "Pinned $file to $TAG"
