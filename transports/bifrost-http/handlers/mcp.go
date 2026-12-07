@@ -1292,11 +1292,15 @@ func (h *MCPHandler) verifyMCPClientExchange(ctx *fasthttp.RequestCtx) {
 // reference metadata passes through intact.
 // oauthBootstrapErrorStatus is the status for a failed OAuth bootstrap: 400 for a request the caller
 // must change, such as discovery refused because the target is a private address the private
-// allowlist does not permit, endpoints discovery could not find, or an authorize URL that is not
-// an absolute http(s) URL, and 500 otherwise.
+// allowlist does not permit, a destination refused before the proxy was contacted, endpoints
+// discovery could not find, or an authorize URL that is not an absolute http(s) URL, and 500
+// otherwise.
 func oauthBootstrapErrorStatus(err error) int {
 	var blocked *network.PrivateTargetNotAllowedError
-	if errors.Is(err, oauth2.ErrClientMetadataDocumentWithClientID) || errors.Is(err, oauth2.ErrClientMetadataDocumentUnavailable) || errors.Is(err, oauth2.ErrOAuthDiscoveryFailed) || errors.Is(err, oauth2.ErrInvalidAuthorizeURL) || errors.As(err, &blocked) {
+	if errors.Is(err, oauth2.ErrProxiedLookupUnavailable) { // checked first: it may be wrapped in a 400 error
+		return fasthttp.StatusInternalServerError
+	}
+	if errors.Is(err, oauth2.ErrClientMetadataDocumentWithClientID) || errors.Is(err, oauth2.ErrClientMetadataDocumentUnavailable) || errors.Is(err, oauth2.ErrOAuthDiscoveryFailed) || errors.Is(err, oauth2.ErrInvalidAuthorizeURL) || errors.Is(err, oauth2.ErrProxiedDestinationBlocked) || errors.As(err, &blocked) {
 		return fasthttp.StatusBadRequest
 	}
 	return fasthttp.StatusInternalServerError
