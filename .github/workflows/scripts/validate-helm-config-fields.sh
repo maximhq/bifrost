@@ -2167,6 +2167,7 @@ bifrost:
     provider: "openai"
     model: "gpt-4o-mini"
     apiKeyId: "openai-key-1"
+    virtualKeyId: "vk-warp"
     additionalModels:
       - provider: "anthropic"
         model: "claude-3-5-haiku"
@@ -2194,6 +2195,7 @@ assert_field_value 'warp.enabled' '.warp.enabled' 'true'
 assert_field_value 'warp.provider' '.warp.provider' '"openai"'
 assert_field_value 'warp.model' '.warp.model' '"gpt-4o-mini"'
 assert_field_value 'warp.api_key_id' '.warp.api_key_id' '"openai-key-1"'
+assert_field_value 'warp.virtual_key_id' '.warp.virtual_key_id' '"vk-warp"'
 assert_field_value 'warp.additional_models[0] (with api_key_id)' '.warp.additional_models.[0]' '{"api_key_id": "anthropic-key-1", "model": "claude-3-5-haiku", "provider": "anthropic"}'
 assert_field_value 'warp.additional_models[1] (no api_key_id)' '.warp.additional_models.[1]' '{"model": "gpt-4.1-nano", "provider": "openai"}'
 assert_field_value 'warp.max_iterations' '.warp.max_iterations' '12'
@@ -2220,6 +2222,7 @@ image:
 bifrost:
   warp:
     enabled: false
+    virtualKeyId: ""
     additionalModels: []
     maxIterations: 0
     requestTimeoutSeconds: 0
@@ -2236,6 +2239,7 @@ bifrost:
 VALS
 render_config "$TMPDIR/values-warp-zero.yaml"
 assert_field_value 'warp.enabled false kept' '.warp.enabled' 'false'
+assert_field_value 'warp.virtual_key_id "" kept' '.warp.virtual_key_id' '""'
 assert_field_value 'warp.additional_models [] kept' '.warp.additional_models' '[]'
 assert_field_value 'warp.max_iterations 0 kept' '.warp.max_iterations' '0'
 assert_field_value 'warp.request_timeout_seconds 0 kept' '.warp.request_timeout_seconds' '0'
@@ -2438,6 +2442,73 @@ for bad in 'bifrost.client.mcpOpenapiMaxSpecMb=300'; do
     report_result "{$bad} is rejected" 0
   else
     report_result "{$bad} is rejected" 1
+    head -5 "$TMPDIR/render-err.txt" | sed 's/^/      /'
+  fi
+done
+
+###############################################################################
+# 2.1.53 config.schema.json sync: Warp virtual key, object storage peers
+###############################################################################
+echo ""
+echo -e "${CYAN}📋 2.1.53 config.schema.json sync${NC}"
+
+# Without virtualKeyId the warp block carries no virtual_key_id, so the stored key is kept.
+cat > "$TMPDIR/values-warp-no-vk.yaml" << 'VALS'
+image:
+  tag: v1.0.0
+bifrost:
+  warp:
+    enabled: false
+VALS
+render_config "$TMPDIR/values-warp-no-vk.yaml"
+if python3 -c "import json, sys; sys.exit(0 if 'virtual_key_id' not in json.load(open('$TMPDIR/config.json'))['warp'] else 1)"; then
+  report_result 'warp.virtual_key_id omitted when virtualKeyId is unset' 0
+else
+  report_result 'warp.virtual_key_id omitted when virtualKeyId is unset' 1
+  echo -e "${YELLOW}    an unset virtualKeyId must not clear the stored key${NC}"
+fi
+
+# Peers render next to the store, whose id names it on the log rows it holds.
+cat > "$TMPDIR/values-objstore-peers.yaml" << 'VALS'
+image:
+  tag: v1.0.0
+storage:
+  mode: sqlite
+  configStore:
+    enabled: true
+  logsStore:
+    enabled: true
+    objectStorage:
+      enabled: true
+      id: "us-east-1"
+      type: s3
+      bucket: "bifrost-logs-us"
+      region: "us-east-1"
+    objectStoragePeers:
+      - id: "eu-west-1"
+        type: s3
+        bucket: "bifrost-logs-eu"
+        region: "eu-west-1"
+        role_arn: "arn:aws:iam::123:role/bifrost-logs-eu"
+VALS
+render_config "$TMPDIR/values-objstore-peers.yaml"
+assert_field_value 'logs_store.object_storage.id' '.logs_store.object_storage.id' '"us-east-1"'
+assert_field_value 'logs_store.object_storage_peers[0]' '.logs_store.object_storage_peers.[0]' '{"bucket": "bifrost-logs-eu", "id": "eu-west-1", "region": "eu-west-1", "role_arn": "arn:aws:iam::123:role/bifrost-logs-eu", "type": "s3"}'
+
+# Peers are refused without an enabled store that has an id, rather than rendered unusable.
+grep -v 'id: "us-east-1"' "$TMPDIR/values-objstore-peers.yaml" > "$TMPDIR/values-objstore-peers-no-id.yaml"
+for case in 'no store id:storage.logsStore.objectStorage.enabled=true' 'store disabled:storage.logsStore.objectStorage.enabled=false'; do
+  name=${case%%:*}
+  values="$TMPDIR/values-objstore-peers.yaml"
+  if [ "$name" = "no store id" ]; then values="$TMPDIR/values-objstore-peers-no-id.yaml"; fi
+  if helm template bifrost "$CHART_DIR" --set image.tag=v1.0.0 -f "$values" \
+       --set "${case#*:}" > "$TMPDIR/render-err.txt" 2>&1; then
+    report_result "objectStoragePeers with $name is rejected" 1
+    echo -e "${YELLOW}    render succeeded; expected the chart to refuse peers${NC}"
+  elif grep -q "objectStoragePeers" "$TMPDIR/render-err.txt"; then
+    report_result "objectStoragePeers with $name is rejected" 0
+  else
+    report_result "objectStoragePeers with $name is rejected" 1
     head -5 "$TMPDIR/render-err.txt" | sed 's/^/      /'
   fi
 done

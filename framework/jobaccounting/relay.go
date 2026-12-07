@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -13,6 +14,7 @@ import (
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/relay"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
 	cstables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/logstore"
 )
@@ -79,10 +81,6 @@ func NewRelayJobSweeper(store SweepStore, poller RelayJobPoller, logs RelayJobLo
 	settler := &RelaySettler{store: store, poller: poller, logs: logs, hasReporter: reporter != nil, logger: config.Logger}
 	return newSweeper(store, relayLogsRecorder{logs: logs, reporter: reporter, emitter: emitter}, nil, settler, nil, nil, config)
 }
-
-// MaxRelayJobGenerations bounds how many times one upstream job id is reused after settlement
-// before a start is keyed by its own request instead (reused_id_is_new_job).
-const MaxRelayJobGenerations = 64
 
 // ErrRelayStartRowPending is a settlement waiting for its start call's Relay Logs row, which is
 // written in batches; the job is settled on the next sweep, so it is no failure to report.
@@ -192,20 +190,84 @@ func HasRelayJob(ctx context.Context, store JobStore, relayName, routeKey, upstr
 	return job != nil, nil
 }
 
-// openRelayJob is the open job row for an upstream id: the generation a start recorded and no
-// settlement has closed yet.
-func openRelayJob(ctx context.Context, store JobStore, relayName, routeKey, upstreamID string) *cstables.TableProviderJob {
-	for gen := 1; gen <= MaxRelayJobGenerations; gen++ {
+// NewestRelayJob returns the newest generation recorded for an upstream id and its row, or 0 and nil
+// when there is none. Generations are written in order and never deleted, so they run unbroken from
+// 1, and doubling then halving finds the newest in about 2*log2(n) reads, however often the id was
+// reused. Only a missing row counts as absent: any other store error is returned, since stopping
+// early would answer with an older job.
+func NewestRelayJob(ctx context.Context, store JobStore, relayName, routeKey, upstreamID string) (int, *cstables.TableProviderJob, error) {
+	read := func(gen int) (*cstables.TableProviderJob, error) {
 		id, _ := RelayJobRowID(relayName, routeKey, upstreamID, gen)
 		job, err := store.GetProviderJob(ctx, id)
-		if err != nil || job == nil {
-			return nil
+		if errors.Is(err, configstore.ErrNotFound) {
+			return nil, nil
 		}
-		if job.AccountingStatus != cstables.ProviderJobAccountingStatusAccounted && job.AccountingStatus != cstables.ProviderJobAccountingStatusUnpriceable {
-			return job
+		return job, err
+	}
+	// lo is the newest generation known to exist (0 for none), hi the oldest known to be missing.
+	lo, hi := 0, 1
+	var newest *cstables.TableProviderJob
+	for {
+		job, err := read(hi)
+		if err != nil {
+			return 0, nil, err
+		}
+		if job == nil {
+			break
+		}
+		if hi > math.MaxInt32 {
+			// Only a store that answers every id gets here; doubling further would overflow.
+			return 0, nil, fmt.Errorf("relay job %s has no free generation", upstreamID)
+		}
+		lo, newest, hi = hi, job, hi*2
+	}
+	for hi-lo > 1 {
+		mid := lo + (hi-lo)/2
+		job, err := read(mid)
+		if err != nil {
+			return 0, nil, err
+		}
+		if job == nil {
+			hi = mid
+		} else {
+			lo, newest = mid, job
 		}
 	}
-	return nil
+	return lo, newest, nil
+}
+
+// RelayJobStartRoute returns the ID of the route that started the newest job recorded for an
+// upstream id, "" when there is none or its row predates recording the start route.
+func RelayJobStartRoute(ctx context.Context, store JobStore, relayName, routeKey, upstreamID string) (string, error) {
+	if store == nil {
+		return "", nil
+	}
+	_, newest, err := NewestRelayJob(ctx, store, relayName, routeKey, upstreamID)
+	if err != nil {
+		return "", err
+	}
+	if newest == nil || newest.Params == nil {
+		return "", nil
+	}
+	snap, err := relay.ParseJobSnapshot(*newest.Params)
+	if err != nil {
+		return "", err
+	}
+	return snap.RouteID, nil
+}
+
+// openRelayJob is the open job row for an upstream id: its newest generation, when no settlement has
+// closed it yet. A start opens a new generation only after the previous one settled, so no older
+// generation can still be open.
+func openRelayJob(ctx context.Context, store JobStore, relayName, routeKey, upstreamID string) *cstables.TableProviderJob {
+	_, job, err := NewestRelayJob(ctx, store, relayName, routeKey, upstreamID)
+	if err != nil || job == nil {
+		return nil
+	}
+	if job.AccountingStatus == cstables.ProviderJobAccountingStatusAccounted || job.AccountingStatus == cstables.ProviderJobAccountingStatusUnpriceable {
+		return nil
+	}
+	return job
 }
 
 // relayVerdict is what a poll learned, for Settle to decide under the claim.
