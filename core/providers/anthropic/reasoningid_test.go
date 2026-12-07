@@ -785,6 +785,21 @@ func BenchmarkToAnthropicResponsesResponseTrailingThinking(b *testing.B) {
 	}
 }
 
+// A Claude model ID is the common case. An empty ID covers the models that used to
+// take the grouped conversion.
+func BenchmarkToBifrostResponsesResponseInterleavedThinking(b *testing.B) {
+	for _, bc := range []struct{ name, model string }{{"claude", "claude-opus-5-5"}, {"no_model", ""}} {
+		b.Run(bc.name, func(b *testing.B) {
+			ctx := &schemas.BifrostContext{}
+			resp := &AnthropicMessageResponse{Model: bc.model, Content: interleavedThinkingTurn()}
+			b.ReportAllocs()
+			for b.Loop() {
+				resp.ToBifrostResponsesResponse(ctx)
+			}
+		})
+	}
+}
+
 // Computer calls follow the same rule as function calls: a thinking run that arrives after
 // a computer call stays after it, so a signed interleaved turn replays unchanged.
 func TestToAnthropicResponsesResponseKeepsThinkingAfterComputerCall(t *testing.T) {
