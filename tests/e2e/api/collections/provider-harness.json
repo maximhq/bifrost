@@ -373788,6 +373788,428 @@
           ]
         }
       ]
+    },
+    {
+      "name": "436. Codex collaboration calls say their arguments are plain text (collaboration plaintext)",
+      "description": "Regression for a customer report: Codex multi-agent v2 on vertex/gemini-4-neon spawned subagents that received no task.\n\nCodex hands the parent's spawn_agent / send_message / followup_task message to the subagent as plain input_text only when the parent's function_call has namespace collaboration and encrypted_function_args: [] (codex-rs core/src/tools/router.rs). Without that field it assumes OpenAI sealed the message and wraps it in an encrypted_content block, which the Gemini and Anthropic converters drop, so the subagent saw only the header.\n\nGemini and Claude cannot encrypt tool arguments, so Bifrost now marks each namespaced call it restores with encrypted_function_args: [] on the wires it translates itself: Anthropic, Gemini, Vertex and Bedrock (minus OpenAI models, which Vertex and Bedrock also host), and Claude on Azure or Mantle. OpenAI's own wire keeps whatever OpenAI sends, and OpenAI-compatible third parties are left unmarked because Bifrost cannot vouch for them.\n\n436.1-436.3 pin Vertex Gemini, the reported provider: unary, streamed (Codex always streams), and streamed through /openai/v1/responses. 436.4 pins Anthropic and 436.5 Bedrock Converse Claude. 436.6 is a control: DeepSeek is flattened too but must stay unmarked; it is green before and after the change.\n\nNot covered: /v1/chat/completions, /anthropic and /genai have no namespace or encrypted_function_args concept. Sessions whose history already holds an encrypted_content brief are not repaired.",
+      "item": [
+        {
+          "name": "436.1 vertex/gemini-2.5-flash spawn_agent call carries encrypted_function_args [] (vertex /v1/responses) (collaboration plaintext)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text();",
+                  "pm.test('vertex gemini unary: 200', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + raw).to.equal(200);",
+                  "});",
+                  "var body = {};",
+                  "try { body = JSON.parse(raw); } catch (e) {}",
+                  "var call = (body.output || []).filter(function (o) { return o.type === 'function_call'; })[0];",
+                  "pm.test('vertex gemini unary: call restored to collaboration.spawn_agent', function () {",
+                  "  pm.expect(call, 'no function_call came back: ' + raw.slice(0, 800)).to.be.an('object');",
+                  "  pm.expect(call.name, JSON.stringify(call)).to.equal('spawn_agent');",
+                  "  pm.expect(call.namespace, JSON.stringify(call)).to.equal('collaboration');",
+                  "});",
+                  "pm.test('vertex gemini unary: call says no argument is encrypted', function () {",
+                  "  pm.expect(call && call.encrypted_function_args, 'encrypted_function_args is not [], so Codex wraps the brief in an encrypted_content block the subagent never sees: ' + JSON.stringify(call)).to.deep.equal([]);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/gemini-2.5-flash\",\n  \"input\": \"Spawn a worker agent named fixer with the task: Fix the failing login test.\",\n  \"max_output_tokens\": 1024,\n  \"store\": false,\n  \"tools\": [\n    {\n      \"type\": \"namespace\",\n      \"name\": \"collaboration\",\n      \"description\": \"Tools for working with other agents.\",\n      \"tools\": [\n        {\n          \"type\": \"function\",\n          \"name\": \"spawn_agent\",\n          \"description\": \"Spawns an agent to work on a task.\",\n          \"parameters\": {\n            \"type\": \"object\",\n            \"properties\": {\n              \"task_name\": {\n                \"type\": \"string\",\n                \"description\": \"Short name for the new agent.\"\n              },\n              \"message\": {\n                \"type\": \"string\",\n                \"description\": \"Initial plain-text task for the new agent.\",\n                \"encrypted\": true\n              }\n            },\n            \"required\": [\n              \"task_name\",\n              \"message\"\n            ],\n            \"additionalProperties\": false\n          }\n        }\n      ]\n    }\n  ],\n  \"tool_choice\": {\n    \"type\": \"function\",\n    \"name\": \"spawn_agent\"\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "436.2 vertex/gemini-2.5-flash streamed spawn_agent call carries encrypted_function_args [] (vertex /v1/responses SSE) (collaboration plaintext)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text();",
+                  "pm.test('vertex gemini stream: 200', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + raw).to.equal(200);",
+                  "});",
+                  "var done = null;",
+                  "var completed = null;",
+                  "var streamErrors = [];",
+                  "raw.split('\\n').forEach(function (line) {",
+                  "  var t = line.trim();",
+                  "  if (t.indexOf('data:') !== 0) { return; }",
+                  "  var payload = t.slice(5).trim();",
+                  "  if (!payload || payload === '[DONE]') { return; }",
+                  "  var ev;",
+                  "  try { ev = JSON.parse(payload); } catch (e) { return; }",
+                  "  if (ev.type === 'error' || ev.type === 'response.failed') { streamErrors.push(payload.slice(0, 400)); return; }",
+                  "  if (ev.type === 'response.output_item.done' && ev.item && ev.item.type === 'function_call') { done = ev.item; }",
+                  "  if (ev.type === 'response.completed' && ev.response) {",
+                  "    (ev.response.output || []).forEach(function (o) { if (o.type === 'function_call') { completed = o; } });",
+                  "  }",
+                  "});",
+                  "pm.test('vertex gemini stream: stream carried no error frame', function () {",
+                  "  pm.expect(streamErrors, 'the stream reported an error: ' + streamErrors.join(' | ')).to.be.empty;",
+                  "});",
+                  "pm.test('vertex gemini stream output_item.done: call restored to collaboration.spawn_agent', function () {",
+                  "  pm.expect(done, 'no function_call came back: ' + raw.slice(0, 800)).to.be.an('object');",
+                  "  pm.expect(done.name, JSON.stringify(done)).to.equal('spawn_agent');",
+                  "  pm.expect(done.namespace, JSON.stringify(done)).to.equal('collaboration');",
+                  "});",
+                  "pm.test('vertex gemini stream output_item.done: call says no argument is encrypted', function () {",
+                  "  pm.expect(done && done.encrypted_function_args, 'encrypted_function_args is not [], so Codex wraps the brief in an encrypted_content block the subagent never sees: ' + JSON.stringify(done)).to.deep.equal([]);",
+                  "});",
+                  "pm.test('vertex gemini stream response.completed: call restored to collaboration.spawn_agent', function () {",
+                  "  pm.expect(completed, 'response.completed carried no function_call: ' + raw.slice(-1200)).to.be.an('object');",
+                  "  pm.expect(completed.name, JSON.stringify(completed)).to.equal('spawn_agent');",
+                  "  pm.expect(completed.namespace, JSON.stringify(completed)).to.equal('collaboration');",
+                  "});",
+                  "pm.test('vertex gemini stream response.completed: call says no argument is encrypted', function () {",
+                  "  pm.expect(completed && completed.encrypted_function_args, 'encrypted_function_args is not [], so Codex wraps the brief in an encrypted_content block the subagent never sees: ' + JSON.stringify(completed)).to.deep.equal([]);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/gemini-2.5-flash\",\n  \"input\": \"Spawn a worker agent named fixer with the task: Fix the failing login test.\",\n  \"max_output_tokens\": 1024,\n  \"store\": false,\n  \"stream\": true,\n  \"tools\": [\n    {\n      \"type\": \"namespace\",\n      \"name\": \"collaboration\",\n      \"description\": \"Tools for working with other agents.\",\n      \"tools\": [\n        {\n          \"type\": \"function\",\n          \"name\": \"spawn_agent\",\n          \"description\": \"Spawns an agent to work on a task.\",\n          \"parameters\": {\n            \"type\": \"object\",\n            \"properties\": {\n              \"task_name\": {\n                \"type\": \"string\",\n                \"description\": \"Short name for the new agent.\"\n              },\n              \"message\": {\n                \"type\": \"string\",\n                \"description\": \"Initial plain-text task for the new agent.\",\n                \"encrypted\": true\n              }\n            },\n            \"required\": [\n              \"task_name\",\n              \"message\"\n            ],\n            \"additionalProperties\": false\n          }\n        }\n      ]\n    }\n  ],\n  \"tool_choice\": {\n    \"type\": \"function\",\n    \"name\": \"spawn_agent\"\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "436.3 vertex/gemini-2.5-flash streamed spawn_agent call carries encrypted_function_args [] (vertex /openai/v1/responses SSE) (collaboration plaintext)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text();",
+                  "pm.test('vertex gemini openai-route stream: 200', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + raw).to.equal(200);",
+                  "});",
+                  "var done = null;",
+                  "var completed = null;",
+                  "var streamErrors = [];",
+                  "raw.split('\\n').forEach(function (line) {",
+                  "  var t = line.trim();",
+                  "  if (t.indexOf('data:') !== 0) { return; }",
+                  "  var payload = t.slice(5).trim();",
+                  "  if (!payload || payload === '[DONE]') { return; }",
+                  "  var ev;",
+                  "  try { ev = JSON.parse(payload); } catch (e) { return; }",
+                  "  if (ev.type === 'error' || ev.type === 'response.failed') { streamErrors.push(payload.slice(0, 400)); return; }",
+                  "  if (ev.type === 'response.output_item.done' && ev.item && ev.item.type === 'function_call') { done = ev.item; }",
+                  "  if (ev.type === 'response.completed' && ev.response) {",
+                  "    (ev.response.output || []).forEach(function (o) { if (o.type === 'function_call') { completed = o; } });",
+                  "  }",
+                  "});",
+                  "pm.test('vertex gemini openai-route stream: stream carried no error frame', function () {",
+                  "  pm.expect(streamErrors, 'the stream reported an error: ' + streamErrors.join(' | ')).to.be.empty;",
+                  "});",
+                  "pm.test('vertex gemini openai-route stream output_item.done: call restored to collaboration.spawn_agent', function () {",
+                  "  pm.expect(done, 'no function_call came back: ' + raw.slice(0, 800)).to.be.an('object');",
+                  "  pm.expect(done.name, JSON.stringify(done)).to.equal('spawn_agent');",
+                  "  pm.expect(done.namespace, JSON.stringify(done)).to.equal('collaboration');",
+                  "});",
+                  "pm.test('vertex gemini openai-route stream output_item.done: call says no argument is encrypted', function () {",
+                  "  pm.expect(done && done.encrypted_function_args, 'encrypted_function_args is not [], so Codex wraps the brief in an encrypted_content block the subagent never sees: ' + JSON.stringify(done)).to.deep.equal([]);",
+                  "});",
+                  "pm.test('vertex gemini openai-route stream response.completed: call restored to collaboration.spawn_agent', function () {",
+                  "  pm.expect(completed, 'response.completed carried no function_call: ' + raw.slice(-1200)).to.be.an('object');",
+                  "  pm.expect(completed.name, JSON.stringify(completed)).to.equal('spawn_agent');",
+                  "  pm.expect(completed.namespace, JSON.stringify(completed)).to.equal('collaboration');",
+                  "});",
+                  "pm.test('vertex gemini openai-route stream response.completed: call says no argument is encrypted', function () {",
+                  "  pm.expect(completed && completed.encrypted_function_args, 'encrypted_function_args is not [], so Codex wraps the brief in an encrypted_content block the subagent never sees: ' + JSON.stringify(completed)).to.deep.equal([]);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/gemini-2.5-flash\",\n  \"input\": \"Spawn a worker agent named fixer with the task: Fix the failing login test.\",\n  \"max_output_tokens\": 1024,\n  \"store\": false,\n  \"stream\": true,\n  \"tools\": [\n    {\n      \"type\": \"namespace\",\n      \"name\": \"collaboration\",\n      \"description\": \"Tools for working with other agents.\",\n      \"tools\": [\n        {\n          \"type\": \"function\",\n          \"name\": \"spawn_agent\",\n          \"description\": \"Spawns an agent to work on a task.\",\n          \"parameters\": {\n            \"type\": \"object\",\n            \"properties\": {\n              \"task_name\": {\n                \"type\": \"string\",\n                \"description\": \"Short name for the new agent.\"\n              },\n              \"message\": {\n                \"type\": \"string\",\n                \"description\": \"Initial plain-text task for the new agent.\",\n                \"encrypted\": true\n              }\n            },\n            \"required\": [\n              \"task_name\",\n              \"message\"\n            ],\n            \"additionalProperties\": false\n          }\n        }\n      ]\n    }\n  ],\n  \"tool_choice\": {\n    \"type\": \"function\",\n    \"name\": \"spawn_agent\"\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "436.4 anthropic/claude-haiku-4-5 streamed spawn_agent call carries encrypted_function_args [] (anthropic /v1/responses SSE) (collaboration plaintext)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text();",
+                  "pm.test('anthropic haiku stream: 200', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + raw).to.equal(200);",
+                  "});",
+                  "var done = null;",
+                  "var completed = null;",
+                  "var streamErrors = [];",
+                  "raw.split('\\n').forEach(function (line) {",
+                  "  var t = line.trim();",
+                  "  if (t.indexOf('data:') !== 0) { return; }",
+                  "  var payload = t.slice(5).trim();",
+                  "  if (!payload || payload === '[DONE]') { return; }",
+                  "  var ev;",
+                  "  try { ev = JSON.parse(payload); } catch (e) { return; }",
+                  "  if (ev.type === 'error' || ev.type === 'response.failed') { streamErrors.push(payload.slice(0, 400)); return; }",
+                  "  if (ev.type === 'response.output_item.done' && ev.item && ev.item.type === 'function_call') { done = ev.item; }",
+                  "  if (ev.type === 'response.completed' && ev.response) {",
+                  "    (ev.response.output || []).forEach(function (o) { if (o.type === 'function_call') { completed = o; } });",
+                  "  }",
+                  "});",
+                  "pm.test('anthropic haiku stream: stream carried no error frame', function () {",
+                  "  pm.expect(streamErrors, 'the stream reported an error: ' + streamErrors.join(' | ')).to.be.empty;",
+                  "});",
+                  "pm.test('anthropic haiku stream output_item.done: call restored to collaboration.spawn_agent', function () {",
+                  "  pm.expect(done, 'no function_call came back: ' + raw.slice(0, 800)).to.be.an('object');",
+                  "  pm.expect(done.name, JSON.stringify(done)).to.equal('spawn_agent');",
+                  "  pm.expect(done.namespace, JSON.stringify(done)).to.equal('collaboration');",
+                  "});",
+                  "pm.test('anthropic haiku stream output_item.done: call says no argument is encrypted', function () {",
+                  "  pm.expect(done && done.encrypted_function_args, 'encrypted_function_args is not [], so Codex wraps the brief in an encrypted_content block the subagent never sees: ' + JSON.stringify(done)).to.deep.equal([]);",
+                  "});",
+                  "pm.test('anthropic haiku stream response.completed: call restored to collaboration.spawn_agent', function () {",
+                  "  pm.expect(completed, 'response.completed carried no function_call: ' + raw.slice(-1200)).to.be.an('object');",
+                  "  pm.expect(completed.name, JSON.stringify(completed)).to.equal('spawn_agent');",
+                  "  pm.expect(completed.namespace, JSON.stringify(completed)).to.equal('collaboration');",
+                  "});",
+                  "pm.test('anthropic haiku stream response.completed: call says no argument is encrypted', function () {",
+                  "  pm.expect(completed && completed.encrypted_function_args, 'encrypted_function_args is not [], so Codex wraps the brief in an encrypted_content block the subagent never sees: ' + JSON.stringify(completed)).to.deep.equal([]);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"anthropic/claude-haiku-4-5\",\n  \"input\": \"Spawn a worker agent named fixer with the task: Fix the failing login test.\",\n  \"max_output_tokens\": 1024,\n  \"store\": false,\n  \"stream\": true,\n  \"tools\": [\n    {\n      \"type\": \"namespace\",\n      \"name\": \"collaboration\",\n      \"description\": \"Tools for working with other agents.\",\n      \"tools\": [\n        {\n          \"type\": \"function\",\n          \"name\": \"spawn_agent\",\n          \"description\": \"Spawns an agent to work on a task.\",\n          \"parameters\": {\n            \"type\": \"object\",\n            \"properties\": {\n              \"task_name\": {\n                \"type\": \"string\",\n                \"description\": \"Short name for the new agent.\"\n              },\n              \"message\": {\n                \"type\": \"string\",\n                \"description\": \"Initial plain-text task for the new agent.\",\n                \"encrypted\": true\n              }\n            },\n            \"required\": [\n              \"task_name\",\n              \"message\"\n            ],\n            \"additionalProperties\": false\n          }\n        }\n      ]\n    }\n  ],\n  \"tool_choice\": {\n    \"type\": \"function\",\n    \"name\": \"spawn_agent\"\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "436.5 bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0 spawn_agent call carries encrypted_function_args [] (bedrock /v1/responses) (collaboration plaintext)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text();",
+                  "pm.test('bedrock claude unary: 200', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + raw).to.equal(200);",
+                  "});",
+                  "var body = {};",
+                  "try { body = JSON.parse(raw); } catch (e) {}",
+                  "var call = (body.output || []).filter(function (o) { return o.type === 'function_call'; })[0];",
+                  "pm.test('bedrock claude unary: call restored to collaboration.spawn_agent', function () {",
+                  "  pm.expect(call, 'no function_call came back: ' + raw.slice(0, 800)).to.be.an('object');",
+                  "  pm.expect(call.name, JSON.stringify(call)).to.equal('spawn_agent');",
+                  "  pm.expect(call.namespace, JSON.stringify(call)).to.equal('collaboration');",
+                  "});",
+                  "pm.test('bedrock claude unary: call says no argument is encrypted', function () {",
+                  "  pm.expect(call && call.encrypted_function_args, 'encrypted_function_args is not [], so Codex wraps the brief in an encrypted_content block the subagent never sees: ' + JSON.stringify(call)).to.deep.equal([]);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0\",\n  \"input\": \"Spawn a worker agent named fixer with the task: Fix the failing login test.\",\n  \"max_output_tokens\": 1024,\n  \"store\": false,\n  \"tools\": [\n    {\n      \"type\": \"namespace\",\n      \"name\": \"collaboration\",\n      \"description\": \"Tools for working with other agents.\",\n      \"tools\": [\n        {\n          \"type\": \"function\",\n          \"name\": \"spawn_agent\",\n          \"description\": \"Spawns an agent to work on a task.\",\n          \"parameters\": {\n            \"type\": \"object\",\n            \"properties\": {\n              \"task_name\": {\n                \"type\": \"string\",\n                \"description\": \"Short name for the new agent.\"\n              },\n              \"message\": {\n                \"type\": \"string\",\n                \"description\": \"Initial plain-text task for the new agent.\",\n                \"encrypted\": true\n              }\n            },\n            \"required\": [\n              \"task_name\",\n              \"message\"\n            ],\n            \"additionalProperties\": false\n          }\n        }\n      ]\n    }\n  ],\n  \"tool_choice\": {\n    \"type\": \"function\",\n    \"name\": \"spawn_agent\"\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "436.6 deepseek/deepseek-v4-flash spawn_agent call is restored without encrypted_function_args (deepseek /v1/responses) (collaboration plaintext)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text();",
+                  "pm.test('deepseek control: 200', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + raw).to.equal(200);",
+                  "});",
+                  "var body = {};",
+                  "try { body = JSON.parse(raw); } catch (e) {}",
+                  "var call = (body.output || []).filter(function (o) { return o.type === 'function_call'; })[0];",
+                  "pm.test('deepseek control: call restored to collaboration.spawn_agent', function () {",
+                  "  pm.expect(call, 'no function_call came back: ' + raw.slice(0, 800)).to.be.an('object');",
+                  "  pm.expect(call.name, JSON.stringify(call)).to.equal('spawn_agent');",
+                  "  pm.expect(call.namespace, JSON.stringify(call)).to.equal('collaboration');",
+                  "});",
+                  "pm.test('deepseek control: a wire Bifrost does not translate is left unmarked', function () {",
+                  "  pm.expect(call, 'no function_call came back: ' + raw.slice(0, 800)).to.be.an('object');",
+                  "  pm.expect(call.encrypted_function_args, 'Bifrost claimed plain text for a wire it does not translate: ' + JSON.stringify(call)).to.equal(undefined);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"deepseek/deepseek-v4-flash\",\n  \"input\": \"Spawn a worker agent named fixer with the task: Fix the failing login test.\",\n  \"max_output_tokens\": 1024,\n  \"store\": false,\n  \"tools\": [\n    {\n      \"type\": \"namespace\",\n      \"name\": \"collaboration\",\n      \"description\": \"Tools for working with other agents.\",\n      \"tools\": [\n        {\n          \"type\": \"function\",\n          \"name\": \"spawn_agent\",\n          \"description\": \"Spawns an agent to work on a task.\",\n          \"parameters\": {\n            \"type\": \"object\",\n            \"properties\": {\n              \"task_name\": {\n                \"type\": \"string\",\n                \"description\": \"Short name for the new agent.\"\n              },\n              \"message\": {\n                \"type\": \"string\",\n                \"description\": \"Initial plain-text task for the new agent.\",\n                \"encrypted\": true\n              }\n            },\n            \"required\": [\n              \"task_name\",\n              \"message\"\n            ],\n            \"additionalProperties\": false\n          }\n        }\n      ]\n    }\n  ],\n  \"tool_choice\": {\n    \"type\": \"function\",\n    \"name\": \"spawn_agent\"\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "response": []
+        }
+      ]
     }
   ]
 }
