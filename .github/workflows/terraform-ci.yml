@@ -78,6 +78,17 @@ jobs:
             echo "::endgroup::"
           done
 
+      # A run block cannot read a resource inside a nested module, so this
+      # script compares the planned resources of tests/nested_plan.tftest.hcl
+      # with tests/nested_plan.expect, on a scratch copy of the module.
+      # The script's own checks (provider preflight, report comparison, the
+      # environment it gives terraform) are checked first, on small fixtures.
+      - name: Check the nested plan checks
+        run: bash terraform/modules/bifrost/tests/nested_plan_selftest.test.sh
+
+      - name: Check resources planned inside nested modules
+        run: bash terraform/modules/bifrost/tests/nested_plan.test.sh
+
       - name: Run the platform-module tests
         working-directory: terraform/modules/bifrost
         run: |
