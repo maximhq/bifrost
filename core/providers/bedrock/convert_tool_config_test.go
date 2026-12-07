@@ -55,6 +55,74 @@ func TestConvertToolConfig_RawParametersPassthrough(t *testing.T) {
 	}
 }
 
+// TestEmptyParametersUseObjectFallbackOnBedrock verifies that "parameters": {} becomes
+// Bedrock's empty object schema on both the chat and the Responses route, since Bedrock
+// requires the top-level schema type to be object. "decoded" is the shape an HTTP client
+// sends; "raw" is a Go SDK caller's.
+func TestEmptyParametersUseObjectFallbackOnBedrock(t *testing.T) {
+	const model = "global.anthropic.claude-sonnet-4-6"
+	assertFallback := func(t *testing.T, schema json.RawMessage) {
+		t.Helper()
+		root := bedrockToolSchemaRoot(t, schema)
+		if len(root) != 2 || string(root["type"]) != `"object"` || string(root["properties"]) != `{}` {
+			t.Fatalf("input schema = %s, want the empty object schema", schema)
+		}
+	}
+	forms := map[string]func(t *testing.T) *schemas.ToolFunctionParameters{
+		"decoded": func(t *testing.T) *schemas.ToolFunctionParameters {
+			var params schemas.ToolFunctionParameters
+			if err := schemas.Unmarshal([]byte(`{}`), &params); err != nil {
+				t.Fatalf("decode {}: %v", err)
+			}
+			return &params
+		},
+		"raw": func(t *testing.T) *schemas.ToolFunctionParameters {
+			params, err := schemas.NewRawToolFunctionParameters([]byte(`{ }`))
+			if err != nil {
+				t.Fatalf("create raw tool parameters: %v", err)
+			}
+			return params
+		},
+	}
+	for form, newParams := range forms {
+		t.Run("chat/"+form, func(t *testing.T) {
+			cfg := convertToolConfig(model, &schemas.ChatParameters{
+				Tools: []schemas.ChatTool{{
+					Type:     schemas.ChatToolTypeFunction,
+					Function: &schemas.ChatToolFunction{Name: "get_server_time", Parameters: newParams(t)},
+				}},
+			})
+			if cfg == nil || len(cfg.Tools) != 1 || cfg.Tools[0].ToolSpec == nil {
+				t.Fatalf("expected one converted function tool, got %+v", cfg)
+			}
+			assertFallback(t, cfg.Tools[0].ToolSpec.InputSchema.JSON)
+		})
+		t.Run("responses/"+form, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			bedrockReq, err := ToBedrockResponsesRequest(ctx, &schemas.BifrostResponsesRequest{
+				Provider: schemas.Bedrock,
+				Model:    model,
+				Input: []schemas.ResponsesMessage{{
+					Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+					Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hi")},
+				}},
+				Params: &schemas.ResponsesParameters{Tools: []schemas.ResponsesTool{{
+					Type:                  schemas.ResponsesToolTypeFunction,
+					Name:                  schemas.Ptr("get_server_time"),
+					ResponsesToolFunction: &schemas.ResponsesToolFunction{Parameters: newParams(t)},
+				}}},
+			})
+			if err != nil {
+				t.Fatalf("ToBedrockResponsesRequest failed: %v", err)
+			}
+			if bedrockReq.ToolConfig == nil || len(bedrockReq.ToolConfig.Tools) != 1 || bedrockReq.ToolConfig.Tools[0].ToolSpec == nil {
+				t.Fatalf("expected one converted function tool, got %+v", bedrockReq.ToolConfig)
+			}
+			assertFallback(t, bedrockReq.ToolConfig.Tools[0].ToolSpec.InputSchema.JSON)
+		})
+	}
+}
+
 // bedrockToolSchemaRoot decodes the top level of a Bedrock tool input schema.
 func bedrockToolSchemaRoot(t *testing.T, schema json.RawMessage) map[string]json.RawMessage {
 	t.Helper()
