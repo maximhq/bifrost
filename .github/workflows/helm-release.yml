@@ -12,6 +12,11 @@ on:
 permissions:
   contents: read
 
+# One publish at a time: each run reads the gh-pages index and writes it back.
+concurrency:
+  group: helm-release
+  cancel-in-progress: false
+
 jobs:
   release:
     runs-on: builder-8-32
@@ -31,6 +36,7 @@ jobs:
             github.com:443
             registry-1.docker.io:443
             maximhq.github.io:443
+            pkg-containers.githubusercontent.com:443
             proxy.golang.org:443
             release-assets.githubusercontent.com:443
             storage.googleapis.com:443
@@ -83,60 +89,17 @@ jobs:
           echo "version=$VERSION" >> $GITHUB_OUTPUT
           echo "Chart version: $VERSION"
 
-      - name: Check if release exists
-        id: check-release
-        run: |
-          if gh release view "helm-chart-v${{ steps.chart-version.outputs.version }}" &>/dev/null; then
-            echo "exists=true" >> $GITHUB_OUTPUT
-          else
-            echo "exists=false" >> $GITHUB_OUTPUT
-          fi
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Package Helm chart
-        run: |
-          cd helm-charts
-          helm package bifrost
-
-      - name: Create GitHub Release
-        if: steps.check-release.outputs.exists == 'false'
-        run: |
-          cd helm-charts
-          gh release create "helm-chart-v${{ steps.chart-version.outputs.version }}" \
-            bifrost-${{ steps.chart-version.outputs.version }}.tgz \
-            --target ${{ github.sha }} \
-            --title "Helm Chart v${{ steps.chart-version.outputs.version }}" \
-            --notes "Helm chart release for Bifrost v${{ steps.chart-version.outputs.version }}"
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Update Helm repository index
-        run: |
-          cd helm-charts
-          # Download existing index if it exists
-          curl -sLO https://maximhq.github.io/bifrost/helm-charts/index.yaml || true
-          # Merge with new chart only if index.yaml exists
-          if [ -f index.yaml ]; then
-            helm repo index . --url https://github.com/maximhq/bifrost/releases/download/helm-chart-v${{ steps.chart-version.outputs.version }} --merge index.yaml
-          else
-            helm repo index . --url https://github.com/maximhq/bifrost/releases/download/helm-chart-v${{ steps.chart-version.outputs.version }}
-          fi
-
-      - name: Deploy to GitHub Pages
-        uses: step-security/actions-gh-pages@db28a5e317d585916043c4acc5a4319ab3da9275 # v4.0.1
+      # The index comes from the gh-pages branch itself, not the cached page.
+      - name: Checkout gh-pages
         if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/v1.5.0'
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          github_token: ${{ secrets.GITHUB_TOKEN }}
-          publish_dir: ./helm-charts
-          destination_dir: helm-charts
-          keep_files: false
-          enable_jekyll: false
-          user_name: "github-actions[bot]"
-          user_email: "github-actions[bot]@users.noreply.github.com"
+          ref: gh-pages
+          path: gh-pages
+          persist-credentials: false
 
       - name: Login to GitHub Container Registry
-        if: steps.check-release.outputs.exists == 'false'
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/v1.5.0'
         continue-on-error: true
         uses: step-security/docker-login-action@870af644803bf9f204aed474adbad2958fec048b # v4.1.0
         with:
@@ -144,19 +107,30 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Login to Docker Hub
-        if: steps.check-release.outputs.exists == 'false'
-        continue-on-error: true
-        uses: step-security/docker-login-action@870af644803bf9f204aed474adbad2958fec048b # v4.1.0
-        with:
-          username: ${{ secrets.DOCKER_USERNAME }}
-          password: ${{ secrets.DOCKER_PASSWORD }}
+      # Release, OCI copy and Pages directory, all from the released archive's bytes.
+      - name: Publish release, OCI copy and Helm repository index
+        id: publish
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/v1.5.0'
+        run: ./.github/workflows/scripts/update-helm-index.sh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MODE: publish
+          CHART_DIR: helm-charts/bifrost
+          PAGES_DIR: gh-pages/helm-charts
+          OUT_DIR: ${{ runner.temp }}/helm-pages
+          PROTECTED_REF: refs/heads/main refs/heads/v1.5.0
 
-      - name: Push Helm chart as OCI artifact to GHCR
-        if: steps.check-release.outputs.exists == 'false'
-        continue-on-error: true
-        run: |
-          helm push helm-charts/bifrost-${{ steps.chart-version.outputs.version }}.tgz oci://ghcr.io/maximhq/helm-charts
+      - name: Deploy to GitHub Pages
+        uses: step-security/actions-gh-pages@db28a5e317d585916043c4acc5a4319ab3da9275 # v4.0.1
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/v1.5.0'
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_dir: ${{ runner.temp }}/helm-pages
+          destination_dir: helm-charts
+          keep_files: false
+          enable_jekyll: false
+          user_name: "github-actions[bot]"
+          user_email: "github-actions[bot]@users.noreply.github.com"
 
       # - name: Push Helm chart as OCI artifact to Docker Hub
       #   if: steps.check-release.outputs.exists == 'false'
