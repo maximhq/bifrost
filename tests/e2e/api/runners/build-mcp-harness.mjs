@@ -14029,6 +14029,70 @@ const WMG11 = folder("WMG-11 By default Warp offers reads only, and a write it n
   warpRestore("WMG-11"),
 ]);
 
+// WMG_COUPLED holds the cases for Warp reaching /api through the Bifrost MCP. That path is off while
+// warp.BifrostMCPEnabled is false: Warp answers from its own traffic tools only, offers no management tool and makes
+// no confirmation card, so these cases are kept out of the run and go back into the WMG section when it is true.
+// WMG-12 pins the behaviour until then.
+const WMG_COUPLED = [WMG01, WMG02, WMG03, WMG04, WMG05, WMG06, WMG07, WMG08, WMG09, WMG10, WMG11];
+
+// WMG12_REFUSAL is the tool result Warp's loop hands back for a tool name it does not offer, byte for byte. Its inner
+// quotes are not escaped, so it is compared as text rather than parsed.
+const WMG12_REFUSAL = '{"error":"no tool named "createVirtualKey" is available"}';
+// WMG12_REPLY is the scripted model's answer. A reply that rests on no tool data gets one nudge from the loop asking it
+// to reply again, so the model answers twice and the turn makes three model requests.
+const WMG12_REPLY = "I can't create virtual keys.";
+const WMG12 = folder("WMG-12 Warp without the Bifrost MCP offers no management tool, and a write it names runs nothing", `Setup: ${BMC_TEXT}; ${WARP_TEXT}; every kind of write allowed in Warp's settings. Warp is not coupled to the Bifrost MCP, so its settings report it off, every model request offers Warp's own tools and none of the tools the Bifrost MCP serves (read from its tools/list, which must carry no nextCursor), and a createVirtualKey named wmg12-key the model calls anyway is refused as a tool it does not have: no confirmation card, no key. The model replies, is nudged once for a reply that rests on no data, and replies the same.`, [
+  bmcReady("WMG-12"),
+  bmc("WMG-12", "setup: read every tool the Bifrost MCP serves", BMC_LIST, [A.status(200),
+    A.custom("the list is whole: no nextCursor, and more than 50 distinct names", [BY_NAME,
+      "pm.expect(pm.response.json().result, 'body: ' + pm.response.text().slice(0, 500)).to.not.have.property('nextCursor');",
+      "pm.expect(Object.keys(byName).length, 'distinct tool names served').to.be.above(50);",
+    ]),
+    A.custom("the catalog lists the management reads and writes, the secret reads and writes among them", [BY_NAME,
+    ...[...WMG_READS, "listVirtualKeys", "getVirtualKey", ...WMG_WRITES, "createWebhookEndpoint", "createFolder"].map((n) => `pm.expect(byName, ${lit(n)}).to.have.property(${lit(n)});`),
+  ])], { extraTests: [BY_NAME, "pm.collectionVariables.set('wmg12_catalog', JSON.stringify(Object.keys(byName)));"] }),
+  ...warpOn("WMG-12", WMG_ALL_KINDS),
+  request("WMG-12", "the Warp config keeps the writes allowed and reports the Bifrost MCP off", "GET", "/api/warp/config", { asserts: [A.status(200), A.custom("management_writes is stored, bifrost_mcp_enabled and bifrost_mcp_available are false", [
+    "var b = pm.response.json();",
+    `pm.expect(b.management_writes, 'body: ' + pm.response.text()).to.eql(${lit(WMG_ALL_KINDS)});`,
+    "pm.expect(b.bifrost_mcp_enabled, 'body: ' + pm.response.text()).to.equal(false);",
+    "pm.expect(b.bifrost_mcp_available, 'body: ' + pm.response.text()).to.equal(false);",
+    "pm.expect(b.management_writes_available, 'body: ' + pm.response.text()).to.equal(false);",
+  ])] }),
+  llmScript("WMG-12", "wmg12", { turns: [{ tool_calls: [modelCall("w1", "createVirtualKey", { name: "wmg12-key" })] }, { text: WMG12_REPLY }, { text: WMG12_REPLY }], then: { text: "unexpected extra model request" } }),
+  warpAsk("WMG-12", "asking for a write answers with the scripted reply and no card", "wmg12", "Create a virtual key named wmg12-key.", [turnOK(), A.custom("finish_reason stop, no question, the scripted answer, and one failed createVirtualKey call", [
+    "var b = pm.response.json();",
+    "pm.expect(b.finish_reason, 'body: ' + pm.response.text()).to.equal('stop');",
+    "pm.expect(b, 'body: ' + pm.response.text()).to.not.have.property('question');",
+    `pm.expect(b.answer, 'body: ' + pm.response.text()).to.equal(${lit(WMG12_REPLY)});`,
+    "var calls = b.tool_calls || [];",
+    "pm.expect(calls.length, 'body: ' + pm.response.text()).to.equal(1);",
+    "pm.expect(calls[0].name, 'body: ' + pm.response.text()).to.equal('createVirtualKey');",
+    "pm.expect(calls[0].failed, 'body: ' + pm.response.text()).to.equal(true);",
+  ])]),
+  llmCaptured("WMG-12", "every model request offered Warp's own tools and none the Bifrost MCP serves, and the refusal came back as the tool result", "wmg12", [
+    modelRequests(3),
+    A.custom("every request carries a tool list with query_logs and ask_user, and none of the Bifrost MCP's tools", [REQS,
+      "var catalog = JSON.parse(pm.collectionVariables.get('wmg12_catalog') || '[]'); pm.expect(catalog.length, 'wmg12_catalog').to.be.above(50);",
+      "var served = {}; catalog.forEach(function (n) { served[n] = true; });",
+      "reqs.forEach(function (r, i) {",
+      "  pm.expect(r.tools, 'request ' + (i + 1) + ' tools').to.be.an('array');",
+      "  pm.expect(r.tools, 'request ' + (i + 1) + ' tools').to.include('query_logs').and.to.include('ask_user');",
+      "  var offered = r.tools.filter(function (n) { return served[n]; });",
+      "  pm.expect(offered, 'request ' + (i + 1) + ' offers Bifrost MCP tools').to.eql([]);",
+      "});"]),
+    A.custom("requests 2 and 3 answer createVirtualKey with exactly the unknown-tool refusal", [REQS,
+      "[1, 2].forEach(function (i) {",
+      "  var outs = ((reqs[i] || {}).json || {}).input || []; outs = outs.filter(function (it) { return it.type === 'function_call_output'; });",
+      "  pm.expect(outs.length, 'request ' + (i + 1) + ' function_call_output items: ' + JSON.stringify(outs)).to.equal(1);",
+      "  pm.expect(outs[0].call_id, 'request ' + (i + 1) + ' call_id').to.equal('w1');",
+      `  pm.expect(outs[0].output, 'request ' + (i + 1) + ' output').to.equal(${lit(WMG12_REFUSAL)});`,
+      "});"]),
+  ]),
+  keysNamed("WMG-12", "nothing was written", "wmg12-key", 0),
+  warpRestore("WMG-12"),
+]);
+
 // ================================================================ Server max protocol version
 // mcp_server_max_protocol_version caps what Bifrost's own /mcp serves; below 2025-11-25 its OAuth server also stops
 // offering Client ID Metadata Documents. Both apply on save, without a restart.
@@ -14437,7 +14501,7 @@ const collection = {
     section("PUD Per-user discovery", "Per-user discovery tests.", [PUD01, PUD02, PUD03, PUD04, PUD05, PUD06, PUD07, PUD08, PUD09, PUD10, PUD11, PUD12, PUD13, PUD14, PUD15, PUD16, PUD17, PUD18, PUD19, PUD20, PUD21, PUD22, PUD23, PUD24, PUD25, PUD26, PUD27, PUD28, PUD29, PUD30, PUD31, PUD32, PUD33, PUD34, PUD35, PUD36, PUD37, PUD38, PUD39, PUD40, PUD41, PUD42, PUD43, PUD44, PUD45, PUD46, PUD47, PUD48, PUD49, PUD50, PUD51, PUD52, PUD53, PUD54, PUD55, PUD56, PUD57, PUD58, PUD59, PUD60, PUD61, PUD62, PUD63, PUD64, PUD65, PUD66, PUD67, PUD68, PUD69, PUD70, PUD71, PUD72, PUD73, PUD74, PUD75, PUD76, PUD77, PUD78, PUD79, PUD80, PUD81, PUD82, PUD83, PUD84, PUD85, PUD86, PUD87, PUD88, PUD89, PUD90, PUD91, GO37]),
     section("SYNC Tool sync", "Upstream tool changes reaching every client type: the sync interval, a tools/list_changed push and refresh-tools.", SYNC),
     section("BMC Bifrost MCP on /v1/mcp", "Bifrost's own HTTP API as MCP tools on /v1/mcp: protocol, who may call it, what is served and how it is annotated, tool calls, what a call carries, settings, and the required bifrost_url.", [BMC01, BMC02, BMC03, BMC04, BMC05, BMC06, BMC07, BMC08]),
-    section("WMG Warp on the Bifrost MCP", "Warp's management tools, reached in process through the Bifrost MCP: what the model can be offered, that by default it is reads only, that no offered read hands it a virtual key's value, and that the writes its settings allow run only on Confirm.", [WMG01, WMG02, WMG03, WMG04, WMG05, WMG06, WMG07, WMG08, WMG09, WMG10, WMG11]),
+    section("WMG Warp and the Bifrost MCP", "Warp while it is not coupled to the Bifrost MCP: it offers no management tool and runs no write, whatever its settings allow. The coupled cases (WMG_COUPLED) return here when it is.", [WMG12]),
     section("NET Network paths", "Bifrost on a restricted network: MCP and OAuth traffic through an outbound proxy, no_proxy, a proxy that is down or asks for credentials, which proxy setting covers MCP, and what firewalls do: dropped traffic, a proxy's block policy, TLS inspection, an upstream that cannot reach Bifrost, a client document host that refuses or hangs, and idle cuts.", [NET01, NET02, NET03, NET04, NET05, NET06, NET07, NET08, NET09, NET10, NET11, NET12, NET13, NET14]),
   ],
 };
