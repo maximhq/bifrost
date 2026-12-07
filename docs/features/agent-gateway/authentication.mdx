@@ -292,7 +292,7 @@ Through the API or `config.json`, set the fields on the registration:
 }
 ```
 
-An update that omits a list keeps its stored value, unlike the registration's other fields. Send `[]` to clear the denylist, or `["*"]` to forward every caller header again.
+Through the API, an update that omits a list keeps its stored value, unlike the registration's other fields. Send `[]` to clear the denylist, or `["*"]` to forward every caller header again. In `config.json`, an agent entry is the whole registration, so an omitted list takes its default.
 
 The lists apply to every binding (JSON-RPC, HTTP+JSON, gRPC) and every upstream transport, for unary and streaming calls.
 
