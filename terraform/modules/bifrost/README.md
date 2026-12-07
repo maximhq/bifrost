@@ -124,6 +124,18 @@ Every aws, gcp and azure target can provision its own PostgreSQL 16 and runtime 
 
 Setting either flag on the generic kubernetes target fails at plan time. The generated setup token is exposed through the `setup_token` output.
 
+### ECS HTTPS and load balancer egress
+
+These apply to `service = "ecs"` with `create_load_balancer = true`. With the defaults the ALB has one HTTP listener that forwards and its security group sends traffic anywhere, also when `certificate_arn` is set (on ECS it is read only when `ecs_enable_https` is on).
+
+| Variable | Default | Effect |
+|----------|---------|--------|
+| `ecs_enable_https` | `false` | Adds an HTTPS listener on 443 with `certificate_arn` and the `ELBSecurityPolicy-TLS13-1-2-2021-06` policy, adds a listener rule that answers every request on port 80 with a 301 redirect to `https://<ecs_https_hostname>` (at priority 1, which must be free on that listener: a rule added there outside the module makes the load balancer refuse the redirect rule, and port 80 keeps forwarding; the port 80 listener itself is not changed), admits `allowed_cidr` on 443 in the load balancer security group the module creates, and builds `service_url` and `health_check_url` from `ecs_https_hostname`. Requires a non-blank `certificate_arn` (it may come from a resource created in the same apply), `ecs_https_hostname` and `create_load_balancer`. The redirect rule depends on the HTTPS listener and that listener on the 443 rule, so turning the input on creates the redirect last, and turning it off removes the redirect first: port 80 forwards again before the HTTPS listener goes, and a failed step leaves port 80 as it was. With caller-supplied security groups (`existing_security_group_ids`) the module adds no rule: the caller's load balancer group must admit 443 before `ecs_enable_https` is turned on, or requests are redirected to a closed port. |
+| `ecs_https_hostname` | `null` | Bare DNS name (no scheme, port, path or wildcard) that the certificate covers and that you point at the ALB with a CNAME or alias record. The record's target is the `alb_dns_name` output of this module and of `./aws`. |
+| `restrict_load_balancer_egress` | `false` | Scopes the ALB security group's egress to the task security group on `container_port` (requests and target health checks) instead of all traffic to anywhere. The rule keeps its address. Caller-supplied security groups are never changed. |
+
+The internet-facing ALB, the HTTP listener while `ecs_enable_https` is off, open egress (the load balancer's while `restrict_load_balancer_egress` is off, and the task's, which calls provider APIs) and the public IPs of the module's own subnets are written as accepted findings for scanners. The ALB, the ECS tasks or EKS nodes, and the RDS subnet group share one subnet list (the module's own subnets or `existing_subnet_ids`). Because the ALB is internet-facing, that list must hold public subnets on ECS with a load balancer; private task subnets behind a public ALB are not supported.
+
 ### EKS API endpoint access
 
 A cluster the module creates (`create_cluster = true`) keeps its Kubernetes API endpoint public, with private access on, unless you set one of these. With the defaults the cluster is sent public access on, private access on and no CIDR list. With `create_cluster = false` both are accepted and change nothing.
@@ -189,7 +201,7 @@ For `scim_config` with `provider = "okta"`, set `config.issuerUrl`, `config.clie
 
 ## Testing
 
-Tests use Terraform's native test framework (requires Terraform >= 1.7) with `mock_provider` — no cloud credentials needed. They validate configuration and planned resources; they do not prove that a live cloud deployment, upgrade, or rollback succeeds.
+Tests use Terraform's native test framework (requires Terraform >= 1.11, for `override_during` in the mocked providers; CI runs 1.17.1) with `mock_provider`, so no cloud credentials are needed. They validate configuration and planned resources; they do not prove that a live cloud deployment, upgrade, or rollback succeeds.
 
 ```bash
 cd terraform/modules/bifrost
@@ -214,8 +226,9 @@ Test files are in `tests/` and cover all 7 deployment targets:
 | `network_inputs.tftest.hcl` | GCP/Azure: existing VPC and subnets must pair      |
 | `aws_database.tftest.hcl`   | RDS: final snapshot independent of deletion protection |
 | `aws_load_balancer.tftest.hcl` | ECS: ALB security group admits allowed_cidr, tasks admit only the ALB |
+| `aws_ecs_https.tftest.hcl` | ECS: HTTP-only defaults, HTTPS listener and redirect to the hostname, hostname and certificate validation, HTTPS URLs, scoped ALB egress, caller security groups untouched |
 | `aws_eks_endpoint.tftest.hcl` | EKS: API endpoint public by default, restricted CIDRs, public access off, CIDR validation, external cluster untouched |
-| `nested_plan.tftest.hcl` with `nested_plan.test.sh` | Resources planned inside nested modules, read from the plan JSON: the AKS subnet role assignment for every network input shape, and the EKS endpoint inputs passed through the root module |
+| `nested_plan.tftest.hcl` with `nested_plan.test.sh` | Resources planned inside nested modules, read from the plan JSON: the AKS subnet role assignment for every network input shape, the EKS endpoint, ECS HTTPS and load balancer egress inputs passed through the root module, a certificate ARN computed in the same apply, and the order the ECS HTTPS resources are applied in when the input is turned on and off again (`nested_apply.tftest.hcl`, consecutive applies on mocked state) |
 | `azure_database.tftest.hcl` | Flexible Server: version, storage tiers, firewall marker, delete lock, Key Vault ACL |
 | `azure_aci_container.tftest.hcl` | ACI: managed env and secure env on the container, registry credentials |
 | `gcp_database.tftest.hcl` | Cloud SQL: TLS-only private IP for GKE, connector for Cloud Run, Secret Manager copies for Cloud Run only |

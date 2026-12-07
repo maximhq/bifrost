@@ -147,7 +147,7 @@ variable "domain_name" {
 }
 
 variable "certificate_arn" {
-  description = "ACM certificate ARN for HTTPS on the ALB Ingress (EKS). Required when using HTTPS."
+  description = "ACM certificate ARN for HTTPS: the ALB Ingress (EKS), or the ALB's HTTPS listener (ECS, only when ecs_enable_https is true)."
   type        = string
   default     = null
 }
@@ -261,4 +261,28 @@ variable "public_access_cidrs" {
     )
     error_message = "public_access_cidrs must be null or a non-empty list of IPv4 network CIDR blocks with a prefix length and no host bits set, such as 203.0.113.0/24 or 198.51.100.7/32."
   }
+}
+
+variable "ecs_enable_https" {
+  description = "ECS only. Add an HTTPS listener on port 443 to the ALB with certificate_arn, add a rule that redirects every request on port 80 to it, admit allowed_cidr on 443, and build service_url and health_check_url from ecs_https_hostname. Requires a non-blank certificate_arn (it may be created in the same apply), ecs_https_hostname and create_load_balancer. Caller-supplied security groups are not changed and must admit 443 themselves."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
+variable "ecs_https_hostname" {
+  description = "ECS only. Bare DNS name covered by certificate_arn that points at the ALB (a CNAME or alias record you manage to the alb_dns_name output); the port 80 redirect and the HTTPS service URLs use it when ecs_enable_https is true."
+  type        = string
+  default     = null
+  validation {
+    condition     = var.ecs_https_hostname == null ? true : can(regex("^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\\.)+[A-Za-z]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$", var.ecs_https_hostname))
+    error_message = "ecs_https_hostname must be null or a bare DNS name such as bifrost.example.com: no scheme, port, path, wildcard or whitespace."
+  }
+}
+
+variable "restrict_load_balancer_egress" {
+  description = "ECS only. Scope the egress of the ALB security group the module creates to the task security group on container_port (requests and target health checks) instead of all traffic to anywhere. Has no effect on caller-supplied security groups."
+  type        = bool
+  default     = false
+  nullable    = false
 }

@@ -135,10 +135,22 @@ resource "terraform_data" "validate_service_combination" {
       error_message = "create_database needs a cloud target (aws, gcp or azure). Point config_store and logs_store at your own PostgreSQL for '${var.cloud_provider}/${var.service}'."
     }
     precondition {
+      condition     = !var.ecs_enable_https || trimspace(coalesce(var.certificate_arn, " ")) != ""
+      error_message = "ecs_enable_https requires certificate_arn (an ACM certificate in the deployment region); it is missing or blank."
+    }
+    precondition {
       condition     = !var.generate_secrets || local.managed_runtime_supported
       error_message = "generate_secrets needs a cloud target (aws, gcp or azure). Pass encryption_key and setup_token explicitly for '${var.cloud_provider}/${var.service}'."
     }
   }
+}
+
+locals {
+  # The certificate as the AWS module receives it. Reading
+  # validate_service_combination makes every use of the certificate wait for
+  # that check, so a certificate ecs_enable_https needs and does not get is
+  # reported once, by the precondition above.
+  checked_certificate_arn = terraform_data.validate_service_combination.input == null ? var.certificate_arn : null
 }
 
 # --- AWS ---
@@ -170,7 +182,7 @@ module "aws" {
   autoscaling_cpu_threshold    = var.autoscaling_cpu_threshold
   autoscaling_memory_threshold = var.autoscaling_memory_threshold
   domain_name                  = var.domain_name
-  certificate_arn              = var.certificate_arn
+  certificate_arn              = local.checked_certificate_arn
   create_cluster               = var.create_cluster
   endpoint_public_access       = var.endpoint_public_access
   public_access_cidrs          = var.public_access_cidrs
@@ -188,6 +200,11 @@ module "aws" {
   generate_secrets             = var.generate_secrets
   setup_token                  = var.setup_token
   service_type                 = var.service_type
+
+  # ECS HTTPS listener and load balancer egress (opt-in)
+  ecs_enable_https              = var.ecs_enable_https
+  ecs_https_hostname            = var.ecs_https_hostname
+  restrict_load_balancer_egress = var.restrict_load_balancer_egress
 }
 
 # --- GCP ---

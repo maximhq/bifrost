@@ -148,6 +148,8 @@ resource "aws_ecs_service" "bifrost" {
 # Application Load Balancer (optional)
 # =============================================================================
 
+# The ALB is the gateway's public entry point, so it is internet-facing.
+#trivy:ignore:AWS-0053
 resource "aws_lb" "bifrost" {
   count = var.create_load_balancer ? 1 : 0
 
@@ -189,6 +191,10 @@ resource "aws_lb_target_group" "bifrost" {
   })
 }
 
+# The port 80 listener always forwards to the tasks by default. With
+# enable_https on, aws_lb_listener_rule.http_redirect below answers every
+# request on it with a redirect instead.
+#trivy:ignore:AWS-0054
 resource "aws_lb_listener" "http" {
   count = var.create_load_balancer ? 1 : 0
 
@@ -202,6 +208,68 @@ resource "aws_lb_listener" "http" {
   }
 
   tags = var.tags
+}
+
+resource "aws_lb_listener" "https" {
+  count = var.create_load_balancer && var.enable_https ? 1 : 0
+
+  load_balancer_arn = aws_lb.bifrost[0].arn
+  port              = 443
+  protocol          = "HTTPS"
+  ssl_policy        = "ELBSecurityPolicy-TLS13-1-2-2021-06"
+  certificate_arn   = var.certificate_arn
+
+  default_action {
+    type             = "forward"
+    target_group_arn = aws_lb_target_group.bifrost[0].arn
+  }
+
+  tags = var.tags
+
+  lifecycle {
+    # Reading the 443 ingress rules orders this listener after them, so port 80
+    # never redirects to a port the load balancer group does not admit.
+    precondition {
+      condition     = alltrue([for id in var.https_ingress_rule_ids : id != ""])
+      error_message = "The 443 ingress rule of the load balancer security group has no ID."
+    }
+  }
+}
+
+# Redirects every request on port 80 to https_hostname on 443. It names the
+# hostname because the certificate does not cover the ALB's own DNS name. The
+# redirect is a rule of its own that reads the HTTPS listener, so Terraform
+# orders both directions safely: it is created after the HTTPS listener (and
+# the 443 ingress that listener waits for), and when HTTPS is turned off it is
+# destroyed, which makes port 80 forward again, before that listener goes. If
+# either step fails, port 80 keeps the behavior it had.
+resource "aws_lb_listener_rule" "http_redirect" {
+  count = var.create_load_balancer && var.enable_https ? 1 : 0
+
+  listener_arn = aws_lb_listener.http[0].arn
+  priority     = 1
+
+  condition {
+    path_pattern {
+      values = ["/*"]
+    }
+  }
+
+  action {
+    type = "redirect"
+
+    redirect {
+      host        = var.https_hostname
+      port        = "443"
+      protocol    = "HTTPS"
+      status_code = "HTTP_301"
+    }
+  }
+
+  tags = var.tags
+
+  # The redirect needs the HTTPS listener but none of its attributes.
+  depends_on = [aws_lb_listener.https]
 }
 
 # =============================================================================
