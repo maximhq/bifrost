@@ -6,6 +6,9 @@ import (
 	"testing"
 
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -95,6 +98,17 @@ func TestAuthenticationRefusalObserverRecordsOnlyCredentialRefusals(t *testing.T
 			assert.Equal(t, tc.want, recorded)
 		})
 	}
+}
+
+func TestAuthenticationRefusalObserverSkipsTheOriginRefusal(t *testing.T) {
+	SetLogger(&mockLogger{})
+	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{AllowedOrigins: []string{"*"}}})
+	handler := RefuseCrossOriginOnOpenInference(config)(func(ctx *fasthttp.RequestCtx) { ctx.SetStatusCode(fasthttp.StatusOK) })
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Request.Header.SetHost("gateway.internal:8080")
+	ctx.Request.Header.Set("Origin", "https://example.com")
+	assert.Empty(t, observeRefusal(t, ctx, handler))
+	require.Equal(t, fasthttp.StatusForbidden, ctx.Response.StatusCode())
 }
 
 func TestAuthenticationRefusalObserverRecoversFromARecordPanic(t *testing.T) {

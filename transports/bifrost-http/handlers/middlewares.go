@@ -2131,6 +2131,7 @@ func RefuseCrossOriginOnOpenInference(config *lib.Config) schemas.BifrostHTTPMid
 				next(ctx)
 				return
 			}
+			markNotAnAuthenticationRefusal(ctx)
 			SendError(ctx, fasthttp.StatusForbidden, fmt.Sprintf("Requests from origin %q are refused while enforce_auth_on_inference is off; require authentication on inference, or list the origin explicitly in client_config.allowed_origins (localhost origins are always allowed).", origin))
 		}
 	}
