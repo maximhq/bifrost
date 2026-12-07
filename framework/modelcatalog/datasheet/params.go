@@ -233,6 +233,7 @@ func (s *Store) applyModelParameters(paramsData map[string]json.RawMessage) int 
 	newResponseTypes := make(map[string][]string, len(paramsData))
 	newParamsIndex := make(map[string][]string, len(paramsData))
 	newModelKeys := make([]string, 0, len(paramsData))
+	var newCapabilityPresence capabilityPresence
 	applied := 0
 
 	for model, rawData := range paramsData {
@@ -252,6 +253,15 @@ func (s *Store) applyModelParameters(paramsData map[string]json.RawMessage) int 
 		if !IsEmptyModelCapabilities(&caps) {
 			applied++
 			newModelKeys = append(newModelKeys, model)
+			// Presence over-approximates what LoadModelCapabilities matches, so a row
+			// naming a provider is present under every spelling the lookup accepts. A row
+			// naming none carries no presence: the loader skips it, since a row only
+			// answers when its own provider matches, so treating it as a wildcard would
+			// disable the own-lookup skip for providers it can never serve. Params
+			// patches carry their own provider and are tracked separately.
+			if provider := gjson.GetBytes(rawData, "provider").String(); provider != "" {
+				newCapabilityPresence = newCapabilityPresence.withProvider(provider)
+			}
 		}
 
 		outputs := make([]string, 0, len(caps.SupportedEndpoints))
@@ -309,7 +319,10 @@ func (s *Store) applyModelParameters(paramsData map[string]json.RawMessage) int 
 	fillTable(s.supportedParams, newParamsIndex)
 	fillTable(s.paramsOverrideOnly, overrideOnly)
 	s.modelParameterKeys.store(newModelKeys)
+	s.capabilityPresence.store(newCapabilityPresence)
 	s.mu.Unlock()
+	// The unified set re-reads the slot under mu, so it is rebuilt once mu is free.
+	s.rebuildCapabilityPresence()
 
 	// Anything cached against the previous sheet — records and "no such model"
 	// alike — has to be re-resolved.

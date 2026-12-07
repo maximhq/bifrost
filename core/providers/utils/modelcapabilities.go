@@ -41,6 +41,13 @@ func SetCapabilityResolver(fn func(provider schemas.ModelProvider, model string)
 	schemas.SetCapabilityResolver(fn)
 }
 
+// SetCapabilityRowsResolver installs the presence hook that lets a custom provider
+// with no capability row of its own skip its own lookup. It belongs to the same
+// catalog as SetCapabilityResolver, which clears it.
+func SetCapabilityRowsResolver(fn func(provider schemas.ModelProvider) bool) {
+	schemas.SetCapabilityRowsResolver(fn)
+}
+
 // CapabilitiesFor returns the capability record for a (provider, model) pair, or
 // nil when no resolver is installed or the catalog has no record.
 func CapabilitiesFor(provider schemas.ModelProvider, model string) *schemas.ModelCapabilities {
