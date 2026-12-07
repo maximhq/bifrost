@@ -20,6 +20,7 @@ import (
 	mcpgo "github.com/mark3labs/mcp-go/mcp"
 	bifrost "github.com/maximhq/bifrost/core"
 	coremcp "github.com/maximhq/bifrost/core/mcp"
+	mcputils "github.com/maximhq/bifrost/core/mcp/utils"
 	"github.com/maximhq/bifrost/core/network"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
@@ -1103,6 +1104,42 @@ func TestUseClientMetadataDocument_ReachesTheProvider(t *testing.T) {
 	assert.True(t, req.UseClientMetadataDocument, "a config.json client's toggle survives to initiate-verification")
 }
 
+// A proxied OAuth bootstrap held back before the proxy answers by what the caller can do: a
+// destination refused by policy is a 400, while a local lookup that runs out of time is a 500
+// carrying the retry guidance, also when a layer wraps it in a discovery failure.
+func TestOAuthBootstrapErrorStatusForAProxiedDestination(t *testing.T) {
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("no bootstrap request may reach the proxy, got %s %s", r.Method, r.URL)
+	}))
+	defer proxy.Close()
+	network.SetDefaultHTTPClientFactory(network.NewHTTPClientFactory(&network.GlobalProxyConfig{
+		Enabled: true, Type: network.GlobalProxyTypeHTTP, URL: proxy.URL, EnableForAPI: true,
+	}, nil))
+	t.Cleanup(func() { network.SetDefaultHTTPClientFactory(nil) })
+	handler := newMCPOAuthHandler(t, newTestOAuthProvider(t, nil, bifrost.NewDefaultLogger(schemas.LogLevelError)), &lib.Config{})
+	initiate := func(ctx context.Context, serverURL string) error {
+		t.Helper()
+		_, err := handler.InitiateOAuthFlow(ctx, OAuthInitiationRequest{ServerURL: serverURL, RedirectURI: "https://bifrost.example.com/api/oauth/callback", RequirePublicTarget: true})
+		require.Error(t, err)
+		return err
+	}
+
+	refused := initiate(context.Background(), "http://10.0.0.5/mcp")
+	require.ErrorIs(t, refused, oauth2.ErrProxiedDestinationBlocked)
+	assert.Equal(t, fasthttp.StatusBadRequest, oauthBootstrapErrorStatus(refused), refused.Error())
+
+	// A deadline that has already passed makes the local lookup run out of time.
+	expired, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	outage := initiate(expired, "http://auth.example.com/mcp")
+	require.ErrorIs(t, outage, oauth2.ErrProxiedLookupUnavailable)
+	assert.Equal(t, fasthttp.StatusInternalServerError, oauthBootstrapErrorStatus(outage), outage.Error())
+	assert.Contains(t, fmt.Sprintf("Failed to initiate OAuth flow: %v", outage), "try again later")
+	assert.NotContains(t, outage.Error(), "manually")
+	wrapped := fmt.Errorf("%w: %w", oauth2.ErrOAuthDiscoveryFailed, oauth2.ErrProxiedLookupUnavailable)
+	assert.Equal(t, fasthttp.StatusInternalServerError, oauthBootstrapErrorStatus(wrapped), "the outage wins over a discovery failure wrapping it")
+}
+
 // A toggle the caller set wrongly is a 400, not a server error.
 func TestOAuthBootstrapErrorStatus(t *testing.T) {
 	assert.Equal(t, fasthttp.StatusBadRequest, oauthBootstrapErrorStatus(fmt.Errorf("x: %w", oauth2.ErrClientMetadataDocumentWithClientID)))
@@ -1110,6 +1147,8 @@ func TestOAuthBootstrapErrorStatus(t *testing.T) {
 	assert.Equal(t, fasthttp.StatusBadRequest, oauthBootstrapErrorStatus(fmt.Errorf("x: %w", &network.PrivateTargetNotAllowedError{Host: "127.0.0.1", IP: net.ParseIP("127.0.0.1")})))
 	assert.Equal(t, fasthttp.StatusBadRequest, oauthBootstrapErrorStatus(fmt.Errorf("x: %w", oauth2.ErrOAuthDiscoveryFailed)), "endpoints the caller has to provide")
 	assert.Equal(t, fasthttp.StatusBadRequest, oauthBootstrapErrorStatus(fmt.Errorf("x: %w", oauth2.ErrInvalidAuthorizeURL)), "an authorize_url the caller typed that is not a web address")
+	assert.Equal(t, fasthttp.StatusBadRequest, oauthBootstrapErrorStatus(fmt.Errorf("x: %w", oauth2.ErrProxiedDestinationBlocked)), "a destination refused before the proxy")
+	assert.Equal(t, fasthttp.StatusInternalServerError, oauthBootstrapErrorStatus(fmt.Errorf("x: %w", oauth2.ErrProxiedLookupUnavailable)), "a lookup outage the caller cannot fix by editing the request")
 	assert.Equal(t, fasthttp.StatusInternalServerError, oauthBootstrapErrorStatus(errors.New("discovery failed")))
 }
 
@@ -2028,6 +2067,34 @@ func TestAddMCPClient_UnknownAuthTypeIs400(t *testing.T) {
 	assert.Empty(t, mgr.added, "the runtime is not asked to connect")
 	_, err := h.store.ConfigStore.GetMCPClientByName(context.Background(), "bogus_auth")
 	assert.ErrorIs(t, err, configstore.ErrNotFound, "no row is stored")
+}
+
+// TestAddMCPClient_SignerRefusalIs400 pins the status of a create whose client could not
+// connect: a request the aws_sigv4 signer refused for its origin or a redirect is the
+// client's own configuration and answers 400, any other connect failure 500; either way no
+// row stays.
+func TestAddMCPClient_SignerRefusalIs400(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want int
+	}{
+		{"origin mismatch", fmt.Errorf("failed to initialize MCP client: transport error: failed to send request: %w", &url.Error{Op: "Post", URL: "http://127.0.0.1:9/mcp", Err: mcputils.ErrAWSSigV4OriginMismatch}), fasthttp.StatusBadRequest},
+		{"redirect refusal", fmt.Errorf("failed to initialize MCP client: transport error: failed to send request: %w", mcputils.ErrAWSSigV4Redirect), fasthttp.StatusBadRequest},
+		{"other failure", errors.New("failed to initialize MCP client: transport error: connection refused"), fasthttp.StatusInternalServerError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, mgr := newOpenAPITestHandler(t)
+			mgr.addErr = tc.err
+			name := "signer_" + strings.ReplaceAll(tc.name, " ", "_")
+			body := `{"name":"` + name + `","connection_type":"http","connection_string":"http://127.0.0.1:9/mcp","auth_type":"aws_sigv4","aws_sigv4":{"region":"us-east-1"}}`
+			status, respBody := doMCPRequest(t, h.addMCPClient, fasthttp.MethodPost, body, "", false)
+			require.Equal(t, tc.want, status, respBody)
+			assert.Contains(t, respBody, "Failed to connect MCP client: ")
+			_, err := h.store.ConfigStore.GetMCPClientByName(context.Background(), name)
+			assert.ErrorIs(t, err, configstore.ErrNotFound, "the row is removed")
+		})
+	}
 }
 
 // clientCredentialsUpstream is an MCP server whose authorization server issues

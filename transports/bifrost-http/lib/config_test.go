@@ -14428,6 +14428,116 @@ func TestSQLite_RateLimit_HashMismatch_FileSync(t *testing.T) {
 	t.Log("✓ RateLimit hash mismatch - synced from file")
 }
 
+// writeConfigWithoutCachedReadFlag writes config.json as createConfigFile does, then drops
+// exclude_cached_read_tokens from every governance rate limit, as a file written before the field
+// existed reads.
+func writeConfigWithoutCachedReadFlag(t *testing.T, dir string, data *ConfigData) {
+	t.Helper()
+	createConfigFile(t, dir, data)
+	path := filepath.Join(dir, "config.json")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read config.json: %v", err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("parse config.json: %v", err)
+	}
+	governance, _ := doc["governance"].(map[string]any)
+	limits, _ := governance["rate_limits"].([]any)
+	if len(limits) == 0 {
+		t.Fatalf("config.json has no governance rate limits: %s", raw)
+	}
+	for _, l := range limits {
+		delete(l.(map[string]any), "exclude_cached_read_tokens")
+	}
+	out, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		t.Fatalf("marshal config.json: %v", err)
+	}
+	if strings.Contains(string(out), "exclude_cached_read_tokens") {
+		t.Fatalf("config.json still names the flag: %s", out)
+	}
+	if err := os.WriteFile(path, out, 0o600); err != nil {
+		t.Fatalf("write config.json: %v", err)
+	}
+}
+
+// TestSQLite_RateLimit_FileSyncWritesTheCachedReadFlagItCarries: a config.json reload writes the
+// cached read flag the file says, as a full row: true sets it, an explicit false clears it, and a
+// file written without the field clears it too and stores the hash every earlier build stored for
+// that row. Usage counted before each reload survives it.
+func TestSQLite_RateLimit_FileSyncWritesTheCachedReadFlagItCarries(t *testing.T) {
+	initTestLogger()
+	tempDir := createTempDir(t)
+	ctx := context.Background()
+	tokenMax, requestMax := int64(5000), int64(50)
+	tokenDur, requestDur := "1h", "1d"
+	const pinnedHash = "d51c5aed45a0b2bc8c48e613f6d334ee44d0d74c7dfec8eb589a889626f7f6a7"
+
+	configData := makeConfigDataWithProvidersAndDir(nil, tempDir)
+	configData.Governance = &configstore.GovernanceConfig{
+		RateLimits: []tables.TableRateLimit{{
+			ID: "rl-hash", TokenMaxLimit: &tokenMax, TokenResetDuration: &tokenDur, RequestMaxLimit: &requestMax, RequestResetDuration: &requestDur,
+			ExcludeCachedReadTokens: true,
+		}},
+	}
+	load := func(step string) *tables.TableRateLimit {
+		t.Helper()
+		config, err := LoadConfig(ctx, tempDir)
+		if err != nil {
+			t.Fatalf("%s: LoadConfig failed: %v", step, err)
+		}
+		defer config.Close(ctx)
+		rl, err := config.ConfigStore.GetRateLimit(ctx, "rl-hash")
+		if err != nil {
+			t.Fatalf("%s: GetRateLimit failed: %v", step, err)
+		}
+		// Usage the reload must keep.
+		if err := config.ConfigStore.DB().Model(&tables.TableRateLimit{}).Where("id = ?", "rl-hash").Update("token_current_usage", 321).Error; err != nil {
+			t.Fatalf("%s: set usage: %v", step, err)
+		}
+		return rl
+	}
+
+	createConfigFile(t, tempDir, configData)
+	if rl := load("file says true"); !rl.ExcludeCachedReadTokens || rl.ConfigHash == pinnedHash {
+		t.Fatalf("file says true: flag %v hash %s", rl.ExcludeCachedReadTokens, rl.ConfigHash)
+	}
+
+	configData.Governance.RateLimits[0].ExcludeCachedReadTokens = false
+	createConfigFile(t, tempDir, configData)
+	rl := load("file says false")
+	if rl.ExcludeCachedReadTokens {
+		t.Fatal("file says false: an explicit false must clear the flag")
+	}
+	if rl.ConfigHash != pinnedHash {
+		t.Fatalf("file says false: hash %s, want %s", rl.ConfigHash, pinnedHash)
+	}
+	if rl.TokenCurrentUsage != 321 {
+		t.Fatalf("file says false: usage %d, want the 321 counted before the reload", rl.TokenCurrentUsage)
+	}
+
+	configData.Governance.RateLimits[0].ExcludeCachedReadTokens = true
+	createConfigFile(t, tempDir, configData)
+	if rl := load("file says true again"); !rl.ExcludeCachedReadTokens {
+		t.Fatal("file says true again: flag not set")
+	}
+
+	configData.Governance.RateLimits[0].ExcludeCachedReadTokens = false
+	writeConfigWithoutCachedReadFlag(t, tempDir, configData)
+	rl = load("file without the field")
+	if rl.ExcludeCachedReadTokens {
+		t.Fatal("file without the field: the flag must end false")
+	}
+	if rl.ConfigHash != pinnedHash {
+		t.Fatalf("file without the field: hash %s, want %s", rl.ConfigHash, pinnedHash)
+	}
+	if rl.TokenCurrentUsage != 321 {
+		t.Fatalf("file without the field: usage %d, want the 321 counted before the reload", rl.TokenCurrentUsage)
+	}
+}
+
 // ===================================================================================
 // CUSTOMER HASH TESTS
 // ===================================================================================

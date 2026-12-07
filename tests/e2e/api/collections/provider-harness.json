@@ -385395,6 +385395,2201 @@
       ]
     },
     {
+      "name": "447. Rate limits that leave cached read tokens out (cached read rate limit) [SERIAL]",
+      "description": "Real Bifrost -> local synthetic Anthropic and Bedrock endpoints (runners/cached-read-rate-limit-fixture.mjs) that answer every request with 100 uncached input tokens, 9000 cache reads, 300 cache writes and 20 output tokens (gross 9420): Anthropic Messages unary and streamed, and Bedrock Converse, ConverseStream (AWS event stream frames), InvokeModel and InvokeModelWithResponseStream (Anthropic events in base64 chunk frames) over TLS with a CA the fixture writes into the gateway config. The isolated gateway loads provider_config/cached-read-rate-limit.config.json, whose startup governance seeds keys charged to two rate limits of opposite policy: a key limit that counts cached reads (by default or with exclude_cached_read_tokens false) and a provider limit that leaves them out. Each case reads the counters from memory, sends one request, polls until the request is counted, and asserts that the limit that leaves reads out took gross minus reads while the other took the gross, and that both counted one request. The cap cases pin enforcement: a 2000-token cap that leaves reads out admits three requests (3 x 420), and the same cap counting reads refuses the second request with 429. The Bedrock cases send native /bedrock Converse, ConverseStream, InvokeModel and InvokeModelWithResponseStream (thinking on for both Invoke cases, so the provider calls InvokeModel and InvokeModelWithResponseStream upstream) on a key charged to a limit that counts reads and a provider limit that leaves them out, assert both charges exactly, re-read each stream's counters two seconds after it was counted to show it was charged once, and read the fixture's control port to show each case reached its own runtime API. Run once per fresh gateway: the cap cases require unused caps. See tests/e2e/api/README.md, \"Rate limits that leave cached read tokens out\". Skipped unless cachedReadRateLimitFixture=1, so normal sweeps never send these. The set-through-the-API cases create a key through the governance API whose own limit leaves reads out and whose Anthropic provider limit names no flag, then update it twice: caps only on the key limit (the flag is kept) with the flag set on the provider limit, then an explicit false on the key limit with caps only on the provider limit. After each write the in-memory key shows each limit's flag, and one request is charged gross minus reads to each limit that leaves reads out and gross to the other; the key is deleted at the end. The new-provider-config cases create a key with no provider configs, add a Bedrock provider config through an update whose rate limit names only exclude_cached_read_tokens, and check that no limit was stored; a later update gives that config a cap without the flag, and one Converse request is then charged the gross, cached reads included. They run after the per-operation Bedrock count, so that count is unchanged.",
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "if (pm.variables.get('cachedReadRateLimitFixture') !== '1') { pm.execution.skipRequest(); }",
+              "pm.request.headers.upsert({key: 'Content-Type', value: 'application/json'});",
+              "var setupToken = pm.variables.get('setup_token') || pm.environment.get('setup_token');",
+              "if (setupToken) { pm.request.headers.upsert({ key: 'X-Bifrost-Setup-Token', value: setupToken }); }"
+            ]
+          }
+        }
+      ],
+      "item": [
+        {
+          "name": "anthropic claude-sonnet-5 cached read rate limit: startup config loads each limit's cached read policy",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text();",
+                  "pm.test('rate limits listed', function () { pm.expect(pm.response.code, 'failed: ' + txt).to.equal(200); });",
+                  "var byID = {};",
+                  "((pm.response.json() || {}).rate_limits || []).forEach(function (rl) { byID[rl.id] = rl; });",
+                  "pm.test('limits that leave cached reads out load the flag on', function () {",
+                  "  ['rl-cached-read-excluded-a', 'rl-cached-read-excluded-b', 'rl-cached-read-cap-excluded'].forEach(function (id) {",
+                  "    pm.expect(byID[id], id + ' missing: ' + txt.slice(0, 2000)).to.be.an('object');",
+                  "    pm.expect(byID[id].exclude_cached_read_tokens, id + ': ' + JSON.stringify(byID[id])).to.equal(true);",
+                  "  });",
+                  "});",
+                  "pm.test('limits that say nothing or false count cached reads', function () {",
+                  "  ['rl-cached-read-default', 'rl-cached-read-explicit-false', 'rl-cached-read-cap-counted'].forEach(function (id) {",
+                  "    pm.expect(byID[id], id + ' missing: ' + txt.slice(0, 2000)).to.be.an('object');",
+                  "    pm.expect(byID[id].exclude_cached_read_tokens === true, id + ': ' + JSON.stringify(byID[id])).to.equal(false);",
+                  "  });",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/rate-limits"
+          },
+          "response": []
+        },
+        {
+          "name": "anthropic claude-sonnet-5 cached read rate limit: default and excluded, chat: read the counters before the request",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "function crlCounters() {",
+                  "  var vk = (pm.response.json() || {}).virtual_key || {};",
+                  "  var pc = (vk.provider_configs || []).filter(function (p) { return p.provider === 'anthropic'; })[0] || {};",
+                  "  var top = vk.rate_limit || {};",
+                  "  var prl = pc.rate_limit || {};",
+                  "  return { topTokens: Number(top.token_current_usage || 0), topRequests: Number(top.request_current_usage || 0),",
+                  "           pcTokens: Number(prl.token_current_usage || 0), pcRequests: Number(prl.request_current_usage || 0) };",
+                  "}",
+                  "pm.test('default_chat: counters read', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200); });",
+                  "var c = crlCounters();",
+                  "pm.collectionVariables.set('crl_default_chat_before', JSON.stringify(c));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys/vk-cached-read-default?from_memory=true"
+          },
+          "response": []
+        },
+        {
+          "name": "anthropic claude-sonnet-5 cached read rate limit: default and excluded, chat: chat completion with cached reads",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text();",
+                  "pm.test('default_chat: request answered', function () { pm.expect(pm.response.code, 'failed: ' + txt).to.equal(200); });",
+                  "var u = (pm.response.json() || {}).usage || {};",
+                  "var reads = Number((u.prompt_tokens_details || {}).cached_read_tokens || 0);",
+                  "pm.test('default_chat: upstream reported cached reads and writes', function () {",
+                  "  pm.expect(reads, 'usage: ' + JSON.stringify(u)).to.equal(9000);",
+                  "  pm.expect(Number((u.prompt_tokens_details || {}).cached_write_tokens || 0), 'usage: ' + JSON.stringify(u)).to.equal(300);",
+                  "});",
+                  "pm.collectionVariables.set('crl_default_chat_gross', String(Number(u.total_tokens || 0)));",
+                  "pm.collectionVariables.set('crl_default_chat_reads', String(reads));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-vk",
+                "value": "sk-bf-cached-read-default"
+              }
+            ],
+            "url": "{{baseUrl}}/v1/chat/completions",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"anthropic/claude-sonnet-5\",\"max_tokens\":16,\"messages\":[{\"role\":\"user\",\"content\":\"Say ok.\"}]}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "anthropic claude-sonnet-5 cached read rate limit: default and excluded, chat: key limit counts reads, provider limit leaves reads out",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "function crlCounters() {",
+                  "  var vk = (pm.response.json() || {}).virtual_key || {};",
+                  "  var pc = (vk.provider_configs || []).filter(function (p) { return p.provider === 'anthropic'; })[0] || {};",
+                  "  var top = vk.rate_limit || {};",
+                  "  var prl = pc.rate_limit || {};",
+                  "  return { topTokens: Number(top.token_current_usage || 0), topRequests: Number(top.request_current_usage || 0),",
+                  "           pcTokens: Number(prl.token_current_usage || 0), pcRequests: Number(prl.request_current_usage || 0) };",
+                  "}",
+                  "var before = JSON.parse(pm.collectionVariables.get('crl_default_chat_before') || '{}');",
+                  "var c = crlCounters();",
+                  "var tries = Number(pm.collectionVariables.get('crl_default_chat_tries') || 0);",
+                  "if ((c.topRequests <= before.topRequests || c.pcRequests <= before.pcRequests) && tries < 25) {",
+                  "  pm.collectionVariables.set('crl_default_chat_tries', tries + 1);",
+                  "  setTimeout(function () {}, 400);",
+                  "  postman.setNextRequest(pm.info.requestName);",
+                  "  return;",
+                  "}",
+                  "pm.collectionVariables.unset('crl_default_chat_tries');",
+                  "var gross = Number(pm.collectionVariables.get('crl_default_chat_gross'));",
+                  "var reads = Number(pm.collectionVariables.get('crl_default_chat_reads'));",
+                  "var seen = 'before ' + JSON.stringify(before) + ' after ' + JSON.stringify(c) + ' gross ' + gross + ' reads ' + reads;",
+                  "pm.test('default_chat: both limits count the request once', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "  pm.expect(c.topRequests - before.topRequests, seen).to.equal(1);",
+                  "  pm.expect(c.pcRequests - before.pcRequests, seen).to.equal(1);",
+                  "});",
+                  "pm.test('default_chat: the key limit charges gross', function () {",
+                  "  pm.expect(c.topTokens - before.topTokens, seen).to.equal(gross);",
+                  "});",
+                  "pm.test('default_chat: the provider limit charges gross - reads', function () {",
+                  "  pm.expect(c.pcTokens - before.pcTokens, seen).to.equal(gross - reads);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys/vk-cached-read-default?from_memory=true"
+          },
+          "response": []
+        },
+        {
+          "name": "anthropic claude-sonnet-5 cached read rate limit: default and excluded, stream: read the counters before the request",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "function crlCounters() {",
+                  "  var vk = (pm.response.json() || {}).virtual_key || {};",
+                  "  var pc = (vk.provider_configs || []).filter(function (p) { return p.provider === 'anthropic'; })[0] || {};",
+                  "  var top = vk.rate_limit || {};",
+                  "  var prl = pc.rate_limit || {};",
+                  "  return { topTokens: Number(top.token_current_usage || 0), topRequests: Number(top.request_current_usage || 0),",
+                  "           pcTokens: Number(prl.token_current_usage || 0), pcRequests: Number(prl.request_current_usage || 0) };",
+                  "}",
+                  "pm.test('default_stream: counters read', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200); });",
+                  "var c = crlCounters();",
+                  "pm.collectionVariables.set('crl_default_stream_before', JSON.stringify(c));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys/vk-cached-read-default?from_memory=true"
+          },
+          "response": []
+        },
+        {
+          "name": "anthropic claude-sonnet-5 cached read rate limit: default and excluded, stream: streamed /anthropic/v1/messages with cached reads",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text();",
+                  "pm.test('default_stream: stream answered', function () { pm.expect(pm.response.code, 'failed: ' + txt).to.equal(200); });",
+                  "var input = 0, reads = 0, writes = 0, output = 0;",
+                  "txt.split('\\n').forEach(function (line) {",
+                  "  if (line.indexOf('data:') !== 0) { return; }",
+                  "  var data = line.slice(5).trim();",
+                  "  if (!data) { return; }",
+                  "  var ev = JSON.parse(data);",
+                  "  if (ev.type === 'message_start' && ev.message && ev.message.usage) {",
+                  "    input = Number(ev.message.usage.input_tokens || 0);",
+                  "    reads = Number(ev.message.usage.cache_read_input_tokens || 0);",
+                  "    writes = Number(ev.message.usage.cache_creation_input_tokens || 0);",
+                  "  }",
+                  "  if (ev.type === 'message_delta' && ev.usage) { output = Number(ev.usage.output_tokens || 0); }",
+                  "});",
+                  "pm.test('default_stream: upstream reported cached reads and writes', function () {",
+                  "  pm.expect(reads, 'stream: ' + txt.slice(0, 2000)).to.equal(9000);",
+                  "  pm.expect(writes, 'stream: ' + txt.slice(0, 2000)).to.equal(300);",
+                  "  pm.expect(input, 'uncached input: ' + 'stream: ' + txt.slice(0, 2000)).to.equal(100);",
+                  "  pm.expect(output, 'output: ' + 'stream: ' + txt.slice(0, 2000)).to.equal(20);",
+                  "});",
+                  "pm.collectionVariables.set('crl_default_stream_gross', String(input + reads + writes + output));",
+                  "pm.collectionVariables.set('crl_default_stream_reads', String(reads));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-vk",
+                "value": "sk-bf-cached-read-default"
+              }
+            ],
+            "url": "{{baseUrl}}/anthropic/v1/messages",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"anthropic/claude-sonnet-5\",\"max_tokens\":16,\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"Say ok.\"}]}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "anthropic claude-sonnet-5 cached read rate limit: default and excluded, stream: key limit counts reads, provider limit leaves reads out",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "function crlCounters() {",
+                  "  var vk = (pm.response.json() || {}).virtual_key || {};",
+                  "  var pc = (vk.provider_configs || []).filter(function (p) { return p.provider === 'anthropic'; })[0] || {};",
+                  "  var top = vk.rate_limit || {};",
+                  "  var prl = pc.rate_limit || {};",
+                  "  return { topTokens: Number(top.token_current_usage || 0), topRequests: Number(top.request_current_usage || 0),",
+                  "           pcTokens: Number(prl.token_current_usage || 0), pcRequests: Number(prl.request_current_usage || 0) };",
+                  "}",
+                  "var before = JSON.parse(pm.collectionVariables.get('crl_default_stream_before') || '{}');",
+                  "var c = crlCounters();",
+                  "var tries = Number(pm.collectionVariables.get('crl_default_stream_tries') || 0);",
+                  "if ((c.topRequests <= before.topRequests || c.pcRequests <= before.pcRequests) && tries < 25) {",
+                  "  pm.collectionVariables.set('crl_default_stream_tries', tries + 1);",
+                  "  setTimeout(function () {}, 400);",
+                  "  postman.setNextRequest(pm.info.requestName);",
+                  "  return;",
+                  "}",
+                  "pm.collectionVariables.unset('crl_default_stream_tries');",
+                  "var gross = Number(pm.collectionVariables.get('crl_default_stream_gross'));",
+                  "var reads = Number(pm.collectionVariables.get('crl_default_stream_reads'));",
+                  "var seen = 'before ' + JSON.stringify(before) + ' after ' + JSON.stringify(c) + ' gross ' + gross + ' reads ' + reads;",
+                  "pm.test('default_stream: both limits count the request once', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "  pm.expect(c.topRequests - before.topRequests, seen).to.equal(1);",
+                  "  pm.expect(c.pcRequests - before.pcRequests, seen).to.equal(1);",
+                  "});",
+                  "pm.test('default_stream: the key limit charges gross', function () {",
+                  "  pm.expect(c.topTokens - before.topTokens, seen).to.equal(gross);",
+                  "});",
+                  "pm.test('default_stream: the provider limit charges gross - reads', function () {",
+                  "  pm.expect(c.pcTokens - before.pcTokens, seen).to.equal(gross - reads);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys/vk-cached-read-default?from_memory=true"
+          },
+          "response": []
+        },
+        {
+          "name": "anthropic claude-sonnet-5 cached read rate limit: explicit false and excluded, chat: read the counters before the request",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "function crlCounters() {",
+                  "  var vk = (pm.response.json() || {}).virtual_key || {};",
+                  "  var pc = (vk.provider_configs || []).filter(function (p) { return p.provider === 'anthropic'; })[0] || {};",
+                  "  var top = vk.rate_limit || {};",
+                  "  var prl = pc.rate_limit || {};",
+                  "  return { topTokens: Number(top.token_current_usage || 0), topRequests: Number(top.request_current_usage || 0),",
+                  "           pcTokens: Number(prl.token_current_usage || 0), pcRequests: Number(prl.request_current_usage || 0) };",
+                  "}",
+                  "pm.test('false_chat: counters read', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200); });",
+                  "var c = crlCounters();",
+                  "pm.collectionVariables.set('crl_false_chat_before', JSON.stringify(c));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys/vk-cached-read-explicit-false?from_memory=true"
+          },
+          "response": []
+        },
+        {
+          "name": "anthropic claude-sonnet-5 cached read rate limit: explicit false and excluded, chat: chat completion with cached reads",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text();",
+                  "pm.test('false_chat: request answered', function () { pm.expect(pm.response.code, 'failed: ' + txt).to.equal(200); });",
+                  "var u = (pm.response.json() || {}).usage || {};",
+                  "var reads = Number((u.prompt_tokens_details || {}).cached_read_tokens || 0);",
+                  "pm.test('false_chat: upstream reported cached reads and writes', function () {",
+                  "  pm.expect(reads, 'usage: ' + JSON.stringify(u)).to.equal(9000);",
+                  "  pm.expect(Number((u.prompt_tokens_details || {}).cached_write_tokens || 0), 'usage: ' + JSON.stringify(u)).to.equal(300);",
+                  "});",
+                  "pm.collectionVariables.set('crl_false_chat_gross', String(Number(u.total_tokens || 0)));",
+                  "pm.collectionVariables.set('crl_false_chat_reads', String(reads));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-vk",
+                "value": "sk-bf-cached-read-explicit-false"
+              }
+            ],
+            "url": "{{baseUrl}}/v1/chat/completions",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"anthropic/claude-sonnet-5\",\"max_tokens\":16,\"messages\":[{\"role\":\"user\",\"content\":\"Say ok.\"}]}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "anthropic claude-sonnet-5 cached read rate limit: explicit false and excluded, chat: key limit counts reads, provider limit leaves reads out",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "function crlCounters() {",
+                  "  var vk = (pm.response.json() || {}).virtual_key || {};",
+                  "  var pc = (vk.provider_configs || []).filter(function (p) { return p.provider === 'anthropic'; })[0] || {};",
+                  "  var top = vk.rate_limit || {};",
+                  "  var prl = pc.rate_limit || {};",
+                  "  return { topTokens: Number(top.token_current_usage || 0), topRequests: Number(top.request_current_usage || 0),",
+                  "           pcTokens: Number(prl.token_current_usage || 0), pcRequests: Number(prl.request_current_usage || 0) };",
+                  "}",
+                  "var before = JSON.parse(pm.collectionVariables.get('crl_false_chat_before') || '{}');",
+                  "var c = crlCounters();",
+                  "var tries = Number(pm.collectionVariables.get('crl_false_chat_tries') || 0);",
+                  "if ((c.topRequests <= before.topRequests || c.pcRequests <= before.pcRequests) && tries < 25) {",
+                  "  pm.collectionVariables.set('crl_false_chat_tries', tries + 1);",
+                  "  setTimeout(function () {}, 400);",
+                  "  postman.setNextRequest(pm.info.requestName);",
+                  "  return;",
+                  "}",
+                  "pm.collectionVariables.unset('crl_false_chat_tries');",
+                  "var gross = Number(pm.collectionVariables.get('crl_false_chat_gross'));",
+                  "var reads = Number(pm.collectionVariables.get('crl_false_chat_reads'));",
+                  "var seen = 'before ' + JSON.stringify(before) + ' after ' + JSON.stringify(c) + ' gross ' + gross + ' reads ' + reads;",
+                  "pm.test('false_chat: both limits count the request once', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "  pm.expect(c.topRequests - before.topRequests, seen).to.equal(1);",
+                  "  pm.expect(c.pcRequests - before.pcRequests, seen).to.equal(1);",
+                  "});",
+                  "pm.test('false_chat: the key limit charges gross', function () {",
+                  "  pm.expect(c.topTokens - before.topTokens, seen).to.equal(gross);",
+                  "});",
+                  "pm.test('false_chat: the provider limit charges gross - reads', function () {",
+                  "  pm.expect(c.pcTokens - before.pcTokens, seen).to.equal(gross - reads);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys/vk-cached-read-explicit-false?from_memory=true"
+          },
+          "response": []
+        },
+        {
+          "name": "anthropic claude-sonnet-5 cached read rate limit: cap leaves reads out: read the counters before the first request",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var rl = ((pm.response.json() || {}).virtual_key || {}).rate_limit || {};",
+                  "pm.test('cap_excluded: counters read', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200); });",
+                  "pm.collectionVariables.set('crl_cap_excluded_base_requests', String(Number(rl.request_current_usage || 0)));",
+                  "pm.collectionVariables.set('crl_cap_excluded_base_tokens', String(Number(rl.token_current_usage || 0)));",
+                  "pm.test('cap_excluded: the cap starts unused, so this folder runs once per gateway', function () {",
+                  "  pm.expect(Number(rl.token_current_usage || 0), JSON.stringify(rl)).to.equal(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys/vk-cached-read-cap-excluded?from_memory=true"
+          },
+          "response": []
+        },
+        {
+          "name": "anthropic claude-sonnet-5 cached read rate limit: cap leaves reads out: request 1 is admitted",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text();",
+                  "pm.test('the cap admits the request', function () { pm.expect(pm.response.code, 'failed: ' + txt).to.equal(200); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-vk",
+                "value": "sk-bf-cached-read-cap-excluded"
+              }
+            ],
+            "url": "{{baseUrl}}/v1/chat/completions",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"anthropic/claude-sonnet-5\",\"max_tokens\":16,\"messages\":[{\"role\":\"user\",\"content\":\"Say ok.\"}]}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "anthropic claude-sonnet-5 cached read rate limit: cap leaves reads out: wait until request 1 is charged",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var vk = (pm.response.json() || {}).virtual_key || {};",
+                  "var rl = vk.rate_limit || {};",
+                  "var base = Number(pm.collectionVariables.get('crl_cap_excluded_base_requests') || 0);",
+                  "var tries = Number(pm.collectionVariables.get('crl_cap_excluded_tries') || 0);",
+                  "if (Number(rl.request_current_usage || 0) - base < 1 && tries < 25) {",
+                  "  pm.collectionVariables.set('crl_cap_excluded_tries', tries + 1);",
+                  "  setTimeout(function () {}, 400);",
+                  "  postman.setNextRequest(pm.info.requestName);",
+                  "  return;",
+                  "}",
+                  "pm.collectionVariables.unset('crl_cap_excluded_tries');",
+                  "pm.test('cap_excluded: request 1 is charged', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "  pm.expect(Number(rl.request_current_usage || 0) - base, JSON.stringify(rl)).to.equal(1);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys/vk-cached-read-cap-excluded?from_memory=true"
+          },
+          "response": []
+        },
+        {
+          "name": "anthropic claude-sonnet-5 cached read rate limit: cap leaves reads out: request 2 stays under the cap",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text();",
+                  "pm.test('the cap admits the request', function () { pm.expect(pm.response.code, 'failed: ' + txt).to.equal(200); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-vk",
+                "value": "sk-bf-cached-read-cap-excluded"
+              }
+            ],
+            "url": "{{baseUrl}}/v1/chat/completions",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"anthropic/claude-sonnet-5\",\"max_tokens\":16,\"messages\":[{\"role\":\"user\",\"content\":\"Say ok.\"}]}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "anthropic claude-sonnet-5 cached read rate limit: cap leaves reads out: wait until request 2 is charged",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var vk = (pm.response.json() || {}).virtual_key || {};",
+                  "var rl = vk.rate_limit || {};",
+                  "var base = Number(pm.collectionVariables.get('crl_cap_excluded_base_requests') || 0);",
+                  "var tries = Number(pm.collectionVariables.get('crl_cap_excluded_tries') || 0);",
+                  "if (Number(rl.request_current_usage || 0) - base < 2 && tries < 25) {",
+                  "  pm.collectionVariables.set('crl_cap_excluded_tries', tries + 1);",
+                  "  setTimeout(function () {}, 400);",
+                  "  postman.setNextRequest(pm.info.requestName);",
+                  "  return;",
+                  "}",
+                  "pm.collectionVariables.unset('crl_cap_excluded_tries');",
+                  "pm.test('cap_excluded: request 2 is charged', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "  pm.expect(Number(rl.request_current_usage || 0) - base, JSON.stringify(rl)).to.equal(2);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys/vk-cached-read-cap-excluded?from_memory=true"
+          },
+          "response": []
+        },
+        {
+          "name": "anthropic claude-sonnet-5 cached read rate limit: cap leaves reads out: request 3 stays under the cap",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text();",
+                  "pm.test('the cap admits the request', function () { pm.expect(pm.response.code, 'failed: ' + txt).to.equal(200); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-vk",
+                "value": "sk-bf-cached-read-cap-excluded"
+              }
+            ],
+            "url": "{{baseUrl}}/v1/chat/completions",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"anthropic/claude-sonnet-5\",\"max_tokens\":16,\"messages\":[{\"role\":\"user\",\"content\":\"Say ok.\"}]}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "anthropic claude-sonnet-5 cached read rate limit: cap leaves reads out: wait until request 3 is charged",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var vk = (pm.response.json() || {}).virtual_key || {};",
+                  "var rl = vk.rate_limit || {};",
+                  "var base = Number(pm.collectionVariables.get('crl_cap_excluded_base_requests') || 0);",
+                  "var tries = Number(pm.collectionVariables.get('crl_cap_excluded_tries') || 0);",
+                  "if (Number(rl.request_current_usage || 0) - base < 3 && tries < 25) {",
+                  "  pm.collectionVariables.set('crl_cap_excluded_tries', tries + 1);",
+                  "  setTimeout(function () {}, 400);",
+                  "  postman.setNextRequest(pm.info.requestName);",
+                  "  return;",
+                  "}",
+                  "pm.collectionVariables.unset('crl_cap_excluded_tries');",
+                  "pm.test('cap_excluded: request 3 is charged', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "  pm.expect(Number(rl.request_current_usage || 0) - base, JSON.stringify(rl)).to.equal(3);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys/vk-cached-read-cap-excluded?from_memory=true"
+          },
+          "response": []
+        },
+        {
+          "name": "anthropic claude-sonnet-5 cached read rate limit: cap leaves reads out: the counter holds only the uncached tokens",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var rl = ((pm.response.json() || {}).virtual_key || {}).rate_limit || {};",
+                  "var base = Number(pm.collectionVariables.get('crl_cap_excluded_base_tokens') || 0);",
+                  "pm.test('three requests charged 3 x (gross - reads) = 3 x 420', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "  pm.expect(Number(rl.token_current_usage || 0) - base, JSON.stringify(rl)).to.equal(1260);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys/vk-cached-read-cap-excluded?from_memory=true"
+          },
+          "response": []
+        },
+        {
+          "name": "anthropic claude-sonnet-5 cached read rate limit: cap counts reads: read the counters before the first request",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var rl = ((pm.response.json() || {}).virtual_key || {}).rate_limit || {};",
+                  "pm.test('cap_counted: counters read', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200); });",
+                  "pm.collectionVariables.set('crl_cap_counted_base_requests', String(Number(rl.request_current_usage || 0)));",
+                  "pm.collectionVariables.set('crl_cap_counted_base_tokens', String(Number(rl.token_current_usage || 0)));",
+                  "pm.test('cap_counted: the cap starts unused, so this folder runs once per gateway', function () {",
+                  "  pm.expect(Number(rl.token_current_usage || 0), JSON.stringify(rl)).to.equal(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys/vk-cached-read-cap-counted?from_memory=true"
+          },
+          "response": []
+        },
+        {
+          "name": "anthropic claude-sonnet-5 cached read rate limit: cap counts reads: request 1 is admitted",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text();",
+                  "pm.test('the cap admits the request', function () { pm.expect(pm.response.code, 'failed: ' + txt).to.equal(200); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-vk",
+                "value": "sk-bf-cached-read-cap-counted"
+              }
+            ],
+            "url": "{{baseUrl}}/v1/chat/completions",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"anthropic/claude-sonnet-5\",\"max_tokens\":16,\"messages\":[{\"role\":\"user\",\"content\":\"Say ok.\"}]}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "anthropic claude-sonnet-5 cached read rate limit: cap counts reads: wait until request 1 is charged",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var vk = (pm.response.json() || {}).virtual_key || {};",
+                  "var rl = vk.rate_limit || {};",
+                  "var base = Number(pm.collectionVariables.get('crl_cap_counted_base_requests') || 0);",
+                  "var tries = Number(pm.collectionVariables.get('crl_cap_counted_tries') || 0);",
+                  "if (Number(rl.request_current_usage || 0) - base < 1 && tries < 25) {",
+                  "  pm.collectionVariables.set('crl_cap_counted_tries', tries + 1);",
+                  "  setTimeout(function () {}, 400);",
+                  "  postman.setNextRequest(pm.info.requestName);",
+                  "  return;",
+                  "}",
+                  "pm.collectionVariables.unset('crl_cap_counted_tries');",
+                  "pm.test('cap_counted: request 1 is charged', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "  pm.expect(Number(rl.request_current_usage || 0) - base, JSON.stringify(rl)).to.equal(1);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys/vk-cached-read-cap-counted?from_memory=true"
+          },
+          "response": []
+        },
+        {
+          "name": "anthropic claude-sonnet-5 cached read rate limit: cap counts reads: request 2 is refused [EXPECT-429]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text();",
+                  "pm.test('the cap refuses the request once cached reads used it up', function () {",
+                  "  pm.expect(pm.response.code, 'expected 429: ' + txt).to.equal(429);",
+                  "  pm.expect(txt).to.include('token limit exceeded');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-vk",
+                "value": "sk-bf-cached-read-cap-counted"
+              }
+            ],
+            "url": "{{baseUrl}}/v1/chat/completions",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"anthropic/claude-sonnet-5\",\"max_tokens\":16,\"messages\":[{\"role\":\"user\",\"content\":\"Say ok.\"}]}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "anthropic claude-sonnet-5 cached read rate limit: set through the API, create: a key whose own limit leaves reads out and whose provider limit names no flag",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('api: key created', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200); });",
+                  "var vk = (pm.response.json() || {}).virtual_key || {};",
+                  "pm.collectionVariables.set('crl_api_vk_id', vk.id || '');",
+                  "pm.collectionVariables.set('crl_api_vk_value', vk.value || '');",
+                  "var pc = (vk.provider_configs || []).filter(function (p) { return p.provider === 'anthropic'; })[0] || {};",
+                  "pm.collectionVariables.set('crl_api_pc_id', String(pc.id || ''));",
+                  "pm.test('api: the answer names the key, its value and its provider config', function () {",
+                  "  pm.expect(vk.id, pm.response.text()).to.be.a('string').and.not.empty;",
+                  "  pm.expect(vk.value, pm.response.text()).to.be.a('string').and.not.empty;",
+                  "  pm.expect(pc.id, pm.response.text()).to.be.a('number');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\":\"crl-api-{{$timestamp}}-{{$randomInt}}\",\"rate_limit\":{\"token_max_limit\":100000000,\"token_reset_duration\":\"1h\",\"request_max_limit\":1000000,\"request_reset_duration\":\"1h\",\"exclude_cached_read_tokens\":true},\"provider_configs\":[{\"provider\":\"anthropic\",\"allowed_models\":[\"*\"],\"weight\":1,\"key_ids\":[\"*\"],\"rate_limit\":{\"token_max_limit\":100000000,\"token_reset_duration\":\"1h\",\"request_max_limit\":1000000,\"request_reset_duration\":\"1h\"}}]}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "anthropic claude-sonnet-5 cached read rate limit: set through the API, after create: read the flags and counters before the request",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "function crlApiCounters() {",
+                  "  var vk = (pm.response.json() || {}).virtual_key || {};",
+                  "  var pc = (vk.provider_configs || []).filter(function (p) { return p.provider === 'anthropic'; })[0] || {};",
+                  "  var top = vk.rate_limit || {};",
+                  "  var prl = pc.rate_limit || {};",
+                  "  return { topTokens: Number(top.token_current_usage || 0), topRequests: Number(top.request_current_usage || 0),",
+                  "           pcTokens: Number(prl.token_current_usage || 0), pcRequests: Number(prl.request_current_usage || 0),",
+                  "           topExcludes: top.exclude_cached_read_tokens === true, pcExcludes: prl.exclude_cached_read_tokens === true };",
+                  "}",
+                  "pm.test('api_created: counters read', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200); });",
+                  "var c = crlApiCounters();",
+                  "pm.test('api_created: the key limit leaves reads out', function () { pm.expect(c.topExcludes, pm.response.text()).to.equal(true); });",
+                  "pm.test('api_created: the provider limit counts reads', function () { pm.expect(c.pcExcludes, pm.response.text()).to.equal(false); });",
+                  "pm.collectionVariables.set('crl_api_created_before', JSON.stringify(c));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys/{{crl_api_vk_id}}?from_memory=true"
+          },
+          "response": []
+        },
+        {
+          "name": "anthropic claude-sonnet-5 cached read rate limit: set through the API, after create: chat completion with cached reads",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text();",
+                  "pm.test('api_created: request answered', function () { pm.expect(pm.response.code, 'failed: ' + txt).to.equal(200); });",
+                  "var u = (pm.response.json() || {}).usage || {};",
+                  "var reads = Number((u.prompt_tokens_details || {}).cached_read_tokens || 0);",
+                  "pm.test('api_created: upstream reported cached reads', function () { pm.expect(reads, 'usage: ' + JSON.stringify(u)).to.equal(9000); });",
+                  "pm.collectionVariables.set('crl_api_created_gross', String(Number(u.total_tokens || 0)));",
+                  "pm.collectionVariables.set('crl_api_created_reads', String(reads));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-vk",
+                "value": "{{crl_api_vk_value}}"
+              }
+            ],
+            "url": "{{baseUrl}}/v1/chat/completions",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"anthropic/claude-sonnet-5\",\"max_tokens\":16,\"messages\":[{\"role\":\"user\",\"content\":\"Say ok.\"}]}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "anthropic claude-sonnet-5 cached read rate limit: set through the API, after create: each limit charges by its own flag",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "function crlApiCounters() {",
+                  "  var vk = (pm.response.json() || {}).virtual_key || {};",
+                  "  var pc = (vk.provider_configs || []).filter(function (p) { return p.provider === 'anthropic'; })[0] || {};",
+                  "  var top = vk.rate_limit || {};",
+                  "  var prl = pc.rate_limit || {};",
+                  "  return { topTokens: Number(top.token_current_usage || 0), topRequests: Number(top.request_current_usage || 0),",
+                  "           pcTokens: Number(prl.token_current_usage || 0), pcRequests: Number(prl.request_current_usage || 0),",
+                  "           topExcludes: top.exclude_cached_read_tokens === true, pcExcludes: prl.exclude_cached_read_tokens === true };",
+                  "}",
+                  "var before = JSON.parse(pm.collectionVariables.get('crl_api_created_before') || '{}');",
+                  "var c = crlApiCounters();",
+                  "var tries = Number(pm.collectionVariables.get('crl_api_created_tries') || 0);",
+                  "if ((c.topRequests <= before.topRequests || c.pcRequests <= before.pcRequests) && tries < 25) {",
+                  "  pm.collectionVariables.set('crl_api_created_tries', tries + 1);",
+                  "  setTimeout(function () {}, 400);",
+                  "  postman.setNextRequest(pm.info.requestName);",
+                  "  return;",
+                  "}",
+                  "pm.collectionVariables.unset('crl_api_created_tries');",
+                  "var gross = Number(pm.collectionVariables.get('crl_api_created_gross'));",
+                  "var reads = Number(pm.collectionVariables.get('crl_api_created_reads'));",
+                  "var seen = 'before ' + JSON.stringify(before) + ' after ' + JSON.stringify(c) + ' gross ' + gross + ' reads ' + reads;",
+                  "pm.test('api_created: both limits count the request once', function () {",
+                  "  pm.expect(c.topRequests - before.topRequests, seen).to.equal(1);",
+                  "  pm.expect(c.pcRequests - before.pcRequests, seen).to.equal(1);",
+                  "});",
+                  "pm.test('api_created: the key limit charges gross - reads', function () { pm.expect(c.topTokens - before.topTokens, seen).to.equal(gross - reads); });",
+                  "pm.test('api_created: the provider limit charges gross', function () { pm.expect(c.pcTokens - before.pcTokens, seen).to.equal(gross); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys/{{crl_api_vk_id}}?from_memory=true"
+          },
+          "response": []
+        },
+        {
+          "name": "anthropic claude-sonnet-5 cached read rate limit: set through the API, update: caps only on the key limit (flag omitted), flag set on the provider limit",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('api_update1: update saved', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys/{{crl_api_vk_id}}",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"rate_limit\":{\"token_max_limit\":100000000,\"token_reset_duration\":\"1h\",\"request_max_limit\":1000000,\"request_reset_duration\":\"1h\"},\"provider_configs\":[{\"id\":{{crl_api_pc_id}},\"provider\":\"anthropic\",\"allowed_models\":[\"*\"],\"weight\":1,\"key_ids\":[\"*\"],\"rate_limit\":{\"token_max_limit\":100000000,\"token_reset_duration\":\"1h\",\"request_max_limit\":1000000,\"request_reset_duration\":\"1h\",\"exclude_cached_read_tokens\":true}}]}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "anthropic claude-sonnet-5 cached read rate limit: set through the API, omitted flag kept, flag set by update: read the flags and counters before the request",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "function crlApiCounters() {",
+                  "  var vk = (pm.response.json() || {}).virtual_key || {};",
+                  "  var pc = (vk.provider_configs || []).filter(function (p) { return p.provider === 'anthropic'; })[0] || {};",
+                  "  var top = vk.rate_limit || {};",
+                  "  var prl = pc.rate_limit || {};",
+                  "  return { topTokens: Number(top.token_current_usage || 0), topRequests: Number(top.request_current_usage || 0),",
+                  "           pcTokens: Number(prl.token_current_usage || 0), pcRequests: Number(prl.request_current_usage || 0),",
+                  "           topExcludes: top.exclude_cached_read_tokens === true, pcExcludes: prl.exclude_cached_read_tokens === true };",
+                  "}",
+                  "pm.test('api_kept: counters read', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200); });",
+                  "var c = crlApiCounters();",
+                  "pm.test('api_kept: the key limit leaves reads out', function () { pm.expect(c.topExcludes, pm.response.text()).to.equal(true); });",
+                  "pm.test('api_kept: the provider limit leaves reads out', function () { pm.expect(c.pcExcludes, pm.response.text()).to.equal(true); });",
+                  "pm.collectionVariables.set('crl_api_kept_before', JSON.stringify(c));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys/{{crl_api_vk_id}}?from_memory=true"
+          },
+          "response": []
+        },
+        {
+          "name": "anthropic claude-sonnet-5 cached read rate limit: set through the API, omitted flag kept, flag set by update: chat completion with cached reads",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text();",
+                  "pm.test('api_kept: request answered', function () { pm.expect(pm.response.code, 'failed: ' + txt).to.equal(200); });",
+                  "var u = (pm.response.json() || {}).usage || {};",
+                  "var reads = Number((u.prompt_tokens_details || {}).cached_read_tokens || 0);",
+                  "pm.test('api_kept: upstream reported cached reads', function () { pm.expect(reads, 'usage: ' + JSON.stringify(u)).to.equal(9000); });",
+                  "pm.collectionVariables.set('crl_api_kept_gross', String(Number(u.total_tokens || 0)));",
+                  "pm.collectionVariables.set('crl_api_kept_reads', String(reads));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-vk",
+                "value": "{{crl_api_vk_value}}"
+              }
+            ],
+            "url": "{{baseUrl}}/v1/chat/completions",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"anthropic/claude-sonnet-5\",\"max_tokens\":16,\"messages\":[{\"role\":\"user\",\"content\":\"Say ok.\"}]}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "anthropic claude-sonnet-5 cached read rate limit: set through the API, omitted flag kept, flag set by update: each limit charges by its own flag",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "function crlApiCounters() {",
+                  "  var vk = (pm.response.json() || {}).virtual_key || {};",
+                  "  var pc = (vk.provider_configs || []).filter(function (p) { return p.provider === 'anthropic'; })[0] || {};",
+                  "  var top = vk.rate_limit || {};",
+                  "  var prl = pc.rate_limit || {};",
+                  "  return { topTokens: Number(top.token_current_usage || 0), topRequests: Number(top.request_current_usage || 0),",
+                  "           pcTokens: Number(prl.token_current_usage || 0), pcRequests: Number(prl.request_current_usage || 0),",
+                  "           topExcludes: top.exclude_cached_read_tokens === true, pcExcludes: prl.exclude_cached_read_tokens === true };",
+                  "}",
+                  "var before = JSON.parse(pm.collectionVariables.get('crl_api_kept_before') || '{}');",
+                  "var c = crlApiCounters();",
+                  "var tries = Number(pm.collectionVariables.get('crl_api_kept_tries') || 0);",
+                  "if ((c.topRequests <= before.topRequests || c.pcRequests <= before.pcRequests) && tries < 25) {",
+                  "  pm.collectionVariables.set('crl_api_kept_tries', tries + 1);",
+                  "  setTimeout(function () {}, 400);",
+                  "  postman.setNextRequest(pm.info.requestName);",
+                  "  return;",
+                  "}",
+                  "pm.collectionVariables.unset('crl_api_kept_tries');",
+                  "var gross = Number(pm.collectionVariables.get('crl_api_kept_gross'));",
+                  "var reads = Number(pm.collectionVariables.get('crl_api_kept_reads'));",
+                  "var seen = 'before ' + JSON.stringify(before) + ' after ' + JSON.stringify(c) + ' gross ' + gross + ' reads ' + reads;",
+                  "pm.test('api_kept: both limits count the request once', function () {",
+                  "  pm.expect(c.topRequests - before.topRequests, seen).to.equal(1);",
+                  "  pm.expect(c.pcRequests - before.pcRequests, seen).to.equal(1);",
+                  "});",
+                  "pm.test('api_kept: the key limit charges gross - reads', function () { pm.expect(c.topTokens - before.topTokens, seen).to.equal(gross - reads); });",
+                  "pm.test('api_kept: the provider limit charges gross - reads', function () { pm.expect(c.pcTokens - before.pcTokens, seen).to.equal(gross - reads); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys/{{crl_api_vk_id}}?from_memory=true"
+          },
+          "response": []
+        },
+        {
+          "name": "anthropic claude-sonnet-5 cached read rate limit: set through the API, update: explicit false on the key limit, caps only on the provider limit (flag omitted)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('api_update2: update saved', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys/{{crl_api_vk_id}}",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"rate_limit\":{\"token_max_limit\":100000000,\"token_reset_duration\":\"1h\",\"request_max_limit\":1000000,\"request_reset_duration\":\"1h\",\"exclude_cached_read_tokens\":false},\"provider_configs\":[{\"id\":{{crl_api_pc_id}},\"provider\":\"anthropic\",\"allowed_models\":[\"*\"],\"weight\":1,\"key_ids\":[\"*\"],\"rate_limit\":{\"token_max_limit\":100000000,\"token_reset_duration\":\"1h\",\"request_max_limit\":1000000,\"request_reset_duration\":\"1h\"}}]}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "anthropic claude-sonnet-5 cached read rate limit: set through the API, explicit false cleared, omitted flag kept: read the flags and counters before the request",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "function crlApiCounters() {",
+                  "  var vk = (pm.response.json() || {}).virtual_key || {};",
+                  "  var pc = (vk.provider_configs || []).filter(function (p) { return p.provider === 'anthropic'; })[0] || {};",
+                  "  var top = vk.rate_limit || {};",
+                  "  var prl = pc.rate_limit || {};",
+                  "  return { topTokens: Number(top.token_current_usage || 0), topRequests: Number(top.request_current_usage || 0),",
+                  "           pcTokens: Number(prl.token_current_usage || 0), pcRequests: Number(prl.request_current_usage || 0),",
+                  "           topExcludes: top.exclude_cached_read_tokens === true, pcExcludes: prl.exclude_cached_read_tokens === true };",
+                  "}",
+                  "pm.test('api_cleared: counters read', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200); });",
+                  "var c = crlApiCounters();",
+                  "pm.test('api_cleared: the key limit counts reads', function () { pm.expect(c.topExcludes, pm.response.text()).to.equal(false); });",
+                  "pm.test('api_cleared: the provider limit leaves reads out', function () { pm.expect(c.pcExcludes, pm.response.text()).to.equal(true); });",
+                  "pm.collectionVariables.set('crl_api_cleared_before', JSON.stringify(c));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys/{{crl_api_vk_id}}?from_memory=true"
+          },
+          "response": []
+        },
+        {
+          "name": "anthropic claude-sonnet-5 cached read rate limit: set through the API, explicit false cleared, omitted flag kept: chat completion with cached reads",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text();",
+                  "pm.test('api_cleared: request answered', function () { pm.expect(pm.response.code, 'failed: ' + txt).to.equal(200); });",
+                  "var u = (pm.response.json() || {}).usage || {};",
+                  "var reads = Number((u.prompt_tokens_details || {}).cached_read_tokens || 0);",
+                  "pm.test('api_cleared: upstream reported cached reads', function () { pm.expect(reads, 'usage: ' + JSON.stringify(u)).to.equal(9000); });",
+                  "pm.collectionVariables.set('crl_api_cleared_gross', String(Number(u.total_tokens || 0)));",
+                  "pm.collectionVariables.set('crl_api_cleared_reads', String(reads));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-vk",
+                "value": "{{crl_api_vk_value}}"
+              }
+            ],
+            "url": "{{baseUrl}}/v1/chat/completions",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"anthropic/claude-sonnet-5\",\"max_tokens\":16,\"messages\":[{\"role\":\"user\",\"content\":\"Say ok.\"}]}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "anthropic claude-sonnet-5 cached read rate limit: set through the API, explicit false cleared, omitted flag kept: each limit charges by its own flag",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "function crlApiCounters() {",
+                  "  var vk = (pm.response.json() || {}).virtual_key || {};",
+                  "  var pc = (vk.provider_configs || []).filter(function (p) { return p.provider === 'anthropic'; })[0] || {};",
+                  "  var top = vk.rate_limit || {};",
+                  "  var prl = pc.rate_limit || {};",
+                  "  return { topTokens: Number(top.token_current_usage || 0), topRequests: Number(top.request_current_usage || 0),",
+                  "           pcTokens: Number(prl.token_current_usage || 0), pcRequests: Number(prl.request_current_usage || 0),",
+                  "           topExcludes: top.exclude_cached_read_tokens === true, pcExcludes: prl.exclude_cached_read_tokens === true };",
+                  "}",
+                  "var before = JSON.parse(pm.collectionVariables.get('crl_api_cleared_before') || '{}');",
+                  "var c = crlApiCounters();",
+                  "var tries = Number(pm.collectionVariables.get('crl_api_cleared_tries') || 0);",
+                  "if ((c.topRequests <= before.topRequests || c.pcRequests <= before.pcRequests) && tries < 25) {",
+                  "  pm.collectionVariables.set('crl_api_cleared_tries', tries + 1);",
+                  "  setTimeout(function () {}, 400);",
+                  "  postman.setNextRequest(pm.info.requestName);",
+                  "  return;",
+                  "}",
+                  "pm.collectionVariables.unset('crl_api_cleared_tries');",
+                  "var gross = Number(pm.collectionVariables.get('crl_api_cleared_gross'));",
+                  "var reads = Number(pm.collectionVariables.get('crl_api_cleared_reads'));",
+                  "var seen = 'before ' + JSON.stringify(before) + ' after ' + JSON.stringify(c) + ' gross ' + gross + ' reads ' + reads;",
+                  "pm.test('api_cleared: both limits count the request once', function () {",
+                  "  pm.expect(c.topRequests - before.topRequests, seen).to.equal(1);",
+                  "  pm.expect(c.pcRequests - before.pcRequests, seen).to.equal(1);",
+                  "});",
+                  "pm.test('api_cleared: the key limit charges gross', function () { pm.expect(c.topTokens - before.topTokens, seen).to.equal(gross); });",
+                  "pm.test('api_cleared: the provider limit charges gross - reads', function () { pm.expect(c.pcTokens - before.pcTokens, seen).to.equal(gross - reads); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys/{{crl_api_vk_id}}?from_memory=true"
+          },
+          "response": []
+        },
+        {
+          "name": "anthropic claude-sonnet-5 cached read rate limit: set through the API, delete the key",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('api: key deleted', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200); });",
+                  "pm.collectionVariables.unset('crl_api_vk_id'); pm.collectionVariables.unset('crl_api_vk_value'); pm.collectionVariables.unset('crl_api_pc_id');"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys/{{crl_api_vk_id}}"
+          },
+          "response": []
+        },
+        {
+          "name": "bedrock anthropic.claude-sonnet-4-5 cached read rate limit: converse: read the counters before the request",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "function crlCounters() {",
+                  "  var vk = (pm.response.json() || {}).virtual_key || {};",
+                  "  var pc = (vk.provider_configs || []).filter(function (p) { return p.provider === 'bedrock'; })[0] || {};",
+                  "  var top = vk.rate_limit || {};",
+                  "  var prl = pc.rate_limit || {};",
+                  "  return { topTokens: Number(top.token_current_usage || 0), topRequests: Number(top.request_current_usage || 0),",
+                  "           pcTokens: Number(prl.token_current_usage || 0), pcRequests: Number(prl.request_current_usage || 0) };",
+                  "}",
+                  "pm.test('bedrock_converse: counters read', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200); });",
+                  "pm.collectionVariables.set('crl_bedrock_converse_before', JSON.stringify(crlCounters()));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys/vk-cached-read-bedrock?from_memory=true"
+          }
+        },
+        {
+          "name": "bedrock anthropic.claude-sonnet-4-5 cached read rate limit: converse: Converse with cached reads",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text();",
+                  "pm.test('bedrock_converse: Converse answered', function () { pm.expect(pm.response.code, 'failed: ' + txt).to.equal(200); });",
+                  "var usage = (pm.response.json() || {}).usage || {};",
+                  "pm.test('bedrock_converse: upstream reported cached reads and writes', function () {",
+                  "  pm.expect(Number(usage.cacheReadInputTokens), txt).to.equal(9000);",
+                  "  pm.expect(Number(usage.cacheWriteInputTokens), txt).to.equal(300);",
+                  "});",
+                  "pm.collectionVariables.set('crl_bedrock_converse_gross', String(Number(usage.inputTokens || 0) + Number(usage.cacheReadInputTokens || 0) + Number(usage.cacheWriteInputTokens || 0) + Number(usage.outputTokens || 0)));",
+                  "pm.collectionVariables.set('crl_bedrock_converse_reads', String(Number(usage.cacheReadInputTokens || 0)));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-vk",
+                "value": "sk-bf-cached-read-bedrock"
+              }
+            ],
+            "url": "{{baseUrl}}/bedrock/model/anthropic.claude-sonnet-4-5/converse",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"messages\":[{\"role\":\"user\",\"content\":[{\"text\":\"Say ok.\"}]}],\"inferenceConfig\":{\"maxTokens\":16}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "bedrock anthropic.claude-sonnet-4-5 cached read rate limit: converse: key limit counts reads, provider limit leaves reads out",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "function crlCounters() {",
+                  "  var vk = (pm.response.json() || {}).virtual_key || {};",
+                  "  var pc = (vk.provider_configs || []).filter(function (p) { return p.provider === 'bedrock'; })[0] || {};",
+                  "  var top = vk.rate_limit || {};",
+                  "  var prl = pc.rate_limit || {};",
+                  "  return { topTokens: Number(top.token_current_usage || 0), topRequests: Number(top.request_current_usage || 0),",
+                  "           pcTokens: Number(prl.token_current_usage || 0), pcRequests: Number(prl.request_current_usage || 0) };",
+                  "}",
+                  "var before = JSON.parse(pm.collectionVariables.get('crl_bedrock_converse_before') || '{}');",
+                  "var c = crlCounters();",
+                  "var tries = Number(pm.collectionVariables.get('crl_bedrock_converse_tries') || 0);",
+                  "if ((c.topRequests <= before.topRequests || c.pcRequests <= before.pcRequests) && tries < 25) {",
+                  "  pm.collectionVariables.set('crl_bedrock_converse_tries', tries + 1);",
+                  "  setTimeout(function () {}, 400);",
+                  "  postman.setNextRequest(pm.info.requestName);",
+                  "  return;",
+                  "}",
+                  "pm.collectionVariables.unset('crl_bedrock_converse_tries');",
+                  "var gross = Number(pm.collectionVariables.get('crl_bedrock_converse_gross'));",
+                  "var reads = Number(pm.collectionVariables.get('crl_bedrock_converse_reads'));",
+                  "var seen = 'before ' + JSON.stringify(before) + ' after ' + JSON.stringify(c) + ' gross ' + gross + ' reads ' + reads;",
+                  "pm.collectionVariables.set('crl_bedrock_converse_after', JSON.stringify(c));",
+                  "pm.test('bedrock_converse: both limits count the request once', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "  pm.expect(c.topRequests - before.topRequests, seen).to.equal(1);",
+                  "  pm.expect(c.pcRequests - before.pcRequests, seen).to.equal(1);",
+                  "});",
+                  "pm.test('bedrock_converse: the key limit charges gross', function () {",
+                  "  pm.expect(gross, seen).to.equal(9420);",
+                  "  pm.expect(c.topTokens - before.topTokens, seen).to.equal(gross);",
+                  "});",
+                  "pm.test('bedrock_converse: the provider limit charges gross - reads', function () {",
+                  "  pm.expect(reads, seen).to.equal(9000);",
+                  "  pm.expect(c.pcTokens - before.pcTokens, seen).to.equal(gross - reads);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys/vk-cached-read-bedrock?from_memory=true"
+          }
+        },
+        {
+          "name": "bedrock anthropic.claude-sonnet-4-5 cached read rate limit: converse stream: read the counters before the request",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "function crlCounters() {",
+                  "  var vk = (pm.response.json() || {}).virtual_key || {};",
+                  "  var pc = (vk.provider_configs || []).filter(function (p) { return p.provider === 'bedrock'; })[0] || {};",
+                  "  var top = vk.rate_limit || {};",
+                  "  var prl = pc.rate_limit || {};",
+                  "  return { topTokens: Number(top.token_current_usage || 0), topRequests: Number(top.request_current_usage || 0),",
+                  "           pcTokens: Number(prl.token_current_usage || 0), pcRequests: Number(prl.request_current_usage || 0) };",
+                  "}",
+                  "pm.test('bedrock_stream: counters read', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200); });",
+                  "pm.collectionVariables.set('crl_bedrock_stream_before', JSON.stringify(crlCounters()));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys/vk-cached-read-bedrock?from_memory=true"
+          }
+        },
+        {
+          "name": "bedrock anthropic.claude-sonnet-4-5 cached read rate limit: converse stream: ConverseStream with cached reads",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text();",
+                  "pm.test('bedrock_stream: stream answered', function () { pm.expect(pm.response.code, 'failed: ' + txt.slice(0, 2000)).to.equal(200); });",
+                  "// The answer is AWS event stream frames; each frame's payload is plain JSON, so the usage the",
+                  "// closing metadata event carries is read from the payload text.",
+                  "function field(name) { var m = new RegExp('\"' + name + '\":(\\\\d+)').exec(txt); return m ? Number(m[1]) : 0; }",
+                  "var input = field('inputTokens'), reads = field('cacheReadInputTokens'), writes = field('cacheWriteInputTokens'), output = field('outputTokens');",
+                  "pm.test('bedrock_stream: upstream reported cached reads and writes once', function () {",
+                  "  pm.expect(reads, txt.slice(0, 2000)).to.equal(9000);",
+                  "  pm.expect(writes, txt.slice(0, 2000)).to.equal(300);",
+                  "  pm.expect(input, 'uncached input: ' + txt.slice(0, 2000)).to.equal(100);",
+                  "  pm.expect(output, 'output: ' + txt.slice(0, 2000)).to.equal(20);",
+                  "  pm.expect(txt.split('cacheReadInputTokens').length - 1, 'usage events: ' + txt.slice(0, 2000)).to.equal(1);",
+                  "});",
+                  "pm.collectionVariables.set('crl_bedrock_stream_gross', String(input + reads + writes + output));",
+                  "pm.collectionVariables.set('crl_bedrock_stream_reads', String(reads));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-vk",
+                "value": "sk-bf-cached-read-bedrock"
+              }
+            ],
+            "url": "{{baseUrl}}/bedrock/model/anthropic.claude-sonnet-4-5/converse-stream",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"messages\":[{\"role\":\"user\",\"content\":[{\"text\":\"Say ok.\"}]}],\"inferenceConfig\":{\"maxTokens\":16}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "bedrock anthropic.claude-sonnet-4-5 cached read rate limit: converse stream: key limit counts reads, provider limit leaves reads out",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "function crlCounters() {",
+                  "  var vk = (pm.response.json() || {}).virtual_key || {};",
+                  "  var pc = (vk.provider_configs || []).filter(function (p) { return p.provider === 'bedrock'; })[0] || {};",
+                  "  var top = vk.rate_limit || {};",
+                  "  var prl = pc.rate_limit || {};",
+                  "  return { topTokens: Number(top.token_current_usage || 0), topRequests: Number(top.request_current_usage || 0),",
+                  "           pcTokens: Number(prl.token_current_usage || 0), pcRequests: Number(prl.request_current_usage || 0) };",
+                  "}",
+                  "var before = JSON.parse(pm.collectionVariables.get('crl_bedrock_stream_before') || '{}');",
+                  "var c = crlCounters();",
+                  "var tries = Number(pm.collectionVariables.get('crl_bedrock_stream_tries') || 0);",
+                  "if ((c.topRequests <= before.topRequests || c.pcRequests <= before.pcRequests) && tries < 25) {",
+                  "  pm.collectionVariables.set('crl_bedrock_stream_tries', tries + 1);",
+                  "  setTimeout(function () {}, 400);",
+                  "  postman.setNextRequest(pm.info.requestName);",
+                  "  return;",
+                  "}",
+                  "pm.collectionVariables.unset('crl_bedrock_stream_tries');",
+                  "var gross = Number(pm.collectionVariables.get('crl_bedrock_stream_gross'));",
+                  "var reads = Number(pm.collectionVariables.get('crl_bedrock_stream_reads'));",
+                  "var seen = 'before ' + JSON.stringify(before) + ' after ' + JSON.stringify(c) + ' gross ' + gross + ' reads ' + reads;",
+                  "pm.collectionVariables.set('crl_bedrock_stream_after', JSON.stringify(c));",
+                  "pm.test('bedrock_stream: both limits count the request once', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "  pm.expect(c.topRequests - before.topRequests, seen).to.equal(1);",
+                  "  pm.expect(c.pcRequests - before.pcRequests, seen).to.equal(1);",
+                  "});",
+                  "pm.test('bedrock_stream: the key limit charges gross', function () {",
+                  "  pm.expect(gross, seen).to.equal(9420);",
+                  "  pm.expect(c.topTokens - before.topTokens, seen).to.equal(gross);",
+                  "});",
+                  "pm.test('bedrock_stream: the provider limit charges gross - reads', function () {",
+                  "  pm.expect(reads, seen).to.equal(9000);",
+                  "  pm.expect(c.pcTokens - before.pcTokens, seen).to.equal(gross - reads);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys/vk-cached-read-bedrock?from_memory=true"
+          }
+        },
+        {
+          "name": "bedrock anthropic.claude-sonnet-4-5 cached read rate limit: converse stream: the stream is charged exactly once",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "setTimeout(function () {}, 2000);"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "function crlCounters() {",
+                  "  var vk = (pm.response.json() || {}).virtual_key || {};",
+                  "  var pc = (vk.provider_configs || []).filter(function (p) { return p.provider === 'bedrock'; })[0] || {};",
+                  "  var top = vk.rate_limit || {};",
+                  "  var prl = pc.rate_limit || {};",
+                  "  return { topTokens: Number(top.token_current_usage || 0), topRequests: Number(top.request_current_usage || 0),",
+                  "           pcTokens: Number(prl.token_current_usage || 0), pcRequests: Number(prl.request_current_usage || 0) };",
+                  "}",
+                  "var settled = JSON.parse(pm.collectionVariables.get('crl_bedrock_stream_after') || '{}');",
+                  "var c = crlCounters();",
+                  "var seen = 'when first counted ' + JSON.stringify(settled) + ' two seconds later ' + JSON.stringify(c);",
+                  "pm.test('bedrock_stream: no second charge lands after the first', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "  pm.expect(c, seen).to.deep.equal(settled);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys/vk-cached-read-bedrock?from_memory=true"
+          }
+        },
+        {
+          "name": "bedrock anthropic.claude-sonnet-4-5 cached read rate limit: invoke: read the counters before the request",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "function crlCounters() {",
+                  "  var vk = (pm.response.json() || {}).virtual_key || {};",
+                  "  var pc = (vk.provider_configs || []).filter(function (p) { return p.provider === 'bedrock'; })[0] || {};",
+                  "  var top = vk.rate_limit || {};",
+                  "  var prl = pc.rate_limit || {};",
+                  "  return { topTokens: Number(top.token_current_usage || 0), topRequests: Number(top.request_current_usage || 0),",
+                  "           pcTokens: Number(prl.token_current_usage || 0), pcRequests: Number(prl.request_current_usage || 0) };",
+                  "}",
+                  "pm.test('bedrock_invoke: counters read', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200); });",
+                  "pm.collectionVariables.set('crl_bedrock_invoke_before', JSON.stringify(crlCounters()));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys/vk-cached-read-bedrock?from_memory=true"
+          }
+        },
+        {
+          "name": "bedrock anthropic.claude-sonnet-4-5 cached read rate limit: invoke: InvokeModel with thinking and cached reads",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text();",
+                  "pm.test('bedrock_invoke: InvokeModel answered', function () { pm.expect(pm.response.code, 'failed: ' + txt).to.equal(200); });",
+                  "var usage = (pm.response.json() || {}).usage || {};",
+                  "pm.test('bedrock_invoke: upstream reported cached reads and writes', function () {",
+                  "  pm.expect(Number(usage.cache_read_input_tokens), txt).to.equal(9000);",
+                  "  pm.expect(Number(usage.cache_creation_input_tokens), txt).to.equal(300);",
+                  "});",
+                  "pm.collectionVariables.set('crl_bedrock_invoke_gross', String(Number(usage.input_tokens || 0) + Number(usage.cache_read_input_tokens || 0) + Number(usage.cache_creation_input_tokens || 0) + Number(usage.output_tokens || 0)));",
+                  "pm.collectionVariables.set('crl_bedrock_invoke_reads', String(Number(usage.cache_read_input_tokens || 0)));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-vk",
+                "value": "sk-bf-cached-read-bedrock"
+              }
+            ],
+            "url": "{{baseUrl}}/bedrock/model/anthropic.claude-sonnet-4-5/invoke",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"anthropic_version\":\"bedrock-2023-05-31\",\"max_tokens\":2048,\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":1024},\"messages\":[{\"role\":\"user\",\"content\":\"Say ok.\"}]}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "bedrock anthropic.claude-sonnet-4-5 cached read rate limit: invoke: key limit counts reads, provider limit leaves reads out",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "function crlCounters() {",
+                  "  var vk = (pm.response.json() || {}).virtual_key || {};",
+                  "  var pc = (vk.provider_configs || []).filter(function (p) { return p.provider === 'bedrock'; })[0] || {};",
+                  "  var top = vk.rate_limit || {};",
+                  "  var prl = pc.rate_limit || {};",
+                  "  return { topTokens: Number(top.token_current_usage || 0), topRequests: Number(top.request_current_usage || 0),",
+                  "           pcTokens: Number(prl.token_current_usage || 0), pcRequests: Number(prl.request_current_usage || 0) };",
+                  "}",
+                  "var before = JSON.parse(pm.collectionVariables.get('crl_bedrock_invoke_before') || '{}');",
+                  "var c = crlCounters();",
+                  "var tries = Number(pm.collectionVariables.get('crl_bedrock_invoke_tries') || 0);",
+                  "if ((c.topRequests <= before.topRequests || c.pcRequests <= before.pcRequests) && tries < 25) {",
+                  "  pm.collectionVariables.set('crl_bedrock_invoke_tries', tries + 1);",
+                  "  setTimeout(function () {}, 400);",
+                  "  postman.setNextRequest(pm.info.requestName);",
+                  "  return;",
+                  "}",
+                  "pm.collectionVariables.unset('crl_bedrock_invoke_tries');",
+                  "var gross = Number(pm.collectionVariables.get('crl_bedrock_invoke_gross'));",
+                  "var reads = Number(pm.collectionVariables.get('crl_bedrock_invoke_reads'));",
+                  "var seen = 'before ' + JSON.stringify(before) + ' after ' + JSON.stringify(c) + ' gross ' + gross + ' reads ' + reads;",
+                  "pm.collectionVariables.set('crl_bedrock_invoke_after', JSON.stringify(c));",
+                  "pm.test('bedrock_invoke: both limits count the request once', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "  pm.expect(c.topRequests - before.topRequests, seen).to.equal(1);",
+                  "  pm.expect(c.pcRequests - before.pcRequests, seen).to.equal(1);",
+                  "});",
+                  "pm.test('bedrock_invoke: the key limit charges gross', function () {",
+                  "  pm.expect(gross, seen).to.equal(9420);",
+                  "  pm.expect(c.topTokens - before.topTokens, seen).to.equal(gross);",
+                  "});",
+                  "pm.test('bedrock_invoke: the provider limit charges gross - reads', function () {",
+                  "  pm.expect(reads, seen).to.equal(9000);",
+                  "  pm.expect(c.pcTokens - before.pcTokens, seen).to.equal(gross - reads);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys/vk-cached-read-bedrock?from_memory=true"
+          }
+        },
+        {
+          "name": "bedrock anthropic.claude-sonnet-4-5 cached read rate limit: invoke stream: read the counters before the request",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "function crlCounters() {",
+                  "  var vk = (pm.response.json() || {}).virtual_key || {};",
+                  "  var pc = (vk.provider_configs || []).filter(function (p) { return p.provider === 'bedrock'; })[0] || {};",
+                  "  var top = vk.rate_limit || {};",
+                  "  var prl = pc.rate_limit || {};",
+                  "  return { topTokens: Number(top.token_current_usage || 0), topRequests: Number(top.request_current_usage || 0),",
+                  "           pcTokens: Number(prl.token_current_usage || 0), pcRequests: Number(prl.request_current_usage || 0) };",
+                  "}",
+                  "pm.test('bedrock_invoke_stream: counters read', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200); });",
+                  "pm.collectionVariables.set('crl_bedrock_invoke_stream_before', JSON.stringify(crlCounters()));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys/vk-cached-read-bedrock?from_memory=true"
+          }
+        },
+        {
+          "name": "bedrock anthropic.claude-sonnet-4-5 cached read rate limit: invoke stream: InvokeModelWithResponseStream with thinking and cached reads",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text();",
+                  "pm.test('bedrock_invoke_stream: stream answered', function () { pm.expect(pm.response.code, 'failed: ' + txt.slice(0, 2000)).to.equal(200); });",
+                  "// The answer is AWS event stream chunk frames; each frame's JSON payload carries one Anthropic",
+                  "// stream event as base64 in \"bytes\", so the usage is read from the decoded events.",
+                  "var input = 0, reads = 0, writes = 0, output = 0, usageEvents = 0, events = [];",
+                  "var re = /\"bytes\":\"([A-Za-z0-9+\\/=]+)\"/g, m;",
+                  "while ((m = re.exec(txt)) !== null) {",
+                  "  var ev = JSON.parse(atob(m[1]));",
+                  "  events.push(ev.type);",
+                  "  if (ev.type === 'message_start' && ev.message && ev.message.usage) {",
+                  "    usageEvents++;",
+                  "    input = Number(ev.message.usage.input_tokens || 0);",
+                  "    reads = Number(ev.message.usage.cache_read_input_tokens || 0);",
+                  "    writes = Number(ev.message.usage.cache_creation_input_tokens || 0);",
+                  "  }",
+                  "  if (ev.type === 'message_delta' && ev.usage) { output = Number(ev.usage.output_tokens || 0); }",
+                  "}",
+                  "pm.test('bedrock_invoke_stream: upstream reported cached reads and writes once', function () {",
+                  "  pm.expect(events, 'events: ' + JSON.stringify(events)).to.include('message_stop');",
+                  "  pm.expect(usageEvents, 'events: ' + JSON.stringify(events)).to.equal(1);",
+                  "  pm.expect(reads, 'events: ' + JSON.stringify(events)).to.equal(9000);",
+                  "  pm.expect(writes, 'events: ' + JSON.stringify(events)).to.equal(300);",
+                  "  pm.expect(input, 'uncached input: ' + 'events: ' + JSON.stringify(events)).to.equal(100);",
+                  "  pm.expect(output, 'output: ' + 'events: ' + JSON.stringify(events)).to.equal(20);",
+                  "});",
+                  "pm.collectionVariables.set('crl_bedrock_invoke_stream_gross', String(input + reads + writes + output));",
+                  "pm.collectionVariables.set('crl_bedrock_invoke_stream_reads', String(reads));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-vk",
+                "value": "sk-bf-cached-read-bedrock"
+              }
+            ],
+            "url": "{{baseUrl}}/bedrock/model/anthropic.claude-sonnet-4-5/invoke-with-response-stream",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"anthropic_version\":\"bedrock-2023-05-31\",\"max_tokens\":2048,\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":1024},\"messages\":[{\"role\":\"user\",\"content\":\"Say ok.\"}]}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "bedrock anthropic.claude-sonnet-4-5 cached read rate limit: invoke stream: key limit counts reads, provider limit leaves reads out",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "function crlCounters() {",
+                  "  var vk = (pm.response.json() || {}).virtual_key || {};",
+                  "  var pc = (vk.provider_configs || []).filter(function (p) { return p.provider === 'bedrock'; })[0] || {};",
+                  "  var top = vk.rate_limit || {};",
+                  "  var prl = pc.rate_limit || {};",
+                  "  return { topTokens: Number(top.token_current_usage || 0), topRequests: Number(top.request_current_usage || 0),",
+                  "           pcTokens: Number(prl.token_current_usage || 0), pcRequests: Number(prl.request_current_usage || 0) };",
+                  "}",
+                  "var before = JSON.parse(pm.collectionVariables.get('crl_bedrock_invoke_stream_before') || '{}');",
+                  "var c = crlCounters();",
+                  "var tries = Number(pm.collectionVariables.get('crl_bedrock_invoke_stream_tries') || 0);",
+                  "if ((c.topRequests <= before.topRequests || c.pcRequests <= before.pcRequests) && tries < 25) {",
+                  "  pm.collectionVariables.set('crl_bedrock_invoke_stream_tries', tries + 1);",
+                  "  setTimeout(function () {}, 400);",
+                  "  postman.setNextRequest(pm.info.requestName);",
+                  "  return;",
+                  "}",
+                  "pm.collectionVariables.unset('crl_bedrock_invoke_stream_tries');",
+                  "var gross = Number(pm.collectionVariables.get('crl_bedrock_invoke_stream_gross'));",
+                  "var reads = Number(pm.collectionVariables.get('crl_bedrock_invoke_stream_reads'));",
+                  "var seen = 'before ' + JSON.stringify(before) + ' after ' + JSON.stringify(c) + ' gross ' + gross + ' reads ' + reads;",
+                  "pm.collectionVariables.set('crl_bedrock_invoke_stream_after', JSON.stringify(c));",
+                  "pm.test('bedrock_invoke_stream: both limits count the request once', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "  pm.expect(c.topRequests - before.topRequests, seen).to.equal(1);",
+                  "  pm.expect(c.pcRequests - before.pcRequests, seen).to.equal(1);",
+                  "});",
+                  "pm.test('bedrock_invoke_stream: the key limit charges gross', function () {",
+                  "  pm.expect(gross, seen).to.equal(9420);",
+                  "  pm.expect(c.topTokens - before.topTokens, seen).to.equal(gross);",
+                  "});",
+                  "pm.test('bedrock_invoke_stream: the provider limit charges gross - reads', function () {",
+                  "  pm.expect(reads, seen).to.equal(9000);",
+                  "  pm.expect(c.pcTokens - before.pcTokens, seen).to.equal(gross - reads);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys/vk-cached-read-bedrock?from_memory=true"
+          }
+        },
+        {
+          "name": "bedrock anthropic.claude-sonnet-4-5 cached read rate limit: invoke stream: the stream is charged exactly once",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "setTimeout(function () {}, 2000);"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "function crlCounters() {",
+                  "  var vk = (pm.response.json() || {}).virtual_key || {};",
+                  "  var pc = (vk.provider_configs || []).filter(function (p) { return p.provider === 'bedrock'; })[0] || {};",
+                  "  var top = vk.rate_limit || {};",
+                  "  var prl = pc.rate_limit || {};",
+                  "  return { topTokens: Number(top.token_current_usage || 0), topRequests: Number(top.request_current_usage || 0),",
+                  "           pcTokens: Number(prl.token_current_usage || 0), pcRequests: Number(prl.request_current_usage || 0) };",
+                  "}",
+                  "var settled = JSON.parse(pm.collectionVariables.get('crl_bedrock_invoke_stream_after') || '{}');",
+                  "var c = crlCounters();",
+                  "var seen = 'when first counted ' + JSON.stringify(settled) + ' two seconds later ' + JSON.stringify(c);",
+                  "pm.test('bedrock_invoke_stream: no second charge lands after the first', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "  pm.expect(c, seen).to.deep.equal(settled);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys/vk-cached-read-bedrock?from_memory=true"
+          }
+        },
+        {
+          "name": "bedrock anthropic.claude-sonnet-4-5 cached read rate limit: each Bedrock case reached its own runtime API",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var data = ((pm.response.json() || {}).data || [])[0] || {};",
+                  "var paths = (data.requests || []).map(function (r) { return r.path; });",
+                  "function hits(action) { return paths.filter(function (p) { return p === '/model/anthropic.claude-sonnet-4-5/' + action; }).length; }",
+                  "pm.test('bedrock: Converse, ConverseStream, InvokeModel and InvokeModelWithResponseStream were each called once', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "  pm.expect(hits('converse'), JSON.stringify(paths)).to.equal(1);",
+                  "  pm.expect(hits('converse-stream'), JSON.stringify(paths)).to.equal(1);",
+                  "  pm.expect(hits('invoke'), JSON.stringify(paths)).to.equal(1);",
+                  "  pm.expect(hits('invoke-with-response-stream'), JSON.stringify(paths)).to.equal(1);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{cachedReadBedrockControl}}/__connects"
+          }
+        },
+        {
+          "name": "bedrock anthropic.claude-sonnet-4-5 cached read rate limit: new provider config through the API, create a key with no provider configs",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('api_newpc: key created', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200); });",
+                  "var vk = (pm.response.json() || {}).virtual_key || {};",
+                  "pm.collectionVariables.set('crl_np_vk_id', vk.id || '');",
+                  "pm.collectionVariables.set('crl_np_vk_value', vk.value || '');",
+                  "pm.test('api_newpc: the answer names the key and its value', function () {",
+                  "  pm.expect(vk.id, pm.response.text()).to.be.a('string').and.not.empty;",
+                  "  pm.expect(vk.value, pm.response.text()).to.be.a('string').and.not.empty;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\":\"crl-api-newpc-{{$timestamp}}-{{$randomInt}}\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "bedrock anthropic.claude-sonnet-4-5 cached read rate limit: new provider config through the API, update: add a Bedrock provider config whose rate limit names only the flag",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('api_newpc: update saved', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys/{{crl_np_vk_id}}",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"provider_configs\":[{\"provider\":\"bedrock\",\"allowed_models\":[\"*\"],\"weight\":1,\"key_ids\":[\"*\"],\"rate_limit\":{\"exclude_cached_read_tokens\":true}}]}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "bedrock anthropic.claude-sonnet-4-5 cached read rate limit: new provider config through the API, the new provider config holds no rate limit",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "function crlNpConfig() {",
+                  "  var vk = (pm.response.json() || {}).virtual_key || {};",
+                  "  return (vk.provider_configs || []).filter(function (p) { return p.provider === 'bedrock'; })[0] || null;",
+                  "}",
+                  "function crlNpCounters(pc) {",
+                  "  var rl = (pc || {}).rate_limit || {};",
+                  "  return { tokens: Number(rl.token_current_usage || 0), requests: Number(rl.request_current_usage || 0), excludes: rl.exclude_cached_read_tokens === true };",
+                  "}",
+                  "var pc = crlNpConfig();",
+                  "pm.test('api_newpc: the Bedrock provider config was added', function () { pm.expect(pc, pm.response.text()).to.be.an('object'); });",
+                  "pm.test('api_newpc: a flag-only rate limit stored no limit', function () {",
+                  "  pm.expect((pc || {}).rate_limit == null, JSON.stringify(pc)).to.equal(true);",
+                  "  pm.expect((pc || {}).rate_limit_id == null, JSON.stringify(pc)).to.equal(true);",
+                  "});",
+                  "pm.collectionVariables.set('crl_np_pc_id', String((pc || {}).id || ''));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys/{{crl_np_vk_id}}?from_memory=true"
+          },
+          "response": []
+        },
+        {
+          "name": "bedrock anthropic.claude-sonnet-4-5 cached read rate limit: new provider config through the API, update: a cap on that provider config, flag omitted",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('api_newpc: cap saved', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys/{{crl_np_vk_id}}",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"provider_configs\":[{\"id\":{{crl_np_pc_id}},\"provider\":\"bedrock\",\"allowed_models\":[\"*\"],\"weight\":1,\"key_ids\":[\"*\"],\"rate_limit\":{\"token_max_limit\":100000000,\"token_reset_duration\":\"1h\",\"request_max_limit\":1000000,\"request_reset_duration\":\"1h\"}}]}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "bedrock anthropic.claude-sonnet-4-5 cached read rate limit: new provider config through the API, read the flag and counters before the request",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "function crlNpConfig() {",
+                  "  var vk = (pm.response.json() || {}).virtual_key || {};",
+                  "  return (vk.provider_configs || []).filter(function (p) { return p.provider === 'bedrock'; })[0] || null;",
+                  "}",
+                  "function crlNpCounters(pc) {",
+                  "  var rl = (pc || {}).rate_limit || {};",
+                  "  return { tokens: Number(rl.token_current_usage || 0), requests: Number(rl.request_current_usage || 0), excludes: rl.exclude_cached_read_tokens === true };",
+                  "}",
+                  "pm.test('api_newpc: counters read', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200); });",
+                  "var c = crlNpCounters(crlNpConfig());",
+                  "pm.test('api_newpc: the capped limit counts cached reads', function () { pm.expect(c.excludes, pm.response.text()).to.equal(false); });",
+                  "pm.collectionVariables.set('crl_np_before', JSON.stringify(c));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys/{{crl_np_vk_id}}?from_memory=true"
+          },
+          "response": []
+        },
+        {
+          "name": "bedrock anthropic.claude-sonnet-4-5 cached read rate limit: new provider config through the API, Converse with cached reads",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text();",
+                  "pm.test('api_newpc: Converse answered', function () { pm.expect(pm.response.code, 'failed: ' + txt).to.equal(200); });",
+                  "var usage = (pm.response.json() || {}).usage || {};",
+                  "pm.test('api_newpc: upstream reported the fixed usage', function () {",
+                  "  pm.expect(Number(usage.inputTokens), txt).to.equal(100);",
+                  "  pm.expect(Number(usage.cacheReadInputTokens), txt).to.equal(9000);",
+                  "  pm.expect(Number(usage.cacheWriteInputTokens), txt).to.equal(300);",
+                  "  pm.expect(Number(usage.outputTokens), txt).to.equal(20);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-vk",
+                "value": "{{crl_np_vk_value}}"
+              }
+            ],
+            "url": "{{baseUrl}}/bedrock/model/anthropic.claude-sonnet-4-5/converse",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"messages\":[{\"role\":\"user\",\"content\":[{\"text\":\"Say ok.\"}]}],\"inferenceConfig\":{\"maxTokens\":16}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "bedrock anthropic.claude-sonnet-4-5 cached read rate limit: new provider config through the API, the limit charges the gross, cached reads included",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "function crlNpConfig() {",
+                  "  var vk = (pm.response.json() || {}).virtual_key || {};",
+                  "  return (vk.provider_configs || []).filter(function (p) { return p.provider === 'bedrock'; })[0] || null;",
+                  "}",
+                  "function crlNpCounters(pc) {",
+                  "  var rl = (pc || {}).rate_limit || {};",
+                  "  return { tokens: Number(rl.token_current_usage || 0), requests: Number(rl.request_current_usage || 0), excludes: rl.exclude_cached_read_tokens === true };",
+                  "}",
+                  "var before = JSON.parse(pm.collectionVariables.get('crl_np_before') || '{}');",
+                  "var c = crlNpCounters(crlNpConfig());",
+                  "var tries = Number(pm.collectionVariables.get('crl_np_tries') || 0);",
+                  "if (c.requests <= before.requests && tries < 25) {",
+                  "  pm.collectionVariables.set('crl_np_tries', tries + 1);",
+                  "  setTimeout(function () {}, 400);",
+                  "  postman.setNextRequest(pm.info.requestName);",
+                  "  return;",
+                  "}",
+                  "pm.collectionVariables.unset('crl_np_tries');",
+                  "var seen = 'before ' + JSON.stringify(before) + ' after ' + JSON.stringify(c);",
+                  "pm.test('api_newpc: the request is counted once', function () { pm.expect(c.requests - before.requests, seen).to.equal(1); });",
+                  "pm.test('api_newpc: the limit charges gross 9420, cached reads included', function () { pm.expect(c.tokens - before.tokens, seen).to.equal(9420); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys/{{crl_np_vk_id}}?from_memory=true"
+          },
+          "response": []
+        },
+        {
+          "name": "bedrock anthropic.claude-sonnet-4-5 cached read rate limit: new provider config through the API, delete the key",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('api_newpc: key deleted', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200); });",
+                  "pm.collectionVariables.unset('crl_np_vk_id'); pm.collectionVariables.unset('crl_np_vk_value'); pm.collectionVariables.unset('crl_np_pc_id'); pm.collectionVariables.unset('crl_np_before');"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys/{{crl_np_vk_id}}"
+          },
+          "response": []
+        }
+      ]
+    },
+    {
       "name": "450. A request refused with no caller accepted is logged without its content (unauthenticated-refusal-logs) [SERIAL]",
       "description": "With enforce_auth_on_inference on, governance refuses a request it accepts no caller for: 401 virtual_key_required when nothing was presented, 401 access_not_found when a virtual key that matches nothing was. Governance refuses in its PreLLMHook, which runs after logging's, so logging had already captured the messages and wrote them to the log store with the refusal: anyone who could reach the gateway could store text of their choosing. The row is still written, as the record of the refusal, and now carries none of the request's content. [SERIAL]: the folder turns enforce_auth_on_inference on, which every other row depends on, so the harness runs it in its own pass, alone against the gateway. It reads the stored client config, sends it back with the setting on, sends the two refused chat requests under one fresh session id and one refused relay call (harness-relay-pricing, from the shared profile) under a fresh request id, restores and verifies the original setting, then reads the log rows: two error rows for the session and one Relay Logs row, none carrying the text the requests sent. No request reaches a provider or the relay upstream, neither config PUT is sent unless this run read the stored config first, and no probe is sent unless this run turned the setting on (it fails, naming that, instead). Run with FEATURE=\"unauthenticated-refusal-logs\".",
       "item": [
@@ -385409,7 +387604,10 @@
                   "// Collection variables outlive a run in Postman: a snapshot left by an earlier run is not this gateway's config.",
                   "pm.collectionVariables.unset('unauthRefusalClientConfig');",
                   "pm.collectionVariables.unset('unauthRefusalOriginal');",
-                  "pm.collectionVariables.unset('unauthRefusalEnforced');"
+                  "pm.collectionVariables.unset('unauthRefusalEnforced');",
+                  "// So are the two log-polling counters: one left at its limit would make this run read once and fail.",
+                  "pm.collectionVariables.unset('unauthRefusalTries');",
+                  "pm.collectionVariables.unset('unauthRefusalRelayTries');"
                 ]
               }
             },
