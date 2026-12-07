@@ -5972,7 +5972,7 @@ func TestGetVirtualKeysMetadataFilter(t *testing.T) {
 	require.NoError(t, err)
 	cached := make(map[string]*configstoreTables.TableVirtualKey, len(keys))
 	for i := range keys {
-		cached[keys[i].Value.GetValue()] = &keys[i]
+		cached[keys[i].ID] = &keys[i]
 	}
 	handler.manager = &mockGovernanceManagerForVK{data: &governance.GovernanceData{VirtualKeys: cached}}
 	status, names = list(t, "from_memory=true&metadata_cost_center=cc-42&metadata_env=dev")
