@@ -96,7 +96,7 @@ Changing the location, region, account ID or role means you must enter the exter
 
 ## Batching
 
-Each node writes its own objects, so a cluster of three nodes writes up to three objects per flush interval per event day. A node writes early when 50,000 records are waiting. Lower `flush_interval_seconds` gets events into the lake sooner, at the cost of more and smaller objects.
+Each node writes its own objects. Every flush writes one object per event day per node, so a cluster of three nodes writes three objects per event day each time all of them flush. A node also flushes early when 50,000 records are waiting, so a busy node can write more than one object per event day within one interval. Lower `flush_interval_seconds` gets events into the lake sooner, at the cost of more and smaller objects.
 
 A node holds at most 200,000 records or 128 MiB. When the lake is unreachable for long enough to fill that, new events are dropped and the status shows `buffer full: Security Lake uploads are failing or too slow`.
 

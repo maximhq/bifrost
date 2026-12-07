@@ -7,7 +7,7 @@ keywords: ["audit logs", "siem", "splunk", "sumo logic", "security lake", "ocsf"
 
 ## Overview
 
-Audit log connectors send every [audit event](/enterprise/audit-logs) to a SIEM or security data lake within seconds of it being recorded. Your security team can then alert on, search, and retain the audit trail in the tools they already use.
+Audit log connectors send every [audit event](/enterprise/audit-logs) to a SIEM or security data lake shortly after it is recorded: within a few seconds for Splunk and Sumo Logic, and on the next flush for Security Lake, which is every 5 minutes by default. Your security team can then alert on, search, and retain the audit trail in the tools they already use.
 
 Bifrost has three connectors:
 
@@ -118,7 +118,7 @@ Each node in a cluster sends the events it records. Events reach the destination
 | Buffer per node | 8,192 events or 32 MiB waiting to send | 200,000 records or 128 MiB |
 | Largest event | 1 MiB | 1 MiB |
 
-Delivery is at most once. When a batch still fails after its last attempt, or the buffer is full because the destination is down or slow, Bifrost drops those events and counts them as **Dropped**. Dropped events stay in the Bifrost audit log, so you can export and import them by hand. Bifrost does not replay them.
+Delivery is best effort. Events can be lost, and a batch sent again after a Splunk [indexer acknowledgement](/enterprise/audit-log-connectors/splunk#indexer-acknowledgement) timeout can arrive twice. When a batch still fails after its last attempt, or the buffer is full because the destination is down or slow, Bifrost drops those events and counts them as **Dropped**. Dropped events stay in the Bifrost audit log, so you can export and import them by hand. Bifrost does not replay them.
 
 When you disable a connector, change its settings, or stop a node, Bifrost sends what it has buffered before it stops: up to 5 seconds for Splunk and Sumo Logic, and up to 10 seconds for Security Lake.
 

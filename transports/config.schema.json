@@ -15474,6 +15474,220 @@
           "description": "Roll a new part object once the current part reaches this many uncompressed bytes. Bounds memory on the archiving node: peak usage is roughly 2x this value when compress is true, since gzip allocates a second full buffer. The minimum and maximum above are strict validation limits \u2014 a config outside [1MiB, 4GiB] is rejected as invalid rather than accepted and adjusted. (The runtime additionally clamps to the same range, as a safety net for configs that never pass through schema validation.) Only used when object_storage is set. Default: 134217728 (128MiB)",
           "default": 134217728
         },
+        "connectors": {
+          "type": "array",
+          "description": "Audit log connectors that stream audit events to Splunk, Sumo Logic or Amazon Security Lake. Each entry is synced to the database when it changes in the file.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "splunk",
+                  "sumologic",
+                  "securitylake"
+                ],
+                "description": "Connector destination"
+              },
+              "enabled": {
+                "type": "boolean",
+                "description": "Whether the connector sends events"
+              },
+              "config": {
+                "type": "object",
+                "description": "Connector settings. Only the fields for the connector's type are read.",
+                "properties": {
+                  "high_severity_only": {
+                    "type": "boolean",
+                    "description": "Forward only events with severity high. Default: false",
+                    "default": false
+                  },
+                  "endpoint": {
+                    "type": "string",
+                    "description": "Splunk: HEC base URL, for example https://splunk.example.com:8088. Must be https unless allow_http is true."
+                  },
+                  "token": {
+                    "$ref": "#/$defs/relay_secret",
+                    "description": "Splunk: HEC token. Supports the env. prefix."
+                  },
+                  "index": {
+                    "type": "string",
+                    "description": "Splunk: target index. Empty uses the token's default index."
+                  },
+                  "source": {
+                    "type": "string",
+                    "description": "Splunk: event source. Default: bifrost"
+                  },
+                  "sourcetype": {
+                    "type": "string",
+                    "description": "Splunk: event sourcetype. Default: bifrost:audit"
+                  },
+                  "host": {
+                    "type": "string",
+                    "description": "Splunk: host field on every event. Empty lets Splunk set it."
+                  },
+                  "ca_cert": {
+                    "$ref": "#/$defs/relay_secret",
+                    "description": "Splunk: PEM CA certificate to trust for the HEC endpoint."
+                  },
+                  "insecure_skip_verify": {
+                    "type": "boolean",
+                    "description": "Splunk: skip TLS certificate verification. Default: false",
+                    "default": false
+                  },
+                  "allow_http": {
+                    "type": "boolean",
+                    "description": "Splunk: allow a plain http endpoint. The token and events then travel unencrypted. Default: false",
+                    "default": false
+                  },
+                  "indexer_ack": {
+                    "type": "boolean",
+                    "description": "Splunk: count a batch as sent only once Splunk confirms it was indexed. The HEC token must have indexer acknowledgement enabled. Default: false",
+                    "default": false
+                  },
+                  "url": {
+                    "$ref": "#/$defs/relay_secret",
+                    "description": "Sumo Logic: HTTP Logs & Metrics Source URL. It embeds the collector token, so treat it as a secret."
+                  },
+                  "source_category": {
+                    "type": "string",
+                    "description": "Sumo Logic: X-Sumo-Category header, overriding the category set on the source."
+                  },
+                  "source_name": {
+                    "type": "string",
+                    "description": "Sumo Logic: X-Sumo-Name header. Default: bifrost-audit"
+                  },
+                  "source_host": {
+                    "type": "string",
+                    "description": "Sumo Logic: X-Sumo-Host header. Empty lets Sumo Logic set it."
+                  },
+                  "location": {
+                    "type": "string",
+                    "pattern": "^s3://",
+                    "description": "Security Lake: custom source location, an s3:// URI."
+                  },
+                  "region": {
+                    "type": "string",
+                    "description": "Security Lake: AWS region of the data lake, for example us-east-1."
+                  },
+                  "account_id": {
+                    "type": "string",
+                    "pattern": "^[0-9]{12}$",
+                    "description": "Security Lake: 12-digit AWS account ID of the data lake."
+                  },
+                  "role_arn": {
+                    "type": "string",
+                    "pattern": "^arn:aws",
+                    "description": "Security Lake: provider role ARN that Bifrost assumes to write objects."
+                  },
+                  "external_id": {
+                    "$ref": "#/$defs/relay_secret",
+                    "description": "Security Lake: external ID for assuming the provider role."
+                  },
+                  "access_key_id": {
+                    "$ref": "#/$defs/relay_secret",
+                    "description": "Security Lake: access key ID used to assume the role. Set together with secret_access_key, or leave both empty to use the default AWS credential chain."
+                  },
+                  "secret_access_key": {
+                    "$ref": "#/$defs/relay_secret",
+                    "description": "Security Lake: secret access key paired with access_key_id."
+                  },
+                  "flush_interval_seconds": {
+                    "type": "integer",
+                    "minimum": 60,
+                    "maximum": 86400,
+                    "description": "Security Lake: how often each node writes buffered records. Default: 300",
+                    "default": 300
+                  }
+                },
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "type",
+              "config"
+            ],
+            "additionalProperties": false,
+            "allOf": [
+              {
+                "if": {
+                  "properties": {
+                    "type": {
+                      "const": "splunk"
+                    }
+                  },
+                  "required": [
+                    "type"
+                  ]
+                },
+                "then": {
+                  "properties": {
+                    "config": {
+                      "required": [
+                        "endpoint",
+                        "token"
+                      ]
+                    }
+                  }
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "type": {
+                      "const": "sumologic"
+                    }
+                  },
+                  "required": [
+                    "type"
+                  ]
+                },
+                "then": {
+                  "properties": {
+                    "config": {
+                      "required": [
+                        "url"
+                      ]
+                    }
+                  }
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "type": {
+                      "const": "securitylake"
+                    }
+                  },
+                  "required": [
+                    "type"
+                  ]
+                },
+                "then": {
+                  "properties": {
+                    "config": {
+                      "required": [
+                        "location",
+                        "region",
+                        "account_id",
+                        "role_arn",
+                        "external_id"
+                      ],
+                      "dependentRequired": {
+                        "access_key_id": [
+                          "secret_access_key"
+                        ],
+                        "secret_access_key": [
+                          "access_key_id"
+                        ]
+                      }
+                    }
+                  }
+                }
+              }
+            ]
+          }
+        },
         "object_storage": {
           "type": "object",
           "description": "Optional object storage for archiving audit events to S3/GCS/Azure Blob. Setting this enables archival; there is no separate on/off flag. A background job periodically copies audit events from the database, one closed time window at a time, writing each window as one or more JSONL part objects plus a manifest listing them: {prefix}/audit-logs/YYYY/MM/DD/{start}-{end}/part-00000.jsonl[.gz] and .../manifest.json[.gz]. Read the manifest to enumerate a window and ignore any object it does not list. The database remains the source of truth and archival never deletes rows (retention_days handles that independently). In a cluster only one node archives a given window. Archival is going-forward only; existing rows are not backfilled. See archive_interval, archive_grace_period and archive_max_object_bytes to tune it.",
