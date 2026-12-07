@@ -664,29 +664,16 @@ func (s *WeaviateStore) CreateNamespace(ctx context.Context, className string, d
 	}
 
 	if exists {
-		return s.checkStoredVectorDimension(ctx, className, dimension)
+		if err := s.checkStoredVectorDimension(ctx, className, dimension); err != nil {
+			return err
+		}
+		return s.addMissingProperties(ctx, className, properties)
 	}
 
 	// Create properties
-	weaviateProperties := []*models.Property{}
+	weaviateProperties := make([]*models.Property, 0, len(properties))
 	for name, prop := range properties {
-		var dataType []string
-		switch prop.DataType {
-		case VectorStorePropertyTypeString:
-			dataType = []string{"string"}
-		case VectorStorePropertyTypeInteger:
-			dataType = []string{"int"}
-		case VectorStorePropertyTypeBoolean:
-			dataType = []string{"boolean"}
-		case VectorStorePropertyTypeStringArray:
-			dataType = []string{"string[]"}
-		}
-
-		weaviateProperties = append(weaviateProperties, &models.Property{
-			Name:        name,
-			DataType:    dataType,
-			Description: prop.Description,
-		})
+		weaviateProperties = append(weaviateProperties, weaviateProperty(name, prop))
 	}
 
 	// Create class schema with all fields we need
@@ -711,6 +698,83 @@ func (s *WeaviateStore) CreateNamespace(ctx context.Context, className string, d
 	}
 
 	return nil
+}
+
+// weaviateProperty converts a property definition to Weaviate's schema form.
+func weaviateProperty(name string, prop VectorStoreProperties) *models.Property {
+	var dataType []string
+	switch prop.DataType {
+	case VectorStorePropertyTypeString:
+		dataType = []string{"string"}
+	case VectorStorePropertyTypeInteger:
+		dataType = []string{"int"}
+	case VectorStorePropertyTypeBoolean:
+		dataType = []string{"boolean"}
+	case VectorStorePropertyTypeStringArray:
+		dataType = []string{"string[]"}
+	}
+	return &models.Property{
+		Name:        name,
+		DataType:    dataType,
+		Description: prop.Description,
+	}
+}
+
+// addMissingProperties adds to an existing class every requested property it
+// does not declare yet, so a property added to a caller's schema after the
+// class was created can be written and filtered on. Objects written before
+// carry no value for it. Properties the class already declares are left as
+// they are. Weaviate matches property names case-insensitively on the first
+// letter, so the comparison ignores case.
+func (s *WeaviateStore) addMissingProperties(ctx context.Context, className string, properties map[string]VectorStoreProperties) error {
+	if len(properties) == 0 {
+		return nil
+	}
+	class, err := s.client.Schema().ClassGetter().WithClassName(className).Do(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to read class schema %s: %w", className, err)
+	}
+	declared := make(map[string]struct{}, len(class.Properties))
+	for _, property := range class.Properties {
+		if property != nil {
+			declared[strings.ToLower(property.Name)] = struct{}{}
+		}
+	}
+	names := make([]string, 0, len(properties))
+	for name := range properties {
+		if _, ok := declared[strings.ToLower(name)]; !ok {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		err := s.client.Schema().PropertyCreator().
+			WithClassName(className).
+			WithProperty(weaviateProperty(name, properties[name])).
+			Do(ctx)
+		if err != nil {
+			// Another process may have added it first; that is not a failure.
+			if added, readErr := s.classDeclaresProperty(ctx, className, name); readErr == nil && added {
+				continue
+			}
+			return fmt.Errorf("failed to add property %s to class %s: %w", name, className, err)
+		}
+	}
+	return nil
+}
+
+// classDeclaresProperty reports whether the class declares the named property.
+func (s *WeaviateStore) classDeclaresProperty(ctx context.Context, className, name string) (bool, error) {
+	class, err := s.client.Schema().ClassGetter().WithClassName(className).Do(ctx)
+	if err != nil {
+		return false, err
+	}
+	for _, property := range class.Properties {
+		if property != nil && strings.EqualFold(property.Name, name) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // ListNamespaces returns the Weaviate classes beginning with prefix. Weaviate

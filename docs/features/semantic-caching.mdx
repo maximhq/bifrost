@@ -532,6 +532,7 @@ Every plugin default can be overridden per request via headers (HTTP) or context
 | `x-bf-cache-threshold` | `CacheThresholdKey` | float (0–1) | Raise the semantic similarity threshold for this request (stricter matching, fewer hits). Clamped to `[0,1]`; a value below the plugin's configured threshold is floored at the configured value rather than loosening it - callers can only make matching stricter, never looser. |
 | `x-bf-cache-type` | `CacheTypeKey` | `direct` or `semantic` | Limit lookup to a single path. |
 | `x-bf-cache-no-store` | `CacheNoStoreKey` | `true` (any casing) | Skip writing the response (still serves cached hits). Any other value leaves writing on. |
+| `x-bf-cache-agent` | `CacheAgentKey` | string (up to 256 characters) | Keep this request's entries with one agent, within its cache key. See [Agent scoping](#agent-scoping). |
 
 <Tabs group="per-request-overrides">
 
@@ -550,6 +551,10 @@ curl -H "x-bf-cache-key: session-123" \
 # Read from cache but don't store the response
 curl -H "x-bf-cache-key: session-123" \
      -H "x-bf-cache-no-store: true" ...
+
+# Keep entries with one agent inside the key
+curl -H "x-bf-cache-key: support" \
+     -H "x-bf-cache-agent: triage-agent" ...
 ```
 
 </Tab>
@@ -567,6 +572,9 @@ ctx = context.WithValue(ctx, semanticcache.CacheTypeKey, semanticcache.CacheType
 
 // Read-only: serve from cache but don't write this response
 ctx = context.WithValue(ctx, semanticcache.CacheNoStoreKey, true)
+
+// Keep entries with one agent inside the key
+ctx = context.WithValue(ctx, semanticcache.CacheAgentKey, "triage-agent")
 ```
 
 </Tab>
@@ -576,6 +584,17 @@ ctx = context.WithValue(ctx, semanticcache.CacheNoStoreKey, true)
 <Note>
 In direct-only mode (no embedding provider), `x-bf-cache-type` and `x-bf-cache-threshold` have no effect — every request uses direct matching.
 </Note>
+
+### Agent scoping
+
+`x-bf-cache-agent` names the agent a request comes from. It adds to the cache key rather than replacing it, so one deployment-wide `default_cache_key`, or a tenant key in `x-bf-cache-key`, can still hold separate caches per agent:
+
+- Requests scoped to different agents never share an entry, on the direct or the semantic path, even with the same cache key and prompt.
+- A request with no agent never shares an entry with an agent. Requests that send no header behave exactly as before, and existing entries keep being served.
+- The agent combines with every other scope: identity scoping, `cache_by_provider` and `cache_by_model`. To let an agent reuse its answers across models, set `cache_by_model: false`; different agents still stay apart.
+- The name is case-sensitive and compared after trimming surrounding whitespace. An empty name, or one longer than 256 characters, counts as no agent.
+
+The agent is stored on each entry, so `DELETE /api/cache/clear-by-agent/{agent}` removes that agent's entries under every cache key (see [Invalidation](#invalidation)).
 
 ---
 
@@ -685,7 +704,7 @@ Cache outcomes also surface in **Logs** without inspecting the raw response:
 
 ### Invalidation
 
-Use the `cache_id` from `cache_debug` to invalidate a single entry, or clear a whole cache key. Clearing a key removes the entries of every identity that wrote under it; to remove one identity's entry, clear it by its `cache_id`. Clearing a `cache_id` that does not exist, or has already expired, succeeds on every vector store.
+Use the `cache_id` from `cache_debug` to invalidate a single entry, clear a whole cache key, or clear an agent. Clearing a key removes the entries of every identity and agent that wrote under it; clearing an agent removes that agent's entries under every cache key; to remove one identity's entry, clear it by its `cache_id`. Clearing a `cache_id` that does not exist, or has already expired, succeeds on every vector store.
 
 <Tabs group="cache-clear">
 
@@ -700,6 +719,9 @@ curl -X DELETE http://localhost:8080/api/cache/clear-by-key/support-session-456
 
 # URL-encode a key that contains spaces, colons or slashes ("tenant a:session/42")
 curl -X DELETE http://localhost:8080/api/cache/clear-by-key/tenant%20a%3Asession%2F42
+
+# Clear every entry written by an agent (x-bf-cache-agent), under every cache key
+curl -X DELETE http://localhost:8080/api/cache/clear-by-agent/triage-agent
 ```
 
 </Tab>
@@ -712,6 +734,9 @@ err := plugin.ClearCacheForCacheID("550e8500-e29b-41d4-a725-446655440001")
 
 // Clear all entries for a cache key
 err := plugin.ClearCacheForKey("support-session-456")
+
+// Clear every entry written by an agent, under every cache key
+err := plugin.ClearCacheForAgent("triage-agent")
 ```
 
 </Tab>

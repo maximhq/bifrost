@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"runtime/debug"
+	"strings"
 	"sync"
 	"time"
 
@@ -181,6 +182,10 @@ type Plugin struct {
 	cleanupOnce sync.Once
 }
 
+// MaxCacheAgentLength bounds the agent name a request may scope its entries
+// under; a longer name is ignored and the request is not scoped to an agent.
+const MaxCacheAgentLength = 256
+
 // Plugin constants
 const (
 	PluginName                          string        = "semantic_cache"
@@ -228,6 +233,11 @@ var VectorStoreProperties = map[string]vectorstore.VectorStoreProperties{
 		Description: "The model used for the request",
 		Filterable:  true,
 	},
+	"agent": {
+		DataType:    vectorstore.VectorStorePropertyTypeString,
+		Description: "The agent the request was scoped to, empty when none",
+		Filterable:  true,
+	},
 	"params_hash": {
 		DataType:    vectorstore.VectorStorePropertyTypeString,
 		Description: "The hash of the parameters used for the request",
@@ -249,6 +259,7 @@ const (
 	CacheThresholdKey schemas.BifrostContextKey = "semantic_cache-threshold"  // float64. Per-request override of the semantic similarity threshold.
 	CacheTypeKey      schemas.BifrostContextKey = "semantic_cache-cache_type" // CacheType. Narrow lookup to a single path (direct or semantic).
 	CacheNoStoreKey   schemas.BifrostContextKey = "semantic_cache-no_store"   // bool. Skip writing the response to cache (still served from cache on hit).
+	CacheAgentKey     schemas.BifrostContextKey = "semantic_cache-agent"      // String. Keep entries with the agent that wrote them, within the cache key.
 )
 
 type CacheType string
@@ -445,6 +456,7 @@ func (plugin *Plugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.Bifro
 	// The identity scope rides inside the metadata, so it reaches the params
 	// hash, the request hash and the direct cache ID together.
 	state.IdentityScope = plugin.resolveIdentityScope(ctx)
+	state.Agent = resolveAgentScope(ctx)
 	metadata, err := plugin.buildRequestMetadataForCaching(state, req)
 	if err != nil {
 		plugin.clearCacheState(requestID)
@@ -546,6 +558,24 @@ func (plugin *Plugin) resolveCacheKey(ctx *schemas.BifrostContext) (string, bool
 		return "", false
 	}
 	return rawKey, true
+}
+
+// resolveAgentScope returns the agent the request scopes its entries to, or ""
+// when it names none. Surrounding whitespace is ignored, and a name longer than
+// MaxCacheAgentLength counts as none. Like the identity, the agent is folded
+// into the params hash (see buildRequestMetadataForCaching), so requests from
+// different agents never share an entry on the direct or the semantic path; it
+// is also written to the entry's agent field so ClearCacheForAgent can find it.
+func resolveAgentScope(ctx *schemas.BifrostContext) string {
+	agent, ok := ctx.Value(CacheAgentKey).(string)
+	if !ok || agent == "" {
+		return ""
+	}
+	agent = strings.TrimSpace(agent)
+	if len(agent) > MaxCacheAgentLength {
+		return ""
+	}
+	return agent
 }
 
 // resolveIdentityScope returns who the request is made by, for folding into the
@@ -842,7 +872,7 @@ func (plugin *Plugin) PostLLMHook(ctx *schemas.BifrostContext, res *schemas.Bifr
 	if placeholder {
 		paramsHash = ""
 	}
-	unifiedMetadata := plugin.buildUnifiedMetadata(provider, model, paramsHash, cacheKey, cacheTTL)
+	unifiedMetadata := plugin.buildUnifiedMetadata(provider, model, paramsHash, cacheKey, state.Agent, cacheTTL)
 
 	if isStream {
 		// Append the owned serialized chunk synchronously — the accumulator
@@ -1061,6 +1091,35 @@ func (plugin *Plugin) ClearCacheForKey(cacheKey string) error {
 
 	plugin.logger.Debug("Deleted all cache entries for key %s", cacheKey)
 
+	return nil
+}
+
+// ClearCacheForAgent deletes every entry written by requests scoped to the
+// given agent, under every cache key. Entries written without an agent are
+// never matched.
+func (plugin *Plugin) ClearCacheForAgent(agent string) error {
+	agent = strings.TrimSpace(agent)
+	if agent == "" {
+		return fmt.Errorf("agent is required")
+	}
+	queries := []vectorstore.Query{
+		{Field: "agent", Operator: vectorstore.QueryOperatorEqual, Value: agent},
+		{Field: "from_bifrost_semantic_cache_plugin", Operator: vectorstore.QueryOperatorEqual, Value: true},
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), CacheSetTimeout)
+	defer cancel()
+	results, err := plugin.store.DeleteAll(ctx, plugin.config.VectorStoreNamespace, queries)
+	if err != nil {
+		plugin.logger.Warn("Failed to delete cache entries for agent '%s': %v", agent, err)
+		return err
+	}
+	for _, result := range results {
+		if result.Status == vectorstore.DeleteStatusError {
+			plugin.logger.Warn("Failed to delete cache entry for agent %s: %s", result.ID, result.Error)
+		}
+	}
+	plugin.logger.Debug("Deleted all cache entries for agent %s", agent)
 	return nil
 }
 

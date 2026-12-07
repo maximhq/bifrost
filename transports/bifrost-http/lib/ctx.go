@@ -625,6 +625,12 @@ func ConvertToBifrostContext(ctx *fasthttp.RequestCtx, store HandlerStore) (*sch
 			bifrostCtx.SetValue(semanticcache.CacheTypeKey, semanticcache.CacheType(string(value)))
 			return true
 		}
+		// Cache agent header: keeps entries with the agent that wrote them. The
+		// plugin trims the value and ignores an empty or over-long one.
+		if keyStr == "x-bf-cache-agent" {
+			bifrostCtx.SetValue(semanticcache.CacheAgentKey, string(value))
+			return true
+		}
 		// Cache no store header
 		if keyStr == "x-bf-cache-no-store" {
 			// A boolean header: "true" in any casing, with surrounding space ignored.

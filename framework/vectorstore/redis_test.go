@@ -766,6 +766,70 @@ func TestRedisStore_CreateNamespaceRejectsDimensionChange(t *testing.T) {
 	assert.ErrorIs(t, err, ErrDimensionMismatch, "callers tell a config mistake apart from a store failure by this sentinel")
 }
 
+// TestRedisStore_CreateNamespaceAddsMissingProperties pins that reopening an existing index with a
+// property it does not index adds the field (FT.ALTER), so it can be filtered on, while hashes
+// written before keep their data.
+func TestRedisStore_CreateNamespaceAddsMissingProperties(t *testing.T) {
+	if testing.Short() {
+		t.Skip("Skipping integration tests in short mode")
+	}
+
+	setup := NewRedisTestSetup(t)
+	defer setup.Cleanup(t)
+
+	namespace := TestNamespace + "_addedprop"
+	properties := map[string]VectorStoreProperties{"kind": {DataType: VectorStorePropertyTypeString, Filterable: true}}
+	_ = setup.Store.DeleteNamespace(setup.ctx, namespace)
+	defer func() { _ = setup.Store.DeleteNamespace(setup.ctx, namespace) }()
+	require.NoError(t, setup.Store.CreateNamespace(setup.ctx, namespace, RedisTestDimension, properties))
+	require.NoError(t, setup.Store.Add(setup.ctx, namespace, generateUUID(), generateTestEmbedding(RedisTestDimension), map[string]interface{}{"kind": "old"}))
+
+	// The caller's schema gains a property after the namespace exists.
+	extended := map[string]VectorStoreProperties{
+		"kind":  properties["kind"],
+		"agent": {DataType: VectorStorePropertyTypeString, Filterable: true},
+	}
+	require.NoError(t, setup.Store.CreateNamespace(setup.ctx, namespace, RedisTestDimension, extended))
+	// Reopening once the property exists stays idempotent.
+	require.NoError(t, setup.Store.CreateNamespace(setup.ctx, namespace, RedisTestDimension, extended))
+
+	require.NoError(t, setup.Store.Add(setup.ctx, namespace, generateUUID(), generateTestEmbedding(RedisTestDimension), map[string]interface{}{"kind": "new", "agent": "planner"}))
+	require.NoError(t, setup.Store.Add(setup.ctx, namespace, generateUUID(), generateTestEmbedding(RedisTestDimension), map[string]interface{}{"kind": "new", "agent": "researcher"}))
+
+	byAgent := []Query{{Field: "agent", Operator: QueryOperatorEqual, Value: "planner"}}
+	require.Eventually(t, func() bool {
+		results, _, err := setup.Store.GetAll(setup.ctx, namespace, byAgent, []string{"kind", "agent"}, nil, 10)
+		return err == nil && len(results) == 1
+	}, 10*time.Second, 200*time.Millisecond, "a filter on the added property should find exactly the entry written with it")
+
+	_, err := setup.Store.DeleteAll(setup.ctx, namespace, byAgent)
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		results, _, err := setup.Store.GetAll(setup.ctx, namespace, nil, []string{"kind"}, nil, 10)
+		return err == nil && len(results) == 2
+	}, 10*time.Second, 200*time.Millisecond, "deleting by the added property should remove only its match, keeping the entry written before it existed")
+}
+
+// TestIndexedFieldsFromFTInfo pins reading the indexed field names out of FT.INFO in both
+// protocol shapes, and that a reply listing no fields reports none rather than an empty set.
+func TestIndexedFieldsFromFTInfo(t *testing.T) {
+	flat := []interface{}{"identifier", "cache_key", "attribute", "cache_key", "type", "TAG"}
+	asMap := map[interface{}]interface{}{"identifier": "embedding", "attribute": "embedding", "type": "VECTOR"}
+
+	fields, ok := indexedFieldsFromFTInfo(map[interface{}]interface{}{"attributes": []interface{}{flat, asMap}})
+	require.True(t, ok)
+	assert.Equal(t, map[string]struct{}{"cache_key": {}, "embedding": {}}, fields)
+
+	fields, ok = indexedFieldsFromFTInfo([]interface{}{"index_name", "idx", "attributes", []interface{}{flat}})
+	require.True(t, ok)
+	assert.Equal(t, map[string]struct{}{"cache_key": {}}, fields)
+
+	_, ok = indexedFieldsFromFTInfo(map[interface{}]interface{}{"attributes": []interface{}{}})
+	assert.False(t, ok, "a reply listing no fields must not read as an index without fields")
+	_, ok = indexedFieldsFromFTInfo(map[interface{}]interface{}{"index_name": "idx"})
+	assert.False(t, ok)
+}
+
 // TestRedisStore_GetNearestScoresCosineSimilarity pins GetNearest's threshold and score to cosine
 // similarity, the scale every store uses.
 func TestRedisStore_GetNearestScoresCosineSimilarity(t *testing.T) {

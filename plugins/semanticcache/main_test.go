@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -129,7 +130,7 @@ func TestResponseHasToolCalls_ShellAndApplyPatch(t *testing.T) {
 // identityScopeTestPlugin builds a direct-only plugin over store. configJSON is decoded over the
 // defaults the way the plugins API decodes a saved config, so a test can toggle settings by their
 // wire names.
-func identityScopeTestPlugin(t *testing.T, store vectorstore.VectorStore, configJSON string) *Plugin {
+func identityScopeTestPlugin(t testing.TB, store vectorstore.VectorStore, configJSON string) *Plugin {
 	t.Helper()
 	config := &Config{
 		Dimension:                    1,
@@ -612,6 +613,262 @@ func TestIdentityScopeSemanticSearchFilters(t *testing.T) {
 	}
 	if hashA1 == hashB {
 		t.Fatalf("vk-A and vk-B searched the same params hash %v, so a paraphrase could cross identities", hashA1)
+	}
+}
+
+// agentContext is identityContext with the request scoped to agent ("" sends no agent).
+func agentContext(t *testing.T, cacheKey string, who identityRef, agent string) *schemas.BifrostContext {
+	t.Helper()
+	ctx := identityContext(t, cacheKey, who)
+	if agent != "" {
+		ctx.SetValue(CacheAgentKey, agent)
+	}
+	return ctx
+}
+
+// TestAgentScopedDirectCache pins agent isolation on the direct path: within one cache key an
+// entry is served only to requests scoped to the agent that wrote it, the scope adds to the caller's
+// identity rather than replacing it, and the agent is stored on the entry for clear-by-agent.
+func TestAgentScopedDirectCache(t *testing.T) {
+	const prompt = "Summarise the release notes."
+	anonymous := identityRef{}
+
+	t.Run("same agent hits, other agents and no agent miss", func(t *testing.T) {
+		plugin := identityScopeTestPlugin(t, newObservableStore(), "")
+		key := keyForTest(t, "")
+		writeThroughCache(t, plugin, agentContext(t, key, anonymous, "planner"), identityTestChatRequest(prompt, nil))
+		if !cacheHits(t, plugin, agentContext(t, key, anonymous, "planner"), identityTestChatRequest(prompt, nil)) {
+			t.Fatal("the same agent should hit its own entry")
+		}
+		if cacheHits(t, plugin, agentContext(t, key, anonymous, "researcher"), identityTestChatRequest(prompt, nil)) {
+			t.Fatal("another agent must not be served planner's entry")
+		}
+		if cacheHits(t, plugin, agentContext(t, key, anonymous, ""), identityTestChatRequest(prompt, nil)) {
+			t.Fatal("a request with no agent must not be served planner's entry")
+		}
+	})
+
+	t.Run("an agent is not served an entry written without one", func(t *testing.T) {
+		plugin := identityScopeTestPlugin(t, newObservableStore(), "")
+		key := keyForTest(t, "")
+		writeThroughCache(t, plugin, agentContext(t, key, anonymous, ""), identityTestChatRequest(prompt, nil))
+		if cacheHits(t, plugin, agentContext(t, key, anonymous, "planner"), identityTestChatRequest(prompt, nil)) {
+			t.Fatal("an agent-scoped request must not be served an unscoped entry")
+		}
+		if !cacheHits(t, plugin, agentContext(t, key, anonymous, ""), identityTestChatRequest(prompt, nil)) {
+			t.Fatal("a request with no agent should still hit the unscoped entry")
+		}
+	})
+
+	t.Run("surrounding whitespace is ignored and blank or over-long names are no agent", func(t *testing.T) {
+		plugin := identityScopeTestPlugin(t, newObservableStore(), "")
+		key := keyForTest(t, "")
+		writeThroughCache(t, plugin, agentContext(t, key, anonymous, "planner"), identityTestChatRequest(prompt, nil))
+		if !cacheHits(t, plugin, agentContext(t, key, anonymous, "  planner\t"), identityTestChatRequest(prompt, nil)) {
+			t.Fatal("an agent name with surrounding whitespace should hit the trimmed agent's entry")
+		}
+		if cacheHits(t, plugin, agentContext(t, key, anonymous, "Planner"), identityTestChatRequest(prompt, nil)) {
+			t.Fatal("agent names are case-sensitive")
+		}
+
+		unscoped := keyForTest(t, "unscoped")
+		writeThroughCache(t, plugin, agentContext(t, unscoped, anonymous, ""), identityTestChatRequest(prompt, nil))
+		if !cacheHits(t, plugin, agentContext(t, unscoped, anonymous, "   "), identityTestChatRequest(prompt, nil)) {
+			t.Fatal("a blank agent name should count as no agent")
+		}
+		if !cacheHits(t, plugin, agentContext(t, unscoped, anonymous, strings.Repeat("a", MaxCacheAgentLength+1)), identityTestChatRequest(prompt, nil)) {
+			t.Fatal("an over-long agent name should count as no agent")
+		}
+		if cacheHits(t, plugin, agentContext(t, unscoped, anonymous, strings.Repeat("a", MaxCacheAgentLength)), identityTestChatRequest(prompt, nil)) {
+			t.Fatal("an agent name at the length limit scopes the request")
+		}
+	})
+
+	t.Run("the agent adds to the caller's identity", func(t *testing.T) {
+		plugin := identityScopeTestPlugin(t, newObservableStore(), "")
+		key := keyForTest(t, "")
+		vkA := identityRef{vk: "vk-A"}
+		writeThroughCache(t, plugin, agentContext(t, key, vkA, "planner"), identityTestChatRequest(prompt, nil))
+		if !cacheHits(t, plugin, agentContext(t, key, vkA, "planner"), identityTestChatRequest(prompt, nil)) {
+			t.Fatal("the same virtual key and agent should hit")
+		}
+		if cacheHits(t, plugin, agentContext(t, key, identityRef{vk: "vk-B"}, "planner"), identityTestChatRequest(prompt, nil)) {
+			t.Fatal("the same agent under another virtual key must not be served vk-A's entry")
+		}
+	})
+
+	t.Run("the agent adds to default_cache_key", func(t *testing.T) {
+		key := keyForTest(t, "default")
+		plugin := identityScopeTestPlugin(t, newObservableStore(), `{"default_cache_key": "`+key+`"}`)
+		noKey := func(agent string) *schemas.BifrostContext {
+			ctx := withTestRequestID(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline))
+			if agent != "" {
+				ctx.SetValue(CacheAgentKey, agent)
+			}
+			return ctx
+		}
+		writeThroughCache(t, plugin, noKey("planner"), identityTestChatRequest(prompt, nil))
+		if !cacheHits(t, plugin, noKey("planner"), identityTestChatRequest(prompt, nil)) {
+			t.Fatal("the same agent under the default key should hit")
+		}
+		if cacheHits(t, plugin, noKey("researcher"), identityTestChatRequest(prompt, nil)) {
+			t.Fatal("another agent under the default key must not be served planner's entry")
+		}
+	})
+
+	t.Run("an agent shares its entry across models when cache_by_model is off", func(t *testing.T) {
+		plugin := identityScopeTestPlugin(t, newObservableStore(), `{"cache_by_model": false}`)
+		key := keyForTest(t, "")
+		onModel := func(model string) *schemas.BifrostRequest {
+			return newCrossProviderChatRequest(schemas.OpenAI, model, schemas.ChatCompletionRequest, prompt)
+		}
+		writeThroughCache(t, plugin, agentContext(t, key, anonymous, "planner"), onModel("gpt-4o-mini"))
+		if !cacheHits(t, plugin, agentContext(t, key, anonymous, "planner"), onModel("gpt-4o")) {
+			t.Fatal("with cache_by_model off, the agent should be served its entry on another model")
+		}
+		if cacheHits(t, plugin, agentContext(t, key, anonymous, "researcher"), onModel("gpt-4o")) {
+			t.Fatal("with cache_by_model off, another agent must still not be served planner's entry")
+		}
+	})
+
+	t.Run("cache_by_model on keeps an agent's entries per model", func(t *testing.T) {
+		plugin := identityScopeTestPlugin(t, newObservableStore(), `{"cache_by_model": true}`)
+		key := keyForTest(t, "")
+		writeThroughCache(t, plugin, agentContext(t, key, anonymous, "planner"), newCrossProviderChatRequest(schemas.OpenAI, "gpt-4o-mini", schemas.ChatCompletionRequest, prompt))
+		if cacheHits(t, plugin, agentContext(t, key, anonymous, "planner"), newCrossProviderChatRequest(schemas.OpenAI, "gpt-4o", schemas.ChatCompletionRequest, prompt)) {
+			t.Fatal("with cache_by_model on, the agent must not be served its entry on another model")
+		}
+	})
+
+	t.Run("the stored entry carries the agent and the raw cache key", func(t *testing.T) {
+		store := newObservableStore()
+		plugin := identityScopeTestPlugin(t, store, "")
+		key := keyForTest(t, "")
+		writeThroughCache(t, plugin, agentContext(t, key, anonymous, " planner "), identityTestChatRequest(prompt, nil))
+		writeThroughCache(t, plugin, agentContext(t, key, anonymous, ""), identityTestChatRequest(prompt, nil))
+		store.mu.Lock()
+		defer store.mu.Unlock()
+		if len(store.chunks) != 2 {
+			t.Fatalf("expected one entry per agent scope, got %d", len(store.chunks))
+		}
+		var scoped, unscoped int
+		for id, chunk := range store.chunks {
+			if got := chunk.Properties["cache_key"]; got != key {
+				t.Fatalf("entry %s stored cache_key %v, want the raw key %q", id, got, key)
+			}
+			agent, ok := chunk.Properties["agent"]
+			switch {
+			case !ok:
+				unscoped++
+			case agent == "planner":
+				scoped++
+			default:
+				t.Fatalf("entry %s stored agent %v, want the trimmed name", id, agent)
+			}
+		}
+		if scoped != 1 || unscoped != 1 {
+			t.Fatalf("expected one entry with agent=planner and one with no agent field, got %d and %d", scoped, unscoped)
+		}
+	})
+
+	t.Run("a request body field named agent_scope cannot borrow another agent's entry", func(t *testing.T) {
+		plugin := identityScopeTestPlugin(t, newObservableStore(), "")
+		key := keyForTest(t, "")
+		writeThroughCache(t, plugin, agentContext(t, key, anonymous, "planner"), identityTestChatRequest(prompt, nil))
+		forged := identityTestChatRequest(prompt, map[string]interface{}{"agent_scope": "planner"})
+		if cacheHits(t, plugin, agentContext(t, key, anonymous, ""), forged) {
+			t.Fatal("a request with no agent claimed planner's scope through a body field")
+		}
+		if cacheHits(t, plugin, agentContext(t, key, anonymous, "researcher"), forged) {
+			t.Fatal("researcher claimed planner's scope through a body field")
+		}
+	})
+}
+
+// TestNoAgentKeepsTheParamsHash pins that a request naming no agent adds nothing to the params
+// hash, so entries written before agents were told apart are still found.
+func TestNoAgentKeepsTheParamsHash(t *testing.T) {
+	plugin := identityScopeTestPlugin(t, newObservableStore(), "")
+	req := identityTestChatRequest("Name the largest moon of Neptune.", nil)
+	metadata, err := plugin.buildRequestMetadataForCaching(&cacheState{IdentityScope: map[string]interface{}{}}, req)
+	if err != nil {
+		t.Fatalf("build metadata: %v", err)
+	}
+	if _, ok := metadata["agent_scope"]; ok {
+		t.Fatalf("a request with no agent must add no agent_scope, got %+v", metadata)
+	}
+	scoped, err := plugin.buildRequestMetadataForCaching(&cacheState{IdentityScope: map[string]interface{}{}, Agent: "planner"}, req)
+	if err != nil {
+		t.Fatalf("build metadata: %v", err)
+	}
+	if scoped["agent_scope"] != "planner" {
+		t.Fatalf("expected agent_scope=planner, got %+v", scoped)
+	}
+}
+
+// TestAgentScopeSemanticSearchFilters pins agent isolation on the semantic path: the similarity
+// search is filtered by a params hash that differs per agent, so a paraphrase from one agent can
+// never match another agent's entry.
+func TestAgentScopeSemanticSearchFilters(t *testing.T) {
+	store := &semanticFilterStore{observableStore: newObservableStore()}
+	plugin := identityScopeTestPlugin(t, store, `{"provider": "openai", "embedding_model": "text-embedding-3-small", "dimension": 3}`)
+	plugin.SetEmbeddingRequestExecutor(func(_ *schemas.BifrostContext, _ *schemas.BifrostEmbeddingRequest) (*schemas.BifrostEmbeddingResponse, *schemas.BifrostError) {
+		return &schemas.BifrostEmbeddingResponse{
+			Data: []schemas.EmbeddingData{{Embedding: schemas.EmbeddingStruct{EmbeddingArray: []float64{0.1, 0.2, 0.3}}}},
+		}, nil
+	})
+	key := keyForTest(t, "")
+	const prompt = "Name the tallest mountain in Asia."
+
+	for _, agent := range []string{"planner", "planner", "researcher", ""} {
+		ctx := agentContext(t, key, identityRef{}, agent)
+		ctx.SetValue(CacheTypeKey, CacheTypeSemantic)
+		if cacheHits(t, plugin, ctx, identityTestChatRequest(prompt, nil)) {
+			t.Fatal("the recording store never matches, so no lookup should hit")
+		}
+	}
+
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if len(store.searches) != 4 {
+		t.Fatalf("expected 4 similarity searches, got %d", len(store.searches))
+	}
+	hashes := make([]interface{}, len(store.searches))
+	for i, search := range store.searches {
+		hashes[i], _ = filterValue(search, "params_hash")
+	}
+	if hashes[0] != hashes[1] {
+		t.Fatalf("the same agent must search the same params hash, got %v and %v", hashes[0], hashes[1])
+	}
+	if hashes[0] == hashes[2] || hashes[0] == hashes[3] || hashes[2] == hashes[3] {
+		t.Fatalf("planner, researcher and no agent must each search their own params hash, got %v", hashes)
+	}
+}
+
+// BenchmarkAgentScope measures the lookup with and without an agent scope.
+func BenchmarkAgentScope(b *testing.B) {
+	for _, agent := range []string{"", "planner"} {
+		name := "no_agent"
+		if agent != "" {
+			name = "agent"
+		}
+		b.Run(name, func(b *testing.B) {
+			plugin := identityScopeTestPlugin(b, newObservableStore(), "")
+			key := keyForTest(b, "")
+			req := identityTestChatRequest("Name the largest moon of Uranus.", nil)
+			b.ReportAllocs()
+			for b.Loop() {
+				ctx := schemas.NewBifrostContextWithValue(context.Background(), schemas.NoDeadline, CacheKey, key)
+				ctx.SetValue(schemas.BifrostContextKeyRequestID, "bench-request")
+				if agent != "" {
+					ctx.SetValue(CacheAgentKey, agent)
+				}
+				if _, _, err := plugin.PreLLMHook(ctx, req); err != nil {
+					b.Fatal(err)
+				}
+				plugin.clearCacheState("bench-request")
+			}
+		})
 	}
 }
 

@@ -77,3 +77,45 @@ clear-by-cache-key:
         $ref: '../../openapi.yaml#/components/responses/BadRequest'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
+
+clear-by-agent:
+  delete:
+    operationId: clearCacheByAgent
+    x-mint:
+      content: |
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `Settings:Delete` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: Clear cache by agent
+    description: |
+      Deletes every cache entry written by requests scoped to the agent
+      (`x-bf-cache-agent`), under every cache key. Entries written without an
+      agent are never matched. The agent is compared after trimming surrounding
+      whitespace; URL-encode an agent that contains spaces, colons or slashes.
+    tags:
+      - Cache
+    parameters:
+      - name: agent
+        in: path
+        required: true
+        description: Agent whose entries to delete
+        schema:
+          type: string
+    security:
+      - ManagementBearerAuth: []
+      - BasicAuth: []
+    responses:
+      '200':
+        description: Cache cleared successfully
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/management/cache.yaml#/ClearCacheResponse'
+      '400':
+        $ref: '../../openapi.yaml#/components/responses/BadRequest'
+      '500':
+        $ref: '../../openapi.yaml#/components/responses/InternalError'

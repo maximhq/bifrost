@@ -136,7 +136,8 @@
 			"ttl": "<b0>x-bf-cache-ttl</b0>: переопределить TTL только для этого запроса.",
 			"threshold": "<b0>x-bf-cache-threshold</b0>: переопределить порог семантического сходства.",
 			"type": "<b0>x-bf-cache-type</b0>: отправьте <code1>direct</code1> или <code2>semantic</code2>, чтобы ограничить поиск одним путём.",
-			"noStore": "<b0>x-bf-cache-no-store</b0>: <code1>true</code1>, чтобы не записывать ответ (кэшированные попадания по-прежнему отдаются)."
+			"noStore": "<b0>x-bf-cache-no-store</b0>: <code1>true</code1>, чтобы не записывать ответ (кэшированные попадания по-прежнему отдаются).",
+			"agent": "<b0>x-bf-cache-agent</b0>: закрепляет записи этого запроса за одним агентом внутри его ключа кэша. Удалить их можно через <code1>DELETE /api/cache/clear-by-agent/{agent}</code1>."
 		},
 		"embeddingProviderModel": "Провайдер и модель эмбеддингов",
 		"configuredProviders": "Настроенные провайдеры",

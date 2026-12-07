@@ -88,6 +88,9 @@ func (s *RedisStore) CreateNamespace(ctx context.Context, namespace string, dime
 		if existing, ok := vectorDimensionFromFTInfo(infoResult.Val()); ok && existing != dimension {
 			return dimensionMismatchError(namespace, existing, dimension, "index")
 		}
+		if err := s.addMissingIndexFields(ctx, namespace, infoResult.Val(), properties); err != nil {
+			return err
+		}
 		s.cacheNamespaceFieldTypes(namespace, properties)
 		return nil // Index already exists with matching dimension
 	}
@@ -120,17 +123,10 @@ func (s *RedisStore) CreateNamespace(ctx context.Context, namespace string, dime
 		"DISTANCE_METRIC", "COSINE",
 	}
 
-	// Add all metadata fields as TEXT with exact matching
-	// All values are converted to strings for consistent searching
+	// Add all metadata fields: integers as NUMERIC, everything else as TAG
+	// for exact matching. All values are converted to strings when written.
 	for _, field := range metadataFields {
-		// Detect field type from VectorStoreProperties
-		prop := properties[field]
-		switch prop.DataType {
-		case VectorStorePropertyTypeInteger:
-			args = append(args, field, "NUMERIC")
-		default:
-			args = append(args, field, "TAG")
-		}
+		args = append(args, field, redisFieldType(properties[field]))
 	}
 
 	// Create the index
@@ -1022,6 +1018,65 @@ func attributesToMap(value interface{}) map[string]interface{} {
 	default:
 		return nil
 	}
+}
+
+// redisFieldType is the index field type a property is indexed as.
+func redisFieldType(prop VectorStoreProperties) string {
+	if prop.DataType == VectorStorePropertyTypeInteger {
+		return "NUMERIC"
+	}
+	return "TAG"
+}
+
+// addMissingIndexFields adds to an existing index every requested property it
+// does not index yet (FT.ALTER ... SCHEMA ADD), so a property added to a
+// caller's schema after the index was created can be filtered on. Hashes
+// written before carry no value for it. A field another process added first is
+// not a failure.
+func (s *RedisStore) addMissingIndexFields(ctx context.Context, namespace string, info interface{}, properties map[string]VectorStoreProperties) error {
+	indexed, ok := indexedFieldsFromFTInfo(info)
+	if !ok {
+		return nil
+	}
+	names := make([]string, 0, len(properties))
+	for name := range properties {
+		if _, ok := indexed[name]; !ok {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		err := s.client.Do(ctx, "FT.ALTER", namespace, "SCHEMA", "ADD", name, redisFieldType(properties[name])).Err()
+		if err != nil && !strings.Contains(strings.ToLower(err.Error()), "duplicate") {
+			return fmt.Errorf("failed to add field %s to index %s: %w", name, namespace, err)
+		}
+	}
+	return nil
+}
+
+// indexedFieldsFromFTInfo returns the names of the fields an FT.INFO reply
+// lists, under either protocol shape. False when the reply lists none, so a
+// reply this parser cannot read never leads to re-adding fields.
+func indexedFieldsFromFTInfo(reply interface{}) (map[string]struct{}, bool) {
+	attributes, ok := ftInfoField(reply, "attributes")
+	if !ok {
+		return nil, false
+	}
+	entries, ok := attributes.([]interface{})
+	if !ok || len(entries) == 0 {
+		return nil, false
+	}
+	fields := make(map[string]struct{}, len(entries))
+	for _, entry := range entries {
+		for _, key := range []string{"attribute", "identifier"} {
+			if raw, ok := ftInfoField(entry, key); ok {
+				if name, ok := toString(raw); ok && name != "" {
+					fields[name] = struct{}{}
+				}
+			}
+		}
+	}
+	return fields, len(fields) > 0
 }
 
 // vectorDimensionFromFTInfo reads the declared dimension of an index's VECTOR

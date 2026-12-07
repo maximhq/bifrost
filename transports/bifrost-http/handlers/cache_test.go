@@ -12,10 +12,12 @@ import (
 // fakeCacheClearer records calls and returns configured errors so the handler
 // branches can be exercised without a real semantic cache plugin.
 type fakeCacheClearer struct {
-	clearByID  func(string) error
-	clearByKey func(string) error
-	idCalls    []string
-	keyCalls   []string
+	clearByID    func(string) error
+	clearByKey   func(string) error
+	clearByAgent func(string) error
+	idCalls      []string
+	keyCalls     []string
+	agentCalls   []string
 }
 
 func (f *fakeCacheClearer) ClearCacheForCacheID(id string) error {
@@ -30,6 +32,14 @@ func (f *fakeCacheClearer) ClearCacheForKey(key string) error {
 	f.keyCalls = append(f.keyCalls, key)
 	if f.clearByKey != nil {
 		return f.clearByKey(key)
+	}
+	return nil
+}
+
+func (f *fakeCacheClearer) ClearCacheForAgent(agent string) error {
+	f.agentCalls = append(f.agentCalls, agent)
+	if f.clearByAgent != nil {
+		return f.clearByAgent(agent)
 	}
 	return nil
 }
@@ -213,6 +223,100 @@ func TestClearCacheByKey_PluginNotLoaded(t *testing.T) {
 
 	ctx := newCacheCtx("cacheKey", "session-42")
 	h.clearCacheByKey(ctx)
+
+	if got := ctx.Response.StatusCode(); got != fasthttp.StatusBadRequest {
+		t.Fatalf("expected 400 when plugin not loaded, got %d", got)
+	}
+	if !strings.Contains(string(ctx.Response.Body()), "semantic_cache plugin is not loaded") {
+		t.Fatalf("expected plugin-not-loaded message, got %s", ctx.Response.Body())
+	}
+}
+
+// -----------------------------------------------------------------------------
+// clearCacheByAgent (DELETE /api/cache/clear-by-agent/{agent})
+// -----------------------------------------------------------------------------
+
+func TestClearCacheByAgent_DecodesAndTrimsThePathAgent(t *testing.T) {
+	clearer := &fakeCacheClearer{}
+	r := router.New()
+	newCacheHandler(t, clearer).RegisterRoutes(r)
+
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Request.Header.SetMethod(fasthttp.MethodDelete)
+	ctx.Request.SetRequestURI("/api/cache/clear-by-agent/%20team%20a%3Aplanner%2Fv2%20")
+	r.Handler(ctx)
+
+	if got := ctx.Response.StatusCode(); got != fasthttp.StatusOK {
+		t.Fatalf("expected 200, got %d body=%s", got, ctx.Response.Body())
+	}
+	if len(clearer.agentCalls) != 1 || clearer.agentCalls[0] != "team a:planner/v2" {
+		t.Fatalf("expected ClearCacheForAgent('team a:planner/v2'), got %q", clearer.agentCalls)
+	}
+	if len(clearer.keyCalls) != 0 || len(clearer.idCalls) != 0 {
+		t.Fatalf("clear-by-agent must call only ClearCacheForAgent, got keys %v ids %v", clearer.keyCalls, clearer.idCalls)
+	}
+}
+
+func TestClearCacheByAgent_RejectsABlankAgent(t *testing.T) {
+	for _, raw := range []string{"", "%20%20"} {
+		clearer := &fakeCacheClearer{}
+		h := newCacheHandler(t, clearer)
+
+		ctx := newCacheCtx("agent", raw)
+		h.clearCacheByAgent(ctx)
+
+		if got := ctx.Response.StatusCode(); got != fasthttp.StatusBadRequest {
+			t.Fatalf("agent %q: expected 400, got %d body=%s", raw, got, ctx.Response.Body())
+		}
+		if !strings.Contains(string(ctx.Response.Body()), "Invalid agent") {
+			t.Fatalf("agent %q: expected 'Invalid agent', got %s", raw, ctx.Response.Body())
+		}
+		if len(clearer.agentCalls) != 0 {
+			t.Fatalf("agent %q: expected no clear, got %v", raw, clearer.agentCalls)
+		}
+	}
+}
+
+func TestClearCacheByAgent_RejectsAnInvalidEncoding(t *testing.T) {
+	clearer := &fakeCacheClearer{}
+	h := newCacheHandler(t, clearer)
+
+	ctx := newCacheCtx("agent", "bad%zzagent")
+	h.clearCacheByAgent(ctx)
+
+	if got := ctx.Response.StatusCode(); got != fasthttp.StatusBadRequest {
+		t.Fatalf("expected 400, got %d body=%s", got, ctx.Response.Body())
+	}
+	if len(clearer.agentCalls) != 0 {
+		t.Fatalf("expected no clear, got %v", clearer.agentCalls)
+	}
+}
+
+func TestClearCacheByAgent_PluginErrorReturns500(t *testing.T) {
+	clearer := &fakeCacheClearer{
+		clearByAgent: func(string) error { return errors.New("vector store down") },
+	}
+	h := newCacheHandler(t, clearer)
+
+	ctx := newCacheCtx("agent", "planner")
+	h.clearCacheByAgent(ctx)
+
+	if got := ctx.Response.StatusCode(); got != fasthttp.StatusInternalServerError {
+		t.Fatalf("expected 500 on plugin error, got %d", got)
+	}
+	if !strings.Contains(string(ctx.Response.Body()), "Failed to clear cache") {
+		t.Fatalf("expected 'Failed to clear cache' in body, got %s", ctx.Response.Body())
+	}
+}
+
+func TestClearCacheByAgent_PluginNotLoaded(t *testing.T) {
+	h, err := NewCacheHandler(func() CacheClearer { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := newCacheCtx("agent", "planner")
+	h.clearCacheByAgent(ctx)
 
 	if got := ctx.Response.StatusCode(); got != fasthttp.StatusBadRequest {
 		t.Fatalf("expected 400 when plugin not loaded, got %d", got)

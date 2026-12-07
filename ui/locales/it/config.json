@@ -130,7 +130,8 @@
 			"ttl": "<b0>x-bf-cache-ttl</b0>: sovrascrivi il TTL solo per questa richiesta.",
 			"threshold": "<b0>x-bf-cache-threshold</b0>: sovrascrivi la soglia di similarità semantica.",
 			"type": "<b0>x-bf-cache-type</b0>: invia <code1>direct</code1> o <code2>semantic</code2> per limitare la ricerca a un solo percorso.",
-			"noStore": "<b0>x-bf-cache-no-store</b0>: <code1>true</code1> per saltare la scrittura della risposta (continua comunque a servire gli hit in cache)."
+			"noStore": "<b0>x-bf-cache-no-store</b0>: <code1>true</code1> per saltare la scrittura della risposta (continua comunque a servire gli hit in cache).",
+			"agent": "<b0>x-bf-cache-agent</b0>: mantiene le voci di questa richiesta con un agente, all'interno della sua chiave di cache. Eliminale con <code1>DELETE /api/cache/clear-by-agent/{agent}</code1>."
 		},
 		"embeddingProviderModel": "Provider e modello di embedding",
 		"configuredProviders": "Provider configurati",

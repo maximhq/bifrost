@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"net/url"
+	"strings"
 
 	"github.com/fasthttp/router"
 	"github.com/maximhq/bifrost/core/schemas"
@@ -15,6 +16,7 @@ import (
 type CacheClearer interface {
 	ClearCacheForCacheID(cacheID string) error
 	ClearCacheForKey(cacheKey string) error
+	ClearCacheForAgent(agent string) error
 }
 
 // CacheClearerResolver returns the currently-loaded cache plugin or nil if
@@ -44,6 +46,7 @@ func NewCacheHandler(resolve CacheClearerResolver) (*CacheHandler, error) {
 func (h *CacheHandler) RegisterRoutes(r *router.Router, middlewares ...schemas.BifrostHTTPMiddleware) {
 	r.DELETE("/api/cache/clear/{cacheId}", lib.ChainMiddlewares(h.clearCache, middlewares...))
 	r.DELETE("/api/cache/clear-by-key/{cacheKey}", lib.ChainMiddlewares(h.clearCacheByKey, middlewares...))
+	r.DELETE("/api/cache/clear-by-agent/{agent}", lib.ChainMiddlewares(h.clearCacheByAgent, middlewares...))
 }
 
 func (h *CacheHandler) clearCache(ctx *fasthttp.RequestCtx) {
@@ -91,6 +94,41 @@ func (h *CacheHandler) clearCacheByKey(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	lib.RecordAuditChange(ctx, "cache.cleared", "cache", cacheKey, cacheKey, nil, map[string]any{"cache_key": cacheKey})
+
+	SendJSON(ctx, map[string]any{
+		"message": "Cache cleared successfully",
+	})
+}
+
+// clearCacheByAgent deletes every entry written by requests scoped to the agent
+// (x-bf-cache-agent), under every cache key. The agent is decoded like a cache
+// key and compared after trimming surrounding whitespace, as the header is.
+func (h *CacheHandler) clearCacheByAgent(ctx *fasthttp.RequestCtx) {
+	plugin := h.resolve()
+	if plugin == nil {
+		SendError(ctx, fasthttp.StatusBadRequest, "semantic_cache plugin is not loaded")
+		return
+	}
+	rawAgent, ok := ctx.UserValue("agent").(string)
+	if !ok {
+		SendError(ctx, fasthttp.StatusBadRequest, "Invalid agent")
+		return
+	}
+	agent, err := url.PathUnescape(rawAgent)
+	if err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, "Invalid agent encoding")
+		return
+	}
+	agent = strings.TrimSpace(agent)
+	if agent == "" {
+		SendError(ctx, fasthttp.StatusBadRequest, "Invalid agent")
+		return
+	}
+	if err := plugin.ClearCacheForAgent(agent); err != nil {
+		SendError(ctx, fasthttp.StatusInternalServerError, "Failed to clear cache")
+		return
+	}
+	lib.RecordAuditChange(ctx, "cache.cleared", "cache", agent, agent, nil, map[string]any{"agent": agent})
 
 	SendJSON(ctx, map[string]any{
 		"message": "Cache cleared successfully",

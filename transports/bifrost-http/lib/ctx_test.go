@@ -307,6 +307,29 @@ func TestConvertToBifrostContext_CacheNoStoreHeaderIgnoresCase(t *testing.T) {
 	}
 }
 
+// TestConvertToBifrostContext_CacheAgentHeader pins x-bf-cache-agent: its value reaches the
+// semantic cache as sent (the plugin trims it), and the header is consumed rather than forwarded
+// to the provider, even under a "*" allowlist.
+func TestConvertToBifrostContext_CacheAgentHeader(t *testing.T) {
+	matcher := NewHeaderMatcher(&configstoreTables.GlobalHeaderFilterConfig{
+		Allowlist: []string{"*"},
+	})
+
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Request.Header.Set("x-bf-cache-agent", " planner ")
+
+	bifrostCtx, cancel := ConvertToBifrostContext(ctx, testHandlerStore{matcher: matcher})
+	defer cancel()
+
+	if got, ok := bifrostCtx.Value(semanticcache.CacheAgentKey).(string); !ok || got != " planner " {
+		t.Errorf("expected cache agent %q, got %q (present=%v)", " planner ", got, ok)
+	}
+	extraHeaders, _ := bifrostCtx.Value(schemas.BifrostContextKeyExtraHeaders).(map[string][]string)
+	if _, ok := extraHeaders["x-bf-cache-agent"]; ok {
+		t.Error("expected x-bf-cache-agent to be consumed, not forwarded as an extra header")
+	}
+}
+
 // TestConvertToBifrostContext_PrefixWildcardDirectForwarding verifies that
 // prefix wildcard patterns like "anthropic-*" work for direct header forwarding
 // (without x-bf-eh- prefix).

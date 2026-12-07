@@ -1418,6 +1418,8 @@ paths:
     $ref: "./paths/management/cache.yaml#/clear-by-cache-id"
   /api/cache/clear-by-key/{cacheKey}:
     $ref: "./paths/management/cache.yaml#/clear-by-cache-key"
+  /api/cache/clear-by-agent/{agent}:
+    $ref: "./paths/management/cache.yaml#/clear-by-agent"
 
   # Vault
   /api/vault/flush-cache:
