@@ -28,7 +28,7 @@ func providerFor(t testing.TB, url string) *gnani.GnaniProvider {
 }
 
 func chatRequest() *schemas.BifrostChatRequest {
-	return &schemas.BifrostChatRequest{Provider: schemas.Gnani, Model: "evon-v3.5", Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("Search for Pune.")}}}, Params: &schemas.ChatParameters{ExtraParams: map[string]any{"enable_thinking": true, "reasoning_budget": 64}}}
+	return &schemas.BifrostChatRequest{Provider: schemas.Gnani, Model: "evon-v3.5", Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("Search for Pune.")}}}, Params: &schemas.ChatParameters{Tools: []schemas.ChatTool{{Type: "web_search"}}, ExtraParams: map[string]any{"enable_thinking": true, "reasoning_budget": 64}}}
 }
 
 const completion = `{"id":"c1","object":"chat.completion","model":"evon-v3.5","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"पुणे [1]","reasoning":"Find the source.","web_search":{"sources":[{"id":1,"title":"Pune","url":"https://example.org/pune","snippet":"City in India"}]}}}],"usage":{"prompt_tokens":3,"completion_tokens":4,"total_tokens":7}}`
@@ -45,6 +45,9 @@ func TestEvonChat(t *testing.T) {
 					t.Error("incorrect authentication scheme")
 				}
 				body, _ := io.ReadAll(r.Body)
+				if gjson.GetBytes(body, "tools.0.type").String() != "web_search" {
+					t.Error("Evon built-in web search tool was dropped")
+				}
 				if gjson.GetBytes(body, "model").String() != "evon-v3.5" || gjson.GetBytes(body, "reasoning_budget").Int() != 64 || !gjson.GetBytes(body, "enable_thinking").Bool() {
 					t.Errorf("unexpected request body %s", body)
 				}
