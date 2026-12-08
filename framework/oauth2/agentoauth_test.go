@@ -382,8 +382,11 @@ func TestAgentSignIn_LaterCallsKeepThePendingAttempt(t *testing.T) {
 	require.NoError(t, err)
 	started, err := store.GetOauthUserSessionByID(ctx, flowID)
 	require.NoError(t, err)
+	bound, err := store.RecordOAuthFlowBrowserBinding(ctx, flowID, started.State, "browser-1")
+	require.NoError(t, err)
+	require.True(t, bound)
 
-	again, againID, err := p.InitiateAgentUserOAuthFlow(ctx, "github", spec, schemas.MCPAuthModeUser, "")
+	again, againID, err := p.InitiateAgentUserOAuthFlow(ctx, "github", spec, schemas.MCPAuthModeUser, "home")
 	require.NoError(t, err)
 	assert.Equal(t, flowID, againID)
 	assert.Equal(t, first.State, again.State)
@@ -391,6 +394,8 @@ func TestAgentSignIn_LaterCallsKeepThePendingAttempt(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, started.State, kept.State, "the attempt in progress keeps its state")
 	assert.Equal(t, started.CodeVerifier, kept.CodeVerifier, "the attempt in progress keeps its verifier")
+	assert.Equal(t, "browser-1", kept.BrowserBindingHash, "the browser that started the attempt still finishes it")
+	assert.Equal(t, "home", kept.Origin, "the attempt returns to where the latest caller is")
 
 	kept.ExpiresAt = time.Now().Add(-time.Minute)
 	require.NoError(t, store.UpdateOauthUserSession(ctx, kept))
@@ -399,6 +404,18 @@ func TestAgentSignIn_LaterCallsKeepThePendingAttempt(t *testing.T) {
 	assert.Equal(t, flowID, renewedID)
 	assert.NotEqual(t, first.State, renewed.State, "an expired attempt is replaced")
 	assert.True(t, renewed.ExpiresAt.After(time.Now()))
+
+	// A callback that claimed the attempt keeps it: renewing it no longer applies.
+	claimed, err := store.ClaimOauthUserSessionByState(ctx, renewed.State)
+	require.NoError(t, err)
+	require.NotNil(t, claimed)
+	applied, err := store.RenewOAuthFlowAttempt(ctx, flowID, renewed.State, &tables.TableMCPOauthFlow{State: "other-state", ExpiresAt: time.Now().Add(time.Minute)})
+	require.NoError(t, err)
+	assert.False(t, applied)
+	unchanged, err := store.GetOauthUserSessionByID(ctx, flowID)
+	require.NoError(t, err)
+	assert.Equal(t, renewed.State, unchanged.State, "the claimed attempt keeps its state")
+	assert.Equal(t, claimed.CodeVerifier, unchanged.CodeVerifier, "the claimed attempt keeps its verifier")
 }
 
 // TestRequirePublicTargetFor_Agent pins that an agent's OAuth requests follow

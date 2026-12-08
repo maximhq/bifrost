@@ -195,9 +195,13 @@ func (s *dcrConfigStore) MarkOauthUserTokenNeedsReauthByID(ctx context.Context, 
 		Updates(map[string]any{"status": "needs_reauth", "status_reason": reason}).Error
 }
 
-func (s *dcrConfigStore) MarkOauthTokenNeedsReauthIfRefreshTokenUnchanged(ctx context.Context, tokenID, redeemedRefreshToken, reason string) (bool, error) {
-	res := s.db.WithContext(ctx).Model(&tables.TableMCPOauthToken{}).
-		Where("id = ? AND status = ? AND refresh_token = ?", tokenID, "active", redeemedRefreshToken).
+func (s *dcrConfigStore) MarkOauthTokenNeedsReauthIfRefreshTokenUnchanged(ctx context.Context, tokenID, redeemedRefreshToken, rejectedAccessToken, reason string) (bool, error) {
+	query := s.db.WithContext(ctx).Model(&tables.TableMCPOauthToken{}).
+		Where("id = ? AND status = ? AND refresh_token = ?", tokenID, "active", redeemedRefreshToken)
+	if rejectedAccessToken != "" {
+		query = query.Where("access_token = ?", rejectedAccessToken)
+	}
+	res := query.
 		Updates(map[string]any{"status": "needs_reauth", "status_reason": reason})
 	return res.RowsAffected > 0, res.Error
 }
@@ -233,6 +237,17 @@ func (s *dcrConfigStore) CreateOauthUserSession(ctx context.Context, flow *table
 
 func (s *dcrConfigStore) UpdateOauthUserSession(ctx context.Context, flow *tables.TableMCPOauthFlow) error {
 	return s.db.WithContext(ctx).Save(flow).Error
+}
+
+// RenewOAuthFlowAttempt mirrors RDBConfigStore's: the attempt's OAuth fields, only while the flow is pending with state.
+func (s *dcrConfigStore) RenewOAuthFlowAttempt(ctx context.Context, id, state string, attempt *tables.TableMCPOauthFlow) (bool, error) {
+	result := s.db.WithContext(ctx).Model(&tables.TableMCPOauthFlow{}).
+		Where("id = ? AND state = ? AND status = ?", id, state, "pending").
+		Updates(map[string]any{
+			"oauth_config_id": attempt.OauthConfigID, "state": attempt.State, "redirect_uri": attempt.RedirectURI, "code_verifier": attempt.CodeVerifier,
+			"expires_at": attempt.ExpiresAt, "issuer": attempt.Issuer, "iss_parameter_supported": attempt.IssParameterSupported, "origin": attempt.Origin,
+		})
+	return result.RowsAffected > 0, result.Error
 }
 
 // RecordOAuthFlowIssuer mirrors RDBConfigStore's: only the issuer, only while the flow is pending with state.
