@@ -70,6 +70,7 @@ module "bifrost" {
   node_count           = var.node_count
   node_machine_type    = var.node_machine_type
   volume_size_gb       = 10
+  network_policy       = var.network_policy
 
   # Managed PostgreSQL for both stores plus generated runtime secrets.
   create_database              = true

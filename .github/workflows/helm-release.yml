@@ -13,11 +13,24 @@ permissions:
   contents: read
 
 jobs:
+  # One publish at a time: each run reads the gh-pages index and writes it back.
+  # Waiting publishes queue (up to 100) instead of replacing each other, so every
+  # pushed chart version gets its own. A run cancelled past that limit, or by
+  # hand, leaves its version unpublished: dispatch this workflow from main to
+  # publish the chart version main holds. The group covers this job only, so
+  # the next publish never waits for the signing job of the one before.
   release:
+    concurrency:
+      group: helm-release
+      cancel-in-progress: false
+      queue: max
     runs-on: builder-8-32
     permissions:
       contents: write
       packages: write
+    outputs:
+      version: ${{ steps.publish.outputs.version }}
+      sha256: ${{ steps.publish.outputs.sha256 }}
     steps:
       - name: Harden Runner
         uses: step-security/harden-runner@fe104658747b27e96e4f7e80cd0a94068e53901d # v2.16.1
@@ -25,12 +38,10 @@ jobs:
           egress-policy: block
           allowed-endpoints: >
             api.github.com:443
-            auth.docker.io:443
             get.helm.sh:443
             ghcr.io:443
             github.com:443
-            registry-1.docker.io:443
-            maximhq.github.io:443
+            pkg-containers.githubusercontent.com:443
             proxy.golang.org:443
             release-assets.githubusercontent.com:443
             storage.googleapis.com:443
@@ -76,67 +87,17 @@ jobs:
           chmod +x .github/workflows/scripts/validate-schema-sync.sh
           .github/workflows/scripts/validate-schema-sync.sh
 
-      - name: Get chart version
-        id: chart-version
-        run: |
-          VERSION=$(grep '^version:' helm-charts/bifrost/Chart.yaml | awk '{print $2}')
-          echo "version=$VERSION" >> $GITHUB_OUTPUT
-          echo "Chart version: $VERSION"
-
-      - name: Check if release exists
-        id: check-release
-        run: |
-          if gh release view "helm-chart-v${{ steps.chart-version.outputs.version }}" &>/dev/null; then
-            echo "exists=true" >> $GITHUB_OUTPUT
-          else
-            echo "exists=false" >> $GITHUB_OUTPUT
-          fi
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Package Helm chart
-        run: |
-          cd helm-charts
-          helm package bifrost
-
-      - name: Create GitHub Release
-        if: steps.check-release.outputs.exists == 'false'
-        run: |
-          cd helm-charts
-          gh release create "helm-chart-v${{ steps.chart-version.outputs.version }}" \
-            bifrost-${{ steps.chart-version.outputs.version }}.tgz \
-            --target ${{ github.sha }} \
-            --title "Helm Chart v${{ steps.chart-version.outputs.version }}" \
-            --notes "Helm chart release for Bifrost v${{ steps.chart-version.outputs.version }}"
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Update Helm repository index
-        run: |
-          cd helm-charts
-          # Download existing index if it exists
-          curl -sLO https://maximhq.github.io/bifrost/helm-charts/index.yaml || true
-          # Merge with new chart only if index.yaml exists
-          if [ -f index.yaml ]; then
-            helm repo index . --url https://github.com/maximhq/bifrost/releases/download/helm-chart-v${{ steps.chart-version.outputs.version }} --merge index.yaml
-          else
-            helm repo index . --url https://github.com/maximhq/bifrost/releases/download/helm-chart-v${{ steps.chart-version.outputs.version }}
-          fi
-
-      - name: Deploy to GitHub Pages
-        uses: step-security/actions-gh-pages@db28a5e317d585916043c4acc5a4319ab3da9275 # v4.0.1
+      # The index comes from the gh-pages branch itself, not the cached page.
+      - name: Checkout gh-pages
         if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/v1.5.0'
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          github_token: ${{ secrets.GITHUB_TOKEN }}
-          publish_dir: ./helm-charts
-          destination_dir: helm-charts
-          keep_files: false
-          enable_jekyll: false
-          user_name: "github-actions[bot]"
-          user_email: "github-actions[bot]@users.noreply.github.com"
+          ref: gh-pages
+          path: gh-pages
+          persist-credentials: false
 
       - name: Login to GitHub Container Registry
-        if: steps.check-release.outputs.exists == 'false'
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/v1.5.0'
         continue-on-error: true
         uses: step-security/docker-login-action@870af644803bf9f204aed474adbad2958fec048b # v4.1.0
         with:
@@ -144,22 +105,100 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Login to Docker Hub
-        if: steps.check-release.outputs.exists == 'false'
-        continue-on-error: true
-        uses: step-security/docker-login-action@870af644803bf9f204aed474adbad2958fec048b # v4.1.0
-        with:
-          username: ${{ secrets.DOCKER_USERNAME }}
-          password: ${{ secrets.DOCKER_PASSWORD }}
+      # Release, OCI copy and Pages directory, all from the released archive's bytes.
+      - name: Publish release, OCI copy and Helm repository index
+        id: publish
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/v1.5.0'
+        run: ./.github/workflows/scripts/update-helm-index.sh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MODE: publish
+          CHART_DIR: helm-charts/bifrost
+          PAGES_DIR: gh-pages/helm-charts
+          OUT_DIR: ${{ runner.temp }}/helm-pages
+          PROTECTED_REF: refs/heads/main refs/heads/v1.5.0
 
-      - name: Push Helm chart as OCI artifact to GHCR
-        if: steps.check-release.outputs.exists == 'false'
-        continue-on-error: true
-        run: |
-          helm push helm-charts/bifrost-${{ steps.chart-version.outputs.version }}.tgz oci://ghcr.io/maximhq/helm-charts
+      - name: Deploy to GitHub Pages
+        uses: step-security/actions-gh-pages@db28a5e317d585916043c4acc5a4319ab3da9275 # v4.0.1
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/v1.5.0'
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_dir: ${{ runner.temp }}/helm-pages
+          destination_dir: helm-charts
+          keep_files: false
+          enable_jekyll: false
+          user_name: "github-actions[bot]"
+          user_email: "github-actions[bot]@users.noreply.github.com"
 
       # - name: Push Helm chart as OCI artifact to Docker Hub
       #   if: steps.check-release.outputs.exists == 'false'
       #   continue-on-error: true
       #   run: |
       #     helm push helm-charts/bifrost-${{ steps.chart-version.outputs.version }}.tgz oci://registry-1.docker.io/maximhq
+
+  # Signs the released archive and the OCI copy. The release job never waits on
+  # this job, and a signing failure leaves the chart release as it is: it shows
+  # as a failed run here, and a rerun adds the missing signature from the same
+  # bytes: the job signs only an archive whose SHA-256 is the one the release
+  # job of this run published. Only runs on main sign, so every signature carries the one identity
+  # the docs give; a chart published from a maintenance branch is not signed.
+  # vars.REQUIRE_SIGNATURES makes the script fail on a missing signature;
+  # vars.SKIP_SIGNING (a reason) skips signing.
+  sign:
+    needs: release
+    if: github.ref == 'refs/heads/main' && needs.release.result == 'success' && needs.release.outputs.version != ''
+    runs-on: builder-8-32
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@fe104658747b27e96e4f7e80cd0a94068e53901d # v2.16.1
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+            fulcio.sigstore.dev:443
+            ghcr.io:443
+            github.com:443
+            pkg-containers.githubusercontent.com:443
+            rekor.sigstore.dev:443
+            release-assets.githubusercontent.com:443
+            tuf-repo-cdn.sigstore.dev:443
+            uploads.github.com:443
+
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Install cosign
+        run: ./.github/workflows/scripts/install-cosign.sh
+
+      - name: Login to GitHub Container Registry
+        uses: step-security/docker-login-action@870af644803bf9f204aed474adbad2958fec048b # v4.1.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Sign the chart archive and OCI copy
+        id: sign
+        run: ./.github/workflows/scripts/sign-helm-chart.sh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CHART_VERSION: ${{ needs.release.outputs.version }}
+          CHART_SHA256: ${{ needs.release.outputs.sha256 }}
+          SIGNING_CUTOFF: "2.1.53"
+          REQUIRE_SIGNATURES: ${{ vars.REQUIRE_SIGNATURES }}
+          SKIP_SIGNING: ${{ vars.SKIP_SIGNING }}
+
+      - name: Report a missing signature
+        if: steps.sign.outputs.signature == 'missing'
+        env:
+          CHART_VERSION: ${{ needs.release.outputs.version }}
+        run: |
+          echo "::error title=Helm chart unsigned::chart ${CHART_VERSION} is released without a signature; rerun this job to sign it"
+          exit 1

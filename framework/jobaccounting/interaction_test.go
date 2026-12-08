@@ -902,3 +902,38 @@ func TestAccountResponseJob_BillsAtTheTimeOfTheCreate(t *testing.T) {
 	require.NotNil(t, pricing.scopes)
 	assert.True(t, pricing.scopes.BilledAt.Equal(created), "billed at %s, want the create's time %s", pricing.scopes.BilledAt, created)
 }
+
+// TestSettledResponsesAndInteractionsReportTheirCachedReads checks that a background response and
+// a finished interaction run, each settled once from the usage its final read reports, tell
+// governance how many of their tokens were prompt cache reads, as a batch's report does, so a rate
+// limit that leaves cached reads out charges them their uncached tokens.
+func TestSettledResponsesAndInteractionsReportTheirCachedReads(t *testing.T) {
+	t.Run("background response", func(t *testing.T) {
+		store := newFakeAccountingStore()
+		reporter := &fakeUsageReporter{}
+		require.NoError(t, store.UpsertProviderJob(context.Background(), responseJob("resp_cached")))
+		finished := storedResponse("resp_cached", "completed", 42000, 9000)
+		finished.Usage.InputTokensDetails = &schemas.ResponsesResponseInputTokens{CachedReadTokens: 30000}
+
+		out := accountResponseInline(t, store, reporter, "node-a", finished)
+		require.NotNil(t, out)
+		require.True(t, out.Accounted)
+		require.Len(t, reporter.reports, 1)
+		assert.Equal(t, int64(51000), reporter.reports[0].TokensUsed)
+		assert.Equal(t, int64(30000), reporter.reports[0].CachedReadTokens, "the response's cached input is reported as cached reads")
+	})
+	t.Run("interaction run", func(t *testing.T) {
+		store := newFakeAccountingStore()
+		reporter := &fakeUsageReporter{}
+		require.NoError(t, store.UpsertProviderJob(context.Background(), interactionJob(t, "run_cached")))
+		run := finishedRun("run_cached", "completed", 361700, 33400)
+		run.Usage.LLMUsage.PromptTokensDetails = &schemas.ChatPromptTokensDetails{CachedReadTokens: 300000}
+
+		out := accountInteractionInline(t, store, reporter, "node-a", run)
+		require.NotNil(t, out)
+		require.True(t, out.Accounted)
+		require.Len(t, reporter.reports, 1)
+		assert.Equal(t, int64(361700+33400), reporter.reports[0].TokensUsed)
+		assert.Equal(t, int64(300000), reporter.reports[0].CachedReadTokens, "the run's cached prompt tokens are reported as cached reads")
+	})
+}

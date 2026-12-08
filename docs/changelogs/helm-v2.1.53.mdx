@@ -15,6 +15,7 @@ description: "Helm v2.1.53 changelog - 2026-12-04"
 - Added `bifrost.warp.virtualKeyId` (`warp.virtual_key_id`): the virtual key Warp's model calls present when the caller has no user identity (the local admin, or no identity provider). An empty string clears the stored key.
 - Added `bifrost.client.objectStorageTags` (`client.object_storage_tags`): tags on log objects in object storage per table (`logs`, `mcp_logs`, `agent_logs`, `relay_logs`), each from a log field or a static/`env.VAR` value, at most 10 per table.
 - Added `bifrost.client.mcpOAuthClientName`, `mcpOAuthClientUri` and `mcpOAuthLogoUri` (`client.mcp_oauth_client_name`, `mcp_oauth_client_uri`, `mcp_oauth_logo_uri`): the name, website and logo Bifrost presents to upstream MCP authorization servers.
+- Reworded the environment variable list in `values-examples/providers-and-virtual-keys.yaml` so secret scanners no longer read it as a key. The variable names are unchanged.
 - `appVersion` is now `2.9.0`.
 
 </Update>
