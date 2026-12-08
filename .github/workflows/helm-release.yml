@@ -12,22 +12,25 @@ on:
 permissions:
   contents: read
 
-# One publish at a time: each run reads the gh-pages index and writes it back.
-# Waiting runs queue (up to 100) instead of replacing each other, so every
-# pushed chart version gets its own publish. A run cancelled past that limit, or
-# by hand, leaves its version unpublished: dispatch this workflow from main to
-# publish the chart version main holds.
-concurrency:
-  group: helm-release
-  cancel-in-progress: false
-  queue: max
-
 jobs:
+  # One publish at a time: each run reads the gh-pages index and writes it back.
+  # Waiting publishes queue (up to 100) instead of replacing each other, so every
+  # pushed chart version gets its own. A run cancelled past that limit, or by
+  # hand, leaves its version unpublished: dispatch this workflow from main to
+  # publish the chart version main holds. The group covers this job only, so
+  # the next publish never waits for the signing job of the one before.
   release:
+    concurrency:
+      group: helm-release
+      cancel-in-progress: false
+      queue: max
     runs-on: builder-8-32
     permissions:
       contents: write
       packages: write
+    outputs:
+      version: ${{ steps.publish.outputs.version }}
+      sha256: ${{ steps.publish.outputs.sha256 }}
     steps:
       - name: Harden Runner
         uses: step-security/harden-runner@fe104658747b27e96e4f7e80cd0a94068e53901d # v2.16.1
@@ -132,3 +135,70 @@ jobs:
       #   continue-on-error: true
       #   run: |
       #     helm push helm-charts/bifrost-${{ steps.chart-version.outputs.version }}.tgz oci://registry-1.docker.io/maximhq
+
+  # Signs the released archive and the OCI copy. The release job never waits on
+  # this job, and a signing failure leaves the chart release as it is: it shows
+  # as a failed run here, and a rerun adds the missing signature from the same
+  # bytes: the job signs only an archive whose SHA-256 is the one the release
+  # job of this run published. Only runs on main sign, so every signature carries the one identity
+  # the docs give; a chart published from a maintenance branch is not signed.
+  # vars.REQUIRE_SIGNATURES makes the script fail on a missing signature;
+  # vars.SKIP_SIGNING (a reason) skips signing.
+  sign:
+    needs: release
+    if: github.ref == 'refs/heads/main' && needs.release.result == 'success' && needs.release.outputs.version != ''
+    runs-on: builder-8-32
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@fe104658747b27e96e4f7e80cd0a94068e53901d # v2.16.1
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+            fulcio.sigstore.dev:443
+            ghcr.io:443
+            github.com:443
+            pkg-containers.githubusercontent.com:443
+            rekor.sigstore.dev:443
+            release-assets.githubusercontent.com:443
+            tuf-repo-cdn.sigstore.dev:443
+            uploads.github.com:443
+
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Install cosign
+        run: ./.github/workflows/scripts/install-cosign.sh
+
+      - name: Login to GitHub Container Registry
+        uses: step-security/docker-login-action@870af644803bf9f204aed474adbad2958fec048b # v4.1.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Sign the chart archive and OCI copy
+        id: sign
+        run: ./.github/workflows/scripts/sign-helm-chart.sh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CHART_VERSION: ${{ needs.release.outputs.version }}
+          CHART_SHA256: ${{ needs.release.outputs.sha256 }}
+          SIGNING_CUTOFF: "2.1.53"
+          REQUIRE_SIGNATURES: ${{ vars.REQUIRE_SIGNATURES }}
+          SKIP_SIGNING: ${{ vars.SKIP_SIGNING }}
+
+      - name: Report a missing signature
+        if: steps.sign.outputs.signature == 'missing'
+        env:
+          CHART_VERSION: ${{ needs.release.outputs.version }}
+        run: |
+          echo "::error title=Helm chart unsigned::chart ${CHART_VERSION} is released without a signature; rerun this job to sign it"
+          exit 1

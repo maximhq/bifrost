@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Two guards on harden-runner egress allowlists:
+# Three guards on harden-runner egress allowlists:
 #
 #   1. every job that runs apt-get under `egress-policy: block` allowlists the
 #      Ubuntu APT hosts it will need;
 #   2. every job that runs the provider harness allowlists each external host
 #      the harness will dial - see the second python block for why that is not
-#      the same set as "the hosts the collection sends requests to".
+#      the same set as "the hosts the collection sends requests to";
+#   3. every job that signs with cosign allowlists the Sigstore hosts.
 #
 # harden-runner's `egress-policy: block` drops every destination absent from
 # `allowed-endpoints`, so a job that shells out to `apt-get update` fails at the
@@ -28,6 +29,8 @@ WORKFLOW_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 REPO_ROOT="$(cd "${WORKFLOW_DIR}/../.." && pwd)"
 export REPO_ROOT
 
+# Every guard runs, whatever the others found; the exit status is the worst.
+STATUS=0
 if [[ $# -gt 0 ]]; then
   FILES=("$@")
 else
@@ -35,7 +38,7 @@ else
   while IFS= read -r f; do FILES+=("$f"); done < <(find "${WORKFLOW_DIR}" -maxdepth 1 -name '*.yml' -o -maxdepth 1 -name '*.yaml' | sort)
 fi
 
-python3 - "${FILES[@]}" <<'PY'
+python3 - "${FILES[@]}" <<'PY' || STATUS=1
 import sys
 import yaml
 
@@ -164,7 +167,7 @@ PY
 # provider fetches, which depends on per-provider API shape and would silently
 # get it wrong. Forcing a human to say which one it is cannot.
 
-python3 - "${FILES[@]}" <<'PY'
+python3 - "${FILES[@]}" <<'PY' || STATUS=1
 import json
 import os
 import re
@@ -956,7 +959,7 @@ PY
 # Jobs that hold keys for other reasons (release, plugin, docker-image tests)
 # dial only the providers they use, so they are not held to every default host.
 
-python3 - "${FILES[@]}" <<'PY'
+python3 - "${FILES[@]}" <<'PY' || STATUS=1
 import os
 import re
 import sys
@@ -1047,3 +1050,47 @@ if failures:
 
 print(f"OK: all {checked} provider-suite blocked-egress job(s) allowlist their providers' default hosts.")
 PY
+
+# ---------------------------------------------------------------------------
+# 3. Sigstore hosts
+# ---------------------------------------------------------------------------
+# Keyless cosign signing asks Fulcio for a certificate, records the signature
+# in Rekor and reads the trust root from the TUF CDN. Under egress-policy: block
+# a job missing any of them fails at signing time, which only a release shows.
+python3 - "${FILES[@]}" <<'PY' || STATUS=1
+import re, sys
+import yaml
+
+SIGSTORE_HOSTS = ("fulcio.sigstore.dev:443", "rekor.sigstore.dev:443", "tuf-repo-cdn.sigstore.dev:443")
+COSIGN_RUN = re.compile(r"(^|[\s/;&|(])cosign\s+(sign|verify|attest)")
+SIGNING_SCRIPTS = ("sign-helm-chart.sh", "sign-docker-image.sh", "release-manifest.sh sign")
+
+failures, checked = [], 0
+for path in sys.argv[1:]:
+    with open(path) as fh:
+        doc = yaml.safe_load(fh) or {}
+    for job_name, job in (doc.get("jobs") or {}).items():
+        steps = [s for s in (job or {}).get("steps") or [] if isinstance(s, dict)]
+        runs = [s.get("run") or "" for s in steps]
+        signs = (any("sigstore/cosign-installer" in (s.get("uses") or "") for s in steps)
+                 or any(COSIGN_RUN.search(r) or any(x in r for x in SIGNING_SCRIPTS) for r in runs))
+        harden = next((s for s in steps if "step-security/harden-runner" in (s.get("uses") or "")), None)
+        if not signs or harden is None:
+            continue
+        with_block = harden.get("with") or {}
+        if str(with_block.get("egress-policy", "")).strip() != "block":
+            continue
+        checked += 1
+        allowed = set((with_block.get("allowed-endpoints") or "").split())
+        missing = [h for h in SIGSTORE_HOSTS if h not in allowed]
+        if missing:
+            failures.append((path, job_name, missing))
+
+for path, job_name, missing in failures:
+    print(f"FAIL {path} :: job '{job_name}' signs with cosign under egress-policy: block "
+          f"but omits {', '.join(missing)}", file=sys.stderr)
+if failures:
+    sys.exit(1)
+print(f"OK: all {checked} signing blocked-egress job(s) allowlist the Sigstore hosts.")
+PY
+exit "$STATUS"

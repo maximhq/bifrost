@@ -786,7 +786,8 @@
                   "deployment-guides/helm/guardrails",
                   "deployment-guides/helm/secret-management",
                   "deployment-guides/helm/cluster",
-                  "deployment-guides/helm/troubleshooting"
+                  "deployment-guides/helm/troubleshooting",
+                  "deployment-guides/helm/verify"
                 ]
               },
               {
