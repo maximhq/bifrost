@@ -108,6 +108,59 @@ const (
 // immediately instead of retrying.
 var errPushConfigMissing = errors.New("push configuration no longer exists")
 
+// errPushSecretsSuspended marks a delivery whose push configuration's callback
+// secrets cannot be sent: the store suspended them (AgentPushConfig.
+// SecretsSuspended), or a secret is a gateway env or vault reference rather
+// than the caller's own value. It is permanent, so the delivery dead-letters
+// immediately.
+var errPushSecretsSuspended = errors.New("push callback secrets are not deliverable")
+
+// checkPushSecretsDeliverable refuses a push configuration the store suspended
+// or whose token or callback credentials are reference-typed. The store never
+// resolves stored push secrets; the reference check keeps any store that does
+// from sending a gateway-owned value to a caller's callback. The error never
+// carries a secret or an identifier (the delivery row already names the agent,
+// task and config). It allocates only on refusal.
+func checkPushSecretsDeliverable(config *schemas.AgentPushConfig) error {
+	reason := config.SecretsSuspended
+	if reason == "" && (config.Token.IsFromSecret() || config.AuthCredentials.IsFromSecret()) {
+		reason = "a callback secret is a gateway env or vault reference, not the caller's value; register the push configuration again"
+	}
+	if reason == "" {
+		return nil
+	}
+	return fmt.Errorf("%w: %s", errPushSecretsSuspended, reason)
+}
+
+// PushConfigPreparer seals a registration's callback secrets and returns the
+// save to run later; an error means they cannot be stored here. Explicit
+// registration calls it before any upstream change.
+type PushConfigPreparer interface {
+	PrepareAgentPushConfig(config *schemas.AgentPushConfig) (func(ctx context.Context) error, error)
+}
+
+// preparePushConfigSave returns the save for one push configuration, sealing
+// its secrets now (PushStore embeds PushConfigPreparer). A store
+// refusal is reported as an invalid request naming the remedy.
+func (m *Manager) preparePushConfigSave(config *schemas.AgentPushConfig) (func(ctx context.Context) error, error) {
+	save, err := m.pushStore.PrepareAgentPushConfig(config)
+	if err != nil {
+		return nil, pushSaveError(err)
+	}
+	return save, nil
+}
+
+// pushSaveError wraps a failure to persist a push configuration. A refusal
+// because the secrets need an encryption key is the client's to fix by
+// configuration, so it is reported as invalid params (a 4xx on REST) with the
+// remedy; other failures stay internal.
+func pushSaveError(err error) error {
+	if errors.Is(err, schemas.ErrAgentPushSecretsNeedEncryptionKey) {
+		return fmt.Errorf("%w: %w", a2a.ErrInvalidParams, err)
+	}
+	return fmt.Errorf("persist push configuration: %w", err)
+}
+
 // PushStore is the durable persistence contract for the push relay, declared
 // here (like Store) so core does not depend on the framework config store. The
 // config-store getters report a missing row as (nil, nil) so this package needs
@@ -115,6 +168,7 @@ var errPushConfigMissing = errors.New("push configuration no longer exists")
 // Store that does not implement it simply leaves push notifications
 // unsupported and unadvertised.
 type PushStore interface {
+	PushConfigPreparer
 	SaveAgentPushConfig(ctx context.Context, config *schemas.AgentPushConfig) error
 	// BindAgentPushConfigTask attaches a task id to a pending embedded push
 	// config identified by its ingress token hash and exact internal pending
@@ -339,6 +393,13 @@ func (m *Manager) createPushConfig(ctx context.Context, client sdkClient, agentN
 	if err != nil {
 		return nil, err
 	}
+	// Seal the secrets before the upstream call: a refusal must leave an
+	// existing registration untouched on both sides.
+	stored := storedPushConfig(agentName, string(config.TaskID), config.ID, hash, config)
+	save, err := m.preparePushConfigSave(stored)
+	if err != nil {
+		return nil, err
+	}
 	callStart := time.Now()
 	created, err := client.CreateTaskPushConfig(ctx, &a2a.PushConfig{
 		Tenant: config.Tenant,
@@ -355,15 +416,15 @@ func (m *Manager) createPushConfig(ctx context.Context, client sdkClient, agentN
 	if created != nil && created.ID != "" {
 		configID = created.ID
 	}
-	stored := storedPushConfig(agentName, string(config.TaskID), configID, hash, config)
+	stored.ConfigID = configID
 	phase := startPhaseSpan(schemas.NewBifrostContext(ctx, schemas.NoDeadline), "a2a.push.db.save")
-	saveErr := m.pushStore.SaveAgentPushConfig(ctx, stored)
+	saveErr := save(ctx)
 	endPhaseSpan(phase)
 	if err := saveErr; err != nil {
 		rollbackStart := time.Now()
 		_ = client.DeleteTaskPushConfig(ctx, &a2a.DeleteTaskPushConfigRequest{TaskID: config.TaskID, ID: configID})
 		schemas.AddUpstreamLatency(ctx, time.Since(rollbackStart))
-		return nil, fmt.Errorf("persist push configuration: %w", err)
+		return nil, pushSaveError(err)
 	}
 	return redactedPushConfig(stored), nil
 }
@@ -426,7 +487,7 @@ func (h *proxyRequestHandler) rewriteEmbeddedPushConfig(ctx context.Context, req
 	saveErr := m.pushStore.SaveAgentPushConfig(ctx, stored)
 	endPhaseSpan(phase)
 	if err := saveErr; err != nil {
-		return nil, fmt.Errorf("persist push configuration: %w", err)
+		return nil, pushSaveError(err)
 	}
 	req.Config.PushConfig = &a2a.PushConfig{
 		Tenant: original.Tenant,
@@ -870,6 +931,9 @@ func (r *pushRelay) deliver(delivery *schemas.AgentPushDelivery, leaseUntil time
 			err = errPushConfigMissing
 		}
 		if err == nil {
+			err = checkPushSecretsDeliverable(config)
+		}
+		if err == nil {
 			err = m.sendPushDownstream(gateCtx, config, delivery.Payload)
 		}
 		if err != nil {
@@ -891,7 +955,7 @@ func (r *pushRelay) deliver(delivery *schemas.AgentPushDelivery, leaseUntil time
 	case err == nil:
 		delivery.Status = schemas.AgentPushDeliveryStatusDelivered
 		delivery.LastError = ""
-	case errors.Is(err, errPushConfigMissing) || delivery.Attempts >= pushMaxAttempts:
+	case errors.Is(err, errPushConfigMissing) || errors.Is(err, errPushSecretsSuspended) || delivery.Attempts >= pushMaxAttempts:
 		delivery.Status = schemas.AgentPushDeliveryStatusDead
 		delivery.LastError = bounded(err.Error())
 		if m.logger != nil {
