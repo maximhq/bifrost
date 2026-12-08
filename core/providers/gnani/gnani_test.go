@@ -253,6 +253,8 @@ func TestGnani(t *testing.T) {
 	// asks for 25,000 output tokens. Evon can emit thinking before text and has plan-specific limits.
 	for _, effort := range []string{"none", "low"} {
 		t.Run("Streaming/"+effort, func(t *testing.T) {
+			// This account allows one request per second, with a burst of two.
+			time.Sleep(time.Second)
 			streamCtx, cancel := schemas.NewBifrostContextWithTimeout(ctx, 45*time.Second)
 			defer cancel()
 			req := &schemas.BifrostChatRequest{
@@ -286,7 +288,10 @@ func TestGnani(t *testing.T) {
 			require.Contains(t, answer.String(), "42")
 			require.Equal(t, effort != "none", thinking.Len() > 0)
 
-			events, bErr := client.ResponsesStreamRequest(streamCtx, req.ToResponsesRequest())
+			time.Sleep(time.Second)
+			responsesCtx, stop := schemas.NewBifrostContextWithTimeout(ctx, 45*time.Second)
+			defer stop()
+			events, bErr := client.ResponsesStreamRequest(responsesCtx, req.ToResponsesRequest())
 			require.Nil(t, bErr)
 			answer.Reset()
 			completed := false
