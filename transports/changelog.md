@@ -32,6 +32,10 @@
 
 ## 🗄️ Database Migrations
 
+<Warning>
+This release changes the log tables. `logs_add_object_store_id_column` adds `object_store_id` to `logs`, `mcp_tool_logs`, `agent_logs` and `relay_logs`. `logs_add_safeguards_column` adds `safeguards` to `logs`. `relay_logs_widen_job_id` widens `relay_logs.job_id`. Bifrost handles concurrent access on the application side, but on large log tables these changes still take locks and add load. Deploy during a low-traffic window.
+</Warning>
+
 - **add_object_storage_tags_json_column** - Adds `object_storage_tags_json` to `config_client`. Reversible: rollback drops the column.
 - **add_relay_routes_table** - Creates `config_relay_routes` and copies each relay's routes into it with stable IDs. Reversible: rollback folds the routes back into each relay's config and drops the table.
 - **add_relay_grant_routes_column** - Adds `routes` to `governance_virtual_key_relay_grants`. Reversible: rollback drops the column.
