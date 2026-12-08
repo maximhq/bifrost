@@ -90,7 +90,7 @@ func refreshesOnConnectRejection(credStore schemas.MCPCredentialStore, config *s
 		return false
 	}
 	switch config.AuthType {
-	case schemas.MCPAuthTypePerUserOauth, schemas.MCPAuthTypeTokenExchange, schemas.MCPAuthTypeOauth, schemas.MCPAuthTypeAWSSigV4:
+	case schemas.MCPAuthTypePerUserOauth, schemas.MCPAuthTypeTokenExchange, schemas.MCPAuthTypeOauth, schemas.MCPAuthTypeClientCredentials, schemas.MCPAuthTypeAWSSigV4:
 		return true
 	}
 	return false
@@ -189,7 +189,7 @@ func (m *MCPManager) dialClientConn(ctx *schemas.BifrostContext, state *schemas.
 		initRequest := mcp.InitializeRequest{
 			Params: mcp.InitializeParams{
 				ProtocolVersion: mcp.LATEST_PROTOCOL_VERSION,
-				Capabilities:    bifrostClientCapabilities,
+				Capabilities:    clientCapabilitiesFor(config),
 				ClientInfo: mcp.Implementation{
 					Name:    fmt.Sprintf("Bifrost-%s-user", config.Name),
 					Version: "1.0.0",
@@ -330,6 +330,9 @@ func (m *MCPManager) dialClientConn(ctx *schemas.BifrostContext, state *schemas.
 		// Plugin short-circuited connect with a synthetic success response and
 		// no live transport — we have nothing to execute against.
 		return nil, nil, "", fmt.Errorf("ephemeral MCP connection was short-circuited by plugin for %s", config.Name)
+	}
+	if ctx.Value(schemas.BifrostContextKeyMCPProgressReporter) != nil {
+		relayProgress(tempClient)
 	}
 
 	release := func() {
@@ -767,11 +770,12 @@ func (m *MCPManager) reconnect(id string, dialCtx context.Context) error {
 	return m.connectToMCPClientWithin(dialCtx, dialCtx, config)
 }
 
-// writeBackDiscovery installs a discovery found over an existing connection (the checker,
-// RefreshClientTools) and fires the change callback on a genuine change. A connGeneration
-// mismatch means a reconnect replaced the connection meanwhile, so the result is dropped. State is
-// left to the connection checker. Instructions are only replaced when instructionsKnown (the
-// discovery ran initialize). Returns whether the write landed.
+// writeBackDiscovery installs a discovery found over an existing connection or a per-call dial
+// (the checker, RefreshClientTools) and fires the change callback on a genuine change. A
+// connGeneration mismatch means the connection or the client's credentials were replaced
+// meanwhile, so the result is dropped. State is left to the connection checker. Instructions are
+// only replaced when instructionsKnown (the discovery ran initialize). Returns whether the write
+// landed.
 func (m *MCPManager) writeBackDiscovery(clientID string, connGeneration uint64, discovery *schemas.MCPDiscovery, instructionsKnown bool) bool {
 	// Precompute serialized JSON before the lock (see precomputeToolSerialization),
 	// so per-request logging/marshal reuse the bytes and the manager mutex isn't
@@ -787,7 +791,7 @@ func (m *MCPManager) writeBackDiscovery(clientID string, connGeneration uint64, 
 	}
 	if clientState.ConnGeneration != connGeneration {
 		m.mu.Unlock()
-		m.logger.Debug("%s Skipping tool write-back for %s: connection was replaced during discovery", MCPLogPrefix, clientID)
+		m.logger.Debug("%s Skipping tool write-back for %s: the connection or the client's credentials were replaced during discovery", MCPLogPrefix, clientID)
 		return false
 	}
 	installed := &schemas.MCPDiscovery{
@@ -1409,7 +1413,7 @@ func (m *MCPManager) verifyPerUserOAuthConnection(ctx context.Context, config *s
 		initRequest := mcp.InitializeRequest{
 			Params: mcp.InitializeParams{
 				ProtocolVersion: mcp.LATEST_PROTOCOL_VERSION,
-				Capabilities:    bifrostClientCapabilities,
+				Capabilities:    clientCapabilitiesFor(config),
 				ClientInfo: mcp.Implementation{
 					Name:    fmt.Sprintf("Bifrost-%s-verify", config.Name),
 					Version: "1.0.0",
@@ -1595,7 +1599,7 @@ func (m *MCPManager) verifyHeadersConnection(ctx context.Context, config *schema
 		initRequest := mcp.InitializeRequest{
 			Params: mcp.InitializeParams{
 				ProtocolVersion: mcp.LATEST_PROTOCOL_VERSION,
-				Capabilities:    bifrostClientCapabilities,
+				Capabilities:    clientCapabilitiesFor(config),
 				ClientInfo: mcp.Implementation{
 					Name:    fmt.Sprintf("Bifrost-%s-verify", config.Name),
 					Version: "1.0.0",
@@ -1694,11 +1698,11 @@ func (m *MCPManager) discoverWithHeaders(ctx context.Context, config *schemas.MC
 		authType = schemas.MCPAuthTypeHeaders
 	}
 	switch authType {
-	case schemas.MCPAuthTypePerUserOauth, schemas.MCPAuthTypeTokenExchange, schemas.MCPAuthTypeOauth:
-		// All three resolve to a bearer credential (the retained bootstrap
-		// token, a client-credentials token for token exchange, or the
-		// shared oauth token), so they share the bearer-based one-shot
-		// verification path.
+	case schemas.MCPAuthTypePerUserOauth, schemas.MCPAuthTypeTokenExchange, schemas.MCPAuthTypeOauth, schemas.MCPAuthTypeClientCredentials:
+		// All resolve to a bearer credential (the retained bootstrap token,
+		// a client-credentials token for token exchange, the shared oauth
+		// token, or a client_credentials grant token), so they share the
+		// bearer-based one-shot verification path.
 		accessToken := strings.TrimPrefix(headers.Get("Authorization"), "Bearer ")
 		if accessToken == "" {
 			return nil, fmt.Errorf("admin credential resolved no access token")
@@ -1719,6 +1723,9 @@ func (m *MCPManager) discoverWithHeaders(ctx context.Context, config *schemas.MC
 // SetClientDiscovery installs a discovery discovered outside client creation: per-user verification,
 // per-call discovery, or a cluster peer's stored result. A client that was in pending_verification
 // also gets its connection checker started here.
+//
+// On a per-call client the install also moves ConnGeneration, so a check or refresh that began
+// before it drops its tools and state instead of writing them over this discovery.
 func (m *MCPManager) SetClientDiscovery(clientID string, discovery *schemas.MCPDiscovery) {
 	if discovery == nil {
 		discovery = &schemas.MCPDiscovery{}
@@ -1760,6 +1767,15 @@ func (m *MCPManager) SetClientDiscovery(clientID string, discovery *schemas.MCPD
 	// this process must stop reading the client as unverified too, even before
 	// the row is loaded again. The discovery itself is the discovery store's.
 	client.pendingVerification = false
+	// A per-call client is checked and refreshed with whatever credential was
+	// current when that check began. This discovery supersedes any such check
+	// still in flight, so the generation moves and the check's tools and state
+	// are dropped when it finishes. A sticky client keeps its generation,
+	// connected or not: it identifies the connection to the writers bound to
+	// it, and only a dial or a teardown moves it.
+	if client.Conn == nil && m.credStore.RequiresPerCallConnection(config) {
+		client.ConnGeneration++
+	}
 	markClientHealthy(client)
 	m.logger.Debug("%s Set %d tools on client '%s'", MCPLogPrefix, len(tools), client.Name)
 	fire := m.discoveryChanged(client, clientID)
@@ -2808,10 +2824,20 @@ func (m *MCPManager) UpdateClientCredentials(id string) (retErr error) {
 		isDisabled := client.State == schemas.MCPConnectionStateDisabled
 		m.mu.RUnlock()
 		switch newConfig.AuthType {
-		case schemas.MCPAuthTypeOauth, schemas.MCPAuthTypeHeaders, schemas.MCPAuthTypeNone, schemas.MCPAuthTypeAWSSigV4:
+		case schemas.MCPAuthTypeOauth, schemas.MCPAuthTypeHeaders, schemas.MCPAuthTypeNone, schemas.MCPAuthTypeClientCredentials, schemas.MCPAuthTypeAWSSigV4:
 			if isDisabled {
 				return fmt.Errorf("client uses per-call connections; there is no persistent connection to update: %w", schemas.ErrMCPReconnectNotApplicable)
 			}
+			// The credential swap counts as a connection swap: a check or refresh
+			// that captured the generation from the previous record drops its
+			// result instead of installing tools found with the old credentials.
+			// It moves before the discovery, so a result from the old record is
+			// dropped even when this discovery fails.
+			m.mu.Lock()
+			if cs, exists := m.clientMap[id]; exists {
+				cs.ConnGeneration++
+			}
+			m.mu.Unlock()
 			discovery, discErr := m.performAdminToolDiscovery(m.ctx, newConfig, 0)
 			if discErr != nil {
 				return fmt.Errorf("credentials updated but tool discovery with them failed for MCP client %s: %w", newConfig.Name, discErr)
@@ -3276,7 +3302,7 @@ func (m *MCPManager) connectToMCPClientWithin(dialCtx, requestCtx context.Contex
 		extInitRequest := mcp.InitializeRequest{
 			Params: mcp.InitializeParams{
 				ProtocolVersion: mcp.LATEST_PROTOCOL_VERSION,
-				Capabilities:    bifrostClientCapabilities,
+				Capabilities:    clientCapabilitiesFor(config),
 				ClientInfo: mcp.Implementation{
 					Name:    fmt.Sprintf("Bifrost-%s", config.Name),
 					Version: "1.0.0",
@@ -3368,6 +3394,7 @@ func (m *MCPManager) connectToMCPClientWithin(dialCtx, requestCtx context.Contex
 		if listChanges(initResult) {
 			toolChanges = m.newToolChangeListener(config.ID, externalClient)
 		}
+		relayProgress(externalClient)
 		// Retrieve tools from the external server through the list_tools plugin gate.
 		// Use a bounded timeout context to prevent indefinite hangs during tool retrieval.
 		// For STDIO/SSE, ctx is longLivedCtx (no timeout), so we create a separate one here.

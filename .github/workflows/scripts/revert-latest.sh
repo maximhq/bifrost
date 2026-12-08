@@ -74,4 +74,10 @@ if ! sync_with_retry "s3://$R2_BUCKET/bifrost/$VERSION/" "s3://$R2_BUCKET/bifros
   exit 1
 fi
 
+# sync leaves a file alone when its size matches and the copy on latest/ is
+# newer, which is the case for the checksum and signature files of a newer
+# release. Copy every file of the version, so latest/ holds exactly its bytes.
+aws s3 cp "s3://$R2_BUCKET/bifrost/$VERSION/" "s3://$R2_BUCKET/bifrost/latest/" --recursive \
+  --endpoint-url "$R2_ENDPOINT" --profile "${R2_AWS_PROFILE:-R2}" --no-progress
+
 echo "🎉 Successfully reverted latest to version $VERSION"

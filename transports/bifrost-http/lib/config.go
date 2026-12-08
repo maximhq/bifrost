@@ -1358,6 +1358,9 @@ func LoadConfig(ctx context.Context, configDirPath string) (*Config, error) {
 	for _, problem := range unresolvedInjectedTools(config.boot.providers, config.boot.mcpClientExists) {
 		logger.Warn("%s; requests to this provider are sent without it until the client exists", problem)
 	}
+	for _, line := range bedrockKeysRefusingCallerBuckets(config.boot.providers, config.boot.providerKeys) {
+		logger.Warn("%s", line)
+	}
 	// 7. Webhook endpoints
 	loadWebhooksConfig(ctx, config, &configData)
 	// 7a. Relays (before governance, whose virtual keys may grant them)
@@ -10765,6 +10768,40 @@ func unresolvedInjectedTools(providers map[schemas.ModelProvider]configstore.Pro
 	}
 	sort.Strings(problems)
 	return problems
+}
+
+// bedrockKeysRefusingCallerBuckets returns one line per Bedrock provider (or custom provider built
+// on it) naming its keys that list no buckets in batch_s3_config and do not set allow_any_bucket.
+// Such a key refuses every S3 location a virtual-key caller names (file, batch and s3:// media
+// requests), so operators who relied on naming buckets per request learn at boot which keys
+// changed and the two ways to allow them. keys are boot's, held apart from the provider configs.
+// Lines and names are sorted so the boot log is stable.
+func bedrockKeysRefusingCallerBuckets(providers map[schemas.ModelProvider]configstore.ProviderConfig, keys map[schemas.ModelProvider][]schemas.Key) []string {
+	var lines []string
+	for provider, config := range providers {
+		base := provider
+		if config.CustomProviderConfig != nil && config.CustomProviderConfig.BaseProviderType != "" {
+			base = config.CustomProviderConfig.BaseProviderType
+		}
+		if base != schemas.Bedrock {
+			continue
+		}
+		var names []string
+		for _, key := range keys[provider] {
+			if key.BedrockKeyConfig != nil && key.BedrockKeyConfig.BatchS3Config != nil &&
+				(len(key.BedrockKeyConfig.BatchS3Config.Buckets) > 0 || key.BedrockKeyConfig.BatchS3Config.AllowAnyBucket) {
+				continue
+			}
+			names = append(names, strconv.Quote(key.Name))
+		}
+		if len(names) == 0 {
+			continue
+		}
+		sort.Strings(names)
+		lines = append(lines, fmt.Sprintf("provider %s keys %s list no buckets in batch_s3_config: virtual-key requests that name an S3 location with these keys are refused; list the buckets in batch_s3_config.buckets, or set batch_s3_config.allow_any_bucket to accept any bucket", provider, strings.Join(names, ", ")))
+	}
+	sort.Strings(lines)
+	return lines
 }
 
 // ValidateCustomProviderUpdate validates that immutable fields in CustomProviderConfig are not changed during updates

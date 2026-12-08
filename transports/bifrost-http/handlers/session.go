@@ -268,21 +268,32 @@ func (h *SessionHandler) logout(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusForbidden, "Authentication is not enabled")
 		return
 	}
-	// Get token from Authorization header
-	token := string(ctx.Request.Header.Peek("Authorization"))
-	token = strings.TrimPrefix(token, "Bearer ")
-
-	// If no token in header, try to get from cookie
-	if token == "" {
-		token = string(ctx.Request.Header.Cookie("token"))
+	// The Authorization header carries its own credential and ends the session it names, from
+	// anywhere. The browser's cookies (the dashboard session, whose session this ends when no
+	// header is sent, and the setup session) ride on requests any same-site page makes, so using
+	// them as the credential or expiring them must come from the dashboard. A request with a
+	// header from another site ends that session and leaves the cookies alone. With no header
+	// and neither cookie there is nothing to end or expire, and the logout is a no-op.
+	token := strings.TrimPrefix(string(ctx.Request.Header.Peek("Authorization")), "Bearer ")
+	cookieToken := string(ctx.Request.Header.Cookie("token"))
+	if cookieToken != "" || len(ctx.Request.Header.Cookie(SetupSessionCookie)) > 0 {
+		if !isCookieSessionOtherOrigin(ctx, h.live.Singletons.ClientSettings.Get().AllowedOrigins) {
+			setSessionTokenCookie(ctx, "", time.Now().Add(-time.Hour*24*30))
+			// Drop any setup session as well, so a later return to the setup lock (auth
+			// disabled again) cannot be re-entered with a cookie from before.
+			setSetupSessionCookie(ctx, "", time.Now().Add(-time.Hour))
+		} else if token == "" {
+			message := cookieSessionOtherOriginMessage
+			if cookieToken == "" {
+				message = setupSessionOtherOriginMessage
+			}
+			SendError(ctx, fasthttp.StatusForbidden, message)
+			return
+		}
 	}
-
-	// clear token from cookies
-	setSessionTokenCookie(ctx, "", time.Now().Add(-time.Hour*24*30))
-
-	// Drop any setup session as well, so a later return to the setup lock (auth disabled
-	// again) cannot be re-entered with a cookie from before.
-	setSetupSessionCookie(ctx, "", time.Now().Add(-time.Hour))
+	if token == "" {
+		token = cookieToken
+	}
 
 	// delete session from database if token exists
 	if token != "" {

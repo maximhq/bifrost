@@ -11474,6 +11474,70 @@ const PUD59 = folder("PUD-59 A refresh that loses to a newer sign-in keeps the n
   pudVKDelete("PUD-59", "pud59", "a"),
 ]);
 
+// ADM-91 sits here, after the race helpers it uses.
+const adm91OnMcp = "tools.filter(function (t) { return t.name.indexOf('adm91_k-') === 0; }).map(function (t) { return t.name; }).sort()";
+const ADM91 = folder("ADM-91 A refresh that loses to a header edit keeps the edit's tools", "Setup: admin credentials; fleet server adm91 identifies callers by X-Key: old sees echo_tool and old_tool, new sees echo_tool, add_tool and new_tool; client adm91-k, auth headers with X-Key old, per call on adm91; a gate holds old's tools/list. refresh-tools is sent; while its discovery waits at the gate, the client's headers are changed to X-Key new; then the gate opens.", [
+  ...freshServer("ADM-91", "adm91", ["echo_tool"]),
+  mockAuth("ADM-91", "adm91", "setup: adm91 identifies callers by X-Key", { identity_header: "X-Key" }),
+  overlay("ADM-91", "adm91", "old", ["echo_tool", "old_tool"]),
+  overlay("ADM-91", "adm91", "new", ["echo_tool", "add_tool", "new_tool"]),
+  createClient("ADM-91", httpClient("adm91-k", "adm91_k", "adm91", { auth_type: "headers", headers: { "X-Key": "old" }, tools_to_execute: ["*"] }), "setup: create the headers client"),
+  getClient("ADM-91", "adm91-k", "control: the client holds old's tools", [clientState("healthy"), toolNamesAre(["echo_tool", "old_tool"])]),
+  gatesSet("ADM-91", "adm91", { name: "g91", method: "tools/list", identity: "old" }),
+  race("ADM-91", "refresh-tools waits at the gate while the headers change to X-Key new", "adm91", "g91", { method: "POST", url: "{{base_url}}/api/mcp/client/adm91-k/refresh-tools", header: ADMIN_H },
+    [sendStep({ method: "PUT", url: "{{base_url}}/api/mcp/client/adm91-k", header: { ...ADMIN_H, ...JSON_H }, body: { headers: { "X-Key": "new" } } })], "adm91_race",
+    [raceHeld("adm91_race"), raceStep("adm91_race", 0, 200),
+      A.custom("the edit answered status success, message \"MCP client edited successfully\"", [RACE("adm91_race"), "var edit = JSON.parse((race.steps[0] || {}).body);", "pm.expect([edit.status, edit.message], 'race: ' + JSON.stringify(race)).to.eql(['success', 'MCP client edited successfully']);"]),
+      raceFirst("adm91_race", "refresh-tools answered 200, status success, message \"MCP client tools refreshed successfully\", with the 3 tools the edit installed", ["pm.expect(first.code, 'race: ' + JSON.stringify(race)).to.equal(200);", "pm.expect(JSON.parse(first.body), 'race: ' + JSON.stringify(race)).to.eql({ message: 'MCP client tools refreshed successfully', status: 'success', tool_count: 3 });"])]),
+  getClient("ADM-91", "adm91-k", "the client is healthy with new's tools and no last_failure", [clientState("healthy"), toolNamesAre(["add_tool", "echo_tool", "new_tool"]),
+    A.custom("there is no last_failure", ["pm.expect(pm.response.json().clients[0].last_failure == null, 'body: ' + pm.response.text()).to.equal(true);"])]),
+  request("ADM-91", "/mcp lists new's tools", "POST", "/mcp", {
+    noAuth: true, raw: JSON.stringify(listMsg), headers: [MCP_ACCEPT], pre: pollMcpList(`JSON.stringify(${adm91OnMcp}) === '["adm91_k-add_tool","adm91_k-echo_tool","adm91_k-new_tool"]'`),
+    asserts: [A.status(200), A.custom("adm91_k's tools are exactly [\"adm91_k-add_tool\",\"adm91_k-echo_tool\",\"adm91_k-new_tool\"]", [
+      "var tools = pm.response.json().result.tools;",
+      `pm.expect(${adm91OnMcp}, 'body: ' + pm.response.text()).to.eql(["adm91_k-add_tool", "adm91_k-echo_tool", "adm91_k-new_tool"]);`,
+    ])],
+  }),
+  gatesClear("ADM-91", "adm91"),
+  deleteClient("ADM-91", "adm91-k"),
+]);
+
+// FETCH_SITE_OTHER_SITE is the Sec-Fetch-Site value a browser sends for a request a page on another site made.
+const FETCH_SITE_OTHER_SITE = "cross-site";
+// adm92Write sends POST /api/mcp/client as a browser holding the admin's session cookie would: the cookie is the
+// only credential, with the given Origin and Sec-Fetch-Site. A write from another origin that is let through creates the
+// client; the step after each refused write asserts it does not exist, and only then is it removed.
+const adm92Write = (title, clientId, origin, fetchSite, asserts) => request("ADM-92", title, "POST", "/api/mcp/client", {
+  noAuth: true, noCookies: true,
+  body: httpClient(clientId, clientId.replace(/-/g, "_"), "adm92", { tools_to_execute: ["*"] }),
+  pre: ["pm.variables.set('adm92_own_origin', pm.variables.get('base_url').replace(/^(https?:\\/\\/[^/]+).*$/, '$1'));"],
+  headers: [{ key: "Cookie", value: "token={{admin_cookie}}" }, { key: "Origin", value: origin }, { key: "Sec-Fetch-Site", value: fetchSite }],
+  asserts,
+});
+// adm92Absent asserts, right after a refused write and before any cleanup, that the client list exists and holds no
+// client clientId.
+const adm92Absent = (clientId) => request("ADM-92", `no client ${clientId} was created`, "GET", `/api/mcp/clients?server=${clientId}`, {
+  asserts: [A.status(200), A.custom("the client list is returned and holds no client", [
+    "var clients = pm.response.json().clients;",
+    "pm.expect(clients, 'body: ' + pm.response.text()).to.be.an('array');",
+    "pm.expect(clients.length, 'body: ' + pm.response.text()).to.equal(0);",
+  ])],
+});
+const ADM92 = folder("ADM-92 A cookie-authenticated client write from another site is refused", "Setup: dashboard auth on; the admin logs in and holds the session cookie; fleet server adm92 serves echo_tool. Each write carries only the cookie, as a browser does. A page on another site (https://other.example, with Sec-Fetch-Site naming another site) and a page on another localhost port (Sec-Fetch-Site same-site) are refused with 403 and create nothing; the dashboard's own same-origin write succeeds.", [
+  ...freshServer("ADM-92", "adm92", ["echo_tool"]),
+  adminLogin("ADM-92"),
+  adm92Write("Origin https://other.example on another site is refused", "adm92-x", "https://other.example", FETCH_SITE_OTHER_SITE, [A.status(403)]),
+  adm92Absent("adm92-x"),
+  deleteIfPresent("ADM-92", "adm92-x"),
+  adm92Write("another localhost port (http://localhost:1, same-site) is refused", "adm92-p", "http://localhost:1", "same-site", [A.status(403)]),
+  adm92Absent("adm92-p"),
+  deleteIfPresent("ADM-92", "adm92-p"),
+  adm92Write("control: the dashboard's own origin (same-origin) creates the client", "adm92-o", "{{adm92_own_origin}}", "same-origin", [A.status(200)]),
+  getClient("ADM-92", "adm92-o", "control: the same-origin client exists", []),
+  deleteClient("ADM-92", "adm92-o"),
+  adminLogout("ADM-92"),
+]);
+
 const PUD60 = folder("PUD-60 can_refresh and refusals on header rows", `Setup: ${HDOOR_TEXT("pud60")} with VK-A signed in and VK-B's flow left pending; pud60u, as pud60 with per_user_discovery unset, VK-A signed in through a header flow; pud60s, the same unset client where session pud60-sess signed in, then per_user_discovery turned on; HDOOR(pud60k) with VK-C signed in, then header key x-extra added; HDOOR(pud60p) with VK-D signed in, then per_user_discovery turned off and on again, which leaves it awaiting verification.`, [
   ...hdoor("PUD-60", "pud60"),
   ...hdoor("PUD-60", "pud60u", { flag: false }),
@@ -12562,20 +12626,47 @@ const AUTH66_KEY = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM4
 const AUTH66_PUB = "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEe59J7+bOWtGLH4hTI0PvqgbZfnZM\nGt/NdK6ZgGoPLYbkg12NrbWCYpMF9UIeu7U4jiQYRhfX3hgzWpQpQvs3zw==\n-----END PUBLIC KEY-----\n";
 const ccBody = (clientId, name, server, cc) => httpClient(clientId, name, server, { auth_type: "client_credentials", client_credentials: cc, tools_to_execute: ["*"] });
 // ccTokens checks clientId's client_credentials token requests sent with clientAuth: at least one, each 200, each
-// with resource the mock path resourcePath ("" for none).
-const ccTokens = (clientId, clientAuth, resourcePath) => A.custom(`${clientId}'s ${clientAuth} token requests succeeded, resource ${resourcePath === "" ? "omitted" : resourcePath}`, [
+// with resource the mock path resourcePath ("" for none). With forResource set it checks only the requests for
+// that resource, for a clientId that Bifrost clients of several resources share.
+const ccTokens = (clientId, clientAuth, resourcePath, forResource = false) => A.custom(`${clientId}'s ${clientAuth} token requests ${forResource ? "for this resource " : ""}succeeded, resource ${resourcePath === "" ? "omitted" : resourcePath}`, [
   `var want = ${resourcePath === "" ? "''" : `pm.variables.get('chaos_url') + ${lit(resourcePath)}`};`,
-  `var r = pm.response.json().oauth.log.filter(function (e) { return e.endpoint === 'token' && e.grant_type === 'client_credentials' && e.client_id === ${lit(clientId)} && e.client_auth === ${lit(clientAuth)}; });`,
+  `var r = pm.response.json().oauth.log.filter(function (e) { return e.endpoint === 'token' && e.grant_type === 'client_credentials' && e.client_id === ${lit(clientId)} && e.client_auth === ${lit(clientAuth)}${forResource ? " && (e.resource || '') === want" : ""}; });`,
   "pm.expect(r.length, 'log: ' + JSON.stringify(r)).to.be.at.least(1);",
   "r.forEach(function (e) { pm.expect(e.status, JSON.stringify(e)).to.equal(200); pm.expect(e.resource || '', JSON.stringify(e)).to.equal(want); });",
 ]);
-const saveCCTokens = (id, server, p) => mockGet(id, server, `setup: record ${server}'s client_credentials token count`, [], [
-  `pm.collectionVariables.set('${p}_cc', pm.response.json().oauth.counters.token_client_credentials);`,
+// ccTokenCount is how many client_credentials token requests of clientId the mock's log holds.
+const ccTokenCount = (clientId) => `pm.response.json().oauth.log.filter(function (e) { return e.endpoint === 'token' && e.grant_type === 'client_credentials' && e.client_id === ${lit(clientId)}; }).length`;
+// ccOwnTokens checks every client_credentials token request of clientId, whatever it authenticated with: at least
+// one, each sent with clientAuth, each 200, each with resource the mock path resourcePath. For a clientId one
+// Bifrost client alone uses.
+const ccOwnTokens = (clientId, clientAuth, resourcePath) => A.custom(`each of ${clientId}'s token requests used ${clientAuth} and succeeded, resource ${resourcePath}`, [
+  `var want = pm.variables.get('chaos_url') + ${lit(resourcePath)};`,
+  `var r = pm.response.json().oauth.log.filter(function (e) { return e.endpoint === 'token' && e.grant_type === 'client_credentials' && e.client_id === ${lit(clientId)}; });`,
+  "pm.expect(r.length, 'log: ' + JSON.stringify(r)).to.be.at.least(1);",
+  `r.forEach(function (e) { pm.expect(e.client_auth, JSON.stringify(e)).to.equal(${lit(clientAuth)}); pm.expect(e.status, JSON.stringify(e)).to.equal(200); pm.expect(e.resource || '', JSON.stringify(e)).to.equal(want); });`,
 ]);
-const AUTH66 = folder("AUTH-66 OAuth client credentials", `Setup: ${ALLOWLIST_TEXT}; fleet servers auth66 and auth66n (echo_tool, add_tool) as OAuth protected resources. auth66's authorization server accepts the client_credentials grant (private_key_jwt with ES256/RS256 advertised) and knows C1 (secret S1) and K1 (an EC P-256 public key); auth66n's knows C1 but does not offer the grant. Clients with auth_type client_credentials and no token_url are created on them.`, [
+// ccTokensGrewByOne checks clientId's token request count is one more than the count saved under variable: a
+// rejected token is replaced with one token request.
+const ccTokensGrewByOne = (clientId, variable) => A.custom(`${clientId} sent exactly one more token request`, [
+  `pm.expect(${ccTokenCount(clientId)}, 'body: ' + pm.response.text()).to.equal(Number(pm.collectionVariables.get(${lit(variable)})) + 1);`,
+]);
+// ccMethodTokenCount is how many client_credentials token requests of clientId sent with clientAuth for the mock
+// path resourcePath the mock's log holds.
+const ccMethodTokenCount = (clientId, clientAuth, resourcePath) => `pm.response.json().oauth.log.filter(function (e) { return e.endpoint === 'token' && e.grant_type === 'client_credentials' && e.client_id === ${lit(clientId)} && e.client_auth === ${lit(clientAuth)} && (e.resource || '') === pm.variables.get('chaos_url') + ${lit(resourcePath)}; }).length`;
+// ccMethodTokensAre checks that count is n more than the count saved under variable.
+const ccMethodTokensAre = (clientId, clientAuth, resourcePath, variable, n) => A.custom(`${clientId} sent exactly ${n} more ${clientAuth} token request${n === 1 ? "" : "s"} for ${resourcePath}`, [
+  `pm.expect(${ccMethodTokenCount(clientId, clientAuth, resourcePath)}, 'body: ' + pm.response.text()).to.equal(Number(pm.collectionVariables.get(${lit(variable)})) + ${n});`,
+]);
+// gatewayToolsOf checks the tools the gateway's tools/list shows under prefix are exactly names.
+const gatewayToolsOf = (prefix, names) => A.custom(`tools/list shows ${displayLit(names)} under ${prefix}`, [
+  `var names = pm.response.json().result.tools.map(function (t) { return t.name; }).filter(function (n) { return n.indexOf(${lit(prefix)}) === 0; }).sort();`,
+  `pm.expect(names, 'body: ' + pm.response.text()).to.eql(${lit(names.map((n) => prefix + n))});`,
+]);
+const AUTH66 = folder("AUTH-66 OAuth client credentials", `Setup: ${ALLOWLIST_TEXT}; fleet servers auth66 and auth66n (echo_tool, add_tool) as OAuth protected resources. auth66's authorization server accepts the client_credentials grant (private_key_jwt with ES256/RS256 advertised) and knows C1 (secret S1), K1 (an EC P-256 public key) and B1 (secret SB1); auth66n's knows C1 but does not offer the grant; auth66t's knows C1 and issues access tokens that live 4s. Clients with auth_type client_credentials and no token_url are created on them; config.json client auth66_b on auth66 uses B1, which no other client does.`, [
   ...allowlistOn("AUTH-66"),
-  ...asServer("AUTH-66", "auth66", { client_credentials: true, clients: [{ client_id: "C1", client_secret: "S1" }, { client_id: "K1", public_key_pem: AUTH66_PUB }] }),
+  ...asServer("AUTH-66", "auth66", { client_credentials: true, clients: [{ client_id: "C1", client_secret: "S1" }, { client_id: "K1", public_key_pem: AUTH66_PUB }, { client_id: "B1", client_secret: "SB1" }] }),
   ...asServer("AUTH-66", "auth66n", { clients: [{ client_id: "C1", client_secret: "S1" }] }),
+  ...asServer("AUTH-66", "auth66t", { client_credentials: true, access_ttl: "4s", clients: [{ client_id: "C1", client_secret: "S1" }] }),
   createExpect("AUTH-66", "create with a client secret: the token endpoint is discovered and one token is requested", ccBody("auth66-s", "auth66s", "auth66", { client_id: "C1", client_secret: "S1" }), [A.status(200)]),
   getClient("AUTH-66", "auth66-s", "the discovered token endpoint is stored, Basic was chosen, and the secret is masked", [A.custom("token_url, auth_method and a masked client_secret", [
     "var cc = pm.response.json().clients[0].config.client_credentials;",
@@ -12584,48 +12675,68 @@ const AUTH66 = folder("AUTH-66 OAuth client credentials", `Setup: ${ALLOWLIST_TE
     "pm.expect(cc.client_secret.value).to.not.equal('S1');",
   ])]),
   execTool("AUTH-66", "execute auth66s-echo_tool", "auth66s-echo_tool", [A.status(200)]),
-  mockGet("AUTH-66", "auth66", "the call ran as C1, on a token minted with HTTP Basic for the MCP server's resource", [identityCalls("C1", 1), ccTokens("C1", "client_secret_basic", "/s/auth66/mcp")]),
-  saveCCTokens("AUTH-66", "auth66", "auth66a"),
+  mockGet("AUTH-66", "auth66", "the call ran as C1, on a token minted with HTTP Basic for the MCP server's resource", [identityCalls("C1", 1), ccTokens("C1", "client_secret_basic", "/s/auth66/mcp")], [
+    `pm.collectionVariables.set('auth66a_tokens', ${ccTokenCount("C1")});`,
+  ]),
   mockPost("AUTH-66", "auth66", "oauth/expire", "setup: expire C1's access token, which Bifrost still believes is good", { identity: "C1" }),
   execTool("AUTH-66", "execute after the upstream rejects the cached token", "auth66s-echo_tool", [A.status(200)]),
-  mockGet("AUTH-66", "auth66", "a new token was minted for the rejected one", [A.custom("token_client_credentials grew", [
-    "pm.expect(pm.response.json().oauth.counters.token_client_credentials, 'body: ' + pm.response.text()).to.be.above(Number(pm.collectionVariables.get('auth66a_cc')));",
-  ])]),
-  clientPut("AUTH-66", "an update that drops token_url keeps a masked secret only if resent", "auth66-s", { client_credentials: { client_id: "C1", client_secret: "<redacted>" } }, [A.status(400), A.msgContains("must be resent explicitly")]),
+  mockGet("AUTH-66", "auth66", "a new C1 token was minted for the rejected one", [identityCalls("C1", 2), ccTokensGrewByOne("C1", "auth66a_tokens")]),
+  clientPut("AUTH-66", "an update that drops token_url keeps a masked secret only if resent", "auth66-s", { client_credentials: { client_id: "C1", client_secret: "<redacted>" } }, [A.status(400), A.msgEquals("client_credentials.client_secret and private_key must be resent explicitly when token_url or assertion_audience changes")]),
   clientPut("AUTH-66", "an update with the same token endpoint keeps the masked secret", "auth66-s", { client_credentials: { token_url: `${CHAOS}/s/auth66/as/token`, client_id: "C1", client_secret: "<redacted>", auth_method: "client_secret_basic" } }, [A.status(200)]),
+  overlay("AUTH-66", "auth66", "C1", ["echo_tool", "add_tool", "sub_tool"], "setup: C1 now sees sub_tool as well, which only a new discovery can find"),
+  mockGet("AUTH-66", "auth66", "setup: record C1's client_secret_post token requests for the MCP server's resource", [], [
+    `pm.collectionVariables.set('auth66s_post', ${ccMethodTokenCount("C1", "client_secret_post", "/s/auth66/mcp")});`,
+  ]),
+  clientPut("AUTH-66", "a credential update on the healthy per-call client: the secret resent, now sent in the body", "auth66-s", { client_credentials: { token_url: `${CHAOS}/s/auth66/as/token`, client_id: "C1", client_secret: "S1", auth_method: "client_secret_post" } }, [A.status(200)]),
+  getClient("AUTH-66", "auth66-s", "the update discovered C1's tools again", [clientState("healthy"), toolNamesAre(["add_tool", "echo_tool", "sub_tool"])]),
+  rpc("AUTH-66", "tools/list on the gateway shows the rediscovered tools", { jsonrpc: "2.0", id: 1, method: "tools/list" }, { asserts: [A.status(200), gatewayToolsOf("auth66s-", ["add_tool", "echo_tool", "sub_tool"])] }),
   execTool("AUTH-66", "execute after the update", "auth66s-echo_tool", [A.status(200)]),
+  // Two requests: the save checks the new credentials with one token it does not keep, and the client's discovery
+  // requests the one it caches.
+  mockGet("AUTH-66", "auth66", "the save and the client's discovery each requested a token with the secret in the body, for the MCP server's resource", [identityCalls("C1", 3), ccTokens("C1", "client_secret_post", "/s/auth66/mcp", true), ccMethodTokensAre("C1", "client_secret_post", "/s/auth66/mcp", "auth66s_post", 2)]),
+  mockPost("AUTH-66", "auth66", "oauth/expire", "setup: expire C1's access token again, so the updated client must request another", { identity: "C1" }),
+  execTool("AUTH-66", "execute after the upstream rejects the updated client's token", "auth66s-echo_tool", [A.status(200)]),
+  mockGet("AUTH-66", "auth66", "the replacement token was requested with the secret in the body as well", [identityCalls("C1", 4), ccTokens("C1", "client_secret_post", "/s/auth66/mcp", true), ccMethodTokensAre("C1", "client_secret_post", "/s/auth66/mcp", "auth66s_post", 3)]),
+  mockPost("AUTH-66", "auth66", "tools/overlay", "setup: C1 sees the server's own tools again", { identity: "C1", clear: true }),
   createExpect("AUTH-66", "create with auth_method client_secret_post", ccBody("auth66-p", "auth66p", "auth66", { client_id: "C1", client_secret: "S1", auth_method: "client_secret_post", resource: "" }), [A.status(200)]),
   execTool("AUTH-66", "execute auth66p-echo_tool", "auth66p-echo_tool", [A.status(200)]),
-  mockGet("AUTH-66", "auth66", "client_secret_post sends the secret in the body, and an empty resource is not sent", [ccTokens("C1", "client_secret_post", "")]),
+  mockGet("AUTH-66", "auth66", "client_secret_post sends the secret in the body, and an empty resource is not sent", [ccTokens("C1", "client_secret_post", "", true)]),
   createExpect("AUTH-66", "create with a private key: ES256 is chosen from the P-256 key", ccBody("auth66-k", "auth66k", "auth66", { client_id: "K1", private_key: AUTH66_KEY }), [A.status(200)]),
   getClient("AUTH-66", "auth66-k", "signing_algorithm ES256 was stored", [A.custom("signing_algorithm is ES256", [
     "pm.expect(pm.response.json().clients[0].config.client_credentials.signing_algorithm, 'body: ' + pm.response.text()).to.equal('ES256');",
   ])]),
   execTool("AUTH-66", "execute auth66k-echo_tool", "auth66k-echo_tool", [A.status(200)]),
   mockGet("AUTH-66", "auth66", "the call ran as K1, authenticated with a verified private_key_jwt assertion", [identityCalls("K1", 1), ccTokens("K1", "private_key_jwt", "/s/auth66/mcp")]),
-  request("AUTH-66", "a secret the authorization server refuses fails the create", "POST", "/api/mcp/client", { body: ccBody("auth66-w", "auth66w", "auth66", { client_id: "C1", client_secret: "wrong" }), asserts: [A.status(400), A.msgContains("the token endpoint refused the client credentials: invalid_client")] }),
-  request("AUTH-66", "an authorization server that does not offer the grant fails the create", "POST", "/api/mcp/client", { body: ccBody("auth66-n", "auth66n", "auth66n", { client_id: "C1", client_secret: "S1" }), asserts: [A.status(400), A.msgContains("does not advertise the client_credentials grant")] }),
+  request("AUTH-66", "an authorization server that does not offer the grant fails the create", "POST", "/api/mcp/client", { body: ccBody("auth66-n", "auth66n", "auth66n", { client_id: "C1", client_secret: "S1" }), asserts: [A.status(400), A.custom("error message names the server and the missing grant", [
+    "var b = pm.response.json();",
+    "pm.expect(b.error && b.error.message, 'body: ' + pm.response.text()).to.equal('the authorization server for ' + pm.variables.get('chaos_url') + '/s/auth66n/mcp does not advertise the client_credentials grant; set client_credentials.token_url to use its token endpoint anyway');",
+  ])] }),
   mockGet("AUTH-66", "auth66n", "no token was requested from the server without the grant", [oauthCountsAre({ token_client_credentials: 0 })]),
   createExpect("AUTH-66", "create an SSE client with client_credentials: discovery runs and a token is requested over SSE", sseClient("auth66-sse", "auth66sse", "auth66", { auth_type: "client_credentials", client_credentials: { client_id: "C1", client_secret: "S1" }, tools_to_execute: ["*"] }), [A.status(200)]),
   execTool("AUTH-66", "execute auth66sse-echo_tool over SSE", "auth66sse-echo_tool", [A.status(200)]),
-  mockGet("AUTH-66", "auth66", "SSE call ran as C1 with the C1 token minted for the MCP server resource", [identityCalls("C1", 2), ccTokens("C1", "client_secret_basic", "/s/auth66/mcp")]),
-  saveCCTokens("AUTH-66", "auth66", "auth66sse_a"),
-  mockPost("AUTH-66", "auth66", "oauth/expire", "setup: expire C1's token so the SSE client must refresh", { identity: "C1" }),
-  execTool("AUTH-66", "execute after token expiry on SSE", "auth66sse-echo_tool", [A.status(200)]),
-  mockGet("AUTH-66", "auth66", "a fresh token was minted for the SSE client after expiry", [A.custom("token_client_credentials grew past the SSE-create count", [
-    "pm.expect(pm.response.json().oauth.counters.token_client_credentials, 'body: ' + pm.response.text()).to.be.above(Number(pm.collectionVariables.get('auth66sse_a_cc')));",
-  ])]),
+  mockGet("AUTH-66", "auth66", "SSE call ran as C1 with the C1 token minted for the SSE server resource", [identityCalls("C1", 6), ccTokens("C1", "client_secret_basic", "/s/auth66/sse", true)]),
   deleteClient("AUTH-66", "auth66-sse"),
-  getClient("AUTH-66", "auth66-b", "the config.json client_credentials client becomes healthy after the fleet server is set up", [clientState("healthy"), toolNamesAre(["add_tool", "echo_tool"])], { pre: waitForClient("auth66-b", "c.state === 'healthy'", 80) }),
+  createExpect("AUTH-66", "create an SSE client on the server whose tokens live 4s", sseClient("auth66-t", "auth66t", "auth66t", { auth_type: "client_credentials", client_credentials: { client_id: "C1", client_secret: "S1" }, tools_to_execute: ["*"] }), [A.status(200)]),
+  execTool("AUTH-66", "execute auth66t-echo_tool over SSE", "auth66t-echo_tool", [A.status(200)]),
+  mockGet("AUTH-66", "auth66t", "the SSE call ran as C1 on a token for the SSE server resource", [identityCalls("C1", 1), ccOwnTokens("C1", "client_secret_basic", "/s/auth66t/sse")], [
+    `pm.collectionVariables.set('auth66t_tokens', ${ccTokenCount("C1")});`,
+  ]),
+  mockPost("AUTH-66", "auth66t", "streams/drop", "setup: drop auth66t's SSE streams, so the client must open a new one"),
+  // The reconnect waits out the token's 4s life, so the new stream cannot open on the token the first one used.
+  request("AUTH-66", "reconnect the SSE client once its token has expired", "POST", "/api/mcp/client/auth66-t/reconnect", { pre: ["setTimeout(function () {}, 4500);"], asserts: [A.status(200)] }),
+  execTool("AUTH-66", "execute auth66t-echo_tool on the reopened stream", "auth66t-echo_tool", [A.status(200)]),
+  mockGet("AUTH-66", "auth66t", "the reopened stream runs as C1 on one new token for the SSE server resource", [identityCalls("C1", 2), ccOwnTokens("C1", "client_secret_basic", "/s/auth66t/sse"), ccTokensGrewByOne("C1", "auth66t_tokens")]),
+  deleteClient("AUTH-66", "auth66-t"),
+  getClient("AUTH-66", "auth66-b", "the config.json client_credentials client becomes healthy after the fleet server is set up", [clientState("healthy"), toolNamesAre(["add_tool", "echo_tool"])], { pre: waitForClient("auth66-b", "c.state === 'healthy' && (c.tools || []).length === 2", 80) }),
   execTool("AUTH-66", "execute auth66_b-echo_tool on the boot-loaded client", "auth66_b-echo_tool", [A.status(200)]),
-  mockGet("AUTH-66", "auth66", "boot-loaded config.json client called the token endpoint and ran as C1", [ccTokens("C1", "client_secret_basic", "/s/auth66/mcp")]),
-  saveCCTokens("AUTH-66", "auth66", "auth66b_a"),
-  mockPost("AUTH-66", "auth66", "oauth/expire", "setup: expire C1's token so the boot-loaded client must refresh", { identity: "C1" }),
+  mockGet("AUTH-66", "auth66", "the boot-loaded client ran as B1, and each of its token requests succeeded for the MCP server's resource", [identityCalls("B1", 1), ccOwnTokens("B1", "client_secret_basic", "/s/auth66/mcp")], [
+    `pm.collectionVariables.set('auth66b_tokens', ${ccTokenCount("B1")});`,
+  ]),
+  mockPost("AUTH-66", "auth66", "oauth/expire", "setup: expire B1's token so the boot-loaded client must refresh", { identity: "B1" }),
   execTool("AUTH-66", "execute auth66_b-echo_tool after token expiry on boot-loaded client", "auth66_b-echo_tool", [A.status(200)]),
-  mockGet("AUTH-66", "auth66", "a fresh token was minted for the boot-loaded client after expiry", [A.custom("token_client_credentials grew past the boot-loaded-create count", [
-    "pm.expect(pm.response.json().oauth.counters.token_client_credentials, 'body: ' + pm.response.text()).to.be.above(Number(pm.collectionVariables.get('auth66b_a_cc')));",
-  ])]),
-  deleteClient("AUTH-66", "auth66-s"), deleteClient("AUTH-66", "auth66-p"), deleteClient("AUTH-66", "auth66-k"),
+  mockGet("AUTH-66", "auth66", "the boot-loaded client minted a fresh B1 token after expiry and ran as B1 again", [identityCalls("B1", 2), ccOwnTokens("B1", "client_secret_basic", "/s/auth66/mcp"), ccTokensGrewByOne("B1", "auth66b_tokens")]),
+  request("AUTH-66", "a secret the authorization server refuses fails the create", "POST", "/api/mcp/client", { body: ccBody("auth66-w", "auth66w", "auth66", { client_id: "C1", client_secret: "wrong" }), asserts: [A.status(400), A.msgEquals("the token endpoint refused the client credentials: invalid_client: unknown client or wrong client_secret")] }),
+  deleteClient("AUTH-66", "auth66-s"), deleteClient("AUTH-66", "auth66-p"), deleteClient("AUTH-66", "auth66-k"), deleteClient("AUTH-66", "auth66-b"),
   restoreConfig("AUTH-66"),
 ]);
 
@@ -14235,9 +14346,10 @@ const WMG11 = folder("WMG-11 By default Warp offers reads only, and a write it n
 // WMG-12 pins the behaviour until then.
 const WMG_COUPLED = [WMG01, WMG02, WMG03, WMG04, WMG05, WMG06, WMG07, WMG08, WMG09, WMG10, WMG11];
 
-// WMG12_REFUSAL is the tool result Warp's loop hands back for a tool name it does not offer, byte for byte. Its inner
-// quotes are not escaped, so it is compared as text rather than parsed.
-const WMG12_REFUSAL = '{"error":"no tool named "createVirtualKey" is available"}';
+// WMG12_MESSAGE is the error Warp's loop hands back for a tool name it does not offer, and WMG12_REFUSAL that tool
+// result byte for byte: a JSON object whose error is the message, its inner quotes escaped.
+const WMG12_MESSAGE = 'no tool named "createVirtualKey" is available';
+const WMG12_REFUSAL = JSON.stringify({ error: WMG12_MESSAGE });
 // WMG12_REPLY is the scripted model's answer. A reply that rests on no tool data gets one nudge from the loop asking it
 // to reply again, so the model answers twice and the turn makes three model requests.
 const WMG12_REPLY = "I can't create virtual keys.";
@@ -14287,6 +14399,8 @@ const WMG12 = folder("WMG-12 Warp without the Bifrost MCP offers no management t
       "  pm.expect(outs.length, 'request ' + (i + 1) + ' function_call_output items: ' + JSON.stringify(outs)).to.equal(1);",
       "  pm.expect(outs[0].call_id, 'request ' + (i + 1) + ' call_id').to.equal('w1');",
       `  pm.expect(outs[0].output, 'request ' + (i + 1) + ' output').to.equal(${lit(WMG12_REFUSAL)});`,
+      "  var parsed; try { parsed = JSON.parse(outs[0].output); } catch (e) { pm.expect.fail('request ' + (i + 1) + ' output is not valid JSON: ' + outs[0].output); }",
+      `  pm.expect(parsed.error, 'request ' + (i + 1) + ' parsed error').to.equal(${lit(WMG12_MESSAGE)});`,
       "});"]),
   ]),
   keysNamed("WMG-12", "nothing was written", "wmg12-key", 0),
@@ -14792,7 +14906,7 @@ const collection = {
     { key: "admin_auth_header", value: "" },
   ],
   item: [
-    section("ADM Client admin", "Client admin tests.", [ADM01, ADM02, ADM03, ADM04, ADM05, ADM06, ADM07, ADM08, ADM10, ADM11, ADM12, ADM13, ADM14, ADM15, ADM16, ADM17, ADM18, ADM19, ADM20, ADM21, ADM22, ADM23, ADM24, ADM25, ADM26, ADM27, ADM28, ADM29, ADM30, ADM31, ADM32, ADM33, ADM34, ADM35, ADM37, ADM38, ADM39, ADM40, ADM41, ADM42, ADM43, ADM45, ADM46, ADM47, ADM50, ADM51, ADM52, ADM53, ADM54, ADM55, ADM56, ADM57, ADM58, ADM59, ADM60, ADM61, ADM62, ADM63, ADM65, ADM66, ADM67, ADM68, ADM69, ADM70, ADM71, ADM72, ADM73, ADM74, ADM75, ADM76, ADM77, ADM78, ADM80, ADM81, ADM82, ADM83, ADM84, ADM85, ADM86, ADM87, ADM88, ADM89, ADM90]),
+    section("ADM Client admin", "Client admin tests.", [ADM01, ADM02, ADM03, ADM04, ADM05, ADM06, ADM07, ADM08, ADM10, ADM11, ADM12, ADM13, ADM14, ADM15, ADM16, ADM17, ADM18, ADM19, ADM20, ADM21, ADM22, ADM23, ADM24, ADM25, ADM26, ADM27, ADM28, ADM29, ADM30, ADM31, ADM32, ADM33, ADM34, ADM35, ADM37, ADM38, ADM39, ADM40, ADM41, ADM42, ADM43, ADM45, ADM46, ADM47, ADM50, ADM51, ADM52, ADM53, ADM54, ADM55, ADM56, ADM57, ADM58, ADM59, ADM60, ADM61, ADM62, ADM63, ADM65, ADM66, ADM67, ADM68, ADM69, ADM70, ADM71, ADM72, ADM73, ADM74, ADM75, ADM76, ADM77, ADM78, ADM80, ADM81, ADM82, ADM83, ADM84, ADM85, ADM86, ADM87, ADM88, ADM89, ADM90, ADM91, ADM92]),
     section("AUTH Upstream auth", "Upstream auth tests.", [AUTH01, AUTH02, AUTH03, AUTH04, AUTH05, AUTH06, AUTH07, AUTH08, AUTH09, AUTH10, AUTH11, AUTH12, AUTH13, AUTH14, AUTH15, AUTH16, AUTH17, AUTH18, AUTH19, AUTH20, AUTH21, AUTH23, AUTH24, AUTH25, AUTH27, AUTH28, AUTH29, AUTH30, AUTH31, AUTH32, AUTH33, AUTH34, AUTH35, AUTH36, AUTH37, AUTH38, AUTH39, AUTH40, AUTH41, AUTH42, AUTH43, AUTH44, AUTH45, AUTH47, AUTH48, AUTH49, AUTH50, AUTH51, AUTH52, AUTH53, AUTH54, AUTH55, AUTH56, AUTH57, AUTH58, AUTH59, AUTH60, AUTH61, AUTH62, AUTH63, AUTH64, AUTH65, AUTH66, AUTH67, AUTH68, AUTH69, AUTH70, AUTH71, AUTH72, AUTH73, AUTH74, AUTH75, AUTH76]),
     section("CONN Connection types", "Connection type tests.", [CONN01, CONN02, CONN03, CONN04, CONN05, CONN06, CONN07, CONN08, CONN09, CONN10, CONN11, CONN12, CONN17, CONN18, CONN19, CONN20, CONN21, CONN22, GO18, CONN23, CONN24, CONN25, CONN27, CONN28, CONN29, CONN30, GO34, GO36]),
     section("EP Bifrost MCP endpoint", "Bifrost MCP endpoint tests.", [EP01, EP02, EP03, EP04, EP05, EP06, EP07, EP08, EP09, EP11, EP12, EP13, EP14, EP15, EP16, EP17, EP18, EP19, EP20, EP21, EP22, EP23, EP24, EP25, EP26, EP27, EP28, EP29, EP30, EP31, EP32, EP33, EP34, EP35, EP36, EP37, EP38, EP39, EP40, EP41, EP42, EP43, EP44, EP45, EP46, EP47, EP48, EP49, EP50, EP51, EP52, EP53, EP54, EP55, EP56, EP57, EP58, EP59, EP60, EP61, EP62, EP63, EP64, EP65, EP66, EP67, EP68, EP69, EP70, EP71, EP72, EP73, EP74, EP75, EP76, EP77, EP78, EP79, EP80, EP81, EP82, EP83, EP84, EP85, EP86, GO01, GO02, GO03, GO06, GO07, GO08, GO09, GO10, GO11, GO12, GO13, GO14, GO33, GO35]),

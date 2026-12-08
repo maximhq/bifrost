@@ -982,6 +982,78 @@ func groupByProvider(args map[string]any) (bool, error) {
 	}
 }
 
+// toolError is the JSON object handed back to the model for a tool call that was refused or failed.
+type toolError struct {
+	Error     string `json:"error"`
+	Truncated bool   `json:"truncated,omitempty"` // the result was dropped for being over the byte budget
+}
+
+// toolErrorEncoder escapes every string the way encoding/json does (quotes,
+// control characters, bytes that are not UTF-8), so a tool error is valid JSON
+// whatever its message carries. HTML characters are left as they are.
+var toolErrorEncoder = sonic.Config{ValidateString: true}.Froze()
+
+// toolErrorResult returns the tool result {"error": message}: valid JSON whose
+// error field, once parsed, is message (with any bytes that are not UTF-8
+// replaced), cut when the result would be over the byte budget. It runs only
+// when a tool call is refused or fails, never on a call that succeeds.
+func toolErrorResult(message string) string {
+	return encodeToolError(toolError{Error: message})
+}
+
+// truncatedToolErrorResult returns the tool result {"error": message,
+// "truncated": true}, for a result dropped for being over the byte budget.
+func truncatedToolErrorResult(message string) string {
+	return encodeToolError(toolError{Error: message, Truncated: true})
+}
+
+// encodeToolError serializes a tool error within MaxToolResultBytes.
+//
+// The budget is on the encoded result, not on the message: escaping turns a
+// control character, a quote or a byte that is not UTF-8 into several bytes,
+// so a short message can encode to a long result. Over budget, the message is
+// cut in proportion to the overshoot, marked, flagged as truncated and encoded
+// again, until the result fits. Each pass keeps strictly less of the message,
+// and an escaped byte grows at most sixfold, so a few passes settle it:
+// O(len(message)) time, and one string of at most the budget kept.
+func encodeToolError(e toolError) string {
+	encoded, ok := marshalToolError(e)
+	message := e.Error
+	for ok && len(encoded) > MaxToolResultBytes && len(message) > 0 {
+		keep := len(message)*MaxToolResultBytes/len(encoded) - len(truncationMarker) - toolErrorEnvelopeBytes
+		message = cutBytes(message, max(min(keep, len(message)-1), 0))
+		e.Error, e.Truncated = message+truncationMarker, true
+		encoded, ok = marshalToolError(e)
+	}
+	if !ok {
+		return `{"error":"the tool error could not be encoded"}`
+	}
+	return encoded
+}
+
+// toolErrorEnvelopeBytes is the room an encoded tool error takes beside its
+// message: the braces, both keys and the truncated flag.
+const toolErrorEnvelopeBytes = len(`{"error":"","truncated":true}`)
+
+// marshalToolError encodes a tool error, and reports whether it could. A
+// struct with one string and one bool always encodes.
+func marshalToolError(e toolError) (string, bool) {
+	encoded, err := toolErrorEncoder.MarshalToString(e)
+	return encoded, err == nil
+}
+
+// cutBytes returns at most limit bytes of text, ending on a character boundary
+// so a multi-byte character is dropped whole rather than split.
+func cutBytes(text string, limit int) string {
+	if len(text) <= limit {
+		return text
+	}
+	for limit > 0 && !utf8.RuneStart(text[limit]) {
+		limit--
+	}
+	return text[:limit]
+}
+
 // boundToolResult serializes a result and enforces the byte budget.
 //
 // Over budget, the payload is discarded entirely and replaced with an
@@ -992,15 +1064,15 @@ func groupByProvider(args map[string]any) (bool, error) {
 func boundToolResult(result any) string {
 	encoded, err := sonic.MarshalString(result)
 	if err != nil {
-		return fmt.Sprintf(`{"error":"could not serialize result: %s"}`, err.Error())
+		return toolErrorResult("could not serialize result: " + err.Error())
 	}
 	if len(encoded) <= MaxToolResultBytes {
 		return encoded
 	}
-	return fmt.Sprintf(
-		`{"error":"result too large (%d bytes, limit %d). Narrow the time range, add filters, or lower the limit, then try again.","truncated":true}`,
+	return truncatedToolErrorResult(fmt.Sprintf(
+		"result too large (%d bytes, limit %d). Narrow the time range, add filters, or lower the limit, then try again.",
 		len(encoded), MaxToolResultBytes,
-	)
+	))
 }
 
 // truncateText caps a string and marks it, so the model can tell it is reading

@@ -8472,10 +8472,13 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 		bifrost.endCoreSpan(workerSetupSpan)
 
 		// Before key acquisition, so a refused route never touches a key or the upstream.
-		if config.Passthrough != nil && (req.RequestType == schemas.PassthroughRequest || req.RequestType == schemas.PassthroughStreamRequest) &&
-			!passthroughRouteAllowed(config.Passthrough, req.BifrostRequest.PassthroughRequest) {
-			bifrost.sendWorkerError(req, newPassthroughRouteNotAllowedError(provider.GetProviderKey(), req.RequestType, req.BifrostRequest.PassthroughRequest))
-			continue
+		// Without a policy, a virtual-key caller on a built-in provider reaches only the
+		// inference routes of the resolved base type.
+		if req.RequestType == schemas.PassthroughRequest || req.RequestType == schemas.PassthroughStreamRequest {
+			if refusal := passthroughGateError(req.Context, provider.GetProviderKey(), config, baseProvider, req.RequestType, req.BifrostRequest.PassthroughRequest); refusal != nil {
+				bifrost.sendWorkerError(req, *refusal)
+				continue
+			}
 		}
 
 		var keys []schemas.Key
@@ -8604,6 +8607,7 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 						bifrost.sendWorkerError(req, *placeErr)
 						continue
 					}
+					supportedKeys = narrowCallerStorageKeys(req.Context, provider, &req.BifrostRequest, supportedKeys)
 
 					if len(supportedKeys) == 0 {
 						// SkipKeySelection path — keyProvider stays nil, zero Key is used.
@@ -12018,6 +12022,25 @@ func narrowContinuationKeys(ctx *schemas.BifrostContext, provider schemas.Provid
 		return keys, nil
 	}
 	return placer.ContinuationKeys(ctx, req.ResponsesRequest, keys)
+}
+
+// narrowCallerStorageKeys keeps the keys that allow every storage location a restricted caller
+// names, so the answer does not depend on the pick. A pin, or a pool no key of which allows it, is
+// left for the provider to refuse; a dropped session key rebinds the session. Cost: one ctx read.
+func narrowCallerStorageKeys(ctx *schemas.BifrostContext, provider schemas.Provider, req *schemas.BifrostRequest, keys []schemas.Key) []schemas.Key {
+	if len(keys) < 2 || !schemas.RestrictsCallerStorageLocations(ctx) {
+		return keys
+	}
+	checker, ok := provider.(interface {
+		CallerStorageKeys(ctx *schemas.BifrostContext, request *schemas.BifrostRequest, keys []schemas.Key) []schemas.Key
+	})
+	if !ok {
+		return keys
+	}
+	if allowed := checker.CallerStorageKeys(ctx, req, keys); len(allowed) > 0 {
+		return allowed
+	}
+	return keys
 }
 
 // keySupportsModel reports whether a key's allow list, deny list and vLLM served model admit model.

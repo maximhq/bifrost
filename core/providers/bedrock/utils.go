@@ -539,6 +539,10 @@ func materializeBedrockDocument(
 		if ctx == nil {
 			ctx = context.Background()
 		}
+		if ctx.Value(remoteMediaSkipKey{}) != nil {
+			document.Source.Bytes = new(string)
+			return document, nil
+		}
 		fetchedMediaType, fetchedBase64, err := providerUtils.FetchAndEncodeURL(ctx, *fileURL)
 		if err != nil {
 			return nil, err
@@ -2074,15 +2078,25 @@ func bedrockTopLevelCacheControl(extraParams map[string]interface{}) *schemas.Ca
 	return cc
 }
 
+// converseLiftedParams are the extra params the Converse converters move into typed request
+// fields (stop, applyBedrockExtraParams) and then delete from the extra params they merge.
+var converseLiftedParams = [...]string{"stop", "guardrailConfig", "additionalModelRequestFieldPaths",
+	"additionalModelResponseFieldPaths", "performanceConfig", "promptVariables", "requestMetadata"}
+
 // withoutConverseOnlyParams returns extraParams minus the keys Converse has no slot for:
 // "cache_control" (turned into a cachePoint by the caller) and "safeguards" (a request that
 // reaches Converse was gated off InvokeModel, and Bedrock rejects the field there). It clones
-// only when one of them is present: the map belongs to the Bifrost request, which fallbacks
-// reuse, so it is never written.
+// when one of them, or a key the converters lift and delete (converseLiftedParams), is present:
+// the map belongs to the Bifrost request, which retries, fallbacks and key selection convert
+// again, so it is never written.
 func withoutConverseOnlyParams(extraParams map[string]interface{}) map[string]interface{} {
 	_, hasCacheControl := extraParams["cache_control"]
 	_, hasSafeguards := extraParams["safeguards"]
-	if !hasCacheControl && !hasSafeguards {
+	lifted := false
+	for i := 0; !lifted && i < len(converseLiftedParams); i++ {
+		_, lifted = extraParams[converseLiftedParams[i]]
+	}
+	if !hasCacheControl && !hasSafeguards && !lifted {
 		return extraParams
 	}
 	out := maps.Clone(extraParams)
@@ -2771,6 +2785,8 @@ func convertImageToBedrockSource(ctx context.Context, model, imageURL string) (*
 
 	if urlTypeInfo.Type == schemas.ImageContentTypeBase64 && urlTypeInfo.DataURLWithoutPrefix != nil {
 		encoded = urlTypeInfo.DataURLWithoutPrefix
+	} else if ctx.Value(remoteMediaSkipKey{}) != nil {
+		encoded = new(string)
 	} else {
 		fetchedMediaType, fetchedB64, fetchErr := providerUtils.FetchAndEncodeURL(ctx, sanitizedURL)
 		if fetchErr != nil {

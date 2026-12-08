@@ -178,6 +178,8 @@ export interface S3BucketConfig {
 
 export interface BatchS3Config {
 	buckets?: S3BucketConfig[];
+	// With no buckets listed, lets virtual-key callers name any bucket the key's credentials reach.
+	allow_any_bucket?: boolean;
 }
 
 // BedrockEndpoints matching Go's schemas.BedrockEndpoints. Each value is an interface VPC
