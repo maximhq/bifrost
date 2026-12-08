@@ -2974,48 +2974,9 @@ func (provider *BedrockProvider) FileUpload(ctx *schemas.BifrostContext, key sch
 	}
 
 	provider.logger.Debug("uploading file to s3: %s", s3Key)
-
-	// Build S3 PUT request URL
-	// Escape each path segment individually to handle special characters while preserving "/"
-	reqURL := fmt.Sprintf("https://%s.%s/%s", bucketName, resolveBedrockHost(bedrockEndpoints(key.BedrockKeyConfig), bedrockServiceS3, region), escapeS3KeyForURL(s3Key))
-
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPut, reqURL, bytes.NewReader(request.File))
-	if err != nil {
-		return nil, providerUtils.NewBifrostOperationError("error creating request", err)
-	}
-
-	httpReq.Header.Set("Content-Type", "application/octet-stream")
-	httpReq.ContentLength = int64(len(request.File))
-
-	// Sign request for S3
-	if err := signAWSRequest(ctx, httpReq, key.BedrockKeyConfig, region, "s3"); err != nil {
-		provider.logger.Error("error signing request: %s", err.Error.Message)
-		return nil, err
-	}
-
-	// Execute request
-	startTime := time.Now()
-	resp, err := providerUtils.DoHTTPRequest(provider.client, httpReq)
-	latency := time.Since(startTime)
-	if err != nil {
-		if errors.Is(err, context.Canceled) {
-			return nil, &schemas.BifrostError{
-				IsBifrostError: false,
-				Error: &schemas.ErrorField{
-					Type:    schemas.Ptr(schemas.RequestCancelled),
-					Message: schemas.ErrRequestCancelled,
-					Error:   err,
-				},
-			}
-		}
-		return nil, providerUtils.NewBifrostOperationError(schemas.ErrProviderDoRequest, err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
-		body, _ := io.ReadAll(resp.Body)
-		provider.logger.Error("s3 upload failed: %d", resp.StatusCode)
-		return nil, providerUtils.NewProviderAPIError(fmt.Sprintf("S3 upload failed: %s", string(body)), nil, resp.StatusCode, nil, nil)
+	latency, bifrostErr := provider.putS3Object(ctx, key, region, bucketName, s3Key, "application/octet-stream", request.File)
+	if bifrostErr != nil {
+		return nil, bifrostErr
 	}
 
 	// Return S3 URI as the file ID
@@ -3035,6 +2996,48 @@ func (provider *BedrockProvider) FileUpload(ctx *schemas.BifrostContext, key sch
 			Latency: latency.Milliseconds(),
 		},
 	}, nil
+}
+
+// putS3Object writes content to bucket/objectKey with the key's own credentials (static, its
+// assumed role, or the default chain, as every other signed call) through the key's S3 endpoint.
+// The bucket is checked first, before any credential is resolved, since it is part of the URL.
+func (provider *BedrockProvider) putS3Object(ctx *schemas.BifrostContext, key schemas.Key, region, bucket, objectKey, contentType string, content []byte) (time.Duration, *schemas.BifrostError) {
+	if bucketErr := validateS3Bucket(bucket); bucketErr != nil {
+		return 0, bucketErr
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPut, s3URL(key, region, bucket, escapeS3KeyForURL(objectKey)), bytes.NewReader(content))
+	if err != nil {
+		return 0, providerUtils.NewBifrostOperationError("error creating request", err)
+	}
+	httpReq.Header.Set("Content-Type", contentType)
+	httpReq.ContentLength = int64(len(content))
+	if bifrostErr := signAWSRequest(ctx, httpReq, key.BedrockKeyConfig, region, "s3"); bifrostErr != nil {
+		provider.logger.Error("error signing request: %s", bifrostErr.Error.Message)
+		return 0, bifrostErr
+	}
+	startTime := time.Now()
+	resp, err := providerUtils.DoHTTPRequest(provider.client, httpReq)
+	latency := time.Since(startTime)
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			return latency, &schemas.BifrostError{
+				IsBifrostError: false,
+				Error: &schemas.ErrorField{
+					Type:    schemas.Ptr(schemas.RequestCancelled),
+					Message: schemas.ErrRequestCancelled,
+					Error:   err,
+				},
+			}
+		}
+		return latency, providerUtils.NewBifrostOperationError(schemas.ErrProviderDoRequest, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
+		body, _ := io.ReadAll(resp.Body)
+		provider.logger.Error("s3 upload failed: %d", resp.StatusCode)
+		return latency, providerUtils.NewProviderAPIError(fmt.Sprintf("S3 upload failed: %s", string(body)), nil, resp.StatusCode, nil, nil)
+	}
+	return latency, nil
 }
 
 // FileList lists files in the S3 bucket used for Bedrock batch processing from all provided keys.
@@ -3117,7 +3120,7 @@ func (provider *BedrockProvider) FileList(ctx *schemas.BifrostContext, keys []sc
 		params.Set("continuation-token", nativeCursor)
 	}
 
-	requestURL := fmt.Sprintf("https://%s.%s/?%s", bucketName, resolveBedrockHost(bedrockEndpoints(key.BedrockKeyConfig), bedrockServiceS3, region), params.Encode())
+	requestURL := s3URL(key, region, bucketName, "?"+params.Encode())
 
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, requestURL, nil)
 	if err != nil {
@@ -3234,7 +3237,7 @@ func (provider *BedrockProvider) FileRetrieve(ctx *schemas.BifrostContext, keys 
 
 		// Build S3 HEAD request
 		// Escape each path segment individually to handle special characters while preserving "/"
-		reqURL := fmt.Sprintf("https://%s.%s/%s", bucketName, resolveBedrockHost(bedrockEndpoints(key.BedrockKeyConfig), bedrockServiceS3, region), escapeS3KeyForURL(s3Key))
+		reqURL := s3URL(key, region, bucketName, escapeS3KeyForURL(s3Key))
 
 		httpReq, err := http.NewRequestWithContext(ctx, http.MethodHead, reqURL, nil)
 		if err != nil {
@@ -3339,7 +3342,7 @@ func (provider *BedrockProvider) FileDelete(ctx *schemas.BifrostContext, keys []
 
 		// Build S3 DELETE request
 		// Escape each path segment individually to handle special characters while preserving "/"
-		reqURL := fmt.Sprintf("https://%s.%s/%s", bucketName, resolveBedrockHost(bedrockEndpoints(key.BedrockKeyConfig), bedrockServiceS3, region), escapeS3KeyForURL(s3Key))
+		reqURL := s3URL(key, region, bucketName, escapeS3KeyForURL(s3Key))
 
 		httpReq, err := http.NewRequestWithContext(ctx, http.MethodDelete, reqURL, nil)
 		if err != nil {
@@ -3427,7 +3430,7 @@ func (provider *BedrockProvider) FileContent(ctx *schemas.BifrostContext, keys [
 
 		// Build S3 GET request
 		// Escape each path segment individually to handle special characters while preserving "/"
-		reqURL := fmt.Sprintf("https://%s.%s/%s", bucketName, resolveBedrockHost(bedrockEndpoints(key.BedrockKeyConfig), bedrockServiceS3, region), escapeS3KeyForURL(s3Key))
+		reqURL := s3URL(key, region, bucketName, escapeS3KeyForURL(s3Key))
 
 		httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 		if err != nil {
@@ -3505,11 +3508,15 @@ func (provider *BedrockProvider) BatchCreate(ctx *schemas.BifrostContext, key sc
 	if key.BedrockKeyConfig.BatchRoleARN != nil {
 		roleArn = key.BedrockKeyConfig.BatchRoleARN.GetValue()
 	}
+	// The job reads and writes S3 as this role, so a restricted caller may only name the key's own.
+	callerRole, _ := request.ExtraParams["role_arn"].(string)
+	if callerRole != "" && callerRole != roleArn && schemas.RestrictsCallerStorageLocations(ctx) {
+		return nil, &schemas.BifrostError{IsBifrostError: true, StatusCode: schemas.Ptr(http.StatusForbidden), Error: &schemas.ErrorField{
+			Message: "role_arn in extra_params is not allowed for this request: set batch_role_arn on the key to choose the role batch jobs run as"}}
+	}
 	// Then we will honor the role_arn coming from the client side if present
-	if roleArn == "" && request.ExtraParams != nil {
-		if r, ok := request.ExtraParams["role_arn"].(string); ok {
-			roleArn = r
-		}
+	if roleArn == "" {
+		roleArn = callerRole
 	}
 	// If its empty then we will honor the role_arn from the key config
 	if roleArn == "" {
@@ -3566,21 +3573,24 @@ func (provider *BedrockProvider) BatchCreate(ctx *schemas.BifrostContext, key sc
 
 	// If no S3 URI provided but inline requests are available, upload them to S3 first
 	if inputFileID == "" && len(request.Requests) > 0 {
-		// Get region for S3 upload
 		region := DefaultBedrockRegion
 		if key.BedrockKeyConfig.Region != nil && key.BedrockKeyConfig.Region.GetValue() != "" {
 			region = key.BedrockKeyConfig.Region.GetValue()
-		}
-
-		var sessionKey *string
-		if key.BedrockKeyConfig.SessionToken != nil && key.BedrockKeyConfig.SessionToken.GetValue() != "" {
-			sessionKey = schemas.Ptr(key.BedrockKeyConfig.SessionToken.GetValue())
 		}
 
 		// Convert inline requests to Bedrock JSONL format
 		jsonlData, err := ConvertBedrockRequestsToJSONL(request.Requests, request.Model)
 		if err != nil {
 			return nil, providerUtils.NewBifrostOperationError("failed to convert requests to JSONL", err)
+		}
+		// The job reads each record's model input with its role, so every location a record
+		// names follows the key's list too. All records pass before anything is uploaded.
+		if restricted && !keyAllowsAnyS3Location(key) {
+			for line := range bytes.SplitSeq(bytes.TrimSuffix(jsonlData, []byte("\n")), []byte("\n")) {
+				if bifrostErr := checkS3Locations(key, line, false); bifrostErr != nil {
+					return nil, bifrostErr
+				}
+			}
 		}
 
 		// The input goes next to the output, inside the key's bucket list, and its final
@@ -3590,18 +3600,7 @@ func (provider *BedrockProvider) BatchCreate(ctx *schemas.BifrostContext, key sc
 			return nil, bucketErr
 		}
 		inputS3URI := fmt.Sprintf("s3://%s/%s", bucket, s3Key)
-
-		// Upload to S3 using Bedrock credentials
-		if bifrostErr := uploadToS3(
-			ctx,
-			key.BedrockKeyConfig.AccessKey.GetValue(),
-			key.BedrockKeyConfig.SecretKey.GetValue(),
-			sessionKey,
-			region,
-			bucket,
-			s3Key,
-			jsonlData,
-		); bifrostErr != nil {
+		if _, bifrostErr := provider.putS3Object(ctx, key, region, bucket, s3Key, "application/jsonl", jsonlData); bifrostErr != nil {
 			return nil, bifrostErr
 		}
 
@@ -3907,7 +3906,7 @@ func (provider *BedrockProvider) fetchBatchManifest(ctx *schemas.BifrostContext,
 	}
 
 	// Build S3 GET request
-	reqURL := fmt.Sprintf("https://%s.%s/%s", bucketName, resolveBedrockHost(bedrockEndpoints(key.BedrockKeyConfig), bedrockServiceS3, region), escapeS3KeyForURL(manifestKey))
+	reqURL := s3URL(key, region, bucketName, escapeS3KeyForURL(manifestKey))
 
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 	if err != nil {
