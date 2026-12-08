@@ -3,6 +3,7 @@ package bedrock
 import (
 	"fmt"
 	"html"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -33,13 +34,24 @@ func escapeS3KeyForURL(key string) string {
 // s3BucketRe matches the DNS-compatible bucket names a virtual-hosted S3 URL can carry.
 var s3BucketRe = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$`)
 
-// validateS3Bucket rejects bucket names that would change the request host, since the
-// bucket becomes the leading label of "https://{bucket}.{s3host}/".
+// validateS3Bucket rejects bucket names that would change the request host, since the bucket is
+// part of the URL (see s3URL), and names S3 never issues: adjacent dots and IP addresses.
 func validateS3Bucket(bucket string) *schemas.BifrostError {
-	if !s3BucketRe.MatchString(bucket) {
+	if !s3BucketRe.MatchString(bucket) || strings.Contains(bucket, "..") || net.ParseIP(bucket) != nil {
 		return providerUtils.NewBifrostBadRequestError(fmt.Sprintf("invalid s3 bucket name: %q", bucket))
 	}
 	return nil
+}
+
+// s3URL addresses path (an escaped object key, or "?" and a query) in bucket through the key's S3
+// endpoint. A bucket with a dot is addressed path-style, as the AWS SDK does over HTTPS: as a host
+// label it would fall outside the S3 certificate, which covers one label under the S3 host.
+func s3URL(key schemas.Key, region, bucket, path string) string {
+	host := resolveBedrockHost(bedrockEndpoints(key.BedrockKeyConfig), bedrockServiceS3, region)
+	if strings.Contains(bucket, ".") {
+		return "https://" + host + "/" + bucket + "/" + path
+	}
+	return "https://" + bucket + "." + host + "/" + path
 }
 
 // keyAllowsS3Object reports whether key may be used for objectKey in bucket. A key that
