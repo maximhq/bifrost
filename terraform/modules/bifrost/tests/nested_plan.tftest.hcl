@@ -228,3 +228,26 @@ run "ecs_https_with_computed_certificate" {
   command = plan
   module { source = "./tests/computed_certificate" }
 }
+
+# --- AKS network policy through the root module ---
+
+run "root_aks_network_policy_omitted" {
+  command = plan
+  variables {
+    cloud_provider = "azure"
+    service        = "aks"
+    region         = "eastus"
+    config_json    = jsonencode({})
+  }
+}
+
+run "root_aks_network_policy_set" {
+  command = plan
+  variables {
+    cloud_provider = "azure"
+    service        = "aks"
+    region         = "eastus"
+    config_json    = jsonencode({})
+    network_policy = "calico"
+  }
+}

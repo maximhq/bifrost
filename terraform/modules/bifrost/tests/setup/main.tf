@@ -108,6 +108,9 @@ module "bifrost" {
   ecs_https_hostname            = var.ecs_https_hostname
   restrict_load_balancer_egress = var.restrict_load_balancer_egress
 
+  # AKS network policy
+  network_policy = var.network_policy
+
   # AWS EKS API endpoint access
   endpoint_public_access = var.endpoint_public_access
   public_access_cidrs    = var.public_access_cidrs

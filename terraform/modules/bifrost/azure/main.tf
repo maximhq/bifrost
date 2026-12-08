@@ -240,6 +240,9 @@ module "aks" {
   # the subnet whether the network is passed in or created here.
   create_subnet_role = true
 
+  # Opt-in: changing or removing a policy an existing cluster has replaces it.
+  network_policy = var.network_policy
+
   # Managed database, generated secrets and exposure
   extra_environment        = local.managed_environment
   extra_secret_environment = local.managed_secure_environment

@@ -112,5 +112,19 @@ jobs:
             -filter=tests/aws_ecs_https.tftest.hcl \
             -filter=tests/azure_database.tftest.hcl \
             -filter=tests/azure_aci_container.tftest.hcl \
+            -filter=tests/azure_aks_network_policy.tftest.hcl \
             -filter=tests/gcp_database.tftest.hcl \
             -filter=tests/kubernetes_services.tftest.hcl
+
+      # Examples that call a platform module directly plan offline against
+      # mocked providers; the ones that go through the root module need cloud
+      # logins (see the note at the top) and carry no tests directory.
+      - name: Run the example tests
+        run: |
+          for dir in terraform/examples/*/; do
+            [ -d "${dir}tests" ] || continue
+            echo "::group::${dir}"
+            terraform -chdir="${dir}" init -backend=false -input=false
+            terraform -chdir="${dir}" test
+            echo "::endgroup::"
+          done
