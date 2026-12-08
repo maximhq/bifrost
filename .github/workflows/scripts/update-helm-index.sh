@@ -7,7 +7,10 @@
 # when it has no release, and later runs read the archive back, so the index
 # digest, the release asset and the OCI layer describe the same bytes. Index
 # entries whose digest differs from their own release asset are repaired; all
-# other entries are kept. Every conflict check runs before the first write.
+# other entries are kept. A version that is already served but has no release
+# archive is republished only from the served bytes (the OCI copy, or the Pages
+# archive the index digest describes); without them the run stops and asks for a
+# version bump. Every conflict check runs before the first write.
 #
 # Environment: MODE (publish, or check: compare the chart with its released
 # archive and write nothing), CHART_DIR, PAGES_DIR and OUT_DIR (publish),
@@ -15,7 +18,8 @@
 # RELEASE_URL_BASE, OCI_REPO, PLAIN_HTTP_REGISTRY=1 (tests), GITHUB_OUTPUT.
 #
 # Exit codes: 0 ok; 1 unexpected error (a gh error other than "release not
-# found", an index that is not a Helm index, a helm failure); 3 the ref may not
+# found", an index that is not a Helm index, a helm failure, an unreadable OCI
+# registry while the release lacks its archive); 3 the ref may not
 # publish; 4 the version is released with different contents; 5 the release
 # lacks its archive while the version is served; 6 OCI holds other bytes.
 set -euo pipefail
@@ -54,10 +58,11 @@ release_state() {
   fi
 }
 
-# release_has_asset prints true when the last viewed release lists the asset.
+# release_has_asset <asset> [view json] prints true when a viewed release (the
+# last release_state call by default) lists the asset.
 release_has_asset() {
   python3 -c 'import json, sys; print(str(any(a.get("name") == sys.argv[2] for a in json.load(open(sys.argv[1])).get("assets") or [])).lower())' \
-    "$WORK/view.json" "$1"
+    "${2:-$WORK/view.json}" "$1"
 }
 
 # download_asset <tag> <asset> <dir> downloads one release asset; errors are fatal.
@@ -139,6 +144,8 @@ doc = load(path)
 entries = doc["entries"].setdefault(name, [])
 if op == "has-version":
     print(str(any(str(e.get("version")) == sys.argv[4] for e in entries)).lower())
+elif op == "digest":
+    print(next((e.get("digest") or "" for e in entries if str(e.get("version")) == sys.argv[4]), ""))
 elif op == "release-hosted":
     # Versions whose only URL is their own release asset.
     for e in entries:
@@ -186,31 +193,47 @@ ARCHIVE="$WORK/release/$ASSET"
 mkdir -p "$WORK/release"
 release_write=none
 state="$(release_state "$TAG")"
-if [[ "$state" == "absent" ]]; then
-  helm package "$CHART_DIR" -d "$WORK/release" >/dev/null
-  release_write=create
-elif [[ "$(release_has_asset "$ASSET")" == "true" ]]; then
+[[ "$state" == "absent" ]] && release_write=create || release_write=upload
+if [[ "$state" == "present" && "$(release_has_asset "$ASSET")" == "true" ]]; then
   download_asset "$TAG" "$ASSET" "$WORK/release"
   same_contents "$ARCHIVE" || changed_contents
+  release_write=none
 elif [[ "$in_index" == "true" || "$oci_state" == "present" ]]; then
-  die 5 "release ${TAG} has no ${ASSET} while ${VERSION} is already served, so the served bytes cannot be reproduced; upload the served archive to the release or bump the chart version"
+  served="$WORK/oci/$ASSET"
+  if [[ "$oci_state" != "present" ]]; then
+    served="$PAGES_DIR/$ASSET"
+    [[ -f "$served" && "$(sha256 "$served")" == "$(index_tool digest "$INDEX" "$NAME" "$VERSION")" ]] \
+      || die 5 "release ${TAG} has no ${ASSET} while ${VERSION} is already served and the served bytes are not available; upload the served archive to the release or bump the chart version"
+  fi
+  cp "$served" "$ARCHIVE"
+  same_contents "$ARCHIVE" || changed_contents
 else
+  # A release without its archive is rebuilt only when OCI is known not to
+  # hold the version, since OCI may hold bytes the rebuild would not match.
+  [[ "$state" == "absent" || "$oci_state" == "absent" ]] \
+    || die 1 "release ${TAG} has no ${ASSET} and ${OCI_REPO}/${NAME}:${VERSION} could not be read, so OCI may already hold other bytes; nothing is written, rerun once the registry answers"
   helm package "$CHART_DIR" -d "$WORK/release" >/dev/null
-  release_write=upload
 fi
 DIGEST="$(sha256 "$ARCHIVE")"
 if [[ "$oci_state" == "present" && "$(sha256 "$WORK/oci/$ASSET")" != "$DIGEST" ]]; then
   die 6 "${OCI_REPO}/${NAME}:${VERSION} holds other bytes than the release archive (${DIGEST}); OCI is left as it is"
 fi
 
-# The release asset of every entry served from a release, for the repair.
+# The release asset of every other entry served from a release, for the repair.
+# An entry whose release or asset is absent, or cannot be read right now, is
+# left as it is: only the chart being published can stop this run.
 : > "$WORK/assets.tsv"
 while IFS= read -r v; do
   [[ "$v" != "$VERSION" ]] || continue
-  if gh release download "helm-chart-v$v" --pattern "$NAME-$v.tgz" --dir "$WORK/assets/$v" 2> "$WORK/asset.err"; then
+  if ! gh release view "helm-chart-v$v" --json assets > "$WORK/old.json" 2> "$WORK/asset.err"; then
+    grep -qi 'release not found' "$WORK/asset.err" \
+      || echo "::warning title=Helm index entry not checked::cannot read release helm-chart-v$v ($(tr '\n' ' ' < "$WORK/asset.err")); entry $v is left as it is" >&2
+  elif [[ "$(release_has_asset "$NAME-$v.tgz" "$WORK/old.json")" != "true" ]]; then
+    continue
+  elif gh release download "helm-chart-v$v" --pattern "$NAME-$v.tgz" --dir "$WORK/assets/$v" 2> "$WORK/asset.err"; then
     echo "$v $(sha256 "$WORK/assets/$v/$NAME-$v.tgz")" >> "$WORK/assets.tsv"
-  elif ! grep -qiE 'release not found|no assets match' "$WORK/asset.err"; then
-    die 1 "cannot read release helm-chart-v$v: $(cat "$WORK/asset.err")"
+  else
+    echo "::warning title=Helm index entry not checked::cannot download $NAME-$v.tgz ($(tr '\n' ' ' < "$WORK/asset.err")); entry $v is left as it is" >&2
   fi
 done < <(index_tool release-hosted "$INDEX" "$NAME" "$RELEASE_URL_BASE")
 

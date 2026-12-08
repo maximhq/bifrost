@@ -91,10 +91,13 @@ stop_registry() {
 #   gh release view <tag> [--json assets|tagName ...]
 #       0 and JSON {"tagName":..,"assets":[{"name":..}]} when present;
 #       1 and "release not found" on stderr when absent;
-#       1 and "HTTP 502: Bad Gateway" when $root/fail-view exists.
+#       1 and "HTTP 502: Bad Gateway" when $root/fail-view exists or
+#       $root/fail-view-tags lists the tag.
 #   gh release download <tag> --pattern <glob> --dir <dir> [--clobber]
-#       1 and "release not found" when absent, 1 and "no assets match the file
-#       pattern" when nothing matches, 1 and "HTTP 502" when $root/fail-download exists.
+#       1 and "release not found" when absent, 1 and "no assets to download"
+#       for a release without assets, 1 and "no assets match the file pattern"
+#       when nothing matches, 1 and "HTTP 502" when $root/fail-download exists
+#       or $root/fail-download-tags lists the tag.
 #   gh release create <tag> [files...] [--title t] [--notes n] [--target sha] [...]
 #       1 when the tag exists; 1 when $root/fail-create exists.
 #   gh release upload <tag> files... [--clobber]
@@ -124,7 +127,7 @@ done
 set -- "${args[@]+"${args[@]}"}"
 case "$sub" in
   view)
-    if [[ -e "$root/fail-view" ]]; then echo "HTTP 502: Bad Gateway (https://api.github.com/)" >&2; exit 1; fi
+    if [[ -e "$root/fail-view" ]] || grep -qxF "$tag" "$root/fail-view-tags" 2>/dev/null; then echo "HTTP 502: Bad Gateway (https://api.github.com/)" >&2; exit 1; fi
     if [[ ! -d "$rel" ]]; then echo "release not found" >&2; exit 1; fi
     python3 - "$tag" "$rel" <<'PY'
 import json, os, sys
@@ -133,8 +136,9 @@ print(json.dumps({"tagName": tag, "assets": [{"name": n} for n in sorted(os.list
 PY
     ;;
   download)
-    if [[ -e "$root/fail-download" ]]; then echo "HTTP 502: Bad Gateway" >&2; exit 1; fi
+    if [[ -e "$root/fail-download" ]] || grep -qxF "$tag" "$root/fail-download-tags" 2>/dev/null; then echo "HTTP 502: Bad Gateway" >&2; exit 1; fi
     [[ -d "$rel" ]] || { echo "release not found" >&2; exit 1; }
+    [[ -n "$(ls -A "$rel")" ]] || { echo "no assets to download" >&2; exit 1; }
     pattern="*"; dir="."; output=""
     while [[ $# -gt 0 ]]; do
       case "$1" in

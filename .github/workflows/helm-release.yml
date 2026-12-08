@@ -13,9 +13,14 @@ permissions:
   contents: read
 
 # One publish at a time: each run reads the gh-pages index and writes it back.
+# Waiting runs queue (up to 100) instead of replacing each other, so every
+# pushed chart version gets its own publish. A run cancelled past that limit, or
+# by hand, leaves its version unpublished: dispatch this workflow from main to
+# publish the chart version main holds.
 concurrency:
   group: helm-release
   cancel-in-progress: false
+  queue: max
 
 jobs:
   release:
@@ -30,12 +35,9 @@ jobs:
           egress-policy: block
           allowed-endpoints: >
             api.github.com:443
-            auth.docker.io:443
             get.helm.sh:443
             ghcr.io:443
             github.com:443
-            registry-1.docker.io:443
-            maximhq.github.io:443
             pkg-containers.githubusercontent.com:443
             proxy.golang.org:443
             release-assets.githubusercontent.com:443
@@ -81,13 +83,6 @@ jobs:
         run: |
           chmod +x .github/workflows/scripts/validate-schema-sync.sh
           .github/workflows/scripts/validate-schema-sync.sh
-
-      - name: Get chart version
-        id: chart-version
-        run: |
-          VERSION=$(grep '^version:' helm-charts/bifrost/Chart.yaml | awk '{print $2}')
-          echo "version=$VERSION" >> $GITHUB_OUTPUT
-          echo "Chart version: $VERSION"
 
       # The index comes from the gh-pages branch itself, not the cached page.
       - name: Checkout gh-pages

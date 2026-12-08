@@ -262,6 +262,44 @@ run_sut hi04b CHART_DIR="$CASE/chart" PAGES_DIR="$CASE/pages" OUT_DIR="$CASE/out
 [[ "$RC" -eq 5 ]] || fail "HI-04b expected exit 5, got $RC"
 [[ ! -e "$GH_STUB_ROOT/releases/helm-chart-v2.1.64/bifrost-2.1.64.tgz" ]] || fail "HI-04b uploaded an archive the index does not describe"
 [[ ! -e "$CASE/out/index.yaml" ]] || fail "HI-04b wrote an index"
+# The whole release is gone while the index serves the version. With the served
+# archive on Pages the release is recreated from those bytes (c); without the
+# bytes nothing is created (d); with a changed chart the version must be bumped (e).
+for sub in c d e; do
+  fresh "hi04$sub"
+  case "$sub" in c) SV=2.1.65 ;; d) SV=2.1.66 ;; e) SV=2.1.67 ;; esac
+  mkchart "$CASE/chart" "$SV" 'v: served'
+  A="$(package_at "$CASE/chart" "$CASE/served" '2026-11-10 10:00')"
+  mkindex "$CASE/pages/index.yaml" "[{\"version\":\"$SV\",\"digest\":\"$(sha256_of "$A")\",\"url\":\"$DEFAULT_BASE/helm-chart-v$SV/bifrost-$SV.tgz\",\"created\":\"2026-11-10T10:00:00Z\"}]"
+  [[ "$sub" == d ]] || cp "$A" "$CASE/pages/"
+  [[ "$sub" != e ]] || mkchart "$CASE/chart" "$SV" 'v: replaced'
+  find "$CASE/chart" -exec touch -d '2026-12-06 08:00' {} +
+  run_sut "hi04$sub" CHART_DIR="$CASE/chart" PAGES_DIR="$CASE/pages" OUT_DIR="$CASE/out"
+  REL="$GH_STUB_ROOT/releases/helm-chart-v$SV/bifrost-$SV.tgz"
+  case "$sub" in
+    c) [[ "$RC" -eq 0 ]] || fail "HI-04c exited $RC: $(tail -3 "$WORK/hi04c.log")"
+       cmp -s "$REL" "$A" || fail "HI-04c the release was not recreated from the served archive"
+       [[ "$(entry "$CASE/out/index.yaml" "$SV" digest)" == "$(sha256_of "$A")" ]] || fail "HI-04c the served digest changed" ;;
+    d) [[ "$RC" -eq 5 ]] || fail "HI-04d missing release for a served version: expected exit 5, got $RC" ;;
+    e) [[ "$RC" -eq 4 ]] || fail "HI-04e changed chart under a served version: expected exit 4, got $RC" ;;
+  esac
+  if [[ "$sub" != c ]]; then
+    [[ "$(calls_matching 'release create')" -eq 0 && ! -e "$REL" ]] || fail "HI-04$sub created a release for a version that is already served"
+    [[ ! -e "$CASE/out/index.yaml" ]] || fail "HI-04$sub wrote an index"
+  fi
+done
+# The release exists without its archive, nothing serves the version, and the
+# OCI registry cannot be read: OCI may already hold other bytes, so nothing is
+# packaged or written (f).
+fresh hi04f
+mkchart "$CASE/chart" 2.1.72 'v: four-f'
+mkdir -p "$GH_STUB_ROOT/releases/helm-chart-v2.1.72"
+mkindex "$CASE/pages/index.yaml" '[]'
+run_sut hi04f CHART_DIR="$CASE/chart" PAGES_DIR="$CASE/pages" OUT_DIR="$CASE/out" OCI_REPO="oci://127.0.0.1:1/helm-charts"
+[[ "$RC" -eq 1 ]] || fail "HI-04f missing asset with an unreadable OCI registry: expected exit 1, got $RC"
+grep -q "^::error::release helm-chart-v2.1.72 has no bifrost-2.1.72.tgz and .* could not be read" "$WORK/hi04f.log" || fail "HI-04f the refusal does not name the unreadable OCI copy: $(tail -2 "$WORK/hi04f.log")"
+[[ ! -e "$GH_STUB_ROOT/releases/helm-chart-v2.1.72/bifrost-2.1.72.tgz" && "$(calls_matching 'release upload')" -eq 0 ]] || fail "HI-04f uploaded an archive while the OCI copy was unknown"
+[[ ! -e "$CASE/out/index.yaml" ]] || fail "HI-04f wrote an index"
 
 # ---------------------------------------------------------------------------
 # HI-05: OCI already holds the version with other bytes: refuse, change nothing.
@@ -331,6 +369,14 @@ for v in 2.1.50 2.1.51 2.1.52; do
   oci_push "$A"
   ENTRIES+="{\"version\":\"$v\",\"digest\":\"$(sha256_of "$B")\",\"url\":\"$DEFAULT_BASE/helm-chart-v$v/bifrost-$v.tgz\",\"created\":\"2026-11-11T10:00:00Z\"},"
 done
+# Old entries that cannot be repaired right now: a release without assets, a
+# release that cannot be read, an asset that cannot be downloaded.
+for v in 2.1.31 2.1.32 2.1.33; do
+  mkdir -p "$GH_STUB_ROOT/releases/helm-chart-v$v"
+  ENTRIES+="{\"version\":\"$v\",\"digest\":\"eeee\",\"url\":\"$DEFAULT_BASE/helm-chart-v$v/bifrost-$v.tgz\",\"created\":\"2026-05-02T00:00:00Z\"},"
+done
+echo x > "$GH_STUB_ROOT/releases/helm-chart-v2.1.32/bifrost-2.1.32.tgz"; echo helm-chart-v2.1.32 > "$GH_STUB_ROOT/fail-view-tags"
+echo x > "$GH_STUB_ROOT/releases/helm-chart-v2.1.33/bifrost-2.1.33.tgz"; echo helm-chart-v2.1.33 > "$GH_STUB_ROOT/fail-download-tags"
 ENTRIES+="{\"version\":\"2.1.30\",\"digest\":\"cccc\",\"url\":\"$DEFAULT_BASE/helm-chart-v2.1.30/bifrost-2.1.30.tgz\",\"created\":\"2026-05-01T00:00:00Z\"},"
 ENTRIES+="{\"version\":\"1.5.12\",\"digest\":\"dddd\",\"url\":\"https://example.invalid/charts/bifrost-1.5.12.tgz\",\"created\":\"2026-01-01T00:00:00Z\"}]"
 mkindex "$CASE/pages/index.yaml" "$ENTRIES"
@@ -344,6 +390,13 @@ for v in 2.1.50 2.1.51 2.1.52; do
   grep -q "repaired $v" "$WORK/hi08.log" || fail "HI-08 no 'repaired $v' line"
 done
 [[ "$(entry "$CASE/out/index.yaml" 2.1.30 digest 2>/dev/null)" == cccc ]] || fail "HI-08 entry without a release asset was changed"
+for v in 2.1.31 2.1.32 2.1.33; do
+  [[ "$(entry "$CASE/out/index.yaml" "$v" digest 2>/dev/null)" == eeee ]] || fail "HI-08 entry $v, which could not be checked, was changed"
+done
+for v in 2.1.32 2.1.33; do
+  grep -q "^::warning.*entry $v is left as it is" "$WORK/hi08.log" || fail "HI-08 no warning for the unreadable entry $v"
+done
+grep -q "entry 2.1.31" "$WORK/hi08.log" && fail "HI-08 a release without assets was reported as a failure"
 [[ "$(entry "$CASE/out/index.yaml" 1.5.12 digest 2>/dev/null)" == dddd ]] || fail "HI-08 entry hosted elsewhere was changed"
 
 # ---------------------------------------------------------------------------
@@ -374,6 +427,16 @@ else
       || fail "HI-12 helm pull $v: archive checksum differs from the index digest"
   done
 fi
+
+# A download failure for the chart being published stays fatal.
+fresh hi08b
+mkchart "$CASE/chart" 2.1.58 "v: '2.1.58'"
+A="$(package_at "$CASE/chart" "$CASE/rel" '2026-11-10 10:00')"
+mkdir -p "$GH_STUB_ROOT/releases/helm-chart-v2.1.58"; cp "$A" "$GH_STUB_ROOT/releases/helm-chart-v2.1.58/"
+echo helm-chart-v2.1.58 > "$GH_STUB_ROOT/fail-download-tags"
+mkindex "$CASE/pages/index.yaml" '[]'
+run_sut hi08b CHART_DIR="$CASE/chart" PAGES_DIR="$CASE/pages" OUT_DIR="$CASE/out"
+[[ "$RC" -eq 1 && ! -e "$CASE/out/index.yaml" ]] || fail "HI-08b a failed download of the published chart's own archive: expected exit 1 and no index, got $RC"
 
 # ---------------------------------------------------------------------------
 # HI-09: the version is released and the chart contents changed without a
@@ -511,6 +574,16 @@ text = open(os.path.join(root, ".github/workflows/helm-release.yml")).read()
 jobs = hr["jobs"]
 if "concurrency" not in hr and not any("concurrency" in j for j in jobs.values()):
     problems.append("helm-release.yml has no concurrency group")
+conc = hr.get("concurrency") or {}
+if not isinstance(conc, dict) or conc.get("queue") != "max" or conc.get("cancel-in-progress") is not False:
+    problems.append("the concurrency group does not queue every pending run (queue: max, cancel-in-progress: false)")
+rel_steps = jobs["release"].get("steps", [])
+rel_allowed = set((next(s for s in rel_steps if "harden-runner" in (s.get("uses") or "")).get("with") or {}).get("allowed-endpoints", "").split())
+for host in ("auth.docker.io:443", "registry-1.docker.io:443", "maximhq.github.io:443"):
+    if host in rel_allowed:
+        problems.append(f"the release job still allows {host}, which no step uses")
+if any(s.get("id") == "chart-version" for s in rel_steps):
+    problems.append("the release job still has the unused chart-version step")
 runs = [(jn, s) for jn, j in jobs.items() for s in j.get("steps", []) if isinstance(s, dict)]
 if not any("update-helm-index.sh" in (s.get("run") or "") for _, s in runs):
     problems.append("no step runs update-helm-index.sh")
