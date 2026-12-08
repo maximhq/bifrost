@@ -356563,6 +356563,55 @@
       "description": "A Gemini chat or Responses request may carry input_audio with a url instead of base64 data. Provider methods download it before conversion and send it to Gemini as inline data, so converters stay free of HTTP calls. Each case points at the WAV fixture in this repository through raw.githubusercontent.com, and requires a non-empty answer plus audio tokens in the usage block: a route that dropped the URL would send Gemini no audio, and the model can still answer with text saying so, so a text-only check would pass. Downloads go through the shared SSRF-checked fetcher, so a URL on a non-public address is refused with a 400 naming the block before any upstream call. Other providers do not fetch the url: on the OpenAI wire it is dropped when data is present and forwarded otherwise, like file_url. Adding .m4a to uriExtensionMIMETypes also changes the fileData.mimeType emitted for typeless .m4a URLs across every GenerateContent route: the .m4a [EXPECT-4XX] cases cover gemini/gemini-2.5-flash (typeless file_url) across chat, chat streaming, Responses, Responses streaming, and Responses input_tokens (CountTokens), inspecting extra_fields.raw_request via x-bf-send-back-raw-request to pin that fileData.mimeType is exactly audio/m4a on the outbound wire. The Vertex cases live in the sibling folder 372b, so the harness monitor attributes each row to its own provider.",
       "item": [
         {
+          "name": "gemini/gemini-2.5-flash interactions function_call_output input_audio url goes upstream as a text placeholder - #2200",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.be.below(400);",
+                  "var body = pm.response.json();",
+                  "pm.test('model answers after the function result', function () {",
+                  "  var hasText = (body.output || []).some(function (item) {",
+                  "    return item.type === 'message' && (item.content || []).some(function (part) { return part.type === 'output_text' && typeof part.text === 'string' && part.text.length > 0; });",
+                  "  });",
+                  "  pm.expect(hasText, 'no answer text: ' + pm.response.text()).to.eql(true);",
+                  "});",
+                  "pm.test('tool audio contributes no input audio tokens', function () {",
+                  "  var details = body.usage.input_tokens_details || {};",
+                  "  pm.expect([undefined, 0], pm.response.text()).to.include(details.audio_tokens);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gemini/gemini-2.5-flash\",\n  \"max_output_tokens\": 1024,\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Report the weather in one sentence. If the result has no forecast, say so.\"\n    },\n    {\n      \"type\": \"function_call\",\n      \"call_id\": \"call_1\",\n      \"name\": \"get_weather\",\n      \"arguments\": \"{}\"\n    },\n    {\n      \"type\": \"function_call_output\",\n      \"call_id\": \"call_1\",\n      \"output\": [\n        {\n          \"type\": \"input_audio\",\n          \"input_audio\": {\n            \"url\": \"https://raw.githubusercontent.com/maximhq/bifrost/7f355066418bb19c8ddfcee9dadb74c6500cff09/tests/e2e/api/fixtures/sample.wav\",\n            \"format\": \"wav\"\n          }\n        }\n      ]\n    }\n  ],\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"name\": \"get_weather\",\n      \"description\": \"Get the weather forecast.\",\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": {}\n      }\n    },\n    {\n      \"type\": \"tool_search\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
           "name": "gemini/gemini-2.5-flash chat completions input_audio url is downloaded and understood - #2200",
           "event": [
             {
