@@ -48,13 +48,13 @@ func TestPrismaFileTranscription(t *testing.T) {
 				require.Equal(t, tc.wantModel, r.FormValue("model"))
 				f, h, err := r.FormFile("audio_file")
 				require.NoError(t, err)
-				defer f.Close()
+				defer func() { _ = f.Close() }()
 				require.Equal(t, "question.wav", h.Filename)
 				for field := range tc.options {
 					require.NotEmpty(t, r.FormValue(field))
 				}
 				w.Header().Set("Content-Type", "application/json")
-				fmt.Fprint(w, `{"success":true,"transcript":"","detected_language_code":"hi-IN"}`)
+				_, _ = fmt.Fprint(w, `{"success":true,"transcript":"","detected_language_code":"hi-IN"}`)
 			}))
 			defer server.Close()
 			req := &schemas.BifrostTranscriptionRequest{Model: tc.model, Input: &schemas.TranscriptionInput{File: prismaWAV(30 * 8000), Filename: "question.wav"}, Params: &schemas.TranscriptionParameters{Language: new(tc.lang), ExtraParams: tc.options}}
