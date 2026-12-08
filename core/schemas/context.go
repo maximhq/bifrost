@@ -133,6 +133,7 @@ type BifrostContext struct {
 	valuesMu              sync.RWMutex
 	blockRestrictedWrites atomic.Bool
 	grant                 atomic.Pointer[Grant] // what the request has been granted; installed by the transport, root contexts only
+	preRequestHooksDone   atomic.Bool           // a transport ran PreRequestHook for this request; set and consumed by core, root contexts only, not inherited
 
 	// Plugin scoping fields
 	pluginScope   *string                        // Non-nil when this is a scoped plugin context
@@ -745,6 +746,30 @@ func (bc *BifrostContext) SetRoutingInfoSnapshot(ri RoutingInfo) {
 // SetFallbackPinnedAPIKeyID pins a fallback's provider key, bypassing the restricted-writes guard (set by core - DO NOT SET THIS MANUALLY).
 func (bc *BifrostContext) SetFallbackPinnedAPIKeyID(keyID string) {
 	bc.setReservedValue(BifrostContextKeyAPIKeyID, keyID)
+}
+
+// MarkPreRequestHooksDone records that a transport ran the PreRequestHook phase for the request
+// this context carries (set by core - DO NOT SET THIS MANUALLY). The next pass of the phase over
+// the same context consumes the mark and is skipped, so a transport that routes a request itself
+// and then hands the context to the inference path (e.g. the WebSocket Responses HTTP bridge)
+// runs the phase once. Later passes, such as the follow-up calls of MCP agent mode, run it again.
+// The mark lives on the root context and is not inherited by contexts derived from it.
+func (bc *BifrostContext) MarkPreRequestHooksDone() {
+	if bc.valueDelegate != nil {
+		bc.valueDelegate.MarkPreRequestHooksDone()
+		return
+	}
+	bc.preRequestHooksDone.Store(true)
+}
+
+// TakePreRequestHooksDone reports whether a transport already ran the PreRequestHook phase for
+// the request this context carries, and clears the mark (used by core - DO NOT CALL THIS
+// MANUALLY). See MarkPreRequestHooksDone.
+func (bc *BifrostContext) TakePreRequestHooksDone() bool {
+	if bc.valueDelegate != nil {
+		return bc.valueDelegate.TakePreRequestHooksDone()
+	}
+	return bc.preRequestHooksDone.Swap(false)
 }
 
 // ClearValue clears a value from the internal userValues map.

@@ -5450,6 +5450,8 @@ func (bifrost *Bifrost) RunPreRequestHooks(ctx *schemas.BifrostContext, req *sch
 	pipeline := bifrost.getPluginPipeline()
 	defer bifrost.releasePluginPipeline(pipeline)
 	pipeline.RunPreRequestHooks(ctx, req)
+	// A transport that hands this context to the inference path next must not route it twice.
+	ctx.MarkPreRequestHooksDone()
 	// This path has no downstream post-hook cleanup, so drain any plugin logs
 	// emitted by PreRequestHook here to avoid them bleeding into a later request
 	// on a reused/long-lived context (e.g. realtime WS connections).
@@ -10367,10 +10369,17 @@ func (p *PluginPipeline) RunLLMPreHooks(ctx *schemas.BifrostContext, req *schema
 // successfully resolved a provider.
 //
 // Per-request semantics: unlike PreLLMHook (which runs again on every fallback), PreRequestHook
-// runs exactly once at the top of handleRequest/handleStreamRequest, before any fan-out.
+// runs exactly once at the top of handleRequest/handleStreamRequest, before any fan-out. When a
+// transport already ran the phase on the same context through Bifrost.RunPreRequestHooks (e.g.
+// the WebSocket Responses handler before its HTTP bridge), the next pass consumes that mark and is
+// skipped: the routing decision the transport committed stands, and a rule chain such as
+// A -> B, B -> C cannot advance a second hop.
 func (p *PluginPipeline) RunPreRequestHooks(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) {
 	// If the skip plugin pipeline flag is set, skip the plugin pipeline
 	if skipPluginPipeline, ok := ctx.Value(schemas.BifrostContextKeySkipPluginPipeline).(bool); ok && skipPluginPipeline {
+		return
+	}
+	if ctx.TakePreRequestHooksDone() {
 		return
 	}
 	ctx.BlockRestrictedWrites()
