@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { partitionTabs } from "./tabs.utils";
+import { partitionTabs, tabsSignature } from "./tabs.utils";
 
 // Six 100px tabs, matching the Install Bifrost MCP harness strip that overflows.
 const SIX = [100, 100, 100, 100, 100, 100];
@@ -24,11 +24,20 @@ describe("partitionTabs", () => {
 	});
 
 	it("keeps every tab inline before the container has been measured", () => {
-		// First paint reports 0; collapsing there would flash a dropdown that
-		// immediately disappears once layout settles.
-		expect(partitionTabs({ itemWidths: SIX, containerWidth: 0, moreButtonWidth: MORE, activeIndex: 0 })).toEqual({
+		// Before the first layout pass there is no width; collapsing then would flash
+		// a dropdown that immediately disappears once layout settles.
+		expect(partitionTabs({ itemWidths: SIX, containerWidth: null, moreButtonWidth: MORE, activeIndex: 0 })).toEqual({
 			visible: [0, 1, 2, 3, 4, 5],
 			overflow: [],
+		});
+	});
+
+	it("collapses into the dropdown when the measured room is zero", () => {
+		// Sibling controls can take the whole row: no room is a measurement, not a
+		// missing one, and the active tab still shows.
+		expect(partitionTabs({ itemWidths: SIX, containerWidth: 0, moreButtonWidth: MORE, activeIndex: 2 })).toEqual({
+			visible: [2],
+			overflow: [0, 1, 3, 4, 5],
 		});
 	});
 
@@ -85,5 +94,21 @@ describe("partitionTabs", () => {
 			visible: [],
 			overflow: [],
 		});
+	});
+});
+describe("tabsSignature", () => {
+	const tab = (value: string, ...children: unknown[]) => ({ props: { value, children } });
+
+	it("is the same for the same tabs and labels", () => {
+		expect(tabsSignature([tab("a", "All rows", { props: { children: 2 } })])).toBe(
+			tabsSignature([tab("a", "All rows", { props: { children: 2 } })]),
+		);
+	});
+
+	it("changes when a tab is added, replaced or relabelled", () => {
+		const before = tabsSignature([tab("a", "All rows", { props: { children: "12" } })]);
+		expect(tabsSignature([tab("a", "All rows", { props: { children: "12" } }), tab("b", "train")])).not.toBe(before);
+		expect(tabsSignature([tab("b", "All rows", { props: { children: "12" } })])).not.toBe(before);
+		expect(tabsSignature([tab("a", "All rows", { props: { children: "9" } })])).not.toBe(before);
 	});
 });
