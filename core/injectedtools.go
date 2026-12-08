@@ -856,8 +856,8 @@ func prependChatText(resp *schemas.BifrostChatResponse, prior []string) {
 // attempt's).
 func (bifrost *Bifrost) injectedToolsForAttempt(ctx *schemas.BifrostContext, config *schemas.ProviderConfig, req *schemas.BifrostRequest, baseProvider schemas.ModelProvider, model string) *injectedToolSet {
 	var set *injectedToolSet
-	if bifrost.MCPManager != nil {
-		set = resolveInjectedTools(ctx, bifrost.MCPManager, config, req.RequestType, bifrost.logger)
+	if bifrost.mcpManager != nil {
+		set = resolveInjectedTools(ctx, bifrost.mcpManager, config, req.RequestType, bifrost.logger)
 	}
 	return withGatewayToolSearch(set, req, baseProvider, schemas.ResolveCanonicalModel(ctx, model))
 }
@@ -980,7 +980,7 @@ func (bifrost *Bifrost) executeInjectedCall(ctx *schemas.BifrostContext, set *in
 	toolCtx.SetValue(schemas.BifrostContextKeyMCPLogID, uuid.New().String())
 	call, target := mcpInjectedCall(set, call)
 	mcpvouch.Set(toolCtx, schemas.MCPToolCallKindInjected, target.clientName, target.toolName)
-	result, bifrostErr := bifrost.MCPManager.ExecuteChatTool(toolCtx, &call)
+	result, bifrostErr := bifrost.mcpManager.ExecuteChatTool(toolCtx, &call)
 	if bifrostErr == nil && result != nil {
 		return result
 	}

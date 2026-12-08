@@ -1108,7 +1108,7 @@ func addMCPClient(ctx context.Context, b *Bifrost, client *schemas.MCPClientConf
 		return fmt.Errorf("addMCPClient: the Bifrost account is a %T, not a *MockAccount", b.account)
 	}
 	account.SetMCPClient(client)
-	return b.AddMCPClient(ctx, client.ID)
+	return b.ReloadMCPClient(ctx, client.ID)
 }
 
 // GetConfiguredMCPClients lists the IDs of the MCP clients added with AddMCPClients.
@@ -4112,18 +4112,18 @@ func newAgentLoopClient(t *testing.T, account *MockAccount, plugins ...schemas.L
 	if err := client.RegisterMCPTool("echo", "Echoes the message", func(args any) (string, error) { return "echoed", nil }, echo); err != nil {
 		t.Fatalf("RegisterMCPTool failed: %v", err)
 	}
-	for _, state := range client.MCPManager.GetClients() {
+	for _, state := range client.mcpManager.GetClients() {
 		if state.ExecutionConfig.ID == "bifrostInternal" {
 			// The reported configuration is the read-only record: edit a copy and store that.
 			edited := *state.ExecutionConfig
 			edited.ToolsToAutoExecute = []string{"*"}
 			account.SetMCPClient(&edited)
-			if err := client.MCPManager.UpdateClient(edited.ID); err != nil {
-				t.Fatalf("UpdateClient failed: %v", err)
+			if err := client.ReloadMCPClient(context.Background(), edited.ID); err != nil {
+				t.Fatalf("ReloadMCPClient failed: %v", err)
 			}
 		}
 	}
-	for _, state := range client.MCPManager.GetClients() {
+	for _, state := range client.mcpManager.GetClients() {
 		if state.ExecutionConfig.ID == "bifrostInternal" && !reflect.DeepEqual(state.ExecutionConfig.ToolsToAutoExecute, schemas.WhiteList{"*"}) {
 			t.Fatalf("the internal client's tools are not auto-executed after the edit (ToolsToAutoExecute = %v): core ignored its edited configuration", state.ExecutionConfig.ToolsToAutoExecute)
 		}
@@ -9312,10 +9312,10 @@ func BenchmarkFallbackAttemptOf(b *testing.B) {
 	}
 }
 
-// TestSetMCPManager_ReceivesTheRegisteredFactory: an SDK caller may register
-// the openapi factory before injecting its own manager; the injected manager
-// gets the factory, and the two setters do not race (run with -race).
-func TestSetMCPManager_ReceivesTheRegisteredFactory(t *testing.T) {
+// TestAttachMCPManager_ReceivesTheRegisteredFactory: a core test may register
+// the openapi factory before attaching its own manager; the attached manager
+// gets the factory, and the two do not race (run with -race).
+func TestAttachMCPManager_ReceivesTheRegisteredFactory(t *testing.T) {
 	factory := func(context.Context, *schemas.MCPClientConfig, schemas.InProcessServerDeps) (*server.MCPServer, error) {
 		return server.NewMCPServer("stub-openapi", "1.0.0", server.WithToolCapabilities(false)), nil
 	}
@@ -9326,11 +9326,11 @@ func TestSetMCPManager_ReceivesTheRegisteredFactory(t *testing.T) {
 	}
 	defer b.Shutdown()
 	b.SetMCPInProcessServerFactory(factory)
-	injected := mcp.NewMCPManager(context.Background(), schemas.MCPConfig{}, account, nil, NewNoOpLogger(), nil)
-	b.SetMCPManager(injected)
+	attached := mcp.NewMCPManager(context.Background(), schemas.MCPConfig{}, account, nil, NewNoOpLogger(), nil)
+	b.attachMCPManager(attached)
 	err = addMCPClient(context.Background(), b, &schemas.MCPClientConfig{ID: "oa-id", Name: "oa", ConnectionType: schemas.MCPConnectionTypeOpenAPI, ToolsToExecute: schemas.WhiteList{"*"}, OpenAPIConfig: &schemas.MCPOpenAPIConfig{Spec: "x"}})
 	if err != nil {
-		t.Fatalf("the injected manager did not get the registered factory: %v", err)
+		t.Fatalf("the attached manager did not get the registered factory: %v", err)
 	}
 
 	var wg sync.WaitGroup
@@ -9338,7 +9338,7 @@ func TestSetMCPManager_ReceivesTheRegisteredFactory(t *testing.T) {
 	go func() { defer wg.Done(); b.SetMCPInProcessServerFactory(factory) }()
 	go func() {
 		defer wg.Done()
-		b.SetMCPManager(mcp.NewMCPManager(context.Background(), schemas.MCPConfig{}, account, nil, NewNoOpLogger(), nil))
+		b.attachMCPManager(mcp.NewMCPManager(context.Background(), schemas.MCPConfig{}, account, nil, NewNoOpLogger(), nil))
 	}()
 	wg.Wait()
 }
@@ -9346,7 +9346,7 @@ func TestSetMCPManager_ReceivesTheRegisteredFactory(t *testing.T) {
 // TestLazyMCPManager_ConcurrentFirstCallersDoNotRace: the first MCP calls on a
 // Bifrost without an mcp block create the manager lazily. Concurrent first
 // callers must not read the manager field while another publishes it (run
-// with -race), and a manager injected with SetMCPManager is never replaced.
+// with -race), and a manager a core test attached is never replaced.
 func TestLazyMCPManager_ConcurrentFirstCallersDoNotRace(t *testing.T) {
 	client := func(name string) *schemas.MCPClientConfig {
 		return &schemas.MCPClientConfig{ID: name + "-id", Name: name, ConnectionType: schemas.MCPConnectionTypeOpenAPI, ToolsToExecute: schemas.WhiteList{"*"}, OpenAPIConfig: &schemas.MCPOpenAPIConfig{Spec: "x"}}
@@ -9377,11 +9377,11 @@ func TestLazyMCPManager_ConcurrentFirstCallersDoNotRace(t *testing.T) {
 		t.Fatalf("Init failed: %v", err)
 	}
 	defer b.Shutdown()
-	injected := mcp.NewMCPManager(context.Background(), schemas.MCPConfig{}, account, nil, NewNoOpLogger(), nil)
-	b.SetMCPManager(injected)
+	attached := mcp.NewMCPManager(context.Background(), schemas.MCPConfig{}, account, nil, NewNoOpLogger(), nil)
+	b.attachMCPManager(attached)
 	_ = addMCPClient(context.Background(), b, client("d"))
-	if b.MCPManager != mcp.MCPManagerInterface(injected) {
-		t.Fatal("an injected MCP manager was replaced by the lazy one")
+	if b.mcpManager != attached {
+		t.Fatal("an attached MCP manager was replaced by the lazy one")
 	}
 }
 
@@ -9449,23 +9449,6 @@ func TestSetMCPDiscoveryChangeCallback_ReachesLazyManager(t *testing.T) {
 	}
 }
 
-// listedToolsManager serves one client whose tool the test holds on to.
-type listedToolsManager struct {
-	mcp.MCPManagerInterface
-	state     schemas.MCPClientState
-	discovery *schemas.MCPDiscovery
-}
-
-// GetClients returns the held client state as the manager would.
-func (m *listedToolsManager) GetClients() []schemas.MCPClientState {
-	return []schemas.MCPClientState{m.state}
-}
-
-// GetClientDiscovery returns the held discovery as the manager's store would.
-func (m *listedToolsManager) GetClientDiscovery(context.Context, string) *schemas.MCPDiscovery {
-	return m.discovery
-}
-
 // TestGetMCPClients_ListedToolsAreOwned: a caller that edits a listed tool's annotations, icons or
 // output schema must not change the tool the manager serves.
 func TestGetMCPClients_ListedToolsAreOwned(t *testing.T) {
@@ -9478,16 +9461,23 @@ func TestGetMCPClients_ListedToolsAreOwned(t *testing.T) {
 			OutputSchema: json.RawMessage(`{"type":"object"}`),
 		},
 	}
-	manager := &listedToolsManager{
-		state: schemas.MCPClientState{ExecutionConfig: &schemas.MCPClientConfig{ID: "docs-id", Name: "docs"}},
-		discovery: &schemas.MCPDiscovery{
-			Tools:             map[string]schemas.ChatTool{"docs-search": held},
-			Resources:         []mcpgo.Resource{mcpgo.NewResource("file:///b.md", "b"), mcpgo.NewResource("file:///a.md", "a")},
-			ResourceTemplates: []mcpgo.ResourceTemplate{mcpgo.NewResourceTemplate("repo://{name}", "repo")},
-			Prompts:           []mcpgo.Prompt{mcpgo.NewPrompt("docs-review")},
-		},
+	// A disabled client is held without a connection, so the test installs its discovery directly.
+	account := NewMockAccount()
+	account.SetMCPClient(&schemas.MCPClientConfig{ID: "docs-id", Name: "docs", ConnectionType: schemas.MCPConnectionTypeHTTP, ConnectionString: schemas.NewSecretVar("http://127.0.0.1:1"), Disabled: true})
+	b, err := Init(context.Background(), schemas.BifrostConfig{Account: account, Logger: NewNoOpLogger(), MCPConfig: &schemas.MCPConfig{}})
+	if err != nil {
+		t.Fatalf("Init failed: %v", err)
 	}
-	b := &Bifrost{MCPManager: manager}
+	defer b.Shutdown()
+	if err := b.ReloadMCPClient(context.Background(), "docs-id"); err != nil {
+		t.Fatalf("ReloadMCPClient: %v", err)
+	}
+	b.SetClientDiscovery("docs-id", &schemas.MCPDiscovery{
+		Tools:             map[string]schemas.ChatTool{"docs-search": held},
+		Resources:         []mcpgo.Resource{mcpgo.NewResource("file:///b.md", "b"), mcpgo.NewResource("file:///a.md", "a")},
+		ResourceTemplates: []mcpgo.ResourceTemplate{mcpgo.NewResourceTemplate("repo://{name}", "repo")},
+		Prompts:           []mcpgo.Prompt{mcpgo.NewPrompt("docs-review")},
+	})
 
 	clients, err := b.GetMCPClients()
 	if err != nil {
@@ -9507,7 +9497,7 @@ func TestGetMCPClients_ListedToolsAreOwned(t *testing.T) {
 	clients[0].Resources[0] = mcpgo.NewResource("file:///edited.md", "edited")
 	clients[0].ResourceTemplates[0].Name = "edited"
 	clients[0].Prompts[0].Name = "edited"
-	served := manager.discovery
+	served := b.mcpManager.GetClientDiscovery(context.Background(), "docs-id")
 	if served.Resources[0].URI != "file:///b.md" || served.ResourceTemplates[0].Name != "repo" || served.Prompts[0].Name != "docs-review" {
 		t.Fatalf("editing a listed list changed the served one: resource %q, template %q, prompt %q", served.Resources[0].URI, served.ResourceTemplates[0].Name, served.Prompts[0].Name)
 	}

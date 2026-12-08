@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/maximhq/bifrost/core/internal/mcpattach"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -30,7 +31,7 @@ func TestConcurrent_CodeModeExecution(t *testing.T) {
 	codeModeClient := GetSampleCodeModeClientConfig(t, config.HTTPServerURL)
 	manager := setupMCPManager(t, codeModeClient)
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	const numConcurrent = 50
 	var wg sync.WaitGroup
@@ -88,7 +89,7 @@ func TestConcurrent_CodeModeExecutionWithToolCalls(t *testing.T) {
 	require.NoError(t, RegisterGetTimeTool(manager))
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	const numConcurrent = 30
 	var wg sync.WaitGroup
@@ -138,7 +139,7 @@ func TestConcurrent_AddRemoveClients(t *testing.T) {
 
 	manager := setupMCPManager(t)
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	const numOperations = 20
 	var wg sync.WaitGroup
@@ -222,7 +223,7 @@ func TestConcurrent_EditClientDuringExecution_Advanced(t *testing.T) {
 	require.NoError(t, RegisterEchoTool(manager))
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	var wg sync.WaitGroup
 	errors := make(chan error, 100)
@@ -299,7 +300,7 @@ func TestConcurrent_HealthCheckDuringExecution_Advanced(t *testing.T) {
 	require.NoError(t, RegisterDelayTool(manager))
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	var wg sync.WaitGroup
 	errors := make(chan error, 30)
@@ -360,7 +361,7 @@ func TestConcurrent_ToolRegistration(t *testing.T) {
 
 	manager := setupMCPManager(t)
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	const numTools = 50
 	var wg sync.WaitGroup
@@ -434,7 +435,7 @@ func TestConcurrent_ToolExecutionMixedClients(t *testing.T) {
 	require.NoError(t, RegisterSearchTool(manager))
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	const numConcurrent = 100
 	var wg sync.WaitGroup
@@ -515,7 +516,7 @@ func TestConcurrent_FilteringChanges(t *testing.T) {
 	require.NoError(t, RegisterGetTimeTool(manager))
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	var wg sync.WaitGroup
 	errors := make(chan error, 100)
@@ -576,7 +577,7 @@ func TestConcurrent_HighLoad(t *testing.T) {
 	require.NoError(t, RegisterEchoTool(manager))
 
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	const numConcurrent = 500
 	const duration = 10 * time.Second

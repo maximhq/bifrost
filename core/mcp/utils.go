@@ -1989,8 +1989,13 @@ func ValidatePerUserDiscovery(config *schemas.MCPClientConfig) error {
 	return nil
 }
 
-// validateMCPClientConfig validates an MCP client configuration.
-func validateMCPClientConfig(config *schemas.MCPClientConfig) error {
+// ValidateClientConfig is the one check every MCP client record passes: a write runs it on the
+// record it is about to store, and the manager runs it again on the record the Account serves
+// before it connects or edits the client (AddClient, UpdateClient), so a record it refuses never
+// reaches the runtime and a held client keeps running as it was. It requires an ID, a valid name and
+// a known connection type with what that type connects to, and checks the TLS settings and what each
+// auth type needs. It reads config and changes nothing.
+func ValidateClientConfig(config *schemas.MCPClientConfig) error {
 	if strings.TrimSpace(config.ID) == "" {
 		return fmt.Errorf("id is required for MCP client config")
 	}

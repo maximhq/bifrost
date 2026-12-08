@@ -346,11 +346,12 @@ func (s *auditVKUpdateStore) GetVirtualKeyMCPConfigsByMCPClientID(context.Contex
 func TestAuditChange_MCPClientUpdateRecordedWhenVKAssignmentFails(t *testing.T) {
 	SetLogger(&mockLogger{})
 	existing := &schemas.MCPClientConfig{
-		ID:             "client-audit",
-		Name:           "audit_mcp",
-		EndpointSlug:   "audit-slug",
-		ConnectionType: schemas.MCPConnectionTypeHTTP,
-		AuthType:       schemas.MCPAuthTypeNone,
+		ID:               "client-audit",
+		Name:             "audit_mcp",
+		EndpointSlug:     "audit-slug",
+		ConnectionType:   schemas.MCPConnectionTypeHTTP,
+		ConnectionString: schemas.NewSecretVar("https://example.invalid/mcp"),
+		AuthType:         schemas.MCPAuthTypeNone,
 	}
 	store := libtest.WithSettings(t, &lib.Config{MCPConfig: &schemas.MCPConfig{}}, libtest.Settings{Client: &configstore.ClientConfig{}})
 	libtest.MCPClients(t, store, existing)
@@ -1288,7 +1289,7 @@ func TestCommitPoint_MCPClientUpdateRuntimeFailure(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			SetLogger(&mockLogger{})
-			existing := &schemas.MCPClientConfig{ID: "client-rb", Name: "rb_mcp", EndpointSlug: "rb-slug", ConnectionType: schemas.MCPConnectionTypeHTTP, AuthType: schemas.MCPAuthTypeNone}
+			existing := &schemas.MCPClientConfig{ID: "client-rb", Name: "rb_mcp", EndpointSlug: "rb-slug", ConnectionType: schemas.MCPConnectionTypeHTTP, ConnectionString: schemas.NewSecretVar("https://example.invalid/mcp"), AuthType: schemas.MCPAuthTypeNone}
 			store := libtest.MCPClients(t, libtest.WithSettings(t, &lib.Config{MCPConfig: &schemas.MCPConfig{}}, libtest.Settings{Client: &configstore.ClientConfig{}}), existing)
 			cfgStore := &rollbackStore{mockUpdateConfigStore: mockUpdateConfigStore{stored: mcpClientRow(existing)}, failRollback: tc.failRollback}
 			store.ConfigStore = cfgStore
@@ -1376,7 +1377,7 @@ func (s *storedDiscoveryRollbackStore) GetMCPClientByID(ctx context.Context, id 
 func TestCommitPoint_MCPClientUpdateRuntimeFailureKeepsStoredDiscovery(t *testing.T) {
 	SetLogger(&mockLogger{})
 	off := false
-	existing := &schemas.MCPClientConfig{ID: "client-pud", Name: "pud_mcp", EndpointSlug: "pud-slug", ConnectionType: schemas.MCPConnectionTypeHTTP, AuthType: schemas.MCPAuthTypePerUserHeaders, PerUserHeaderKeys: []string{"X-Api-Key"}, PerUserDiscovery: &off}
+	existing := &schemas.MCPClientConfig{ID: "client-pud", Name: "pud_mcp", EndpointSlug: "pud-slug", ConnectionType: schemas.MCPConnectionTypeHTTP, ConnectionString: schemas.NewSecretVar("https://example.invalid/mcp"), AuthType: schemas.MCPAuthTypePerUserHeaders, PerUserHeaderKeys: []string{"X-Api-Key"}, PerUserDiscovery: &off}
 	store := libtest.MCPClients(t, libtest.WithSettings(t, &lib.Config{MCPConfig: &schemas.MCPConfig{}}, libtest.Settings{Client: &configstore.ClientConfig{}}), existing)
 	store.ConfigStore = &storedDiscoveryRollbackStore{rollbackStore{mockUpdateConfigStore: mockUpdateConfigStore{stored: mcpClientRow(existing)}, failRollback: true}}
 	h := &MCPHandler{store: store, manager: withEvictions(&failingRuntimeUpdateMCPManager{}, &evictionLog{}), governanceManager: pricingOverrideTestGovernanceManager{}}

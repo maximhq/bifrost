@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	core "github.com/maximhq/bifrost/core"
+	"github.com/maximhq/bifrost/core/internal/mcpattach"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -29,7 +30,7 @@ func TestReadToolFile_PathTraversalAttacks(t *testing.T) {
 	codeModeClient := GetSampleCodeModeClientConfig(t, config.HTTPServerURL)
 	manager := setupMCPManager(t, codeModeClient)
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -115,7 +116,7 @@ func TestReadToolFile_InvalidToolNames(t *testing.T) {
 	codeModeClient := GetSampleCodeModeClientConfig(t, config.HTTPServerURL)
 	manager := setupMCPManager(t, codeModeClient)
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -173,7 +174,7 @@ func TestExecuteToolCode_CodeInjectionAttempts(t *testing.T) {
 	codeModeClient := GetSampleCodeModeClientConfig(t, config.HTTPServerURL)
 	manager := setupMCPManager(t, codeModeClient)
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -293,7 +294,7 @@ func TestListToolFiles_InputValidation(t *testing.T) {
 	codeModeClient := GetSampleCodeModeClientConfig(t, config.HTTPServerURL)
 	manager := setupMCPManager(t, codeModeClient)
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -323,7 +324,7 @@ func TestReadToolFile_EmptyFileName(t *testing.T) {
 	codeModeClient := GetSampleCodeModeClientConfig(t, config.HTTPServerURL)
 	manager := setupMCPManager(t, codeModeClient)
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -379,7 +380,7 @@ func TestExecuteToolCode_EmptyCodeSecurity(t *testing.T) {
 	codeModeClient := GetSampleCodeModeClientConfig(t, config.HTTPServerURL)
 	manager := setupMCPManager(t, codeModeClient)
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -434,7 +435,7 @@ func TestExecuteToolCode_UnicodeInCode(t *testing.T) {
 	codeModeClient := GetSampleCodeModeClientConfig(t, config.HTTPServerURL)
 	manager := setupMCPManager(t, codeModeClient)
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -478,7 +479,7 @@ func TestExecuteToolCode_MalformedJSON(t *testing.T) {
 	codeModeClient := GetSampleCodeModeClientConfig(t, config.HTTPServerURL)
 	manager := setupMCPManager(t, codeModeClient)
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -538,7 +539,7 @@ func TestReadToolFile_LineNumberBoundaries(t *testing.T) {
 	codeModeClient := GetSampleCodeModeClientConfig(t, config.HTTPServerURL)
 	manager := setupMCPManager(t, codeModeClient)
 	bifrost := setupBifrost(t)
-	bifrost.SetMCPManager(manager)
+	require.NoError(t, mcpattach.Attach(bifrost, manager))
 
 	ctx := createTestContext()
 
@@ -749,7 +750,7 @@ func TestExecuteToolCode_GuardrailedResultNeverReachesModel(t *testing.T) {
 			})
 			require.NoError(t, err)
 			t.Cleanup(b.Shutdown)
-			b.SetMCPManager(manager)
+			require.NoError(t, mcpattach.Attach(b, manager))
 
 			args, err := json.Marshal(map[string]any{
 				"code": fmt.Sprintf("page = bifrostInternal.%s()\nresult = {\"len\": len(page), \"redacted\": \"[REDACTED]\" in page}", tc.tool),

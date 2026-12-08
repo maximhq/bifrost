@@ -10123,14 +10123,14 @@ func (c *Config) SetBifrostClient(client *bifrost.Bifrost) {
 }
 
 // AddMCPClient connects the MCP client whose row the caller has written: it loads the row into the
-// live store and the discovery the row holds into the discovery store, then the runtime connects
-// the client from them; the MCP catalog prices its tools from that record. When the row cannot be
-// read into the live store, a *SavedNotAppliedError is returned and the row stands. When connecting
-// fails the client is dropped from the live store again and the error is returned as is, so the
-// caller can report a failed connect and delete the row.
+// live store and the discovery the row holds into the discovery store, then the runtime follows
+// the record (ReloadMCPClient); the MCP catalog prices its tools from that record. When the row
+// cannot be read into the live store, a *SavedNotAppliedError is returned and the row stands. When
+// connecting fails the client is dropped from the live store again and the error is returned as
+// is, so the caller can report a failed connect and delete the row.
 //
-// A client the live store held before the call is never dropped: the runtime refuses an ID it
-// already has and keeps serving that client, so the live store keeps it too.
+// A client the live store held before the call is never dropped: the runtime keeps serving it
+// when the reload fails, so the live store keeps it too.
 func (c *Config) AddMCPClient(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
 	if c.client == nil {
 		return fmt.Errorf("bifrost client not set")
@@ -10143,7 +10143,7 @@ func (c *Config) AddMCPClient(ctx context.Context, id string, opts ...livestore.
 		return err
 	}
 	c.restoreMCPDiscovery(ctx, id)
-	if err := c.client.AddMCPClient(ctx, id); err != nil {
+	if err := c.client.ReloadMCPClient(ctx, id); err != nil {
 		if !held {
 			if removeErr := c.removeMCPClient(ctx, id); removeErr != nil {
 				logger.Warn("failed to drop MCP client %s from memory after its connect failed: %v", id, removeErr)
@@ -10156,8 +10156,9 @@ func (c *Config) AddMCPClient(ctx context.Context, id string, opts ...livestore.
 }
 
 // UpdateMCPClient applies an MCP client edit whose row the caller has written: the live store
-// re-reads the row, then the runtime client takes it (disabling or enabling the client when the
-// edit did); the MCP catalog prices follow the record. An error from an edit that still stands (only reconnecting
+// re-reads the row, then a client the runtime holds follows it (ReloadMCPClient, disabling or
+// enabling the client when the edit did); a client whose initialization failed is not dialed by an
+// edit, only by a reconnect. The MCP catalog prices follow the record. An error from an edit that still stands (only reconnecting
 // failed: mcp.ErrMCPSharedConnectFailedAfterUpdate or mcp.ErrMCPEnableConnectFailed) is returned
 // once everything has applied. When the row cannot be read into the live store, a
 // *SavedNotAppliedError is returned and the row keeps the edit. On any other error the caller rolls
@@ -10182,7 +10183,7 @@ func (c *Config) UpdateMCPClient(ctx context.Context, id string, opts ...livesto
 	// A client is configured but not registered at runtime when its initialization failed.
 	clientRegistered := c.mcpClientRegistered(id)
 	if clientRegistered {
-		if err := c.client.UpdateMCPClient(id); err != nil {
+		if err := c.client.ReloadMCPClient(ctx, id); err != nil {
 			// The runtime took the update, enabling the client when the edit did, but could
 			// not connect with it; the row and the live store have it too, so the error is
 			// returned once the rest has applied.
@@ -10268,7 +10269,7 @@ func (c *Config) DisableMCPClient(ctx context.Context, id string) error {
 	if err := c.refreshMCPClient(ctx, id); err != nil {
 		return err
 	}
-	if err := c.client.UpdateMCPClient(id); err != nil {
+	if err := c.client.ReloadMCPClient(ctx, id); err != nil {
 		// The runtime keeps the client as it was, so the row and the live store go back to the flag
 		// the row held before: a client that was already disabled stays disabled.
 		dbClient.Disabled = wasDisabled
@@ -10304,7 +10305,7 @@ func (c *Config) EnableMCPClient(ctx context.Context, id string) error {
 	if err := c.refreshMCPClient(ctx, id); err != nil {
 		return err
 	}
-	return c.client.UpdateMCPClient(id)
+	return c.client.ReloadMCPClient(ctx, id)
 }
 
 // RedactMCPClientConfig creates a redacted copy of a MCPClientConfig configuration.
