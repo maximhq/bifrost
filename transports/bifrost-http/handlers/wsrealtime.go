@@ -671,18 +671,27 @@ func (h *WSRealtimeHandler) openRealtimeUpstream(
 		return upstream, func() { _ = upstream.Close() }, nil
 	}
 
+	var bootstrap [][]byte
+	if native == nil {
+		for _, frame := range buffered {
+			if frame.messageType == ws.TextMessage {
+				bootstrap = append(bootstrap, frame.data)
+			}
+		}
+		if connector, ok := rtProvider.(schemas.RealtimeBootstrapConnector); ok {
+			upstream, err := connector.ConnectRealtimeWithBootstrap(bifrostCtx, key, model, intent, bootstrap, sessionDialer(h.config, h.pool, providerKey, key))
+			if err != nil {
+				return nil, nil, err
+			}
+			return upstream, func() { _ = upstream.Close() }, nil
+		}
+	}
 	var wsURL string
 	var urlErr *schemas.BifrostError
 	if native != nil {
 		wsURL = native.url
-	} else if dialer, ok := rtProvider.(schemas.RealtimeBootstrapDialer); ok && len(buffered) > 0 {
-		frames := make([][]byte, 0, len(buffered))
-		for _, frame := range buffered {
-			if frame.messageType == ws.TextMessage {
-				frames = append(frames, frame.data)
-			}
-		}
-		wsURL, urlErr = dialer.RealtimeWebSocketURLForBootstrap(bifrostCtx, key, model, intent, frames)
+	} else if dialer, ok := rtProvider.(schemas.RealtimeBootstrapDialer); ok && len(bootstrap) > 0 {
+		wsURL, urlErr = dialer.RealtimeWebSocketURLForBootstrap(bifrostCtx, key, model, intent, bootstrap)
 	} else {
 		wsURL, urlErr = rtProvider.RealtimeWebSocketURL(bifrostCtx, key, model, intent)
 	}

@@ -1,0 +1,152 @@
+package gnani_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"strconv"
+	"testing"
+	"time"
+
+	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
+)
+
+type prismaWrite struct {
+	kind int
+	data []byte
+	at   time.Time
+}
+
+type prismaSocket struct{ writes chan prismaWrite }
+
+func (s *prismaSocket) ReadMessage() (int, []byte, error) { return 0, nil, io.EOF }
+func (s *prismaSocket) WriteMessage(kind int, data []byte) error {
+	s.writes <- prismaWrite{kind, bytes.Clone(data), time.Now()}
+	return nil
+}
+func (*prismaSocket) Close() error { return nil }
+
+func prismaUpdate(model, lang string, rate int) []byte {
+	return fmt.Appendf(nil, `{"type":"session.update","session":{"type":"transcription","audio":{"input":{"transcription":{"model":"gnani/%s","language":"%s"},"format":{"type":"audio/pcm","rate":%d}}}}}`, model, lang, rate)
+}
+
+func TestPrismaRealtimeHandshakeAndAudio(t *testing.T) {
+	for _, rate := range []int{8000, 16000, 44100, 48000} {
+		t.Run(strconv.Itoa(rate), func(t *testing.T) {
+			t.Parallel()
+			p := providerFor(t, "https://example.org")
+			ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+			defer cancel()
+			socket := &prismaSocket{make(chan prismaWrite, 8)}
+			w, err := p.ConnectRealtimeWithBootstrap(ctx, schemas.Key{Value: *schemas.NewSecretVar("selected")}, "prisma-v2.5", "transcription", [][]byte{prismaUpdate("prisma-v2.5", "hi", rate)}, func(_ *schemas.BifrostContext, url string, h map[string]string) (schemas.RealtimeUpstream, *schemas.BifrostError) {
+				require.Equal(t, "wss://example.org/stt/v3/stream", url)
+				require.Equal(t, "selected", h["x-api-key-id"])
+				require.Equal(t, "hi-IN", h["language_code"])
+				require.Equal(t, strconv.Itoa(rate), h["x-sample-rate"])
+				require.Equal(t, "prisma-v2.5", h["model"])
+				return socket, nil
+			})
+			require.Nil(t, err)
+			t.Cleanup(func() { require.NoError(t, w.Close()) })
+			data := bytes.Repeat([]byte{0x34, 0x12}, 1551)
+			for _, chunk := range [][]byte{data[:1], data[1:1703], data[1703:]} {
+				require.NoError(t, w.WriteMessage(2, chunk))
+			}
+			require.NoError(t, w.WriteMessage(1, []byte(`{"type":"commit"}`)))
+			var pcm []byte
+			var previous time.Time
+			for i := 0; i < 5; i++ {
+				select {
+				case frame := <-socket.writes:
+					if i == 4 {
+						require.Equal(t, 1, frame.kind)
+						require.JSONEq(t, `{"type":"commit"}`, string(frame.data))
+						break
+					}
+					require.Equal(t, 2, frame.kind)
+					require.Len(t, frame.data, 1024)
+					if !previous.IsZero() {
+						require.GreaterOrEqual(t, frame.at.Sub(previous), time.Second*512/time.Duration(rate)-time.Millisecond)
+					}
+					previous = frame.at
+					pcm = append(pcm, frame.data...)
+				case <-time.After(2 * time.Second):
+					t.Fatal("timed out waiting for paced audio")
+				}
+			}
+			require.Equal(t, data, pcm[:len(data)])
+			require.Equal(t, make([]byte, len(pcm)-len(data)), pcm[len(data):])
+			require.Error(t, w.WriteMessage(2, make([]byte, 1<<20+1)))
+			cancel()
+			require.NoError(t, w.Close())
+			require.Error(t, w.WriteMessage(2, data))
+		})
+	}
+}
+
+func TestPrismaRealtimeEvents(t *testing.T) {
+	p := providerFor(t, "https://example.org")
+	ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+	defer cancel()
+	socket := &prismaSocket{make(chan prismaWrite, 1)}
+	dial := func(*schemas.BifrostContext, string, map[string]string) (schemas.RealtimeUpstream, *schemas.BifrostError) {
+		return socket, nil
+	}
+	for _, bad := range [][]byte{prismaUpdate("prisma-v3.0", "en", 24000), prismaUpdate("prisma-v3.0", "invalid", 16000), []byte(`{"type":"session.update","session":{"input_audio_format":"g711_ulaw"}}`)} {
+		_, err := p.ConnectRealtimeWithBootstrap(ctx, schemas.Key{}, "prisma-v3.0", "transcription", [][]byte{bad}, dial)
+		require.NotNil(t, err)
+	}
+	_, err := p.ConnectRealtimeWithBootstrap(ctx, schemas.Key{}, "prisma-v2.5", "transcription", nil, dial)
+	require.NotNil(t, err)
+	stream, err := p.ConnectRealtimeWithBootstrap(ctx, schemas.Key{}, "prisma-v3.0", "transcription", nil, dial)
+	require.Nil(t, err)
+	defer func() { require.NoError(t, stream.Close()) }()
+	tr, err := p.NewRealtimeTranslator(ctx, schemas.Key{}, "prisma-v3.0")
+	require.Nil(t, err)
+	tr.Open()
+	client := func(frame string) []json.RawMessage {
+		t.Helper()
+		out, err := tr.ToClient([]byte(frame))
+		require.NoError(t, err)
+		return out.Client
+	}
+	initial, parseErr := schemas.ParseRealtimeEvent(prismaUpdate("prisma-v3.0", "indic-auto", 16000))
+	require.NoError(t, parseErr)
+	ack, sendErr := tr.ToProvider(initial)
+	require.NoError(t, sendErr)
+	require.Empty(t, ack.Client)
+	created := client(`{"type":"connected"}`)
+	require.Len(t, created, 2)
+	require.Equal(t, "session.created", gjson.GetBytes(created[0], "type").String())
+	require.Equal(t, "session.updated", gjson.GetBytes(created[1], "type").String())
+	require.Equal(t, "indic-auto", gjson.GetBytes(created[0], "session.audio.input.transcription.language").String())
+	e, parseErr := schemas.ParseRealtimeEvent(prismaUpdate("prisma-v3.0", "hi", 16000))
+	require.NoError(t, parseErr)
+	update, errGo := tr.ToProvider(e)
+	require.NoError(t, errGo)
+	require.Len(t, update.Provider, 2)
+	require.JSONEq(t, `{"type":"commit"}`, string(update.Provider[0]))
+	require.JSONEq(t, `{"type":"update_settings","language_code":"hi-IN"}`, string(update.Provider[1]))
+	now := client(`{"type":"settings_updated","config":{"language_code":"hi-IN"}}`)
+	require.Equal(t, "hi-IN", gjson.GetBytes(now[0], "session.audio.input.transcription.language").String())
+	start := client(`{"type":"speech_start","utterance_id":"a"}`)
+	item := gjson.GetBytes(start[0], "item_id").String()
+	require.NotEmpty(t, item)
+	boundary := client(`{"type":"processing"}`)
+	require.Len(t, boundary, 2)
+	require.Equal(t, item, gjson.GetBytes(boundary[1], "item_id").String())
+	require.Empty(t, client(`{"type":"transcript","is_final":false,"text":"unconfirmed"}`))
+	final := `{"type":"transcript","utterance_id":"a","segment_index":1,"text":"नमस्ते","audio_duration_ms":1500,"detected_language_code":"hi-IN"}`
+	reply := client(final)
+	require.Len(t, reply, 1)
+	require.Equal(t, item, gjson.GetBytes(reply[0], "item_id").String())
+	require.Equal(t, "नमस्ते", gjson.GetBytes(reply[0], "transcript").String())
+	require.Equal(t, 1.5, gjson.GetBytes(reply[0], "usage.seconds").Float())
+	require.Empty(t, client(final))
+	require.Equal(t, "error", gjson.GetBytes(client(`{"type":"error","message":"session expired"}`)[0], "type").String())
+	require.Empty(t, tr.Close(1001, "session expired").Client)
+}
