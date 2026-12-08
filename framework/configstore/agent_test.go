@@ -528,6 +528,8 @@ func TestUpstreamAuthSecretReferencesAreStoredWithoutTheirValue(t *testing.T) {
 	for name, value := range secrets {
 		t.Setenv(name, value)
 	}
+	t.Setenv("AGENT_REF_USER_CLIENT", "resolved-user-client")
+	t.Setenv("AGENT_REF_USER_SECRET", "resolved-user-secret")
 	registration := func(name string) *schemas.AgentRegistration {
 		now := time.Now().UTC()
 		return &schemas.AgentRegistration{
@@ -584,6 +586,34 @@ func TestUpstreamAuthSecretReferencesAreStoredWithoutTheirValue(t *testing.T) {
 			check("create")
 			require.NoError(t, store.UpdateAgentRegistration(ctx, registration("secret-refs")))
 			check("update")
+
+			now := time.Now().UTC()
+			perUser := func() *schemas.AgentRegistration {
+				return &schemas.AgentRegistration{
+					Name: "per-user-refs", AgentCardURL: "https://example.com", Enabled: true, CreatedAt: now, UpdatedAt: now,
+					RuntimeAuth: &schemas.UpstreamAuth{
+						Type:         schemas.MCPAuthTypePerUserOauth,
+						PerUserOAuth: &schemas.AgentPerUserOAuth{ClientID: schemas.NewSecretVar("env.AGENT_REF_USER_CLIENT"), ClientSecret: schemas.NewSecretVar("env.AGENT_REF_USER_SECRET")},
+					},
+				}
+			}
+			for _, step := range []string{"create", "update"} {
+				if step == "create" {
+					require.NoError(t, store.CreateAgentRegistration(ctx, perUser()))
+				} else {
+					require.NoError(t, store.UpdateAgentRegistration(ctx, perUser()))
+				}
+				var raw string
+				require.NoError(t, store.DB().Table("config_agent_registrations").Select("runtime_auth").Where("name = ?", "per-user-refs").Scan(&raw).Error)
+				require.NotContains(t, raw, "resolved-user-client", step)
+				require.NotContains(t, raw, "resolved-user-secret", step)
+				require.Contains(t, raw, `"env.AGENT_REF_USER_CLIENT"`, step)
+				require.Contains(t, raw, `"env.AGENT_REF_USER_SECRET"`, step)
+				got, err := store.GetAgentRegistration(ctx, "per-user-refs")
+				require.NoError(t, err)
+				require.Equal(t, "resolved-user-client", got.RuntimeAuth.PerUserOAuth.ClientID.GetValue(), step)
+				require.Equal(t, "resolved-user-secret", got.RuntimeAuth.PerUserOAuth.ClientSecret.GetValue(), step)
+			}
 		})
 	}
 }
