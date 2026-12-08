@@ -89,3 +89,22 @@ func TestPrismaRejectsInvalidAudioAndLanguage(t *testing.T) {
 		require.NotNil(t, err)
 	}
 }
+
+func TestPrismaTruncatedTranscript(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprint(w, `{"success":true,"transcript":"partial","truncated":true}`)
+	}))
+	defer server.Close()
+	ctx, cancel := schemas.NewBifrostContextWithCancel(t.Context())
+	defer cancel()
+	provider := providerFor(t, server.URL)
+	req := &schemas.BifrostTranscriptionRequest{Model: "prisma-v3.0", Input: &schemas.TranscriptionInput{File: prismaWAV(8000)}}
+	result, err := provider.Transcription(ctx, schemas.Key{}, req)
+	require.Nil(t, err)
+	require.True(t, result.Truncated)
+	require.Equal(t, "partial", result.Text)
+	req.Params = &schemas.TranscriptionParameters{ResponseFormat: new("text")}
+	_, err = provider.Transcription(ctx, schemas.Key{}, req)
+	require.NotNil(t, err)
+	require.Contains(t, err.Error.Message, "partial transcript")
+}
