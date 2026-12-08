@@ -42,6 +42,7 @@ import (
 	"github.com/maximhq/bifrost/core/providers/githubcopilot"
 	"github.com/maximhq/bifrost/core/providers/groq"
 	"github.com/maximhq/bifrost/core/providers/huggingface"
+	"github.com/maximhq/bifrost/core/providers/inferencenet"
 	"github.com/maximhq/bifrost/core/providers/kimchi"
 	"github.com/maximhq/bifrost/core/providers/machgen"
 	"github.com/maximhq/bifrost/core/providers/minimax"
@@ -5182,6 +5183,8 @@ func (bifrost *Bifrost) createBaseProvider(providerKey schemas.ModelProvider, co
 		return baseten.NewBasetenProvider(config, bifrost.logger)
 	case schemas.Kimchi:
 		return kimchi.NewKimchiProvider(config, bifrost.logger)
+	case schemas.InferenceNet:
+		return inferencenet.NewInferenceNetProvider(config, bifrost.logger)
 	case schemas.Cloudflare:
 		return cloudflare.NewCloudflareProvider(config, bifrost.logger)
 	case schemas.Gemini:
