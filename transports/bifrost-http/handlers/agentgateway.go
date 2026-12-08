@@ -769,7 +769,7 @@ func parseAgentHistorySearch(ctx *fasthttp.RequestCtx) (logstore.AgentLogHistory
 		BusinessUnitID: values("business_unit_id"), ProjectID: values("project_id"), RequestID: value("request_id"), TraceID: value("trace_id"),
 		TaskID: value("task_id"), ContextID: value("context_id"), PushConfigID: value("push_config_id"),
 		DeliveryID: value("delivery_id"), AttemptID: value("attempt_id"), CallerCorrelationID: value("caller_correlation_id"), EventType: values("event_type"), TaskState: values("task_state"), Status: values("status"), RecordKind: values("record_kind"),
-		Search: value("search"), GroupSessions: args.GetBool("group_sessions"), CallingAgentClientID: values("calling_agent_client_id"),
+		Search: value("search"), GroupSessions: args.GetBool("group_sessions"), CallingAgentClientID: parseAgentHistoryRepeatedValue(args, "calling_agent_client_id"),
 	}
 	for name, target := range map[string]**time.Time{"start_time": &filter.StartTime, "end_time": &filter.EndTime} {
 		if raw := value(name); raw != "" {
@@ -815,6 +815,25 @@ func parseAgentHistoryMultiValue(args *fasthttp.Args, name string) []string {
 			seen[part] = struct{}{}
 			out = append(out, part)
 		}
+	}
+	return out
+}
+
+// parseAgentHistoryRepeatedValue reads a parameter repeated once per value, taking
+// each value whole, commas included, for values such as client IDs that may hold one.
+func parseAgentHistoryRepeatedValue(args *fasthttp.Args, name string) []string {
+	var out []string
+	seen := map[string]struct{}{}
+	for _, raw := range args.PeekMulti(name) {
+		value := strings.TrimSpace(string(raw))
+		if value == "" {
+			continue
+		}
+		if _, ok := seen[value]; ok {
+			continue
+		}
+		seen[value] = struct{}{}
+		out = append(out, value)
 	}
 	return out
 }
