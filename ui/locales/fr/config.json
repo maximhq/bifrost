@@ -1998,6 +1998,7 @@
 			"embeddingModel": "Modèle d'embedding",
 			"runsOnKey": "S'exécute sur la clé {{provider}} « {{name}} », au plus {{limit}} évaluations à la fois.",
 			"noEvalKey": "Aucune clé {{provider}} n'est marquée pour les évaluations, donc ceci ne peut pas s'exécuter.",
+			"evalKeysFailed": "Les clés d'évaluation n'ont pas pu être chargées.",
 			"onlyEvalKeys": "Seuls les fournisseurs ayant une clé marquée pour les évaluations peuvent exécuter ceci."
 		},
 		"catalog": {
@@ -2054,6 +2055,7 @@
 			"embedding": "Modèle d'embedding",
 			"passCriteria": "Critères de réussite",
 			"passCriteriaHint": "Quand une entrée réussit, et quand une exécution entière réussit.",
+			"details": "Détails",
 			"code": "Code",
 			"codeHint": "Starlark, un dialecte de Python. Définissez validate. Les noms de ses arguments sont les variables qu'il lit.",
 			"request": "Requête",

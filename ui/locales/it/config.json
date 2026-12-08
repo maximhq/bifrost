@@ -1969,6 +1969,7 @@
 			"embeddingModel": "Modello di embedding",
 			"runsOnKey": "Eseguito sulla chiave {{provider}} \"{{name}}\", al massimo {{limit}} valutazioni alla volta.",
 			"noEvalKey": "Nessuna chiave {{provider}} è contrassegnata per le valutazioni, quindi non può essere eseguito.",
+			"evalKeysFailed": "Impossibile caricare le chiavi di valutazione.",
 			"onlyEvalKeys": "Solo i provider con una chiave contrassegnata per le valutazioni possono eseguirlo."
 		},
 		"catalog": {
@@ -2025,6 +2026,7 @@
 			"embedding": "Modello di embedding",
 			"passCriteria": "Criteri di superamento",
 			"passCriteriaHint": "Quando una voce è superata e quando lo è un'intera esecuzione.",
+			"details": "Dettagli",
 			"code": "Codice",
 			"codeHint": "Starlark, un dialetto di Python. Definisci validate. I nomi dei suoi argomenti sono le variabili che legge.",
 			"request": "Richiesta",

@@ -1969,6 +1969,7 @@
 			"embeddingModel": "Embedding model",
 			"runsOnKey": "Runs on the {{provider}} key \"{{name}}\", at most {{limit}} evaluations at a time.",
 			"noEvalKey": "No {{provider}} key is marked for evaluations, so this cannot run.",
+			"evalKeysFailed": "Eval keys could not be loaded.",
 			"onlyEvalKeys": "Only providers with a key marked for evaluations can run this."
 		},
 		"catalog": {
@@ -2025,6 +2026,7 @@
 			"embedding": "Embedding model",
 			"passCriteria": "Pass criteria",
 			"passCriteriaHint": "When one entry passes, and when a whole run does.",
+			"details": "Details",
 			"code": "Code",
 			"codeHint": "Starlark, a Python dialect. Define validate. Its argument names are the variables it reads.",
 			"request": "Request",

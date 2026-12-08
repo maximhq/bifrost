@@ -1998,6 +1998,7 @@
 			"embeddingModel": "Embedding-Modell",
 			"runsOnKey": "Läuft auf dem {{provider}}-Schlüssel „{{name}}“, höchstens {{limit}} Evaluierungen gleichzeitig.",
 			"noEvalKey": "Kein {{provider}}-Schlüssel ist für Evaluierungen markiert, daher kann dies nicht laufen.",
+			"evalKeysFailed": "Eval-Schlüssel konnten nicht geladen werden.",
 			"onlyEvalKeys": "Nur Anbieter mit einem für Evaluierungen markierten Schlüssel können dies ausführen."
 		},
 		"catalog": {
@@ -2054,6 +2055,7 @@
 			"embedding": "Embedding-Modell",
 			"passCriteria": "Bestehenskriterien",
 			"passCriteriaHint": "Wann ein Eintrag besteht und wann ein ganzer Lauf.",
+			"details": "Details",
 			"code": "Code",
 			"codeHint": "Starlark, ein Python-Dialekt. Definieren Sie validate. Die Namen der Argumente sind die Variablen, die es liest.",
 			"request": "Anfrage",

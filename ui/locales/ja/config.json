@@ -1987,6 +1987,7 @@
 			"embeddingModel": "埋め込みモデル",
 			"runsOnKey": "{{provider}} のキー「{{name}}」で実行します。同時に実行する評価は最大 {{limit}} 件です。",
 			"noEvalKey": "評価用に指定された {{provider}} のキーがないため、実行できません。",
+			"evalKeysFailed": "評価用キーを読み込めませんでした。",
 			"onlyEvalKeys": "評価用に指定したキーを持つプロバイダーだけが実行できます。"
 		},
 		"catalog": {
@@ -2043,6 +2044,7 @@
 			"embedding": "埋め込みモデル",
 			"passCriteria": "合格基準",
 			"passCriteriaHint": "1 件のエントリが合格する条件と、実行全体が合格する条件です。",
+			"details": "詳細",
 			"code": "コード",
 			"codeHint": "Python の方言である Starlark で書きます。validate を定義してください。引数の名前が、読み取る変数になります。",
 			"request": "リクエスト",

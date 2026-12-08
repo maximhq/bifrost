@@ -1964,6 +1964,7 @@
 			"embeddingModel": "嵌入模型",
 			"runsOnKey": "在 {{provider}} 密钥“{{name}}”上运行，最多同时运行 {{limit}} 个评估。",
 			"noEvalKey": "没有标记为用于评估的 {{provider}} 密钥，因此无法运行。",
+			"evalKeysFailed": "无法加载评估密钥。",
 			"onlyEvalKeys": "只有拥有评估密钥的提供商才能运行。"
 		},
 		"catalog": {
@@ -2020,6 +2021,7 @@
 			"embedding": "嵌入模型",
 			"passCriteria": "通过标准",
 			"passCriteriaHint": "单个条目何时通过，以及整次运行何时通过。",
+			"details": "详细信息",
 			"code": "代码",
 			"codeHint": "使用 Starlark（一种 Python 方言）。请定义 validate。它的参数名就是它读取的变量。",
 			"request": "请求",
