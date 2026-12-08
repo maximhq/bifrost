@@ -9068,7 +9068,7 @@
         },
         "passthrough": {
           "type": "object",
-          "description": "Routes the HTTP passthrough endpoints forward to this provider. Omit for the default: a built-in provider forwards every route, a custom provider forwards none. An empty allowed_routes forwards nothing",
+          "description": "Routes the HTTP passthrough endpoints forward to this provider. Omit for the default: a built-in provider forwards every route to callers without a virtual key and only its inference routes (model calls, the model list, and the routes that continue a run; video deletion is refused) to virtual-key callers; a custom provider forwards none. An empty allowed_routes forwards nothing",
           "properties": {
             "allowed_routes": {
               "type": "array",

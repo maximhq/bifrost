@@ -265,6 +265,9 @@ func (h *WSCodexPassthroughHandler) handleUpgrade(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
+	// The handshake dials one fixed inference route with the caller's own ChatGPT token, so a
+	// provider's passthrough policy and its virtual-key default do not apply; each turn goes
+	// through PassthroughStream with UpstreamURL set, which the core gate exempts the same way.
 	upstream, upgradeHeaders, refusal := h.dialUpstream(safeHeaders, callerAuth)
 	if refusal != nil {
 		releaseCaller()

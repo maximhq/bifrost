@@ -8472,10 +8472,19 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 		bifrost.endCoreSpan(workerSetupSpan)
 
 		// Before key acquisition, so a refused route never touches a key or the upstream.
-		if config.Passthrough != nil && (req.RequestType == schemas.PassthroughRequest || req.RequestType == schemas.PassthroughStreamRequest) &&
-			!passthroughRouteAllowed(config.Passthrough, req.BifrostRequest.PassthroughRequest) {
-			bifrost.sendWorkerError(req, newPassthroughRouteNotAllowedError(provider.GetProviderKey(), req.RequestType, req.BifrostRequest.PassthroughRequest))
-			continue
+		// Without a policy, a virtual-key caller on a built-in provider reaches only the
+		// inference routes of the resolved base type.
+		if req.RequestType == schemas.PassthroughRequest || req.RequestType == schemas.PassthroughStreamRequest {
+			passthroughReq := req.BifrostRequest.PassthroughRequest
+			if config.Passthrough != nil {
+				if !passthroughRouteAllowed(req.Context, baseProvider, config.Passthrough, passthroughReq) {
+					bifrost.sendWorkerError(req, newPassthroughRouteNotAllowedError(provider.GetProviderKey(), req.RequestType, passthroughReq))
+					continue
+				}
+			} else if passthroughDefaultRefuses(req.Context, config.CustomProviderConfig, baseProvider, config.NetworkConfig.BaseURL, passthroughReq) {
+				bifrost.sendWorkerError(req, newPassthroughDefaultRouteNotAllowedError(provider.GetProviderKey(), req.RequestType, passthroughReq))
+				continue
+			}
 		}
 
 		var keys []schemas.Key
