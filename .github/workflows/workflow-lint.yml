@@ -233,6 +233,9 @@ jobs:
       - name: Check the image signing and repair scripts
         run: bash ./.github/workflows/scripts/sign-docker-image.test.sh
 
+      - name: Check the release commit checkout
+        run: bash ./.github/workflows/scripts/checkout-release-commit.test.sh
+
       # A chart change that keeps a released version fails here, not on main.
       - name: Check the chart version against its released archive
         if: github.event_name == 'pull_request'
