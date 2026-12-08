@@ -49,7 +49,7 @@ func NewBifrostModelCaller(chat ChatExecutor, responses ResponsesExecutor, opts 
 		if keyID == "" {
 			return ModelCallResponse{}, fmt.Errorf("%w: a test run's model call must run on an eval key", ErrNoEvalKey)
 		}
-		chatReq := &schemas.BifrostChatRequest{Provider: schemas.ModelProvider(req.Provider), Model: req.Model, Input: req.Messages}
+		chatReq := &schemas.BifrostChatRequest{Provider: schemas.ModelProvider(req.Provider), Model: req.Model, Input: req.Messages, Params: &schemas.ChatParameters{}}
 		if len(req.Params) > 0 {
 			params, err := decodeChatParams(req.Params, nil)
 			if err != nil {
