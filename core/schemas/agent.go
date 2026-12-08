@@ -174,6 +174,7 @@ type AgentRegistration struct {
 	AllowedCallerHeaders                   WhiteList     `json:"allowed_caller_headers"`
 	DeniedCallerHeaders                    BlackList     `json:"denied_caller_headers,omitempty"`
 	VirtualKeyIDs                          []string      `json:"virtual_key_ids,omitempty"`
+	IdPClientID                            string        `json:"idp_client_id,omitempty"` // identity-provider client the agent calls Bifrost with; unique across agents
 	// RequirePublicTarget is server-owned and keeps auth-bypassed registrations public-only.
 	RequirePublicTarget bool `json:"require_public_target,omitempty"`
 	// ConfigHash checkpoints the last config.json-driven write so startup
@@ -199,6 +200,7 @@ type AgentRegistrationView struct {
 	AllowedCallerHeaders                   WhiteList     `json:"allowed_caller_headers"`
 	DeniedCallerHeaders                    BlackList     `json:"denied_caller_headers,omitempty"`
 	VirtualKeyIDs                          []string      `json:"virtual_key_ids,omitempty"`
+	IdPClientID                            string        `json:"idp_client_id,omitempty"`
 	CreatedAt                              time.Time     `json:"created_at"`
 	UpdatedAt                              time.Time     `json:"updated_at"`
 }
@@ -220,6 +222,7 @@ func (r AgentRegistration) Redacted() AgentRegistrationView {
 		AllowedCallerHeaders:                   slices.Clone(r.AllowedCallerHeaders),
 		DeniedCallerHeaders:                    slices.Clone(r.DeniedCallerHeaders),
 		VirtualKeyIDs:                          slices.Clone(r.VirtualKeyIDs),
+		IdPClientID:                            r.IdPClientID,
 		CreatedAt:                              r.CreatedAt,
 		UpdatedAt:                              r.UpdatedAt,
 	}

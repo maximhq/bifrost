@@ -2986,6 +2986,10 @@ func GenerateAgentRegistrationHash(r *schemas.AgentRegistration) (string, error)
 			writeHashField(hash, list.name, string(data))
 		}
 	}
+	// Written only when set, so registrations without a client ID keep their hash.
+	if r.IdPClientID != "" {
+		writeHashField(hash, "idp_client_id", r.IdPClientID)
+	}
 	hashAgentUpstreamAuth(hash, "discovery_auth", r.DiscoveryAuth)
 	hashAgentUpstreamAuth(hash, "runtime_auth", r.RuntimeAuth)
 	return hex.EncodeToString(hash.Sum(nil)), nil

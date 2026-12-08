@@ -390,6 +390,94 @@ func TestAgentCallerHeaderListsHash(t *testing.T) {
 	}
 }
 
+// An identity-provider client ID round-trips, stores NULL when empty, and is
+// held by one agent at a time: another agent linking it is refused with the
+// holder's name, while the holder can save it again and clear it.
+func TestAgentIdPClientIDPersistenceAndConflicts(t *testing.T) {
+	ctx := context.Background()
+	store := setupRDBTestStore(t)
+	holder := &schemas.AgentRegistration{Name: "holder", AgentCardURL: "https://cards.example.com", Enabled: true, IdPClientID: "client-a"}
+	require.NoError(t, store.CreateAgentRegistration(ctx, holder))
+	require.NoError(t, store.CreateAgentRegistration(ctx, &schemas.AgentRegistration{Name: "unlinked", AgentCardURL: "https://cards.example.com"}))
+	require.NoError(t, store.CreateAgentRegistration(ctx, &schemas.AgentRegistration{Name: "unlinked-too", AgentCardURL: "https://cards.example.com"}))
+
+	got, err := store.GetAgentRegistration(ctx, "holder")
+	require.NoError(t, err)
+	require.Equal(t, "client-a", got.IdPClientID)
+	unlinked, err := store.GetAgentRegistration(ctx, "unlinked")
+	require.NoError(t, err)
+	require.Empty(t, unlinked.IdPClientID)
+	var nulls int64
+	require.NoError(t, store.DB().Model(&tables.TableAgentRegistration{}).Where("idp_client_id IS NULL").Count(&nulls).Error)
+	require.EqualValues(t, 2, nulls, "an empty client ID is stored as NULL, so unlinked agents do not collide")
+
+	var inUse *ErrAgentIdPClientIDInUse
+	err = store.CreateAgentRegistration(ctx, &schemas.AgentRegistration{Name: "taker", AgentCardURL: "https://cards.example.com", IdPClientID: "client-a"})
+	require.ErrorAs(t, err, &inUse)
+	require.Equal(t, ErrAgentIdPClientIDInUse{ClientID: "client-a", AgentName: "holder"}, *inUse)
+	require.EqualError(t, err, `client ID "client-a" is already linked to agent "holder"`)
+	_, err = store.GetAgentRegistration(ctx, "taker")
+	require.ErrorIs(t, err, ErrNotFound, "a refused create writes nothing")
+
+	unlinked.IdPClientID = "client-a"
+	err = store.UpdateAgentRegistration(ctx, unlinked)
+	require.ErrorAs(t, err, &inUse)
+	require.Equal(t, "holder", inUse.AgentName)
+
+	require.NoError(t, store.UpdateAgentRegistration(ctx, got), "the holder saves its own client ID again")
+	got.IdPClientID = ""
+	require.NoError(t, store.UpdateAgentRegistration(ctx, got))
+	cleared, err := store.GetAgentRegistration(ctx, "holder")
+	require.NoError(t, err)
+	require.Empty(t, cleared.IdPClientID)
+	require.NoError(t, store.UpdateAgentRegistration(ctx, unlinked), "a cleared client ID can be linked by another agent")
+	relinked, err := store.GetAgentRegistration(ctx, "unlinked")
+	require.NoError(t, err)
+	require.Equal(t, "client-a", relinked.IdPClientID)
+}
+
+// A write the unique index refuses, as when another writer linked the client
+// after the check, reads as ErrAgentIdPClientIDInUse naming the holder.
+func TestAgentIdPClientIDUniqueIndexViolationNamesTheHolder(t *testing.T) {
+	ctx := context.Background()
+	store := setupRDBTestStore(t)
+	require.NoError(t, store.CreateAgentRegistration(ctx, &schemas.AgentRegistration{Name: "holder", AgentCardURL: "https://cards.example.com", IdPClientID: "client-a"}))
+	taker := &schemas.AgentRegistration{Name: "taker", AgentCardURL: "https://cards.example.com", IdPClientID: "client-a"}
+	row := registrationToTable(taker)
+	writeErr := store.DB().Create(&row).Error
+	require.Error(t, writeErr)
+
+	err := store.nameAgentIdPClientIDHolder(ctx, agentIdPClientIDWriteError(writeErr, taker))
+	var inUse *ErrAgentIdPClientIDInUse
+	require.ErrorAs(t, err, &inUse)
+	require.Equal(t, ErrAgentIdPClientIDInUse{ClientID: "client-a", AgentName: "holder"}, *inUse)
+
+	duplicateName := registrationToTable(&schemas.AgentRegistration{Name: "holder", AgentCardURL: "https://cards.example.com", IdPClientID: "client-b"})
+	nameErr := store.DB().Create(&duplicateName).Error
+	require.Error(t, nameErr)
+	require.Equal(t, nameErr, agentIdPClientIDWriteError(nameErr, taker), "another unique violation is left as it is")
+}
+
+// A registration without a client ID keeps its hash, so an upgrade does not
+// re-sync config.json agents; setting or changing one changes it.
+func TestAgentIdPClientIDHash(t *testing.T) {
+	reg := &schemas.AgentRegistration{Name: "hash-client", AgentCardURL: "https://cards.example.com"}
+	unlinked, err := GenerateAgentRegistrationHash(reg)
+	require.NoError(t, err)
+	reg.IdPClientID = "client-a"
+	first, err := GenerateAgentRegistrationHash(reg)
+	require.NoError(t, err)
+	reg.IdPClientID = "client-b"
+	second, err := GenerateAgentRegistrationHash(reg)
+	require.NoError(t, err)
+	require.NotEqual(t, unlinked, first)
+	require.NotEqual(t, first, second)
+	reg.IdPClientID = ""
+	again, err := GenerateAgentRegistrationHash(reg)
+	require.NoError(t, err)
+	require.Equal(t, unlinked, again)
+}
+
 // fillSecrets gives every SecretVar reachable from v a distinct value named
 // after prefix, allocating the structs that hold them, and returns the values
 // in walk order.

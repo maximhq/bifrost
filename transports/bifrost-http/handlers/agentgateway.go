@@ -345,6 +345,9 @@ func (h *AgentGatewayHandler) create(ctx *fasthttp.RequestCtx) {
 	if h.refuseAgentTokenExchange(ctx, req.DiscoveryAuth, req.RuntimeAuth, req.ForwardAcceptedCredentialOverridesAuth, true) {
 		return
 	}
+	if refuseAgentIdPClientID(ctx, &req.IdPClientID) {
+		return
+	}
 	workCtx, cancel := RequestWorkContext(ctx, RequestWorkTimeout)
 	defer cancel()
 	bypassed, _ := ctx.UserValue(schemas.BifrostContextKeyAuthBypassed).(bool)
@@ -434,6 +437,9 @@ func (h *AgentGatewayHandler) update(ctx *fasthttp.RequestCtx) {
 		req.CredentialOrigins = previous.CredentialOrigins
 	}
 	if h.refuseAgentTokenExchange(ctx, req.DiscoveryAuth, req.RuntimeAuth, req.ForwardAcceptedCredentialOverridesAuth, !usesTokenExchange(previous.RuntimeAuth)) {
+		return
+	}
+	if req.IdPClientID != nil && strings.TrimSpace(*req.IdPClientID) != previous.IdPClientID && refuseAgentIdPClientID(ctx, req.IdPClientID) {
 		return
 	}
 	view, err := h.manager.UpdateAgentRegistration(workCtx, name, req)
@@ -908,8 +914,28 @@ func (h *AgentGatewayHandler) refuseAgentTokenExchange(ctx *fasthttp.RequestCtx,
 	return false
 }
 
+// refuseAgentIdPClientID answers a request that links an identity-provider
+// client ID on a build other than Enterprise, and reports whether it did. A nil
+// or blank value links nothing and is left to the manager. An update that sends
+// back the client ID the agent already links is not passed here.
+func refuseAgentIdPClientID(ctx *fasthttp.RequestCtx, clientID *string) bool {
+	if clientID == nil || strings.TrimSpace(*clientID) == "" {
+		return false
+	}
+	if isEnterprise, _ := ctx.UserValue(schemas.BifrostContextKeyIsEnterprise).(bool); isEnterprise {
+		return false
+	}
+	sendAgentGatewayError(ctx, fasthttp.StatusBadRequest, "idp_client_id is not supported")
+	return true
+}
+
 // registrationMutationError exposes only errors that the caller can correct.
 func (h *AgentGatewayHandler) registrationMutationError(ctx *fasthttp.RequestCtx, err error) {
+	var inUse *configstore.ErrAgentIdPClientIDInUse
+	if errors.As(err, &inUse) {
+		sendAgentGatewayError(ctx, fasthttp.StatusConflict, inUse.Error())
+		return
+	}
 	if errors.Is(err, agent.ErrInvalidRegistration) {
 		var upstream *agent.UpstreamError
 		if errors.As(err, &upstream) {

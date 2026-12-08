@@ -9,14 +9,15 @@ import (
 )
 
 // TestAgentsPageAndByName checks that agent pages walk every registration in name order with its
-// enabled and allow-by-default flags, that a disabled registration is still read, and that a name
-// with no row is left out.
+// enabled and allow-by-default flags and its identity-provider client ID (a NULL one read as
+// empty), that a disabled registration is still read, and that a name with no row is left out.
 func TestAgentsPageAndByName(t *testing.T) {
 	ctx := context.Background()
 	db := newProviderDB(t, nil).DB()
+	clientID := "client-alpha"
 	for _, a := range []*tables.TableAgentRegistration{
 		{Name: "gamma", AgentCardURL: "https://gamma.example/card", Enabled: true},
-		{Name: "alpha", AgentCardURL: "https://alpha.example/card", Enabled: true, AllowByDefault: true},
+		{Name: "alpha", AgentCardURL: "https://alpha.example/card", Enabled: true, AllowByDefault: true, IdPClientID: &clientID},
 		{Name: "beta", AgentCardURL: "https://beta.example/card", Enabled: true},
 	} {
 		require.NoError(t, db.Create(a).Error)
@@ -37,7 +38,7 @@ func TestAgentsPageAndByName(t *testing.T) {
 		after = next
 	}
 	require.Equal(t, []Agent{
-		{Name: "alpha", Enabled: true, AllowByDefault: true},
+		{Name: "alpha", Enabled: true, AllowByDefault: true, IdPClientID: "client-alpha"},
 		{Name: "beta"},
 		{Name: "gamma", Enabled: true},
 	}, got)

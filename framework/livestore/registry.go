@@ -340,7 +340,8 @@ func registerCollections(s *Store, o *storeOptions) (*Collections, error) {
 		ID:   registry.AgentName,
 		Page: registry.AgentsPage,
 		ByID: registry.AgentsByName,
-	}, MultiIndex(registry.AgentsAllowedByDefault, registry.AgentAllowedByDefault)); err != nil {
+	}, MultiIndex(registry.AgentsAllowedByDefault, registry.AgentAllowedByDefault),
+		UniqueIndex(registry.AgentsByIdPClientID, registry.AgentIdPClientID)); err != nil {
 		return nil, err
 	}
 	if c.RoutingRules, err = s.Register(KindRoutingRule, nil, Loader[registry.RoutingRule]{

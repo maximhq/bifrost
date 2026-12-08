@@ -633,6 +633,8 @@ var configstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"add_agent_caller_header_lists"}, run: migrationAddAgentCallerHeaderLists},
 	{IDs: []string{"add_oauth_upstream_kind_columns"}, run: migrationAddOauthUpstreamKindColumns},
 	{IDs: []string{"add_oauth_upstream_kind_indexes"}, run: migrationAddOauthUpstreamKindIndexes},
+	{IDs: []string{"add_agent_idp_client_id_column"}, run: migrationAddAgentIdPClientIDColumn},
+	{IDs: []string{"add_agent_idp_client_id_index"}, run: migrationAddAgentIdPClientIDIndex},
 }
 
 // warpLogEmbeddingColumns are the semantic-search configuration columns added
@@ -18710,6 +18712,79 @@ func oauthUpstreamKindIndexesMigration(ctx context.Context, migrationName string
 				}
 			}
 			return nil
+		},
+	}
+}
+
+// agentIdPClientIDIndex is the unique index on config_agent_registrations.idp_client_id; the
+// name matches the gorm uniqueIndex tag.
+const agentIdPClientIDIndex = "idx_config_agent_registrations_idp_client_id"
+
+// migrationAddAgentIdPClientIDColumn adds the nullable idp_client_id column to
+// config_agent_registrations. Existing rows keep NULL, which links no client.
+func migrationAddAgentIdPClientIDColumn(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_agent_idp_client_id_column"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	return RunSingleMigration(ctx, nil, db, logger, agentIdPClientIDColumnMigration(ctx, migrationName, logger))
+}
+
+// agentIdPClientIDColumnMigration builds the migration applied by
+// migrationAddAgentIdPClientIDColumn, so tests exercise its rollback. The
+// rollback is refused while any agent links a client, so a rollback never drops
+// those links; otherwise it drops the index first, since SQLite cannot drop an
+// indexed column.
+func agentIdPClientIDColumnMigration(ctx context.Context, migrationName string, logger schemas.Logger) *migrator.Migration {
+	return &migrator.Migration{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			return addColumnIfNotExists(tx, logger, &tables.TableAgentRegistration{}, "idp_client_id")
+		},
+		Rollback: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if !tx.Migrator().HasColumn(&tables.TableAgentRegistration{}, "idp_client_id") {
+				return nil
+			}
+			var linked int64
+			if err := tx.Model(&tables.TableAgentRegistration{}).Where("idp_client_id IS NOT NULL").Count(&linked).Error; err != nil {
+				return fmt.Errorf("count agents linked to a client: %w", err)
+			}
+			if linked > 0 {
+				return fmt.Errorf("cannot roll back %s while %d agent registrations link an idp_client_id: clear them first", migrationName, linked)
+			}
+			if err := tx.Exec("DROP INDEX IF EXISTS " + agentIdPClientIDIndex).Error; err != nil {
+				return err
+			}
+			return tx.Exec(dropColumnSQL(tx, "config_agent_registrations", "idp_client_id")).Error
+		},
+	}
+}
+
+// migrationAddAgentIdPClientIDIndex builds the unique index on idp_client_id outside a
+// transaction, so Postgres builds it concurrently without blocking registration writes.
+func migrationAddAgentIdPClientIDIndex(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_agent_idp_client_id_index"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	noTxOpts := *migrator.DefaultOptions
+	noTxOpts.UseTransaction = false
+	return RunSingleMigration(ctx, &noTxOpts, db, logger, agentIdPClientIDIndexMigration(ctx, migrationName))
+}
+
+// agentIdPClientIDIndexMigration builds the migration applied by
+// migrationAddAgentIdPClientIDIndex, so tests exercise its rollback.
+func agentIdPClientIDIndexMigration(ctx context.Context, migrationName string) *migrator.Migration {
+	return &migrator.Migration{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			return ensureIndexConcurrently(tx.WithContext(ctx), "config_agent_registrations", agentIdPClientIDIndex, "idp_client_id", true)
+		},
+		Rollback: func(tx *gorm.DB) error {
+			return dropIndexConcurrently(tx.WithContext(ctx), "config_agent_registrations", agentIdPClientIDIndex)
 		},
 	}
 }

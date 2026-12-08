@@ -24,6 +24,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2aclient"
@@ -436,6 +437,7 @@ type CreateRequest struct {
 	// AllowedCallerHeaders defaults to ["*"] when omitted; an explicit [] forwards no caller headers.
 	AllowedCallerHeaders schemas.WhiteList `json:"allowed_caller_headers"`
 	DeniedCallerHeaders  schemas.BlackList `json:"denied_caller_headers,omitempty"`
+	IdPClientID          string            `json:"idp_client_id,omitempty"` // empty links no identity-provider client
 }
 
 type InspectRequest struct {
@@ -510,8 +512,9 @@ type InspectResponse struct {
 // pointers so the handler can reject a partial body outright rather than silently
 // clearing fields, and a submitted credential whose secret is the masked
 // placeholder preserves the stored secret instead of overwriting it. The caller
-// header lists are the exception to the wholesale replacement: an omitted list
-// keeps its stored value, as MCP's allowed_extra_headers does.
+// header lists and the identity-provider client ID are the exception to the
+// wholesale replacement: an omitted value keeps its stored value, as MCP's
+// allowed_extra_headers does, and an empty client ID clears it.
 type UpdateRequest struct {
 	AgentCardURL                           *string               `json:"agent_card_url"`
 	Enabled                                *bool                 `json:"enabled"`
@@ -524,6 +527,7 @@ type UpdateRequest struct {
 	CredentialOrigins                      []string              `json:"credential_origins,omitempty"`
 	AllowedCallerHeaders                   *schemas.WhiteList    `json:"allowed_caller_headers,omitempty"`
 	DeniedCallerHeaders                    *schemas.BlackList    `json:"denied_caller_headers,omitempty"`
+	IdPClientID                            *string               `json:"idp_client_id,omitempty"`
 }
 
 // ManagerConfig configures optional Manager behavior.
@@ -892,7 +896,11 @@ func (m *Manager) Update(ctx context.Context, name string, req UpdateRequest) (s
 	if req.DeniedCallerHeaders != nil {
 		deniedCallerHeaders = *req.DeniedCallerHeaders
 	}
-	reg, err := normalize(CreateRequest{Name: name, AgentCardURL: *req.AgentCardURL, Enabled: req.Enabled, AllowByDefault: req.AllowByDefault, ForwardAcceptedCredential: req.ForwardAcceptedCredential, ForwardAcceptedCredentialOverridesAuth: req.ForwardAcceptedCredentialOverridesAuth, DiscoveryAuth: discoveryAuth, RuntimeAuth: runtimeAuth, VirtualKeyIDs: req.VirtualKeyIDs, CredentialOrigins: req.CredentialOrigins, AllowedCallerHeaders: allowedCallerHeaders, DeniedCallerHeaders: deniedCallerHeaders})
+	idpClientID := existing.IdPClientID
+	if req.IdPClientID != nil {
+		idpClientID = *req.IdPClientID
+	}
+	reg, err := normalize(CreateRequest{Name: name, AgentCardURL: *req.AgentCardURL, Enabled: req.Enabled, AllowByDefault: req.AllowByDefault, ForwardAcceptedCredential: req.ForwardAcceptedCredential, ForwardAcceptedCredentialOverridesAuth: req.ForwardAcceptedCredentialOverridesAuth, DiscoveryAuth: discoveryAuth, RuntimeAuth: runtimeAuth, VirtualKeyIDs: req.VirtualKeyIDs, CredentialOrigins: req.CredentialOrigins, AllowedCallerHeaders: allowedCallerHeaders, DeniedCallerHeaders: deniedCallerHeaders, IdPClientID: idpClientID})
 	if err != nil {
 		return schemas.AgentRegistrationView{}, invalidRegistrationError(err)
 	}
@@ -2304,8 +2312,26 @@ func normalize(req CreateRequest) (schemas.AgentRegistration, error) {
 	if err := ValidateCallerHeaderLists(allowedCallerHeaders, req.DeniedCallerHeaders); err != nil {
 		return schemas.AgentRegistration{}, err
 	}
+	idpClientID, err := NormalizeIdPClientID(req.IdPClientID)
+	if err != nil {
+		return schemas.AgentRegistration{}, err
+	}
 	now := time.Now().UTC()
-	return schemas.AgentRegistration{CredentialOrigins: origins, AllowedCallerHeaders: slices.Clone(allowedCallerHeaders), DeniedCallerHeaders: slices.Clone(req.DeniedCallerHeaders), Name: name, AgentCardURL: req.AgentCardURL, Enabled: enabled, AllowByDefault: req.AllowByDefault, ForwardAcceptedCredential: req.ForwardAcceptedCredential, ForwardAcceptedCredentialOverridesAuth: req.ForwardAcceptedCredentialOverridesAuth, DiscoveryAuth: req.DiscoveryAuth, RuntimeAuth: req.RuntimeAuth, VirtualKeyIDs: ids, CreatedAt: now, UpdatedAt: now}, nil
+	return schemas.AgentRegistration{CredentialOrigins: origins, AllowedCallerHeaders: slices.Clone(allowedCallerHeaders), DeniedCallerHeaders: slices.Clone(req.DeniedCallerHeaders), IdPClientID: idpClientID, Name: name, AgentCardURL: req.AgentCardURL, Enabled: enabled, AllowByDefault: req.AllowByDefault, ForwardAcceptedCredential: req.ForwardAcceptedCredential, ForwardAcceptedCredentialOverridesAuth: req.ForwardAcceptedCredentialOverridesAuth, DiscoveryAuth: req.DiscoveryAuth, RuntimeAuth: req.RuntimeAuth, VirtualKeyIDs: ids, CreatedAt: now, UpdatedAt: now}, nil
+}
+
+// maxIdPClientIDLength bounds an identity-provider client ID to its column width.
+const maxIdPClientIDLength = 255
+
+// NormalizeIdPClientID trims an agent's identity-provider client ID and checks
+// it fits its column and holds no whitespace or control characters. An empty
+// value is valid and links no client.
+func NormalizeIdPClientID(raw string) (string, error) {
+	clientID := strings.TrimSpace(raw)
+	if utf8.RuneCountInString(clientID) > maxIdPClientIDLength || strings.IndexFunc(clientID, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
+		return "", errors.New("idp_client_id must be at most 255 characters with no spaces or control characters")
+	}
+	return clientID, nil
 }
 
 // ValidateCallerBoundAuth checks the rules of the runtime auth types bound to

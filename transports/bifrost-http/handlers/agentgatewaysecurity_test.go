@@ -186,6 +186,101 @@ func TestAgentGatewayTokenExchangeNeedsEnterprise(t *testing.T) {
 	require.Equal(t, 1, registrations.writes, "an agent already on token_exchange is not refused by the gate")
 }
 
+// conflictingAgentRegistrations refuses every registration write with err.
+type conflictingAgentRegistrations struct {
+	fixedAgentRegistrationManager
+	err error
+}
+
+func (m conflictingAgentRegistrations) CreateAgentRegistration(context.Context, agent.CreateRequest) (schemas.AgentRegistrationView, error) {
+	return schemas.AgentRegistrationView{}, m.err
+}
+
+func (m conflictingAgentRegistrations) UpdateAgentRegistration(context.Context, string, agent.UpdateRequest) (schemas.AgentRegistrationView, error) {
+	return schemas.AgentRegistrationView{}, m.err
+}
+
+// TestAgentGatewayIdPClientIDNeedsEnterprise refuses linking an identity-provider
+// client ID outside Enterprise before anything is written, on create and update;
+// omitting or clearing it is not refused, and Enterprise accepts it. A client ID
+// another agent holds answers 409 naming that agent.
+func TestAgentGatewayIdPClientIDNeedsEnterprise(t *testing.T) {
+	store := &agentAuthStore{registrations: map[string]schemas.AgentRegistration{
+		"plain":  {Name: "plain", AgentCardURL: "https://plain.example/card"},
+		"linked": {Name: "linked", AgentCardURL: "https://linked.example/card", IdPClientID: "client-linked"},
+	}}
+	manager, err := agent.NewManager(context.Background(), store, nil, "", http.DefaultClient, agent.ManagerConfig{})
+	require.NoError(t, err)
+	defer manager.Close()
+	registrations := &countingAgentRegistrations{}
+	h, err := NewAgentGatewayHandler(manager, registrations, libtest.Config(t, nil, nil), pricingOverrideTestGovernanceManager{})
+	require.NoError(t, err)
+
+	send := func(handler *AgentGatewayHandler, enterprise bool, name, body string) (int, string) {
+		ctx := &fasthttp.RequestCtx{}
+		ctx.SetUserValue(schemas.BifrostContextKeyIsEnterprise, enterprise)
+		ctx.Request.SetBodyString(body)
+		if name == "" {
+			handler.create(ctx)
+		} else {
+			ctx.SetUserValue("name", name)
+			handler.update(ctx)
+		}
+		return ctx.Response.StatusCode(), string(ctx.Response.Body())
+	}
+	create := func(clientID string) string {
+		return `{"name":"new","agent_card_url":"https://new.example/card","idp_client_id":` + clientID + `}`
+	}
+	update := func(clientID string) string {
+		return `{"agent_card_url":"https://plain.example/card","enabled":false,"idp_client_id":` + clientID + `}`
+	}
+
+	for _, request := range []struct{ name, body string }{{"", create(`"client-a"`)}, {"plain", update(`"client-a"`)}} {
+		status, body := send(h, false, request.name, request.body)
+		require.Equal(t, fasthttp.StatusBadRequest, status, body)
+		require.Contains(t, body, "idp_client_id is not supported")
+	}
+	require.Zero(t, registrations.writes, "a refused request writes nothing")
+
+	for _, request := range []struct{ name, body string }{
+		{"", create(`""`)},
+		{"plain", update(`""`)},
+		{"plain", `{"agent_card_url":"https://plain.example/card","enabled":false}`},
+	} {
+		before := registrations.writes
+		_, body := send(h, false, request.name, request.body)
+		require.Equal(t, before+1, registrations.writes, "an omitted or empty client ID is not refused: %s", body)
+	}
+	linkedUpdate := func(clientID string) string {
+		return `{"agent_card_url":"https://linked.example/card","enabled":false,"idp_client_id":` + clientID + `}`
+	}
+	before := registrations.writes
+	_, body := send(h, false, "linked", linkedUpdate(`"client-linked"`))
+	require.Equal(t, before+1, registrations.writes, "sending back the client ID the agent already links is not refused: %s", body)
+	status, body := send(h, false, "linked", linkedUpdate(`"client-other"`))
+	require.Equal(t, fasthttp.StatusBadRequest, status, body)
+	require.Contains(t, body, "idp_client_id is not supported")
+
+	for _, request := range []struct{ name, body string }{{"", create(`"client-a"`)}, {"plain", update(`"client-a"`)}} {
+		before := registrations.writes
+		_, body := send(h, true, request.name, request.body)
+		require.Equal(t, before+1, registrations.writes, "Enterprise accepts a client ID: %s", body)
+	}
+
+	conflicting, err := NewAgentGatewayHandler(manager, conflictingAgentRegistrations{err: &configstore.ErrAgentIdPClientIDInUse{ClientID: "client-a", AgentName: "holder"}}, libtest.Config(t, nil, nil), pricingOverrideTestGovernanceManager{})
+	require.NoError(t, err)
+	for _, request := range []struct{ name, body string }{{"", create(`"client-a"`)}, {"plain", update(`"client-a"`)}} {
+		status, body := send(conflicting, true, request.name, request.body)
+		require.Equal(t, fasthttp.StatusConflict, status, body)
+		require.Contains(t, body, `client ID \"client-a\" is already linked to agent \"holder\"`)
+	}
+	unnamed, err := NewAgentGatewayHandler(manager, conflictingAgentRegistrations{err: &configstore.ErrAgentIdPClientIDInUse{ClientID: "client-a"}}, libtest.Config(t, nil, nil), pricingOverrideTestGovernanceManager{})
+	require.NoError(t, err)
+	status, body = send(unnamed, true, "", create(`"client-a"`))
+	require.Equal(t, fasthttp.StatusConflict, status, body)
+	require.Contains(t, body, `client ID \"client-a\" is already linked to another agent`)
+}
+
 // gateExchangeResolver is an identity-provider integration whose availability
 // and settings check a test sets. Its other methods panic through the nil
 // embedded interface, since a management request must not exchange anything.
