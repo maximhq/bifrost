@@ -3603,10 +3603,10 @@ jobs:
         continue-on-error: true
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
-          name: gateway-checksums-x86
+          name: gateway-checksums-v${{ needs.detect-changes.outputs.transport-version }}-x86
           path: release-checksums/
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 90
 
       - name: Configure R2
         env:
@@ -3690,10 +3690,10 @@ jobs:
         continue-on-error: true
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
-          name: gateway-checksums-arm64
+          name: gateway-checksums-v${{ needs.detect-changes.outputs.transport-version }}-arm64
           path: release-checksums/
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 90
 
       - name: Configure R2
         env:
@@ -3719,6 +3719,7 @@ jobs:
     needs: [detect-changes, build-binaries-x86, build-binaries-arm64]
     if: "always() && needs.build-binaries-x86.result == 'success' && needs.build-binaries-arm64.result == 'success'"
     runs-on: builder-8-32
+    timeout-minutes: 15
     permissions:
       contents: read
       id-token: write
@@ -3747,18 +3748,23 @@ jobs:
       - name: Download the build checksums
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
-          pattern: gateway-checksums-*
+          pattern: gateway-checksums-v${{ needs.detect-changes.outputs.transport-version }}-*
           path: release-dist
           merge-multiple: true
 
       - name: Install cosign
         run: ./.github/workflows/scripts/install-cosign.sh
 
+      # Pinned and hash-checked, installed before any credential is present.
+      - name: Install the AWS CLI
+        run: ./.github/workflows/scripts/install-awscli.sh
+
       - name: Configure R2
         env:
           R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          SKIP_AWSCLI_INSTALL: "true"
         run: bash ./.github/workflows/scripts/configure-r2.sh
 
       - name: Build the release manifest from the binaries on R2
@@ -3768,7 +3774,7 @@ jobs:
           R2_BUCKET: ${{ secrets.R2_BUCKET }}
           VERSION: ${{ needs.detect-changes.outputs.transport-version }}
         run: |
-          aws s3 cp "s3://$R2_BUCKET/bifrost/v$VERSION/" release-dist/ --recursive \
+          timeout 600 aws s3 cp "s3://$R2_BUCKET/bifrost/v$VERSION/" release-dist/ --recursive \
             --exclude '*.sha256' --exclude 'release-manifest.json*' \
             --endpoint-url "$(echo "$R2_ENDPOINT" | tr -d '[:space:]')" --profile R2 --no-progress
           ./.github/workflows/scripts/release-manifest.sh build --product bifrost-http --version "$VERSION" \
@@ -3788,22 +3794,27 @@ jobs:
           R2_BUCKET: ${{ secrets.R2_BUCKET }}
           REQUIRE_SIGNATURES: ${{ vars.REQUIRE_SIGNATURES }}
           SKIP_SIGNING: ${{ vars.SKIP_SIGNING }}
+          VERSION: ${{ needs.detect-changes.outputs.transport-version }}
         run: |
           ./.github/workflows/scripts/release-manifest.sh upload --manifest release-manifest.json \
-            --dest "s3://$R2_BUCKET/bifrost/v${{ needs.detect-changes.outputs.transport-version }}/"
+            --dest "s3://$R2_BUCKET/bifrost/v$VERSION/"
 
       - name: Report a missing signature
         if: always() && steps.upload.outputs.signature != 'signed' && steps.upload.outputs.signature != 'skipped'
+        env:
+          VERSION: ${{ needs.detect-changes.outputs.transport-version }}
         run: |
-          echo "::error title=Binaries unsigned::bifrost-http v${{ needs.detect-changes.outputs.transport-version }} is published without a signed manifest; re-run this job to sign the same binaries"
+          echo "::error title=Binaries unsigned::bifrost-http v$VERSION has no signed manifest. If the release went out (default mode), run gateway-binary-repair.yml for this version; do not re-run this job, which would re-run the finalize job after it. If the release is held (REQUIRE_SIGNATURES), re-run this job."
           exit 1
 
   # Finalize: changelog, tagging, GitHub release, R2 latest copy. It waits for
-  # the signing job so latest/ gets the manifest too, but only holds on a
-  # missing signature when vars.REQUIRE_SIGNATURES is "true".
+  # the signing job (which is bounded by its timeout) so latest/ gets the
+  # manifest too, and runs whatever that job did. Only with
+  # vars.REQUIRE_SIGNATURES "true" does its first step fail on a missing
+  # signature; SKIP_SIGNING then holds the release as well.
   bifrost-http-release:
     needs: [build-binaries-x86, build-binaries-arm64, detect-changes, bifrost-http-prep, sign-gateway-binaries]
-    if: "always() && needs.build-binaries-x86.result == 'success' && needs.build-binaries-arm64.result == 'success' && (vars.REQUIRE_SIGNATURES != 'true' || needs.sign-gateway-binaries.outputs.signature == 'signed')"
+    if: "always() && needs.build-binaries-x86.result == 'success' && needs.build-binaries-arm64.result == 'success'"
     runs-on: builder-8-32
     permissions:
       contents: write
@@ -3821,6 +3832,17 @@ jobs:
             files.pythonhosted.org:443
             github.com:443
             pypi.org:443
+
+      # Strict mode: without a signed manifest this job stops here, before any
+      # tag, GitHub release or latest/ copy, and nothing that waits on it
+      # publishes. Re-running the failed signing job signs and then runs it.
+      - name: Hold for the binary signature
+        if: vars.REQUIRE_SIGNATURES == 'true' && needs.sign-gateway-binaries.outputs.signature != 'signed'
+        env:
+          SIGNATURE: ${{ needs.sign-gateway-binaries.outputs.signature }}
+        run: |
+          echo "::error title=Release held::REQUIRE_SIGNATURES is on and the gateway binaries are not signed (signature '${SIGNATURE:-none}'); re-run the failed sign-gateway-binaries job"
+          exit 1
 
       - name: Checkout repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -5035,6 +5057,9 @@ jobs:
         docker-manifest,
         docker-manifest-ubi9,
         pin-deploy-templates-dev,
+        sign-gateway-binaries,
+        docker-sign,
+        docker-sign-ubi9,
       ]
     # A run rejected at the phone gate ran nothing, so there is no release to
     # report; without this clause Discord would get an all-skipped "complete".
@@ -5079,7 +5104,11 @@ jobs:
           DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
           DEV_PINS_JOB_RESULT: ${{ needs.pin-deploy-templates-dev.result }}
           DEV_PINS_OUTPUT: ${{ needs.pin-deploy-templates-dev.outputs.result }}
+          GATEWAY_SIGNATURE: "${{ needs.sign-gateway-binaries.result }}:${{ needs.sign-gateway-binaries.outputs.signature }}"
+          ALPINE_SIGNATURE: "${{ needs.docker-sign.result }}:${{ needs.docker-sign.outputs.signature }}"
+          UBI9_SIGNATURE: "${{ needs.docker-sign-ubi9.result }}:${{ needs.docker-sign-ubi9.outputs.signature }}"
         run: |
+          SIGNATURES="$(./.github/workflows/scripts/release-signature-summary.sh "gateway binaries=$GATEWAY_SIGNATURE" "Alpine image=$ALPINE_SIGNATURE" "UBI9 image=$UBI9_SIGNATURE")"
           # Build status summary
           CORE_STATUS="⏭️ Skipped"
           FRAMEWORK_STATUS="⏭️ Skipped"
@@ -5126,5 +5155,6 @@ jobs:
           # Build the message with proper formatting
           MESSAGE=$(printf "🚀 **Release Pipeline Complete**\n\n**Components:**\n• Core: %s\n• Framework: %s\n• Plugins: %s\n• Bifrost HTTP: %s%b\n\n**Details:**\n• Branch: \`${{ github.ref_name }}\`\n• Commit: \`%.8s\`\n• Author: %s\n\n[View Workflow Run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})" "$CORE_STATUS" "$FRAMEWORK_STATUS" "$PLUGINS_STATUS" "$BIFROST_STATUS" "$DEV_PINS" "${{ github.sha }}" "${{ github.actor }}")
 
+          MESSAGE="$(printf '%s\n\n**Signatures:** %s' "$MESSAGE" "$SIGNATURES")"
           payload="$(jq -n --arg content "$MESSAGE" '{content:$content}')"
           curl -sS -H "Content-Type: application/json" -d "$payload" "$DISCORD_WEBHOOK"

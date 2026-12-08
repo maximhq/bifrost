@@ -243,8 +243,10 @@ GH
 # make_aws_stub <root>: writes $root/bin/aws and sets AWS_STUB_ROOT.
 #
 # s3://<bucket>/<key> maps to $root/s3/<bucket>/<key>. Supported:
-#   aws s3 cp <src> <dst> [--recursive] [...]
-#   aws s3 sync <src> <dst> [--delete] [...]
+#   aws s3 cp <src> <dst> [--recursive] [--exclude <glob>]... [...]
+#   aws s3 sync <src> <dst> [--delete] [...]   (copies a file only when it is
+#       missing at the destination, its size differs, or the source is newer,
+#       as the real CLI does)
 #   aws s3 ls <s3 prefix>      (exit 1 when the prefix holds nothing)
 # Unknown flags (--endpoint-url, --profile, --no-progress) are ignored.
 # A destination key listed in $root/fail-keys (one glob per line) fails with
@@ -260,11 +262,12 @@ root="${AWS_STUB_ROOT:?}"
 echo "aws $*" >> "$root/calls"
 [[ "${1:-}" == "s3" ]] || { echo "aws stub: unsupported: $*" >&2; exit 2; }
 sub="$2"; shift 2
-pos=(); recursive=0; delete=0
+pos=(); recursive=0; delete=0; excludes=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --recursive) recursive=1; shift ;;
     --delete) delete=1; shift ;;
+    --exclude) excludes+=("$2"); shift 2 ;;
     --endpoint-url|--profile|--region|--content-type|--cache-control) shift 2 ;;
     --*) shift ;;
     *) pos+=("$1"); shift ;;
@@ -286,6 +289,10 @@ case "$sub" in
     src="$(map "${pos[0]}")"; dst_uri="${pos[1]}"; dst="$(map "$dst_uri")"
     if [[ "$recursive" -eq 1 ]]; then
       (cd "$src" && find . -type f | sed 's|^\./||') | while IFS= read -r rel; do
+        skip=0
+        # shellcheck disable=SC2053
+        for g in "${excludes[@]+"${excludes[@]}"}"; do [[ "$rel" == $g ]] && skip=1; done
+        [[ "$skip" -eq 0 ]] || continue
         if blocked "${dst_uri%/}/$rel"; then echo "upload failed: ${dst_uri%/}/$rel" >&2; exit 1; fi
         mkdir -p "$(dirname "$dst/$rel")"; cp "$src/$rel" "$dst/$rel"
       done
@@ -304,6 +311,7 @@ case "$sub" in
       done
     fi
     (cd "$src" && find . -type f | sed 's|^\./||') | while IFS= read -r rel; do
+      if [[ -e "$dst/$rel" && "$(stat -c %s "$src/$rel")" == "$(stat -c %s "$dst/$rel")" && ! "$src/$rel" -nt "$dst/$rel" ]]; then continue; fi
       mkdir -p "$(dirname "$dst/$rel")"; cp "$src/$rel" "$dst/$rel"
     done
     ;;

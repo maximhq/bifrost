@@ -8,7 +8,7 @@ Bifrost container images and gateway binaries are signed with [Sigstore cosign](
 
 The first signed release is the first one published after image signing was introduced; older releases are not signed, so the version in the examples below may need to be replaced with a newer one. cosign stores each signature in the same repository, under a tag named `sha256-<index digest>.sig`, on both registries.
 
-You need [cosign](https://docs.sigstore.dev/cosign/system_config/installation/) 2.x.
+You need [cosign](https://docs.sigstore.dev/cosign/system_config/installation/) 2.6.6 or newer, or 3.1.6 or newer in the 3.x line, for every check on this page (2.6.6 is the version the release pipeline itself runs). The binaries' signature is in the Sigstore bundle format, which cosign reads from 2.4.0; versions 2.4.0 to 2.6.4 and 3.0.0 to 3.1.2 can accept a forged bundle without checking the signer's identity (GHSA-fx35-mq7g-6g98), so do not verify with them; 2.6.6 and 3.1.6 also carry the cosign fixes published on 2026-12-03.
 
 ## Images and tags
 
@@ -75,24 +75,37 @@ Each gateway release on `https://downloads.getmaxim.ai/bifrost/v<version>/` carr
 | `release-manifest.json` | product, version, and the OS, architecture, path and sha256 of every binary of the release |
 | `release-manifest.json.sigstore.json` | the cosign signature bundle of that manifest |
 
-One signature covers every binary: verify the manifest, then check your binary's sha256 against it.
+One signature covers every binary: verify the manifest, then check your binary against its entry. The block below stops at the first failed step, and prints its last line only when the signature is valid, the manifest is the one of the product and version you asked for, and the binary's SHA-256 equals the entry of your platform. You need `jq`.
 
 ```bash
-VERSION=2.9.0
-BASE="https://downloads.getmaxim.ai/bifrost/v${VERSION}"
-curl -fsSLO "${BASE}/release-manifest.json"
-curl -fsSLO "${BASE}/release-manifest.json.sigstore.json"
-cosign verify-blob \
-  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-  --certificate-identity https://github.com/maximhq/bifrost/.github/workflows/release-pipeline.yml@refs/heads/main \
-  --bundle release-manifest.json.sigstore.json \
-  release-manifest.json
+(
+  set -euo pipefail
+  PRODUCT=bifrost-http
+  VERSION=2.9.0
+  PLATFORM=linux/amd64   # darwin/amd64, darwin/arm64, linux/amd64, linux/arm64 or windows/amd64
+  BINARY=bifrost-http    # bifrost-http.exe on Windows
+  BASE="https://downloads.getmaxim.ai/bifrost/v${VERSION}"
+  IDENTITY='^https://github\.com/maximhq/bifrost/\.github/workflows/(release-pipeline|gateway-binary-repair)\.yml@refs/heads/main$'
 
-curl -fsSLO "${BASE}/linux/amd64/bifrost-http"
-grep -q "$(sha256sum bifrost-http | cut -d' ' -f1)" release-manifest.json && echo "bifrost-http matches the signed manifest"
+  curl -fsSLO "${BASE}/release-manifest.json"
+  curl -fsSLO "${BASE}/release-manifest.json.sigstore.json"
+  curl -fsSLO "${BASE}/${PLATFORM}/${BINARY}"
+  cosign verify-blob \
+    --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+    --certificate-identity-regexp "$IDENTITY" \
+    --bundle release-manifest.json.sigstore.json \
+    release-manifest.json
+
+  expected="$(jq -er --arg product "$PRODUCT" --arg version "$VERSION" --arg path "${PLATFORM}/${BINARY}" \
+    'select(.product == $product and .version == $version) | [.files[] | select(.path == $path)] | select(length == 1) | .[0].sha256' \
+    release-manifest.json)"
+  actual="$(sha256sum "$BINARY" | cut -d' ' -f1)"
+  [[ ${#expected} -eq 64 && "$expected" == "$actual" ]]
+  echo "${BINARY} ${VERSION} (${PLATFORM}) matches the signed manifest"
+)
 ```
 
-For a stricter check, read the entry for your platform with `jq '.files[] | select(.path == "linux/amd64/bifrost-http") | .sha256' release-manifest.json` and compare it with the sha256 of the file. `latest/` holds the same files as the newest stable version. Releases published before binary signing was introduced have no manifest.
+A signature added later by the maintainers' repair workflow carries the identity of `gateway-binary-repair.yml`; the pattern above accepts both. `latest/` holds the same files as the newest stable version. Releases published before binary signing was introduced have no manifest.
 
 ## When a signature is missing
 
@@ -109,10 +122,19 @@ The repository variable `REQUIRE_SIGNATURES` selects what a missing signature do
 | Image tags `v<version>` and `v<version>-ubi9` | published | published |
 | `latest` and `latest-ubi9` | move with the release | move only after that flavor's index is signed on every registry |
 | One-click deploy pins | move with the release | move only after the Alpine index is signed |
+| Gateway binaries on `v<version>/` | published | published |
+| Gateway tag, GitHub release, `latest/` binaries, and every image of that version | published | held until the release manifest is signed |
 
-`SKIP_SIGNING` (a reason) turns signing off. In strict mode that holds `latest` and the pins for as long as it is set, because nothing gets signed; unset one of the two variables to release.
+`SKIP_SIGNING` (a reason) turns signing off. In strict mode that holds the gateway release, `latest` and the pins for as long as it is set, because nothing gets signed, and every signing job fails with a message naming the conflict (the chart, CLI and migration CLI releases themselves are not held); unset one of the two variables to release.
 
 To recover an unsigned image release:
 
 1. Run the **Repair Docker Image Signatures** workflow from `main` for the version and flavor. It reads the digest and commit from the record the release run kept, signs that index on both registries and restores a missing GHCR copy; an index placed under the tag after the release is refused. The record counts only when its run's commit is on the `main` branch, and never while a tag named `main` exists. It does not move `latest` or the deploy pins. If the release run never kept a record (its signing job did not start, or the record upload failed), the repair workflow stops with "No release record": re-run the failed `docker-sign` job (or `docker-sign-ubi9`) of that release run instead, which signs from the run's own outputs and writes the record. That re-run does not copy a missing GHCR index (the signing job never writes image tags): if the GHCR copy is missing too, the job's log gives the copy command, or run the repair workflow after the re-run; with the record now in place it restores the copy by digest and signs it. GitHub allows a job to be re-run for 30 days after its run, so a missing record can only be recreated within those 30 days; after that the release can no longer be repaired and stays unsigned. A record that did exist is kept for 90 days, with the same outcome once it has expired.
 2. In strict mode, then re-run the failed `docker-sign` job (or `docker-sign-ubi9`) of the original release run. It finds the repaired signature, and the jobs that wait on it (`docker-promote-latest`, `pin-deploy-templates-signed`) move `latest` and the pins.
+
+To recover unsigned gateway binaries:
+
+- The release went out (default mode): run the **Repair Gateway Binary Signature** workflow from `main` for the version. It rebuilds the manifest from the checksums the release run kept and the binaries on the download host, signs it, and writes it to `v<version>/` and, while `latest/` still serves that version, to `latest/`. Do not re-run the `sign-gateway-binaries` job of a finished release: GitHub would re-run the finalize job after it, which fails on the existing tag.
+- The release is held (strict mode): re-run the failed `sign-gateway-binaries` job of the release run. It signs, and the finalize job and everything after it then run for the first time.
+
+The release run keeps the checksums for 90 days. After that, or when that upload failed, the manifest cannot be rebuilt from trusted input: the release stays unsigned, its `.sha256` files remain the only check, and the next release is signed again.
