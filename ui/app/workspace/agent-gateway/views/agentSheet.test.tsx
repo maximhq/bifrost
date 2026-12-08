@@ -83,9 +83,13 @@ describe("reseedsPerUserOAuth", () => {
 	});
 
 	it("refills the form for a new requirement and keeps it when the same one is fetched again", () => {
-		expect(reseedsPerUserOAuth({ type: "none" }, perUserOAuth(["user"]))).toBe(true);
-		expect(reseedsPerUserOAuth(perUserOAuth(["user"]), perUserOAuth(["user"]))).toBe(false);
-		expect(reseedsPerUserOAuth(perUserOAuth(["user"]), perUserOAuth(["oidc"]))).toBe(true);
-		expect(reseedsPerUserOAuth(perUserOAuth(["user"]), { type: "headers", security_schemes: ["key"] })).toBe(false);
+		expect(reseedsPerUserOAuth({ type: "none" }, perUserOAuth(["user"]), false)).toBe(true);
+		expect(reseedsPerUserOAuth(perUserOAuth(["user"]), perUserOAuth(["user"]), false)).toBe(false);
+		expect(reseedsPerUserOAuth(perUserOAuth(["user"]), perUserOAuth(["oidc"]), false)).toBe(true);
+		expect(reseedsPerUserOAuth(perUserOAuth(["user"]), { type: "headers", security_schemes: ["key"] }, false)).toBe(false);
+	});
+
+	it("refills the form from another card even when its requirement has the same name", () => {
+		expect(reseedsPerUserOAuth(perUserOAuth(["user"]), perUserOAuth(["user"]), true)).toBe(true);
 	});
 });

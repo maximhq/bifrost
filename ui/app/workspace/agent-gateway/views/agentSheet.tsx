@@ -165,12 +165,13 @@ export function seededPerUserOAuth(
 
 /**
  * reseedsPerUserOAuth reports whether applying the card requirement next refills the
- * per-user OAuth form from the card: on a change of requirement, not on fetching again
- * the requirement already in use, so endpoints and scopes edited since are kept.
+ * per-user OAuth form from the card: on another card or a change of requirement, not on
+ * fetching the same card's requirement in use again, so endpoints and scopes edited since
+ * are kept.
  */
-export function reseedsPerUserOAuth(current: AgentUpstreamAuth, next: AgentUpstreamAuth): boolean {
+export function reseedsPerUserOAuth(current: AgentUpstreamAuth, next: AgentUpstreamAuth, cardChanged: boolean): boolean {
 	if (!next.per_user_oauth) return false;
-	if (current.type !== "per_user_oauth") return true;
+	if (cardChanged || current.type !== "per_user_oauth") return true;
 	const names = (auth: AgentUpstreamAuth) => [...(auth.security_schemes ?? [])].sort().join("\n");
 	return names(current) !== names(next);
 }
@@ -292,6 +293,8 @@ export default function AgentSheet({ agent, onClose, onSaved }: AgentSheetProps)
 	const [nameError, setNameError] = useState<string | null>(null);
 	const [agentCardUrl, setAgentCardUrl] = useState(agent?.agent_card_url ?? "");
 	const [agentCardUrlError, setAgentCardUrlError] = useState<string | null>(null);
+	// The card the per-user OAuth form was last filled from, or the stored one.
+	const [seededCardUrl, setSeededCardUrl] = useState(agent?.agent_card_url ?? "");
 	const [cardAuth, setCardAuth] = useState<AgentUpstreamAuth>(agent?.discovery_auth ?? emptyAuth());
 	const [runtimeAuth, setRuntimeAuth] = useState<AgentUpstreamAuth>(agent?.runtime_auth ?? emptyAuth());
 	const storedTokenExchange = agent?.runtime_auth?.type === "token_exchange" ? agent.runtime_auth.token_exchange : undefined;
@@ -386,7 +389,11 @@ export default function AgentSheet({ agent, onClose, onSaved }: AgentSheetProps)
 		setSelectedRequirement(index);
 		const next = authForRequirement(result, index);
 		if (!next) return;
-		if (next.per_user_oauth && reseedsPerUserOAuth(runtimeAuth, next)) seedPerUserOAuth(next.per_user_oauth);
+		const cardUrl = agentCardUrl.trim();
+		if (next.per_user_oauth && reseedsPerUserOAuth(runtimeAuth, next, cardUrl !== seededCardUrl)) {
+			seedPerUserOAuth(next.per_user_oauth);
+			setSeededCardUrl(cardUrl);
+		}
 		setRuntimeAuth((current) => ({
 			...next,
 			headers: Object.fromEntries(
