@@ -1871,7 +1871,7 @@
 			"virtualKey": "仮想キー",
 			"callingAgent": "呼び出し元エージェント",
 			"callingAgentClientId": "呼び出し元エージェントのクライアントID",
-			"callingAgentNotLinked": "登録済みのエージェントにリンクされていません",
+			"callingAgentNotLinked": "リクエスト時、このクライアントにリンクされたエージェントはありませんでした",
 			"task": "タスク",
 			"context": "コンテキスト",
 			"downstream": "ダウンストリーム",

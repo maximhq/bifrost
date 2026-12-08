@@ -1919,7 +1919,7 @@
 			"virtualKey": "Virtual key",
 			"callingAgent": "Calling agent",
 			"callingAgentClientId": "Calling agent client ID",
-			"callingAgentNotLinked": "Not linked to a registered agent",
+			"callingAgentNotLinked": "No agent was linked to this client when the request was made",
 			"task": "Task",
 			"context": "Context",
 			"downstream": "Downstream",

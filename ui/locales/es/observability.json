@@ -1878,7 +1878,7 @@
 			"virtualKey": "Clave virtual",
 			"callingAgent": "Agente que llama",
 			"callingAgentClientId": "ID de cliente del agente que llama",
-			"callingAgentNotLinked": "No vinculado a ningún agente registrado",
+			"callingAgentNotLinked": "Ningún agente estaba vinculado a este cliente cuando se realizó la solicitud",
 			"task": "Tarea",
 			"context": "Contexto",
 			"downstream": "Downstream",

@@ -1872,7 +1872,7 @@
 			"virtualKey": "虚拟密钥",
 			"callingAgent": "调用方代理",
 			"callingAgentClientId": "调用方代理客户端 ID",
-			"callingAgentNotLinked": "未关联到已注册的代理",
+			"callingAgentNotLinked": "发出请求时，没有代理关联到此客户端",
 			"task": "任务",
 			"context": "上下文",
 			"downstream": "下游",

@@ -1872,7 +1872,7 @@
 			"virtualKey": "가상 키",
 			"callingAgent": "호출 에이전트",
 			"callingAgentClientId": "호출 에이전트 클라이언트 ID",
-			"callingAgentNotLinked": "등록된 에이전트에 연결되지 않음",
+			"callingAgentNotLinked": "요청 당시 이 클라이언트에 연결된 에이전트가 없었습니다",
 			"task": "작업",
 			"context": "컨텍스트",
 			"downstream": "다운스트림",

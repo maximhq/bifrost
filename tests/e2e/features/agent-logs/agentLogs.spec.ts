@@ -222,6 +222,9 @@ test.describe("Agent log calling agent", () => {
     const filterData = page.waitForRequest((request) => new URL(request.url()).pathname.endsWith("/filterdata"));
     await page.getByTestId("agent-logs-filter-calling-agent").click();
     expect(new URL((await filterData).url()).searchParams.get("dimensions")).toBe("calling_agents");
+    // The agent is listed by its name and found by its client ID.
+    await page.getByTestId("a2a-calling-agent-client-id-filter-search").fill("0oa-research");
+    await expect(page.getByTestId("a2a-calling-agent-client-id-filter-checkbox-0oa-research-client")).toBeVisible();
     const filtered = page.waitForRequest((request) => {
       const url = new URL(request.url());
       return url.pathname.endsWith("/history") && url.searchParams.getAll("calling_agent_client_id").includes("0oa-research-client");

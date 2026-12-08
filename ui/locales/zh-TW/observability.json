@@ -1913,7 +1913,7 @@
 			"virtualKey": "虛擬金鑰",
 			"callingAgent": "呼叫端代理",
 			"callingAgentClientId": "呼叫端代理用戶端 ID",
-			"callingAgentNotLinked": "未連結到已註冊的代理",
+			"callingAgentNotLinked": "發出請求時，沒有代理連結到此用戶端",
 			"task": "任務",
 			"context": "上下文",
 			"downstream": "下游",

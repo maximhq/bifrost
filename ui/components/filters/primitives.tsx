@@ -119,6 +119,7 @@ export function SearchableCheckboxList({
 	testIdPrefix,
 	normalizeTestIdKey = false,
 	allowCustom = false,
+	matchKeys = false,
 	onSearch,
 	fetching,
 }: {
@@ -133,6 +134,9 @@ export function SearchableCheckboxList({
 	// names so E2E selectors stay space/case-stable; leave off for already-safe keys.
 	normalizeTestIdKey?: boolean;
 	allowCustom?: boolean;
+	// When true, the search also matches item keys, for rows the server finds by key
+	// but shows under another label.
+	matchKeys?: boolean;
 	onSearch?: (query: string) => void;
 	fetching?: boolean;
 }) {
@@ -140,9 +144,11 @@ export function SearchableCheckboxList({
 	const resolvedPlaceholder = placeholder ?? t("filters.search");
 	const [query, setQuery] = useState("");
 	const normalized = query.trim().toLowerCase();
-	const filtered = normalized ? items.filter((item) => item.label.toLowerCase().includes(normalized)) : items;
+	const searchable = (item: { key: string; label: string }) => (matchKeys ? [item.label, item.key] : [item.label]);
+	const filtered = normalized ? items.filter((item) => searchable(item).some((text) => text.toLowerCase().includes(normalized))) : items;
 	const trimmed = query.trim();
-	const hasExactMatch = trimmed !== "" && items.some((item) => item.label.toLowerCase() === trimmed.toLowerCase());
+	const hasExactMatch =
+		trimmed !== "" && items.some((item) => searchable(item).some((text) => text.toLowerCase() === trimmed.toLowerCase()));
 	const showAddCustom = allowCustom && trimmed !== "" && !hasExactMatch;
 
 	useEffect(() => {
