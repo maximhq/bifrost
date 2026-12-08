@@ -1403,6 +1403,7 @@ const (
 	maxPersistedMCPToolNameLen        = 255 // mcp_tool_logs.tool_name; a resource read's URI is unbounded
 	maxPersistedClientIPLen           = 45  // client_ip; longest IPv6 text form
 	maxPersistedUserEmailLen          = 255 // user_email
+	maxPersistedCallingAgentLen       = 255 // agent_logs.calling_agent_client_id and calling_agent_name
 )
 
 // clampString truncates s to at most max bytes. The columns are sized in

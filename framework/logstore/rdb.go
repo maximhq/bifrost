@@ -5989,7 +5989,7 @@ func (s *RDBLogStore) ListAgentLogHistory(ctx context.Context, filter AgentLogHi
 		orderClause = "latency " + direction + " NULLS LAST, id " + direction
 	}
 	inputPreview := fmt.Sprintf("substr(request_body, 1, %d) AS input", maxA2APayloadPreviewRunes)
-	if err := query.Select("id", "timestamp", "record_kind", "operation", "status", "agent_name", "user_id", "user_name", "virtual_key_id", "virtual_key_name", "team_id", "team_name", "team_ids", "team_names", "customer_id", "customer_name", "customer_ids", "customer_names", "business_unit_id", "business_unit_name", "business_unit_ids", "business_unit_names", "project_id", "project_name", "budget_ids", "rate_limit_ids", "request_id", "trace_id", "task_id", "context_id", "message_id", "request_message_id", "response_message_id", "artifact_id", "push_config_id", "caller_correlation_id", "delivery_id", "attempt_id", "event_sequence", "event_type", "task_state", "downstream_transport", "upstream_transport", "latency", "upstream_latency", "overhead_latency", "overhead_breakdown", "content_type", inputPreview).Order(orderClause).Offset(pagination.Offset).Limit(pagination.Limit).Scan(&rows).Error; err != nil {
+	if err := query.Select("id", "timestamp", "record_kind", "operation", "status", "agent_name", "user_id", "user_name", "virtual_key_id", "virtual_key_name", "team_id", "team_name", "team_ids", "team_names", "customer_id", "customer_name", "customer_ids", "customer_names", "business_unit_id", "business_unit_name", "business_unit_ids", "business_unit_names", "project_id", "project_name", "budget_ids", "rate_limit_ids", "request_id", "trace_id", "task_id", "context_id", "message_id", "request_message_id", "response_message_id", "artifact_id", "push_config_id", "caller_correlation_id", "calling_agent_client_id", "calling_agent_name", "delivery_id", "attempt_id", "event_sequence", "event_type", "task_state", "downstream_transport", "upstream_transport", "latency", "upstream_latency", "overhead_latency", "overhead_breakdown", "content_type", inputPreview).Order(orderClause).Offset(pagination.Offset).Limit(pagination.Limit).Scan(&rows).Error; err != nil {
 		return nil, err
 	}
 	for i := range rows {
@@ -6204,6 +6204,7 @@ func (s *RDBLogStore) applyAgentHistoryFilters(query *gorm.DB, filter AgentLogHi
 		"agent_name": filter.AgentName, "operation": filter.Operation,
 		"user_id": filter.UserID, "virtual_key_id": filter.VirtualKeyID, "project_id": filter.ProjectID,
 		"event_type": filter.EventType, "status": filter.Status, "record_kind": filter.RecordKind,
+		"calling_agent_client_id": filter.CallingAgentClientID,
 	} {
 		if column == "event_type" && slices.Contains(filter.RecordKind, "request") {
 			// Request rows carry no event type. Match it on correlated child events
@@ -6298,12 +6299,15 @@ func (s *RDBLogStore) GetAgentFilterData(ctx context.Context, dimensions []strin
 		wanted[dimension] = struct{}{}
 	}
 	if len(wanted) == 0 {
-		for _, dimension := range []string{"users", "virtual_keys", "teams", "customers", "business_units", "projects"} {
+		for _, dimension := range []string{"users", "virtual_keys", "teams", "customers", "business_units", "projects", "calling_agents"} {
 			wanted[dimension] = struct{}{}
 		}
 	}
 	query := strings.ToLower(strings.TrimSpace(search))
-	load := func(idColumn, nameColumn string) ([]AgentFilterKeyPair, error) {
+	// load lists the distinct id and name pairs of one dimension. A grouped
+	// dimension lists each id once, with groupedName as its label, and is also
+	// found by searching for its id.
+	load := func(idColumn, nameColumn, groupedName string) ([]AgentFilterKeyPair, error) {
 		rows := []AgentFilterKeyPair{}
 		queryID, queryName := idColumn, nameColumn
 		q := s.ScopedDB(ctx).Model(&AgentLog{})
@@ -6315,34 +6319,49 @@ func (s *RDBLogStore) GetAgentFilterData(ctx context.Context, dimensions []strin
 			src.FannedOut = true
 			q = q.Where("record_kind = ?", "request")
 		}
-		q = q.Select("DISTINCT " + queryID + " AS id, " + queryName + " AS name").
-			Where(queryID + " IS NOT NULL AND " + queryID + " != '' AND " + queryName + " IS NOT NULL AND " + queryName + " != ''")
+		if groupedName != "" {
+			q = q.Select(queryID + " AS id, " + groupedName + " AS name").Group(queryID)
+		} else {
+			q = q.Select("DISTINCT " + queryID + " AS id, " + queryName + " AS name")
+		}
+		q = q.Where(queryID + " IS NOT NULL AND " + queryID + " != '' AND " + queryName + " IS NOT NULL AND " + queryName + " != ''")
 		// Same bound as the LLM log dropdowns: a row the caller may read can still
 		// carry an organisation it may not be shown the name of.
 		q = applyDimensionCeiling(ctx, q, src, idColumn)
 		if query != "" {
-			if s.db.Dialector.Name() == "postgres" {
-				q = q.Where(queryName+" ILIKE ?", "%"+search+"%")
-			} else if s.db.Dialector.Name() == "clickhouse" {
-				q = q.Where("lowerUTF8("+queryName+") LIKE ?", "%"+query+"%")
-			} else {
-				q = q.Where("LOWER("+queryName+") LIKE ?", "%"+query+"%")
+			matches := func(column string) string {
+				switch s.db.Dialector.Name() {
+				case "postgres":
+					return column + " ILIKE @search"
+				case "clickhouse":
+					return "lowerUTF8(" + column + ") LIKE @query"
+				default:
+					return "LOWER(" + column + ") LIKE @query"
+				}
 			}
+			condition := matches(queryName)
+			if groupedName != "" {
+				condition = "(" + condition + " OR " + matches(queryID) + ")"
+			}
+			q = q.Where(condition, map[string]any{"search": "%" + search + "%", "query": "%" + query + "%"})
 		}
 		if err := q.Order("name ASC").Limit(limit).Scan(&rows).Error; err != nil {
 			return nil, err
 		}
 		return rows, nil
 	}
-	for dimension, columns := range map[string][2]string{
+	for dimension, columns := range map[string][3]string{
 		"users": {"user_id", "user_name"}, "virtual_keys": {"virtual_key_id", "virtual_key_name"},
 		"teams": {"team_id", "team_name"}, "customers": {"customer_id", "customer_name"},
 		"business_units": {"business_unit_id", "business_unit_name"}, "projects": {"project_id", "project_name"},
+		// A client is listed once, by the name of an agent its rows were linked to, or by its ID
+		// when none was: rows written before and after it was linked keep their own names.
+		"calling_agents": {"calling_agent_client_id", "COALESCE(NULLIF(calling_agent_name, ''), calling_agent_client_id)", "COALESCE(MAX(NULLIF(calling_agent_name, '')), calling_agent_client_id)"},
 	} {
 		if _, ok := wanted[dimension]; !ok {
 			continue
 		}
-		pairs, err := load(columns[0], columns[1])
+		pairs, err := load(columns[0], columns[1], columns[2])
 		if err != nil {
 			return nil, fmt.Errorf("failed to get Agent %s filter data: %w", dimension, err)
 		}
@@ -6359,6 +6378,8 @@ func (s *RDBLogStore) GetAgentFilterData(ctx context.Context, dimensions []strin
 			result.BusinessUnits = pairs
 		case "projects":
 			result.Projects = pairs
+		case "calling_agents":
+			result.CallingAgents = pairs
 		}
 	}
 	return result, nil

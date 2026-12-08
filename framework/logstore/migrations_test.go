@@ -1543,6 +1543,56 @@ func TestCallerCorrelationIDColumnMigration(t *testing.T) {
 	assert.False(t, db.Migrator().HasColumn(&AgentLog{}, "caller_correlation_id"))
 }
 
+// TestCallingAgentColumnsMigration pins that the calling-agent columns and the client index are added, and that the
+// rollback is refused while either column holds a value and drops both once neither does.
+func TestCallingAgentColumnsMigration(t *testing.T) {
+	ctx := context.Background()
+	store, err := newSqliteLogStore(ctx, &SQLiteConfig{Path: filepath.Join(t.TempDir(), "calling-agent.db")}, testLogger{})
+	require.NoError(t, err)
+	db := store.db
+	for _, column := range []string{"calling_agent_client_id", "calling_agent_name"} {
+		require.True(t, db.Migrator().HasColumn(&AgentLog{}, column), "the migration adds %s", column)
+	}
+	require.True(t, db.Migrator().HasIndex(&AgentLog{}, "idx_agent_logs_calling_agent_client_id"), "the migration adds the index")
+	require.NoError(t, callingAgentColumnsMigration(ctx, testLogger{}).Migrate(db), "the migration is idempotent")
+
+	now := time.Now().UTC()
+	clientID, name := "client-a", "planner"
+	require.NoError(t, db.Create(&AgentLog{ID: "agent-1", Timestamp: now, CreatedAt: now, RecordKind: "request", Status: "success", AgentName: "fixture", RequestID: "req-1", CallingAgentClientID: &clientID, CallingAgentName: &name}).Error)
+	for _, recorded := range []string{"calling_agent_client_id", "calling_agent_name"} {
+		require.NoError(t, db.Model(&AgentLog{}).Where("id = ?", "agent-1").Updates(map[string]any{"calling_agent_client_id": nil, "calling_agent_name": nil}).Error)
+		require.NoError(t, db.Model(&AgentLog{}).Where("id = ?", "agent-1").Update(recorded, "value").Error)
+		err = callingAgentColumnsMigration(ctx, testLogger{}).Rollback(db)
+		require.Error(t, err, "rollback must refuse while %s holds a value", recorded)
+		assert.Contains(t, err.Error(), "non-rollbackable")
+		assert.True(t, db.Migrator().HasColumn(&AgentLog{}, "calling_agent_client_id"), "the columns survive a refused rollback")
+		assert.True(t, db.Migrator().HasColumn(&AgentLog{}, "calling_agent_name"), "the columns survive a refused rollback")
+	}
+
+	require.NoError(t, db.Model(&AgentLog{}).Where("id = ?", "agent-1").Updates(map[string]any{"calling_agent_client_id": nil, "calling_agent_name": nil}).Error)
+	require.NoError(t, callingAgentColumnsMigration(ctx, testLogger{}).Rollback(db), "empty columns roll back")
+	assert.False(t, db.Migrator().HasColumn(&AgentLog{}, "calling_agent_client_id"))
+	assert.False(t, db.Migrator().HasColumn(&AgentLog{}, "calling_agent_name"))
+	assert.False(t, db.Migrator().HasIndex(&AgentLog{}, "idx_agent_logs_calling_agent_client_id"))
+
+	// Upgrading a database whose agent logs predate the columns adds them back and keeps its rows.
+	require.NoError(t, db.Exec("DELETE FROM agent_logs").Error)
+	require.NoError(t, db.Exec("INSERT INTO agent_logs (id, timestamp, created_at, record_kind, status, agent_name, request_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+		"agent-old", now, now, "request", "success", "fixture", "req-old").Error)
+	require.NoError(t, callingAgentColumnsMigration(ctx, testLogger{}).Migrate(db))
+	for _, column := range []string{"calling_agent_client_id", "calling_agent_name"} {
+		require.True(t, db.Migrator().HasColumn(&AgentLog{}, column), "the upgrade adds %s", column)
+	}
+	require.True(t, db.Migrator().HasIndex(&AgentLog{}, "idx_agent_logs_calling_agent_client_id"), "the upgrade adds the index")
+	var upgraded AgentLog
+	require.NoError(t, db.First(&upgraded, "id = ?", "agent-old").Error)
+	assert.Equal(t, "fixture", upgraded.AgentName)
+	assert.Equal(t, "req-old", upgraded.RequestID)
+	assert.Equal(t, "success", upgraded.Status)
+	assert.Nil(t, upgraded.CallingAgentClientID)
+	assert.Nil(t, upgraded.CallingAgentName)
+}
+
 func TestRoundTripIDColumnMigration_NonRollbackable(t *testing.T) {
 	ctx := context.Background()
 	store, err := newSqliteLogStore(ctx, &SQLiteConfig{Path: filepath.Join(t.TempDir(), "round-trip-id.db")}, testLogger{})

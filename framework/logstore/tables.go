@@ -1650,6 +1650,9 @@ type AgentLogHistoryFilter struct {
 	// error). Protocol payloads are deliberately excluded: under the hybrid
 	// store they live in object storage and are not queryable in SQL.
 	Search string
+
+	// CallingAgentClientID matches the identity-provider clients that called on a user's behalf.
+	CallingAgentClientID []string
 }
 
 // SessionGroupingActive reports whether context grouping may collapse this search.
@@ -1708,6 +1711,7 @@ type AgentFilterData struct {
 	Customers     []AgentFilterKeyPair `json:"customers,omitempty"`
 	BusinessUnits []AgentFilterKeyPair `json:"business_units,omitempty"`
 	Projects      []AgentFilterKeyPair `json:"projects,omitempty"`
+	CallingAgents []AgentFilterKeyPair `json:"calling_agents,omitempty"`
 }
 
 // AgentLogSummary is the compact metadata contract returned by list searches.
@@ -1757,6 +1761,8 @@ type AgentLogSummary struct {
 	ArtifactID              *string          `json:"artifact_id,omitempty"`
 	PushConfigID            *string          `json:"push_config_id,omitempty"`
 	CallerCorrelationID     *string          `json:"caller_correlation_id,omitempty"`
+	CallingAgentClientID    *string          `json:"calling_agent_client_id,omitempty"`
+	CallingAgentName        *string          `json:"calling_agent_name,omitempty"`
 	DeliveryID              *string          `json:"delivery_id,omitempty"`
 	AttemptID               *string          `json:"attempt_id,omitempty"`
 	EventSequence           *int64           `json:"event_sequence,omitempty"`
@@ -1801,6 +1807,7 @@ func NewAgentLogDetail(entry *AgentLog) AgentLogDetail {
 		ID: entry.ID, Timestamp: entry.Timestamp, RecordKind: entry.RecordKind, Operation: entry.Operation,
 		Status: entry.Status, AgentName: entry.AgentName,
 		UserID: entry.UserID, UserName: entry.UserName, VirtualKeyID: entry.VirtualKeyID, VirtualKeyName: entry.VirtualKeyName,
+		CallingAgentClientID: entry.CallingAgentClientID, CallingAgentName: entry.CallingAgentName,
 		TeamID: entry.TeamID, TeamName: entry.TeamName, TeamIDs: entry.TeamIDsParsed, TeamNames: entry.TeamNamesParsed,
 		CustomerID: entry.CustomerID, CustomerName: entry.CustomerName, CustomerIDs: entry.CustomerIDsParsed, CustomerNames: entry.CustomerNamesParsed,
 		BusinessUnitID: entry.BusinessUnitID, BusinessUnitName: entry.BusinessUnitName, BusinessUnitIDs: entry.BusinessUnitIDsParsed, BusinessUnitNames: entry.BusinessUnitNamesParsed,
@@ -1886,6 +1893,11 @@ type AgentLog struct {
 	EventSequence       *int64  `json:"event_sequence,omitempty"`
 	EventType           *string `gorm:"type:varchar(64);index:idx_agent_logs_event_type" json:"event_type,omitempty"`
 	TaskState           *string `gorm:"type:varchar(64);index:idx_agent_logs_task_state" json:"task_state,omitempty"`
+
+	// CallingAgentClientID is the identity-provider client the caller's validated token was issued to, and
+	// CallingAgentName the registered agent linked to that client when the row was written.
+	CallingAgentClientID *string `gorm:"type:varchar(255);index:idx_agent_logs_calling_agent_client_id,where:calling_agent_client_id IS NOT NULL" json:"calling_agent_client_id,omitempty"`
+	CallingAgentName     *string `gorm:"type:varchar(255)" json:"calling_agent_name,omitempty"`
 
 	DownstreamTransport *string  `gorm:"type:varchar(32)" json:"downstream_transport,omitempty"`
 	UpstreamTransport   *string  `gorm:"type:varchar(32)" json:"upstream_transport,omitempty"`

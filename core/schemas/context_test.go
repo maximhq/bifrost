@@ -697,6 +697,24 @@ func TestReservedKey_AuthCredentialIsProtected(t *testing.T) {
 	}
 }
 
+// TestReservedKey_CallingAgentIsProtected pins the calling-agent keys as reserved. Agent Logs record
+// them as the verified agent behind a call, so a restricted (plugin) write must not replace them.
+func TestReservedKey_CallingAgentIsProtected(t *testing.T) {
+	for _, key := range []BifrostContextKey{BifrostContextKeyCallingAgentClientID, BifrostContextKeyCallingAgentName} {
+		if !isReservedKey(key) {
+			t.Fatalf("%s must be a reserved key", key)
+		}
+		ctx := NewBifrostContext(context.Background(), NoDeadline)
+		ctx.SetValue(key, "recorded")
+		ctx.BlockRestrictedWrites()
+		ctx.SetValue(key, "replaced")
+		if v := ctx.Value(key); v != "recorded" {
+			t.Fatalf("%s overwritten under BlockRestrictedWrites: got %v, want recorded", key, v)
+		}
+		ctx.Cancel()
+	}
+}
+
 // TestReservedKey_NonComparableKeyDoesNotPanic guards the reserved-write path against
 // non-comparable keys. isReservedKey indexes reservedKeys, which panics on a slice/map/
 // func key unless the type is asserted first, and ClearValue reaches that guard even

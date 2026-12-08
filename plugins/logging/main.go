@@ -3494,6 +3494,40 @@ func applyA2ACallerCorrelation(entry *logstore.AgentLog, ctx *schemas.BifrostCon
 	entry.CallerCorrelationID = optionalBoundedA2AValue(requestHeaderFromContext(ctx, "x-bf-agent-correlation-id"), maxPersistedAgentCorrelationIDLen)
 }
 
+// applyA2ACallingAgent records the agent the Agent Gateway verified as calling on a user's behalf: the
+// identity-provider client its token was issued to and the registered agent linked to that client. Values
+// captured earlier in the operation are kept.
+func applyA2ACallingAgent(entry *logstore.AgentLog, ctx *schemas.BifrostContext) {
+	if entry == nil || ctx == nil {
+		return
+	}
+	if entry.CallingAgentClientID == nil {
+		entry.CallingAgentClientID = callingAgentValue(bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyCallingAgentClientID))
+	}
+	if entry.CallingAgentName == nil {
+		entry.CallingAgentName = callingAgentValue(bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyCallingAgentName))
+	}
+}
+
+// callingAgentValue copies a calling-agent value for storage, cut at its
+// column's length in characters, as varchar counts them, so a client ID of up
+// to that many multibyte characters is kept whole.
+func callingAgentValue(value string) *string {
+	if value == "" {
+		return nil
+	}
+	count := 0
+	for i := range value {
+		if count == maxPersistedCallingAgentLen {
+			value = value[:i]
+			break
+		}
+		count++
+	}
+	bounded := strings.Clone(value)
+	return &bounded
+}
+
 func applyA2AContentPolicy(entry *logstore.AgentLog, policy contentPolicy) {
 	if entry == nil {
 		return
@@ -3532,6 +3566,7 @@ func (p *LoggerPlugin) PreA2AHook(ctx *schemas.BifrostContext, req *schemas.Bifr
 	entry.ApplyGovernanceContext(ctx)
 	applyA2ATransports(entry, ctx)
 	applyA2ACallerCorrelation(entry, ctx)
+	applyA2ACallingAgent(entry, ctx)
 	entry.TraceID = optionalBoundedA2AValue(bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyTraceID), 255)
 	entry.RequestBody = req.RequestBody
 	applyA2ARequestCorrelation(entry, req)
@@ -3576,6 +3611,7 @@ func (p *LoggerPlugin) PostA2AHook(ctx *schemas.BifrostContext, resp *schemas.Bi
 	entry.ApplyGovernanceContext(ctx)
 	applyA2ATransports(entry, ctx)
 	applyA2ACallerCorrelation(entry, ctx)
+	applyA2ACallingAgent(entry, ctx)
 	if resp != nil {
 		latency := float64(resp.ExtraFields.Latency)
 		entry.Latency = &latency
@@ -3764,6 +3800,7 @@ func (p *LoggerPlugin) ObserveA2AEvent(ctx *schemas.BifrostContext, event *schem
 	}
 	entry.ApplyGovernanceContext(ctx)
 	applyA2ATransports(entry, ctx)
+	applyA2ACallingAgent(entry, ctx)
 	applyA2AContentPolicy(entry, p.resolveContentPolicy(ctx))
 	entry.TraceID = optionalBoundedA2AValue(bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyTraceID), 255)
 	p.enqueueAgentLogEntry(entry)

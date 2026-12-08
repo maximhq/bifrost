@@ -5853,6 +5853,98 @@ func TestA2AHooksCaptureCallerCorrelationID(t *testing.T) {
 	}
 }
 
+// TestA2AHooksCaptureCallingAgent verifies that the calling agent the Agent Gateway verified is stored on the
+// request row, whether or not the pre-hook ran, and on event rows; that a value captured on the pre row is kept;
+// and that the values are bounded to their columns.
+func TestA2AHooksCaptureCallingAgent(t *testing.T) {
+	newContext := func(requestID, clientID, name string) *schemas.BifrostContext {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ctx.SetValue(schemas.BifrostContextKeyRequestID, requestID)
+		ctx.SetValue(schemas.BifrostContextKeyCallingAgentClientID, clientID)
+		ctx.SetValue(schemas.BifrostContextKeyCallingAgentName, name)
+		return ctx
+	}
+	response := &schemas.BifrostA2AResponse{
+		ExtraFields: schemas.BifrostA2AResponseExtraFields{A2ARequestType: schemas.A2ARequestTypeSendMessage, AgentName: "support-analyst"},
+	}
+	request := &schemas.BifrostA2ARequest{RequestType: schemas.A2ARequestTypeSendMessage, AgentName: "support-analyst"}
+
+	for _, test := range []struct {
+		name    string
+		preHook bool
+	}{
+		{name: "pre and post hooks", preHook: true},
+		{name: "post hook only", preHook: false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			plugin := &LoggerPlugin{live: livestoretest.Loaded(t), writeQueue: make(chan *writeQueueEntry, 1)}
+			ctx := newContext("req-calling-"+test.name, "client-a", "planner")
+			if test.preHook {
+				_, short, err := plugin.PreA2AHook(ctx, request)
+				require.NoError(t, err)
+				require.Nil(t, short)
+			}
+			_, _, err := plugin.PostA2AHook(ctx, response, nil)
+			require.NoError(t, err)
+			entry := (<-plugin.writeQueue).agentLog
+			require.Equal(t, "client-a", *entry.CallingAgentClientID)
+			require.Equal(t, "planner", *entry.CallingAgentName)
+		})
+	}
+
+	t.Run("event row", func(t *testing.T) {
+		plugin := &LoggerPlugin{live: livestoretest.Loaded(t), writeQueue: make(chan *writeQueueEntry, 1)}
+		plugin.ObserveA2AEvent(newContext("req-calling-event", "client-a", "planner"), &schemas.BifrostA2AEvent{RequestType: schemas.A2ARequestTypeSendStreamingMessage, AgentName: "support-analyst", Sequence: 1})
+		entry := (<-plugin.writeQueue).agentLog
+		require.Equal(t, "event", entry.RecordKind)
+		require.Equal(t, "client-a", *entry.CallingAgentClientID)
+		require.Equal(t, "planner", *entry.CallingAgentName)
+	})
+
+	t.Run("value captured on the pre row is kept", func(t *testing.T) {
+		plugin := &LoggerPlugin{live: livestoretest.Loaded(t), writeQueue: make(chan *writeQueueEntry, 1)}
+		ctx := newContext("req-calling-kept", "client-a", "planner")
+		_, _, err := plugin.PreA2AHook(ctx, request)
+		require.NoError(t, err)
+		ctx.SetValue(schemas.BifrostContextKeyCallingAgentClientID, "client-b")
+		ctx.SetValue(schemas.BifrostContextKeyCallingAgentName, "other")
+		_, _, err = plugin.PostA2AHook(ctx, response, nil)
+		require.NoError(t, err)
+		entry := (<-plugin.writeQueue).agentLog
+		require.Equal(t, "client-a", *entry.CallingAgentClientID)
+		require.Equal(t, "planner", *entry.CallingAgentName)
+	})
+
+	t.Run("no calling agent", func(t *testing.T) {
+		plugin := &LoggerPlugin{live: livestoretest.Loaded(t), writeQueue: make(chan *writeQueueEntry, 1)}
+		_, _, err := plugin.PostA2AHook(newContext("req-calling-none", "", ""), response, nil)
+		require.NoError(t, err)
+		entry := (<-plugin.writeQueue).agentLog
+		require.Nil(t, entry.CallingAgentClientID)
+		require.Nil(t, entry.CallingAgentName)
+	})
+
+	t.Run("values are bounded", func(t *testing.T) {
+		plugin := &LoggerPlugin{live: livestoretest.Loaded(t), writeQueue: make(chan *writeQueueEntry, 1)}
+		long := strings.Repeat("c", 300)
+		_, _, err := plugin.PostA2AHook(newContext("req-calling-bounded", long, long), response, nil)
+		require.NoError(t, err)
+		entry := (<-plugin.writeQueue).agentLog
+		require.Len(t, *entry.CallingAgentClientID, 255)
+		require.Len(t, *entry.CallingAgentName, 255)
+	})
+
+	t.Run("values are bounded in characters, not bytes", func(t *testing.T) {
+		plugin := &LoggerPlugin{live: livestoretest.Loaded(t), writeQueue: make(chan *writeQueueEntry, 1)}
+		wide := strings.Repeat("é", 255)
+		_, _, err := plugin.PostA2AHook(newContext("req-calling-wide", wide+"é", wide), response, nil)
+		require.NoError(t, err)
+		entry := (<-plugin.writeQueue).agentLog
+		require.Equal(t, wide, *entry.CallingAgentClientID)
+		require.Equal(t, wide, *entry.CallingAgentName)
+	})
+}
+
 func TestA2AHooksCaptureRequestPayload(t *testing.T) {
 	plugin := &LoggerPlugin{}
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)

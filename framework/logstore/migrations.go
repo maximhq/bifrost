@@ -361,6 +361,7 @@ var logstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"relay_logs_add_job_debug_widen_job_status"}, run: migrationRelayLogJobColumns},
 	{IDs: []string{"logs_add_object_store_id_column"}, run: migrationAddObjectStoreIDColumn},
 	{IDs: []string{"relay_logs_widen_job_id"}, run: migrationRelayLogWidenJobID},
+	{IDs: []string{"agent_logs_add_calling_agent_columns"}, run: migrationAddCallingAgentColumnsToAgentLogs},
 }
 
 // areThereAnyPendingMigrations returns true if there are any pending migrations to be applied.
@@ -3049,6 +3050,11 @@ var performanceIndexes = []performanceIndexDef{
 		table: "agent_logs",
 		name:  "idx_agent_logs_caller_correlation_id",
 		sql:   "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_agent_logs_caller_correlation_id ON agent_logs(caller_correlation_id) WHERE caller_correlation_id IS NOT NULL",
+	},
+	{
+		table: "agent_logs",
+		name:  "idx_agent_logs_calling_agent_client_id",
+		sql:   "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_agent_logs_calling_agent_client_id ON agent_logs(calling_agent_client_id) WHERE calling_agent_client_id IS NOT NULL",
 	},
 	{
 		table: "mcp_tool_logs",
@@ -6164,6 +6170,60 @@ func callerCorrelationIDColumnMigration(ctx context.Context, logger schemas.Logg
 				return err
 			}
 			return dropColumnIfExists(tx, logger, &AgentLog{}, "caller_correlation_id")
+		},
+	}
+}
+
+// migrationAddCallingAgentColumnsToAgentLogs adds the columns naming the agent that called on a user's behalf: the
+// identity-provider client its token was issued to and the registered agent linked to that client. Older rows leave
+// them null, so there is no backfill. Postgres builds the client index concurrently through performanceIndexes;
+// other dialects create it here.
+func migrationAddCallingAgentColumnsToAgentLogs(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "agent_logs_add_calling_agent_columns"
+	logger.Info("[logstore] starting migration %s", migrationName)
+	defer logger.Info("[logstore] finished migration %s", migrationName)
+	opts := *migrator.DefaultOptions
+	opts.UseTransaction = true
+	m := migrator.New(db, &opts, []*migrator.Migration{callingAgentColumnsMigration(ctx, logger)})
+	if err := m.Migrate(); err != nil {
+		return fmt.Errorf("error while running db migration %s: %w", migrationName, err)
+	}
+	return nil
+}
+
+// callingAgentColumnsMigration refuses its rollback while either calling-agent column holds a value: the agent
+// behind a past call cannot be recaptured once dropped.
+func callingAgentColumnsMigration(ctx context.Context, logger schemas.Logger) *migrator.Migration {
+	return &migrator.Migration{
+		ID: "agent_logs_add_calling_agent_columns",
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := boundDDLLockWait(tx); err != nil {
+				return err
+			}
+			for _, column := range []string{"calling_agent_client_id", "calling_agent_name"} {
+				if err := addColumnIfNotExists(tx, logger, &AgentLog{}, column); err != nil {
+					return err
+				}
+			}
+			if tx.Dialector.Name() != "postgres" && !tx.Migrator().HasIndex(&AgentLog{}, "idx_agent_logs_calling_agent_client_id") {
+				if err := tx.Migrator().CreateIndex(&AgentLog{}, "idx_agent_logs_calling_agent_client_id"); err != nil {
+					return fmt.Errorf("create idx_agent_logs_calling_agent_client_id index: %w", err)
+				}
+			}
+			return nil
+		},
+		Rollback: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := refuseRollbackWhileRecorded(tx, "agent_logs_add_calling_agent_columns", []any{&AgentLog{}}, "calling_agent_client_id", "calling_agent_name"); err != nil {
+				return err
+			}
+			for _, column := range []string{"calling_agent_client_id", "calling_agent_name"} {
+				if err := dropColumnIfExists(tx, logger, &AgentLog{}, column); err != nil {
+					return err
+				}
+			}
+			return nil
 		},
 	}
 }
