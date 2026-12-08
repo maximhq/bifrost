@@ -78,6 +78,13 @@ jobs:
             echo "::endgroup::"
           done
 
+      # Every service module names the providers it uses, never more strictly
+      # than its parent, and the providers each example requires match the
+      # recorded baseline. It reads the directories the step above initialized
+      # and validated, and runs neither init nor validate itself.
+      - name: Check the provider declarations
+        run: PROVIDERS_TEST_INITIALIZED=1 bash terraform/examples/providers.test.sh
+
       # A run block cannot read a resource inside a nested module, so this
       # script compares the planned resources of tests/nested_plan.tftest.hcl
       # with tests/nested_plan.expect, on a scratch copy of the module.

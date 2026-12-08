@@ -2,6 +2,16 @@
 # ECS Fargate Service Module
 # =============================================================================
 
+# Versions come from the parent module; this block only names each provider's
+# source, so it adds no constraint of its own.
+terraform {
+  required_providers {
+    aws = {
+      source = "hashicorp/aws"
+    }
+  }
+}
+
 # --- ECS Cluster (optional) ---
 
 resource "aws_ecs_cluster" "this" {
