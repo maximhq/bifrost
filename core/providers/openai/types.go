@@ -657,7 +657,7 @@ func (req *OpenAIChatRequest) MarshalJSON() ([]byte, error) {
 		needsToolChange := false
 		for _, tool := range req.Tools {
 			stripToolCacheControl := tool.CacheControl != nil && !keepCacheControl
-			if stripToolCacheControl || isAnthropicServerToolShape(tool) || hasAnthropicOnlyToolFlags(tool) {
+			if stripToolCacheControl || dropChatServerTool(req.Provider, tool) || hasAnthropicOnlyToolFlags(tool) {
 				needsToolChange = true
 				break
 			}
@@ -668,7 +668,7 @@ func (req *OpenAIChatRequest) MarshalJSON() ([]byte, error) {
 			for _, tool := range req.Tools {
 				// Drop Anthropic server tools (no function/custom payload).
 				// OpenAI would reject the request if we forwarded them.
-				if isAnthropicServerToolShape(tool) {
+				if dropChatServerTool(req.Provider, tool) {
 					continue
 				}
 				stripToolCacheControl := tool.CacheControl != nil && !keepCacheControl
@@ -1166,11 +1166,15 @@ func stripCompactionItemSummary(data []byte, items []schemas.ResponsesMessage) [
 }
 
 // Helper function to check if a chat message has any CacheControl fields or FileType in file blocks
-// isAnthropicServerToolShape reports whether the tool carries the Anthropic
+// dropChatServerTool reports whether the tool carries the Anthropic
 // server-tool shape (Function and Custom both nil). On outbound to OpenAI,
 // these must be dropped — OpenAI doesn't accept tool types like
 // web_search_20260209, computer_20251124, mcp_toolset, etc.
-func isAnthropicServerToolShape(t schemas.ChatTool) bool {
+func dropChatServerTool(provider schemas.ModelProvider, t schemas.ChatTool) bool {
+	// Evon accepts the unversioned built-in search tool on its chat endpoint.
+	if provider == schemas.Gnani && t.Type == "web_search" {
+		return false
+	}
 	return t.Function == nil && t.Custom == nil
 }
 
