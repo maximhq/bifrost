@@ -1,3 +1,4 @@
+- [fix]: model catalog - price speech by usage.audio_seconds (ElevenLabs sound effects) [@tim-massey](https://github.com/tim-massey)
 - fix: configstore - the A2A push ingress lookup, the protocol and management push config lists and the new `GetAgentPushConfigMetadata` read metadata columns only; only delivery loads callback secrets
 - fix: configstore - A2A push callback secrets are stored and read as the caller's exact bytes and never resolved as env or vault references: encrypted with one key snapshot when a key is set, literal without one, refused without a key when vault writes are configured, and never written to a vault. Rows an earlier release wrote with an `env.` or `vault.` value, and rows the current key cannot decrypt, are suspended with distinct diagnostics
 - feat: encrypt - `EncryptStrict` seals several values under one key snapshot and fails, returning nothing, when no key is configured or encryption fails, instead of passing plaintext through

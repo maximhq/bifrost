@@ -3183,6 +3183,60 @@ func TestExtractCostInput_SpeechResponse(t *testing.T) {
 	assert.Equal(t, 600, input.usage.TotalTokens)
 }
 
+// Duration-billed speech (ElevenLabs sound effects) reports AudioSeconds; it must reach the
+// per-second rate, or the request is left unpriced.
+func TestExtractCostInput_SpeechResponseAudioSeconds(t *testing.T) {
+	resp := &schemas.BifrostResponse{
+		SpeechResponse: &schemas.BifrostSpeechResponse{
+			Usage: &schemas.SpeechUsage{InputChars: 24, AudioSeconds: 20},
+		},
+	}
+	input := extractCostInput(resp)
+	require.NotNil(t, input.audioSeconds)
+	assert.Equal(t, 20.0, *input.audioSeconds)
+	assert.Equal(t, 24, input.audioTextInputChars)
+}
+
+func TestExtractCostInput_SpeechStreamResponseAudioSeconds(t *testing.T) {
+	resp := &schemas.BifrostResponse{
+		SpeechStreamResponse: &schemas.BifrostSpeechStreamResponse{
+			Usage: &schemas.SpeechUsage{AudioSeconds: 5},
+		},
+	}
+	input := extractCostInput(resp)
+	require.NotNil(t, input.audioSeconds)
+	assert.Equal(t, 5.0, *input.audioSeconds)
+}
+
+func TestExtractCostInput_SpeechResponseWithoutAudioSeconds(t *testing.T) {
+	resp := &schemas.BifrostResponse{
+		SpeechResponse: &schemas.BifrostSpeechResponse{
+			Usage: &schemas.SpeechUsage{InputChars: 11},
+		},
+	}
+	input := extractCostInput(resp)
+	assert.Nil(t, input.audioSeconds, "character-billed TTS must not get a zero duration")
+}
+
+func TestCalculateCost_SpeechPerSecondFromAudioSeconds(t *testing.T) {
+	s := testStoreWithPricing(t, map[string]configstoreTables.TableModelPricing{
+		makeKeyNormalized("eleven_text_to_sound_v3", "elevenlabs", "audio_speech"): {
+			Model: "eleven_text_to_sound_v3", Provider: "elevenlabs", Mode: "audio_speech",
+			OutputCostPerSecond: bifrost.Ptr(0.002),
+		},
+	})
+	resp := &schemas.BifrostResponse{
+		SpeechResponse: &schemas.BifrostSpeechResponse{
+			Usage: &schemas.SpeechUsage{InputChars: 24, AudioSeconds: 20},
+			ExtraFields: schemas.BifrostResponseExtraFields{
+				RequestType: schemas.SpeechRequest,
+				RoutingInfo: routingInfoFor(schemas.Elevenlabs, "eleven_text_to_sound_v3"),
+			},
+		},
+	}
+	assert.InDelta(t, 0.04, s.CalculateCost(resp, nil), 1e-12)
+}
+
 func TestExtractCostInput_VideoResponse(t *testing.T) {
 	sec := "15"
 	resp := &schemas.BifrostResponse{

@@ -1007,10 +1007,12 @@ func extractCostInput(result *schemas.BifrostResponse) costInput {
 	case result.SpeechResponse != nil && result.SpeechResponse.Usage != nil:
 		input.usage = speechUsageToBifrostUsage(result.SpeechResponse.Usage)
 		input.audioTextInputChars = result.SpeechResponse.Usage.InputChars
+		input.audioSeconds = speechAudioSeconds(result.SpeechResponse.Usage)
 
 	case result.SpeechStreamResponse != nil && result.SpeechStreamResponse.Usage != nil:
 		input.usage = speechUsageToBifrostUsage(result.SpeechStreamResponse.Usage)
 		input.audioTextInputChars = result.SpeechStreamResponse.Usage.InputChars
+		input.audioSeconds = speechAudioSeconds(result.SpeechStreamResponse.Usage)
 
 	case result.TranscriptionResponse != nil && result.TranscriptionResponse.Usage != nil:
 		input.usage, input.audioSeconds, input.audioTokenDetails = extractTranscriptionUsage(result.TranscriptionResponse.Usage)
@@ -1131,6 +1133,16 @@ func responsesUsageToBifrostUsage(u *schemas.ResponsesResponseUsage) *schemas.Bi
 }
 
 // speechUsageToBifrostUsage normalizes speech token usage for shared pricing.
+// speechAudioSeconds returns the generated duration a duration-billed speech model reports
+// (ElevenLabs sound effects), for per-second pricing, or nil when none was reported.
+func speechAudioSeconds(u *schemas.SpeechUsage) *float64 {
+	if u.AudioSeconds <= 0 {
+		return nil
+	}
+	seconds := float64(u.AudioSeconds)
+	return &seconds
+}
+
 func speechUsageToBifrostUsage(u *schemas.SpeechUsage) *schemas.BifrostLLMUsage {
 	return &schemas.BifrostLLMUsage{
 		PromptTokens:     u.InputTokens,

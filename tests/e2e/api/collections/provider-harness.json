@@ -391310,6 +391310,187 @@
           }
         }
       ]
+    },
+    {
+      "name": "451. ElevenLabs sound effects priced per second (elevenlabs sound effect pricing) (PR #11051) [SERIAL]",
+      "description": "ElevenLabs sound-effect models ride the speech request type and report the requested duration as usage.audio_seconds, so a per-second rate (output_cost_per_second) can price them. The model catalog dropped that duration before pricing, so these requests were logged with no cost even when an override priced the model. No catalog entry prices eleven_text_to_sound_v3, so the folder creates a provider-scoped override on that exact model (no other case uses it), makes one 2 s request, checks its log cost is 2 x 0.002 = 0.004, and deletes the override. Serial because the override is provider-wide while it exists.",
+      "item": [
+        {
+          "name": "Setup - per-second override for elevenlabs/eleven_text_to_sound_v3 [EXPECT-201] (elevenlabs sound effect pricing)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.unset('sfxPricingOverrideId');",
+                  "pm.request.body.raw = JSON.stringify({",
+                  "  name: 'e2e-elevenlabs-sfx-per-second-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8),",
+                  "  scope_kind: 'provider',",
+                  "  provider_id: 'elevenlabs',",
+                  "  match_type: 'exact',",
+                  "  pattern: 'eleven_text_to_sound_v3',",
+                  "  request_types: ['speech'],",
+                  "  patch: { output_cost_per_second: 0.002 }",
+                  "});"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('per-second override for eleven_text_to_sound_v3 is accepted', function () {",
+                  "  pm.expect(pm.response.code, 'body: ' + pm.response.text()).to.be.within(200, 299);",
+                  "});",
+                  "var body = null; try { body = pm.response.json(); } catch (e) { body = null; }",
+                  "var ov = body && (body.pricing_override || body);",
+                  "pm.test('override exposes an id', function () { pm.expect(ov && ov.id, 'body: ' + pm.response.text()).to.be.a('string').and.not.be.empty; });",
+                  "if (ov && ov.id) { pm.collectionVariables.set('sfxPricingOverrideId', ov.id); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/governance/pricing-overrides",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "governance",
+                "pricing-overrides"
+              ]
+            }
+          }
+        },
+        {
+          "name": "elevenlabs/eleven_text_to_sound_v3 /v1/audio/speech 2 s sound effect is logged at the per-second rate (elevenlabs sound effect pricing) - PR #11051",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.collectionVariables.get('sfxPricingOverrideId') && pm.execution && pm.execution.skipRequest) { pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('elevenlabs/eleven_text_to_sound_v3 answers 200 with audio', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "  pm.expect(pm.response.headers.get('Content-Type') || '', 'not audio').to.include('audio/');",
+                  "});",
+                  "var reqId = pm.response.headers.get('x-bifrost-request-id');",
+                  "pm.test('x-bifrost-request-id echoed', function () { pm.expect(reqId, 'x-bifrost-request-id header').to.be.a('string').and.not.empty; });",
+                  "// The log row is written by the batching writer, so poll the logs API: up to 30 reads a second apart.",
+                  "function checkLog(attempt) {",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/logs/' + reqId, method: 'GET' }, function (err, res) {",
+                  "    if (!err && res.code === 200) {",
+                  "      var j = res.json();",
+                  "      pm.test('elevenlabs/eleven_text_to_sound_v3 log cost is 2 s x 0.002 = 0.004', function () {",
+                  "        pm.expect(j.cost, 'log cost (null means the duration never reached pricing): ' + JSON.stringify({ cost: j.cost, cost_breakdown: j.cost_breakdown })).to.be.a('number');",
+                  "        pm.expect(j.cost, 'log cost').to.be.closeTo(0.004, 1e-9);",
+                  "      });",
+                  "      return;",
+                  "    }",
+                  "    if (attempt < 30) { setTimeout(function () { checkLog(attempt + 1); }, 1000); return; }",
+                  "    pm.test('log row appeared', function () { pm.expect.fail('log ' + reqId + ' never appeared: ' + (err ? String(err) : (res.code + ' ' + res.text()))); });",
+                  "  });",
+                  "}",
+                  "if (reqId) { checkLog(0); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"elevenlabs/eleven_text_to_sound_v3\",\"input\":\"a single soft bell chime\",\"duration_seconds\":2,\"response_format\":\"mp3\"}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/audio/speech",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "audio",
+                "speech"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Cleanup - delete the elevenlabs/eleven_text_to_sound_v3 override (elevenlabs sound effect pricing)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.collectionVariables.get('sfxPricingOverrideId') && pm.execution && pm.execution.skipRequest) { pm.execution.skipRequest(); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('override deleted', function () { pm.expect(pm.response.code, 'body: ' + pm.response.text()).to.equal(200); });",
+                  "pm.collectionVariables.unset('sfxPricingOverrideId');"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/governance/pricing-overrides/{{sfxPricingOverrideId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "governance",
+                "pricing-overrides",
+                "{{sfxPricingOverrideId}}"
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }
