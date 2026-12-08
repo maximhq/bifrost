@@ -242,6 +242,9 @@ jobs:
       - name: Check the release manifest signing script
         run: bash ./.github/workflows/scripts/release-manifest.test.sh
 
+      - name: Check the CLI binary signing wiring
+        run: bash ./.github/workflows/scripts/release-cli-signing.test.sh
+
       # A chart change that keeps a released version fails here, not on main.
       - name: Check the chart version against its released archive
         if: github.event_name == 'pull_request'

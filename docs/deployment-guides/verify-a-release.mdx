@@ -4,7 +4,7 @@ description: "Check that a Bifrost container image or binary was built and signe
 icon: "shield-check"
 ---
 
-Bifrost container images and gateway binaries are signed with [Sigstore cosign](https://docs.sigstore.dev/) by the release pipeline, using the pipeline's GitHub identity (keyless signing). Every release index also carries an SBOM and a build provenance attestation for each platform.
+Bifrost container images, gateway binaries and CLI binaries are signed with [Sigstore cosign](https://docs.sigstore.dev/) by their release workflows, using each workflow's GitHub identity (keyless signing). Every release index also carries an SBOM and a build provenance attestation for each platform.
 
 The first signed release is the first one published after image signing was introduced; older releases are not signed, so the version in the examples below may need to be replaced with a newer one. cosign stores each signature in the same repository, under a tag named `sha256-<index digest>.sig`, on both registries.
 
@@ -107,6 +107,17 @@ One signature covers every binary: verify the manifest, then check your binary a
 
 A signature added later by the maintainers' repair workflow carries the identity of `gateway-binary-repair.yml`; the pattern above accepts both. `latest/` holds the same files as the newest stable version. Releases published before binary signing was introduced have no manifest.
 
+## Verify a CLI binary
+
+The Bifrost CLI and the migration CLI are signed the same way, each by its own release workflow. Their manifests sit next to the binaries:
+
+| Product | Location | `IDENTITY` pattern |
+|---|---|---|
+| `bifrost` (CLI) | `https://downloads.getmaxim.ai/bifrost-cli/v<version>/` | `^https://github\.com/maximhq/bifrost/\.github/workflows/release-cli\.yml@refs/heads/main$` |
+| `bifrost-migration-cli` | `https://downloads.getmaxim.ai/bifrost-migration-cli/v<version>/` | `^https://github\.com/maximhq/bifrost/\.github/workflows/release-bifrost-migration-cli\.yml@refs/heads/main$` |
+
+Run the gateway block above with `PRODUCT` and `BINARY` set to the CLI's name (`bifrost`, or `bifrost-migration-cli`; `.exe` on Windows for `BINARY`), that location as `BASE`, and `IDENTITY` set to the pattern in the table, in single quotes and exactly as written. cosign matches the pattern anywhere in the signing identity, so the leading `^` and the trailing `$` are what make it mean "this workflow on `main`" and not also a branch whose name merely starts with `main`; never pass a bare URL to `--certificate-identity-regexp`. The same three checks apply: the signature, the manifest's product and version, and the SHA-256 of your platform's entry. For a stable version, `latest/` carries the same manifest while it serves that version.
+
 ## When a signature is missing
 
 By default signing never blocks a release: if it fails, the release is published as usual, the pipeline reports the missing signature, and the maintainers sign the same digest later with the repair workflow. Until a release verifies, do not treat it as signed.
@@ -138,3 +149,5 @@ To recover unsigned gateway binaries:
 - The release is held (strict mode): re-run the failed `sign-gateway-binaries` job of the release run. It signs, and the finalize job and everything after it then run for the first time.
 
 The release run keeps the checksums for 90 days. After that, or when that upload failed, the manifest cannot be rebuilt from trusted input: the release stays unsigned, its `.sha256` files remain the only check, and the next release is signed again.
+
+To recover unsigned CLI or migration CLI binaries, re-run the failed signing job (`sign-cli-binaries` or `sign-migration-cli-binaries`) of the release run. Nothing waits on that job, so no release step runs again. It writes the manifest to `v<version>/` and, only while `latest/` still serves that version, to `latest/`. `REQUIRE_SIGNATURES` does not hold a CLI release; it only makes a missing signature fail the signing job. The checksums the job needs are kept for 90 days, and GitHub allows a re-run for about 30 days. If the release job never uploaded the checksums (that step is best effort), the signing job fails at its download step and a re-run cannot repair it: the release stays unsigned, its `.sha256` files remain the only check, and the next release is signed again.
