@@ -324,6 +324,17 @@ if "blob/main/deploy/fly/fly.toml" in fly_guide:
 if not triggered("docs/deployment-guides/fly.mdx"):
     fail("PIN-FLY-DOCS: docs/deployment-guides/fly.mdx does not trigger .github/workflows/workflow-lint.yml; add it to pull_request.paths")
 
+# PIN-README: the versioning paragraph of deploy/README.md lists the Fly.io
+# config and deploy/image-tag among the pinned files, not among those on latest.
+versioning = (root / "deploy/README.md").read_text().split("## Versioning", 1)[-1]
+pinned_part, _, latest_part = versioning.partition("default to `latest`")
+pinned_sentences, _, latest_sentence = pinned_part.rpartition(". ")
+for name in ("deploy/image-tag", "deploy/fly/fly.toml"):
+    if name not in pinned_sentences:
+        fail(f"PIN-README: deploy/README.md Versioning does not list {name} as pinned")
+if not latest_part or "Fly.io" in latest_sentence:
+    fail("PIN-README: deploy/README.md Versioning says the Fly.io config defaults to latest")
+
 # PIN-WORDING: comments, test messages and the Fly.io guide state the rule a
 # deploy follows, not what an earlier version did.
 history = ("as " + "before", "before the " + "pin existed", "today" + "'s image", "no new " + "failure")
