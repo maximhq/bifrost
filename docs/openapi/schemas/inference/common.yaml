@@ -13,6 +13,7 @@ ModelProvider:
     - cohere
     - deepseek
     - gemini
+    - gnani
     - groq
     - mistral
     - ollama

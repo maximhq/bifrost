@@ -1,0 +1,195 @@
+package gnani_test
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	bifrost "github.com/maximhq/bifrost/core"
+	"github.com/maximhq/bifrost/core/internal/llmtests"
+	"github.com/maximhq/bifrost/core/providers/gnani"
+	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
+)
+
+func providerFor(t testing.TB, url string) *gnani.GnaniProvider {
+	t.Helper()
+	provider, err := gnani.NewGnaniProvider(&schemas.ProviderConfig{NetworkConfig: schemas.NetworkConfig{BaseURL: url, AllowPrivateNetwork: true}}, bifrost.NewDefaultLogger(schemas.LogLevelError))
+	require.NoError(t, err)
+	return provider
+}
+
+func chatRequest() *schemas.BifrostChatRequest {
+	return &schemas.BifrostChatRequest{Provider: schemas.Gnani, Model: "evon-v3.5", Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("Search for Pune.")}}}, Params: &schemas.ChatParameters{ExtraParams: map[string]any{"enable_thinking": true, "reasoning_budget": 64}}}
+}
+
+const completion = `{"id":"c1","object":"chat.completion","model":"evon-v3.5","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"पुणे [1]","reasoning":"Find the source.","web_search":{"sources":[{"id":1,"title":"Pune","url":"https://example.org/pune","snippet":"City in India"}]}}}],"usage":{"prompt_tokens":3,"completion_tokens":4,"total_tokens":7}}`
+
+func TestEvonChat(t *testing.T) {
+	for _, bearer := range []bool{false, true} {
+		t.Run(fmt.Sprintf("bearer=%v", bearer), func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/v1/chat/completions" || r.Method != "POST" {
+					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+				}
+				native, auth := r.Header.Get("X-API-Key-ID"), r.Header.Get("Authorization")
+				if bearer && (auth != "Bearer selected" || native != "") || !bearer && (native != "selected" || auth != "") {
+					t.Error("incorrect authentication scheme")
+				}
+				body, _ := io.ReadAll(r.Body)
+				if gjson.GetBytes(body, "model").String() != "evon-v3.5" || gjson.GetBytes(body, "reasoning_budget").Int() != 64 || !gjson.GetBytes(body, "enable_thinking").Bool() {
+					t.Errorf("unexpected request body %s", body)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprint(w, completion)
+			}))
+			defer server.Close()
+			provider := providerFor(t, server.URL)
+			ctx, cancel := schemas.NewBifrostContextWithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			ctx.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, true)
+			result, err := provider.ChatCompletion(ctx, schemas.Key{Value: *schemas.NewSecretVar("selected"), UseOpenAIEndpoints: new(bearer)}, chatRequest())
+			require.Nil(t, err)
+			require.Equal(t, 7, result.Usage.TotalTokens)
+			require.Equal(t, []string{"https://example.org/pune"}, result.Citations)
+			require.Equal(t, "City in India", *result.SearchResults[0].Snippet)
+			m := result.Choices[0].Message
+			require.Equal(t, "Find the source.", *m.Reasoning)
+			require.Len(t, m.Annotations, 1)
+			require.Equal(t, 5, m.Annotations[0].URLCitation.StartIndex)
+			require.Equal(t, 8, m.Annotations[0].URLCitation.EndIndex)
+		})
+	}
+}
+
+func TestEvonStreamingToolRoundTrip(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		payload, _ := io.ReadAll(r.Body)
+		if gjson.GetBytes(payload, "stream").Bool() {
+			w.Header().Set("Content-Type", "text/event-stream")
+			for _, choice := range []string{`{"delta":{"role":"assistant","reasoning":"look up"}}`, `{"delta":{"web_search":{"status":"completed","sources":[{"url":"https://example.org","title":"Source"}]}}}`, `{"delta":{"tool_calls":[{"index":0,"id":"call1","type":"function","function":{"name":"weather","arguments":"{"}}]}}`, `{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"}"}}]},"finish_reason":"tool_calls"}`} {
+				fmt.Fprintf(w, "data: {\"id\":\"c1\",\"model\":\"evon-v3.5\",\"object\":\"chat.completion.chunk\",\"choices\":[%s]}\n\n", choice)
+			}
+			fmt.Fprint(w, "data: [DONE]\n\n")
+			return
+		}
+		if gjson.GetBytes(payload, "messages.1.tool_calls.0.id").String() != "call1" || gjson.GetBytes(payload, "messages.2.tool_call_id").String() != "call1" {
+			t.Error("tool call or result lost")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, completion)
+	}))
+	defer server.Close()
+	provider := providerFor(t, server.URL)
+	ctx, cancel := schemas.NewBifrostContextWithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	key := schemas.Key{Value: *schemas.NewSecretVar("k")}
+	req := chatRequest()
+	hooks := func(_ *schemas.BifrostContext, r *schemas.BifrostResponse, e *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+		return r, e
+	}
+	stream, err := provider.ChatCompletionStream(ctx, hooks, nil, key, req)
+	require.Nil(t, err)
+	var args, callID, name, thinking, finish string
+	var sources []string
+	for chunk := range stream {
+		require.Nil(t, chunk.BifrostError)
+		if chunk.BifrostChatResponse == nil {
+			continue
+		}
+		sources = append(sources, chunk.BifrostChatResponse.Citations...)
+		for _, c := range chunk.BifrostChatResponse.Choices {
+			if c.FinishReason != nil {
+				finish = *c.FinishReason
+			}
+			if c.ChatStreamResponseChoice == nil || c.Delta == nil {
+				continue
+			}
+			if c.Delta.Reasoning != nil {
+				thinking += *c.Delta.Reasoning
+			}
+			for _, call := range c.Delta.ToolCalls {
+				if call.ID != nil {
+					callID = *call.ID
+				}
+				if call.Function.Name != nil {
+					name += *call.Function.Name
+				}
+				args += call.Function.Arguments
+			}
+		}
+	}
+	require.Equal(t, "{}", args)
+	require.Equal(t, "call1", callID)
+	require.Equal(t, "weather", name)
+	require.Equal(t, "look up", thinking)
+	require.Equal(t, "tool_calls", finish)
+	require.Equal(t, []string{"https://example.org"}, sources)
+	var messages []schemas.ChatMessage
+	require.NoError(t, json.Unmarshal([]byte(`[{"role":"assistant","tool_calls":[{"type":"function","id":"call1","function":{"name":"weather","arguments":"{}"}}]},{"role":"tool","tool_call_id":"call1","content":"rain"}]`), &messages))
+	req.Input = append(req.Input, messages...)
+	resp, err := provider.ChatCompletion(ctx, key, req)
+	require.Nil(t, err)
+	require.Equal(t, "पुणे [1]", *resp.Choices[0].Message.Content.ContentStr)
+}
+
+func TestGnaniModelRestrictions(t *testing.T) {
+	provider := providerFor(t, "https://unused.invalid")
+	ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+	defer cancel()
+	key := schemas.Key{ID: "key", Models: []string{"*"}, Aliases: schemas.KeyAliases{"my-evon": {ModelID: "evon-v3.5"}, "future": {ModelID: "not-implemented"}}}
+	result, err := provider.ListModels(ctx, []schemas.Key{key}, &schemas.BifrostListModelsRequest{})
+	require.Nil(t, err)
+	var ids []string
+	for _, m := range result.Data {
+		ids = append(ids, m.ID)
+	}
+	require.ElementsMatch(t, []string{"gnani/evon-v3.5", "gnani/my-evon"}, ids)
+	key.Aliases = nil
+	key.BlacklistedModels = []string{"evon-v3.5"}
+	result, err = provider.ListModels(ctx, []schemas.Key{key}, &schemas.BifrostListModelsRequest{})
+	require.Nil(t, err)
+	require.Empty(t, result.Data)
+	_, err = provider.Embedding(ctx, key, nil)
+	require.NotNil(t, err)
+	_, err = provider.Responses(ctx, key, &schemas.BifrostResponsesRequest{Params: &schemas.ResponsesParameters{PreviousResponseID: new("previous")}})
+	require.NotNil(t, err)
+	require.Equal(t, 400, *err.StatusCode)
+}
+
+func TestEvonUpstreamErrors(t *testing.T) {
+	for _, code := range []int{400, 401, 429, 500} {
+		t.Run(http.StatusText(code), func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(code)
+				fmt.Fprint(w, `{"error":{"message":"upstream rejected request"}}`)
+			}))
+			defer server.Close()
+			ctx, cancel := schemas.NewBifrostContextWithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			_, err := providerFor(t, server.URL).ChatCompletion(ctx, schemas.Key{}, chatRequest())
+			require.NotNil(t, err)
+			require.Equal(t, code, *err.StatusCode)
+		})
+	}
+}
+
+func TestGnani(t *testing.T) {
+	if strings.TrimSpace(os.Getenv("GNANI_API_KEY")) == "" {
+		t.Skip("live Gnani tests require GNANI_API_KEY")
+	}
+	client, ctx, cancel, err := llmtests.SetupTest()
+	require.NoError(t, err)
+	defer cancel()
+	defer client.Shutdown()
+	llmtests.RunAllComprehensiveTests(t, client, ctx, llmtests.ComprehensiveTestConfig{Provider: schemas.Gnani, ChatModel: "evon-v3.5", ReasoningModel: "evon-v3.5", Scenarios: llmtests.TestScenarios{SimpleChat: true, CompletionStream: true, MultiTurnConversation: true, ToolCalls: true, ToolCallsStreaming: true, End2EndToolCalling: true, ListModels: true, Reasoning: true}})
+}

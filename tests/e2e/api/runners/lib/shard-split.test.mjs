@@ -828,6 +828,14 @@ test("Soniox rows run only in the soniox partition", () => {
   assert.deepEqual(runFilter(["--provider", "soniox"], { source }), ["soniox-speech-native", "soniox-speech-openai-route", "soniox-transcription-openai-route", "soniox-models"]);
 });
 
+test("Gnani chat on the OpenAI route runs once in its own shard", () => {
+  const source = join(WORK, "source-gnani.json");
+  const item = { name: "Evon", request: { method: "POST", url: "http://localhost/openai/v1/chat/completions", body: { mode: "raw", raw: JSON.stringify({ model: "gnani/evon-v3.5" }) } } };
+  writeFileSync(source, JSON.stringify({ info: { name: "providers" }, item: [{ name: "Gnani AI", item: [item] }] }));
+  assert.deepEqual(runFilter(["--provider", "gnani"], { source }), ["Evon"]);
+  assert.deepEqual(runFilter(["--provider", "openai"], { source }), []);
+});
+
 // Alchemy rows can name upstream vendors inside model ids (such as alchemy/openai/whisper-large-v3-turbo)
 // and mention OpenAI shapes in folder descriptions. They call Alchemy, so the openai partition must
 // not claim them and the alchemy partition must own them all.

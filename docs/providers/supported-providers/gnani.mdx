@@ -1,0 +1,29 @@
+---
+title: "Gnani AI"
+description: "Use Evon for multilingual chat through Bifrost."
+icon: "g"
+---
+
+Configure a Gnani key and select `gnani/evon-v3.5` in a chat request.
+
+```json
+{
+  "providers": {
+    "gnani": {
+      "keys": [
+        { "name": "Gnani", "value": "env.GNANI_API_KEY", "models": ["*"], "weight": 1 }
+      ]
+    }
+  }
+}
+```
+
+Bifrost sends the selected key in `X-API-Key-ID`. Set `use_openai_endpoints` to `true` on a key to use Bearer authentication for Evon.
+
+```bash
+curl http://localhost:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"gnani/evon-v3.5","messages":[{"role":"user","content":"Explain photosynthesis in Hindi."}]}'
+```
+
+Evon supports streaming, tool calls, reasoning and structured output. Set `reasoning_effort` to `none` to turn thinking off. For provider-specific fields such as `enable_thinking` and `reasoning_budget`, send the header `x-bf-passthrough-extra-params: true`. Web search sources appear in the chat response's citations and search results. The stateless Responses bridge accepts the conversation history in `input`. Bifrost lists supported models locally and applies each key's model restrictions. [Evon chat API](https://docs.gnani.ai/api/LLM/chat-completions)

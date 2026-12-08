@@ -43,6 +43,7 @@ const PROVIDER_ICON_ASSETS = {
 	cohere: "/images/providers/cohere.svg",
 	elevenlabs: "/images/providers/elevenlabs.svg",
 	groq: "/images/providers/groq.svg",
+	gnani: "/images/gnani.png",
 	mistral: "/images/providers/mistral.svg",
 	ollama: { light: "/images/providers/ollama.svg", dark: "/images/providers/ollama-dark.svg" },
 	parasail: "/images/providers/parasail.svg",
