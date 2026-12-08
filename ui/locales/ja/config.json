@@ -2218,7 +2218,8 @@
 				"addRow": "行を追加",
 				"editFailed": "セルを保存できませんでした",
 				"searchPlaceholder": "行を検索",
-				"selected": "選択した行: {{count}}",
+				"selected": "{{count}} 行を選択中",
+				"selected_other": "{{count}} 行を選択中",
 				"deleteRows": "行を削除",
 				"rowsDeleted": "削除した行: {{count}}",
 				"notLoaded": "一部の行を読み込めなかったため、何も変更されていません"
@@ -2236,6 +2237,8 @@
 				"newColumn": "新しい列: {{name}}",
 				"skip": "インポートしない",
 				"fieldNumber": "列 {{number}}",
+				"dropHint": "ここに CSV ファイルをドロップするか、クリックして選択してください",
+				"changeFile": "別のファイルを選択",
 				"note": "インポートはすべて成功するか、まったく行われないかのどちらかで、新しいバージョンとして保存されます。ファイルの最大サイズはゲートウェイのリクエストサイズ上限です。",
 				"importing": "インポート中...",
 				"submit": "インポート",
@@ -2281,6 +2284,9 @@
 				"after": "変更後",
 				"noRowChanges": "この 2 つのバージョンの間で異なる行はありません。",
 				"moreChanges": "最初の変更のみ表示しています。",
+				"current": "現在",
+				"rowNumber": "行 {{number}}",
+				"field": "項目",
 				"kinds": {
 					"added": "追加",
 					"removed": "削除",
@@ -2319,6 +2325,9 @@
 				"deleted": "スプリットを削除しました。行はデータセットに残ります。",
 				"addRows": "スプリットに追加",
 				"removeRows": "スプリットから外す",
+				"searchPlaceholder": "スプリットを検索または作成",
+				"createNamed": "「{{name}}」を作成",
+				"typeToCreate": "名前を入力するとスプリットを作成できます。",
 				"rowsAdded": "{{name}} に行を追加しました",
 				"rowsRemoved": "{{name}} から行を外しました"
 			},

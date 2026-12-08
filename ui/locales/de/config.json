@@ -2229,7 +2229,8 @@
 				"addRow": "Zeile hinzufügen",
 				"editFailed": "Die Zelle wurde nicht gespeichert",
 				"searchPlaceholder": "Zeilen durchsuchen",
-				"selected": "Ausgewählte Zeilen: {{count}}",
+				"selected": "{{count}} Zeile ausgewählt",
+				"selected_other": "{{count}} Zeilen ausgewählt",
 				"deleteRows": "Zeilen löschen",
 				"rowsDeleted": "Gelöschte Zeilen: {{count}}",
 				"notLoaded": "Einige Zeilen konnten nicht geladen werden, daher wurde nichts geändert"
@@ -2247,6 +2248,8 @@
 				"newColumn": "Neue Spalte: {{name}}",
 				"skip": "Nicht importieren",
 				"fieldNumber": "Spalte {{number}}",
+				"dropHint": "CSV-Datei hier ablegen oder zum Auswählen klicken",
+				"changeFile": "Andere Datei wählen",
 				"note": "Der Import erfolgt ganz oder gar nicht und wird als neue Version gespeichert. Die größte Datei entspricht dem Anfragegrößenlimit des Gateways.",
 				"importing": "Import läuft...",
 				"submit": "Importieren",
@@ -2292,6 +2295,9 @@
 				"after": "Nachher",
 				"noRowChanges": "Zwischen diesen beiden Versionen unterscheiden sich keine Zeilen.",
 				"moreChanges": "Es werden nur die ersten Änderungen angezeigt.",
+				"current": "Aktuell",
+				"rowNumber": "Zeile {{number}}",
+				"field": "Feld",
 				"kinds": {
 					"added": "Hinzugefügt",
 					"removed": "Entfernt",
@@ -2330,6 +2336,9 @@
 				"deleted": "Split gelöscht. Seine Zeilen bleiben im Datensatz.",
 				"addRows": "Zum Split hinzufügen",
 				"removeRows": "Aus dem Split entfernen",
+				"searchPlaceholder": "Split suchen oder erstellen",
+				"createNamed": "„{{name}}“ erstellen",
+				"typeToCreate": "Geben Sie einen Namen ein, um einen Split zu erstellen.",
 				"rowsAdded": "Zeilen zu {{name}} hinzugefügt",
 				"rowsRemoved": "Zeilen aus {{name}} entfernt"
 			},

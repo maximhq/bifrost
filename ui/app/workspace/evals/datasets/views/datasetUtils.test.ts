@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { DATASET_COLUMN_TYPES } from "@/lib/types/evalDatasets";
 import {
 	columnTypesLeft,
+	datasetTabCounts,
 	datasetExportUrl,
 	defaultImportTargets,
 	importMapping,
@@ -25,6 +26,8 @@ import {
 	parseFileCell,
 	fileCellText,
 	isImageFile,
+	changedFields,
+	inRowBatches,
 } from "./datasetUtils";
 
 describe("datasetUtils", () => {
@@ -370,5 +373,52 @@ describe("file cells", () => {
 	it("lets a dataset have many file columns", () => {
 		expect(columnTypesLeft(DATASET_COLUMN_TYPES, ["file", "input"])).toContain("file");
 		expect(isStructuredColumn("file")).toBe(false);
+	});
+});
+describe("changedFields", () => {
+	it("lists only the fields that differ", () => {
+		expect(changedFields({ a: "1", b: "same" }, { a: "2", b: "same" })).toEqual([{ columnId: "a", before: "1", after: "2" }]);
+	});
+
+	it("lists every filled field of an added or removed row", () => {
+		expect(changedFields(undefined, { a: "1", b: "" })).toEqual([{ columnId: "a", before: undefined, after: "1" }]);
+		expect(changedFields({ a: "1" }, undefined)).toEqual([{ columnId: "a", before: "1", after: undefined }]);
+	});
+});
+describe("inRowBatches", () => {
+	it("sends a long list of rows as several requests of at most the limit, in order", async () => {
+		const ids = Array.from({ length: 2501 }, (_, index) => `r${index}`);
+		const sent: string[][] = [];
+		await inRowBatches(ids, async (part) => {
+			sent.push(part);
+		});
+		expect(sent.map((part) => part.length)).toEqual([1000, 1000, 501]);
+		expect(sent.flat()).toEqual(ids);
+	});
+
+	it("stops at the first request that fails", async () => {
+		const ids = Array.from({ length: 2500 }, (_, index) => `r${index}`);
+		let calls = 0;
+		await expect(
+			inRowBatches(ids, async () => {
+				calls++;
+				throw new Error("refused");
+			}),
+		).rejects.toThrow("refused");
+		expect(calls).toBe(1);
+	});
+});
+
+describe("datasetTabCounts", () => {
+	const dataset = { row_count: 1, splits: [{ id: "s1", row_count: 1 }] };
+	it("counts the draft's rows and splits when no saved version is open", () => {
+		const counts = datasetTabCounts(dataset, undefined);
+		expect(counts.all).toBe(1);
+		expect(counts.split("s1")).toBe(1);
+	});
+	it("counts a saved version's rows and leaves split counts out, which only the draft has", () => {
+		const counts = datasetTabCounts(dataset, { row_count: 2 });
+		expect(counts.all).toBe(2);
+		expect(counts.split("s1")).toBeUndefined();
 	});
 });

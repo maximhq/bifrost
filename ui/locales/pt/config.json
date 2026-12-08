@@ -2200,7 +2200,8 @@
 				"addRow": "Adicionar linha",
 				"editFailed": "A célula não foi salva",
 				"searchPlaceholder": "Pesquisar linhas",
-				"selected": "Linhas selecionadas: {{count}}",
+				"selected": "{{count}} linha selecionada",
+				"selected_other": "{{count}} linhas selecionadas",
 				"deleteRows": "Excluir linhas",
 				"rowsDeleted": "Linhas excluídas: {{count}}",
 				"notLoaded": "Algumas linhas não puderam ser carregadas, então nada foi alterado"
@@ -2218,6 +2219,8 @@
 				"newColumn": "Nova coluna: {{name}}",
 				"skip": "Não importar",
 				"fieldNumber": "Coluna {{number}}",
+				"dropHint": "Solte um arquivo CSV aqui ou clique para escolher",
+				"changeFile": "Escolher outro arquivo",
 				"note": "A importação é tudo ou nada e é salva como uma nova versão. O maior arquivo é o limite de tamanho de requisição do gateway.",
 				"importing": "Importando...",
 				"submit": "Importar",
@@ -2263,6 +2266,9 @@
 				"after": "Depois",
 				"noRowChanges": "Nenhuma linha difere entre estas duas versões.",
 				"moreChanges": "Apenas as primeiras alterações são mostradas.",
+				"current": "Atual",
+				"rowNumber": "Linha {{number}}",
+				"field": "Campo",
 				"kinds": {
 					"added": "Adicionada",
 					"removed": "Removida",
@@ -2301,6 +2307,9 @@
 				"deleted": "Divisão excluída. Suas linhas continuam no conjunto de dados.",
 				"addRows": "Adicionar à divisão",
 				"removeRows": "Remover da divisão",
+				"searchPlaceholder": "Buscar ou criar uma divisão",
+				"createNamed": "Criar \"{{name}}\"",
+				"typeToCreate": "Digite um nome para criar uma divisão.",
 				"rowsAdded": "Linhas adicionadas a {{name}}",
 				"rowsRemoved": "Linhas removidas de {{name}}"
 			},

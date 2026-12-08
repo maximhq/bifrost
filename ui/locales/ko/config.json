@@ -2224,7 +2224,8 @@
 				"addRow": "행 추가",
 				"editFailed": "셀이 저장되지 않았습니다",
 				"searchPlaceholder": "행 검색",
-				"selected": "선택한 행: {{count}}",
+				"selected": "{{count}}개 행 선택됨",
+				"selected_other": "{{count}}개 행 선택됨",
 				"deleteRows": "행 삭제",
 				"rowsDeleted": "삭제한 행: {{count}}",
 				"notLoaded": "일부 행을 불러오지 못해 아무것도 변경되지 않았습니다"
@@ -2242,6 +2243,8 @@
 				"newColumn": "새 열: {{name}}",
 				"skip": "가져오지 않음",
 				"fieldNumber": "열 {{number}}",
+				"dropHint": "CSV 파일을 여기에 놓거나 클릭하여 선택하세요",
+				"changeFile": "다른 파일 선택",
 				"note": "가져오기는 전부 성공하거나 전혀 반영되지 않으며, 새 버전으로 저장됩니다. 가장 큰 파일 크기는 게이트웨이의 요청 크기 한도입니다.",
 				"importing": "가져오는 중...",
 				"submit": "가져오기",
@@ -2287,6 +2290,9 @@
 				"after": "이후",
 				"noRowChanges": "두 버전 사이에 다른 행이 없습니다.",
 				"moreChanges": "처음 변경 사항만 표시됩니다.",
+				"current": "현재",
+				"rowNumber": "{{number}}행",
+				"field": "필드",
 				"kinds": {
 					"added": "추가됨",
 					"removed": "삭제됨",
@@ -2325,6 +2331,9 @@
 				"deleted": "스플릿이 삭제되었습니다. 행은 데이터셋에 남습니다.",
 				"addRows": "스플릿에 추가",
 				"removeRows": "스플릿에서 제외",
+				"searchPlaceholder": "분할 검색 또는 만들기",
+				"createNamed": "\"{{name}}\" 만들기",
+				"typeToCreate": "이름을 입력하면 분할을 만듭니다.",
 				"rowsAdded": "{{name}}에 행 추가됨",
 				"rowsRemoved": "{{name}}에서 행 제외됨"
 			},

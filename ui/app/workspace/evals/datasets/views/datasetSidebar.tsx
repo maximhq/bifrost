@@ -48,6 +48,7 @@ export interface DatasetSidebarProps {
 	onCreateFolder: (parentId?: string) => void;
 	onEditFolder: (folder: DatasetFolder) => void;
 	onDeleteFolder: (folder: DatasetFolder) => void;
+	onEdit: (dataset: DatasetSummary) => void;
 	onDuplicate: (dataset: DatasetSummary) => void;
 	onDelete: (dataset: DatasetSummary) => void;
 	// folderId is null when the dataset is dropped outside every folder.
@@ -336,13 +337,13 @@ function FolderRow(props: FolderRowProps) {
 	);
 }
 
-type DatasetRowProps = Pick<DatasetSidebarProps, "canCreate" | "canUpdate" | "canDelete" | "onDuplicate" | "onDelete"> & {
+type DatasetRowProps = Pick<DatasetSidebarProps, "canCreate" | "canUpdate" | "canDelete" | "onEdit" | "onDuplicate" | "onDelete"> & {
 	dataset: DatasetSummary;
 	selected: boolean;
 	onSelect: () => void;
 };
 
-function DatasetRow({ dataset, selected, onSelect, canCreate, canUpdate, canDelete, onDuplicate, onDelete }: DatasetRowProps) {
+function DatasetRow({ dataset, selected, onSelect, canCreate, canUpdate, canDelete, onEdit, onDuplicate, onDelete }: DatasetRowProps) {
 	const { t, i18n } = useTranslation("config");
 	const { t: tCommon } = useTranslation("common");
 	const { ref, isDragging } = useDraggable({ id: `${DATASET_DRAG}${dataset.id}`, disabled: !canUpdate });
@@ -385,6 +386,12 @@ function DatasetRow({ dataset, selected, onSelect, canCreate, canUpdate, canDele
 					</Button>
 				</DropdownMenuTrigger>
 				<DropdownMenuContent align="end">
+					{canUpdate && (
+						<DropdownMenuItem onClick={() => onEdit(dataset)} data-testid={`dataset-edit-${dataset.name}`}>
+							<Pencil className="h-4 w-4" />
+							{t("evals.datasets.form.editTitle")}
+						</DropdownMenuItem>
+					)}
 					{canCreate && (
 						<DropdownMenuItem onClick={() => onDuplicate(dataset)} data-testid={`dataset-duplicate-${dataset.name}`}>
 							<Copy className="h-4 w-4" />

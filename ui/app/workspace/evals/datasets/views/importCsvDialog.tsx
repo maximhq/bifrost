@@ -2,13 +2,14 @@ import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { useToast } from "@/hooks/use-toast";
 import { getErrorMessage, useImportEvalDatasetCSVMutation, usePreviewEvalDatasetImportMutation } from "@/lib/store";
 import type { Dataset, DatasetImportPreview } from "@/lib/types/evalDatasets";
+import { cn } from "@/lib/utils";
+import { FileSpreadsheet, Loader2, Upload } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { defaultImportTargets, importMapping, type ImportTarget, newColumnType } from "./datasetUtils";
@@ -42,6 +43,7 @@ export function ImportCsvDialog({ open, onOpenChange, dataset, onImported }: Imp
 	const [hasHeader, setHasHeader] = useState(true);
 	const [splitId, setSplitId] = useState(NO_SPLIT);
 	const [failure, setFailure] = useState("");
+	const [dragging, setDragging] = useState(false);
 
 	useEffect(() => {
 		if (open) return;
@@ -51,11 +53,11 @@ export function ImportCsvDialog({ open, onOpenChange, dataset, onImported }: Imp
 		setHasHeader(true);
 		setSplitId(NO_SPLIT);
 		setFailure("");
+		setDragging(false);
 	}, [open]);
 
 	const pick = async (picked: File | null) => {
 		setFile(picked);
-		setPreview(null);
 		setFailure("");
 		if (!picked) return;
 		try {
@@ -70,6 +72,7 @@ export function ImportCsvDialog({ open, onOpenChange, dataset, onImported }: Imp
 				),
 			);
 		} catch (error) {
+			setPreview(null);
 			setFailure(getErrorMessage(error));
 		}
 	};
@@ -122,22 +125,79 @@ export function ImportCsvDialog({ open, onOpenChange, dataset, onImported }: Imp
 
 	return (
 		<Dialog open={open} onOpenChange={onOpenChange}>
-			<DialogContent className="max-h-[90vh] max-w-3xl overflow-y-auto" data-testid="dataset-import-dialog">
-				<DialogHeader>
+			{/*
+			 * The title and the buttons stay put; only the middle scrolls. The dialog widens when
+			 * the preview is ready, not before, and is as tall as what it holds. transition-none
+			 * keeps that one change from being animated.
+			 */}
+			<DialogContent
+				className={cn(
+					"flex max-h-[85vh] flex-col overflow-hidden transition-none",
+					preview && "sm:w-[50vw] sm:max-w-[calc(100%-2rem)] sm:min-w-[40rem]",
+				)}
+				data-testid="dataset-import-dialog"
+			>
+				<DialogHeader className="shrink-0 pb-0">
 					<DialogTitle>{t("evals.datasets.import.title")}</DialogTitle>
 					<DialogDescription>{t("evals.datasets.import.description")}</DialogDescription>
 				</DialogHeader>
-				<div className="flex flex-col gap-4">
-					<div className="flex flex-col gap-2">
-						<Label htmlFor="import-file">{t("evals.datasets.import.file")}</Label>
-						<Input
-							id="import-file"
+				<div className="flex min-h-0 min-w-0 flex-col gap-4 overflow-y-auto">
+					<label
+						className={cn(
+							"hover:bg-muted/50 has-[:focus-visible]:border-foreground flex shrink-0 cursor-pointer items-center justify-center rounded-sm border border-dashed text-center transition-colors",
+							preview ? "gap-3 px-4 py-3" : "flex-col gap-2 px-6 py-10",
+							dragging && "bg-muted border-foreground",
+						)}
+						onDragOver={(event) => {
+							event.preventDefault();
+							setDragging(true);
+						}}
+						onDragLeave={(event) => {
+							// Moving between the zone's own children is not leaving it.
+							if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDragging(false);
+						}}
+						onDrop={(event) => {
+							event.preventDefault();
+							setDragging(false);
+							const dropped = event.dataTransfer.files[0];
+							if (dropped) void pick(dropped);
+						}}
+						data-testid="dataset-import-dropzone"
+					>
+						<input
 							type="file"
 							accept=".csv,text/csv"
-							onChange={(event) => void pick(event.target.files?.[0] ?? null)}
+							className="sr-only"
+							aria-label={t("evals.datasets.import.file")}
+							onChange={(event) => {
+								const picked = event.target.files?.[0] ?? null;
+								// Cleared so that picking the same file again, after fixing it, is seen.
+								event.target.value = "";
+								if (picked) void pick(picked);
+							}}
 							data-testid="dataset-import-file-input"
 						/>
-					</div>
+						{preview && file ? (
+							<>
+								{previewing ? (
+									<Loader2 className="text-muted-foreground h-5 w-5 shrink-0 animate-spin" aria-label={tCommon("loading")} />
+								) : (
+									<FileSpreadsheet className="text-muted-foreground h-5 w-5 shrink-0" />
+								)}
+								<span className="min-w-0 grow truncate text-left text-sm font-medium">{file.name}</span>
+								<span className="text-muted-foreground shrink-0 text-xs">{t("evals.datasets.import.changeFile")}</span>
+							</>
+						) : (
+							<>
+								{previewing ? (
+									<Loader2 className="text-muted-foreground h-6 w-6 animate-spin" aria-label={tCommon("loading")} />
+								) : (
+									<Upload className="text-muted-foreground h-6 w-6" />
+								)}
+								<span className="max-w-full truncate text-sm">{previewing ? file?.name : t("evals.datasets.import.dropHint")}</span>
+							</>
+						)}
+					</label>
 
 					{preview && (
 						<>
@@ -177,13 +237,13 @@ export function ImportCsvDialog({ open, onOpenChange, dataset, onImported }: Imp
 								)}
 							</div>
 
-							<div className="rounded-sm border">
-								<Table>
+							<div className="shrink-0 overflow-x-auto rounded-sm border">
+								<Table className="table-fixed">
 									<TableHeader>
 										<TableRow>
-											<TableHead>{t("evals.datasets.import.csvColumn")}</TableHead>
+											<TableHead className="w-1/4">{t("evals.datasets.import.csvColumn")}</TableHead>
 											<TableHead>{t("evals.datasets.import.sample")}</TableHead>
-											<TableHead className="w-64">{t("evals.datasets.import.goesTo")}</TableHead>
+											<TableHead className="w-[45%]">{t("evals.datasets.import.goesTo")}</TableHead>
 										</TableRow>
 									</TableHeader>
 									<TableBody>
@@ -194,11 +254,16 @@ export function ImportCsvDialog({ open, onOpenChange, dataset, onImported }: Imp
 												targets.some((other, at) => at !== index && other.kind === "column" && other.columnId === columnId);
 											return (
 												<TableRow key={index}>
-													<TableCell className="font-mono text-xs">{fieldLabel(index)}</TableCell>
-													<TableCell className="text-muted-foreground max-w-56 truncate">{sampleRow?.[index] ?? ""}</TableCell>
+													<TableCell className="truncate" title={fieldLabel(index)}>
+														{fieldLabel(index)}
+													</TableCell>
+													<TableCell className="text-muted-foreground truncate" title={sampleRow?.[index] ?? undefined}>
+														{sampleRow?.[index] ?? ""}
+													</TableCell>
 													<TableCell>
 														<Select value={value} onValueChange={(next) => setTarget(index, next)}>
 															<SelectTrigger
+																className="w-full min-w-0"
 																aria-label={t("evals.datasets.import.targetFor", { field: fieldLabel(index) })}
 																data-testid={`dataset-import-target-${index}`}
 															>
@@ -236,7 +301,7 @@ export function ImportCsvDialog({ open, onOpenChange, dataset, onImported }: Imp
 					)}
 					<p className="text-muted-foreground text-xs">{t("evals.datasets.import.note")}</p>
 				</div>
-				<DialogFooter>
+				<DialogFooter className="shrink-0">
 					<Button variant="outline" onClick={() => onOpenChange(false)} data-testid="dataset-import-cancel-btn">
 						{tCommon("cancel")}
 					</Button>

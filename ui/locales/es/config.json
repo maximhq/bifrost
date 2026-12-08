@@ -2205,7 +2205,8 @@
 				"addRow": "Añadir fila",
 				"editFailed": "La celda no se guardó",
 				"searchPlaceholder": "Buscar filas",
-				"selected": "Filas seleccionadas: {{count}}",
+				"selected": "{{count}} fila seleccionada",
+				"selected_other": "{{count}} filas seleccionadas",
 				"deleteRows": "Eliminar filas",
 				"rowsDeleted": "Filas eliminadas: {{count}}",
 				"notLoaded": "No se pudieron cargar algunas filas, así que no se cambió nada"
@@ -2223,6 +2224,8 @@
 				"newColumn": "Nueva columna: {{name}}",
 				"skip": "No importar",
 				"fieldNumber": "Columna {{number}}",
+				"dropHint": "Suelta aquí un archivo CSV o haz clic para elegirlo",
+				"changeFile": "Elegir otro archivo",
 				"note": "La importación es todo o nada y se guarda como una versión nueva. El archivo más grande es el límite de tamaño de solicitud del gateway.",
 				"importing": "Importando...",
 				"submit": "Importar",
@@ -2268,6 +2271,9 @@
 				"after": "Después",
 				"noRowChanges": "Ninguna fila difiere entre estas dos versiones.",
 				"moreChanges": "Solo se muestran los primeros cambios.",
+				"current": "Actual",
+				"rowNumber": "Fila {{number}}",
+				"field": "Campo",
 				"kinds": {
 					"added": "Añadida",
 					"removed": "Eliminada",
@@ -2306,6 +2312,9 @@
 				"deleted": "División eliminada. Sus filas siguen en el conjunto de datos.",
 				"addRows": "Añadir a la división",
 				"removeRows": "Quitar de la división",
+				"searchPlaceholder": "Buscar o crear una división",
+				"createNamed": "Crear \"{{name}}\"",
+				"typeToCreate": "Escribe un nombre para crear una división.",
 				"rowsAdded": "Filas añadidas a {{name}}",
 				"rowsRemoved": "Filas quitadas de {{name}}"
 			},
