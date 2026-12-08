@@ -133,6 +133,26 @@ type OAuth2Config struct {
 	ClientMetadataURL   string `json:"-"` // Server-set: Bifrost's Client ID Metadata Document URL
 }
 
+// AgentOAuthClientSpec says where an agent's authorization server is and
+// which client to sign callers in with there. It is the agent's per-user OAuth
+// settings plus the values Bifrost serves for agents.
+type AgentOAuthClientSpec struct {
+	AgentCardURL              string // the registration's card URL; the client is stored only while it and the settings below are current
+	ResourceURL               string // the agent's URL, discovered from (RFC 9728) when no endpoint is given
+	MetadataURL               string // authorization server metadata read instead of discovery
+	AuthorizeURL              string
+	TokenURL                  string
+	RegistrationURL           *string
+	Scopes                    []string
+	Resource                  string
+	ClientID                  *SecretVar
+	ClientSecret              *SecretVar
+	UseClientMetadataDocument bool
+	ClientMetadataURL         string // Bifrost's agent Client ID Metadata Document
+	ClientName                string
+	RedirectURI               string
+}
+
 // OauthToken represents OAuth access and refresh tokens
 type OAuth2Token struct {
 	ID              string     `json:"id"`

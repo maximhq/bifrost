@@ -98,6 +98,57 @@ func TestClientMetadataDocument(t *testing.T) {
 	}
 }
 
+// The Agent Gateway's document names the Agent Gateway and lives under the
+// gateway's A2A external URL, which MCP's external URL and hosted document do
+// not change; client_id equals its URL.
+func TestAgentClientMetadataDocument(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		a2aURL      string
+		host        string
+		proto       string
+		wantBase    string
+		wantAppType string
+	}{
+		{"A2A external URL configured", "https://agents.example.com", "10.0.0.5:8080", "", "https://agents.example.com", "web"},
+		{"from the request behind a TLS proxy", "", "gateway.example.com", "https", "https://gateway.example.com", "web"},
+		{"local deployment", "", "localhost:8080", "", "http://localhost:8080", "native"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clientConfig := &configstore.ClientConfig{
+				MCPExternalClientURL: schemas.NewSecretVar("https://mcp.example.com"),
+				MCPClientMetadataURL: schemas.NewSecretVar("https://public.example.com/client.json"),
+			}
+			if tc.a2aURL != "" {
+				clientConfig.A2AExternalClientURL = schemas.NewSecretVar(tc.a2aURL)
+			}
+			h := &OAuthHandler{store: libtest.WithSettings(t, &lib.Config{LiveStore: liveStoreForTest(t)}, libtest.Settings{Client: clientConfig})}
+			ctx := &fasthttp.RequestCtx{}
+			ctx.Request.Header.SetHost(tc.host)
+			if tc.proto != "" {
+				ctx.Request.Header.Set("X-Forwarded-Proto", tc.proto)
+			}
+			ctx.Request.SetRequestURI("/api/oauth/agent-client-metadata.json")
+
+			h.handleAgentClientMetadataDocument(ctx)
+
+			require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode())
+			var doc map[string]any
+			require.NoError(t, json.Unmarshal(ctx.Response.Body(), &doc))
+			assert.Equal(t, map[string]any{
+				"client_id":                  tc.wantBase + "/api/oauth/agent-client-metadata.json",
+				"client_name":                "Bifrost Agent Gateway",
+				"client_uri":                 tc.wantBase,
+				"redirect_uris":              []any{tc.wantBase + "/api/oauth/callback"},
+				"grant_types":                []any{"authorization_code", "refresh_token"},
+				"response_types":             []any{"code"},
+				"token_endpoint_auth_method": "none",
+				"application_type":           tc.wantAppType,
+			}, doc)
+		})
+	}
+}
+
 // BenchmarkClientMetadataDocument measures serving Bifrost's Client ID Metadata Document, with a
 // configured external URL and with the base derived from the request.
 func BenchmarkClientMetadataDocument(b *testing.B) {

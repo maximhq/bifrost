@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"reflect"
 	"sort"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -477,7 +480,8 @@ func TestEveryUpstreamAuthSecretIsClonedMaskedAndEncrypted(t *testing.T) {
 	auth := &schemas.UpstreamAuth{Type: schemas.MCPAuthTypeTokenExchange}
 	fillSecrets(reflect.ValueOf(auth).Elem(), "secret", &secrets)
 	require.NotNil(t, auth.TokenExchange, "the walk reaches the token_exchange block")
-	require.Len(t, secrets, 11)
+	require.NotNil(t, auth.PerUserOAuth, "the walk reaches the per_user_oauth block")
+	require.Len(t, secrets, 13)
 	require.Equal(t, secrets, secretValues(reflect.ValueOf(auth)))
 
 	clone := cloneUpstreamAuth(auth)
@@ -552,4 +556,246 @@ func TestAgentTokenExchangeHash(t *testing.T) {
 		hashes[hash] = true
 		reg.RuntimeAuth.TokenExchange = original
 	}
+}
+
+// A registration without per_user_oauth keeps its pinned hash; adding the
+// block or changing any of its fields changes the hash.
+func TestAgentPerUserOAuthHash(t *testing.T) {
+	reg := &schemas.AgentRegistration{
+		Name: "hash-exchange", AgentCardURL: "https://cards.example.com", Enabled: true,
+		RuntimeAuth: &schemas.UpstreamAuth{Type: schemas.MCPAuthTypeOauth, OAuth: &schemas.UpstreamOAuthConfig{TokenURL: "https://auth.example/token", ClientID: schemas.NewSecretVar("client"), ClientSecret: schemas.NewSecretVar("secret")}},
+	}
+	existing, err := GenerateAgentRegistrationHash(reg)
+	require.NoError(t, err)
+	require.Equal(t, "3a00e86abe95ccffe74f6f09110a842e9ab0dba221965f048b33c69d1254967d", existing, "the hash of an agent without per_user_oauth is unchanged")
+
+	reg.RuntimeAuth = &schemas.UpstreamAuth{Type: schemas.MCPAuthTypePerUserOauth, PerUserOAuth: &schemas.AgentPerUserOAuth{}}
+	hashes := map[string]bool{existing: true}
+	for name, edit := range map[string]func(*schemas.AgentPerUserOAuth){
+		"block":                             func(*schemas.AgentPerUserOAuth) {},
+		"client_id":                         func(c *schemas.AgentPerUserOAuth) { c.ClientID = schemas.NewSecretVar("app") },
+		"client_secret":                     func(c *schemas.AgentPerUserOAuth) { c.ClientSecret = schemas.NewSecretVar("secret") },
+		"authorize_url":                     func(c *schemas.AgentPerUserOAuth) { c.AuthorizeURL = "https://as.example/authorize" },
+		"token_url":                         func(c *schemas.AgentPerUserOAuth) { c.TokenURL = "https://as.example/token" },
+		"registration_url":                  func(c *schemas.AgentPerUserOAuth) { c.RegistrationURL = "https://as.example/register" },
+		"scopes":                            func(c *schemas.AgentPerUserOAuth) { c.Scopes = []string{"read"} },
+		"resource":                          func(c *schemas.AgentPerUserOAuth) { c.Resource = "https://agent.example" },
+		"use_client_metadata_document":      func(c *schemas.AgentPerUserOAuth) { c.UseClientMetadataDocument = true },
+		"authorization_server_metadata_url": func(c *schemas.AgentPerUserOAuth) { c.AuthorizationServerMetadataURL = "https://as.example/metadata" },
+	} {
+		original := reg.RuntimeAuth.PerUserOAuth
+		reg.RuntimeAuth.PerUserOAuth = original.Clone()
+		edit(reg.RuntimeAuth.PerUserOAuth)
+		hash, err := GenerateAgentRegistrationHash(reg)
+		require.NoError(t, err)
+		require.False(t, hashes[hash], "%s hashes like another configuration", name)
+		hashes[hash] = true
+		reg.RuntimeAuth.PerUserOAuth = original
+	}
+}
+
+// seedAgentOauthState stores, for agent "tasks" and for an MCP client of the
+// same name, a prepared client, a pending sign-in, and an active credential for
+// a user and for a virtual key.
+func seedAgentOauthState(t *testing.T, store *RDBConfigStore) {
+	t.Helper()
+	ctx := context.Background()
+	user, vk := "user-1", "vk-1"
+	expires := time.Now().Add(time.Hour)
+	for _, upstream := range []schemas.UpstreamRef{schemas.AgentRef("tasks"), schemas.MCPClientRef("tasks")} {
+		configID := "mcp-config"
+		if upstream.Kind == schemas.UpstreamKindAgent {
+			configID = tables.AgentOAuthConfigID("tasks")
+		}
+		require.NoError(t, store.CreateOauthConfig(ctx, &tables.TableOauthConfig{ID: configID, RedirectURI: "https://gateway/api/oauth/callback", Status: "authorized"}))
+		for mode, owner := range map[schemas.MCPAuthMode]*string{schemas.MCPAuthModeUser: &user, schemas.MCPAuthModeVK: &vk} {
+			id := string(upstream.Kind) + "-" + string(mode)
+			token := &tables.TableMCPOauthToken{ID: id, AuthMode: string(mode), Status: "active", AccessToken: "access-" + id, TokenType: "Bearer", OauthConfigID: configID}
+			flow := &tables.TableMCPOauthFlow{ID: id, State: "state-" + id, RedirectURI: "https://gateway/api/oauth/callback", CodeVerifier: "verifier", FlowMode: string(mode), Status: "pending", ExpiresAt: expires, OauthConfigID: configID}
+			if mode == schemas.MCPAuthModeUser {
+				token.UserID, flow.UserID = owner, owner
+			} else {
+				token.VirtualKeyID, flow.VirtualKeyID = owner, owner
+			}
+			token.SetUpstream(upstream)
+			flow.SetUpstream(upstream)
+			require.NoError(t, store.CreateOauthToken(ctx, token))
+			require.NoError(t, store.CreateOauthUserSession(ctx, flow))
+		}
+	}
+}
+
+// agentOauthState reads what seedAgentOauthState wrote: whether each prepared
+// client and flow exists, and each credential's status ("" once deleted).
+func agentOauthState(t *testing.T, store *RDBConfigStore) map[string]string {
+	t.Helper()
+	ctx := context.Background()
+	state := map[string]string{}
+	for _, id := range []string{tables.AgentOAuthConfigID("tasks"), "mcp-config"} {
+		config, err := store.GetOauthConfigByID(ctx, id)
+		require.NoError(t, err)
+		state["config "+id] = strconv.FormatBool(config != nil)
+	}
+	for _, id := range []string{"agent-user", "agent-vk", "mcp_client-user", "mcp_client-vk"} {
+		token, err := store.GetOauthTokenByID(ctx, id)
+		require.NoError(t, err)
+		state["token "+id] = ""
+		if token != nil {
+			state["token "+id] = token.Status
+			require.Equal(t, schemas.UpstreamRef{Kind: schemas.UpstreamKind(strings.Split(id, "-")[0]), ID: "tasks"}, token.Upstream(), "a credential keeps its upstream")
+		}
+		flow, err := store.GetOauthUserSessionByID(ctx, id)
+		require.NoError(t, err)
+		state["flow "+id] = strconv.FormatBool(flow != nil)
+	}
+	return state
+}
+
+// A registration write clears the agent's per-user OAuth state in its own
+// transaction: changing a per_user_oauth input keeps the credentials, marked
+// needs_reauth, while moving off per_user_oauth, to another card URL, or
+// deleting the agent deletes them. Sign-ins and the prepared client go either
+// way, an unchanged block or an agent that never used per_user_oauth keeps
+// everything, creating an agent clears what one of the same name left, and an
+// MCP client of the same name is never touched.
+func TestAgentRegistrationWritesClearAgentOauthState(t *testing.T) {
+	untouched := map[string]string{
+		"config agent:tasks": "true", "config mcp-config": "true",
+		"token agent-user": "active", "token agent-vk": "active", "token mcp_client-user": "active", "token mcp_client-vk": "active",
+		"flow agent-user": "true", "flow agent-vk": "true", "flow mcp_client-user": "true", "flow mcp_client-vk": "true",
+	}
+	cleared := func(tokenStatus string) map[string]string {
+		state := maps.Clone(untouched)
+		state["config agent:tasks"] = "false"
+		state["token agent-user"], state["token agent-vk"] = tokenStatus, tokenStatus
+		state["flow agent-user"], state["flow agent-vk"] = "false", "false"
+		return state
+	}
+	perUserOAuth := func(scopes ...string) *schemas.UpstreamAuth {
+		return &schemas.UpstreamAuth{Type: schemas.MCPAuthTypePerUserOauth, PerUserOAuth: &schemas.AgentPerUserOAuth{ClientID: schemas.NewSecretVar("app"), Scopes: scopes}}
+	}
+	for _, test := range []struct {
+		name    string
+		created *schemas.UpstreamAuth
+		write   func(*RDBConfigStore, *schemas.AgentRegistration) error
+		want    map[string]string
+	}{
+		{"unchanged block", perUserOAuth("read"), func(store *RDBConfigStore, reg *schemas.AgentRegistration) error {
+			reg.RuntimeAuth = perUserOAuth("read")
+			return store.UpdateAgentRegistration(context.Background(), reg)
+		}, untouched},
+		{"missing block read as empty", &schemas.UpstreamAuth{Type: schemas.MCPAuthTypePerUserOauth}, func(store *RDBConfigStore, reg *schemas.AgentRegistration) error {
+			reg.RuntimeAuth = &schemas.UpstreamAuth{Type: schemas.MCPAuthTypePerUserOauth, PerUserOAuth: &schemas.AgentPerUserOAuth{}}
+			return store.UpdateAgentRegistration(context.Background(), reg)
+		}, untouched},
+		{"changed input", perUserOAuth("read"), func(store *RDBConfigStore, reg *schemas.AgentRegistration) error {
+			reg.RuntimeAuth = perUserOAuth("read", "write")
+			return store.UpdateAgentRegistration(context.Background(), reg)
+		}, cleared("needs_reauth")},
+		{"moved to another card URL", perUserOAuth("read"), func(store *RDBConfigStore, reg *schemas.AgentRegistration) error {
+			reg.AgentCardURL, reg.RuntimeAuth = "https://other.example/card", perUserOAuth("read")
+			return store.UpdateAgentRegistration(context.Background(), reg)
+		}, cleared("")},
+		{"never per_user_oauth", &schemas.UpstreamAuth{Type: schemas.MCPAuthTypeNone}, func(store *RDBConfigStore, reg *schemas.AgentRegistration) error {
+			reg.RuntimeAuth = perUserOAuth("read")
+			return store.UpdateAgentRegistration(context.Background(), reg)
+		}, untouched},
+		{"created again after a delete", perUserOAuth("read"), func(store *RDBConfigStore, reg *schemas.AgentRegistration) error {
+			if err := store.DB().Delete(&tables.TableAgentRegistration{}, "name = ?", reg.Name).Error; err != nil {
+				return err
+			}
+			return store.CreateAgentRegistration(context.Background(), reg)
+		}, cleared("")},
+		{"switched to another type", perUserOAuth("read"), func(store *RDBConfigStore, reg *schemas.AgentRegistration) error {
+			reg.RuntimeAuth = &schemas.UpstreamAuth{Type: schemas.MCPAuthTypeHeaders, Headers: map[string]schemas.SecretVar{"X-Key": *schemas.NewSecretVar("v")}}
+			return store.UpdateAgentRegistration(context.Background(), reg)
+		}, cleared("")},
+		{"agent deleted", perUserOAuth("read"), func(store *RDBConfigStore, reg *schemas.AgentRegistration) error {
+			return store.DeleteAgentRegistration(context.Background(), reg.Name)
+		}, cleared("")},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			store := setupRDBTestStore(t)
+			now := time.Now().UTC()
+			reg := &schemas.AgentRegistration{Name: "tasks", AgentCardURL: "https://agent.example/card", Enabled: true, RuntimeAuth: test.created, CreatedAt: now, UpdatedAt: now}
+			require.NoError(t, store.CreateAgentRegistration(context.Background(), reg))
+			seedAgentOauthState(t, store)
+			require.Equal(t, untouched, agentOauthState(t, store))
+
+			require.NoError(t, test.write(store, reg))
+			require.Equal(t, test.want, agentOauthState(t, store))
+		})
+	}
+}
+
+// Clearing an agent's OAuth state removes its prepared client's secret from
+// the vault along with the row.
+func TestAgentOauthClientSecretLeavesTheVault(t *testing.T) {
+	ctx := context.Background()
+	stored, removed := stubVaultHooks(t)
+	store := setupRDBTestStore(t)
+	RegisterVaultCallbacks(store.DB())
+	now := time.Now().UTC()
+	require.NoError(t, store.CreateAgentRegistration(ctx, &schemas.AgentRegistration{Name: "tasks", AgentCardURL: "https://agent.example/card", Enabled: true, CreatedAt: now, UpdatedAt: now,
+		RuntimeAuth: &schemas.UpstreamAuth{Type: schemas.MCPAuthTypePerUserOauth, PerUserOAuth: &schemas.AgentPerUserOAuth{}}}))
+	require.NoError(t, store.CreateOauthConfig(ctx, &tables.TableOauthConfig{ID: tables.AgentOAuthConfigID("tasks"), ClientSecret: schemas.NewSecretVar("registered-secret"),
+		RedirectURI: "https://gateway/api/oauth/callback", Status: "authorized"}))
+	var secretPath string
+	for path, value := range stored {
+		if value == "registered-secret" {
+			secretPath = path
+		}
+	}
+	require.NotEmpty(t, secretPath, "fixture check: the client secret went to the vault")
+
+	// An update that fails after clearing the state rolls the client back, so its secret stays.
+	settings := &schemas.AgentPerUserOAuth{Scopes: []string{"other"}}
+	err := store.UpdateAgentRegistration(ctx, &schemas.AgentRegistration{Name: "tasks", AgentCardURL: "https://agent.example/card", Enabled: true, CreatedAt: now, UpdatedAt: now,
+		RuntimeAuth: &schemas.UpstreamAuth{Type: schemas.MCPAuthTypePerUserOauth, PerUserOAuth: settings}, VirtualKeyIDs: []string{"no-such-key"}})
+	require.Error(t, err)
+	client, err := store.GetOauthConfigByID(ctx, tables.AgentOAuthConfigID("tasks"))
+	require.NoError(t, err)
+	require.NotNil(t, client, "fixture check: the failed update rolled the client back")
+	require.NotContains(t, *removed, secretPath, "a rolled-back clear keeps the secret")
+
+	// A client stored again under the same ID owns the vault path, so a late cleanup leaves it.
+	store.removeAgentClientSecrets(ctx, "tasks", []tables.TableOauthConfig{*client})
+	require.NotContains(t, *removed, secretPath, "a stored client keeps its secret")
+
+	require.NoError(t, store.DeleteAgentRegistration(ctx, "tasks"))
+	require.Contains(t, *removed, secretPath)
+	require.ErrorIs(t, store.DeleteAgentRegistration(ctx, "tasks"), ErrNotFound)
+}
+
+// CreateAgentOauthClient stores a prepared client only while the agent has
+// the card URL and per_user_oauth settings it was prepared from.
+func TestCreateAgentOauthClientChecksTheRegistration(t *testing.T) {
+	ctx := context.Background()
+	store := setupRDBTestStore(t)
+	now := time.Now().UTC()
+	settings := &schemas.AgentPerUserOAuth{ClientID: schemas.NewSecretVar("app"), Scopes: []string{"read"}}
+	require.NoError(t, store.CreateAgentRegistration(ctx, &schemas.AgentRegistration{Name: "tasks", AgentCardURL: "https://agent.example/card", Enabled: true, CreatedAt: now, UpdatedAt: now,
+		RuntimeAuth: &schemas.UpstreamAuth{Type: schemas.MCPAuthTypePerUserOauth, PerUserOAuth: settings}}))
+	require.NoError(t, store.CreateAgentRegistration(ctx, &schemas.AgentRegistration{Name: "plain", AgentCardURL: "https://agent.example/card", Enabled: true, CreatedAt: now, UpdatedAt: now}))
+	client := func(name string) *tables.TableOauthConfig {
+		return &tables.TableOauthConfig{ID: tables.AgentOAuthConfigID(name), RedirectURI: "https://gateway/api/oauth/callback", Status: "authorized"}
+	}
+	for _, test := range []struct {
+		name, agent, cardURL string
+		settings             *schemas.AgentPerUserOAuth
+	}{
+		{"other settings", "tasks", "https://agent.example/card", &schemas.AgentPerUserOAuth{ClientID: schemas.NewSecretVar("app"), Scopes: []string{"write"}}},
+		{"other card URL", "tasks", "https://other.example/card", settings},
+		{"not per_user_oauth", "plain", "https://agent.example/card", nil},
+		{"no agent", "missing", "https://agent.example/card", settings},
+	} {
+		require.ErrorIs(t, store.CreateAgentOauthClient(ctx, test.agent, test.cardURL, test.settings, client(test.agent)), ErrAgentSettingsChanged, test.name)
+		stored, err := store.GetOauthConfigByID(ctx, tables.AgentOAuthConfigID(test.agent))
+		require.NoError(t, err)
+		require.Nil(t, stored, test.name)
+	}
+	require.NoError(t, store.CreateAgentOauthClient(ctx, "tasks", "https://agent.example/card", settings.Clone(), client("tasks")))
+	stored, err := store.GetOauthConfigByID(ctx, tables.AgentOAuthConfigID("tasks"))
+	require.NoError(t, err)
+	require.NotNil(t, stored)
 }

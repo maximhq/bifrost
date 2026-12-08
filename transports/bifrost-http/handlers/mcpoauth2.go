@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/fasthttp/router"
+	"github.com/maximhq/bifrost/core/agent"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
@@ -60,6 +61,7 @@ func NewOAuthHandler(oauthProvider *oauth2.OAuth2Provider, store *lib.Config, ma
 func (h *OAuthHandler) RegisterRoutes(r *router.Router, middlewares ...schemas.BifrostHTTPMiddleware) {
 	r.GET(oauthCallbackPath, lib.ChainMiddlewares(h.handleOAuthCallback, middlewares...))
 	r.GET(oauthClientMetadataPath, lib.ChainMiddlewares(h.handleClientMetadataDocument, middlewares...))
+	r.GET(agent.OAuthClientMetadataPath, lib.ChainMiddlewares(h.handleAgentClientMetadataDocument, middlewares...))
 	r.GET("/api/oauth/config/{id}/status", lib.ChainMiddlewares(h.getOAuthConfigStatus, middlewares...))
 	r.DELETE("/api/oauth/config/{id}", lib.ChainMiddlewares(h.revokeOAuthConfig, middlewares...))
 }
@@ -94,6 +96,25 @@ func (h *OAuthHandler) handleClientMetadataDocument(ctx *fasthttp.RequestCtx) {
 		doc["logo_uri"] = identity.LogoURI
 	}
 	SendJSON(ctx, doc)
+}
+
+// handleAgentClientMetadataDocument serves the Client ID Metadata Document
+// Bifrost signs callers in to agents with (unauthenticated). It is MCP's
+// document under the Agent Gateway's name and external URL.
+func (h *OAuthHandler) handleAgentClientMetadataDocument(ctx *fasthttp.RequestCtx) {
+	base := lib.BuildBaseURL(ctx, h.store.GetA2AExternalClientURL())
+	redirectURI := base + agent.OAuthCallbackPath
+	ctx.Response.Header.Set("Cache-Control", "public, max-age=3600")
+	SendJSON(ctx, map[string]any{
+		"client_id":                  base + agent.OAuthClientMetadataPath,
+		"client_name":                agent.OAuthClientName,
+		"client_uri":                 base,
+		"redirect_uris":              []string{redirectURI},
+		"grant_types":                []string{"authorization_code", "refresh_token"},
+		"response_types":             []string{"code"},
+		"token_endpoint_auth_method": "none",
+		"application_type":           oauth2.ApplicationTypeFor(redirectURI),
+	})
 }
 
 // handleOAuthCallback handles the upstream OAuth provider callback. Performs

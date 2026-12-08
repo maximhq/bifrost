@@ -251,10 +251,15 @@ func withCaller(ctx context.Context) context.Context {
 // gatewayBindings returns an SDK client for each downstream binding of the named
 // agent, each request carrying the caller identity withCaller stamps.
 func gatewayBindings(t *testing.T, m *Manager, name string) map[string]*a2aclient.Client {
+	return gatewayBindingsAs(t, m, name, withCaller)
+}
+
+// gatewayBindingsAs is gatewayBindings with the caller identity caller stamps.
+func gatewayBindingsAs(t *testing.T, m *Manager, name string, caller func(context.Context) context.Context) map[string]*a2aclient.Client {
 	t.Helper()
 	authenticated := func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			next.ServeHTTP(w, r.WithContext(withCaller(r.Context())))
+			next.ServeHTTP(w, r.WithContext(caller(r.Context())))
 		})
 	}
 	protocol, ok := m.ProtocolHandler(name)
@@ -279,10 +284,10 @@ func gatewayBindings(t *testing.T, m *Manager, name string) map[string]*a2aclien
 	require.NoError(t, err)
 	grpcProxy := grpc.NewServer(
 		grpc.ChainUnaryInterceptor(func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, next grpc.UnaryHandler) (any, error) {
-			return next(withGRPCCaller(ctx), req)
+			return next(withGRPCCaller(ctx, caller), req)
 		}),
 		grpc.ChainStreamInterceptor(func(srv any, stream grpc.ServerStream, _ *grpc.StreamServerInfo, next grpc.StreamHandler) error {
-			return next(srv, &callerStream{ServerStream: stream})
+			return next(srv, &callerStream{ServerStream: stream, caller: caller})
 		}),
 	)
 	a2apb.RegisterA2AServiceServer(grpcProxy, a2agrpc.NewHandler(requestHandler))
@@ -295,17 +300,22 @@ func gatewayBindings(t *testing.T, m *Manager, name string) map[string]*a2aclien
 	return map[string]*a2aclient.Client{"JSON-RPC": jsonClient, "HTTP+JSON": restClient, "gRPC": grpcClient}
 }
 
-type callerStream struct{ grpc.ServerStream }
+type callerStream struct {
+	grpc.ServerStream
+	caller func(context.Context) context.Context
+}
 
-func (s *callerStream) Context() context.Context { return withGRPCCaller(s.ServerStream.Context()) }
+func (s *callerStream) Context() context.Context {
+	return withGRPCCaller(s.ServerStream.Context(), s.caller)
+}
 
-// withGRPCCaller is withCaller for a gRPC call, which the transport's
+// withGRPCCaller stamps caller on a gRPC call, which the transport's
 // authentication also strips of the transport-owned pseudo-headers.
-func withGRPCCaller(ctx context.Context) context.Context {
+func withGRPCCaller(ctx context.Context, caller func(context.Context) context.Context) context.Context {
 	md, _ := metadata.FromIncomingContext(ctx)
 	md = md.Copy()
 	md.Delete(":authority")
-	return withCaller(metadata.NewIncomingContext(ctx, md))
+	return caller(metadata.NewIncomingContext(ctx, md))
 }
 
 // saveFailingPushStore fails push-config saves while fail is set, so a create
@@ -623,6 +633,11 @@ func TestAgentChangesEvictExchangedTokens(t *testing.T) {
 	evicts("runtime removal", func() error { m.RemoveRuntime("tasks"); return nil })
 
 	before := len(exchanger.agentEvictions())
+	_, err = m.ReloadRegistration(context.Background(), "missing")
+	require.Error(t, err)
+	require.Equal(t, []string{"missing"}, exchanger.agentEvictions()[before:], "a reload whose read fails still evicts")
+
+	before = len(exchanger.agentEvictions())
 	require.NoError(t, m.Delete(context.Background(), "tasks"))
 	require.Equal(t, []string{"tasks"}, exchanger.agentEvictions()[before:], "delete of a registration with no runtime left")
 }
@@ -666,20 +681,23 @@ func TestTokenExchangeRegistrationValidation(t *testing.T) {
 	require.ErrorIs(t, err, ErrInvalidRegistration)
 }
 
-// Discovery never exchanges: resolving discovery auth of type token_exchange is
-// refused without calling the exchanger, and an unknown auth type is an error
-// rather than a panic.
+// Discovery never uses a caller's credential: resolving discovery auth of type
+// token_exchange or per_user_oauth is refused without calling the provider,
+// and an unknown auth type is an error rather than a panic.
 func TestResolveAuthHeadersRefusesExchangeOutsideRuntimeAndUnknownTypes(t *testing.T) {
 	exchanger := &fakeTokenExchanger{}
 	m := &Manager{tokenExchanger: exchanger}
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	_, err := m.resolveAuthHeaders(ctx, tokenExchangeAuth(), upstreamCredentialID("tasks", "discovery"), tokenExchangeCall{})
+	_, err := m.resolveAuthHeaders(ctx, tokenExchangeAuth(), upstreamCredentialID("tasks", "discovery"), runtimeCall{})
 	require.EqualError(t, err, "token_exchange upstream auth applies only to runtime auth")
 	exchanges, _, _ := exchanger.take()
 	require.Empty(t, exchanges)
 
-	_, err = m.resolveAuthHeaders(ctx, &schemas.UpstreamAuth{Type: schemas.MCPAuthTypePerUserOauth}, upstreamCredentialID("tasks", "runtime"), tokenExchangeCall{})
-	require.EqualError(t, err, `unsupported Agent Gateway upstream auth type "per_user_oauth"`)
+	_, err = m.resolveAuthHeaders(ctx, &schemas.UpstreamAuth{Type: schemas.MCPAuthTypePerUserOauth}, upstreamCredentialID("tasks", "discovery"), runtimeCall{})
+	require.EqualError(t, err, "per_user_oauth upstream auth applies only to runtime auth")
+
+	_, err = m.resolveAuthHeaders(ctx, &schemas.UpstreamAuth{Type: schemas.MCPAuthTypePerUserHeaders}, upstreamCredentialID("tasks", "runtime"), runtimeCall{})
+	require.EqualError(t, err, `unsupported Agent Gateway upstream auth type "per_user_headers"`)
 }
 
 // An update that echoes masked token_exchange secrets keeps the stored ones, a

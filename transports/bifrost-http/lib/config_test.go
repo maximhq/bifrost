@@ -24544,6 +24544,28 @@ func TestLoadAgentsConfigDuplicateNamesAreSkipped(t *testing.T) {
 	}
 }
 
+// A config.json agent with per_user_oauth runtime auth is stored with its
+// block, and one using it for discovery is skipped.
+func TestLoadAgentsConfigPerUserOAuth(t *testing.T) {
+	initTestLogger()
+	store := createTestSQLiteConfigStore(t, t.TempDir())
+	config := &Config{ConfigStore: store}
+	configData := parseConfigData(t, `{
+		"agents": [
+			{"name": "signin", "agent_card_url": "https://example.com/card", "runtime_auth": {"type": "per_user_oauth", "per_user_oauth": {"client_id": "agent-app", "scopes": ["tasks.read"]}}},
+			{"name": "discovery", "agent_card_url": "https://example.com/card", "discovery_auth": {"type": "per_user_oauth"}}
+		]
+	}`)
+	loadAgentsConfig(context.Background(), config, configData)
+
+	registration, err := store.GetAgentRegistration(context.Background(), "signin")
+	require.NoError(t, err)
+	require.Equal(t, schemas.MCPAuthTypePerUserOauth, registration.RuntimeAuth.Type)
+	require.Equal(t, "agent-app", registration.RuntimeAuth.PerUserOAuth.ClientID.GetValue())
+	require.Equal(t, []string{"tasks.read"}, registration.RuntimeAuth.PerUserOAuth.Scopes)
+	assert.Equal(t, map[string]string{"signin": "https://example.com/card"}, agentNamesInStore(t, store), "the discovery entry is skipped")
+}
+
 func TestLoadAgentsConfigSourceOfTruthPrunes(t *testing.T) {
 	initTestLogger()
 	store := createTestSQLiteConfigStore(t, t.TempDir())

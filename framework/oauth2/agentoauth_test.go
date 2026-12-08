@@ -72,8 +72,22 @@ func newAgentAuthServer(t *testing.T) *agentAuthServer {
 	return as
 }
 
-// newAgentOAuthStore opens a SQLite config store, the one every node of a test shares.
+// unguardedAgentStore stores prepared agent clients without checking the
+// registration, for tests of preparation itself; the check has its own test.
+type unguardedAgentStore struct{ configstore.ConfigStore }
+
+func (s unguardedAgentStore) CreateAgentOauthClient(ctx context.Context, _, _ string, _ *schemas.AgentPerUserOAuth, client *tables.TableOauthConfig) error {
+	return s.CreateOauthConfig(ctx, client)
+}
+
+// newAgentOAuthStore opens a SQLite config store, the one every node of a
+// test shares, that stores prepared agent clients without a registration.
 func newAgentOAuthStore(t *testing.T) configstore.ConfigStore {
+	return unguardedAgentStore{newSQLiteStore(t)}
+}
+
+// newSQLiteStore opens a SQLite config store.
+func newSQLiteStore(t *testing.T) configstore.ConfigStore {
 	t.Helper()
 	ctx := context.Background()
 	store, err := configstore.NewConfigStore(ctx, &configstore.Config{
@@ -95,7 +109,7 @@ func TestPrepareAgentOAuthClient_RegistersOncePerAgent(t *testing.T) {
 	store := newAgentOAuthStore(t)
 	logger := bifrost.NewDefaultLogger(schemas.LogLevelError)
 	nodes := []*OAuth2Provider{newCachingProvider(t, store, logger), newCachingProvider(t, store, logger)}
-	spec := AgentOAuthClientSpec{MetadataURL: as.URL + "/.well-known/oauth-authorization-server", ClientName: "Bifrost Agent Gateway", RedirectURI: agentTestRedirect}
+	spec := schemas.AgentOAuthClientSpec{MetadataURL: as.URL + "/.well-known/oauth-authorization-server", ClientName: "Bifrost Agent Gateway", RedirectURI: agentTestRedirect}
 
 	clientIDs := make([]string, len(nodes))
 	var wg sync.WaitGroup
@@ -111,7 +125,7 @@ func TestPrepareAgentOAuthClient_RegistersOncePerAgent(t *testing.T) {
 
 	assert.Equal(t, int32(1), as.registrations.Load(), "one client per agent across nodes")
 	assert.Equal(t, clientIDs[0], clientIDs[1])
-	stored, err := store.GetOauthConfigByID(context.Background(), AgentOAuthConfigID("github"))
+	stored, err := store.GetOauthConfigByID(context.Background(), tables.AgentOAuthConfigID("github"))
 	require.NoError(t, err)
 	require.NotNil(t, stored)
 	assert.Equal(t, "agent:github", stored.ID)
@@ -134,7 +148,7 @@ func TestPrepareAgentOAuthClient_UsesTheEnteredClient(t *testing.T) {
 	as := newAgentAuthServer(t)
 	p := newCachingProvider(t, newAgentOAuthStore(t), bifrost.NewDefaultLogger(schemas.LogLevelError))
 
-	client, err := p.PrepareAgentOAuthClient(context.Background(), "github", AgentOAuthClientSpec{
+	client, err := p.PrepareAgentOAuthClient(context.Background(), "github", schemas.AgentOAuthClientSpec{
 		AuthorizeURL: as.URL + "/authorize",
 		TokenURL:     as.URL + "/token",
 		ClientID:     schemas.NewSecretVar("entered-client"),
@@ -155,13 +169,13 @@ func TestPrepareAgentOAuthClient_UsesTheEnteredClient(t *testing.T) {
 func TestPrepareAgentOAuthClient_RefusesAnotherRedirect(t *testing.T) {
 	as := newAgentAuthServer(t)
 	p := newCachingProvider(t, newAgentOAuthStore(t), bifrost.NewDefaultLogger(schemas.LogLevelError))
-	spec := AgentOAuthClientSpec{MetadataURL: as.URL + "/custom/metadata", RedirectURI: agentTestRedirect}
+	spec := schemas.AgentOAuthClientSpec{MetadataURL: as.URL + "/custom/metadata", RedirectURI: agentTestRedirect}
 	_, err := p.PrepareAgentOAuthClient(context.Background(), "github", spec)
 	require.NoError(t, err)
 
 	spec.RedirectURI = "https://moved.example.com/api/oauth/callback"
 	_, err = p.PrepareAgentOAuthClient(context.Background(), "github", spec)
-	assert.ErrorIs(t, err, ErrAgentOAuthRedirectChanged)
+	assert.ErrorIs(t, err, schemas.ErrAgentOAuthRedirectChanged)
 	assert.Equal(t, int32(1), as.registrations.Load())
 }
 
@@ -208,7 +222,7 @@ func seedAgentCredential(t *testing.T, store configstore.ConfigStore, as *agentA
 	t.Helper()
 	ctx := context.Background()
 	require.NoError(t, store.CreateOauthConfig(ctx, &tables.TableOauthConfig{
-		ID:          AgentOAuthConfigID("github"),
+		ID:          tables.AgentOAuthConfigID("github"),
 		ClientID:    schemas.NewSecretVar("client"),
 		TokenURL:    as.URL + "/token",
 		RedirectURI: agentTestRedirect,
@@ -219,7 +233,7 @@ func seedAgentCredential(t *testing.T, store configstore.ConfigStore, as *agentA
 	tok := &tables.TableMCPOauthToken{
 		ID:              "agent-tok",
 		UserID:          &alice,
-		OauthConfigID:   AgentOAuthConfigID("github"),
+		OauthConfigID:   tables.AgentOAuthConfigID("github"),
 		AccessToken:     "rejected",
 		RefreshToken:    "refresh-0",
 		TokenType:       "bearer",
@@ -290,7 +304,7 @@ func TestPrepareAgentOAuthClient_LeavesTheSpecsSecretsAlone(t *testing.T) {
 	t.Cleanup(func() { encrypt.Init("", bifrost.NewDefaultLogger(schemas.LogLevelError)) })
 	as := newAgentAuthServer(t)
 	p := newCachingProvider(t, newAgentOAuthStore(t), bifrost.NewDefaultLogger(schemas.LogLevelError))
-	spec := AgentOAuthClientSpec{
+	spec := schemas.AgentOAuthClientSpec{
 		AuthorizeURL: as.URL + "/authorize",
 		TokenURL:     as.URL + "/token",
 		ClientID:     schemas.NewSecretVar("entered-client"),
@@ -312,7 +326,7 @@ func TestPrepareAgentOAuthClient_LeavesTheSpecsSecretsAlone(t *testing.T) {
 func TestPrepareAgentOAuthClient_EnteredEndpointsStillReadTheMetadataURL(t *testing.T) {
 	as := newAgentAuthServer(t)
 	p := newCachingProvider(t, newAgentOAuthStore(t), bifrost.NewDefaultLogger(schemas.LogLevelError))
-	spec := AgentOAuthClientSpec{
+	spec := schemas.AgentOAuthClientSpec{
 		MetadataURL:  as.URL + "/custom/metadata",
 		AuthorizeURL: as.URL + "/entered-authorize",
 		TokenURL:     as.URL + "/token",
@@ -342,7 +356,7 @@ func TestAgentSignIn_KeepsTheAgentsClient(t *testing.T) {
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	ctx.SetValue(schemas.BifrostContextKeyUserID, "alice")
 
-	_, flowID, err := p.InitiateAgentUserOAuthFlow(ctx, "github", AgentOAuthClientSpec{
+	_, flowID, err := p.InitiateAgentUserOAuthFlow(ctx, "github", schemas.AgentOAuthClientSpec{
 		MetadataURL:               as.URL + "/custom/metadata",
 		UseClientMetadataDocument: true,
 		ClientMetadataURL:         agentDocument,
@@ -353,16 +367,16 @@ func TestAgentSignIn_KeepsTheAgentsClient(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, flow)
 	assert.Equal(t, schemas.AgentRef("github"), flow.Upstream())
-	assert.Equal(t, AgentOAuthConfigID("github"), flow.OauthConfigID)
+	assert.Equal(t, tables.AgentOAuthConfigID("github"), flow.OauthConfigID)
 
 	authorizeURL, err := p.BuildUpstreamAuthorizeURL(ctx, flowID)
 	require.NoError(t, err)
 	assert.Contains(t, authorizeURL, "client_id="+url.QueryEscape(agentDocument))
-	stored, err := store.GetOauthConfigByID(ctx, AgentOAuthConfigID("github"))
+	stored, err := store.GetOauthConfigByID(ctx, tables.AgentOAuthConfigID("github"))
 	require.NoError(t, err)
 	assert.Equal(t, agentDocument, stored.GetResolvedClientID(), "the agent's client stays on the agent document")
 
-	_, _, err = p.InitiateAgentUserOAuthFlow(ctx, "github", AgentOAuthClientSpec{RedirectURI: agentTestRedirect}, schemas.MCPAuthModeAdmin, "")
+	_, _, err = p.InitiateAgentUserOAuthFlow(ctx, "github", schemas.AgentOAuthClientSpec{RedirectURI: agentTestRedirect}, schemas.MCPAuthModeAdmin, "")
 	assert.Error(t, err, "an agent connection belongs to a user or a virtual key")
 }
 
@@ -376,7 +390,7 @@ func TestAgentSignIn_LaterCallsKeepThePendingAttempt(t *testing.T) {
 	p := newCachingProvider(t, store, bifrost.NewDefaultLogger(schemas.LogLevelError))
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	ctx.SetValue(schemas.BifrostContextKeyUserID, "alice")
-	spec := AgentOAuthClientSpec{MetadataURL: as.URL + "/custom/metadata", RedirectURI: agentTestRedirect}
+	spec := schemas.AgentOAuthClientSpec{MetadataURL: as.URL + "/custom/metadata", RedirectURI: agentTestRedirect}
 
 	first, flowID, err := p.InitiateAgentUserOAuthFlow(ctx, "github", spec, schemas.MCPAuthModeUser, "")
 	require.NoError(t, err)
@@ -438,7 +452,7 @@ func TestAgentSignIn_AttemptClaimedBeforeRenewalGetsAFreshRow(t *testing.T) {
 	p := newCachingProvider(t, claimBeforeRenewStore{store}, bifrost.NewDefaultLogger(schemas.LogLevelError))
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	ctx.SetValue(schemas.BifrostContextKeyUserID, "alice")
-	spec := AgentOAuthClientSpec{MetadataURL: as.URL + "/custom/metadata", RedirectURI: agentTestRedirect}
+	spec := schemas.AgentOAuthClientSpec{MetadataURL: as.URL + "/custom/metadata", RedirectURI: agentTestRedirect}
 
 	_, flowID, err := p.InitiateAgentUserOAuthFlow(ctx, "github", spec, schemas.MCPAuthModeUser, "")
 	require.NoError(t, err)
@@ -459,6 +473,37 @@ func TestAgentSignIn_AttemptClaimedBeforeRenewalGetsAFreshRow(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, claimedBefore.State, claimed.State, "the claimed attempt keeps its state")
 	assert.Equal(t, claimedBefore.CodeVerifier, claimed.CodeVerifier, "the claimed attempt keeps its verifier")
+}
+
+// A prepared client is stored only while the agent still has the card URL
+// and settings it was prepared from: preparing for settings a registration
+// write has replaced, or for an agent that is gone, stores nothing.
+func TestPrepareAgentOAuthClient_StoresOnlyForTheCurrentSettings(t *testing.T) {
+	as := newAgentAuthServer(t)
+	store := newSQLiteStore(t)
+	p := newCachingProvider(t, store, bifrost.NewDefaultLogger(schemas.LogLevelError))
+	ctx := context.Background()
+	const cardURL = "https://agent.example/card"
+	spec := schemas.AgentOAuthClientSpec{AgentCardURL: cardURL, MetadataURL: as.URL + "/.well-known/oauth-authorization-server", Scopes: []string{"read"}, RedirectURI: agentTestRedirect}
+	now := time.Now().UTC()
+	register := func(name, url string, settings *schemas.AgentPerUserOAuth) {
+		require.NoError(t, store.CreateAgentRegistration(ctx, &schemas.AgentRegistration{Name: name, AgentCardURL: url, Enabled: true, CreatedAt: now, UpdatedAt: now,
+			RuntimeAuth: &schemas.UpstreamAuth{Type: schemas.MCPAuthTypePerUserOauth, PerUserOAuth: settings}}))
+	}
+	register("current", cardURL, agentSettings(spec))
+	register("rescoped", cardURL, &schemas.AgentPerUserOAuth{AuthorizationServerMetadataURL: spec.MetadataURL, Scopes: []string{"read", "write"}})
+	register("moved", "https://other.example/card", agentSettings(spec))
+
+	client, err := p.PrepareAgentOAuthClient(ctx, "current", spec)
+	require.NoError(t, err)
+	require.Equal(t, tables.AgentOAuthConfigID("current"), client.ID)
+	for _, name := range []string{"rescoped", "moved", "deleted"} {
+		_, err := p.PrepareAgentOAuthClient(ctx, name, spec)
+		require.ErrorIs(t, err, configstore.ErrAgentSettingsChanged, name)
+		stored, err := store.GetOauthConfigByID(ctx, tables.AgentOAuthConfigID(name))
+		require.NoError(t, err)
+		require.Nil(t, stored, name)
+	}
 }
 
 // TestRequirePublicTargetFor_Agent pins that an agent's OAuth requests follow

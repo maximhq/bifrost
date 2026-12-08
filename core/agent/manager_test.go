@@ -486,22 +486,22 @@ func TestAgentOAuthTokensAreScopedByAgentAndPhase(t *testing.T) {
 	}}
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 
-	discovery, err := m.resolveAuthHeaders(ctx, auth, upstreamCredentialID("agent-one", "discovery"), tokenExchangeCall{})
+	discovery, err := m.resolveAuthHeaders(ctx, auth, upstreamCredentialID("agent-one", "discovery"), runtimeCall{})
 	require.NoError(t, err)
 	require.Equal(t, "Bearer token-1", discovery.Get("Authorization"))
-	cached, err := m.resolveAuthHeaders(ctx, auth, upstreamCredentialID("agent-one", "discovery"), tokenExchangeCall{})
+	cached, err := m.resolveAuthHeaders(ctx, auth, upstreamCredentialID("agent-one", "discovery"), runtimeCall{})
 	require.NoError(t, err)
 	require.Equal(t, "Bearer token-1", cached.Get("Authorization"))
-	runtime, err := m.resolveAuthHeaders(ctx, auth, upstreamCredentialID("agent-one", "runtime"), tokenExchangeCall{})
+	runtime, err := m.resolveAuthHeaders(ctx, auth, upstreamCredentialID("agent-one", "runtime"), runtimeCall{})
 	require.NoError(t, err)
 	require.Equal(t, "Bearer token-2", runtime.Get("Authorization"))
-	otherAgent, err := m.resolveAuthHeaders(ctx, auth, upstreamCredentialID("agent-two", "runtime"), tokenExchangeCall{})
+	otherAgent, err := m.resolveAuthHeaders(ctx, auth, upstreamCredentialID("agent-two", "runtime"), runtimeCall{})
 	require.NoError(t, err)
 	require.Equal(t, "Bearer token-3", otherAgent.Get("Authorization"))
 	require.Equal(t, int64(3), calls.Load())
 
 	auth.OAuth.ClientSecret.Val = "changed-secret"
-	changed, err := m.resolveAuthHeaders(ctx, auth, upstreamCredentialID("agent-one", "discovery"), tokenExchangeCall{})
+	changed, err := m.resolveAuthHeaders(ctx, auth, upstreamCredentialID("agent-one", "discovery"), runtimeCall{})
 	require.NoError(t, err)
 	require.Equal(t, "Bearer token-4", changed.Get("Authorization"))
 	require.Equal(t, int64(4), calls.Load())
@@ -523,7 +523,7 @@ func TestAgentOAuthTokenAccepts2xxStatusCodes(t *testing.T) {
 	}}
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 
-	headers, err := m.resolveAuthHeaders(ctx, auth, upstreamCredentialID("agent-201", "runtime"), tokenExchangeCall{})
+	headers, err := m.resolveAuthHeaders(ctx, auth, upstreamCredentialID("agent-201", "runtime"), runtimeCall{})
 	require.NoError(t, err)
 	require.Equal(t, "Bearer created-token", headers.Get("Authorization"))
 }
@@ -674,14 +674,7 @@ func TestRuntimeRedirectDoesNotLeakManagedHeadersAcrossOrigins(t *testing.T) {
 }
 
 func TestValidateUpstreamAuthRejectsUnsupportedAndIncompleteOAuth(t *testing.T) {
-	for _, authType := range []schemas.MCPAuthType{
-		schemas.MCPAuthTypePerUserOauth,
-		schemas.MCPAuthTypePerUserHeaders,
-	} {
-		t.Run(string(authType), func(t *testing.T) {
-			require.ErrorContains(t, validateUpstreamAuth(&schemas.UpstreamAuth{Type: authType}), "supported types are none, headers, oauth, and token_exchange")
-		})
-	}
+	require.EqualError(t, validateUpstreamAuth(&schemas.UpstreamAuth{Type: schemas.MCPAuthTypePerUserHeaders}), `unsupported Agent Gateway upstream auth type "per_user_headers"; supported types are none, headers, oauth, token_exchange, and per_user_oauth`)
 	require.ErrorContains(t, validateUpstreamAuth(&schemas.UpstreamAuth{Type: schemas.MCPAuthTypeOauth}), "inline client_id and client_secret")
 	require.ErrorContains(t, validateUpstreamAuth(&schemas.UpstreamAuth{Type: schemas.MCPAuthTypeOauth, OAuth: &schemas.UpstreamOAuthConfig{
 		ClientID: schemas.NewSecretVar("client"), ClientSecret: schemas.NewSecretVar("secret"),
@@ -1549,24 +1542,47 @@ func (cachedTokenExchanger) EvictExchangedToken(*schemas.BifrostContext, schemas
 }
 func (cachedTokenExchanger) EvictUserTokensByAgent(string) {}
 
+// cachedUserOAuth answers every per-user token lookup from its cache.
+type cachedUserOAuth struct{}
+
+func (cachedUserOAuth) GetAgentUserAccessToken(context.Context, schemas.MCPAuthMode, string, string) (string, error) {
+	return "signed-in-token", nil
+}
+func (cachedUserOAuth) InitiateAgentUserOAuthFlow(context.Context, string, schemas.AgentOAuthClientSpec, schemas.MCPAuthMode, string) (*schemas.OAuth2FlowInitiation, string, error) {
+	return nil, "", errors.New("unexpected sign-in")
+}
+func (cachedUserOAuth) ReportAgentTokenRejected(context.Context, schemas.MCPAuthMode, string, string, string) error {
+	return nil
+}
+func (cachedUserOAuth) EvictUserTokensByAgent(string) {}
+
 // BenchmarkUpstreamContextTokenExchange measures the upstream context of one
-// proxied call: with static header auth, the path every agent without token
-// exchange takes, and with token_exchange answered from the exchanger's cache.
+// proxied call: with static header auth, the path every agent without a
+// caller-bound auth takes, and with token_exchange and per_user_oauth answered
+// from the provider's cache.
 func BenchmarkUpstreamContextTokenExchange(b *testing.B) {
-	callCtx, _ := a2asrv.NewCallContext(context.Background(), a2asrv.NewServiceParams(http.Header{
+	serviceCtx, _ := a2asrv.NewCallContext(context.Background(), a2asrv.NewServiceParams(http.Header{
 		"Authorization": {"Bearer caller"},
 		"X-Tenant":      {"acme"},
 	}))
+	gateCtx := schemas.NewBifrostContext(serviceCtx, schemas.NoDeadline)
+	gateCtx.SetValue(schemas.BifrostContextKeyGovernanceVirtualKeyID, "vk-1")
+	generation := &clientGeneration{resourceURL: "https://agent.example/a2a"}
 	for name, auth := range map[string]*schemas.UpstreamAuth{
 		"headers":        {Type: schemas.MCPAuthTypeHeaders, Headers: map[string]schemas.SecretVar{"X-Api-Key": *schemas.NewSecretVar("runtime")}},
 		"token_exchange": {Type: schemas.MCPAuthTypeTokenExchange, TokenExchange: &schemas.TokenExchangeConfig{Audience: "api://agent", ClientID: schemas.NewSecretVar("exchange-app")}},
+		"per_user_oauth": {Type: schemas.MCPAuthTypePerUserOauth, PerUserOAuth: &schemas.AgentPerUserOAuth{}},
 	} {
 		b.Run(name, func(b *testing.B) {
 			config := runtimeConfigFromRegistration(schemas.AgentRegistration{Name: "tasks", RuntimeAuth: auth, AllowedCallerHeaders: schemas.WhiteList{"*"}})
-			h := &proxyRequestHandler{manager: &Manager{tokenExchanger: cachedTokenExchanger{}}, config: config}
+			h := &proxyRequestHandler{manager: &Manager{tokenExchanger: cachedTokenExchanger{}, userOAuth: cachedUserOAuth{}}, config: config}
 			b.ReportAllocs()
 			for b.Loop() {
-				if _, err := h.upstreamContext(callCtx); err != nil {
+				// As in forwardUpstream, each call context is a cancelable child of the gate context.
+				callCtx, cancel := context.WithCancel(gateCtx)
+				_, _, err := h.upstreamContext(callCtx, generation)
+				cancel()
+				if err != nil {
 					b.Fatal(err)
 				}
 			}

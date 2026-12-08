@@ -2228,8 +2228,9 @@ var apiSystemWhitelistedRoutes = []string{
 	// not a session token is present, so a repeat logout must not 401 here.
 	"/api/session/logout",
 	"/api/oauth/callback",
-	// Client ID Metadata Document
+	// Client ID Metadata Documents: MCP's and the Agent Gateway's
 	"/api/oauth/client-metadata.json",
+	"/api/oauth/agent-client-metadata.json",
 	"/health",
 	"/login",
 	"/favicon.ico",

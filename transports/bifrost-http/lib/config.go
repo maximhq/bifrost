@@ -489,7 +489,7 @@ func (a *AgentRegistrationFileConfig) validate(isEnterprise bool) error {
 	if a.RuntimeAuth != nil && a.RuntimeAuth.Type == schemas.MCPAuthTypeTokenExchange && !isEnterprise {
 		return errors.New("auth_type 'token_exchange' is not supported")
 	}
-	if err = agent.ValidateTokenExchangeAuth(a.DiscoveryAuth, a.RuntimeAuth, a.ForwardAcceptedCredentialOverridesAuth); err != nil {
+	if err = agent.ValidateCallerBoundAuth(a.DiscoveryAuth, a.RuntimeAuth, a.ForwardAcceptedCredentialOverridesAuth); err != nil {
 		return err
 	}
 	return agent.ValidateCallerHeaderLists(a.AllowedCallerHeaders, a.DeniedCallerHeaders)

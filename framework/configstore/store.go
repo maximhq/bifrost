@@ -452,6 +452,10 @@ type ConfigStore interface {
 	ListAgentRegistrations(ctx context.Context) ([]schemas.AgentRegistration, error)
 	GetAgentRegistration(ctx context.Context, name string) (*schemas.AgentRegistration, error)
 	DeleteAgentRegistration(ctx context.Context, name string) error
+	// CreateAgentOauthClient stores the OAuth client prepared for an agent's
+	// per-user sign-in, refusing with ErrAgentSettingsChanged when the agent no
+	// longer has the card URL and per_user_oauth settings it was prepared from.
+	CreateAgentOauthClient(ctx context.Context, name, agentCardURL string, settings *schemas.AgentPerUserOAuth, client *tables.TableOauthConfig) error
 
 	// Agent Gateway push relay persistence, mirroring agent.PushStore for the
 	// same wrapper-forwarding reason as the registration CRUD above.

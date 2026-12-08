@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+
+	"github.com/maximhq/bifrost/core/schemas"
 )
 
 var ErrNotFound = errors.New("not found")
@@ -68,3 +70,8 @@ func (e *ErrUnresolvedKeys) Error() string {
 
 // ErrOAuthConfigChanged is returned when an oauth config was rebound by another caller first.
 var ErrOAuthConfigChanged = errors.New("oauth config was changed concurrently")
+
+// ErrAgentSettingsChanged is returned when an agent's OAuth client was prepared
+// from settings a registration write has since replaced. It is the core
+// sentinel, so the gateway can answer it without importing this package.
+var ErrAgentSettingsChanged = schemas.ErrAgentOAuthSettingsChanged
