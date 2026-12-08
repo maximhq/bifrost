@@ -144,8 +144,10 @@ AgentUpstreamAuth:
     is not enforced, gets Unauthenticated without a link and must send a virtual key or sign in to Bifrost
     first. It is accepted only on runtime_auth, never on discovery_auth, and is refused together
     with forward_accepted_credential_overrides_auth. Its client_id and client_secret are fully masked in
-    responses; send a masked value back to keep the stored one. They, the client Bifrost prepares and each
-    caller's tokens are encrypted at rest when encryption_key or BIFROST_ENCRYPTION_KEY is set. token_exchange (Bifrost Enterprise with an identity provider that has an
+    responses; send a masked value back to keep the stored one. When encryption_key or BIFROST_ENCRYPTION_KEY
+    is set, they are encrypted at rest on the registration (an agent saved before the key was set keeps them
+    in plain text until it is saved again), as are the prepared client's secret and each caller's tokens; the
+    prepared client's own copy of the client ID is not encrypted. token_exchange (Bifrost Enterprise with an identity provider that has an
     exchange client) exchanges each caller's identity for a token scoped to the agent and sends it as
     Authorization Bearer on every proxied call. It is accepted only on runtime_auth, never on discovery_auth,
     and is refused together with forward_accepted_credential_overrides_auth or while

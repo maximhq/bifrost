@@ -1467,6 +1467,11 @@ def test_token_exchange_client_ids_must_be_set():
         ("the SSO application without a client_id", {"audience": "a", "use_idp_credentials": True}, True),
         ("id_jag with an empty resource_client_id", {"audience": "a", "profile": "id_jag", "resource_client_id": "", "resource_client_secret": "s"}, False),
         ("id_jag with a resource_client_id", {"audience": "a", "profile": "id_jag", "resource_client_id": "app", "resource_client_secret": "s"}, True),
+        # An untyped object with a value field takes its type from its ref (SecretVar.UnmarshalJSON).
+        ("a client_id env reference without a type", {"audience": "a", "client_id": {"value": "", "ref": "env.APP_ID"}}, True),
+        ("id_jag with a resource_client_id vault reference without a type", {"audience": "a", "profile": "id_jag", "resource_client_id": {"value": "", "ref": "vault.app"}, "resource_client_secret": "s"}, True),
+        ("a client_id with an empty value and a plain ref", {"audience": "a", "client_id": {"value": "", "ref": "app"}}, False),
+        ("a client_id with a value and a plain ref", {"audience": "a", "client_id": {"value": "app", "ref": "other"}}, True),
     ]
     wrong = [
         f"{name}: OpenAPI says {'valid' if validator.is_valid(body) else 'invalid'}, server says {'valid' if want else 'invalid'}"
