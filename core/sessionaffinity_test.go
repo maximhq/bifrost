@@ -2492,8 +2492,8 @@ func TestScenarioMaxRetriesChangedLive(t *testing.T) {
 	requireHits(t, u, map[string]int{"sk-a1": 3})
 
 	setMaxRetries(account, provA, 0)
-	if err := client.UpdateProvider(provA); err != nil {
-		t.Fatalf("UpdateProvider: %v", err)
+	if err := client.ReloadProvider(provA); err != nil {
+		t.Fatalf("ReloadProvider: %v", err)
 	}
 	u.clearHits()
 	_, err = scenarioChat(client, sessionCtx(""), provA, "m")

@@ -1162,7 +1162,7 @@ func (s *BifrostHTTPServer) RemoveProvider(ctx context.Context, provider schemas
 		s.Config.ModelCatalog.SetIgnoreProviderCost(provider, false)
 	}()
 	err := s.removeRecord(ctx, livestore.KindProvider, string(provider))
-	if stopErr := s.Client.RemoveProvider(provider); stopErr != nil && !strings.Contains(stopErr.Error(), "not found") {
+	if stopErr := s.Client.RemoveProvider(provider); stopErr != nil {
 		err = errors.Join(err, &lib.SavedNotAppliedError{Err: fmt.Errorf("failed to remove provider %s from client: %w", provider, stopErr)})
 	}
 	if err != nil {

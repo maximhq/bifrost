@@ -8839,7 +8839,7 @@ func loadGlobalProxyConfig(ctx context.Context, config *Config) {
 func (c *Config) RebuildProxyInheritingProviders() error {
 	c.Mu.RLock()
 	client := c.client
-	// Released before UpdateProvider: it calls GetConfigForProvider, which takes RLock.
+	// Released before ReloadProvider: it calls GetConfigForProvider, which takes RLock.
 	c.Mu.RUnlock()
 	var inheriting []schemas.ModelProvider
 	c.LiveStore.Collections.Providers.Range(func(p *registry.Provider) bool {
@@ -8854,7 +8854,7 @@ func (c *Config) RebuildProxyInheritingProviders() error {
 	}
 	var errs []error
 	for _, provider := range inheriting {
-		if err := client.UpdateProvider(provider); err != nil {
+		if err := client.ReloadProvider(provider); err != nil {
 			errs = append(errs, fmt.Errorf("provider %s: %w", provider, err))
 		}
 	}
@@ -9971,7 +9971,7 @@ func (c *Config) UpdateProviderConfig(ctx context.Context, provider schemas.Mode
 	if err := c.refreshProvider(ctx, provider); err != nil {
 		return &SavedNotAppliedError{Err: err}
 	}
-	if err := c.client.UpdateProvider(provider); err != nil {
+	if err := c.client.ReloadProvider(provider); err != nil {
 		return &SavedNotAppliedError{Err: fmt.Errorf("failed to update provider: %w", err)}
 	}
 	logger.Info("Updated configuration for provider: %s", provider)
@@ -10017,7 +10017,7 @@ func (c *Config) AddProviderKey(ctx context.Context, provider schemas.ModelProvi
 	if err := c.refreshRef(ctx, "provider key", livestore.Ref{Kind: livestore.KindProviderKey, ID: key.ID}); err != nil {
 		return &SavedNotAppliedError{Err: err}
 	}
-	if err := c.client.UpdateProvider(provider); err != nil {
+	if err := c.client.ReloadProvider(provider); err != nil {
 		return &SavedNotAppliedError{Err: fmt.Errorf("failed to update provider: %w", err)}
 	}
 	logger.Info("Added key %s to provider: %s", key.ID, provider)
@@ -10050,7 +10050,7 @@ func (c *Config) UpdateProviderKey(ctx context.Context, provider schemas.ModelPr
 	if err := c.refreshRef(ctx, "provider key", livestore.Ref{Kind: livestore.KindProviderKey, ID: keyID}); err != nil {
 		return &SavedNotAppliedError{Err: err}
 	}
-	if err := c.client.UpdateProvider(provider); err != nil {
+	if err := c.client.ReloadProvider(provider); err != nil {
 		return &SavedNotAppliedError{Err: fmt.Errorf("failed to update provider: %w", err)}
 	}
 	logger.Info("Updated key %s for provider: %s", keyID, provider)
@@ -10078,7 +10078,7 @@ func (c *Config) RemoveProviderKey(ctx context.Context, provider schemas.ModelPr
 		return fmt.Errorf("failed to delete provider key from store: %w", err)
 	}
 	followErr := c.refreshRef(ctx, "provider key", livestore.Ref{Kind: livestore.KindProviderKey, ID: keyID, Remove: true})
-	if err := c.client.UpdateProvider(provider); err != nil {
+	if err := c.client.ReloadProvider(provider); err != nil {
 		followErr = errors.Join(followErr, &SavedNotAppliedError{Err: fmt.Errorf("failed to update provider: %w", err)})
 	}
 	if followErr != nil {
