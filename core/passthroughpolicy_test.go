@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/pem"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -886,11 +888,11 @@ func passthroughFamilyClient(t *testing.T, u, bedrockUpstream *passthroughDefaul
 	return scenarioClient(t, account, nil, nil)
 }
 
-// The inference-only default covers the built-in passthrough families beyond OpenAI, Anthropic
-// and Gemini: Vertex publisher, OpenAPI and Interactions paths pass, Bedrock and SageMaker keep
-// their own allowlists, and a provider with no inference table yet (Azure, ElevenLabs, Runware)
-// is left as it was, so a virtual key keeps reaching it. Management, unknown and unclassifiable
-// operations are refused before any key is chosen.
+// The inference-only default covers every built-in passthrough family, not only OpenAI,
+// Anthropic and Gemini: Azure's OpenAI and Foundry Anthropic paths, Vertex publisher, OpenAPI and
+// Interactions paths, ElevenLabs, and Runware's task endpoint, where the task types in the body
+// name the operation. Inference and continuations of the caller's own runs pass; management,
+// unknown and unclassifiable operations are refused before any key is chosen.
 func TestPassthroughVirtualKeyDefaultCoversEveryProviderFamily(t *testing.T) {
 	u := newPassthroughDefaultUpstream(t)
 	bedrockUpstream, bedrockCAPEM := newPassthroughDefaultTLSUpstream(t)
@@ -908,10 +910,37 @@ func TestPassthroughVirtualKeyDefaultCoversEveryProviderFamily(t *testing.T) {
 
 	t.Run("inference and continuations pass", func(t *testing.T) {
 		for _, c := range []passthroughDefaultCase{
-			// No inference table yet for Azure, ElevenLabs and Runware: virtual keys keep reaching them.
 			{provider: schemas.Azure, method: http.MethodPost, path: "/openai/deployments/gpt-4o-mini/chat/completions", wantHit: "POST /openai/deployments/gpt-4o-mini/chat/completions"},
+			{provider: schemas.Azure, method: http.MethodPost, path: "/openai/deployments/text-embedding-3-small/embeddings", wantHit: "POST /openai/deployments/text-embedding-3-small/embeddings"},
+			{provider: schemas.Azure, method: http.MethodPost, path: "/openai/v1/responses", wantHit: "POST /openai/v1/responses"},
+			{provider: schemas.Azure, method: http.MethodGet, path: "/openai/v1/responses/resp_1", wantHit: "GET /openai/v1/responses/resp_1"},
+			{provider: schemas.Azure, method: http.MethodPost, path: "/anthropic/v1/messages", wantHit: "POST /anthropic/v1/messages"},
+			// Every operation Azure serves per deployment.
+			{provider: schemas.Azure, method: http.MethodPost, path: "/openai/deployments/gpt-35-turbo-instruct/completions", wantHit: "POST /openai/deployments/gpt-35-turbo-instruct/completions"},
+			{provider: schemas.Azure, method: http.MethodPost, path: "/openai/deployments/tts/audio/speech", wantHit: "POST /openai/deployments/tts/audio/speech"},
+			{provider: schemas.Azure, method: http.MethodPost, path: "/openai/deployments/whisper/audio/transcriptions", wantHit: "POST /openai/deployments/whisper/audio/transcriptions"},
+			{provider: schemas.Azure, method: http.MethodPost, path: "/openai/deployments/whisper/audio/translations", wantHit: "POST /openai/deployments/whisper/audio/translations"},
+			{provider: schemas.Azure, method: http.MethodPost, path: "/openai/deployments/gpt-image-1/images/generations", wantHit: "POST /openai/deployments/gpt-image-1/images/generations"},
+			{provider: schemas.Azure, method: http.MethodPost, path: "/openai/deployments/gpt-image-1/images/edits", wantHit: "POST /openai/deployments/gpt-image-1/images/edits"},
 			{provider: schemas.Elevenlabs, method: http.MethodPost, path: "/v1/text-to-speech/voice_1", wantHit: "POST /v1/text-to-speech/voice_1"},
+			{provider: schemas.Elevenlabs, method: http.MethodPost, path: "/v1/text-to-speech/voice_1/with-timestamps", wantHit: "POST /v1/text-to-speech/voice_1/with-timestamps"},
+			{provider: schemas.Elevenlabs, method: http.MethodPost, path: "/v1/speech-to-text", wantHit: "POST /v1/speech-to-text"},
+			{provider: schemas.Elevenlabs, method: http.MethodPost, path: "/v1/sound-generation", wantHit: "POST /v1/sound-generation"},
+			{provider: schemas.Elevenlabs, method: http.MethodGet, path: "/v1/models", wantHit: "GET /v1/models"},
 			{provider: schemas.Runware, method: http.MethodPost, path: "/v1", body: "[" + imageTask + "]", wantHit: "POST /"},
+			{provider: schemas.Runware, method: http.MethodPost, path: "/v1", body: `[{"taskType":"videoInference","taskUUID":"5f0e4c1e-0000-4000-8000-000000000002","model":"klingai:5@3","positivePrompt":"waves"}]`, wantHit: "POST /"},
+			{provider: schemas.Runware, method: http.MethodPost, path: "/v1", body: `[{"taskType":"getResponse","taskUUID":"5f0e4c1e-0000-4000-8000-000000000002"}]`, wantHit: "POST /"},
+			{provider: schemas.Runware, method: http.MethodPost, path: "/v1", body: `[{"taskType":"modelSearch","taskUUID":"5f0e4c1e-0000-4000-8000-000000000007","search":"flux"}]`, wantHit: "POST /"},
+			{provider: schemas.Runware, method: http.MethodPost, path: "/v1", body: `[{"taskType":"caption","taskUUID":"5f0e4c1e-0000-4000-8000-000000000010","inputImage":"5f0e4c1e-0000-4000-8000-000000000011"}]`, wantHit: "POST /"},
+			{provider: schemas.Runware, method: http.MethodPost, path: "/v1", body: `[{"taskType":"3dInference","taskUUID":"5f0e4c1e-0000-4000-8000-000000000012"},{"taskType":"upscale","taskUUID":"5f0e4c1e-0000-4000-8000-000000000013"}]`, wantHit: "POST /"},
+			// Runware's documented OpenAI- and Anthropic-compatible inference routes.
+			{provider: schemas.Runware, method: http.MethodPost, path: "/v1/chat/completions", wantHit: "POST /chat/completions"},
+			{provider: schemas.Runware, method: http.MethodPost, path: "/v1/responses", wantHit: "POST /responses"},
+			{provider: schemas.Runware, method: http.MethodPost, path: "/responses", wantHit: "POST /responses"},
+			{provider: schemas.Runware, method: http.MethodPost, path: "/v1/messages", wantHit: "POST /messages"},
+			// Runware's decision models answer typed questions about a state.
+			{provider: schemas.Runware, method: http.MethodPost, path: "/v1/decisions", wantHit: "POST /decisions"},
+			{provider: schemas.Runware, method: http.MethodPost, path: "/decisions", wantHit: "POST /decisions"},
 			{provider: schemas.Vertex, method: http.MethodPost, apiVersion: "v1", path: vertexModels + ":generateContent", wantProviderError: "project ID is not set"},
 			{provider: schemas.Vertex, method: http.MethodPost, apiVersion: "v1", path: vertexModels + ":countTokens", wantProviderError: "project ID is not set"},
 			{provider: schemas.Vertex, method: http.MethodPost, apiVersion: "v1", path: vertexBase + "/publishers/anthropic/models/claude-sonnet-4-5:rawPredict", wantProviderError: "project ID is not set"},
@@ -951,6 +980,25 @@ func TestPassthroughVirtualKeyDefaultCoversEveryProviderFamily(t *testing.T) {
 
 	t.Run("management and unknown operations are refused", func(t *testing.T) {
 		for _, c := range []passthroughDefaultCase{
+			{provider: schemas.Azure, method: http.MethodGet, path: "/openai/files"},
+			{provider: schemas.Azure, method: http.MethodPost, path: "/openai/v1/files"},
+			{provider: schemas.Azure, method: http.MethodPost, path: "/openai/fine_tuning/jobs"},
+			{provider: schemas.Azure, method: http.MethodPost, path: "/openai/batches"},
+			{provider: schemas.Azure, method: http.MethodGet, path: "/openai/deployments"},
+			{provider: schemas.Elevenlabs, method: http.MethodDelete, path: "/v1/voices/voice_1"},
+			{provider: schemas.Elevenlabs, method: http.MethodPost, path: "/v1/voices/add"},
+			{provider: schemas.Elevenlabs, method: http.MethodGet, path: "/v1/history"},
+			{provider: schemas.Elevenlabs, method: http.MethodGet, path: "/v1/user"},
+			{provider: schemas.Elevenlabs, method: http.MethodPost, path: "/v1/dubbing"},
+			{provider: schemas.Runware, method: http.MethodPost, path: "/v1", body: `[{"taskType":"modelUpload","taskUUID":"5f0e4c1e-0000-4000-8000-000000000003","category":"checkpoint","air":"acme:1@1","downloadURL":"https://example.com/m.safetensors"}]`},
+			{provider: schemas.Runware, method: http.MethodPost, path: "/v1", body: "[" + imageTask + `,{"taskType":"modelUpload","taskUUID":"5f0e4c1e-0000-4000-8000-000000000004","air":"acme:1@1"}]`},
+			{provider: schemas.Runware, method: http.MethodPost, path: "/v1", body: `[{"taskUUID":"5f0e4c1e-0000-4000-8000-000000000005","positivePrompt":"teapot"}]`},
+			{provider: schemas.Runware, method: http.MethodPost, path: "/v1", body: `[{"taskType":"accountManagement","taskUUID":"5f0e4c1e-0000-4000-8000-000000000006","operation":"getDetails"}]`},
+			{provider: schemas.Runware, method: http.MethodPost, path: "/v1", body: `not json`},
+			{provider: schemas.Runware, method: http.MethodPost, path: "/v1", body: `[{"taskType":"imageUpload","taskUUID":"5f0e4c1e-0000-4000-8000-000000000008","image":"data:image/png;base64,AA=="}]`},
+			// A repeated taskType could show the gate one task type and the upstream another.
+			{provider: schemas.Runware, method: http.MethodPost, path: "/v1", body: `[{"taskType":"imageInference","taskType":"modelUpload","taskUUID":"5f0e4c1e-0000-4000-8000-000000000009"}]`},
+			{provider: schemas.Runware, method: http.MethodPost, path: "/v1", body: `[]`},
 			{provider: schemas.Vertex, method: http.MethodPost, apiVersion: "v1", path: vertexBase + "/cachedContents"},
 			{provider: schemas.Vertex, method: http.MethodPost, apiVersion: "v1", path: vertexBase + "/batchPredictionJobs"},
 			{provider: schemas.Vertex, method: http.MethodPost, apiVersion: "v1", path: vertexBase + "/tuningJobs"},
@@ -973,6 +1021,23 @@ func TestPassthroughVirtualKeyDefaultCoversEveryProviderFamily(t *testing.T) {
 			// Vertex documents v1 and v1beta1; v1beta is the Gemini API's version.
 			{provider: schemas.Vertex, method: http.MethodPost, apiVersion: "v1beta", path: vertexModels + ":generateContent"},
 			{provider: schemas.Vertex, method: http.MethodPost, apiVersion: "v1beta", path: vertexBase + "/endpoints/openapi/chat/completions"},
+			// Runware: an array of tasks is the only documented envelope, task types match their
+			// documented casing exactly, and a key repeated in any letter case is refused.
+			{provider: schemas.Runware, method: http.MethodPost, path: "/v1", body: imageTask},
+			{provider: schemas.Runware, method: http.MethodPost, path: "/v1", body: `[{"taskType":"ImageInference","taskUUID":"5f0e4c1e-0000-4000-8000-000000000014"}]`},
+			{provider: schemas.Runware, method: http.MethodPost, path: "/v1", body: `[{"taskType":"imageInference","TaskType":"modelUpload","taskUUID":"5f0e4c1e-0000-4000-8000-000000000015"}]`},
+			{provider: schemas.Runware, method: http.MethodPost, path: "/v1", body: `[{"taskType":"photoMaker","taskUUID":"5f0e4c1e-0000-4000-8000-000000000016"}]`},
+			{provider: schemas.Runware, method: http.MethodPost, path: "/v1", body: `[{"taskType":"imageCaption","taskUUID":"5f0e4c1e-0000-4000-8000-000000000017"}]`},
+			{provider: schemas.Runware, method: http.MethodPost, path: "/v1", body: `[{"taskType":"getTaskDetails","taskUUID":"5f0e4c1e-0000-4000-8000-000000000018"}]`},
+			{provider: schemas.Runware, method: http.MethodPost, path: "/v1", body: `[{"taskType":"mediaStorage","taskUUID":"5f0e4c1e-0000-4000-8000-000000000019"}]`},
+			{provider: schemas.Runware, method: http.MethodPost, path: "/v1", body: `[{"taskType":"authentication","apiKey":"caller-key"}]`},
+			// A host override on the public request does not exempt a Runware task.
+			{provider: schemas.Runware, method: http.MethodPost, path: "/v1", upstream: u.srv.URL, body: `[{"taskType":"modelUpload","taskUUID":"5f0e4c1e-0000-4000-8000-000000000020","air":"acme:1@1"}]`},
+			// Azure serves neither moderations nor image variations, on any path.
+			{provider: schemas.Azure, method: http.MethodPost, path: "/openai/deployments/gpt-4o-mini/images/variations"},
+			{provider: schemas.Azure, method: http.MethodPost, path: "/openai/deployments/gpt-4o-mini/moderations"},
+			{provider: schemas.Azure, method: http.MethodPost, path: "/openai/v1/moderations"},
+			{provider: schemas.Azure, method: http.MethodPost, path: "/openai/v1/images/variations"},
 		} {
 			t.Run(string(c.provider)+" "+c.method+" "+c.apiVersion+c.path+" "+c.body, func(t *testing.T) {
 				sendPassthroughDefault(t, client, u, virtualKeyCaller(), c, false)
@@ -1081,6 +1146,197 @@ func TestPassthroughRefusalNamesWhatToChange(t *testing.T) {
 			}
 			if msg := bifrostErr.Error.Message; !strings.Contains(msg, tc.want) || strings.Contains(msg, tc.mustMiss) {
 				t.Fatalf("message %q, want it to contain %q and not %q", msg, tc.want, tc.mustMiss)
+			}
+		})
+	}
+}
+
+// passthroughWireRecorder stands in for every provider host: an HTTP CONNECT proxy tunnels each
+// provider connection to one TLS server, which records the method, host and path the provider
+// actually built (version segment included) and answers a Google OAuth refresh with a token.
+type passthroughWireRecorder struct {
+	proxy *httptest.Server
+	mu    sync.Mutex
+	hits  []string
+}
+
+// newPassthroughWireRecorder starts the TLS recorder and the CONNECT proxy in front of it.
+func newPassthroughWireRecorder(t *testing.T) *passthroughWireRecorder {
+	t.Helper()
+	r := &passthroughWireRecorder{}
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if req.Host == "oauth2.googleapis.com" {
+			_, _ = w.Write([]byte(`{"access_token":"fixture-token","token_type":"Bearer","expires_in":3600}`))
+			return
+		}
+		r.mu.Lock()
+		r.hits = append(r.hits, req.Method+" "+req.Host+req.URL.Path)
+		r.mu.Unlock()
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	t.Cleanup(upstream.Close)
+	r.proxy = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Method != http.MethodConnect {
+			http.Error(w, "CONNECT only", http.StatusMethodNotAllowed)
+			return
+		}
+		target, err := net.Dial("tcp", upstream.Listener.Addr().String())
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		client, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			target.Close()
+			return
+		}
+		_, _ = client.Write([]byte("HTTP/1.1 200 Connection established\r\n\r\n"))
+		go func() { _, _ = io.Copy(target, client); target.Close() }()
+		go func() { _, _ = io.Copy(client, target); client.Close() }()
+	}))
+	t.Cleanup(r.proxy.Close)
+	return r
+}
+
+// take returns the recorded hits and clears them.
+func (r *passthroughWireRecorder) take() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	got := r.hits
+	r.hits = nil
+	return got
+}
+
+// An allowed route must reach the provider's real host as the provider builds it, not only pass the
+// gate: one call per path-building family goes from a virtual key through core to the recorder,
+// which shows the effective method, host, version and path. Providers keep their default hosts;
+// only the network path is redirected, and fixture credentials stand in for real ones.
+func TestPassthroughVirtualKeyDefaultSendsAllowedRoutesUpstream(t *testing.T) {
+	rec := newPassthroughWireRecorder(t)
+	account := NewMockAccount()
+	keys := map[schemas.ModelProvider]schemas.Key{
+		schemas.OpenAI:     scenarioKey("openai", 1),
+		schemas.Anthropic:  scenarioKey("anthropic", 1),
+		schemas.Gemini:     scenarioKey("gemini", 1),
+		schemas.Elevenlabs: scenarioKey("elevenlabs", 1),
+		schemas.Runware:    scenarioKey("runware", 1),
+	}
+	azure := scenarioKey("azure", 1)
+	azure.AzureKeyConfig = &schemas.AzureKeyConfig{Endpoint: *schemas.NewSecretVar("https://fixture.openai.azure.com")}
+	keys[schemas.Azure] = azure
+	vertex := scenarioKey("vertex", 1)
+	vertex.VertexKeyConfig = &schemas.VertexKeyConfig{
+		ProjectID:       *schemas.NewSecretVar("proj"),
+		Region:          *schemas.NewSecretVar("us-central1"),
+		AuthCredentials: *schemas.NewSecretVar(`{"type":"authorized_user","client_id":"fixture","client_secret":"fixture","refresh_token":"fixture"}`),
+	}
+	keys[schemas.Vertex] = vertex
+	bedrock := schemas.Key{ID: "bedrock", Name: "bedrock", Models: schemas.WhiteList{"*"}, Weight: 1, BedrockKeyConfig: &schemas.BedrockKeyConfig{
+		AccessKey: *schemas.NewSecretVar("AKIAFIXTURE"), SecretKey: *schemas.NewSecretVar("fixture-secret"), Region: schemas.NewSecretVar("us-east-1"),
+	}}
+	keys[schemas.Bedrock] = bedrock
+	sagemaker := schemas.Key{ID: "sagemaker", Name: "sagemaker", Models: schemas.WhiteList{"*"}, Weight: 1, SageMakerKeyConfig: &schemas.SageMakerKeyConfig{
+		AccessKey: *schemas.NewSecretVar("AKIAFIXTURE"), SecretKey: *schemas.NewSecretVar("fixture-secret"), Region: schemas.NewSecretVar("us-east-1"),
+	}}
+	keys[schemas.SageMaker] = sagemaker
+	for provider, key := range keys {
+		account.AddProvider(provider, 2, 16)
+		account.SetKeysForProvider(provider, []schemas.Key{key})
+	}
+	account.mu.Lock()
+	for _, config := range account.configs {
+		config.NetworkConfig.MaxRetries = 0
+		config.NetworkConfig.InsecureSkipVerify = true
+		config.ProxyConfig = &schemas.ProxyConfig{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar(rec.proxy.URL)}
+	}
+	account.mu.Unlock()
+	client := scenarioClient(t, account, nil, nil)
+
+	const vertexProject = "/projects/proj/locations/us-central1"
+	for _, tc := range []struct {
+		provider   schemas.ModelProvider
+		method     string
+		apiVersion string
+		path       string
+		body       string
+		want       string
+	}{
+		{schemas.OpenAI, http.MethodPost, "", "/v1/chat/completions", "", "POST api.openai.com/v1/chat/completions"},
+		{schemas.Azure, http.MethodPost, "", "/openai/deployments/gpt-4o-mini/chat/completions", "", "POST fixture.openai.azure.com/openai/deployments/gpt-4o-mini/chat/completions"},
+		{schemas.Anthropic, http.MethodPost, "", "/v1/messages", "", "POST api.anthropic.com/v1/messages"},
+		{schemas.Gemini, http.MethodPost, "v1beta", "/models/gemini-2.5-flash:generateContent", "", "POST generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"},
+		{schemas.Vertex, http.MethodPost, "v1", vertexProject + "/publishers/google/models/gemini-2.5-flash:generateContent", "", "POST us-central1-aiplatform.googleapis.com/v1" + vertexProject + "/publishers/google/models/gemini-2.5-flash:generateContent"},
+		{schemas.Vertex, http.MethodGet, "v1beta1", vertexProject + "/interactions/int_1", "", "GET us-central1-aiplatform.googleapis.com/v1beta1" + vertexProject + "/interactions/int_1"},
+		{schemas.Bedrock, http.MethodPost, "", "/knowledgebases/KB1/retrieve", "", "POST bedrock-agent-runtime.us-east-1.amazonaws.com/knowledgebases/KB1/retrieve"},
+		{schemas.SageMaker, http.MethodPost, "", "/endpoints/ep1/invocations", "", "POST runtime.sagemaker.us-east-1.amazonaws.com/endpoints/ep1/invocations"},
+		{schemas.Elevenlabs, http.MethodPost, "", "/v1/text-to-speech/voice_1", "", "POST api.elevenlabs.io/v1/text-to-speech/voice_1"},
+		{schemas.Runware, http.MethodPost, "", "/v1/decisions", `{"model":"typesafe:jev@1"}`, "POST api.runware.ai/v1/decisions"},
+		{schemas.Runware, http.MethodPost, "", "/v1", `[{"taskType":"imageInference","taskUUID":"5f0e4c1e-0000-4000-8000-000000000001","model":"runware:100@1","positivePrompt":"teapot"}]`, "POST api.runware.ai/v1"},
+	} {
+		t.Run(fmt.Sprintf("%s %s %s", tc.provider, tc.method, tc.path), func(t *testing.T) {
+			body := tc.body
+			if body == "" {
+				body = `{}`
+			}
+			req := &schemas.BifrostPassthroughRequest{Method: tc.method, APIVersion: tc.apiVersion, Path: tc.path, Body: []byte(body),
+				SafeHeaders: map[string]string{"content-type": "application/json"}}
+			if _, bifrostErr := client.Passthrough(virtualKeyCaller(), tc.provider, req); bifrostErr != nil {
+				t.Fatalf("passthrough failed: %s (upstream saw %v)", bifrostErr.GetErrorString(), rec.take())
+			}
+			if got := rec.take(); len(got) != 1 || got[0] != tc.want {
+				t.Fatalf("upstream saw %v, want [%s]", got, tc.want)
+			}
+		})
+	}
+}
+
+// The ChatGPT Codex surface is the one request a virtual key sends on its own credential, and the
+// decision depends only on that request: an operator header configured on the provider does not
+// change it. The call reaches chatgpt.com as the provider builds it; another ChatGPT route is
+// refused before anything is sent.
+func TestPassthroughCodexTrustIgnoresOperatorHeaders(t *testing.T) {
+	rec := newPassthroughWireRecorder(t)
+	account := NewMockAccount()
+	account.AddProvider(schemas.OpenAI, 2, 16)
+	account.SetKeysForProvider(schemas.OpenAI, []schemas.Key{scenarioKey("openai", 1)})
+	account.mu.Lock()
+	config := account.configs[schemas.OpenAI]
+	config.NetworkConfig.MaxRetries = 0
+	config.NetworkConfig.InsecureSkipVerify = true
+	config.NetworkConfig.ExtraHeaders = map[string]schemas.SecretVar{"X-Api-Key": *schemas.NewSecretVar("sk-operator")}
+	config.ProxyConfig = &schemas.ProxyConfig{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar(rec.proxy.URL)}
+	account.mu.Unlock()
+	client := scenarioClient(t, account, nil, nil)
+
+	for _, tc := range []struct {
+		name, method, path, want string
+	}{
+		{"codex responses", http.MethodPost, schemas.ChatGPTCodexResponsesPath, "POST chatgpt.com" + schemas.ChatGPTCodexResponsesPath},
+		{"codex models", http.MethodGet, schemas.ChatGPTCodexModelsPath, "GET chatgpt.com" + schemas.ChatGPTCodexModelsPath},
+		{"another chatgpt route", http.MethodGet, "/backend-api/conversations", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := virtualKeyCaller()
+			ctx.SetValue(schemas.BifrostContextKeySkipKeySelection, true)
+			req := &schemas.BifrostPassthroughRequest{Method: tc.method, Path: tc.path, UpstreamURL: schemas.ChatGPTUpstreamURL, Body: []byte(`{}`),
+				SafeHeaders: map[string]string{"authorization": "Bearer chatgpt-token", "content-type": "application/json"}}
+			_, bifrostErr := client.Passthrough(ctx, schemas.OpenAI, req)
+			got := rec.take()
+			if tc.want == "" {
+				if bifrostErr == nil || bifrostErr.Error == nil || bifrostErr.Error.Code == nil || *bifrostErr.Error.Code != "passthrough_route_not_allowed" {
+					t.Fatalf("error %+v, want passthrough_route_not_allowed", bifrostErr)
+				}
+				if len(got) != 0 {
+					t.Fatalf("upstream saw %v, want nothing", got)
+				}
+				return
+			}
+			if bifrostErr != nil {
+				t.Fatalf("passthrough failed: %s (upstream saw %v)", bifrostErr.GetErrorString(), got)
+			}
+			if len(got) != 1 || got[0] != tc.want {
+				t.Fatalf("upstream saw %v, want [%s]", got, tc.want)
 			}
 		})
 	}

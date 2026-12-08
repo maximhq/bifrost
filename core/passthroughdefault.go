@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/tidwall/gjson"
 )
 
 // passthroughDefaultRoute is one inference route a virtual-key caller may reach on a built-in
@@ -52,11 +53,26 @@ var (
 		passthroughRoutes(http.MethodGet, "/responses/*", "/responses/*/input_items", "/videos/*", "/videos/*/content"),
 		passthroughRoutes(http.MethodDelete, "/responses/*"),
 	)
+	// openAIDeploymentOps are the OpenAI calls Azure also serves per deployment
+	// (https://learn.microsoft.com/en-us/azure/ai-foundry/openai/reference and reference-preview).
+	openAIDeploymentOps = passthroughRoutes(http.MethodPost, "/chat/completions", "/completions", "/embeddings",
+		"/audio/speech", "/audio/transcriptions", "/audio/translations", "/images/generations", "/images/edits")
+	// openAISharedRoutes are the OpenAI routes Azure's /openai/v1 API serves too.
+	openAISharedRoutes = joinPassthroughRoutes("", openAIDeploymentOps, openAIResponsesAndVideoOps,
+		passthroughRoutes(http.MethodGet, "/models", "/models/*"))
 	// openAIDefaultRoutes is relative to the API root: the provider adds "/v1" back.
-	openAIDefaultRoutes = joinPassthroughRoutes("", openAIResponsesAndVideoOps,
-		passthroughRoutes(http.MethodPost, "/chat/completions", "/completions", "/embeddings", "/audio/speech",
-			"/audio/transcriptions", "/audio/translations", "/images/generations", "/images/edits", "/moderations", "/images/variations"),
-		passthroughRoutes(http.MethodGet, "/models", "/models/*"),
+	openAIDefaultRoutes = joinPassthroughRoutes("", openAISharedRoutes,
+		passthroughRoutes(http.MethodPost, "/moderations", "/images/variations"))
+	// azureDefaultRoutes holds the OpenAI routes under the versionless /openai/v1 API (Azure
+	// serves neither moderations nor image variations), the Responses and video routes in the
+	// /openai form the Azure SDK sends (the provider rewrites them onto /openai/v1), the
+	// per-deployment calls, the model list and Foundry's Messages.
+	azureDefaultRoutes = joinPassthroughRoutes("",
+		joinPassthroughRoutes("/openai/v1", openAISharedRoutes),
+		joinPassthroughRoutes("/openai", openAIResponsesAndVideoOps),
+		joinPassthroughRoutes("/openai/deployments/*", openAIDeploymentOps),
+		passthroughRoutes(http.MethodGet, "/openai/models"),
+		passthroughRoutes(http.MethodPost, "/anthropic/v1/messages", "/anthropic/v1/messages/count_tokens"),
 	)
 	anthropicDefaultRoutes = joinPassthroughRoutes("/v1",
 		passthroughRoutes(http.MethodPost, "/messages", "/messages/count_tokens", "/complete"),
@@ -89,7 +105,30 @@ var (
 		joinPassthroughRoutes("/endpoints", passthroughRoutes(http.MethodPost, "/*:generateContent", "/*:streamGenerateContent", "/*:countTokens", "/*:predict", "/*:rawPredict", "/*:streamRawPredict")),
 		passthroughRoutes(http.MethodPost, "/endpoints/openapi/chat/completions"),
 	)
+	elevenlabsDefaultRoutes = joinPassthroughRoutes("/v1",
+		passthroughRoutes(http.MethodPost, "/text-to-speech/*", "/text-to-speech/*/stream", "/text-to-speech/*/with-timestamps",
+			"/text-to-speech/*/stream/with-timestamps", "/text-to-dialogue", "/text-to-dialogue/stream",
+			"/text-to-dialogue/with-timestamps", "/text-to-dialogue/stream/with-timestamps", "/speech-to-text",
+			"/sound-generation", "/speech-to-speech/*", "/speech-to-speech/*/stream", "/audio-isolation", "/audio-isolation/stream"),
+		passthroughRoutes(http.MethodGet, "/models"),
+	)
+	// runwareDefaultRoutes are Runware's OpenAI- and Anthropic-compatible inference routes and its
+	// decision models (https://runware.ai/docs/tools/compatible-apis#decisions); its task endpoint
+	// ("/" and "/v1", or no path at all) is classified by the task types in the body instead.
+	runwareDefaultRoutes = passthroughRoutes(http.MethodPost, "/chat/completions", "/responses", "/messages",
+		"/decisions", "/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/decisions")
 )
+
+// runwareInferenceTaskTypes are the documented Runware task types (exact casing, from the taskType
+// enum at https://runware.ai/docs/models-api/task-polling) that run or poll a generation, plus
+// modelSearch, which reads the public model catalog. authentication, modelUpload, imageUpload,
+// mediaStorage, accountManagement, training, tools, getTaskDetails, ping and every other spelling
+// are management, account-wide or unclassifiable.
+var runwareInferenceTaskTypes = map[string]struct{}{
+	"imageInference": {}, "videoInference": {}, "audioInference": {}, "textInference": {}, "3dInference": {},
+	"caption": {}, "controlNetPreprocess": {}, "imageMasking": {}, "promptEnhance": {}, "removeBackground": {},
+	"upscale": {}, "vectorize": {}, "getResponse": {}, "modelSearch": {},
+}
 
 // passthroughMethodOverrideHeaders are the headers some APIs (Google's among them) read to run a
 // call as another method than the one it was sent with; the relay drops the same set.
@@ -102,7 +141,8 @@ var passthroughMethodOverrideHeaders = [...]string{"x-http-method-override", "x-
 // on every provider, custom ones included, so the upstream runs the checked operation at the
 // configured destination; a custom provider (which opts in with its own policy) is otherwise left
 // alone, and a built-in one forwards only the inference routes of its base type at baseURL. Time O(R*S + H + U)
-// for the R routes of the base type, S path segments, H forwarded headers and U bytes of baseURL; no allocation.
+// for the R routes of the base type, S path segments, H forwarded headers and U bytes of baseURL; no allocation except
+// for a Runware task body, which is parsed once.
 func passthroughDefaultRefuses(ctx *schemas.BifrostContext, custom *schemas.CustomProviderConfig, baseProvider schemas.ModelProvider, baseURL string, req *schemas.BifrostPassthroughRequest) bool {
 	if !callerHoldsVirtualKey(ctx) || passthroughCodexTrusted(ctx, baseProvider, req) {
 		return false
@@ -193,16 +233,20 @@ func callerHoldsVirtualKey(ctx *schemas.BifrostContext) bool {
 }
 
 // passthroughInferenceRouteAllowed reports whether req is an inference route of provider at baseURL.
-// Bedrock and SageMaker forward only runtime operations; Azure, ElevenLabs and Runware have no table yet and
-// stay as they were. A provider outside the table forwards nothing.
+// Bedrock and SageMaker forward only their runtime operations, so they are inference by nature. A provider
+// outside the table forwards nothing.
 func passthroughInferenceRouteAllowed(provider schemas.ModelProvider, baseURL string, req *schemas.BifrostPassthroughRequest) bool {
 	switch provider {
-	case schemas.Bedrock, schemas.SageMaker, schemas.Azure, schemas.Elevenlabs, schemas.Runware:
+	case schemas.Bedrock, schemas.SageMaker:
 		return true
 	case schemas.OpenAI:
 		return req.APIVersion == "" && matchPassthroughDefaultRoutes(openAIDefaultRoutes, req.Method, trimPassthroughVersionSegment(req.Path))
+	case schemas.Azure:
+		return req.APIVersion == "" && matchPassthroughDefaultRoutes(azureDefaultRoutes, req.Method, req.Path)
 	case schemas.Anthropic:
 		return req.APIVersion == "" && matchPassthroughDefaultRoutes(anthropicDefaultRoutes, req.Method, req.Path)
+	case schemas.Elevenlabs:
+		return req.APIVersion == "" && matchPassthroughDefaultRoutes(elevenlabsDefaultRoutes, req.Method, req.Path)
 	case schemas.Gemini:
 		switch geminiPassthroughVersion(baseURL, req.APIVersion) {
 		case "", "v1beta":
@@ -214,6 +258,14 @@ func passthroughInferenceRouteAllowed(provider schemas.ModelProvider, baseURL st
 		return false
 	case schemas.Vertex:
 		return vertexInferenceRouteAllowed(req)
+	case schemas.Runware:
+		if req.APIVersion != "" {
+			return false
+		}
+		if req.Path == "" || req.Path == "/" || req.Path == "/v1" {
+			return req.Method == http.MethodPost && runwareTasksAreInference(req.Body)
+		}
+		return matchPassthroughDefaultRoutes(runwareDefaultRoutes, req.Method, req.Path)
 	}
 	return false
 }
@@ -315,6 +367,54 @@ func matchPassthroughDefaultSegment(pattern, segment string) bool {
 	}
 	suffix := pattern[1:]
 	return len(segment) > len(suffix) && strings.HasSuffix(segment, suffix)
+}
+
+// runwareTasksAreInference reports whether a Runware task body, a JSON array of tasks (the only
+// envelope Runware documents), runs only inference task types. An empty, unparsable or streamed
+// (nil) body, a bare object and an empty array are not classifiable and are refused.
+func runwareTasksAreInference(body []byte) bool {
+	if len(body) == 0 || !gjson.ValidBytes(body) {
+		return false
+	}
+	root := gjson.ParseBytes(body)
+	if !root.IsArray() {
+		return false
+	}
+	tasks, ok := 0, true
+	root.ForEach(func(_, task gjson.Result) bool {
+		tasks++
+		ok = runwareTaskIsInference(task)
+		return ok
+	})
+	return ok && tasks > 0
+}
+
+// runwareTaskIsInference reports whether task is an object with exactly one taskType key, in any
+// letter case, holding a string that names an inference task type. A repeated key could show the
+// gate one task type and a case-insensitive upstream parser another.
+func runwareTaskIsInference(task gjson.Result) bool {
+	if !task.IsObject() {
+		return false
+	}
+	seen := 0
+	taskType := ""
+	task.ForEach(func(key, value gjson.Result) bool {
+		if !strings.EqualFold(key.String(), "taskType") {
+			return true
+		}
+		seen++
+		if value.Type != gjson.String {
+			seen = 2
+			return false
+		}
+		taskType = value.Str
+		return seen == 1
+	})
+	if seen != 1 {
+		return false
+	}
+	_, ok := runwareInferenceTaskTypes[taskType]
+	return ok
 }
 
 // newPassthroughDefaultRouteNotAllowedError names the refused route and what to change.
