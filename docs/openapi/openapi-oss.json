@@ -91937,6 +91937,16 @@
               }
             }
           },
+          "409": {
+            "description": "`client ID \"<id>\" is already linked to agent \"<name>\"`: idp_client_id is linked to another registration (`... to another agent` when that registration could not be read).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "Internal server error",
             "content": {
@@ -92120,7 +92130,7 @@
       "put": {
         "operationId": "agent_put",
         "summary": "Replace agent",
-        "description": "Replace the full registration. agent_card_url and enabled must be supplied. Omitted optional fields are cleared, except allowed_caller_headers and denied_caller_headers, which keep their stored values. A masked secret placeholder preserves its stored value.",
+        "description": "Replace the full registration. agent_card_url and enabled must be supplied. Omitted optional fields are cleared, except allowed_caller_headers, denied_caller_headers and idp_client_id, which keep their stored values. A masked secret placeholder preserves its stored value.",
         "tags": [
           "Agent Gateway"
         ],
@@ -92175,6 +92185,16 @@
           },
           "404": {
             "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`client ID \"<id>\" is already linked to agent \"<name>\"`: idp_client_id is linked to another registration (`... to another agent` when that registration could not be read).",
             "content": {
               "application/json": {
                 "schema": {
@@ -93383,6 +93403,15 @@
             "description": "Accepts repeated parameters or comma-separated values."
           },
           {
+            "name": "calling_agent_client_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Operations whose caller's identity-provider token was issued to this client (the calling agent). Accepts repeated parameters or comma-separated values. Every value is split on commas, a URL-encoded comma included, so a client ID that contains a comma cannot be matched."
+          },
+          {
             "name": "event_type",
             "in": "query",
             "required": false,
@@ -93850,6 +93879,15 @@
             "description": "Accepts repeated parameters or comma-separated values."
           },
           {
+            "name": "calling_agent_client_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Operations whose caller's identity-provider token was issued to this client (the calling agent). Accepts repeated parameters or comma-separated values. Every value is split on commas, a URL-encoded comma included, so a client ID that contains a comma cannot be matched."
+          },
+          {
             "name": "event_type",
             "in": "query",
             "required": false,
@@ -94143,6 +94181,15 @@
               "type": "string"
             },
             "description": "Accepts repeated parameters or comma-separated values."
+          },
+          {
+            "name": "calling_agent_client_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Operations whose caller's identity-provider token was issued to this client (the calling agent). Accepts repeated parameters or comma-separated values. Every value is split on commas, a URL-encoded comma included, so a client ID that contains a comma cannot be matched."
           },
           {
             "name": "event_type",
@@ -94440,6 +94487,15 @@
             "description": "Accepts repeated parameters or comma-separated values."
           },
           {
+            "name": "calling_agent_client_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Operations whose caller's identity-provider token was issued to this client (the calling agent). Accepts repeated parameters or comma-separated values. Every value is split on commas, a URL-encoded comma included, so a client ID that contains a comma cannot be matched."
+          },
+          {
             "name": "event_type",
             "in": "query",
             "required": false,
@@ -94659,7 +94715,7 @@
             "schema": {
               "type": "string"
             },
-            "description": "Comma-separated users, virtual_keys, teams, customers, business_units, or projects. Omit to return all dimensions."
+            "description": "Comma-separated users, virtual_keys, teams, customers, business_units, projects, or calling_agents. Omit to return all dimensions."
           },
           {
             "name": "q",
@@ -100060,6 +100116,11 @@
               "type": "string"
             },
             "description": "Virtual key IDs granted access to the agent. Empty and duplicate IDs are rejected."
+          },
+          "idp_client_id": {
+            "type": "string",
+            "pattern": "^\\s*[^\\s\\x00-\\x1f\\x7f-\\x9f]{0,255}\\s*$",
+            "description": "The identity-provider client ID this agent uses when it calls Bifrost on a user's behalf. Agent Logs name this agent as the calling agent on calls whose identity-provider token was issued to this client. Bifrost Enterprise only: any other build answers 400 \"idp_client_id is not supported\" for a non-empty value. Surrounding whitespace is trimmed; the value must have no spaces or control characters. Unique across registrations: a client ID another agent already links is refused with 409. Omit or send an empty string to link no client.\n"
           }
         },
         "required": [
@@ -100635,13 +100696,18 @@
               "type": "string"
             },
             "description": "Virtual key IDs granted access to the agent. Empty and duplicate IDs are rejected."
+          },
+          "idp_client_id": {
+            "type": "string",
+            "pattern": "^\\s*[^\\s\\x00-\\x1f\\x7f-\\x9f]{0,255}\\s*$",
+            "description": "The identity-provider client ID this agent uses when it calls Bifrost on a user's behalf. Agent Logs name this agent as the calling agent on calls whose identity-provider token was issued to this client. Bifrost Enterprise only: any other build answers 400 \"idp_client_id is not supported\" for a non-empty value. Surrounding whitespace is trimmed; the value must have no spaces or control characters. Unique across registrations: a client ID another agent already links is refused with 409. Omit to keep the stored value; send an empty string to clear it.\n"
           }
         },
         "required": [
           "agent_card_url",
           "enabled"
         ],
-        "description": "Full replacement. Omitted optional fields are cleared, except allowed_caller_headers and denied_caller_headers, which keep their stored values when omitted. Masked credential placeholders preserve stored secrets."
+        "description": "Full replacement. Omitted optional fields are cleared, except allowed_caller_headers, denied_caller_headers and idp_client_id, which keep their stored values when omitted. Masked credential placeholders preserve stored secrets."
       },
       "AgentInspectRequest": {
         "type": "object",
@@ -101260,6 +101326,10 @@
             },
             "description": "Virtual key IDs granted access to the agent. Empty and duplicate IDs are rejected."
           },
+          "idp_client_id": {
+            "type": "string",
+            "description": "The identity-provider client ID linked to this agent (Bifrost Enterprise). Omitted when none is linked. Client IDs are not secret and are returned as stored."
+          },
           "created_at": {
             "type": "string",
             "format": "date-time"
@@ -101617,6 +101687,14 @@
             "type": "string",
             "description": "The caller's x-bf-agent-correlation-id, stored as sent. Agents that follow the integration guide send their A2A task ID, which links a subagent operation to its caller."
           },
+          "calling_agent_client_id": {
+            "type": "string",
+            "description": "The identity-provider client that the caller's validated token was issued to (Bifrost Enterprise). Recorded only for callers authenticated with an identity-provider token issued for Bifrost's audience; absent for virtual-key, dashboard-session and anonymous callers and on refusal rows."
+          },
+          "calling_agent_name": {
+            "type": "string",
+            "description": "The registered agent whose idp_client_id equalled calling_agent_client_id when the row was written. Absent when no registration linked that client."
+          },
           "delivery_id": {
             "type": "string"
           },
@@ -101833,6 +101911,14 @@
             "type": "string",
             "description": "The caller's x-bf-agent-correlation-id, stored as sent. Agents that follow the integration guide send their A2A task ID, which links a subagent operation to its caller."
           },
+          "calling_agent_client_id": {
+            "type": "string",
+            "description": "The identity-provider client that the caller's validated token was issued to (Bifrost Enterprise). Recorded only for callers authenticated with an identity-provider token issued for Bifrost's audience; absent for virtual-key, dashboard-session and anonymous callers and on refusal rows."
+          },
+          "calling_agent_name": {
+            "type": "string",
+            "description": "The registered agent whose idp_client_id equalled calling_agent_client_id when the row was written. Absent when no registration linked that client."
+          },
           "delivery_id": {
             "type": "string"
           },
@@ -102048,6 +102134,14 @@
           "caller_correlation_id": {
             "type": "string",
             "description": "The caller's x-bf-agent-correlation-id, stored as sent. Agents that follow the integration guide send their A2A task ID, which links a subagent operation to its caller."
+          },
+          "calling_agent_client_id": {
+            "type": "string",
+            "description": "The identity-provider client that the caller's validated token was issued to (Bifrost Enterprise). Recorded only for callers authenticated with an identity-provider token issued for Bifrost's audience; absent for virtual-key, dashboard-session and anonymous callers and on refusal rows."
+          },
+          "calling_agent_name": {
+            "type": "string",
+            "description": "The registered agent whose idp_client_id equalled calling_agent_client_id when the row was written. Absent when no registration linked that client."
           },
           "delivery_id": {
             "type": "string"
@@ -102331,6 +102425,13 @@
           },
           "projects": {
             "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AgentFilterKeyPair"
+            }
+          },
+          "calling_agents": {
+            "type": "array",
+            "description": "One entry per calling-agent client. id is the client ID; name is the agent name recorded on its rows, else the client ID. Search matches either.",
             "items": {
               "$ref": "#/components/schemas/AgentFilterKeyPair"
             }

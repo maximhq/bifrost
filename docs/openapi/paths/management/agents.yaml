@@ -22,6 +22,13 @@ agents:
         $ref: ../../openapi.yaml#/components/responses/Unauthorized
       '403':
         $ref: ../../openapi.yaml#/components/responses/Forbidden
+      '409':
+        description: '`client ID "<id>" is already linked to agent "<name>"`: idp_client_id is linked to
+          another registration (`... to another agent` when that registration could not be read).'
+        content:
+          application/json:
+            schema:
+              $ref: ../../openapi.yaml#/components/schemas/BifrostError
       '500':
         $ref: ../../openapi.yaml#/components/responses/InternalError
     requestBody:
@@ -136,8 +143,8 @@ agent:
     operationId: agent_put
     summary: Replace agent
     description: Replace the full registration. agent_card_url and enabled must be supplied. Omitted optional
-      fields are cleared, except allowed_caller_headers and denied_caller_headers, which keep their stored
-      values. A masked secret placeholder preserves its stored value.
+      fields are cleared, except allowed_caller_headers, denied_caller_headers and idp_client_id, which keep
+      their stored values. A masked secret placeholder preserves its stored value.
     tags:
     - Agent Gateway
     security:
@@ -158,6 +165,13 @@ agent:
         $ref: ../../openapi.yaml#/components/responses/Forbidden
       '404':
         $ref: ../../openapi.yaml#/components/responses/NotFound
+      '409':
+        description: '`client ID "<id>" is already linked to agent "<name>"`: idp_client_id is linked to
+          another registration (`... to another agent` when that registration could not be read).'
+        content:
+          application/json:
+            schema:
+              $ref: ../../openapi.yaml#/components/schemas/BifrostError
       '500':
         $ref: ../../openapi.yaml#/components/responses/InternalError
     parameters:
@@ -559,6 +573,14 @@ agent-history:
       schema:
         type: string
       description: Accepts repeated parameters or comma-separated values.
+    - name: calling_agent_client_id
+      in: query
+      required: false
+      schema:
+        type: string
+      description: Operations whose caller's identity-provider token was issued to this client (the calling
+        agent). Accepts repeated parameters or comma-separated values. Every value is split on commas, a
+        URL-encoded comma included, so a client ID that contains a comma cannot be matched.
     - name: event_type
       in: query
       required: false
@@ -849,6 +871,14 @@ agent-history-stats:
       schema:
         type: string
       description: Accepts repeated parameters or comma-separated values.
+    - name: calling_agent_client_id
+      in: query
+      required: false
+      schema:
+        type: string
+      description: Operations whose caller's identity-provider token was issued to this client (the calling
+        agent). Accepts repeated parameters or comma-separated values. Every value is split on commas, a
+        URL-encoded comma included, so a client ID that contains a comma cannot be matched.
     - name: event_type
       in: query
       required: false
@@ -1034,6 +1064,14 @@ agent-history-histogram:
       schema:
         type: string
       description: Accepts repeated parameters or comma-separated values.
+    - name: calling_agent_client_id
+      in: query
+      required: false
+      schema:
+        type: string
+      description: Operations whose caller's identity-provider token was issued to this client (the calling
+        agent). Accepts repeated parameters or comma-separated values. Every value is split on commas, a
+        URL-encoded comma included, so a client ID that contains a comma cannot be matched.
     - name: event_type
       in: query
       required: false
@@ -1219,6 +1257,14 @@ agent-history-top-agents:
       schema:
         type: string
       description: Accepts repeated parameters or comma-separated values.
+    - name: calling_agent_client_id
+      in: query
+      required: false
+      schema:
+        type: string
+      description: Operations whose caller's identity-provider token was issued to this client (the calling
+        agent). Accepts repeated parameters or comma-separated values. Every value is split on commas, a
+        URL-encoded comma included, so a client ID that contains a comma cannot be matched.
     - name: event_type
       in: query
       required: false
@@ -1359,8 +1405,8 @@ agent-history-filterdata:
       required: false
       schema:
         type: string
-      description: Comma-separated users, virtual_keys, teams, customers, business_units, or projects.
-        Omit to return all dimensions.
+      description: Comma-separated users, virtual_keys, teams, customers, business_units, projects, or
+        calling_agents. Omit to return all dimensions.
     - name: q
       in: query
       required: false
