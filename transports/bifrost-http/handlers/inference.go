@@ -1873,7 +1873,7 @@ func (h *CompletionHandler) speech(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	ctx.Response.Header.Set("Content-Type", lib.SpeechContentType(req.ResponseFormat, resp.Audio))
+	ctx.Response.Header.Set("Content-Type", lib.SpeechResponseContentType(req.ResponseFormat, resp))
 	ctx.Response.Header.Set("Content-Disposition", "attachment; filename="+attachmentFilename)
 	ctx.Response.Header.Set("Content-Length", strconv.Itoa(len(resp.Audio)))
 	ctx.Response.SetBody(resp.Audio)

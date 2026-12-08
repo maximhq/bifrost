@@ -27,3 +27,16 @@ curl http://localhost:8080/v1/chat/completions \
 ```
 
 Evon supports streaming, tool calls, reasoning and structured output. Set `reasoning_effort` to `none` to turn thinking off. For provider-specific fields such as `enable_thinking` and `reasoning_budget`, send the header `x-bf-passthrough-extra-params: true`. Web search sources appear in the chat response's citations and search results. The stateless Responses bridge accepts the conversation history in `input`. Bifrost lists supported models locally and applies each key's model restrictions. [Evon chat API](https://docs.gnani.ai/api/LLM/chat-completions)
+
+## Speech synthesis
+
+Use `gnani/timbre-v2.5` or `gnani/timbre-v3.0` and a voice from the corresponding catalog. Each request accepts up to 2,048 characters. For example, this returns a WAV file at 16 kHz.
+
+```bash
+curl http://localhost:8080/v1/audio/speech \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"gnani/timbre-v3.0","voice":"Avinash","input":"Welcome to Pune.","response_format":"wav","audio_config":{"sample_rate":16000}}' \
+  --output welcome.wav
+```
+
+Set `stream: true` on the native speech endpoint to receive ordered `speech.audio.delta` events followed by `speech.audio.done`. Use `response_format` to select MP3, WAV, PCM, OGG Opus, µ-law or A-law. Both G.711 formats use 8 kHz. Timbre v3.0 accepts inline audio tags and the speeds 0.8, 1.0 and 1.2. [Voice catalog](https://docs.gnani.ai/api/TTS/available-voices) · [Streaming speech](https://docs.gnani.ai/api/TTS/tts-sse)

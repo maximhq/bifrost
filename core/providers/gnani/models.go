@@ -16,7 +16,7 @@ func listModelsByKey(_ *schemas.BifrostContext, key schemas.Key, request *schema
 		Unfiltered: request.Unfiltered, ProviderKey: schemas.Gnani, MatchFns: providerUtils.DefaultMatchFns(),
 	}
 	response := &schemas.BifrostListModelsResponse{Data: []schemas.Model{}}
-	for _, id := range []string{"evon-v3.5"} {
+	for _, id := range []string{"evon-v3.5", "timbre-v2.5", "timbre-v3.0"} {
 		for _, match := range pipeline.FilterModel(id) {
 			model := schemas.Model{ID: string(schemas.Gnani) + "/" + match.ResolvedID}
 			if match.AliasValue != "" {

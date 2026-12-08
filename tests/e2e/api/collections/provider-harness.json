@@ -756,6 +756,162 @@
               }
             }
           ]
+        },
+        {
+          "name": "timbre-v2.5 speech WAV",
+          "request": {
+            "method": "POST",
+            "url": {
+              "raw": "{{baseUrl}}/v1/audio/speech",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "audio",
+                "speech"
+              ]
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gnani/timbre-v2.5\",\n  \"voice\": \"Nalini\",\n  \"input\": \"Welcome to Pune.\",\n  \"response_format\": \"wav\",\n  \"stream\": false\n}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "pm.test('Waveform audio', () => pm.expect(pm.response.stream.toString('ascii',0,4)).to.equal('RIFF'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "timbre-v2.5 speech SSE",
+          "request": {
+            "method": "POST",
+            "url": {
+              "raw": "{{baseUrl}}/v1/audio/speech",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "audio",
+                "speech"
+              ]
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gnani/timbre-v2.5\",\n  \"voice\": \"Nalini\",\n  \"input\": \"Welcome to Pune.\",\n  \"response_format\": \"wav\",\n  \"stream\": true\n}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "pm.test('Ordered stream finishes', () => { const s=pm.response.text(); pm.expect(s).to.include('speech.audio.delta'); pm.expect(s).to.include('speech.audio.done'); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "timbre-v3.0 speech WAV",
+          "request": {
+            "method": "POST",
+            "url": {
+              "raw": "{{baseUrl}}/v1/audio/speech",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "audio",
+                "speech"
+              ]
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gnani/timbre-v3.0\",\n  \"voice\": \"Avinash\",\n  \"input\": \"Welcome to Pune.\",\n  \"response_format\": \"wav\",\n  \"stream\": false\n}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "pm.test('Waveform audio', () => pm.expect(pm.response.stream.toString('ascii',0,4)).to.equal('RIFF'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "timbre-v3.0 speech SSE",
+          "request": {
+            "method": "POST",
+            "url": {
+              "raw": "{{baseUrl}}/v1/audio/speech",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "audio",
+                "speech"
+              ]
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gnani/timbre-v3.0\",\n  \"voice\": \"Avinash\",\n  \"input\": \"Welcome to Pune.\",\n  \"response_format\": \"wav\",\n  \"stream\": true\n}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "pm.test('Ordered stream finishes', () => { const s=pm.response.text(); pm.expect(s).to.include('speech.audio.delta'); pm.expect(s).to.include('speech.audio.done'); });"
+                ]
+              }
+            }
+          ]
         }
       ]
     },

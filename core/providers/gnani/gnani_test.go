@@ -148,7 +148,7 @@ func TestGnaniModelRestrictions(t *testing.T) {
 	provider := providerFor(t, "https://unused.invalid")
 	ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
 	defer cancel()
-	key := schemas.Key{ID: "key", Models: []string{"*"}, Aliases: schemas.KeyAliases{"my-evon": {ModelID: "evon-v3.5"}, "future": {ModelID: "not-implemented"}}}
+	key := schemas.Key{ID: "key", Models: []string{"evon-v3.5", "my-evon"}, Aliases: schemas.KeyAliases{"my-evon": {ModelID: "evon-v3.5"}, "future": {ModelID: "not-implemented"}}}
 	result, err := provider.ListModels(ctx, []schemas.Key{key}, &schemas.BifrostListModelsRequest{})
 	require.Nil(t, err)
 	var ids []string

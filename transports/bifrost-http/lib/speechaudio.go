@@ -3,7 +3,25 @@ package lib
 import (
 	"bytes"
 	"strings"
+
+	"github.com/maximhq/bifrost/core/schemas"
 )
+
+// SpeechResponseContentType preserves Timbre's content type for headerless PCM and G.711 audio.
+func SpeechResponseContentType(format string, response *schemas.BifrostSpeechResponse) string {
+	if response.ExtraFields.RoutingInfo.Provider == schemas.Gnani {
+		for name, value := range response.ExtraFields.ProviderResponseHeaders {
+			if !strings.EqualFold(name, "Content-Type") {
+				continue
+			}
+			switch value {
+			case "audio/basic", "audio/alaw", "application/octet-stream", "audio/mpeg", "audio/ogg", "audio/wav":
+				return value
+			}
+		}
+	}
+	return SpeechContentType(format, response.Audio)
+}
 
 // SpeechContentType returns the media type of a speech response: the audio's own signature when it has
 // one, since a provider can return a different container than was asked for, then the requested format.

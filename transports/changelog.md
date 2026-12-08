@@ -1,3 +1,4 @@
+- [feat]: preserve the media type of Gnani speech responses
 - [feat]: make Gnani AI available in gateway configuration and the dashboard [@ANAMASGARD](https://github.com/ANAMASGARD)
 [fix]: preserve repeated passthrough request headers [@Zzzisey](https://github.com/Zzzisey)
 

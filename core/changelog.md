@@ -1,3 +1,4 @@
+- [feat]: add Timbre binary audio and streaming speech synthesis
 - [feat]: add Gnani Evon chat completions and a stateless Responses bridge [@ANAMASGARD](https://github.com/ANAMASGARD)
 - [fix]: warn once when the Bedrock HTTP client blocks a private endpoint
 - fix: anthropic - a non-streaming Claude response with thinking between server-tool calls keeps each thinking run where the model produced it, as its own reasoning item in /v1/responses output and in place on /anthropic/v1/messages when the raw response is not sent back, so sending that output back as the next input is no longer rejected with "thinking blocks ... cannot be modified"; a response that ends in thinking (a max_tokens stop) keeps that last thinking block (#10451) [@sangram-neubird](https://github.com/sangram-neubird)
