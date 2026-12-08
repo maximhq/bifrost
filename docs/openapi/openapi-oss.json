@@ -100119,8 +100119,7 @@
           },
           "idp_client_id": {
             "type": "string",
-            "maxLength": 255,
-            "pattern": "^\\s*[^\\s\\x00-\\x1f\\x7f-\\x9f]*\\s*$",
+            "pattern": "^\\s*[^\\s\\x00-\\x1f\\x7f-\\x9f]{0,255}\\s*$",
             "description": "The identity-provider client ID this agent uses when it calls Bifrost on a user's behalf. Agent Logs name this agent as the calling agent on calls whose identity-provider token was issued to this client. Bifrost Enterprise only: any other build answers 400 \"idp_client_id is not supported\" for a non-empty value. Surrounding whitespace is trimmed; the value must have no spaces or control characters. Unique across registrations: a client ID another agent already links is refused with 409. Omit or send an empty string to link no client.\n"
           }
         },
@@ -100700,8 +100699,7 @@
           },
           "idp_client_id": {
             "type": "string",
-            "maxLength": 255,
-            "pattern": "^\\s*[^\\s\\x00-\\x1f\\x7f-\\x9f]*\\s*$",
+            "pattern": "^\\s*[^\\s\\x00-\\x1f\\x7f-\\x9f]{0,255}\\s*$",
             "description": "The identity-provider client ID this agent uses when it calls Bifrost on a user's behalf. Agent Logs name this agent as the calling agent on calls whose identity-provider token was issued to this client. Bifrost Enterprise only: any other build answers 400 \"idp_client_id is not supported\" for a non-empty value. Surrounding whitespace is trimmed; the value must have no spaces or control characters. Unique across registrations: a client ID another agent already links is refused with 409. Omit to keep the stored value; send an empty string to clear it.\n"
           }
         },

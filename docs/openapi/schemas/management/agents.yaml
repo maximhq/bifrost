@@ -68,8 +68,7 @@ AgentCreateRequest:
       description: Virtual key IDs granted access to the agent. Empty and duplicate IDs are rejected.
     idp_client_id:
       type: string
-      maxLength: 255
-      pattern: '^\s*[^\s\x00-\x1f\x7f-\x9f]*\s*$'
+      pattern: '^\s*[^\s\x00-\x1f\x7f-\x9f]{0,255}\s*$'
       description: >
         The identity-provider client ID this agent uses when it calls Bifrost on a user's behalf.
         Agent Logs name this agent as the calling agent on calls whose identity-provider token
@@ -329,8 +328,7 @@ AgentUpdateRequest:
       description: Virtual key IDs granted access to the agent. Empty and duplicate IDs are rejected.
     idp_client_id:
       type: string
-      maxLength: 255
-      pattern: '^\s*[^\s\x00-\x1f\x7f-\x9f]*\s*$'
+      pattern: '^\s*[^\s\x00-\x1f\x7f-\x9f]{0,255}\s*$'
       description: >
         The identity-provider client ID this agent uses when it calls Bifrost on a user's behalf.
         Agent Logs name this agent as the calling agent on calls whose identity-provider token
