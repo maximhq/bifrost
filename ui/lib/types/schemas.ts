@@ -369,6 +369,8 @@ export const s3BucketConfigSchema = z.object({
 
 export const batchS3ConfigSchema = z.object({
 	buckets: z.array(s3BucketConfigSchema).optional(),
+	// Set in config.json or the API; the form has no control yet, so it only carries the value.
+	allow_any_bucket: z.boolean().optional(),
 });
 
 // Interface VPC endpoint hosts, one per AWS endpoint service Bifrost dials for Bedrock.

@@ -394,6 +394,9 @@ func newBedrockStreamException(providerName, excType string, payload []byte) *sc
 // It constructs the API URL, sets up AWS authentication, and processes the response.
 // Returns the response body, request latency, or an error if the request fails.
 func (provider *BedrockProvider) completeRequest(ctx *schemas.BifrostContext, jsonData []byte, path string, key schemas.Key, model string) ([]byte, time.Duration, map[string]string, *schemas.BifrostError) {
+	if bifrostErr := checkBodyS3Locations(ctx, key, jsonData); bifrostErr != nil {
+		return nil, 0, nil, bifrostErr
+	}
 	config := key.BedrockKeyConfig
 	region := resolveBedrockRegion(ctx, key, model)
 
@@ -528,6 +531,9 @@ func (provider *BedrockProvider) executeBedrockRequest(req *http.Request) ([]byt
 // completeAgentRuntimeRequest sends a request to Bedrock Agent Runtime API and handles the response.
 // This is used for operations (like rerank) that are served by bedrock-agent-runtime.
 func (provider *BedrockProvider) completeAgentRuntimeRequest(ctx *schemas.BifrostContext, jsonData []byte, path string, key schemas.Key) ([]byte, time.Duration, map[string]string, *schemas.BifrostError) {
+	if bifrostErr := checkBodyS3Locations(ctx, key, jsonData); bifrostErr != nil {
+		return nil, 0, nil, bifrostErr
+	}
 	config := key.BedrockKeyConfig
 
 	region := DefaultBedrockRegion
@@ -589,6 +595,9 @@ func (provider *BedrockProvider) completeAgentRuntimeRequest(ctx *schemas.Bifros
 // It formats the request, sends it to Bedrock, and returns the response.
 // Returns the response body and an error if the request fails.
 func (provider *BedrockProvider) makeStreamingRequest(ctx *schemas.BifrostContext, jsonData []byte, key schemas.Key, model string, action string) (*http.Response, *schemas.BifrostError) {
+	if bifrostErr := checkBodyS3Locations(ctx, key, jsonData); bifrostErr != nil {
+		return nil, bifrostErr
+	}
 	// Parse region and path in one pass to avoid running the regex twice.
 	path, region := provider.getModelPathAndRegion(ctx, action, model, key)
 
@@ -2960,7 +2969,7 @@ func (provider *BedrockProvider) FileUpload(ctx *schemas.BifrostContext, key sch
 		s3Key = cleanedPrefix + "/" + filename
 	}
 
-	if _, bucketErr := keysAllowingS3Object([]schemas.Key{key}, bucketName, s3Key); bucketErr != nil {
+	if _, bucketErr := keysAllowingS3Object([]schemas.Key{key}, bucketName, s3Key, schemas.RestrictsCallerStorageLocations(ctx)); bucketErr != nil {
 		return nil, bucketErr
 	}
 
@@ -3067,7 +3076,7 @@ func (provider *BedrockProvider) FileList(ctx *schemas.BifrostContext, keys []sc
 	if bucketPrefix != "" {
 		s3Prefix = bucketPrefix + s3Prefix
 	}
-	keys, bucketErr := keysAllowingS3Object(keys, bucketName, s3Prefix)
+	keys, bucketErr := keysAllowingS3Object(keys, bucketName, s3Prefix, schemas.RestrictsCallerStorageLocations(ctx))
 	if bucketErr != nil {
 		return nil, bucketErr
 	}
@@ -3211,7 +3220,7 @@ func (provider *BedrockProvider) FileRetrieve(ctx *schemas.BifrostContext, keys 
 	if bucketErr := validateS3Bucket(bucketName); bucketErr != nil {
 		return nil, bucketErr
 	}
-	keys, bucketErr := keysAllowingS3Object(keys, bucketName, s3Key)
+	keys, bucketErr := keysAllowingS3Object(keys, bucketName, s3Key, schemas.RestrictsCallerStorageLocations(ctx))
 	if bucketErr != nil {
 		return nil, bucketErr
 	}
@@ -3316,7 +3325,7 @@ func (provider *BedrockProvider) FileDelete(ctx *schemas.BifrostContext, keys []
 	if bucketErr := validateS3Bucket(bucketName); bucketErr != nil {
 		return nil, bucketErr
 	}
-	keys, bucketErr := keysAllowingS3Object(keys, bucketName, s3Key)
+	keys, bucketErr := keysAllowingS3Object(keys, bucketName, s3Key, schemas.RestrictsCallerStorageLocations(ctx))
 	if bucketErr != nil {
 		return nil, bucketErr
 	}
@@ -3404,7 +3413,7 @@ func (provider *BedrockProvider) FileContent(ctx *schemas.BifrostContext, keys [
 	if bucketErr := validateS3Bucket(bucketName); bucketErr != nil {
 		return nil, bucketErr
 	}
-	keys, bucketErr := keysAllowingS3Object(keys, bucketName, s3Key)
+	keys, bucketErr := keysAllowingS3Object(keys, bucketName, s3Key, schemas.RestrictsCallerStorageLocations(ctx))
 	if bucketErr != nil {
 		return nil, bucketErr
 	}
@@ -3526,14 +3535,15 @@ func (provider *BedrockProvider) BatchCreate(ctx *schemas.BifrostContext, key sc
 	}
 
 	// The job reads its input from and writes its output to S3 on the key's behalf, so
-	// both locations follow the key's bucket list.
+	// both locations follow the key's bucket list, on this key, the one that signs the job.
+	restricted := schemas.RestrictsCallerStorageLocations(ctx)
 	outputBucket, outputKey := parseS3URI(outputS3Uri)
-	if _, bucketErr := keysAllowingS3Folder([]schemas.Key{key}, outputBucket, outputKey); bucketErr != nil {
+	if _, bucketErr := keysAllowingS3Folder([]schemas.Key{key}, outputBucket, outputKey, restricted); bucketErr != nil {
 		return nil, bucketErr
 	}
 	if request.InputFileID != "" {
 		inputBucket, inputKey := parseS3URI(request.InputFileID)
-		if _, bucketErr := keysAllowingS3Object([]schemas.Key{key}, inputBucket, inputKey); bucketErr != nil {
+		if _, bucketErr := keysAllowingS3Object([]schemas.Key{key}, inputBucket, inputKey, restricted); bucketErr != nil {
 			return nil, bucketErr
 		}
 	}
@@ -3576,7 +3586,7 @@ func (provider *BedrockProvider) BatchCreate(ctx *schemas.BifrostContext, key sc
 		// The input goes next to the output, inside the key's bucket list, and its final
 		// location is checked like one the caller named.
 		bucket, s3Key := batchInputS3Location(key, outputS3Uri, jobName)
-		if _, bucketErr := keysAllowingS3Object([]schemas.Key{key}, bucket, s3Key); bucketErr != nil {
+		if _, bucketErr := keysAllowingS3Object([]schemas.Key{key}, bucket, s3Key, restricted); bucketErr != nil {
 			return nil, bucketErr
 		}
 		inputS3URI := fmt.Sprintf("s3://%s/%s", bucket, s3Key)
@@ -3891,7 +3901,8 @@ func (provider *BedrockProvider) fetchBatchManifest(ctx *schemas.BifrostContext,
 	}
 	// The read is signed with the key's credentials, so it follows the key's bucket list
 	// like any other file read. A job whose output the key does not list reports no counts.
-	if !keyAllowsS3Object(key, bucketName, manifestKey) {
+	// The job ARN is caller input, so a restricted caller also needs a key that lists the output.
+	if !keyAllowsS3Object(key, bucketName, manifestKey, schemas.RestrictsCallerStorageLocations(ctx)) {
 		return nil
 	}
 
@@ -4231,6 +4242,8 @@ func (provider *BedrockProvider) BatchResults(ctx *schemas.BifrostContext, keys 
 		allFiles  []schemas.FileObject
 	)
 	for {
+		// The job ARN is caller input (BatchList shows every job in the account), so its output is
+		// read under the caller's storage restriction like any location the caller names.
 		listResp, bifrostErr = provider.FileList(ctx, keys, &schemas.BifrostFileListRequest{
 			Provider: request.Provider,
 			StorageConfig: &schemas.FileStorageConfig{
