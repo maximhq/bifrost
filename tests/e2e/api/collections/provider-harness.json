@@ -275214,6 +275214,358 @@
       ]
     },
     {
+      "name": "Agent Gateway idp_client_id on an OSS build (agent-idp-client-id)",
+      "description": "Pins the management API's identity-provider client link on an OSS build, where it is an Enterprise-only field: a create or update that links a non-empty client ID answers 400 idp_client_id is not supported and saves nothing, while an omitted, empty or blank value is accepted and the agent reads back with no idp_client_id. Each run uses an agent name of its own, created disabled, so no card is fetched and no upstream is needed. The duplicate-client-ID 409 needs an Enterprise build and is covered by the enterprise e2e suite. Run with FEATURE=\"agent-idp-client-id\".",
+      "item": [
+        {
+          "name": "[EXPECT-400] agent-idp-client-id create linking a client ID is refused on OSS",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// A name of its own per run, so an agent an interrupted earlier run left behind cannot answer for this one.",
+                  "pm.collectionVariables.set('agentIdpName', 'harness-idp-oss-' + Date.now());"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('agent-idp-client-id: create with idp_client_id answers 400', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(400);",
+                  "  pm.expect(pm.response.json().error.message, pm.response.text()).to.equal(\"idp_client_id is not supported\");",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/agents",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "agents"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\": \"{{agentIdpName}}\", \"agent_card_url\": \"https://agent.example.invalid/.well-known/agent-card.json\", \"enabled\": false, \"idp_client_id\": \"client-x\"}"
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-404] agent-idp-client-id the refused create saved nothing",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('agent-idp-client-id: no agent was created', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(404);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/agents/{{agentIdpName}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "agents",
+                "{{agentIdpName}}"
+              ]
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-201] agent-idp-client-id create with a blank client ID links nothing",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('agent-idp-client-id: create with a blank idp_client_id answers 201 without one', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(201);",
+                  "  pm.expect(pm.response.json(), pm.response.text()).to.not.have.property('idp_client_id');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/agents",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "agents"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\": \"{{agentIdpName}}\", \"agent_card_url\": \"https://agent.example.invalid/.well-known/agent-card.json\", \"enabled\": false, \"idp_client_id\": \"   \"}"
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-400] agent-idp-client-id update linking a client ID is refused on OSS",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('agent-idp-client-id: update with idp_client_id answers 400', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(400);",
+                  "  pm.expect(pm.response.json().error.message, pm.response.text()).to.equal(\"idp_client_id is not supported\");",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/agents/{{agentIdpName}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "agents",
+                "{{agentIdpName}}"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"agent_card_url\": \"https://agent.example.invalid/.well-known/agent-card.json\", \"enabled\": false, \"idp_client_id\": \"client-x\"}"
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-200] agent-idp-client-id update omitting the client ID keeps none",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('agent-idp-client-id: update without idp_client_id answers 200 without one', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  pm.expect(pm.response.json(), pm.response.text()).to.not.have.property('idp_client_id');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/agents/{{agentIdpName}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "agents",
+                "{{agentIdpName}}"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"agent_card_url\": \"https://agent.example.invalid/.well-known/agent-card.json\", \"enabled\": false}"
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-200] agent-idp-client-id update with an empty client ID clears nothing it did not hold",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('agent-idp-client-id: update with an empty idp_client_id answers 200 without one', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  pm.expect(pm.response.json(), pm.response.text()).to.not.have.property('idp_client_id');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/agents/{{agentIdpName}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "agents",
+                "{{agentIdpName}}"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"agent_card_url\": \"https://agent.example.invalid/.well-known/agent-card.json\", \"enabled\": false, \"idp_client_id\": \"\"}"
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-200] agent-idp-client-id read shows no client ID",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('agent-idp-client-id: the stored agent has no idp_client_id', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "  pm.expect(pm.response.json(), pm.response.text()).to.not.have.property('idp_client_id');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/agents/{{agentIdpName}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "agents",
+                "{{agentIdpName}}"
+              ]
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-204] agent-idp-client-id teardown: delete the agent",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('agent-idp-client-id: the agent is deleted', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(204);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "DELETE",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/agents/{{agentIdpName}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "agents",
+                "{{agentIdpName}}"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
       "name": "234. Extra fields as response headers (extra-fields-in-headers) [SERIAL]",
       "description": "Pins client.extra_fields_placement = \"headers\": inference responses drop the extra_fields object from the body (and from every SSE chunk) and carry its scalar fields as x-bifrost-* response headers instead. [SERIAL]: this changes client config every other row depends on (most rows read extra_fields from the body), so the harness runs the folder alone after the parallel sweep. It reads the stored client config, sends it back with extra_fields_placement = \"headers\", runs native /v1/chat/completions (unary and stream), /v1/responses, the /openai integration and an error, then restores the original placement, checks that body mode carries extra_fields again, and verifies the stored value. Red before the change: the setting does not exist, so extra_fields stays in the body. Run with FEATURE=\"extra-fields-in-headers\".",
       "item": [

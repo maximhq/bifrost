@@ -4254,15 +4254,35 @@ func writeFileAgentRegistration(ctx context.Context, config *Config, agent *sche
 	return blocked
 }
 
-// retryFileAgentRegistrations writes once more the declarations whose client
-// ID was held when they were first written, after every other write of the
-// load, so moving a client ID between agents in config.json does not depend
-// on their order in the file.
+// retryFileAgentRegistrations writes again the declarations whose client ID
+// was held when they were first written, after every other write of the load,
+// and repeats while a pass applies any of them, so moving client IDs between
+// agents in config.json, along a chain too, does not depend on their order in
+// the file. Declarations still blocked when a pass applies none are logged.
 func retryFileAgentRegistrations(ctx context.Context, config *Config, blocked []blockedAgentWrite) {
-	for _, write := range blocked {
-		if err := storeFileAgentRegistration(ctx, config, write.agent, write.update); err != nil {
-			logFileAgentWriteFailure(write.agent.Name, write.update, err)
+	for len(blocked) > 0 {
+		var still []blockedAgentWrite
+		var errs []error
+		for _, write := range blocked {
+			err := storeFileAgentRegistration(ctx, config, write.agent, write.update)
+			if err == nil {
+				continue
+			}
+			var inUse *configstore.ErrAgentIdPClientIDInUse
+			if !errors.As(err, &inUse) {
+				logFileAgentWriteFailure(write.agent.Name, write.update, err)
+				continue
+			}
+			still = append(still, write)
+			errs = append(errs, err)
 		}
+		if len(still) == len(blocked) {
+			for i, write := range still {
+				logFileAgentWriteFailure(write.agent.Name, write.update, errs[i])
+			}
+			return
+		}
+		blocked = still
 	}
 }
 

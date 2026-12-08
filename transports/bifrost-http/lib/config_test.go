@@ -24601,6 +24601,28 @@ func TestLoadAgentsConfigMovesIdPClientIDRegardlessOfOrder(t *testing.T) {
 			assert.Equal(t, "client-x", clientOf(t, store, "second"))
 			assert.Empty(t, clientOf(t, store, "first"))
 		})
+
+		t.Run(fmt.Sprintf("moved along a chain, source_of_truth=%t", sourceOfTruth), func(t *testing.T) {
+			store := createTestSQLiteConfigStore(t, t.TempDir())
+			linkedAgent(t, store, "a", "client-a")
+			linkedAgent(t, store, "b", "client-b")
+			linkedAgent(t, store, "c", "client-c")
+			source := ""
+			if sourceOfTruth {
+				source = `"source_of_truth": "config.json",`
+			}
+			loadAgentsConfig(ctx, &Config{ConfigStore: store}, parseConfigData(t, fmt.Sprintf(`{
+				%s
+				"agents": [
+					{"name": "a", "agent_card_url": "https://example.com/a", "idp_client_id": "client-b"},
+					{"name": "b", "agent_card_url": "https://example.com/b", "idp_client_id": "client-c"},
+					{"name": "c", "agent_card_url": "https://example.com/c", "idp_client_id": "client-d"}
+				]
+			}`, source)))
+			assert.Equal(t, "client-b", clientOf(t, store, "a"))
+			assert.Equal(t, "client-c", clientOf(t, store, "b"))
+			assert.Equal(t, "client-d", clientOf(t, store, "c"))
+		})
 	}
 
 	t.Run("taken from an agent the load deletes", func(t *testing.T) {

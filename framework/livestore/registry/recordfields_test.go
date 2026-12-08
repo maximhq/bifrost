@@ -416,7 +416,7 @@ func TestEveryOtherRecordKindHoldsOnlyWhatItsLoaderFills(t *testing.T) {
 	require.NoError(t, err)
 	requireLoaderFillsEveryField(t, "rate limit", rateLimits, limitInput)
 
-	insert(t, db, &tables.TableAgentRegistration{Name: "planner", AgentCardURL: "https://planner.example/card", Enabled: true, AllowByDefault: true})
+	insert(t, db, &tables.TableAgentRegistration{Name: "planner", AgentCardURL: "https://planner.example/card", Enabled: true, AllowByDefault: true, IdPClientID: new("planner-client")})
 	agents, err := AgentsByName(ctx, db, []string{"planner"})
 	require.NoError(t, err)
 	requireLoaderFillsEveryField(t, "agent", agents, nil)

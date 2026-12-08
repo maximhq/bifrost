@@ -2702,8 +2702,7 @@
           },
           "idp_client_id": {
             "type": "string",
-            "maxLength": 255,
-            "pattern": "^\\s*[^\\s\\x00-\\x1f\\x7f-\\x9f]*\\s*$",
+            "pattern": "^\\s*[^\\s\\x00-\\x1f\\x7f-\\x9f]{0,255}\\s*$",
             "description": "The identity-provider client ID this agent uses when it calls Bifrost on a user's behalf, with no spaces or control characters. Enterprise only; unique across agents."
           }
         },
