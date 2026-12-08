@@ -118,7 +118,7 @@ Each block lists what the cases must prove and which generator they go in. For e
 - Every field the change touches, set on a success and on errors after a route is chosen, and absent on errors before a route is chosen; the `x-bifrost-routing-info-*` headers agreeing with the body (`expectHeaderProviderRef`); the log row's key, virtual key and fallback index (`assertLog`); `routing_engine_logs` (`assertRoutingTrail`).
 
 **The routing management APIs**: model routers (model router wiring):
-- Each invalid field's exact 400 and each conflict's 409; create, read, update and delete round trip; the change reaching the next request; a router declared in `config.json` loading and routing, and a `config.json` that still declares routing rules refused at boot (both checked by the model router runner before its collection); the routing rule and Complexity Router paths not served (404 on GET, 405 on any other method).
+- Each invalid field's exact 400 and each conflict's 409; create, read, update and delete round trip; the change reaching the next request; a router declared in `config.json` loading and routing, and a `config.json` that still declares routing rules booting with the warning that names the migration command (both checked by the model router runner before its collection); the routing rule and Complexity Router paths not served (404 on GET, 405 on any other method).
 
 ## 4. Writing a case
 

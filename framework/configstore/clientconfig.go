@@ -3261,10 +3261,10 @@ type GovernanceConfig struct {
 	RateLimits               []tables.TableRateLimit       `json:"rate_limits"`
 	ModelConfigs             []tables.TableModelConfig     `json:"model_configs"`
 	Providers                []tables.TableProvider        `json:"providers"`
-	RoutingRules             []tables.TableRoutingRule     `json:"routing_rules,omitempty"` // read from config.json only to refuse a file that declares rules; see the transport's refuseRemovedRoutingConfig
+	RoutingRules             []tables.TableRoutingRule     `json:"routing_rules,omitempty"` // read from config.json only so the loader can drop it with a warning (ignoreRemovedRoutingConfig)
 	PricingOverrides         []tables.TablePricingOverride `json:"pricing_overrides,omitempty"`
 	AuthConfig               *AuthConfig                   `json:"auth_config,omitempty"`
-	ComplexityAnalyzerConfig *ComplexityAnalyzerConfig     `json:"complexity_analyzer_config,omitempty"` // read from config.json only to refuse a file that declares it
+	ComplexityAnalyzerConfig *ComplexityAnalyzerConfig     `json:"complexity_analyzer_config,omitempty"` // read from config.json only so the loader can drop it with a warning
 }
 
 // MaxOpenAPIURLLength bounds the framework config's openapi_url, matching config.schema.json.

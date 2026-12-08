@@ -18930,6 +18930,86 @@ func readRoutingRulesForMigration(tx *gorm.DB) ([]tables.TableRoutingRule, error
 	return rules, err
 }
 
+// RoutingRulesMigrationName is the id routing_rules_to_model_routers is recorded under in the
+// migrations table.
+const RoutingRulesMigrationName = "routing_rules_to_model_routers"
+
+// LeftOutModelRouter is a router the routing rules map to that cannot be saved, with why.
+type LeftOutModelRouter struct {
+	ID  string
+	Err error
+}
+
+// RoutingRulesMigrationPlan is what migrationRoutingRulesToModelRouters writes for the routing
+// rules stored in a config database.
+type RoutingRulesMigrationPlan struct {
+	Rules   []tables.TableRoutingRule  // every stored rule, with its targets, as the mapping read them
+	Routers []ModelRouter              // the routers to create, each prepared as it is saved
+	LeftOut []LeftOutModelRouter       // routers the mapping made that cannot be saved; none is created
+	Moved   []ModelRouterRoutingChange // existing routers whose priority moves after the rules of their scope
+	Notes   []RoutingRuleMigrationNote // one per rule, in the order the rules are evaluated
+}
+
+// PlanRoutingRulesMigration reads, from db, everything migrationRoutingRulesToModelRouters reads
+// (the routing rules with their targets, the Complexity Router settings and the routers stored
+// before it) and returns the routers it makes from them, without writing anything. It returns nil
+// when the database has no routing_rules table, or no rule. A database with no model_routers table,
+// written by a release from before model routers, has no router yet: the upgrade creates the table
+// empty before it converts the rules, so the plan is made with none. label prefixes the warning
+// logged when the stored Complexity Router settings are not valid.
+//
+// The migration writes exactly this plan, so a tool that reads a config database before the
+// migration has run sees the router ids, priorities and settings the migration will give it.
+func PlanRoutingRulesMigration(ctx context.Context, db *gorm.DB, logger schemas.Logger, label string) (*RoutingRulesMigrationPlan, error) {
+	tx := db.WithContext(ctx)
+	mg := tx.Migrator()
+	if !mg.HasTable(&tables.TableRoutingRule{}) {
+		return nil, nil
+	}
+	rules, err := readRoutingRulesForMigration(tx)
+	if err != nil {
+		return nil, fmt.Errorf("read routing rules: %w", err)
+	}
+	if len(rules) == 0 {
+		return nil, nil
+	}
+	settings, err := storedComplexityRouterSettings(tx, logger, label)
+	if err != nil {
+		return nil, fmt.Errorf("read the Complexity Router settings: %w", err)
+	}
+	var existing []ModelRouter
+	if mg.HasTable(&tables.TableModelRouter{}) {
+		if existing, err = routersBeforeRulesMigration(tx); err != nil {
+			return nil, fmt.Errorf("read model routers: %w", err)
+		}
+	}
+	return PlanModelRoutersFromRoutingRules(rules, settings, existing)
+}
+
+// PlanModelRoutersFromRoutingRules maps rules to model routers (ModelRoutersFromRoutingRules) and
+// prepares each router as the migration saves it, leaving out, with why, every router that cannot
+// be saved. It reads and writes no database: PlanRoutingRulesMigration calls it with what it reads,
+// and a tool with rules from elsewhere calls it directly.
+func PlanModelRoutersFromRoutingRules(rules []tables.TableRoutingRule, settings *ComplexityAnalyzerConfig, existing []ModelRouter) (*RoutingRulesMigrationPlan, error) {
+	migration, err := ModelRoutersFromRoutingRules(rules, settings, existing)
+	if err != nil {
+		return nil, err
+	}
+	plan := &RoutingRulesMigrationPlan{Rules: rules, Moved: migration.Moved, Notes: migration.Notes}
+	for i := range migration.Routers {
+		router, err := prepareModelRouter(&migration.Routers[i])
+		if err == nil {
+			err = ValidateModelRouterRouting(router.Routing)
+		}
+		if err != nil {
+			plan.LeftOut = append(plan.LeftOut, LeftOutModelRouter{ID: migration.Routers[i].ID, Err: err})
+			continue
+		}
+		plan.Routers = append(plan.Routers, router)
+	}
+	return plan, nil
+}
+
 // migrationRoutingRulesToModelRouters copies every routing rule into the model routers that route
 // as it does (see ModelRoutersFromRoutingRules), in one transaction. The rules and their targets
 // are left as they are, so an installation that goes back to a release with routing rules finds
@@ -18941,48 +19021,28 @@ func readRoutingRulesForMigration(tx *gorm.DB) ([]tables.TableRoutingRule, error
 // Its rollback removes the routers it made (deleteModelRoutersMadeFromRoutingRules) and keeps
 // every other router.
 func migrationRoutingRulesToModelRouters(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
-	const migrationName = "routing_rules_to_model_routers"
+	const migrationName = RoutingRulesMigrationName
 	logger.Info("[configstore] starting migration %s", migrationName)
 	defer logger.Info("[configstore] finished migration %s", migrationName)
 	m := migrator.New(db, migrator.DefaultOptions, []*migrator.Migration{{
 		ID: migrationName,
 		Migrate: func(tx *gorm.DB) error {
 			tx = tx.WithContext(ctx)
-			mg := tx.Migrator()
-			if !mg.HasTable(&tables.TableRoutingRule{}) || !mg.HasTable(&tables.TableModelRouter{}) {
+			if !tx.Migrator().HasTable(&tables.TableModelRouter{}) {
 				return nil
 			}
-			rules, err := readRoutingRulesForMigration(tx)
-			if err != nil {
-				return fmt.Errorf("read routing rules: %w", err)
-			}
-			if len(rules) == 0 {
-				return nil
-			}
-			settings, err := storedComplexityRouterSettings(tx, logger, migrationName)
-			if err != nil {
-				return fmt.Errorf("read the Complexity Router settings: %w", err)
-			}
-			existing, err := routersBeforeRulesMigration(tx)
-			if err != nil {
-				return fmt.Errorf("read model routers: %w", err)
-			}
-			migration, err := ModelRoutersFromRoutingRules(rules, settings, existing)
-			if err != nil {
+			migration, err := PlanRoutingRulesMigration(ctx, tx, logger, migrationName)
+			if err != nil || migration == nil {
 				return err
+			}
+			// A router that cannot be saved is left out with a warning: failing here would stop
+			// this migration and every migration queued behind it.
+			for _, left := range migration.LeftOut {
+				logger.Warn("[configstore] %s: model router %q cannot be saved and is left out: %v", migrationName, left.ID, left.Err)
 			}
 			made := 0
 			for i := range migration.Routers {
-				// A router that cannot be saved is left out with a warning: failing here
-				// would stop this migration and every migration queued behind it.
-				router, err := prepareModelRouter(&migration.Routers[i])
-				if err == nil {
-					err = ValidateModelRouterRouting(router.Routing)
-				}
-				if err != nil {
-					logger.Warn("[configstore] %s: model router %q cannot be saved and is left out: %v", migrationName, migration.Routers[i].ID, err)
-					continue
-				}
+				router := migration.Routers[i]
 				row, err := modelRouterToTable(&router)
 				if err != nil {
 					return fmt.Errorf("model router %q: %w", router.ID, err)
@@ -19017,7 +19077,7 @@ func migrationRoutingRulesToModelRouters(ctx context.Context, db *gorm.DB, logge
 					logger.Warn("[configstore] %s: routing rule %q (%s): %s", migrationName, note.RuleName, note.RuleID, flagged)
 				}
 			}
-			logger.Info("[configstore] %s: %d routing rule(s) became %d model router(s); %d existing router(s) moved after them", migrationName, len(rules), made, len(migration.Moved))
+			logger.Info("[configstore] %s: %d routing rule(s) became %d model router(s); %d existing router(s) moved after them", migrationName, len(migration.Rules), made, len(migration.Moved))
 			return nil
 		},
 		// The rollback is partial: it deletes the routers made from the rules, but the existing

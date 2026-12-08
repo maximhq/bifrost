@@ -3246,18 +3246,41 @@ func TestSchemaClassifierRulesApplyToClassifierRoutersOnly(t *testing.T) {
 	}
 }
 
-// The schema declares neither governance.routing_rules nor governance.complexity_analyzer_config:
-// model routers carry routing and classifier settings, and the loader refuses a file that sets
-// either key, so an editor validating against the schema flags it as well.
-func TestSchemaRefusesRemovedRoutingKeys(t *testing.T) {
+// The schema accepts governance.routing_rules and governance.complexity_analyzer_config, as
+// deprecated and ignored, so a file written for an earlier release still validates: the loader
+// drops both with a warning (ignoreRemovedRoutingConfig), as it does other removed keys.
+func TestSchemaAcceptsRemovedRoutingKeysAsDeprecated(t *testing.T) {
 	compiled := compileSchema(t)
 	configs := map[string]string{
 		"routing_rules":              `{"governance":{"routing_rules":[{"id":"r1","name":"Rule","cel_expression":"true","targets":[{"provider":"openai","model":"gpt-4o-mini","weight":1}]}]}}`,
 		"complexity_analyzer_config": fmt.Sprintf(`{"governance":{"complexity_analyzer_config":%s}}`, complexityAnalyzerSchemaConfig()),
 	}
 	for key, config := range configs {
-		if err := validateConfig(t, compiled, config); err == nil {
-			t.Errorf("the schema must refuse governance.%s", key)
+		if err := validateConfig(t, compiled, config); err != nil {
+			t.Errorf("the schema must accept governance.%s: %v", key, err)
+		}
+	}
+
+	data, err := os.ReadFile(getSchemaPath(t))
+	if err != nil {
+		t.Fatalf("failed to read schema: %v", err)
+	}
+	var schema map[string]any
+	if err := json.Unmarshal(data, &schema); err != nil {
+		t.Fatalf("failed to parse schema JSON: %v", err)
+	}
+	governance := schema["properties"].(map[string]any)["governance"].(map[string]any)["properties"].(map[string]any)
+	for key := range configs {
+		property, ok := governance[key].(map[string]any)
+		if !ok {
+			t.Errorf("governance.%s is not declared", key)
+			continue
+		}
+		if property["deprecated"] != true {
+			t.Errorf("governance.%s is not marked deprecated", key)
+		}
+		if description, _ := property["description"].(string); !strings.HasPrefix(description, "Deprecated and ignored") {
+			t.Errorf("governance.%s does not say it is ignored: %q", key, description)
 		}
 	}
 }
