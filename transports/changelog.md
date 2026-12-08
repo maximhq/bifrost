@@ -1,3 +1,4 @@
+[feat]: config.json and the config API accept the alibaba, kimi and zhipu providers, with a per-key `use_anthropic_endpoints` toggle [@is911](https://github.com/is911)
 [fix]: preserve repeated passthrough request headers [@Zzzisey](https://github.com/Zzzisey)
 
 ## 🔒 Security
