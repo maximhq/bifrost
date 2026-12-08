@@ -67,3 +67,20 @@ Evon supports streaming, function calls, structured output and the built-in `{"t
 To disable thinking, send `"reasoning_effort":"none"` to `/v1/chat/completions` or `"reasoning":{"effort":"none"}` to `/v1/responses`. With `x-bf-passthrough-extra-params: true`, send native fields such as `enable_thinking` and `reasoning_budget` at the top level on `/v1/...` routes. Under `/openai/v1/...`, put those fields inside `extra_params`. For example, the Python SDK on that base URL accepts `extra_body={"extra_params":{"reasoning_budget":64}}`. [Evon thinking controls](https://docs.gnani.ai/api/LLM/thinking)
 
 The Responses bridge takes the full conversation history in `input`. It returns HTTP 400 for `previous_response_id`, `conversation`, `store: true`, `background: true` or `background_options`. The built-in search tool accepts only its type and supports `tool_choice` values `auto` and `none`.
+
+## Timbre WebSocket speech
+
+Connect to `/v1/audio/speech/stream`. The first message selects the voice and audio format. Timbre v2.5 and v3.0 have separate [voice catalogs](https://docs.gnani.ai/api/TTS/available-voices).
+
+```json
+{"type":"speech.config","model":"gnani/timbre-v3.0","voice":"Avinash","language_code":"en-IN","response_format":"pcm","audio_config":{"sample_rate":16000}}
+```
+
+After `speech.session.created`, send text and flush it when the segment is ready to speak.
+
+```json
+{"type":"speech.text","text":"Welcome home."}
+{"type":"speech.flush"}
+```
+
+Decode `audio` from each `speech.audio.delta`. Each `speech.segment.done` ends an independently encoded segment. A segment also ends when it reaches 2,048 Unicode characters. Use raw PCM for continuous playback. `speech.end` flushes the last segment and returns `speech.audio.done`. `speech.cancel` drops pending text and audio. After `speech.cancelled`, new text starts a fresh segment.
