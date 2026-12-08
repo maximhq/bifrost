@@ -3,6 +3,7 @@ package bifrost
 import (
 	"context"
 	"encoding/pem"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -25,6 +26,17 @@ func TestPassthroughRouteAllowed(t *testing.T) {
 	callerCredential := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	callerCredential.SetValue(schemas.BifrostContextKeySkipKeySelection, true)
 
+	// codex is a ChatGPT Codex call as the transport builds it, with the caller's ChatGPT token.
+	codex := func(method, path string, extra ...string) *schemas.BifrostPassthroughRequest {
+		headers := map[string]string{"authorization": "Bearer chatgpt-token"}
+		for i := 0; i+1 < len(extra); i += 2 {
+			headers[extra[i]] = extra[i+1]
+		}
+		return &schemas.BifrostPassthroughRequest{Method: method, Path: path, UpstreamURL: schemas.ChatGPTUpstreamURL, SafeHeaders: headers}
+	}
+	noCredential := codex(http.MethodPost, schemas.ChatGPTCodexResponsesPath)
+	delete(noCredential.SafeHeaders, "authorization")
+
 	for _, tc := range []struct {
 		name   string
 		policy *schemas.PassthroughPolicy
@@ -39,9 +51,16 @@ func TestPassthroughRouteAllowed(t *testing.T) {
 		{"rule keeps its method limit", chatPlusFiles, &schemas.BifrostPassthroughRequest{Method: http.MethodDelete, Path: "/v1/files/f1"}, false},
 		{"genai rule includes the version segment", genAIVersioned, &schemas.BifrostPassthroughRequest{Method: http.MethodPost, APIVersion: "v1beta", Path: "/models/m:generateContent"}, true},
 		{"genai rule refuses another version", genAIVersioned, &schemas.BifrostPassthroughRequest{Method: http.MethodPost, APIVersion: "v1", Path: "/models/m:generateContent"}, false},
-		{"codex surface on the caller's credential is not governed", &schemas.PassthroughPolicy{}, &schemas.BifrostPassthroughRequest{Method: http.MethodPost, Path: schemas.ChatGPTCodexResponsesPath, UpstreamURL: schemas.ChatGPTUpstreamURL}, true},
-		{"another chatgpt route is governed", &schemas.PassthroughPolicy{}, &schemas.BifrostPassthroughRequest{Method: http.MethodGet, Path: "/backend-api/conversations", UpstreamURL: schemas.ChatGPTUpstreamURL}, false},
-		{"another host is governed", &schemas.PassthroughPolicy{}, &schemas.BifrostPassthroughRequest{Method: http.MethodPost, Path: schemas.ChatGPTCodexResponsesPath, UpstreamURL: "https://example.com"}, false},
+		{"codex surface on the caller's credential is not governed", &schemas.PassthroughPolicy{}, codex(http.MethodPost, schemas.ChatGPTCodexResponsesPath), true},
+		{"codex models on the caller's credential is not governed", &schemas.PassthroughPolicy{}, codex(http.MethodGet, schemas.ChatGPTCodexModelsPath), true},
+		{"another chatgpt route is governed", &schemas.PassthroughPolicy{}, codex(http.MethodGet, "/backend-api/conversations"), false},
+		{"another host is governed", &schemas.PassthroughPolicy{}, &schemas.BifrostPassthroughRequest{Method: http.MethodPost, Path: schemas.ChatGPTCodexResponsesPath, UpstreamURL: "https://example.com", SafeHeaders: map[string]string{"authorization": "Bearer chatgpt-token"}}, false},
+		// The exemption is the same trust check the default uses: the whole path and exact method of
+		// a Codex operation, no method override and the caller's ChatGPT token actually sent.
+		{"unrooted look-alike of a codex path is governed", &schemas.PassthroughPolicy{}, codex(http.MethodPost, "x"+schemas.ChatGPTCodexResponsesPath[1:]), false},
+		{"codex path with a suffix is governed", &schemas.PassthroughPolicy{}, codex(http.MethodPost, schemas.ChatGPTCodexResponsesPath+"/compact"), false},
+		{"codex route with a method override is governed", &schemas.PassthroughPolicy{}, codex(http.MethodPost, schemas.ChatGPTCodexResponsesPath, "X-HTTP-Method-Override", "DELETE"), false},
+		{"codex route without the caller's credential is governed", &schemas.PassthroughPolicy{}, noCredential, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := passthroughRouteAllowed(callerCredential, schemas.OpenAI, tc.policy, tc.req); got != tc.want {
@@ -223,17 +242,22 @@ func (u *passthroughDefaultUpstream) take() []string {
 // explicit policy that lists a management route.
 const passthroughDefaultSidecar schemas.ModelProvider = "vk-default-sidecar"
 
+// passthroughDefaultOpenSidecar is a custom provider with no passthrough policy, which the SDK
+// reaches on every route at its configured destination.
+const passthroughDefaultOpenSidecar schemas.ModelProvider = "vk-default-open-sidecar"
+
 // passthroughDefaultClient starts core with built-in OpenAI, Anthropic and Gemini providers that
 // have no passthrough policy, plus the opted-in custom sidecar, all pointed at the upstream.
 // policies overrides the policy of a built-in provider.
 func passthroughDefaultClient(t *testing.T, u *passthroughDefaultUpstream, policies map[schemas.ModelProvider]*schemas.PassthroughPolicy) *Bifrost {
 	t.Helper()
 	account := NewMockAccount()
-	for _, provider := range []schemas.ModelProvider{schemas.OpenAI, schemas.Anthropic, schemas.Gemini, passthroughDefaultSidecar} {
+	for _, provider := range []schemas.ModelProvider{schemas.OpenAI, schemas.Anthropic, schemas.Gemini, passthroughDefaultSidecar, passthroughDefaultOpenSidecar} {
 		account.AddProviderWithBaseURL(provider, 2, 16, u.srv.URL)
 		account.SetKeysForProvider(provider, []schemas.Key{scenarioKey(string(provider), 1)})
 	}
 	account.SetCustomProviderConfig(passthroughDefaultSidecar, &schemas.CustomProviderConfig{BaseProviderType: schemas.OpenAI})
+	account.SetCustomProviderConfig(passthroughDefaultOpenSidecar, &schemas.CustomProviderConfig{BaseProviderType: schemas.OpenAI})
 	account.mu.Lock()
 	for provider, config := range account.configs {
 		config.NetworkConfig.MaxRetries = 0
@@ -694,6 +718,9 @@ func TestPassthroughVirtualKeyDefaultLeavesOtherCallersAndPolicies(t *testing.T)
 		{"explicit policy refuses an unlisted inference route to a virtual key", virtualKeyCaller, passthroughDefaultCase{provider: schemas.Gemini, method: http.MethodPost, apiVersion: "v1beta", path: "/models/gemini-2.5-flash:generateContent"}},
 		{"opted-in custom provider forwards its listed route to a virtual key", virtualKeyCaller, passthroughDefaultCase{provider: passthroughDefaultSidecar, method: http.MethodGet, path: "/v1/files", wantHit: "GET /v1/files"}},
 		{"opted-in custom provider refuses an unlisted route to a virtual key", virtualKeyCaller, passthroughDefaultCase{provider: passthroughDefaultSidecar, method: http.MethodPost, path: "/v1/chat/completions"}},
+		// The rule matcher reads a path from its second byte, so an unrooted path could pass for a
+		// listed one; an explicit policy refuses it to a virtual key as the default does.
+		{"explicit policy refuses a virtual key's unrooted path", virtualKeyCaller, passthroughDefaultCase{provider: passthroughDefaultSidecar, method: http.MethodGet, path: "Xv1/files"}},
 		// Only the settled grant names a virtual key: a presented key value with no virtual-key
 		// identity behind it (a dashboard session that also sent x-bf-vk) changes nothing.
 		{"user session with a presented virtual key value keeps every route", func() *schemas.BifrostContext {
@@ -705,10 +732,37 @@ func TestPassthroughVirtualKeyDefaultLeavesOtherCallersAndPolicies(t *testing.T)
 		{"explicit policy governs a host-backed request", anonymous, passthroughDefaultCase{provider: schemas.Gemini, method: http.MethodPost, apiVersion: "v1beta", path: "/models/gemini-2.5-flash:generateContent", upstream: u.srv.URL}},
 		{"empty policy governs a host-backed request", virtualKeyCaller, passthroughDefaultCase{provider: schemas.Anthropic, method: http.MethodPost, path: "/v1/messages", upstream: u.srv.URL}},
 		{"anonymous caller's method override is forwarded as before", anonymous, passthroughDefaultCase{provider: schemas.OpenAI, method: http.MethodPost, path: "/v1/chat/completions", headers: map[string]string{"x-http-method-override": "GET"}, wantHit: "POST /v1/chat/completions override=GET"}},
+		// A method override would widen a method-limited rule, so a virtual key cannot send one
+		// under an explicit policy either; other callers keep today's forwarding.
+		{"virtual key's method override is refused under an explicit policy", virtualKeyCaller, passthroughDefaultCase{provider: schemas.Gemini, method: http.MethodGet, apiVersion: "v1beta", path: "/files", headers: map[string]string{"X-HTTP-Method-Override": "DELETE"}}},
+		{"anonymous caller's method override is forwarded under an explicit policy", anonymous, passthroughDefaultCase{provider: schemas.Gemini, method: http.MethodGet, apiVersion: "v1beta", path: "/files", headers: map[string]string{"x-http-method-override": "DELETE"}, wantHit: "GET /files override=DELETE"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sendPassthroughDefault(t, client, u, tc.ctx(), tc.c, false)
 		})
+	}
+
+	// A virtual key never sends the operator's credential to a host it names itself: an otherwise
+	// allowed route with an untrusted upstream is refused before key selection under the default
+	// and under an explicit policy, streaming or not. Other callers keep the policy's answer.
+	for _, stream := range []bool{false, true} {
+		for _, tc := range []struct {
+			name string
+			ctx  func() *schemas.BifrostContext
+			c    passthroughDefaultCase
+		}{
+			{"default refuses a virtual key's own upstream", virtualKeyCaller, passthroughDefaultCase{provider: schemas.OpenAI, method: http.MethodPost, path: "/v1/chat/completions", upstream: u.srv.URL}},
+			{"explicit policy refuses a virtual key's own upstream", virtualKeyCaller, passthroughDefaultCase{provider: schemas.Gemini, method: http.MethodGet, apiVersion: "v1beta", path: "/files", upstream: u.srv.URL}},
+			{"explicit policy forwards another caller's listed route to its upstream", anonymous, passthroughDefaultCase{provider: schemas.Gemini, method: http.MethodGet, apiVersion: "v1beta", path: "/files", upstream: u.srv.URL, wantHit: "GET /files"}},
+			// A custom provider is no exception: its destination is checked before its opt-out.
+			{"custom provider without a policy refuses a virtual key's own upstream", virtualKeyCaller, passthroughDefaultCase{provider: passthroughDefaultOpenSidecar, method: http.MethodGet, path: "/v1/files", upstream: u.srv.URL}},
+			{"custom provider with a policy refuses a virtual key's own upstream", virtualKeyCaller, passthroughDefaultCase{provider: passthroughDefaultSidecar, method: http.MethodGet, path: "/v1/files", upstream: u.srv.URL}},
+			{"custom provider without a policy keeps a virtual key's call at its destination", virtualKeyCaller, passthroughDefaultCase{provider: passthroughDefaultOpenSidecar, method: http.MethodGet, path: "/v1/files", wantHit: "GET /v1/files"}},
+		} {
+			t.Run(fmt.Sprintf("%s stream=%v", tc.name, stream), func(t *testing.T) {
+				sendPassthroughDefault(t, client, u, tc.ctx(), tc.c, stream)
+			})
+		}
 	}
 }
 
@@ -736,8 +790,14 @@ func TestPassthroughVirtualKeyDefaultTrustsOnlyTransportDecidedCredentials(t *te
 		ctx  func() *schemas.BifrostContext
 		c    passthroughDefaultCase
 	}{
-		{"anthropic on the caller's own credential keeps every route", callerCredential, passthroughDefaultCase{provider: schemas.Anthropic, method: http.MethodGet, path: "/v1/files", wantHit: "GET /v1/files"}},
-		{"openai api host never skips key selection, so the default applies", callerCredential, passthroughDefaultCase{provider: schemas.OpenAI, method: http.MethodGet, path: "/v1/files"}},
+		// Only the ChatGPT Codex surface is trusted: a caller's own Anthropic token gets the default
+		// like any other virtual-key request, so management routes stay closed and inference passes.
+		{"anthropic caller token does not open management routes", callerCredential, passthroughDefaultCase{provider: schemas.Anthropic, method: http.MethodGet, path: "/v1/files", headers: map[string]string{"authorization": "Bearer sk-ant-oat01-caller"}}},
+		{"anthropic caller token keeps messages", callerCredential, passthroughDefaultCase{provider: schemas.Anthropic, method: http.MethodPost, path: "/v1/messages", headers: map[string]string{"authorization": "Bearer sk-ant-oat01-caller"}, wantHit: "POST /v1/messages"}},
+		{"anthropic caller token keeps token counting", callerCredential, passthroughDefaultCase{provider: schemas.Anthropic, method: http.MethodPost, path: "/v1/messages/count_tokens", headers: map[string]string{"authorization": "Bearer sk-ant-oat01-caller"}, wantHit: "POST /v1/messages/count_tokens"}},
+		// The skip alone is not a credential: with no caller token sent, the default applies.
+		{"anthropic skip without a caller credential gets the default", callerCredential, passthroughDefaultCase{provider: schemas.Anthropic, method: http.MethodGet, path: "/v1/files"}},
+		{"openai api host with the skip set still gets the default (only the ChatGPT Codex surface is trusted)", callerCredential, passthroughDefaultCase{provider: schemas.OpenAI, method: http.MethodGet, path: "/v1/files"}},
 		{"gemini never skips key selection, so the default applies", callerCredential, passthroughDefaultCase{provider: schemas.Gemini, method: http.MethodGet, apiVersion: "v1beta", path: "/files"}},
 		{"method override in request-context headers is refused", extraHeaderOverride, passthroughDefaultCase{provider: schemas.Anthropic, method: http.MethodPost, path: "/v1/messages"}},
 	} {
@@ -749,8 +809,11 @@ func TestPassthroughVirtualKeyDefaultTrustsOnlyTransportDecidedCredentials(t *te
 	// The trusted Codex case is decided before any request is sent, so it is checked on the gate
 	// itself: chatgpt.com cannot be faked here.
 	codex := func(method, path string) *schemas.BifrostPassthroughRequest {
-		return &schemas.BifrostPassthroughRequest{Method: method, Path: path, UpstreamURL: schemas.ChatGPTUpstreamURL, SafeHeaders: map[string]string{}}
+		return &schemas.BifrostPassthroughRequest{Method: method, Path: path, UpstreamURL: schemas.ChatGPTUpstreamURL, SafeHeaders: map[string]string{"authorization": "Bearer chatgpt-token"}}
 	}
+	noToken := codex(http.MethodPost, schemas.ChatGPTCodexResponsesPath)
+	delete(noToken.SafeHeaders, "authorization")
+	anthropicFiles := &schemas.BifrostPassthroughRequest{Method: http.MethodGet, Path: "/v1/files", SafeHeaders: map[string]string{"authorization": "Bearer sk-ant-oat01-caller"}}
 	withOverride := codex(http.MethodPost, schemas.ChatGPTCodexResponsesPath)
 	withOverride.SafeHeaders["x-http-method-override"] = "GET"
 	evilHost := codex(http.MethodPost, schemas.ChatGPTCodexResponsesPath)
@@ -770,6 +833,10 @@ func TestPassthroughVirtualKeyDefaultTrustsOnlyTransportDecidedCredentials(t *te
 		{"codex route on another provider", callerCredential(), schemas.Gemini, codex(http.MethodPost, schemas.ChatGPTCodexResponsesPath), true},
 		{"codex route on a look-alike host", callerCredential(), schemas.OpenAI, evilHost, true},
 		{"codex route with a method override", callerCredential(), schemas.OpenAI, withOverride, true},
+		{"codex route with the skip but no caller token", callerCredential(), schemas.OpenAI, noToken, true},
+		{"codex route with a suffix", callerCredential(), schemas.OpenAI, codex(http.MethodPost, schemas.ChatGPTCodexResponsesPath+"/compact"), true},
+		// Only the Codex surface is trusted: a caller's own Anthropic token gets the default.
+		{"anthropic management route on the caller's token", callerCredential(), schemas.Anthropic, anthropicFiles, true},
 	} {
 		t.Run(gc.name, func(t *testing.T) {
 			if got := passthroughDefaultRefuses(gc.ctx, nil, gc.provider, "", gc.req); got != gc.refused {
@@ -917,7 +984,7 @@ func TestPassthroughVirtualKeyDefaultCoversEveryProviderFamily(t *testing.T) {
 // The default's refusal is a 403 passthrough_route_not_allowed that names the route as the client
 // called it, says why a virtual key cannot reach it and how the operator allows it.
 func TestPassthroughVirtualKeyDefaultRefusalMessage(t *testing.T) {
-	err := newPassthroughDefaultRouteNotAllowedError(schemas.Gemini, schemas.PassthroughRequest, &schemas.BifrostPassthroughRequest{Method: http.MethodGet, APIVersion: "v1beta", Path: "/files", Model: "m"})
+	err := newPassthroughDefaultRouteNotAllowedError(nil, schemas.Gemini, schemas.PassthroughRequest, &schemas.BifrostPassthroughRequest{Method: http.MethodGet, APIVersion: "v1beta", Path: "/files", Model: "m"})
 	if err.StatusCode == nil || *err.StatusCode != http.StatusForbidden {
 		t.Fatalf("status %v, want 403", err.StatusCode)
 	}
@@ -976,3 +1043,45 @@ type settledVirtualKeyIdentity struct {
 
 // VirtualKey returns the settled reference without allocating.
 func (i *settledVirtualKeyIdentity) VirtualKey() *schemas.EntityRef { return i.key }
+
+// A refusal says what the caller can change: a method override, a host the caller named or an
+// unrooted path is removed, not added to the allowed routes, which would not help. Only a route
+// that no rule or table covers gets the allowed-routes advice. Status and code stay the same.
+func TestPassthroughRefusalNamesWhatToChange(t *testing.T) {
+	u := newPassthroughDefaultUpstream(t)
+	client := passthroughDefaultClient(t, u, map[schemas.ModelProvider]*schemas.PassthroughPolicy{
+		schemas.Gemini: {AllowedRoutes: []schemas.PassthroughRouteRule{{Methods: []string{http.MethodGet}, Path: "/v1beta/files"}}},
+	})
+	for _, tc := range []struct {
+		name     string
+		c        passthroughDefaultCase
+		want     string
+		mustMiss string
+	}{
+		{"default: method override", passthroughDefaultCase{provider: schemas.OpenAI, method: http.MethodPost, path: "/v1/chat/completions", headers: map[string]string{"X-HTTP-Method-Override": "GET"}}, "remove the method override header", "add it to"},
+		{"default: own upstream", passthroughDefaultCase{provider: schemas.OpenAI, method: http.MethodPost, path: "/v1/chat/completions", upstream: u.srv.URL}, "remove the upstream host override", "add it to"},
+		{"default: unrooted path", passthroughDefaultCase{provider: schemas.OpenAI, method: http.MethodPost, path: "v1/chat/completions"}, "the path must start with /", "add it to"},
+		{"default: management route", passthroughDefaultCase{provider: schemas.OpenAI, method: http.MethodGet, path: "/v1/files"}, "add it to the provider's passthrough allowed routes", "remove"},
+		{"policy: method override on a listed route", passthroughDefaultCase{provider: schemas.Gemini, method: http.MethodGet, apiVersion: "v1beta", path: "/files", headers: map[string]string{"x-http-method-override": "DELETE"}}, "remove the method override header", "add it to"},
+		{"policy: own upstream on a listed route", passthroughDefaultCase{provider: schemas.Gemini, method: http.MethodGet, apiVersion: "v1beta", path: "/files", upstream: u.srv.URL}, "remove the upstream host override", "add it to"},
+		{"policy: unlisted route", passthroughDefaultCase{provider: schemas.Gemini, method: http.MethodPost, apiVersion: "v1beta", path: "/files"}, "add it to the provider's passthrough allowed routes", "remove"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := &schemas.BifrostPassthroughRequest{Method: tc.c.method, APIVersion: tc.c.apiVersion, Path: tc.c.path, UpstreamURL: tc.c.upstream, Body: []byte(`{}`), SafeHeaders: map[string]string{}}
+			for name, value := range tc.c.headers {
+				req.SafeHeaders[name] = value
+			}
+			_, bifrostErr := client.Passthrough(virtualKeyCaller(), tc.c.provider, req)
+			if got := u.take(); len(got) != 0 {
+				t.Fatalf("upstream saw %v, want nothing", got)
+			}
+			if bifrostErr == nil || bifrostErr.StatusCode == nil || *bifrostErr.StatusCode != http.StatusForbidden || bifrostErr.Error == nil ||
+				bifrostErr.Error.Code == nil || *bifrostErr.Error.Code != "passthrough_route_not_allowed" {
+				t.Fatalf("error %+v, want 403 passthrough_route_not_allowed", bifrostErr)
+			}
+			if msg := bifrostErr.Error.Message; !strings.Contains(msg, tc.want) || strings.Contains(msg, tc.mustMiss) {
+				t.Fatalf("message %q, want it to contain %q and not %q", msg, tc.want, tc.mustMiss)
+			}
+		})
+	}
+}

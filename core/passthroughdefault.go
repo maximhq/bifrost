@@ -89,9 +89,6 @@ var (
 		joinPassthroughRoutes("/endpoints", passthroughRoutes(http.MethodPost, "/*:generateContent", "/*:streamGenerateContent", "/*:countTokens", "/*:predict", "/*:rawPredict", "/*:streamRawPredict")),
 		passthroughRoutes(http.MethodPost, "/endpoints/openapi/chat/completions"),
 	)
-	// chatGPTCodexRoutes are the two operations of the ChatGPT Codex surface.
-	chatGPTCodexRoutes = joinPassthroughRoutes("", passthroughRoutes(http.MethodPost, schemas.ChatGPTCodexResponsesPath),
-		passthroughRoutes(http.MethodGet, schemas.ChatGPTCodexModelsPath))
 )
 
 // passthroughMethodOverrideHeaders are the headers some APIs (Google's among them) read to run a
@@ -99,24 +96,35 @@ var (
 var passthroughMethodOverrideHeaders = [...]string{"x-http-method-override", "x-http-method", "x-method-override"}
 
 // passthroughDefaultRefuses reports whether the inference-only default refuses req. It applies
-// when the caller holds a virtual key (read from the settled grant, never from a header) on a
-// built-in provider (a custom provider opts in with its own policy), and runs only when the
-// provider has no passthrough policy. It refuses an unrooted path and a method override, so the
-// upstream runs the operation that was checked; leaves a request sent on the caller's own
-// credential alone, since no operator key is used; and otherwise refuses every route that is not
-// an inference route of the provider's base type at baseURL. Time O(R*S + H + U) for the R routes
-// of the base type, S path segments, H forwarded headers and U bytes of baseURL; no allocation.
+// when the caller holds a virtual key (read from the settled grant, never from a header) and runs
+// only when the provider has no passthrough policy. The ChatGPT Codex surface on the caller's own
+// ChatGPT token passes; an unrooted path, a method override and a host the caller named are refused
+// on every provider, custom ones included, so the upstream runs the checked operation at the
+// configured destination; a custom provider (which opts in with its own policy) is otherwise left
+// alone, and a built-in one forwards only the inference routes of its base type at baseURL. Time O(R*S + H + U)
+// for the R routes of the base type, S path segments, H forwarded headers and U bytes of baseURL; no allocation.
 func passthroughDefaultRefuses(ctx *schemas.BifrostContext, custom *schemas.CustomProviderConfig, baseProvider schemas.ModelProvider, baseURL string, req *schemas.BifrostPassthroughRequest) bool {
-	if custom != nil || !callerHoldsVirtualKey(ctx) {
+	if !callerHoldsVirtualKey(ctx) || passthroughCodexTrusted(ctx, baseProvider, req) {
 		return false
 	}
-	if (req.Path != "" && req.Path[0] != '/') || passthroughCarriesMethodOverride(ctx, req) {
+	if passthroughVirtualKeyForbidden(ctx, req) != "" {
 		return true
 	}
-	if passthroughUsesCallerCredential(ctx, baseProvider, req) {
-		return false
+	return custom == nil && !passthroughInferenceRouteAllowed(baseProvider, baseURL, req)
+}
+
+// passthroughVirtualKeyForbidden returns what a virtual-key caller must remove from req whatever the
+// route: an unrooted path, a method override or a host it named itself. Empty means none.
+func passthroughVirtualKeyForbidden(ctx *schemas.BifrostContext, req *schemas.BifrostPassthroughRequest) string {
+	switch {
+	case req.Path != "" && req.Path[0] != '/':
+		return "the path must start with /"
+	case passthroughCarriesMethodOverride(ctx, req):
+		return "remove the method override header, which would run another operation than the one checked"
+	case req.UpstreamURL != "":
+		return "remove the upstream host override; virtual keys reach only the provider's configured host"
 	}
-	return !passthroughInferenceRouteAllowed(baseProvider, baseURL, req)
+	return ""
 }
 
 // passthroughCarriesMethodOverride reports whether req reaches the upstream with a method override,
@@ -146,23 +154,29 @@ func isPassthroughMethodOverride(name string) bool {
 	return false
 }
 
-// passthroughUsesCallerCredential reports whether the transport sends req on the caller's own
-// credential: it skipped key selection (a reserved context key plugins cannot write) and the base
-// provider honors the skip for passthrough, so no operator key is chosen. A host-backed request
-// qualifies only as the ChatGPT Codex surface (OpenAI, the ChatGPT host, a Codex operation): a
-// host override on the public request trusts nothing by itself.
-func passthroughUsesCallerCredential(ctx *schemas.BifrostContext, baseProvider schemas.ModelProvider, req *schemas.BifrostPassthroughRequest) bool {
-	if ctx == nil {
+// passthroughCodexTrusted reports whether req is the ChatGPT Codex surface sent on the caller's own
+// ChatGPT token, the one passthrough request no operator credential is at stake in and no policy
+// governs: provider OpenAI, the fixed ChatGPT host, the transport skipped key selection (a reserved
+// context key plugins cannot write) after taking the caller's ChatGPT bearer, which goes upstream
+// in Authorization, and one of the two Codex operations by exact method and whole path, with no
+// method override.
+func passthroughCodexTrusted(ctx *schemas.BifrostContext, baseProvider schemas.ModelProvider, req *schemas.BifrostPassthroughRequest) bool {
+	if ctx == nil || baseProvider != schemas.OpenAI || req.UpstreamURL != schemas.ChatGPTUpstreamURL {
 		return false
 	}
-	if skip, _ := ctx.Value(schemas.BifrostContextKeySkipKeySelection).(bool); !skip || !isKeySkippingAllowed(baseProvider, schemas.PassthroughRequest) {
+	if !(req.Method == http.MethodPost && req.Path == schemas.ChatGPTCodexResponsesPath) &&
+		!(req.Method == http.MethodGet && req.Path == schemas.ChatGPTCodexModelsPath) {
 		return false
 	}
-	if baseProvider == schemas.OpenAI || req.UpstreamURL != "" {
-		return baseProvider == schemas.OpenAI && req.UpstreamURL == schemas.ChatGPTUpstreamURL &&
-			matchPassthroughDefaultRoutes(chatGPTCodexRoutes, req.Method, req.Path)
+	if skip, _ := ctx.Value(schemas.BifrostContextKeySkipKeySelection).(bool); !skip || passthroughCarriesMethodOverride(ctx, req) {
+		return false
 	}
-	return true
+	for name, value := range req.SafeHeaders {
+		if value != "" && strings.EqualFold(name, "authorization") {
+			return true
+		}
+	}
+	return false
 }
 
 // callerHoldsVirtualKey reports whether the request's settled grant names a virtual key.
@@ -179,8 +193,8 @@ func callerHoldsVirtualKey(ctx *schemas.BifrostContext) bool {
 }
 
 // passthroughInferenceRouteAllowed reports whether req is an inference route of provider at baseURL.
-// Bedrock and SageMaker forward only runtime operations; Azure, ElevenLabs and Runware have no table
-// yet and stay as they were. A provider outside the table forwards nothing.
+// Bedrock and SageMaker forward only runtime operations; Azure, ElevenLabs and Runware have no table yet and
+// stay as they were. A provider outside the table forwards nothing.
 func passthroughInferenceRouteAllowed(provider schemas.ModelProvider, baseURL string, req *schemas.BifrostPassthroughRequest) bool {
 	switch provider {
 	case schemas.Bedrock, schemas.SageMaker, schemas.Azure, schemas.Elevenlabs, schemas.Runware:
@@ -303,9 +317,9 @@ func matchPassthroughDefaultSegment(pattern, segment string) bool {
 	return len(segment) > len(suffix) && strings.HasSuffix(segment, suffix)
 }
 
-// newPassthroughDefaultRouteNotAllowedError names the refused route and how to allow it.
-func newPassthroughDefaultRouteNotAllowedError(provider schemas.ModelProvider, requestType schemas.RequestType, req *schemas.BifrostPassthroughRequest) schemas.BifrostError {
-	return newPassthroughRouteRefusal(provider, requestType, req, "passthrough route %s %s is not allowed for virtual keys on provider %s: a provider without a passthrough policy forwards only inference routes to virtual keys; to allow this route, add it to the provider's passthrough allowed routes")
+// newPassthroughDefaultRouteNotAllowedError names the refused route and what to change.
+func newPassthroughDefaultRouteNotAllowedError(ctx *schemas.BifrostContext, provider schemas.ModelProvider, requestType schemas.RequestType, req *schemas.BifrostPassthroughRequest) schemas.BifrostError {
+	return newPassthroughRouteRefusal(ctx, provider, requestType, req, "passthrough route %s %s is not allowed for virtual keys on provider %s: a provider without a passthrough policy forwards only inference routes to virtual keys; to allow this route, add it to the provider's passthrough allowed routes")
 }
 
 // cutPassthroughDefaultSegment splits s at its first "/", keeping the "/" on the remainder.
