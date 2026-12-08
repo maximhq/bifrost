@@ -16,6 +16,8 @@ on:
       - "transports/Dockerfile"
       - "transports/Dockerfile.local"
       - "transports/Dockerfile.redhat"
+      - "transports/docker-node-base.test.sh"
+      - ".nvmrc"
       - "deploy/**"
       - "tests/e2e/api/package.json"
       - "tests/e2e/api/package-lock.json"
@@ -120,6 +122,9 @@ jobs:
 
       - name: Check Docker image health-check port selection
         run: bash ./transports/docker-healthcheck.test.sh
+
+      - name: Check the UI build stage Node base image
+        run: bash ./transports/docker-node-base.test.sh
 
       - name: Check the AWS one-click deploy script
         run: bash ./deploy/aws/deploy.test.sh
