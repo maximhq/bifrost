@@ -4465,6 +4465,28 @@ jobs:
         with:
           persist-credentials: false
 
+      # What this release published, for docker-image-repair.yml: it signs only
+      # the digest and commit recorded here. Best effort: without the record a
+      # failed signature is repaired by re-running this job.
+      - name: Record the released index
+        continue-on-error: true
+        run: ./.github/workflows/scripts/release-record.sh write "$RUNNER_TEMP/image-release-record.json"
+        env:
+          FLAVOR: alpine
+          VERSION: ${{ needs.detect-changes.outputs.transport-version }}
+          INDEX_DIGEST: ${{ needs.docker-manifest.outputs.index-digest }}
+          COMMIT: ${{ needs.docker-build-amd64.outputs.commit || needs.release-commit.outputs.sha }}
+
+      - name: Keep the release record
+        continue-on-error: true
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: image-release-record-alpine-v${{ needs.detect-changes.outputs.transport-version }}
+          path: ${{ runner.temp }}/image-release-record.json
+          if-no-files-found: error
+          retention-days: 90
+          overwrite: true
+
       - name: Setup Docker Buildx
         uses: step-security/setup-buildx-action@f931205d68723ad9589fd2a7e2ece238bf9de341 # v4.0.0
 
@@ -4537,6 +4559,28 @@ jobs:
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
+
+      # What this release published, for docker-image-repair.yml: it signs only
+      # the digest and commit recorded here. Best effort: without the record a
+      # failed signature is repaired by re-running this job.
+      - name: Record the released index
+        continue-on-error: true
+        run: ./.github/workflows/scripts/release-record.sh write "$RUNNER_TEMP/image-release-record.json"
+        env:
+          FLAVOR: ubi9
+          VERSION: ${{ needs.detect-changes.outputs.transport-version }}
+          INDEX_DIGEST: ${{ needs.docker-manifest-ubi9.outputs.index-digest }}
+          COMMIT: ${{ needs.docker-build-ubi9-amd64.outputs.commit || needs.release-commit.outputs.sha }}
+
+      - name: Keep the release record
+        continue-on-error: true
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: image-release-record-ubi9-v${{ needs.detect-changes.outputs.transport-version }}
+          path: ${{ runner.temp }}/image-release-record.json
+          if-no-files-found: error
+          retention-days: 90
+          overwrite: true
 
       - name: Setup Docker Buildx
         uses: step-security/setup-buildx-action@f931205d68723ad9589fd2a7e2ece238bf9de341 # v4.0.0

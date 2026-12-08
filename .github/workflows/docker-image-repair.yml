@@ -1,10 +1,13 @@
 name: Repair Docker Image Signatures
 
 # Signs, verifies and mirrors an image index that a release already pushed,
-# when signing or the GHCR copy failed during that release. The script first
-# binds the digest to the release (version tag, both platforms, provenance
-# commit) and refuses a digest that does not belong to it. A build that never
-# pushed is recovered by re-running the failed job of the original release run.
+# when signing or the GHCR copy failed during that release. The form selects
+# the version and flavor only. The digest and commit come from the record the
+# release run kept (a run artifact of release-pipeline.yml on main, kept 90
+# days); the script then binds that digest to the release (version tag, both
+# platforms, provenance commit) and refuses anything else, so an index put
+# under the tag after the release is never signed. A build that never pushed
+# is recovered by re-running the failed job of the original release run.
 on:
   workflow_dispatch:
     inputs:
@@ -19,14 +22,6 @@ on:
         options:
           - alpine
           - ubi9
-      index_digest:
-        description: "Index digest of the release (sha256:...), from the docker-manifest job"
-        required: true
-        type: string
-      commit:
-        description: "Commit the release images were built from"
-        required: true
-        type: string
 
 permissions:
   contents: read
@@ -44,12 +39,14 @@ jobs:
       contents: read
       packages: write
       id-token: write
+      actions: read
     steps:
       - name: Harden Runner
         uses: step-security/harden-runner@fe104658747b27e96e4f7e80cd0a94068e53901d # v2.16.1
         with:
           egress-policy: block
           allowed-endpoints: >
+            api.github.com:443
             auth.docker.io:443
             fulcio.sigstore.dev:443
             ghcr.io:443
@@ -87,6 +84,29 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Find the release record
+        id: record
+        run: ./.github/workflows/scripts/release-record.sh find "image-release-record-${FLAVOR}-v${VERSION}"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FLAVOR: ${{ inputs.flavor }}
+          VERSION: ${{ inputs.version }}
+
+      - name: Download the release record
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: image-release-record-${{ inputs.flavor }}-v${{ inputs.version }}
+          run-id: ${{ steps.record.outputs.run-id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/release-record
+
+      - name: Read the release record
+        id: release
+        run: ./.github/workflows/scripts/release-record.sh load "$RUNNER_TEMP/release-record/image-release-record.json"
+        env:
+          FLAVOR: ${{ inputs.flavor }}
+          VERSION: ${{ inputs.version }}
+
       - name: Repair the release index
         id: sign
         run: ./.github/workflows/scripts/sign-docker-image.sh
@@ -94,8 +114,8 @@ jobs:
           MODE: repair
           FLAVOR: ${{ inputs.flavor }}
           VERSION: ${{ inputs.version }}
-          INDEX_DIGEST: ${{ inputs.index_digest }}
-          COMMIT: ${{ inputs.commit }}
+          INDEX_DIGEST: ${{ steps.release.outputs.index-digest }}
+          COMMIT: ${{ steps.release.outputs.commit }}
           REQUIRE_SIGNATURES: "true"
 
       - name: Summary
