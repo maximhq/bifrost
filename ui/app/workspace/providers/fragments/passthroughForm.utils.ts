@@ -47,6 +47,20 @@ export function defaultPassthroughMode(isCustom: boolean): PassthroughMode {
 	return isCustom ? "off" : "all";
 }
 
+// passthroughModeDescriptionKey names the help text for a mode. A built-in provider's "all" mode
+// saves no policy, which forwards every route except to virtual keys: they reach only the
+// provider's inference routes unless the routes are listed under Custom.
+export function passthroughModeDescriptionKey(mode: PassthroughMode, isCustom: boolean): ParseKeys<"models"> {
+	switch (mode) {
+		case "all":
+			return isCustom ? "providers.passthrough.modeAllDescription" : "providers.passthrough.modeAllDescriptionBuiltIn";
+		case "custom":
+			return "providers.passthrough.modeCustomDescription";
+		case "off":
+			return isCustom ? "providers.passthrough.modeOffDescriptionCustom" : "providers.passthrough.modeOffDescription";
+	}
+}
+
 // passthroughModeOptions lists the modes with the provider kind's default first. labelKey is
 // translated where the option is rendered.
 export function passthroughModeOptions(isCustom: boolean): Array<{ value: PassthroughMode; labelKey: ParseKeys<"models"> }> {
@@ -69,12 +83,14 @@ function hasMethods(rule: PassthroughRouteRule): boolean {
 }
 
 // passthroughModeOf derives the tab's mode from the stored policy. Anything that is not
-// exactly one of the named shapes is custom.
+// exactly one of the named shapes is custom. A built-in provider's "all" is the absent policy,
+// which keeps virtual keys on inference routes, so its explicit /** rule (every route for every
+// caller) loads as custom with the rule intact.
 export function passthroughModeOf(policy: PassthroughPolicy | null | undefined, isCustom: boolean): PassthroughMode {
 	if (!policy) return defaultPassthroughMode(isCustom);
 	const routes = policy.allowed_routes ?? [];
 	if (routes.length === 0) return "off";
-	if (routes.length === 1 && routes[0].path === ALL_ROUTES_PATH && !hasMethods(routes[0])) return "all";
+	if (isCustom && routes.length === 1 && routes[0].path === ALL_ROUTES_PATH && !hasMethods(routes[0])) return "all";
 	return "custom";
 }
 
@@ -92,6 +108,12 @@ function toRuleRow(rule: PassthroughRouteRule): PassthroughRuleRowSchema {
 export function savedPassthroughFormValues(policy: PassthroughPolicy | null | undefined, isCustom: boolean): PassthroughFormSchema {
 	const mode = passthroughModeOf(policy, isCustom);
 	return { mode, rules: mode === "custom" ? (policy?.allowed_routes ?? []).map(toRuleRow) : [] };
+}
+
+// hasEveryRouteRule reports whether a rule forwards every route with any method, which opens
+// management routes to every caller, virtual keys included.
+export function hasEveryRouteRule(rules: PassthroughRuleRowSchema[]): boolean {
+	return rules.some((rule) => rule.methods.length === 0 && rule.path.trim() === ALL_ROUTES_PATH);
 }
 
 // rulesForCustomMode keeps rows already in the editor, or starts it with one empty rule.

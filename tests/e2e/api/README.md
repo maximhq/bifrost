@@ -259,6 +259,10 @@ its key is in exactly one of the two headers; with both, neither, or another val
 naming the headers that were present. Set `anthropicAuthSchemeFixtureUrl` when the fixture
 listens elsewhere than `http://127.0.0.1:8793` (`ANTHROPIC_AUTH_SCHEME_FIXTURE_PORT` moves it).
 
+On a gateway with dashboard auth on, the folder's management calls also need a management
+token: add a `managementApiKey` entry to the same environment file. A gateway still behind its
+setup token needs nothing extra, because the make target passes the token itself.
+
 The two cases are skipped unless `anthropicAuthSchemeFixture=1`. The folder's first case, which
 pins the management API, needs no fixture and always runs.
 
