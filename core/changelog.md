@@ -1,1 +1,16 @@
-- feat: anthropic - `/anthropic/v1/models` returns a `description` per model and a cleaner `display_name`, so Claude Code's `/model` picker shows them. Both come from the model catalog (`description` and a new `display_name` attribute) before the provider values; a name generated from the ID ("Claude Fable 5 1") loses to the catalog base-model name ("Claude Fable 5.1"). Rows that share an ID after the provider prefix is stripped are merged into one [@impoiler](https://github.com/impoiler)
+- feat: gateway review for the Anthropic `safeguards` field on providers without native support. A two-stage classifier reviews each tool call and returns `safeguard_results` for unary, streaming and async requests. Classifier calls cannot run MCP, injected or agent tools.
+- feat: Fireworks Rune decisions through the native `POST /v1/systemone` endpoint
+- feat: per-provider `raw_request_response_mode` with an `errors_only` option that captures raw payloads only for failed provider attempts
+- feat: Bedrock list models includes cross-region inference profile IDs from `ListInferenceProfiles`
+- feat: anthropic - `/anthropic/v1/models` returns a catalog `description` and a cleaner `display_name` for each model, and merges rows that share an ID after the provider prefix is removed
+- feat: Vertex Gemini 3+ streams function call arguments piece by piece. `eager_input_streaming: false` on every function tool opts out.
+- feat: relay routes carry stable IDs, and relay permits are route-aware
+- fix: Codex multi-agent subagents no longer spawn with no task on Gemini and Claude parents. `encrypted_function_args` is sent only to OpenAI.
+- fix: Gemini and Vertex Responses turns that end on a function call report `tool_calls` instead of `stop`
+- fix: `/genai` returns bare function call IDs with the signature only in `thoughtSignature`. This fixes the Gemini CLI `ENAMETOOLONG` crash.
+- fix: Gemini `videoMetadata` clip offsets decode from duration strings. Vertex no longer downloads YouTube URLs. New provider-neutral `video_metadata` field.
+- fix: Databricks Gemini 3 thought signatures round-trip on tool calls
+- fix: vLLM and vLLM-based custom providers get replayed reasoning under the `reasoning` key
+- fix: streams the provider fails are no longer billed for earlier partial usage
+- fix: Azure Voice Live avatar time is metered and priced per second instead of billing $0
+- fix: relay job IDs are no longer capped at 160 bytes

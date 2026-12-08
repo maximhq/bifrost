@@ -1,0 +1,2 @@
+- feat: safeguard classifier calls skip the semantic cache
+- chore: upgraded core to v1.19.0 and framework to v1.16.0
