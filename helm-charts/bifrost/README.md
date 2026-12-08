@@ -4,14 +4,20 @@
 
 Official Helm charts for deploying [Bifrost](https://github.com/maximhq/bifrost) - a high-performance AI gateway with unified interface for multiple providers.
 
-**Latest Version:** 2.1.51
+**Latest Version:** 2.1.52
 
 ## Changelog
 
-### Upcoming
+### 2.1.52
+
+- Added `bifrost.scim.config.minSessionDuration` (default `30m`, every SSO provider), which renders into `scim_config.config.minSessionDuration`. It is the shortest time a sign-in stays trusted before Bifrost re-checks it with the IdP: whole days or h/m/s pairs (`30m`, `8h`, `1d`), between 5m and 7d. It applies with SCIM on or off.
+
+### 2.1.51
 
 - Added `vectorStore.type: pgvector` with `vectorStore.pgvector` (`external` connection, `existingSecret`/`passwordCommand`, pool settings), rendered into `vector_store.config` as a Postgres connection. With `external.enabled: false` it connects to the chart's PostgreSQL; the chart refuses it when there is neither.
 - The bundled PostgreSQL image stays `postgres:16-alpine`, which has no pgvector. To use pgvector with it, set `postgresql.image.repository: pgvector/pgvector` and `postgresql.image.tag: "0.8.0-pg16"`. Switching an existing install needs a reindex first; follow the [pgvector migration steps](#migration-guide-for-existing-bundled-postgresql).
+- Added `bifrost.mcp.clientConfigs[].clientCredentials.audience` (`client_credentials.audience`): the `audience` sent on the token request, for authorization servers such as Auth0 that pick the API from it (the API Identifier). Empty sends none.
+- `bifrost.relays[].body_overrides` and `bifrost.relays[].routes[].body_overrides` no longer cap each dotted path segment at 128 characters, matching the gateway.
 
 ### 2.1.50
 

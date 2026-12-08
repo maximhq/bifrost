@@ -188,7 +188,7 @@ func FlattenResponsesNamespaceTools(ctx *schemas.BifrostContext, req *schemas.Bi
 				schemas.AppendToContextList(ctx, schemas.BifrostContextKeyDroppedUnsupportedTools, namespace+namespaceToolSeparator+string(nested.Type))
 				continue
 			}
-			alias := namespaceToolAlias(namespace, *nested.Name, limit)
+			alias := NamespaceToolAlias(namespace, *nested.Name, limit)
 			hoisted := nested
 			hoisted.Name = new(alias)
 			hoisted.Description = joinNamespaceDescription(tool.Description, nested.Description)
@@ -375,7 +375,7 @@ const minToolNameLimit = namespaceAliasHashLength + 2
 // namespaceAliasHashLength is the width of the "t%08x" prefix in a hashed alias.
 const namespaceAliasHashLength = 9
 
-// namespaceToolAlias returns the flat tool name for one nested function under the
+// NamespaceToolAlias returns the flat tool name for one nested function under the
 // wire's limit. It is a pure function of (namespace, function, limit): history items
 // and tool_choice names are re-aliased by recomputing it within the same attempt, so
 // the same inputs must always yield the same string.
@@ -388,7 +388,7 @@ const namespaceAliasHashLength = 9
 // Bedrock answers any digit-leading tool name with HTTP 200 and an empty stream. The
 // response-side alias map is keyed on whichever string was produced, so restore never
 // needs to invert this.
-func namespaceToolAlias(namespace, function string, limit ToolNameLimit) string {
+func NamespaceToolAlias(namespace, function string, limit ToolNameLimit) string {
 	full := namespace + namespaceToolSeparator + function
 	sanitized := limit.Sanitize(full)
 	if len(sanitized) <= limit.MaxLength {
@@ -460,7 +460,7 @@ func realiasNamespacedFunctionCalls(input []schemas.ResponsesMessage, aliases ma
 		if call.Namespace == nil || *call.Namespace == "" || call.Name == nil {
 			continue
 		}
-		alias := namespaceToolAlias(*call.Namespace, *call.Name, limit)
+		alias := NamespaceToolAlias(*call.Namespace, *call.Name, limit)
 		// Sanitization is many-to-one, so alias existence alone does not prove this
 		// call's namespace owns it; only the exact (namespace, function) is rewritten.
 		owner := schemas.NamespaceToolAlias{Namespace: *call.Namespace, Name: *call.Name}
@@ -610,7 +610,7 @@ func flattenLoadedTools(tools json.RawMessage, aliases map[string]schemas.Namesp
 			}
 			raw := []byte(member.Raw)
 			if namespace != "" && namespace != DefaultToolNamespace {
-				alias := namespaceToolAlias(namespace, name, limit)
+				alias := NamespaceToolAlias(namespace, name, limit)
 				target := schemas.NamespaceToolAlias{Namespace: namespace, Name: name}
 				if held, ok := aliases[alias]; ok && held != target {
 					return nil, alias

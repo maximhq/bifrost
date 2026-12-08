@@ -32,15 +32,19 @@ func TestClientMetadataDocument(t *testing.T) {
 		wantBase     string
 		wantClientID string
 		wantAppType  string
+		identity     oauth2.ClientIdentity // mcp_oauth_client_name, mcp_oauth_client_uri, mcp_oauth_logo_uri
 	}{
-		{"external URL configured", "https://bifrost.example.com", "", "10.0.0.5:8080", "", "https://bifrost.example.com", "", "web"},
-		{"from the request behind a TLS proxy", "", "", "gateway.example.com", "https", "https://gateway.example.com", "", "web"},
-		{"local deployment", "", "", "localhost:8080", "", "http://localhost:8080", "", "native"},
-		{"hosted document", "https://bifrost.internal.example", hosted, "10.0.0.5:8080", "", "https://bifrost.internal.example", hosted, "web"},
+		{"external URL configured", "https://bifrost.example.com", "", "10.0.0.5:8080", "", "https://bifrost.example.com", "", "web", oauth2.ClientIdentity{}},
+		{"from the request behind a TLS proxy", "", "", "gateway.example.com", "https", "https://gateway.example.com", "", "web", oauth2.ClientIdentity{}},
+		{"local deployment", "", "", "localhost:8080", "", "http://localhost:8080", "", "native", oauth2.ClientIdentity{}},
+		{"hosted document", "https://bifrost.internal.example", hosted, "10.0.0.5:8080", "", "https://bifrost.internal.example", hosted, "web", oauth2.ClientIdentity{}},
+		{"configured identity", "https://bifrost.example.com", "", "10.0.0.5:8080", "", "https://bifrost.example.com", "", "web", oauth2.ClientIdentity{Name: "Acme AI Gateway", URI: "https://acme.example.com", LogoURI: "https://acme.example.com/logo.png"}},
+		{"configured name only", "https://bifrost.example.com", "", "10.0.0.5:8080", "", "https://bifrost.example.com", "", "web", oauth2.ClientIdentity{Name: "Acme AI Gateway"}},
+		{"configured identity on a hosted document", "https://bifrost.internal.example", hosted, "10.0.0.5:8080", "", "https://bifrost.internal.example", hosted, "web", oauth2.ClientIdentity{Name: "Acme AI Gateway", LogoURI: "https://acme.example.com/logo.png"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			clientConfig := &configstore.ClientConfig{}
+			clientConfig := &configstore.ClientConfig{MCPOAuthClientName: tc.identity.Name, MCPOAuthClientURI: tc.identity.URI, MCPOAuthLogoURI: tc.identity.LogoURI}
 			if tc.externalURL != "" {
 				clientConfig.MCPExternalClientURL = schemas.NewSecretVar(tc.externalURL)
 			}
@@ -66,7 +70,20 @@ func TestClientMetadataDocument(t *testing.T) {
 			require.NoError(t, json.Unmarshal(ctx.Response.Body(), &doc))
 			assert.Equal(t, tc.wantClientID, doc["client_id"], "client_id must equal the URL the document is fetched from")
 			assert.Equal(t, []any{tc.wantBase + "/api/oauth/callback"}, doc["redirect_uris"])
-			assert.Equal(t, "Bifrost MCP Gateway", doc["client_name"])
+			wantName, wantURI := "Bifrost MCP Gateway", tc.wantBase
+			if tc.identity.Name != "" {
+				wantName = tc.identity.Name
+			}
+			if tc.identity.URI != "" {
+				wantURI = tc.identity.URI
+			}
+			assert.Equal(t, wantName, doc["client_name"])
+			assert.Equal(t, wantURI, doc["client_uri"])
+			if tc.identity.LogoURI == "" {
+				assert.NotContains(t, doc, "logo_uri")
+			} else {
+				assert.Equal(t, tc.identity.LogoURI, doc["logo_uri"])
+			}
 			assert.Equal(t, "none", doc["token_endpoint_auth_method"])
 			assert.Equal(t, []any{"authorization_code", "refresh_token"}, doc["grant_types"])
 			assert.Equal(t, []any{"code"}, doc["response_types"])
@@ -78,9 +95,12 @@ func TestClientMetadataDocument(t *testing.T) {
 // BenchmarkClientMetadataDocument measures serving Bifrost's Client ID Metadata Document, with a
 // configured external URL and with the base derived from the request.
 func BenchmarkClientMetadataDocument(b *testing.B) {
-	for name, externalURL := range map[string]string{"external URL": "https://bifrost.example.com", "from request": ""} {
+	for name, externalURL := range map[string]string{"external URL": "https://bifrost.example.com", "from request": "", "configured identity": "https://bifrost.example.com"} {
 		b.Run(name, func(b *testing.B) {
 			clientConfig := &configstore.ClientConfig{}
+			if name == "configured identity" {
+				clientConfig.MCPOAuthClientName, clientConfig.MCPOAuthClientURI, clientConfig.MCPOAuthLogoURI = "Acme AI Gateway", "https://acme.example.com", "https://acme.example.com/logo.png"
+			}
 			if externalURL != "" {
 				clientConfig.MCPExternalClientURL = schemas.NewSecretVar(externalURL)
 			}

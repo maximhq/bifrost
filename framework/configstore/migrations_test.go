@@ -5616,6 +5616,24 @@ func TestMigrationAddMCPClientMetadataURLColumns(t *testing.T) {
 	assert.True(t, marked == nil || !*marked, "an existing config stays unmarked")
 }
 
+// TestMigrationAddClientConfigMCPOAuthClientIdentityColumns adds the three columns, leaves an existing row
+// empty, and is a no-op on a re-run.
+func TestMigrationAddClientConfigMCPOAuthClientIdentityColumns(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	require.NoError(t, err)
+	require.NoError(t, db.Exec("CREATE TABLE config_client (id INTEGER PRIMARY KEY)").Error)
+	require.NoError(t, db.Exec("INSERT INTO config_client (id) VALUES (1)").Error)
+	for range 2 {
+		require.NoError(t, migrationAddClientConfigMCPOAuthClientIdentityColumns(context.Background(), db, testMigrationLogger))
+	}
+	for _, column := range []string{"mcp_oauth_client_name", "mcp_oauth_client_uri", "mcp_oauth_logo_uri"} {
+		require.True(t, db.Migrator().HasColumn(&tables.TableClientConfig{}, column), column)
+		var value *string
+		require.NoError(t, db.Table("config_client").Select(column).Where("id = ?", 1).Scan(&value).Error)
+		assert.True(t, value == nil || *value == "", "an existing row keeps the default %s", column)
+	}
+}
+
 // TestMigrationAddMCPClientMetadataURLColumnsBoundsLockWait pins that on postgres the migration gives up on
 // a held oauth_configs lock (lock_not_available, which the startup retry handles) instead of queueing every
 // later OAuth query behind it.

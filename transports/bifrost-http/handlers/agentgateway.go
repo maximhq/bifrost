@@ -215,6 +215,7 @@ func (h *AgentGatewayHandler) RegisterManagementRoutes(r *router.Router, middlew
 	r.DELETE("/api/agents/push-configs/{agent}/{task}/{config}", lib.ChainMiddlewares(h.deletePushConfig, middlewares...))
 	r.POST("/api/agents", lib.ChainMiddlewares(h.create, middlewares...))
 	r.POST("/api/agents/inspect", lib.ChainMiddlewares(h.inspect, middlewares...))
+	r.POST("/api/agents/{name}/inspect", lib.ChainMiddlewares(h.inspect, middlewares...))
 	r.GET("/api/agents", lib.ChainMiddlewares(h.list, middlewares...))
 	r.GET("/api/agents/{name}", lib.ChainMiddlewares(h.get, middlewares...))
 	r.PUT("/api/agents/{name}", lib.ChainMiddlewares(h.update, middlewares...))
@@ -388,6 +389,9 @@ func (h *AgentGatewayHandler) create(ctx *fasthttp.RequestCtx) {
 	SendJSON(ctx, view)
 }
 
+// inspect fetches an agent card without registering it. On
+// /api/agents/{name}/inspect it refetches that saved agent's card with its stored
+// credentials in place of the masked placeholders the management API returns.
 func (h *AgentGatewayHandler) inspect(ctx *fasthttp.RequestCtx) {
 	var req agent.InspectRequest
 	if err := json.Unmarshal(ctx.PostBody(), &req); err != nil {
@@ -401,8 +405,14 @@ func (h *AgentGatewayHandler) inspect(ctx *fasthttp.RequestCtx) {
 	defer cancel()
 	bypassed, _ := ctx.UserValue(schemas.BifrostContextKeyAuthBypassed).(bool)
 	workCtx = agent.WithPublicTargetsOnly(workCtx, bypassed)
-	result, err := h.manager.Inspect(workCtx, req)
+	result, err := h.manager.Inspect(workCtx, pathName(ctx), req)
 	if err != nil {
+		// A missing agent is a 404, and a failed agent lookup is a generic 500
+		// that carries no store details.
+		if errors.Is(err, configstore.ErrNotFound) || errors.Is(err, agent.ErrNotFound) || errors.Is(err, agent.ErrRegistrationLookup) {
+			h.managementError(ctx, err)
+			return
+		}
 		var blocked *network.PrivateTargetNotAllowedError
 		if errors.As(err, &blocked) || errors.Is(err, agent.ErrInvalidRegistration) {
 			sendAgentGatewayError(ctx, fasthttp.StatusBadRequest, err.Error())

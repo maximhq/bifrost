@@ -2918,3 +2918,43 @@ func TestConvertResponsesMessagesToGeminiContents_RolelessItemsGetRole(t *testin
 		t.Errorf("agent_message text = %q, want %q", got, "found 3 TODOs")
 	}
 }
+
+const vertexRecursiveToolParameters = `{"type":"object","required":["filter"],"properties":{"filter":{"$ref":"#/$defs/Filter"}},"$defs":{"Filter":{"anyOf":[{"type":"string"},{"type":"object","additionalProperties":{"$ref":"#/$defs/Filter"}}]}}}`
+
+func TestVertexResponsesRecursiveToolParameters(t *testing.T) {
+	for _, provider := range []schemas.ModelProvider{schemas.Vertex, schemas.Gemini} {
+		t.Run(string(provider), func(t *testing.T) {
+			var params schemas.ResponsesParameters
+			require.NoError(t, schemas.Unmarshal([]byte(`{"tools":[{"type":"function","name":"search_records","parameters":`+vertexRecursiveToolParameters+`}]}`), &params))
+			req := &schemas.BifrostResponsesRequest{Provider: provider, Model: "gemini-4-carbon", Params: &params}
+			out, err := ToGeminiResponsesRequest(nil, req)
+			require.NoError(t, err)
+			wire := out.Tools[0].FunctionDeclarations[0].ParametersJSONSchema.(json.RawMessage)
+			assert.NotContains(t, string(wire), `"$ref"`)
+			assert.JSONEq(t, `["filter"]`, gjson.GetBytes(wire, "required").Raw)
+			assert.Equal(t, "string", gjson.GetBytes(wire, "properties.filter.anyOf.1.additionalProperties.anyOf.0.type").String())
+			original, err := providerUtils.MarshalSorted(params.Tools[0].ResponsesToolFunction.Parameters)
+			require.NoError(t, err)
+			assert.JSONEq(t, vertexRecursiveToolParameters, string(original))
+		})
+	}
+}
+
+func BenchmarkVertexResponsesToolParameters(b *testing.B) {
+	for _, tc := range []struct{ name, schema string }{
+		{"plain", `{"type":"object","properties":{"filter":{"type":"string"}}}`},
+		{"recursive", vertexRecursiveToolParameters},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			var params schemas.ResponsesParameters
+			require.NoError(b, schemas.Unmarshal([]byte(`{"tools":[{"type":"function","name":"search_records","parameters":`+tc.schema+`}]}`), &params))
+			req := &schemas.BifrostResponsesRequest{Provider: schemas.Vertex, Model: "gemini-4-carbon", Params: &params}
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := ToGeminiResponsesRequest(nil, req); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}

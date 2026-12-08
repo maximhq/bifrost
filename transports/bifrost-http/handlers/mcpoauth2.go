@@ -33,6 +33,7 @@ func NewOAuthHandler(oauthProvider *oauth2.OAuth2Provider, client *bifrost.Bifro
 	// A metadata-document client_id follows the base these paths are served under.
 	oauthProvider.SetClientMetadataDocumentPaths(oauthCallbackPath, oauthClientMetadataPath)
 	oauthProvider.SetHostedClientMetadataDocumentURL(store.GetMCPClientMetadataURL)
+	oauthProvider.SetClientIdentity(store.GetMCPOAuthClientIdentity)
 	return &OAuthHandler{
 		client:        client,
 		store:         store,
@@ -60,17 +61,25 @@ const (
 func (h *OAuthHandler) handleClientMetadataDocument(ctx *fasthttp.RequestCtx) {
 	base := lib.BuildBaseURL(ctx, h.store.GetMCPExternalClientURL())
 	redirectURI := base + oauthCallbackPath
+	identity := h.oauthProvider.ClientIdentity()
+	if identity.URI == "" {
+		identity.URI = base
+	}
 	ctx.Response.Header.Set("Cache-Control", "public, max-age=3600")
-	SendJSON(ctx, map[string]any{
+	doc := map[string]any{
 		"client_id":                  h.oauthProvider.ClientMetadataDocumentURL(redirectURI),
-		"client_name":                oauth2.ClientName,
-		"client_uri":                 base,
+		"client_name":                identity.Name,
+		"client_uri":                 identity.URI,
 		"redirect_uris":              []string{redirectURI},
 		"grant_types":                []string{"authorization_code", "refresh_token"},
 		"response_types":             []string{"code"},
 		"token_endpoint_auth_method": "none",
 		"application_type":           oauth2.ApplicationTypeFor(redirectURI),
-	})
+	}
+	if identity.LogoURI != "" {
+		doc["logo_uri"] = identity.LogoURI
+	}
+	SendJSON(ctx, doc)
 }
 
 // handleOAuthCallback handles the upstream OAuth provider callback. Performs

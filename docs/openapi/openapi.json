@@ -78806,6 +78806,350 @@
         }
       }
     },
+    "/api/scim/providers/{name}/attribute-mappings/project": {
+      "get": {
+        "operationId": "getIdentityProviderProjectRules",
+        "x-mint": {
+          "metadata": {
+            "tag": "Enterprise"
+          },
+          "content": "<Note>\n  This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.\n</Note>\n\n**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `UserProvisioning:View` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
+        },
+        "summary": "Get identity provider project rules",
+        "description": "Returns the identity provider's attribute-to-project rules: the rules that\nplace users into projects from their IdP claims or SCIM attributes. These\nare the same rules the provider config holds under\n`attributeProjectMappings`.\n\nEach rule carries the project's id and its current name, so a renamed\nproject shows its new name. A rule whose project has since been deleted\nis still returned, with an empty `project`. With no rules, `rules` is `[]`.\n",
+        "tags": [
+          "Projects"
+        ],
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "description": "Identity provider key, as used by `/api/scim/providers/{name}`, for example `okta`, `entra`, `keycloak`, `google`, `auth0`, `zitadel`, `sailpoint` or `generic`. Matched case-insensitively.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "ManagementBearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The provider's project rules",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "rules"
+                  ],
+                  "properties": {
+                    "rules": {
+                      "type": "array",
+                      "description": "The provider's project rules, `[]` when there are none.",
+                      "items": {
+                        "type": "object",
+                        "description": "One attribute-to-project rule as stored. A user whose claim or SCIM attribute `attribute` matches `value` is added to the project.",
+                        "required": [
+                          "attribute",
+                          "value",
+                          "projectId"
+                        ],
+                        "properties": {
+                          "attribute": {
+                            "type": "string",
+                            "description": "The claim or SCIM attribute the rule reads, such as `groups` or `department`."
+                          },
+                          "value": {
+                            "type": "string",
+                            "description": "What the attribute must hold: an exact value, `*` for any non-empty value, or a pattern using `${*}`, such as `eng-${*}`."
+                          },
+                          "projectId": {
+                            "type": "string",
+                            "description": "The project's id, the reference matching uses."
+                          },
+                          "project": {
+                            "type": "string",
+                            "description": "The project's current name, for display only. Empty when the project no longer exists."
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The provider name is not a known identity provider.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden — authenticated, but not permitted to perform this action",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The provider has not been configured.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "operationId": "replaceIdentityProviderProjectRules",
+        "x-mint": {
+          "metadata": {
+            "tag": "Enterprise"
+          },
+          "content": "<Note>\n  This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.\n</Note>\n\n**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `UserProvisioning:Update` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
+        },
+        "summary": "Replace identity provider project rules",
+        "description": "Replaces the identity provider's attribute-to-project rules with the list\nin the body. Every other provider setting is left as stored. To add one\nrule, send the current list plus the new rule; send `{\"rules\": []}` to\nremove every project rule.\n\nRules are stored the same way a provider config save stores them:\n\n- Each rule names its project by `projectId`, by `project` name (matched\n  case-insensitively), or both. When both are sent, the id wins.\n- `value` is trimmed.\n- A rule naming a project that does not exist is not saved. The request\n  still succeeds and lists the rule under `skipped_mappings`.\n- When SCIM provisioning is on for the provider, every rule's `attribute`\n  must already be declared under `claimScimAttributes` in the provider\n  config, which says whether the claim arrives as a user attribute or a\n  group. Otherwise the request is refused with `400`, naming each\n  undeclared claim, and nothing is saved. Declare new claims through the\n  provider config first.\n\nThe response returns the rules as saved. Memberships change at each SCIM\npush, when an admin runs a reconcile, and at each user's next login unless\n`claimsSyncMode` is `scim`, which ignores sign-in claims; a rule\nremoved here removes only the memberships rules created, never a member\nadded by hand.\n",
+        "tags": [
+          "Projects"
+        ],
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "description": "Identity provider key, as used by `/api/scim/providers/{name}`, for example `okta`, `entra`, `keycloak`, `google`, `auth0`, `zitadel`, `sailpoint` or `generic`. Matched case-insensitively.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "rules"
+                ],
+                "properties": {
+                  "rules": {
+                    "type": "array",
+                    "description": "The full list of project rules to store. `[]` removes every project rule.",
+                    "items": {
+                      "type": "object",
+                      "description": "One attribute-to-project rule. A user whose claim or SCIM attribute `attribute` matches `value` is added to the project. Every matching rule applies, so a user can land in several projects.",
+                      "required": [
+                        "attribute",
+                        "value"
+                      ],
+                      "properties": {
+                        "attribute": {
+                          "type": "string",
+                          "description": "The claim or SCIM attribute the rule reads, such as `groups` or `department`."
+                        },
+                        "value": {
+                          "type": "string",
+                          "description": "What the attribute must hold: an exact value, `*` for any non-empty value, or a pattern using `${*}`, such as `eng-${*}`."
+                        },
+                        "projectId": {
+                          "type": "string",
+                          "description": "The project's id, the reference matching uses. In a request, send this, `project`, or both; when both are sent, the id wins. Always set in a response."
+                        },
+                        "project": {
+                          "type": "string",
+                          "description": "The project's name. In a request it is matched against project names, ignoring case. In a response it is the project's current name, for display only, and is empty when the project no longer exists."
+                        }
+                      }
+                    }
+                  }
+                }
+              },
+              "example": {
+                "rules": [
+                  {
+                    "attribute": "groups",
+                    "value": "eng-${*}",
+                    "project": "Engineering"
+                  },
+                  {
+                    "attribute": "department",
+                    "value": "Sales",
+                    "projectId": "7a3e9b44-0c2d-4f61-8e15-d0b2c6a4f981"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "ManagementBearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Rules saved",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "rules"
+                  ],
+                  "properties": {
+                    "rules": {
+                      "type": "array",
+                      "description": "The rules as saved, each with its project id and current name.",
+                      "items": {
+                        "type": "object",
+                        "description": "One attribute-to-project rule as stored. A user whose claim or SCIM attribute `attribute` matches `value` is added to the project.",
+                        "required": [
+                          "attribute",
+                          "value",
+                          "projectId"
+                        ],
+                        "properties": {
+                          "attribute": {
+                            "type": "string",
+                            "description": "The claim or SCIM attribute the rule reads, such as `groups` or `department`."
+                          },
+                          "value": {
+                            "type": "string",
+                            "description": "What the attribute must hold: an exact value, `*` for any non-empty value, or a pattern using `${*}`, such as `eng-${*}`."
+                          },
+                          "projectId": {
+                            "type": "string",
+                            "description": "The project's id, the reference matching uses."
+                          },
+                          "project": {
+                            "type": "string",
+                            "description": "The project's current name, for display only. Empty when the project no longer exists."
+                          }
+                        }
+                      }
+                    },
+                    "skipped_mappings": {
+                      "type": "array",
+                      "description": "Rules that were not saved because their project does not exist. Omitted when none were skipped.",
+                      "items": {
+                        "type": "object",
+                        "description": "A rule that was not saved because the project it names does not exist.",
+                        "properties": {
+                          "list": {
+                            "type": "string",
+                            "description": "The rule list the rule was sent in, `attributeProjectMappings`."
+                          },
+                          "attribute": {
+                            "type": "string"
+                          },
+                          "value": {
+                            "type": "string"
+                          },
+                          "target": {
+                            "type": "string",
+                            "description": "The project id or name the rule named, empty when it named none."
+                          },
+                          "reason": {
+                            "type": "string",
+                            "description": "Why the rule was not saved."
+                          }
+                        }
+                      }
+                    }
+                  }
+                },
+                "example": {
+                  "rules": [
+                    {
+                      "attribute": "groups",
+                      "value": "eng-${*}",
+                      "projectId": "c1f0a7d2-5b1e-4e0f-9d43-2b8a6f1c9e10",
+                      "project": "Engineering"
+                    }
+                  ],
+                  "skipped_mappings": [
+                    {
+                      "list": "attributeProjectMappings",
+                      "attribute": "department",
+                      "value": "Sales",
+                      "target": "7a3e9b44-0c2d-4f61-8e15-d0b2c6a4f981",
+                      "reason": "project id 7a3e9b44-0c2d-4f61-8e15-d0b2c6a4f981 does not exist"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The body is not valid JSON or has no `rules`, the provider name is not a known identity provider, or SCIM provisioning is on and a rule uses a claim not declared under `claimScimAttributes`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden — authenticated, but not permitted to perform this action",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The provider has not been configured.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/virtual-keys/{vk_id}/users": {
       "get": {
         "operationId": "listVirtualKeyUsersLegacy",
@@ -124142,6 +124486,16 @@
           "403": {
             "description": "Caller lacks `WarpSession` View (enterprise)"
           },
+          "409": {
+            "description": "Warp's settings name a virtual key (`virtual_key_id`) that no longer\nexists, and the caller has no identity of their own to use instead.\nAn administrator chooses another key in Warp's settings.\n",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
           "413": {
             "description": "Conversation exceeds the server's history limit",
             "content": {
@@ -124870,7 +125224,7 @@
       "post": {
         "operationId": "inspect_agent_post",
         "summary": "Inspect agent card",
-        "description": "Fetch and validate an upstream A2A v1 card without registering the agent. Returns interfaces, capabilities, skills, security requirements, and warnings. Discovery credentials are used only for this fetch.",
+        "description": "Fetch and validate an upstream A2A v1 card without registering the agent. Returns interfaces, capabilities, skills, security requirements, and warnings. Discovery credentials are used only for this fetch and are sent as submitted, so masked placeholders are never replaced with stored values. To refetch the card of a saved agent, use POST /api/agents/{name}/inspect.",
         "tags": [
           "Agent Gateway"
         ],
@@ -124946,6 +125300,109 @@
         },
         "x-mint": {
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `AgentGateway:Create` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
+        }
+      }
+    },
+    "/api/agents/{name}/inspect": {
+      "post": {
+        "operationId": "inspect_saved_agent_post",
+        "summary": "Inspect saved agent card",
+        "description": "Refetch and validate the upstream A2A v1 card of a saved agent without changing its registration. Takes the same body as POST /api/agents/inspect. A masked credential placeholder in discovery_auth, as returned by GET /api/agents/{name}, is replaced with the stored value before the fetch.",
+        "tags": [
+          "Agent Gateway"
+        ],
+        "security": [
+          {
+            "ManagementBearerAuth": []
+          },
+          {
+            "BasicAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentInspectResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized — missing or invalid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden — authenticated, but not permitted to perform this action",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AgentInspectRequest"
+              }
+            }
+          }
+        },
+        "x-mint": {
+          "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `AgentGateway:Update` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         }
       }
     },
@@ -149761,6 +150218,30 @@
                 ],
                 "description": "Full HTTPS URL where you host Bifrost's Client ID Metadata Document, for upstream MCP servers that cannot reach Bifrost. Bifrost presents it as its client_id. Publish the document served at /api/oauth/client-metadata.json there unchanged: its client_id must equal this URL with the scheme and host lowercased and a default :443 port removed, the form Bifrost presents, and its redirect_uris keep Bifrost's callback under mcp_external_client_url. Unset, the document is served under mcp_external_client_url. Must have a path, and no query or fragment. Send null to clear it. Supports env var syntax (\"env.MY_VAR\").\n"
               },
+              "mcp_oauth_client_name": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 255,
+                "description": "Name Bifrost presents as its client_name to upstream MCP authorization servers, in its Client ID Metadata Document and in dynamic client registration. At most 255 bytes of UTF-8, with no control characters. Empty or null restores the default, \"Bifrost MCP Gateway\"; left out of an update, the stored value is kept. A dynamic registration keeps the name it was made with, and a copy of the document hosted at mcp_client_metadata_url must be published again after a change.\n"
+              },
+              "mcp_oauth_client_uri": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 512,
+                "description": "HTTPS URL of the page Bifrost presents as its client_uri to upstream MCP authorization servers. At most 512 bytes, with no userinfo or fragment. Empty or null restores the default: the Client ID Metadata Document uses mcp_external_client_url, or the URL the document was requested on when that is unset too, and dynamic client registration sends none. Left out of an update, the stored value is kept.\n"
+              },
+              "mcp_oauth_logo_uri": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 512,
+                "description": "HTTPS URL of the logo Bifrost presents as its logo_uri to upstream MCP authorization servers, which load it on their consent page. At most 512 bytes, with no userinfo or fragment. Empty or null restores the default, where none is sent; left out of an update, the stored value is kept.\n"
+              },
               "mcp_external_client_url": {
                 "oneOf": [
                   {
@@ -150701,6 +151182,30 @@
                   }
                 ],
                 "description": "Full HTTPS URL where you host Bifrost's Client ID Metadata Document, for upstream MCP servers that cannot reach Bifrost. Bifrost presents it as its client_id. Publish the document served at /api/oauth/client-metadata.json there unchanged: its client_id must equal this URL with the scheme and host lowercased and a default :443 port removed, the form Bifrost presents, and its redirect_uris keep Bifrost's callback under mcp_external_client_url. Unset, the document is served under mcp_external_client_url. Must have a path, and no query or fragment. Send null to clear it. Supports env var syntax (\"env.MY_VAR\").\n"
+              },
+              "mcp_oauth_client_name": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 255,
+                "description": "Name Bifrost presents as its client_name to upstream MCP authorization servers, in its Client ID Metadata Document and in dynamic client registration. At most 255 bytes of UTF-8, with no control characters. Empty or null restores the default, \"Bifrost MCP Gateway\"; left out of an update, the stored value is kept. A dynamic registration keeps the name it was made with, and a copy of the document hosted at mcp_client_metadata_url must be published again after a change.\n"
+              },
+              "mcp_oauth_client_uri": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 512,
+                "description": "HTTPS URL of the page Bifrost presents as its client_uri to upstream MCP authorization servers. At most 512 bytes, with no userinfo or fragment. Empty or null restores the default: the Client ID Metadata Document uses mcp_external_client_url, or the URL the document was requested on when that is unset too, and dynamic client registration sends none. Left out of an update, the stored value is kept.\n"
+              },
+              "mcp_oauth_logo_uri": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 512,
+                "description": "HTTPS URL of the logo Bifrost presents as its logo_uri to upstream MCP authorization servers, which load it on their consent page. At most 512 bytes, with no userinfo or fragment. Empty or null restores the default, where none is sent; left out of an update, the stored value is kept.\n"
               },
               "mcp_external_client_url": {
                 "oneOf": [
@@ -168593,6 +169098,10 @@
             "type": "string",
             "description": "Which of the provider's configured keys the default model uses. A\nreference, not a credential, so it round-trips in the clear - there is\nnothing here worth redacting. Empty when the provider needs no key.\n"
           },
+          "virtual_key_id": {
+            "type": "string",
+            "description": "ID of the virtual key Warp's model calls present when the person asking\nhas no user identity of their own: the local admin, or a deployment\nwithout an identity provider. A reference, not the key. Absent when\nnone is set.\n"
+          },
           "additional_models": {
             "type": "array",
             "description": "The other models an operator has exposed. A chat request may name any of\nthem, or the default, by `provider` and `model`; nothing else is\naccepted. Omitted when only the default is configured.\n",
@@ -168774,6 +169283,10 @@
           "api_key_id": {
             "type": "string",
             "description": "Which of the provider's configured keys Warp should use. Empty is valid\nand common: a provider on a trusted network, or one using ambient IAM\ncredentials, needs no key at all.\n"
+          },
+          "virtual_key_id": {
+            "type": "string",
+            "description": "ID of a virtual key Warp's model calls present when the person asking\nhas no user identity of their own: the local admin, or a deployment\nwithout an identity provider. Needed for that caller while\n`enforce_auth_on_inference` is on; signed-in users are governed as\nthemselves and never use it. Omitted keeps the stored value, and `\"\"`\nclears it. A key that does not exist, or is inactive, is rejected with\n`400` when the value changes.\n"
           },
           "additional_models": {
             "type": "array",

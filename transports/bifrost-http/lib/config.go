@@ -24,6 +24,7 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/bytedance/sonic"
 	"github.com/google/uuid"
@@ -1737,6 +1738,18 @@ func sanitizeMCPExternalOAuthURLs(client *configstore.ClientConfig) {
 	if err := ValidateClientMetadataURL(client.MCPClientMetadataURL.GetValue()); err != nil {
 		logger.Warn("mcp_client_metadata_url %v; Bifrost's Client ID Metadata Document will be served under mcp_external_client_url", err)
 		client.MCPClientMetadataURL = nil
+	}
+	if err := ValidateMCPOAuthClientName(client.MCPOAuthClientName); err != nil {
+		logger.Warn("mcp_oauth_client_name %v; the default client name will be used", err)
+		client.MCPOAuthClientName = ""
+	}
+	if err := ValidateMCPOAuthClientLink(client.MCPOAuthClientURI); err != nil {
+		logger.Warn("mcp_oauth_client_uri %v; the MCP external client URL will be used", err)
+		client.MCPOAuthClientURI = ""
+	}
+	if err := ValidateMCPOAuthClientLink(client.MCPOAuthLogoURI); err != nil {
+		logger.Warn("mcp_oauth_logo_uri %v; no logo will be presented", err)
+		client.MCPOAuthLogoURI = ""
 	}
 	if err := configstore.ValidatePublicBaseURL(client.SkillsExternalClientURL.GetValue()); err != nil {
 		logger.Warn("skills_external_client_url %v; marketplace serving will be disabled", err)
@@ -8736,6 +8749,58 @@ func (c *Config) GetMCPClientMetadataURL() string {
 		return ""
 	}
 	return normalizeClientMetadataURL(value)
+}
+
+// maxMCPOAuthClientNameLen bounds mcp_oauth_client_name to its column.
+const maxMCPOAuthClientNameLen = 255
+
+// GetMCPOAuthClientIdentity returns the client_name, client_uri and logo_uri overrides Bifrost presents
+// to upstream MCP authorization servers. Unset or invalid fields are empty.
+func (c *Config) GetMCPOAuthClientIdentity() oauth2.ClientIdentity {
+	if c == nil {
+		return oauth2.ClientIdentity{}
+	}
+	c.Mu.RLock()
+	defer c.Mu.RUnlock()
+	if c.ClientConfig == nil {
+		return oauth2.ClientIdentity{}
+	}
+	var identity oauth2.ClientIdentity
+	if name := strings.TrimSpace(c.ClientConfig.MCPOAuthClientName); ValidateMCPOAuthClientName(name) == nil {
+		identity.Name = name
+	}
+	if uri := strings.TrimSpace(c.ClientConfig.MCPOAuthClientURI); ValidateMCPOAuthClientLink(uri) == nil {
+		identity.URI = uri
+	}
+	if uri := strings.TrimSpace(c.ClientConfig.MCPOAuthLogoURI); ValidateMCPOAuthClientLink(uri) == nil {
+		identity.LogoURI = uri
+	}
+	return identity
+}
+
+// ValidateMCPOAuthClientName checks the client_name Bifrost presents: at most 255 bytes and no control
+// characters. "" is valid and means the default.
+func ValidateMCPOAuthClientName(value string) error {
+	if len(value) > maxMCPOAuthClientNameLen {
+		return fmt.Errorf("must be at most %d bytes", maxMCPOAuthClientNameLen)
+	}
+	if !utf8.ValidString(value) || strings.ContainsFunc(value, unicode.IsControl) {
+		return fmt.Errorf("must not contain control characters")
+	}
+	return nil
+}
+
+// ValidateMCPOAuthClientLink checks a client_uri or logo_uri Bifrost presents: an absolute https URL of at
+// most 512 bytes with no userinfo or fragment. "" is valid and means unset.
+func ValidateMCPOAuthClientLink(value string) error {
+	if value == "" {
+		return nil
+	}
+	parsed, err := url.Parse(value)
+	if err != nil || len(value) > 512 || parsed.Scheme != "https" || parsed.Hostname() == "" || parsed.User != nil || parsed.Fragment != "" || strings.Contains(value, "#") {
+		return fmt.Errorf("must be an HTTPS URL of at most 512 bytes, with no userinfo or fragment")
+	}
+	return nil
 }
 
 // ValidateClientMetadataURL checks a hosted Client ID Metadata Document URL: https, a path other than "/",
