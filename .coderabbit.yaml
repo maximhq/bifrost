@@ -200,10 +200,10 @@ reviews:
           only saved-but-not-loaded marker), and the handler answers handlers.SendReloadFailure (code saved_not_applied). Flag a re-read without
           retries, a new marker error, a failure answered 200 or with error text, or memory updated from the request body
           instead of the re-read. A manager method, callback or hook a write triggers returns its error; flag one that
-          returns nothing or only logs, unless its caller is a background job, which logs. Flag an MCP client or relay
-          create whose taken name answers anything but 409, a create that loses a race with another included: the
-          store maps the insert's unique violation through parseGormError (CreateMCPClientConfig, CreateRelay), never a
-          lock in one process.
+          returns nothing or only logs, unless its caller is a background job, which logs. Flag an MCP client, relay or
+          agent create whose taken name answers anything but 409, a create that loses a race with another included:
+          the store maps the insert's unique violation through parseGormError (CreateMCPClientConfig, CreateRelay,
+          CreateAgentRegistration), never a lock in one process.
         - Never write configuration from memory: a partial update merges onto a database read, never onto the live record,
           and a settings save never rewrites child rows. A merge a store method does itself reads the row
           inside its own transaction; a handler that merges reads the row first. Flag a merge onto a live record: a field the request omits, a masked or redacted value restored, a stored
@@ -269,7 +269,7 @@ reviews:
           handlers.ErrMissingDependency and names the handler and the parameter), and a server site that does not build the
           handler through server.CreateHandler with its wiring and route registration in the same if-block (it logs
           the error, leaves the routes unregistered and lets boot go on). A handler other code reaches before its
-          routes exist (the WebSocket hub, the Agent Gateway handler built with its manager) registers
+          routes exist (the WebSocket hub) registers
           its routes later with a comment saying why; do not flag it;
         - a constructor parameter the handler only stores: a field no handler method reads goes with its parameter;
         - a nil check, in a handler method or a helper it calls, on a dependency the handler's constructor requires
@@ -453,6 +453,7 @@ reviews:
         Flag channel lifecycle changes that do not follow the ProviderQueue atomic closing/sync.Once pattern.
         Core runtimes read configuration only through schemas.Account, which the transport serves from the live store (AGENTS.md, "Core runtimes read configuration through the account"). Flag a core runtime that reads or writes a config store, keeps a copy of a value the account returned or edits one in place (a default is read through a method such as RelayConfig.AuthType), rebuilds a handle from anything but the account, or a new interface in core/** named Store or ending in Store that tests/managersplit/allowlist.txt does not list as state the runtime owns. bifrost.Init builds the relay runtime (BifrostConfig.RelayConfig, with the global proxy and the job lookup) and the transport reaches it only through the Bifrost relay methods (ValidateRelay, ReloadRelay, RemoveRelay, ReloadRelays, RelayNames, ServeRelay, PollRelayJob); the relay handlers reach it through their RelayManager (ValidateRelay, ServeRelay), which the server implements over the client; flag transport code that builds a relay runtime itself, holds one handed out of the client or declares an interface over it, and a relay handler that holds the client or the runtime.
         For provider changes, verify converters remain pure, OpenAI helper changes account for delegated providers, streaming paths use the streaming client, fasthttp requests/responses are acquired and released correctly, and response/error metadata is preserved.
+        Agent Gateway runtime (core/agent): bifrost.Init builds it (BifrostConfig.AgentConfig) with the client's tracer, which the server builds before Init, and the client's plugin pipeline; the transport reaches it only through the Bifrost agent methods, and the agent gateway handler and the gRPC binding reach it through their AgentManager, which the server implements over the client. It reads registrations only through schemas.Account (GetConfiguredAgents, GetConfigForAgent) and writes none. Flag a config-store read or write in core/agent, a copy or in-place edit of a registration the account returned, a runtime rebuilt before its manager says the record changed, transport code that builds an agent runtime itself or holds one, an agent handler or gRPC binding that holds the client or the runtime, a new store interface for it other than the runtime-owned schemas.AgentPushStore, a second registration validator for creates or updates or a check of the stored record that only the write or the build runs (agent.ValidateRegistration is the one validator: the handler runs it through AgentManager.ValidateAgent and the runtime runs it again before it builds an agent, keeping the previous runtime on failure; the resolved credential check and an enabled agent's upstream probe are the node taking the write's own, as AGENTS.md says), and masked credentials merged anywhere but AgentRegistration.MergeRedacted.
     - path: "framework/**"
       instructions: |
         Review persistence, streaming, and shared framework changes for backward-compatible data formats and careful memory ownership.

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"runtime/debug"
 	"slices"
 	"sort"
@@ -17,9 +18,11 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/a2aproject/a2a-go/v2/a2asrv"
 	"github.com/google/uuid"
 
 	mcpgo "github.com/mark3labs/mcp-go/mcp"
+	"github.com/maximhq/bifrost/core/agent"
 	"github.com/maximhq/bifrost/core/keyselectors"
 	"github.com/maximhq/bifrost/core/mcp"
 	"github.com/maximhq/bifrost/core/mcp/codemode/starlark"
@@ -160,6 +163,7 @@ type Bifrost struct {
 	modelCatalog               schemas.ModelInfoProvider             // model pricing/capability catalog exposed to plugins via ctx.GetModelInfo (nil if not configured); set once from BifrostConfig at Init
 	MCPManager                 mcp.MCPManagerInterface               // MCP integration manager (nil if MCP not configured)
 	relayManager               *relay.Manager                        // relay runtime over the account's relays (nil without BifrostConfig.RelayConfig); reached only through the Relay methods
+	agentManager               *agent.Manager                        // agent runtime over the account's agent registrations (nil without BifrostConfig.AgentConfig); reached only through the Agent methods
 	mcpCredStore               schemas.MCPCredentialStore            // Per-call credential resolver for MCP tool execution (wraps oauth2Provider for OAuth-flavored auth types)
 	mcpInProcessServerFactory  schemas.InProcessServerFactory        // Carried from MCPConfig so a lazily created manager still synthesizes openapi servers
 	mcpSharedDiscoveryStore    schemas.MCPDiscoveryStore             // From BifrostConfig, so a lazily created manager still keeps shared discoveries there
@@ -417,6 +421,16 @@ func Init(ctx context.Context, config schemas.BifrostConfig) (*Bifrost, error) {
 	providerKeys, err := bifrost.account.GetConfiguredProviders()
 	if err != nil {
 		return nil, err
+	}
+
+	// The agent runtime goes first among the runtimes: it is the one whose build can fail Init, and
+	// nothing else is running yet when it does.
+	if config.AgentConfig != nil {
+		bifrost.agentManager, err = bifrost.newAgentManager(config.AgentConfig)
+		if err != nil {
+			cancel()
+			return nil, err
+		}
 	}
 
 	// Initialize MCP manager if configured
@@ -11396,6 +11410,168 @@ func (bifrost *Bifrost) PollRelayJob(ctx *schemas.BifrostContext, relayName stri
 	return bifrost.relayManager.PollJob(ctx, relayName, poll)
 }
 
+// AGENTS
+
+// errAgentsNotConfigured is returned by the agent methods of a client built without
+// BifrostConfig.AgentConfig.
+var errAgentsNotConfigured = errors.New("agents are not configured in this bifrost instance")
+
+// newAgentManager builds the agent runtime over the account's agent registrations, wired to the
+// plugin pipeline (so the A2A hooks see every operation) and to the client's tracer, and builds a
+// runtime for every enabled registration the account serves. It fails when the account cannot list
+// them, rather than serving none. With a push store its push relay starts at once.
+func (bifrost *Bifrost) newAgentManager(config *schemas.AgentsConfig) (*agent.Manager, error) {
+	manager, err := agent.NewManager(bifrost.account, bifrost.logger, "", nil, agent.ManagerConfig{
+		TracerProvider: bifrost.getTracer,
+		AuthPolicy:     config.AuthPolicy,
+		PluginPipelineAcquire: func() agent.PluginPipeline {
+			return bifrost.getPluginPipeline()
+		},
+		PluginPipelineRelease: func(pipeline agent.PluginPipeline) {
+			if p, ok := pipeline.(*PluginPipeline); ok {
+				bifrost.releasePluginPipeline(p)
+			}
+		},
+		GRPCBaseDomain:            config.GRPCBaseDomain,
+		GRPCPort:                  config.GRPCPort,
+		AllowPrivatePushCallbacks: config.AllowPrivatePushCallbacks,
+		ExternalURLProvider:       config.ExternalURL,
+		RawCaptureProvider:        config.RawCapture,
+		PrivateAllowlistProvider:  config.PrivateAllowlist,
+		PushStore:                 config.PushStore,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to initialize agent gateway: %w", err)
+	}
+	agentCount := 0
+	if names, err := bifrost.account.GetConfiguredAgents(); err == nil {
+		agentCount = len(names)
+	}
+	pushStatus := "disabled (external client URL not configured)"
+	if config.ExternalURL != nil && config.ExternalURL() != "" {
+		pushStatus = "enabled"
+	}
+	bifrost.logger.Info("agent gateway initialized: %d registered agent(s), push notifications %s", agentCount, pushStatus)
+	return manager, nil
+}
+
+// ValidateAgent checks reg, a registration a write is about to store, with the one registration
+// validator (agent.ValidateRegistration) the runtime runs again when it builds the agent; an enabled
+// one also proves its upstream card reachable and usable. A refused registration wraps
+// agent.ErrInvalidRegistration. The runtime is built once the written registration is in the
+// account (ReloadAgentRegistration).
+func (bifrost *Bifrost) ValidateAgent(ctx context.Context, reg *schemas.AgentRegistration) error {
+	if bifrost.agentManager == nil {
+		return errAgentsNotConfigured
+	}
+	return bifrost.agentManager.Validate(ctx, reg)
+}
+
+// InspectAgent fetches and validates the agent card at agentCardURL without registering it, with
+// discoveryAuth as given: a caller refetching a saved agent's card puts the agent's stored
+// credentials back in place of masked placeholders first (UpstreamAuth.MergeRedacted).
+func (bifrost *Bifrost) InspectAgent(ctx context.Context, agentCardURL string, discoveryAuth *schemas.UpstreamAuth) (agent.InspectResponse, error) {
+	if bifrost.agentManager == nil {
+		return agent.InspectResponse{}, errAgentsNotConfigured
+	}
+	return bifrost.agentManager.Inspect(ctx, agentCardURL, discoveryAuth)
+}
+
+// ReloadAgentRegistration rebuilds the runtime of the agent named from the registration the
+// account serves, once its configuration there changed; a disabled registration, or none, is no
+// longer served. A registration that fails agent.ValidateRegistration leaves the previous runtime
+// serving and its error is returned. In-flight requests drain on the previous runtime.
+func (bifrost *Bifrost) ReloadAgentRegistration(name string) error {
+	if bifrost.agentManager == nil {
+		return errAgentsNotConfigured
+	}
+	return bifrost.agentManager.ReloadRegistration(name)
+}
+
+// RemoveAgentRegistration stops serving the agent named once the account no longer serves it. The
+// runtime follows the account, so an agent of the same name the account serves again (registered
+// since) is built instead, and an error is that agent's failed validation, which its own
+// ReloadAgentRegistration reports.
+func (bifrost *Bifrost) RemoveAgentRegistration(name string) error {
+	if bifrost.agentManager == nil {
+		return errAgentsNotConfigured
+	}
+	return bifrost.agentManager.ReloadRegistration(name)
+}
+
+// AgentCardHandler serves the gateway-facing Agent Card of the agent named, through the A2A hooks;
+// requestOrigin sets the advertised gateway URL, the configured external URL when empty. It reports
+// false for an agent not served, or without agents configured.
+func (bifrost *Bifrost) AgentCardHandler(name, requestOrigin string) (http.Handler, bool) {
+	if bifrost.agentManager == nil {
+		return nil, false
+	}
+	return bifrost.agentManager.CardHandler(name, requestOrigin)
+}
+
+// AgentRESTHandler returns the HTTP+JSON binding of the agent named, whose routes are relative to
+// the agent's REST mount point; false for an agent not served, or without agents configured.
+func (bifrost *Bifrost) AgentRESTHandler(name string) (http.Handler, bool) {
+	if bifrost.agentManager == nil {
+		return nil, false
+	}
+	return bifrost.agentManager.RESTHandler(name)
+}
+
+// AgentProtocolHandler returns the JSON-RPC binding of the agent named; false for an agent not
+// served, or without agents configured.
+func (bifrost *Bifrost) AgentProtocolHandler(name string) (http.Handler, bool) {
+	if bifrost.agentManager == nil {
+		return nil, false
+	}
+	return bifrost.agentManager.ProtocolHandler(name)
+}
+
+// AgentRequestHandler returns the request handler the agent's bindings share, for a binding the
+// caller serves itself (gRPC); false for an agent not served, or without agents configured.
+func (bifrost *Bifrost) AgentRequestHandler(name string) (a2asrv.RequestHandler, bool) {
+	if bifrost.agentManager == nil {
+		return nil, false
+	}
+	return bifrost.agentManager.A2ARequestHandler(name)
+}
+
+// AcceptAgentPushCallback authenticates one upstream push to the agent named with its
+// gateway-minted token and queues it for delivery, returning the HTTP status to answer (202 once
+// queued).
+func (bifrost *Bifrost) AcceptAgentPushCallback(ctx context.Context, agentName, token string, body []byte) (int, error) {
+	if bifrost.agentManager == nil {
+		return http.StatusNotFound, errAgentsNotConfigured
+	}
+	return bifrost.agentManager.AcceptPushCallback(ctx, agentName, token, body)
+}
+
+// ListAgentPushConfigs pages through the stored push configurations, redacted, with their total;
+// none without a push store.
+func (bifrost *Bifrost) ListAgentPushConfigs(ctx context.Context, query schemas.AgentPushConfigQuery) ([]schemas.AgentPushConfigView, int64, error) {
+	if bifrost.agentManager == nil {
+		return nil, 0, errAgentsNotConfigured
+	}
+	return bifrost.agentManager.ListStoredPushConfigs(ctx, query)
+}
+
+// ListAgentPushConfigAgentNames lists the agents that hold a stored push configuration; none
+// without a push store.
+func (bifrost *Bifrost) ListAgentPushConfigAgentNames(ctx context.Context) ([]string, error) {
+	if bifrost.agentManager == nil {
+		return nil, errAgentsNotConfigured
+	}
+	return bifrost.agentManager.ListStoredPushConfigAgentNames(ctx)
+}
+
+// DeleteAgentPushConfig deletes one stored push configuration and reports whether it existed.
+func (bifrost *Bifrost) DeleteAgentPushConfig(ctx context.Context, agentName, taskID, configID string) (bool, error) {
+	if bifrost.agentManager == nil {
+		return false, errAgentsNotConfigured
+	}
+	return bifrost.agentManager.DeleteStoredPushConfig(ctx, agentName, taskID, configID)
+}
+
 // POOL & RESOURCE MANAGEMENT
 
 // coreSpan is the token returned by startCoreSpan and consumed by endCoreSpan. It
@@ -12144,6 +12320,12 @@ func keySupportsModel(baseProviderType schemas.ModelProvider, key *schemas.Key, 
 func (bifrost *Bifrost) Shutdown() {
 	bifrost.providerLifecycleMu.Lock()
 	defer bifrost.providerLifecycleMu.Unlock()
+
+	// The agent runtime closes first, draining its in-flight requests and push deliveries while the
+	// plugins and the tracer they use are still running.
+	if bifrost.agentManager != nil {
+		bifrost.agentManager.Close()
+	}
 
 	bifrost.logger.Info("closing all request channels...")
 	// Cancel the context if not already done

@@ -1302,6 +1302,16 @@ func (a geminiLiveAccount) GetConfigForRelay(string) (*schemas.RelayConfig, erro
 	return nil, nil
 }
 
+// GetConfiguredAgents serves no agent registrations.
+func (a geminiLiveAccount) GetConfiguredAgents() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForAgent serves no agent registration.
+func (a geminiLiveAccount) GetConfigForAgent(string) (*schemas.AgentRegistration, error) {
+	return nil, nil
+}
+
 // liveTurnRecorder records the turns the pipeline logs and bills.
 type liveTurnRecorder struct {
 	mu        sync.Mutex

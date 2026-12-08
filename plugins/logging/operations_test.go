@@ -7462,6 +7462,16 @@ func (a *streamAccount) GetConfigForRelay(string) (*schemas.RelayConfig, error) 
 	return nil, nil
 }
 
+// GetConfiguredAgents serves no agent registrations.
+func (a *streamAccount) GetConfiguredAgents() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForAgent serves no agent registration.
+func (a *streamAccount) GetConfigForAgent(string) (*schemas.AgentRegistration, error) {
+	return nil, nil
+}
+
 // failedUsageRecorder keeps the billed usage of every stream failure its post-hook sees.
 type failedUsageRecorder struct {
 	usage chan *schemas.BifrostLLMUsage
@@ -7949,5 +7959,15 @@ func (a oneMCPClientAccount) GetConfiguredRelays() ([]string, error) {
 
 // GetConfigForRelay finds no relay: this account configures none.
 func (a oneMCPClientAccount) GetConfigForRelay(string) (*schemas.RelayConfig, error) {
+	return nil, nil
+}
+
+// GetConfiguredAgents serves no agent registrations.
+func (a oneMCPClientAccount) GetConfiguredAgents() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForAgent serves no agent registration.
+func (a oneMCPClientAccount) GetConfigForAgent(string) (*schemas.AgentRegistration, error) {
 	return nil, nil
 }

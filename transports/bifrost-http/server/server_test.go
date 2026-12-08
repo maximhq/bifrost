@@ -30,7 +30,6 @@ import (
 	"github.com/fasthttp/router"
 	"github.com/google/uuid"
 	bifrost "github.com/maximhq/bifrost/core"
-	"github.com/maximhq/bifrost/core/agent"
 	"github.com/maximhq/bifrost/core/network"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
@@ -78,28 +77,6 @@ func newTestPerUserDiscovery(t testing.TB, store configstore.ConfigStore, logger
 		t.Fatalf("per-user discovery store: %v", err)
 	}
 	return s
-}
-
-func TestAgentRegistrationCallbacksRejectUninitializedGateway(t *testing.T) {
-	t.Parallel()
-
-	server := &BifrostHTTPServer{}
-	ctx := context.Background()
-
-	_, err := server.CreateAgentRegistration(ctx, agent.CreateRequest{})
-	if !errors.Is(err, errAgentGatewayNotInitialized) {
-		t.Fatalf("CreateAgentRegistration error = %v, want %v", err, errAgentGatewayNotInitialized)
-	}
-
-	_, err = server.UpdateAgentRegistration(ctx, "fixture", agent.UpdateRequest{})
-	if !errors.Is(err, errAgentGatewayNotInitialized) {
-		t.Fatalf("UpdateAgentRegistration error = %v, want %v", err, errAgentGatewayNotInitialized)
-	}
-
-	err = server.DeleteAgentRegistration(ctx, "fixture")
-	if !errors.Is(err, errAgentGatewayNotInitialized) {
-		t.Fatalf("DeleteAgentRegistration error = %v, want %v", err, errAgentGatewayNotInitialized)
-	}
 }
 
 // reloadVirtualKeyPlugin exposes the test governance store.
@@ -678,40 +655,6 @@ func TestEvictMCPPerUserDiscoveryCache_ResyncsTheMCPGateway(t *testing.T) {
 	}
 }
 
-// agentGatewayRouteStore satisfies only the persistence calls the Agent Gateway
-// startup path makes, so route registration can be exercised without a database.
-type agentGatewayRouteStore struct {
-	configstore.ConfigStore
-}
-
-func (*agentGatewayRouteStore) CreateAgentRegistration(context.Context, *schemas.AgentRegistration) error {
-	return nil
-}
-func (*agentGatewayRouteStore) UpdateAgentRegistration(context.Context, *schemas.AgentRegistration) error {
-	return nil
-}
-func (*agentGatewayRouteStore) ListAgentRegistrations(context.Context) ([]schemas.AgentRegistration, error) {
-	return nil, nil
-}
-func (*agentGatewayRouteStore) GetAgentRegistration(context.Context, string) (*schemas.AgentRegistration, error) {
-	return nil, agent.ErrNotFound
-}
-
-// DeleteAgentRegistration accepts every delete.
-func (*agentGatewayRouteStore) DeleteAgentRegistration(context.Context, string) error {
-	return nil
-}
-func (*agentGatewayRouteStore) ListDueAgentPushDeliveries(context.Context, time.Time, int) ([]schemas.AgentPushDelivery, error) {
-	return nil, nil
-}
-func (*agentGatewayRouteStore) PruneAgentPushDeliveries(context.Context, time.Time) error { return nil }
-func (*agentGatewayRouteStore) GetVirtualKey(context.Context, string) (*configstoreTables.TableVirtualKey, error) {
-	return nil, configstore.ErrNotFound
-}
-func (*agentGatewayRouteStore) GetVirtualKeyByValue(context.Context, string) (*configstoreTables.TableVirtualKey, error) {
-	return nil, configstore.ErrNotFound
-}
-
 type agentGatewayRouteLogger struct{}
 
 func (agentGatewayRouteLogger) Debug(string, ...any)                   {}
@@ -736,9 +679,10 @@ func TestBootstrapTracesInitialPushPrune(t *testing.T) {
 		handlers.SetLogger(log)
 		s := &BifrostHTTPServer{AppDir: dir}
 		require.NoError(t, s.Bootstrap(t.Context()))
-		// Wait for the relay to finish pruning and for its trace to reach the collector.
+		// Wait for the relay to finish pruning and for its trace to reach the collector: the client
+		// closes the agent runtime, then stops the tracer, which flushes.
 		s.CloseAgentGateway()
-		s.TracingMiddleware.GetTracer().Stop()
+		s.Client.Shutdown()
 		return
 	}
 
@@ -792,12 +736,9 @@ func TestBootstrapTracesInitialPushPrune(t *testing.T) {
 }
 
 func TestAgentGatewayRoutesRegisteredAfterStartupInitialization(t *testing.T) {
-	store := &agentGatewayRouteStore{}
-	// Protocol routes answer 503 until a public A2A URL is configured.
-	config := libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{A2AExternalClientURL: schemas.NewSecretVar("https://bifrost.example.com")}})
-	config.ConfigStore = store
 	s := &BifrostHTTPServer{
-		Config: config,
+		// Protocol routes answer 503 until a public A2A URL is configured.
+		Config: libtest.WithProviders(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{A2AExternalClientURL: schemas.NewSecretVar("https://bifrost.example.com")}}), nil, nil),
 		Router: router.New(),
 	}
 
@@ -809,27 +750,12 @@ func TestAgentGatewayRoutesRegisteredAfterStartupInitialization(t *testing.T) {
 	}
 	SetLogger(agentGatewayRouteLogger{})
 	t.Cleanup(func() { SetLogger(nil) })
-	requireNoError(s.InitializeAgentGateway(context.Background(), nil))
-	firstManager := s.agentGatewayManager
-	if firstManager == nil {
-		t.Fatal("expected Agent Gateway manager to be initialized")
-	}
-	defer s.CloseAgentGateway()
-	// The handler is built with the manager, so a change applied before the routes are registered
-	// reaches the agents through it; the routes wait for RegisterAgentGatewayRoutes.
-	firstHandler := s.AgentGatewayHandler
-	if firstHandler == nil {
-		t.Fatal("expected Agent Gateway handler to be built with its manager")
-	}
-	if status := routeStatus(s.Router, fasthttp.MethodGet, "/api/agents"); status != fasthttp.StatusTeapot {
-		t.Fatalf("/api/agents returned %d before its routes were registered, want the router's not-found", status)
-	}
-	requireNoError(s.InitializeAgentGateway(context.Background(), nil))
-	if s.agentGatewayManager != firstManager || s.AgentGatewayHandler != firstHandler {
-		t.Fatal("expected Agent Gateway manager and handler to be constructed only once")
-	}
+	buildAgentClient(t, s)
 
-	requireNoError(s.RegisterAgentGatewayRoutes(nil, nil))
+	requireNoError(s.RegisterAgentGatewayRoutes(nil, nil, nil))
+	if s.AgentGatewayHandler == nil {
+		t.Fatal("expected Agent Gateway handler to be built with its routes")
+	}
 	s.Router.NotFound = func(ctx *fasthttp.RequestCtx) { ctx.SetStatusCode(fasthttp.StatusTeapot) }
 
 	for _, route := range []struct {

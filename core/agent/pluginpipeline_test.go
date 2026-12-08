@@ -357,7 +357,7 @@ func TestNewManagerPluginPipelineProvidersRunHooksAndRelease(t *testing.T) {
 	plugin := &recordingA2APlugin{name: "constructor", order: &order}
 	pipeline := &fakePipeline{plugins: []*recordingA2APlugin{plugin}}
 	var acquired, released atomic.Int64
-	m, err := NewManager(context.Background(), &memoryStore{regs: map[string]schemas.AgentRegistration{}}, nil, "", nil, ManagerConfig{
+	m, err := NewManager(&memoryStore{regs: map[string]schemas.AgentRegistration{}}, nil, "", nil, ManagerConfig{
 		PluginPipelineAcquire: func() PluginPipeline {
 			acquired.Add(1)
 			return pipeline
@@ -377,7 +377,7 @@ func TestNewManagerPluginPipelineProvidersRunHooksAndRelease(t *testing.T) {
 }
 
 func TestSetPluginPipelineProvidersRunHooksAndRelease(t *testing.T) {
-	m, err := NewManager(context.Background(), &memoryStore{regs: map[string]schemas.AgentRegistration{}}, nil, "", nil)
+	m, err := NewManager(&memoryStore{regs: map[string]schemas.AgentRegistration{}}, nil, "", nil)
 	require.NoError(t, err)
 	defer m.Close()
 

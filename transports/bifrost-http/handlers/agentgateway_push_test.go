@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"net"
-	"net/http"
 	"net/http/httptest"
 	"sync"
 	"testing"
@@ -25,10 +24,9 @@ import (
 	"github.com/valyala/fasthttp/fasthttputil"
 )
 
-// agentPushStore layers an in-memory push store over the registration store so
-// the ingress route test runs against a push-enabled manager.
+// agentPushStore is an in-memory push store, so the ingress route test runs
+// against a push-enabled manager.
 type agentPushStore struct {
-	agentAuthStore
 	mu         sync.Mutex
 	configs    []schemas.AgentPushConfig
 	deliveries map[string]schemas.AgentPushDelivery
@@ -141,20 +139,12 @@ func TestAgentGatewayPushIngressRoute(t *testing.T) {
 		URL:              "http://client.example/callback",
 		IngressTokenHash: hex.EncodeToString(hash[:]),
 	}}}
-	manager, err := agent.NewManager(
-		context.Background(),
-		store,
-		nil,
-		"",
-		http.DefaultClient,
-		agent.ManagerConfig{PrivateAllowlistProvider: func() []string { return []string{"127.0.0.1"} }, ExternalURLProvider: func() string { return "http://gateway" }},
-	)
-	require.NoError(t, err)
-	defer manager.Close()
-	_, err = manager.Create(context.Background(), agent.CreateRequest{Name: "push-fixture", CredentialOrigins: []string{"http://unused"}, AgentCardURL: upstream.URL + a2asrv.WellKnownAgentCardPath})
+	config := agentTestConfig(t, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{A2AExternalClientURL: schemas.NewSecretVar("http://gateway")}}))
+	manager := newAgentTestClient(t, config, schemas.AgentsConfig{PrivateAllowlist: func() []string { return []string{"127.0.0.1"} }, ExternalURL: func() string { return "http://gateway" }, PushStore: store})
+	_, err := registerTestAgent(config, manager, "push-fixture", upstream.URL+a2asrv.WellKnownAgentCardPath, agentRegistrationFields{CredentialOrigins: []string{"http://unused"}})
 	require.NoError(t, err)
 
-	h, err := NewAgentGatewayHandler(manager, localAgentManager{runtime: manager}, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{A2AExternalClientURL: schemas.NewSecretVar("http://gateway")}}), pricingOverrideTestGovernanceManager{})
+	h, err := NewAgentGatewayHandler(&liveAgentManager{config: config, runtime: manager}, config, pricingOverrideTestGovernanceManager{})
 	require.NoError(t, err)
 	r := router.New()
 	// Registered without the Agent Gateway authentication middleware, exactly

@@ -1519,6 +1519,16 @@ func (a passthroughTestAccount) GetConfigForRelay(string) (*schemas.RelayConfig,
 	return nil, nil
 }
 
+// GetConfiguredAgents serves no agent registrations.
+func (a passthroughTestAccount) GetConfiguredAgents() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForAgent serves no agent registration.
+func (a passthroughTestAccount) GetConfigForAgent(string) (*schemas.AgentRegistration, error) {
+	return nil, nil
+}
+
 // passthroughTestStore reports the test account's custom providers the way lib.Config does.
 func passthroughTestStore() *mockHandlerStore {
 	return &mockHandlerStore{customProviders: map[schemas.ModelProvider]mockCustomProvider{
@@ -2164,6 +2174,16 @@ func (a passthroughRewriteAccount) GetConfigForRelay(string) (*schemas.RelayConf
 	return nil, nil
 }
 
+// GetConfiguredAgents serves no agent registrations.
+func (a passthroughRewriteAccount) GetConfiguredAgents() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForAgent serves no agent registration.
+func (a passthroughRewriteAccount) GetConfigForAgent(string) (*schemas.AgentRegistration, error) {
+	return nil, nil
+}
+
 // passthroughRewritingPlugin stands in for a plugin that redacts a passthrough request: it records what the router
 // handed over and rewrites the body through the registered rewriter, as it would after finding a value.
 type passthroughRewritingPlugin struct {
@@ -2552,6 +2572,16 @@ func (a directKeyTestAccount) GetConfigForRelay(string) (*schemas.RelayConfig, e
 	return nil, nil
 }
 
+// GetConfiguredAgents serves no agent registrations.
+func (a directKeyTestAccount) GetConfiguredAgents() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForAgent serves no agent registration.
+func (a directKeyTestAccount) GetConfigForAgent(string) (*schemas.AgentRegistration, error) {
+	return nil, nil
+}
+
 // A direct key is the caller's credential for the provider whose SDK called the route. A drop-in
 // model listing that names no provider used to ask every configured provider and send the key to
 // each of them; it now asks only the route's own provider, refuses when that provider is not
@@ -2778,6 +2808,16 @@ func (codexPassthroughAccount) GetConfigForRelay(string) (*schemas.RelayConfig, 
 	return nil, nil
 }
 
+// GetConfiguredAgents serves no agent registrations.
+func (codexPassthroughAccount) GetConfiguredAgents() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForAgent serves no agent registration.
+func (codexPassthroughAccount) GetConfigForAgent(string) (*schemas.AgentRegistration, error) {
+	return nil, nil
+}
+
 // codexPassthroughReceipt witnesses the real router-to-core request before an explicit synthetic policy denial.
 type codexPassthroughReceipt struct {
 	request          *schemas.BifrostRequest
@@ -2924,6 +2964,16 @@ func (geminiPassthroughAccount) GetConfiguredRelays() ([]string, error) {
 
 // GetConfigForRelay finds no relay: this account configures none.
 func (geminiPassthroughAccount) GetConfigForRelay(string) (*schemas.RelayConfig, error) {
+	return nil, nil
+}
+
+// GetConfiguredAgents serves no agent registrations.
+func (geminiPassthroughAccount) GetConfiguredAgents() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForAgent serves no agent registration.
+func (geminiPassthroughAccount) GetConfigForAgent(string) (*schemas.AgentRegistration, error) {
 	return nil, nil
 }
 
@@ -3736,6 +3786,16 @@ func (a heldDeadlineAccount) GetConfiguredRelays() ([]string, error) {
 
 // GetConfigForRelay finds no relay: this account configures none.
 func (a heldDeadlineAccount) GetConfigForRelay(string) (*schemas.RelayConfig, error) {
+	return nil, nil
+}
+
+// GetConfiguredAgents serves no agent registrations.
+func (a heldDeadlineAccount) GetConfiguredAgents() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForAgent serves no agent registration.
+func (a heldDeadlineAccount) GetConfigForAgent(string) (*schemas.AgentRegistration, error) {
 	return nil, nil
 }
 

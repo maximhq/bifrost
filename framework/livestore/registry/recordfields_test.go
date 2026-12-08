@@ -418,10 +418,21 @@ func TestEveryOtherRecordKindHoldsOnlyWhatItsLoaderFills(t *testing.T) {
 	require.NoError(t, err)
 	requireLoaderFillsEveryField(t, "rate limit", rateLimits, limitInput)
 
-	insert(t, db, &tables.TableAgentRegistration{Name: "planner", AgentCardURL: "https://planner.example/card", Enabled: true, AllowByDefault: true})
+	upstreamAuth := func(token string) *schemas.UpstreamAuth {
+		return &schemas.UpstreamAuth{Type: schemas.MCPAuthTypeHeaders, Headers: map[string]schemas.SecretVar{"Authorization": *secret("Bearer " + token)}}
+	}
+	require.NoError(t, store.CreateAgentRegistration(ctx, &schemas.AgentRegistration{
+		Name: "planner", AgentCardURL: "https://planner.example/card", Enabled: true, AllowByDefault: true,
+		ForwardAcceptedCredential: true, ForwardAcceptedCredentialOverridesAuth: true,
+		DiscoveryAuth: upstreamAuth("discovery"), RuntimeAuth: upstreamAuth("runtime"),
+		CredentialOrigins: []string{"https://app.example"}, VirtualKeyIDs: []string{"vk-1"}, RequirePublicTarget: true,
+		ConfigHash: "agent-hash",
+	}))
 	agents, err := AgentsByName(ctx, db, []string{"planner"})
 	require.NoError(t, err)
-	requireLoaderFillsEveryField(t, "agent", agents, nil)
+	requireLoaderFillsEveryField(t, "agent", agents, map[string]string{
+		"VirtualKeyIDs": "the agent's grants, which governance reads from each virtual key",
+	})
 
 	require.NoError(t, store.CreateFolder(ctx, &tables.TableFolder{ID: "folder-1", Name: "Support"}))
 	folders, err := FoldersByID(ctx, db, []string{"folder-1"})

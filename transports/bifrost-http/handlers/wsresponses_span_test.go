@@ -77,6 +77,16 @@ func (wsSpanTestAccount) GetConfigForRelay(string) (*schemas.RelayConfig, error)
 	return nil, nil
 }
 
+// GetConfiguredAgents serves no agent registrations.
+func (wsSpanTestAccount) GetConfiguredAgents() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForAgent serves no agent registration.
+func (wsSpanTestAccount) GetConfigForAgent(string) (*schemas.AgentRegistration, error) {
+	return nil, nil
+}
+
 // wsLLMSpanCapture is an ObservabilityPlugin that records whether the flushed
 // trace contains an llm.call span and, if so, the provider/model/usage
 // attributes carried on it. Attributes are read from the export snapshot, which

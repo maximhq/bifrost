@@ -3,6 +3,7 @@ package lib
 import (
 	"context"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -11,6 +12,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 )
@@ -401,4 +403,38 @@ func TestGetConfigForProvider_UnreadableGlobalProxyFailsClosed(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestAccountServesAgentRegistrationsFromTheLiveStore checks that the account lists every agent
+// registration the live store holds, disabled ones included, and serves each as the live store's own
+// value rather than a copy, so the agent runtime keeps the record it is handed; a name the live
+// store does not hold is not found.
+func TestAccountServesAgentRegistrationsFromTheLiveStore(t *testing.T) {
+	ctx := context.Background()
+	store := providerStore(t, nil, nil)
+	db := store.ConfigStore.DB()
+	for _, row := range []*configstoreTables.TableAgentRegistration{
+		{Name: "alpha", AgentCardURL: "https://alpha.example/card", Enabled: true},
+		{Name: "beta", AgentCardURL: "https://beta.example/card", Enabled: true},
+	} {
+		require.NoError(t, db.Create(row).Error)
+	}
+	require.NoError(t, db.Model(&configstoreTables.TableAgentRegistration{}).Where("name = ?", "beta").Update("enabled", false).Error)
+	require.NoError(t, store.LiveStore.Refresh(ctx, []livestore.Ref{{Kind: livestore.KindAgent, ID: "alpha"}, {Kind: livestore.KindAgent, ID: "beta"}}))
+	account := NewBaseAccount(store)
+
+	names, err := account.GetConfiguredAgents()
+	require.NoError(t, err)
+	slices.Sort(names)
+	require.Equal(t, []string{"alpha", "beta"}, names)
+
+	reg, err := account.GetConfigForAgent("alpha")
+	require.NoError(t, err)
+	record, ok := store.LiveStore.Collections.Agents.Get("alpha")
+	require.True(t, ok)
+	require.Same(t, &record.AgentRegistration, reg, "the account serves the live store's value")
+	require.Equal(t, "https://alpha.example/card", reg.AgentCardURL)
+
+	_, err = account.GetConfigForAgent("gone")
+	require.ErrorIs(t, err, ErrNotFound)
 }
