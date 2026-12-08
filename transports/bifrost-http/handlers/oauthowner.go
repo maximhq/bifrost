@@ -49,17 +49,10 @@ func ownedByCaller(authMode string, rowUserID *string, callerUserID string) bool
 	return authMode == string(schemas.MCPAuthModeUser) && callerUserID != "" && rowUserID != nil && *rowUserID == callerUserID
 }
 
-// revokeOAuthToken deletes a per-user OAuth credential and the pending
-// sign-ins for its binding, then evicts it on every node. The sign-ins go
-// first: one completing after the credential was deleted would store a new
-// credential and undo the revoke. If that delete fails the credential is left
-// untouched, so the caller can retry.
+// revokeOAuthToken deletes a per-user OAuth credential with the pending
+// sign-ins for its binding, in one transaction, then evicts it on every node.
+// A failed delete leaves both, so the caller can retry.
 func revokeOAuthToken(ctx context.Context, store configstore.ConfigStore, cache MCPManager, tok *tables.TableMCPOauthToken) error {
-	if mode, identity := tok.Owner(); identity != "" {
-		if err := store.DeleteOauthUserSessionsByModeIdentityAndUpstream(ctx, mode, identity, tok.Upstream()); err != nil {
-			return fmt.Errorf("failed to delete pending sign-ins: %w", err)
-		}
-	}
 	if err := store.DeleteOauthUserToken(ctx, tok.ID); err != nil {
 		return fmt.Errorf("failed to delete credential: %w", err)
 	}

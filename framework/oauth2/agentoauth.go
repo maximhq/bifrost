@@ -146,7 +146,7 @@ func (p *OAuth2Provider) preparedAgentClient(ctx context.Context, id, redirectUR
 	if existing == nil {
 		return nil, nil
 	}
-	if strings.TrimSuffix(existing.RedirectURI, "/") != strings.TrimSuffix(redirectURI, "/") {
+	if existing.RedirectURI != redirectURI {
 		return nil, ErrAgentOAuthRedirectChanged
 	}
 	return existing, nil
@@ -201,7 +201,7 @@ func (p *OAuth2Provider) ReportAgentTokenRejected(ctx context.Context, mode sche
 	if strings.TrimSpace(token.RefreshToken) != "" && time.Since(lastWritten) > agentTokenRefreshAfterRejection {
 		return p.RefreshAccessToken(ctx, token.ID)
 	}
-	marked, err := p.configStore.MarkOauthTokenNeedsReauthIfRefreshTokenUnchanged(ctx, token.ID, token.RefreshToken, "the agent rejected the access token")
+	marked, err := p.configStore.MarkOauthTokenNeedsReauthIfRefreshTokenUnchanged(ctx, token.ID, token.RefreshToken, rejectedToken, "the agent rejected the access token")
 	if err != nil {
 		return fmt.Errorf("failed to mark the rejected agent credential for sign-in: %w", err)
 	}

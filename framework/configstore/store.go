@@ -830,6 +830,9 @@ type ConfigStore interface {
 	GetOauthUserSessionByModeIdentityAndUpstream(ctx context.Context, mode schemas.MCPAuthMode, identity string, upstream schemas.UpstreamRef) (*tables.TableMCPOauthFlow, error)
 	CreateOauthUserSession(ctx context.Context, session *tables.TableMCPOauthFlow) error
 	UpdateOauthUserSession(ctx context.Context, session *tables.TableMCPOauthFlow) error
+	// RenewOAuthFlowAttempt writes a new sign-in attempt's OAuth fields onto a flow, only while it
+	// is still pending with state, and reports whether it did.
+	RenewOAuthFlowAttempt(ctx context.Context, id, state string, attempt *tables.TableMCPOauthFlow) (bool, error)
 	// RecordOAuthFlowIssuer writes only a flow's expected issuer, while the flow is still pending with
 	// state; it reports whether the row matched.
 	RecordOAuthFlowIssuer(ctx context.Context, id, state, issuer string, issParameterSupported bool) (bool, error)
@@ -881,9 +884,10 @@ type ConfigStore interface {
 	MarkOauthTokenNeedsReauthIfUnrenewable(ctx context.Context, tokenID string, reason string) (bool, error)
 	// MarkOauthTokenNeedsReauthIfRefreshTokenUnchanged flips one token row to 'needs_reauth' only
 	// while it is still active and still holds redeemedRefreshToken, so a rejected refresh never
-	// overwrites credentials another writer has already moved the row on to. Reports whether the
-	// row was flipped.
-	MarkOauthTokenNeedsReauthIfRefreshTokenUnchanged(ctx context.Context, tokenID, redeemedRefreshToken, reason string) (bool, error)
+	// overwrites credentials another writer has already moved the row on to. A non-empty
+	// rejectedAccessToken must also still be the row's access token. Reports whether the row was
+	// flipped.
+	MarkOauthTokenNeedsReauthIfRefreshTokenUnchanged(ctx context.Context, tokenID, redeemedRefreshToken, rejectedAccessToken, reason string) (bool, error)
 	// MarkTokensNeedsReauthByConfigID flips status to 'needs_reauth' on every
 	// token row bound to an OAuth config in one bulk UPDATE, with no
 	// auth_mode filter — rotating an oauth_configs row's client_id/client_secret

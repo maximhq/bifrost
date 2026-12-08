@@ -463,7 +463,7 @@ func (p *OAuth2Provider) refreshAccessTokenLocked(ctx context.Context, tokenID, 
 			defer cancel()
 			// Gated on the redeemed refresh token: if the row moved on while this
 			// request was in flight, the rejection says nothing about its credentials.
-			marked, markErr := p.configStore.MarkOauthTokenNeedsReauthIfRefreshTokenUnchanged(statusCtx, token.ID, token.RefreshToken, refreshRejectionReason(permErr))
+			marked, markErr := p.configStore.MarkOauthTokenNeedsReauthIfRefreshTokenUnchanged(statusCtx, token.ID, token.RefreshToken, "", refreshRejectionReason(permErr))
 			if markErr != nil {
 				return fmt.Errorf("oauth refresh permanently rejected but status update failed (mcp_client=%s auth_mode=%s upstream_status=%d): %w",
 					token.MCPClientID, token.AuthMode, permErr.StatusCode, markErr)
@@ -1890,24 +1890,32 @@ func (p *OAuth2Provider) initiateUserOAuthFlow(ctx context.Context, oauthConfigI
 	var rowID string
 	if existing != nil {
 		// Reauth path: update the same row in place. Identity columns already
-		// match (we looked them up); only rotate the OAuth-dance fields.
+		// match (we looked them up); only rotate the OAuth-dance fields, and
+		// only while the row is still pending with the state read above. A
+		// callback that claimed it meanwhile keeps it, and this attempt gets a
+		// row of its own below.
 		if keepPendingAttempt && existing.OauthConfigID == oauthConfigID && existing.RedirectURI == redirectURI && existing.ExpiresAt.After(time.Now()) {
 			state, codeVerifier, expiresAt = existing.State, existing.CodeVerifier, existing.ExpiresAt
 		}
-		existing.OauthConfigID = oauthConfigID
-		existing.State = state
-		existing.RedirectURI = redirectURI
-		existing.CodeVerifier = codeVerifier
-		existing.Status = "pending"
-		existing.ExpiresAt = expiresAt
-		existing.Issuer, existing.IssParameterSupported = templateConfig.Issuer, templateConfig.IssParameterSupported
-		// This attempt starts where its caller is, not where an earlier one did.
-		existing.Origin = origin
-		if err := p.configStore.UpdateOauthUserSession(ctx, existing); err != nil {
+		renewed, err := p.configStore.RenewOAuthFlowAttempt(ctx, existing.ID, existing.State, &tables.TableMCPOauthFlow{
+			OauthConfigID:         oauthConfigID,
+			State:                 state,
+			RedirectURI:           redirectURI,
+			CodeVerifier:          codeVerifier,
+			ExpiresAt:             expiresAt,
+			Issuer:                templateConfig.Issuer,
+			IssParameterSupported: templateConfig.IssParameterSupported,
+			// This attempt starts where its caller is, not where an earlier one did.
+			Origin: origin,
+		})
+		if err != nil {
 			return nil, "", fmt.Errorf("failed to update flow row for reauth: %w", err)
 		}
-		rowID = existing.ID
-	} else {
+		if renewed {
+			rowID = existing.ID
+		}
+	}
+	if rowID == "" {
 		// First-time auth: insert a new row. SessionID is populated only for
 		// session-mode (the caller's x-bf-mcp-session-id); vk/user-mode rows
 		// have an empty SessionID — their identity lives in virtual_key_id /

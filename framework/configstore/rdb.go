@@ -8657,6 +8657,51 @@ func (s *RDBConfigStore) UpdateOauthUserSession(ctx context.Context, session *ta
 	return nil
 }
 
+// RenewOAuthFlowAttempt writes attempt's OAuth fields (oauth config, state, redirect URI, PKCE
+// verifier, expiry, expected issuer and origin) onto flow id, only while it is still pending with
+// state. Every other column, the browser binding included, is left as stored. It reports whether
+// the flow was renewed: false when a callback claimed it or another start renewed it meanwhile.
+func (s *RDBConfigStore) RenewOAuthFlowAttempt(ctx context.Context, id, state string, attempt *tables.TableMCPOauthFlow) (bool, error) {
+	columns, err := oauthFlowAttemptColumns(attempt)
+	if err != nil {
+		return false, fmt.Errorf("failed to renew oauth flow %s: %w", id, err)
+	}
+	result := s.DB().WithContext(ctx).Model(&tables.TableMCPOauthFlow{}).
+		Where("id = ? AND state = ? AND status = ?", id, state, "pending").
+		Updates(columns)
+	if result.Error != nil {
+		return false, fmt.Errorf("failed to renew oauth flow %s: %w", id, result.Error)
+	}
+	return result.RowsAffected > 0, nil
+}
+
+// oauthFlowAttemptColumns are the columns RenewOAuthFlowAttempt writes, zero values included.
+// The verifier is encrypted as the flow's save hook encrypts it, which a column update skips.
+func oauthFlowAttemptColumns(attempt *tables.TableMCPOauthFlow) (map[string]any, error) {
+	verifier, status := attempt.CodeVerifier, tables.EncryptionStatusPlainText
+	if encrypt.IsEnabled() {
+		if verifier != "" {
+			encrypted, err := encrypt.Encrypt(verifier)
+			if err != nil {
+				return nil, fmt.Errorf("failed to encrypt the code verifier: %w", err)
+			}
+			verifier = encrypted
+		}
+		status = tables.EncryptionStatusEncrypted
+	}
+	return map[string]any{
+		"oauth_config_id":         attempt.OauthConfigID,
+		"state":                   attempt.State,
+		"redirect_uri":            attempt.RedirectURI,
+		"code_verifier":           verifier,
+		"encryption_status":       status,
+		"expires_at":              attempt.ExpiresAt,
+		"issuer":                  attempt.Issuer,
+		"iss_parameter_supported": attempt.IssParameterSupported,
+		"origin":                  attempt.Origin,
+	}, nil
+}
+
 // RecordOAuthFlowIssuer writes only a flow's expected issuer, while the flow is still pending with
 // state, so a sign-in renewed meanwhile keeps its new state and verifier.
 func (s *RDBConfigStore) RecordOAuthFlowIssuer(ctx context.Context, id, state, issuer string, issParameterSupported bool) (bool, error) {
@@ -8709,14 +8754,16 @@ func (s *RDBConfigStore) UpdateOauthUserToken(ctx context.Context, token *tables
 	return nil
 }
 
-// DeleteOauthUserToken deletes a per-user OAuth token by its ID, and the
-// per-user discovery made with it. Scoped to auth_mode IN ('user','vk','session')
-// so a caller-supplied ID can never delete a shared credential through this
-// per-user-only path.
+// DeleteOauthUserToken deletes a per-user OAuth token by its ID, with the
+// sign-ins of its owner at its upstream and the per-user discovery made with
+// it, in one transaction. The sign-ins go with it, or one completing after the
+// delete would store a new credential and undo it. Scoped to auth_mode IN
+// ('user','vk','session') so a caller-supplied ID can never delete a shared
+// credential through this per-user-only path.
 func (s *RDBConfigStore) DeleteOauthUserToken(ctx context.Context, id string) error {
 	return s.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var token tables.TableMCPOauthToken
-		err := tx.Select("id", "auth_mode", "user_id", "virtual_key_id", "mcp_client_id").
+		err := tx.Select("id", "auth_mode", "user_id", "virtual_key_id", "session_id", "upstream_kind", "mcp_client_id", "agent_name").
 			Where("id = ? AND auth_mode IN ?", id, perUserOauthAuthModes).
 			First(&token).Error
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -8724,6 +8771,11 @@ func (s *RDBConfigStore) DeleteOauthUserToken(ctx context.Context, id string) er
 		}
 		if err != nil {
 			return fmt.Errorf("failed to load oauth user token: %w", err)
+		}
+		if mode, identity := token.Owner(); identity != "" {
+			if err := deleteOauthFlowsOf(tx, mode, identity, token.Upstream()); err != nil {
+				return err
+			}
 		}
 		if err := tx.Where("id = ?", token.ID).Delete(&tables.TableMCPOauthToken{}).Error; err != nil {
 			return fmt.Errorf("failed to delete oauth user token: %w", err)
@@ -8757,10 +8809,16 @@ func (s *RDBConfigStore) DeleteOauthUserSession(ctx context.Context, id string) 
 //   - AuthModeVK:      virtual_key_id
 //   - AuthModeSession: raw session token (the store hashes for the lookup column)
 func (s *RDBConfigStore) DeleteOauthUserSessionsByModeIdentityAndUpstream(ctx context.Context, mode schemas.MCPAuthMode, identity string, upstream schemas.UpstreamRef) error {
+	return deleteOauthFlowsOf(s.DB().WithContext(ctx), mode, identity, upstream)
+}
+
+// deleteOauthFlowsOf deletes on db the flow rows of identity under mode at
+// upstream, as DeleteOauthUserSessionsByModeIdentityAndUpstream describes.
+func deleteOauthFlowsOf(db *gorm.DB, mode schemas.MCPAuthMode, identity string, upstream schemas.UpstreamRef) error {
 	if strings.TrimSpace(identity) == "" || strings.TrimSpace(upstream.ID) == "" {
 		return nil
 	}
-	q := whereUpstream(s.DB().WithContext(ctx), upstream)
+	q := whereUpstream(db, upstream)
 	switch mode {
 	case schemas.MCPAuthModeUser:
 		q = q.Where("user_id = ?", identity)
@@ -8862,10 +8920,10 @@ func (s *RDBConfigStore) MarkOauthTokenNeedsReauthIfUnrenewable(ctx context.Cont
 }
 
 // MarkOauthTokenNeedsReauthIfRefreshTokenUnchanged flips an active row still holding
-// redeemedRefreshToken to 'needs_reauth', under a row lock. The comparison runs on the loaded
-// model because refresh_token is encrypted at rest. A per-user row's discovery is deleted with
+// redeemedRefreshToken (and rejectedAccessToken, when given) to 'needs_reauth', under a row lock.
+// The comparisons run on the loaded model because the tokens are encrypted at rest. A per-user row's discovery is deleted with
 // the flip, as MarkOauthUserTokenNeedsReauthByID does.
-func (s *RDBConfigStore) MarkOauthTokenNeedsReauthIfRefreshTokenUnchanged(ctx context.Context, tokenID, redeemedRefreshToken, reason string) (bool, error) {
+func (s *RDBConfigStore) MarkOauthTokenNeedsReauthIfRefreshTokenUnchanged(ctx context.Context, tokenID, redeemedRefreshToken, rejectedAccessToken, reason string) (bool, error) {
 	if tokenID == "" {
 		return false, nil
 	}
@@ -8879,6 +8937,9 @@ func (s *RDBConfigStore) MarkOauthTokenNeedsReauthIfRefreshTokenUnchanged(ctx co
 			return err
 		}
 		if current.Status != "active" || current.RefreshToken != redeemedRefreshToken {
+			return nil
+		}
+		if rejectedAccessToken != "" && strings.TrimSpace(current.AccessToken) != strings.TrimSpace(rejectedAccessToken) {
 			return nil
 		}
 		if err := tx.Model(&tables.TableMCPOauthToken{}).Where("id = ?", tokenID).Updates(needsReauthColumns(reason)).Error; err != nil {

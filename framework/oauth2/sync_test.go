@@ -231,12 +231,13 @@ func (s *testConfigStore) MarkOauthUserTokenNeedsReauthByID(_ context.Context, t
 }
 
 // MarkOauthTokenNeedsReauthIfRefreshTokenUnchanged is the test-double equivalent of the real
-// store's conditional flip: only an active row still holding the redeemed refresh token.
-func (s *testConfigStore) MarkOauthTokenNeedsReauthIfRefreshTokenUnchanged(_ context.Context, tokenID, redeemedRefreshToken, reason string) (bool, error) {
+// store's conditional flip: only an active row still holding the redeemed refresh token (and the
+// rejected access token, when given).
+func (s *testConfigStore) MarkOauthTokenNeedsReauthIfRefreshTokenUnchanged(_ context.Context, tokenID, redeemedRefreshToken, rejectedAccessToken, reason string) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	token := s.oauthTokens[tokenID]
-	if token == nil || token.Status != "active" || token.RefreshToken != redeemedRefreshToken {
+	if token == nil || token.Status != "active" || token.RefreshToken != redeemedRefreshToken || (rejectedAccessToken != "" && token.AccessToken != rejectedAccessToken) {
 		return false, nil
 	}
 	token.Status = "needs_reauth"
@@ -302,6 +303,22 @@ func (s *testConfigStore) UpdateOauthUserSession(_ context.Context, session *tab
 	defer s.mu.Unlock()
 	s.oauthFlows[session.ID] = bifrost.Ptr(*session)
 	return nil
+}
+
+// RenewOAuthFlowAttempt mirrors the real store's: the attempt's OAuth fields,
+// only while the flow is still pending with state.
+func (s *testConfigStore) RenewOAuthFlowAttempt(_ context.Context, id, state string, attempt *tables.TableMCPOauthFlow) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	flow, ok := s.oauthFlows[id]
+	if !ok || flow.State != state || flow.Status != "pending" {
+		return false, nil
+	}
+	renewed := *flow
+	renewed.OauthConfigID, renewed.State, renewed.RedirectURI, renewed.CodeVerifier = attempt.OauthConfigID, attempt.State, attempt.RedirectURI, attempt.CodeVerifier
+	renewed.ExpiresAt, renewed.Issuer, renewed.IssParameterSupported, renewed.Origin = attempt.ExpiresAt, attempt.Issuer, attempt.IssParameterSupported, attempt.Origin
+	s.oauthFlows[id] = &renewed
+	return true, nil
 }
 
 // GetOauthUserSessionByModeIdentityAndUpstream is the test-double
