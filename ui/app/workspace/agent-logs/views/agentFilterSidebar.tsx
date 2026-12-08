@@ -193,6 +193,7 @@ export function AgentFilterSidebar({ filters, onFiltersChange }: AgentFilterSide
 						filters={filters}
 						onFiltersChange={onFiltersChange}
 						testId="agent-logs-filter-calling-agent"
+						matchKeys
 					/>
 					<EnumFilterSection
 						title={t("agentLogs.filters.operation")}
@@ -387,12 +388,14 @@ function GovernanceFilter({
 	filters,
 	onFiltersChange,
 	testId,
+	matchKeys,
 }: FilterComponentProps & {
 	title: string;
 	placeholder: string;
 	dimension: GovernanceDimension;
 	filterKey: AgentGovernanceFilterKey;
 	testId?: string;
+	matchKeys?: boolean;
 }) {
 	const active = useMemo(() => filters[filterKey] || [], [filterKey, filters]);
 	const hasActive = active.length > 0;
@@ -419,6 +422,7 @@ function GovernanceFilter({
 				placeholder={placeholder}
 				items={items}
 				allowCustom
+				matchKeys={matchKeys}
 				isSelected={(id) => active.includes(id)}
 				onToggle={(id) => {
 					const next = active.includes(id) ? active.filter((value) => value !== id) : [...active, id];

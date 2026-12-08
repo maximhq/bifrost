@@ -127,7 +127,7 @@ test.describe("Agent identity-provider client ID", () => {
 
     await expect.poll(() => updates.length).toBe(1);
     await expect(agentGatewayPage.idpClientIdError).toHaveText('Client ID "0oa-taken" is already linked to agent "other-agent"');
-    await expect(page.getByText("Unable to save agent", { exact: true })).toHaveCount(0);
+    await expect(agentGatewayPage.getToast("error")).toHaveCount(0);
   });
 
   test("leaves the client ID out of the update when the field is hidden", async ({ page }) => {
