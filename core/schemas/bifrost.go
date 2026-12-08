@@ -2200,6 +2200,13 @@ type RoutingInfo struct {
 	ServerSideFallbackModel *string `json:"server_side_fallback_model,omitempty"`
 }
 
+// Processing region names, as usage.inference_geo and the inference_geo log column
+// spell them.
+const (
+	InferenceGeoUS = "us"
+	InferenceGeoEU = "eu"
+)
+
 type ResolvedKeyAlias struct {
 	ModelID     string       `json:"model_id"`               // wire model identifier actually sent to the provider
 	ModelName   *string      `json:"model_name,omitempty"`   // canonical name (used for pricing/logs)

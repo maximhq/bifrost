@@ -283,6 +283,10 @@ type Options struct {
 	// and title/content size, so a flat per-query rate would misprice every call.
 	InputCostPerQuery        *float64 `json:"input_cost_per_query,omitempty"`
 	InferenceGeoUSMultiplier *float64 `json:"inference_geo_us_multiplier,omitempty"`
+	// RegionalProcessingUpliftMultiplierUS and EU scale usage-based costs (not flat fees) when the provider serves
+	// the request from its US or EU processing region (OpenAI data residency endpoints).
+	RegionalProcessingUpliftMultiplierUS *float64 `json:"regional_processing_uplift_multiplier_us,omitempty"`
+	RegionalProcessingUpliftMultiplierEU *float64 `json:"regional_processing_uplift_multiplier_eu,omitempty"`
 	// CostPerRequest is a flat fee added once per billed request, on top of
 	// whatever usage-based cost the request otherwise computes to.
 	CostPerRequest *float64 `json:"cost_per_request,omitempty"`
@@ -426,8 +430,8 @@ type serviceTier struct {
 	isFlex      bool // true when service_tier == "flex"
 	isUltrafast bool // true when service_tier == "ultrafast"
 	isFast      bool // true when usage.speed == "fast" (Anthropic fast mode)
-	// true when usage.inference_geo == "us" (Anthropic data residency 1.1x multiplier)
-	inferenceGeoUS bool
+	// processing region that served the request, lowercased ("us", "eu"); selects the regional uplift multiplier
+	inferenceGeo string
 	// true when ExtraFields.PricingSurface == voice_live; the turn uses the model's _voice_live rates
 	voiceLive bool
 }
@@ -965,12 +969,14 @@ func convertEntryToTablePricing(modelKey string, entry Entry) configstoreTables.
 		OutputCostPerVideoPerSecond4k:    entry.OutputCostPerVideoPerSecond4k,
 		OutputCostPerVideoToken:          entry.OutputCostPerVideoToken,
 
-		SearchContextCostPerQuery:     entry.SearchContextCostPerQuery,
-		WebSearchCostPerRequest:       entry.WebSearchCostPerRequest,
-		CodeInterpreterCostPerSession: entry.CodeInterpreterCostPerSession,
-		InputCostPerQuery:             entry.InputCostPerQuery,
-		InferenceGeoUSMultiplier:      entry.InferenceGeoUSMultiplier,
-		CostPerRequest:                entry.CostPerRequest,
+		SearchContextCostPerQuery:            entry.SearchContextCostPerQuery,
+		WebSearchCostPerRequest:              entry.WebSearchCostPerRequest,
+		CodeInterpreterCostPerSession:        entry.CodeInterpreterCostPerSession,
+		InputCostPerQuery:                    entry.InputCostPerQuery,
+		InferenceGeoUSMultiplier:             entry.InferenceGeoUSMultiplier,
+		RegionalProcessingUpliftMultiplierUS: entry.RegionalProcessingUpliftMultiplierUS,
+		RegionalProcessingUpliftMultiplierEU: entry.RegionalProcessingUpliftMultiplierEU,
+		CostPerRequest:                       entry.CostPerRequest,
 
 		OCRCostPerPage:        entry.OCRCostPerPage,
 		AnnotationCostPerPage: entry.AnnotationCostPerPage,
@@ -1123,12 +1129,14 @@ func convertTablePricingToEntry(pricing *configstoreTables.TableModelPricing) *E
 		OutputCostPerVideoPerSecond4k:    pricing.OutputCostPerVideoPerSecond4k,
 		OutputCostPerVideoToken:          pricing.OutputCostPerVideoToken,
 
-		SearchContextCostPerQuery:     pricing.SearchContextCostPerQuery,
-		WebSearchCostPerRequest:       pricing.WebSearchCostPerRequest,
-		InputCostPerQuery:             pricing.InputCostPerQuery,
-		CodeInterpreterCostPerSession: pricing.CodeInterpreterCostPerSession,
-		InferenceGeoUSMultiplier:      pricing.InferenceGeoUSMultiplier,
-		CostPerRequest:                pricing.CostPerRequest,
+		SearchContextCostPerQuery:            pricing.SearchContextCostPerQuery,
+		WebSearchCostPerRequest:              pricing.WebSearchCostPerRequest,
+		InputCostPerQuery:                    pricing.InputCostPerQuery,
+		CodeInterpreterCostPerSession:        pricing.CodeInterpreterCostPerSession,
+		InferenceGeoUSMultiplier:             pricing.InferenceGeoUSMultiplier,
+		RegionalProcessingUpliftMultiplierUS: pricing.RegionalProcessingUpliftMultiplierUS,
+		RegionalProcessingUpliftMultiplierEU: pricing.RegionalProcessingUpliftMultiplierEU,
+		CostPerRequest:                       pricing.CostPerRequest,
 
 		OCRCostPerPage:        pricing.OCRCostPerPage,
 		AnnotationCostPerPage: pricing.AnnotationCostPerPage,

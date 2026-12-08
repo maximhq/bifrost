@@ -571,6 +571,8 @@ func patchPricing(pricing configstoreTables.TableModelPricing, override Options)
 		{dst: &patched.CacheCreationInputTokenCostAbove12hrAbove272kTokensUltrafast, src: override.CacheCreationInputTokenCostAbove12hrAbove272kTokensUltrafast},
 		{dst: &patched.CacheReadInputTokenCostFast, src: override.CacheReadInputTokenCostFast},
 		{dst: &patched.InferenceGeoUSMultiplier, src: override.InferenceGeoUSMultiplier},
+		{dst: &patched.RegionalProcessingUpliftMultiplierUS, src: override.RegionalProcessingUpliftMultiplierUS},
+		{dst: &patched.RegionalProcessingUpliftMultiplierEU, src: override.RegionalProcessingUpliftMultiplierEU},
 
 		{dst: &patched.InputCostPerTokenBatches, src: override.InputCostPerTokenBatches},
 		{dst: &patched.OutputCostPerTokenBatches, src: override.OutputCostPerTokenBatches},

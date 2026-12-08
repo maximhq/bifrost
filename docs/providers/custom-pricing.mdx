@@ -495,6 +495,8 @@ Bifrost bills Azure Voice Live avatars. An avatar's time runs from its start (`s
 | `input_cost_per_query` | Cost per rerank query. One query covers up to 100 document chunks, so a larger request bills as several. Does not apply to Vertex, which bills content-size-derived ranking units |
 | `code_interpreter_cost_per_session` | Cost per container session, on the `container` and `container-<memory>` models. Billed on explicit container creates and on containers a request starts through a code interpreter, hosted shell or code execution tool |
 | `inference_geo_us_multiplier` | Data-residency cost multiplier applied when a request is served from a US inference region |
+| `regional_processing_uplift_multiplier_us` | Multiplier on the usage-based costs (tokens, cache, audio, image and video) of requests sent to the provider's US processing region. Flat fees are not scaled. Bifrost applies it when an OpenAI provider's `base_url` is `https://us.api.openai.com`. For a US-served request it takes precedence over `inference_geo_us_multiplier` |
+| `regional_processing_uplift_multiplier_eu` | Multiplier on the usage-based costs (tokens, cache, audio, image and video) of requests sent to the provider's EU processing region. Flat fees are not scaled. Bifrost applies it when an OpenAI provider's `base_url` is `https://eu.api.openai.com` |
 | `cost_per_request` | Flat fee added once per billed request, on top of any usage-based cost |
 
 ### OCR costs

@@ -7857,3 +7857,34 @@ func TestSafeguardsClassifierRollback(t *testing.T) {
 		require.True(t, db.Migrator().HasColumn(model, "safeguards_classifier"))
 	}
 }
+
+// TestUpsertModelPricesBatch_RegionalProcessingUplift_SurvivesResync pins the regional
+// processing uplift columns in pricingSyncUpdateColumns: the next datasheet sync must
+// update them, not keep the first values.
+func TestUpsertModelPricesBatch_RegionalProcessingUplift_SurvivesResync(t *testing.T) {
+	s := setupRDBTestStore(t)
+	require.NoError(t, s.DB().AutoMigrate(&tables.TableModelPricing{}))
+	ctx := context.Background()
+	cost := func(f float64) *float64 { return &f }
+
+	pricing := []tables.TableModelPricing{{
+		Model:                                "gpt-5.4",
+		Provider:                             "openai",
+		Mode:                                 "chat",
+		InputCostPerToken:                    cost(0.0000025),
+		RegionalProcessingUpliftMultiplierUS: cost(1.1),
+		RegionalProcessingUpliftMultiplierEU: cost(1.1),
+	}}
+	require.NoError(t, s.UpsertModelPricesBatch(ctx, pricing))
+	pricing[0].RegionalProcessingUpliftMultiplierUS = cost(1.15)
+	pricing[0].RegionalProcessingUpliftMultiplierEU = cost(1.2)
+	require.NoError(t, s.UpsertModelPricesBatch(ctx, pricing))
+
+	got, err := s.GetModelPrices(ctx)
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	require.NotNil(t, got[0].RegionalProcessingUpliftMultiplierUS)
+	assert.InDelta(t, 1.15, *got[0].RegionalProcessingUpliftMultiplierUS, 1e-12)
+	require.NotNil(t, got[0].RegionalProcessingUpliftMultiplierEU)
+	assert.InDelta(t, 1.2, *got[0].RegionalProcessingUpliftMultiplierEU, 1e-12)
+}
