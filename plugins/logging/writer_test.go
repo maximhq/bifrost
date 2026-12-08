@@ -2799,8 +2799,7 @@ func TestApplyProviderResponseID(t *testing.T) {
 // response, so its ID must reach the row. Content logging is off: the ID is not content.
 func TestPostLLMHookStreamRecordsProviderResponseIDWithoutTracer(t *testing.T) {
 	store := newTestStore(t)
-	disabled := true
-	plugin, err := Init(context.Background(), &Config{DisableContentLogging: &disabled}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.WithClientSettings(t, configstore.ClientConfig{DisableContentLogging: true}), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -2873,8 +2872,7 @@ func TestPostLLMHookInterruptedStreamKeepsProviderResponseID(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := newTestStore(t)
-			disabled := true
-			plugin, err := Init(context.Background(), &Config{DisableContentLogging: &disabled}, testLogger{}, store, nil, nil, nil)
+			plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.WithClientSettings(t, configstore.ClientConfig{DisableContentLogging: true}), nil, nil)
 			if err != nil {
 				t.Fatalf("Init() error = %v", err)
 			}
@@ -2932,8 +2930,7 @@ func TestPostLLMHookInterruptedStreamKeepsProviderResponseID(t *testing.T) {
 // is then cancelled, so no final response is ever built.
 func TestPostLLMHookInterruptedPassthroughStreamKeepsProviderResponseID(t *testing.T) {
 	store := newTestStore(t)
-	disabled := true
-	plugin, err := Init(context.Background(), &Config{DisableContentLogging: &disabled}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.WithClientSettings(t, configstore.ClientConfig{DisableContentLogging: true}), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -2994,8 +2991,7 @@ func TestPostLLMHookInterruptedPassthroughStreamKeepsProviderResponseID(t *testi
 // on a fresh pending entry with no ID, must leave it in place.
 func TestEvictedStreamKeepsProviderResponseIDThroughCancellation(t *testing.T) {
 	store := newTestStore(t)
-	disabled := true
-	plugin, err := Init(context.Background(), &Config{DisableContentLogging: &disabled}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.WithClientSettings(t, configstore.ClientConfig{DisableContentLogging: true}), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -3064,7 +3060,7 @@ func TestEvictedStreamKeepsProviderResponseIDThroughCancellation(t *testing.T) {
 // it, every row that was written holds either no ID or the exact one its stream named.
 func TestConcurrentEvictionAndStreamChunkShareProviderResponseID(t *testing.T) {
 	store := newTestStore(t)
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, livestoretest.Loaded(t), nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}

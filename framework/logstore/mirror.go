@@ -144,6 +144,7 @@ func putRowFields(payload map[string]string, l *Log) {
 	putIfPresent(payload, "complexity_mechanism", l.ComplexityMechanism)
 	putIfPresent(payload, "session_id", l.SessionID)
 	putIfPresent(payload, "agent_correlation_id", l.AgentCorrelationID)
+	putIfPresent(payload, "provider_response_id", l.ProviderResponseID)
 	putIfPresent(payload, "selected_prompt_name", l.SelectedPromptName)
 	putIfPresent(payload, "selected_prompt_version", l.SelectedPromptVersion)
 	putIfPresent(payload, "selected_prompt_id", l.SelectedPromptID)
