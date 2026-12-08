@@ -87,15 +87,16 @@ export const evalRunsApi = baseApi.injectEndpoints({
 			providesTags: (result, error, { id }) => [{ type: "EvalRunEntries", id }],
 		}),
 
-		// A reviewer's score for a human evaluator on one entry.
+		// A reviewer's score for a human evaluator on one entry. attempt is the entry's attempt the
+		// reviewer saw: the server answers 409 when the entry has been rerun since, and scores nothing.
 		reviewEvalRunResult: builder.mutation<
 			{ result: RunResult },
-			{ id: string; entryId: string; evaluatorId: string; score: boolean | number | string; reasoning?: string }
+			{ id: string; entryId: string; evaluatorId: string; attempt?: number; score: boolean | number | string; reasoning?: string }
 		>({
-			query: ({ id, entryId, evaluatorId, score, reasoning }) => ({
+			query: ({ id, entryId, evaluatorId, attempt, score, reasoning }) => ({
 				url: `${base}/${id}/entries/${entryId}/results/${evaluatorId}`,
 				method: "PUT",
-				body: { score, reasoning },
+				body: { score, reasoning, attempt },
 			}),
 			invalidatesTags: (result, error, { id }) => runTags(id),
 		}),

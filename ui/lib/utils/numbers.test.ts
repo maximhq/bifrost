@@ -8,6 +8,7 @@ import {
 	formatCurrencyNumber,
 	formatTokenPriceCompact,
 	formatTokenPriceFull,
+	parseLocaleNumber,
 } from "./numbers";
 
 describe("formatTokenPriceCompact", () => {
@@ -130,5 +131,33 @@ describe("locale-aware number formatting", () => {
 	test("small English amounts keep four decimals", () => {
 		expect(formatCurrencyNumber(0.005)).toBe("$0.0050");
 		expect(formatCurrencyNumber(-0.005)).toBe("-$0.0050");
+	});
+});
+
+describe("parseLocaleNumber", () => {
+	test("reads the locale's decimal mark", () => {
+		expect(parseLocaleNumber("1,5", "de")).toBe(1.5);
+		expect(parseLocaleNumber(" 2,25 ", "fr")).toBe(2.25);
+	});
+	test("refuses text that is not a decimal number", () => {
+		for (const text of ["0x10", "0b11", "Infinity", "-Infinity", "NaN", "1,5,5", "1 5"]) {
+			expect(parseLocaleNumber(text, "de")).toBeNaN();
+			expect(parseLocaleNumber(text, "en")).toBeNaN();
+		}
+	});
+	test("still reads a plain point", () => {
+		expect(parseLocaleNumber("1.5", "de")).toBe(1.5);
+		expect(parseLocaleNumber("1.5", "en")).toBe(1.5);
+	});
+	test("refuses a point that reads as the locale's group separator", () => {
+		expect(parseLocaleNumber("1.500", "de")).toBeNaN();
+		expect(parseLocaleNumber("12.500", "de")).toBeNaN();
+		expect(parseLocaleNumber("1.5", "de")).toBe(1.5);
+		expect(parseLocaleNumber("1.500", "en")).toBe(1.5);
+	});
+	test("gives NaN for text that is not one number", () => {
+		expect(parseLocaleNumber("1,5", "en")).toBeNaN();
+		expect(parseLocaleNumber("1.234,5", "de")).toBeNaN();
+		expect(parseLocaleNumber("", "de")).toBeNaN();
 	});
 });

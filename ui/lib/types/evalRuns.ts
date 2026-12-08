@@ -1,6 +1,6 @@
 // Types for test runs: a target run on every row of a dataset version and scored by evaluators.
 
-import type { EvaluatorType } from "@/lib/types/evals";
+import type { EvaluatorConfig, EvaluatorType } from "@/lib/types/evals";
 
 export type RunStatus = "queued" | "running" | "completed" | "failed" | "stopped";
 export type RunEntryStatus = "queued" | "running" | "evaluating" | "completed" | "failed" | "stopped";
@@ -43,6 +43,8 @@ export interface RunEvaluator {
 	name: string;
 	type: EvaluatorType;
 	version: number;
+	// The pinned version's config, as the run copied it.
+	config?: EvaluatorConfig;
 }
 
 export interface RunInput {
@@ -201,6 +203,8 @@ export interface ListRunEntriesParams {
 	baseline?: string;
 	// With a baseline: only rows that scored lower, or higher, than it.
 	change?: "worse" | "better";
+	// With a change: only rows this evaluator moved.
+	evaluator?: string;
 	offset?: number;
 	limit?: number;
 }
