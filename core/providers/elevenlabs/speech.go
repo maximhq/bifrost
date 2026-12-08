@@ -1,6 +1,8 @@
 package elevenlabs
 
 import (
+	"maps"
+
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -32,7 +34,10 @@ func ToElevenlabsSpeechRequest(bifrostReq *schemas.BifrostSpeechRequest) *Eleven
 	}
 
 	if bifrostReq.Params != nil {
-		elevenlabsReq.ExtraParams = bifrostReq.Params.ExtraParams
+		// Copy the caller's map before consuming keys: a retry or another key reuses the same
+		// BifrostSpeechRequest, and deleting from it in place would drop seed, voice settings and
+		// the rest from every later attempt (ToElevenlabsSoundGenerationRequest copies for the same reason).
+		elevenlabsReq.ExtraParams = maps.Clone(bifrostReq.Params.ExtraParams)
 		voiceSettings := ElevenlabsVoiceSettings{}
 		hasVoiceSettings := false
 

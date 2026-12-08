@@ -391310,6 +391310,65 @@
           }
         }
       ]
+    },
+    {
+      "name": "450. ElevenLabs speech sends seed and voice settings upstream (elevenlabs speech extra params) (PR #11050)",
+      "description": "ElevenLabs text-to-speech reads `seed`, `stability`, `style` and the other ElevenLabs fields from the request's extra params. The converter used to delete them from the caller's request on the first attempt, so a retried attempt (or one moved to another key) went upstream without them. A live run cannot make ElevenLabs fail once, so the retry itself is pinned in core (`TestSpeechRequest_ElevenlabsRetryKeepsSeedAndVoiceSettings`, against a mock upstream that answers 500 then 200). This case pins the end-to-end half: on the OpenAI-compatible route, the fields a client sends reach ElevenLabs in the upstream body. It reads that body from `extra_fields.raw_request`, which the response carries because the request asks for timestamps (JSON instead of audio bytes) and send_back_raw_request is on.",
+      "item": [
+        {
+          "name": "elevenlabs/eleven_turbo_v2_5 /v1/audio/speech seed and voice settings reach the upstream body (elevenlabs speech extra params) - PR #11050",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('elevenlabs/eleven_turbo_v2_5 /v1/audio/speech answers 200 with timestamps JSON', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "var body = {}; try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "var raw = (body.extra_fields || {}).raw_request;",
+                  "if (typeof raw === 'string') { try { raw = JSON.parse(raw); } catch (e) { raw = null; } }",
+                  "pm.test('elevenlabs/eleven_turbo_v2_5 the upstream request carries seed, stability and style from the top-level fields', function () {",
+                  "  pm.expect(raw, 'no extra_fields.raw_request (send_back_raw_request must be on): ' + pm.response.text()).to.be.an('object');",
+                  "  pm.expect(raw.seed, 'raw_request: ' + JSON.stringify(raw)).to.equal(7);",
+                  "  pm.expect((raw.voice_settings || {}).stability, 'raw_request: ' + JSON.stringify(raw)).to.equal(0.5);",
+                  "  pm.expect((raw.voice_settings || {}).style, 'raw_request: ' + JSON.stringify(raw)).to.equal(0.25);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"elevenlabs/eleven_turbo_v2_5\",\"input\":\"Hello, world.\",\"voice\":\"21m00Tcm4TlvDq8ikWAM\",\"response_format\":\"mp3\",\"with_timestamps\":true,\"seed\":7,\"stability\":0.5,\"style\":0.25}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/audio/speech",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "audio",
+                "speech"
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }

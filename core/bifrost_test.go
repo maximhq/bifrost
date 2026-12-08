@@ -12426,3 +12426,60 @@ func TestResolveRawAdvisorToolAliases_NoMatchDoesNotAllocatePerTool(t *testing.T
 		t.Fatalf("no-match allocations grew with the tools array: %.0f allocs for 1 tool, %.0f for 200", one, many)
 	}
 }
+
+// A text-to-speech request that Bifrost retries must send ElevenLabs the same seed and voice
+// settings on every attempt. The converter used to delete them from the caller's ExtraParams on the
+// first attempt, so the retry went out without them. The upstream fails once with a 500 (retryable,
+// same key) and then answers; both bodies it received are compared.
+func TestSpeechRequest_ElevenlabsRetryKeepsSeedAndVoiceSettings(t *testing.T) {
+	var mu sync.Mutex
+	var bodies []string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		bodies = append(bodies, string(body))
+		attempt := len(bodies)
+		mu.Unlock()
+		if attempt == 1 {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"detail":{"status":"internal_error","message":"try again"}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "audio/mpeg")
+		_, _ = w.Write([]byte("ID3fakeaudio"))
+	}))
+	defer upstream.Close()
+
+	account := NewMockAccount()
+	account.AddProviderWithBaseURL(schemas.Elevenlabs, 1, 1, upstream.URL)
+	account.SetKeysForProvider(schemas.Elevenlabs, []schemas.Key{
+		{ID: "key-a", Name: "Key A", Value: *schemas.NewSecretVar("xi-a"), Models: schemas.WhiteList{"*"}, Weight: 1},
+	})
+	client, err := Init(context.Background(), schemas.BifrostConfig{Account: account, Logger: NewDefaultLogger(schemas.LogLevelError)})
+	require.NoError(t, err)
+	t.Cleanup(client.Shutdown)
+
+	voice := "21m00Tcm4TlvDq8ikWAM"
+	resp, bifrostErr := client.SpeechRequest(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), &schemas.BifrostSpeechRequest{
+		Provider: schemas.Elevenlabs,
+		Model:    "eleven_multilingual_v2",
+		Input:    &schemas.SpeechInput{Input: "Hello, Pip."},
+		Params: &schemas.SpeechParameters{
+			VoiceConfig:    &schemas.SpeechVoiceInput{Voice: &voice},
+			ResponseFormat: "mp3",
+			ExtraParams:    map[string]interface{}{"seed": float64(7), "stability": 0.5, "style": 0.25},
+		},
+	})
+	require.Nil(t, bifrostErr, "speech request failed: %+v", bifrostErr)
+	require.Equal(t, "ID3fakeaudio", string(resp.Audio))
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, bodies, 2, "want one failed attempt and one retry")
+	for i, body := range bodies {
+		assert.Equal(t, int64(7), gjson.Get(body, "seed").Int(), "attempt %d body: %s", i+1, body)
+		assert.Equal(t, 0.5, gjson.Get(body, "voice_settings.stability").Float(), "attempt %d body: %s", i+1, body)
+		assert.Equal(t, 0.25, gjson.Get(body, "voice_settings.style").Float(), "attempt %d body: %s", i+1, body)
+	}
+}
