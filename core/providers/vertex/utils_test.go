@@ -2068,6 +2068,132 @@ func TestVertexPassthroughInteractionsReportsRun(t *testing.T) {
 	checkJob("stream", final)
 }
 
+// Muse and GPT-6 on Vertex are served by the meta and openai publishers' OpenAI-compatible Responses
+// API, so passthrough usage is read from the Responses body, unary and streamed.
+func TestVertexPublisherResponsesPassthroughUsage(t *testing.T) {
+	const output = `"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"pong"}]}],`
+	responses := map[string]string{
+		"meta": `{"id":"resp_1","object":"response","model":"meta/muse-ember-1.1","status":"completed",` + output +
+			`"usage":{"input_tokens":15,"input_tokens_details":{"cached_tokens":4},"output_tokens":46,"output_tokens_details":{"reasoning_tokens":36},"total_tokens":61,"extra_properties":{"google":{"traffic_type":"ON_DEMAND"}}}}`,
+		"openai": `{"id":"resp_2","object":"response","model":"gpt-6.2-sol","status":"completed",` + output +
+			`"usage":{"input_tokens":15,"input_tokens_details":{"cached_tokens":0,"cache_write_tokens":4,"cache_write_tokens_details":{"ttl_30m_tokens":4}},"output_tokens":46,"output_tokens_details":{"reasoning_tokens":36},"total_tokens":61,"extra_properties":{"google":{"traffic_type":"ON_DEMAND"}}}}`,
+	}
+	var mu sync.Mutex
+	var paths []string
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		paths = append(paths, r.URL.Path)
+		mu.Unlock()
+		response := responses["meta"]
+		if strings.Contains(r.URL.Path, "/publishers/openai/") {
+			response = responses["openai"]
+		}
+		if strings.Contains(string(body), `"stream":true`) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"status\":\"in_progress\"}}\n\n" +
+				"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":" + response + "}\n\n"))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(response))
+	}))
+	defer upstream.Close()
+
+	config := &schemas.ProviderConfig{NetworkConfig: schemas.NetworkConfig{DefaultRequestTimeoutInSeconds: 10}}
+	config.CheckAndSetDefaults()
+	provider, err := NewVertexProvider(config, nil)
+	if err != nil {
+		t.Fatalf("NewVertexProvider: %v", err)
+	}
+	for _, client := range []*fasthttp.Client{provider.client, provider.streamingClient} {
+		client.Dial = func(string) (net.Conn, error) { return net.Dial("tcp", upstream.Listener.Addr().String()) }
+		client.TLSConfig = &tls.Config{InsecureSkipVerify: true}
+	}
+	key := schemas.Key{VertexKeyConfig: &schemas.VertexKeyConfig{
+		ProjectID:       *schemas.NewSecretVar("proj"),
+		Region:          *schemas.NewSecretVar("global"),
+		AuthCredentials: *schemas.NewSecretVar("test-credentials"),
+	}}
+	provider.tokenSources.Store(getClientKey(vertexCredentialIdentity(key)), oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "test-token"}))
+	noHooks := func(_ *schemas.BifrostContext, result *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+		return result, err
+	}
+
+	for _, tc := range []struct {
+		publisher, model        string
+		cachedRead, cachedWrite int
+	}{
+		{"meta", "muse-ember-1.1", 4, 0},
+		{"openai", "gpt-6.2-sol", 0, 4},
+	} {
+		t.Run(tc.publisher, func(t *testing.T) {
+			checkUsage := func(label string, resp *schemas.BifrostPassthroughResponse) {
+				t.Helper()
+				if resp == nil || resp.PassthroughUsage == nil || resp.PassthroughUsage.LLMUsage == nil {
+					t.Fatalf("%s: no passthrough usage on %+v", label, resp)
+				}
+				u := resp.PassthroughUsage.LLMUsage
+				if u.PromptTokens != 15 || u.CompletionTokens != 46 || u.TotalTokens != 61 {
+					t.Fatalf("%s: usage=%+v, want 15 in / 46 out / 61 total", label, u)
+				}
+				if u.PromptTokensDetails == nil || u.PromptTokensDetails.CachedReadTokens != tc.cachedRead || u.PromptTokensDetails.CachedWriteTokens != tc.cachedWrite {
+					t.Fatalf("%s: prompt details=%+v, want %d cache read / %d cache write", label, u.PromptTokensDetails, tc.cachedRead, tc.cachedWrite)
+				}
+				if u.CompletionTokensDetails == nil || u.CompletionTokensDetails.ReasoningTokens != 36 {
+					t.Fatalf("%s: completion details=%+v, want 36 reasoning", label, u.CompletionTokensDetails)
+				}
+			}
+			mu.Lock()
+			paths = nil
+			mu.Unlock()
+
+			req := &schemas.BifrostPassthroughRequest{
+				Method:      http.MethodPost,
+				Path:        "/projects/client-proj/locations/global/publishers/" + tc.publisher + "/v1/responses",
+				Body:        []byte(`{"model":"` + tc.model + `","input":"ping"}`),
+				SafeHeaders: map[string]string{"content-type": "application/json"},
+			}
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			resp, bifrostErr := provider.Passthrough(ctx, key, req)
+			if bifrostErr != nil {
+				t.Fatalf("Passthrough: %s", bifrostErr.GetErrorString())
+			}
+			checkUsage("unary", resp)
+
+			streamReq := *req
+			streamReq.Body = []byte(`{"model":"` + tc.model + `","input":"ping","stream":true}`)
+			stream, bifrostErr := provider.PassthroughStream(ctx, noHooks, nil, key, &streamReq)
+			if bifrostErr != nil {
+				t.Fatalf("PassthroughStream: %s", bifrostErr.GetErrorString())
+			}
+			var final *schemas.BifrostPassthroughResponse
+			for drained := false; !drained; {
+				select {
+				case chunk, ok := <-stream:
+					if !ok {
+						drained = true
+						break
+					}
+					if chunk.BifrostPassthroughResponse != nil && len(chunk.BifrostPassthroughResponse.Body) == 0 {
+						final = chunk.BifrostPassthroughResponse
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatal("PassthroughStream did not finish")
+				}
+			}
+			checkUsage("stream", final)
+
+			mu.Lock()
+			defer mu.Unlock()
+			want := "/v1/projects/proj/locations/global/publishers/" + tc.publisher + "/v1/responses"
+			if !reflect.DeepEqual(paths, []string{want, want}) {
+				t.Fatalf("upstream paths %v, want %s for unary and stream", paths, want)
+			}
+		})
+	}
+}
+
 func TestPassthroughWireFormat(t *testing.T) {
 	tests := []struct {
 		path string
@@ -2077,6 +2203,8 @@ func TestPassthroughWireFormat(t *testing.T) {
 		{"/projects/p/locations/us-east5/publishers/Anthropic/models/claude-sonnet-4-5:streamRawPredict?alt=sse", schemas.Anthropic},
 		{"/projects/p/locations/us-central1/publishers/mistralai/models/mistral-large:rawPredict", schemas.Mistral},
 		{"/projects/p/locations/us-central1/endpoints/openapi/chat/completions", schemas.OpenAI},
+		{"/projects/p/locations/global/publishers/meta/v1/responses", schemas.OpenAI},
+		{"/projects/p/locations/global/publishers/openai/v1/responses", schemas.OpenAI},
 		{"/projects/p/locations/us-central1/publishers/google/models/gemini-2.5-pro:generateContent", schemas.Gemini},
 		{"/models/gemini-2.5-flash:streamGenerateContent", schemas.Gemini},
 	}

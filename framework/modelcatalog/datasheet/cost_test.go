@@ -3949,6 +3949,25 @@ func TestCalculateCost_InteractionsPollPricedAtServedAgent(t *testing.T) {
 	assert.Zero(t, store.CalculateCost(poll(""), nil), "with no model anywhere there is nothing to price")
 }
 
+// Muse on Vertex passthrough names the bare model in its body, and its datasheet row is filed under
+// responses mode; the publisher path has no :action, so the lookup reaches it through the chat fallback.
+func TestCalculateCost_VertexMetaPublisherPassthrough(t *testing.T) {
+	muse := chatPricing(0.00000007, 0.00000035)
+	muse.Provider, muse.Model, muse.Mode = "vertex", "muse-ember-1.1", "responses"
+	store := testStoreWithPricing(map[string]configstoreTables.TableModelPricing{
+		makeKeyNormalized(muse.Model, muse.Provider, muse.Mode): muse,
+	})
+	resp := &schemas.BifrostResponse{PassthroughResponse: &schemas.BifrostPassthroughResponse{
+		PassthroughUsage: &schemas.BifrostPassthroughUsage{LLMUsage: &schemas.BifrostLLMUsage{PromptTokens: 15, CompletionTokens: 46, TotalTokens: 61}},
+		ExtraFields: schemas.BifrostResponseExtraFields{
+			RequestType:     schemas.PassthroughRequest,
+			PassthroughPath: "/projects/p/locations/global/publishers/meta/v1/responses",
+			RoutingInfo:     routingInfoFor(schemas.Vertex, "muse-ember-1.1"),
+		},
+	}}
+	assert.InDelta(t, 15*0.00000007+46*0.00000035, store.CalculateCost(resp, nil), 1e-15)
+}
+
 // Passthrough responses can carry a provider-reported cost (e.g. Runware's per-task cost read from
 // the raw body). It must win verbatim, with no datasheet entry required.
 func TestCalculateCost_PassthroughProviderComputedCost(t *testing.T) {
