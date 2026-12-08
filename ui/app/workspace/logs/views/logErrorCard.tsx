@@ -31,13 +31,13 @@ export function LogErrorCard({ message, json, messageAfter, copyText, details, b
 			<div className="flex items-center gap-2 text-red-700 dark:text-red-400">
 				<AlertCircle className="h-4 w-4 shrink-0" />
 				<span className="text-[12.5px] font-semibold">{t("labels.error")}</span>
-				{badges?.map((badge) =>
+				{badges?.map((badge, index) =>
 					badge ? (
 						<Badge
-							key={badge}
+							key={index}
 							variant="outline"
 							className="rounded-sm border-red-300 px-1.5 py-0 font-mono text-[11px] text-red-700 dark:border-red-800 dark:text-red-400"
-							data-testid={testId ? `${testId}-badge` : undefined}
+							data-testid={testId ? `${testId}-badge-${index}` : undefined}
 						>
 							{badge}
 						</Badge>
