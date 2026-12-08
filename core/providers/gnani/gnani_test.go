@@ -52,7 +52,7 @@ func TestEvonChat(t *testing.T) {
 					t.Errorf("unexpected request body %s", body)
 				}
 				w.Header().Set("Content-Type", "application/json")
-				fmt.Fprint(w, completion)
+				_, _ = fmt.Fprint(w, completion)
 			}))
 			defer server.Close()
 			provider := providerFor(t, server.URL)
@@ -79,16 +79,16 @@ func TestEvonStreamingToolRoundTrip(t *testing.T) {
 		if gjson.GetBytes(payload, "stream").Bool() {
 			w.Header().Set("Content-Type", "text/event-stream")
 			for _, choice := range []string{`{"delta":{"role":"assistant","reasoning":"look up"}}`, `{"delta":{"web_search":{"status":"completed","sources":[{"url":"https://example.org","title":"Source"}]}}}`, `{"delta":{"tool_calls":[{"index":0,"id":"call1","type":"function","function":{"name":"weather","arguments":"{"}}]}}`, `{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"}"}}]},"finish_reason":"tool_calls"}`} {
-				fmt.Fprintf(w, "data: {\"id\":\"c1\",\"model\":\"evon-v3.5\",\"object\":\"chat.completion.chunk\",\"choices\":[%s]}\n\n", choice)
+				_, _ = fmt.Fprintf(w, "data: {\"id\":\"c1\",\"model\":\"evon-v3.5\",\"object\":\"chat.completion.chunk\",\"choices\":[%s]}\n\n", choice)
 			}
-			fmt.Fprint(w, "data: [DONE]\n\n")
+			_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
 			return
 		}
 		if gjson.GetBytes(payload, "messages.1.tool_calls.0.id").String() != "call1" || gjson.GetBytes(payload, "messages.2.tool_call_id").String() != "call1" {
 			t.Error("tool call or result lost")
 		}
 		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprint(w, completion)
+		_, _ = fmt.Fprint(w, completion)
 	}))
 	defer server.Close()
 	provider := providerFor(t, server.URL)
@@ -174,7 +174,7 @@ func TestEvonUpstreamErrors(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(code)
-				fmt.Fprint(w, `{"error":{"message":"upstream rejected request"}}`)
+				_, _ = fmt.Fprint(w, `{"error":{"message":"upstream rejected request"}}`)
 			}))
 			defer server.Close()
 			ctx, cancel := schemas.NewBifrostContextWithTimeout(t.Context(), 3*time.Second)
