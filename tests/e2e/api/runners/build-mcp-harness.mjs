@@ -11502,6 +11502,42 @@ const ADM91 = folder("ADM-91 A refresh that loses to a header edit keeps the edi
   deleteClient("ADM-91", "adm91-k"),
 ]);
 
+// FETCH_SITE_OTHER_SITE is the Sec-Fetch-Site value a browser sends for a request a page on another site made.
+const FETCH_SITE_OTHER_SITE = "cross-site";
+// adm92Write sends POST /api/mcp/client as a browser holding the admin's session cookie would: the cookie is the
+// only credential, with the given Origin and Sec-Fetch-Site. A write from another origin that is let through creates the
+// client; the step after each refused write asserts it does not exist, and only then is it removed.
+const adm92Write = (title, clientId, origin, fetchSite, asserts) => request("ADM-92", title, "POST", "/api/mcp/client", {
+  noAuth: true, noCookies: true,
+  body: httpClient(clientId, clientId.replace(/-/g, "_"), "adm92", { tools_to_execute: ["*"] }),
+  pre: ["pm.variables.set('adm92_own_origin', pm.variables.get('base_url').replace(/^(https?:\\/\\/[^/]+).*$/, '$1'));"],
+  headers: [{ key: "Cookie", value: "token={{admin_cookie}}" }, { key: "Origin", value: origin }, { key: "Sec-Fetch-Site", value: fetchSite }],
+  asserts,
+});
+// adm92Absent asserts, right after a refused write and before any cleanup, that the client list exists and holds no
+// client clientId.
+const adm92Absent = (clientId) => request("ADM-92", `no client ${clientId} was created`, "GET", `/api/mcp/clients?server=${clientId}`, {
+  asserts: [A.status(200), A.custom("the client list is returned and holds no client", [
+    "var clients = pm.response.json().clients;",
+    "pm.expect(clients, 'body: ' + pm.response.text()).to.be.an('array');",
+    "pm.expect(clients.length, 'body: ' + pm.response.text()).to.equal(0);",
+  ])],
+});
+const ADM92 = folder("ADM-92 A cookie-authenticated client write from another site is refused", "Setup: dashboard auth on; the admin logs in and holds the session cookie; fleet server adm92 serves echo_tool. Each write carries only the cookie, as a browser does. A page on another site (https://other.example, with Sec-Fetch-Site naming another site) and a page on another localhost port (Sec-Fetch-Site same-site) are refused with 403 and create nothing; the dashboard's own same-origin write succeeds.", [
+  ...freshServer("ADM-92", "adm92", ["echo_tool"]),
+  adminLogin("ADM-92"),
+  adm92Write("Origin https://other.example on another site is refused", "adm92-x", "https://other.example", FETCH_SITE_OTHER_SITE, [A.status(403)]),
+  adm92Absent("adm92-x"),
+  deleteIfPresent("ADM-92", "adm92-x"),
+  adm92Write("another localhost port (http://localhost:1, same-site) is refused", "adm92-p", "http://localhost:1", "same-site", [A.status(403)]),
+  adm92Absent("adm92-p"),
+  deleteIfPresent("ADM-92", "adm92-p"),
+  adm92Write("control: the dashboard's own origin (same-origin) creates the client", "adm92-o", "{{adm92_own_origin}}", "same-origin", [A.status(200)]),
+  getClient("ADM-92", "adm92-o", "control: the same-origin client exists", []),
+  deleteClient("ADM-92", "adm92-o"),
+  adminLogout("ADM-92"),
+]);
+
 const PUD60 = folder("PUD-60 can_refresh and refusals on header rows", `Setup: ${HDOOR_TEXT("pud60")} with VK-A signed in and VK-B's flow left pending; pud60u, as pud60 with per_user_discovery unset, VK-A signed in through a header flow; pud60s, the same unset client where session pud60-sess signed in, then per_user_discovery turned on; HDOOR(pud60k) with VK-C signed in, then header key x-extra added; HDOOR(pud60p) with VK-D signed in, then per_user_discovery turned off and on again, which leaves it awaiting verification.`, [
   ...hdoor("PUD-60", "pud60"),
   ...hdoor("PUD-60", "pud60u", { flag: false }),
@@ -14870,7 +14906,7 @@ const collection = {
     { key: "admin_auth_header", value: "" },
   ],
   item: [
-    section("ADM Client admin", "Client admin tests.", [ADM01, ADM02, ADM03, ADM04, ADM05, ADM06, ADM07, ADM08, ADM10, ADM11, ADM12, ADM13, ADM14, ADM15, ADM16, ADM17, ADM18, ADM19, ADM20, ADM21, ADM22, ADM23, ADM24, ADM25, ADM26, ADM27, ADM28, ADM29, ADM30, ADM31, ADM32, ADM33, ADM34, ADM35, ADM37, ADM38, ADM39, ADM40, ADM41, ADM42, ADM43, ADM45, ADM46, ADM47, ADM50, ADM51, ADM52, ADM53, ADM54, ADM55, ADM56, ADM57, ADM58, ADM59, ADM60, ADM61, ADM62, ADM63, ADM65, ADM66, ADM67, ADM68, ADM69, ADM70, ADM71, ADM72, ADM73, ADM74, ADM75, ADM76, ADM77, ADM78, ADM80, ADM81, ADM82, ADM83, ADM84, ADM85, ADM86, ADM87, ADM88, ADM89, ADM90, ADM91]),
+    section("ADM Client admin", "Client admin tests.", [ADM01, ADM02, ADM03, ADM04, ADM05, ADM06, ADM07, ADM08, ADM10, ADM11, ADM12, ADM13, ADM14, ADM15, ADM16, ADM17, ADM18, ADM19, ADM20, ADM21, ADM22, ADM23, ADM24, ADM25, ADM26, ADM27, ADM28, ADM29, ADM30, ADM31, ADM32, ADM33, ADM34, ADM35, ADM37, ADM38, ADM39, ADM40, ADM41, ADM42, ADM43, ADM45, ADM46, ADM47, ADM50, ADM51, ADM52, ADM53, ADM54, ADM55, ADM56, ADM57, ADM58, ADM59, ADM60, ADM61, ADM62, ADM63, ADM65, ADM66, ADM67, ADM68, ADM69, ADM70, ADM71, ADM72, ADM73, ADM74, ADM75, ADM76, ADM77, ADM78, ADM80, ADM81, ADM82, ADM83, ADM84, ADM85, ADM86, ADM87, ADM88, ADM89, ADM90, ADM91, ADM92]),
     section("AUTH Upstream auth", "Upstream auth tests.", [AUTH01, AUTH02, AUTH03, AUTH04, AUTH05, AUTH06, AUTH07, AUTH08, AUTH09, AUTH10, AUTH11, AUTH12, AUTH13, AUTH14, AUTH15, AUTH16, AUTH17, AUTH18, AUTH19, AUTH20, AUTH21, AUTH23, AUTH24, AUTH25, AUTH27, AUTH28, AUTH29, AUTH30, AUTH31, AUTH32, AUTH33, AUTH34, AUTH35, AUTH36, AUTH37, AUTH38, AUTH39, AUTH40, AUTH41, AUTH42, AUTH43, AUTH44, AUTH45, AUTH47, AUTH48, AUTH49, AUTH50, AUTH51, AUTH52, AUTH53, AUTH54, AUTH55, AUTH56, AUTH57, AUTH58, AUTH59, AUTH60, AUTH61, AUTH62, AUTH63, AUTH64, AUTH65, AUTH66, AUTH67, AUTH68, AUTH69, AUTH70, AUTH71, AUTH72, AUTH73, AUTH74, AUTH75, AUTH76]),
     section("CONN Connection types", "Connection type tests.", [CONN01, CONN02, CONN03, CONN04, CONN05, CONN06, CONN07, CONN08, CONN09, CONN10, CONN11, CONN12, CONN17, CONN18, CONN19, CONN20, CONN21, CONN22, GO18, CONN23, CONN24, CONN25, CONN27, CONN28, CONN29, CONN30, GO34, GO36]),
     section("EP Bifrost MCP endpoint", "Bifrost MCP endpoint tests.", [EP01, EP02, EP03, EP04, EP05, EP06, EP07, EP08, EP09, EP11, EP12, EP13, EP14, EP15, EP16, EP17, EP18, EP19, EP20, EP21, EP22, EP23, EP24, EP25, EP26, EP27, EP28, EP29, EP30, EP31, EP32, EP33, EP34, EP35, EP36, EP37, EP38, EP39, EP40, EP41, EP42, EP43, EP44, EP45, EP46, EP47, EP48, EP49, EP50, EP51, EP52, EP53, EP54, EP55, EP56, EP57, EP58, EP59, EP60, EP61, EP62, EP63, EP64, EP65, EP66, EP67, EP68, EP69, EP70, EP71, EP72, EP73, EP74, EP75, EP76, EP77, EP78, EP79, EP80, EP81, EP82, EP83, EP84, EP85, EP86, GO01, GO02, GO03, GO06, GO07, GO08, GO09, GO10, GO11, GO12, GO13, GO14, GO33, GO35]),

@@ -345,6 +345,11 @@ func (s *memoryPushStore) GetAgentPushConfig(_ context.Context, agentName, taskI
 	return nil, nil
 }
 
+// GetAgentPushConfigMetadata returns the config as GetAgentPushConfig does.
+func (s *memoryPushStore) GetAgentPushConfigMetadata(ctx context.Context, agentName, taskID, configID string) (*schemas.AgentPushConfig, error) {
+	return s.GetAgentPushConfig(ctx, agentName, taskID, configID)
+}
+
 func (s *memoryPushStore) GetAgentPushConfigByIngressTokenHash(_ context.Context, agentName, hash string) (*schemas.AgentPushConfig, error) {
 	s.pushMu.Lock()
 	defer s.pushMu.Unlock()

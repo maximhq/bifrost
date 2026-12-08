@@ -387590,6 +387590,366 @@
       ]
     },
     {
+      "name": "448. Virtual keys reach only inference routes on a provider without a passthrough policy (passthrough-vk-default)",
+      "description": "On a built-in provider with no passthrough policy, a caller using a virtual key reaches the provider's inference routes only; management routes (files, fine-tuning, batches, vector stores, stored objects) need the operator's explicit passthrough allowed routes. Red before the change: a nil policy forwarded every route that governance's ownership checks did not cover, so any virtual key could list vector stores and fine-tuning jobs on the operator's OpenAI key through /openai_passthrough (a raw file list was already refused by governance, which keeps it off the operator key for a different reason). The cases create a virtual key open to every OpenAI model (so a model check can never be the reason for a refusal), show GET /v1/vector_stores and GET /v1/fine_tuning/jobs, which no ownership check covers, are refused with 403 passthrough_route_not_allowed and never reach OpenAI, show GET /v1/files is still refused with a 403 (governance or the route default, both keep it off the operator key), that POST /v1/chat/completions with gpt-4o-mini still reaches OpenAI under the same key, and that a caller without a virtual key still lists files as before. The built-in openai provider in the harness config has no passthrough policy. The key is deleted at the end.",
+      "item": [
+        {
+          "name": "openai passthrough-vk-default setup: create a virtual key open to every openai model",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// The run id keeps parallel runs against one server from colliding on the key name.",
+                  "function startFresh() {",
+                  "  pm.collectionVariables.unset('pvdVkId');",
+                  "  pm.collectionVariables.unset('pvdVkValue');",
+                  "  pm.collectionVariables.set('pvdVkName', 'harness-passthrough-vk-default-run-' + Date.now() + '-' + pm.variables.replaceIn('{{$guid}}'));",
+                  "}",
+                  "// A key a previous run failed to delete is retained; delete it before this run replaces it.",
+                  "var staleVkId = pm.collectionVariables.get('pvdVkId');",
+                  "if (!staleVkId) {",
+                  "  startFresh();",
+                  "} else {",
+                  "  var headers = {};",
+                  "  var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                  "  if (managementToken) { headers.Authorization = 'Bearer ' + managementToken; }",
+                  "  pm.sendRequest({url: pm.variables.replaceIn('{{baseUrl}}') + '/api/governance/virtual-keys/' + staleVkId, method: 'DELETE', header: headers}, function (err, response) {",
+                  "    var deleted = !err && (response.code === 200 || response.code === 404);",
+                  "    pm.test('passthrough-vk-default: the retained virtual key from an earlier run is deleted', function () {",
+                  "      pm.expect(err, 'stale key ' + staleVkId + ' delete errored: ' + err).to.equal(null);",
+                  "      pm.expect([200, 404], 'stale key ' + staleVkId + ' not deleted: ' + response.text()).to.include(response.code);",
+                  "    });",
+                  "    if (deleted) { startFresh(); return; }",
+                  "    pm.collectionVariables.unset('pvdVkValue');",
+                  "    pm.execution.skipRequest();",
+                  "  });",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('passthrough-vk-default: virtual key created', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "var vk = {};",
+                  "try { vk = pm.response.json().virtual_key || {}; } catch (e) { vk = {}; }",
+                  "pm.test('passthrough-vk-default: virtual key has an id and a value', function () {",
+                  "  pm.expect(vk.id, 'no id: ' + pm.response.text()).to.be.a('string').and.not.equal('');",
+                  "  pm.expect(vk.value, 'no value: ' + pm.response.text()).to.be.a('string').and.not.equal('');",
+                  "});",
+                  "if (vk.id) { pm.collectionVariables.set('pvdVkId', vk.id); }",
+                  "if (vk.value) { pm.collectionVariables.set('pvdVkValue', vk.value); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/governance/virtual-keys",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\":\"{{pvdVkName}}\",\"provider_configs\":[{\"provider\":\"openai\",\"allowed_models\":[\"*\"],\"key_ids\":[\"*\"],\"weight\":1}]}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "[EXPECT-403] openai passthrough-vk-default: listing vector stores is refused to a virtual key on a provider without a policy",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Without the key there is nothing to govern; the failed setup request already reports why.",
+                  "if (!pm.collectionVariables.get('pvdVkValue')) { pm.execution.skipRequest(); return; }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "// The worker refuses the route before any key is chosen: a 403 naming passthrough_route_not_allowed. A 2xx or",
+                  "// an OpenAI error means the request reached OpenAI on the operator's key; a model_blocked 403 means governance",
+                  "// refused it for another reason and the route default was never exercised.",
+                  "pm.test('passthrough-vk-default: GET /v1/vector_stores under a virtual key is 403', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + txt.slice(0, 400)).to.eql(403);",
+                  "});",
+                  "pm.test('passthrough-vk-default: the refusal is passthrough_route_not_allowed', function () {",
+                  "  pm.expect(txt, 'unexpected body: ' + txt.slice(0, 400)).to.include('passthrough_route_not_allowed');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-vk",
+                "value": "{{pvdVkValue}}"
+              }
+            ],
+            "url": "{{baseUrl}}/openai_passthrough/v1/vector_stores?limit=1"
+          },
+          "response": []
+        },
+        {
+          "name": "[EXPECT-403] openai passthrough-vk-default: listing fine-tuning jobs is refused to a virtual key on a provider without a policy",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Without the key there is nothing to govern; the failed setup request already reports why.",
+                  "if (!pm.collectionVariables.get('pvdVkValue')) { pm.execution.skipRequest(); return; }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "// The worker refuses the route before any key is chosen: a 403 naming passthrough_route_not_allowed. A 2xx or",
+                  "// an OpenAI error means the request reached OpenAI on the operator's key; a model_blocked 403 means governance",
+                  "// refused it for another reason and the route default was never exercised.",
+                  "pm.test('passthrough-vk-default: GET /v1/fine_tuning/jobs under a virtual key is 403', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + txt.slice(0, 400)).to.eql(403);",
+                  "});",
+                  "pm.test('passthrough-vk-default: the refusal is passthrough_route_not_allowed', function () {",
+                  "  pm.expect(txt, 'unexpected body: ' + txt.slice(0, 400)).to.include('passthrough_route_not_allowed');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-vk",
+                "value": "{{pvdVkValue}}"
+              }
+            ],
+            "url": "{{baseUrl}}/openai_passthrough/v1/fine_tuning/jobs?limit=1"
+          },
+          "response": []
+        },
+        {
+          "name": "[EXPECT-403] openai passthrough-vk-default: listing files is refused to a virtual key",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Without the key there is nothing to govern; the failed setup request already reports why.",
+                  "if (!pm.collectionVariables.get('pvdVkValue')) { pm.execution.skipRequest(); return; }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "// Governance refuses a raw file list to a virtual key before the worker runs (the list cannot be narrowed to the key's own",
+                  "// files), so this 403 need not name passthrough_route_not_allowed; either refusal keeps it off the operator's key.",
+                  "pm.test('passthrough-vk-default: GET /v1/files under a virtual key is 403', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + txt.slice(0, 400)).to.eql(403);",
+                  "});",
+                  "var j = {};",
+                  "try { j = pm.response.json() || {}; } catch (e) { j = {}; }",
+                  "pm.test('passthrough-vk-default: the refusal is not an OpenAI file list', function () {",
+                  "  pm.expect(j.object, 'unexpected body: ' + txt.slice(0, 400)).to.not.eql('list');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-vk",
+                "value": "{{pvdVkValue}}"
+              }
+            ],
+            "url": "{{baseUrl}}/openai_passthrough/v1/files"
+          },
+          "response": []
+        },
+        {
+          "name": "openai passthrough-vk-default: gpt-4o-mini chat completions still reach openai under the same virtual key",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Without the key there is nothing to govern; the failed setup request already reports why.",
+                  "if (!pm.collectionVariables.get('pvdVkValue')) { pm.execution.skipRequest(); return; }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "// Inference stays open to the key: the request reaches OpenAI and comes back as a chat completion.",
+                  "pm.test('passthrough-vk-default: chat completions under a virtual key is 200', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "var j = {};",
+                  "try { j = pm.response.json() || {}; } catch (e) { j = {}; }",
+                  "pm.test('passthrough-vk-default: openai answered with a chat completion', function () {",
+                  "  pm.expect(j.object, 'unexpected body: ' + txt.slice(0, 400)).to.eql('chat.completion');",
+                  "  pm.expect(j.choices, 'no choices: ' + txt.slice(0, 400)).to.be.an('array').with.lengthOf.at.least(1);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-vk",
+                "value": "{{pvdVkValue}}"
+              }
+            ],
+            "url": "{{baseUrl}}/openai_passthrough/v1/chat/completions",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Say ok.\"}],\"max_tokens\":5}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "openai passthrough-vk-default: a caller without a virtual key still lists files",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// No virtual key: the default narrows only virtual-key callers, so this call is unchanged."
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('passthrough-vk-default: listing files without a virtual key is 200', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "var j = {};",
+                  "try { j = pm.response.json() || {}; } catch (e) { j = {}; }",
+                  "pm.test('passthrough-vk-default: openai answered with a file list', function () {",
+                  "  pm.expect(j.object, 'unexpected body: ' + txt.slice(0, 400)).to.eql('list');",
+                  "  pm.expect(j.data, 'no data: ' + txt.slice(0, 400)).to.be.an('array');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/openai_passthrough/v1/files?limit=1"
+          },
+          "response": []
+        },
+        {
+          "name": "cleanup: openai passthrough-vk-default: delete the virtual key",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.collectionVariables.get('pvdVkId')) { pm.execution.skipRequest(); return; }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('passthrough-vk-default: virtual key deleted', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "if (pm.response.code === 200 || pm.response.code === 404) {",
+                  "  pm.collectionVariables.unset('pvdVkId');",
+                  "  pm.collectionVariables.unset('pvdVkValue');",
+                  "  pm.collectionVariables.unset('pvdVkName');",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys/{{pvdVkId}}"
+          },
+          "response": []
+        }
+      ]
+    },
+    {
       "name": "454. Log rows record the provider's response ID (provider response id)",
       "description": "A log row could not be matched to the single provider response it describes: the response ID survived only inside logged response content, which is blank when content logging is off. `provider_response_id` is now a field on the row.\n\nEach case sends one request, reads the response ID off the wire the way a client would, then reads the log row by `x-bifrost-request-id` and asserts the two are equal. The cases cover the neutral chat route (non-streaming and streaming), the neutral Responses route, and the Anthropic drop-in route that coding harnesses use. The streaming chat case runs with content logging off through a virtual key, which is the configuration where the ID was previously unrecoverable.",
       "item": [
