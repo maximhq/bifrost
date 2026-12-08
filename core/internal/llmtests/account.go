@@ -515,7 +515,8 @@ func (account *ComprehensiveTestAccount) GetKeysForProvider(ctx context.Context,
 			},
 		}, nil
 	case schemas.Gnani:
-		return []schemas.Key{{Value: *schemas.NewSecretVar("env.GNANI_API_KEY"), Models: []string{"*"}, Weight: 1}}, nil
+		// Let the unsupported batch and file tests reach the provider after key selection.
+		return []schemas.Key{{Value: *schemas.NewSecretVar("env.GNANI_API_KEY"), Models: []string{"*"}, Weight: 1, UseForBatchAPI: bifrost.Ptr(true)}}, nil
 	case schemas.Cerebras:
 		return []schemas.Key{
 			{
@@ -987,7 +988,10 @@ func (account *ComprehensiveTestAccount) GetConfigForProvider(providerKey schema
 			},
 		}, nil
 	case schemas.Gnani:
-		return &schemas.ProviderConfig{}, nil
+		return &schemas.ProviderConfig{
+			NetworkConfig:            schemas.NetworkConfig{MaxRetries: 2, RetryBackoffInitial: 1500 * time.Millisecond, RetryBackoffMax: 3 * time.Second},
+			ConcurrencyAndBufferSize: schemas.ConcurrencyAndBufferSize{Concurrency: 1, BufferSize: 10},
+		}, nil
 	case schemas.Cerebras:
 		return &schemas.ProviderConfig{
 			NetworkConfig: schemas.NetworkConfig{
