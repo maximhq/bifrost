@@ -29,6 +29,7 @@ import {
 	Landmark,
 	LaptopMinimalCheck,
 	LayoutGrid,
+	Link2,
 	Logs,
 	Megaphone,
 	MemoryStick,
@@ -427,6 +428,14 @@ export function useNavItems(): NavItem[] {
 						url: "/workspace/agent-gateway/push-configs",
 						icon: Webhook,
 						description: t("navDesc.pushConfigurations"),
+						hasAccess: hasAgentGatewayAccess,
+					},
+					{
+						id: "agents.connections",
+						title: t("nav.agentConnections"),
+						url: "/workspace/agent-gateway/connections",
+						icon: Link2,
+						description: t("navDesc.agentConnections"),
 						hasAccess: hasAgentGatewayAccess,
 					},
 					{

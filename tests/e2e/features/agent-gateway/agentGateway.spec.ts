@@ -1,7 +1,7 @@
 import { existsSync } from "fs";
 import { resolve } from "path";
 import { expect, test } from "../../core/fixtures/base.fixture";
-import { AgentGatewayPage } from "./pages/agentGateway.page";
+import { AgentConnectionsPage, AgentGatewayPage } from "./pages/agentGateway.page";
 
 // The agent list is mocked so the sheet can be checked without a reachable upstream agent.
 const agent = {
@@ -88,5 +88,117 @@ test.describe("Agent runtime token exchange", () => {
 
     await expect(agentGatewayPage.runtimeAuthTypeOption("oauth")).toBeVisible();
     await expect(agentGatewayPage.runtimeAuthTypeOption("token_exchange")).toHaveCount(0);
+  });
+});
+
+test.describe("Agent runtime per-user OAuth", () => {
+  test("registers an agent whose callers each sign in", async ({ page }) => {
+    const created: unknown[] = [];
+    await page.route("**/api/agents", async (route) => {
+      if (route.request().method() !== "POST") return route.continue();
+      const body = route.request().postDataJSON();
+      created.push(body);
+      await route.fulfill({ json: { ...agent, ...body } });
+    });
+    const agentGatewayPage = new AgentGatewayPage(page);
+    await agentGatewayPage.goto();
+    await agentGatewayPage.createButton.click();
+    await page.getByTestId("agent-name-input").fill("per-user-agent");
+    await page.getByTestId("agent-card-url-input").fill("https://agent.example/.well-known/agent-card.json");
+    await agentGatewayPage.manualAuthSwitch.click();
+    await agentGatewayPage.runtimeAuthTypeSelect.click();
+    await agentGatewayPage.runtimeAuthTypeOption("per_user_oauth").click();
+
+    await expect(
+      page.getByTestId("agent-runtime-per-user-oauth-registration").or(page.getByTestId("agent-runtime-per-user-oauth-no-external-url")),
+    ).toBeVisible();
+    await page.getByTestId("agent-runtime-per-user-oauth-metadata-url-input").fill("ftp://as.example/metadata");
+    await agentGatewayPage.saveButton.click();
+    await expect(page.getByText("Must be a valid HTTP or HTTPS URL")).toBeVisible();
+    expect(created).toHaveLength(0);
+
+    await page.getByTestId("agent-runtime-per-user-oauth-metadata-url-input").fill("https://as.example/.well-known/oauth-authorization-server");
+    await page.getByTestId("agent-runtime-per-user-oauth-scopes-input").fill("tasks.read, tasks.write");
+    await agentGatewayPage.saveButton.click();
+
+    await expect.poll(() => created.length).toBe(1);
+    expect(created[0]).toMatchObject({
+      name: "per-user-agent",
+      forward_accepted_credential_overrides_auth: false,
+      runtime_auth: {
+        type: "per_user_oauth",
+        per_user_oauth: {
+          authorization_server_metadata_url: "https://as.example/.well-known/oauth-authorization-server",
+          scopes: ["tasks.read", "tasks.write"],
+        },
+      },
+    });
+  });
+});
+
+test.describe("Agent per-user OAuth re-register", () => {
+  test("re-registers a stored agent's OAuth client from the edit sheet", async ({ page }) => {
+    const stored = {
+      ...agent,
+      name: "per-user-stored",
+      runtime_auth: {
+        type: "per_user_oauth",
+        per_user_oauth: { authorization_server_metadata_url: "https://as.example/.well-known/oauth-authorization-server", scopes: ["tasks.read"] },
+      },
+    };
+    const reregistered: string[] = [];
+    await page.route("**/api/agents", async (route) => {
+      if (route.request().method() !== "GET") return route.continue();
+      await route.fulfill({ json: { agents: [stored], count: 1 } });
+    });
+    await page.route("**/api/agents/*/oauth/reregister", async (route) => {
+      reregistered.push(route.request().url());
+      await route.fulfill({ status: 204 });
+    });
+    const agentGatewayPage = new AgentGatewayPage(page);
+    await agentGatewayPage.goto();
+    await agentGatewayPage.editAgent(stored.name);
+
+    const reregister = page.getByTestId("agent-runtime-per-user-oauth-reregister");
+    await expect(reregister).toBeEnabled();
+    await reregister.click();
+    await page.getByTestId("agent-runtime-per-user-oauth-reregister-confirm").click();
+    await expect.poll(() => reregistered.length).toBe(1);
+    expect(reregistered[0]).toContain("/api/agents/per-user-stored/oauth/reregister");
+  });
+});
+
+test.describe("Agent connections", () => {
+  test("opens from the navigation and shows the empty state", async ({ page, sidebarPage }) => {
+    // An empty list, whatever connections the server under test holds.
+    await page.route("**/api/agents/connections?*", (route) =>
+      route.fulfill({ json: { connections: [], total: 0, limit: 25, offset: 0 } }),
+    );
+    const connectionsPage = new AgentConnectionsPage(page);
+    await new AgentGatewayPage(page).goto();
+    await sidebarPage.openSubItem("agents", "agent-connections");
+
+    await expect(page).toHaveURL(/\/workspace\/agent-gateway\/connections/);
+    await expect(connectionsPage.table).toBeVisible();
+    await expect(connectionsPage.emptyState).toBeVisible();
+  });
+
+  test("shows a finished sign-in and drops ?completed from the URL", async ({ page }) => {
+    const connectionsPage = new AgentConnectionsPage(page);
+    await connectionsPage.goto("?completed=1");
+
+    await expect(connectionsPage.completedAlert).toBeVisible();
+    await expect(connectionsPage.errorAlert).toHaveCount(0);
+    await expect(page).not.toHaveURL(/completed=/);
+  });
+
+  test("shows a failed sign-in's message and drops ?error from the URL", async ({ page }) => {
+    const connectionsPage = new AgentConnectionsPage(page);
+    await connectionsPage.goto(`?error=${encodeURIComponent("The authorization server denied access")}`);
+
+    await expect(connectionsPage.errorAlert).toBeVisible();
+    await expect(connectionsPage.errorAlert).toContainText("The authorization server denied access");
+    await expect(connectionsPage.completedAlert).toHaveCount(0);
+    await expect(page).not.toHaveURL(/error=/);
   });
 });

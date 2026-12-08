@@ -260,6 +260,7 @@ export const baseApi = createApi({
 		"WarpBackfillStatus",
 		"WarpConversations",
 		"Agents",
+		"AgentConnections",
 		"AgentLogs",
 		"Relays",
 		"RelayLogs",

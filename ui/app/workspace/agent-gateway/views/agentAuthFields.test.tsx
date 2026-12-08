@@ -1,13 +1,21 @@
 import "@/lib/i18n";
 import type { AgentUpstreamAuth } from "@/lib/types/agents";
-import { type AgentTokenExchangeForm, agentTokenExchangeFormSchema } from "@/lib/types/schemas";
+import {
+	type AgentPerUserOAuthForm,
+	type AgentTokenExchangeForm,
+	agentPerUserOAuthFormSchema,
+	agentTokenExchangeFormSchema,
+} from "@/lib/types/schemas";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { useForm } from "react-hook-form";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import {
+	AgentPerUserOAuthFields,
 	AgentTokenExchangeFields,
 	AuthFields,
+	agentPerUserOAuthFormValues,
+	agentPerUserOAuthPayload,
 	agentTokenExchangeFormValues,
 	agentTokenExchangePayload,
 	canForwardedCredentialOverrideAuth,
@@ -149,12 +157,117 @@ describe("offersTokenExchange", () => {
 });
 
 describe("canForwardedCredentialOverrideAuth", () => {
-	it("refuses the override for token exchange only", () => {
+	it("refuses the override for the caller-bound types only", () => {
 		expect(canForwardedCredentialOverrideAuth({ type: "token_exchange" })).toBe(false);
+		expect(canForwardedCredentialOverrideAuth({ type: "per_user_oauth" })).toBe(false);
 		expect(canForwardedCredentialOverrideAuth({ type: "headers" })).toBe(true);
 		expect(canForwardedCredentialOverrideAuth({ type: "oauth" })).toBe(true);
 	});
 });
+
+describe("per-user OAuth", () => {
+	it("keeps per_user_oauth only for the per_user_oauth type", () => {
+		const config = { authorize_url: "https://as.example/authorize" };
+		expect(normalizeAuth({ type: "per_user_oauth", per_user_oauth: config })?.per_user_oauth).toEqual(config);
+		expect(normalizeAuth({ type: "headers", per_user_oauth: config })?.per_user_oauth).toBeUndefined();
+	});
+
+	it("sends the entered fields only, with masked secrets as received", () => {
+		const values = agentPerUserOAuthFormValues({
+			authorization_server_metadata_url: "https://as.example/.well-known/oauth-authorization-server",
+			client_id: { value: "agent-app", ref: "" },
+			client_secret: { value: "<REDACTED>", ref: "" },
+		});
+		expect(agentPerUserOAuthPayload(values, "tasks.read, tasks.write")).toEqual({
+			authorization_server_metadata_url: "https://as.example/.well-known/oauth-authorization-server",
+			authorize_url: undefined,
+			token_url: undefined,
+			registration_url: undefined,
+			resource: undefined,
+			client_id: { value: "agent-app", ref: "" },
+			client_secret: { value: "<REDACTED>", ref: "" },
+			scopes: ["tasks.read", "tasks.write"],
+			use_client_metadata_document: undefined,
+		});
+		expect(agentPerUserOAuthPayload(agentPerUserOAuthFormValues(), "")).toEqual({
+			authorization_server_metadata_url: undefined,
+			authorize_url: undefined,
+			token_url: undefined,
+			registration_url: undefined,
+			resource: undefined,
+			client_id: undefined,
+			client_secret: undefined,
+			scopes: undefined,
+			use_client_metadata_document: undefined,
+		});
+	});
+
+	it("sends no client ID or secret when Bifrost registers through its client metadata document", () => {
+		const values = agentPerUserOAuthFormValues({
+			client_id: { value: "<REDACTED>", ref: "" },
+			client_secret: { value: "<REDACTED>", ref: "" },
+			use_client_metadata_document: true,
+		});
+		const payload = agentPerUserOAuthPayload(values, "");
+		expect(payload.client_id).toBeUndefined();
+		expect(payload.client_secret).toBeUndefined();
+		expect(payload.use_client_metadata_document).toBe(true);
+	});
+
+	it("warns that saving asks callers to sign in again only when asked to", () => {
+		expect(renderToStaticMarkup(<PerUserOAuthHarness externalBaseUrl="" showReauthWarning />)).toContain(
+			'data-testid="agent-runtime-per-user-oauth-reauth-warning"',
+		);
+		expect(renderToStaticMarkup(<PerUserOAuthHarness externalBaseUrl="" />)).not.toContain("reauth-warning");
+	});
+
+	it("refuses a client secret without a client ID and a URL that is not HTTP", () => {
+		const values = agentPerUserOAuthFormValues({ client_secret: { value: "secret", ref: "" }, token_url: "ftp://as.example/token" });
+		const result = agentPerUserOAuthFormSchema.safeParse(values);
+		expect(result.success).toBe(false);
+		expect(result.error?.issues.map((issue) => issue.path.join("."))).toEqual(["per_user_oauth.token_url", "per_user_oauth.client_id"]);
+		expect(agentPerUserOAuthFormSchema.safeParse(agentPerUserOAuthFormValues()).success).toBe(true);
+	});
+
+	it("does not check the client fields the client metadata document leaves out", () => {
+		const values = agentPerUserOAuthFormValues({ client_secret: { value: "secret", ref: "" }, use_client_metadata_document: true });
+		expect(agentPerUserOAuthFormSchema.safeParse(values).success).toBe(true);
+	});
+
+	it("shows the redirect URI to register, or asks for the external URL", () => {
+		expect(renderToStaticMarkup(<PerUserOAuthHarness externalBaseUrl="https://gateway.example" />)).toContain(
+			"https://gateway.example/api/oauth/callback",
+		);
+		const unset = renderToStaticMarkup(<PerUserOAuthHarness externalBaseUrl="" />);
+		expect(unset).toContain('data-testid="agent-runtime-per-user-oauth-no-external-url"');
+		expect(unset).not.toContain("/api/oauth/callback");
+	});
+
+	it("is offered only when its fields are given", () => {
+		const without = renderToStaticMarkup(<AuthFields value={{ type: "none" }} onChange={() => {}} testIdPrefix="agent-runtime-auth" />);
+		expect(without).not.toContain("agent-runtime-auth-type-option-per_user_oauth");
+		const offered = renderToStaticMarkup(
+			<AuthFields value={{ type: "none" }} onChange={() => {}} testIdPrefix="agent-runtime-auth" perUserOAuthFields={<span />} />,
+		);
+		expect(offered).toContain('data-testid="agent-runtime-auth-type-option-per_user_oauth"');
+	});
+});
+
+function PerUserOAuthHarness({ externalBaseUrl, showReauthWarning }: { externalBaseUrl: string; showReauthWarning?: boolean }) {
+	const form = useForm<AgentPerUserOAuthForm>({
+		resolver: zodResolver(agentPerUserOAuthFormSchema),
+		defaultValues: agentPerUserOAuthFormValues(),
+	});
+	return (
+		<AgentPerUserOAuthFields
+			form={form}
+			scopesText=""
+			onScopesTextChange={() => {}}
+			externalBaseUrl={externalBaseUrl}
+			showReauthWarning={showReauthWarning}
+		/>
+	);
+}
 
 function TokenExchangeHarness({ values, showEvictWarning }: { values: AgentTokenExchangeForm; showEvictWarning?: boolean }) {
 	const form = useForm<AgentTokenExchangeForm>({ resolver: zodResolver(agentTokenExchangeFormSchema), defaultValues: values });
