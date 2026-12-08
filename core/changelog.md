@@ -1,3 +1,4 @@
+- [feat]: transcribe short audio files with Gnani Prisma v2.5 and v3.0
 - [feat]: add Gnani Evon chat completions and a stateless Responses bridge [@ANAMASGARD](https://github.com/ANAMASGARD)
 - fix: resolve host environment references before starting STDIO MCP clients on Windows [@mat973252](https://github.com/mat973252)
 - [fix]: a chat stream converted from Responses counts withheld phase "commentary" text, and a final_answer prefix still being compared with it, as first-token output. The emptied delta no longer leaves the attempt deadline armed; the withheld text stays off the chunk until the comparison releases it
