@@ -32,6 +32,30 @@ func TestBifrostModelCallerKeepsUnknownParameters(t *testing.T) {
 	assert.Equal(t, true, passthrough)
 }
 
+// A model target with no parameters still sends a chat request that has a parameters value, with
+// nothing set on it, and a target that has parameters keeps exactly those.
+func TestBifrostModelCallerSendsEmptyParametersForATargetWithNone(t *testing.T) {
+	var gotReq *schemas.BifrostChatRequest
+	chat := func(_ *schemas.BifrostContext, req *schemas.BifrostChatRequest) (*schemas.BifrostChatResponse, *schemas.BifrostError) {
+		gotReq = req
+		return chatReply("fine", "stop", nil), nil
+	}
+	call := NewBifrostModelCaller(chat, nil, BifrostJudgeOptions{})
+	ctx := WithKeyID(context.Background(), "k")
+
+	_, err := call(ctx, ModelCallRequest{Provider: "openai", Model: "m"})
+	require.NoError(t, err)
+	require.NotNil(t, gotReq.Params, "a request with no target parameters still has a parameters value")
+	assert.Equal(t, schemas.ChatParameters{}, *gotReq.Params, "and nothing is set on it")
+
+	_, err = call(ctx, ModelCallRequest{Provider: "openai", Model: "m", Params: map[string]any{"temperature": 0.25}})
+	require.NoError(t, err)
+	require.NotNil(t, gotReq.Params)
+	require.NotNil(t, gotReq.Params.Temperature)
+	assert.InDelta(t, 0.25, *gotReq.Params.Temperature, 1e-9)
+	assert.Nil(t, gotReq.Params.MaxCompletionTokens, "only the supplied parameters are set")
+}
+
 // An explicit max_completion_tokens wins over the legacy max_tokens, which is then dropped.
 func TestDecodeChatParamsPrefersMaxCompletionTokens(t *testing.T) {
 	params, err := decodeChatParams(map[string]any{"max_completion_tokens": 10, "max_tokens": 99, "reasoning_effort": "low"}, nil)

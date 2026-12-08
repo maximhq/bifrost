@@ -8122,3 +8122,103 @@ func TestRenderFillsTheInputSlotOfAHistoryThePromptReads(t *testing.T) {
 	assert.NotContains(t, text, "{{input}}")
 	assert.Equal(t, 1, strings.Count(text, "q-input"), "the input appears where the prompt places it, not in the history too")
 }
+
+func TestPromptRequestMessageUnwrapsDashboardForm(t *testing.T) {
+	raw, ok := promptRequestMessage([]byte(`{"id":"a","index":0,"originalType":"completion_request","currentType":"completion_request","payload":{"role":"user","content":"{{input}}"}}`))
+	require.True(t, ok)
+	require.JSONEq(t, `{"role":"user","content":"{{input}}"}`, string(raw))
+
+	raw, ok = promptRequestMessage([]byte(`{"role":"system","content":"plain"}`))
+	require.True(t, ok)
+	require.JSONEq(t, `{"role":"system","content":"plain"}`, string(raw))
+
+	prompt, err := compilePrompt(Target{Type: TargetPrompt, Messages: []json.RawMessage{json.RawMessage(`{"role":"user","content":"{{input}}"}`)}})
+	require.NoError(t, err)
+	require.True(t, prompt.usesInput)
+}
+
+// TestPromptRequestMessageReadsEveryDashboardForm pins how each form the dashboard saves a message in
+// is sent: an error message (no payload) is skipped; a saved response, with or without tool calls, is
+// the assistant message inside its choices, also after its role was changed to user; a tool result is
+// its payload.
+func TestPromptRequestMessageReadsEveryDashboardForm(t *testing.T) {
+	_, ok := promptRequestMessage([]byte(`{"id":"e","index":1,"originalType":"error","currentType":"error","error":{"code":"error","message":"rate limited"}}`))
+	require.False(t, ok, "an error message is not sent")
+
+	raw, ok := promptRequestMessage([]byte(`{"id":"r","index":2,"originalType":"completion_result","currentType":"completion_request",` +
+		`"payload":{"id":"x","choices":[{"index":0,"message":{"role":"user","content":"rewritten as the user"}}]}}`))
+	require.True(t, ok)
+	require.JSONEq(t, `{"role":"user","content":"rewritten as the user"}`, string(raw))
+
+	_, err := compilePrompt(Target{Type: TargetPrompt, Messages: []json.RawMessage{raw}})
+	require.NoError(t, err, "the extracted message compiles")
+
+	raw, ok = promptRequestMessage([]byte(`{"originalType":"completion_result","currentType":"completion_result",` +
+		`"payload":{"id":"x","choices":[{"index":0,"message":{"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"weather","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}}`))
+	require.True(t, ok, "a saved assistant reply is part of the conversation")
+	require.JSONEq(t, `{"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"weather","arguments":"{}"}}]}`, string(raw))
+
+	raw, ok = promptRequestMessage([]byte(`{"originalType":"tool_result","currentType":"tool_result","payload":{"role":"tool","tool_call_id":"c1","content":"sunny"}}`))
+	require.True(t, ok, "a saved tool result is part of the conversation")
+	require.JSONEq(t, `{"role":"tool","tool_call_id":"c1","content":"sunny"}`, string(raw))
+
+	raw, ok = promptRequestMessage([]byte(`{"currentType":"completion_result","payload":{"role":"assistant","content":"hi"}}`))
+	require.True(t, ok)
+	require.JSONEq(t, `{"role":"assistant","content":"hi"}`, string(raw))
+
+	_, err = compilePrompt(Target{Type: TargetPrompt, Messages: []json.RawMessage{raw}})
+	require.NoError(t, err)
+
+	plain := `{"role":"user","content":"x","payload":{"a":1}}`
+	raw, ok = promptRequestMessage([]byte(plain))
+	require.True(t, ok)
+	require.JSONEq(t, plain, string(raw), "a plain message with its own payload field has no envelope type and is sent unchanged")
+
+	_, ok = promptRequestMessage([]byte(`{"originalType":"error","error":{"message":"failed"}}`))
+	require.False(t, ok, "an error envelope with no currentType is read by its originalType and skipped")
+	_, ok = promptRequestMessage([]byte(`{"currentType":"completion_request","payload":null}`))
+	require.False(t, ok, "a null payload is a missing payload")
+	_, ok = promptRequestMessage([]byte(`{"currentType":"completion_result","payload":{"choices":[{"message":null}]}}`))
+	require.False(t, ok, "a null first-choice message is not a message")
+}
+
+// A prompt version saved from the dashboard stores each message in its wrapped form. A run of it
+// sends the messages the model reads: requests and tool results as their payload, a saved reply as
+// the assistant message in its choices, and an error message not at all, with the row's input
+// filled into the variable.
+func TestRunPromptSendsDashboardSavedMessagesAsChatMessages(t *testing.T) {
+	ctx := context.Background()
+	h := newHarness(t)
+	dataset := h.dataset(t, "dashboard prompt", [3]string{"refunds", "x", ""})
+	exact := h.exactMatch(t)
+	prompt := &tables.TablePrompt{ID: "prompt-wrapped", Name: "wrapped"}
+	require.NoError(t, h.store.CreatePrompt(ctx, prompt))
+	stored := []string{
+		`{"id":"a","index":0,"originalType":"completion_request","currentType":"completion_request","payload":{"role":"system","content":"You answer questions about {{input}}."}}`,
+		`{"id":"b","index":1,"originalType":"error","currentType":"error","error":{"code":"error","message":"rate limited"}}`,
+		`{"id":"c","index":2,"originalType":"completion_result","currentType":"completion_result","payload":{"choices":[{"index":0,"message":{"role":"assistant","content":"earlier reply"}}]}}`,
+		`{"id":"d","index":3,"originalType":"completion_request","currentType":"completion_request","payload":{"role":"user","content":"Tell me about {{input}}"}}`,
+	}
+	version := &tables.TablePromptVersion{PromptID: prompt.ID, CommitMessage: "v1", Provider: "openai", Model: "gpt-4o-mini"}
+	for i, message := range stored {
+		version.Messages = append(version.Messages, tables.TablePromptVersionMessage{PromptID: prompt.ID, OrderIndex: i, Message: json.RawMessage(message)})
+	}
+	require.NoError(t, h.store.CreatePromptVersion(ctx, version))
+
+	created, err := h.svc.Create(ctx, RunInput{
+		Name: "dashboard prompt run", DatasetID: dataset.ID, Evaluators: []EvaluatorRef{exact},
+		Target: Target{Type: TargetPrompt, PromptID: prompt.ID},
+	})
+	require.NoError(t, err)
+	h.await(t, created.ID, tables.EvalRunCompleted)
+
+	h.mu.Lock()
+	request := h.called[0]
+	h.mu.Unlock()
+	require.Len(t, request.Messages, 3, "the error message is not sent")
+	roles := []schemas.ChatMessageRole{request.Messages[0].Role, request.Messages[1].Role, request.Messages[2].Role}
+	assert.Equal(t, []schemas.ChatMessageRole{schemas.ChatMessageRoleSystem, schemas.ChatMessageRoleAssistant, schemas.ChatMessageRoleUser}, roles)
+	assert.Equal(t, "You answer questions about refunds.", *request.Messages[0].Content.ContentStr, "the stored wrapper is not sent and the input is filled in")
+	assert.Equal(t, "earlier reply", *request.Messages[1].Content.ContentStr)
+	assert.Equal(t, "Tell me about refunds", *request.Messages[2].Content.ContentStr)
+}

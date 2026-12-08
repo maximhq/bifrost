@@ -440,7 +440,9 @@ func (s *Service) resolveTarget(ctx context.Context, in RunInput, provided []str
 			Provider: version.Provider, Model: version.Model, Params: version.ModelParams,
 		}
 		for _, message := range version.Messages {
-			out.Messages = append(out.Messages, json.RawMessage(message.Message))
+			if raw, ok := promptRequestMessage([]byte(message.Message)); ok {
+				out.Messages = append(out.Messages, raw)
+			}
 		}
 		if len(out.Messages) == 0 {
 			problem("the prompt version has no messages")
@@ -468,6 +470,51 @@ func (s *Service) resolveTarget(ctx context.Context, in RunInput, provided []str
 	}
 	problem("target.type must be one of dataset, prompt, model, http")
 	return Target{Type: target.Type}, nil
+}
+
+// promptRequestMessage unwraps the dashboard's stored form {originalType, currentType, payload} to the
+// chat message the run sends. A request or tool result is its payload; a saved response is the message
+// in its choices (tool calls included), also when its role was changed and its payload kept that shape;
+// an error message is skipped. A message stored without that form is sent as it is.
+func promptRequestMessage(stored []byte) (json.RawMessage, bool) {
+	var serialized struct {
+		OriginalType string          `json:"originalType"`
+		CurrentType  string          `json:"currentType"`
+		Payload      json.RawMessage `json:"payload"`
+	}
+	if err := json.Unmarshal(stored, &serialized); err != nil {
+		return json.RawMessage(stored), true
+	}
+	// A null payload is a missing one.
+	missing := len(serialized.Payload) == 0 || string(serialized.Payload) == "null"
+	kind := serialized.CurrentType
+	if kind == "" {
+		kind = serialized.OriginalType
+	}
+	switch kind {
+	case "":
+		// No envelope type: a chat message, whatever fields it carries.
+		return json.RawMessage(stored), true
+	case "completion_request", "completion_result", "tool_result":
+	default:
+		return nil, false
+	}
+	if missing {
+		return nil, false
+	}
+	var result struct {
+		Role    string `json:"role"`
+		Choices []struct {
+			Message json.RawMessage `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal(serialized.Payload, &result); err == nil && result.Role == "" && len(result.Choices) > 0 && len(result.Choices[0].Message) > 0 {
+		if string(result.Choices[0].Message) == "null" {
+			return nil, false
+		}
+		return result.Choices[0].Message, true
+	}
+	return serialized.Payload, true
 }
 
 // promptVersion returns a prompt's version by number, or its latest when number is 0.
