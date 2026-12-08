@@ -39,4 +39,4 @@ curl http://localhost:8080/v1/audio/speech \
   --output welcome.wav
 ```
 
-Set `stream: true` on the native speech endpoint to receive ordered `speech.audio.delta` events followed by `speech.audio.done`. Use `response_format` to select MP3, WAV, PCM, OGG Opus, µ-law or A-law. Both G.711 formats use 8 kHz. Timbre v3.0 accepts inline audio tags and the speeds 0.8, 1.0 and 1.2. [Voice catalog](https://docs.gnani.ai/api/TTS/available-voices) · [Streaming speech](https://docs.gnani.ai/api/TTS/tts-sse)
+Set `"stream_format": "sse"` on the native speech endpoint to receive ordered `speech.audio.delta` events followed by `speech.audio.done`. Use `response_format` to select MP3, WAV, PCM, OGG Opus, µ-law or A-law. Both G.711 formats use 8 kHz. Timbre v3.0 accepts inline audio tags and the speeds 0.8, 1.0 and 1.2. [Voice catalog](https://docs.gnani.ai/api/TTS/available-voices) · [Streaming speech](https://docs.gnani.ai/api/TTS/tts-sse)

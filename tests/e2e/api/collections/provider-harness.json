@@ -780,7 +780,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"model\": \"gnani/timbre-v2.5\",\n  \"voice\": \"Nalini\",\n  \"input\": \"Welcome to Pune.\",\n  \"response_format\": \"wav\",\n  \"stream\": false\n}"
+              "raw": "{\n  \"model\": \"gnani/timbre-v2.5\",\n  \"voice\": \"Nalini\",\n  \"input\": \"Welcome to Pune.\",\n  \"response_format\": \"wav\"\n}"
             }
           },
           "event": [
@@ -819,7 +819,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"model\": \"gnani/timbre-v2.5\",\n  \"voice\": \"Nalini\",\n  \"input\": \"Welcome to Pune.\",\n  \"response_format\": \"wav\",\n  \"stream\": true\n}"
+              "raw": "{\n  \"model\": \"gnani/timbre-v2.5\",\n  \"voice\": \"Nalini\",\n  \"input\": \"Welcome to Pune.\",\n  \"response_format\": \"wav\",\n  \"stream_format\": \"sse\"\n}"
             }
           },
           "event": [
@@ -858,7 +858,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"model\": \"gnani/timbre-v3.0\",\n  \"voice\": \"Avinash\",\n  \"input\": \"Welcome to Pune.\",\n  \"response_format\": \"wav\",\n  \"stream\": false\n}"
+              "raw": "{\n  \"model\": \"gnani/timbre-v3.0\",\n  \"voice\": \"Avinash\",\n  \"input\": \"Welcome to Pune.\",\n  \"response_format\": \"wav\"\n}"
             }
           },
           "event": [
@@ -897,7 +897,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"model\": \"gnani/timbre-v3.0\",\n  \"voice\": \"Avinash\",\n  \"input\": \"Welcome to Pune.\",\n  \"response_format\": \"wav\",\n  \"stream\": true\n}"
+              "raw": "{\n  \"model\": \"gnani/timbre-v3.0\",\n  \"voice\": \"Avinash\",\n  \"input\": \"Welcome to Pune.\",\n  \"response_format\": \"wav\",\n  \"stream_format\": \"sse\"\n}"
             }
           },
           "event": [
