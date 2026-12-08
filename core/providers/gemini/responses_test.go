@@ -2833,6 +2833,41 @@ func TestResolveResponsesAudioURLsStillFailsOnMessageAudioWithoutToolMedia(t *te
 	require.Contains(t, err.Error(), "input[0].content[0]")
 }
 
+func TestResolveInteractionsAudioURLsSkipsSystemAndDeveloperAudio(t *testing.T) {
+	for _, role := range []schemas.ResponsesMessageRoleType{schemas.ResponsesInputMessageRoleSystem, schemas.ResponsesInputMessageRoleDeveloper} {
+		t.Run(string(role), func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			request := responsesAudioURLRequest("http://169.254.169.254/audio.mp3")
+			request.Input[0].Role = schemas.Ptr(role)
+
+			resolved, err := resolveInteractionsAudioURLs(ctx, request)
+			require.NoError(t, err, "Interactions drops system and developer audio, so its URL is never fetched")
+			require.Same(t, request, resolved)
+
+			_, err = ResolveResponsesAudioURLs(ctx, request)
+			require.Error(t, err, "generateContent keeps system audio and must still resolve it")
+		})
+	}
+}
+
+func TestResolveInteractionsAudioURLsStillResolvesUserAudio(t *testing.T) {
+	fetches := stubAudioFetchBytes(t, []byte("audio-bytes"))
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	request := responsesAudioURLRequest("https://audio.example/sample.wav")
+	system := schemas.ResponsesInputMessageRoleSystem
+	request.Input = append([]schemas.ResponsesMessage{{
+		Role:    &system,
+		Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{responsesAudioBlock("https://audio.example/system.wav")}},
+	}}, request.Input...)
+
+	resolved, err := resolveInteractionsAudioURLs(ctx, request)
+	require.NoError(t, err)
+	require.Empty(t, resolved.Input[0].Content.ContentBlocks[0].Audio.Data)
+	require.NotEmpty(t, resolved.Input[1].Content.ContentBlocks[0].Audio.Data)
+	require.Equal(t, int32(1), fetches.Load())
+}
+
 func TestResolveResponsesAudioURLsLeavesTextRequestUntouched(t *testing.T) {
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	text := "hello"

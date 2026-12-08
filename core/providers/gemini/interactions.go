@@ -535,6 +535,13 @@ func ToGeminiInteractionsRequest(request *schemas.BifrostResponsesRequest) (*Gem
 	return toGeminiInteractionsRequest(request, geminiInteractionsAgent(nil, request))
 }
 
+// interactionsKeepsOnlyText reports whether Interactions folds msg into the system
+// instruction, which keeps its text and drops every other block.
+func interactionsKeepsOnlyText(msg *schemas.ResponsesMessage) bool {
+	return msg.Role != nil && (*msg.Role == schemas.ResponsesInputMessageRoleSystem || *msg.Role == schemas.ResponsesInputMessageRoleDeveloper) &&
+		(msg.Type == nil || *msg.Type == schemas.ResponsesMessageTypeMessage)
+}
+
 // toGeminiInteractionsRequest is ToGeminiInteractionsRequest with the agent already resolved ("" for a
 // model).
 func toGeminiInteractionsRequest(request *schemas.BifrostResponsesRequest, agent string) (*GeminiInteractionsRequest, error) {
@@ -556,8 +563,7 @@ func toGeminiInteractionsRequest(request *schemas.BifrostResponsesRequest, agent
 
 	conversational := make([]schemas.ResponsesMessage, 0, len(request.Input))
 	for _, msg := range request.Input {
-		if msg.Role != nil && (*msg.Role == schemas.ResponsesInputMessageRoleSystem || *msg.Role == schemas.ResponsesInputMessageRoleDeveloper) &&
-			(msg.Type == nil || *msg.Type == schemas.ResponsesMessageTypeMessage) {
+		if interactionsKeepsOnlyText(&msg) {
 			if text := responsesMessageText(msg.Content); text != "" {
 				systemParts = append(systemParts, text)
 			}

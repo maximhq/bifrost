@@ -130,7 +130,7 @@ func buildGeminiInteractionsBody(ctx *schemas.BifrostContext, request *schemas.B
 			// Interactions takes audio as inline data only, so URL-only audio is downloaded
 			// here, the same as on the generateContent path. Gemini and Vertex both build
 			// their Interactions body through this function.
-			resolvedRequest, err := ResolveResponsesAudioURLs(ctx, request)
+			resolvedRequest, err := resolveInteractionsAudioURLs(ctx, request)
 			if err != nil {
 				return nil, err
 			}
@@ -359,7 +359,7 @@ func nameFunctionResults(ctx *schemas.BifrostContext, t *GeminiInteractionsTarge
 	}
 	// URL-only audio is downloaded before the conversion check, which needs inline data, and the
 	// resolved request is the one returned, so the body build does not fetch it again.
-	request, err := ResolveResponsesAudioURLs(ctx, request)
+	request, err := resolveInteractionsAudioURLs(ctx, request)
 	if err != nil {
 		return nil, interactionsConversionError(err)
 	}
