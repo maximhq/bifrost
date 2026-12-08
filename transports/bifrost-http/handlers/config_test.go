@@ -365,7 +365,7 @@ func TestStartSetupSession_IssuesHttpOnlyCookie(t *testing.T) {
 	newLocked := func() (*SessionHandler, *AuthMiddleware) {
 		am := &AuthMiddleware{}
 		am.setupToken.Store(&token)
-		h := &SessionHandler{configStore: newRealOAuth2Store(t)}
+		h := &SessionHandler{configStore: newRealOAuth2Store(t), live: livestoretest.Loaded(t)}
 		h.SetSetupLock(am)
 		return h, am
 	}
@@ -427,6 +427,9 @@ func TestStartSetupSession_IssuesHttpOnlyCookie(t *testing.T) {
 		h, _ := newLocked()
 		ctx := &fasthttp.RequestCtx{}
 		ctx.Request.Header.SetMethod("POST")
+		// The dashboard's logout carries the setup session cookie it ends; a logout with no
+		// cookie at all has nothing to expire.
+		ctx.Request.Header.SetCookie(SetupSessionCookie, "v1.123.abc.sig")
 		h.logout(ctx)
 		cookie := fasthttp.AcquireCookie()
 		defer fasthttp.ReleaseCookie(cookie)
