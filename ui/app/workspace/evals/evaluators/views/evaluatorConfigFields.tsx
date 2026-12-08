@@ -1,4 +1,3 @@
-import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { CodeEditor } from "@/components/ui/codeEditor";
 import { Input } from "@/components/ui/input";
@@ -50,15 +49,36 @@ interface EvaluatorConfigFieldsProps {
 	disabled?: boolean;
 }
 
-function Section({ title, hint, children }: { title: string; hint?: string; children: React.ReactNode }) {
+/** One group of the editor's fields, as a bordered card with its own heading. */
+export function SectionCard({ title, hint, children }: { title: string; hint?: string; children: React.ReactNode }) {
 	return (
-		<section className="flex flex-col gap-3">
-			<div className="flex flex-col gap-0.5">
+		<section className="shrink-0 rounded-sm border">
+			<div className="bg-muted/40 flex flex-col gap-0.5 border-b px-4 py-2.5">
 				<h2 className="text-sm font-semibold">{title}</h2>
 				{hint && <p className="text-muted-foreground text-xs">{hint}</p>}
 			</div>
-			{children}
+			<div className="flex flex-col gap-3 p-4">{children}</div>
 		</section>
+	);
+}
+
+/** Says what of this evaluator cannot be edited, when anything is fixed. */
+export function EvaluatorNotice({ type, builtinKey }: { type: EvaluatorType; builtinKey?: string }) {
+	const { t } = useTranslation("config");
+	const notice =
+		type === "human"
+			? { text: t("evals.editor.humanNotice"), testId: "evaluator-human-notice" }
+			: type === "statistical"
+				? { text: t("evals.editor.builtinMetricFixed"), testId: "evaluator-builtin-notice" }
+				: type === "ai" && builtinKey
+					? { text: t("evals.editor.builtinPromptFixed"), testId: "evaluator-builtin-notice" }
+					: undefined;
+	if (!notice) return null;
+	return (
+		<p className="text-muted-foreground flex items-start gap-1.5 text-xs" data-testid={notice.testId}>
+			<Info className="mt-0.5 size-3 shrink-0" />
+			{notice.text}
+		</p>
 	);
 }
 
@@ -152,7 +172,7 @@ export function EvaluatorConfigFields({
 	const isBuiltin = Boolean(builtinKey);
 
 	const passCriteria = (
-		<Section title={t("evals.sections.passCriteria")} hint={t("evals.sections.passCriteriaHint")}>
+		<SectionCard title={t("evals.sections.passCriteria")} hint={t("evals.sections.passCriteriaHint")}>
 			<PassCriteriaFields
 				style={style}
 				criteria={criteriaOf(type, config)}
@@ -160,21 +180,16 @@ export function EvaluatorConfigFields({
 				disabled={disabled}
 				testIdPrefix="evaluator"
 			/>
-		</Section>
+		</SectionCard>
 	);
 
 	if (type === "ai") {
 		const ai = config as AIEvaluatorConfig;
 		return (
 			<>
-				{isBuiltin ? (
-					<Alert variant="info" data-testid="evaluator-builtin-notice">
-						<Info className="size-4" />
-						<AlertDescription>{t("evals.editor.builtinPromptFixed")}</AlertDescription>
-					</Alert>
-				) : (
+				{!isBuiltin && (
 					<>
-						<Section title={t("evals.sections.instructions")} hint={t("evals.sections.instructionsHint", BRACE_EXAMPLES)}>
+						<SectionCard title={t("evals.sections.instructions")} hint={t("evals.sections.instructionsHint", BRACE_EXAMPLES)}>
 							<InstructionsEditor
 								value={ai.instructions}
 								onChange={(instructions) => onChange({ ...ai, instructions })}
@@ -183,14 +198,14 @@ export function EvaluatorConfigFields({
 								placeholder={t("evals.fields.instructionsPlaceholder", BRACE_EXAMPLES)}
 								testId="evaluator-instructions-input"
 							/>
-						</Section>
-						<Section title={t("evals.fields.scoreType")}>
+						</SectionCard>
+						<SectionCard title={t("evals.fields.scoreType")}>
 							<ScoreTypePicker value={style} onChange={(next) => onChange(withGradingStyle(type, ai, next))} disabled={disabled} />
 							{style === "scale" && <ScaleFields scale={ai.scale} onChange={(scale) => onChange({ ...ai, scale })} disabled={disabled} />}
-						</Section>
+						</SectionCard>
 					</>
 				)}
-				<Section title={t("evals.sections.judge")}>
+				<SectionCard title={t("evals.sections.judge")}>
 					<EvalModelFields
 						kind="judge"
 						provider={ai.provider}
@@ -201,7 +216,7 @@ export function EvaluatorConfigFields({
 						disabled={disabled}
 						testIdPrefix="evaluator-judge"
 					/>
-				</Section>
+				</SectionCard>
 				{passCriteria}
 			</>
 		);
@@ -211,7 +226,7 @@ export function EvaluatorConfigFields({
 		const programmatic = config as ProgrammaticEvaluatorConfig;
 		return (
 			<>
-				<Section title={t("evals.sections.code")} hint={t("evals.sections.codeHint")}>
+				<SectionCard title={t("evals.sections.code")} hint={t("evals.sections.codeHint")}>
 					<div className="overflow-hidden rounded-sm border" data-testid="evaluator-code-editor">
 						<CodeEditor
 							className="z-0 w-full"
@@ -224,10 +239,10 @@ export function EvaluatorConfigFields({
 							options={{ scrollBeyondLastLine: false, lineNumbers: "on", alwaysConsumeMouseWheel: false }}
 						/>
 					</div>
-				</Section>
-				<Section title={t("evals.fields.returnType")} hint={t("evals.fields.returnTypeHint")}>
+				</SectionCard>
+				<SectionCard title={t("evals.fields.returnType")} hint={t("evals.fields.returnTypeHint")}>
 					<ScoreTypePicker value={style} onChange={(next) => onChange(withGradingStyle(type, programmatic, next))} disabled={disabled} />
-				</Section>
+				</SectionCard>
 				{passCriteria}
 			</>
 		);
@@ -239,7 +254,7 @@ export function EvaluatorConfigFields({
 		const setHeaders = (next: APIEvaluatorHeader[]) => onChange({ ...api, headers: next });
 		return (
 			<>
-				<Section title={t("evals.sections.request")} hint={t("evals.sections.requestHint")}>
+				<SectionCard title={t("evals.sections.request")} hint={t("evals.sections.requestHint")}>
 					<div className="flex gap-2">
 						<Select value={api.method} onValueChange={(method) => onChange({ ...api, method })} disabled={disabled}>
 							<SelectTrigger className="w-28 shrink-0" aria-label={t("evals.fields.method")} data-testid="evaluator-api-method-select">
@@ -263,9 +278,9 @@ export function EvaluatorConfigFields({
 							data-testid="evaluator-api-url-input"
 						/>
 					</div>
-				</Section>
+				</SectionCard>
 
-				<Section title={t("evals.sections.headers")} hint={t("evals.sections.headersHint")}>
+				<SectionCard title={t("evals.sections.headers")} hint={t("evals.sections.headersHint")}>
 					{headers.map((header, index) => (
 						<div key={index} className="flex gap-2">
 							<Input
@@ -313,10 +328,10 @@ export function EvaluatorConfigFields({
 							{t("evals.fields.addHeader")}
 						</Button>
 					</div>
-				</Section>
+				</SectionCard>
 
 				{api.method !== "GET" && (
-					<Section title={t("evals.sections.payload")} hint={t("evals.sections.payloadHint", BRACE_EXAMPLES)}>
+					<SectionCard title={t("evals.sections.payload")} hint={t("evals.sections.payloadHint", BRACE_EXAMPLES)}>
 						<div className="overflow-hidden rounded-sm border" data-testid="evaluator-api-payload-editor">
 							<CodeEditor
 								className="z-0 w-full"
@@ -329,10 +344,10 @@ export function EvaluatorConfigFields({
 								options={{ scrollBeyondLastLine: false, lineNumbers: "on", alwaysConsumeMouseWheel: false }}
 							/>
 						</div>
-					</Section>
+					</SectionCard>
 				)}
 
-				<Section title={t("evals.sections.response")} hint={t("evals.sections.responseHint")}>
+				<SectionCard title={t("evals.sections.response")} hint={t("evals.sections.responseHint")}>
 					<div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
 						<div className="flex flex-col gap-1.5">
 							<Label htmlFor="evaluator-api-score-path">{t("evals.fields.scorePath")}</Label>
@@ -380,7 +395,7 @@ export function EvaluatorConfigFields({
 							<p className="text-muted-foreground text-xs">{t("evals.fields.concurrencyHint")}</p>
 						</div>
 					</div>
-				</Section>
+				</SectionCard>
 				{passCriteria}
 			</>
 		);
@@ -390,11 +405,7 @@ export function EvaluatorConfigFields({
 		const human = config as HumanEvaluatorConfig;
 		return (
 			<>
-				<Alert variant="info" data-testid="evaluator-human-notice">
-					<Info className="size-4" />
-					<AlertDescription>{t("evals.editor.humanNotice")}</AlertDescription>
-				</Alert>
-				<Section title={t("evals.sections.reviewerInstructions")} hint={t("evals.sections.reviewerInstructionsHint")}>
+				<SectionCard title={t("evals.sections.reviewerInstructions")} hint={t("evals.sections.reviewerInstructionsHint")}>
 					<Textarea
 						value={human.instructions ?? ""}
 						onChange={(e) => onChange({ ...human, instructions: e.target.value })}
@@ -403,11 +414,11 @@ export function EvaluatorConfigFields({
 						className="min-h-28"
 						data-testid="evaluator-instructions-input"
 					/>
-				</Section>
-				<Section title={t("evals.fields.scoreType")}>
+				</SectionCard>
+				<SectionCard title={t("evals.fields.scoreType")}>
 					<ScoreTypePicker value={style} onChange={(next) => onChange(withGradingStyle(type, human, next))} disabled={disabled} />
 					{style === "scale" && <ScaleFields scale={human.scale} onChange={(scale) => onChange({ ...human, scale })} disabled={disabled} />}
-				</Section>
+				</SectionCard>
 				{passCriteria}
 			</>
 		);
@@ -418,12 +429,8 @@ export function EvaluatorConfigFields({
 	const statistical = config as StatisticalEvaluatorConfig;
 	return (
 		<>
-			<Alert variant="info" data-testid="evaluator-builtin-notice">
-				<Info className="size-4" />
-				<AlertDescription>{t("evals.editor.builtinMetricFixed")}</AlertDescription>
-			</Alert>
 			{statistical.embedding_provider !== undefined && (
-				<Section title={t("evals.sections.embedding")}>
+				<SectionCard title={t("evals.sections.embedding")}>
 					<EvalModelFields
 						kind="embedding"
 						provider={statistical.embedding_provider ?? ""}
@@ -434,7 +441,7 @@ export function EvaluatorConfigFields({
 						disabled={disabled}
 						testIdPrefix="evaluator-embedding"
 					/>
-				</Section>
+				</SectionCard>
 			)}
 			{passCriteria}
 		</>

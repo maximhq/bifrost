@@ -22,7 +22,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { createPortal } from "react-dom";
 import { useForm } from "react-hook-form";
 import { useTranslation } from "react-i18next";
-import { EvaluatorConfigFields } from "./evaluatorConfigFields";
+import { EvaluatorConfigFields, EvaluatorNotice, SectionCard } from "./evaluatorConfigFields";
 import { EvaluatorTestPanel } from "./evaluatorTestPanel";
 import { EvaluatorTypeBadge } from "./evaluatorTypeBadge";
 import { defaultConfig, evalKeyFor } from "./evaluatorUtils";
@@ -242,6 +242,68 @@ export function EvaluatorEditor({ evaluator, newType }: EvaluatorEditorProps) {
 		[testPanelNode],
 	);
 
+	// A new evaluator starts with its name; an existing one leads with what changes its scores.
+	const detailsCard = (
+		<SectionCard title={t("evals.sections.details")}>
+			<div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+				<FormField
+					control={form.control}
+					name="name"
+					rules={{
+						validate: (value) => value.trim() !== "" || t("evals.editor.nameRequired"),
+						maxLength: { value: 255, message: t("evals.editor.nameTooLong") },
+					}}
+					render={({ field }) => (
+						<FormItem>
+							<FormLabel>{t("evals.fields.name")}</FormLabel>
+							<FormControl>
+								<Input {...field} disabled={!editable} data-testid="evaluator-name-input" />
+							</FormControl>
+							<FormMessage />
+						</FormItem>
+					)}
+				/>
+				<FormField
+					control={form.control}
+					name="tags"
+					render={({ field }) => (
+						<FormItem>
+							<FormLabel>{t("evals.fields.tags")}</FormLabel>
+							<FormControl>
+								<TagInput
+									value={field.value}
+									onValueChange={field.onChange}
+									readOnly={!editable}
+									placeholder={t("evals.fields.tagsPlaceholder")}
+									data-testid="evaluator-tags-input"
+								/>
+							</FormControl>
+							<FormMessage />
+						</FormItem>
+					)}
+				/>
+				<FormField
+					control={form.control}
+					name="description"
+					render={({ field }) => (
+						<FormItem className="sm:col-span-2">
+							<FormLabel>{t("evals.fields.description")}</FormLabel>
+							<FormControl>
+								<Input
+									{...field}
+									disabled={!editable}
+									placeholder={t("evals.fields.descriptionPlaceholder")}
+									data-testid="evaluator-description-input"
+								/>
+							</FormControl>
+							<FormMessage />
+						</FormItem>
+					)}
+				/>
+			</div>
+		</SectionCard>
+	);
+
 	return (
 		<Form {...form}>
 			<form onSubmit={(e) => void form.handleSubmit(onSubmit)(e)} className="flex h-full flex-col" data-testid="evaluator-editor-form">
@@ -254,7 +316,7 @@ export function EvaluatorEditor({ evaluator, newType }: EvaluatorEditorProps) {
 				{/* Two panels side by side: the evaluator on the left, its test bench on the right. */}
 				<div ref={panelsRef} className="bg-background flex h-full flex-row gap-3 overflow-hidden">
 					<div className="bg-card flex h-full min-w-0 flex-1 flex-col overflow-hidden rounded-md border" data-testid="evaluator-edit-panel">
-						<div className="flex shrink-0 flex-wrap items-center gap-2 border-b px-4 py-3">
+						<div className="flex min-h-12 shrink-0 flex-wrap items-center gap-2 border-b px-4 py-2">
 							<h1 className="truncate text-base font-semibold" data-testid="evaluator-editor-title">
 								{evaluator?.name ?? t("evals.editor.newTitle")}
 							</h1>
@@ -290,63 +352,30 @@ export function EvaluatorEditor({ evaluator, newType }: EvaluatorEditorProps) {
 
 						{/* relative: Radix selects render a hidden, absolutely positioned native select. Without a
 						    positioned scroller it escapes this box and makes the whole page scroll. */}
-						<div className="relative flex min-h-0 grow flex-col gap-6 overflow-y-auto p-4">
-							<div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-								<FormField
-									control={form.control}
-									name="name"
-									rules={{
-										validate: (value) => value.trim() !== "" || t("evals.editor.nameRequired"),
-										maxLength: { value: 255, message: t("evals.editor.nameTooLong") },
-									}}
-									render={({ field }) => (
-										<FormItem>
-											<FormLabel>{t("evals.fields.name")}</FormLabel>
-											<FormControl>
-												<Input {...field} disabled={!editable} data-testid="evaluator-name-input" />
-											</FormControl>
-											<FormMessage />
-										</FormItem>
-									)}
-								/>
-								<FormField
-									control={form.control}
-									name="tags"
-									render={({ field }) => (
-										<FormItem>
-											<FormLabel>{t("evals.fields.tags")}</FormLabel>
-											<FormControl>
-												<TagInput
-													value={field.value}
-													onValueChange={field.onChange}
-													readOnly={!editable}
-													placeholder={t("evals.fields.tagsPlaceholder")}
-													data-testid="evaluator-tags-input"
-												/>
-											</FormControl>
-											<FormMessage />
-										</FormItem>
-									)}
-								/>
-								<FormField
-									control={form.control}
-									name="description"
-									render={({ field }) => (
-										<FormItem className="sm:col-span-2">
-											<FormLabel>{t("evals.fields.description")}</FormLabel>
-											<FormControl>
-												<Input
-													{...field}
-													disabled={!editable}
-													placeholder={t("evals.fields.descriptionPlaceholder")}
-													data-testid="evaluator-description-input"
-												/>
-											</FormControl>
-											<FormMessage />
-										</FormItem>
-									)}
-								/>
+						<div className="relative flex min-h-0 grow flex-col gap-4 overflow-y-auto p-4">
+							<div className="flex shrink-0 flex-col gap-2 empty:hidden">
+								<EvaluatorNotice type={type} builtinKey={evaluator?.builtin_key} />
+								{type !== "human" && (
+									<div className="flex flex-wrap items-center gap-1.5 text-xs" data-testid="evaluator-variables">
+										<span className="text-muted-foreground">{t("evals.editor.variablesFound")}</span>
+										{variables.length === 0 && optionalVariables.length === 0 && (
+											<span className="text-muted-foreground">{t("evals.editor.noVariables")}</span>
+										)}
+										{variables.map((name) => (
+											<Badge key={name} variant="outline" className="font-normal">
+												{name}
+											</Badge>
+										))}
+										{optionalVariables.map((name) => (
+											<Badge key={name} variant="outline" className="text-muted-foreground font-normal">
+												{t("evals.editor.optionalVariable", { name })}
+											</Badge>
+										))}
+									</div>
+								)}
 							</div>
+
+							{isNew && detailsCard}
 
 							<EvaluatorConfigFields
 								type={type}
@@ -358,24 +387,7 @@ export function EvaluatorEditor({ evaluator, newType }: EvaluatorEditorProps) {
 								disabled={!editable}
 							/>
 
-							{type !== "human" && (
-								<div className="flex flex-wrap items-center gap-1.5 text-xs" data-testid="evaluator-variables">
-									<span className="text-muted-foreground">{t("evals.editor.variablesFound")}</span>
-									{variables.length === 0 && optionalVariables.length === 0 && (
-										<span className="text-muted-foreground">{t("evals.editor.noVariables")}</span>
-									)}
-									{variables.map((name) => (
-										<Badge key={name} variant="outline" className="font-mono font-normal">
-											{name}
-										</Badge>
-									))}
-									{optionalVariables.map((name) => (
-										<Badge key={name} variant="outline" className="text-muted-foreground font-mono font-normal">
-											{t("evals.editor.optionalVariable", { name })}
-										</Badge>
-									))}
-								</div>
-							)}
+							{!isNew && detailsCard}
 
 							{configError && checkedCurrent && (dirty || !isNew) && (
 								<div
