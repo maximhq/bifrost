@@ -7517,6 +7517,39 @@ func TestUpdateMCPClientConfig_KeepsPerUserDiscoveryWhenUnset(t *testing.T) {
 	assert.Equal(t, schemas.Ptr(false), stored(), "an update can turn the flag off")
 }
 
+// TestMCPClientConfig_PerUserHeaderKeysAreLowercased: per-user header keys are
+// lowercased on create and update, and a row stored with mixed case reads back
+// lowercase, so a submitted credential always matches the key it was asked for.
+func TestMCPClientConfig_PerUserHeaderKeysAreLowercased(t *testing.T) {
+	store := setupRDBTestStore(t)
+	ctx := context.Background()
+	require.NoError(t, store.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{
+		ID:                "case-client",
+		Name:              "case_client",
+		ConnectionType:    schemas.MCPConnectionTypeHTTP,
+		ConnectionString:  schemas.NewSecretVar("https://example.invalid/mcp"),
+		AuthType:          schemas.MCPAuthTypePerUserHeaders,
+		PerUserHeaderKeys: []string{"Authorization", " X-Api-Key "},
+	}))
+	storedColumn := func() string {
+		var raw string
+		require.NoError(t, store.DB().Table("config_mcp_clients").Where("client_id = ?", "case-client").Select("per_user_header_keys_json").Scan(&raw).Error)
+		return raw
+	}
+	assert.JSONEq(t, `["authorization","x-api-key"]`, storedColumn(), "create")
+
+	row, err := store.GetMCPClientByID(ctx, "case-client")
+	require.NoError(t, err)
+	row.PerUserHeaderKeys = []string{"Authorization"}
+	require.NoError(t, store.UpdateMCPClientConfig(ctx, "case-client", row))
+	assert.JSONEq(t, `["authorization"]`, storedColumn(), "update")
+
+	require.NoError(t, store.DB().Table("config_mcp_clients").Where("client_id = ?", "case-client").Update("per_user_header_keys_json", `["Authorization"]`).Error)
+	config, err := store.GetMCPClientConfigByID(ctx, "case-client")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"authorization"}, config.PerUserHeaderKeys, "a row stored with mixed case")
+}
+
 // TestUpdateMCPClientConfigHash pins that the hash upgrade writes config_hash alone, and only from the
 // expected old value, so a concurrent edit or an earlier upgrade by another node is never overwritten.
 func TestUpdateMCPClientConfigHash(t *testing.T) {
