@@ -726,6 +726,12 @@ func (m *Manager) closeInBackground(runtime *runtimeAgent) {
 // created disabled performs no upstream discovery at all and is stored but not
 // published, so an unreachable agent can still be registered ahead of time.
 func (m *Manager) Create(ctx context.Context, req CreateRequest) (schemas.AgentRegistrationView, error) {
+	// A new agent has no stored credential, so a masked placeholder is refused.
+	for _, auth := range []*schemas.UpstreamAuth{req.DiscoveryAuth, req.RuntimeAuth} {
+		if _, err := preserveMaskedAuth(auth, nil); err != nil {
+			return schemas.AgentRegistrationView{}, invalidRegistrationError(err)
+		}
+	}
 	reg, err := normalize(req)
 	reg.RequirePublicTarget = requiresPublicTargets(ctx)
 	if err != nil {

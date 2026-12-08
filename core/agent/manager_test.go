@@ -790,6 +790,44 @@ func TestManagerForwardsToGRPCUpstream(t *testing.T) {
 	require.Equal(t, "", gotBifrostKey.Load())
 }
 
+// A create has no stored credential for a masked placeholder to stand for, so it
+// is refused and nothing is stored; an env reference is a value and is accepted.
+func TestCreateRefusesMaskedCredentialPlaceholders(t *testing.T) {
+	store := &memoryStore{regs: map[string]schemas.AgentRegistration{}}
+	m, err := NewManager(context.Background(), store, nil, "http://gateway", nil, ManagerConfig{})
+	require.NoError(t, err)
+	t.Cleanup(m.Close)
+	disabled, cardURL := false, "https://example.com/card"
+	masked := func() *schemas.SecretVar { return schemas.NewSecretVar("<REDACTED>") }
+	for name, auth := range map[string]func() (discovery, runtime *schemas.UpstreamAuth){
+		"per_user_oauth client_id": func() (*schemas.UpstreamAuth, *schemas.UpstreamAuth) {
+			return nil, &schemas.UpstreamAuth{Type: schemas.MCPAuthTypePerUserOauth, PerUserOAuth: &schemas.AgentPerUserOAuth{ClientID: masked()}}
+		},
+		"per_user_oauth client_secret": func() (*schemas.UpstreamAuth, *schemas.UpstreamAuth) {
+			return nil, &schemas.UpstreamAuth{Type: schemas.MCPAuthTypePerUserOauth, PerUserOAuth: &schemas.AgentPerUserOAuth{ClientID: schemas.NewSecretVar("client"), ClientSecret: masked()}}
+		},
+		"discovery header": func() (*schemas.UpstreamAuth, *schemas.UpstreamAuth) {
+			return &schemas.UpstreamAuth{Type: schemas.MCPAuthTypeHeaders, Headers: map[string]schemas.SecretVar{"Authorization": *masked()}}, nil
+		},
+		"token_exchange client_secret": func() (*schemas.UpstreamAuth, *schemas.UpstreamAuth) {
+			return nil, &schemas.UpstreamAuth{Type: schemas.MCPAuthTypeTokenExchange, TokenExchange: &schemas.TokenExchangeConfig{Audience: "api://agent", ClientID: schemas.NewSecretVar("exchange-app"), ClientSecret: masked()}}
+		},
+	} {
+		discovery, runtime := auth()
+		_, err := m.Create(context.Background(), CreateRequest{Name: "masked", AgentCardURL: cardURL, Enabled: &disabled, DiscoveryAuth: discovery, RuntimeAuth: runtime})
+		require.ErrorIs(t, err, ErrInvalidRegistration, name)
+		require.Empty(t, store.regs, "%s: nothing is stored", name)
+	}
+
+	t.Setenv("AGENT_CREATE_CLIENT_ID", "resolved-client")
+	_, err = m.Create(context.Background(), CreateRequest{
+		Name: "env-ref", AgentCardURL: cardURL, Enabled: &disabled,
+		RuntimeAuth: &schemas.UpstreamAuth{Type: schemas.MCPAuthTypePerUserOauth, PerUserOAuth: &schemas.AgentPerUserOAuth{ClientID: schemas.NewSecretVar("env.AGENT_CREATE_CLIENT_ID")}},
+	})
+	require.NoError(t, err)
+	require.Equal(t, "resolved-client", store.regs["env-ref"].RuntimeAuth.PerUserOAuth.ClientID.GetValue())
+}
+
 // The allowlist defaults to ["*"] on create; an update that omits a list keeps
 // the stored one, and an explicit [] is stored as written.
 func TestCallerHeaderListsDefaultAndSurviveOmittingUpdates(t *testing.T) {
