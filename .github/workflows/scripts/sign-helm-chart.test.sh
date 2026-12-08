@@ -81,8 +81,10 @@ oci_digest() {
 sig_layers() {
   local d; d="$(oci_digest "$1")"
   local tag="sha256-${d#sha256:}.sig"
-  curl -fsS -H 'Accept: application/vnd.oci.image.manifest.v1+json' \
-    "http://${REGISTRY}/v2/helm-charts/bifrost/manifests/$tag" 2>/dev/null | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["layers"]))' 2>/dev/null || echo 0
+  local manifest
+  manifest="$(curl -fsS -H 'Accept: application/vnd.oci.image.manifest.v1+json' \
+    "http://${REGISTRY}/v2/helm-charts/bifrost/manifests/$tag" 2>/dev/null)" || { echo 0; return; }
+  python3 -c 'import json,sys; print(len(json.load(sys.stdin)["layers"]))' <<< "$manifest" 2>/dev/null || echo 0
 }
 
 oci_verifies() {
