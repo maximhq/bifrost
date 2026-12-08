@@ -119,6 +119,36 @@ func GrantedAgents(g *GrantSet) []string {
 	return g.Agents
 }
 
+// GrantedRelays lists the relays g grants, by name.
+func GrantedRelays(g *GrantSet) []string {
+	if g == nil || len(g.Relays) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(g.Relays))
+	for _, r := range g.Relays {
+		out = append(out, r.Relay)
+	}
+	return out
+}
+
+// GrantedRelayRoutes lists the relay routes g grants by ID, by primary key (RelayRouteKey). A grant
+// of every route of a relay names none.
+func GrantedRelayRoutes(g *GrantSet) []string {
+	if g == nil {
+		return nil
+	}
+	var out []string
+	for _, r := range g.Relays {
+		if r.Routes.IsUnrestricted() {
+			continue
+		}
+		for _, id := range r.Routes {
+			out = append(out, RelayRouteKey(r.Relay, id))
+		}
+	}
+	return out
+}
+
 // GrantedVirtualMCPs lists the virtual MCPs assigned in g, by primary key (VirtualMCPKey).
 func GrantedVirtualMCPs(g *GrantSet) []string {
 	if g == nil || len(g.VirtualMCPIDs) == 0 {

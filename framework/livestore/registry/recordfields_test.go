@@ -2,6 +2,7 @@ package registry
 
 import (
 	"context"
+	"encoding/json"
 	"reflect"
 	"sort"
 	"strings"
@@ -259,13 +260,14 @@ func TestRecordsHoldOnlyWhatTheirLoaderFills(t *testing.T) {
 // TestEveryOtherRecordKindHoldsOnlyWhatItsLoaderFills holds the kinds
 // TestRecordsHoldOnlyWhatTheirLoaderFills does not write to the same rule: for providers, provider
 // keys, budgets, rate limits, agents, folders, prompts, prompt versions, model routers, routing
-// rules, pricing overrides, virtual MCPs, webhook endpoints and MCP user discoveries it writes rows
-// that together set every column the records are read from, through the store's own writes where
-// it has one, reads them through each kind's loader, and fails for a record field no record fills
-// unless the kind's list names it with the reason its loader leaves it empty. A record that holds
-// a configuration type declared outside the registry (a provider's config, a key) has that type's
-// fields checked apart, as the MCP client's are; a model router's settings are held to the rule by
-// configstore's round trip, and the targets, routing and hashes its loader reads with it here.
+// rules, pricing overrides, virtual MCPs, webhook endpoints, relays, relay routes and MCP user
+// discoveries it writes rows that together set every column the records are read from, through the
+// store's own writes where it has one, reads them through each kind's loader, and fails for a
+// record field no record fills unless the kind's list names it with the reason its loader leaves it
+// empty. A record that holds a configuration type declared outside the registry (a provider's
+// config, a key, a relay) has that type's fields checked apart, as the MCP client's are; a model
+// router's settings are held to the rule by configstore's round trip, and the targets, routing and
+// hashes its loader reads with it here.
 func TestEveryOtherRecordKindHoldsOnlyWhatItsLoaderFills(t *testing.T) {
 	ctx := context.Background()
 	secret := func(v string) *schemas.SecretVar { return schemas.NewSecretVar(v) }
@@ -486,6 +488,33 @@ func TestEveryOtherRecordKindHoldsOnlyWhatItsLoaderFills(t *testing.T) {
 	endpoints, err := WebhookEndpointsByID(ctx, db, []string{"wh-1"})
 	require.NoError(t, err)
 	requireLoaderFillsEveryField(t, "webhook endpoint", endpoints, nil)
+
+	require.NoError(t, store.CreateRelay(ctx, &schemas.RelayConfig{
+		Name: "search", Description: "search upstream", BaseURL: "https://search.example/api",
+		Auth:           schemas.RelayAuthConfig{Type: schemas.RelayAuthBearer},
+		Credential:     &schemas.RelayCredential{Value: secret("sk-search")},
+		ExtraHeaders:   map[string]schemas.SecretVar{"X-Tenant": *secret("tenant")},
+		Network:        &schemas.RelayNetworkConfig{TimeoutSeconds: 30},
+		ProxyConfig:    &schemas.ProxyConfig{Type: schemas.HTTPProxy, URL: secret("http://proxy.example:8080")},
+		Usage:          &schemas.RelayUsageConfig{ModelPath: "model"},
+		Streaming:      &schemas.RelayStreamingConfig{Paths: []string{"/v1/stream"}},
+		Routes:         []schemas.RelayRouteConfig{{Method: "POST", Path: "/v1/search"}},
+		SkipRouteCheck: true, IgnoreUpstreamCost: true,
+		BodyOverrides: map[string]json.RawMessage{"metadata.source": json.RawMessage(`"gateway"`)},
+	}, "relay-hash"))
+	relays, err := RelaysByName(ctx, db, []string{"search"})
+	require.NoError(t, err)
+	requireLoaderFillsEveryField(t, "relay", relays, nil)
+	relayConfigs := make([]schemas.RelayConfig, 0, len(relays))
+	for _, r := range relays {
+		relayConfigs = append(relayConfigs, r.Config)
+	}
+	requireLoaderFillsEveryField(t, "relay config", relayConfigs, nil)
+	require.Len(t, relays, 1)
+	require.Len(t, relays[0].Config.Routes, 1)
+	routes, err := RelayRoutesByID(ctx, db, []string{RelayRouteKey("search", relays[0].Config.Routes[0].ID)})
+	require.NoError(t, err)
+	requireLoaderFillsEveryField(t, "relay route", routes, nil)
 
 	router := &configstore.ModelRouter{ID: "support", Name: "Support", Description: "support traffic", ComplexityAnalyzerConfig: configstore.ComplexityAnalyzerConfig{
 		TierBoundaries: configstore.ComplexityTierBoundaries{SimpleMedium: 0.1, MediumComplex: 0.3},

@@ -442,7 +442,6 @@ type ConfigStore interface {
 	UpdateRelay(ctx context.Context, cfg *schemas.RelayConfig, configHash string) error
 	DeleteRelay(ctx context.Context, name string) error
 	GetRelayConfigHashes(ctx context.Context) (map[string]string, error)
-	GetRelayGrantedVirtualKeyIDs(ctx context.Context, name string) ([]string, error)
 
 	// Agent Gateway registration CRUD. Declared on the interface (not just the
 	// RDB implementation) so wrappers that embed ConfigStore — like the
