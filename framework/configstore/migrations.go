@@ -631,6 +631,7 @@ var configstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"add_avatar_pricing_columns"}, run: migrationAddAvatarPricingColumns},
 	{IDs: []string{"add_raw_request_response_mode_column"}, run: migrationAddRawRequestResponseModeColumn},
 	{IDs: []string{"add_rate_limit_exclude_cached_read_tokens"}, run: migrationAddRateLimitExcludeCachedReadTokens},
+	{IDs: []string{"add_agent_push_config_secret_storage_column"}, run: migrationAddAgentPushConfigSecretStorageColumn},
 }
 
 // warpLogEmbeddingColumns are the semantic-search configuration columns added
@@ -1573,6 +1574,35 @@ func migrationAddAgentPushConfigTenantColumn(ctx context.Context, db *gorm.DB, l
 		},
 		Rollback: func(*gorm.DB) error {
 			return fmt.Errorf("%s is non-rollbackable: dropping the tenant column would permanently delete the only stored copy of each push configuration's tenant", migrationName)
+		},
+	})
+}
+
+// migrationAddAgentPushConfigSecretStorageColumn adds the nullable
+// secret_storage column to config_agent_push_configs. It is DDL only: no row is
+// read or rewritten, so the table is never rewritten and the lock is held only
+// for the catalog change, with acquisition bounded by setMigrationLockTimeout.
+// Rows keep NULL until they are written again; readers classify a NULL row from
+// its stored values. Older binaries ignore the column.
+func migrationAddAgentPushConfigSecretStorageColumn(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_agent_push_config_secret_storage_column"
+	return RunSingleMigration(ctx, nil, db, logger, &migrator.Migration{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			if tx.Migrator().HasColumn(&tables.TableAgentPushConfig{}, "secret_storage") {
+				return nil
+			}
+			if err := tx.Exec("ALTER TABLE config_agent_push_configs ADD COLUMN secret_storage VARCHAR(16)").Error; err != nil {
+				return fmt.Errorf("add config_agent_push_configs.secret_storage: %w", err)
+			}
+			return nil
+		},
+		Rollback: func(*gorm.DB) error {
+			return fmt.Errorf("%s is non-rollbackable: dropping secret_storage would lose how each push registration's callback secrets are stored", migrationName)
 		},
 	})
 }
