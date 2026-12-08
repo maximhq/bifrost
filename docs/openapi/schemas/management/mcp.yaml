@@ -149,7 +149,7 @@ MCPSecretSet:
     A secret-capable value that is set, as the server reads one: a non-empty
     string; a reference object, which needs its type (env or vault) and a
     non-empty ref; or a literal object with a non-empty value, typed
-    plain_text or untyped without a ref.
+    plain_text or untyped with an empty or no ref.
   anyOf:
     - type: string
       minLength: 1
@@ -169,6 +169,8 @@ MCPSecretSet:
       then:
         not:
           required: [ref]
+          properties:
+            ref: {minLength: 1}
 
 MCPAWSSigV4Config:
   type: object

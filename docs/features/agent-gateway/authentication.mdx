@@ -601,7 +601,7 @@ Bifrost keeps the client it prepared until a registration write or a re-register
 - **Dashboard**: in the agent's sheet, select **Re-register OAuth client** and confirm.
 - **API**: `POST /api/agents/{name}/oauth/reregister`.
 
-Re-registering deletes Bifrost's record of the prepared client and the pending sign-ins, and marks the agent's active connections `needs_reauth`. The authorization server keeps the client it registered: delete it there yourself if you no longer want it. The next sign-in prepares a client for the current URL. Until then, a sign-in after the external URL changed fails with `an admin must re-register it`.
+Re-registering deletes Bifrost's record of the prepared client and the pending sign-ins, and marks the agent's active connections `needs_reauth`. The authorization server keeps the client it registered: delete it there yourself if you no longer want it. After the external URL changes, every sign-in fails with `an admin must re-register it` until you re-register. Once you do, the next sign-in prepares a client for the current URL.
 
 | Status | Meaning |
 | --- | --- |
@@ -638,7 +638,7 @@ Connecting from the dashboard's **Home** tab before a first call is a Bifrost En
 
 ### Things to know
 
-- **Stored secrets.** The client secret you enter, the client Bifrost prepares and each caller's tokens are encrypted at rest when `encryption_key` or `BIFROST_ENCRYPTION_KEY` is set. Without either, they are stored in plain text.
+- **Stored secrets.** When `encryption_key` or `BIFROST_ENCRYPTION_KEY` is set, these are encrypted at rest: the client ID and client secret you enter, the client secret of the client Bifrost prepares, and each caller's access and refresh tokens. The prepared client's other fields, its client ID included, are not encrypted. Without either key, all of them are stored in plain text.
 - **Authorization server network access.** Metadata discovery, client registration, token and refresh requests follow the MCP **OAuth Private Network Allowlist**, not `a2a_private_allowlist`, the agent's `credential_origins` or its TLS settings. An authorization server on a private address must be in that allowlist, or sign-in cannot start.
 - **Permissions (Enterprise).** Listing connections, connecting and reconnecting need **Agent Gateway** View; re-registering an agent's client needs **Agent Gateway** Update; revoking another user's connection needs **Agent Gateway** Delete. A role sees the connections its data access covers.
 - **Clusters.** Upgrade every node before registering a per-user OAuth agent. A node running an older version does not know the type and fails every call to that agent. Its MCP access reconciles also mark agent connections as needing a new sign-in, which callers then have to do again.

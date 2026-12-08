@@ -48624,7 +48624,7 @@
                                     ]
                                   },
                                   {
-                                    "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped without a ref.\n",
+                                    "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped with an empty or no ref.\n",
                                     "anyOf": [
                                       {
                                         "type": "string",
@@ -48674,7 +48674,12 @@
                                           "not": {
                                             "required": [
                                               "ref"
-                                            ]
+                                            ],
+                                            "properties": {
+                                              "ref": {
+                                                "minLength": 1
+                                              }
+                                            }
                                           }
                                         }
                                       }
@@ -48808,7 +48813,7 @@
                                   ],
                                   "properties": {
                                     "client_secret": {
-                                      "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped without a ref.\n",
+                                      "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped with an empty or no ref.\n",
                                       "anyOf": [
                                         {
                                           "type": "string",
@@ -48858,14 +48863,19 @@
                                             "not": {
                                               "required": [
                                                 "ref"
-                                              ]
+                                              ],
+                                              "properties": {
+                                                "ref": {
+                                                  "minLength": 1
+                                                }
+                                              }
                                             }
                                           }
                                         }
                                       ]
                                     },
                                     "private_key": {
-                                      "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped without a ref.\n",
+                                      "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped with an empty or no ref.\n",
                                       "anyOf": [
                                         {
                                           "type": "string",
@@ -48915,7 +48925,12 @@
                                             "not": {
                                               "required": [
                                                 "ref"
-                                              ]
+                                              ],
+                                              "properties": {
+                                                "ref": {
+                                                  "minLength": 1
+                                                }
+                                              }
                                             }
                                           }
                                         }
@@ -48933,7 +48948,7 @@
                                     ],
                                     "properties": {
                                       "client_secret": {
-                                        "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped without a ref.\n",
+                                        "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped with an empty or no ref.\n",
                                         "anyOf": [
                                           {
                                             "type": "string",
@@ -48983,7 +48998,12 @@
                                               "not": {
                                                 "required": [
                                                   "ref"
-                                                ]
+                                                ],
+                                                "properties": {
+                                                  "ref": {
+                                                    "minLength": 1
+                                                  }
+                                                }
                                               }
                                             }
                                           }
@@ -48997,7 +49017,7 @@
                                     ],
                                     "properties": {
                                       "private_key": {
-                                        "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped without a ref.\n",
+                                        "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped with an empty or no ref.\n",
                                         "anyOf": [
                                           {
                                             "type": "string",
@@ -49047,7 +49067,12 @@
                                               "not": {
                                                 "required": [
                                                   "ref"
-                                                ]
+                                                ],
+                                                "properties": {
+                                                  "ref": {
+                                                    "minLength": 1
+                                                  }
+                                                }
                                               }
                                             }
                                           }
@@ -49098,7 +49123,7 @@
                                   ],
                                   "properties": {
                                     "private_key": {
-                                      "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped without a ref.\n",
+                                      "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped with an empty or no ref.\n",
                                       "anyOf": [
                                         {
                                           "type": "string",
@@ -49148,7 +49173,12 @@
                                             "not": {
                                               "required": [
                                                 "ref"
-                                              ]
+                                              ],
+                                              "properties": {
+                                                "ref": {
+                                                  "minLength": 1
+                                                }
+                                              }
                                             }
                                           }
                                         }
@@ -49175,7 +49205,7 @@
                                   ],
                                   "properties": {
                                     "client_secret": {
-                                      "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped without a ref.\n",
+                                      "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped with an empty or no ref.\n",
                                       "anyOf": [
                                         {
                                           "type": "string",
@@ -49225,7 +49255,12 @@
                                             "not": {
                                               "required": [
                                                 "ref"
-                                              ]
+                                              ],
+                                              "properties": {
+                                                "ref": {
+                                                  "minLength": 1
+                                                }
+                                              }
                                             }
                                           }
                                         }
@@ -49395,7 +49430,7 @@
                                       ],
                                       "properties": {
                                         "external_id": {
-                                          "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped without a ref.\n",
+                                          "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped with an empty or no ref.\n",
                                           "anyOf": [
                                             {
                                               "type": "string",
@@ -49445,7 +49480,12 @@
                                                 "not": {
                                                   "required": [
                                                     "ref"
-                                                  ]
+                                                  ],
+                                                  "properties": {
+                                                    "ref": {
+                                                      "minLength": 1
+                                                    }
+                                                  }
                                                 }
                                               }
                                             }
@@ -49459,7 +49499,7 @@
                                       ],
                                       "properties": {
                                         "session_name": {
-                                          "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped without a ref.\n",
+                                          "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped with an empty or no ref.\n",
                                           "anyOf": [
                                             {
                                               "type": "string",
@@ -49509,7 +49549,12 @@
                                                 "not": {
                                                   "required": [
                                                     "ref"
-                                                  ]
+                                                  ],
+                                                  "properties": {
+                                                    "ref": {
+                                                      "minLength": 1
+                                                    }
+                                                  }
                                                 }
                                               }
                                             }
@@ -49525,7 +49570,7 @@
                                   ],
                                   "properties": {
                                     "role_arn": {
-                                      "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped without a ref.\n",
+                                      "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped with an empty or no ref.\n",
                                       "anyOf": [
                                         {
                                           "type": "string",
@@ -49575,7 +49620,12 @@
                                             "not": {
                                               "required": [
                                                 "ref"
-                                              ]
+                                              ],
+                                              "properties": {
+                                                "ref": {
+                                                  "minLength": 1
+                                                }
+                                              }
                                             }
                                           }
                                         }
@@ -50034,7 +50084,7 @@
                                     ]
                                   },
                                   {
-                                    "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped without a ref.\n",
+                                    "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped with an empty or no ref.\n",
                                     "anyOf": [
                                       {
                                         "type": "string",
@@ -50084,7 +50134,12 @@
                                           "not": {
                                             "required": [
                                               "ref"
-                                            ]
+                                            ],
+                                            "properties": {
+                                              "ref": {
+                                                "minLength": 1
+                                              }
+                                            }
                                           }
                                         }
                                       }
@@ -50218,7 +50273,7 @@
                                   ],
                                   "properties": {
                                     "client_secret": {
-                                      "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped without a ref.\n",
+                                      "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped with an empty or no ref.\n",
                                       "anyOf": [
                                         {
                                           "type": "string",
@@ -50268,14 +50323,19 @@
                                             "not": {
                                               "required": [
                                                 "ref"
-                                              ]
+                                              ],
+                                              "properties": {
+                                                "ref": {
+                                                  "minLength": 1
+                                                }
+                                              }
                                             }
                                           }
                                         }
                                       ]
                                     },
                                     "private_key": {
-                                      "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped without a ref.\n",
+                                      "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped with an empty or no ref.\n",
                                       "anyOf": [
                                         {
                                           "type": "string",
@@ -50325,7 +50385,12 @@
                                             "not": {
                                               "required": [
                                                 "ref"
-                                              ]
+                                              ],
+                                              "properties": {
+                                                "ref": {
+                                                  "minLength": 1
+                                                }
+                                              }
                                             }
                                           }
                                         }
@@ -50343,7 +50408,7 @@
                                     ],
                                     "properties": {
                                       "client_secret": {
-                                        "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped without a ref.\n",
+                                        "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped with an empty or no ref.\n",
                                         "anyOf": [
                                           {
                                             "type": "string",
@@ -50393,7 +50458,12 @@
                                               "not": {
                                                 "required": [
                                                   "ref"
-                                                ]
+                                                ],
+                                                "properties": {
+                                                  "ref": {
+                                                    "minLength": 1
+                                                  }
+                                                }
                                               }
                                             }
                                           }
@@ -50407,7 +50477,7 @@
                                     ],
                                     "properties": {
                                       "private_key": {
-                                        "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped without a ref.\n",
+                                        "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped with an empty or no ref.\n",
                                         "anyOf": [
                                           {
                                             "type": "string",
@@ -50457,7 +50527,12 @@
                                               "not": {
                                                 "required": [
                                                   "ref"
-                                                ]
+                                                ],
+                                                "properties": {
+                                                  "ref": {
+                                                    "minLength": 1
+                                                  }
+                                                }
                                               }
                                             }
                                           }
@@ -50508,7 +50583,7 @@
                                   ],
                                   "properties": {
                                     "private_key": {
-                                      "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped without a ref.\n",
+                                      "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped with an empty or no ref.\n",
                                       "anyOf": [
                                         {
                                           "type": "string",
@@ -50558,7 +50633,12 @@
                                             "not": {
                                               "required": [
                                                 "ref"
-                                              ]
+                                              ],
+                                              "properties": {
+                                                "ref": {
+                                                  "minLength": 1
+                                                }
+                                              }
                                             }
                                           }
                                         }
@@ -50585,7 +50665,7 @@
                                   ],
                                   "properties": {
                                     "client_secret": {
-                                      "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped without a ref.\n",
+                                      "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped with an empty or no ref.\n",
                                       "anyOf": [
                                         {
                                           "type": "string",
@@ -50635,7 +50715,12 @@
                                             "not": {
                                               "required": [
                                                 "ref"
-                                              ]
+                                              ],
+                                              "properties": {
+                                                "ref": {
+                                                  "minLength": 1
+                                                }
+                                              }
                                             }
                                           }
                                         }
@@ -50805,7 +50890,7 @@
                                       ],
                                       "properties": {
                                         "external_id": {
-                                          "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped without a ref.\n",
+                                          "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped with an empty or no ref.\n",
                                           "anyOf": [
                                             {
                                               "type": "string",
@@ -50855,7 +50940,12 @@
                                                 "not": {
                                                   "required": [
                                                     "ref"
-                                                  ]
+                                                  ],
+                                                  "properties": {
+                                                    "ref": {
+                                                      "minLength": 1
+                                                    }
+                                                  }
                                                 }
                                               }
                                             }
@@ -50869,7 +50959,7 @@
                                       ],
                                       "properties": {
                                         "session_name": {
-                                          "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped without a ref.\n",
+                                          "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped with an empty or no ref.\n",
                                           "anyOf": [
                                             {
                                               "type": "string",
@@ -50919,7 +51009,12 @@
                                                 "not": {
                                                   "required": [
                                                     "ref"
-                                                  ]
+                                                  ],
+                                                  "properties": {
+                                                    "ref": {
+                                                      "minLength": 1
+                                                    }
+                                                  }
                                                 }
                                               }
                                             }
@@ -50935,7 +51030,7 @@
                                   ],
                                   "properties": {
                                     "role_arn": {
-                                      "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped without a ref.\n",
+                                      "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped with an empty or no ref.\n",
                                       "anyOf": [
                                         {
                                           "type": "string",
@@ -50985,7 +51080,12 @@
                                             "not": {
                                               "required": [
                                                 "ref"
-                                              ]
+                                              ],
+                                              "properties": {
+                                                "ref": {
+                                                  "minLength": 1
+                                                }
+                                              }
                                             }
                                           }
                                         }
@@ -51455,7 +51555,7 @@
                                     ]
                                   },
                                   {
-                                    "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped without a ref.\n",
+                                    "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped with an empty or no ref.\n",
                                     "anyOf": [
                                       {
                                         "type": "string",
@@ -51505,7 +51605,12 @@
                                           "not": {
                                             "required": [
                                               "ref"
-                                            ]
+                                            ],
+                                            "properties": {
+                                              "ref": {
+                                                "minLength": 1
+                                              }
+                                            }
                                           }
                                         }
                                       }
@@ -51639,7 +51744,7 @@
                                   ],
                                   "properties": {
                                     "client_secret": {
-                                      "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped without a ref.\n",
+                                      "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped with an empty or no ref.\n",
                                       "anyOf": [
                                         {
                                           "type": "string",
@@ -51689,14 +51794,19 @@
                                             "not": {
                                               "required": [
                                                 "ref"
-                                              ]
+                                              ],
+                                              "properties": {
+                                                "ref": {
+                                                  "minLength": 1
+                                                }
+                                              }
                                             }
                                           }
                                         }
                                       ]
                                     },
                                     "private_key": {
-                                      "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped without a ref.\n",
+                                      "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped with an empty or no ref.\n",
                                       "anyOf": [
                                         {
                                           "type": "string",
@@ -51746,7 +51856,12 @@
                                             "not": {
                                               "required": [
                                                 "ref"
-                                              ]
+                                              ],
+                                              "properties": {
+                                                "ref": {
+                                                  "minLength": 1
+                                                }
+                                              }
                                             }
                                           }
                                         }
@@ -51764,7 +51879,7 @@
                                     ],
                                     "properties": {
                                       "client_secret": {
-                                        "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped without a ref.\n",
+                                        "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped with an empty or no ref.\n",
                                         "anyOf": [
                                           {
                                             "type": "string",
@@ -51814,7 +51929,12 @@
                                               "not": {
                                                 "required": [
                                                   "ref"
-                                                ]
+                                                ],
+                                                "properties": {
+                                                  "ref": {
+                                                    "minLength": 1
+                                                  }
+                                                }
                                               }
                                             }
                                           }
@@ -51828,7 +51948,7 @@
                                     ],
                                     "properties": {
                                       "private_key": {
-                                        "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped without a ref.\n",
+                                        "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped with an empty or no ref.\n",
                                         "anyOf": [
                                           {
                                             "type": "string",
@@ -51878,7 +51998,12 @@
                                               "not": {
                                                 "required": [
                                                   "ref"
-                                                ]
+                                                ],
+                                                "properties": {
+                                                  "ref": {
+                                                    "minLength": 1
+                                                  }
+                                                }
                                               }
                                             }
                                           }
@@ -51929,7 +52054,7 @@
                                   ],
                                   "properties": {
                                     "private_key": {
-                                      "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped without a ref.\n",
+                                      "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped with an empty or no ref.\n",
                                       "anyOf": [
                                         {
                                           "type": "string",
@@ -51979,7 +52104,12 @@
                                             "not": {
                                               "required": [
                                                 "ref"
-                                              ]
+                                              ],
+                                              "properties": {
+                                                "ref": {
+                                                  "minLength": 1
+                                                }
+                                              }
                                             }
                                           }
                                         }
@@ -52006,7 +52136,7 @@
                                   ],
                                   "properties": {
                                     "client_secret": {
-                                      "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped without a ref.\n",
+                                      "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped with an empty or no ref.\n",
                                       "anyOf": [
                                         {
                                           "type": "string",
@@ -52056,7 +52186,12 @@
                                             "not": {
                                               "required": [
                                                 "ref"
-                                              ]
+                                              ],
+                                              "properties": {
+                                                "ref": {
+                                                  "minLength": 1
+                                                }
+                                              }
                                             }
                                           }
                                         }
@@ -52226,7 +52361,7 @@
                                       ],
                                       "properties": {
                                         "external_id": {
-                                          "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped without a ref.\n",
+                                          "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped with an empty or no ref.\n",
                                           "anyOf": [
                                             {
                                               "type": "string",
@@ -52276,7 +52411,12 @@
                                                 "not": {
                                                   "required": [
                                                     "ref"
-                                                  ]
+                                                  ],
+                                                  "properties": {
+                                                    "ref": {
+                                                      "minLength": 1
+                                                    }
+                                                  }
                                                 }
                                               }
                                             }
@@ -52290,7 +52430,7 @@
                                       ],
                                       "properties": {
                                         "session_name": {
-                                          "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped without a ref.\n",
+                                          "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped with an empty or no ref.\n",
                                           "anyOf": [
                                             {
                                               "type": "string",
@@ -52340,7 +52480,12 @@
                                                 "not": {
                                                   "required": [
                                                     "ref"
-                                                  ]
+                                                  ],
+                                                  "properties": {
+                                                    "ref": {
+                                                      "minLength": 1
+                                                    }
+                                                  }
                                                 }
                                               }
                                             }
@@ -52356,7 +52501,7 @@
                                   ],
                                   "properties": {
                                     "role_arn": {
-                                      "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped without a ref.\n",
+                                      "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped with an empty or no ref.\n",
                                       "anyOf": [
                                         {
                                           "type": "string",
@@ -52406,7 +52551,12 @@
                                             "not": {
                                               "required": [
                                                 "ref"
-                                              ]
+                                              ],
+                                              "properties": {
+                                                "ref": {
+                                                  "minLength": 1
+                                                }
+                                              }
                                             }
                                           }
                                         }
@@ -52894,7 +53044,7 @@
                                     ]
                                   },
                                   {
-                                    "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped without a ref.\n",
+                                    "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped with an empty or no ref.\n",
                                     "anyOf": [
                                       {
                                         "type": "string",
@@ -52944,7 +53094,12 @@
                                           "not": {
                                             "required": [
                                               "ref"
-                                            ]
+                                            ],
+                                            "properties": {
+                                              "ref": {
+                                                "minLength": 1
+                                              }
+                                            }
                                           }
                                         }
                                       }
@@ -53078,7 +53233,7 @@
                                   ],
                                   "properties": {
                                     "client_secret": {
-                                      "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped without a ref.\n",
+                                      "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped with an empty or no ref.\n",
                                       "anyOf": [
                                         {
                                           "type": "string",
@@ -53128,14 +53283,19 @@
                                             "not": {
                                               "required": [
                                                 "ref"
-                                              ]
+                                              ],
+                                              "properties": {
+                                                "ref": {
+                                                  "minLength": 1
+                                                }
+                                              }
                                             }
                                           }
                                         }
                                       ]
                                     },
                                     "private_key": {
-                                      "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped without a ref.\n",
+                                      "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped with an empty or no ref.\n",
                                       "anyOf": [
                                         {
                                           "type": "string",
@@ -53185,7 +53345,12 @@
                                             "not": {
                                               "required": [
                                                 "ref"
-                                              ]
+                                              ],
+                                              "properties": {
+                                                "ref": {
+                                                  "minLength": 1
+                                                }
+                                              }
                                             }
                                           }
                                         }
@@ -53203,7 +53368,7 @@
                                     ],
                                     "properties": {
                                       "client_secret": {
-                                        "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped without a ref.\n",
+                                        "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped with an empty or no ref.\n",
                                         "anyOf": [
                                           {
                                             "type": "string",
@@ -53253,7 +53418,12 @@
                                               "not": {
                                                 "required": [
                                                   "ref"
-                                                ]
+                                                ],
+                                                "properties": {
+                                                  "ref": {
+                                                    "minLength": 1
+                                                  }
+                                                }
                                               }
                                             }
                                           }
@@ -53267,7 +53437,7 @@
                                     ],
                                     "properties": {
                                       "private_key": {
-                                        "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped without a ref.\n",
+                                        "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped with an empty or no ref.\n",
                                         "anyOf": [
                                           {
                                             "type": "string",
@@ -53317,7 +53487,12 @@
                                               "not": {
                                                 "required": [
                                                   "ref"
-                                                ]
+                                                ],
+                                                "properties": {
+                                                  "ref": {
+                                                    "minLength": 1
+                                                  }
+                                                }
                                               }
                                             }
                                           }
@@ -53368,7 +53543,7 @@
                                   ],
                                   "properties": {
                                     "private_key": {
-                                      "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped without a ref.\n",
+                                      "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped with an empty or no ref.\n",
                                       "anyOf": [
                                         {
                                           "type": "string",
@@ -53418,7 +53593,12 @@
                                             "not": {
                                               "required": [
                                                 "ref"
-                                              ]
+                                              ],
+                                              "properties": {
+                                                "ref": {
+                                                  "minLength": 1
+                                                }
+                                              }
                                             }
                                           }
                                         }
@@ -53445,7 +53625,7 @@
                                   ],
                                   "properties": {
                                     "client_secret": {
-                                      "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped without a ref.\n",
+                                      "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped with an empty or no ref.\n",
                                       "anyOf": [
                                         {
                                           "type": "string",
@@ -53495,7 +53675,12 @@
                                             "not": {
                                               "required": [
                                                 "ref"
-                                              ]
+                                              ],
+                                              "properties": {
+                                                "ref": {
+                                                  "minLength": 1
+                                                }
+                                              }
                                             }
                                           }
                                         }
@@ -53665,7 +53850,7 @@
                                       ],
                                       "properties": {
                                         "external_id": {
-                                          "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped without a ref.\n",
+                                          "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped with an empty or no ref.\n",
                                           "anyOf": [
                                             {
                                               "type": "string",
@@ -53715,7 +53900,12 @@
                                                 "not": {
                                                   "required": [
                                                     "ref"
-                                                  ]
+                                                  ],
+                                                  "properties": {
+                                                    "ref": {
+                                                      "minLength": 1
+                                                    }
+                                                  }
                                                 }
                                               }
                                             }
@@ -53729,7 +53919,7 @@
                                       ],
                                       "properties": {
                                         "session_name": {
-                                          "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped without a ref.\n",
+                                          "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped with an empty or no ref.\n",
                                           "anyOf": [
                                             {
                                               "type": "string",
@@ -53779,7 +53969,12 @@
                                                 "not": {
                                                   "required": [
                                                     "ref"
-                                                  ]
+                                                  ],
+                                                  "properties": {
+                                                    "ref": {
+                                                      "minLength": 1
+                                                    }
+                                                  }
                                                 }
                                               }
                                             }
@@ -53795,7 +53990,7 @@
                                   ],
                                   "properties": {
                                     "role_arn": {
-                                      "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped without a ref.\n",
+                                      "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped with an empty or no ref.\n",
                                       "anyOf": [
                                         {
                                           "type": "string",
@@ -53845,7 +54040,12 @@
                                             "not": {
                                               "required": [
                                                 "ref"
-                                              ]
+                                              ],
+                                              "properties": {
+                                                "ref": {
+                                                  "minLength": 1
+                                                }
+                                              }
                                             }
                                           }
                                         }
@@ -54216,7 +54416,7 @@
                             ]
                           },
                           {
-                            "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped without a ref.\n",
+                            "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped with an empty or no ref.\n",
                             "anyOf": [
                               {
                                 "type": "string",
@@ -54266,7 +54466,12 @@
                                   "not": {
                                     "required": [
                                       "ref"
-                                    ]
+                                    ],
+                                    "properties": {
+                                      "ref": {
+                                        "minLength": 1
+                                      }
+                                    }
                                   }
                                 }
                               }
@@ -54400,7 +54605,7 @@
                           ],
                           "properties": {
                             "client_secret": {
-                              "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped without a ref.\n",
+                              "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped with an empty or no ref.\n",
                               "anyOf": [
                                 {
                                   "type": "string",
@@ -54450,14 +54655,19 @@
                                     "not": {
                                       "required": [
                                         "ref"
-                                      ]
+                                      ],
+                                      "properties": {
+                                        "ref": {
+                                          "minLength": 1
+                                        }
+                                      }
                                     }
                                   }
                                 }
                               ]
                             },
                             "private_key": {
-                              "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped without a ref.\n",
+                              "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped with an empty or no ref.\n",
                               "anyOf": [
                                 {
                                   "type": "string",
@@ -54507,7 +54717,12 @@
                                     "not": {
                                       "required": [
                                         "ref"
-                                      ]
+                                      ],
+                                      "properties": {
+                                        "ref": {
+                                          "minLength": 1
+                                        }
+                                      }
                                     }
                                   }
                                 }
@@ -54525,7 +54740,7 @@
                             ],
                             "properties": {
                               "client_secret": {
-                                "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped without a ref.\n",
+                                "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped with an empty or no ref.\n",
                                 "anyOf": [
                                   {
                                     "type": "string",
@@ -54575,7 +54790,12 @@
                                       "not": {
                                         "required": [
                                           "ref"
-                                        ]
+                                        ],
+                                        "properties": {
+                                          "ref": {
+                                            "minLength": 1
+                                          }
+                                        }
                                       }
                                     }
                                   }
@@ -54589,7 +54809,7 @@
                             ],
                             "properties": {
                               "private_key": {
-                                "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped without a ref.\n",
+                                "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped with an empty or no ref.\n",
                                 "anyOf": [
                                   {
                                     "type": "string",
@@ -54639,7 +54859,12 @@
                                       "not": {
                                         "required": [
                                           "ref"
-                                        ]
+                                        ],
+                                        "properties": {
+                                          "ref": {
+                                            "minLength": 1
+                                          }
+                                        }
                                       }
                                     }
                                   }
@@ -54690,7 +54915,7 @@
                           ],
                           "properties": {
                             "private_key": {
-                              "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped without a ref.\n",
+                              "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped with an empty or no ref.\n",
                               "anyOf": [
                                 {
                                   "type": "string",
@@ -54740,7 +54965,12 @@
                                     "not": {
                                       "required": [
                                         "ref"
-                                      ]
+                                      ],
+                                      "properties": {
+                                        "ref": {
+                                          "minLength": 1
+                                        }
+                                      }
                                     }
                                   }
                                 }
@@ -54767,7 +54997,7 @@
                           ],
                           "properties": {
                             "client_secret": {
-                              "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped without a ref.\n",
+                              "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped with an empty or no ref.\n",
                               "anyOf": [
                                 {
                                   "type": "string",
@@ -54817,7 +55047,12 @@
                                     "not": {
                                       "required": [
                                         "ref"
-                                      ]
+                                      ],
+                                      "properties": {
+                                        "ref": {
+                                          "minLength": 1
+                                        }
+                                      }
                                     }
                                   }
                                 }
@@ -54987,7 +55222,7 @@
                               ],
                               "properties": {
                                 "external_id": {
-                                  "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped without a ref.\n",
+                                  "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped with an empty or no ref.\n",
                                   "anyOf": [
                                     {
                                       "type": "string",
@@ -55037,7 +55272,12 @@
                                         "not": {
                                           "required": [
                                             "ref"
-                                          ]
+                                          ],
+                                          "properties": {
+                                            "ref": {
+                                              "minLength": 1
+                                            }
+                                          }
                                         }
                                       }
                                     }
@@ -55051,7 +55291,7 @@
                               ],
                               "properties": {
                                 "session_name": {
-                                  "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped without a ref.\n",
+                                  "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped with an empty or no ref.\n",
                                   "anyOf": [
                                     {
                                       "type": "string",
@@ -55101,7 +55341,12 @@
                                         "not": {
                                           "required": [
                                             "ref"
-                                          ]
+                                          ],
+                                          "properties": {
+                                            "ref": {
+                                              "minLength": 1
+                                            }
+                                          }
                                         }
                                       }
                                     }
@@ -55117,7 +55362,7 @@
                           ],
                           "properties": {
                             "role_arn": {
-                              "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped without a ref.\n",
+                              "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped with an empty or no ref.\n",
                               "anyOf": [
                                 {
                                   "type": "string",
@@ -55167,7 +55412,12 @@
                                     "not": {
                                       "required": [
                                         "ref"
-                                      ]
+                                      ],
+                                      "properties": {
+                                        "ref": {
+                                          "minLength": 1
+                                        }
+                                      }
                                     }
                                   }
                                 }
@@ -136452,7 +136702,7 @@
               "const": true
             },
             "client_id": {
-              "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped without a ref.\n",
+              "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped with an empty or no ref.\n",
               "anyOf": [
                 {
                   "type": "string",
@@ -136502,7 +136752,12 @@
                     "not": {
                       "required": [
                         "ref"
-                      ]
+                      ],
+                      "properties": {
+                        "ref": {
+                          "minLength": 1
+                        }
+                      }
                     }
                   }
                 }
@@ -161629,7 +161884,7 @@
                     ]
                   },
                   {
-                    "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped without a ref.\n",
+                    "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped with an empty or no ref.\n",
                     "anyOf": [
                       {
                         "type": "string",
@@ -161679,7 +161934,12 @@
                           "not": {
                             "required": [
                               "ref"
-                            ]
+                            ],
+                            "properties": {
+                              "ref": {
+                                "minLength": 1
+                              }
+                            }
                           }
                         }
                       }
@@ -161813,7 +162073,7 @@
                   ],
                   "properties": {
                     "client_secret": {
-                      "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped without a ref.\n",
+                      "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped with an empty or no ref.\n",
                       "anyOf": [
                         {
                           "type": "string",
@@ -161863,14 +162123,19 @@
                             "not": {
                               "required": [
                                 "ref"
-                              ]
+                              ],
+                              "properties": {
+                                "ref": {
+                                  "minLength": 1
+                                }
+                              }
                             }
                           }
                         }
                       ]
                     },
                     "private_key": {
-                      "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped without a ref.\n",
+                      "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped with an empty or no ref.\n",
                       "anyOf": [
                         {
                           "type": "string",
@@ -161920,7 +162185,12 @@
                             "not": {
                               "required": [
                                 "ref"
-                              ]
+                              ],
+                              "properties": {
+                                "ref": {
+                                  "minLength": 1
+                                }
+                              }
                             }
                           }
                         }
@@ -161938,7 +162208,7 @@
                     ],
                     "properties": {
                       "client_secret": {
-                        "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped without a ref.\n",
+                        "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped with an empty or no ref.\n",
                         "anyOf": [
                           {
                             "type": "string",
@@ -161988,7 +162258,12 @@
                               "not": {
                                 "required": [
                                   "ref"
-                                ]
+                                ],
+                                "properties": {
+                                  "ref": {
+                                    "minLength": 1
+                                  }
+                                }
                               }
                             }
                           }
@@ -162002,7 +162277,7 @@
                     ],
                     "properties": {
                       "private_key": {
-                        "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped without a ref.\n",
+                        "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped with an empty or no ref.\n",
                         "anyOf": [
                           {
                             "type": "string",
@@ -162052,7 +162327,12 @@
                               "not": {
                                 "required": [
                                   "ref"
-                                ]
+                                ],
+                                "properties": {
+                                  "ref": {
+                                    "minLength": 1
+                                  }
+                                }
                               }
                             }
                           }
@@ -162103,7 +162383,7 @@
                   ],
                   "properties": {
                     "private_key": {
-                      "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped without a ref.\n",
+                      "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped with an empty or no ref.\n",
                       "anyOf": [
                         {
                           "type": "string",
@@ -162153,7 +162433,12 @@
                             "not": {
                               "required": [
                                 "ref"
-                              ]
+                              ],
+                              "properties": {
+                                "ref": {
+                                  "minLength": 1
+                                }
+                              }
                             }
                           }
                         }
@@ -162180,7 +162465,7 @@
                   ],
                   "properties": {
                     "client_secret": {
-                      "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped without a ref.\n",
+                      "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped with an empty or no ref.\n",
                       "anyOf": [
                         {
                           "type": "string",
@@ -162230,7 +162515,12 @@
                             "not": {
                               "required": [
                                 "ref"
-                              ]
+                              ],
+                              "properties": {
+                                "ref": {
+                                  "minLength": 1
+                                }
+                              }
                             }
                           }
                         }
@@ -162400,7 +162690,7 @@
                       ],
                       "properties": {
                         "external_id": {
-                          "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped without a ref.\n",
+                          "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped with an empty or no ref.\n",
                           "anyOf": [
                             {
                               "type": "string",
@@ -162450,7 +162740,12 @@
                                 "not": {
                                   "required": [
                                     "ref"
-                                  ]
+                                  ],
+                                  "properties": {
+                                    "ref": {
+                                      "minLength": 1
+                                    }
+                                  }
                                 }
                               }
                             }
@@ -162464,7 +162759,7 @@
                       ],
                       "properties": {
                         "session_name": {
-                          "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped without a ref.\n",
+                          "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped with an empty or no ref.\n",
                           "anyOf": [
                             {
                               "type": "string",
@@ -162514,7 +162809,12 @@
                                 "not": {
                                   "required": [
                                     "ref"
-                                  ]
+                                  ],
+                                  "properties": {
+                                    "ref": {
+                                      "minLength": 1
+                                    }
+                                  }
                                 }
                               }
                             }
@@ -162530,7 +162830,7 @@
                   ],
                   "properties": {
                     "role_arn": {
-                      "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped without a ref.\n",
+                      "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped with an empty or no ref.\n",
                       "anyOf": [
                         {
                           "type": "string",
@@ -162580,7 +162880,12 @@
                             "not": {
                               "required": [
                                 "ref"
-                              ]
+                              ],
+                              "properties": {
+                                "ref": {
+                                  "minLength": 1
+                                }
+                              }
                             }
                           }
                         }
@@ -163328,7 +163633,71 @@
             "then": {
               "required": [
                 "resource_client_id"
-              ]
+              ],
+              "properties": {
+                "resource_client_id": {
+                  "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped with an empty or no ref.\n",
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    {
+                      "type": "object",
+                      "required": [
+                        "type",
+                        "ref"
+                      ],
+                      "properties": {
+                        "type": {
+                          "enum": [
+                            "env",
+                            "vault"
+                          ]
+                        },
+                        "ref": {
+                          "type": "string",
+                          "minLength": 1
+                        }
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "required": [
+                        "value"
+                      ],
+                      "properties": {
+                        "value": {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        "type": {
+                          "const": "plain_text"
+                        }
+                      },
+                      "if": {
+                        "not": {
+                          "required": [
+                            "type"
+                          ]
+                        }
+                      },
+                      "then": {
+                        "not": {
+                          "required": [
+                            "ref"
+                          ],
+                          "properties": {
+                            "ref": {
+                              "minLength": 1
+                            }
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
             },
             "description": "The id_jag profile redeems the ID-JAG as a client of the upstream authorization server."
           },
@@ -163362,7 +163731,71 @@
             "then": {
               "required": [
                 "client_id"
-              ]
+              ],
+              "properties": {
+                "client_id": {
+                  "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped with an empty or no ref.\n",
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    {
+                      "type": "object",
+                      "required": [
+                        "type",
+                        "ref"
+                      ],
+                      "properties": {
+                        "type": {
+                          "enum": [
+                            "env",
+                            "vault"
+                          ]
+                        },
+                        "ref": {
+                          "type": "string",
+                          "minLength": 1
+                        }
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "required": [
+                        "value"
+                      ],
+                      "properties": {
+                        "value": {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        "type": {
+                          "const": "plain_text"
+                        }
+                      },
+                      "if": {
+                        "not": {
+                          "required": [
+                            "type"
+                          ]
+                        }
+                      },
+                      "then": {
+                        "not": {
+                          "required": [
+                            "ref"
+                          ],
+                          "properties": {
+                            "ref": {
+                              "minLength": 1
+                            }
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
             },
             "description": "client_id is required unless use_idp_credentials is true or the profile\nis id_jag, in which cases the exchange uses the SSO login application's\nown credentials instead.\n"
           },
