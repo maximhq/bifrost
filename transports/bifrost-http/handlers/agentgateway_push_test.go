@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -33,6 +34,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 	"github.com/valyala/fasthttp/fasthttputil"
+	"gorm.io/gorm"
 )
 
 // agentPushStore layers an in-memory push store over the registration store so
@@ -77,6 +79,11 @@ func (s *agentPushStore) GetAgentPushConfig(_ context.Context, agentName, taskID
 		}
 	}
 	return nil, nil
+}
+
+// GetAgentPushConfigMetadata returns the config as GetAgentPushConfig does.
+func (s *agentPushStore) GetAgentPushConfigMetadata(ctx context.Context, agentName, taskID, configID string) (*schemas.AgentPushConfig, error) {
+	return s.GetAgentPushConfig(ctx, agentName, taskID, configID)
 }
 
 func (s *agentPushStore) GetAgentPushConfigByIngressTokenHash(_ context.Context, agentName, hash string) (*schemas.AgentPushConfig, error) {
@@ -1071,4 +1078,75 @@ func TestAgentGatewayPushMakesNoVaultCallsForPushColumns(t *testing.T) {
 	require.Zero(t, stores, "push secrets must never be written to the vault")
 	require.Zero(t, resolves, "push secrets must never be read from the vault")
 	require.Zero(t, removes, "push secrets must never be removed from the vault")
+}
+
+// pushSecretColumnRead matches a SELECT that loads every column or a push
+// secret column.
+var pushSecretColumnRead = regexp.MustCompile("(?i)select\\s+\\*|\\btoken\\b|auth_credentials")
+
+// TestAgentGatewayPushMetadataReadsLoadNoSecretColumns pins that protocol get
+// and list, the management list and the ingress lookup read push
+// configuration metadata only: none of their queries selects the token or
+// callback credentials columns.
+func TestAgentGatewayPushMetadataReadsLoadNoSecretColumns(t *testing.T) {
+	for _, wrapped := range []bool{false, true} {
+		t.Run(fmt.Sprintf("store-wrapper=%v", wrapped), func(t *testing.T) {
+			testMetadataReadsLoadNoSecretColumns(t, wrapped)
+		})
+	}
+}
+
+// testMetadataReadsLoadNoSecretColumns runs the metadata projection check with
+// the manager given the concrete store or an embedding wrapper.
+func testMetadataReadsLoadNoSecretColumns(t *testing.T, wrapped bool) {
+	usePushEncryptionKey(t, "push-secret-test-encryption-key")
+	g := startConfigStorePushGatewayWith(t, wrapped)
+	ctx := context.Background()
+	taskID, configID := g.registerPush(t, "jsonrpc", false, "cfg-meta", a2a.PushConfig{URL: g.callbackURL + "/meta", Token: "meta-token", Auth: &a2a.PushAuthInfo{Scheme: "Bearer", Credentials: "meta-credentials"}})
+	upstream := g.upstreamToken(t, taskID, configID)
+
+	var mu sync.Mutex
+	var phase string
+	captured := map[string][]string{}
+	require.NoError(t, g.store.DB().Callback().Query().After("gorm:query").Register("test:capture_push_selects", func(tx *gorm.DB) {
+		if tx.Statement == nil || tx.Statement.Table != pushVaultTable {
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if phase != "" {
+			captured[phase] = append(captured[phase], tx.Statement.SQL.String())
+		}
+	}))
+	setPhase := func(p string) {
+		mu.Lock()
+		phase = p
+		mu.Unlock()
+	}
+
+	setPhase("protocol get")
+	_, err := g.clients["jsonrpc"].GetTaskPushConfig(ctx, &a2a.GetTaskPushConfigRequest{TaskID: taskID, ID: configID})
+	require.NoError(t, err)
+	setPhase("protocol list")
+	_, err = g.clients["jsonrpc"].ListTaskPushConfigs(ctx, &a2a.ListTaskPushConfigRequest{TaskID: taskID})
+	require.NoError(t, err)
+	setPhase("management list")
+	_, _, err = g.manager.ListStoredPushConfigs(ctx, schemas.AgentPushConfigQuery{AgentNames: []string{"push-store"}, Limit: 25})
+	require.NoError(t, err)
+	setPhase("ingress")
+	g.pushEvent(t, upstream, taskID)
+	setPhase("")
+	g.waitForDeliveryTo(t, "/meta")
+
+	mu.Lock()
+	defer mu.Unlock()
+	for _, p := range []string{"protocol get", "protocol list", "management list", "ingress"} {
+		require.NotEmpty(t, captured[p], "%s: no push configuration query was captured", p)
+		for _, sql := range captured[p] {
+			if p == "ingress" && !strings.Contains(sql, "ingress_token_hash") {
+				continue // the relay's delivery read may overlap the ingress phase
+			}
+			require.False(t, pushSecretColumnRead.MatchString(sql), "%s loads secret columns: %s", p, sql)
+		}
+	}
 }

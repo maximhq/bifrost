@@ -1388,6 +1388,11 @@ func (m *MockConfigStore) GetAgentPushConfig(ctx context.Context, agentName, tas
 	return nil, nil
 }
 
+// GetAgentPushConfigMetadata returns the config as GetAgentPushConfig does.
+func (m *MockConfigStore) GetAgentPushConfigMetadata(ctx context.Context, agentName, taskID, configID string) (*schemas.AgentPushConfig, error) {
+	return nil, nil
+}
+
 func (m *MockConfigStore) GetAgentPushConfigByIngressTokenHash(ctx context.Context, agentName, hash string) (*schemas.AgentPushConfig, error) {
 	return nil, nil
 }
