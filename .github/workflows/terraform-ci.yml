@@ -89,6 +89,11 @@ jobs:
       - name: Check resources planned inside nested modules
         run: bash terraform/modules/bifrost/tests/nested_plan.test.sh
 
+      # The tfvars samples set no image_tag, so copying one keeps the example's
+      # default image, and they show the pinned form as a comment.
+      - name: Check the example tfvars samples
+        run: bash terraform/examples/examples.test.sh
+
       - name: Run the platform-module tests
         working-directory: terraform/modules/bifrost
         run: |

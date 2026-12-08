@@ -385,6 +385,10 @@ for rel in ("examples/k8s/examples/values-ingress-named.yaml", "examples/k8s/exa
     owned[rel] = str(((yaml.safe_load((root / rel).read_text()) or {}).get("image") or {}).get("tag"))
 for name, image in bifrost_images.items():
     owned[f"{compose_rel} ({name})"] = str(image).split(":", 1)[-1]
+# The tfvars samples show the pinned form only as a commented line.
+for rel in tfvars_samples:
+    m = re.search(r'^#\s*image_tag\s*=\s*"([^"]*)"', (root / rel).read_text(), re.M)
+    owned[rel] = m.group(1) if m else None
 differing = {k: v for k, v in owned.items() if v != pin}
 if pin is None or differing:
     fail(f"PIN-SAME: deploy/image-tag holds {pin!r}; pins that differ: {differing}")
