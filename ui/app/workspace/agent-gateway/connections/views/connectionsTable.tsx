@@ -8,6 +8,7 @@ import {
 	AlertDialogHeader,
 	AlertDialogTitle,
 } from "@/components/ui/alertDialog";
+import { PIN_SHADOW_RIGHT } from "@/components/table/columnPinning";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
@@ -101,17 +102,17 @@ export function ConnectionsTable({
 
 	return (
 		<>
-			<Table containerClassName="h-full overflow-auto" className="w-full min-w-[1140px] table-fixed" data-testid="agent-connections-table">
+			<Table containerClassName="h-full overflow-auto" className="w-full" data-testid="agent-connections-table">
 				<TableHeader className="bg-muted sticky top-0 z-20">
 					<TableRow>
-						<TableHead className="w-[180px] font-semibold">{t("filters.agent")}</TableHead>
-						<TableHead className="w-[200px] font-semibold">{t("agentGateway.connections.owner")}</TableHead>
-						<TableHead className="w-[150px] font-semibold">{t("filters.status")}</TableHead>
-						<TableHead className="w-[200px] font-semibold">{t("agentGateway.connections.scopes")}</TableHead>
-						<TableHead className="w-[130px] font-semibold">{t("agentGateway.connections.expires")}</TableHead>
-						<TableHead className="w-[130px] font-semibold">{t("agentGateway.connections.lastRefreshed")}</TableHead>
-						<TableHead className="w-[130px] font-semibold">{t("agentGateway.connections.created")}</TableHead>
-						<TableHead className="w-[220px]" />
+						<TableHead className="font-semibold">{t("filters.agent")}</TableHead>
+						<TableHead className="font-semibold">{t("agentGateway.connections.owner")}</TableHead>
+						<TableHead className="font-semibold">{t("filters.status")}</TableHead>
+						<TableHead className="font-semibold">{t("agentGateway.connections.scopes")}</TableHead>
+						<TableHead className="font-semibold">{t("agentGateway.connections.expires")}</TableHead>
+						<TableHead className="font-semibold">{t("agentGateway.connections.lastRefreshed")}</TableHead>
+						<TableHead className="font-semibold">{t("agentGateway.connections.created")}</TableHead>
+						<TableHead className={`bg-muted sticky right-0 z-10 ${PIN_SHADOW_RIGHT}`} />
 					</TableRow>
 				</TableHeader>
 				<TableBody>
@@ -135,14 +136,10 @@ export function ConnectionsTable({
 						connections.map((connection) => {
 							const owner = ownerName(connection);
 							return (
-								<TableRow
-									key={connection.id}
-									className="hover:bg-muted/50 transition-colors"
-									data-testid={`agent-connections-row-${connection.id}`}
-								>
-									<TableCell className="truncate font-medium">{connection.agent_name}</TableCell>
+								<TableRow key={connection.id} className="group" data-testid={`agent-connections-row-${connection.id}`}>
+									<TableCell className="max-w-[240px] truncate font-medium">{connection.agent_name}</TableCell>
 									<TableCell>
-										<div className="truncate text-sm">{owner ?? EMPTY_VALUE}</div>
+										<div className="max-w-[220px] truncate text-sm">{owner ?? EMPTY_VALUE}</div>
 										<div className="text-muted-foreground text-xs">
 											{connection.auth_mode === "vk" ? t("labels.virtualKey") : t("labels.user")}
 										</div>
@@ -150,13 +147,15 @@ export function ConnectionsTable({
 									<TableCell>
 										<StatusBadge connection={connection} />
 									</TableCell>
-									<TableCell className="truncate font-mono text-xs" title={connection.scopes?.join(" ")}>
+									<TableCell className="max-w-[240px] truncate font-mono text-xs" title={connection.scopes?.join(" ")}>
 										{connection.scopes?.length ? connection.scopes.join(" ") : EMPTY_VALUE}
 									</TableCell>
 									<TableCell className="text-muted-foreground text-sm">{relativeTime(connection.expires_at)}</TableCell>
 									<TableCell className="text-muted-foreground text-sm">{relativeTime(connection.last_refreshed_at)}</TableCell>
 									<TableCell className="text-muted-foreground text-sm">{relativeTime(connection.created_at)}</TableCell>
-									<TableCell>
+									<TableCell
+										className={`group-hover:bg-muted dark:bg-card dark:group-hover:bg-muted sticky right-0 z-10 bg-white ${PIN_SHADOW_RIGHT}`}
+									>
 										<div className="flex justify-end gap-2">
 											{connection.can_reconnect ? (
 												<Button
