@@ -4139,6 +4139,7 @@
                       "bulkSyncInterval": { "$ref": "#/$defs/scim_bulk_sync_interval" },
                       "minSessionDuration": { "$ref": "#/$defs/scim_min_session_duration" },
                       "disableClaimMerge": { "$ref": "#/$defs/scim_disable_claim_merge" },
+                      "skipUsersWithoutRole": { "$ref": "#/$defs/scim_skip_users_without_role" },
                       "authProxy": { "$ref": "#/$defs/scim_auth_proxy" },
                       "claimScimAttributes": { "$ref": "#/$defs/scim_claim_attributes" },
                       "provisioningToken": { "$ref": "#/$defs/scim_provisioning_token" }
@@ -4234,6 +4235,7 @@
                       "bulkSyncInterval": { "$ref": "#/$defs/scim_bulk_sync_interval" },
                       "minSessionDuration": { "$ref": "#/$defs/scim_min_session_duration" },
                       "disableClaimMerge": { "$ref": "#/$defs/scim_disable_claim_merge" },
+                      "skipUsersWithoutRole": { "$ref": "#/$defs/scim_skip_users_without_role" },
                       "authProxy": { "$ref": "#/$defs/scim_auth_proxy" },
                       "claimScimAttributes": { "$ref": "#/$defs/scim_claim_attributes" },
                       "provisioningToken": { "$ref": "#/$defs/scim_provisioning_token" }
@@ -4318,6 +4320,7 @@
                       "bulkSyncInterval": { "$ref": "#/$defs/scim_bulk_sync_interval" },
                       "minSessionDuration": { "$ref": "#/$defs/scim_min_session_duration" },
                       "disableClaimMerge": { "$ref": "#/$defs/scim_disable_claim_merge" },
+                      "skipUsersWithoutRole": { "$ref": "#/$defs/scim_skip_users_without_role" },
                       "authProxy": { "$ref": "#/$defs/scim_auth_proxy" },
                       "claimScimAttributes": { "$ref": "#/$defs/scim_claim_attributes" }
                     },
@@ -4400,6 +4403,7 @@
                       "bulkSyncInterval": { "$ref": "#/$defs/scim_bulk_sync_interval" },
                       "minSessionDuration": { "$ref": "#/$defs/scim_min_session_duration" },
                       "disableClaimMerge": { "$ref": "#/$defs/scim_disable_claim_merge" },
+                      "skipUsersWithoutRole": { "$ref": "#/$defs/scim_skip_users_without_role" },
                       "authProxy": { "$ref": "#/$defs/scim_auth_proxy" },
                       "claimScimAttributes": { "$ref": "#/$defs/scim_claim_attributes" }
                     },
@@ -4497,6 +4501,7 @@
                       "bulkSyncInterval": { "$ref": "#/$defs/scim_bulk_sync_interval" },
                       "minSessionDuration": { "$ref": "#/$defs/scim_min_session_duration" },
                       "disableClaimMerge": { "$ref": "#/$defs/scim_disable_claim_merge" },
+                      "skipUsersWithoutRole": { "$ref": "#/$defs/scim_skip_users_without_role" },
                       "authProxy": { "$ref": "#/$defs/scim_auth_proxy" },
                       "claimScimAttributes": { "$ref": "#/$defs/scim_claim_attributes" }
                     },
@@ -4611,6 +4616,7 @@
                       "bulkSyncInterval": { "$ref": "#/$defs/scim_bulk_sync_interval" },
                       "minSessionDuration": { "$ref": "#/$defs/scim_min_session_duration" },
                       "disableClaimMerge": { "$ref": "#/$defs/scim_disable_claim_merge" },
+                      "skipUsersWithoutRole": { "$ref": "#/$defs/scim_skip_users_without_role" },
                       "authProxy": { "$ref": "#/$defs/scim_auth_proxy" },
                       "claimScimAttributes": { "$ref": "#/$defs/scim_claim_attributes" },
                       "provisioningToken": { "$ref": "#/$defs/scim_provisioning_token" }
@@ -4704,6 +4710,7 @@
                       "bulkSyncInterval": { "$ref": "#/$defs/scim_bulk_sync_interval" },
                       "minSessionDuration": { "$ref": "#/$defs/scim_min_session_duration" },
                       "disableClaimMerge": { "$ref": "#/$defs/scim_disable_claim_merge" },
+                      "skipUsersWithoutRole": { "$ref": "#/$defs/scim_skip_users_without_role" },
                       "authProxy": { "$ref": "#/$defs/scim_auth_proxy" },
                       "claimScimAttributes": { "$ref": "#/$defs/scim_claim_attributes" },
                       "provisioningToken": { "$ref": "#/$defs/scim_provisioning_token" }
@@ -12185,6 +12192,11 @@
       "type": "boolean",
       "default": false,
       "description": "Treat the IdP's tokens as complete. When true, an attribute a token leaves out is removed instead of keeping its last known value. A missing role attribute removes the user's role, whether a token or a directory sync record leaves it out (a sign-in is also refused). Attributes a failed provider lookup could not read are still kept. The login-only auth proxy is unaffected. Defaults to false. Inert in SCIM-only claims mode."
+    },
+    "scim_skip_users_without_role": {
+      "type": "boolean",
+      "default": false,
+      "description": "Directory sync skips creating or restoring a user no attribute mapping gives a role, and ignores an import's default role. Users who already exist are not affected. Defaults to false (such users are created without a role, or with the default role picked for a Sync users run). Not used when SCIM Provisioning is on."
     },
     "scim_attribute_business_unit_mappings": {
       "type": "array",

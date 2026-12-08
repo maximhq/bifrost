@@ -1666,6 +1666,11 @@ bifrost:
       # # Attributes a failed provider lookup could not read are still kept. Default false.
       # disableClaimMerge: false
       #
+      # # Skip users without a role (Enterprise). Shared across every provider above: directory sync
+      # # does not create or restore a user no attribute mapping gives a role, and ignores an import's
+      # # default role. Users who already exist are not affected. Default false.
+      # skipUsersWithoutRole: false
+      #
       # # Token exchange hosts (Enterprise). Shared across every provider above: hosts besides the
       # # issuer's own that an MCP client's token exchange may be sent to through its
       # # tokenExchange.authorizationServerUrl. Bare host names, with a port only when needed.
