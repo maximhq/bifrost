@@ -566,6 +566,13 @@ const (
 	// and VirtualKey() for nil.
 	BifrostContextKeyGovernanceVirtualKeyName BifrostContextKey = "bifrost-governance-virtual-key-name"
 
+	// bool (set by governance - DO NOT SET THIS MANUALLY). True when access settled on a resolved
+	// virtual key. Providers then accept a caller-named storage location (read or written with the
+	// key's own cloud credentials) only when a key lists it, or lists none and sets allow_any_bucket.
+	// Read it with RestrictsCallerStorageLocations. No public writer sets or clears it, at any time;
+	// only RestrictCallerStorageLocations turns it on, never off.
+	BifrostContextKeyRestrictCallerStorageLocations BifrostContextKey = "bifrost-restrict-caller-storage-locations"
+
 	// string (the team ID (set by governance - DO NOT SET THIS MANUALLY))
 	//
 	// Deprecated: use ctx.Grant().Identity().Teams()[0].ID instead, checking Grant() and Identity()
