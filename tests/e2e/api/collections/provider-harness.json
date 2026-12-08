@@ -598,7 +598,9 @@
           "script": {
             "type": "text/javascript",
             "exec": [
-              "if (!pm.environment.get('gnaniConfigured')) { console.info('SKIP Gnani live harness: GNANI_API_KEY is unset'); pm.execution.skipRequest(); }"
+              "if (!pm.environment.get('gnaniConfigured')) { console.info('SKIP Gnani live harness: GNANI_API_KEY is unset'); pm.execution.skipRequest(); }",
+              "const vk = pm.environment.get('bifrostVirtualKey');",
+              "if (vk) { pm.request.headers.upsert({ key: 'x-bf-vk', value: vk }); }"
             ]
           }
         }
