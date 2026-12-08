@@ -63,7 +63,6 @@ jobs:
       PERPLEXITY_API_KEY: ${{ secrets.PERPLEXITY_API_KEY }}
       SGL_API_KEY: ${{ secrets.SGL_API_KEY }}
       CEREBRAS_API_KEY: ${{ secrets.CEREBRAS_API_KEY }}
-      GNANI_API_KEY: ${{ secrets.GNANI_API_KEY }}
       MINIMAX_API_KEY: ${{ secrets.MINIMAX_API_KEY }}
       SONIOX_API_KEY: ${{ secrets.SONIOX_API_KEY }}
       BYTEPLUS_API_KEY: ${{ secrets.BYTEPLUS_API_KEY }}
@@ -107,7 +106,6 @@ jobs:
             aiplatform.googleapis.com:443
             api.anthropic.com:443
             api.cerebras.ai:443
-            api.vachana.ai:443
             api.minimax.io:443
             api.soniox.com:443
             tts-rt.soniox.com:443
