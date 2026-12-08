@@ -249,7 +249,7 @@ curl -X POST http://localhost:8080/api/agents \
   }'
 ```
 
-Responses mask every token-exchange secret (`client_id`, `client_secret`, `resource_client_id`, `resource_client_secret`, `resource_private_key`) as `<REDACTED>`. Send a masked value back on an update to keep the stored secret. For the ID-JAG profile, changing `audience`, `resource_token_endpoint` or `resource_assertion_audience` requires resending the resource client secret or private key, since the stored one was never paired with the new target. Secrets are encrypted at rest when `encryption_key` or `BIFROST_ENCRYPTION_KEY` is set.
+Responses mask every token-exchange secret (`client_id`, `client_secret`, `resource_client_id`, `resource_client_secret`, `resource_private_key`) as `<REDACTED>`. Send a masked value back on an update to keep the stored secret. For the ID-JAG profile, changing `audience`, `resource_token_endpoint` or `resource_assertion_audience` requires resending the resource client secret or private key, since the stored one was never paired with the new target. Secrets are encrypted at rest when `encryption_key` or `BIFROST_ENCRYPTION_KEY` is set; an agent saved before the key was set keeps them in plain text until it is saved again.
 </Tab>
 <Tab title="config.json">
 ```json
@@ -423,7 +423,7 @@ curl -X POST http://localhost:8080/api/agents \
   }'
 ```
 
-Responses mask `client_id` and `client_secret` as `<REDACTED>`. Send a masked value back on an update to keep the stored one. Secrets are encrypted at rest when `encryption_key` or `BIFROST_ENCRYPTION_KEY` is set.
+Responses mask `client_id` and `client_secret` as `<REDACTED>`. Send a masked value back on an update to keep the stored one. **Stored secrets** under **Things to know** below says what is encrypted at rest.
 </Tab>
 <Tab title="config.json">
 ```json
@@ -601,7 +601,7 @@ Bifrost keeps the client it prepared until a registration write or a re-register
 - **Dashboard**: in the agent's sheet, select **Re-register OAuth client** and confirm.
 - **API**: `POST /api/agents/{name}/oauth/reregister`.
 
-Re-registering deletes Bifrost's record of the prepared client and the pending sign-ins, and marks the agent's active connections `needs_reauth`. The authorization server keeps the client it registered: delete it there yourself if you no longer want it. After the external URL changes, every sign-in fails with `an admin must re-register it` until you re-register. Once you do, the next sign-in prepares a client for the current URL.
+Re-registering deletes Bifrost's record of the prepared client and the pending sign-ins, and marks the agent's active connections `needs_reauth`. The authorization server keeps the client it registered: delete it there yourself if you no longer want it. If Bifrost had prepared a client before the external URL changed, every sign-in fails with `an admin must re-register it` until you re-register; once you do, the next sign-in prepares a client for the current URL. An agent with no prepared client yet needs no re-register: its first sign-in prepares one for the current URL.
 
 | Status | Meaning |
 | --- | --- |
@@ -638,7 +638,7 @@ Connecting from the dashboard's **Home** tab before a first call is a Bifrost En
 
 ### Things to know
 
-- **Stored secrets.** When `encryption_key` or `BIFROST_ENCRYPTION_KEY` is set, these are encrypted at rest: the client ID and client secret you enter, the client secret of the client Bifrost prepares, and each caller's access and refresh tokens. The prepared client's other fields, its client ID included, are not encrypted. Without either key, all of them are stored in plain text.
+- **Stored secrets.** When `encryption_key` or `BIFROST_ENCRYPTION_KEY` is set, these are encrypted at rest: the client ID and client secret you enter, as stored on the agent's registration; the client secret of the client Bifrost prepares; and each caller's access and refresh tokens. The prepared client keeps its own copy of the client ID, one you entered included, and that copy and its other fields are not encrypted. An agent saved before the key was set keeps its client ID and secret in plain text until it is saved again. Without either key, all of them are stored in plain text.
 - **Authorization server network access.** Metadata discovery, client registration, token and refresh requests follow the MCP **OAuth Private Network Allowlist**, not `a2a_private_allowlist`, the agent's `credential_origins` or its TLS settings. An authorization server on a private address must be in that allowlist, or sign-in cannot start.
 - **Permissions (Enterprise).** Listing connections, connecting and reconnecting need **Agent Gateway** View; re-registering an agent's client needs **Agent Gateway** Update; revoking another user's connection needs **Agent Gateway** Delete. A role sees the connections its data access covers.
 - **Clusters.** Upgrade every node before registering a per-user OAuth agent. A node running an older version does not know the type and fails every call to that agent. Its MCP access reconciles also mark agent connections as needing a new sign-in, which callers then have to do again.
