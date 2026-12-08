@@ -1375,11 +1375,21 @@ func (m *MockConfigStore) SaveAgentPushConfig(ctx context.Context, config *schem
 	return nil
 }
 
+// PrepareAgentPushConfig returns a save that stores config as SaveAgentPushConfig does.
+func (m *MockConfigStore) PrepareAgentPushConfig(config *schemas.AgentPushConfig) (func(ctx context.Context) error, error) {
+	return func(context.Context) error { return nil }, nil
+}
+
 func (m *MockConfigStore) BindAgentPushConfigTask(ctx context.Context, agentName, ingressTokenHash, pendingTaskID, taskID string) error {
 	return nil
 }
 
 func (m *MockConfigStore) GetAgentPushConfig(ctx context.Context, agentName, taskID, configID string) (*schemas.AgentPushConfig, error) {
+	return nil, nil
+}
+
+// GetAgentPushConfigMetadata returns the config as GetAgentPushConfig does.
+func (m *MockConfigStore) GetAgentPushConfigMetadata(ctx context.Context, agentName, taskID, configID string) (*schemas.AgentPushConfig, error) {
 	return nil, nil
 }
 

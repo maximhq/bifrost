@@ -34,6 +34,18 @@ resource "terraform_data" "validate_aws_service" {
       condition     = !var.generate_secrets || contains(["ecs", "eks"], var.service)
       error_message = "generate_secrets is supported for service = \"ecs\" and service = \"eks\" only."
     }
+    precondition {
+      condition     = !var.ecs_enable_https || (var.service == "ecs" && var.create_load_balancer)
+      error_message = "ecs_enable_https requires service = \"ecs\" and create_load_balancer = true."
+    }
+    precondition {
+      condition     = !var.ecs_enable_https || trimspace(coalesce(var.certificate_arn, " ")) != ""
+      error_message = "ecs_enable_https requires certificate_arn (an ACM certificate in the deployment region); it is missing or blank."
+    }
+    precondition {
+      condition     = !var.ecs_enable_https || var.ecs_https_hostname != null
+      error_message = "ecs_enable_https requires ecs_https_hostname, the name certificate_arn covers and that points at the ALB."
+    }
   }
 }
 
@@ -84,6 +96,10 @@ resource "aws_internet_gateway" "this" {
   })
 }
 
+# The module's own subnets are public: the ALB and, with assign_public_ip, the
+# ECS tasks or EKS nodes run there and reach provider APIs without a NAT
+# gateway. Pass existing_subnet_ids for private subnets.
+#trivy:ignore:AWS-0164
 resource "aws_subnet" "public" {
   count = local.create_subnets ? length(local.azs) : 0
 
@@ -174,17 +190,44 @@ resource "aws_vpc_security_group_ingress_rule" "load_balancer_http" {
   tags = var.tags
 }
 
-resource "aws_vpc_security_group_egress_rule" "load_balancer_all_outbound" {
-  count = local.create_load_balancer_sg ? 1 : 0
+resource "aws_vpc_security_group_ingress_rule" "load_balancer_https" {
+  count = local.create_load_balancer_sg && var.ecs_enable_https ? 1 : 0
 
   security_group_id = aws_security_group.load_balancer[0].id
-  description       = "Allow all outbound traffic"
-  cidr_ipv4         = "0.0.0.0/0"
-  ip_protocol       = "-1"
+  description       = "Allow inbound HTTPS to the load balancer listener"
+  cidr_ipv4         = var.allowed_cidr
+  from_port         = 443
+  to_port           = 443
+  ip_protocol       = "tcp"
 
   tags = var.tags
 }
 
+# Open unless restrict_load_balancer_egress is set, which scopes it to the task
+# group on container_port. Switching between the two replaces the rule (a CIDR
+# and a security group destination), so the new rule is created before the old
+# one is deleted and the load balancer keeps an egress rule throughout.
+#trivy:ignore:AWS-0104
+resource "aws_vpc_security_group_egress_rule" "load_balancer_all_outbound" {
+  count = local.create_load_balancer_sg ? 1 : 0
+
+  security_group_id            = aws_security_group.load_balancer[0].id
+  description                  = var.restrict_load_balancer_egress ? "Allow the load balancer to reach the container port" : "Allow all outbound traffic"
+  cidr_ipv4                    = var.restrict_load_balancer_egress ? null : "0.0.0.0/0"
+  referenced_security_group_id = var.restrict_load_balancer_egress ? aws_security_group.this[0].id : null
+  ip_protocol                  = var.restrict_load_balancer_egress ? "tcp" : "-1"
+  from_port                    = var.restrict_load_balancer_egress ? var.container_port : null
+  to_port                      = var.restrict_load_balancer_egress ? var.container_port : null
+
+  tags = var.tags
+
+  lifecycle {
+    create_before_destroy = true
+  }
+}
+
+# The gateway calls provider APIs at addresses it cannot know in advance.
+#trivy:ignore:AWS-0104
 resource "aws_vpc_security_group_egress_rule" "all_outbound" {
   count = local.create_security_groups ? 1 : 0
 
@@ -341,6 +384,18 @@ module "ecs" {
   autoscaling_cpu_threshold    = var.autoscaling_cpu_threshold
   autoscaling_memory_threshold = var.autoscaling_memory_threshold
 
+  # HTTPS on the ALB (opt-in). Only the flag decides which resources exist, so
+  # a certificate created in the same apply is fine. The certificate is read
+  # only when HTTPS is on, and through validate_aws_service: everything that
+  # uses it waits for that check, so a missing or blank certificate is reported
+  # once, by its precondition (at apply for a value not known earlier).
+  enable_https    = var.ecs_enable_https
+  https_hostname  = var.ecs_https_hostname
+  certificate_arn = var.ecs_enable_https && terraform_data.validate_aws_service.input == null ? var.certificate_arn : null
+
+  # The HTTPS listener, and the port 80 redirect behind it, wait for these.
+  https_ingress_rule_ids = aws_vpc_security_group_ingress_rule.load_balancer_https[*].id
+
   # The task reads the runtime secret through valueFrom at start. Only the
   # secret ARN flows in through local.managed_secrets, so wait explicitly for
   # the JSON version and the execution-role policy that reads it; otherwise the
@@ -397,6 +452,10 @@ module "eks" {
   node_count           = var.node_count
   node_machine_type    = var.node_machine_type
   volume_size_gb       = var.volume_size_gb
+
+  # API endpoint access of a managed cluster
+  endpoint_public_access = var.endpoint_public_access
+  public_access_cidrs    = var.public_access_cidrs
 
   # Features
   create_load_balancer         = var.create_load_balancer

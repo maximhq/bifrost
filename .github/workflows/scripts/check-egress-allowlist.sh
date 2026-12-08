@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Two guards on harden-runner egress allowlists:
+# Three guards on harden-runner egress allowlists:
 #
 #   1. every job that runs apt-get under `egress-policy: block` allowlists the
 #      Ubuntu APT hosts it will need;
 #   2. every job that runs the provider harness allowlists each external host
 #      the harness will dial - see the second python block for why that is not
-#      the same set as "the hosts the collection sends requests to".
+#      the same set as "the hosts the collection sends requests to";
+#   3. every job that signs with cosign allowlists the Sigstore hosts.
 #
 # harden-runner's `egress-policy: block` drops every destination absent from
 # `allowed-endpoints`, so a job that shells out to `apt-get update` fails at the
@@ -28,6 +29,8 @@ WORKFLOW_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 REPO_ROOT="$(cd "${WORKFLOW_DIR}/../.." && pwd)"
 export REPO_ROOT
 
+# Every guard runs, whatever the others found; the exit status is the worst.
+STATUS=0
 if [[ $# -gt 0 ]]; then
   FILES=("$@")
 else
@@ -35,7 +38,7 @@ else
   while IFS= read -r f; do FILES+=("$f"); done < <(find "${WORKFLOW_DIR}" -maxdepth 1 -name '*.yml' -o -maxdepth 1 -name '*.yaml' | sort)
 fi
 
-python3 - "${FILES[@]}" <<'PY'
+python3 - "${FILES[@]}" <<'PY' || STATUS=1
 import sys
 import yaml
 
@@ -164,7 +167,7 @@ PY
 # provider fetches, which depends on per-provider API shape and would silently
 # get it wrong. Forcing a human to say which one it is cannot.
 
-python3 - "${FILES[@]}" <<'PY'
+python3 - "${FILES[@]}" <<'PY' || STATUS=1
 import json
 import os
 import re
@@ -178,7 +181,8 @@ REPO_ROOT = os.environ["REPO_ROOT"]
 # EGRESS_CHECK_COLLECTION points the check at another copy of the collection (the
 # runner lib tests use it to prove a host reached through the selection is required).
 COLLECTION = os.environ.get("EGRESS_CHECK_COLLECTION") or os.path.join(REPO_ROOT, "tests/e2e/api/collections/provider-harness.json")
-PROVIDER_CONFIG = os.path.join(REPO_ROOT, "tests/integrations/python/config.json")
+# EGRESS_CHECK_PROVIDER_CONFIG does the same for the seeded provider config.
+PROVIDER_CONFIG = os.environ.get("EGRESS_CHECK_PROVIDER_CONFIG") or os.path.join(REPO_ROOT, "tests/integrations/python/config.json")
 
 # A missing input means this check verified nothing, which must be an error and
 # not a silent pass - that is the exact failure mode the REPO_ROOT export fixes.
@@ -246,37 +250,222 @@ NOT_DIALLED_HOSTS = {
     "www.progressiverobot.com": "web_search_result URL replayed as history; nothing fetches it",
     "www.virten.net": "web_search_result URL replayed as history; nothing fetches it",
     "runware.ai": "doc link in a folder description",
+    "ai.google.dev": "doc link in a folder or request description",
+    "code.claude.com": "doc link in a folder description",
+    "learn.microsoft.com": "doc link in a test script comment",
+    # Identifiers inside request bodies that name a format, not a server.
+    "www.w3.org": "SSML xmlns namespace URI in Azure speech bodies; namespaces are names, not fetches",
+    "www.ietf.org": "RTP header-extension URI on an SDP extmap line in WebRTC offers; an identifier, not a fetch",
+    "petstore3.swagger.io": "servers URL in inline OpenAPI specs; an openapi MCP client is served in-process and calls its base URL only for a tool call, and no case calls a petstore tool",
+    # Header values the gateway compares and never dials.
+    "evil.example": "an Origin or forwarded-host header value; a header, not a URL anyone fetches",
+    "inspector.example.com": "an Origin header value on a CORS preflight; a header, not a URL anyone fetches",
+    "unlisted.example": "a redirect_uri in an OAuth client registration Bifrost refuses with a 400; the server never calls a redirect URI",
+    "other-mcp.invalid": "the resource a local fixture advertises in its protected resource metadata; compared, never dialled",
+    # Configurations Bifrost refuses, or stores without dialling.
+    "auth.example.invalid": "OAuth URLs in an MCP client create Bifrost refuses with a 400 before connecting",
+    "mcp.example.invalid": "MCP connection_string in a client create Bifrost refuses with a 400 before connecting",
+    "idp.example": "token_url of provider key configs Bifrost refuses at save with a 400",
+    "harness-endpoint-guard.example.invalid": "Azure key endpoint in an update Bifrost refuses with a 401",
+    "harness-plugin-guard.example.invalid": "otel collector_url in a disabled plugin config Bifrost refuses with a 401",
+    "harness-credential-guard.example.invalid": "token_url inside a Vertex credential JSON; the key that stores it is disabled and serves only an unused model",
+    "harness-lib-installed.invalid": "connection_url of an MCP library entry, which is a catalog row Bifrost stores without connecting",
+    # Deliberately unresolvable - negative tests assert the failure path.
+    "does-not-resolve.invalid": "reserved .invalid TLD; the case asserts Bifrost refuses an unresolvable MCP target",
+    "dbx-fixture-workspace.invalid": "reserved .invalid TLD; the case asserts the Databricks token request to it fails",
+    # Fetched by the provider's own server-side tooling, never by Bifrost.
+    "does-not-exist-h150.invalid": "OpenAI-hosted MCP tool server_url; OpenAI calls the MCP server",
+    "mcp.deepwiki.com": "remote MCP server URL on Anthropic mcp_servers and OpenAI Responses mcp tools; the provider calls it",
+    "www.wikipedia.org": "Gemini urlContext target named in a prompt; Google fetches the page",
+    "does-not-exist-h146.search.windows.net": "Azure On Your Data search endpoint; Azure OpenAI calls the search service",
+    "replace-me.search.windows.net": "placeholder default of the azureSearchEndpoint collection variable; Azure OpenAI calls the search service",
 }
 
-HOST_RE = re.compile(r"https?://([A-Za-z0-9._-]+\.[A-Za-z]{2,})")
+# NOT_DIALLED_HOSTS exempts a host only where it is named: a description, a comment, a
+# request's header or body value, a config value, an assertion. A host that is a request's
+# URL, or a literal in a script outside its comments and assertions, is dialled by the
+# runner and always counts; see always_dialled. Scripts pass pm.sendRequest destinations
+# through variables (BASE, FX, req), so any executable literal is treated as a destination.
+
+# The Vertex AWS workload identity exchange (core/providers/vertex/awsfederation.go). Every
+# AWS federated credential trades its AWS identity at Google STS; it calls IAM Credentials
+# only to impersonate a service account (a non-empty service_account_email on
+# aws_workload_identity, or service_account_impersonation_url in an AWS external_account
+# JSON). Both hosts are built in Go, so they are required from what a job configures
+# (federation_hosts), not from the source.
+GCP_STS_HOST = "sts.googleapis.com"
+GCP_IAM_CREDENTIALS_HOST = "iamcredentials.googleapis.com"
+# A credential federates from AWS when it sets the aws_workload_identity key field (in a
+# body, or built in a script) or is an external_account whose credential_source.environment_id
+# is AWS; it impersonates when its service_account_email or service_account_impersonation_url
+# has a value other than an empty string or null. Detection reads the text of each credential
+# (credential_units), so a field name a script assembles at run time is not detected.
+EMPTY_VALUE = r"""\\*["']?\s*:\s*(?:\\*["']\\*["']|null\b|undefined\b)"""
+FEDERATION_RE = re.compile(r"\baws_workload_identity\b(?!" + EMPTY_VALUE + r")|\benvironment_id\W{1,40}aws")
+IMPERSONATION_RE = re.compile(r"\b(?:service_account_email|service_account_impersonation_url)\b(?!" + EMPTY_VALUE + ")")
+# Credentials a job reads from a secret (env.VERTEX_CREDENTIALS, ADC) are invisible here, so a
+# job whose Vertex credentials federate from AWS says so in its job-level env:
+#   VERTEX_AUTH_EGRESS: aws-federation                (STS)
+#   VERTEX_AUTH_EGRESS: aws-federation-impersonation  (STS and IAM Credentials)
+# Unset, or none, means the job's Vertex credentials need neither host. Only the job's env
+# is read; a step that sets it fails the check.
+VERTEX_AUTH_DECLARATION = "VERTEX_AUTH_EGRESS"
+VERTEX_AUTH_HOSTS = {
+    "none": set(),
+    "aws-federation": {GCP_STS_HOST},
+    "aws-federation-impersonation": {GCP_STS_HOST, GCP_IAM_CREDENTIALS_HOST},
+}
+VARIABLE_RE = re.compile(r"\{\{([^{}]+)\}\}")
+
+
+def collection_variables(collection):
+    """A collection's variables whose value is a string, by key."""
+    return {v.get("key"): v["value"] for v in collection.get("variable") or [] if isinstance(v, dict) and isinstance(v.get("value"), str)}
+
+
+def resolve_variables(text, variables):
+    """text with each {{var}} the collection defines replaced by its value, nested ones too."""
+    for _ in range(5):
+        resolved = VARIABLE_RE.sub(lambda m: variables.get(m.group(1).strip(), m.group(0)), text)
+        if resolved == text:
+            break
+        text = resolved
+    return text
+
+
+def credential_dicts(node):
+    """Every object under a parsed JSON value that holds a credential of its own: one with
+    an aws_workload_identity or auth_credentials field."""
+    found = []
+    if isinstance(node, dict):
+        if "aws_workload_identity" in node or "auth_credentials" in node:
+            found.append(node)
+        else:
+            for child in node.values():
+                found += credential_dicts(child)
+    elif isinstance(node, list):
+        for child in node:
+            found += credential_dicts(child)
+    return found
+
+
+def decoded(node):
+    """A parsed JSON value with every string that is itself a JSON object or array replaced
+    by what it parses to (auth_credentials holds a credential JSON as a string), so a
+    credential reads the same however its text is spaced or escaped."""
+    if isinstance(node, dict):
+        return {k: decoded(v) for k, v in node.items()}
+    if isinstance(node, list):
+        return [decoded(v) for v in node]
+    if isinstance(node, str) and node.lstrip()[:1] in ("{", "["):
+        try:
+            return decoded(json.loads(node))
+        except ValueError:
+            return node
+    return node
+
+
+def model_entry_matches(entry, model):
+    """Whether a key's models entry matches a model name, as schemas.MatchEntry does: a
+    case-insensitive exact match, or a full case-insensitive match of a "regex:" pattern.
+    The gateway matches with RE2, so a pattern Python cannot read the same way counts as a
+    match and its key is never dropped: one Python cannot compile, and one with a POSIX
+    bracket class ("[:"), which Python compiles to something else."""
+    if not isinstance(entry, str) or not entry.startswith("regex:"):
+        return str(entry).lower() == model.lower()
+    if "[:" in entry:
+        return True
+    try:
+        return re.fullmatch(entry[len("regex:"):], model, re.IGNORECASE) is not None
+    except re.error:
+        return True
+
+
+def key_serves(key, models):
+    """Whether a seeded key can serve one of the selected models: "*", an entry that matches
+    the model (model_entry_matches), or one of its aliases. Every key serves when models is
+    empty (no selection)."""
+    allowed = key.get("models") or ["*"]
+    if not models or "*" in allowed or models & set(key.get("aliases") or {}):
+        return True
+    return any(model_entry_matches(entry, model) for entry in allowed for model in models)
+
+
+def credential_units(text, selected_models=None):
+    """Splits a harness source into texts that each hold one credential, so fields of
+    different keys never combine.
+
+    The seeded provider config gives one text per key (in a scoped job, only the keys that
+    serve the selected models, as configured_endpoints picks them). A Postman collection
+    gives, with its variables resolved: each credential object of a request body that
+    parses as JSON, or the whole request when none is found; each script; and each
+    collection variable, which a script may read. Any other text is one unit.
+    """
+    try:
+        doc = json.loads(text)
+    except ValueError:
+        return [text]
+    if isinstance(doc, dict) and isinstance(doc.get("providers"), dict):
+        return [
+            json.dumps(decoded(key))
+            for provider, entry in doc["providers"].items()
+            for key in (entry or {}).get("keys") or []
+            if selected_models is None or key_serves(key, selected_models.get(provider))
+        ]
+    if not isinstance(doc, dict) or "item" not in doc:
+        return [text]
+    variables = collection_variables(doc)
+    units = [json.dumps(decoded(resolve_variables(value, variables))) for value in variables.values()]
+
+    def walk(node):
+        if isinstance(node, list):
+            for child in node:
+                walk(child)
+        elif isinstance(node, dict):
+            request = node.get("request")
+            if request is not None:
+                body = request.get("body") if isinstance(request, dict) else None
+                raw = resolve_variables(body.get("raw") or "", variables) if isinstance(body, dict) and isinstance(body.get("raw"), str) else ""
+                try:
+                    credentials = credential_dicts(json.loads(raw))
+                except ValueError:
+                    credentials = []
+                units.extend(json.dumps(decoded(c)) for c in credentials)
+                if not credentials:
+                    units.append(resolve_variables(json.dumps(request), variables))
+            for event in node.get("event") or []:
+                units.append(resolve_variables(json.dumps(event), variables))
+            walk(node.get("item"))
+
+    walk(doc)
+    return units
+
+
+def federation_hosts(texts, declaration, selected_models=None):
+    """Returns (hosts, problems): the Google token exchange hosts a job needs for the AWS
+    federation its harness sources configure (texts, read one credential at a time) or its
+    job env declares (declaration, the VERTEX_AUTH_EGRESS value or None)."""
+    hosts, problems = set(), []
+    for text in texts:
+        for unit in credential_units(text, selected_models):
+            if FEDERATION_RE.search(unit):
+                hosts.add(GCP_STS_HOST)
+                if IMPERSONATION_RE.search(unit):
+                    hosts.add(GCP_IAM_CREDENTIALS_HOST)
+    if declaration is not None:
+        if declaration not in VERTEX_AUTH_HOSTS:
+            problems.append(f"a known {VERTEX_AUTH_DECLARATION} value (got {declaration!r}; use one of {', '.join(sorted(VERTEX_AUTH_HOSTS))}, or leave it unset)")
+        else:
+            hosts |= VERTEX_AUTH_HOSTS[declaration]
+    return hosts, problems
+
+
 # {{var}} placeholders resolve at run time from secrets; the concrete hosts they
 # expand to (regional Bedrock/Vertex endpoints) cannot be known statically, so
 # they are out of scope here and stay a manual review item.
 TEMPLATED = re.compile(r"\{\{")
-
-
-def hosts_in(path):
-    if not os.path.exists(path):
-        return set()
-    with open(path, encoding="utf-8") as fh:
-        return hosts_in_text(fh.read())
-
-
-def hosts_in_text(raw):
-    """Literal hosts in raw text, skipping URLs whose authority is a {{var}} template."""
-    found = set()
-    for line in raw.splitlines():
-        if TEMPLATED.search(line):
-            # Strip only URLs whose AUTHORITY is templated -- those expand to hosts that
-            # cannot be known statically. A literal host with a templated PATH
-            # ("https://files.example.com/{{file_id}}") still dials a knowable host and
-            # must stay in the census, or the validator passes a blocked-egress job that
-            # harden-runner will then kill at the request. Excluding "/" from the span
-            # before the placeholder is what draws that line.
-            line = re.sub(r"https?://[^\s\"'/]*\{\{[^\s\"']*", " ", line)
-        for m in HOST_RE.finditer(line):
-            found.add(m.group(1))
-    return found
+ENDPOINT_RE = re.compile(r"(https?)://([A-Za-z0-9._-]+\.[A-Za-z]{2,})(?::([0-9]+))?")
+DEFAULT_PORTS = {"http": "80", "https": "443"}
 
 
 # Provider endpoints Bifrost builds in Go rather than reading from config, which
@@ -289,6 +478,9 @@ GO_HOST_SUFFIXES = (".googleapis.com", ".amazonaws.com", ".api.aws")
 
 
 def hosts_in_go(root):
+    """host:port endpoints (the scheme's default port when none is written) of the Go-built
+    provider hosts under root/core/providers on the cloud-provider domains, minus the exempt
+    names and the token exchange hosts federation_hosts requires from what a job configures."""
     found = set()
     providers_dir = os.path.join(root, "core", "providers")
     for dirpath, _, filenames in os.walk(providers_dir):
@@ -297,32 +489,195 @@ def hosts_in_go(root):
                 continue
             with open(os.path.join(dirpath, name), encoding="utf-8", errors="ignore") as fh:
                 text = fh.read()
-            for m in HOST_RE.finditer(text):
-                host = m.group(1)
-                if host.endswith(GO_HOST_SUFFIXES):
-                    found.add(host)
+            for scheme, host, port in ENDPOINT_RE.findall(text):
+                if host.endswith(GO_HOST_SUFFIXES) and host not in NOT_DIALLED_HOSTS and host not in (GCP_STS_HOST, GCP_IAM_CREDENTIALS_HOST):
+                    found.add(f"{host}:{port or DEFAULT_PORTS[scheme]}")
     return found
-
-
-def dialled(hosts):
-    """Drops the exempt and loopback names from a census."""
-    return {h for h in hosts if h not in NOT_DIALLED_HOSTS and h != "localhost"}
-
-
-ENDPOINT_RE = re.compile(r"(https?)://([A-Za-z0-9._-]+\.[A-Za-z]{2,})(?::([0-9]+))?")
-DEFAULT_PORTS = {"http": "80", "https": "443"}
 
 
 def endpoints_in_text(raw):
     """Literal host:port endpoints in raw text (the scheme's default port when none is
-    written), skipping URLs whose authority is a {{var}} template, as hosts_in does."""
+    written), minus the exempt and loopback names, skipping URLs whose authority is a
+    {{var}} template."""
     found = set()
     for line in raw.splitlines():
         if TEMPLATED.search(line):
+            # Strip only URLs whose AUTHORITY is templated. A literal host with a templated
+            # PATH still dials a knowable host, so the span before {{ excludes "/".
             line = re.sub(r"https?://[^\s\"'/]*\{\{[^\s\"']*", " ", line)
         for scheme, host, port in ENDPOINT_RE.findall(line):
             if host not in NOT_DIALLED_HOSTS and host != "localhost":
                 found.add(f"{host}:{port or DEFAULT_PORTS[scheme]}")
+    return found
+
+
+SCRIPT_COMMENT_LINE = re.compile(r"^\s*(//|/\*|\*)")
+ASSERTION_CALL = re.compile(r"\bpm\.(expect|test)\(")
+STRING_LITERAL = re.compile(r"""\s*("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`)""")
+CHAINED_MEMBER = re.compile(r"\s*\.\s*[A-Za-z_$][\w$]*")
+# A request a script sends: pm.sendRequest, the harness wrapper the augmenter rewrites it to,
+# and fetch.
+FETCH_CALL = re.compile(r"(?:\bpm\.sendRequest|\b__bfSend|\bfetch)\(")
+
+
+def call_end(text, start):
+    """Index just past the parenthesis that closes the one opened at text[start], reading
+    over string literals; len(text) when it never closes."""
+    depth, i, quote = 0, start, None
+    while i < len(text):
+        ch = text[i]
+        if quote:
+            if ch == "\\":
+                i += 1
+            elif ch == quote:
+                quote = None
+        elif ch in "\"'`":
+            quote = ch
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return len(text)
+
+
+def string_free(text, strings=True):
+    """text with the inside of every string literal and every /* */ and // comment blanked,
+    quotes read as call_end reads them, so a search of it finds only what is code. A ${...}
+    substitution of a template literal is code and stays, with its own strings blanked; a
+    comment marker inside a string is part of the string. Offsets match text. With
+    strings=False only the comments are blanked and the string literals stay."""
+    out, quote, i = list(text), None, 0
+    while i < len(text):
+        ch = text[i]
+        if quote:
+            if ch == quote:
+                quote = None
+            elif quote == "`" and text.startswith("${", i):
+                end = call_end(text.replace("{", "(").replace("}", ")"), i + 1)
+                out[i + 2:end - 1] = string_free(text[i + 2:end - 1], strings)
+                i = end - 1
+            else:
+                out[i] = " " if strings else ch
+                if ch == "\\" and i + 1 < len(text):
+                    i += 1
+                    out[i] = " " if strings else text[i]
+        elif ch in "\"'`":
+            quote = ch
+        elif text.startswith(("/*", "//"), i):
+            end = text.find("*/", i + 2) + 2 if text[i + 1] == "*" else text.find("\n", i)
+            end = len(text) if end < i + 2 else end
+            out[i:end] = " " * (end - i)
+            i = end - 1
+        i += 1
+    return "".join(out)
+
+
+def fetch_calls(text):
+    """The request calls inside text (FETCH_CALL), each with its arguments read through
+    without_assertions: what an assertion's arguments run before the assertion does. A call
+    written inside a string literal is a value, not a call, and a comment inside a call is
+    not part of what it sends."""
+    code, out, pos = string_free(text), [], 0
+    while True:
+        m = FETCH_CALL.search(code, pos)
+        if m is None:
+            return " ".join(out)
+        pos = call_end(text, m.end() - 1)
+        out.append(without_assertions(string_free(text[m.start():pos], strings=False)))
+
+
+def executable_script(lines):
+    """A script's text without what only names a host: comment lines, each pm.expect(...)
+    call with the matcher chain after it, and the name argument of each pm.test(...). The
+    rest stays, so a fetch on the line of an assertion, inside a test callback, or evaluated
+    in an assertion's arguments counts."""
+    return without_assertions("\n".join(line for line in lines if isinstance(line, str) and not SCRIPT_COMMENT_LINE.search(line)))
+
+
+def without_assertions(text):
+    """text with each assertion reduced to the requests its arguments send; see executable_script."""
+    out, pos = [], 0
+    while True:
+        m = ASSERTION_CALL.search(text, pos)
+        if m is None:
+            return "".join(out) + text[pos:]
+        out.append(text[pos:m.end()])
+        if m.group(1) == "test":
+            name = STRING_LITERAL.match(text, m.end())
+            pos = name.end() if name else m.end()
+            continue
+        pos = call_end(text, m.end() - 1)
+        out.append(fetch_calls(text[m.end():pos]))
+        while True:
+            member = CHAINED_MEMBER.match(text, pos)
+            if member is None:
+                break
+            pos = member.end()
+            if text[pos:pos + 1] == "(":
+                pos = call_end(text, pos)
+
+
+def request_url(request, variables):
+    """A Postman request's URL as one string with the collection variables resolved: its
+    raw form when it has one, else built from the url object's protocol, host, port and
+    path. None when the request has no URL."""
+    url = request.get("url") if isinstance(request, dict) else None
+    if isinstance(url, dict):
+        if isinstance(url.get("raw"), str) and url["raw"]:
+            url = url["raw"]
+        else:
+            host = url.get("host") or ""
+            host = ".".join(str(h) for h in host) if isinstance(host, list) else str(host)
+            path = url.get("path") or ""
+            path = "/".join(str(p) for p in path) if isinstance(path, list) else str(path)
+            port = f":{url['port']}" if url.get("port") else ""
+            url = f"{url.get('protocol') or 'http'}://{host}{port}/{path.lstrip('/')}" if host else None
+    return resolve_variables(url, variables) if isinstance(url, str) else None
+
+
+def always_dialled(raw):
+    """host:port endpoints a collection's runner dials whatever NOT_DIALLED_HOSTS says: the
+    authority of every request URL (request_url; a URL without a scheme is http, as Postman
+    sends it) and every literal URL in the executable text of a script (executable_script).
+    Loopback names are dropped; an authority still templated after the collection variables
+    resolve stays unknown, as does anything in a URL's path or query."""
+    collection = json.loads(raw)
+    variables = collection_variables(collection)
+    found = set()
+
+    def add(text, authority_only=False):
+        matches = [ENDPOINT_RE.match(text)] if authority_only else ENDPOINT_RE.finditer(text)
+        for m in matches:
+            if m and m.group(2) != "localhost":
+                found.add(f"{m.group(2)}:{m.group(3) or DEFAULT_PORTS[m.group(1)]}")
+
+    def walk(node):
+        if isinstance(node, list):
+            for child in node:
+                walk(child)
+            return
+        if not isinstance(node, dict):
+            return
+        url = request_url(node.get("request"), variables)
+        if url:
+            url = url.strip()
+            url = url if re.match(r"https?://", url) else "http://" + url
+            # An authority still templated anywhere (its port included) is unknown.
+            if "{{" not in re.match(r"https?://([^/?#]*)", url).group(1):
+                add(url, authority_only=True)
+        for event in node.get("event") or []:
+            script = (event or {}).get("script") or {}
+            lines = script.get("exec") or []
+            text = executable_script(lines.split("\n") if isinstance(lines, str) else lines)
+            add(re.sub(r"https?://[^\s\"'/]*\{\{[^\s\"']*", " ", text))
+        for key, child in node.items():
+            if key not in ("request", "event"):
+                walk(child)
+
+    walk(collection)
     return found
 
 
@@ -399,8 +754,7 @@ def configured_endpoints(provider, config, models, declared):
     """
     found, problems = set(), []
     for key in (config.get("providers") or {}).get(provider, {}).get("keys") or []:
-        allowed = key.get("models") or ["*"]
-        if models and "*" not in allowed and not (models & (set(allowed) | set(key.get("aliases") or {}))):
+        if not key_serves(key, models):
             continue
         for name, value in key.items():
             if not name.endswith("_key_config") or not isinstance(value, dict):
@@ -449,15 +803,19 @@ def scoped_census(manifest_rel):
     with open(PROVIDER_CONFIG, encoding="utf-8") as fh:
         endpoints |= endpoints_in_text(fh.read())
     selected_models = {}
+    selected_texts = []
     with tempfile.TemporaryDirectory(prefix="egress-scope-") as workdir:
         for path in runner_selection(manifest_rel, workdir):
             with open(path, encoding="utf-8") as fh:
                 raw = fh.read()
-            endpoints |= endpoints_in_text(raw)
+            endpoints |= endpoints_in_text(raw) | always_dialled(raw)
+            selected_texts.append(raw)
             for provider, model in MODEL_FIELD_RE.findall(raw):
                 selected_models.setdefault(provider, set()).add(model)
     with open(PROVIDER_CONFIG, encoding="utf-8") as fh:
-        config = json.load(fh)
+        config_text = fh.read()
+    config = json.loads(config_text)
+    selected_texts.append(config_text)
     for pillar in manifest.get("pillars") or []:
         if pillar.get("harness") == "relay":
             continue
@@ -477,10 +835,18 @@ def scoped_census(manifest_rel):
             host = entry.rsplit(":", 1)[0]
             if ":" not in entry or not any(re.search(p, host) for p in (pillar.get("hosts") or []) + (pillar.get("token_hosts") or [])):
                 problems.append(f"pillar {pillar.get('key')} endpoint {entry} (must be host:port and match one of its host patterns)")
-    return endpoints, problems
+    return endpoints, problems, selected_texts, selected_models
 
 
-required = dialled(hosts_in(COLLECTION) | hosts_in(PROVIDER_CONFIG) | hosts_in_go(REPO_ROOT))
+with open(COLLECTION, encoding="utf-8") as fh:
+    COLLECTION_TEXT = fh.read()
+with open(PROVIDER_CONFIG, encoding="utf-8") as fh:
+    PROVIDER_CONFIG_TEXT = fh.read()
+# Every source names the scheme of its URL (a request, a script fetch, a URL the gateway
+# downloads from a body, a config value, a Go-built endpoint), so the full census holds each
+# to its exact host:port entry, as the scoped one does: another port of the host is no entry.
+required_endpoints = endpoints_in_text(COLLECTION_TEXT) | endpoints_in_text(PROVIDER_CONFIG_TEXT) | hosts_in_go(REPO_ROOT) | always_dialled(COLLECTION_TEXT)
+required = {e.rsplit(":", 1)[0] for e in required_endpoints}
 scoped = {}
 
 failures = []
@@ -522,20 +888,31 @@ for path in sys.argv[1:]:
             continue
 
         checked += 1
-        allowed = {
-            entry.rsplit(":", 1)[0]
-            for entry in (with_block.get("allowed-endpoints") or "").split()
-        }
+        declaration = (job.get("env") or {}).get(VERTEX_AUTH_DECLARATION)
+        declaration = None if declaration is None else str(declaration).strip()
+        misplaced = [
+            f"a job-level {VERTEX_AUTH_DECLARATION} (step {step.get('name') or step.get('id') or index + 1!r} sets it; only the job's env is read)"
+            for index, step in enumerate(steps)
+            if isinstance(step, dict) and VERTEX_AUTH_DECLARATION in (step.get("env") or {})
+        ]
+        entries = set((with_block.get("allowed-endpoints") or "").split())
         if markers <= set(SCOPED_HARNESS):
-            entries = set((with_block.get("allowed-endpoints") or "").split())
-            missing = []
+            missing, texts, models = [], [], {}
             for manifest_rel in sorted({SCOPED_HARNESS[m] for m in markers}):
                 if manifest_rel not in scoped:
                     scoped[manifest_rel] = scoped_census(manifest_rel)
-                job_endpoints, problems = scoped[manifest_rel]
+                job_endpoints, problems, selected_texts, selected_models = scoped[manifest_rel]
+                texts += selected_texts
+                for provider, names in selected_models.items():
+                    models.setdefault(provider, set()).update(names)
                 missing += sorted(e for e in job_endpoints if e not in entries) + problems
+            exchange, problems = federation_hosts(texts, declaration, models)
+            missing += sorted(e for e in (f"{h}:443" for h in exchange) if e not in entries and e not in missing) + problems
         else:
-            missing = sorted(h for h in required if h not in allowed)
+            exchange, problems = federation_hosts((COLLECTION_TEXT, PROVIDER_CONFIG_TEXT), declaration)
+            exact = required_endpoints | {f"{h}:443" for h in exchange}
+            missing = sorted(e for e in exact if e not in entries) + problems
+        missing += misplaced
         if missing:
             failures.append((path, job_name, missing))
 
@@ -582,7 +959,7 @@ PY
 # Jobs that hold keys for other reasons (release, plugin, docker-image tests)
 # dial only the providers they use, so they are not held to every default host.
 
-python3 - "${FILES[@]}" <<'PY'
+python3 - "${FILES[@]}" <<'PY' || STATUS=1
 import os
 import re
 import sys
@@ -673,3 +1050,47 @@ if failures:
 
 print(f"OK: all {checked} provider-suite blocked-egress job(s) allowlist their providers' default hosts.")
 PY
+
+# ---------------------------------------------------------------------------
+# 3. Sigstore hosts
+# ---------------------------------------------------------------------------
+# Keyless cosign signing asks Fulcio for a certificate, records the signature
+# in Rekor and reads the trust root from the TUF CDN. Under egress-policy: block
+# a job missing any of them fails at signing time, which only a release shows.
+python3 - "${FILES[@]}" <<'PY' || STATUS=1
+import re, sys
+import yaml
+
+SIGSTORE_HOSTS = ("fulcio.sigstore.dev:443", "rekor.sigstore.dev:443", "tuf-repo-cdn.sigstore.dev:443")
+COSIGN_RUN = re.compile(r"(^|[\s/;&|(])cosign\s+(sign|verify|attest)")
+SIGNING_SCRIPTS = ("sign-helm-chart.sh", "sign-docker-image.sh", "release-manifest.sh sign")
+
+failures, checked = [], 0
+for path in sys.argv[1:]:
+    with open(path) as fh:
+        doc = yaml.safe_load(fh) or {}
+    for job_name, job in (doc.get("jobs") or {}).items():
+        steps = [s for s in (job or {}).get("steps") or [] if isinstance(s, dict)]
+        runs = [s.get("run") or "" for s in steps]
+        signs = (any("sigstore/cosign-installer" in (s.get("uses") or "") for s in steps)
+                 or any(COSIGN_RUN.search(r) or any(x in r for x in SIGNING_SCRIPTS) for r in runs))
+        harden = next((s for s in steps if "step-security/harden-runner" in (s.get("uses") or "")), None)
+        if not signs or harden is None:
+            continue
+        with_block = harden.get("with") or {}
+        if str(with_block.get("egress-policy", "")).strip() != "block":
+            continue
+        checked += 1
+        allowed = set((with_block.get("allowed-endpoints") or "").split())
+        missing = [h for h in SIGSTORE_HOSTS if h not in allowed]
+        if missing:
+            failures.append((path, job_name, missing))
+
+for path, job_name, missing in failures:
+    print(f"FAIL {path} :: job '{job_name}' signs with cosign under egress-policy: block "
+          f"but omits {', '.join(missing)}", file=sys.stderr)
+if failures:
+    sys.exit(1)
+print(f"OK: all {checked} signing blocked-egress job(s) allowlist the Sigstore hosts.")
+PY
+exit "$STATUS"
