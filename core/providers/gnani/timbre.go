@@ -2,6 +2,7 @@ package gnani
 
 import (
 	"fmt"
+
 	"github.com/bytedance/sonic"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
@@ -11,8 +12,8 @@ type timbreAudioConfig struct {
 	Container   string `json:"container"`
 	SampleRate  int    `json:"sample_rate,omitempty"`
 	Encoding    string `json:"encoding,omitempty"`
-	NumChannels int    `json:"num_channels,omitempty"`
-	SampleWidth int    `json:"sample_width,omitempty"`
+	NumChannels *int   `json:"num_channels,omitempty"`
+	SampleWidth *int   `json:"sample_width,omitempty"`
 	Bitrate     string `json:"bitrate,omitempty"`
 }
 type timbreRequest struct {
@@ -47,13 +48,35 @@ func (a *timbreAudioConfig) validate() error {
 	default:
 		return fmt.Errorf("unsupported Timbre sample rate %d", a.SampleRate)
 	}
-	if (a.NumChannels != 0 && a.NumChannels != 1) || (a.SampleWidth != 0 && a.SampleWidth != 2) {
-		return fmt.Errorf("expected mono, 16-bit audio for Timbre")
+	if a.NumChannels != nil && (*a.NumChannels < 1 || *a.NumChannels > 8) {
+		return fmt.Errorf("number of Timbre audio channels must be between 1 and 8")
+	}
+	if a.SampleWidth != nil && (*a.SampleWidth < 1 || *a.SampleWidth > 4) {
+		return fmt.Errorf("sample width must be 1 to 4 bytes for Timbre")
+	}
+	switch a.Encoding {
+	case "":
+	case "linear_pcm", "pcm_s16le":
+		if a.Container != "raw" && a.Container != "wav" {
+			if a.Encoding != "linear_pcm" {
+				return fmt.Errorf("pcm_s16le requires raw or wav")
+			}
+			a.Encoding = "" // compressed containers select their own codec
+		}
+	case "pcm_mulaw", "pcm_alaw":
+		if a.Container != "raw" {
+			return fmt.Errorf("%s requires the raw container", a.Encoding)
+		}
+		a.Container, a.Encoding = a.Encoding[4:], ""
+	case "oggopus":
+		if a.Container != "raw" && a.Container != "ogg" {
+			return fmt.Errorf("oggopus requires raw or ogg")
+		}
+		a.Container, a.Encoding = "ogg", ""
+	default:
+		return fmt.Errorf("unsupported Timbre encoding %q", a.Encoding)
 	}
 	if a.Container == "mulaw" || a.Container == "alaw" {
-		if a.SampleRate != 0 && a.SampleRate != 8000 {
-			return fmt.Errorf("%s requires 8000 Hz", a.Container)
-		}
 		a.SampleRate = 8000
 	}
 	if a.Bitrate != "" {
@@ -66,16 +89,7 @@ func (a *timbreAudioConfig) validate() error {
 			return fmt.Errorf("unsupported mp3 bitrate %q", a.Bitrate)
 		}
 	}
-	if a.Encoding != "" {
-		switch a.Encoding {
-		case "linear_pcm":
-			if a.Container != "wav" && a.Container != "raw" {
-				return fmt.Errorf("linear_pcm requires wav or raw")
-			}
-		default:
-			return fmt.Errorf("use the container field to select a compressed encoding")
-		}
-	}
+
 	return nil
 }
 
@@ -131,15 +145,16 @@ func timbreOptions(req *schemas.BifrostSpeechRequest) (*timbreRequest, error) {
 		audio.Container = timbreContainer(p.ResponseFormat)
 	} else {
 		audio.Container = timbreContainer(audio.Container)
-		if p.ResponseFormat != "" && timbreContainer(p.ResponseFormat) != audio.Container {
-			return nil, fmt.Errorf("response_format conflicts with audio_config.container")
-		}
+
 	}
 	if audio.Container == "" {
 		return nil, fmt.Errorf("unsupported audio format")
 	}
 	if err := audio.validate(); err != nil {
 		return nil, err
+	}
+	if p.ResponseFormat != "" && timbreContainer(p.ResponseFormat) != audio.Container {
+		return nil, fmt.Errorf("response_format conflicts with the configured audio encoding")
 	}
 	return &timbreRequest{Model: req.Model, Voice: v, Language: language, Speed: p.Speed, AudioConfig: audio}, nil
 }
