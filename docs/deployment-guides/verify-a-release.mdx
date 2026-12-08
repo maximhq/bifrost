@@ -1,0 +1,65 @@
+---
+title: "Verify a Release"
+description: "Check that a Bifrost container image was built and signed by the Bifrost release pipeline before you deploy it"
+icon: "shield-check"
+---
+
+Bifrost container images are signed with [Sigstore cosign](https://docs.sigstore.dev/) by the release pipeline, using the pipeline's GitHub identity (keyless signing). Every release index also carries an SBOM and a build provenance attestation for each platform.
+
+The first signed release is the first one published after image signing was introduced; older releases are not signed, so the version in the examples below may need to be replaced with a newer one. cosign stores each signature in the same repository, under a tag named `sha256-<index digest>.sig`, on both registries.
+
+You need [cosign](https://docs.sigstore.dev/cosign/system_config/installation/) 2.x.
+
+## Images and tags
+
+| Image | Flavor | Tags |
+|---|---|---|
+| `docker.io/maximhq/bifrost` and `ghcr.io/maximhq/bifrost` | Alpine | `v<version>`, `latest` |
+| `docker.io/maximhq/bifrost` and `ghcr.io/maximhq/bifrost` | UBI9 (Red Hat) | `v<version>-ubi9`, `latest-ubi9` |
+
+Both registries hold the same multi-arch index (linux/amd64 and linux/arm64) under the same digest, and the signature is made on that index digest.
+
+## What a valid signature proves
+
+| Field | Value |
+|---|---|
+| Issuer | `https://token.actions.githubusercontent.com` |
+| Identity | `https://github.com/maximhq/bifrost/.github/workflows/release-pipeline.yml@refs/heads/main` |
+
+## Verify an image
+
+Alpine:
+
+```bash
+VERSION=2.9.0
+cosign verify \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity https://github.com/maximhq/bifrost/.github/workflows/release-pipeline.yml@refs/heads/main \
+  "docker.io/maximhq/bifrost:v${VERSION}"
+```
+
+UBI9:
+
+```bash
+cosign verify \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity https://github.com/maximhq/bifrost/.github/workflows/release-pipeline.yml@refs/heads/main \
+  "docker.io/maximhq/bifrost:v${VERSION}-ubi9"
+```
+
+The same commands work for `ghcr.io/maximhq/bifrost`. The output names the verified digest. Deploy by that digest (`docker.io/maximhq/bifrost@sha256:<digest>`) so the runtime pulls exactly the signed index; a tag can move, a digest cannot.
+
+## Read the SBOM and provenance
+
+```bash
+docker buildx imagetools inspect "docker.io/maximhq/bifrost:v${VERSION}" --format '{{ json .SBOM }}'
+docker buildx imagetools inspect "docker.io/maximhq/bifrost:v${VERSION}" --format '{{ json .Provenance }}'
+```
+
+The provenance names the `maximhq/bifrost` commit each platform image was built from.
+
+## When a signature is missing
+
+Signing never blocks a release: if it fails, the release is published as usual and the pipeline reports the missing signature. The maintainers then sign the same digest later. Until a release verifies, do not treat it as signed.
+
+Only releases run from `main` are signed. A release dispatched from another branch publishes its images as before, but its signing identity is not the one given above, so it is reported as unsigned and does not verify.

@@ -163,10 +163,10 @@ jobs:
   # Release script tests that need pinned tools and a local registry:2. A job of
   # its own, so they run even when a step of check-egress-allowlist fails.
   release-script-tests:
-    name: Release scripts (Helm, image index, signing guards)
+    name: Release scripts (Helm, images, signing guards)
     environment: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.fork || !contains(fromJSON('["OWNER","MEMBER"]'), github.event.pull_request.author_association)) && 'pr-testing' || 'ci-trusted-branch' }}
     runs-on: builder-8-32
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - name: Harden Runner
         uses: step-security/harden-runner@fe104658747b27e96e4f7e80cd0a94068e53901d # v2.16.1
@@ -229,6 +229,9 @@ jobs:
 
       - name: Check the multi-arch image index scripts
         run: bash ./.github/workflows/scripts/create-docker-manifest.test.sh
+
+      - name: Check the image signing and repair scripts
+        run: bash ./.github/workflows/scripts/sign-docker-image.test.sh
 
       # A chart change that keeps a released version fails here, not on main.
       - name: Check the chart version against its released archive
