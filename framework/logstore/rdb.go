@@ -32,8 +32,10 @@ func isValidMetadataKey(key string) bool {
 	return key != "" && len(key) <= 256 && validMetadataKeyRegex.MatchString(key)
 }
 
-const bulkUpdateCostChunkSize = 500
-const sessionLogPageLimit = 50
+const (
+	bulkUpdateCostChunkSize = 500
+	sessionLogPageLimit     = 50
+)
 
 const (
 	// defaultMaxQueryLimit is a safety cap for unbounded queries (FindAll, FindAllDistinct).
@@ -599,6 +601,11 @@ func (s *RDBLogStore) applyFilters(baseQuery *gorm.DB, filters SearchFilters) *g
 		baseQuery = baseQuery.Where(
 			"(cost IS NULL OR cost <= 0) AND status NOT IN ('error') AND COALESCE(batch_debug, '') NOT LIKE ?",
 			"%\"echo\":true%")
+	}
+	if filters.SafeguardClassifierOnly {
+		if expr, ok := jsonTopLevelNumberExpr(s.db.Dialector.Name(), "safeguards", "stage"); ok {
+			baseQuery = baseQuery.Where(expr+" IN ?", []string{"1", "2"})
+		}
 	}
 	if len(filters.CacheHitTypes) > 0 {
 		// Only keep allowed values to avoid passing arbitrary input into the JSON path expression.
@@ -1644,6 +1651,8 @@ func (s *RDBLogStore) attachChildAggregatesWhere(ctx context.Context, logs []Log
 	childFilters.RootsOnly = false
 	childFilters.GroupSessions = false
 	childFilters.ParentRequestID = ""
+	// A session scopes the listed turns, not their children: internal calls carry no session id.
+	childFilters.SessionID = ""
 
 	query := s.applyFilters(s.scopedLogsDB(ctx).Model(&Log{}), childFilters)
 	if narrow != nil {
@@ -1729,8 +1738,42 @@ func (s *RDBLogStore) attachSessionAggregates(ctx context.Context, logs []Log, f
 	}
 
 	bySession := make(map[string]int, len(aggs))
+	var rolled []string // Only sessions with more than one row show totals.
 	for i, agg := range aggs {
 		bySession[agg.SessionID] = i
+		if agg.RowCount > 1 {
+			rolled = append(rolled, agg.SessionID)
+		}
+	}
+	if len(rolled) == 0 {
+		return nil
+	}
+	var extras []struct {
+		SessionID   string  `gorm:"column:session_id"`
+		TotalCost   float64 `gorm:"column:total_cost"`
+		TotalTokens int64   `gorm:"column:total_tokens"`
+	}
+	// Filtered like the turns counted above, which also bounds the scan by the page's time range.
+	turns := func(columns string) *gorm.DB {
+		return s.applyFilters(s.scopedLogsDB(ctx).Model(&Log{}), sessionFilters).Select(columns).Where("session_id IN ?", rolled)
+	}
+	byTurn := s.applyFilters(s.scopedLogsDB(ctx).Model(&Log{}), sessionFilters).
+		Select("parent_request_id, COALESCE(SUM(cost), 0) AS total_cost, COALESCE(SUM(total_tokens), 0) AS total_tokens").
+		Where("(session_id IS NULL OR session_id = '') AND parent_request_id IN (?)", turns("id")).
+		Group("parent_request_id")
+	err = s.db.WithContext(ctx).Table("(?) AS c", byTurn).
+		Select("t.session_id, SUM(c.total_cost) AS total_cost, SUM(c.total_tokens) AS total_tokens").
+		Joins("JOIN (?) AS t ON t.id = c.parent_request_id", turns("id, session_id")).
+		Group("t.session_id").
+		Scan(&extras).Error
+	if err != nil {
+		return fmt.Errorf("failed to aggregate session child logs: %w", err)
+	}
+	for _, extra := range extras {
+		if i, ok := bySession[extra.SessionID]; ok {
+			aggs[i].TotalCost += extra.TotalCost
+			aggs[i].TotalTokens += extra.TotalTokens
+		}
 	}
 	for i := range logs {
 		if logs[i].SessionID == nil {
@@ -1942,7 +1985,7 @@ func (s *RDBLogStore) listSelectColumns() string {
 		// Only guardrail blocks, whose errors are bounded, are listed (see below).
 		"latency", "upstream_latency", "overhead_latency", "token_usage", "cost", "status", "stream", "stop_reason",
 		fmt.Sprintf("substr(content_summary, 1, %d) AS content_summary", MaxContentSummaryBytes),
-		"metadata",
+		"metadata", "safeguards",
 		"batch_debug",
 		// video_debug tells a settled video's aggregate cost row apart from the
 		// submission it settles; without it the list shows the same video twice.
