@@ -45,15 +45,25 @@ func validateS3Bucket(bucket string) *schemas.BifrostError {
 // keyAllowsS3Object reports whether key may be used for objectKey in bucket. A key that
 // lists buckets in batch_s3_config is limited to them: the bucket must be listed, and when
 // the entry carries a prefix the object key must sit inside it. A key that lists no buckets
-// is not limited, which keeps deployments that name the bucket per request working.
+// is not limited for an unrestricted caller (a direct key, or a request with no virtual key),
+// which keeps deployments that name the bucket per request working. A restricted caller (see
+// schemas.RestrictsCallerStorageLocations) gets nothing from such a key unless it sets
+// allow_any_bucket. allow_any_bucket never widens a key that lists buckets.
 //
 // The S3 request is signed with the key's own AWS credentials, so without this rule a
 // caller could point a file or batch operation at any bucket those credentials can reach.
-func keyAllowsS3Object(key schemas.Key, bucket, objectKey string) bool {
-	if key.BedrockKeyConfig == nil || key.BedrockKeyConfig.BatchS3Config == nil || len(key.BedrockKeyConfig.BatchS3Config.Buckets) == 0 {
-		return true
+//
+// Cost: O(listed buckets x object key length), no allocation unless the key has a prefix and
+// the object key is inside it (the ".." segment check splits it).
+func keyAllowsS3Object(key schemas.Key, bucket, objectKey string, restricted bool) bool {
+	var cfg *schemas.BatchS3Config
+	if key.BedrockKeyConfig != nil {
+		cfg = key.BedrockKeyConfig.BatchS3Config
 	}
-	for _, allowed := range key.BedrockKeyConfig.BatchS3Config.Buckets {
+	if cfg == nil || len(cfg.Buckets) == 0 {
+		return !restricted || (cfg != nil && cfg.AllowAnyBucket)
+	}
+	for _, allowed := range cfg.Buckets {
 		if allowed.BucketName != bucket {
 			continue
 		}
@@ -77,15 +87,33 @@ func keyAllowsS3Object(key schemas.Key, bucket, objectKey string) bool {
 	return false
 }
 
+// keyAllowsAnyS3Location reports whether key accepts every location for a restricted caller:
+// it lists no buckets and sets allow_any_bucket. Nothing a request names needs inspecting then.
+func keyAllowsAnyS3Location(key schemas.Key) bool {
+	if key.BedrockKeyConfig == nil || key.BedrockKeyConfig.BatchS3Config == nil {
+		return false
+	}
+	cfg := key.BedrockKeyConfig.BatchS3Config
+	return len(cfg.Buckets) == 0 && cfg.AllowAnyBucket
+}
+
+// s3LocationNotAllowedError is the 403 for an S3 location no key available for the request
+// allows. It names the bucket and both remedies, so an operator knows what to change.
+func s3LocationNotAllowedError(bucket, objectKey string) *schemas.BifrostError {
+	return providerUtils.StorageLocationNotAllowedError("s3://"+bucket+"/"+objectKey, bucket, "batch_s3_config.buckets", "batch_s3_config.allow_any_bucket")
+}
+
 // keysAllowingS3Object returns the keys that may be used for objectKey in bucket, in their
-// original order. When no key may be used the operation is refused with a 403.
-func keysAllowingS3Object(keys []schemas.Key, bucket, objectKey string) ([]schemas.Key, *schemas.BifrostError) {
-	// The caller's slice is returned as it came until a key is refused, so a deployment that
-	// lists no buckets, where nothing is ever filtered, allocates nothing here.
+// original order, for a caller restricted or not (see keyAllowsS3Object). When no key may be
+// used the operation is refused with a 403, before any key signs a request.
+//
+// Cost: O(keys x listed buckets x object key length). The caller's slice is returned as it came
+// until a key is refused, so when nothing is filtered this allocates nothing.
+func keysAllowingS3Object(keys []schemas.Key, bucket, objectKey string, restricted bool) ([]schemas.Key, *schemas.BifrostError) {
 	allowed := keys
 	filtered := false
 	for i := range keys {
-		if keyAllowsS3Object(keys[i], bucket, objectKey) {
+		if keyAllowsS3Object(keys[i], bucket, objectKey, restricted) {
 			if filtered {
 				allowed = append(allowed, keys[i])
 			}
@@ -97,13 +125,7 @@ func keysAllowingS3Object(keys []schemas.Key, bucket, objectKey string) ([]schem
 		}
 	}
 	if len(allowed) == 0 {
-		return nil, &schemas.BifrostError{
-			IsBifrostError: true,
-			StatusCode:     schemas.Ptr(http.StatusForbidden),
-			Error: &schemas.ErrorField{
-				Message: fmt.Sprintf("s3 location %q is not in the bucket list (batch_s3_config) of any key available for this request", "s3://"+bucket+"/"+objectKey),
-			},
-		}
+		return nil, s3LocationNotAllowedError(bucket, objectKey)
 	}
 	return allowed, nil
 }
@@ -112,11 +134,68 @@ func keysAllowingS3Object(keys []schemas.Key, bucket, objectKey string) ([]schem
 // a batch output location. "jobs" and "jobs/" name the same folder, so it is checked with
 // its trailing slash: a key limited to "jobs/" accepts both spellings and still refuses
 // "jobs-archive". The bucket root stays the empty key.
-func keysAllowingS3Folder(keys []schemas.Key, bucket, folderKey string) ([]schemas.Key, *schemas.BifrostError) {
+func keysAllowingS3Folder(keys []schemas.Key, bucket, folderKey string, restricted bool) ([]schemas.Key, *schemas.BifrostError) {
 	if folderKey != "" && !strings.HasSuffix(folderKey, "/") {
 		folderKey += "/"
 	}
-	return keysAllowingS3Object(keys, bucket, folderKey)
+	return keysAllowingS3Object(keys, bucket, folderKey, restricted)
+}
+
+// rawBodyRequested reports whether the request asked for its raw body to be sent as written, in
+// which case the body a request path signs may be the caller's own bytes.
+func rawBodyRequested(ctx *schemas.BifrostContext) bool {
+	raw, _ := ctx.Value(schemas.BifrostContextKeyUseRawRequestBody).(bool)
+	return raw
+}
+
+// bedrockBodyStorageFields are the members of a Bedrock request body that name an S3 location
+// AWS reads or writes with the signing key's credentials: the s3Location source union (Converse
+// images, documents and video, Nova embeddings, rerank sources, InvokeAgent files) and any s3Uri.
+// Tool schemas and arguments, tool-result JSON, inline rerank documents (in Converse and in the
+// Anthropic Messages records an inline batch can carry) and maps keyed by names the caller picks
+// (request metadata, prompt variables, agent session attributes) are data AWS never reads a
+// location from, so they are skipped.
+var bedrockBodyStorageFields = providerUtils.StorageLocationFields{
+	Strings: []string{"s3Uri"},
+	Objects: []string{"s3Location"},
+	Opaque: []string{"inputSchema", "toolUse.input", "json", "jsonDocument", "input_schema", "content.input",
+		"requestMetadata", "promptVariables", "sessionAttributes", "promptSessionAttributes"},
+}
+
+// checkBodyS3Locations refuses a request body that names an S3 location key does not allow, for
+// a restricted caller. It runs on the final Converse, embedding and rerank body right before it
+// is signed, so typed requests, raw bodies, streams, retries and fallbacks all pass through it
+// with the key that signs. The body is the caller's own when the request asked for its raw body.
+// Anthropic InvokeModel bodies pass through it too, though they carry base64 media only. Mantle
+// (OpenAI-compatible, no S3 source) and realtime (audio events) do not.
+//
+// Cost: one context read for an unrestricted caller or a key that allows any location (the
+// raw-body flag is read only after that). For a restricted one, see CheckJSONStorageLocations.
+func checkBodyS3Locations(ctx *schemas.BifrostContext, key schemas.Key, body []byte) *schemas.BifrostError {
+	if !schemas.RestrictsCallerStorageLocations(ctx) || keyAllowsAnyS3Location(key) {
+		return nil
+	}
+	return checkS3Locations(key, body, rawBodyRequested(ctx))
+}
+
+// checkCallerBodyS3Locations is checkBodyS3Locations for a body forwarded as the caller wrote it.
+func checkCallerBodyS3Locations(ctx *schemas.BifrostContext, key schemas.Key, body []byte) *schemas.BifrostError {
+	if !schemas.RestrictsCallerStorageLocations(ctx) || keyAllowsAnyS3Location(key) {
+		return nil
+	}
+	return checkS3Locations(key, body, true)
+}
+
+// checkS3Locations checks every location body names against key, for a restricted caller. A
+// body whose locations cannot be read is refused.
+func checkS3Locations(key schemas.Key, body []byte, callerWritten bool) *schemas.BifrostError {
+	return providerUtils.CheckJSONStorageLocations(body, bedrockBodyStorageFields, callerWritten, func(uri string) *schemas.BifrostError {
+		bucket, objectKey := parseS3URI(uri)
+		if !strings.HasPrefix(uri, "s3://") || !keyAllowsS3Object(key, bucket, objectKey, true) {
+			return s3LocationNotAllowedError(bucket, objectKey)
+		}
+		return nil
+	})
 }
 
 // batchInputFolder is the folder the input generated for an inline batch is written to.

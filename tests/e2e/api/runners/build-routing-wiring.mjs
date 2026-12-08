@@ -107,8 +107,10 @@ const MODEL_B = PROVIDERS.openai.model; // gpt-4o-mini
 // Spec helpers
 // --------------------------------------------------------------------------- //
 
-function key({ id, models = [], blacklisted = [], enabled = true, aliases = {}, weight, badKey = false, serviceTier } = {}) {
-  return { id, models, blacklisted, enabled, aliases, weight, badKey, serviceTier };
+// batchS3Config is a Bedrock key's batch_s3_config (bucket list, allow_any_bucket), merged into the
+// provider's bedrock_key_config.
+function key({ id, models = [], blacklisted = [], enabled = true, aliases = {}, weight, badKey = false, serviceTier, batchS3Config } = {}) {
+  return { id, models, blacklisted, enabled, aliases, weight, badKey, serviceTier, batchS3Config };
 }
 
 // Key names must be unique across all providers, so namespace by scenario + key
@@ -124,6 +126,11 @@ function keyBody(k, name, prov) {
     out.value = "sk-deadbeef-invalid-000";
   } else if (prov.keyConfig) Object.assign(out, prov.keyConfig);
   else out.value = `env.${prov.env}`;
+  if (k.batchS3Config) {
+    if (!out.bedrock_key_config) throw new Error(`key ${k.id}: batchS3Config needs a bedrock provider`);
+    // A copy, so the shared PROVIDERS entry never carries one key's bucket config into another.
+    out.bedrock_key_config = { ...out.bedrock_key_config, batch_s3_config: k.batchS3Config };
+  }
   if (k.blacklisted.length) out.blacklisted_models = [...k.blacklisted];
   // prov.aliasFor lets a provider expose a common model name (e.g. Bedrock maps
   // claude-sonnet-4-5 → its inference-profile id). Scenario aliases win on conflict.
@@ -449,7 +456,7 @@ function expandScenario(sc) {
     }
     catalogPending = [];
   };
-  const inferenceSteps = new Set(["route", "keyDistribution", "providerDistribution"]);
+  const inferenceSteps = new Set(["route", "storageRoute", "keyDistribution", "providerDistribution"]);
 
   for (const step of sc.steps) {
     if (inferenceSteps.has(step.type) && catalogPending.length) awaitCatalog();
@@ -532,6 +539,20 @@ function expandScenario(sc) {
         ] : null;
         items.push(item(nextId("route"), name, request("POST", url(path), body, headers),
           events(pre, singleTest(name, routeAssertLines(sid, step, jsNameOf), cleanupTarget))));
+        break;
+      }
+      case "storageRoute": {
+        // A file content read naming a caller-chosen storage location (fileId, an s3:// or gs:// URI)
+        // on this scenario's provider: which keys may sign it is the key eligibility under test.
+        const name = uniq(step.label);
+        const headers = step.useVk === false ? [] : [{ key: "x-bf-vk", value: `{{vkval_${sid}}}` }];
+        if (step.pinKey) {
+          headers.push({ key: "x-bf-api-key-id", value: keyId(step.pinKey) });
+        }
+        const query = [{ key: "provider", value: nameOf(step.routeRef) }];
+        items.push(item(nextId("storage-route"), name,
+          request("GET", url(["v1", "files", encodeURIComponent(step.fileId), "content"], query), null, headers),
+          events(null, singleTest(name, routeAssertLines(sid, step, jsNameOf), cleanupTarget))));
         break;
       }
       case "updateKey": {
@@ -942,6 +963,23 @@ const SCENARIOS = [
     steps: [
       { type: "addProvider", providerType: "bedrock", keys: [key({ id: "kbr", models: ["*"] })] },
       { type: "route", model: PROVIDERS.bedrock.model, useVk: false, expectStatus: 200, expectKeyId: "kbr", expectResolvedModelId: "us.anthropic.claude-sonnet-4-5-20250929-v1:0", label: "bedrock alias resolves to inference profile (200)" },
+      { type: "cleanup" },
+    ],
+  },
+  {
+    id: "bedrock-storage-key-eligibility",
+    title: "Bedrock storage locations: a virtual key may name only a bucket a key allows",
+    description: "A virtual-key caller naming an s3:// location is served only by a key that allows it: a key whose batch_s3_config lists the bucket (and prefix), or one that sets allow_any_bucket. A key that lists no buckets and does not opt out is not eligible, so the caller gets 403 naming the bucket, batch_s3_config.buckets and allow_any_bucket before any AWS call. Pinned and unpinned reads both apply the rule; a key that lists other buckets refuses as before. Serial-only (global standard provider).",
+    steps: [
+      { type: "addProvider", providerType: "bedrock", keys: [
+        key({ id: "kopen", models: ["*"] }),
+        key({ id: "klisted", models: ["*"], batchS3Config: { buckets: [{ bucket_name: "bifrost-routing-listed", prefix: "jobs/" }] } }),
+      ] },
+      { type: "createVK", providerConfigs: [vkProvider()] },
+      { type: "storageRoute", fileId: "s3://bifrost-routing-unlisted/jobs/a.jsonl", pinKey: "kopen", expectStatus: 403, expectErrorSubstr: "allow_any_bucket", label: "virtual key pinned to the key with no bucket list: unlisted bucket refused (403)" },
+      { type: "storageRoute", fileId: "s3://bifrost-routing-unlisted/jobs/a.jsonl", expectStatus: 403, expectErrorSubstr: "allow_any_bucket", label: "virtual key, no pin: no key allows the unlisted bucket (403)" },
+      { type: "storageRoute", fileId: "s3://bifrost-routing-unlisted/jobs/a.jsonl", pinKey: "klisted", expectStatus: 403, expectErrorSubstr: "batch_s3_config", label: "virtual key pinned to the listing key: unlisted bucket refused as before (403)" },
+      { type: "storageRoute", fileId: "s3://bifrost-routing-listed/private/a.jsonl", pinKey: "klisted", expectStatus: 403, expectErrorSubstr: "batch_s3_config", label: "virtual key pinned to the listing key: listed bucket outside its prefix refused (403)" },
       { type: "cleanup" },
     ],
   },
