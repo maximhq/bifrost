@@ -334,7 +334,7 @@ Bifrost refuses to create or update an agent with token exchange when:
 
 Every call Bifrost proxies to the agent carries the exchanged token: send message, streaming send, task resubscription, get task, list tasks, cancel task, get extended agent card, create task push notification config (including the delete Bifrost sends to undo a create that failed locally), and delete task push notification config. Get and list task push notification config are answered by Bifrost from its own records and make no call to the agent, so they exchange nothing.
 
-Exchanged tokens are cached per caller and agent until shortly before they expire. Updating, reloading or deleting the agent drops its cached tokens on every node of a cluster. If the agent answers `401`, Bifrost drops that caller's token for the agent and returns the error without retrying; the next request exchanges again.
+Exchanged tokens are cached per caller and agent until shortly before they expire. Updating, reloading or deleting the agent drops its cached tokens on every node of a cluster. If the agent answers `401`, or returns an A2A `Unauthenticated` error for any reason (JSON-RPC `-31401`, HTTP+JSON `UNAUTHENTICATED`, gRPC `UNAUTHENTICATED`), Bifrost drops that caller's token for the agent and returns the error without retrying; the next request exchanges again.
 
 Bifrost fails closed: without an exchanged token, nothing is sent to the agent.
 
