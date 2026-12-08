@@ -89,7 +89,7 @@ Once the gateway is configured, follow [Push notifications](./push-notifications
 
 ## Permit private agent destinations
 
-Bifrost checks the destination address before opening a connection for agent card discovery, OAuth discovery and token requests, and runtime HTTP or gRPC calls. Public destinations are allowed. To connect to an internal agent or authorization server, add its hostname, IP address, or CIDR range to **Private Network Allowlist** in **Agents → Agent Settings**.
+Bifrost checks the destination address before opening a connection for agent card discovery, OAuth discovery and token requests, and runtime HTTP or gRPC calls. Public destinations are allowed. To connect to an internal agent or authorization server, add its hostname, IP address, or CIDR range to **Private Network Allowlist** in **Agents → Agent Settings**. This covers the shared `oauth` client-credentials type. Token exchange and per-user OAuth requests to the identity provider or authorization server follow the MCP **OAuth Private Network Allowlist** instead.
 
 ```mermaid
 %%{init: {"flowchart": {"rankSpacing": 20, "nodeSpacing": 30}, "themeVariables": {"fontSize": "14px"}}}%%

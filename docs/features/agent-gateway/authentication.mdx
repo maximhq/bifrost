@@ -404,7 +404,7 @@ On a saved agent, editing these settings shows a warning: saving them asks every
 While per-user OAuth is selected, the same-header option **Use the incoming Bifrost authentication** is not available, so the caller's Bifrost credential never replaces their signed-in token.
 </Tab>
 <Tab title="API">
-Send the block in `runtime_auth` on `POST /api/agents` or `PUT /api/agents/{name}`. Updates replace the registration, including `runtime_auth`. Every field of `per_user_oauth` is optional, so `"per_user_oauth": {}` or no block at all lets Bifrost discover the authorization server from the agent and register itself.
+Send the block in `runtime_auth` on `POST /api/agents` or `PUT /api/agents/{name}`. Updates replace the registration, including `runtime_auth`. Every field of `per_user_oauth` is optional. With no `authorization_server_metadata_url` or endpoints, Bifrost discovers the authorization server from the agent's endpoint: its protected resource metadata (RFC 9728), then the authorization server's metadata (RFC 8414). It then registers itself. The `oauth2MetadataUrl` in the agent's card is used only when saved as `authorization_server_metadata_url`, which the dashboard sheet does when you pick the card's scheme.
 
 ```bash
 curl -X POST http://localhost:8080/api/agents \
@@ -565,17 +565,18 @@ Other cases fail before any sign-in starts:
 | Cause | A2A error | Message |
 | --- | --- | --- |
 | The request has neither a Bifrost user nor a virtual key | `Unauthenticated` | `agent <name> needs each caller to sign in: send a virtual key or sign in to Bifrost, then retry` |
-| `a2a_external_client_url` is not set | `Internal` | `agent <name> needs callers to sign in, but this gateway has no external URL to receive the sign-in` |
 | Bifrost's client was registered for another redirect URI | `Internal` | `the OAuth client for agent <name> was registered for a different Bifrost URL: an admin must re-register it` |
 | Discovery or client registration failed | `Internal` | `the sign-in to agent <name> could not be started: the gateway logs say why` |
 
 `Internal` is JSON-RPC `-32603`, HTTP+JSON `500 INTERNAL` and gRPC `INTERNAL`.
 
+Without `a2a_external_client_url` the Agent Gateway is disabled, and every A2A request answers `503 agent gateway disabled: configure a2a_external_client_url` (gRPC `UNAVAILABLE`) before any sign-in. **Connect** and **Reconnect** in **Agent Connections** (`POST /api/agents/connections/connect`, `POST /api/agents/connections/{id}/reauth`) answer `500` with `agent <name> needs callers to sign in, but this gateway has no external URL to receive the sign-in`.
+
 ### Refresh and rejected tokens
 
 Before a call, an expired token is refreshed with its refresh token. A token that has expired with no refresh token asks the caller to sign in again.
 
-If the agent answers `401`, Bifrost does not retry the request. For that caller's token:
+If the agent answers `401`, or returns an A2A `Unauthenticated` error for any reason (JSON-RPC `-31401`, HTTP+JSON `UNAUTHENTICATED`, gRPC `UNAUTHENTICATED`), Bifrost does not retry the request. For that caller's token:
 
 - if it was last refreshed, or signed in, more than 60 seconds ago and has a refresh token, it is refreshed once, and the next call uses the new token;
 - otherwise it is marked `needs_reauth`, and the caller's next call returns the sign-in error.

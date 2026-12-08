@@ -94,7 +94,7 @@ The agent uses [per-user OAuth](./authentication#each-caller-signs-in-per-user-o
 
 Once Bifrost knows the caller (a Bifrost user or a virtual key) and starts their sign-in, the `Unauthenticated` error carries the sign-in link in its `ErrorInfo` detail under `authorizationUrl`, not in its message. If the message instead says the agent's settings changed while its sign-in was prepared, an admin saved the agent at that moment: the error has no link, so retry the request. The caller opens it, signs in at the agent's authorization server, and retries. Check **Agents → Agent Connections** for the caller's connection: **Needs reconnect** means the caller has to sign in again, for example after the agent rejected their token or its sign-in settings changed.
 
-If the sign-in itself fails with `an admin must re-register it`, the gateway's **External Client URL** changed after Bifrost registered its client at the authorization server. [Re-register the client](./authentication#re-register-the-client). If it fails with `this gateway has no external URL to receive the sign-in`, set **External Client URL** in **Agent Settings**.
+If the sign-in itself fails with `an admin must re-register it`, the gateway's **External Client URL** changed after Bifrost registered its client at the authorization server. [Re-register the client](./authentication#re-register-the-client). If **Connect** or **Reconnect** fails with `this gateway has no external URL to receive the sign-in`, or callers get `503 agent gateway disabled`, set **External Client URL** in **Agent Settings**.
 
 ## The task failed but the request succeeded
 
