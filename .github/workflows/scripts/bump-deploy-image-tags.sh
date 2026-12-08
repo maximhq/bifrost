@@ -40,14 +40,54 @@
 # regular file or directory, at the file or at any directory above it stops
 # the run with an error. The new content is written to a private temporary
 # file and moved over the destination, keeping its mode.
+#
+# Usage: bump-deploy-image-tags.sh <version> <destination-branch>
+# With BUMP_ON_FAILURE=warn a failure is annotated as a warning instead of an
+# error; the exit status is non-zero either way. Each fetch and push is cut off after BUMP_NETWORK_TIMEOUT seconds
+# (default 300) where the timeout command exists, so a stalled connection
+# fails the run instead of holding it. A failure message ends with what is
+# known about the destination: not changed when no push was attempted,
+# possibly updated once one was.
 set -euo pipefail
 
 FILES=(render.yaml .do/deploy.template.yaml deploy/heroku/Dockerfile deploy/image-tag deploy/fly/fly.toml examples/k8s/examples/values-ingress-named.yaml examples/k8s/examples/values-ingress-legacy.yaml examples/configs/withnginxreverseproxy/docker-compose.yml terraform/examples/aws-ecs/terraform.tfvars.example terraform/examples/aws-ecs-postgres/terraform.tfvars.example terraform/examples/aws-eks-postgres/terraform.tfvars.example terraform/examples/azure-aci-postgres/terraform.tfvars.example terraform/examples/azure-aks/terraform.tfvars.example terraform/examples/azure-aks-postgres/terraform.tfvars.example terraform/examples/gcp-cloud-run-postgres/terraform.tfvars.example terraform/examples/gcp-gke/terraform.tfvars.example terraform/examples/gcp-gke-postgres/terraform.tfvars.example terraform/examples/kubernetes/terraform.tfvars.example)
 
-# fail <message>: annotates the failure and stops the run.
+# fail <reason>: annotates the failure, as an error or, with
+# BUMP_ON_FAILURE=warn, as a warning, and stops the run. It adds what is known
+# about the destination, and only that: before any push was attempted the
+# destination was not changed; once one was attempted, whatever its answer,
+# origin may have accepted it, so the destination's state is unknown.
 fail() {
-  echo "::error::$1"
+  local state
+  if [ "${PUSH_TRIED:-0}" = 1 ]; then
+    state="a push to $DEST was attempted and may have been accepted, so $DEST may already be updated"
+  elif [ -n "${DEST:-}" ]; then
+    state="no push was attempted, so $DEST was not changed"
+  else
+    state="no deploy pin was changed"
+  fi
+  if [ "${BUMP_ON_FAILURE:-}" = warn ]; then
+    echo "::warning::$1; $state"
+  else
+    echo "::error::$1; $state"
+  fi
   exit 1
+}
+
+# net <command...>: runs a command that talks to origin under the network
+# deadline. It runs in the background and is waited for, so a signal that
+# stops this script is handled at once and cleanup can stop the command.
+net() {
+  local rc=0
+  if command -v timeout >/dev/null 2>&1; then
+    timeout -k 10 "${BUMP_NETWORK_TIMEOUT:-300}" "$@" &
+  else
+    "$@" &
+  fi
+  NET_PID=$!
+  wait "$NET_PID" || rc=$?
+  NET_PID=""
+  return "$rc"
 }
 
 # tree_mode <worktree> <path>: prints the mode the worktree's commit gives a
@@ -70,22 +110,22 @@ check_destinations() {
     while IFS= read -r part; do
       dir="${dir:+$dir/}$part"
       mode="$(tree_mode "$wt" "$dir")" \
-        || fail "Could not read $dir from the destination branch; no deploy pin was changed"
+        || fail "Could not read $dir from the destination branch"
       [ -n "$mode" ] || continue 2
       if [ "$dir" = "$file" ]; then
         case "$mode" in
           100644|100755) ;;
-          *) fail "$file is not a regular file on the destination branch (mode $mode); no deploy pin was changed" ;;
+          *) fail "$file is not a regular file on the destination branch (mode $mode)" ;;
         esac
         if [ -L "$wt/$file" ] || [ ! -f "$wt/$file" ]; then
-          fail "$file is not a regular file in the checked out tree; no deploy pin was changed"
+          fail "$file is not a regular file in the checked out tree"
         fi
       else
         if [ "$mode" != 040000 ]; then
-          fail "$dir, above $file, is not a directory on the destination branch (mode $mode); no deploy pin was changed"
+          fail "$dir, above $file, is not a directory on the destination branch (mode $mode)"
         fi
         if [ -L "$wt/$dir" ] || [ ! -d "$wt/$dir" ]; then
-          fail "$dir, above $file, is not a directory in the checked out tree; no deploy pin was changed"
+          fail "$dir, above $file, is not a directory in the checked out tree"
         fi
       fi
     done < <(printf '%s\n' "$file" | tr '/' '\n')
@@ -158,7 +198,7 @@ apply_pins() {
     if [ "$changed" -gt 0 ]; then
       # The move replaces the file in one step; its mode is the tree's.
       mode="$(tree_mode "$wt" "$file")" \
-        || fail "Could not read $file from the destination branch; no deploy pin was changed"
+        || fail "Could not read $file from the destination branch"
       case "$mode" in
         100755) chmod 755 "$out" ;;
         *) chmod 644 "$out" ;;
@@ -188,9 +228,13 @@ pause() {
   PAUSE_PID=""
 }
 
-# cleanup: removes what this run made and nothing else: its worktree, its
-# temporary directory and the ref it fetched into.
+# cleanup: stops a fetch, push or wait still running, and removes what this
+# run made and nothing else: its worktree, its temporary directory and the ref
+# it fetched into.
 cleanup() {
+  if [ -n "${NET_PID:-}" ]; then
+    kill "$NET_PID" >/dev/null 2>&1 || true
+  fi
   if [ -n "${PAUSE_PID:-}" ]; then
     kill "$PAUSE_PID" >/dev/null 2>&1 || true
   fi
@@ -225,10 +269,12 @@ main() {
     exit 0
   fi
   if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-    fail "'$version' is neither a stable X.Y.Z version nor an X.Y.Z-<prerelease>; no deploy pin was changed"
+    fail "'$version' is neither a stable X.Y.Z version nor an X.Y.Z-<prerelease>"
   fi
   tag="v$version"
+  PUSH_TRIED=0
 
+  DEST="$branch"
   BUMP_TMP="$(mktemp -d)"
   # The destination tip is fetched into a ref only this run uses, so a fetch
   # made by anything else in the same repository cannot change what is read.
@@ -241,11 +287,11 @@ main() {
   # Other release jobs push to this branch too. Every attempt starts from the
   # tip origin holds at that moment.
   for attempt in 1 2 3 4 5; do
-    if ! git fetch -q origin "+refs/heads/$branch:$BUMP_REF"; then
-      fail "Could not fetch $branch from origin; no deploy pin was changed"
+    if ! net git fetch -q origin "+refs/heads/$branch:$BUMP_REF"; then
+      fail "Could not fetch $branch from origin"
     fi
     tip="$(git rev-parse --verify -q "$BUMP_REF^{commit}")" \
-      || fail "Could not read the fetched tip of $branch; no deploy pin was changed"
+      || fail "Could not read the fetched tip of $branch"
     git worktree remove --force "$wt" >/dev/null 2>&1 || true
     git worktree add -q --detach "$wt" "$tip"
     apply_pins "$version" "$wt" "$BUMP_TMP/out"
@@ -261,13 +307,16 @@ main() {
     # a rerun (see the check-skip jobs); GitHub's own [skip ci] marker is not used.
     git -C "$wt" -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
       commit -q -m "Pins deploy templates and examples to $tag --skip-ci"
-    if git -C "$wt" push origin "HEAD:refs/heads/$branch"; then
+    # From here on origin may hold the commit whatever answer comes back.
+    PUSH_TRIED=1
+    echo "Pushing the deploy pin commit to $branch (attempt $attempt)"
+    if net git -C "$wt" push origin "HEAD:refs/heads/$branch"; then
       exit 0
     fi
     echo "Push attempt $attempt failed; fetching $branch again and recomputing the pins"
     pause $((attempt * 5))
   done
-  fail "Could not push the deploy template pin to $branch after 5 attempts"
+  fail "Could not push the deploy pins for $tag to $branch after 5 attempts"
 }
 
 main "$@"; exit $?
