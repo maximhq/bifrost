@@ -3070,6 +3070,46 @@ func TestGeminiInteractionsFunctionResultNameWithAudioURL(t *testing.T) {
 	})
 }
 
+// TestGeminiInteractionsFunctionResultAudioURL pins that URL-only audio in a function result, named
+// or unnamed, goes out as a text placeholder the way generateContent sends it, with no download and
+// no "input_audio block has no data" error.
+func TestGeminiInteractionsFunctionResultAudioURL(t *testing.T) {
+	audioOutput := func(name *string) schemas.ResponsesMessage {
+		callID := "call_1"
+		return schemas.ResponsesMessage{
+			Type: schemas.Ptr(schemas.ResponsesMessageTypeFunctionCallOutput),
+			ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: &callID, Name: name, Output: &schemas.ResponsesToolMessageOutputStruct{
+				ResponsesFunctionToolCallOutputBlocks: []schemas.ResponsesMessageContentBlock{
+					{Type: schemas.ResponsesInputMessageContentBlockTypeAudio, Audio: &schemas.ResponsesInputMessageContentBlockAudio{Format: "wav", URL: "https://audio.example/tool.wav"}},
+				},
+			}},
+		}
+	}
+	call := schemas.ResponsesMessage{
+		Type:                 schemas.Ptr(schemas.ResponsesMessageTypeFunctionCall),
+		ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: schemas.Ptr("call_1"), Name: schemas.Ptr("get_weather"), Arguments: schemas.Ptr("{}")},
+	}
+	for name, input := range map[string][]schemas.ResponsesMessage{
+		"named":   {audioOutput(schemas.Ptr("get_weather"))},
+		"unnamed": {call, audioOutput(nil)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fetches := stubAudioFetchBytes(t, []byte("audio-bytes"))
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			req := &schemas.BifrostResponsesRequest{Provider: schemas.Gemini, Model: "gemini-3.8-flash", Input: input}
+			body, bErr := buildGeminiInteractionsBody(ctx, req, false)
+			require.Nil(t, bErr)
+			results := gjson.GetBytes(body, `input.#(type=="function_result")`)
+			require.True(t, results.Exists(), string(body))
+			assert.Equal(t, "get_weather", results.Get("name").String(), string(body))
+			assert.Equal(t, "text", results.Get("result.0.type").String(), string(body))
+			placeholder, _ := schemas.ResponsesToolResultMediaPlaceholder(input[len(input)-1].ResponsesToolMessage.Output.ResponsesFunctionToolCallOutputBlocks[0])
+			assert.Equal(t, placeholder, results.Get("result.0.text").String(), string(body))
+			assert.Equal(t, int32(0), fetches.Load(), "tool output audio is never downloaded")
+		})
+	}
+}
+
 // TestGeminiInteractionsCustomAgent pins that an agent Google hosts under a name of the caller's own
 // runs as an agent: from the typed route's body, and from /v1/responses when its agent field repeats
 // the model. The name sent is always the request's model, the one governance checked.

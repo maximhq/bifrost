@@ -1092,6 +1092,8 @@ func functionCallStepID(msg schemas.ResponsesMessage) *string {
 
 // toGeminiInteractionsFunctionResult renders a function output as the content list the
 // Interactions API takes: a text block for a string output, the converted blocks otherwise.
+// Audio in a tool output becomes a text placeholder naming it, the same as on generateContent,
+// so URL-only audio is never fetched and named and unnamed results behave alike.
 func toGeminiInteractionsFunctionResult(output *schemas.ResponsesToolMessageOutputStruct) (json.RawMessage, error) {
 	var blocks []GeminiInteractionsItem
 	if output != nil {
@@ -1100,7 +1102,18 @@ func toGeminiInteractionsFunctionResult(output *schemas.ResponsesToolMessageOutp
 			text := *output.ResponsesToolCallOutputStr
 			blocks = []GeminiInteractionsItem{{Type: GeminiContentTypeText, Text: &text}}
 		case len(output.ResponsesFunctionToolCallOutputBlocks) > 0:
-			converted, err := toGeminiInteractionsContentBlocks(&schemas.ResponsesMessageContent{ContentBlocks: output.ResponsesFunctionToolCallOutputBlocks})
+			outputBlocks := output.ResponsesFunctionToolCallOutputBlocks
+			if slices.ContainsFunc(outputBlocks, func(b schemas.ResponsesMessageContentBlock) bool { return b.Audio != nil }) {
+				outputBlocks = slices.Clone(outputBlocks)
+				for i := range outputBlocks {
+					if outputBlocks[i].Audio == nil {
+						continue
+					}
+					placeholder, _ := schemas.ResponsesToolResultMediaPlaceholder(outputBlocks[i])
+					outputBlocks[i] = schemas.ResponsesMessageContentBlock{Type: schemas.ResponsesInputMessageContentBlockTypeText, Text: &placeholder}
+				}
+			}
+			converted, err := toGeminiInteractionsContentBlocks(&schemas.ResponsesMessageContent{ContentBlocks: outputBlocks})
 			if err != nil {
 				return nil, err
 			}
