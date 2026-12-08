@@ -1,6 +1,8 @@
 package bedrock
 
 import (
+	"bytes"
+	"context"
 	"fmt"
 	"html"
 	"net"
@@ -91,7 +93,7 @@ func keyAllowsS3Object(key schemas.Key, bucket, objectKey string, restricted boo
 			continue
 		}
 		// S3 keys are literal, but a ".." segment can be collapsed on the way to S3.
-		if slices.Contains(strings.Split(objectKey, "/"), "..") {
+		if objectKey == ".." || strings.HasPrefix(objectKey, "../") || strings.HasSuffix(objectKey, "/..") || strings.Contains(objectKey, "/../") {
 			continue
 		}
 		return true
@@ -202,12 +204,236 @@ func checkCallerBodyS3Locations(ctx *schemas.BifrostContext, key schemas.Key, bo
 // body whose locations cannot be read is refused.
 func checkS3Locations(key schemas.Key, body []byte, callerWritten bool) *schemas.BifrostError {
 	return providerUtils.CheckJSONStorageLocations(body, bedrockBodyStorageFields, callerWritten, func(uri string) *schemas.BifrostError {
-		bucket, objectKey := parseS3URI(uri)
-		if !strings.HasPrefix(uri, "s3://") || !keyAllowsS3Object(key, bucket, objectKey, true) {
-			return s3LocationNotAllowedError(bucket, objectKey)
+		if !keyAllowsS3URI(key, uri) {
+			return s3LocationNotAllowedError(parseS3URI(uri))
 		}
 		return nil
 	})
+}
+
+// keyAllowsS3URI reports whether key allows a restricted caller the s3:// location uri.
+func keyAllowsS3URI(key schemas.Key, uri string) bool {
+	bucket, objectKey := parseS3URI(uri)
+	return strings.HasPrefix(uri, "s3://") && keyAllowsS3Object(key, bucket, objectKey, true)
+}
+
+// CallerStorageKeys keeps the keys that allow every S3 location a restricted caller's request
+// names, and for a batch job the role_arn it names (BatchCreate refuses another batch_role_arn),
+// so the answer does not depend on the pick. Locations come from the body each key's alias builds
+// (callerS3Locations). A pool whose keys allow the same locations stays; a body whose locations
+// cannot be read keeps only keys that allow any location; a key whose alias cannot build the body
+// is dropped while another key builds it and allows its locations. Signing still checks the body.
+// Cost: O(keys x buckets), then one conversion per alias and O(keys x locations) when lists differ.
+func (provider *BedrockProvider) CallerStorageKeys(ctx *schemas.BifrostContext, req *schemas.BifrostRequest, keys []schemas.Key) []schemas.Key {
+	role := ""
+	if req.BatchCreateRequest != nil {
+		role, _ = req.BatchCreateRequest.ExtraParams["role_arn"].(string)
+	}
+	sameLocations := keysAllowSameS3Locations(keys)
+	if sameLocations && role == "" {
+		return keys
+	}
+	var buf [2]callerS3View
+	views := buf[:0]
+	var kept []schemas.Key
+	var built, unbuilt bool
+	for i, key := range keys {
+		allowed := role == "" || key.BedrockKeyConfig != nil && key.BedrockKeyConfig.BatchRoleARN != nil && key.BedrockKeyConfig.BatchRoleARN.GetValue() == role
+		if allowed && !sameLocations && !keyAllowsAnyS3Location(key) {
+			var view callerS3View
+			view, views = provider.callerS3ViewFor(ctx, req, key, views)
+			allowed = view.readable
+			for j := 0; allowed && j < len(view.uris); j++ {
+				allowed = keyAllowsS3URI(key, view.uris[j])
+			}
+			built, unbuilt = built || allowed && view.built, unbuilt || allowed && !view.built
+		}
+		if allowed && kept != nil {
+			kept = append(kept, key)
+		} else if !allowed && kept == nil {
+			kept = append(make([]schemas.Key, 0, len(keys)), keys[:i]...)
+		}
+	}
+	if kept == nil {
+		kept = keys
+	}
+	if built && unbuilt { // views holds every alias, so nothing converts again
+		kept = slices.DeleteFunc(slices.Clone(kept), func(key schemas.Key) bool {
+			if keyAllowsAnyS3Location(key) {
+				return false
+			}
+			view, _ := provider.callerS3ViewFor(ctx, req, key, views)
+			return !view.built
+		})
+	}
+	return kept
+}
+
+// keysAllowSameS3Locations reports whether every key allows a restricted caller the same S3
+// locations (the same opt-out and bucket list), so no location can tell them apart.
+func keysAllowSameS3Locations(keys []schemas.Key) bool {
+	buckets := func(key schemas.Key) []schemas.S3BucketConfig {
+		if key.BedrockKeyConfig == nil || key.BedrockKeyConfig.BatchS3Config == nil {
+			return nil
+		}
+		return key.BedrockKeyConfig.BatchS3Config.Buckets
+	}
+	for _, key := range keys[1:] {
+		if keyAllowsAnyS3Location(key) != keyAllowsAnyS3Location(keys[0]) || !slices.EqualFunc(buckets(key), buckets(keys[0]),
+			func(a, b schemas.S3BucketConfig) bool { return a.BucketName == b.BucketName && a.Prefix == b.Prefix }) {
+			return false
+		}
+	}
+	return true
+}
+
+// callerS3View is the set of S3 locations the body signed for one key alias names. Keys whose
+// aliases resolve the requested model the same way share a body, so it is built once per alias.
+type callerS3View struct {
+	alias    *schemas.AliasConfig
+	uris     []string
+	readable bool
+	built    bool // false when the request does not convert to a body with this alias
+}
+
+// remoteMediaSkipKey marks a key-selection conversion: http(s) media, never a location, goes unfetched.
+type remoteMediaSkipKey struct{}
+
+// callerS3ViewFor returns the view for key's alias of the model, built and appended on first use.
+func (provider *BedrockProvider) callerS3ViewFor(ctx *schemas.BifrostContext, req *schemas.BifrostRequest, key schemas.Key, views []callerS3View) (callerS3View, []callerS3View) {
+	_, model, _ := req.GetRequestFields()
+	alias := key.Aliases.ResolveConfig(model)
+	samePtr := func(a, b *string) bool { return a == nil && b == nil || a != nil && b != nil && *a == *b }
+	for _, view := range views {
+		if view.alias == nil && alias == nil || view.alias != nil && alias != nil && view.alias.ModelID == alias.ModelID &&
+			samePtr(view.alias.ModelName, alias.ModelName) && (view.alias.ModelFamily == nil) == (alias.ModelFamily == nil) &&
+			(alias.ModelFamily == nil || *view.alias.ModelFamily == *alias.ModelFamily) {
+			return view, views
+		}
+	}
+	uris, readable, built := provider.callerS3Locations(ctx, req, key, alias, nil)
+	views = append(views, callerS3View{alias: alias, uris: uris, readable: readable, built: built})
+	return views[len(views)-1], views
+}
+
+// callerS3Locations appends to uris the S3 locations signing checks when key sends req: a
+// passthrough body, a file upload's destination, a batch's output, input and records, or the body
+// signedRequestBody builds. readable is false when a body's locations cannot be read; built is
+// false when the request does not convert to a body with key's alias.
+func (provider *BedrockProvider) callerS3Locations(ctx *schemas.BifrostContext, req *schemas.BifrostRequest, key schemas.Key, alias *schemas.AliasConfig, uris []string) (_ []string, readable, built bool) {
+	readable, built = true, true
+	walk := func(body []byte, callerWritten bool) {
+		if providerUtils.CheckJSONStorageLocations(body, bedrockBodyStorageFields, callerWritten, func(uri string) *schemas.BifrostError {
+			uris = append(uris, strings.Clone(uri))
+			return nil
+		}) != nil {
+			readable = false
+		}
+	}
+	switch {
+	case req.PassthroughRequest != nil:
+		walk(req.PassthroughRequest.Body, true)
+	case req.FileUploadRequest != nil:
+		if bucket, objectKey, err := fileUploadS3Location(req.FileUploadRequest, req.FileUploadRequest.Filename); err == nil {
+			uris = append(uris, "s3://"+bucket+"/"+objectKey)
+		}
+	case req.BatchCreateRequest != nil:
+		batch := req.BatchCreateRequest
+		if output, _ := batch.ExtraParams["output_s3_uri"].(string); output != "" {
+			uris = append(uris, s3FolderURI(output))
+		}
+		if batch.InputFileID != "" {
+			uris = append(uris, batch.InputFileID)
+		}
+		if len(batch.Requests) == 0 {
+			break
+		}
+		model := batch.Model
+		if alias != nil {
+			model = &alias.ModelID
+		}
+		if jsonl, err := ConvertBedrockRequestsToJSONL(batch.Requests, model); err == nil {
+			for line := range bytes.SplitSeq(bytes.TrimSuffix(jsonl, []byte("\n")), []byte("\n")) {
+				walk(line, false)
+			}
+		}
+	default:
+		// A request that fails to convert is never signed, so it names nothing.
+		var body []byte
+		if body, built = provider.signedRequestBody(ctx, req, key, alias); built {
+			walk(body, rawBodyRequested(ctx))
+		}
+	}
+	return uris, readable, built
+}
+
+// signedRequestBody builds the body a Converse, token count, embedding or rerank request signs
+// when key sends it, with key's alias set on a child of ctx as core sets it for the attempt.
+// Chat and Responses take the Converse body (InvokeModel's names no more locations). ok is false
+// for any other request or one that fails to convert.
+func (provider *BedrockProvider) signedRequestBody(ctx *schemas.BifrostContext, req *schemas.BifrostRequest, key schemas.Key, alias *schemas.AliasConfig) (body []byte, ok bool) {
+	view := schemas.NewBifrostContext(context.WithoutCancel(ctx), schemas.NoDeadline)
+	view.SetValue(remoteMediaSkipKey{}, true)
+	_, model, _ := req.GetRequestFields()
+	if alias != nil {
+		view.SetValue(schemas.BifrostContextKeyResolvedAlias, &schemas.ResolvedAlias{Key: model, Config: alias})
+		model = alias.ModelID
+	} else {
+		view.SetValue(schemas.BifrostContextKeyResolvedAlias, nil)
+	}
+	var bifrostErr *schemas.BifrostError
+	switch {
+	case req.ChatRequest != nil:
+		r := *req.ChatRequest
+		r.Model = model
+		body, bifrostErr = providerUtils.CheckContextAndGetRequestBody(view, &r, func() (*BedrockConverseRequest, error) { return ToBedrockChatCompletionRequest(view, &r) })
+	case req.ResponsesRequest != nil:
+		r := *req.ResponsesRequest
+		r.Model = model
+		body, bifrostErr = providerUtils.CheckContextAndGetRequestBody(view, &r, func() (*BedrockConverseRequest, error) { return ToBedrockResponsesRequest(view, &r) })
+	case req.CountTokensRequest != nil:
+		r := *req.CountTokensRequest
+		r.Model = model
+		var err error
+		body, err = provider.buildCountTokensBody(view, &r)
+		return body, err == nil
+	case req.EmbeddingRequest != nil:
+		r := *req.EmbeddingRequest
+		r.Model = model
+		_, body, bifrostErr = bedrockEmbeddingBody(view, &r)
+	case req.RerankRequest != nil:
+		r := *req.RerankRequest
+		r.Model = model
+		modelARN := resolveBedrockRerankModelARN(view, key, model)
+		body, bifrostErr = providerUtils.CheckContextAndGetRequestBody(view, &r, func() (*BedrockRerankRequest, error) { return ToBedrockRerankRequest(&r, modelARN) })
+	default:
+		return nil, false
+	}
+	return body, bifrostErr == nil
+}
+
+// fileUploadS3Location returns the bucket and object key a file upload writes filename to: the
+// bucket and prefix from storage_config.s3 or extra_params, with a prefix the bucket URI carries.
+func fileUploadS3Location(request *schemas.BifrostFileUploadRequest, filename string) (string, string, *schemas.BifrostError) {
+	s3Bucket, s3Prefix := "", ""
+	if request.StorageConfig != nil && request.StorageConfig.S3 != nil {
+		s3Bucket, s3Prefix = request.StorageConfig.S3.Bucket, request.StorageConfig.S3.Prefix
+	} else if request.ExtraParams != nil {
+		s3Bucket, _ = request.ExtraParams["s3_bucket"].(string)
+		s3Prefix, _ = request.ExtraParams["s3_prefix"].(string)
+	}
+	if s3Bucket == "" {
+		return "", "", providerUtils.NewBifrostOperationError("s3_bucket is required for Bedrock file operations (provide in storage_config.s3 or extra_params)", nil)
+	}
+	// The bucket may be written "bucket-name" or "s3://bucket-name/prefix/".
+	bucketName, bucketPrefix := parseS3URI(s3Bucket)
+	if bucketErr := validateS3Bucket(bucketName); bucketErr != nil {
+		return "", "", bucketErr
+	}
+	if cleaned := strings.Trim(bucketPrefix+s3Prefix, "/"); cleaned != "" {
+		return bucketName, cleaned + "/" + filename, nil
+	}
+	return bucketName, filename, nil
 }
 
 // batchInputFolder is the folder the input generated for an inline batch is written to.
@@ -316,13 +542,8 @@ func (e *s3KeyErrors) result() *schemas.BifrostError {
 
 // parseS3URI parses an S3 URI (s3://bucket/key or bucket-name) and returns bucket name and key.
 func parseS3URI(uri string) (bucket, key string) {
-	if strings.HasPrefix(uri, "s3://") {
-		uri = strings.TrimPrefix(uri, "s3://")
-		parts := strings.SplitN(uri, "/", 2)
-		bucket = parts[0]
-		if len(parts) > 1 {
-			key = parts[1]
-		}
+	if rest, ok := strings.CutPrefix(uri, "s3://"); ok {
+		bucket, key, _ = strings.Cut(rest, "/")
 	} else {
 		// Assume it's just a bucket name
 		bucket = uri

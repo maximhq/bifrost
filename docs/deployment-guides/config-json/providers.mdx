@@ -482,6 +482,7 @@ When only `region` is set, Bifrost inherits credentials from the AWS SDK default
 - The role a batch job runs as comes from the key: a virtual-key request may set `role_arn` in `extra_params` only to the key's `batch_role_arn`, and a key without one refuses a caller role with a 403 naming `batch_role_arn`.
 - Batch results and job counts are read from the output of the job the caller names, so that output must pass on the key that reads it.
 - A raw request body whose S3 locations cannot be read (empty, not JSON, or nested deeper than 128 levels) is refused with a 403, unless the key lists no buckets and sets `allow_any_bucket`.
+- When several keys could serve a request, Bifrost picks only among the keys that allow every location it names, read the same way as when the request is sent. A request pinned to one key is checked on that key.
 - Tool schemas and arguments, tool-result JSON, inline rerank documents and maps keyed by names the caller picks (`requestMetadata`, `promptVariables`, agent session attributes) are data, so an entry in them named like `s3Uri` is not checked. Image and document sources inside a tool result are still checked.
 - Requests without a virtual key (direct keys, no governance) keep the old behavior.
 
