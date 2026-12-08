@@ -88005,7 +88005,7 @@
       "post": {
         "operationId": "agent_oauth_reregister_post",
         "summary": "Re-register an agent's OAuth client",
-        "description": "For a `per_user_oauth` agent, deletes the OAuth client Bifrost prepared at the authorization server and the pending sign-ins, and marks every connection to the agent needs_reauth. The next sign-in prepares a client for the gateway's current `a2a_external_client_url`. Use it after that URL or the authorization server changes. Disabled agents can be re-registered too.",
+        "description": "For a `per_user_oauth` agent, deletes Bifrost's record of the OAuth client it prepared and the pending sign-ins, and marks the agent's active connections needs_reauth. The authorization server keeps the client it registered. The next sign-in prepares a client for the gateway's current `a2a_external_client_url`. Use it after that URL or the authorization server changes. Disabled agents can be re-registered too.",
         "tags": [
           "Agent Gateway"
         ],
@@ -95032,11 +95032,11 @@
             }
           }
         ],
-        "description": "Upstream authentication. Header auth requires nonempty headers. OAuth uses client credentials and requires client_id, client_secret, and a token, discovery, or provider URL. per_user_oauth has each caller (the Bifrost user, else the virtual key) sign in once at the agent's authorization server, and sends that caller's token as Authorization Bearer on every proxied call; a caller without a usable token gets the A2A Unauthenticated error with the sign-in link in its ErrorInfo metadata (authorizationUrl). It is accepted only on runtime_auth, never on discovery_auth, and is refused together with forward_accepted_credential_overrides_auth. Its client_id and client_secret are fully masked in responses; send a masked value back to keep the stored one. token_exchange (Bifrost Enterprise with an identity provider that has an exchange client) exchanges each caller's identity for a token scoped to the agent and sends it as Authorization Bearer on every proxied call. It is accepted only on runtime_auth, never on discovery_auth, and is refused together with forward_accepted_credential_overrides_auth or while dual_credential_conflict_behavior is error. Its client_id, client_secret, resource_client_id, resource_client_secret and resource_private_key are fully masked in responses; send a masked value back to keep the stored one, except that the resource client secret or private key must be resent when audience, resource_token_endpoint or resource_assertion_audience changes. Using environment or vault secret references requires dashboard authentication for card inspection, creation, and updates. Operator declarations in config.json may use these references. Preserving stored secrets through masked placeholders on an update also requires dashboard authentication."
+        "description": "Upstream authentication. Header auth requires nonempty headers. OAuth uses client credentials and requires client_id, client_secret, and a token, discovery, or provider URL. per_user_oauth has each caller (the Bifrost user, else the virtual key) sign in once at the agent's authorization server, and sends that caller's token as Authorization Bearer on every proxied call; a caller without a usable token gets the A2A Unauthenticated error with the sign-in link in its ErrorInfo metadata (authorizationUrl); a request with neither a Bifrost user nor a virtual key, possible when authentication is not enforced, gets Unauthenticated without a link and must send a virtual key or sign in to Bifrost first. It is accepted only on runtime_auth, never on discovery_auth, and is refused together with forward_accepted_credential_overrides_auth. Its client_id and client_secret are fully masked in responses; send a masked value back to keep the stored one. They, the client Bifrost prepares and each caller's tokens are encrypted at rest when encryption_key or BIFROST_ENCRYPTION_KEY is set. token_exchange (Bifrost Enterprise with an identity provider that has an exchange client) exchanges each caller's identity for a token scoped to the agent and sends it as Authorization Bearer on every proxied call. It is accepted only on runtime_auth, never on discovery_auth, and is refused together with forward_accepted_credential_overrides_auth or while dual_credential_conflict_behavior is error. Its client_id, client_secret, resource_client_id, resource_client_secret and resource_private_key are fully masked in responses; send a masked value back to keep the stored one, except that the resource client secret or private key must be resent when audience, resource_token_endpoint or resource_assertion_audience changes. Using environment or vault secret references requires dashboard authentication for card inspection, creation, and updates. Operator declarations in config.json may use these references. Preserving stored secrets through masked placeholders on an update also requires dashboard authentication."
       },
       "AgentPerUserOAuthConfig": {
         "type": "object",
-        "description": "Per-user OAuth settings. Every field is optional. Endpoints left out are read from authorization_server_metadata_url or discovered from the agent (RFC 9728, RFC 8414). Without client_id, Bifrost registers itself at the first sign-in with its Client ID Metadata Document (<a2a_external_client_url>/api/oauth/agent-client-metadata.json) when the authorization server supports it or use_client_metadata_document is true, else with Dynamic Client Registration (RFC 7591). Callers are sent back to <a2a_external_client_url>/api/oauth/callback. URLs must be absolute HTTP(S) URLs without user info or fragment. Changing any field, or the agent card URL, asks every caller to sign in again.",
+        "description": "Per-user OAuth settings. Every field is optional. Endpoints left out are read from authorization_server_metadata_url or discovered from the agent (RFC 9728, RFC 8414). Without client_id, Bifrost registers itself at the first sign-in with its Client ID Metadata Document (<a2a_external_client_url>/api/oauth/agent-client-metadata.json) when the authorization server supports it or use_client_metadata_document is true, else with Dynamic Client Registration (RFC 7591). Callers are sent back to <a2a_external_client_url>/api/oauth/callback. URLs must be absolute HTTP(S) URLs without user info or fragment. When authorize_url and token_url are both set, nothing is discovered, so Bifrost registers itself only with registration_url or use_client_metadata_document; leave one of them out to discover the endpoints. Changing any field, or the agent card URL, asks every caller to sign in again.",
         "properties": {
           "authorization_server_metadata_url": {
             "type": "string",
@@ -95146,6 +95146,63 @@
           "properties": {
             "use_client_metadata_document": {
               "const": true
+            },
+            "client_id": {
+              "description": "A secret-capable value that is set, as the server reads one: a non-empty\nstring; a reference object, which needs its type (env or vault) and a\nnon-empty ref; or a literal object with a non-empty value, typed\nplain_text or untyped without a ref.\n",
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "type",
+                    "ref"
+                  ],
+                  "properties": {
+                    "type": {
+                      "enum": [
+                        "env",
+                        "vault"
+                      ]
+                    },
+                    "ref": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "value"
+                  ],
+                  "properties": {
+                    "value": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "type": {
+                      "const": "plain_text"
+                    }
+                  },
+                  "if": {
+                    "not": {
+                      "required": [
+                        "type"
+                      ]
+                    }
+                  },
+                  "then": {
+                    "not": {
+                      "required": [
+                        "ref"
+                      ]
+                    }
+                  }
+                }
+              ]
             }
           },
           "required": [
