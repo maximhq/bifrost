@@ -137,7 +137,9 @@ export function ConnectionsTable({
 							const owner = ownerName(connection);
 							return (
 								<TableRow key={connection.id} className="group" data-testid={`agent-connections-row-${connection.id}`}>
-									<TableCell className="max-w-[240px] truncate font-medium">{connection.agent_name}</TableCell>
+									<TableCell className="font-medium">
+										<div className="max-w-[240px] truncate">{connection.agent_name}</div>
+									</TableCell>
 									<TableCell>
 										<div className="max-w-[220px] truncate text-sm">{owner ?? EMPTY_VALUE}</div>
 										<div className="text-muted-foreground text-xs">
@@ -147,8 +149,8 @@ export function ConnectionsTable({
 									<TableCell>
 										<StatusBadge connection={connection} />
 									</TableCell>
-									<TableCell className="max-w-[240px] truncate font-mono text-xs" title={connection.scopes?.join(" ")}>
-										{connection.scopes?.length ? connection.scopes.join(" ") : EMPTY_VALUE}
+									<TableCell className="font-mono text-xs" title={connection.scopes?.join(" ")}>
+										<div className="max-w-[240px] truncate">{connection.scopes?.length ? connection.scopes.join(" ") : EMPTY_VALUE}</div>
 									</TableCell>
 									<TableCell className="text-muted-foreground text-sm">{relativeTime(connection.expires_at)}</TableCell>
 									<TableCell className="text-muted-foreground text-sm">{relativeTime(connection.last_refreshed_at)}</TableCell>
