@@ -1085,10 +1085,16 @@ func (p *PrometheusPlugin) HTTPTransportPostHook(ctx *schemas.BifrostContext, re
 	return nil
 }
 
-// observeOverhead records one overhead sample, clamped at zero like schemas.CalculateOverhead.
+// observeOverhead records one overhead sample under the virtual key pre-check and post-check.
 func (p *PrometheusPlugin) observeOverhead(labels []string, overhead time.Duration) {
 	labels, pending := p.virtualKeyMetricLabels(labels, bifrostVirtualKeyLabels)
 	defer p.settleVirtualKeyMetrics(pending)
+	p.recordOverhead(labels, overhead)
+}
+
+// recordOverhead records one overhead sample, clamped at zero like schemas.CalculateOverhead. The
+// caller has already run labels through virtualKeyMetricLabels and settles them itself.
+func (p *PrometheusPlugin) recordOverhead(labels []string, overhead time.Duration) {
 	if overhead < 0 {
 		overhead = 0
 	}
@@ -1659,7 +1665,7 @@ func (p *PrometheusPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *sche
 		// is to measure overhead against.
 		if !viaTransport {
 			if overhead, ok := schemas.CalculateOverhead(ctx, llmHookWindow); ok {
-				p.observeOverhead(promLabelValues, overhead)
+				p.recordOverhead(promLabelValues, overhead)
 			}
 		}
 

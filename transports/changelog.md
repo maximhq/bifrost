@@ -1,4 +1,3 @@
-[fix]: drop a virtual key's Prometheus series when the key is deleted [@ngallodev](https://github.com/ngallodev)
 [fix]: preserve repeated passthrough request headers [@Zzzisey](https://github.com/Zzzisey)
 
 ## 🔒 Security
@@ -80,6 +79,7 @@
 
 ## 🐞 Fixed
 
+- **Deleted virtual keys leave no Prometheus series** - Deleting a virtual key now removes every Prometheus series labelled with its id, so `/metrics` stops exporting the deleted key and the number of series no longer grows with key churn (thanks [@ngallodev](https://github.com/ngallodev)!)
 - **A2A push callback secrets stay the caller's values** - The notification token and callback credentials a client registers for an Agent Gateway push callback are stored exactly as given and sent back as the caller's values (HTTP drops leading whitespace from a token header), even when they start with `env.` or `vault.`; the gateway no longer reads them as references to its own environment or vault, and never writes them to a vault. With an encryption key they are encrypted. On a deployment with vault writes and no encryption key, a registration that carries a token or credentials is refused (JSON-RPC invalid params, REST `400`, naming the encryption key); registrations without them still work. Configure the same encryption key on every node before sending push traffic: a node that cannot decrypt a registration's secrets dead-letters its deliveries with `encryption key unavailable or wrong`.
   <Warning>
   Push registrations stored by an earlier release whose token or credentials start with `env.` or `vault.` are suspended on upgrade: their deliveries dead-letter on the first attempt with an error asking the client to register the push configuration again. Stop every node on an earlier release, including delivery-only nodes, before upgraded nodes take traffic. Dead-lettered deliveries are not retried; clients read the task's current state and re-register with the same task ID and config ID. Bifrost does not delete the shared vault entries earlier releases wrote under `<vault prefix>/config_agent_push_configs/<agent>/`; remove them once no node runs an earlier release. A downgrade target before this release resolves stored secrets again: keep push notifications off on it by setting `"a2a_external_client_url": ""` explicitly (removing the key keeps a URL saved in the database), checking that every node shows no External Client URL and its push ingress returns `503`, and deleting pending push deliveries first.
