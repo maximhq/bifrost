@@ -661,6 +661,7 @@ export interface CustomProviderConfig {
 // OpenAIConfig holds OpenAI-specific provider configuration.
 export interface OpenAIConfig {
 	disable_store?: boolean;
+	chat_to_responses_default_instructions?: string;
 }
 
 // CacheControlInjectionPoint names one place to add a cache breakpoint.

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"runtime/debug"
 	"slices"
 	"sort"
@@ -9611,6 +9612,33 @@ func injectedMCPInstructions(ctx *schemas.BifrostContext) *string {
 	return instructions
 }
 
+// chatToResponsesRequest applies the provider's instructions only to the Chat bridge.
+func chatToResponsesRequest(ctx *schemas.BifrostContext, config *schemas.ProviderConfig, chat *schemas.BifrostChatRequest) *schemas.BifrostResponsesRequest {
+	request := chat.ToResponsesRequest()
+	if config == nil || config.OpenAIConfig == nil || strings.TrimSpace(config.OpenAIConfig.ChatToResponsesDefaultInstructions) == "" {
+		return request
+	}
+	if request.Params == nil {
+		request.Params = &schemas.ResponsesParameters{}
+	}
+	if len(request.Params.ExtraParams) > 0 && ctx.Value(schemas.BifrostContextKeyPassthroughExtraParams) == true {
+		if value, exists := request.Params.ExtraParams["instructions"]; exists {
+			if instructions, ok := value.(string); value != nil && (!ok || strings.TrimSpace(instructions) != "") {
+				return request
+			}
+			// A blank extra parameter would overwrite the typed default during serialization.
+			if len(request.Params.ExtraParams) == 1 {
+				request.Params.ExtraParams = nil
+			} else {
+				request.Params.ExtraParams = maps.Clone(request.Params.ExtraParams)
+				delete(request.Params.ExtraParams, "instructions")
+			}
+		}
+	}
+	request.Params.Instructions = &config.OpenAIConfig.ChatToResponsesDefaultInstructions
+	return request
+}
+
 // dispatchChat sends one chat completion to the provider, converting through the
 // Responses API when the request is marked for it. chatRequest is what goes on the
 // wire; original is the caller's request, used only to backfill echoed params, so a
@@ -9622,7 +9650,7 @@ func (bifrost *Bifrost) dispatchChat(ctx *schemas.BifrostContext, provider schem
 		return nil, bifrostError
 	}
 	if changeType, ok := ctx.Value(schemas.BifrostContextKeyChangeRequestType).(schemas.RequestType); ok && changeType == schemas.ResponsesRequest {
-		responsesRequest := chatRequest.ToResponsesRequest()
+		responsesRequest := chatToResponsesRequest(ctx, config, chatRequest)
 		if responsesRequest != nil {
 			responsesRequest, bifrostError := prepareResponsesRequest(ctx, config, provider, key, responsesRequest)
 			if bifrostError != nil {
@@ -9692,7 +9720,7 @@ func (bifrost *Bifrost) dispatchChatStream(ctx *schemas.BifrostContext, provider
 		return nil, bifrostError
 	}
 	if changeType, ok := ctx.Value(schemas.BifrostContextKeyChangeRequestType).(schemas.RequestType); ok && changeType == schemas.ResponsesRequest {
-		responsesRequest := chatRequest.ToResponsesRequest()
+		responsesRequest := chatToResponsesRequest(ctx, config, chatRequest)
 		if responsesRequest != nil {
 			responsesRequest, bifrostError := prepareResponsesRequest(ctx, config, provider, key, responsesRequest)
 			if bifrostError != nil {

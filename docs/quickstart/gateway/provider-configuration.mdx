@@ -1257,6 +1257,20 @@ When enabled, the extra parameters are merged into the JSON request body sent to
   - See [Supported Headers](../../providers/supported-headers) for a complete list of all Bifrost headers
 </Note>
 
+### Default instructions for converted Chat requests
+
+Some OpenAI-compatible Responses backends apply a large built-in prompt when top-level `instructions` is missing or blank. Set `openai_config.chat_to_responses_default_instructions` on the affected provider to supply an explicit default when Bifrost converts a Chat Completions request to Responses.
+
+```json
+{
+  "openai_config": {
+    "chat_to_responses_default_instructions": "Follow the conversation instructions."
+  }
+}
+```
+
+The setting is off when absent or blank. Bifrost preserves message order and gives non-empty instructions supplied via `x-bf-passthrough-extra-params` precedence. The setting applies to the Chat-to-Responses bridge, including streams.
+
 ## Next Steps
 
 Now that you understand provider configuration, explore these related topics:

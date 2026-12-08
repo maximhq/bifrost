@@ -8820,11 +8820,15 @@
     },
     "openai_config": {
       "type": "object",
-      "description": "OpenAI Responses API settings, honoured by the openai and fireworks providers",
+      "description": "OpenAI-compatible API settings",
       "properties": {
         "disable_store": {
           "type": "boolean",
           "description": "Force store=false on outgoing Responses API requests (openai and fireworks)."
+        },
+        "chat_to_responses_default_instructions": {
+          "type": "string",
+          "description": "Default top-level instructions for Chat Completions requests converted to Responses for this provider. Empty or absent disables the default. Explicit non-empty instructions take precedence."
         }
       },
       "additionalProperties": false
