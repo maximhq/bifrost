@@ -88459,7 +88459,7 @@
             "schema": {
               "type": "string"
             },
-            "description": "Operations whose caller's identity-provider token was issued to this client (the calling agent). Accepts repeated parameters or comma-separated values."
+            "description": "Operations whose caller's identity-provider token was issued to this client (the calling agent). Accepts repeated parameters or comma-separated values. Every value is split on commas, a URL-encoded comma included, so a client ID that contains a comma cannot be matched."
           },
           {
             "name": "event_type",
@@ -88935,7 +88935,7 @@
             "schema": {
               "type": "string"
             },
-            "description": "Operations whose caller's identity-provider token was issued to this client (the calling agent). Accepts repeated parameters or comma-separated values."
+            "description": "Operations whose caller's identity-provider token was issued to this client (the calling agent). Accepts repeated parameters or comma-separated values. Every value is split on commas, a URL-encoded comma included, so a client ID that contains a comma cannot be matched."
           },
           {
             "name": "event_type",
@@ -89239,7 +89239,7 @@
             "schema": {
               "type": "string"
             },
-            "description": "Operations whose caller's identity-provider token was issued to this client (the calling agent). Accepts repeated parameters or comma-separated values."
+            "description": "Operations whose caller's identity-provider token was issued to this client (the calling agent). Accepts repeated parameters or comma-separated values. Every value is split on commas, a URL-encoded comma included, so a client ID that contains a comma cannot be matched."
           },
           {
             "name": "event_type",
@@ -89543,7 +89543,7 @@
             "schema": {
               "type": "string"
             },
-            "description": "Operations whose caller's identity-provider token was issued to this client (the calling agent). Accepts repeated parameters or comma-separated values."
+            "description": "Operations whose caller's identity-provider token was issued to this client (the calling agent). Accepts repeated parameters or comma-separated values. Every value is split on commas, a URL-encoded comma included, so a client ID that contains a comma cannot be matched."
           },
           {
             "name": "event_type",

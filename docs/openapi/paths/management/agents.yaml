@@ -579,7 +579,8 @@ agent-history:
       schema:
         type: string
       description: Operations whose caller's identity-provider token was issued to this client (the calling
-        agent). Accepts repeated parameters or comma-separated values.
+        agent). Accepts repeated parameters or comma-separated values. Every value is split on commas, a
+        URL-encoded comma included, so a client ID that contains a comma cannot be matched.
     - name: event_type
       in: query
       required: false
@@ -876,7 +877,8 @@ agent-history-stats:
       schema:
         type: string
       description: Operations whose caller's identity-provider token was issued to this client (the calling
-        agent). Accepts repeated parameters or comma-separated values.
+        agent). Accepts repeated parameters or comma-separated values. Every value is split on commas, a
+        URL-encoded comma included, so a client ID that contains a comma cannot be matched.
     - name: event_type
       in: query
       required: false
@@ -1068,7 +1070,8 @@ agent-history-histogram:
       schema:
         type: string
       description: Operations whose caller's identity-provider token was issued to this client (the calling
-        agent). Accepts repeated parameters or comma-separated values.
+        agent). Accepts repeated parameters or comma-separated values. Every value is split on commas, a
+        URL-encoded comma included, so a client ID that contains a comma cannot be matched.
     - name: event_type
       in: query
       required: false
@@ -1260,7 +1263,8 @@ agent-history-top-agents:
       schema:
         type: string
       description: Operations whose caller's identity-provider token was issued to this client (the calling
-        agent). Accepts repeated parameters or comma-separated values.
+        agent). Accepts repeated parameters or comma-separated values. Every value is split on commas, a
+        URL-encoded comma included, so a client ID that contains a comma cannot be matched.
     - name: event_type
       in: query
       required: false
