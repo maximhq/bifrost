@@ -1559,6 +1559,8 @@
 		},
 		"sheet": {
 			"nameLength": "名稱長度必須為 1-255 個字元。",
+			"idpClientId": "身分識別提供者用戶端 ID",
+			"idpClientIdHelp": "此代理在身分識別提供者中註冊的用戶端 ID。對於它代表使用者發出的請求，代理日誌會將此代理顯示為呼叫端代理。留空則不連結。",
 			"namePattern": "請使用小寫字母、數字和連字號；連字號不可位於開頭或結尾，也不可連續出現。",
 			"gapMissingScheme": "代理卡引用了不存在的安全方案。",
 			"gapOneOauth": "網關對每個上游僅支援一個 OAuth 用戶端。",
@@ -1708,6 +1710,8 @@
 			"deliveryId": "投遞 ID",
 			"attemptId": "嘗試 ID",
 			"searchOrAddAnAgent": "搜尋或新增代理",
+			"callingAgent": "呼叫端代理",
+			"searchOrAddACallingAgent": "搜尋或新增用戶端 ID",
 			"exactValue": "精確值"
 		},
 		"page": {
@@ -1907,6 +1911,9 @@
 			"pushNotification": "推送通知",
 			"pushConfig": "推送配置",
 			"virtualKey": "虛擬金鑰",
+			"callingAgent": "呼叫端代理",
+			"callingAgentClientId": "呼叫端代理用戶端 ID",
+			"callingAgentNotLinked": "發出請求時，沒有代理連結到此用戶端",
 			"task": "任務",
 			"context": "上下文",
 			"downstream": "下游",

@@ -395,6 +395,7 @@
 	},
 	"validation": {
 		"modeIsRequired": "Режим обязателен",
+		"agentIdPClientIdInvalid": "ID клиента должен содержать не более 255 символов без пробелов и управляющих символов",
 		"valueMustBeAPositiveWholeNumber": "Должно быть целым положительным числом",
 		"mustBeAJsonObject": "Должен быть объект JSON",
 		"providerCannotBePatched": "provider нельзя изменить: он определяет запись",

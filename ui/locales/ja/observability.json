@@ -1527,6 +1527,8 @@
 		},
 		"sheet": {
 			"nameLength": "名前は1〜255文字で入力してください。",
+			"idpClientId": "IDプロバイダーのクライアントID",
+			"idpClientIdHelp": "このエージェントがIDプロバイダーに登録されているクライアントIDです。ユーザーの代わりに行うリクエストでは、エージェントログにこのエージェントが呼び出し元エージェントとして表示されます。リンクしない場合は空のままにします。",
 			"namePattern": "小文字、数字、ハイフンを使用してください。先頭・末尾のハイフンや連続するハイフンは使用できません。",
 			"gapMissingScheme": "カードが存在しないセキュリティスキームを参照しています。",
 			"gapOneOauth": "ゲートウェイはアップストリームごとに1つのOAuthクライアントのみサポートします。",
@@ -1707,6 +1709,8 @@
 			"deliveryId": "配信ID",
 			"attemptId": "試行ID",
 			"searchOrAddAnAgent": "エージェントを検索または追加",
+			"callingAgent": "呼び出し元エージェント",
+			"searchOrAddACallingAgent": "クライアントIDを検索または追加",
 			"exactValue": "完全一致の値"
 		},
 		"page": {
@@ -1865,6 +1869,9 @@
 			"pushNotification": "プッシュ通知",
 			"pushConfig": "プッシュ設定",
 			"virtualKey": "仮想キー",
+			"callingAgent": "呼び出し元エージェント",
+			"callingAgentClientId": "呼び出し元エージェントのクライアントID",
+			"callingAgentNotLinked": "リクエスト時、このクライアントにリンクされたエージェントはありませんでした",
 			"task": "タスク",
 			"context": "コンテキスト",
 			"downstream": "ダウンストリーム",

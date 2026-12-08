@@ -30,6 +30,7 @@ import type { TokenExchangeConfig } from "@/lib/types/mcp";
 import {
 	type AgentPerUserOAuthForm,
 	type AgentTokenExchangeForm,
+	agentIdPClientIdSchema,
 	agentPerUserOAuthFormSchema,
 	agentTokenExchangeFormSchema,
 	resourceCredentialResendMessage,
@@ -321,6 +322,11 @@ export default function AgentSheet({ agent, onClose, onSaved }: AgentSheetProps)
 			JSON.stringify(agentPerUserOAuthPayload(perUserOAuthValues, perUserOAuthScopesText)) !==
 				JSON.stringify(agentPerUserOAuthPayload(agentPerUserOAuthFormValues(storedPerUserOAuth), storedPerUserOAuthScopesText)));
 	const { idpConfigured, isEntraIdp } = useIdentityProviderStatus();
+	// Only Enterprise with an identity provider links a client ID; a stored one stays visible so it can be cleared.
+	const storedIdPClientId = agent?.idp_client_id ?? "";
+	const showIdPClientId = (IS_ENTERPRISE && idpConfigured) || !!storedIdPClientId;
+	const [idpClientId, setIdPClientId] = useState(storedIdPClientId);
+	const [idpClientIdError, setIdPClientIdError] = useState<string | null>(null);
 	const overridesAuthAllowed = canForwardedCredentialOverrideAuth(runtimeAuth);
 	const [inspection, setInspection] = useState<InspectAgentCardResponse | null>(null);
 	const [inspectionError, setInspectionError] = useState<string | null>(null);
@@ -464,6 +470,12 @@ export default function AgentSheet({ agent, onClose, onSaved }: AgentSheetProps)
 			scrollTo(connectionRef);
 			return;
 		}
+		const parsedIdPClientId = agentIdPClientIdSchema.safeParse(idpClientId);
+		if (showIdPClientId && !parsedIdPClientId.success) {
+			setIdPClientIdError(parsedIdPClientId.error.issues[0]?.message ?? null);
+			scrollTo(connectionRef);
+			return;
+		}
 		if (isBlocked) {
 			if (unsupportedRequirement) {
 				scrollTo(authRef);
@@ -514,6 +526,8 @@ export default function AgentSheet({ agent, onClose, onSaved }: AgentSheetProps)
 			// comma-separated text cannot round-trip a regex entry that contains a comma.
 			allowed_caller_headers: agent && allowedCallerHeadersText === initialAllowedCallerHeadersText ? undefined : allowedCallerHeaders,
 			denied_caller_headers: agent && deniedCallerHeadersText === initialDeniedCallerHeadersText ? undefined : deniedCallerHeaders,
+			// Omitted when the field is hidden, so the server keeps the stored value; "" clears it.
+			idp_client_id: showIdPClientId ? parsedIdPClientId.data : undefined,
 		};
 		try {
 			if (agent)
@@ -528,6 +542,12 @@ export default function AgentSheet({ agent, onClose, onSaved }: AgentSheetProps)
 			});
 			onSaved();
 		} catch (error) {
+			// The only conflict a registration write answers is a client ID another agent already links.
+			if (showIdPClientId && (error as { status?: number })?.status === 409) {
+				setIdPClientIdError(getErrorMessage(error));
+				scrollTo(connectionRef);
+				return;
+			}
 			toast({
 				title: t("agentGateway.sheet.saveFailed"),
 				description: getErrorMessage(error),
@@ -586,6 +606,30 @@ export default function AgentSheet({ agent, onClose, onSaved }: AgentSheetProps)
 								</Alert>
 							)}
 						</div>
+						{showIdPClientId && (
+							<div className="flex flex-col gap-2">
+								<Label htmlFor="agent-idp-client-id-input">{t("agentGateway.sheet.idpClientId")}</Label>
+								<Input
+									id="agent-idp-client-id-input"
+									value={idpClientId}
+									aria-invalid={!!idpClientIdError}
+									aria-describedby={idpClientIdError ? "agent-idp-client-id-help agent-idp-client-id-error" : "agent-idp-client-id-help"}
+									data-testid="agent-idp-client-id-input"
+									onChange={(event) => {
+										setIdPClientId(event.target.value);
+										setIdPClientIdError(null);
+									}}
+								/>
+								<p id="agent-idp-client-id-help" className="text-muted-foreground text-xs">
+									{t("agentGateway.sheet.idpClientIdHelp")}
+								</p>
+								{idpClientIdError && (
+									<p id="agent-idp-client-id-error" className="text-destructive text-xs" data-testid="agent-idp-client-id-error">
+										{idpClientIdError}
+									</p>
+								)}
+							</div>
+						)}
 						<div className="flex flex-col gap-2">
 							<Label>{t("agentGateway.sheet.cardUrl")}</Label>
 							<div className="flex gap-2">

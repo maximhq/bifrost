@@ -77,6 +77,71 @@ const targetIsEnterprise = process.env.E2E_TARGET_BUILD
   ? process.env.E2E_TARGET_BUILD === "enterprise"
   : existsSync(resolve(__dirname, "../../../../ui/app/enterprise"));
 
+test.describe("Agent identity-provider client ID", () => {
+  const linked = { ...agent, name: "linked-agent", idp_client_id: "0oa-linked-client" };
+  const unlinked = { ...agent, name: "unlinked-agent" };
+  let updates: unknown[];
+  let conflict: boolean;
+
+  test.beforeEach(async ({ page }) => {
+    updates = [];
+    conflict = false;
+    await page.route("**/api/agents", async (route) => {
+      if (route.request().method() !== "GET") return route.continue();
+      await route.fulfill({ json: { agents: [linked, unlinked], count: 2 } });
+    });
+    await page.route(/\/api\/agents\/(linked|unlinked)-agent$/, async (route) => {
+      if (route.request().method() !== "PUT") return route.continue();
+      const body = route.request().postDataJSON();
+      updates.push(body);
+      if (conflict) {
+        await route.fulfill({
+          status: 409,
+          json: { is_bifrost_error: true, status_code: 409, error: { message: 'client ID "0oa-taken" is already linked to agent "other-agent"' } },
+        });
+        return;
+      }
+      await route.fulfill({ json: { ...linked, ...body } });
+    });
+    await new AgentGatewayPage(page).goto();
+  });
+
+  test("shows the stored client ID and saves a cleared one as an empty string", async ({ page }) => {
+    const agentGatewayPage = new AgentGatewayPage(page);
+    await agentGatewayPage.editAgent(linked.name);
+    await expect(agentGatewayPage.idpClientIdInput).toHaveValue("0oa-linked-client");
+
+    await agentGatewayPage.idpClientIdInput.fill("");
+    await agentGatewayPage.saveButton.click();
+
+    await expect.poll(() => updates.length).toBe(1);
+    expect(updates[0]).toMatchObject({ idp_client_id: "" });
+  });
+
+  test("shows a client ID another agent links beside the field, not as a toast", async ({ page }) => {
+    const agentGatewayPage = new AgentGatewayPage(page);
+    conflict = true;
+    await agentGatewayPage.editAgent(linked.name);
+    await agentGatewayPage.idpClientIdInput.fill("0oa-taken");
+    await agentGatewayPage.saveButton.click();
+
+    await expect.poll(() => updates.length).toBe(1);
+    await expect(agentGatewayPage.idpClientIdError).toHaveText('Client ID "0oa-taken" is already linked to agent "other-agent"');
+    await expect(agentGatewayPage.getToast("error")).toHaveCount(0);
+  });
+
+  test("leaves the client ID out of the update when the field is hidden", async ({ page }) => {
+    test.skip(targetIsEnterprise, "enterprise builds with an identity provider show the field");
+    const agentGatewayPage = new AgentGatewayPage(page);
+    await agentGatewayPage.editAgent(unlinked.name);
+    await expect(agentGatewayPage.idpClientIdInput).toHaveCount(0);
+    await agentGatewayPage.saveButton.click();
+
+    await expect.poll(() => updates.length).toBe(1);
+    expect(updates[0]).not.toHaveProperty("idp_client_id");
+  });
+});
+
 test.describe("Agent runtime token exchange", () => {
   test("is not offered in an OSS build", async ({ page }) => {
     test.skip(targetIsEnterprise, "token exchange is offered by enterprise builds");

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+	agentIdPClientIdSchema,
 	awsSigV4Issues,
 	awsSigV4ReservedHeader,
 	clientCredentialsIssues,
@@ -214,5 +215,21 @@ describe("awsSigV4ReservedHeader", () => {
 
 	it("allows the forward-all wildcard, since the signer strips reserved headers", () => {
 		expect(awsSigV4ReservedHeader({}, ["*"])).toBeUndefined();
+	});
+});
+
+describe("agentIdPClientIdSchema", () => {
+	it("trims the client ID and accepts an empty one, which links no client", () => {
+		expect(agentIdPClientIdSchema.safeParse("  0oa1b2c3d4  ").data).toBe("0oa1b2c3d4");
+		expect(agentIdPClientIdSchema.safeParse("   ").data).toBe("");
+	});
+
+	it("refuses whitespace, control characters and more than 255 characters, as the server does", () => {
+		for (const value of ["client id", "client\u00a0id", "client\u0007id", "a".repeat(256)]) {
+			const result = agentIdPClientIdSchema.safeParse(value);
+			expect(result.success, JSON.stringify(value)).toBe(false);
+			expect(result.error?.issues[0]?.message).toBe("Client ID must be at most 255 characters with no spaces or control characters");
+		}
+		expect(agentIdPClientIdSchema.safeParse("é".repeat(255)).success).toBe(true);
 	});
 });

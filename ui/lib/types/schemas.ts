@@ -2271,6 +2271,13 @@ export const agentTokenExchangeFormSchema = z
 	});
 export type AgentTokenExchangeForm = z.infer<typeof agentTokenExchangeFormSchema>;
 
+// An agent's identity-provider client ID, trimmed: empty links no client, and a
+// set value is at most 255 characters with no whitespace or control characters.
+export const agentIdPClientIdSchema = z
+	.string()
+	.trim()
+	.refine((value) => [...value].length <= 255 && !/[\p{White_Space}\p{Cc}]/u.test(value), msg("validation.agentIdPClientIdInvalid"));
+
 // Agent per_user_oauth runtime auth: every endpoint is optional (discovered
 // from the agent's card or metadata when empty); a secret needs a client ID.
 export const agentPerUserOAuthFormSchema = z

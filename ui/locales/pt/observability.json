@@ -1534,6 +1534,8 @@
 		},
 		"sheet": {
 			"nameLength": "O nome deve ter entre 1 e 255 caracteres.",
+			"idpClientId": "ID do cliente no provedor de identidade",
+			"idpClientIdHelp": "O ID do cliente com o qual este agente está registrado no seu provedor de identidade. Os logs de agentes mostram este agente como agente chamador nos pedidos que ele faz em nome de um usuário. Deixe vazio para não vincular nenhum.",
 			"namePattern": "Utilize letras minúsculas, dígitos e hífenes; sem hífenes no início, no fim ou consecutivos.",
 			"gapMissingScheme": "O cartão referencia um esquema de segurança inexistente.",
 			"gapOneOauth": "O gateway suporta um cliente OAuth por agente a montante.",
@@ -1714,6 +1716,8 @@
 			"deliveryId": "ID da entrega",
 			"attemptId": "ID da tentativa",
 			"searchOrAddAnAgent": "Pesquisar ou adicionar um agente",
+			"callingAgent": "Agente chamador",
+			"searchOrAddACallingAgent": "Pesquisar ou adicionar um ID do cliente",
 			"exactValue": "Valor exato"
 		},
 		"page": {
@@ -1872,6 +1876,9 @@
 			"pushNotification": "notificação push",
 			"pushConfig": "Configuração push",
 			"virtualKey": "Chave virtual",
+			"callingAgent": "Agente chamador",
+			"callingAgentClientId": "ID do cliente do agente chamador",
+			"callingAgentNotLinked": "Nenhum agente estava vinculado a este cliente quando a solicitação foi feita",
 			"task": "Tarefa",
 			"context": "Contexto",
 			"downstream": "A jusante",

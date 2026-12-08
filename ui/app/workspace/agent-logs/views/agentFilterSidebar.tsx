@@ -49,8 +49,8 @@ const TASK_STATES = [
 
 // Filter keys the sidebar owns; time range and paging live in the header/table.
 type AgentTextFilterKey = "search" | "request_id" | "trace_id" | "task_id" | "context_id" | "push_config_id" | "delivery_id" | "attempt_id";
-type AgentGovernanceFilterKey = "user_id" | "team_id" | "customer_id" | "business_unit_id" | "project_id";
-type GovernanceDimension = "users" | "virtual_keys" | "teams" | "customers" | "business_units" | "projects";
+type AgentGovernanceFilterKey = "user_id" | "team_id" | "customer_id" | "business_unit_id" | "project_id" | "calling_agent_client_id";
+type GovernanceDimension = "users" | "virtual_keys" | "teams" | "customers" | "business_units" | "projects" | "calling_agents";
 
 interface AgentFilterSidebarProps {
 	filters: AgentLogFilters;
@@ -184,6 +184,16 @@ export function AgentFilterSidebar({ filters, onFiltersChange }: AgentFilterSide
 						filterKey="project_id"
 						filters={filters}
 						onFiltersChange={onFiltersChange}
+					/>
+					<GovernanceFilter
+						title={t("agentLogs.filters.callingAgent")}
+						placeholder={t("agentLogs.filters.searchOrAddACallingAgent")}
+						dimension="calling_agents"
+						filterKey="calling_agent_client_id"
+						filters={filters}
+						onFiltersChange={onFiltersChange}
+						testId="agent-logs-filter-calling-agent"
+						matchKeys
 					/>
 					<EnumFilterSection
 						title={t("agentLogs.filters.operation")}
@@ -377,7 +387,16 @@ function GovernanceFilter({
 	filterKey,
 	filters,
 	onFiltersChange,
-}: FilterComponentProps & { title: string; placeholder: string; dimension: GovernanceDimension; filterKey: AgentGovernanceFilterKey }) {
+	testId,
+	matchKeys,
+}: FilterComponentProps & {
+	title: string;
+	placeholder: string;
+	dimension: GovernanceDimension;
+	filterKey: AgentGovernanceFilterKey;
+	testId?: string;
+	matchKeys?: boolean;
+}) {
 	const active = useMemo(() => filters[filterKey] || [], [filterKey, filters]);
 	const hasActive = active.length > 0;
 	const [opened, setOpened] = useState(hasActive);
@@ -397,12 +416,13 @@ function GovernanceFilter({
 	}, [active, available]);
 
 	return (
-		<FilterSection title={title} defaultOpen={hasActive} loading={isLoading} onOpenChange={setOpened}>
+		<FilterSection title={title} defaultOpen={hasActive} loading={isLoading} onOpenChange={setOpened} testId={testId}>
 			<SearchableCheckboxList
 				inputRef={searchInputRef}
 				placeholder={placeholder}
 				items={items}
 				allowCustom
+				matchKeys={matchKeys}
 				isSelected={(id) => active.includes(id)}
 				onToggle={(id) => {
 					const next = active.includes(id) ? active.filter((value) => value !== id) : [...active, id];
