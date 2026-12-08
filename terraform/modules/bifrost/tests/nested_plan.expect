@@ -1,0 +1,28 @@
+# Expected planned resources per run of nested_plan.tftest.hcl, one per line:
+#   <run> | <resource address> | <attribute path> | <expected>
+# <attribute path> is dotted into the planned values (list indexes as numbers).
+# <expected> is JSON (lists compare without order), or one of:
+#   <present>  the resource is planned (path is "-")
+#   <absent>   the resource is not planned (path is "-")
+#   <unknown>  the value is not known until apply
+#   <unset>    the value is null or missing, and not left to apply
+# An address output.<name> is an output of the module the run targets; its path
+# is "-" for the whole value.
+#
+# Every run of the suites needs at least one line. A run that only checks that
+# inputs are refused (expect_failures) is named with:
+#   <run> | - | - | <validation only>
+#
+# "graph | <resource> | depends on | <resource>" requires the first resource to
+# depend on the second, directly or not, in `terraform graph` of the root
+# module.
+#
+# Runs of tests/nested_apply.tftest.hcl apply one after another on shared
+# state. Their lines read the order Terraform started the resource actions in:
+#   apply:<run> | <address> <Create|Update|Delete> | before | <address> <action>
+#   apply:<run> | <address> | action | "<Create|Update|Delete>" or <none>
+
+# AKS keeps Network Contributor on its subnet for every network input shape.
+aks_subnet_role_with_module_network | module.aks[0].azurerm_role_assignment.aks_subnet_network_contributor[0] | role_definition_name | "Network Contributor"
+aks_subnet_role_with_existing_network | module.aks[0].azurerm_role_assignment.aks_subnet_network_contributor[0] | scope | "/subscriptions/0/resourceGroups/rg/providers/Microsoft.Network/virtualNetworks/shared/subnets/one"
+aks_subnet_role_with_computed_subnet_list | module.bifrost.module.aks[0].azurerm_role_assignment.aks_subnet_network_contributor[0] | scope | <unknown>
