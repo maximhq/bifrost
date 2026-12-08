@@ -5381,6 +5381,19 @@ func providerResponseIDColumnMigration(ctx context.Context, logger schemas.Logge
 			if err := boundDDLLockWait(tx); err != nil {
 				return err
 			}
+			// The SQLite driver drops a column by rebuilding the table, which loses every other
+			// index on logs. Drop this column's index, then the column itself, in place.
+			if tx.Dialector.Name() == "sqlite" {
+				if !tx.Migrator().HasColumn(&Log{}, "provider_response_id") {
+					return nil
+				}
+				if tx.Migrator().HasIndex(&Log{}, indexName) {
+					if err := tx.Migrator().DropIndex(&Log{}, indexName); err != nil {
+						return fmt.Errorf("drop %s index: %w", indexName, err)
+					}
+				}
+				return tx.Exec("ALTER TABLE logs DROP COLUMN provider_response_id").Error
+			}
 			return dropColumnIfExists(tx, logger, &Log{}, "provider_response_id")
 		},
 	}
