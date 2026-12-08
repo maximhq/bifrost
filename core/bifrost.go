@@ -39,6 +39,7 @@ import (
 	"github.com/maximhq/bifrost/core/providers/fireworks"
 	"github.com/maximhq/bifrost/core/providers/gemini"
 	"github.com/maximhq/bifrost/core/providers/githubcopilot"
+	"github.com/maximhq/bifrost/core/providers/gnani"
 	"github.com/maximhq/bifrost/core/providers/groq"
 	"github.com/maximhq/bifrost/core/providers/huggingface"
 	"github.com/maximhq/bifrost/core/providers/kimchi"
@@ -5153,6 +5154,8 @@ func (bifrost *Bifrost) createBaseProvider(providerKey schemas.ModelProvider, co
 		return mistral.NewMistralProvider(config, bifrost.logger), nil
 	case schemas.Ollama:
 		return ollama.NewOllamaProvider(config, bifrost.logger)
+	case schemas.Gnani:
+		return gnani.NewGnaniProvider(config, bifrost.logger)
 	case schemas.Groq:
 		return groq.NewGroqProvider(config, bifrost.logger)
 	case schemas.OpencodeGo:

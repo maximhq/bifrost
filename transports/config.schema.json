@@ -1024,6 +1024,9 @@
         "elevenlabs": {
           "$ref": "#/$defs/provider"
         },
+        "gnani": {
+          "$ref": "#/$defs/provider"
+        },
         "cerebras": {
           "$ref": "#/$defs/provider"
         },
@@ -5038,6 +5041,7 @@
                         "azure",
                         "cohere",
                         "mistral",
+                        "gnani",
                         "groq",
                         "ollama",
                         "openrouter",
@@ -16671,6 +16675,7 @@
             "vertex",
             "mistral",
             "ollama",
+            "gnani",
             "groq",
             "opencode-go",
             "opencode-zen",

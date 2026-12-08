@@ -162,6 +162,7 @@
                   "providers/supported-providers/fireworks",
                   "providers/supported-providers/gemini",
                   "providers/supported-providers/github-copilot",
+                  "providers/supported-providers/gnani",
                   "providers/supported-providers/groq",
                   "providers/supported-providers/huggingface",
                   "providers/supported-providers/kimchi",

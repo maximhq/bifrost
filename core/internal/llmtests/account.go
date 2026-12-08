@@ -193,6 +193,7 @@ func (account *ComprehensiveTestAccount) GetConfiguredProviders() ([]schemas.Mod
 		schemas.Parasail,
 		schemas.Elevenlabs,
 		schemas.Perplexity,
+		schemas.Gnani,
 		schemas.Cerebras,
 		schemas.DeepSeek,
 		schemas.Gemini,
@@ -513,6 +514,8 @@ func (account *ComprehensiveTestAccount) GetKeysForProvider(ctx context.Context,
 				UseForBatchAPI: bifrost.Ptr(true),
 			},
 		}, nil
+	case schemas.Gnani:
+		return []schemas.Key{{Value: *schemas.NewSecretVar("env.GNANI_API_KEY"), Models: []string{"*"}, Weight: 1}}, nil
 	case schemas.Cerebras:
 		return []schemas.Key{
 			{
@@ -983,6 +986,8 @@ func (account *ComprehensiveTestAccount) GetConfigForProvider(providerKey schema
 				BufferSize:  10,
 			},
 		}, nil
+	case schemas.Gnani:
+		return &schemas.ProviderConfig{}, nil
 	case schemas.Cerebras:
 		return &schemas.ProviderConfig{
 			NetworkConfig: schemas.NetworkConfig{

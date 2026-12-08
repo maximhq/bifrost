@@ -828,5 +828,13 @@ test("Soniox rows run only in the soniox partition", () => {
   assert.deepEqual(runFilter(["--provider", "soniox"], { source }), ["soniox-speech-native", "soniox-speech-openai-route", "soniox-transcription-openai-route", "soniox-models"]);
 });
 
+test("Gnani chat on the OpenAI route runs once in its own shard", () => {
+  const source = join(WORK, "source-gnani.json");
+  const item = { name: "Evon", request: { method: "POST", url: "http://localhost/openai/v1/chat/completions", body: { mode: "raw", raw: JSON.stringify({ model: "gnani/evon-v3.5" }) } } };
+  writeFileSync(source, JSON.stringify({ info: { name: "providers" }, item: [{ name: "Gnani AI", item: [item] }] }));
+  assert.deepEqual(runFilter(["--provider", "gnani"], { source }), ["Evon"]);
+  assert.deepEqual(runFilter(["--provider", "openai"], { source }), []);
+});
+
 rmSync(WORK, { recursive: true, force: true });
 console.log(`\n${passed} passed`);

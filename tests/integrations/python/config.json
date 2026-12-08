@@ -480,6 +480,22 @@
         "default_request_timeout_in_seconds": 300
       }
     },
+    "gnani": {
+      "send_back_raw_request": true,
+      "send_back_raw_response": true,
+      "store_raw_request_response": true,
+      "keys": [
+        {
+          "name": "Gnani API Key",
+          "value": "env.GNANI_API_KEY",
+          "weight": 1,
+          "models": ["*"]
+        }
+      ],
+      "network_config": {
+        "default_request_timeout_in_seconds": 300
+      }
+    },
     "cerebras": {
       "send_back_raw_request": true,
       "send_back_raw_response": true,
