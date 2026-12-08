@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,6 +22,8 @@ import (
 	"time"
 
 	"github.com/bytedance/sonic"
+	"github.com/maximhq/bifrost/core/network/proxytest"
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	schemas "github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1450,6 +1453,630 @@ func TestBedrockRestrictedCallerBatchResultsFollowsTheBucketList(t *testing.T) {
 	})
 }
 
+// Core asks the provider which keys allow a restricted caller's request before it picks one, so a
+// request is not refused or served by the luck of a weighted pick. Every key kept allows every
+// S3 location the request names; a request naming none keeps every key.
+func TestBedrockCallerStorageKeys(t *testing.T) {
+	provider := &BedrockProvider{}
+	keys := []schemas.Key{
+		s3KeyWithBatchConfig(t, "open", "AKIAOPEN", ""),
+		s3KeyWithBatchConfig(t, "listed", "AKIALISTED", `{"buckets":[{"bucket_name":"team-files","prefix":"uploads/"}]}`),
+		s3KeyWithBatchConfig(t, "opt-out", "AKIAOPTOUT", `{"allow_any_bucket":true}`),
+	}
+	ids := func(kept []schemas.Key) []string {
+		var out []string
+		for _, key := range kept {
+			out = append(out, key.ID)
+		}
+		return out
+	}
+	chat := func(bucket string) *schemas.BifrostRequest {
+		return &schemas.BifrostRequest{RequestType: schemas.ChatCompletionRequest, ChatRequest: converseS3MediaRequest(bucket)}
+	}
+	batch := &schemas.BifrostBatchCreateRequest{Provider: schemas.Bedrock, Model: schemas.Ptr("us.amazon.nova-pro-v1:0"), ExtraParams: map[string]any{"output_s3_uri": "s3://team-files/uploads/out/"},
+		Requests: []schemas.BatchRequestItem{{CustomID: "r", Body: map[string]any{"image": map[string]any{"source": map[string]any{"s3Location": map[string]any{"uri": "s3://secret-bucket/img.png"}}}}}}}
+	raw := converseS3MediaRequest("unused")
+	raw.Input = nil
+	raw.RawRequestBody = []byte(`{"messages":[{"role":"user","content":[{"image":{"format":"png","source":{"s3Location":{"uri":"s3://team-files/uploads/img.png"}}}}]}]}`)
+	rawCtx := restrictedStorageCtx()
+	rawCtx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
+	cases := map[string]struct {
+		req  *schemas.BifrostRequest
+		want []string
+		ctx  *schemas.BifrostContext
+	}{
+		"chat naming a listed bucket":     {chat("team-files"), []string{"listed", "opt-out"}, nil},
+		"chat naming an unlisted bucket":  {chat("caller-bucket"), []string{"opt-out"}, nil},
+		"raw body naming a listed bucket": {&schemas.BifrostRequest{RequestType: schemas.ChatCompletionRequest, ChatRequest: raw}, []string{"listed", "opt-out"}, rawCtx},
+		"raw body kept but not sent":      {&schemas.BifrostRequest{RequestType: schemas.ChatCompletionRequest, ChatRequest: raw}, []string{"open", "listed", "opt-out"}, nil},
+		"file upload into the list": {&schemas.BifrostRequest{RequestType: schemas.FileUploadRequest, FileUploadRequest: &schemas.BifrostFileUploadRequest{Filename: "a.jsonl",
+			StorageConfig: &schemas.FileStorageConfig{S3: &schemas.S3StorageConfig{Bucket: "team-files", Prefix: "uploads"}}}}, []string{"listed", "opt-out"}, nil},
+		"batch whose record names an unlisted bucket": {&schemas.BifrostRequest{RequestType: schemas.BatchCreateRequest, BatchCreateRequest: batch}, []string{"opt-out"}, nil},
+		"chat naming no location":                     {&schemas.BifrostRequest{RequestType: schemas.ChatCompletionRequest, ChatRequest: &schemas.BifrostChatRequest{Model: "m"}}, []string{"open", "listed", "opt-out"}, nil},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx := tc.ctx
+			if ctx == nil {
+				ctx = restrictedStorageCtx()
+			}
+			assert.Equal(t, tc.want, ids(provider.CallerStorageKeys(ctx, tc.req, keys)))
+		})
+	}
+}
+
+// Key selection reads a request's locations the way signing does, so the pick never decides the
+// answer: text and tool data that merely mention an s3:// URI choose nothing, while passthrough
+// bodies, extra params merged into the body and media in tool results do. A body whose locations
+// cannot be read keeps only the keys that allow any location, as signing would.
+func TestBedrockCallerStorageKeysReadsWhatSigningReads(t *testing.T) {
+	provider := &BedrockProvider{}
+	keyA := s3KeyWithBatchConfig(t, "a", "AKIAA", `{"buckets":[{"bucket_name":"bucket-a"}]}`)
+	keyB := s3KeyWithBatchConfig(t, "b", "AKIAB", `{"buckets":[{"bucket_name":"bucket-b"}]}`)
+	optOut := s3KeyWithBatchConfig(t, "opt-out", "AKIAOPTOUT", `{"allow_any_bucket":true}`)
+	keys := []schemas.Key{keyA, keyB, optOut}
+	ids := func(kept []schemas.Key) []string {
+		var out []string
+		for _, key := range kept {
+			out = append(out, key.ID)
+		}
+		return out
+	}
+	chat := func(blocks ...schemas.ChatContentBlock) *schemas.BifrostChatRequest {
+		return &schemas.BifrostChatRequest{Provider: schemas.Bedrock, Model: "us.amazon.nova-pro-v1:0", Input: []schemas.ChatMessage{
+			{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentBlocks: blocks}}}}
+	}
+	text := func(t string) schemas.ChatContentBlock {
+		return schemas.ChatContentBlock{Type: schemas.ChatContentBlockTypeText, Text: schemas.Ptr(t)}
+	}
+	image := func(url string) schemas.ChatContentBlock {
+		return schemas.ChatContentBlock{Type: schemas.ChatContentBlockTypeImage, ImageURLStruct: &schemas.ChatInputImage{URL: url}}
+	}
+	toolResult := chat(image("s3://bucket-b/y.png"))
+	toolResult.Input = append(toolResult.Input,
+		schemas.ChatMessage{Role: schemas.ChatMessageRoleAssistant, ChatAssistantMessage: &schemas.ChatAssistantMessage{ToolCalls: []schemas.ChatAssistantMessageToolCall{{
+			ID: schemas.Ptr("call-1"), Type: schemas.Ptr("function"), Function: schemas.ChatAssistantMessageToolCallFunction{Name: schemas.Ptr("save"), Arguments: "{}"}}}}},
+		schemas.ChatMessage{Role: schemas.ChatMessageRoleTool, ChatToolMessage: &schemas.ChatToolMessage{ToolCallID: schemas.Ptr("call-1")}, Content: &schemas.ChatMessageContent{
+			ContentBlocks: []schemas.ChatContentBlock{text(`{"saved":"s3://bucket-a/x"}`)}}})
+	withExtra := chat(text("hi"))
+	withExtra.Params = &schemas.ChatParameters{ExtraParams: map[string]interface{}{"additionalModelRequestFields": map[string]interface{}{
+		"video": map[string]interface{}{"source": map[string]interface{}{"s3Location": map[string]interface{}{"uri": "s3://bucket-a/v.mp4"}}}}}}
+	rawCtx := restrictedStorageCtx()
+	rawCtx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
+	mergeCtx := restrictedStorageCtx()
+	mergeCtx.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, true)
+	unreadable := chat()
+	unreadable.RawRequestBody = []byte(`{"messages":[{"content":[{"image":{"source":{"s3Location":"not-an-object"}}}]}]}`)
+	cases := map[string]struct {
+		ctx  *schemas.BifrostContext
+		req  *schemas.BifrostRequest
+		want []string
+	}{
+		"text that starts with an s3 uri chooses nothing":     {nil, &schemas.BifrostRequest{ChatRequest: chat(text("s3://bucket-a/x is where it lives"))}, []string{"a", "b", "opt-out"}},
+		"a tool result mentioning a uri next to a real image": {nil, &schemas.BifrostRequest{ChatRequest: toolResult}, []string{"b", "opt-out"}},
+		"a location in extra params merged into the body":     {mergeCtx, &schemas.BifrostRequest{ChatRequest: withExtra}, []string{"a", "opt-out"}},
+		"a location in extra params that are not merged":      {nil, &schemas.BifrostRequest{ChatRequest: withExtra}, []string{"a", "b", "opt-out"}},
+		"a passthrough agent file": {nil, &schemas.BifrostRequest{PassthroughRequest: &schemas.BifrostPassthroughRequest{Method: http.MethodPost,
+			Body: []byte(`{"sessionState":{"files":[{"name":"f","source":{"sourceType":"S3","s3Location":{"uri":"s3://bucket-b/f.csv"}},"useCase":"CHAT"}]}}`)}}, []string{"b", "opt-out"}},
+		"an unreadable raw body keeps the opt-out key only": {rawCtx, &schemas.BifrostRequest{ChatRequest: unreadable}, []string{"opt-out"}},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx := tc.ctx
+			if ctx == nil {
+				ctx = restrictedStorageCtx()
+			}
+			assert.Equal(t, tc.want, ids(provider.CallerStorageKeys(ctx, tc.req, keys)))
+		})
+	}
+}
+
+// Selection reads exactly the media URLs the converters turn into s3Location: walking the
+// converted body with the signing rule finds the same locations, for chat (messages and tool
+// results), Responses (content and tool output) and Nova embeddings.
+func TestBedrockTypedS3LocationsMatchTheConvertedBody(t *testing.T) {
+	ctx := restrictedStorageCtx()
+	walked := func(body any) []string {
+		encoded, err := providerUtils.MarshalSorted(body)
+		require.NoError(t, err)
+		var uris []string
+		require.Nil(t, providerUtils.CheckJSONStorageLocations(encoded, bedrockBodyStorageFields, false, func(uri string) *schemas.BifrostError {
+			uris = append(uris, uri)
+			return nil
+		}))
+		slices.Sort(uris)
+		return uris
+	}
+	scanned := func(req *schemas.BifrostRequest) []string {
+		uris, readable, _ := (&BedrockProvider{}).callerS3Locations(ctx, req, schemas.Key{}, nil, nil)
+		require.True(t, readable)
+		uris = slices.Clone(uris)
+		slices.Sort(uris)
+		return uris
+	}
+	chatReq := converseS3MediaRequest("team-files")
+	chatReq.Input = append(chatReq.Input,
+		schemas.ChatMessage{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentBlocks: []schemas.ChatContentBlock{
+			{Type: schemas.ChatContentBlockTypeText, Text: schemas.Ptr("s3://team-files/text-only")},
+			{Type: schemas.ChatContentBlockTypeImage, ImageURLStruct: &schemas.ChatInputImage{URL: "s3://other/b.png"}},
+			{Type: schemas.ChatContentBlockTypeImage, ImageURLStruct: &schemas.ChatInputImage{URL: "data:image/png;base64,iVBORw0KGgo="}},
+		}}})
+	converted, err := ToBedrockChatCompletionRequest(ctx, chatReq)
+	require.NoError(t, err)
+	assert.Equal(t, walked(converted), scanned(&schemas.BifrostRequest{ChatRequest: chatReq}), "chat")
+	assert.NotEmpty(t, walked(converted))
+
+	responsesReq := &schemas.BifrostResponsesRequest{Provider: schemas.Bedrock, Model: "us.amazon.nova-pro-v1:0", Input: []schemas.ResponsesMessage{{
+		Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+		Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{
+			{Type: schemas.ResponsesInputMessageContentBlockTypeText, Text: schemas.Ptr("s3://team-files/text-only")},
+			{Type: schemas.ResponsesInputMessageContentBlockTypeImage, ResponsesInputMessageContentBlockImage: &schemas.ResponsesInputMessageContentBlockImage{ImageURL: schemas.Ptr("s3://team-files/r.png")}},
+			{Type: schemas.ResponsesInputMessageContentBlockTypeFile, ResponsesInputMessageContentBlockFile: &schemas.ResponsesInputMessageContentBlockFile{FileURL: schemas.Ptr("s3://team-files/r.pdf"), Filename: schemas.Ptr("r.pdf")}},
+		}},
+	}}}
+	convertedResponses, err := ToBedrockResponsesRequest(ctx, responsesReq)
+	require.NoError(t, err)
+	assert.Equal(t, walked(convertedResponses), scanned(&schemas.BifrostRequest{ResponsesRequest: responsesReq}), "responses")
+	assert.Len(t, walked(convertedResponses), 2)
+
+	embeddingReq := &schemas.BifrostEmbeddingRequest{Provider: schemas.Bedrock, Model: "amazon.nova-2-multimodal-embeddings-v1:0", Input: []schemas.EmbeddingInputItem{{
+		Content: schemas.EmbeddingContent{{Type: schemas.EmbeddingContentPartTypeImage, Image: &schemas.EmbeddingMediaPart{URL: schemas.Ptr("s3://team-files/e.png"), MIMEType: schemas.Ptr("image/png")}}},
+	}}}
+	convertedEmbedding, err := ToBedrockNovaEmbeddingRequest(embeddingReq)
+	require.NoError(t, err)
+	assert.Equal(t, walked(convertedEmbedding), scanned(&schemas.BifrostRequest{EmbeddingRequest: embeddingReq}), "embedding")
+	assert.Len(t, walked(convertedEmbedding), 1)
+}
+
+// Selection reads the locations of the body signing checks, built by the same code: token counts
+// (the CountTokens envelope), tool-result media restored from the Bedrock envelope, chat blocks
+// dispatched by their type, extra params merged by the passthrough rules (a merged value replaces
+// the typed field it lands on, and an entry that cannot be encoded is skipped on its own), and
+// request field paths promoted with or without the merge. Every case compares selection with a
+// walk of the real body, then checks the keys kept.
+func TestBedrockCallerStorageKeysReadTheSignedBody(t *testing.T) {
+	provider := &BedrockProvider{}
+	keys := []schemas.Key{
+		s3KeyWithBatchConfig(t, "a", "AKIAA", `{"buckets":[{"bucket_name":"bucket-a"}]}`),
+		s3KeyWithBatchConfig(t, "b", "AKIAB", `{"buckets":[{"bucket_name":"bucket-b"}]}`),
+		s3KeyWithBatchConfig(t, "opt-out", "AKIAOPTOUT", `{"allow_any_bucket":true}`),
+	}
+	merging := func() *schemas.BifrostContext {
+		ctx := restrictedStorageCtx()
+		ctx.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, true)
+		return ctx
+	}
+	walked := func(body []byte) []string {
+		var uris []string
+		require.Nil(t, providerUtils.CheckJSONStorageLocations(body, bedrockBodyStorageFields, false, func(uri string) *schemas.BifrostError {
+			uris = append(uris, strings.Clone(uri))
+			return nil
+		}))
+		slices.Sort(uris)
+		return uris
+	}
+	image := func(bucket string) map[string]any {
+		return map[string]any{"image": map[string]any{"format": "png", "source": map[string]any{"s3Location": map[string]any{"uri": "s3://" + bucket + "/i.png"}}}}
+	}
+	responses := func(input ...schemas.ResponsesMessage) *schemas.BifrostResponsesRequest {
+		return &schemas.BifrostResponsesRequest{Provider: schemas.Bedrock, Model: "us.amazon.nova-pro-v1:0", Input: input}
+	}
+	imageMessage := responses(schemas.ResponsesMessage{Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+		Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{
+			{Type: schemas.ResponsesInputMessageContentBlockTypeImage, ResponsesInputMessageContentBlockImage: &schemas.ResponsesInputMessageContentBlockImage{ImageURL: schemas.Ptr("s3://bucket-a/i.png")}}}}})
+	envelope := `{"` + bedrockToolResultEnvelopeKey + `":[{"video":{"format":"mp4","source":{"s3Location":{"uri":"s3://bucket-b/v.mp4"}}}}]}`
+	toolVideo := responses(
+		schemas.ResponsesMessage{Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("look")}},
+		schemas.ResponsesMessage{Type: schemas.Ptr(schemas.ResponsesMessageTypeFunctionCall), Status: schemas.Ptr("completed"),
+			ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: schemas.Ptr("call-1"), Name: schemas.Ptr("fetch"), Arguments: schemas.Ptr("{}")}},
+		schemas.ResponsesMessage{Type: schemas.Ptr(schemas.ResponsesMessageTypeFunctionCallOutput), Status: schemas.Ptr("completed"),
+			ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: schemas.Ptr("call-1"), Output: &schemas.ResponsesToolMessageOutputStruct{ResponsesToolCallOutputStr: schemas.Ptr(envelope)}}},
+	)
+	chat := func(extra map[string]any) *schemas.BifrostChatRequest {
+		req := converseS3MediaRequest("bucket-a")
+		req.Params = &schemas.ChatParameters{ExtraParams: extra}
+		return req
+	}
+	chatBody := func(ctx *schemas.BifrostContext, req *schemas.BifrostChatRequest) []byte {
+		body, bifrostErr := providerUtils.CheckContextAndGetRequestBody(ctx, req, func() (*BedrockConverseRequest, error) { return ToBedrockChatCompletionRequest(ctx, req) })
+		require.Nil(t, bifrostErr)
+		return body
+	}
+	embedding := func(extra map[string]any) *schemas.BifrostEmbeddingRequest {
+		return &schemas.BifrostEmbeddingRequest{Provider: schemas.Bedrock, Model: "amazon.nova-2-multimodal-embeddings-v1:0", Params: &schemas.EmbeddingParameters{ExtraParams: extra},
+			Input: []schemas.EmbeddingInputItem{{Content: schemas.EmbeddingContent{{Type: schemas.EmbeddingContentPartTypeImage,
+				Image: &schemas.EmbeddingMediaPart{URL: schemas.Ptr("s3://bucket-a/e.png"), MIMEType: schemas.Ptr("image/png")}}}}}}
+	}
+	embeddingBody := func(ctx *schemas.BifrostContext, req *schemas.BifrostEmbeddingRequest) []byte {
+		body, bifrostErr := providerUtils.CheckContextAndGetRequestBody(ctx, req, func() (*BedrockNovaEmbeddingRequest, error) { return ToBedrockNovaEmbeddingRequest(req) })
+		require.Nil(t, bifrostErr)
+		return body
+	}
+	countBody := func(ctx *schemas.BifrostContext, req *schemas.BifrostResponsesRequest) []byte {
+		body, err := provider.buildCountTokensBody(ctx, req)
+		require.NoError(t, err)
+		return body
+	}
+	responsesBody := func(ctx *schemas.BifrostContext, req *schemas.BifrostResponsesRequest) []byte {
+		body, bifrostErr := providerUtils.CheckContextAndGetRequestBody(ctx, req, func() (*BedrockConverseRequest, error) { return ToBedrockResponsesRequest(ctx, req) })
+		require.Nil(t, bifrostErr)
+		return body
+	}
+	withSystem := func(role schemas.ChatMessageRole, bucket string, at int, req *schemas.BifrostChatRequest) *schemas.BifrostChatRequest {
+		system := schemas.ChatMessage{Role: role, Content: &schemas.ChatMessageContent{ContentBlocks: []schemas.ChatContentBlock{
+			{Type: schemas.ChatContentBlockTypeText, Text: schemas.Ptr("be brief")},
+			{Type: schemas.ChatContentBlockTypeImage, ImageURLStruct: &schemas.ChatInputImage{URL: "s3://" + bucket + "/system.png"}},
+		}}}
+		req.Input = slices.Insert(req.Input, at, system)
+		return req
+	}
+	responsesSystem := func(bucket string, input ...schemas.ResponsesMessage) *schemas.BifrostResponsesRequest {
+		system := schemas.ResponsesMessage{Role: schemas.Ptr(schemas.ResponsesInputMessageRoleSystem), Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{
+			{Type: schemas.ResponsesInputMessageContentBlockTypeText, Text: schemas.Ptr("be brief")},
+			{Type: schemas.ResponsesInputMessageContentBlockTypeImage, ResponsesInputMessageContentBlockImage: &schemas.ResponsesInputMessageContentBlockImage{ImageURL: schemas.Ptr("s3://" + bucket + "/system.png")}},
+		}}}
+		return responses(append([]schemas.ResponsesMessage{system}, input...)...)
+	}
+	rerank := func(extra map[string]any) *schemas.BifrostRerankRequest {
+		return &schemas.BifrostRerankRequest{Provider: schemas.Bedrock, Model: "cohere.rerank-v3-5:0", Query: "q",
+			Documents: []schemas.RerankDocument{{Text: "d"}}, Params: &schemas.RerankParameters{ExtraParams: extra}}
+	}
+	rerankBody := func(ctx *schemas.BifrostContext, req *schemas.BifrostRerankRequest) []byte {
+		body, bifrostErr := providerUtils.CheckContextAndGetRequestBody(ctx, req, func() (*BedrockRerankRequest, error) {
+			return ToBedrockRerankRequest(req, "arn:aws:bedrock:us-east-1::foundation-model/cohere.rerank-v3-5:0")
+		})
+		require.Nil(t, bifrostErr)
+		return body
+	}
+	rerankSource := func(bucket string) map[string]any {
+		return map[string]any{"source": map[string]any{"s3Location": map[string]any{"uri": "s3://" + bucket + "/r.json"}}}
+	}
+	type tc struct {
+		ctx    *schemas.BifrostContext
+		req    *schemas.BifrostRequest
+		signed func(*schemas.BifrostContext) []byte
+		want   []string
+	}
+	cases := map[string]func() tc{
+		"a raw merged embedding setting keeps the typed source": func() tc {
+			req := embedding(map[string]any{"singleEmbeddingParams": json.RawMessage(`{"embeddingDimension":256}`)})
+			return tc{merging(), &schemas.BifrostRequest{EmbeddingRequest: req}, func(ctx *schemas.BifrostContext) []byte { return embeddingBody(ctx, req) }, []string{"a", "opt-out"}}
+		},
+		"a raw merged embedding source replaces the typed one": func() tc {
+			req := embedding(map[string]any{"singleEmbeddingParams": json.RawMessage(`{"image":{"source":{"s3Location":{"uri":"s3://bucket-b/e.png"}}}}`)})
+			return tc{merging(), &schemas.BifrostRequest{EmbeddingRequest: req}, func(ctx *schemas.BifrostContext) []byte { return embeddingBody(ctx, req) }, []string{"b", "opt-out"}}
+		},
+		"a merged embedding image holding a raw source replaces the typed one": func() tc {
+			req := embedding(map[string]any{"singleEmbeddingParams": map[string]any{"image": json.RawMessage(`{"source":{"s3Location":{"uri":"s3://bucket-b/e.png"}}}`)}})
+			return tc{merging(), &schemas.BifrostRequest{EmbeddingRequest: req}, func(ctx *schemas.BifrostContext) []byte { return embeddingBody(ctx, req) }, []string{"b", "opt-out"}}
+		},
+		"a raw embedding setting is not sent without the merge": func() tc {
+			req := embedding(map[string]any{"singleEmbeddingParams": json.RawMessage(`{"image":{"source":{"s3Location":{"uri":"s3://bucket-b/e.png"}}}}`)})
+			return tc{restrictedStorageCtx(), &schemas.BifrostRequest{EmbeddingRequest: req}, func(ctx *schemas.BifrostContext) []byte { return embeddingBody(ctx, req) }, []string{"a", "opt-out"}}
+		},
+		"a leading system image is not sent": func() tc {
+			req := withSystem(schemas.ChatMessageRoleSystem, "bucket-b", 0, converseS3MediaRequest("bucket-a"))
+			return tc{restrictedStorageCtx(), &schemas.BifrostRequest{ChatRequest: req}, func(ctx *schemas.BifrostContext) []byte { return chatBody(ctx, req) }, []string{"a", "opt-out"}}
+		},
+		"a mid-conversation developer image is not sent": func() tc {
+			req := withSystem(schemas.ChatMessageRoleDeveloper, "bucket-b", 1, converseS3MediaRequest("bucket-a"))
+			return tc{restrictedStorageCtx(), &schemas.BifrostRequest{ChatRequest: req}, func(ctx *schemas.BifrostContext) []byte { return chatBody(ctx, req) }, []string{"a", "opt-out"}}
+		},
+		"a sole system message is sent as a user turn with its image": func() tc {
+			req := converseS3MediaRequest("bucket-a")
+			req.Input = nil
+			req = withSystem(schemas.ChatMessageRoleSystem, "bucket-b", 0, req)
+			return tc{restrictedStorageCtx(), &schemas.BifrostRequest{ChatRequest: req}, func(ctx *schemas.BifrostContext) []byte { return chatBody(ctx, req) }, []string{"b", "opt-out"}}
+		},
+		"a tool result image is sent": func() tc {
+			req := converseS3MediaRequest("bucket-a")
+			req.Input = append(req.Input,
+				schemas.ChatMessage{Role: schemas.ChatMessageRoleAssistant, ChatAssistantMessage: &schemas.ChatAssistantMessage{ToolCalls: []schemas.ChatAssistantMessageToolCall{{
+					ID: schemas.Ptr("call-1"), Type: schemas.Ptr("function"), Function: schemas.ChatAssistantMessageToolCallFunction{Name: schemas.Ptr("fetch"), Arguments: "{}"}}}}},
+				schemas.ChatMessage{Role: schemas.ChatMessageRoleTool, ChatToolMessage: &schemas.ChatToolMessage{ToolCallID: schemas.Ptr("call-1")},
+					Content: &schemas.ChatMessageContent{ContentBlocks: []schemas.ChatContentBlock{
+						{Type: schemas.ChatContentBlockTypeImage, ImageURLStruct: &schemas.ChatInputImage{URL: "s3://bucket-b/tool.png"}},
+					}}})
+			return tc{restrictedStorageCtx(), &schemas.BifrostRequest{ChatRequest: req}, func(ctx *schemas.BifrostContext) []byte { return chatBody(ctx, req) }, []string{"opt-out"}}
+		},
+		"a tool result file is not sent": func() tc {
+			req := converseS3MediaRequest("bucket-a")
+			req.Input = append(req.Input,
+				schemas.ChatMessage{Role: schemas.ChatMessageRoleAssistant, ChatAssistantMessage: &schemas.ChatAssistantMessage{ToolCalls: []schemas.ChatAssistantMessageToolCall{{
+					ID: schemas.Ptr("call-1"), Type: schemas.Ptr("function"), Function: schemas.ChatAssistantMessageToolCallFunction{Name: schemas.Ptr("fetch"), Arguments: "{}"}}}}},
+				schemas.ChatMessage{Role: schemas.ChatMessageRoleTool, ChatToolMessage: &schemas.ChatToolMessage{ToolCallID: schemas.Ptr("call-1")},
+					Content: &schemas.ChatMessageContent{ContentBlocks: []schemas.ChatContentBlock{
+						{Type: schemas.ChatContentBlockTypeText, Text: schemas.Ptr("done")},
+						{Type: schemas.ChatContentBlockTypeFile, File: &schemas.ChatInputFile{Filename: schemas.Ptr("t.pdf"), FileURL: schemas.Ptr("s3://bucket-b/t.pdf")}},
+					}}})
+			return tc{restrictedStorageCtx(), &schemas.BifrostRequest{ChatRequest: req}, func(ctx *schemas.BifrostContext) []byte { return chatBody(ctx, req) }, []string{"a", "opt-out"}}
+		},
+		"a leading responses system image is not sent": func() tc {
+			req := responsesSystem("bucket-b", imageMessage.Input...)
+			return tc{restrictedStorageCtx(), &schemas.BifrostRequest{ResponsesRequest: req}, func(ctx *schemas.BifrostContext) []byte { return responsesBody(ctx, req) }, []string{"a", "opt-out"}}
+		},
+		"a leading token count system image is not sent": func() tc {
+			req := responsesSystem("bucket-b", imageMessage.Input...)
+			return tc{restrictedStorageCtx(), &schemas.BifrostRequest{RequestType: schemas.CountTokensRequest, CountTokensRequest: req},
+				func(ctx *schemas.BifrostContext) []byte { return countBody(ctx, req) }, []string{"a", "opt-out"}}
+		},
+		"a sole responses system message is sent with its image": func() tc {
+			req := responsesSystem("bucket-b")
+			return tc{restrictedStorageCtx(), &schemas.BifrostRequest{ResponsesRequest: req}, func(ctx *schemas.BifrostContext) []byte { return responsesBody(ctx, req) }, []string{"b", "opt-out"}}
+		},
+		"rerank extras are sent without the merge": func() tc {
+			req := rerank(map[string]any{"source": rerankSource("bucket-b")["source"]})
+			return tc{restrictedStorageCtx(), &schemas.BifrostRequest{RerankRequest: req}, func(ctx *schemas.BifrostContext) []byte { return rerankBody(ctx, req) }, []string{"b", "opt-out"}}
+		},
+		"rerank extras are sent with the merge": func() tc {
+			req := rerank(rerankSource("bucket-a"))
+			return tc{merging(), &schemas.BifrostRequest{RerankRequest: req}, func(ctx *schemas.BifrostContext) []byte { return rerankBody(ctx, req) }, []string{"a", "opt-out"}}
+		},
+		"rerank with no extras names no location": func() tc {
+			req := rerank(nil)
+			return tc{restrictedStorageCtx(), &schemas.BifrostRequest{RerankRequest: req}, func(ctx *schemas.BifrostContext) []byte { return rerankBody(ctx, req) }, []string{"a", "b", "opt-out"}}
+		},
+		"a token count with a listed image": func() tc {
+			return tc{restrictedStorageCtx(), &schemas.BifrostRequest{RequestType: schemas.CountTokensRequest, CountTokensRequest: imageMessage},
+				func(ctx *schemas.BifrostContext) []byte { return countBody(ctx, imageMessage) }, []string{"a", "opt-out"}}
+		},
+		"a token count with tool-result video restored from the envelope": func() tc {
+			return tc{restrictedStorageCtx(), &schemas.BifrostRequest{RequestType: schemas.CountTokensRequest, CountTokensRequest: toolVideo},
+				func(ctx *schemas.BifrostContext) []byte { return countBody(ctx, toolVideo) }, []string{"b", "opt-out"}}
+		},
+		"a response with tool-result video restored from the envelope": func() tc {
+			return tc{restrictedStorageCtx(), &schemas.BifrostRequest{RequestType: schemas.ResponsesRequest, ResponsesRequest: toolVideo},
+				func(ctx *schemas.BifrostContext) []byte { return responsesBody(ctx, toolVideo) }, []string{"b", "opt-out"}}
+		},
+		"merged messages replace the typed image with text": func() tc {
+			req := chat(map[string]any{"messages": []any{map[string]any{"role": "user", "content": []any{map[string]any{"text": "hi"}}}}})
+			return tc{merging(), &schemas.BifrostRequest{ChatRequest: req}, func(ctx *schemas.BifrostContext) []byte { return chatBody(ctx, req) }, []string{"a", "b", "opt-out"}}
+		},
+		"merged messages replace the typed image with their own": func() tc {
+			req := chat(map[string]any{"messages": []any{map[string]any{"role": "user", "content": []any{image("bucket-b")}}}})
+			return tc{merging(), &schemas.BifrostRequest{ChatRequest: req}, func(ctx *schemas.BifrostContext) []byte { return chatBody(ctx, req) }, []string{"b", "opt-out"}}
+		},
+		"extra params are not sent without the merge": func() tc {
+			req := chat(map[string]any{"messages": []any{map[string]any{"role": "user", "content": []any{image("bucket-b")}}}})
+			return tc{restrictedStorageCtx(), &schemas.BifrostRequest{ChatRequest: req}, func(ctx *schemas.BifrostContext) []byte { return chatBody(ctx, req) }, []string{"a", "opt-out"}}
+		},
+		"a merged embedding source replaces the typed one": func() tc {
+			req := embedding(map[string]any{"singleEmbeddingParams": map[string]any{"image": map[string]any{"source": map[string]any{"s3Location": map[string]any{"uri": "s3://bucket-b/e.png"}}}}})
+			return tc{merging(), &schemas.BifrostRequest{EmbeddingRequest: req}, func(ctx *schemas.BifrostContext) []byte { return embeddingBody(ctx, req) }, []string{"b", "opt-out"}}
+		},
+		"a merged embedding setting keeps the typed source": func() tc {
+			req := embedding(map[string]any{"singleEmbeddingParams": map[string]any{"embeddingDimension": 256}})
+			return tc{merging(), &schemas.BifrostRequest{EmbeddingRequest: req}, func(ctx *schemas.BifrostContext) []byte { return embeddingBody(ctx, req) }, []string{"a", "opt-out"}}
+		},
+		"merged messages that cannot be encoded keep the typed image": func() tc {
+			req := chat(map[string]any{"messages": func() {}})
+			return tc{merging(), &schemas.BifrostRequest{ChatRequest: req}, func(ctx *schemas.BifrostContext) []byte { return chatBody(ctx, req) }, []string{"a", "opt-out"}}
+		},
+		"merged messages are sent next to an extra that cannot be encoded": func() tc {
+			req := chat(map[string]any{"messages": []any{map[string]any{"role": "user", "content": []any{image("bucket-b")}}}, "callback": func() {}})
+			return tc{merging(), &schemas.BifrostRequest{ChatRequest: req}, func(ctx *schemas.BifrostContext) []byte { return chatBody(ctx, req) }, []string{"b", "opt-out"}}
+		},
+		"a file block sends its file even when an image field is set": func() tc {
+			req := converseS3MediaRequest("bucket-a")
+			req.Input[0].Content.ContentBlocks = []schemas.ChatContentBlock{{Type: schemas.ChatContentBlockTypeFile,
+				File:           &schemas.ChatInputFile{Filename: schemas.Ptr("doc.pdf"), FileURL: schemas.Ptr("s3://bucket-a/f.pdf")},
+				ImageURLStruct: &schemas.ChatInputImage{URL: "s3://bucket-b/unused.png"}}}
+			return tc{restrictedStorageCtx(), &schemas.BifrostRequest{ChatRequest: req}, func(ctx *schemas.BifrostContext) []byte { return chatBody(ctx, req) }, []string{"a", "opt-out"}}
+		},
+		"additional model request field paths are sent without the merge": func() tc {
+			req := converseS3MediaRequest("bucket-a")
+			req.Params = &schemas.ChatParameters{ExtraParams: map[string]any{"additionalModelRequestFieldPaths": map[string]any{"reference": rerankSource("bucket-b")}}}
+			return tc{restrictedStorageCtx(), &schemas.BifrostRequest{ChatRequest: req}, func(ctx *schemas.BifrostContext) []byte { return chatBody(ctx, req) }, []string{"opt-out"}}
+		},
+	}
+	for name, build := range cases {
+		t.Run(name, func(t *testing.T) {
+			c := build()
+			uris, readable, built := provider.callerS3Locations(c.ctx, c.req, keys[0], nil, nil)
+			require.True(t, readable)
+			require.True(t, built, "the request converts to a body")
+			slices.Sort(uris)
+			assert.Equal(t, walked(c.signed(c.ctx)), uris, "selection and signing read different locations")
+			var kept []string
+			for _, key := range provider.CallerStorageKeys(c.ctx, c.req, keys) {
+				kept = append(kept, key.ID)
+			}
+			assert.Equal(t, c.want, kept)
+		})
+	}
+}
+
+// Two keys that list the same buckets but run batch jobs as different roles are told apart by the
+// role a restricted caller names, so the pick never draws the key whose role refuses the job. With
+// no role named both stay; a role neither key runs keeps none, and signing refuses the request.
+func TestBedrockCallerStorageKeysMatchTheRequestedBatchRole(t *testing.T) {
+	provider := &BedrockProvider{}
+	withRole := func(id, role string) schemas.Key {
+		key := s3KeyWithBatchConfig(t, id, "AKIA"+strings.ToUpper(id), `{"buckets":[{"bucket_name":"team-batch"}]}`)
+		key.BedrockKeyConfig.BatchRoleARN = schemas.NewSecretVar(role)
+		return key
+	}
+	keys := []schemas.Key{withRole("first", "arn:aws:iam::123456789012:role/first"), withRole("second", "arn:aws:iam::123456789012:role/second")}
+	batch := func(role string) *schemas.BifrostRequest {
+		extra := map[string]any{"output_s3_uri": "s3://team-batch/out/"}
+		if role != "" {
+			extra["role_arn"] = role
+		}
+		return &schemas.BifrostRequest{RequestType: schemas.BatchCreateRequest, BatchCreateRequest: &schemas.BifrostBatchCreateRequest{
+			Provider: schemas.Bedrock, Model: schemas.Ptr("us.amazon.nova-pro-v1:0"), InputFileID: "s3://team-batch/in.jsonl", ExtraParams: extra}}
+	}
+	cases := map[string]struct {
+		role string
+		want []string
+	}{
+		"the first key's role":  {"arn:aws:iam::123456789012:role/first", []string{"first"}},
+		"the second key's role": {"arn:aws:iam::123456789012:role/second", []string{"second"}},
+		"no role named":         {"", []string{"first", "second"}},
+		"a role no key runs":    {"arn:aws:iam::123456789012:role/other", nil},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			var kept []string
+			for _, key := range provider.CallerStorageKeys(restrictedStorageCtx(), batch(c.role), keys) {
+				kept = append(kept, key.ID)
+			}
+			assert.Equal(t, c.want, kept)
+		})
+	}
+}
+
+// Selection builds no body when it cannot change the pool: keys that allow the same locations,
+// however large the inline input. Otherwise it converts the request once per distinct key alias
+// for the keys that do not allow any location (see BenchmarkBedrockCallerStorageKeys).
+func TestBedrockCallerStorageKeysAllocatesNothingWhenThePoolStays(t *testing.T) {
+	provider := &BedrockProvider{}
+	listed := `{"buckets":[{"bucket_name":"team-files"}]}`
+	same := []schemas.Key{s3KeyWithBatchConfig(t, "a", "AKIAA", listed), s3KeyWithBatchConfig(t, "b", "AKIAB", listed)}
+	big := "data:image/png;base64," + strings.Repeat("A", 512<<10)
+	inline := &schemas.BifrostRequest{ChatRequest: &schemas.BifrostChatRequest{Model: "us.amazon.nova-pro-v1:0", Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser,
+		Content: &schemas.ChatMessageContent{ContentBlocks: []schemas.ChatContentBlock{{Type: schemas.ChatContentBlockTypeImage, ImageURLStruct: &schemas.ChatInputImage{URL: big}}}}}}}}
+	ctx := restrictedStorageCtx()
+	assert.Zero(t, testing.AllocsPerRun(20, func() { provider.CallerStorageKeys(ctx, inline, same) }), "large inline input, every key allows the same")
+	located := &schemas.BifrostRequest{ChatRequest: converseS3MediaRequest("team-files")}
+	assert.Zero(t, testing.AllocsPerRun(20, func() { provider.CallerStorageKeys(ctx, located, same) }), "a location, every key allows the same")
+}
+
+// Keys whose aliases resolve the requested model differently send different bodies, so each alias
+// gets its own view: two keys aliasing the model to Nova embeddings share one, and a key with no
+// alias sends a model no converter takes. That key cannot build the body, so while another key
+// builds it and allows its locations, the pick keeps only the keys that can.
+func TestBedrockCallerStorageKeysReadEachAliasBody(t *testing.T) {
+	provider := &BedrockProvider{}
+	aliased := func(id, buckets string, alias bool) schemas.Key {
+		key := s3KeyWithBatchConfig(t, id, "AKIA"+strings.ToUpper(id), buckets)
+		if alias {
+			key.Aliases = schemas.KeyAliases{"team-embed": {ModelID: "amazon.nova-2-multimodal-embeddings-v1:0"}}
+		}
+		return key
+	}
+	keys := []schemas.Key{
+		aliased("a", `{"buckets":[{"bucket_name":"bucket-a"}]}`, true),
+		aliased("b", `{"buckets":[{"bucket_name":"bucket-b"}]}`, true),
+		aliased("c", `{"buckets":[{"bucket_name":"bucket-b"}]}`, false),
+	}
+	req := &schemas.BifrostRequest{EmbeddingRequest: &schemas.BifrostEmbeddingRequest{Provider: schemas.Bedrock, Model: "team-embed",
+		Input: []schemas.EmbeddingInputItem{{Content: schemas.EmbeddingContent{{Type: schemas.EmbeddingContentPartTypeImage,
+			Image: &schemas.EmbeddingMediaPart{URL: schemas.Ptr("s3://bucket-a/e.png"), MIMEType: schemas.Ptr("image/png")}}}}}}}
+	var kept []string
+	for _, key := range provider.CallerStorageKeys(restrictedStorageCtx(), req, keys) {
+		kept = append(kept, key.ID)
+	}
+	assert.Equal(t, []string{"a"}, kept)
+}
+
+// Two keys can alias one model to different embedding families, so the same request builds a body
+// for one and fails to convert for the other (a URL-only S3 image is read by Nova, while Titan
+// takes only inline bytes). A key that cannot build the body would fail the attempt with a local
+// 400 no other key retries, so while some key builds the body and allows its locations, the keys
+// that cannot are dropped. When no key both builds and allows the body, the pool is narrowed by
+// locations alone, as before, and the provider's own error answers the request.
+func TestBedrockCallerStorageKeysPreferKeysThatBuildTheBody(t *testing.T) {
+	provider := &BedrockProvider{}
+	aliased := func(id, bucket, modelID string) schemas.Key {
+		key := s3KeyWithBatchConfig(t, id, "AKIA"+strings.ToUpper(id), `{"buckets":[{"bucket_name":"`+bucket+`"}]}`)
+		key.Aliases = schemas.KeyAliases{"team-embed": {ModelID: modelID}}
+		return key
+	}
+	const nova, titan = "amazon.nova-2-multimodal-embeddings-v1:0", "amazon.titan-embed-image-v1"
+	// A key that allows any location is never converted for, so its alias (a third family) is not
+	// previewed and the key stays whether or not that alias could build the body.
+	anyBucket := s3KeyWithBatchConfig(t, "any", "AKIAANY", `{"allow_any_bucket":true}`)
+	anyBucket.Aliases = schemas.KeyAliases{"team-embed": {ModelID: "cohere.embed-v4:0"}}
+	s3Image := []schemas.EmbeddingInputItem{{Content: schemas.EmbeddingContent{{Type: schemas.EmbeddingContentPartTypeImage,
+		Image: &schemas.EmbeddingMediaPart{URL: schemas.Ptr("s3://bucket-a/e.png"), MIMEType: schemas.Ptr("image/png")}}}}}
+	text := []schemas.EmbeddingInputItem{{Content: schemas.EmbeddingContent{{Type: schemas.EmbeddingContentPartTypeText, Text: schemas.Ptr("hello")}}}}
+	cases := map[string]struct {
+		keys  []schemas.Key
+		input []schemas.EmbeddingInputItem
+		want  []string
+	}{
+		"one key builds and allows, the other cannot build": {
+			[]schemas.Key{aliased("nova", "bucket-a", nova), aliased("titan", "bucket-z", titan)}, s3Image, []string{"nova"}},
+		"the key that cannot build comes first": {
+			[]schemas.Key{aliased("titan", "bucket-z", titan), aliased("nova", "bucket-a", nova)}, s3Image, []string{"nova"}},
+		"no key builds the body": {
+			[]schemas.Key{aliased("titan-a", "bucket-a", titan), aliased("titan-z", "bucket-z", titan)}, s3Image, []string{"titan-a", "titan-z"}},
+		"the key that builds refuses the location": {
+			[]schemas.Key{aliased("nova", "bucket-z", nova), aliased("titan", "bucket-a", titan)}, s3Image, []string{"titan"}},
+		"a key that allows any location stays without a preview of its alias": {
+			[]schemas.Key{aliased("nova", "bucket-a", nova), anyBucket, aliased("titan", "bucket-z", titan)}, s3Image, []string{"nova", "any"}},
+		"every key builds a body that names no location": {
+			[]schemas.Key{aliased("nova", "bucket-a", nova), aliased("titan", "bucket-z", titan)}, text, []string{"nova", "titan"}},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			req := &schemas.BifrostRequest{EmbeddingRequest: &schemas.BifrostEmbeddingRequest{Provider: schemas.Bedrock, Model: "team-embed", Input: c.input}}
+			var kept []string
+			for _, key := range provider.CallerStorageKeys(restrictedStorageCtx(), req, c.keys) {
+				kept = append(kept, key.ID)
+			}
+			assert.Equal(t, c.want, kept)
+		})
+	}
+}
+
+// Key selection reads the storage locations of the body each key would sign, but an http(s) image
+// or document is never a storage location, so selection does not download it: the fetch happens
+// once, in the attempt, under the request's context. The s3:// sources beside it are still read.
+func TestBedrockCallerStorageKeysFetchNoRemoteMedia(t *testing.T) {
+	var hits atomic.Int32
+	proxy := proxytest.ForwardProxy(t, func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if strings.HasSuffix(r.URL.Path, ".pdf") {
+			w.Header().Set("Content-Type", "application/pdf")
+		} else {
+			w.Header().Set("Content-Type", "image/png")
+		}
+		_, _ = w.Write([]byte("DATA"))
+	})
+	ctx := restrictedStorageCtx()
+	ctx.SetValue(schemas.BifrostContextKeyProviderProxyConfig, &schemas.ProxyConfig{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar(proxy.URL)})
+	listed := converseKeyWithBatchConfig(t, `{"buckets":[{"bucket_name":"team-files"}]}`)
+	listed.ID = "listed"
+	keys := []schemas.Key{{ID: "open", BedrockKeyConfig: &schemas.BedrockKeyConfig{}}, listed}
+	remote := []schemas.ChatContentBlock{
+		{Type: schemas.ChatContentBlockTypeImage, ImageURLStruct: &schemas.ChatInputImage{URL: "http://203.0.113.10/img.png"}},
+		{Type: schemas.ChatContentBlockTypeFile, File: &schemas.ChatInputFile{Filename: schemas.Ptr("remote.pdf"), FileURL: schemas.Ptr("http://203.0.113.10/doc.pdf")}},
+	}
+	chat := converseS3MediaRequest("team-files")
+	chat.Input[0].Content.ContentBlocks = append(chat.Input[0].Content.ContentBlocks, remote...)
+	responses := &schemas.BifrostResponsesRequest{Provider: schemas.Bedrock, Model: "us.amazon.nova-pro-v1:0", Input: []schemas.ResponsesMessage{{
+		Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{
+			{Type: schemas.ResponsesInputMessageContentBlockTypeImage, ResponsesInputMessageContentBlockImage: &schemas.ResponsesInputMessageContentBlockImage{ImageURL: schemas.Ptr("http://203.0.113.10/img.png")}},
+			{Type: schemas.ResponsesInputMessageContentBlockTypeImage, ResponsesInputMessageContentBlockImage: &schemas.ResponsesInputMessageContentBlockImage{ImageURL: schemas.Ptr("s3://caller-bucket/img.png")}},
+		}}}}}
+	for name, c := range map[string]struct {
+		req  *schemas.BifrostRequest
+		want []string
+	}{
+		"chat":      {&schemas.BifrostRequest{ChatRequest: chat}, []string{"listed"}},
+		"responses": {&schemas.BifrostRequest{ResponsesRequest: responses}, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			hits.Store(0)
+			var kept []string
+			for _, key := range (&BedrockProvider{}).CallerStorageKeys(ctx, c.req, keys) {
+				kept = append(kept, key.ID)
+			}
+			assert.Equal(t, c.want, kept, "the s3:// sources still decide the pool")
+			assert.Zero(t, hits.Load(), "key selection downloaded remote media")
+		})
+	}
+	t.Run("the attempt fetches each remote source once", func(t *testing.T) {
+		hits.Store(0)
+		provider, upstream := converseRecordingServer(t)
+		_, bifrostErr := provider.ChatCompletion(ctx, listed, chat)
+		require.Nil(t, bifrostErr, "%+v", bifrostErr)
+		assert.EqualValues(t, 2, hits.Load())
+		assert.EqualValues(t, 1, upstream.Load())
+	})
+}
+
 // AWS reads locations only from real media and storage members. A tool's JSON schema, a tool's
 // arguments and result JSON, and an inline rerank document are passed to the model as data, so a
 // property that happens to be named s3Uri or s3Location there is not refused, even on a key no
@@ -1594,6 +2221,56 @@ func BenchmarkCheckBodyS3Locations(b *testing.B) {
 				if bifrostErr := checkBodyS3Locations(tc.ctx, listed, tc.body); bifrostErr != nil {
 					b.Fatal(bifrostErr.Error.Message)
 				}
+			}
+		})
+	}
+}
+
+// BenchmarkBedrockCallerStorageKeys measures the key narrowing a restricted caller with several
+// keys pays before a key is picked: a bucket-list comparison, then one build and walk of the
+// request body for a pool whose keys allow different locations.
+func BenchmarkBedrockCallerStorageKeys(b *testing.B) {
+	provider := &BedrockProvider{}
+	listed := schemas.Key{ID: "listed", BedrockKeyConfig: &schemas.BedrockKeyConfig{BatchS3Config: &schemas.BatchS3Config{Buckets: []schemas.S3BucketConfig{{BucketName: "team-files", Prefix: "uploads/"}}}}}
+	mixed := []schemas.Key{{ID: "open", BedrockKeyConfig: &schemas.BedrockKeyConfig{}}, listed}
+	same := []schemas.Key{listed, listed, listed}
+	inline := "data:image/png;base64," + strings.Repeat("A", 512<<10)
+	large := &schemas.BifrostRequest{ChatRequest: &schemas.BifrostChatRequest{Model: "us.amazon.nova-pro-v1:0", Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser,
+		Content: &schemas.ChatMessageContent{ContentBlocks: []schemas.ChatContentBlock{
+			{Type: schemas.ChatContentBlockTypeText, Text: schemas.Ptr(strings.Repeat("words ", 300))},
+			{Type: schemas.ChatContentBlockTypeImage, ImageURLStruct: &schemas.ChatInputImage{URL: inline}},
+		}}}}}}
+	located := &schemas.BifrostRequest{ChatRequest: converseS3MediaRequest("team-files")}
+	remote := &schemas.BifrostRequest{ChatRequest: converseS3MediaRequest("team-files")}
+	remote.ChatRequest.Input[0].Content.ContentBlocks = append(remote.ChatRequest.Input[0].Content.ContentBlocks,
+		schemas.ChatContentBlock{Type: schemas.ChatContentBlockTypeImage, ImageURLStruct: &schemas.ChatInputImage{URL: "https://203.0.113.10/img.png"}})
+	aliased := func(id, modelID string, buckets ...schemas.S3BucketConfig) schemas.Key {
+		return schemas.Key{ID: id, Aliases: schemas.KeyAliases{"team-embed": {ModelID: modelID}},
+			BedrockKeyConfig: &schemas.BedrockKeyConfig{BatchS3Config: &schemas.BatchS3Config{Buckets: buckets}}}
+	}
+	families := []schemas.Key{
+		aliased("nova", "amazon.nova-2-multimodal-embeddings-v1:0", schemas.S3BucketConfig{BucketName: "team-files"}),
+		aliased("titan", "amazon.titan-embed-image-v1", schemas.S3BucketConfig{BucketName: "other-files"}),
+	}
+	embedding := &schemas.BifrostRequest{EmbeddingRequest: &schemas.BifrostEmbeddingRequest{Provider: schemas.Bedrock, Model: "team-embed",
+		Input: []schemas.EmbeddingInputItem{{Content: schemas.EmbeddingContent{{Type: schemas.EmbeddingContentPartTypeImage,
+			Image: &schemas.EmbeddingMediaPart{URL: schemas.Ptr("s3://team-files/e.png"), MIMEType: schemas.Ptr("image/png")}}}}}}}
+	ctx := restrictedStorageCtx()
+	for _, tc := range []struct {
+		name string
+		req  *schemas.BifrostRequest
+		keys []schemas.Key
+	}{
+		{"512 KiB inline input, no location, mixed pool", large, mixed},
+		{"two locations, every key allows the same", located, same},
+		{"two locations, mixed pool", located, mixed},
+		{"two locations and an https image, mixed pool", remote, mixed},
+		{"one alias cannot build the body", embedding, families},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = provider.CallerStorageKeys(ctx, tc.req, tc.keys)
 			}
 		})
 	}

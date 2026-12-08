@@ -2310,6 +2310,35 @@ func (provider *BedrockProvider) ResponsesStream(ctx *schemas.BifrostContext, po
 	return responseChan, nil
 }
 
+// bedrockEmbeddingBody builds the InvokeModel body of an embedding request with the converter of
+// the model's family (Titan, Cohere or Nova), and returns the family. Embedding signs it, and key
+// selection reads its storage locations from it.
+func bedrockEmbeddingBody(ctx *schemas.BifrostContext, request *schemas.BifrostEmbeddingRequest) (string, []byte, *schemas.BifrostError) {
+	modelType, err := DetermineEmbeddingModelType(ctx, request.Model)
+	if err != nil {
+		return "", nil, providerUtils.NewConfigurationError(err.Error())
+	}
+	var jsonData []byte
+	var bifrostError *schemas.BifrostError
+	switch modelType {
+	case "titan":
+		jsonData, bifrostError = providerUtils.CheckContextAndGetRequestBody(ctx, request, func() (*BedrockTitanEmbeddingRequest, error) {
+			return ToBedrockTitanEmbeddingRequest(request)
+		})
+	case "cohere":
+		jsonData, bifrostError = providerUtils.CheckContextAndGetRequestBody(ctx, request, func() (*BedrockCohereEmbeddingRequest, error) {
+			return ToBedrockCohereEmbeddingRequest(request)
+		})
+	case "nova":
+		jsonData, bifrostError = providerUtils.CheckContextAndGetRequestBody(ctx, request, func() (*BedrockNovaEmbeddingRequest, error) {
+			return ToBedrockNovaEmbeddingRequest(request)
+		})
+	default:
+		return "", nil, providerUtils.NewConfigurationError("unsupported embedding model type")
+	}
+	return modelType, jsonData, bifrostError
+}
+
 // Embedding generates embeddings for the given input text(s) using Amazon Bedrock.
 // Supports Titan, Cohere and Nova embedding models. Returns a BifrostResponse containing the embedding(s) and any error that occurred.
 func (provider *BedrockProvider) Embedding(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostEmbeddingRequest) (*schemas.BifrostEmbeddingResponse, *schemas.BifrostError) {
@@ -2317,63 +2346,12 @@ func (provider *BedrockProvider) Embedding(ctx *schemas.BifrostContext, key sche
 		return nil, err
 	}
 
-	// Determine model type
-	modelType, err := DetermineEmbeddingModelType(ctx, request.Model)
-	if err != nil {
-		return nil, providerUtils.NewConfigurationError(err.Error())
+	modelType, jsonData, bifrostError := bedrockEmbeddingBody(ctx, request)
+	if bifrostError != nil {
+		return nil, bifrostError
 	}
-
-	// Convert request and execute based on model type
-	var rawResponse []byte
-	var bifrostError *schemas.BifrostError
-	var latency time.Duration
-	var providerResponseHeaders map[string]string
-	var path string
-	var jsonData []byte
-
-	switch modelType {
-	case "titan":
-		jsonData, bifrostError = providerUtils.CheckContextAndGetRequestBody(
-			ctx,
-			request,
-			func() (*BedrockTitanEmbeddingRequest, error) {
-				return ToBedrockTitanEmbeddingRequest(request)
-			})
-		if bifrostError != nil {
-			return nil, bifrostError
-		}
-		path, _ = provider.getModelPathAndRegion(ctx, "invoke", request.Model, key)
-		rawResponse, latency, providerResponseHeaders, bifrostError = provider.completeRequest(ctx, jsonData, path, key, request.Model)
-
-	case "cohere":
-		jsonData, bifrostError = providerUtils.CheckContextAndGetRequestBody(
-			ctx,
-			request,
-			func() (*BedrockCohereEmbeddingRequest, error) {
-				return ToBedrockCohereEmbeddingRequest(request)
-			})
-		if bifrostError != nil {
-			return nil, bifrostError
-		}
-		path, _ = provider.getModelPathAndRegion(ctx, "invoke", request.Model, key)
-		rawResponse, latency, providerResponseHeaders, bifrostError = provider.completeRequest(ctx, jsonData, path, key, request.Model)
-
-	case "nova":
-		jsonData, bifrostError = providerUtils.CheckContextAndGetRequestBody(
-			ctx,
-			request,
-			func() (*BedrockNovaEmbeddingRequest, error) {
-				return ToBedrockNovaEmbeddingRequest(request)
-			})
-		if bifrostError != nil {
-			return nil, bifrostError
-		}
-		path, _ = provider.getModelPathAndRegion(ctx, "invoke", request.Model, key)
-		rawResponse, latency, providerResponseHeaders, bifrostError = provider.completeRequest(ctx, jsonData, path, key, request.Model)
-
-	default:
-		return nil, providerUtils.NewConfigurationError("unsupported embedding model type")
-	}
+	path, _ := provider.getModelPathAndRegion(ctx, "invoke", request.Model, key)
+	rawResponse, latency, providerResponseHeaders, bifrostError := provider.completeRequest(ctx, jsonData, path, key, request.Model)
 
 	if providerResponseHeaders != nil {
 		ctx.SetValue(schemas.BifrostContextKeyProviderResponseHeaders, providerResponseHeaders)
@@ -2919,54 +2897,19 @@ func (provider *BedrockProvider) FileUpload(ctx *schemas.BifrostContext, key sch
 		return nil, err
 	}
 
-	// Get S3 bucket from storage config or extra params
-	s3Bucket := ""
-	s3Prefix := ""
-	if request.StorageConfig != nil && request.StorageConfig.S3 != nil {
-		if request.StorageConfig.S3.Bucket != "" {
-			s3Bucket = request.StorageConfig.S3.Bucket
-		}
-		if request.StorageConfig.S3.Prefix != "" {
-			s3Prefix = request.StorageConfig.S3.Prefix
-		}
-	} else if request.ExtraParams != nil {
-		if bucket, ok := request.ExtraParams["s3_bucket"].(string); ok && bucket != "" {
-			s3Bucket = bucket
-		}
-		if prefix, ok := request.ExtraParams["s3_prefix"].(string); ok && prefix != "" {
-			s3Prefix = prefix
-		}
-	}
-
-	if s3Bucket == "" {
-		provider.logger.Error("s3_bucket is required for Bedrock file operations (provide in storage_config.s3 or extra_params)")
-		return nil, providerUtils.NewBifrostOperationError("s3_bucket is required for Bedrock file operations (provide in storage_config.s3 or extra_params)", nil)
-	}
-
-	// Parse bucket name and optional prefix from s3Bucket (could be "bucket-name" or "s3://bucket-name/prefix/")
-	bucketName, bucketPrefix := parseS3URI(s3Bucket)
-	if bucketErr := validateS3Bucket(bucketName); bucketErr != nil {
-		return nil, bucketErr
-	}
-	if bucketPrefix != "" {
-		s3Prefix = bucketPrefix + s3Prefix
-	}
-
 	region := DefaultBedrockRegion
 	if key.BedrockKeyConfig.Region != nil && key.BedrockKeyConfig.Region.GetValue() != "" {
 		region = key.BedrockKeyConfig.Region.GetValue()
 	}
 
-	// Generate S3 key for the file
 	filename := request.Filename
 	if filename == "" {
 		filename = fmt.Sprintf("file-%d.jsonl", time.Now().UnixNano())
 	}
-
-	cleanedPrefix := strings.Trim(s3Prefix, "/")
-	s3Key := filename
-	if cleanedPrefix != "" {
-		s3Key = cleanedPrefix + "/" + filename
+	bucketName, s3Key, locationErr := fileUploadS3Location(request, filename)
+	if locationErr != nil {
+		provider.logger.Error(locationErr.Error.Message)
+		return nil, locationErr
 	}
 
 	if _, bucketErr := keysAllowingS3Object([]schemas.Key{key}, bucketName, s3Key, schemas.RestrictsCallerStorageLocations(ctx)); bucketErr != nil {
