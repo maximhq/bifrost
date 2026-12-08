@@ -546,12 +546,38 @@ function GroupToggle({
 // Cells shared with the other log tables (relay, MCP) so a latency, cost, time or
 // app value reads the same wherever it appears. Keep them pure presentational.
 
-export function LogTimeCell({ timestamp, testId = "logs-row-open-btn" }: { timestamp?: string | null; testId?: string }) {
+export function LogTimeCell({
+	timestamp,
+	testId = "logs-row-open-btn",
+	opensDetails = true,
+}: {
+	timestamp?: string | null;
+	testId?: string;
+	// False where the row already has its own keyboard entry point: the time is then plain text.
+	opensDetails?: boolean;
+}) {
 	const { t } = useTranslation("observability");
 	const date = timestamp ? new Date(timestamp) : null;
 	const isValid = date && date.toString() !== "Invalid Date";
 	if (!isValid) {
 		return <div className="truncate text-xs">{t("labels.nA")}</div>;
+	}
+	const lines = (
+		<>
+			<span className="font-mono text-xs tabular-nums">
+				{format(date, "MMM dd  HH:mm:ss", { locale: dateFnsLocale(i18n.resolvedLanguage) })}
+			</span>
+			<span className="text-muted-foreground text-[10.5px] tabular-nums">
+				{formatDistanceToNow(date, { addSuffix: true, locale: dateFnsLocale(i18n.resolvedLanguage) })}
+			</span>
+		</>
+	);
+	if (!opensDetails) {
+		return (
+			<div className="flex flex-col leading-tight" data-testid={testId}>
+				{lines}
+			</div>
+		);
 	}
 	// The row opens the detail sheet on click, which a keyboard can't do. This
 	// button is that entry point: it has no handler of its own, so Enter and
@@ -566,12 +592,7 @@ export function LogTimeCell({ timestamp, testId = "logs-row-open-btn" }: { times
 			})}
 			className="focus-visible:ring-ring flex cursor-pointer flex-col rounded-sm text-left leading-tight focus-visible:ring-2 focus-visible:outline-none"
 		>
-			<span className="font-mono text-xs tabular-nums">
-				{format(date, "MMM dd  HH:mm:ss", { locale: dateFnsLocale(i18n.resolvedLanguage) })}
-			</span>
-			<span className="text-muted-foreground text-[10.5px] tabular-nums">
-				{formatDistanceToNow(date, { addSuffix: true, locale: dateFnsLocale(i18n.resolvedLanguage) })}
-			</span>
+			{lines}
 		</button>
 	);
 }
