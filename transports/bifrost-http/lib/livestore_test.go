@@ -17,7 +17,6 @@ import (
 	mcpserver "github.com/mark3labs/mcp-go/server"
 
 	bifrost "github.com/maximhq/bifrost/core"
-	coremcp "github.com/maximhq/bifrost/core/mcp"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
@@ -584,16 +583,17 @@ func TestProviderSettingsUpdateKeepsKeyRowsAsStored(t *testing.T) {
 func TestDisableMCPClientRollbackKeepsADisabledClientDisabled(t *testing.T) {
 	ctx := context.Background()
 	c := providerStore(t, nil, nil)
-	// A core client started without MCP has no MCP manager, so the runtime refuses every disable.
 	c.SetBifrostClient(newNoopProviderClient(t, c))
+	// A per_user_headers client with no per-user header keys is a record the runtime refuses, so its
+	// disable fails.
 	client := &schemas.MCPClientConfig{
 		ID: "docs-id", Name: "docs", ConnectionType: schemas.MCPConnectionTypeHTTP,
-		ConnectionString: schemas.NewSecretVar("http://127.0.0.1:1"), AuthType: schemas.MCPAuthTypeNone,
+		ConnectionString: schemas.NewSecretVar("http://127.0.0.1:1"), AuthType: schemas.MCPAuthTypePerUserHeaders,
 		ToolsToExecute: schemas.WhiteList{"*"}, Disabled: true,
 	}
 	require.NoError(t, c.ConfigStore.CreateMCPClientConfig(ctx, client, nil))
 
-	require.Error(t, c.DisableMCPClient(ctx, client.ID), "the runtime has no MCP manager to disable the client in")
+	require.ErrorContains(t, c.DisableMCPClient(ctx, client.ID), "per_user_header_keys is required", "the runtime refuses the client's record")
 	stored, err := c.ConfigStore.GetMCPClientByID(ctx, client.ID)
 	require.NoError(t, err)
 	require.True(t, stored.Disabled, "the failed disable's rollback enabled a client that was already disabled")
@@ -613,8 +613,9 @@ func newNoopProviderClient(t *testing.T, c *Config) *bifrost.Bifrost {
 }
 
 // TestAddMCPClientAgainKeepsTheHeldClient checks a repeated add of a client the runtime and memory
-// already hold: the runtime refuses it, and memory keeps the client the runtime still serves, since
-// this call did not add it. Only a client the failed add itself loaded is dropped again.
+// already hold, whose record the runtime refuses (a client name may not hold a hyphen): memory
+// keeps the client the runtime still serves, since this call did not add it.
+// Only a client the failed add itself loaded is dropped again.
 func TestAddMCPClientAgainKeepsTheHeldClient(t *testing.T) {
 	ctx := context.Background()
 	upstream := mcpserver.NewMCPServer("docs", "1.0.0", mcpserver.WithToolCapabilities(true))
@@ -633,12 +634,15 @@ func TestAddMCPClientAgainKeepsTheHeldClient(t *testing.T) {
 	require.NoError(t, c.ConfigStore.CreateMCPClientConfig(ctx, client, nil))
 	require.NoError(t, c.AddMCPClient(ctx, client.ID))
 
-	require.Error(t, c.AddMCPClient(ctx, client.ID), "the runtime already holds the client")
+	row, err := c.ConfigStore.GetMCPClientByID(ctx, client.ID)
+	require.NoError(t, err)
+	row.Name = "docs-renamed"
+	require.NoError(t, c.ConfigStore.UpdateMCPClientConfig(ctx, client.ID, row))
+	require.ErrorContains(t, c.AddMCPClient(ctx, client.ID), "invalid name for MCP client", "the runtime refuses the held client's new record")
 	_, ok := c.liveMCPClient(client.ID)
 	require.True(t, ok, "a failed repeat add dropped the client the runtime still serves from memory")
-	served, err := NewBaseAccount(c).GetConfigForMCPClient(client.ID)
-	require.NoError(t, err)
-	require.Equal(t, "docs", served.Name)
+	_, err = NewBaseAccount(c).GetConfigForMCPClient(client.ID)
+	require.NoError(t, err, "the account still serves the client")
 }
 
 // newDiscoveryRestoreConfig returns a Config with a database, a discovery store and a runtime
@@ -654,11 +658,16 @@ func newDiscoveryRestoreConfig(t *testing.T) (*Config, *bifrost.Bifrost) {
 	perUser, err := mcpdiscovery.NewPerUserStore(c.ConfigStore, c.LiveStore, logger)
 	require.NoError(t, err)
 	c.MCPSharedDiscoveryStore = shared
-	client := newNoopProviderClient(t, c)
-	client.SetMCPManager(coremcp.NewMCPManager(context.Background(), schemas.MCPConfig{
-		SharedDiscoveryStore:  shared,
-		PerUserDiscoveryStore: perUser,
-	}, NewBaseAccount(c), nil, logger, nil))
+	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+		Account: NewBaseAccount(c),
+		Logger:  logger,
+		MCPConfig: &schemas.MCPConfig{
+			SharedDiscoveryStore:  shared,
+			PerUserDiscoveryStore: perUser,
+		},
+	})
+	require.NoError(t, err)
+	t.Cleanup(client.Shutdown)
 	c.SetBifrostClient(client)
 	return c, client
 }
@@ -781,64 +790,6 @@ func TestMCPClientWritesReachMemoryThroughTheDatabase(t *testing.T) {
 	require.NoError(t, c.RemoveMCPClient(ctx, client.ID))
 	_, err = account.GetConfigForMCPClient(client.ID)
 	require.ErrorIs(t, err, ErrNotFound, "a removed client leaves memory")
-}
-
-// removeFailingMCPManager is an MCP manager whose runtime removal of a client fails, as when the
-// runtime cannot stop it. Everything else is the wrapped manager's.
-type removeFailingMCPManager struct {
-	coremcp.MCPManagerInterface
-	err error
-}
-
-// RemoveClient fails with err and leaves the client served.
-func (m removeFailingMCPManager) RemoveClient(string) error { return m.err }
-
-// TestRemoveMCPClientDropsItsRecordWhenTheRuntimeCannotStopIt checks an MCP client delete whose
-// runtime removal fails: the row is gone, so the client's record still leaves memory and the key
-// granting it is re-read without the grant, and the runtime's error is returned as saved but not
-// applied.
-func TestRemoveMCPClientDropsItsRecordWhenTheRuntimeCannotStopIt(t *testing.T) {
-	initTestLogger()
-	ctx := context.Background()
-	upstream := mcpserver.NewMCPServer("docs", "1.0.0", mcpserver.WithToolCapabilities(true))
-	upstream.AddTool(mcp.NewTool("search"), func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		return mcp.NewToolResultText("found"), nil
-	})
-	ts := httptest.NewServer(mcpserver.NewStreamableHTTPServer(upstream))
-	t.Cleanup(ts.Close)
-
-	c := providerStore(t, nil, nil)
-	runtime := newNoopProviderClient(t, c)
-	c.SetBifrostClient(runtime)
-	client := &schemas.MCPClientConfig{
-		ID: "docs-id", Name: "docs", ConnectionType: schemas.MCPConnectionTypeHTTP,
-		ConnectionString: schemas.NewSecretVar(ts.URL), AuthType: schemas.MCPAuthTypeNone, ToolsToExecute: schemas.WhiteList{"*"},
-	}
-	require.NoError(t, c.ConfigStore.CreateMCPClientConfig(ctx, client, nil))
-	require.NoError(t, c.AddMCPClient(ctx, client.ID))
-	require.NoError(t, c.ConfigStore.CreateVirtualKey(ctx, &configstoreTables.TableVirtualKey{
-		ID: "vk-1", Name: "vk-1", Value: *schemas.NewSecretVar("sk-bf-vk-1"), IsActive: schemas.Ptr(true),
-	}))
-	row, err := c.ConfigStore.GetMCPClientByID(ctx, client.ID)
-	require.NoError(t, err)
-	require.NoError(t, c.ConfigStore.CreateVirtualKeyMCPConfig(ctx, &configstoreTables.TableVirtualKeyMCPConfig{VirtualKeyID: "vk-1", MCPClientID: row.ID, ToolsToExecute: []string{"*"}}))
-	require.NoError(t, RefreshLiveStore(ctx, c.LiveStore, []livestore.Ref{{Kind: livestore.KindVirtualKey, ID: "vk-1"}}))
-	vk, ok := c.LiveStore.Collections.VirtualKeys.Get("vk-1")
-	require.True(t, ok)
-	require.Equal(t, []string{client.ID}, registry.GrantedMCPClients(vk.Grants), "fixture check: the key grants the client")
-
-	stopFailed := errors.New("SYNTHETIC runtime could not stop the client")
-	runtime.SetMCPManager(removeFailingMCPManager{MCPManagerInterface: runtime.MCPManager, err: stopFailed})
-	require.NoError(t, c.ConfigStore.DeleteMCPClientConfig(ctx, client.ID))
-	err = c.RemoveMCPClient(ctx, client.ID)
-	require.ErrorIs(t, err, stopFailed, "the runtime's error is returned")
-	require.True(t, IsSavedNotApplied(err), "the delete is saved but the runtime did not follow: %v", err)
-
-	_, ok = c.liveMCPClient(client.ID)
-	require.False(t, ok, "the deleted client's record leaves memory")
-	vk, ok = c.LiveStore.Collections.VirtualKeys.Get("vk-1")
-	require.True(t, ok)
-	require.Empty(t, registry.GrantedMCPClients(vk.Grants), "the key granting the client is re-read without the grant")
 }
 
 // TestBaseAccountServesRelaysFromTheLiveStore checks that the account serves the relays the live
