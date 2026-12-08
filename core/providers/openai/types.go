@@ -709,6 +709,8 @@ func (req *OpenAIChatRequest) MarshalJSON() ([]byte, error) {
 		// Shadow the embedded "reasoning" field and omit it
 		Reasoning       *schemas.ChatReasoning `json:"reasoning,omitempty"`
 		ReasoningEffort *string                `json:"reasoning_effort,omitempty"`
+		ReasoningBudget *int                   `json:"reasoning_budget,omitempty"`
+		EnableThinking  *bool                  `json:"enable_thinking,omitempty"`
 		// Shadow the embedded "web_search_options" field to strip the Bifrost-extension filters
 		WebSearchOptions *schemas.ChatWebSearchOptions `json:"web_search_options,omitempty"`
 	}{
@@ -719,8 +721,12 @@ func (req *OpenAIChatRequest) MarshalJSON() ([]byte, error) {
 
 	// DO NOT set aux.Reasoning → it stays nil and is omitted via omitempty, and also due to double reference to the same json field.
 
-	if req.Reasoning != nil && req.Reasoning.Effort != nil {
+	if req.Reasoning != nil {
 		aux.ReasoningEffort = req.Reasoning.Effort
+		if req.Provider == schemas.Gnani {
+			aux.ReasoningBudget = req.Reasoning.MaxTokens
+			aux.EnableThinking = req.Reasoning.Enabled
+		}
 	}
 
 	if req.ChatParameters.WebSearchOptions != nil {

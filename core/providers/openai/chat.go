@@ -382,6 +382,10 @@ func (req *OpenAIChatRequest) filterOpenAISpecificParameters(caps schemas.ModelC
 }
 
 func (req *OpenAIChatRequest) normalizeReasoningEffort(caps schemas.ModelCaps) {
+	// Evon accepts an independent reasoning budget alongside its effort setting.
+	if req.Provider == schemas.Gnani {
+		return
+	}
 	if req.ChatParameters.Reasoning != nil {
 		reasoningCopy := *req.ChatParameters.Reasoning
 		req.ChatParameters.Reasoning = &reasoningCopy
