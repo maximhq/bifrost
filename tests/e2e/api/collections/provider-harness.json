@@ -140422,6 +140422,666 @@
       ]
     },
     {
+      "name": "59. DeepSeek Anthropic-mount reasoning effort passthrough",
+      "description": "DeepSeek's Anthropic-compatible mount (key alias deepseek-v4-flash-anthropic, use_anthropic_endpoints: true) takes reasoning effort ONLY via output_config.effort; thinking.budget_tokens is documented-ignored (https://api-docs.deepseek.com/guides/anthropic_api: thinking 'Supported (budget_tokens is ignored)', output_config 'Only effort is supported'; https://api-docs.deepseek.com/guides/thinking_mode: low/high/max honored, medium/xhigh mapped to high server-side, thinking on by default). Bifrost's Anthropic converter used to treat DeepSeek as a budget_tokens-only model: every effort request left the gateway as thinking:{type:enabled,budget_tokens:<effort ratio of max_tokens>} with no effort field - silently ignored upstream, so every call ran at DeepSeek's default effort while dashboards reported the requested one (same class of bug as LiteLLM#35645). These cases pin the OUTBOUND payload via x-bf-send-back-raw-request (deterministic - asserting on thinking length is underpowered even at n=3): output_config.effort must reach the wire and no budget_tokens may be synthesized from the effort. Effort-only is the canonical shape: DeepSeek defaults thinking on, so the thinking field stays absent. An explicitly supplied thinking type is normalized to enabled without a budget (Claude-only types never reach the mount). Cases 1-2 pin the max and low tiers verbatim on the unified route; case 3 pins the Anthropic drop-in dialect (output_config.effort in the request body) still succeeds end-to-end.",
+      "item": [
+        {
+          "name": "deepseek/deepseek-v4-flash-anthropic reasoning_effort max reaches wire as output_config.effort (no synthesized budget_tokens)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"deepseek/deepseek-v4-flash-anthropic\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: hi\"\n    }\n  ],\n  \"reasoning_effort\": \"max\",\n  \"max_completion_tokens\": 512\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if ([401, 403, 429, 500, 502, 503, 504].indexOf(pm.response.code) !== -1) { return; }",
+                  "pm.test('deepseek anthropic effort max: 2xx', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.be.below(400);",
+                  "});",
+                  "if (pm.response.code >= 400) { return; }",
+                  "var body = pm.response.json() || {};",
+                  "var ef = body.extra_fields || {};",
+                  "var rr = ef.raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "pm.test('deepseek anthropic effort max: raw_request captured', function () {",
+                  "  pm.expect(rr, 'raw_request missing - x-bf-send-back-raw-request not honored').to.be.an('object');",
+                  "});",
+                  "if (!rr || typeof rr !== 'object') { return; }",
+                  "var oc = rr.output_config || {};",
+                  "var ocs = JSON.stringify(oc);",
+                  "var think = rr.thinking;",
+                  "var thinks = JSON.stringify(think);",
+                  "pm.test('deepseek anthropic effort max: output_config.effort \"max\" reaches the wire', function () {",
+                  "  pm.expect(oc.effort, 'output_config: ' + ocs + ' - full raw_request: ' + JSON.stringify(rr)).to.eql('max');",
+                  "});",
+                  "pm.test('deepseek anthropic mount: no synthesized thinking.budget_tokens (DeepSeek documents budget_tokens as ignored)', function () {",
+                  "  pm.expect(think === undefined || think === null, 'thinking: ' + thinks + ' - full raw_request: ' + JSON.stringify(rr)).to.be.true;",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "deepseek/deepseek-v4-flash-anthropic reasoning_effort low forwarded verbatim (documented DeepSeek tier)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"deepseek/deepseek-v4-flash-anthropic\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: hi\"\n    }\n  ],\n  \"reasoning_effort\": \"low\",\n  \"max_completion_tokens\": 512\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if ([401, 403, 429, 500, 502, 503, 504].indexOf(pm.response.code) !== -1) { return; }",
+                  "pm.test('deepseek anthropic effort low: 2xx', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.be.below(400);",
+                  "});",
+                  "if (pm.response.code >= 400) { return; }",
+                  "var body = pm.response.json() || {};",
+                  "var ef = body.extra_fields || {};",
+                  "var rr = ef.raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "pm.test('deepseek anthropic effort low: raw_request captured', function () {",
+                  "  pm.expect(rr, 'raw_request missing - x-bf-send-back-raw-request not honored').to.be.an('object');",
+                  "});",
+                  "if (!rr || typeof rr !== 'object') { return; }",
+                  "var oc = rr.output_config || {};",
+                  "var ocs = JSON.stringify(oc);",
+                  "var think = rr.thinking;",
+                  "var thinks = JSON.stringify(think);",
+                  "pm.test('deepseek anthropic effort low: output_config.effort \"low\" reaches the wire', function () {",
+                  "  pm.expect(oc.effort, 'output_config: ' + ocs + ' - full raw_request: ' + JSON.stringify(rr)).to.eql('low');",
+                  "});",
+                  "pm.test('deepseek anthropic mount: no synthesized thinking.budget_tokens (DeepSeek documents budget_tokens as ignored)', function () {",
+                  "  pm.expect(think === undefined || think === null, 'thinking: ' + thinks + ' - full raw_request: ' + JSON.stringify(rr)).to.be.true;",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "deepseek/deepseek-v4-flash-anthropic anthropic drop-in output_config.effort max succeeds end-to-end",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"deepseek/deepseek-v4-flash-anthropic\",\n  \"max_tokens\": 512,\n  \"output_config\": {\n    \"effort\": \"max\"\n  },\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: hi\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if ([401, 403, 429, 500, 502, 503, 504].indexOf(pm.response.code) !== -1) { return; }",
+                  "pm.test('deepseek anthropic drop-in effort max: 2xx', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.be.below(400);",
+                  "});",
+                  "if (pm.response.code >= 400) { return; }",
+                  "var body = pm.response.json() || {};",
+                  "var blocks = body.content || [];",
+                  "var text = '';",
+                  "for (var i = 0; i < blocks.length; i++) {",
+                  "  if (blocks[i].type === 'text' && blocks[i].text) { text += blocks[i].text; }",
+                  "}",
+                  "pm.test('deepseek anthropic drop-in effort max: text block non-empty', function () {",
+                  "  pm.expect(text, 'no text block: ' + pm.response.text()).to.be.a('string').and.not.empty;",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "deepseek/deepseek-flash-anthropic reasoning_effort max on non-v4 model name reaches wire as output_config.effort",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"deepseek/deepseek-flash-anthropic\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: hi\"\n    }\n  ],\n  \"reasoning_effort\": \"max\",\n  \"max_completion_tokens\": 512\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if ([401, 403, 429, 500, 502, 503, 504].indexOf(pm.response.code) !== -1) { return; }",
+                  "pm.test('deepseek non-v4 model effort max: 2xx', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.be.below(400);",
+                  "});",
+                  "if (pm.response.code >= 400) { return; }",
+                  "var body = pm.response.json() || {};",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "pm.test('deepseek non-v4 model effort max: raw_request captured', function () {",
+                  "  pm.expect(rr, 'raw_request missing - x-bf-send-back-raw-request not honored').to.be.an('object');",
+                  "});",
+                  "if (!rr || typeof rr !== 'object') { return; }",
+                  "var oc = rr.output_config || {};",
+                  "pm.test('deepseek non-v4 model name: output_config.effort reaches the wire (mount aliases it to deepseek-v4-flash upstream)', function () {",
+                  "  pm.expect(oc.effort, 'output_config: ' + JSON.stringify(oc) + ' - full raw_request: ' + JSON.stringify(rr)).to.eql('max');",
+                  "});",
+                  "pm.test('deepseek non-v4 model name: no synthesized thinking.budget_tokens', function () {",
+                  "  pm.expect(rr.thinking === undefined || rr.thinking === null, 'thinking: ' + JSON.stringify(rr.thinking) + ' - full raw_request: ' + JSON.stringify(rr)).to.be.true;",
+                  "});"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "323. DeepSeek explicit reasoning controls on /v1/chat/completions (deepseek-reasoning-controls)",
+      "description": "A caller on /v1/chat/completions can send provider-specific thinking and clear_thinking at the body root when x-bf-passthrough-extra-params is enabled. DeepSeek egress used to post-process these controls after the passthrough merge: the shared effort normalizer clamped reasoning_effort max to high/xhigh, and applyDeepSeekThinkingCompatibility replaced an explicit thinking:enabled with disabled whenever its forced-tool/replay safety gate fired. This folder pins the non-streaming and streaming happy paths by asserting extra_fields.raw_request, and pins the forced-tool conflict by requiring a caller-visible 4xx rather than a silent thinking flip. The conflict case is expected red before the fix because the old shim disabled thinking and returned 200.",
+      "item": [
+        {
+          "name": "deepseek/deepseek-flash /v1/chat/completions non-streaming preserves explicit thinking enabled and reasoning_effort max - deepseek-reasoning-controls",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('deepseek explicit reasoning: non-streaming returns 200', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var j = pm.response.json();",
+                  "var rr = (j.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "var wire = JSON.stringify(rr || null).slice(0, 800);",
+                  "pm.test('deepseek explicit reasoning: raw_request captured', function () {",
+                  "  pm.expect(rr, 'raw_request missing: ' + pm.response.text().slice(0, 500)).to.be.an('object');",
+                  "});",
+                  "pm.test('deepseek explicit reasoning: explicit thinking survives', function () {",
+                  "  pm.expect(rr && rr.thinking && rr.thinking.type, 'thinking.type was rewritten or dropped: ' + wire).to.eql('enabled');",
+                  "});",
+                  "pm.test('deepseek explicit reasoning: max effort survives', function () {",
+                  "  pm.expect(rr && rr.reasoning_effort, 'reasoning_effort was rewritten or dropped: ' + wire).to.eql('max');",
+                  "});",
+                  "pm.test('deepseek explicit reasoning: unknown passthrough key survives', function () {",
+                  "  pm.expect(rr && rr.clear_thinking, 'clear_thinking was rewritten or dropped: ' + wire).to.eql(false);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-passthrough-extra-params",
+                "value": "true"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"deepseek/deepseek-flash\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word OK.\"\n    }\n  ],\n  \"thinking\": {\n    \"type\": \"enabled\"\n  },\n  \"reasoning_effort\": \"max\",\n  \"clear_thinking\": false,\n  \"max_tokens\": 64,\n  \"stream\": false\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "deepseek/deepseek-flash /v1/chat/completions streaming preserves explicit thinking enabled and reasoning_effort max - deepseek-reasoning-controls",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('deepseek explicit reasoning: streaming returns 200', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var txt = pm.response.text() || '';",
+                  "var rr = null;",
+                  "txt.split(String.fromCharCode(10)).forEach(function (line) {",
+                  "  line = line.trim();",
+                  "  if (line.indexOf('data:') !== 0) { return; }",
+                  "  var payload = line.slice(5).trim();",
+                  "  if (!payload || payload === '[DONE]') { return; }",
+                  "  try {",
+                  "    var evt = JSON.parse(payload);",
+                  "    var candidate = evt && evt.extra_fields && evt.extra_fields.raw_request;",
+                  "    if (typeof candidate === 'string') { try { candidate = JSON.parse(candidate); } catch (e) { candidate = null; } }",
+                  "    if (candidate) { rr = candidate; }",
+                  "  } catch (e) {}",
+                  "});",
+                  "var wire = JSON.stringify(rr || null).slice(0, 800);",
+                  "pm.test('deepseek explicit reasoning: raw_request captured in stream', function () {",
+                  "  pm.expect(rr, 'raw_request missing from every SSE frame: ' + txt.slice(-1000)).to.be.an('object');",
+                  "});",
+                  "pm.test('deepseek explicit reasoning: explicit thinking survives on stream', function () {",
+                  "  pm.expect(rr && rr.thinking && rr.thinking.type, 'thinking.type was rewritten or dropped: ' + wire).to.eql('enabled');",
+                  "});",
+                  "pm.test('deepseek explicit reasoning: max effort survives on stream', function () {",
+                  "  pm.expect(rr && rr.reasoning_effort, 'reasoning_effort was rewritten or dropped: ' + wire).to.eql('max');",
+                  "});",
+                  "pm.test('deepseek explicit reasoning: unknown passthrough key survives on stream', function () {",
+                  "  pm.expect(rr && rr.clear_thinking, 'clear_thinking was rewritten or dropped: ' + wire).to.eql(false);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-passthrough-extra-params",
+                "value": "true"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"deepseek/deepseek-flash\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word OK.\"\n    }\n  ],\n  \"thinking\": {\n    \"type\": \"enabled\"\n  },\n  \"reasoning_effort\": \"max\",\n  \"clear_thinking\": false,\n  \"max_tokens\": 64,\n  \"stream\": true\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-4XX] deepseek/deepseek-flash /v1/chat/completions explicit thinking enabled with forced tool_choice returns a caller-visible 4xx - deepseek-reasoning-controls",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('deepseek explicit reasoning: forced-tool conflict is caller-visible 4xx', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.be.at.least(400);",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.be.below(500);",
+                  "});",
+                  "var text = (pm.response.text() || '').toLowerCase();",
+                  "pm.test('deepseek explicit reasoning: forced-tool conflict reached the thinking/tool-choice path', function () {",
+                  "  pm.expect(text.indexOf('no_key_supports_model'), 'no-key routing error instead of provider conflict: ' + pm.response.text()).to.equal(-1);",
+                  "  pm.expect(text, 'expected thinking/tool_choice conflict: ' + pm.response.text()).to.include('thinking');",
+                  "  pm.expect(text, 'expected thinking/tool_choice conflict: ' + pm.response.text()).to.include('tool_choice');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-passthrough-extra-params",
+                "value": "true"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"deepseek/deepseek-flash\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Call get_weather for Paris.\"\n    }\n  ],\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"function\": {\n        \"name\": \"get_weather\",\n        \"description\": \"Get the current weather for a city.\",\n        \"parameters\": {\n          \"type\": \"object\",\n          \"properties\": {\n            \"city\": {\n              \"type\": \"string\"\n            }\n          },\n          \"required\": [\n            \"city\"\n          ]\n        }\n      }\n    }\n  ],\n  \"tool_choice\": \"required\",\n  \"thinking\": {\n    \"type\": \"enabled\"\n  },\n  \"reasoning_effort\": \"max\",\n  \"clear_thinking\": false,\n  \"max_tokens\": 64\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "448. DeepSeek ultra reasoning effort on every ingress (deepseek-ultra-effort)",
+      "description": "DeepSeek documents \"ultra\" as an alias for max effort on both of its APIs (https://api-docs.deepseek.com/guides/thinking_mode). The default OpenAI-compatible mount rejected it locally with a 400 before the request left Bifrost. These cases pin that every ingress reaching that mount forwards it. The Anthropic mount never validated effort and is pinned by the provider unit tests.",
+      "item": [
+        {
+          "name": "deepseek/deepseek-flash /v1/chat/completions non-streaming forwards reasoning_effort ultra - deepseek-ultra-effort",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('deepseek ultra chat: returns 200', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var j = pm.response.json();",
+                  "var rr = (j.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "pm.test('deepseek ultra chat: ultra reaches DeepSeek unchanged', function () {",
+                  "  pm.expect(rr && rr.reasoning_effort, 'wire: ' + JSON.stringify(rr || null).slice(0, 800)).to.eql('ultra');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"deepseek/deepseek-flash\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word OK.\"\n    }\n  ],\n  \"reasoning_effort\": \"ultra\",\n  \"max_tokens\": 64,\n  \"stream\": false\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "deepseek/deepseek-flash /v1/chat/completions streaming forwards reasoning_effort ultra - deepseek-ultra-effort",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('deepseek ultra chat stream: returns 200', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var txt = pm.response.text() || '';",
+                  "var rr = null;",
+                  "txt.split(String.fromCharCode(10)).forEach(function (line) {",
+                  "  line = line.trim();",
+                  "  if (line.indexOf('data:') !== 0) { return; }",
+                  "  var payload = line.slice(5).trim();",
+                  "  if (!payload || payload === '[DONE]') { return; }",
+                  "  try {",
+                  "    var evt = JSON.parse(payload);",
+                  "    var candidate = evt && evt.extra_fields && evt.extra_fields.raw_request;",
+                  "    if (typeof candidate === 'string') { candidate = JSON.parse(candidate); }",
+                  "    if (candidate) { rr = candidate; }",
+                  "  } catch (e) {}",
+                  "});",
+                  "pm.test('deepseek ultra chat stream: ultra reaches DeepSeek unchanged', function () {",
+                  "  pm.expect(rr && rr.reasoning_effort, 'stream tail: ' + txt.slice(-800)).to.eql('ultra');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"deepseek/deepseek-flash\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word OK.\"\n    }\n  ],\n  \"reasoning_effort\": \"ultra\",\n  \"max_tokens\": 64,\n  \"stream\": true\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "deepseek/deepseek-flash /v1/responses forwards reasoning.effort ultra - deepseek-ultra-effort",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('deepseek ultra responses: returns 200', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var j = pm.response.json();",
+                  "var rr = (j.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "pm.test('deepseek ultra responses: ultra reaches DeepSeek unchanged', function () {",
+                  "  pm.expect(rr && rr.reasoning_effort, 'wire: ' + JSON.stringify(rr || null).slice(0, 800)).to.eql('ultra');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"deepseek/deepseek-flash\",\n  \"input\": \"Reply with the single word OK.\",\n  \"reasoning\": {\n    \"effort\": \"ultra\"\n  },\n  \"max_output_tokens\": 64\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "deepseek/deepseek-flash /anthropic/v1/messages accepts output_config.effort ultra - deepseek-ultra-effort",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('deepseek ultra anthropic ingress: returns 200', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "pm.test('deepseek ultra anthropic ingress: message envelope', function () {",
+                  "  pm.expect((pm.response.json() || {}).type, 'body: ' + pm.response.text()).to.eql('message');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"deepseek/deepseek-flash\",\n  \"max_tokens\": 64,\n  \"output_config\": {\n    \"effort\": \"ultra\"\n  },\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word OK.\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
       "name": "58. Typed embedding envelopes and SDK alias (PR #6335)",
       "item": [
         {

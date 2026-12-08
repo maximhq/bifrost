@@ -173,7 +173,7 @@ Bifrost sets the correct header automatically based on the resolved endpoint mod
 
 ### Reasoning Parameter
 
-- **Default (OpenAI-compatible):** Reasoning parameters follow the same conventions as the [OpenAI provider](/providers/supported-providers/openai#1-chat-completions) (for example, `reasoning.effort`).
+- **Default (OpenAI-compatible):** Reasoning parameters follow the same conventions as the [OpenAI provider](/providers/supported-providers/openai#1-chat-completions) (for example, `reasoning.effort`). Effort is forwarded unchanged: Bifrost accepts `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` and `ultra`, which DeepSeek maps to its own levels, and rejects any other value with a 400.
 - **`use_anthropic_endpoints: true`:** Reasoning/thinking parameters are mapped through the Anthropic converters (`reasoning` → `thinking`), the same as the [Anthropic provider](/providers/supported-providers/anthropic#1-chat-completions). Reasoning effort is sent as `output_config.effort` (Anthropic's own field placement), not nested under `thinking.reasoning_effort` as DeepSeek's native API documents it.
 
 ### Forced Tool Choice

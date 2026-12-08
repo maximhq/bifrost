@@ -244,6 +244,9 @@ type ProviderFeatureSupport struct {
 	// Studio honors output_config.effort as an undocumented passthrough to its
 	// OpenAI-dialect backend, whose per-model reasoning_effort ladder is documented
 	// on the Model Studio model page (live-verified 2026-08-23).
+	// D = https://api-docs.deepseek.com/guides/anthropic_api — "output_config: Only
+	// effort is supported"; out-of-enum values (medium, xhigh) map server-side to
+	// high per the thinking-mode guide, so values forward verbatim like Zhipu's.
 	OutputConfigEffort bool
 }
 
@@ -409,6 +412,16 @@ var ProviderFeatures = map[schemas.ModelProvider]ProviderFeatureSupport{
 		MidConvToolChanges:     true, // mid-conversation-tool-changes-2026-07-01.
 		ThinkingBinding:        true, // thinking-binding-controls-2026-08-01 — accepted on Foundry (verified live with the beta forwarded; the field alone 400s).
 	},
+	// DeepSeek's Anthropic mount (api.deepseek.com/anthropic). Cite:
+	// D = https://api-docs.deepseek.com/guides/anthropic_api,
+	//     https://api-docs.deepseek.com/guides/thinking_mode (verified 2026-09-10).
+	// Per D: thinking is "Supported (budget_tokens is ignored)" and output_config
+	// "Only effort is supported" — low/high/max are honored directly, medium and
+	// xhigh are mapped server-side (medium/xhigh→high), identical across models.
+	// Thinking defaults to enabled, with default effort high; temperature/top_p
+	// are accepted but ignored while thinking is on. Non-current model names
+	// (e.g. "deepseek-flash") are aliased to deepseek-v4-flash upstream, so
+	// effort applies mount-wide (providerSupportsEffortModel fails open).
 	schemas.DeepSeek: {
 		WebSearch:              true,
 		WebSearchDynamic:       true,
@@ -423,6 +436,7 @@ var ProviderFeatures = map[schemas.ModelProvider]ProviderFeatureSupport{
 		StructuredOutputs:      true,
 		InterleavedThinking:    true,
 		ServiceTier:            true,
+		OutputConfigEffort:     true,
 	},
 	// Fireworks' Anthropic-compatible Messages endpoint (cite: FW-compat,
 	// https://docs.fireworks.ai/tools-sdks/anthropic-compatibility), reached
