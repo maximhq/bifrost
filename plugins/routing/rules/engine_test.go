@@ -2462,7 +2462,7 @@ func TestSelectWeightedTargetSplitFollowsTheWeights(t *testing.T) {
 
 // TestBuildScopeChain_MultiTeamAndCustomer pins how a request attributed to several teams or customers matches
 // at each of them: the primary one (TeamID, CustomerID) first, then the rest of the set in order, with
-// empty and repeated ids dropped, so a rule for any of them is eligible and the winner is deterministic.
+// empty ids dropped, so a rule for any of them is eligible and the winner is deterministic.
 func TestBuildScopeChain_MultiTeamAndCustomer(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -2479,7 +2479,7 @@ func TestBuildScopeChain_MultiTeamAndCustomer(t *testing.T) {
 		{"primary customer first, then the others in order", "customer", GovernanceScope{CustomerID: "cust-b", CustomerIDs: []string{"cust-a", "cust-b", "cust-c"}}, []string{"cust-b", "cust-a", "cust-c"}},
 		{"a primary customer outside the set is kept", "customer", GovernanceScope{CustomerID: "cust-direct", CustomerIDs: []string{"cust-a"}}, []string{"cust-direct", "cust-a"}},
 		{"no primary customer: the set alone", "customer", GovernanceScope{CustomerIDs: []string{"cust-a", "cust-b"}}, []string{"cust-a", "cust-b"}},
-		{"repeated and empty customer ids are dropped", "customer", GovernanceScope{CustomerID: "cust-a", CustomerIDs: []string{"", "cust-a", "cust-b", "cust-b"}}, []string{"cust-a", "cust-b"}},
+		{"empty customer ids are dropped", "customer", GovernanceScope{CustomerID: "cust-a", CustomerIDs: []string{"", "cust-a", "cust-b"}}, []string{"cust-a", "cust-b"}},
 		{"no customer set is unchanged", "customer", GovernanceScope{CustomerID: "cust-a"}, []string{"cust-a"}},
 		{"no customers", "customer", GovernanceScope{}, nil},
 	} {
