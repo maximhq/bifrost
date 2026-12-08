@@ -16239,7 +16239,7 @@
       ],
       "properties": {
         "endpoint": {
-          "pattern": "^[Hh][Tt][Tt][Pp][Ss]?://[^/?#\\s]+"
+          "pattern": "^\\s*[Hh][Tt][Tt][Pp][Ss]?://(?:[^/?#\\s\\x00-\\x1f\\x7f]*@)?(?:\\[[^/?#\\s@\\]\\x00-\\x1f\\x7f]*\\](?::[0-9]*)?|[^/?#\\s@:\\[{}|\\\\^`\\x00-\\x1f\\x7f]*:[0-9]*|[^/?#\\s@:\\[{}|\\\\^`\\x00-\\x1f\\x7f]+)(?:[/?#][^\\x00-\\x1f\\x7f]*)?\\s*$"
         },
         "token": {
           "$ref": "#/$defs/audit_log_connector_required_secret"
@@ -16248,7 +16248,7 @@
       "if": {
         "properties": {
           "endpoint": {
-            "pattern": "^[Hh][Tt][Tt][Pp]://"
+            "pattern": "^\\s*[Hh][Tt][Tt][Pp]://"
           }
         },
         "required": [
@@ -16324,11 +16324,60 @@
       }
     },
     "audit_log_connector_required_secret": {
-      "description": "A secret that must resolve to a value when the connector is enabled: a non-empty literal or env./vault. reference, or a structured secret with a non-empty value, an env or vault reference, or from_env.",
+      "description": "A secret that must resolve to a value when the connector is enabled, read the way secrets are decoded: a non-empty string (a literal, or an env. or vault. reference); an object with type env or vault and a non-empty ref; an object without type whose ref starts with env. or vault.; an object with a non-empty value whose type is not env or vault; or an object with from_env true and a non-empty env_var.",
       "anyOf": [
         {
           "type": "string",
           "minLength": 1
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "ref"
+          ],
+          "properties": {
+            "type": {
+              "enum": [
+                "env",
+                "vault"
+              ]
+            },
+            "ref": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "ref"
+          ],
+          "properties": {
+            "ref": {
+              "type": "string",
+              "pattern": "^(env|vault)\\."
+            }
+          },
+          "not": {
+            "required": [
+              "type"
+            ]
+          },
+          "anyOf": [
+            {
+              "required": [
+                "value"
+              ]
+            },
+            {
+              "required": [
+                "env_var",
+                "from_env"
+              ]
+            }
+          ]
         },
         {
           "type": "object",
@@ -16340,24 +16389,18 @@
               "type": "string",
               "minLength": 1
             }
-          }
-        },
-        {
-          "type": "object",
-          "required": [
-            "ref",
-            "type"
-          ],
-          "properties": {
-            "ref": {
-              "type": "string",
-              "minLength": 1
-            },
-            "type": {
-              "enum": [
-                "env",
-                "vault"
-              ]
+          },
+          "not": {
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "enum": [
+                  "env",
+                  "vault"
+                ]
+              }
             }
           }
         },
@@ -16366,12 +16409,40 @@
           "required": [
             "env_var",
             "from_env"
-          ]
+          ],
+          "properties": {
+            "env_var": {
+              "type": "string",
+              "minLength": 1
+            },
+            "from_env": {
+              "const": true
+            }
+          },
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "type"
+                ]
+              },
+              {
+                "required": [
+                  "ref"
+                ],
+                "properties": {
+                  "ref": {
+                    "minLength": 1
+                  }
+                }
+              }
+            ]
+          }
         }
       ]
     },
     "audit_log_connector_https_secret": {
-      "description": "A required secret holding a URL. A literal (a string, or an object whose value is not an env or vault reference) must be an absolute https URL with a host. A reference is checked when it is resolved, at startup.",
+      "description": "A required secret holding a URL. A literal must be an absolute https URL with a host and, when a port is given, a numeric port; surrounding whitespace is ignored. A literal is a string that does not start with env. or vault., or an object with a value that is decoded as plain text: type plain_text, or no type, no env. or vault. ref, and no from_env or legacy env_var reference. A reference is checked when it is resolved, at startup.",
       "allOf": [
         {
           "$ref": "#/$defs/audit_log_connector_required_secret"
@@ -16386,7 +16457,7 @@
                 "pattern": "^(env|vault)\\."
               },
               {
-                "pattern": "^[Hh][Tt][Tt][Pp][Ss]://[^/?#\\s]+"
+                "pattern": "^\\s*[Hh][Tt][Tt][Pp][Ss]://(?:[^/?#\\s\\x00-\\x1f\\x7f]*@)?(?:\\[[^/?#\\s@\\]\\x00-\\x1f\\x7f]*\\](?::[0-9]*)?|[^/?#\\s@:\\[{}|\\\\^`\\x00-\\x1f\\x7f]*:[0-9]*|[^/?#\\s@:\\[{}|\\\\^`\\x00-\\x1f\\x7f]+)(?:[/?#][^\\x00-\\x1f\\x7f]*)?\\s*$"
               }
             ]
           }
@@ -16403,31 +16474,91 @@
                 "minLength": 1
               }
             },
-            "not": {
-              "required": [
-                "type"
-              ],
-              "properties": {
-                "type": {
-                  "enum": [
-                    "env",
-                    "vault"
+            "anyOf": [
+              {
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "const": "plain_text"
+                  }
+                }
+              },
+              {
+                "not": {
+                  "anyOf": [
+                    {
+                      "required": [
+                        "type"
+                      ]
+                    },
+                    {
+                      "required": [
+                        "ref"
+                      ],
+                      "properties": {
+                        "ref": {
+                          "pattern": "^(env|vault)\\."
+                        }
+                      }
+                    },
+                    {
+                      "required": [
+                        "env_var",
+                        "from_env"
+                      ],
+                      "properties": {
+                        "env_var": {
+                          "minLength": 1
+                        },
+                        "from_env": {
+                          "const": true
+                        }
+                      },
+                      "not": {
+                        "required": [
+                          "ref"
+                        ],
+                        "properties": {
+                          "ref": {
+                            "minLength": 1
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "required": [
+                        "env_var"
+                      ],
+                      "properties": {
+                        "value": {
+                          "pattern": "^env\\."
+                        },
+                        "env_var": {
+                          "pattern": "^env\\."
+                        }
+                      },
+                      "not": {
+                        "required": [
+                          "ref"
+                        ],
+                        "properties": {
+                          "ref": {
+                            "minLength": 1
+                          }
+                        }
+                      }
+                    }
                   ]
                 }
               }
-            }
+            ]
           },
           "then": {
             "properties": {
               "value": {
-                "anyOf": [
-                  {
-                    "pattern": "^(env|vault)\\."
-                  },
-                  {
-                    "pattern": "^[Hh][Tt][Tt][Pp][Ss]://[^/?#\\s]+"
-                  }
-                ]
+                "pattern": "^\\s*[Hh][Tt][Tt][Pp][Ss]://(?:[^/?#\\s\\x00-\\x1f\\x7f]*@)?(?:\\[[^/?#\\s@\\]\\x00-\\x1f\\x7f]*\\](?::[0-9]*)?|[^/?#\\s@:\\[{}|\\\\^`\\x00-\\x1f\\x7f]*:[0-9]*|[^/?#\\s@:\\[{}|\\\\^`\\x00-\\x1f\\x7f]+)(?:[/?#][^\\x00-\\x1f\\x7f]*)?\\s*$"
               }
             }
           }
