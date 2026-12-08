@@ -1002,7 +1002,7 @@ func BenchmarkIsRateLimitError(b *testing.B) {
 	}
 }
 
-// Mock Account implementation for testing UpdateProvider
+// Mock Account implementation for testing ReloadProvider
 type MockAccount struct {
 	mu         sync.RWMutex
 	configs    map[schemas.ModelProvider]*schemas.ProviderConfig
@@ -2186,8 +2186,8 @@ func TestExecuteRequestWithRetries_KeyRotation(t *testing.T) {
 	})
 }
 
-// Test UpdateProvider functionality
-func TestUpdateProvider(t *testing.T) {
+// Test ReloadProvider functionality
+func TestReloadProvider(t *testing.T) {
 	t.Run("SuccessfulUpdate", func(t *testing.T) {
 		// Setup mock account with initial configuration
 		account := NewMockAccount()
@@ -2213,9 +2213,9 @@ func TestUpdateProvider(t *testing.T) {
 		account.UpdateProviderConfig(schemas.OpenAI, 10, 2000)
 
 		// Perform update
-		err = bifrost.UpdateProvider(schemas.OpenAI)
+		err = bifrost.ReloadProvider(schemas.OpenAI)
 		if err != nil {
-			t.Fatalf("UpdateProvider failed: %v", err)
+			t.Fatalf("ReloadProvider failed: %v", err)
 		}
 
 		// Verify provider was replaced
@@ -2236,8 +2236,8 @@ func TestUpdateProvider(t *testing.T) {
 		}
 	})
 
-	t.Run("UpdateNonExistentProvider", func(t *testing.T) {
-		// Setup account without the provider we'll try to update
+	t.Run("ReloadUnlistedProvider", func(t *testing.T) {
+		// Setup account without the provider we'll try to reload
 		account := NewMockAccount()
 		account.AddProvider(schemas.OpenAI, 5, 1000)
 
@@ -2250,16 +2250,12 @@ func TestUpdateProvider(t *testing.T) {
 			t.Fatalf("Failed to initialize Bifrost: %v", err)
 		}
 
-		// Try to update a provider not in the account
-		err = bifrost.UpdateProvider(schemas.Anthropic)
-		if err == nil {
-			t.Errorf("Expected error when updating non-existent provider, got nil")
+		// A provider the account does not list is neither built nor an error: nothing follows it.
+		if err := bifrost.ReloadProvider(schemas.Anthropic); err != nil {
+			t.Errorf("reloading a provider the account does not list: %v", err)
 		}
-
-		// Verify error message
-		expectedErrMsg := "failed to get updated config for provider anthropic"
-		if err != nil && !strings.Contains(err.Error(), expectedErrMsg) {
-			t.Errorf("Expected error containing '%s', got: %v", expectedErrMsg, err)
+		if _, built := bifrost.requestQueues.Load(schemas.Anthropic); built {
+			t.Error("a provider the account does not list was built")
 		}
 	})
 
@@ -2287,9 +2283,9 @@ func TestUpdateProvider(t *testing.T) {
 		account.AddProviderWithBaseURL(schemas.Ollama, 3, 500, "http://localhost:11434")
 
 		// Update should succeed and initialize the provider
-		err = bifrost.UpdateProvider(schemas.Ollama)
+		err = bifrost.ReloadProvider(schemas.Ollama)
 		if err != nil {
-			t.Fatalf("UpdateProvider should succeed for inactive provider: %v", err)
+			t.Fatalf("ReloadProvider should succeed for inactive provider: %v", err)
 		}
 
 		// Verify provider now exists
@@ -2333,7 +2329,7 @@ func TestUpdateProvider(t *testing.T) {
 		// Update all providers
 		providers := []schemas.ModelProvider{schemas.OpenAI, schemas.Anthropic, schemas.Cohere}
 		for _, provider := range providers {
-			err = bifrost.UpdateProvider(provider)
+			err = bifrost.ReloadProvider(provider)
 			if err != nil {
 				t.Fatalf("Failed to update provider %s: %v", provider, err)
 			}
@@ -2388,7 +2384,7 @@ func TestUpdateProvider(t *testing.T) {
 			go func(updateNum int) {
 				// Update with slightly different config each time
 				account.UpdateProviderConfig(schemas.OpenAI, 5+updateNum, 1000+updateNum*100)
-				err := bifrost.UpdateProvider(schemas.OpenAI)
+				err := bifrost.ReloadProvider(schemas.OpenAI)
 				errChan <- err
 			}(i)
 		}
@@ -2417,8 +2413,147 @@ func TestUpdateProvider(t *testing.T) {
 	})
 }
 
+// TestReloadProvider_StopsAProviderTheAccountNoLongerLists pins that ReloadProvider follows the
+// account both ways: a provider the account lists is built, and once the account no longer lists it a
+// reload stops it. A provider the client does not hold is nothing to stop, for ReloadProvider and
+// RemoveProvider alike.
+func TestReloadProvider_StopsAProviderTheAccountNoLongerLists(t *testing.T) {
+	account := NewMockAccount()
+	b, err := Init(context.Background(), schemas.BifrostConfig{Account: account, Logger: NewNoOpLogger()})
+	if err != nil {
+		t.Fatalf("Init failed: %v", err)
+	}
+	defer b.Shutdown()
+
+	account.AddProviderWithBaseURL(schemas.Ollama, 3, 500, "http://localhost:11434")
+	if err := b.ReloadProvider(schemas.Ollama); err != nil {
+		t.Fatalf("reloading a provider the account lists: %v", err)
+	}
+	if b.getProviderByKey(schemas.Ollama) == nil {
+		t.Fatal("a provider the account lists is built")
+	}
+
+	account.mu.Lock()
+	delete(account.configs, schemas.Ollama)
+	delete(account.keys, schemas.Ollama)
+	account.mu.Unlock()
+	if err := b.ReloadProvider(schemas.Ollama); err != nil {
+		t.Fatalf("reloading a provider the account no longer lists: %v", err)
+	}
+	if b.getProviderByKey(schemas.Ollama) != nil {
+		t.Fatal("a provider the account no longer lists is stopped")
+	}
+	if _, held := b.requestQueues.Load(schemas.Ollama); held {
+		t.Fatal("the stopped provider's queue is gone")
+	}
+
+	if err := b.ReloadProvider(schemas.Ollama); err != nil {
+		t.Fatalf("a provider neither listed nor held is left alone: %v", err)
+	}
+	if err := b.RemoveProvider(schemas.Ollama); err != nil {
+		t.Fatalf("a provider the client does not hold is nothing to stop: %v", err)
+	}
+}
+
+// listHookAccount is a MockAccount that runs afterList once a provider listing decided its answer,
+// before it returns, so a test can change the account between a caller's read and what it does next.
+type listHookAccount struct {
+	*MockAccount
+	afterList func()
+}
+
+// GetConfiguredProviders lists the mock's providers, then runs afterList.
+func (a *listHookAccount) GetConfiguredProviders() ([]schemas.ModelProvider, error) {
+	providers, err := a.MockAccount.GetConfiguredProviders()
+	if a.afterList != nil {
+		a.afterList()
+	}
+	return providers, err
+}
+
+// TestReloadProvider_KeepsAProviderBuiltAfterItsListingMissed checks that a reload whose read of the
+// account found the provider unlisted does not stop the instance a second reload builds once the
+// provider is listed again: the account is listed under the provider's lock, so the second reload
+// waits for the first one to finish and its instance stays.
+func TestReloadProvider_KeepsAProviderBuiltAfterItsListingMissed(t *testing.T) {
+	mock := NewMockAccount()
+	account := &listHookAccount{MockAccount: mock}
+	b, err := Init(context.Background(), schemas.BifrostConfig{Account: account, Logger: NewNoOpLogger()})
+	if err != nil {
+		t.Fatalf("Init failed: %v", err)
+	}
+	defer b.Shutdown()
+
+	var fired atomic.Bool
+	second := make(chan error, 1)
+	account.afterList = func() {
+		if !fired.CompareAndSwap(false, true) {
+			return
+		}
+		// The first reload's listing missed the provider, and it holds the provider's lock while
+		// it acts on that listing. The provider is listed now and reloaded again, which waits.
+		providerMutex := b.getProviderMutex(schemas.Ollama)
+		if providerMutex.TryLock() {
+			providerMutex.Unlock()
+			t.Error("the account is listed outside the provider's lock")
+		}
+		mock.AddProviderWithBaseURL(schemas.Ollama, 3, 500, "http://localhost:11434")
+		go func() { second <- b.ReloadProvider(schemas.Ollama) }()
+	}
+	if err := b.ReloadProvider(schemas.Ollama); err != nil {
+		t.Fatalf("the first reload: %v", err)
+	}
+	select {
+	case err := <-second:
+		if err != nil {
+			t.Fatalf("the second reload: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the second reload did not finish")
+	}
+	if _, held := b.requestQueues.Load(schemas.Ollama); !held {
+		t.Fatal("the provider the account lists again keeps running")
+	}
+	if !b.providerInSlice(schemas.Ollama) {
+		t.Fatal("the provider the account lists again keeps its instance")
+	}
+}
+
+// TestRemoveProvider_FinishesARemovalThatLeftTheProviderInTheSlice checks that RemoveProvider takes a
+// provider out of the providers slice when an earlier removal stopped its queue and workers but
+// could not update the slice, so retrying the removal finishes it.
+func TestRemoveProvider_FinishesARemovalThatLeftTheProviderInTheSlice(t *testing.T) {
+	account := NewMockAccount()
+	b, err := Init(context.Background(), schemas.BifrostConfig{Account: account, Logger: NewNoOpLogger()})
+	if err != nil {
+		t.Fatalf("Init failed: %v", err)
+	}
+	defer b.Shutdown()
+	account.AddProviderWithBaseURL(schemas.Ollama, 3, 500, "http://localhost:11434")
+	if err := b.ReloadProvider(schemas.Ollama); err != nil {
+		t.Fatalf("reloading a provider the account lists: %v", err)
+	}
+
+	// The earlier removal's steps up to the slice: the queue is closed, its workers have exited,
+	// and the queue and wait group are dropped.
+	pqValue, _ := b.requestQueues.Load(schemas.Ollama)
+	pqValue.(*ProviderQueue).signalClosing()
+	if wg, ok := b.waitGroups.Load(schemas.Ollama); ok {
+		wg.(*sync.WaitGroup).Wait()
+	}
+	b.requestQueues.Delete(schemas.Ollama)
+	b.waitGroups.Delete(schemas.Ollama)
+
+	if err := b.RemoveProvider(schemas.Ollama); err != nil {
+		t.Fatalf("retrying the removal: %v", err)
+	}
+	if b.providerInSlice(schemas.Ollama) {
+		t.Fatal("the retried removal takes the provider out of the providers slice")
+	}
+}
+
 // Test provider slice management during updates
-func TestUpdateProvider_ProviderSliceIntegrity(t *testing.T) {
+func TestReloadProvider_ProviderSliceIntegrity(t *testing.T) {
 	t.Run("ProviderSliceConsistency", func(t *testing.T) {
 		account := NewMockAccount()
 		account.AddProvider(schemas.OpenAI, 5, 1000)
@@ -2439,9 +2574,9 @@ func TestUpdateProvider_ProviderSliceIntegrity(t *testing.T) {
 
 		// Update one provider
 		account.UpdateProviderConfig(schemas.OpenAI, 10, 2000)
-		err = bifrost.UpdateProvider(schemas.OpenAI)
+		err = bifrost.ReloadProvider(schemas.OpenAI)
 		if err != nil {
-			t.Fatalf("UpdateProvider failed: %v", err)
+			t.Fatalf("ReloadProvider failed: %v", err)
 		}
 
 		// Verify provider count is the same (replacement, not addition)
@@ -2489,9 +2624,9 @@ func TestUpdateProvider_ProviderSliceIntegrity(t *testing.T) {
 		// Perform multiple updates to ensure no memory leaks in provider slice
 		for i := 0; i < 10; i++ {
 			account.UpdateProviderConfig(schemas.OpenAI, 5+i, 1000+i*100)
-			err = bifrost.UpdateProvider(schemas.OpenAI)
+			err = bifrost.ReloadProvider(schemas.OpenAI)
 			if err != nil {
-				t.Fatalf("UpdateProvider failed on iteration %d: %v", i, err)
+				t.Fatalf("ReloadProvider failed on iteration %d: %v", i, err)
 			}
 
 			// Verify only one OpenAI provider exists
@@ -2584,7 +2719,7 @@ func TestProviderQueue_SendOnClosedChannel_Race(t *testing.T) {
 				}
 			}()
 
-			// Closer — mirrors UpdateProvider / RemoveProvider.
+			// Closer: mirrors ReloadProvider / RemoveProvider.
 			go func() {
 				<-passedIsClosingCheck
 				pq.signalClosing() // closes done, sets closing = 1
@@ -2900,16 +3035,16 @@ func TestProviderQueue_NoPanicWithoutCloseQueue(t *testing.T) {
 }
 
 // =============================================================================
-// UpdateProvider Lifecycle Tests
+// ReloadProvider Lifecycle Tests
 //
-// These tests verify the three key invariants of the UpdateProvider fix:
+// These tests verify the three key invariants of the ReloadProvider fix:
 //   1. New queue is stored BEFORE signalClosing fires (stale producers re-route)
 //   2. Transfer happens BEFORE signalClosing (items go to new workers, not errored)
-//   3. Concurrent producers + UpdateProvider produce zero panics
+//   3. Concurrent producers + ReloadProvider produce zero panics
 // =============================================================================
 
-// TestUpdateProvider_StaleProducerReroutes verifies that a "stale producer" —
-// a goroutine that fetched oldPq before UpdateProvider atomically replaced it —
+// TestReloadProvider_StaleProducerReroutes verifies that a "stale producer"
+// (a goroutine that fetched oldPq before ReloadProvider atomically replaced it)
 // can transparently re-route to newPq when it later detects isClosing().
 //
 // The re-routing logic in tryRequest is:
@@ -2921,7 +3056,7 @@ func TestProviderQueue_NoPanicWithoutCloseQueue(t *testing.T) {
 //	}
 //
 // This test exercises that exact sequence without a full Bifrost instance.
-func TestUpdateProvider_StaleProducerReroutes(t *testing.T) {
+func TestReloadProvider_StaleProducerReroutes(t *testing.T) {
 	var requestQueues sync.Map
 	provider := schemas.OpenAI
 
@@ -2939,10 +3074,10 @@ func TestUpdateProvider_StaleProducerReroutes(t *testing.T) {
 	// Initial state: requestQueues holds oldPq
 	requestQueues.Store(provider, oldPq)
 
-	// Stale producer: fetched its reference before UpdateProvider ran
+	// Stale producer: fetched its reference before ReloadProvider ran
 	stalePq := oldPq
 
-	// Simulate UpdateProvider steps 2 + 4:
+	// Simulate ReloadProvider steps 2 + 4:
 	// Step 2: atomically replace — new producers now get newPq
 	requestQueues.Store(provider, newPq)
 	// Step 4: signal old closing — stale producers will detect this
@@ -2989,12 +3124,12 @@ func TestUpdateProvider_StaleProducerReroutes(t *testing.T) {
 	}
 }
 
-// TestUpdateProvider_TransferOrdering verifies the ordering invariant:
+// TestReloadProvider_TransferOrdering verifies the ordering invariant:
 // items are moved from oldPq to newPq BEFORE signalClosing(oldPq) is called.
 //
 // Observable consequence: during the entire transfer loop, oldPq.isClosing()
 // must remain false. Only after transfer completes does signalClosing fire.
-func TestUpdateProvider_TransferOrdering(t *testing.T) {
+func TestReloadProvider_TransferOrdering(t *testing.T) {
 	const numMessages = 8
 
 	oldPq := &ProviderQueue{
@@ -3008,7 +3143,7 @@ func TestUpdateProvider_TransferOrdering(t *testing.T) {
 		signalOnce: sync.Once{},
 	}
 
-	// Pre-fill oldPq — simulates buffered requests at the moment UpdateProvider runs
+	// Pre-fill oldPq: simulates buffered requests at the moment ReloadProvider runs
 	for i := 0; i < numMessages; i++ {
 		oldPq.queue <- &ChannelMessage{}
 	}
@@ -3018,7 +3153,7 @@ func TestUpdateProvider_TransferOrdering(t *testing.T) {
 		t.Fatal("invariant violated: oldPq already closing before transfer begins")
 	}
 
-	// Perform transfer, mirroring UpdateProvider step 3.
+	// Perform transfer, mirroring ReloadProvider step 3.
 	// Record whether isClosing() ever fired during the loop.
 	closingDuringTransfer := false
 	transferred := 0
@@ -3041,7 +3176,7 @@ transferComplete:
 			"signalClosing must fire AFTER the transfer loop completes")
 	}
 
-	// NOW signal closing, mirroring UpdateProvider step 4
+	// NOW signal closing, mirroring ReloadProvider step 4
 	oldPq.signalClosing()
 
 	if !oldPq.isClosing() {
@@ -3060,15 +3195,15 @@ transferComplete:
 	}
 }
 
-// TestUpdateProvider_NoPanicConcurrentAccess verifies that concurrent producers
-// sending to a queue that is being replaced (UpdateProvider-style) never cause
+// TestReloadProvider_NoPanicConcurrentAccess verifies that concurrent producers
+// sending to a queue that is being replaced (ReloadProvider-style) never cause
 // a "send on closed channel" panic.
 //
 // This test directly models the production scenario that triggered the bug:
-// many goroutines continuously send to a ProviderQueue while UpdateProvider
+// many goroutines continuously send to a ProviderQueue while ReloadProvider
 // atomically swaps the queue and signals the old one closing. With the fix
 // (queue channel is never closed), the select in producers is always safe.
-func TestUpdateProvider_NoPanicConcurrentAccess(t *testing.T) {
+func TestReloadProvider_NoPanicConcurrentAccess(t *testing.T) {
 	const (
 		numProducers    = 10
 		numUpdates      = 30
@@ -3167,7 +3302,7 @@ func TestUpdateProvider_NoPanicConcurrentAccess(t *testing.T) {
 		}()
 	}
 
-	// Updater: repeatedly performs UpdateProvider-style queue replacements
+	// Updater: repeatedly performs ReloadProvider-style queue replacements
 	var updaterWg sync.WaitGroup
 	updaterWg.Add(1)
 	go func() {
@@ -3180,7 +3315,7 @@ func TestUpdateProvider_NoPanicConcurrentAccess(t *testing.T) {
 			oldPq := val.(*ProviderQueue)
 			newPq := makePq()
 
-			// Mirror production UpdateProvider step order exactly:
+			// Mirror production ReloadProvider step order exactly:
 			// Step 2: expose newPq first so stale producers can re-route to it
 			// once they see oldPq is closing.
 			requestQueues.Store(provider, newPq)
@@ -8037,7 +8172,7 @@ var failureReplies = map[string]scenarioReply{
 }
 
 // setMaxRetries sets a provider's max_retries in the account, as an operator editing its network
-// config would; a running client picks the change up on UpdateProvider.
+// config would; a running client picks the change up on ReloadProvider.
 func setMaxRetries(account *MockAccount, provider schemas.ModelProvider, n int) {
 	account.mu.Lock()
 	defer account.mu.Unlock()

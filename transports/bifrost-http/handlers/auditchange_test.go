@@ -1694,7 +1694,7 @@ func TestCommitPoint_ProviderUpdateRecordedWhenRuntimeRebuildFails(t *testing.T)
 	h.addProvider(addCtx)
 	requireStatus(t, addCtx, fasthttp.StatusOK)
 
-	// A client that is shutting down refuses UpdateProvider, which runs after the store write.
+	// A client that is shutting down refuses ReloadProvider, which runs after the store write.
 	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
 		Account: lib.NewBaseAccount(cfg),
 		Logger:  bifrost.NewDefaultLogger(schemas.LogLevelError),

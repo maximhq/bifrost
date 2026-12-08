@@ -206,7 +206,7 @@ type Bifrost struct {
 //
 // pq.queue is garbage collected automatically:
 //   - RemoveProvider calls requestQueues.Delete, dropping the map's reference.
-//   - UpdateProvider calls requestQueues.Store with a new queue, dropping the
+//   - ReloadProvider calls requestQueues.Store with a new queue, dropping the
 //     map's reference to oldPq. Shutdown does not Delete at all — the whole
 //     Bifrost instance is torn down.
 //     In all cases, once no producer goroutine holds a reference to the
@@ -4216,9 +4216,11 @@ func (bifrost *Bifrost) GetConfiguredProviders() ([]schemas.ModelProvider, error
 	return modelProviders, nil
 }
 
-// RemoveProvider removes a provider from the server.
-// This method gracefully stops all workers for the provider,
-// closes the request queue, and removes the provider from the providers slice.
+// RemoveProvider stops the provider with this key, whatever the Account serves for it: it gracefully
+// stops all workers for the provider, closes the request queue, and removes the provider from the
+// providers slice. A provider the client holds no instance for is nothing to stop, and nil is
+// returned; a retry after a removal that stopped the queue but could not update the slice finishes
+// that removal. ReloadProvider stops a provider the Account no longer lists the same way.
 //
 // Parameters:
 //   - providerKey: The provider to remove
@@ -4226,16 +4228,28 @@ func (bifrost *Bifrost) GetConfiguredProviders() ([]schemas.ModelProvider, error
 // Returns:
 //   - error: Any error that occurred during the removal process
 func (bifrost *Bifrost) RemoveProvider(providerKey schemas.ModelProvider) error {
-	bifrost.logger.Info("Removing provider %s", providerKey)
 	providerMutex := bifrost.getProviderMutex(providerKey)
 	providerMutex.Lock()
 	defer providerMutex.Unlock()
+	return bifrost.removeProviderLocked(providerKey)
+}
 
-	// Step 1: Load the ProviderQueue and verify provider exists
+// removeProviderLocked is RemoveProvider's body, for a caller that holds the provider's mutex.
+func (bifrost *Bifrost) removeProviderLocked(providerKey schemas.ModelProvider) error {
+	// Step 1: Load the ProviderQueue. A provider without one is not running; one an earlier removal
+	// left in the providers slice, when that step failed, is taken out of it now.
 	pqValue, exists := bifrost.requestQueues.Load(providerKey)
 	if !exists {
-		return fmt.Errorf("provider %s not found in request queues", providerKey)
+		if !bifrost.providerInSlice(providerKey) {
+			return nil
+		}
+		if err := bifrost.removeProviderFromSlice(providerKey); err != nil {
+			return err
+		}
+		schemas.UnregisterKnownProvider(providerKey)
+		return nil
 	}
+	bifrost.logger.Info("Removing provider %s", providerKey)
 	pq := pqValue.(*ProviderQueue)
 
 	// Step 2: Signal closing. Blocks new producers (isClosing() returns true) and
@@ -4284,30 +4298,46 @@ func (bifrost *Bifrost) RemoveProvider(providerKey schemas.ModelProvider) error 
 	return nil
 }
 
-// UpdateProvider dynamically updates a provider with new configuration.
-// This method gracefully recreates the provider instance with updated settings,
-// stops existing workers, creates a new queue with updated settings,
-// and starts new workers with the updated provider and concurrency configuration.
+// ReloadProvider makes the provider with this key follow the configuration the Account serves for
+// it, once that configuration changed there. A provider the Account lists is built when the client
+// holds no instance for it, and otherwise rebuilt: the provider instance is recreated with the new
+// settings, a new queue and new workers start, and the old workers are stopped. A provider the
+// Account no longer lists (GetConfiguredProviders) is stopped with RemoveProvider, and one neither
+// listed nor held is left alone. When the new instance cannot be built, the previous one keeps
+// serving and the error is returned.
 //
 // Parameters:
-//   - providerKey: The provider to update
+//   - providerKey: The provider to reload
 //
 // Returns:
-//   - error: Any error that occurred during the update process
+//   - error: Any error that occurred during the reload
 //
 // Note: This operation will temporarily pause request processing for the specified provider
 // while the transition occurs. In-flight requests will complete before workers are stopped.
 // Buffered requests in the old queue will be transferred to the new queue to prevent loss.
 //
 // Concurrency safety — update handoff:
-// UpdateProvider holds a per-provider write lock only while publishing the new
-// provider instance, queue, and workers. It starts the new workers before the
-// old queue is signalled closed, then releases the lock before old workers are
-// waited on. This avoids high-load updates blocking new requests behind the
-// provider read lock while slow in-flight old-worker requests finish.
-func (bifrost *Bifrost) UpdateProvider(providerKey schemas.ModelProvider) error {
+// ReloadProvider holds a per-provider write lock only while reading the Account
+// and publishing the new provider instance, queue, and workers. Reading the
+// Account under that lock makes the reload that reads last decide last, so a
+// stop never retires an instance a later reload built. It starts the new
+// workers before the old queue is signalled closed, then releases the lock
+// before old workers are waited on. This avoids high-load updates blocking new
+// requests behind the provider read lock while slow in-flight old-worker
+// requests finish.
+func (bifrost *Bifrost) ReloadProvider(providerKey schemas.ModelProvider) error {
 	bifrost.providerLifecycleMu.RLock()
 	defer bifrost.providerLifecycleMu.RUnlock()
+	providerMutex := bifrost.getProviderMutex(providerKey)
+	providerMutex.Lock()
+	defer providerMutex.Unlock()
+	configured, err := bifrost.account.GetConfiguredProviders()
+	if err != nil {
+		return fmt.Errorf("failed to list the configured providers: %w", err)
+	}
+	if !slices.Contains(configured, providerKey) {
+		return bifrost.removeProviderLocked(providerKey)
+	}
 	if bifrost.ctx.Err() != nil {
 		return fmt.Errorf("bifrost is shutting down")
 	}
@@ -4321,11 +4351,8 @@ func (bifrost *Bifrost) UpdateProvider(providerKey schemas.ModelProvider) error 
 	if providerConfig == nil {
 		return fmt.Errorf("config is nil for provider %s", providerKey)
 	}
-	// Lock the provider while publishing the new runtime state. The slow cleanup
-	// of old workers happens after unlock so new requests can route to newPq.
-	providerMutex := bifrost.getProviderMutex(providerKey)
-	providerMutex.Lock()
-	defer providerMutex.Unlock()
+	// The provider stays locked while the new runtime state is published. The slow
+	// cleanup of old workers happens after unlock so new requests can route to newPq.
 
 	// Check if provider currently exists
 	oldPqValue, exists := bifrost.requestQueues.Load(providerKey)
@@ -4539,6 +4566,19 @@ func (bifrost *Bifrost) getProviderMutex(providerKey schemas.ModelProvider) *syn
 func (bifrost *Bifrost) getRetiredWorkerWaitGroup(providerKey schemas.ModelProvider) *sync.WaitGroup {
 	waitGroupValue, _ := bifrost.retiredWorkerWaits.LoadOrStore(providerKey, &sync.WaitGroup{})
 	return waitGroupValue.(*sync.WaitGroup)
+}
+
+// providerInSlice reports whether the providers slice holds an instance for providerKey, without
+// building one.
+func (bifrost *Bifrost) providerInSlice(providerKey schemas.ModelProvider) bool {
+	if providers := bifrost.providers.Load(); providers != nil {
+		for _, provider := range *providers {
+			if provider.GetProviderKey() == providerKey {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // removeProviderFromSlice atomically removes the provider with the given key
