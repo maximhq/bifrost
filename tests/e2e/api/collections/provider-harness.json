@@ -373905,7 +373905,7 @@
     },
     {
       "name": "436. Codex collaboration calls say their arguments are plain text (collaboration plaintext)",
-      "description": "Regression for a customer report: Codex multi-agent v2 on vertex/gemini-4-neon spawned subagents that received no task.\n\nCodex hands the parent's spawn_agent / send_message / followup_task message to the subagent as plain input_text only when the parent's function_call has namespace collaboration and encrypted_function_args: [] (codex-rs core/src/tools/router.rs). Without that field it assumes OpenAI sealed the message and wraps it in an encrypted_content block, which the Gemini and Anthropic converters drop, so the subagent saw only the header.\n\nGemini and Claude cannot encrypt tool arguments, so Bifrost now marks each namespaced call it restores with encrypted_function_args: [] on the wires it translates itself: Anthropic, Gemini, Vertex and Bedrock (minus OpenAI models, which Vertex and Bedrock also host), and Claude on Azure or Mantle. OpenAI's own wire keeps whatever OpenAI sends, and OpenAI-compatible third parties are left unmarked because Bifrost cannot vouch for them.\n\n436.1-436.3 pin Vertex Gemini, the reported provider: unary, streamed (Codex always streams), and streamed through /openai/v1/responses. 436.4 pins Anthropic and 436.5 Bedrock Converse Claude. 436.6 is a control: DeepSeek is flattened too but must stay unmarked; it is green before and after the change.\n\nNot covered: /v1/chat/completions, /anthropic and /genai have no namespace or encrypted_function_args concept. Sessions whose history already holds an encrypted_content brief are not repaired.\n\n436.7-436.12 pin the delivery itself on Claude. Codex sends a subagent its task, and the parent the subagent's answer, as a roleless agent_message item. The Anthropic converter dropped every agent_message, so the worker got no task and the parent never heard back; it now sends one as a user turn, as the Gemini converter has since #10258. 436.7 (worker's task) and 436.8 (parent reads the answer after wait_agent, streamed) cover Anthropic on /v1/responses, 436.9 the /openai/v1/responses route, and 436.10-436.12 Claude on Vertex, Azure and Mantle, which share the converter. Red before the fix: the model answers NO-MESSAGE or NO-REPLY instead of PLUM-4417 or 7391.\n\n436.13 sends the agent_message between two parallel tool outputs. Anthropic wants both tool_result blocks in the user turn right after the tool_use turn, so the agent text must wait behind them; splitting them is a 400 naming call_wait_b.\n\nStill dropping agent_message, not covered here: Bedrock Converse Claude, and every provider that reaches Responses through the Chat Completions bridge (DeepSeek, Groq, Mistral and others).",
+      "description": "Regression for a customer report: Codex multi-agent v2 on vertex/gemini-4-neon spawned subagents that received no task.\n\nCodex hands the parent's spawn_agent / send_message / followup_task message to the subagent as plain input_text only when the parent's function_call has namespace collaboration and encrypted_function_args: [] (codex-rs core/src/tools/router.rs). Without that field it assumes OpenAI sealed the message and wraps it in an encrypted_content block, which the Gemini and Anthropic converters drop, so the subagent saw only the header.\n\nGemini and Claude cannot encrypt tool arguments, so Bifrost now marks each namespaced call it restores with encrypted_function_args: [] on the wires it translates itself: Anthropic, Gemini, Vertex and Bedrock (minus OpenAI models, which Vertex and Bedrock also host), and Claude on Azure or Mantle. OpenAI's own wire keeps whatever OpenAI sends, and OpenAI-compatible third parties are left unmarked because Bifrost cannot vouch for them.\n\n436.1-436.3 pin Vertex Gemini, the reported provider: unary, streamed (Codex always streams), and streamed through /openai/v1/responses. 436.4 pins Anthropic and 436.5 Bedrock Converse Claude. 436.6 is a control: DeepSeek is flattened too but must stay unmarked; it is green before and after the change.\n\nNot covered: /v1/chat/completions, /anthropic and /genai have no namespace or encrypted_function_args concept. Sessions whose history already holds an encrypted_content brief are not repaired.\n\n436.7-436.12 pin the delivery itself on Claude. Codex sends a subagent its task, and the parent the subagent's answer, as a roleless agent_message item. The Anthropic converter dropped every agent_message, so the worker got no task and the parent never heard back; it now sends one as a user turn, as the Gemini converter has since #10258. 436.7 (worker's task) and 436.8 (parent reads the answer after wait_agent, streamed) cover Anthropic on /v1/responses, 436.9 the /openai/v1/responses route, and 436.10-436.12 Claude on Vertex, Azure and Mantle, which share the converter. Red before the fix: the model answers NO-MESSAGE or NO-REPLY instead of PLUM-4417 or 7391.\n\n436.13 sends the agent_message between two parallel tool outputs. Anthropic wants both tool_result blocks in the user turn right after the tool_use turn, so the agent text must wait behind them; splitting them is a 400 naming call_wait_b.\n\n436.14-436.18 replay a call carrying encrypted_function_args: [], as the OpenAI Agents SDK does after a Claude or Gemini turn. Like Codex, Bifrost forwards the field to OpenAI only: 436.14 checks OpenAI still gets it, and 436.15-436.18 check, via raw_request, that Azure, Mantle GPT, xAI and OpenRouter get the call without it. Red before the hardening: the field reaches all four.\n\nStill dropping agent_message, not covered here: Bedrock Converse Claude, and every provider that reaches Responses through the Chat Completions bridge (DeepSeek, Groq, Mistral and others).",
       "item": [
         {
           "name": "436.1 vertex/gemini-2.5-flash spawn_agent call carries encrypted_function_args [] (vertex /v1/responses) (collaboration plaintext)",
@@ -374715,6 +374715,315 @@
             "body": {
               "mode": "raw",
               "raw": "{\n  \"model\": \"anthropic/claude-haiku-4-5\",\n  \"max_output_tokens\": 256,\n  \"store\": false,\n  \"input\": [\n    {\n      \"type\": \"message\",\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"Spawn two workers, wait for both, then tell me the number a worker reports. Reply with only that number, or NO-REPLY if no worker has reported one.\"\n        }\n      ]\n    },\n    {\n      \"type\": \"function_call\",\n      \"call_id\": \"call_wait_a\",\n      \"name\": \"wait_agent\",\n      \"arguments\": \"{}\"\n    },\n    {\n      \"type\": \"function_call\",\n      \"call_id\": \"call_wait_b\",\n      \"name\": \"wait_agent\",\n      \"arguments\": \"{}\"\n    },\n    {\n      \"type\": \"function_call_output\",\n      \"call_id\": \"call_wait_a\",\n      \"output\": \"wait_agent call_wait_a finished.\"\n    },\n    {\n      \"type\": \"agent_message\",\n      \"author\": \"/root/worker\",\n      \"recipient\": \"/root\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"Message Type: FINAL_ANSWER\\nTask name: /root\\nSender: /root/worker\\nPayload:\\nThe number in clue-a.txt is 7391.\"\n        }\n      ]\n    },\n    {\n      \"type\": \"function_call_output\",\n      \"call_id\": \"call_wait_b\",\n      \"output\": \"wait_agent call_wait_b finished.\"\n    }\n  ],\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"name\": \"wait_agent\",\n      \"description\": \"Waits for spawned agents to finish.\",\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": {},\n        \"additionalProperties\": false\n      }\n    }\n  ],\n  \"tool_choice\": \"none\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "436.14 openai/gpt-5.4-mini replayed encrypted_function_args [] still reaches OpenAI (raw_request) (openai /v1/responses) (collaboration plaintext)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('openai replay: 200', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 600)).to.eql(200);",
+                  "});",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "pm.test('openai replay: raw_request is echoed', function () {",
+                  "  pm.expect(rr, 'raw_request missing - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 300)).to.be.an('object');",
+                  "});",
+                  "var call = ((rr && Array.isArray(rr.input)) ? rr.input : []).filter(function (it) { return it && it.type === 'function_call' && it.call_id === 'call_efa_replay'; })[0];",
+                  "pm.test('openai replay: OpenAI gets the call with encrypted_function_args: [] as sent', function () {",
+                  "  pm.expect(call && call.encrypted_function_args, 'call as sent upstream: ' + JSON.stringify(call)).to.deep.equal([]);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-5.4-mini\",\n  \"max_output_tokens\": 64,\n  \"input\": [\n    {\n      \"type\": \"message\",\n      \"role\": \"user\",\n      \"content\": \"What is the weather in Paris? Answer in three words.\"\n    },\n    {\n      \"type\": \"function_call\",\n      \"call_id\": \"call_efa_replay\",\n      \"name\": \"get_weather\",\n      \"arguments\": \"{\\\"city\\\":\\\"Paris\\\"}\",\n      \"encrypted_function_args\": []\n    },\n    {\n      \"type\": \"function_call_output\",\n      \"call_id\": \"call_efa_replay\",\n      \"output\": \"sunny, 21C\"\n    }\n  ],\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"name\": \"get_weather\",\n      \"description\": \"Current weather for a city.\",\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"city\": {\n            \"type\": \"string\"\n          }\n        },\n        \"required\": [\n          \"city\"\n        ]\n      }\n    }\n  ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "436.15 azure/gpt-5.4-mini replayed encrypted_function_args is not forwarded upstream (raw_request) (azure /v1/responses) (collaboration plaintext)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('azure replay: 200', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 600)).to.eql(200);",
+                  "});",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "pm.test('azure replay: raw_request is echoed', function () {",
+                  "  pm.expect(rr, 'raw_request missing - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 300)).to.be.an('object');",
+                  "});",
+                  "var call = ((rr && Array.isArray(rr.input)) ? rr.input : []).filter(function (it) { return it && it.type === 'function_call' && it.call_id === 'call_efa_replay'; })[0];",
+                  "pm.test('azure replay: the call reaches azure without encrypted_function_args', function () {",
+                  "  pm.expect(call, 'replayed function_call missing from raw_request: ' + JSON.stringify(rr).slice(0, 800)).to.be.an('object');",
+                  "  pm.expect(Object.prototype.hasOwnProperty.call(call, 'encrypted_function_args'), 'OpenAI-only metadata forwarded to azure: ' + JSON.stringify(call)).to.equal(false);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"azure/gpt-5.4-mini\",\n  \"max_output_tokens\": 64,\n  \"input\": [\n    {\n      \"type\": \"message\",\n      \"role\": \"user\",\n      \"content\": \"What is the weather in Paris? Answer in three words.\"\n    },\n    {\n      \"type\": \"function_call\",\n      \"call_id\": \"call_efa_replay\",\n      \"name\": \"get_weather\",\n      \"arguments\": \"{\\\"city\\\":\\\"Paris\\\"}\",\n      \"encrypted_function_args\": []\n    },\n    {\n      \"type\": \"function_call_output\",\n      \"call_id\": \"call_efa_replay\",\n      \"output\": \"sunny, 21C\"\n    }\n  ],\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"name\": \"get_weather\",\n      \"description\": \"Current weather for a city.\",\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"city\": {\n            \"type\": \"string\"\n          }\n        },\n        \"required\": [\n          \"city\"\n        ]\n      }\n    }\n  ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "436.16 bedrock_mantle/openai.gpt-5.6-luna replayed encrypted_function_args is not forwarded upstream (raw_request) (bedrock_mantle /v1/responses) (collaboration plaintext)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('bedrock_mantle replay: 200', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 600)).to.eql(200);",
+                  "});",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "pm.test('bedrock_mantle replay: raw_request is echoed', function () {",
+                  "  pm.expect(rr, 'raw_request missing - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 300)).to.be.an('object');",
+                  "});",
+                  "var call = ((rr && Array.isArray(rr.input)) ? rr.input : []).filter(function (it) { return it && it.type === 'function_call' && it.call_id === 'call_efa_replay'; })[0];",
+                  "pm.test('bedrock_mantle replay: the call reaches bedrock_mantle without encrypted_function_args', function () {",
+                  "  pm.expect(call, 'replayed function_call missing from raw_request: ' + JSON.stringify(rr).slice(0, 800)).to.be.an('object');",
+                  "  pm.expect(Object.prototype.hasOwnProperty.call(call, 'encrypted_function_args'), 'OpenAI-only metadata forwarded to bedrock_mantle: ' + JSON.stringify(call)).to.equal(false);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock_mantle/openai.gpt-5.6-luna\",\n  \"max_output_tokens\": 64,\n  \"input\": [\n    {\n      \"type\": \"message\",\n      \"role\": \"user\",\n      \"content\": \"What is the weather in Paris? Answer in three words.\"\n    },\n    {\n      \"type\": \"function_call\",\n      \"call_id\": \"call_efa_replay\",\n      \"name\": \"get_weather\",\n      \"arguments\": \"{\\\"city\\\":\\\"Paris\\\"}\",\n      \"encrypted_function_args\": []\n    },\n    {\n      \"type\": \"function_call_output\",\n      \"call_id\": \"call_efa_replay\",\n      \"output\": \"sunny, 21C\"\n    }\n  ],\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"name\": \"get_weather\",\n      \"description\": \"Current weather for a city.\",\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"city\": {\n            \"type\": \"string\"\n          }\n        },\n        \"required\": [\n          \"city\"\n        ]\n      }\n    }\n  ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "436.17 xai/grok-4-0709 replayed encrypted_function_args is not forwarded upstream (raw_request) (xai /v1/responses) (collaboration plaintext)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('xai replay: 200', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 600)).to.eql(200);",
+                  "});",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "pm.test('xai replay: raw_request is echoed', function () {",
+                  "  pm.expect(rr, 'raw_request missing - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 300)).to.be.an('object');",
+                  "});",
+                  "var call = ((rr && Array.isArray(rr.input)) ? rr.input : []).filter(function (it) { return it && it.type === 'function_call' && it.call_id === 'call_efa_replay'; })[0];",
+                  "pm.test('xai replay: the call reaches xai without encrypted_function_args', function () {",
+                  "  pm.expect(call, 'replayed function_call missing from raw_request: ' + JSON.stringify(rr).slice(0, 800)).to.be.an('object');",
+                  "  pm.expect(Object.prototype.hasOwnProperty.call(call, 'encrypted_function_args'), 'OpenAI-only metadata forwarded to xai: ' + JSON.stringify(call)).to.equal(false);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"xai/grok-4-0709\",\n  \"max_output_tokens\": 64,\n  \"input\": [\n    {\n      \"type\": \"message\",\n      \"role\": \"user\",\n      \"content\": \"What is the weather in Paris? Answer in three words.\"\n    },\n    {\n      \"type\": \"function_call\",\n      \"call_id\": \"call_efa_replay\",\n      \"name\": \"get_weather\",\n      \"arguments\": \"{\\\"city\\\":\\\"Paris\\\"}\",\n      \"encrypted_function_args\": []\n    },\n    {\n      \"type\": \"function_call_output\",\n      \"call_id\": \"call_efa_replay\",\n      \"output\": \"sunny, 21C\"\n    }\n  ],\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"name\": \"get_weather\",\n      \"description\": \"Current weather for a city.\",\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"city\": {\n            \"type\": \"string\"\n          }\n        },\n        \"required\": [\n          \"city\"\n        ]\n      }\n    }\n  ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "436.18 openrouter/openai/gpt-5.4 replayed encrypted_function_args is not forwarded upstream (raw_request) (openrouter /v1/responses) (collaboration plaintext)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('openrouter replay: 200', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + txt.slice(0, 600)).to.eql(200);",
+                  "});",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "pm.test('openrouter replay: raw_request is echoed', function () {",
+                  "  pm.expect(rr, 'raw_request missing - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 300)).to.be.an('object');",
+                  "});",
+                  "var call = ((rr && Array.isArray(rr.input)) ? rr.input : []).filter(function (it) { return it && it.type === 'function_call' && it.call_id === 'call_efa_replay'; })[0];",
+                  "pm.test('openrouter replay: the call reaches openrouter without encrypted_function_args', function () {",
+                  "  pm.expect(call, 'replayed function_call missing from raw_request: ' + JSON.stringify(rr).slice(0, 800)).to.be.an('object');",
+                  "  pm.expect(Object.prototype.hasOwnProperty.call(call, 'encrypted_function_args'), 'OpenAI-only metadata forwarded to openrouter: ' + JSON.stringify(call)).to.equal(false);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openrouter/openai/gpt-5.4\",\n  \"max_output_tokens\": 64,\n  \"input\": [\n    {\n      \"type\": \"message\",\n      \"role\": \"user\",\n      \"content\": \"What is the weather in Paris? Answer in three words.\"\n    },\n    {\n      \"type\": \"function_call\",\n      \"call_id\": \"call_efa_replay\",\n      \"name\": \"get_weather\",\n      \"arguments\": \"{\\\"city\\\":\\\"Paris\\\"}\",\n      \"encrypted_function_args\": []\n    },\n    {\n      \"type\": \"function_call_output\",\n      \"call_id\": \"call_efa_replay\",\n      \"output\": \"sunny, 21C\"\n    }\n  ],\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"name\": \"get_weather\",\n      \"description\": \"Current weather for a city.\",\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"city\": {\n            \"type\": \"string\"\n          }\n        },\n        \"required\": [\n          \"city\"\n        ]\n      }\n    }\n  ]\n}",
               "options": {
                 "raw": {
                   "language": "json"
