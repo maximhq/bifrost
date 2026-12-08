@@ -1,3 +1,4 @@
+[fix]: drop a virtual key's Prometheus series when the key is deleted [@ngallodev](https://github.com/ngallodev)
 [fix]: preserve repeated passthrough request headers [@Zzzisey](https://github.com/Zzzisey)
 
 ## 🔒 Security
