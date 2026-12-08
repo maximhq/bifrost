@@ -324,6 +324,13 @@ func (bc *BifrostContext) BlockRestrictedWrites() {
 	bc.blockRestrictedWrites.Store(true)
 }
 
+// TryBlockRestrictedWrites blocks restricted writes and reports whether this
+// call blocked them. A caller that finds them already blocked leaves the
+// unblock to whoever blocked them.
+func (bc *BifrostContext) TryBlockRestrictedWrites() bool {
+	return bc.blockRestrictedWrites.CompareAndSwap(false, true)
+}
+
 // UnblockRestrictedWrites unblocks restricted writes.
 func (bc *BifrostContext) UnblockRestrictedWrites() {
 	bc.blockRestrictedWrites.Store(false)

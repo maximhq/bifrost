@@ -3502,11 +3502,30 @@ func applyA2ACallingAgent(entry *logstore.AgentLog, ctx *schemas.BifrostContext)
 		return
 	}
 	if entry.CallingAgentClientID == nil {
-		entry.CallingAgentClientID = optionalBoundedA2AValue(bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyCallingAgentClientID), maxPersistedCallingAgentLen)
+		entry.CallingAgentClientID = callingAgentValue(bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyCallingAgentClientID))
 	}
 	if entry.CallingAgentName == nil {
-		entry.CallingAgentName = optionalBoundedA2AValue(bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyCallingAgentName), maxPersistedCallingAgentLen)
+		entry.CallingAgentName = callingAgentValue(bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyCallingAgentName))
 	}
+}
+
+// callingAgentValue copies a calling-agent value for storage, cut at its
+// column's length in characters, as varchar counts them, so a client ID of up
+// to that many multibyte characters is kept whole.
+func callingAgentValue(value string) *string {
+	if value == "" {
+		return nil
+	}
+	count := 0
+	for i := range value {
+		if count == maxPersistedCallingAgentLen {
+			value = value[:i]
+			break
+		}
+		count++
+	}
+	bounded := strings.Clone(value)
+	return &bounded
 }
 
 func applyA2AContentPolicy(entry *logstore.AgentLog, policy contentPolicy) {

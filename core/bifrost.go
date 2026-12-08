@@ -10913,9 +10913,14 @@ func (p *PluginPipeline) RunRelayPostHooks(ctx *schemas.BifrostContext, endpoint
 // ObserveA2AEvent dispatches an immutable event observation only to optional
 // observers in the already-entered operation pipeline generation. This is not a
 // hook phase: it cannot mutate, govern, short-circuit, or affect forwarding.
+// Restricted writes are blocked as in the hooks, so an observer cannot change
+// what the observers after it read, such as the verified calling agent.
 func (p *PluginPipeline) ObserveA2AEvent(ctx *schemas.BifrostContext, event *schemas.BifrostA2AEvent, runThrough int) {
 	if ctx == nil || event == nil {
 		return
+	}
+	if ctx.TryBlockRestrictedWrites() {
+		defer ctx.UnblockRestrictedWrites()
 	}
 	if runThrough > len(p.a2aPlugins) {
 		runThrough = len(p.a2aPlugins)

@@ -1573,6 +1573,24 @@ func TestCallingAgentColumnsMigration(t *testing.T) {
 	require.NoError(t, callingAgentColumnsMigration(ctx, testLogger{}).Rollback(db), "empty columns roll back")
 	assert.False(t, db.Migrator().HasColumn(&AgentLog{}, "calling_agent_client_id"))
 	assert.False(t, db.Migrator().HasColumn(&AgentLog{}, "calling_agent_name"))
+	assert.False(t, db.Migrator().HasIndex(&AgentLog{}, "idx_agent_logs_calling_agent_client_id"))
+
+	// Upgrading a database whose agent logs predate the columns adds them back and keeps its rows.
+	require.NoError(t, db.Exec("DELETE FROM agent_logs").Error)
+	require.NoError(t, db.Exec("INSERT INTO agent_logs (id, timestamp, created_at, record_kind, status, agent_name, request_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+		"agent-old", now, now, "request", "success", "fixture", "req-old").Error)
+	require.NoError(t, callingAgentColumnsMigration(ctx, testLogger{}).Migrate(db))
+	for _, column := range []string{"calling_agent_client_id", "calling_agent_name"} {
+		require.True(t, db.Migrator().HasColumn(&AgentLog{}, column), "the upgrade adds %s", column)
+	}
+	require.True(t, db.Migrator().HasIndex(&AgentLog{}, "idx_agent_logs_calling_agent_client_id"), "the upgrade adds the index")
+	var upgraded AgentLog
+	require.NoError(t, db.First(&upgraded, "id = ?", "agent-old").Error)
+	assert.Equal(t, "fixture", upgraded.AgentName)
+	assert.Equal(t, "req-old", upgraded.RequestID)
+	assert.Equal(t, "success", upgraded.Status)
+	assert.Nil(t, upgraded.CallingAgentClientID)
+	assert.Nil(t, upgraded.CallingAgentName)
 }
 
 func TestRoundTripIDColumnMigration_NonRollbackable(t *testing.T) {

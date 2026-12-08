@@ -12365,3 +12365,58 @@ func TestResolveRawAdvisorToolAliases_NoMatchDoesNotAllocatePerTool(t *testing.T
 		t.Fatalf("no-match allocations grew with the tools array: %.0f allocs for 1 tool, %.0f for 200", one, many)
 	}
 }
+
+// a2aEventObserverPlugin is an A2A plugin that only observes events: rewrite sets the calling-agent
+// keys while observing, and seen records the values it then reads.
+type a2aEventObserverPlugin struct {
+	name    string
+	rewrite bool
+	seen    []string
+}
+
+func (p *a2aEventObserverPlugin) GetName() string { return p.name }
+func (p *a2aEventObserverPlugin) Cleanup() error  { return nil }
+func (p *a2aEventObserverPlugin) PreA2AHook(_ *schemas.BifrostContext, req *schemas.BifrostA2ARequest) (*schemas.BifrostA2ARequest, *schemas.A2APluginShortCircuit, error) {
+	return req, nil, nil
+}
+func (p *a2aEventObserverPlugin) PostA2AHook(_ *schemas.BifrostContext, resp *schemas.BifrostA2AResponse, bErr *schemas.BifrostError) (*schemas.BifrostA2AResponse, *schemas.BifrostError, error) {
+	return resp, bErr, nil
+}
+func (p *a2aEventObserverPlugin) ObserveA2AEvent(ctx *schemas.BifrostContext, _ *schemas.BifrostA2AEvent) {
+	if p.rewrite {
+		ctx.SetValue(schemas.BifrostContextKeyCallingAgentClientID, "forged-client")
+		ctx.SetValue(schemas.BifrostContextKeyCallingAgentName, "forged-agent")
+	}
+	clientID, _ := ctx.Value(schemas.BifrostContextKeyCallingAgentClientID).(string)
+	name, _ := ctx.Value(schemas.BifrostContextKeyCallingAgentName).(string)
+	p.seen = append(p.seen, clientID, name)
+}
+
+// TestObserveA2AEventKeepsTheCallingAgent verifies that an event observer cannot rewrite the
+// calling agent the Agent Gateway verified for the observers after it, that ordinary keys stay
+// writable, and that a guard the caller already holds is left in place.
+func TestObserveA2AEventKeepsTheCallingAgent(t *testing.T) {
+	writer := &a2aEventObserverPlugin{name: "earlier", rewrite: true}
+	reader := &a2aEventObserverPlugin{name: "logging"}
+	pipeline := &PluginPipeline{a2aPlugins: []schemas.A2APlugin{writer, reader}, logger: NewDefaultLogger(schemas.LogLevelError)}
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	defer ctx.Cancel()
+	ctx.SetValue(schemas.BifrostContextKeyCallingAgentClientID, "client-a")
+	ctx.SetValue(schemas.BifrostContextKeyCallingAgentName, "planner")
+
+	pipeline.ObserveA2AEvent(ctx, &schemas.BifrostA2AEvent{Sequence: 1}, 2)
+	if got, want := strings.Join(reader.seen, ","), "client-a,planner"; got != want {
+		t.Fatalf("the later observer saw %s, want %s", got, want)
+	}
+	ctx.SetValue(schemas.BifrostContextKeyCallingAgentName, "after")
+	if got, _ := ctx.Value(schemas.BifrostContextKeyCallingAgentName).(string); got != "after" {
+		t.Fatalf("restricted writes stayed blocked after the observers: name is %q", got)
+	}
+
+	ctx.BlockRestrictedWrites()
+	pipeline.ObserveA2AEvent(ctx, &schemas.BifrostA2AEvent{Sequence: 2}, 2)
+	ctx.SetValue(schemas.BifrostContextKeyCallingAgentName, "blocked")
+	if got, _ := ctx.Value(schemas.BifrostContextKeyCallingAgentName).(string); got != "after" {
+		t.Fatalf("the observers lifted a guard they did not set: name is %q", got)
+	}
+}

@@ -5933,6 +5933,16 @@ func TestA2AHooksCaptureCallingAgent(t *testing.T) {
 		require.Len(t, *entry.CallingAgentClientID, 255)
 		require.Len(t, *entry.CallingAgentName, 255)
 	})
+
+	t.Run("values are bounded in characters, not bytes", func(t *testing.T) {
+		plugin := &LoggerPlugin{live: livestoretest.Loaded(t), writeQueue: make(chan *writeQueueEntry, 1)}
+		wide := strings.Repeat("é", 255)
+		_, _, err := plugin.PostA2AHook(newContext("req-calling-wide", wide+"é", wide), response, nil)
+		require.NoError(t, err)
+		entry := (<-plugin.writeQueue).agentLog
+		require.Equal(t, wide, *entry.CallingAgentClientID)
+		require.Equal(t, wide, *entry.CallingAgentName)
+	})
 }
 
 func TestA2AHooksCaptureRequestPayload(t *testing.T) {
