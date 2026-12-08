@@ -163,6 +163,7 @@ type ClientConfig struct {
 	OAuth2ServerConfig                      *tables.OAuth2ServerConfig            `json:"oauth2_server_config,omitempty"`    // OAuth2 AS-specific settings (IssuerURL, token TTLs). Only relevant when MCPServerAuthMode is both or oauth.
 	ConfigHash                              string                                `json:"-"`                                 // Config hash for reconciliation (not serialized)
 	DumpErrorsInConsoleLogs                 bool                                  `json:"dump_errors_in_console_logs"`       // Dump error details in console logs
+	DisableProviderUserAgent                bool                                  `json:"disable_provider_user_agent"`       // Send the HTTP library's default User-Agent to providers instead of bifrost/<version>; takes a restart
 	WebhookConfig                           *tables.WebhookConfig                 `json:"webhook_config,omitempty"`          // Global webhook delivery settings; nil means all defaults
 }
 
@@ -385,6 +386,10 @@ func (c *ClientConfig) GenerateClientConfigHash() (string, error) {
 	// Only hash non-default value to avoid legacy config hash churn on upgrade.
 	if c.DumpErrorsInConsoleLogs {
 		hash.Write([]byte("dumpErrorsInConsoleLogs:true"))
+	}
+	// Only hash non-default value to avoid legacy config hash churn on upgrade.
+	if c.DisableProviderUserAgent {
+		hash.Write([]byte("disableProviderUserAgent:true"))
 	}
 
 	// Only hash when present to avoid legacy config hash churn on upgrade.

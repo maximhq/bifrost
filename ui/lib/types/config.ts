@@ -995,6 +995,7 @@ export interface CoreConfig {
 	vk_rotation_cooldown?: number | string;
 	disable_db_pings_in_health: boolean;
 	dump_errors_in_console_logs: boolean;
+	disable_provider_user_agent?: boolean;
 	log_retention_days: number;
 	enforce_auth_on_inference: boolean;
 	dual_credential_conflict_behavior?: "error" | "prefer_vk" | "prefer_idp";

@@ -206,6 +206,11 @@
           "description": "Dump full error details to the server console logs. Useful for debugging; may be noisy in production.",
           "default": false
         },
+        "disable_provider_user_agent": {
+          "type": "boolean",
+          "description": "Stop sending the bifrost/<version> User-Agent on provider API requests; the HTTP library's default User-Agent goes out instead. A provider that sets its own User-Agent keeps it either way. Changing it takes a restart.",
+          "default": false
+        },
         "webhook_config": {
           "type": "object",
           "description": "Global webhook delivery settings; per-endpoint tuning lives on each endpoint. Read at server startup.",

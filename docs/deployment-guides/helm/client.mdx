@@ -130,6 +130,24 @@ bifrost:
 
 ---
 
+## Provider User-Agent
+
+Requests to provider APIs carry a `bifrost/<version>` User-Agent, so a provider can tell the traffic comes from Bifrost. A provider that sets its own User-Agent keeps it.
+
+| Parameter | Description | Default |
+|-----------|-------------|---------|
+| `bifrost.client.disableProviderUserAgent` | Send the HTTP library's default User-Agent to providers instead of `bifrost/<version>` | `false` |
+
+Provider clients read this setting when they are built, so a change takes effect after a restart.
+
+```yaml
+bifrost:
+  client:
+    disableProviderUserAgent: true
+```
+
+---
+
 ## Authentication
 
 | Parameter | Description | Default |

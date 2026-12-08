@@ -278,6 +278,30 @@ func TestGenerateClientConfigHashCoversEntityAccessProfileMode(t *testing.T) {
 	require.NotEqual(t, unset, hash(tables.EntityAccessProfileModeIntersect), "intersect is a change")
 }
 
+func TestGenerateClientConfigHashCoversDisableProviderUserAgent(t *testing.T) {
+	hash := func(disabled bool) string {
+		t.Helper()
+		h, err := (&ClientConfig{DisableProviderUserAgent: disabled}).GenerateClientConfigHash()
+		require.NoError(t, err)
+		return h
+	}
+	// The default leaves the hash of an existing config unchanged on upgrade.
+	unset, err := (&ClientConfig{}).GenerateClientConfigHash()
+	require.NoError(t, err)
+	require.Equal(t, unset, hash(false), "on is the default and hashes as unset")
+	require.NotEqual(t, unset, hash(true), "turning it off is a change")
+}
+
+func TestClientConfigUnmarshal_DisableProviderUserAgent(t *testing.T) {
+	var omitted ClientConfig
+	require.NoError(t, json.Unmarshal([]byte(`{}`), &omitted))
+	require.False(t, omitted.DisableProviderUserAgent, "an omitted field keeps the User-Agent on")
+
+	var off ClientConfig
+	require.NoError(t, json.Unmarshal([]byte(`{"disable_provider_user_agent": true}`), &off))
+	require.True(t, off.DisableProviderUserAgent)
+}
+
 func TestUpdateClientConfig_ObjectStorageTagsRoundTrip(t *testing.T) {
 	t.Setenv("BIFROST_TEST_TAG_ENV", "prod")
 	store := setupRDBTestStore(t)

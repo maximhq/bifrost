@@ -8166,3 +8166,23 @@ func TestSafeguardsClassifierRollback(t *testing.T) {
 		require.True(t, db.Migrator().HasColumn(model, "safeguards_classifier"))
 	}
 }
+
+func TestUpdateClientConfig_DisableProviderUserAgentRoundTrip(t *testing.T) {
+	store := setupRDBTestStore(t)
+	ctx := context.Background()
+
+	for _, disabled := range []bool{true, false} {
+		err := store.UpdateClientConfig(ctx, &ClientConfig{
+			EnableLogging:            new(true),
+			InitialPoolSize:          100,
+			LogRetentionDays:         30,
+			MaxRequestBodySizeMB:     50,
+			DisableProviderUserAgent: disabled,
+		})
+		require.NoError(t, err)
+
+		result, err := store.GetClientConfig(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, disabled, result.DisableProviderUserAgent)
+	}
+}

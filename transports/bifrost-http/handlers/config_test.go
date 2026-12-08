@@ -749,6 +749,63 @@ func TestUpdateConfig_BifrostURLAndBifrostMCPSettings(t *testing.T) {
 	assert.True(t, cfg.GetBifrostMCPAllowWrites(), "null resets the writes switch to its default, on")
 }
 
+// disable_provider_user_agent is copied only when sent, so a partial save keeps a stored
+// opt-out; changing it records a restart reason, since provider clients read it at startup.
+func TestUpdateConfig_DisableProviderUserAgent(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := newRealOAuth2Store(t)
+	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
+	require.NoError(t, store.UpdateClientConfig(bgCtx(), cfg.ClientSettings()))
+	h := &ConfigHandler{store: cfg, manager: stubConfigManager{config: cfg}}
+	stored := func() bool {
+		t.Helper()
+		persisted, err := store.GetClientConfig(bgCtx())
+		require.NoError(t, err)
+		return persisted.DisableProviderUserAgent
+	}
+	restartReason := func() string {
+		t.Helper()
+		restart, err := store.GetRestartRequiredConfig(bgCtx())
+		require.NoError(t, err)
+		if restart == nil || !restart.Required {
+			return ""
+		}
+		return restart.Reason
+	}
+	require.False(t, stored(), "on by default")
+
+	off := putConfigCtx(`{"client_config":{"log_retention_days":8,"disable_provider_user_agent":true}}`)
+	h.updateConfig(off)
+	require.Equal(t, fasthttp.StatusOK, off.Response.StatusCode(), string(off.Response.Body()))
+	assert.True(t, stored())
+	assert.True(t, cfg.ClientSettings().DisableProviderUserAgent)
+	assert.Contains(t, restartReason(), "Provider User-Agent")
+
+	omitted := putConfigCtx(`{"client_config":{"log_retention_days":9}}`)
+	h.updateConfig(omitted)
+	require.Equal(t, fasthttp.StatusOK, omitted.Response.StatusCode(), string(omitted.Response.Body()))
+	assert.True(t, stored(), "an omitted field keeps the stored opt-out")
+	assert.True(t, cfg.ClientSettings().DisableProviderUserAgent)
+
+	// A JSON null would decode as false and silently turn the User-Agent back on, so it is refused.
+	for _, body := range []string{
+		`{"client_config":{"log_retention_days":9,"disable_provider_user_agent":null}}`,
+		`{"client_config":{"log_retention_days":9,"disable_provider_user_agent":"no"}}`,
+	} {
+		refused := putConfigCtx(body)
+		h.updateConfig(refused)
+		assert.Equal(t, fasthttp.StatusBadRequest, refused.Response.StatusCode(), "%s: %s", body, refused.Response.Body())
+		assert.True(t, cfg.ClientSettings().DisableProviderUserAgent, "%s left the live value unchanged", body)
+		assert.True(t, stored(), "%s left the stored value unchanged", body)
+	}
+
+	on := putConfigCtx(`{"client_config":{"log_retention_days":9,"disable_provider_user_agent":false}}`)
+	h.updateConfig(on)
+	require.Equal(t, fasthttp.StatusOK, on.Response.StatusCode(), string(on.Response.Body()))
+	assert.False(t, stored(), "an explicit false turns it back on")
+	assert.False(t, cfg.ClientSettings().DisableProviderUserAgent)
+}
+
 // framework_config.openapi_url is copied only when sent, so a partial save keeps it;
 // a value outside the app directory is refused before anything changes; and empty
 // clears it, so the Bifrost MCP reads the build's default spec again.

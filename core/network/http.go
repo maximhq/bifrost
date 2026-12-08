@@ -741,6 +741,12 @@ func (f *HTTPClientFactory) newFasthttpBaseClient(purpose ClientPurpose) *fastht
 		ConnPoolStrategy:    fasthttp.FIFO,
 		RetryIfErr:          StaleConnectionRetryIfErr,
 	}
+	// Provider clients from the factory skip ConfigureDialer, so they get the provider
+	// User-Agent here. Other purposes (SCIM, API) are not provider calls and keep the
+	// library default.
+	if purpose == ClientPurposeInference {
+		ApplyProviderUserAgent(client)
+	}
 
 	// Larger header buffers only for SCIM/OAuth, and only when a caller opted in via
 	// WithFasthttpBufferSizes: IdP token endpoints can return response headers

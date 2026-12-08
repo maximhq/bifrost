@@ -440,6 +440,13 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 			return
 		}
 	}
+	// disable_provider_user_agent is a plain bool that defaults to false, so a JSON null would decode
+	// as false and silently turn the provider User-Agent back on. Refuse it; omit the field to keep
+	// the stored value.
+	if raw, present := clientConfigFields["disable_provider_user_agent"]; present && bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		SendError(ctx, fasthttp.StatusBadRequest, "disable_provider_user_agent must be true or false")
+		return
+	}
 	// A JSON null would decode as 0 and silently reset the limit; an explicit 0 is the reset.
 	if raw, present := clientConfigFields["mcp_openapi_max_spec_mb"]; present && bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
 		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("mcp_openapi_max_spec_mb must be an integer between 0 (the default, 32) and %d", maxMCPOpenAPISpecMB))
@@ -961,6 +968,14 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 	// No restart needed - ReloadClientConfigFromConfigStore calls CorsMiddleware.UpdateConfig,
 	// which atomically swaps in a fresh immutable snapshot carrying the new value.
 	updatedConfig.DumpErrorsInConsoleLogs = payload.ClientConfig.DumpErrorsInConsoleLogs
+	// Copied only when sent, so a partial save keeps a stored opt-out. Provider clients
+	// read the User-Agent when they are built (at startup), so a change takes a restart.
+	if _, present := clientConfigFields["disable_provider_user_agent"]; present {
+		if payload.ClientConfig.DisableProviderUserAgent != currentConfig.DisableProviderUserAgent {
+			restartReasons = append(restartReasons, "Provider User-Agent")
+		}
+		updatedConfig.DisableProviderUserAgent = payload.ClientConfig.DisableProviderUserAgent
+	}
 
 	enforceAuthOnInference := currentConfig.EnforceAuthOnInference
 	if payload.ClientConfig.HasInferenceAuthSetting() {
