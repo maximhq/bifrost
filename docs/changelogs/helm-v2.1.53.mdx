@@ -1,0 +1,21 @@
+---
+title: "v2.1.53"
+description: "Helm v2.1.53 changelog - 2026-12-04"
+---
+
+<Update label="Bifrost Helm" description="v2.1.53">
+
+## Changelog
+
+- Added `relay_configs` to `bifrost.governance.virtualKeys[]`, `bifrost.governance.projects[]` and `bifrost.accessProfiles[]` (`relay_configs`): each entry names a relay and its allowed `routes`, `["*"]` for all, route IDs for only those, `[]` or omitted for none.
+- Added `bifrost.relays[].routes[].id` (`relays[].routes[].id`): an optional route UUID to pin, so `relay_configs` in the same file can name the route.
+- Deprecated `relay_grants` on virtual keys, projects and access profiles. It still grants the whole relay as before, and is ignored when `relay_configs` is set.
+- Added `raw_request_response_mode` (`all` or `errors_only`) to `bifrost.providers.<name>` and `bifrost.governance.providers[]` (`raw_request_response_mode`). With `errors_only`, `send_back_raw_request`, `send_back_raw_response` and `store_raw_request_response` apply only to requests that reached the provider and failed.
+- Added `storage.logsStore.objectStorage.id` (`logs_store.object_storage.id`), which names the store on the log rows whose payloads it holds, and `storage.logsStore.objectStoragePeers` (`logs_store.object_storage_peers`): other regions' stores sharing the logs database, read and deleted from but never written to. Peers are written in config.json form and the chart refuses them without `objectStorage.enabled` and an `id`.
+- Added `bifrost.warp.virtualKeyId` (`warp.virtual_key_id`): the virtual key Warp's model calls present when the caller has no user identity (the local admin, or no identity provider). An empty string clears the stored key.
+- Added `bifrost.client.objectStorageTags` (`client.object_storage_tags`): tags on log objects in object storage per table (`logs`, `mcp_logs`, `agent_logs`, `relay_logs`), each from a log field or a static/`env.VAR` value, at most 10 per table.
+- Added `bifrost.client.mcpOAuthClientName`, `mcpOAuthClientUri` and `mcpOAuthLogoUri` (`client.mcp_oauth_client_name`, `mcp_oauth_client_uri`, `mcp_oauth_logo_uri`): the name, website and logo Bifrost presents to upstream MCP authorization servers.
+- Reworded the environment variable list in `values-examples/providers-and-virtual-keys.yaml` so secret scanners no longer read it as a key. The variable names are unchanged.
+- `appVersion` is now `2.9.0`.
+
+</Update>

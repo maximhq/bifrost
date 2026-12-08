@@ -30,6 +30,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { OverheadBreakdown } from "@/components/logs/overheadBreakdown";
 import { TruncatedLabel } from "@/components/ui/truncatedLabel";
 import { useCopyToClipboard } from "@/hooks/useCopyToClipboard";
+import { useCustomAppIcons } from "@/hooks/useCustomAppIcons";
 import { MESSAGE_ROLES, useMessageRoleFilterPreference } from "@/lib/hooks/useMessageRoleFilterPreference";
 import type { ParseKeys } from "i18next";
 import { useTranslation } from "react-i18next";
@@ -48,7 +49,7 @@ import {
 	Status,
 } from "@/lib/constants/logs";
 import { getLogRoutingPanel } from "@/lib/registries/logs";
-import { useGetLogsQuery, useGetProvidersQuery, useGetUserAgentMappingsQuery } from "@/lib/store";
+import { useGetLogsQuery, useGetProvidersQuery } from "@/lib/store";
 import { COMPLEXITY_MECHANISM_LABELS } from "@/lib/types/complexityRouter";
 import {
 	BatchRequestCounts,
@@ -349,6 +350,7 @@ const OUTPUT_COST_LABELS: [keyof OutputCostDetails, ParseKeys<"observability">][
 	["reasoning_cost", "logs.detail.costDetails.reasoning"],
 	["citation_cost", "logs.detail.costDetails.citations"],
 	["search_queries_cost", "logs.detail.costDetails.webSearch"],
+	["avatar_cost", "logs.detail.costDetails.avatar"],
 ];
 
 // Lists the non-zero cost categories; undefined when there are none or text is the only one.
@@ -756,16 +758,7 @@ export function LogDetailView({
 
 	const selectedPromptDisplayName = resolvedSelectedPromptName ?? log.selected_prompt_name ?? "";
 
-	const { data: userAgentMappingsData } = useGetUserAgentMappingsQuery();
-	const customAppIcons = useMemo(() => {
-		const icons: Record<string, string> = {};
-		for (const mapping of userAgentMappingsData?.mappings ?? []) {
-			if (mapping.app && mapping.logo && mapping.logo_mime) {
-				icons[mapping.app] = `data:${mapping.logo_mime};base64,${mapping.logo}`;
-			}
-		}
-		return icons;
-	}, [userAgentMappingsData?.mappings]);
+	const customAppIcons = useCustomAppIcons();
 
 	const isContainer = isContainerOperation(log.object);
 	const detectedApp = log.app ? mapAppToClientApp(log.app) : log.user_agent ? mapUserAgentToApp(log.user_agent) : null;

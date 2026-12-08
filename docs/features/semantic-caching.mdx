@@ -87,6 +87,9 @@ A few things that trip up first-time users — read these before configuring:
   <Card title="Pinecone" icon="database" href="/integrations/vector-databases/pinecone">
     Managed, serverless vector database service.
   </Card>
+  <Card title="pgvector" icon="database" href="/integrations/vector-databases/pgvector">
+    Vector search in PostgreSQL, alongside Bifrost's other stores.
+  </Card>
 </CardGroup>
 
 2. **An embedding-capable provider** — only if you want semantic mode. Direct-only mode needs no provider.
@@ -436,7 +439,7 @@ In direct-only mode, all requests use hash matching regardless of the `x-bf-cach
 
 ### Vector stores in direct-only mode
 
-Every vector store works in direct-only mode. **Redis/Valkey-compatible stores** are the lightest choice: they store no vector for metadata-only entries, and all cache fields are indexed as TAG fields for fast exact-match lookups. Weaviate, Qdrant, and Pinecone require a vector for every entry, so the plugin stores a fixed placeholder vector with each one; it needs no embedding provider, and lookups still match on the request hash alone.
+Every vector store works in direct-only mode. **Redis/Valkey-compatible stores** are the lightest choice: they store no vector for metadata-only entries, and all cache fields are indexed as TAG fields for fast exact-match lookups. pgvector also stores no vector for metadata-only entries. Weaviate, Qdrant, Pinecone, and Chromem require a vector for every entry, so the plugin stores a fixed placeholder vector with each one; it needs no embedding provider, and lookups still match on the request hash alone.
 
 ---
 
@@ -778,6 +781,6 @@ No vector store is enabled. Configure and enable one in `config.json` (see [Prer
 
 ## Next steps
 
-- **[Vector Store setup](/architecture/framework/vector-store)** — configure Weaviate, Redis/Valkey, Qdrant, or Pinecone.
+- **[Vector Store setup](/architecture/framework/vector-store)** — configure Weaviate, Redis/Valkey, Qdrant, Pinecone, or pgvector.
 - **[Plugins overview](/features/plugins)** — how Bifrost's plugin pipeline works.
 - **[Providers](/providers)** — configure the embedding provider used for semantic mode.

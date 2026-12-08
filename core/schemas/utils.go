@@ -7,7 +7,6 @@ import (
 	"math/rand/v2"
 	"net/url"
 	"regexp"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1051,14 +1050,7 @@ func DeepCopyChatTool(original ChatTool) ChatTool {
 	}
 
 	if original.MCP != nil {
-		copyTool.MCP = &MCPToolMetadata{
-			Title:         original.MCP.Title,
-			Icons:         slices.Clone(original.MCP.Icons),
-			OutputSchema:  slices.Clone(original.MCP.OutputSchema),
-			Meta:          slices.Clone(original.MCP.Meta),
-			UIResourceURI: original.MCP.UIResourceURI,
-			Visibility:    slices.Clone(original.MCP.Visibility),
-		}
+		copyTool.MCP = original.MCP.Clone()
 	}
 
 	// Deep copy Custom if present
@@ -1255,7 +1247,7 @@ func DeepCopyToolFunctionParameters(original *ToolFunctionParameters) *ToolFunct
 		copyParams.Description = &copyParamDesc
 	}
 	if original.Required != nil {
-		copyParams.Required = append([]string(nil), original.Required...)
+		copyParams.Required = append(make([]string, 0, len(original.Required)), original.Required...)
 	}
 	if original.Properties != nil {
 		copyParams.Properties = deepCopyOrderedMap(original.Properties)
@@ -2546,6 +2538,17 @@ func IsClefModel(model string) bool {
 // snapshots share the prefix.
 func IsPerplexityDeciderModel(model string) bool {
 	return strings.HasPrefix(strings.ToLower(model), "pplx-decider")
+}
+
+// IsFireworksDecisionModel checks if the model is one of Fireworks' decision models
+// ("accounts/fireworks/models/rune"), served on its systemone endpoint rather than
+// chat. Fireworks also accepts the short forms "rune" and "fireworks/rune". Later
+// variants share the name ("rune-...").
+func IsFireworksDecisionModel(model string) bool {
+	model = strings.ToLower(model)
+	model = strings.TrimPrefix(model, "accounts/fireworks/models/")
+	model = strings.TrimPrefix(model, "fireworks/")
+	return model == "rune" || strings.HasPrefix(model, "rune-")
 }
 
 // IsBasetenDecisionModel checks if the model is one of Baseten's decision models

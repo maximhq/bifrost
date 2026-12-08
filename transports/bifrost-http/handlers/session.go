@@ -13,6 +13,7 @@ import (
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/encrypt"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/valyala/fasthttp"
 )
@@ -21,18 +22,30 @@ import (
 type SessionHandler struct {
 	configStore   configstore.ConfigStore
 	wsTicketStore *WSTicketStore
+	// live holds the client settings, read for the inference auth status.
+	live *livestore.Store
 	// setupLock is the OSS setup-lock gate (see AuthMiddleware.SetupLockMiddleware). Nil
 	// when the gate is not installed (enterprise, or no config store), in which case
 	// is-auth-enabled never reports setup_required.
 	setupLock *AuthMiddleware
 }
 
-// NewSessionHandler creates a new session handler instance
-func NewSessionHandler(configStore configstore.ConfigStore, wsTicketStore *WSTicketStore) *SessionHandler {
+// NewSessionHandler creates a new session handler instance. configStore and wsTicketStore are nil
+// when the config store is disabled: the auth routes then report that authentication is not
+// enabled, and the WebSocket ticket route answers 503. live is the live store the client
+// settings are read from and is required.
+func NewSessionHandler(configStore configstore.ConfigStore, wsTicketStore *WSTicketStore, live *livestore.Store) (*SessionHandler, error) {
+	if live == nil {
+		return nil, MissingDependency("session", "live")
+	}
+	if live.Singletons.ClientSettings.Get() == nil {
+		return nil, fmt.Errorf("session handler: %w", livestore.ErrNoClientSettings)
+	}
 	return &SessionHandler{
 		configStore:   configStore,
 		wsTicketStore: wsTicketStore,
-	}
+		live:          live,
+	}, nil
 }
 
 // SetSetupLock tells the handler the OSS setup-lock gate is installed, so is-auth-enabled
@@ -135,10 +148,7 @@ func (h *SessionHandler) isAuthEnabled(ctx *fasthttp.RequestCtx) {
 	// dashboard auth (this endpoint's main subject) that gates /v1/* instead of the
 	// dashboard/admin API. Surfaced here so a locked dashboard doesn't look like the whole
 	// gateway is secured when this second, easily-missed control is still off.
-	inferenceAuthEnforced := false
-	if clientConfig, err := h.configStore.GetClientConfig(ctx); err == nil && clientConfig != nil {
-		inferenceAuthEnforced = clientConfig.EnforceAuthOnInference
-	}
+	inferenceAuthEnforced := h.live.Singletons.ClientSettings.Get().EnforceAuthOnInference
 	authConfig, err := h.configStore.GetAuthConfig(ctx)
 	if err != nil {
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to get auth config: %v", err))

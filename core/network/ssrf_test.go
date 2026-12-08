@@ -525,6 +525,9 @@ func TestCheckPrivateNetworkLiteral(t *testing.T) {
 		{"169.254.169.254", "blocked connection to link-local address"},
 		{"[fe80::1]", "blocked connection to link-local address"},
 		{"0.0.0.0", "blocked connection to unspecified address"},
+		{"[64:ff9b::]", "blocked connection to unspecified address"},
+		{"2002::", "blocked connection to unspecified address"},
+		{"64:ff9b:1::", "blocked connection to unspecified address"},
 		{"100.100.100.200", "blocked connection to cloud metadata endpoint"},
 		{"[fd00:ec2::254]", "blocked connection to cloud metadata endpoint"},
 		{"fd00:ec2::254", "blocked connection to cloud metadata endpoint"},
@@ -533,7 +536,8 @@ func TestCheckPrivateNetworkLiteral(t *testing.T) {
 			t.Fatalf("%s: expected %q, got %v", tc.host, tc.want, err)
 		}
 	}
-	for _, host := range []string{"127.0.0.1", "[::1]", "10.0.0.5", "100.100.100.201"} {
+	// 64:ff9b:0:1:: ends in 32 zero bits but lies outside the NAT64 /96: an ordinary address.
+	for _, host := range []string{"127.0.0.1", "[::1]", "10.0.0.5", "100.100.100.201", "64:ff9b::a00:5", "2002:a00:5::", "64:ff9b:0:1::"} {
 		if err := CheckPrivateNetworkLiteral(host); err != nil {
 			t.Fatalf("%s: expected permitted literal, got %v", host, err)
 		}
@@ -1053,6 +1057,114 @@ func TestCheckProxiedDestination(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			err := CheckProxiedDestination(context.Background(), tc.host, tc.strict, tc.resolver)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("expected acceptance, got %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected refusal containing %q, got %v", tc.wantErr, err)
+			}
+		})
+	}
+}
+
+// TestIsTemporaryLookupFailure pins which destination check errors a retry may
+// fix: a lookup that ran out of time or failed temporarily, wrapped or not; never
+// a name that does not exist, a refusal by policy, or another error.
+func TestIsTemporaryLookupFailure(t *testing.T) {
+	timedOut := CheckProxiedDestination(context.Background(), "slow.example", true, &fakeResolver{err: context.DeadlineExceeded})
+	for _, err := range []error{
+		timedOut,
+		fmt.Errorf("x: %w", &net.DNSError{Err: "i/o timeout", Name: "slow.example", IsTimeout: true}),
+		&net.DNSError{Err: "server misbehaving", Name: "slow.example", IsTemporary: true},
+	} {
+		if !IsTemporaryLookupFailure(err) {
+			t.Fatalf("expected a temporary lookup failure: %v", err)
+		}
+	}
+	notFound := CheckProxiedDestination(context.Background(), "gone.example", true, &fakeResolver{err: &net.DNSError{Err: "no such host", Name: "gone.example", IsNotFound: true}})
+	private := CheckProxiedDestination(context.Background(), "mcp.corp", true, &fakeResolver{ips: []net.IP{net.ParseIP("10.0.0.5")}})
+	for _, err := range []error{notFound, private, &net.DNSError{Err: "no such host", Name: "x", IsNotFound: true, IsTemporary: true}, errors.New("other"), nil} {
+		if IsTemporaryLookupFailure(err) {
+			t.Fatalf("expected a definitive failure: %v", err)
+		}
+	}
+}
+
+// TestProxiedDestinationChecksAnInternationalizedHostInItsASCIIForm pins that a
+// hostname written in Unicode is looked up and judged in its ASCII (punycode)
+// form, the name net/http sends to the proxy: it gets the same decision as that
+// form under both proxied policies, including an allowlist entry spelled in it.
+func TestProxiedDestinationChecksAnInternationalizedHostInItsASCIIForm(t *testing.T) {
+	const unicodeHost, asciiHost = "bücher.example", "xn--bcher-kva.example"
+	public := hostResolver{asciiHost: {net.ParseIP("93.184.216.34")}}
+	private := hostResolver{asciiHost: {net.ParseIP("10.0.0.5")}}
+	listed, err := NewAllowlist([]string{asciiHost})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, host := range []string{unicodeHost, asciiHost} {
+		if err := CheckProxiedDestination(context.Background(), host, true, public); err != nil {
+			t.Fatalf("%s: a public answer must pass the strict check, got %v", host, err)
+		}
+		if err := CheckProxiedDestination(context.Background(), host, true, private); err == nil || !strings.Contains(err.Error(), "non-public address 10.0.0.5 (host "+asciiHost+")") {
+			t.Fatalf("%s: a private answer must be refused by the strict check, got %v", host, err)
+		}
+		if err := CheckAllowlistedProxiedDestination(context.Background(), host, private, listed); err != nil {
+			t.Fatalf("%s: the allowlist entry in ASCII form must permit the private answer, got %v", host, err)
+		}
+		if err := CheckAllowlistedProxiedDestination(context.Background(), host, private, nil); err == nil {
+			t.Fatalf("%s: a private answer must be refused without the allowlist entry", host)
+		}
+	}
+}
+
+// TestCheckAllowlistedProxiedDestination pins the allowlisted policy on the proxied
+// path: public answers pass, a private answer passes only when the allowlist names the
+// host or the address, link-local and metadata answers never pass, and a name the
+// resolver cannot answer (a lookup that runs out of time included) is left to the proxy.
+func TestCheckAllowlistedProxiedDestination(t *testing.T) {
+	byHost, err := NewAllowlist([]string{"mcp.corp"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	byAddr, err := NewAllowlist([]string{"10.0.0.0/8", "md.corp"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unspecified, err := NewAllowlist([]string{"0.0.0.0/32", "zero.corp"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name     string
+		host     string
+		resolver *fakeResolver
+		allow    *Allowlist
+		wantErr  string
+	}{
+		{"public answer passes", "mcp.example", &fakeResolver{ips: []net.IP{net.ParseIP("93.184.216.34")}}, nil, ""},
+		{"private answer refused without an allowlist", "mcp.corp", &fakeResolver{ips: []net.IP{net.ParseIP("10.0.0.5")}}, nil, "non-public address 10.0.0.5"},
+		{"private answer passes by hostname", "mcp.corp", &fakeResolver{ips: []net.IP{net.ParseIP("10.0.0.5")}}, byHost, ""},
+		{"private answer passes by address", "other.corp", &fakeResolver{ips: []net.IP{net.ParseIP("10.0.0.5")}}, byAddr, ""},
+		{"one unlisted answer refuses the name", "mcp.corp", &fakeResolver{ips: []net.IP{net.ParseIP("93.184.216.34"), net.ParseIP("192.168.1.1")}}, byAddr, "non-public address 192.168.1.1"},
+		{"metadata answer refused even when the name is listed", "md.corp", &fakeResolver{ips: []net.IP{net.ParseIP("169.254.169.254")}}, byAddr, "link-local"},
+		{"private literal refused without an allowlist", "10.0.0.5", &fakeResolver{err: errors.New("no dns")}, nil, "non-public address 10.0.0.5"},
+		{"private literal passes when listed", "10.0.0.5", &fakeResolver{err: errors.New("no dns")}, byAddr, ""},
+		{"an unresolvable name is left to the proxy", "only.proxy.knows", &fakeResolver{err: errors.New("no dns")}, nil, ""},
+		{"a NAT64 literal of 0.0.0.0 is refused although 0.0.0.0/32 is listed", "64:ff9b::", &fakeResolver{err: errors.New("no dns")}, unspecified, "unspecified address"},
+		{"a 6to4 literal of 0.0.0.0 is refused although 0.0.0.0/32 is listed", "2002::", &fakeResolver{err: errors.New("no dns")}, unspecified, "unspecified address"},
+		{"a name answering a NAT64 form of 0.0.0.0 is refused although listed", "zero.corp", &fakeResolver{ips: []net.IP{net.ParseIP("64:ff9b::")}}, unspecified, "unspecified address"},
+		{"a NAT64 literal of a listed private address passes", "64:ff9b::a00:5", &fakeResolver{err: errors.New("no dns")}, byAddr, ""},
+		{"a 6to4 literal of a listed private address passes", "2002:a00:5::", &fakeResolver{err: errors.New("no dns")}, byAddr, ""},
+		{"an address beside the NAT64 prefix ending in zero bits is not a form of 0.0.0.0", "64:ff9b:0:1::", &fakeResolver{err: errors.New("no dns")}, unspecified, ""},
+		{"a lookup that runs out of time is left to the proxy", "only.proxy.knows", &fakeResolver{err: context.DeadlineExceeded}, nil, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := CheckAllowlistedProxiedDestination(context.Background(), tc.host, tc.resolver, tc.allow)
 			if tc.wantErr == "" {
 				if err != nil {
 					t.Fatalf("expected acceptance, got %v", err)

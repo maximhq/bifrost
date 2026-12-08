@@ -28,13 +28,20 @@ type WebRTCRealtimeHandler struct {
 	legacyRoutes map[string]schemas.ModelProvider // path → default provider (legacy raw-SDP routes)
 }
 
-func NewWebRTCRealtimeHandler(client *bifrost.Bifrost, config *lib.Config) *WebRTCRealtimeHandler {
+// NewWebRTCRealtimeHandler creates the realtime WebRTC handler. client and config are required.
+func NewWebRTCRealtimeHandler(client *bifrost.Bifrost, config *lib.Config) (*WebRTCRealtimeHandler, error) {
+	if client == nil {
+		return nil, MissingDependency("webrtc realtime", "client")
+	}
+	if config == nil {
+		return nil, MissingDependency("webrtc realtime", "config")
+	}
 	return &WebRTCRealtimeHandler{
 		client:       client,
 		config:       config,
 		handlerStore: config,
 		legacyRoutes: make(map[string]schemas.ModelProvider),
-	}
+	}, nil
 }
 
 func (h *WebRTCRealtimeHandler) RegisterRoutes(r *router.Router, middlewares ...schemas.BifrostHTTPMiddleware) {
@@ -278,7 +285,7 @@ func (h *WebRTCRealtimeHandler) runWebRTCRelay(
 	// SelectKeyForProviderRequestType and hands the relay the operator's provider key. Covers
 	// both the GA /realtime/calls and the legacy raw-SDP routes, which funnel through here.
 	if authErr := refuseUnauthenticatedRealtime(
-		h.config.ClientConfig.EnforceAuthOnInference,
+		h.config.ClientSettings().EnforceAuthOnInference,
 		bifrostCtx,
 		string(ctx.Request.Header.Peek("Authorization")),
 	); authErr != nil {
@@ -311,7 +318,7 @@ func (h *WebRTCRealtimeHandler) runWebRTCRelay(
 	// revoked sk-bf-*) is refused before any key is selected and before the SDP exchange
 	// reaches the provider.
 	if authErr := refuseUnresolvedRealtimeCredential(
-		h.config.ClientConfig.EnforceAuthOnInference,
+		h.config.ClientSettings().EnforceAuthOnInference,
 		bifrostCtx,
 		inboundToken,
 		mapped && mapping.VirtualKey != "",
@@ -350,6 +357,7 @@ func (h *WebRTCRealtimeHandler) runWebRTCRelay(
 	// Normal inference computes this inside bifrost.executeRequest, which is bypassed
 	// for realtime WebRTC connections.
 	applyRealtimeRawStorageContext(bifrostCtx, h.client.ComputeRawStorageForProvider(bifrostCtx, providerKey))
+	applyRealtimeRawModeContext(bifrostCtx, h.client.RawErrorsOnlyForProvider(providerKey))
 
 	boundExchange := func(rCtx *schemas.BifrostContext, upstreamOffer string) (string, *schemas.BifrostError) {
 		return exchangeSDP(rCtx, authKey, upstreamOffer, sessionJSON)
@@ -757,6 +765,7 @@ func newRealtimeRelayContext(requestCtx *schemas.BifrostContext) (*schemas.Bifro
 		schemas.BifrostContextKeyDisableContentLogging,
 		schemas.BifrostContextKeyCaptureRawRequest,
 		schemas.BifrostContextKeyCaptureRawResponse,
+		schemas.BifrostContextKeyCaptureRawErrorsOnly,
 		schemas.BifrostContextKeyDropRawRequestFromClient,
 		schemas.BifrostContextKeyDropRawResponseFromClient,
 	} {

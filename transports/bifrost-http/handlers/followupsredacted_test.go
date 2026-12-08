@@ -96,7 +96,7 @@ func TestFollowupsLogPagesSkipEmptyRedactedLookups(t *testing.T) {
 	for _, route := range routes {
 		t.Run(route.name, func(t *testing.T) {
 			redacted := &recordingRedactedKeys{}
-			h := &LoggingHandler{logManager: keylessLogManager{}, redactedKeysManager: redacted}
+			h := &LoggingHandler{logManager: keylessLogManager{}, redactedKeysResolver: redacted, config: loggingTestConfig(t)}
 			var req fasthttp.Request
 			req.SetRequestURI(route.uri)
 			ctx := &fasthttp.RequestCtx{}

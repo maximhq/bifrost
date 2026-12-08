@@ -35,6 +35,7 @@ A larger pool reduces latency spikes under burst load at the cost of higher base
 | `enable_logging` | boolean | - | Log all LLM requests and responses |
 | `disable_content_logging` | boolean | `false` | Strip message content from the **Bifrost log store** (keeps metadata only) |
 | `retain_content_in_object_storage` | boolean | `false` | When content logging is disabled, offload the full content to object storage as hidden instead of dropping it. Never served back through the UI or API. Requires object storage on the logs store. See [Content Logging](/features/observability/content-logging#retaining-content-in-object-storage) |
+| `object_storage_tags` | object | - | Tags written on log objects in object storage, per log table. A table left out keeps its default tags. Also editable in the UI under **Logs Settings**. See [Object tags](/deployment-guides/config-json/storage#object-tags) |
 | `allow_per_request_content_storage_override` | boolean | `false` | Allow individual requests to override content storage via the `x-bf-disable-content-logging` header or its context key, and to opt in to raw-byte persistence via `x-bf-store-raw-request-response`. When `false`, the global `disable_content_logging` setting is authoritative and per-request overrides are ignored. See [Request Options](/providers/request-options#disable-content-logging-per-request) |
 | `log_retention_days` | integer | `365` | Days to retain log entries in the store |
 | `logging_headers` | array of strings | `[]` | HTTP request headers to capture in log metadata |
@@ -69,8 +70,11 @@ When Bifrost acts as an OAuth client to upstream MCP servers, the `redirect_uri`
 |-------|------|---------|-------------|
 | `mcp_external_client_url` | string or EnvVar | - | Public base URL Bifrost uses as the `redirect_uri` against upstream MCP servers |
 | `mcp_client_metadata_url` | string or EnvVar | - | Full HTTPS URL where you host Bifrost's client metadata document, when upstream MCP servers cannot reach Bifrost. See [hosting the document yourself](/mcp/auth/oauth#hosting-the-document-yourself) |
+| `mcp_oauth_client_name` | string | `Bifrost MCP Gateway` | Name upstream MCP servers show for Bifrost on their consent screens. See [client name, website and logo](/mcp/auth/oauth#client-name-website-and-logo) |
+| `mcp_oauth_client_uri` | string | - | HTTPS URL of the website shown next to that name. When unset, Bifrost's own public URL is used |
+| `mcp_oauth_logo_uri` | string | - | HTTPS URL of the logo shown next to that name. When unset, no logo is sent |
 
-This field supports env var syntax (`"env.MY_VAR"`). When unset, it falls back to the incoming `Host` header.
+`mcp_external_client_url` supports env var syntax (`"env.MY_VAR"`). When unset, it falls back to the incoming `Host` header. The name, website and logo are plain strings.
 
 ### The client role
 

@@ -271,6 +271,15 @@ func TestIsClefModel(t *testing.T) {
 	}
 }
 
+func TestIsFireworksDecisionModel(t *testing.T) {
+	for _, model := range []string{"accounts/fireworks/models/rune", "fireworks/rune", "rune", "Accounts/Fireworks/Models/Rune", "accounts/fireworks/models/rune-flash"} {
+		assert.True(t, IsFireworksDecisionModel(model), model)
+	}
+	for _, model := range []string{"accounts/fireworks/models/glm-5p3-flash", "accounts/acme/models/rune", "accounts/fireworks/models/runebook", "fireworks/accounts/fireworks/models/rune", "run", ""} {
+		assert.False(t, IsFireworksDecisionModel(model), model)
+	}
+}
+
 func TestIsBasetenDecisionModel(t *testing.T) {
 	for _, model := range []string{"decision-models/baseten-joey-2b-latest", "decision-models/baseten-elephant-9b-latest", "Decision-Models/baseten-mammoth-27b-latest"} {
 		assert.True(t, IsBasetenDecisionModel(model), model)

@@ -421,6 +421,7 @@
                       "integrations/guardrails/repello-argus",
                       "integrations/guardrails/singulr-ai",
                       "integrations/guardrails/noma-security",
+                      "integrations/guardrails/dash-security",
                       "integrations/guardrails/a10"
                     ]
                   }
@@ -704,6 +705,7 @@
               "integrations/guardrails/repello-argus",
               "integrations/guardrails/singulr-ai",
               "integrations/guardrails/noma-security",
+              "integrations/guardrails/dash-security",
               "integrations/guardrails/a10"
             ]
           },
@@ -729,7 +731,8 @@
               "integrations/vector-databases/weaviate",
               "integrations/vector-databases/redis",
               "integrations/vector-databases/qdrant",
-              "integrations/vector-databases/pinecone"
+              "integrations/vector-databases/pinecone",
+              "integrations/vector-databases/pgvector"
             ]
           }
         ]
@@ -740,6 +743,7 @@
         "pages": [
           "deployment-guides/overview",
           "deployment-guides/runtime-contract",
+          "deployment-guides/verify-a-release",
           {
             "group": "Managed Kubernetes",
             "icon": "cloud",
@@ -758,7 +762,10 @@
               "deployment-guides/fly",
               "deployment-guides/platforms/cloud-run",
               "deployment-guides/platforms/render",
-              "deployment-guides/platforms/railway"
+              "deployment-guides/platforms/railway",
+              "deployment-guides/platforms/digitalocean",
+              "deployment-guides/platforms/koyeb",
+              "deployment-guides/platforms/heroku"
             ]
           },
           {
@@ -780,7 +787,8 @@
                   "deployment-guides/helm/guardrails",
                   "deployment-guides/helm/secret-management",
                   "deployment-guides/helm/cluster",
-                  "deployment-guides/helm/troubleshooting"
+                  "deployment-guides/helm/troubleshooting",
+                  "deployment-guides/helm/verify"
                 ]
               },
               {
@@ -1398,6 +1406,7 @@
                   "PUT /api/agents/{name}",
                   "DELETE /api/agents/{name}",
                   "POST /api/agents/inspect",
+                  "POST /api/agents/{name}/inspect",
                   "GET /api/agents/push-configs",
                   "DELETE /api/agents/push-configs/{agent}/{task}/{config}",
                   "GET /api/agents/history",
@@ -1783,7 +1792,9 @@
                   "POST /api/governance/projects/{project_id}/members",
                   "PUT /api/governance/projects/{project_id}/members/{member_id}",
                   "DELETE /api/governance/projects/{project_id}/members/{member_id}",
-                  "GET /api/governance/users/{user_id}/projects"
+                  "GET /api/governance/users/{user_id}/projects",
+                  "GET /api/scim/providers/{name}/attribute-mappings/project",
+                  "PUT /api/scim/providers/{name}/attribute-mappings/project"
                 ]
               },
               {
@@ -2119,10 +2130,16 @@
             "item": "Open Source",
             "icon": "rocket",
             "pages": [
-              "changelogs/v2.7.0",
-              "changelogs/v2.6.0",
-              "changelogs/v2.5.1",
-              "changelogs/v2.5.0",
+              "changelogs/v2.8.0",
+              {
+                "group": "November 2026",
+                "pages": [
+                  "changelogs/v2.7.0",
+                  "changelogs/v2.6.0",
+                  "changelogs/v2.5.1",
+                  "changelogs/v2.5.0"
+                ]
+              },
               {
                 "group": "October 2026",
                 "pages": [
@@ -2363,11 +2380,17 @@
             "item": "Enterprise",
             "icon": "building",
             "pages": [
-              "changelogs/ent-v2.7.0",
-              "changelogs/ent-v2.6.0",
-              "changelogs/ent-v2.5.2",
-              "changelogs/ent-v2.5.1",
-              "changelogs/ent-v2.5.0",
+              "changelogs/ent-v2.8.0",
+              {
+                "group": "November 2026",
+                "pages": [
+                  "changelogs/ent-v2.7.0",
+                  "changelogs/ent-v2.6.0",
+                  "changelogs/ent-v2.5.2",
+                  "changelogs/ent-v2.5.1",
+                  "changelogs/ent-v2.5.0"
+                ]
+              },
               {
                 "group": "October 2026",
                 "pages": [
@@ -2482,8 +2505,14 @@
             "item": "Edge",
             "icon": "grip",
             "pages": [
-              "changelogs/edge-v1.0.2",
-              "changelogs/edge-v1.0.1",
+              "changelogs/edge-v1.1.0",
+              {
+                "group": "November 2026",
+                "pages": [
+                  "changelogs/edge-v1.0.2",
+                  "changelogs/edge-v1.0.1"
+                ]
+              },
               {
                 "group": "October 2026",
                 "pages": [
@@ -2553,6 +2582,9 @@
             "item": "Helm",
             "icon": "box",
             "pages": [
+              "changelogs/helm-v2.1.53",
+              "changelogs/helm-v2.1.52",
+              "changelogs/helm-v2.1.51",
               "changelogs/helm-v2.1.50",
               "changelogs/helm-v2.1.49",
               "changelogs/helm-v2.1.48",
