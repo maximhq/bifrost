@@ -7166,7 +7166,10 @@ func TestPerUserDiscovery_GoesWithItsCredential(t *testing.T) {
 		{
 			name: "oauth token revoked",
 			change: func(t *testing.T, store *RDBConfigStore) {
-				require.NoError(t, store.DeleteOauthUserToken(ctx, "tok-alice"))
+				tok, err := store.GetOauthUserTokenByID(ctx, "tok-alice")
+				require.NoError(t, err)
+				require.NotNil(t, tok)
+				require.NoError(t, store.DeleteOauthUserToken(ctx, tok))
 			},
 			kept: []string{"vk/vk-1/notes", "user/alice/wiki"},
 		},

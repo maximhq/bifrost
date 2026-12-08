@@ -517,42 +517,6 @@ func bindingKeyFromFlow(f tables.TableMCPOauthFlow) sessionBindingKey {
 	return k
 }
 
-// callerUserIDFromCtx pulls the SCIM-authenticated user_id off the request
-// context. Returns "" when unauthenticated or in OSS — callers should treat
-// empty as "no user identity" (which fails the user-mode access gate).
-func callerUserIDFromCtx(ctx *fasthttp.RequestCtx) string {
-	v, _ := ctx.UserValue(schemas.BifrostContextKeyUserID).(string)
-	return v
-}
-
-// canAccessUserFlow is the single identity gate for user-mode flow/credential
-// rows across every surface that lets a caller act on one: POST /reauth,
-// the per-user OAuth flow detail / start endpoints, and the per-user-headers
-// flow detail / submit endpoints. The CanReauth field on the sessions list
-// rows uses it too so the UI hides actions the caller cannot perform.
-//
-// For user-mode rows the caller's user_id must match the row's user_id —
-// admin DAC scope lets them see the row, but the OAuth callback or header
-// submission lands under whoever clicks the URL, so an admin acting here
-// would either overwrite identity or plant secret material under the bound
-// user's name. VK / session rows are intentionally shared and have no
-// identity-of-clicker problem; the gate passes through for those modes.
-func canAccessUserFlow(authMode string, rowUserID *string, callerUserID string) bool {
-	if authMode != string(schemas.MCPAuthModeUser) {
-		return true
-	}
-	if rowUserID == nil || *rowUserID == "" {
-		return false
-	}
-	return callerUserID != "" && callerUserID == *rowUserID
-}
-
-// ownedByCaller reports whether a row of authMode bound to rowUserID is the calling user's
-// own: a user-mode row of their user ID. A caller without a user identity owns no row.
-func ownedByCaller(authMode string, rowUserID *string, callerUserID string) bool {
-	return authMode == string(schemas.MCPAuthModeUser) && callerUserID != "" && rowUserID != nil && *rowUserID == callerUserID
-}
-
 // MCPCredentialAction is an action a caller takes on a per-user MCP credential row.
 type MCPCredentialAction string
 
@@ -612,7 +576,7 @@ func (h *MCPSessionsHandler) loadRefreshSession(ctx context.Context, rowID strin
 		return session, nil
 	}
 	tok, err := h.store.ConfigStore.GetOauthUserTokenByID(ctx, rowID)
-	if err != nil || tok == nil {
+	if err != nil || tok == nil || tok.UpstreamKind == schemas.UpstreamKindAgent {
 		return nil, err
 	}
 	session := &refreshSession{kind: "token", mcpClientID: tok.MCPClientID, mode: schemas.MCPAuthMode(tok.AuthMode),
@@ -1194,7 +1158,7 @@ func (h *MCPSessionsHandler) revoke(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusInternalServerError, "Failed to delete MCP session")
 		return
 	}
-	if oauthFlow != nil {
+	if oauthFlow != nil && oauthFlow.UpstreamKind != schemas.UpstreamKindAgent {
 		if !isCredentialActionAllowed(ctx, h.manager, MCPCredentialActionRevoke, oauthFlow.FlowMode, oauthFlow.UserID) {
 			SendError(ctx, fasthttp.StatusForbidden, revokeOthersRefused)
 			return
@@ -1218,26 +1182,12 @@ func (h *MCPSessionsHandler) revoke(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusForbidden, revokeOthersRefused)
 		return
 	}
-	// Delete pending flow rows BEFORE the token row. If a flow finishes
-	// upstream and lands on /api/oauth/callback after a successful revoke,
-	// CompleteUserOAuthFlow would mint a brand-new token for the same
-	// binding — the revoke would be effectively undone. Dropping flows
-	// first closes that window; if this step fails we bail without
-	// touching the token, so the caller retries cleanly.
-	rowMode, rowIdentity := identityFromTokenRow(tok)
-	if rowIdentity != "" {
-		if delErr := h.store.ConfigStore.DeleteOauthUserSessionsByModeIdentityAndUpstream(ctx, rowMode, rowIdentity, tok.Upstream()); delErr != nil {
-			logger.Error("[mcp/sessions] clearing flow rows failed: token=%s err=%v", rowID, delErr)
-			SendError(ctx, fasthttp.StatusInternalServerError, "Failed to delete MCP session")
-			return
-		}
-	}
-	if err := h.store.ConfigStore.DeleteOauthUserToken(ctx, tok.ID); err != nil {
-		logger.Error("[mcp/sessions] delete row failed: token=%s err=%v", rowID, err)
+	if err := revokeOAuthToken(ctx, h.store.ConfigStore, h.manager, tok); err != nil {
+		logger.Error("[mcp/sessions] revoke failed: token=%s err=%v", rowID, err)
 		SendError(ctx, fasthttp.StatusInternalServerError, "Failed to delete MCP session")
 		return
 	}
-	h.manager.EvictOauthTokenCacheByID(ctx, tok.ID)
+	rowMode, rowIdentity := tok.Owner()
 	evictRevokedCredentialDiscovery(ctx, h.manager, rowMode, rowIdentity, tok.MCPClientID)
 	logger.Debug("[mcp/sessions] revoked: token=%s mcp_client=%s mode=%s", rowID, tok.MCPClientID, tok.AuthMode)
 	lib.RecordAuditChange(ctx, "mcp_session.revoked", "mcp_session", tok.ID, mcpSessionAuditName(tok.MCPClient, tok.MCPClientID), auditMCPSession("oauth_token", tok.MCPClientID, tok.AuthMode, tok.UserID, tok.VirtualKeyID), nil)
@@ -1246,17 +1196,19 @@ func (h *MCPSessionsHandler) revoke(ctx *fasthttp.RequestCtx) {
 
 // mcpFlowDetailResponse is the wire shape for GET /api/oauth/per-user/flows/{id}.
 type mcpFlowDetailResponse struct {
-	ID            string             `json:"id"`
-	FlowMode      string             `json:"flow_mode"`
-	Status        string             `json:"status"`
-	MCPClient     *mcpClientSummary  `json:"mcp_client,omitempty"`
-	OauthConfigID string             `json:"oauth_config_id"`
-	UserID        *string            `json:"user_id,omitempty"`
-	User          *userSummary       `json:"user,omitempty"`
-	VirtualKey    *virtualKeySummary `json:"virtual_key,omitempty"`
-	SessionID     *string            `json:"session_id,omitempty"`
-	ExpiresAt     string             `json:"expires_at"`
-	CreatedAt     string             `json:"created_at"`
+	ID            string               `json:"id"`
+	FlowMode      string               `json:"flow_mode"`
+	Status        string               `json:"status"`
+	UpstreamKind  schemas.UpstreamKind `json:"upstream_kind"`
+	AgentName     string               `json:"agent_name,omitempty"`
+	MCPClient     *mcpClientSummary    `json:"mcp_client,omitempty"`
+	OauthConfigID string               `json:"oauth_config_id"`
+	UserID        *string              `json:"user_id,omitempty"`
+	User          *userSummary         `json:"user,omitempty"`
+	VirtualKey    *virtualKeySummary   `json:"virtual_key,omitempty"`
+	SessionID     *string              `json:"session_id,omitempty"`
+	ExpiresAt     string               `json:"expires_at"`
+	CreatedAt     string               `json:"created_at"`
 	// HasActiveToken is true when an active token already exists for the
 	// flow's (mode, identity, mcp_client) binding. A pending flow with this
 	// set means the user re-initiated OAuth (or a stale caller did) on a
@@ -1295,9 +1247,14 @@ func (h *MCPSessionsHandler) flowDetail(ctx *fasthttp.RequestCtx) {
 		ExpiresAt:     flow.ExpiresAt.UTC().Format(rfc3339Nano),
 		CreatedAt:     flow.CreatedAt.UTC().Format(rfc3339Nano),
 	}
-	if flow.MCPClient != nil {
+	upstream := flow.Upstream()
+	resp.UpstreamKind = upstream.Kind
+	switch {
+	case upstream.Kind == schemas.UpstreamKindAgent:
+		resp.AgentName = upstream.ID
+	case flow.MCPClient != nil:
 		resp.MCPClient = &mcpClientSummary{ClientID: flow.MCPClient.ClientID, Name: flow.MCPClient.Name}
-	} else {
+	default:
 		resp.MCPClient = &mcpClientSummary{ClientID: flow.MCPClientID}
 	}
 	if flow.VirtualKey != nil {
@@ -1316,24 +1273,9 @@ func (h *MCPSessionsHandler) flowDetail(ctx *fasthttp.RequestCtx) {
 	// flow on top of a working token means OAuth was re-initiated for some
 	// reason; the auth page should display this as "already authenticated"
 	// rather than prompt the user to authenticate again.
-	if flowMode := schemas.MCPAuthMode(flow.FlowMode); flowMode != "" {
-		identity := ""
-		switch flowMode {
-		case schemas.MCPAuthModeUser:
-			if flow.UserID != nil && *flow.UserID != "" {
-				identity = *flow.UserID
-			}
-		case schemas.MCPAuthModeVK:
-			if flow.VirtualKeyID != nil {
-				identity = *flow.VirtualKeyID
-			}
-		case schemas.MCPAuthModeSession:
-			identity = flow.SessionID
-		}
-		if identity != "" {
-			if tok, lookupErr := h.store.ConfigStore.GetOauthUserTokenByMode(ctx, flowMode, identity, flow.Upstream()); lookupErr == nil && tok != nil {
-				resp.HasActiveToken = true
-			}
+	if flowMode, identity := flow.Owner(); identity != "" {
+		if tok, lookupErr := h.store.ConfigStore.GetOauthUserTokenByMode(ctx, flowMode, identity, upstream); lookupErr == nil && tok != nil {
+			resp.HasActiveToken = true
 		}
 	}
 	SendJSON(ctx, resp)
@@ -1448,25 +1390,6 @@ func (h *MCPSessionsHandler) loadAuthorizedFlow(ctx *fasthttp.RequestCtx, flowID
 	return flow, nil
 }
 
-// identityFromTokenRow returns the (mode, identity) pair recorded on the row.
-// Inverse of the mode/identity routing used when creating the row; the row's
-// AuthMode column is the source of truth for which identity column is keyed.
-func identityFromTokenRow(tok *tables.TableMCPOauthToken) (schemas.MCPAuthMode, string) {
-	switch schemas.MCPAuthMode(tok.AuthMode) {
-	case schemas.MCPAuthModeUser:
-		if tok.UserID != nil {
-			return schemas.MCPAuthModeUser, *tok.UserID
-		}
-	case schemas.MCPAuthModeVK:
-		if tok.VirtualKeyID != nil {
-			return schemas.MCPAuthModeVK, *tok.VirtualKeyID
-		}
-	case schemas.MCPAuthModeSession:
-		return schemas.MCPAuthModeSession, tok.SessionID
-	}
-	return schemas.MCPAuthMode(tok.AuthMode), ""
-}
-
 // loadRowAuthorizedForCaller loads a per-user token row. Visibility is
 // enforced at the enterprise configstore layer via DAC scope on
 // GetOauthUserTokenByID: if the caller is not allowed to see this row, the
@@ -1483,7 +1406,8 @@ func (h *MCPSessionsHandler) loadRowAuthorizedForCaller(ctx *fasthttp.RequestCtx
 		SendError(ctx, fasthttp.StatusInternalServerError, "Failed to load MCP session")
 		return nil, err
 	}
-	if tok == nil {
+	// An agent's connection is acted on through the Agent Gateway connections API.
+	if tok == nil || tok.UpstreamKind == schemas.UpstreamKindAgent {
 		SendError(ctx, fasthttp.StatusNotFound, "MCP session not found")
 		return nil, errNotFound
 	}

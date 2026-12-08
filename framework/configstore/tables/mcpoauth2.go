@@ -307,6 +307,55 @@ func (s *TableMCPOauthFlow) Upstream() schemas.UpstreamRef {
 	return upstreamRef(s.UpstreamKind, s.MCPClientID, s.AgentName)
 }
 
+// Owner returns the auth mode the credential is keyed by and the identity it
+// belongs to under that mode: a user ID, a virtual key ID or a session ID.
+// The identity is "" for a shared credential or a row missing its column.
+func (t *TableMCPOauthToken) Owner() (schemas.MCPAuthMode, string) {
+	return ownerOf(t.AuthMode, t.UserID, t.VirtualKeyID, t.SessionID)
+}
+
+// Owner returns the auth mode the sign-in is for and the identity it belongs
+// to under that mode, as TableMCPOauthToken.Owner.
+func (s *TableMCPOauthFlow) Owner() (schemas.MCPAuthMode, string) {
+	return ownerOf(s.FlowMode, s.UserID, s.VirtualKeyID, s.SessionID)
+}
+
+// ownerOf picks the identity column mode keys a row by.
+func ownerOf(mode string, userID, virtualKeyID *string, sessionID string) (schemas.MCPAuthMode, string) {
+	switch schemas.MCPAuthMode(mode) {
+	case schemas.MCPAuthModeUser:
+		if userID != nil {
+			return schemas.MCPAuthModeUser, *userID
+		}
+	case schemas.MCPAuthModeVK:
+		if virtualKeyID != nil {
+			return schemas.MCPAuthModeVK, *virtualKeyID
+		}
+	case schemas.MCPAuthModeSession:
+		return schemas.MCPAuthModeSession, sessionID
+	}
+	return schemas.MCPAuthMode(mode), ""
+}
+
+// SetUpstream points the credential at upstream.
+func (t *TableMCPOauthToken) SetUpstream(upstream schemas.UpstreamRef) {
+	t.UpstreamKind, t.MCPClientID, t.AgentName = upstreamColumns(upstream)
+}
+
+// SetUpstream points the sign-in at upstream.
+func (s *TableMCPOauthFlow) SetUpstream(upstream schemas.UpstreamRef) {
+	s.UpstreamKind, s.MCPClientID, s.AgentName = upstreamColumns(upstream)
+}
+
+// upstreamColumns returns the kind, MCP client ID and agent name columns that
+// name upstream.
+func upstreamColumns(upstream schemas.UpstreamRef) (schemas.UpstreamKind, string, string) {
+	if upstream.Kind == schemas.UpstreamKindAgent {
+		return schemas.UpstreamKindAgent, "", upstream.ID
+	}
+	return schemas.UpstreamKindMCPClient, upstream.ID, ""
+}
+
 // upstreamRef builds the reference a row's kind columns name. An empty kind is
 // an MCP client, as normalizeUpstream stores it.
 func upstreamRef(kind schemas.UpstreamKind, mcpClientID, agentName string) schemas.UpstreamRef {

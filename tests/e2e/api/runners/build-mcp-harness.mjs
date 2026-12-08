@@ -5054,7 +5054,7 @@ const ADM77 = folder("ADM-77 Per-user OAuth flow detail", `Setup: dashboard auth
   ...puConnect("ADM-77", "adm77"),
   puVK("ADM-77", "first", "adm77", "adm77_vk1"),
   execTool("ADM-77", "setup: execute with the VK opens a flow", "adm77-echo_tool", [A.status(400), keepFlow("adm77_f")], vkExec("adm77_vk1")),
-  flowDetail("ADM-77", "flow detail", "adm77_f", [A.status(200), A.jsonEquals("flow_mode", "vk"), A.jsonEquals("status", "pending"), A.jsonEquals("has_active_token", false), A.custom("oauth_config_id is the client's and virtual_key is the VK", [
+  flowDetail("ADM-77", "flow detail", "adm77_f", [A.status(200), A.jsonEquals("flow_mode", "vk"), A.jsonEquals("status", "pending"), A.jsonEquals("has_active_token", false), A.jsonEquals("upstream_kind", "mcp_client"), A.custom("agent_name is absent", ["pm.expect(pm.response.json(), 'body: ' + pm.response.text()).to.not.have.property('agent_name');"]), A.custom("oauth_config_id is the client's and virtual_key is the VK", [
     "var b = pm.response.json();",
     "pm.expect(b.oauth_config_id, 'body: ' + pm.response.text()).to.equal(pm.collectionVariables.get('adm77_oc'));",
     "pm.expect(b.virtual_key && b.virtual_key.id).to.equal(pm.collectionVariables.get('adm77_vk1_id'));",

@@ -1971,7 +1971,7 @@ func (m *MockConfigStore) UpdateOauthUserToken(ctx context.Context, token *table
 	return nil
 }
 
-func (m *MockConfigStore) DeleteOauthUserToken(ctx context.Context, id string) error {
+func (m *MockConfigStore) DeleteOauthUserToken(ctx context.Context, token *tables.TableMCPOauthToken) error {
 	return nil
 }
 

@@ -199,6 +199,43 @@ func TestOauthBindingLookupsAreScopedByUpstream(t *testing.T) {
 	require.NotNil(t, kept)
 }
 
+// TestDeleteOauthUserTokenDeletesItsOwnersSignIns pins that deleting a
+// credential deletes its owner's sign-ins at the same upstream with it, and
+// no other sign-in.
+func TestDeleteOauthUserTokenDeletesItsOwnersSignIns(t *testing.T) {
+	store := setupMCPSessionsTestStore(t)
+	seedMCPSessionsFixture(t, store)
+	ctx := context.Background()
+
+	loaded, err := store.GetOauthUserTokenByID(ctx, "agent-tok-user")
+	require.NoError(t, err)
+	require.NotNil(t, loaded)
+	require.NoError(t, store.DeleteOauthUserToken(ctx, loaded))
+	tok, err := store.GetOauthUserTokenByID(ctx, "agent-tok-user")
+	require.NoError(t, err)
+	require.Nil(t, tok)
+	gone, err := store.GetOauthUserSessionByID(ctx, "agent-flow-user")
+	require.NoError(t, err)
+	require.Nil(t, gone, "the owner's sign-in at the agent goes with the credential")
+	kept, err := store.GetOauthUserSessionByID(ctx, "sess-pending")
+	require.NoError(t, err)
+	require.NotNil(t, kept, "the same user's sign-in at the MCP client stays")
+
+	// A sign-in started after the credential was already deleted still goes with a revoke of it.
+	uid := *loaded.UserID
+	require.NoError(t, store.CreateOauthUserSession(ctx, &tables.TableMCPOauthFlow{
+		ID: "agent-flow-after", State: "state-after", UpstreamKind: schemas.UpstreamKindAgent, AgentName: loaded.AgentName,
+		OauthConfigID: "cfg", FlowMode: "user", UserID: &uid, Status: "pending", ExpiresAt: time.Now().Add(time.Minute),
+	}))
+	require.NoError(t, store.DeleteOauthUserToken(ctx, loaded))
+	after, err := store.GetOauthUserSessionByID(ctx, "agent-flow-after")
+	require.NoError(t, err)
+	require.Nil(t, after, "the owner's sign-in goes even when the credential is already gone")
+	kept, err = store.GetOauthUserSessionByID(ctx, "sess-pending")
+	require.NoError(t, err)
+	require.NotNil(t, kept, "the same user's sign-in at the MCP client still stays")
+}
+
 // TestOauthRowsNormalizeUpstreamKind pins the BeforeSave rule: a row written
 // without a kind is an MCP row, and a row whose columns contradict its kind is
 // refused.
@@ -674,4 +711,34 @@ func TestCompleteMCPPerUserHeaderFlow(t *testing.T) {
 		require.NoError(t, err)
 		require.Nil(t, got)
 	})
+}
+
+// TestRenewOAuthFlowAttemptWritesOnlyAPendingAttempt pins that a renewal
+// writes the attempt's fields, its verifier encrypted as a save encrypts it,
+// keeps the browser binding, and applies only while the flow is pending with
+// the state it was read with.
+func TestRenewOAuthFlowAttemptWritesOnlyAPendingAttempt(t *testing.T) {
+	store := setupMCPSessionsTestStore(t)
+	seedMCPSessionsFixture(t, store)
+	ctx := context.Background()
+	bound, err := store.RecordOAuthFlowBrowserBinding(ctx, "sess-pending", "state-sess-pending", "browser-1")
+	require.NoError(t, err)
+	require.True(t, bound)
+	attempt := &tables.TableMCPOauthFlow{OauthConfigID: "cfg-1", State: "state-renewed", RedirectURI: "https://gw.example/api/oauth/callback", CodeVerifier: "verifier-renewed", ExpiresAt: time.Now().Add(time.Hour)}
+
+	stale, err := store.RenewOAuthFlowAttempt(ctx, "sess-pending", "state-other", attempt)
+	require.NoError(t, err)
+	require.False(t, stale, "a flow renewed meanwhile is not renewed again")
+
+	renewed, err := store.RenewOAuthFlowAttempt(ctx, "sess-pending", "state-sess-pending", attempt)
+	require.NoError(t, err)
+	require.True(t, renewed)
+	flow, err := store.GetOauthUserSessionByID(ctx, "sess-pending")
+	require.NoError(t, err)
+	require.Equal(t, "state-renewed", flow.State)
+	require.Equal(t, "verifier-renewed", flow.CodeVerifier)
+	require.Equal(t, "browser-1", flow.BrowserBindingHash)
+	var stored string
+	require.NoError(t, store.DB().Model(&tables.TableMCPOauthFlow{}).Where("id = ?", "sess-pending").Pluck("code_verifier", &stored).Error)
+	require.NotEqual(t, "verifier-renewed", stored, "the verifier is encrypted at rest")
 }
