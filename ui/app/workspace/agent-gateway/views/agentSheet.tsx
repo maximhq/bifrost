@@ -143,7 +143,8 @@ export function authForRequirement(result: InspectAgentCardResponse, index: numb
 /**
  * seededPerUserOAuth returns the per-user OAuth form filled from a card scheme: its
  * endpoints and scopes replace the current ones as a set (empty where the card names
- * none), while the client fields entered so far are kept.
+ * none), the registration endpoint included, while the client fields entered so far
+ * are kept.
  */
 export function seededPerUserOAuth(
 	current: AgentPerUserOAuthForm,
@@ -157,6 +158,7 @@ export function seededPerUserOAuth(
 				authorization_server_metadata_url: seeded.authorization_server_metadata_url,
 				authorize_url: seeded.authorize_url,
 				token_url: seeded.token_url,
+				registration_url: seeded.registration_url,
 			},
 		},
 		scopesText: (fromCard.scopes ?? []).join(", "),
