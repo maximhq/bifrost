@@ -275214,8 +275214,8 @@
       ]
     },
     {
-      "name": "Agent Gateway idp_client_id on an OSS build (agent-idp-client-id)",
-      "description": "Pins the management API's identity-provider client link on an OSS build, where it is an Enterprise-only field: a create or update that links a non-empty client ID answers 400 idp_client_id is not supported and saves nothing, while an omitted, empty or blank value is accepted and the agent reads back with no idp_client_id. Each run uses an agent name of its own, created disabled, so no card is fetched and no upstream is needed. The duplicate-client-ID 409 needs an Enterprise build and is covered by the enterprise e2e suite. Run with FEATURE=\"agent-idp-client-id\".",
+      "name": "Agent Gateway idp_client_id on an OSS build (openai fork) (agent-idp-client-id)",
+      "description": "Pins the management API's identity-provider client link on an OSS build, where it is an Enterprise-only field: a create or update that links a non-empty client ID answers 400 idp_client_id is not supported and saves nothing, while an omitted, empty or blank value is accepted and the agent reads back with no idp_client_id. Each run uses an agent name of its own, created disabled, so no card is fetched and no upstream is needed. The duplicate-client-ID 409 needs an Enterprise build and is covered by the enterprise e2e suite. The rows call no provider; the folder name carries \"openai fork\" so a full sweep runs them in the openai fork. Run them alone with PROVIDER=openai FEATURE=\"agent-idp-client-id\".",
       "item": [
         {
           "name": "[EXPECT-400] agent-idp-client-id create linking a client ID is refused on OSS",
@@ -275320,7 +275320,8 @@
                   "pm.test('agent-idp-client-id: create with a blank idp_client_id answers 201 without one', function () {",
                   "  pm.expect(pm.response.code, pm.response.text()).to.equal(201);",
                   "  pm.expect(pm.response.json(), pm.response.text()).to.not.have.property('idp_client_id');",
-                  "});"
+                  "});",
+                  "if (pm.response.code === 201) { pm.collectionVariables.set('agentIdpCreatedName', pm.collectionVariables.get('agentIdpName')); }"
                 ]
               }
             }
@@ -275525,7 +275526,7 @@
           }
         },
         {
-          "name": "[EXPECT-204] agent-idp-client-id teardown: delete the agent",
+          "name": "cleanup: delete the agent - agent-idp-client-id [EXPECT-204]",
           "event": [
             {
               "listen": "test",
@@ -275551,14 +275552,14 @@
               }
             ],
             "url": {
-              "raw": "{{baseUrl}}/api/agents/{{agentIdpName}}",
+              "raw": "{{baseUrl}}/api/agents/{{agentIdpCreatedName}}",
               "host": [
                 "{{baseUrl}}"
               ],
               "path": [
                 "api",
                 "agents",
-                "{{agentIdpName}}"
+                "{{agentIdpCreatedName}}"
               ]
             }
           }
