@@ -10,8 +10,8 @@
 export interface TabsOverflowInput {
 	/** Measured width of each trigger, in DOM order. */
 	itemWidths: number[];
-	/** Width available to the row. */
-	containerWidth: number;
+	/** Width available to the row, or null before the row has been measured. */
+	containerWidth: number | null;
 	/** Width the "more" dropdown trigger occupies once it is shown. */
 	moreButtonWidth: number;
 	/** Index of the active trigger, or -1 when nothing is selected. */
@@ -29,9 +29,10 @@ export function partitionTabs({ itemWidths, containerWidth, moreButtonWidth, act
 	const allVisible = () => ({ visible: itemWidths.map((_, index) => index), overflow: [] as number[] });
 
 	if (itemWidths.length === 0) return { visible: [], overflow: [] };
-	// Width is 0 until the first layout pass. Collapsing on that reading would
-	// flash a dropdown that vanishes a frame later.
-	if (containerWidth <= 0) return allVisible();
+	// No width until the first layout pass. Collapsing then would flash a
+	// dropdown that vanishes a frame later. A measured 0 is a real reading (the
+	// row's other controls took all of it) and collapses like any narrow row.
+	if (containerWidth === null) return allVisible();
 
 	const total = itemWidths.reduce((sum, width) => sum + width, 0);
 	// offsetWidth is a rounded integer, so a strip that divides the row exactly -
@@ -73,4 +74,22 @@ export function partitionTabs({ itemWidths, containerWidth, moreButtonWidth, act
 	const inVisible = new Set(visible);
 	const overflow = itemWidths.map((_, index) => index).filter((index) => !inVisible.has(index));
 	return { visible, overflow };
+}
+
+/** The text a node renders, as far as it can be read from its element tree. */
+function textOf(node: unknown): string {
+	if (typeof node === "string" || typeof node === "number") return String(node);
+	if (Array.isArray(node)) return node.map(textOf).join("");
+	if (typeof node === "object" && node !== null && "props" in node) {
+		return textOf((node as { props?: { children?: unknown } }).props?.children);
+	}
+	return "";
+}
+
+/**
+ * Identifies what a strip's widths were measured from: its tabs and their labels.
+ * A change in either makes the measurement stale.
+ */
+export function tabsSignature(items: { props: { value?: string; children?: unknown } }[]): string {
+	return JSON.stringify(items.map((item) => [item.props.value ?? "", textOf(item.props.children)]));
 }
