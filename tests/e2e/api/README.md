@@ -247,10 +247,8 @@ node tests/e2e/api/runners/anthropic-auth-scheme-fixture.mjs
 Run the folder against any gateway that can reach the fixture on loopback:
 
 ```bash
-newman run tests/e2e/api/collections/provider-harness.json \
-  --folder "455. Anthropic-type custom provider accepts auth_scheme bearer and refuses other values (custom provider auth scheme)" \
-  --env-var baseUrl=http://127.0.0.1:8080 \
-  --env-var anthropicAuthSchemeFixture=1
+printf '%s\n' '{"values":[{"key":"anthropicAuthSchemeFixture","value":"1","enabled":true}]}' > tmp/auth-scheme-fixture.env.json
+make run-provider-harness-test PROVIDER=anthropic FEATURE="custom provider auth scheme" BASE_URL=http://localhost:8080 ENV_FILE=tmp/auth-scheme-fixture.env.json
 ```
 
 Each case creates a run-scoped provider whose base URL is the fixture and stores the fixture's key
