@@ -47,11 +47,14 @@ describe("authForRequirement", () => {
 	});
 
 	it("takes another scheme's endpoints as a set and keeps the client entered so far", () => {
-		const first = seededPerUserOAuth(agentPerUserOAuthFormValues({ client_id: { value: "agent-app", ref: "" } }), {
-			authorize_url: "https://as-a.example/authorize",
-			token_url: "https://as-a.example/token",
-			scopes: ["a.read"],
-		});
+		const first = seededPerUserOAuth(
+			agentPerUserOAuthFormValues({ client_id: { value: "agent-app", ref: "" }, registration_url: "https://as-a.example/register" }),
+			{
+				authorize_url: "https://as-a.example/authorize",
+				token_url: "https://as-a.example/token",
+				scopes: ["a.read"],
+			},
+		);
 		const second = seededPerUserOAuth(first.values, {
 			authorization_server_metadata_url: "https://idp-b.example/.well-known/openid-configuration",
 		});
@@ -59,6 +62,7 @@ describe("authForRequirement", () => {
 			authorization_server_metadata_url: "https://idp-b.example/.well-known/openid-configuration",
 			authorize_url: "",
 			token_url: "",
+			registration_url: "",
 			client_id: { value: "agent-app", ref: "" },
 		});
 		expect(second.scopesText).toBe("");
