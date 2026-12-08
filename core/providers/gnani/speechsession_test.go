@@ -142,6 +142,19 @@ func TestTimbreSessionCancelAndRedial(t *testing.T) {
 	require.NoError(t, s.End())
 	timbreNext(t, s, schemas.SpeechSessionEventAudioDone)
 }
+func TestTimbreSessionCancelBeforeFlush(t *testing.T) {
+	socket := newTimbreSocket()
+	session := timbreSessionFor(t, socket)
+	require.NoError(t, session.SendText(strings.Repeat("क", 100)))
+	require.NoError(t, session.Cancel())
+	timbreNext(t, session, schemas.SpeechSessionEventCancelled)
+	require.NoError(t, session.End())
+	require.Zero(t, timbreNext(t, session, schemas.SpeechSessionEventAudioDone).Usage.InputChars)
+	require.NoError(t, session.Close())
+	require.Zero(t, session.(schemas.SpeechSessionInputMeter).SubmittedCharacters())
+	require.Empty(t, socket.writes)
+}
+
 func TestTimbreSessionFailures(t *testing.T) {
 	for name, frame := range map[string]string{
 		"base64":   `{"type":"audio","data":{"chunk_index":0,"audio":"?"}}`,

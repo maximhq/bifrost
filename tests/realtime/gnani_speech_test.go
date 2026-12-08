@@ -21,8 +21,10 @@ func TestGnaniTimbreSpeechSession(t *testing.T) {
 			created := c.until("speech.session.created")
 			require.Equal(t, "pcm", created[0].Get("session.response_format").String())
 			require.EqualValues(t, 16000, created[0].Get("session.sample_rate").Int())
+			c.send(speechText("This text is cancelled before synthesis."), event{"type": "speech.cancel"})
+			c.until("speech.cancelled")
 			c.send(speechText("Good morning."), speechFlush(), speechText("Welcome home."), speechEnd())
-			for segment := 1; segment <= 2; segment++ {
+			for segment := 2; segment <= 3; segment++ {
 				frames := c.until("speech.segment.done")
 				var audioBytes int
 				for _, f := range frames {

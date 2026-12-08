@@ -49,6 +49,7 @@ type timbreSession struct {
 	events     chan *schemas.BifrostSpeechSessionEvent
 	done       chan struct{}
 	failure    atomic.Pointer[schemas.BifrostError]
+	submitted  atomic.Int64
 	format     string
 	sampleRate int
 }
@@ -88,6 +89,7 @@ func (provider *GnaniProvider) OpenSpeechSession(ctx *schemas.BifrostContext, ke
 	return s, nil
 }
 
+func (s *timbreSession) SubmittedCharacters() int                          { return int(s.submitted.Load()) }
 func (s *timbreSession) AudioFormat() (string, int)                        { return s.format, s.sampleRate }
 func (s *timbreSession) Events() <-chan *schemas.BifrostSpeechSessionEvent { return s.events }
 func (s *timbreSession) Err() *schemas.BifrostError                        { return s.failure.Load() }
@@ -122,7 +124,6 @@ type timbrePlayback struct {
 	awaitingAck bool
 	lastChunk   int
 	ending      bool
-	inputChars  int
 	event       *schemas.BifrostSpeechSessionEvent // stop reading from upstream until the client takes this event
 }
 
@@ -156,7 +157,7 @@ func (p *timbrePlayback) flush() {
 	p.queue = append(p.queue, timbreSegment{p.nextID, text})
 	p.nextID++
 }
-func (p *timbrePlayback) start() error {
+func (p *timbrePlayback) start(submitted *atomic.Int64) error {
 	if p.active != 0 || len(p.queue) == 0 {
 		return nil
 	}
@@ -173,7 +174,7 @@ func (p *timbrePlayback) start() error {
 		return err
 	}
 	p.active, p.started = segment.id, false
-	p.inputChars += utf8.RuneCountInString(segment.text)
+	submitted.Add(int64(utf8.RuneCountInString(segment.text)))
 	return nil
 }
 
@@ -300,7 +301,7 @@ func (s *timbreSession) run(options timbreRequest, first schemas.RealtimeUpstrea
 			}
 			attach(conn)
 		}
-		if err := p.start(); err != nil {
+		if err := p.start(&s.submitted); err != nil {
 			if s.ctx.Err() == nil {
 				s.failure.Store(providerUtils.NewBifrostUpstreamConnectionError("could not send the Timbre synthesis request", err))
 			}
@@ -308,7 +309,7 @@ func (s *timbreSession) run(options timbreRequest, first schemas.RealtimeUpstrea
 		}
 		if p.ending && p.active == 0 && len(p.queue) == 0 && p.event == nil {
 			select {
-			case s.events <- &schemas.BifrostSpeechSessionEvent{Type: schemas.SpeechSessionEventAudioDone, Usage: &schemas.SpeechUsage{InputChars: p.inputChars}}:
+			case s.events <- &schemas.BifrostSpeechSessionEvent{Type: schemas.SpeechSessionEventAudioDone, Usage: &schemas.SpeechUsage{InputChars: s.SubmittedCharacters()}}:
 			case <-s.ctx.Done():
 			}
 			return
