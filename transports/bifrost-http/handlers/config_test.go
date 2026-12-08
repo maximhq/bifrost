@@ -2511,3 +2511,40 @@ func TestUpdateConfig_DualCredentialErrorRefusedWhileAgentExchanges(t *testing.T
 	h.updateConfig(ctx)
 	require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
 }
+
+// A stored 'error' behavior is refused only as a change: once an agent exchanges
+// tokens, a save that resubmits 'error' with other edits still succeeds.
+func TestUpdateConfig_DualCredentialErrorKeptWhileAgentExchanges(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := newRealOAuth2Store(t)
+	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
+	h := &ConfigHandler{store: cfg, manager: stubConfigManager{config: cfg}}
+	ctx := putConfigCtx(`{"client_config":{"log_retention_days":7,"dual_credential_conflict_behavior":"error"}}`)
+	h.updateConfig(ctx)
+	require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+
+	now := time.Now().UTC()
+	require.NoError(t, store.CreateAgentRegistration(bgCtx(), &schemas.AgentRegistration{
+		Name: "exchange", AgentCardURL: "https://exchange.example/card", CreatedAt: now, UpdatedAt: now,
+		RuntimeAuth: &schemas.UpstreamAuth{Type: schemas.MCPAuthTypeTokenExchange, TokenExchange: &schemas.TokenExchangeConfig{Audience: "api://agent", ClientID: schemas.NewSecretVar("exchange-app")}},
+	}))
+	for _, body := range []string{
+		`{"client_config":{"log_retention_days":7,"dual_credential_conflict_behavior":"error"}}`,
+		`{"client_config":{"log_retention_days":9,"dual_credential_conflict_behavior":"error"}}`,
+	} {
+		ctx = putConfigCtx(body)
+		h.updateConfig(ctx)
+		require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+	}
+	persisted, err := store.GetClientConfig(bgCtx())
+	require.NoError(t, err)
+	require.Equal(t, configtables.DualCredentialConflictBehaviorError, persisted.DualCredentialConflictBehavior)
+	require.Equal(t, 9, persisted.LogRetentionDays)
+
+	ctx = putConfigCtx(`{"client_config":{"log_retention_days":9,"dual_credential_conflict_behavior":"prefer_idp"}}`)
+	h.updateConfig(ctx)
+	require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+	ctx = putConfigCtx(`{"client_config":{"log_retention_days":9,"dual_credential_conflict_behavior":"error"}}`)
+	h.updateConfig(ctx)
+	require.Equal(t, fasthttp.StatusBadRequest, ctx.Response.StatusCode(), "a change from prefer_idp to error is still refused")
+}

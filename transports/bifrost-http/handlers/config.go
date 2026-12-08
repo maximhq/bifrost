@@ -747,8 +747,10 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 	// point applies live in-memory mutations before the DB write at the end
 	// of this handler, so a rejection here must happen before any of that
 	// runs — otherwise a 400 would leave runtime state changed with nothing
-	// persisted.
-	if payload.ClientConfig.DualCredentialConflictBehavior == configstoreTables.DualCredentialConflictBehaviorError {
+	// persisted. Only a change to 'error' is refused, so a save that keeps a
+	// stored 'error' goes through.
+	if payload.ClientConfig.DualCredentialConflictBehavior == configstoreTables.DualCredentialConflictBehaviorError &&
+		currentConfig.DualCredentialConflictBehavior != configstoreTables.DualCredentialConflictBehaviorError {
 		var exchanging *registry.MCPClient
 		h.store.LiveStore.Collections.MCPClients.Range(func(mcpClient *registry.MCPClient) bool {
 			if mcpClient.Config.AuthType == schemas.MCPAuthTypeTokenExchange {
