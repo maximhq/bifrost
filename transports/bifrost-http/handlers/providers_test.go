@@ -2080,6 +2080,13 @@ func TestListModels_DecisionsAzureListsDecisionModels(t *testing.T) {
 	catalog.SetKeyConfigForProvider(schemas.Azure, []schemas.Key{key})
 	h.config.ModelCatalog = catalog
 
+	if !h.config.SupportsClassifierScore(schemas.Azure, "Microsoft-Decision-1") {
+		t.Error("Microsoft decision model alias must be eligible for the ten-level severity rubric")
+	}
+	if !h.config.SupportsClassifierScore(schemas.Azure, "gpt-6-luna") {
+		t.Error("Azure's OpenAI decision route must remain eligible")
+	}
+
 	ctx := newBareRequestCtx()
 	ctx.Request.Header.SetMethod("GET")
 	ctx.Request.SetRequestURI("/api/models?provider=azure&decisions=true&limit=10")
@@ -4618,5 +4625,37 @@ func TestListKeys_NeverReturnsASecretValue(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+func TestListModelsClassifierScore(t *testing.T) {
+	SetLogger(&mockLogger{})
+	names := []string{"gpt-4o", "embed"}
+	h := providerHandlerForTest(t, schemas.OpenAI, []schemas.Key{{ID: "key-a"}}, names, names)
+	h.config.ModelCatalog = modelCatalogForPricingJSON(t, []byte(`{"openai/embed":{"provider":"openai","mode":"embedding"},"openai/gpt-4o":{"provider":"openai","mode":"chat"}}`))
+	for _, tc := range []struct {
+		query  string
+		names  []string
+		custom bool
+	}{
+		{"", []string{"gpt-4o"}, false}, {"embed", nil, false}, {"my-deployment", nil, true},
+	} {
+		ctx := &fasthttp.RequestCtx{}
+		ctx.Request.SetRequestURI("/api/models?provider=openai&classifier_score=true&query=" + tc.query)
+		h.listModels(ctx)
+		var got struct {
+			Models []ModelResponse
+			Custom bool `json:"classifier_score_supported"`
+		}
+		if err := json.Unmarshal(ctx.Response.Body(), &got); err != nil {
+			t.Fatal(err)
+		}
+		var models []string
+		for _, m := range got.Models {
+			models = append(models, m.Name)
+		}
+		if !slices.Equal(models, tc.names) || got.Custom != tc.custom {
+			t.Errorf("query %q: models %v, custom %v; want %v, %v", tc.query, models, got.Custom, tc.names, tc.custom)
+		}
 	}
 }

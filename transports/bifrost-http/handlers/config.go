@@ -972,6 +972,14 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 	}
 
 	// Copied only when sent (validated up front), so an omitted field keeps the stored placement.
+	if _, present := clientConfigFields["safeguards_classifier"]; present {
+		model := payload.ClientConfig.SafeguardsClassifier
+		if !model.Valid() {
+			SendError(ctx, fasthttp.StatusBadRequest, "classifier and reviewer each require a provider and model")
+			return
+		}
+		updatedConfig.SafeguardsClassifier = model
+	}
 	if _, present := clientConfigFields["extra_fields_placement"]; present {
 		updatedConfig.ExtraFieldsPlacement = payload.ClientConfig.ExtraFieldsPlacement
 	}

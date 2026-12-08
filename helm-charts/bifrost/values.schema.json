@@ -9069,7 +9069,7 @@
         },
         "passthrough": {
           "type": "object",
-          "description": "Routes the HTTP passthrough endpoints forward to this provider. Omit for the default: a built-in provider forwards every route, a custom provider forwards none. An empty allowed_routes forwards nothing",
+          "description": "Routes the HTTP passthrough endpoints forward to this provider. Omit for the default: a built-in provider forwards every route to callers without a virtual key and only its inference routes (model calls, the model list, and the routes that continue a run; video deletion is refused) to virtual-key callers; a custom provider forwards none. An empty allowed_routes forwards nothing except the two ChatGPT Codex routes sent on the caller's own ChatGPT token",
           "properties": {
             "allowed_routes": {
               "type": "array",
@@ -9402,6 +9402,10 @@
                     "required": ["bucket_name"],
                     "additionalProperties": false
                   }
+                },
+                "allow_any_bucket": {
+                  "type": "boolean",
+                  "description": "With no buckets listed, let virtual-key callers name any S3 bucket the key's credentials reach. Without it, a key that lists no buckets refuses every caller-named S3 location for virtual-key requests. Has no effect on a key that lists buckets."
                 }
               },
               "additionalProperties": false
@@ -11413,6 +11417,10 @@
                           "required": ["bucket_name"],
                           "additionalProperties": false
                         }
+                      },
+                      "allow_any_bucket": {
+                        "type": "boolean",
+                        "description": "With no buckets listed, let virtual-key callers name any S3 bucket the key's credentials reach. Without it, a key that lists no buckets refuses every caller-named S3 location for virtual-key requests. Has no effect on a key that lists buckets."
                       }
                     }
                   },

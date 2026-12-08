@@ -137,6 +137,7 @@ const S3BucketConfigSchema = z.object({
 
 const BatchS3ConfigSchema = z.object({
 	buckets: z.array(S3BucketConfigSchema).optional(),
+	allow_any_bucket: z.boolean().optional(),
 });
 
 // A VPC endpoint value must be a DNS name, so it always contains a dot. The check exists to

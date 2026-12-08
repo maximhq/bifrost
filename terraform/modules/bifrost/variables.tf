@@ -287,7 +287,7 @@ variable "domain_name" {
 }
 
 variable "certificate_arn" {
-  description = "ACM/SSL certificate ARN for HTTPS. Used by EKS (ALB Ingress) and can be extended for other services."
+  description = "ACM/SSL certificate ARN for HTTPS. Used by EKS (ALB Ingress), and by ECS for the ALB's HTTPS listener when ecs_enable_https is true."
   type        = string
   default     = null
 }
@@ -452,4 +452,60 @@ variable "create_private_services_connection" {
   description = "GKE + managed database only. Create the private services connection (VPC peering range + servicenetworking connection) required for Cloud SQL. Set to false when the VPC already has a peering to servicenetworking.googleapis.com; GCP allows only one per VPC and returns an error if a second is created."
   type        = bool
   default     = true
+}
+
+variable "endpoint_public_access" {
+  description = "Whether the managed EKS cluster's (AWS EKS only) API endpoint is reachable from the internet. Private endpoint access stays on either way; with false, Terraform and kubectl must run from inside the VPC (or a network peered or connected to it). Ignored when create_cluster is false."
+  type        = bool
+  default     = true
+  nullable    = false
+}
+
+variable "public_access_cidrs" {
+  description = "IPv4 CIDR blocks allowed to reach the managed EKS cluster's public API endpoint. null keeps the EKS default (0.0.0.0/0). Used only when endpoint_public_access is true and create_cluster is true."
+  type        = list(string)
+  default     = null
+  validation {
+    condition = var.public_access_cidrs == null ? true : (
+      length(var.public_access_cidrs) > 0 && alltrue([
+        for c in var.public_access_cidrs :
+        can(regex("^[0-9]{1,3}(\\.[0-9]{1,3}){3}/[0-9]{1,2}$", c)) && try(cidrhost(c, 0) == split("/", c)[0], false)
+      ])
+    )
+    error_message = "public_access_cidrs must be null or a non-empty list of IPv4 network CIDR blocks with a prefix length and no host bits set, such as 203.0.113.0/24 or 198.51.100.7/32."
+  }
+}
+
+variable "ecs_enable_https" {
+  description = "ECS only. Add an HTTPS listener on port 443 to the ALB with certificate_arn, add a rule that redirects every request on port 80 to it, admit allowed_cidr on 443, and build service_url and health_check_url from ecs_https_hostname. Requires a non-blank certificate_arn (it may be created in the same apply), ecs_https_hostname and create_load_balancer. Caller-supplied security groups are not changed and must admit 443 themselves."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
+variable "ecs_https_hostname" {
+  description = "ECS only. Bare DNS name covered by certificate_arn that points at the ALB (a CNAME or alias record you manage to the alb_dns_name output); the port 80 redirect and the HTTPS service URLs use it when ecs_enable_https is true."
+  type        = string
+  default     = null
+  validation {
+    condition     = var.ecs_https_hostname == null ? true : can(regex("^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\\.)+[A-Za-z]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$", var.ecs_https_hostname))
+    error_message = "ecs_https_hostname must be null or a bare DNS name such as bifrost.example.com: no scheme, port, path, wildcard or whitespace."
+  }
+}
+
+variable "restrict_load_balancer_egress" {
+  description = "ECS only. Scope the egress of the ALB security group the module creates to the task security group on container_port (requests and target health checks) instead of all traffic to anywhere. Has no effect on caller-supplied security groups."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
+variable "network_policy" {
+  description = "AKS only. Kubernetes network policy engine for a cluster the module creates: azure or calico. null (the default) sends none. Turning it on for a cluster that has none updates the cluster in place; changing or removing a policy the cluster already has replaces the cluster, with its nodes and workloads, so check the plan before applying."
+  type        = string
+  default     = null
+  validation {
+    condition     = var.network_policy == null ? true : contains(["azure", "calico"], var.network_policy)
+    error_message = "network_policy must be null, \"azure\" or \"calico\"."
+  }
 }

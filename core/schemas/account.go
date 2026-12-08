@@ -1172,8 +1172,14 @@ type S3BucketConfig struct {
 
 // BatchS3Config holds S3 bucket configurations for Bedrock batch operations.
 // Supports multiple buckets to allow flexible batch job routing.
+//
+// A virtual-key caller may name only the S3 locations a key allows: a listed bucket (inside its
+// prefix when one is set). A key that lists no buckets allows none of them unless AllowAnyBucket
+// is set, which restores the old behavior of accepting any bucket the key's credentials reach.
+// AllowAnyBucket never widens a key that lists buckets.
 type BatchS3Config struct {
-	Buckets []S3BucketConfig `json:"buckets,omitempty"` // List of S3 bucket configurations
+	Buckets        []S3BucketConfig `json:"buckets,omitempty"`          // List of S3 bucket configurations
+	AllowAnyBucket bool             `json:"allow_any_bucket,omitempty"` // With no buckets listed, let virtual-key callers name any bucket
 }
 
 // BedrockEndpoints overrides the host Bifrost dials for each AWS endpoint service, so Bedrock

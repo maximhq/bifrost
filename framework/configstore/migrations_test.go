@@ -6799,3 +6799,171 @@ func seedPopulatedRateLimit(t *testing.T, db *gorm.DB) {
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		"rl-populated", 5000, "1h", 1234, now, 50, "1h", 7, now, now, now).Error)
 }
+
+// agentPushSecretStorageMigrationID is the migration that adds the nullable
+// secret_storage column to config_agent_push_configs.
+const agentPushSecretStorageMigrationID = "add_agent_push_config_secret_storage_column"
+
+// agentPushPGSchema is the Postgres schema the agent push migration tests own,
+// so parallel tests that reset the package schema cannot interfere.
+const agentPushPGSchema = "configstore_agentpush_test"
+
+// agentPushMigrationDBs returns a file SQLite database and, when the local test
+// Postgres is reachable, a freshly reset agentPushPGSchema database.
+func agentPushMigrationDBs(t *testing.T) []namedDB {
+	t.Helper()
+	sqliteDB, err := gorm.Open(sqlite.Open(t.TempDir()+"/agentpush.db"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	require.NoError(t, err)
+	dbs := []namedDB{{name: "sqlite", db: sqliteDB}}
+	dsn := strings.Replace(postgresDSN, "search_path="+pgTestSchema, "search_path="+agentPushPGSchema, 1)
+	pgDB, err := gorm.Open(postgres.Open(dsn), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	if err != nil {
+		return dbs
+	}
+	sqlDB, err := pgDB.DB()
+	if err != nil || sqlDB.Ping() != nil {
+		return dbs
+	}
+	t.Cleanup(func() {
+		_ = pgDB.Exec("DROP SCHEMA IF EXISTS " + agentPushPGSchema + " CASCADE").Error
+		_ = sqlDB.Close()
+	})
+	require.NoError(t, pgDB.Exec("DROP SCHEMA IF EXISTS "+agentPushPGSchema+" CASCADE").Error)
+	require.NoError(t, pgDB.Exec("CREATE SCHEMA "+agentPushPGSchema).Error)
+	return append(dbs, namedDB{name: "postgres", db: pgDB})
+}
+
+// agentPushRowSnapshot is every persisted column of one push configuration row
+// that existed before secret_storage, read as raw text.
+type agentPushRowSnapshot struct {
+	ConfigID         string
+	Token            *string
+	AuthCredentials  *string
+	EncryptionStatus string
+	UpdatedAt        time.Time
+}
+
+// populateLegacyAgentPushTable creates the push configuration table as a
+// release without secret_storage had it and fills it with every legacy value
+// shape plus bulk rows, returning the snapshot of all rows.
+func populateLegacyAgentPushTable(t *testing.T, db *gorm.DB) []agentPushRowSnapshot {
+	t.Helper()
+	require.NoError(t, db.AutoMigrate(&tables.TableAgentRegistration{}, &tables.TableAgentPushConfig{}))
+	if db.Migrator().HasColumn(&tables.TableAgentPushConfig{}, "secret_storage") {
+		require.NoError(t, db.Exec("ALTER TABLE config_agent_push_configs DROP COLUMN secret_storage").Error)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	require.NoError(t, db.Exec("INSERT INTO config_agent_registrations (name, agent_card_url, created_at, updated_at) VALUES (?, ?, ?, ?)", "fixture", "https://example.com/card", now, now).Error)
+	shapes := []struct {
+		configID    string
+		token       any
+		credentials any
+		encryption  string
+	}{
+		{"env", "env.GATEWAY_SECRET", "env.GATEWAY_SECRET", "plain_text"},
+		{"vault-shared", "vault.bifrost/config_agent_push_configs/fixture/token", "vault.bifrost/config_agent_push_configs/fixture/auth_credentials", "plain_text"},
+		{"vault-outside", "vault.other/secret", nil, "plain_text"},
+		{"ciphertext", "Y2lwaGVydGV4dA==", "Y2lwaGVydGV4dA==", "encrypted"},
+		{"literal", "plain-token", `"quoted"`, "plain_text"},
+		{"case", "ENV.NOT_A_REFERENCE", "Vault.not-a-reference", "plain_text"},
+		{"empty", "", "", "plain_text"},
+		{"null", nil, nil, "plain_text"},
+	}
+	insert := "INSERT INTO config_agent_push_configs (agent_name, task_id, config_id, url, token, auth_credentials, ingress_token_hash, encryption_status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+	for _, shape := range shapes {
+		require.NoError(t, db.Exec(insert, "fixture", "task", shape.configID, "https://client.example/callback", shape.token, shape.credentials, "hash-"+shape.configID, shape.encryption, now, now).Error)
+	}
+	for i := range 500 {
+		id := fmt.Sprintf("bulk-%04d", i)
+		require.NoError(t, db.Exec(insert, "fixture", "task", id, "https://client.example/callback", "token-"+id, "credentials-"+id, "hash-"+id, "plain_text", now, now).Error)
+	}
+	return readAgentPushRowSnapshots(t, db)
+}
+
+// readAgentPushRowSnapshots reads every push configuration row's pre-existing
+// columns as raw text, ordered by config ID.
+func readAgentPushRowSnapshots(t *testing.T, db *gorm.DB) []agentPushRowSnapshot {
+	t.Helper()
+	var rows []agentPushRowSnapshot
+	require.NoError(t, db.Raw("SELECT config_id, token, auth_credentials, encryption_status, updated_at FROM config_agent_push_configs ORDER BY config_id").Scan(&rows).Error)
+	return rows
+}
+
+// TestMigrationAddAgentPushConfigSecretStorageColumn pins the additive
+// migration on SQLite and Postgres with a populated table: it adds a nullable
+// secret_storage column, leaves every existing row's bytes, encryption status
+// and timestamps untouched (no backfill, no rewrite), leaves the new column
+// NULL on every row, and is safe on repeated startup, including a database
+// where the column already exists but the migration was never recorded.
+func TestMigrationAddAgentPushConfigSecretStorageColumn(t *testing.T) {
+	for _, backend := range agentPushMigrationDBs(t) {
+		t.Run(backend.name, func(t *testing.T) {
+			db := backend.db
+			ctx := context.Background()
+			before := populateLegacyAgentPushTable(t, db)
+			var relfileBefore int64
+			if backend.name == "postgres" {
+				require.NoError(t, db.Raw("SELECT relfilenode FROM pg_class WHERE oid = 'config_agent_push_configs'::regclass").Scan(&relfileBefore).Error)
+			}
+			step := configstoreMigrationSteps[migrationStepIndex(t, agentPushSecretStorageMigrationID)]
+			require.NoError(t, step.run(ctx, db, testMigrationLogger))
+			require.True(t, db.Migrator().HasColumn(&tables.TableAgentPushConfig{}, "secret_storage"), "secret_storage must exist after the migration")
+			require.Equal(t, before, readAgentPushRowSnapshots(t, db), "the migration must not rewrite any existing row")
+			var classified int64
+			require.NoError(t, db.Raw("SELECT COUNT(*) FROM config_agent_push_configs WHERE secret_storage IS NOT NULL").Scan(&classified).Error)
+			require.Zero(t, classified, "the migration must not backfill secret_storage; readers classify NULL rows")
+			if backend.name == "postgres" {
+				var relfileAfter int64
+				require.NoError(t, db.Raw("SELECT relfilenode FROM pg_class WHERE oid = 'config_agent_push_configs'::regclass").Scan(&relfileAfter).Error)
+				require.Equal(t, relfileBefore, relfileAfter, "adding a nullable column must not rewrite the table")
+				var nullable string
+				require.NoError(t, db.Raw("SELECT is_nullable FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'config_agent_push_configs' AND column_name = 'secret_storage'").Scan(&nullable).Error)
+				require.Equal(t, "YES", nullable)
+			}
+
+			// Repeated startup: the recorded migration is a no-op.
+			require.NoError(t, step.run(ctx, db, testMigrationLogger))
+			// A node that already has the column but no migration record.
+			require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", agentPushSecretStorageMigrationID).Error)
+			require.NoError(t, step.run(ctx, db, testMigrationLogger))
+			require.Equal(t, before, readAgentPushRowSnapshots(t, db))
+			var applied int64
+			require.NoError(t, db.Table("migrations").Where("id = ?", agentPushSecretStorageMigrationID).Count(&applied).Error)
+			require.EqualValues(t, 1, applied)
+		})
+	}
+}
+
+// TestMigrationAddAgentPushConfigSecretStorageColumnBoundsLockWait pins that on
+// Postgres the ALTER gives up with lock_not_available instead of queueing
+// behind a long reader and blocking every registration read and delivery.
+func TestMigrationAddAgentPushConfigSecretStorageColumnBoundsLockWait(t *testing.T) {
+	var db *gorm.DB
+	for _, backend := range agentPushMigrationDBs(t) {
+		if backend.name == "postgres" {
+			db = backend.db
+		}
+	}
+	if db == nil {
+		t.Skip("local test Postgres is not reachable")
+	}
+	populateLegacyAgentPushTable(t, db)
+	step := configstoreMigrationSteps[migrationStepIndex(t, agentPushSecretStorageMigrationID)]
+	ctx := context.Background()
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	reader, err := sqlDB.Conn(ctx)
+	require.NoError(t, err)
+	defer reader.Close()
+	_, err = reader.ExecContext(ctx, "BEGIN")
+	require.NoError(t, err)
+	defer reader.ExecContext(ctx, "ROLLBACK") //nolint:errcheck
+	_, err = reader.ExecContext(ctx, "SELECT * FROM config_agent_push_configs")
+	require.NoError(t, err)
+
+	migrateCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	err = step.run(migrateCtx, db, testMigrationLogger)
+	require.Error(t, err)
+	assert.True(t, postgresconn.IsLockNotAvailableError(err), "expected lock_not_available, got: %v", err)
+}

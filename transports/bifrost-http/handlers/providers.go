@@ -168,13 +168,14 @@ type ProviderResponse struct {
 	RawRequestResponseMode   schemas.RawRequestResponseMode   `json:"raw_request_response_mode"`        // Which requests the raw toggles apply to: "all" or "errors_only"
 	CustomProviderConfig     *schemas.CustomProviderConfig    `json:"custom_provider_config,omitempty"` // Custom provider configuration
 	OpenAIConfig             *schemas.OpenAIConfig            `json:"openai_config,omitempty"`          // OpenAI-specific configuration
-	PromptCache              *schemas.PromptCacheConfig       `json:"prompt_cache,omitempty"`           // Prompt-cache breakpoint injection
-	InjectedTools            []schemas.InjectedTool           `json:"injected_tools,omitempty"`         // MCP tools injected and auto-executed server side
-	Passthrough              *schemas.PassthroughPolicy       `json:"passthrough,omitempty"`            // Routes the HTTP passthrough endpoints may forward
-	ProviderStatus           ProviderStatus                   `json:"provider_status"`                  // Health/initialization status of the provider
-	Status                   string                           `json:"status,omitempty"`                 // Operational status (e.g., list_models_failed)
-	Description              string                           `json:"description,omitempty"`            // Error/status description
-	ConfigHash               string                           `json:"config_hash,omitempty"`            // Hash of config.json version, used for change detection
+	SafeguardsClassifier     *schemas.SafeguardsClassifier    `json:"safeguards_classifier,omitempty"`
+	PromptCache              *schemas.PromptCacheConfig       `json:"prompt_cache,omitempty"`   // Prompt-cache breakpoint injection
+	InjectedTools            []schemas.InjectedTool           `json:"injected_tools,omitempty"` // MCP tools injected and auto-executed server side
+	Passthrough              *schemas.PassthroughPolicy       `json:"passthrough,omitempty"`    // Routes the HTTP passthrough endpoints may forward
+	ProviderStatus           ProviderStatus                   `json:"provider_status"`          // Health/initialization status of the provider
+	Status                   string                           `json:"status,omitempty"`         // Operational status (e.g., list_models_failed)
+	Description              string                           `json:"description,omitempty"`    // Error/status description
+	ConfigHash               string                           `json:"config_hash,omitempty"`    // Hash of config.json version, used for change detection
 }
 
 // ProviderNetworkConfigResponse is a provider's network config as the API returns it: the
@@ -226,7 +227,8 @@ type providerCreatePayload struct {
 	IgnoreProviderCost       *bool                             `json:"ignore_provider_cost,omitempty"`
 	RawRequestResponseMode   *schemas.RawRequestResponseMode   `json:"raw_request_response_mode,omitempty"`
 	CustomProviderConfig     *schemas.CustomProviderConfig     `json:"custom_provider_config,omitempty"`
-	OpenAIConfig             *schemas.OpenAIConfig             `json:"openai_config,omitempty"`  // OpenAI-specific configuration
+	OpenAIConfig             *schemas.OpenAIConfig             `json:"openai_config,omitempty"` // OpenAI-specific configuration
+	SafeguardsClassifier     *schemas.SafeguardsClassifier     `json:"safeguards_classifier,omitempty"`
 	PromptCache              *schemas.PromptCacheConfig        `json:"prompt_cache,omitempty"`   // Prompt-cache breakpoint injection
 	InjectedTools            []schemas.InjectedTool            `json:"injected_tools,omitempty"` // MCP tools injected and auto-executed server side
 	Passthrough              *schemas.PassthroughPolicy        `json:"passthrough,omitempty"`    // Routes the HTTP passthrough endpoints may forward
@@ -242,7 +244,8 @@ type providerUpdatePayload struct {
 	IgnoreProviderCost       *bool                            `json:"ignore_provider_cost,omitempty"`
 	RawRequestResponseMode   *schemas.RawRequestResponseMode  `json:"raw_request_response_mode,omitempty"`
 	CustomProviderConfig     *schemas.CustomProviderConfig    `json:"custom_provider_config,omitempty"`
-	OpenAIConfig             *schemas.OpenAIConfig            `json:"openai_config,omitempty"`  // OpenAI-specific configuration
+	OpenAIConfig             *schemas.OpenAIConfig            `json:"openai_config,omitempty"` // OpenAI-specific configuration
+	SafeguardsClassifier     *schemas.SafeguardsClassifier    `json:"safeguards_classifier,omitempty"`
 	PromptCache              *schemas.PromptCacheConfig       `json:"prompt_cache,omitempty"`   // Prompt-cache breakpoint injection
 	InjectedTools            []schemas.InjectedTool           `json:"injected_tools,omitempty"` // MCP tools injected and auto-executed server side
 	Passthrough              *schemas.PassthroughPolicy       `json:"passthrough,omitempty"`    // Routes the HTTP passthrough endpoints may forward
@@ -287,6 +290,9 @@ func applyProviderConfigUpdates(config *configstore.ProviderConfig, payload *pro
 	}
 	if carried("openai_config") {
 		config.OpenAIConfig = payload.OpenAIConfig
+	}
+	if carried("safeguards_classifier") {
+		config.SafeguardsClassifier = payload.SafeguardsClassifier
 	}
 	if carried("prompt_cache") {
 		config.PromptCache = payload.PromptCache
@@ -536,6 +542,7 @@ func (h *ProviderHandler) addProvider(ctx *fasthttp.RequestCtx) {
 		RawRequestResponseMode:   rawRequestResponseModeOrDefault(payload.RawRequestResponseMode),
 		CustomProviderConfig:     payload.CustomProviderConfig,
 		OpenAIConfig:             payload.OpenAIConfig,
+		SafeguardsClassifier:     payload.SafeguardsClassifier,
 		PromptCache:              payload.PromptCache,
 		InjectedTools:            payload.InjectedTools,
 		Passthrough:              payload.Passthrough,
@@ -551,6 +558,10 @@ func (h *ProviderHandler) addProvider(ctx *fasthttp.RequestCtx) {
 	// The config-file path validates prompt_cache against config.schema.json; this is the
 	// same contract on the API path, so a TTL the file would reject cannot be stored here
 	// and then rejected by the provider at request time instead.
+	if !payload.SafeguardsClassifier.Valid() {
+		SendError(ctx, fasthttp.StatusBadRequest, "classifier and reviewer each require a provider and model")
+		return
+	}
 	if err := lib.ValidatePromptCache(config.PromptCache); err != nil {
 		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("Invalid prompt cache config: %v", err))
 		return
@@ -706,6 +717,7 @@ func (h *ProviderHandler) updateProvider(ctx *fasthttp.RequestCtx) {
 		ProxyConfig:              oldConfigRaw.ProxyConfig,
 		CustomProviderConfig:     oldConfigRaw.CustomProviderConfig,
 		OpenAIConfig:             oldConfigRaw.OpenAIConfig,
+		SafeguardsClassifier:     oldConfigRaw.SafeguardsClassifier,
 		PromptCache:              oldConfigRaw.PromptCache,
 		InjectedTools:            oldConfigRaw.InjectedTools,
 		Passthrough:              oldConfigRaw.Passthrough,
@@ -735,6 +747,10 @@ func (h *ProviderHandler) updateProvider(ctx *fasthttp.RequestCtx) {
 	prospective.CustomProviderConfig = payload.CustomProviderConfig
 	if err := lib.ValidateCustomProviderUpdate(prospective, *oldConfigRaw, provider); err != nil {
 		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("Invalid custom provider config: %v", err))
+		return
+	}
+	if !payload.SafeguardsClassifier.Valid() {
+		SendError(ctx, fasthttp.StatusBadRequest, "classifier and reviewer each require a provider and model")
 		return
 	}
 	if err := lib.ValidatePromptCache(payload.PromptCache); err != nil {
@@ -1057,8 +1073,9 @@ type ModelResponse struct {
 
 // ListModelsResponse represents the response for listing models
 type ListModelsResponse struct {
-	Models []ModelResponse `json:"models"`
-	Total  int             `json:"total"`
+	ClassifierScoreSupported *bool           `json:"classifier_score_supported,omitempty"`
+	Models                   []ModelResponse `json:"models"`
+	Total                    int             `json:"total"`
 }
 
 // ModelDetailsResponse represents a model with capability metadata.
@@ -1143,7 +1160,9 @@ type modelListQuery struct {
 	IncludeDeprecated bool
 	// Decisions keeps only models that serve decisions natively, by the same
 	// capability rule the provider applies at request time.
-	Decisions bool
+	Decisions       bool
+	ClassifierText  bool
+	ClassifierScore bool
 	// VK-based filtering: populated when a virtual key is found in request headers.
 	// HasVKFilter=true restricts providers/models to those allowed by the VK.
 	HasVKFilter bool
@@ -1212,6 +1231,12 @@ func (h *ProviderHandler) listModels(ctx *fasthttp.RequestCtx) {
 	response := ListModelsResponse{
 		Models: responseModels,
 		Total:  total,
+	}
+
+	// A typed deployment need not appear in the provider listing. Check the exact
+	// name with the same capability rule used when the gateway selects a classifier.
+	if query.ClassifierScore && query.Provider != "" && query.Query != "" && !query.HasVKFilter {
+		response.ClassifierScoreSupported = schemas.Ptr(h.config.SupportsClassifierScore(query.Provider, query.Query))
 	}
 
 	SendJSON(ctx, response)
@@ -1373,99 +1398,8 @@ func toPricingOverrideSummary(o modelcatalog.PricingOverride) ModelPricingOverri
 	}
 }
 
-// supportsDecisions reports whether the listed model serves decisions natively,
-// by the rule the provider's Decision call gates on, so the listing neither
-// offers a model the request would reject nor hides one it would serve. A
-// custom provider is gated by its allowed requests alone: every model when it
-// allows decisions on a base that serves them (Typesafe, serving Laya, Nimble,
-// or Clef, OpenAI, exposing /v1/decisions, or vLLM and SGLang, serving
-// /v1/systemone for every loaded model), since its server rejects a
-// model it does not serve. A custom provider on the Gemini base lists only
-// Gemini Decision models, as its Decision gates them, since the same server
-// serves chat models too. Typesafe lists every model, and any other provider
-// a model the datasheet marks supports_decisions, or without a row the
-// provider's name-based fallback (the gpt-6-luna family on OpenAI, a TypeSafe
-// System One model on OpenRouter, a Clef model on Cloudflare, a decider model on
-// Perplexity, a System One model on Ollama, a decision-models/ slug on Baseten,
-// a Gemini Decision model on Gemini, Rune on Fireworks, a Microsoft decision model or the
-// gpt-6-luna family on Azure, which serves it on /openai/v1/decisions). vLLM
-// and SGLang serve decisions for every model they load, so every listed model qualifies.
-// Any other provider hosting gpt-6-luna serves it as a chat model (OpenRouter
-// serves its decisions under its own id, openai/gpt-6-luna-decisions, marked by
-// its datasheet row). A key alias is checked as the model it points at, as the
-// request path checks it; on Azure the alias is the model name and its target a
-// deployment name of the user's choosing, so the alias name is checked too.
 func (h *ProviderHandler) supportsDecisions(provider schemas.ModelProvider, model string) bool {
-	if custom := h.customProviderConfig(provider); custom != nil {
-		return custom.IsOperationAllowed(schemas.DecisionRequest) &&
-			(custom.BaseProviderType == schemas.Typesafe || custom.BaseProviderType == schemas.OpenAI ||
-				custom.BaseProviderType == schemas.VLLM || custom.BaseProviderType == schemas.SGL ||
-				(custom.BaseProviderType == schemas.Gemini && schemas.IsGeminiDecisionModel(h.aliasTarget(provider, model))))
-	}
-	if provider == schemas.Typesafe || provider == schemas.VLLM || provider == schemas.SGL {
-		return true
-	}
-	listed := model
-	model = h.aliasTarget(provider, model)
-	var fallback bool
-	switch {
-	case provider == schemas.OpenAI:
-		fallback = schemas.DefaultSupportsDecisions(model)
-	case provider == schemas.Azure:
-		fallback = schemas.IsMicrosoftDecisionModel(listed) || schemas.IsMicrosoftDecisionModel(model) ||
-			schemas.DefaultSupportsDecisions(listed) || schemas.DefaultSupportsDecisions(model)
-	case provider == schemas.OpenRouter:
-		fallback = schemas.IsTypesafeModel(model)
-	case provider == schemas.Cloudflare:
-		fallback = schemas.IsClefModel(model)
-	case provider == schemas.Perplexity:
-		fallback = schemas.IsPerplexityDeciderModel(model)
-	case provider == schemas.Ollama:
-		fallback = schemas.IsOllamaDecisionModel(model)
-	case provider == schemas.Databricks:
-		fallback = schemas.IsDatabricksDecisionModel(model)
-	case provider == schemas.Baseten:
-		fallback = schemas.IsBasetenDecisionModel(model)
-	case provider == schemas.Gemini:
-		fallback = schemas.IsGeminiDecisionModel(model)
-	case provider == schemas.Fireworks:
-		fallback = schemas.IsFireworksDecisionModel(model)
-	}
-	return schemas.ResolveModelCaps(provider, model).SupportsDecisions(fallback)
-}
-
-// customProviderConfig returns the provider's custom configuration, or nil for
-// a built-in provider or one that is not configured.
-func (h *ProviderHandler) customProviderConfig(provider schemas.ModelProvider) *schemas.CustomProviderConfig {
-	stored, ok := h.config.LiveStore.Collections.Providers.Get(string(provider))
-	if !ok {
-		return nil
-	}
-	return stored.Config.CustomProviderConfig
-}
-
-// aliasTarget returns the model a key alias points at, in the order the
-// request path resolves it (schemas.ResolveCanonicalModel): the alias's
-// ModelName, then its ModelID. A name that is not an alias is returned as is.
-// The listing names key aliases as models, and a capability lookup on the
-// alias itself finds nothing, so it is resolved through the catalog's alias
-// index first, as GetModelCapabilityEntryForModel does for the details listing.
-func (h *ProviderHandler) aliasTarget(provider schemas.ModelProvider, model string) string {
-	catalog := h.config.ModelCatalog
-	if catalog == nil {
-		return model
-	}
-	owner, ok := catalog.ResolveAlias(provider, model)
-	if !ok {
-		return model
-	}
-	if name := owner.Config.ModelName; name != nil && *name != "" {
-		return *name
-	}
-	if owner.Config.ModelID != "" {
-		return owner.Config.ModelID
-	}
-	return model
+	return h.config.SupportsDecisions(provider, model)
 }
 
 // isModelDeprecated reports whether the catalog marks the model as deprecated.
@@ -1494,6 +1428,8 @@ func (h *ProviderHandler) parseModelListQuery(ctx *fasthttp.RequestCtx, bifrostC
 	}
 	query.IncludeAliases = string(queryArgs.Peek("include_aliases")) == "true"
 	query.IncludeDeprecated = string(queryArgs.Peek("include_deprecated")) == "true"
+	query.ClassifierScore = string(queryArgs.Peek("classifier_score")) == "true"
+	query.ClassifierText = string(queryArgs.Peek("classifier_text")) == "true"
 	query.Decisions = string(queryArgs.Peek("decisions")) == "true"
 
 	if keysRaw := queryArgs.Peek("keys"); len(keysRaw) > 0 {
@@ -1579,7 +1515,11 @@ func (h *ProviderHandler) listManagementModels(ctx context.Context, query modelL
 		models = append(models, listed...)
 	}
 
-	if query.Decisions {
+	if query.ClassifierScore {
+		models = slices.DeleteFunc(models, func(m listedModel) bool { return !h.config.SupportsClassifierScore(m.Provider, m.Name) })
+	} else if query.ClassifierText {
+		models = slices.DeleteFunc(models, func(m listedModel) bool { return !h.config.SupportsClassifierText(m.Provider, m.Name) })
+	} else if query.Decisions {
 		models = slices.DeleteFunc(models, func(m listedModel) bool { return !h.supportsDecisions(m.Provider, m.Name) })
 	}
 
@@ -1980,6 +1920,7 @@ func (h *ProviderHandler) getProviderResponseFromConfig(provider schemas.ModelPr
 		RawRequestResponseMode:   rawRequestResponseModeOrDefault(&config.RawRequestResponseMode),
 		CustomProviderConfig:     config.CustomProviderConfig,
 		OpenAIConfig:             config.OpenAIConfig,
+		SafeguardsClassifier:     config.SafeguardsClassifier,
 		PromptCache:              config.PromptCache,
 		InjectedTools:            config.InjectedTools,
 		Passthrough:              config.Passthrough,
