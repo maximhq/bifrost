@@ -78,7 +78,7 @@ func checkPrismaAudio(audio []byte) error {
 		return fmt.Errorf("WAV file has no playable audio")
 	}
 	if pcm && size > 30*rate {
-		return fmt.Errorf("Prisma accepts at most 30 seconds of audio per file")
+		return fmt.Errorf("audio exceeds Prisma's 30-second file limit")
 	}
 	return nil
 }
@@ -119,7 +119,7 @@ func prismaFields(request *schemas.BifrostTranscriptionRequest) (map[string]stri
 		}
 	}
 	if len(p.TimestampGranularities) > 0 {
-		return nil, fmt.Errorf("Prisma file transcription does not report timestamps")
+		return nil, fmt.Errorf("timestamps are unavailable for Prisma file transcription")
 	}
 	if p.Prompt != nil && *p.Prompt != "" {
 		if request.Model != "prisma-v3.0" {
