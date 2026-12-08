@@ -38,6 +38,7 @@ import {
 import { MCPFlowDetail } from "@/lib/types/mcpSessions";
 import { MCPHeadersFlowDetail } from "@/lib/types/mcpPerUserHeaders";
 import { missingHeaderKeys } from "@/lib/utils/mcpCredential";
+import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
 import { Link } from "@tanstack/react-router";
 import { CheckCircle2, ExternalLink, Fingerprint, KeyRound, Loader2, LogIn, ShieldCheck, TriangleAlert, UserRound } from "lucide-react";
 import { useQueryState } from "nuqs";
@@ -528,7 +529,11 @@ function SessionsTabLink({ variant = "outline", agent = false }: { variant?: "ou
 	// present) still see it. ClientLayout already cached this query for the
 	// route, so this is a free hook call.
 	const { data: authState } = useIsAuthEnabledQuery();
+	const canViewAgentConnections = useRbac(RbacResource.AgentGateway, RbacOperation.View);
 	if (authState?.is_auth_enabled && !authState.has_valid_token) {
+		return null;
+	}
+	if (agent && !canViewAgentConnections) {
 		return null;
 	}
 	return (
