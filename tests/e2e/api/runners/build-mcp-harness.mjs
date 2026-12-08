@@ -3043,6 +3043,13 @@ const INF55 = folder("INF-55 Limits apply live", `Setup: ${CM_TEXT}; mcp_code_mo
   code("INF-55", "22 bytes of code", "result = 1 + 2 + 3 + 4", [A.status(200), contentHas("code exceeds source limit")]),
   limits("INF-55", "setup: max_log_bytes 64", { max_log_bytes: 64 }),
   code("INF-55", "print 100 characters", `print("${"a".repeat(100)}")`, [A.status(200), contentHas("log limit exceeded")]),
+  // Running out of a small memory budget while the call stack grows can fault the interpreter on a half-pushed frame;
+  // each padding shifts where the budget runs out, and every one must end as a failed execution, not a crashed server.
+  limits("INF-55", "setup: max_memory_bytes 1 MiB", { max_memory_bytes: 1 << 20 }),
+  ...[0, 4000, 8000, 16000].map((pad) => code("INF-55", `unbounded recursion after a ${pad}-byte string`,
+    `pad = "x" * ${pad}\ndef f(n):\n    return f(n + 1)\nresult = f(0)`, [A.status(200), isError(), contentHas("Execution runtime error")])),
+  limits("INF-55", "setup: reset mcp_code_mode_limits", {}),
+  code("INF-55", "control: a later execution succeeds", "result = 6*7", [A.status(200), noIsError(), contentHas("Return value: 42")]),
   putConfig("INF-55", "teardown: restore the config and reset mcp_code_mode_limits", ["cc.mcp_code_mode_limits = {};"], [A.status(200)]),
   cmTeardown("INF-55"),
 ]);
