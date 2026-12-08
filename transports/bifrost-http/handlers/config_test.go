@@ -365,7 +365,7 @@ func TestStartSetupSession_IssuesHttpOnlyCookie(t *testing.T) {
 	newLocked := func() (*SessionHandler, *AuthMiddleware) {
 		am := &AuthMiddleware{}
 		am.setupToken.Store(&token)
-		h := &SessionHandler{configStore: newRealOAuth2Store(t)}
+		h := &SessionHandler{configStore: newRealOAuth2Store(t), live: livestoretest.Loaded(t)}
 		h.SetSetupLock(am)
 		return h, am
 	}
@@ -427,6 +427,9 @@ func TestStartSetupSession_IssuesHttpOnlyCookie(t *testing.T) {
 		h, _ := newLocked()
 		ctx := &fasthttp.RequestCtx{}
 		ctx.Request.Header.SetMethod("POST")
+		// The dashboard's logout carries the setup session cookie it ends; a logout with no
+		// cookie at all has nothing to expire.
+		ctx.Request.Header.SetCookie(SetupSessionCookie, "v1.123.abc.sig")
 		h.logout(ctx)
 		cookie := fasthttp.AcquireCookie()
 		defer fasthttp.ReleaseCookie(cookie)
@@ -2382,4 +2385,32 @@ func TestUpdateConfig_UnchangedObjectStorageTagsSkipEnvCheck(t *testing.T) {
 	resent := putConfigCtx(`{"client_config":{"log_retention_days":8,"object_storage_tags":{"logs":[{"key":"env","value":{"value":"<REDACTED>","ref":"env.BIFROST_TEST_TAG_UNSET","type":"env"}}]}}}`)
 	h.updateConfig(resent)
 	require.Equal(t, fasthttp.StatusOK, resent.Response.StatusCode(), string(resent.Response.Body()))
+}
+
+func TestUpdateConfig_SafeguardsClassifier(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := newRealOAuth2Store(t)
+	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
+	h := &ConfigHandler{store: cfg, manager: stubConfigManager{config: cfg}}
+	for _, tc := range []struct {
+		field, want string
+		status      int
+	}{
+		{`,"safeguards_classifier":{"classifier":{"provider":"openai","model":"reviewer"},"reviewer":{"provider":"openai","model":"deep"}}`, "openai/reviewer", 200}, {"", "openai/reviewer", 200}, {`,"safeguards_classifier":{"classifier":{"provider":"openai","model":"only"}}`, "openai/reviewer", 400}, {`,"safeguards_classifier":null`, "", 200},
+	} {
+		req := putConfigCtx(`{"client_config":{"log_retention_days":8` + tc.field + `}}`)
+		h.updateConfig(req)
+		require.Equal(t, tc.status, req.Response.StatusCode(), string(req.Response.Body()))
+		stored, err := store.GetClientConfig(bgCtx())
+		require.NoError(t, err)
+		_, global, _ := cfg.SafeguardModels("")
+		require.Equal(t, stored.SafeguardsClassifier, global)
+		if tc.want == "" {
+			require.Nil(t, global)
+		} else {
+			require.NotNil(t, global)
+			require.Equal(t, tc.want, global.Classifier.QualifiedName())
+			require.Equal(t, "openai/deep", global.Reviewer.QualifiedName())
+		}
+	}
 }

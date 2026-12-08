@@ -369,6 +369,8 @@ export const s3BucketConfigSchema = z.object({
 
 export const batchS3ConfigSchema = z.object({
 	buckets: z.array(s3BucketConfigSchema).optional(),
+	// Set in config.json or the API; the form has no control yet, so it only carries the value.
+	allow_any_bucket: z.boolean().optional(),
 });
 
 // Interface VPC endpoint hosts, one per AWS endpoint service Bifrost dials for Bedrock.
@@ -1795,6 +1797,11 @@ export const openAPIUrlSchema = z.string().superRefine((value, ctx) => {
 	if (error) ctx.addIssue({ code: "custom", message: error });
 });
 
+const safeguardModelSchema = z.object({
+	provider: z.string().regex(/^[^/\s]+$/),
+	model: z.string().regex(/^\S+$/),
+});
+
 export const coreConfigSchema = z.object({
 	drop_excess_requests: z.boolean().default(false),
 	initial_pool_size: z.number().min(1).default(10),
@@ -1808,6 +1815,7 @@ export const coreConfigSchema = z.object({
 	skip_access_profile_user_virtual_key_creation: z.boolean().default(false),
 	skip_access_profile_user_virtual_key_deletion: z.boolean().default(false),
 	entity_access_profile_mode: z.enum(["union", "intersect"]).default("union"),
+	safeguards_classifier: z.object({ classifier: safeguardModelSchema, reviewer: safeguardModelSchema }).nullish(),
 	extra_fields_placement: z.enum(["body", "headers"]).default("body"),
 	hidden_request_types: z.array(z.string()).default([]),
 	allowed_origins: z.array(z.string()).default(["*"]),

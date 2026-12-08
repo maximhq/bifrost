@@ -136,8 +136,9 @@ var ignoreGoFields = map[string]string{
 	// governance.providers decodes into TableProvider for budget and rate-limit wiring only;
 	// injected_tools is read from providers.<name>, so the schema must not advertise it here
 	// (TestValidateConfigSchema_InjectedTools pins that).
-	"/properties/governance/properties/providers/items|injected_tools": "gorm:\"-\" field never read from governance.providers; configured under providers.<name>.injected_tools",
-	"/properties/governance/properties/providers/items|passthrough":    "gorm:\"-\" field never read from governance.providers; configured under providers.<name>.passthrough",
+	"/properties/governance/properties/providers/items|injected_tools":        "gorm:\"-\" field never read from governance.providers; configured under providers.<name>.injected_tools",
+	"/properties/governance/properties/providers/items|passthrough":           "gorm:\"-\" field never read from governance.providers; configured under providers.<name>.passthrough",
+	"/properties/governance/properties/providers/items|safeguards_classifier": "never read from governance.providers (the loader writes only budget_id and rate_limit_id); configured under providers.<name>.safeguards_classifier",
 
 	// Phrase suggestions are set per model router (model_routers[].suggestions);
 	// the global complexity analyzer config refuses them, so the schema leaves them out.
@@ -202,6 +203,9 @@ var ignoreGoFields = map[string]string{
 	// on governance.budgets with a warning (ignoreBudgetBusinessUnitIDs). Mirrors excludedGoFields in
 	// transports/bifrost-http/lib/config_test.go.
 	"/properties/governance/properties/budgets/items|business_unit_id": "owner FK set from business_units[]; the loader clears it on governance.budgets (ignoreBudgetBusinessUnitIDs)",
+	// relay_grants shares TableVirtualKeyRelayGrant with relay_configs, but the deprecated shape only names a relay.
+	"/properties/governance/properties/virtual_keys/items/properties/relay_grants/items|virtual_key_id": "owner FK filled from the enclosing virtual key, not user-configurable via config.json",
+	"/properties/governance/properties/virtual_keys/items/properties/relay_grants/items|routes":         "deprecated relay_grants grant every route; per-route access is configured through relay_configs",
 }
 
 // ignoreGoFieldNames are field names (regardless of parent path) that are

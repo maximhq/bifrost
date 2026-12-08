@@ -101,3 +101,153 @@ run "aks_subnet_role_with_computed_subnet_list" {
   command = plan
   module { source = "./tests/computed_subnets" }
 }
+
+# --- EKS API endpoint inputs through the root module ---
+
+run "root_eks_endpoint_inputs_omitted" {
+  command = plan
+  variables {
+    cloud_provider = "aws"
+    service        = "eks"
+    region         = "us-east-1"
+    config_json    = jsonencode({})
+  }
+}
+
+run "root_eks_endpoint_public_off" {
+  command = plan
+  variables {
+    cloud_provider         = "aws"
+    service                = "eks"
+    region                 = "us-east-1"
+    config_json            = jsonencode({})
+    endpoint_public_access = false
+  }
+}
+
+run "root_eks_endpoint_public_cidrs" {
+  command = plan
+  variables {
+    cloud_provider         = "aws"
+    service                = "eks"
+    region                 = "us-east-1"
+    config_json            = jsonencode({})
+    endpoint_public_access = true
+    public_access_cidrs    = ["203.0.113.0/24", "198.51.100.7/32"]
+  }
+}
+
+run "root_eks_endpoint_rejects_host_bits" {
+  command = plan
+  variables {
+    cloud_provider      = "aws"
+    service             = "eks"
+    region              = "us-east-1"
+    config_json         = jsonencode({})
+    public_access_cidrs = ["203.0.113.7/24"]
+  }
+  expect_failures = [var.public_access_cidrs]
+}
+
+# --- ECS HTTPS and load balancer egress inputs through the root module ---
+
+run "root_ecs_inputs_omitted" {
+  command = plan
+  variables {
+    cloud_provider       = "aws"
+    service              = "ecs"
+    region               = "us-east-1"
+    config_json          = jsonencode({})
+    create_load_balancer = true
+    certificate_arn      = "arn:aws:acm:us-east-1:123456789012:certificate/00000000-0000-0000-0000-000000000000"
+  }
+}
+
+run "root_ecs_https_and_restricted_egress" {
+  command = plan
+  variables {
+    cloud_provider                = "aws"
+    service                       = "ecs"
+    region                        = "us-east-1"
+    config_json                   = jsonencode({})
+    create_load_balancer          = true
+    certificate_arn               = "arn:aws:acm:us-east-1:123456789012:certificate/00000000-0000-0000-0000-000000000000"
+    ecs_enable_https              = true
+    ecs_https_hostname            = "bifrost.example.com"
+    restrict_load_balancer_egress = true
+  }
+}
+
+run "root_ecs_https_rejects_hostname_with_scheme" {
+  command = plan
+  variables {
+    cloud_provider       = "aws"
+    service              = "ecs"
+    region               = "us-east-1"
+    config_json          = jsonencode({})
+    create_load_balancer = true
+    certificate_arn      = "arn:aws:acm:us-east-1:123456789012:certificate/00000000-0000-0000-0000-000000000000"
+    ecs_enable_https     = true
+    ecs_https_hostname   = "https://bifrost.example.com"
+  }
+  expect_failures = [var.ecs_https_hostname]
+}
+
+run "root_ecs_https_rejects_blank_certificate" {
+  command = plan
+  variables {
+    cloud_provider       = "aws"
+    service              = "ecs"
+    region               = "us-east-1"
+    config_json          = jsonencode({})
+    create_load_balancer = true
+    certificate_arn      = ""
+    ecs_enable_https     = true
+    ecs_https_hostname   = "bifrost.example.com"
+  }
+  expect_failures = [terraform_data.validate_service_combination]
+}
+
+run "root_ecs_https_rejects_missing_certificate" {
+  command = plan
+  variables {
+    cloud_provider       = "aws"
+    service              = "ecs"
+    region               = "us-east-1"
+    config_json          = jsonencode({})
+    create_load_balancer = true
+    ecs_enable_https     = true
+    ecs_https_hostname   = "bifrost.example.com"
+  }
+  expect_failures = [terraform_data.validate_service_combination]
+}
+
+# The certificate ARN comes from another resource, so it is unknown while
+# planning; the listeners are planned all the same.
+run "ecs_https_with_computed_certificate" {
+  command = plan
+  module { source = "./tests/computed_certificate" }
+}
+
+# --- AKS network policy through the root module ---
+
+run "root_aks_network_policy_omitted" {
+  command = plan
+  variables {
+    cloud_provider = "azure"
+    service        = "aks"
+    region         = "eastus"
+    config_json    = jsonencode({})
+  }
+}
+
+run "root_aks_network_policy_set" {
+  command = plan
+  variables {
+    cloud_provider = "azure"
+    service        = "aks"
+    region         = "eastus"
+    config_json    = jsonencode({})
+    network_policy = "calico"
+  }
+}

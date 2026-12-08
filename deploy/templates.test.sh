@@ -22,7 +22,7 @@ FAILED=0
 fail() { echo "FAIL: $*" >&2; FAILED=1; }
 
 python3 - "$ROOT" <<'PY' || FAILED=1
-import json, re, sys, base64, subprocess, urllib.parse, pathlib
+import json, os, re, sys, base64, subprocess, tempfile, urllib.parse, pathlib
 root = pathlib.Path(sys.argv[1])
 failed = False
 def fail(msg):
@@ -31,6 +31,88 @@ def fail(msg):
     print("FAIL:", msg, file=sys.stderr)
 
 shared = json.loads((root / "deploy/config.postgres.json").read_text())
+
+def heroku_dockerfile_check(text):
+    """Returns (tag, problems) for deploy/heroku/Dockerfile: without comments
+    and blank lines it must be exactly one pinned FROM maximhq/bifrost:vX, so
+    the image Heroku runs is the published one and keeps its user."""
+    instructions = [l.strip() for l in text.splitlines() if l.strip() and not l.strip().startswith("#")]
+    if len(instructions) != 1:
+        return None, [f"deploy/heroku/Dockerfile must hold exactly one instruction, a pinned FROM maximhq/bifrost:vX; it holds {len(instructions)}: {instructions}"]
+    m = re.fullmatch(r"FROM maximhq/bifrost:(v[0-9][0-9A-Za-z.+-]*)", instructions[0])
+    if not m:
+        return None, [f"deploy/heroku/Dockerfile must be a single pinned FROM maximhq/bifrost:vX line, not {instructions[0]!r}"]
+    return m.group(1), []
+
+def final_stage_user_problems(text, where):
+    """Returns the problems with the user the final stage of a Dockerfile ends on.
+    A user that names a variable ($VAR or ${VAR}) is refused: Docker expands it
+    at build time, so it can resolve to root and the text cannot show it."""
+    stages = re.split(r"^\s*FROM\s", text, flags=re.M | re.I)
+    users = re.findall(r"^\s*USER\s+(\S+)", stages[-1], re.M | re.I)
+    if not users:
+        return [f"the final stage of {where} sets no USER, so the Heroku image would run as root"]
+    if "$" in users[-1]:
+        return [f"the final stage of {where} ends on USER {users[-1]}, a variable that can expand to root; use a literal non-root user"]
+    if users[-1].split(":")[0] in ("0", "root"):
+        return [f"the final stage of {where} ends on USER {users[-1]}, so the Heroku image would run as root"]
+    return []
+
+def release_dockerfile(root, ref, fetch=True):
+    """Returns transports/Dockerfile at a release tag, or None when it cannot be
+    read. A tag the checkout lacks (a shallow clone) is fetched from origin into
+    a temporary repository, without blobs (--filter=blob:none --depth 1), so
+    only the commit, its trees and this one file are downloaded and the
+    checkout's own configuration is not changed."""
+    quiet = dict(capture_output=True, text=True, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+    result = subprocess.run(["git", "-C", str(root), "show", f"{ref}:transports/Dockerfile"], **quiet)
+    if result.returncode == 0 or not fetch:
+        return result.stdout if result.returncode == 0 else None
+    origin = subprocess.run(["git", "-C", str(root), "remote", "get-url", "origin"], **quiet)
+    if origin.returncode != 0:
+        return None
+    with tempfile.TemporaryDirectory() as scratch:
+        steps = [
+            ["git", "init", "--quiet", "--bare", scratch],
+            ["git", "-C", scratch, "remote", "add", "origin", origin.stdout.strip()],
+            ["git", "-C", scratch, "fetch", "--quiet", "--filter=blob:none", "--depth", "1", "origin", f"refs/tags/{ref}:refs/tags/{ref}"],
+            ["git", "-C", scratch, "show", f"{ref}:transports/Dockerfile"],
+        ]
+        for step in steps:
+            try:
+                result = subprocess.run(step, timeout=120, **quiet)
+            except subprocess.TimeoutExpired:
+                return None
+            if result.returncode != 0:
+                return None
+        return result.stdout
+
+# The two checks above must refuse what they exist to refuse.
+for name, text in {
+    "a second stage": "FROM maximhq/bifrost:v1.2.3\nFROM alpine:3.23\n",
+    "a USER line": "FROM maximhq/bifrost:v1.2.3\nUSER 0:0\n",
+    "an unpinned image": "FROM maximhq/bifrost:latest\n",
+    "another image": "FROM alpine:3.23\n",
+    "an empty file": "# only a comment\n",
+}.items():
+    if not heroku_dockerfile_check(text)[1]:
+        fail(f"the Heroku Dockerfile check accepts {name}")
+if heroku_dockerfile_check("# comment\n\nFROM maximhq/bifrost:v1.2.3\n") != ("v1.2.3", []):
+    fail("the Heroku Dockerfile check refuses a single pinned FROM under a comment")
+for name, text in {
+    "no USER": "FROM alpine\nUSER 1000:0\nFROM alpine\nRUN true\n",
+    "USER root": "FROM alpine\nUSER root\n",
+    "USER 0:0": "FROM alpine\nUSER 1000:0\nUSER 0:0\n",
+    "USER ${APP_UID}:0": "FROM alpine\nARG APP_UID=0\nUSER ${APP_UID}:0\n",
+    "USER $APP_UID": "FROM alpine\nARG APP_UID=0\nUSER $APP_UID\n",
+    "USER 1000:$GID": "FROM alpine\nARG GID=0\nUSER 1000:$GID\n",
+}.items():
+    if not final_stage_user_problems(text, "a fixture"):
+        fail(f"the final stage user check accepts a Dockerfile with {name}")
+if final_stage_user_problems("FROM alpine\nUSER 0\nFROM alpine\nUSER 1000:0\n", "a fixture"):
+    fail("the final stage user check refuses a final stage that ends on USER 1000:0")
+if release_dockerfile(root, "transports/v0.0.0-no-such-release", fetch=False) is not None:
+    fail("release_dockerfile returns a Dockerfile for a release tag that does not exist")
 
 # --- Heroku ---------------------------------------------------------------
 app = json.loads((root / "app.json").read_text())
@@ -58,11 +140,24 @@ else:
     if not dockerfile.exists():
         fail(f"heroku.yml build.docker.web points at {web}, which does not exist")
     else:
-        fm = re.search(r"^FROM maximhq/bifrost:(v[0-9][0-9A-Za-z.+-]*)\s*$", dockerfile.read_text(), re.M)
-        if not fm:
-            fail("deploy/heroku/Dockerfile must be a single pinned FROM maximhq/bifrost:vX line")
-        else:
-            heroku_tag = fm.group(1)
+        heroku_tag, problems = heroku_dockerfile_check(dockerfile.read_text())
+        for problem in problems:
+            fail(problem)
+        if heroku_tag:
+            # The Heroku image runs as the user the pinned image sets. That
+            # image is built from transports/Dockerfile at its release tag, so
+            # the final stage is read there, and in the working tree, which is
+            # what later releases build. A tag the checkout lacks is fetched
+            # without blobs; a release whose Dockerfile cannot be read fails.
+            for problem in final_stage_user_problems((root / "transports/Dockerfile").read_text(), "transports/Dockerfile"):
+                fail(problem)
+            ref = f"transports/{heroku_tag}"
+            tagged = release_dockerfile(root, ref)
+            if tagged is None:
+                fail(f"cannot read transports/Dockerfile at the release tag {ref}, so the user the pinned Heroku image runs as is unverified; fetch it with: git fetch --depth 1 origin refs/tags/{ref}:refs/tags/{ref}")
+            else:
+                for problem in final_stage_user_problems(tagged, f"transports/Dockerfile at {ref}"):
+                    fail(problem)
             render_tag = re.search(r"maximhq/bifrost:(v[0-9][0-9A-Za-z.+-]*)", (root / "render.yaml").read_text())
             do_tag = re.search(r"^\s*tag:\s*(v[0-9][0-9A-Za-z.+-]*)\s*$", (root / ".do/deploy.template.yaml").read_text(), re.M)
             tags = {"heroku": heroku_tag, "render": render_tag.group(1) if render_tag else None, "digitalocean": do_tag.group(1) if do_tag else None}
@@ -385,6 +480,10 @@ for rel in ("examples/k8s/examples/values-ingress-named.yaml", "examples/k8s/exa
     owned[rel] = str(((yaml.safe_load((root / rel).read_text()) or {}).get("image") or {}).get("tag"))
 for name, image in bifrost_images.items():
     owned[f"{compose_rel} ({name})"] = str(image).split(":", 1)[-1]
+# The tfvars samples show the pinned form only as a commented line.
+for rel in tfvars_samples:
+    m = re.search(r'^#\s*image_tag\s*=\s*"([^"]*)"', (root / rel).read_text(), re.M)
+    owned[rel] = m.group(1) if m else None
 differing = {k: v for k, v in owned.items() if v != pin}
 if pin is None or differing:
     fail(f"PIN-SAME: deploy/image-tag holds {pin!r}; pins that differ: {differing}")

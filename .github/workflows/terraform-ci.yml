@@ -78,6 +78,13 @@ jobs:
             echo "::endgroup::"
           done
 
+      # Every service module names the providers it uses, never more strictly
+      # than its parent, and the providers each example requires match the
+      # recorded baseline. It reads the directories the step above initialized
+      # and validated, and runs neither init nor validate itself.
+      - name: Check the provider declarations
+        run: PROVIDERS_TEST_INITIALIZED=1 bash terraform/examples/providers.test.sh
+
       # A run block cannot read a resource inside a nested module, so this
       # script compares the planned resources of tests/nested_plan.tftest.hcl
       # with tests/nested_plan.expect, on a scratch copy of the module.
@@ -89,6 +96,11 @@ jobs:
       - name: Check resources planned inside nested modules
         run: bash terraform/modules/bifrost/tests/nested_plan.test.sh
 
+      # The tfvars samples set no image_tag, so copying one keeps the example's
+      # default image, and they show the pinned form as a comment.
+      - name: Check the example tfvars samples
+        run: bash terraform/examples/examples.test.sh
+
       - name: Run the platform-module tests
         working-directory: terraform/modules/bifrost
         run: |
@@ -96,7 +108,23 @@ jobs:
             -filter=tests/network_inputs.tftest.hcl \
             -filter=tests/aws_database.tftest.hcl \
             -filter=tests/aws_load_balancer.tftest.hcl \
+            -filter=tests/aws_eks_endpoint.tftest.hcl \
+            -filter=tests/aws_ecs_https.tftest.hcl \
             -filter=tests/azure_database.tftest.hcl \
             -filter=tests/azure_aci_container.tftest.hcl \
+            -filter=tests/azure_aks_network_policy.tftest.hcl \
             -filter=tests/gcp_database.tftest.hcl \
             -filter=tests/kubernetes_services.tftest.hcl
+
+      # Examples that call a platform module directly plan offline against
+      # mocked providers; the ones that go through the root module need cloud
+      # logins (see the note at the top) and carry no tests directory.
+      - name: Run the example tests
+        run: |
+          for dir in terraform/examples/*/; do
+            [ -d "${dir}tests" ] || continue
+            echo "::group::${dir}"
+            terraform -chdir="${dir}" init -backend=false -input=false
+            terraform -chdir="${dir}" test
+            echo "::endgroup::"
+          done
