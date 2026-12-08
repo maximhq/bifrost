@@ -1,0 +1,201 @@
+package gnani_test
+
+import (
+	"context"
+	"io"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
+)
+
+type timbreSocket struct {
+	writes chan []byte
+	reads  chan string
+	closed chan struct{}
+	once   sync.Once
+}
+
+func newTimbreSocket() *timbreSocket {
+	return &timbreSocket{writes: make(chan []byte, 4), reads: make(chan string, 8), closed: make(chan struct{})}
+}
+func (s *timbreSocket) WriteMessage(_ int, data []byte) error {
+	select {
+	case s.writes <- data:
+		return nil
+	case <-s.closed:
+		return io.ErrClosedPipe
+	}
+}
+func (s *timbreSocket) ReadMessage() (int, []byte, error) {
+	select {
+	case data := <-s.reads:
+		return 1, []byte(data), nil
+	case <-s.closed:
+		return 0, nil, io.EOF
+	}
+}
+func (s *timbreSocket) Close() error { s.once.Do(func() { close(s.closed) }); return nil }
+func (s *timbreSocket) written(t *testing.T) gjson.Result {
+	t.Helper()
+	select {
+	case wire := <-s.writes:
+		return gjson.ParseBytes(wire)
+	case <-time.After(time.Second):
+		t.Fatal("no upstream synthesis request")
+		return gjson.Result{}
+	}
+}
+func (s *timbreSocket) complete() {
+	s.reads <- `{"type":"start"}`
+	s.reads <- `{"type":"audio","data":{"chunk_index":0,"audio":"AQI="}}`
+	s.reads <- `{"type":"complete","data":{"chunk_index":1,"is_final":true}}`
+}
+func timbreSessionFor(t *testing.T, sockets ...*timbreSocket) schemas.SpeechSession {
+	t.Helper()
+	p := providerFor(t, "https://example.org")
+	ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+	t.Cleanup(cancel)
+	req := &schemas.BifrostSpeechRequest{Model: "timbre-v3.0", Params: &schemas.SpeechParameters{VoiceConfig: &schemas.SpeechVoiceInput{Voice: new("Avinash")}, LanguageCode: new("en-IN"), ResponseFormat: "pcm", ExtraParams: map[string]any{"audio_config": map[string]any{"sample_rate": 16000}}}}
+	// The dialer also runs on the session worker after a cancel. Report failures on the test goroutine.
+	dial := func(_ *schemas.BifrostContext, url string, h map[string]string) (schemas.RealtimeUpstream, *schemas.BifrostError) {
+		if url != "wss://example.org/api/v1/tts" || h["x-api-key-id"] != "selected" || len(sockets) == 0 {
+			return nil, &schemas.BifrostError{Error: &schemas.ErrorField{Message: "dial refused"}}
+		}
+		c := sockets[0]
+		sockets = sockets[1:]
+		return c, nil
+	}
+	s, bErr := p.OpenSpeechSession(ctx, schemas.Key{Value: *schemas.NewSecretVar("selected")}, req, dial)
+	require.Nil(t, bErr)
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
+	return s
+}
+
+func timbreNext(t *testing.T, s schemas.SpeechSession, kind schemas.SpeechSessionEventType) *schemas.BifrostSpeechSessionEvent {
+	t.Helper()
+	select {
+	case e, ok := <-s.Events():
+		require.True(t, ok)
+		require.Equal(t, kind, e.Type)
+		return e
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for %s", kind)
+		return nil
+	}
+}
+func TestTimbreSessionSegments(t *testing.T) {
+	socket := newTimbreSocket()
+	s := timbreSessionFor(t, socket)
+	format, rate := s.AudioFormat()
+	require.Equal(t, "pcm", format)
+	require.Equal(t, 16000, rate)
+	full := strings.Repeat("क", 2048)
+	require.NoError(t, s.SendText(full+"नमस्ते"))
+	first := socket.written(t)
+	require.Equal(t, full, first.Get("text").Str)
+	require.Equal(t, "timbre-v3.0", first.Get("model").Str)
+	require.Equal(t, "raw", first.Get("audio_config.container").Str)
+	require.Equal(t, int64(16000), first.Get("audio_config.sample_rate").Int())
+	require.NoError(t, s.End())
+	select {
+	case <-socket.writes:
+		t.Fatal("overlapping synthesis requests")
+	default:
+	}
+	socket.complete()
+	require.Equal(t, 1, timbreNext(t, s, schemas.SpeechSessionEventAudioDelta).Segment)
+	require.Equal(t, 1, timbreNext(t, s, schemas.SpeechSessionEventSegmentDone).Segment)
+	require.Equal(t, "नमस्ते", socket.written(t).Get("text").Str)
+	socket.reads <- `{"type":"complete","message":"Streaming completed"}`
+	socket.reads <- `{"type":"start"}`
+	socket.reads <- `{"type":"audio","data":{"chunk_index":2,"audio":"AQI="}}`
+	socket.reads <- `{"type":"complete","data":{"chunk_index":3,"is_final":true}}`
+	second := timbreNext(t, s, schemas.SpeechSessionEventAudioDelta)
+	require.Equal(t, 2, second.Segment)
+	require.Equal(t, "AQI=", second.Audio)
+	require.Equal(t, 2, timbreNext(t, s, schemas.SpeechSessionEventSegmentDone).Segment)
+	require.Equal(t, 2054, timbreNext(t, s, schemas.SpeechSessionEventAudioDone).Usage.InputChars)
+	_, ok := <-s.Events()
+	require.False(t, ok)
+	require.Nil(t, s.Err())
+}
+func TestTimbreSessionCancelAndRedial(t *testing.T) {
+	old, next := newTimbreSocket(), newTimbreSocket()
+	s := timbreSessionFor(t, old, next)
+	require.NoError(t, s.SendText("old"))
+	require.NoError(t, s.Flush())
+	old.written(t)
+	old.complete() // hold the old audio by not reading Events
+	require.NoError(t, s.Cancel())
+	require.Equal(t, 1, timbreNext(t, s, schemas.SpeechSessionEventCancelled).Segment)
+	require.NoError(t, s.SendText("new"))
+	require.NoError(t, s.Flush())
+	require.Equal(t, "new", next.written(t).Get("text").Str)
+	next.complete()
+	require.Equal(t, 2, timbreNext(t, s, schemas.SpeechSessionEventAudioDelta).Segment)
+	require.Equal(t, 2, timbreNext(t, s, schemas.SpeechSessionEventSegmentDone).Segment)
+	require.NoError(t, s.End())
+	timbreNext(t, s, schemas.SpeechSessionEventAudioDone)
+}
+func TestTimbreSessionFailures(t *testing.T) {
+	for name, frame := range map[string]string{
+		"base64":   `{"type":"audio","data":{"chunk_index":0,"audio":"?"}}`,
+		"order":    `{"type":"audio","data":{"chunk_index":6,"audio":"AQI="}}`,
+		"upstream": `{"type":"error","message":"synthesis failed"}`, "malformed": "[", "disconnect": "",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			socket := newTimbreSocket()
+			s := timbreSessionFor(t, socket)
+			require.NoError(t, s.SendText("test"))
+			require.NoError(t, s.Flush())
+			socket.written(t)
+			socket.reads <- `{"type":"start"}`
+			if frame == "" {
+				require.NoError(t, socket.Close())
+			} else {
+				socket.reads <- frame
+			}
+			select {
+			case _, ok := <-s.Events():
+				require.False(t, ok)
+			case <-time.After(time.Second):
+				t.Fatal("session stayed open after an upstream failure")
+			}
+			require.NotNil(t, s.Err())
+			require.NoError(t, s.Close())
+			require.NoError(t, s.Close())
+		})
+	}
+	t.Run("reconnect failure", func(t *testing.T) {
+		sock := newTimbreSocket()
+		s := timbreSessionFor(t, sock)
+		require.Error(t, s.SendText(strings.Repeat("a", 2048*33)))
+		require.NoError(t, s.SendText("first"))
+		require.NoError(t, s.Flush())
+		sock.written(t)
+		require.NoError(t, s.Cancel())
+		timbreNext(t, s, schemas.SpeechSessionEventCancelled)
+		require.NoError(t, s.SendText("again"))
+		require.NoError(t, s.Flush())
+		_, ok := <-s.Events()
+		require.False(t, ok)
+		require.Equal(t, "dial refused", s.Err().Error.Message)
+	})
+	t.Run("close with unread audio", func(t *testing.T) {
+		sock := newTimbreSocket()
+		s := timbreSessionFor(t, sock)
+		require.NoError(t, s.SendText("first"))
+		require.NoError(t, s.Flush())
+		sock.written(t)
+		sock.complete()
+		require.NoError(t, s.Close())
+		require.Nil(t, s.Err())
+		require.Error(t, s.SendText("late"))
+	})
+}

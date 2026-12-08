@@ -143,3 +143,7 @@ New scenarios go in the file for their area; a helper goes next to the code it d
 | `REALTIME_UPSTREAM` | `real` | `fake` runs the Gemini, ElevenLabs and Soniox tests against fake upstreams; see Fake mode |
 | `REALTIME_FAKE_ADDR` | `127.0.0.1:9421` | where the fake listens; `fake/config.json` names this address, so change both |
 | `REALTIME_LONG` | | set by `make test-realtime-long`: run the 11-minute sessions |
+
+Run both Gnani Timbre models through the incremental speech gateway with
+`BIFROST_BASE_URL=http://localhost:8080 BIFROST_VIRTUAL_KEY=... make test-realtime PATTERN=TestGnaniTimbreSpeechSession`.
+Each model speaks two segments and returns a single terminal event.
