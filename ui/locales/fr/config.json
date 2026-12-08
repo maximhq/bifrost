@@ -2460,6 +2460,12 @@
 				"problems": "À corriger avant de pouvoir démarrer cette exécution : {{count}}",
 				"provides": "L'exécution fournit : {{variables}}",
 				"keysNote": "Les appels de modèle utilisent uniquement les clés d'évaluation.",
+				"needs": "Choisissez un jeu de données et au moins un évaluateur pour démarrer.",
+				"sections": {
+					"target": "Quoi tester",
+					"data": "Données de test",
+					"scoring": "Notation"
+				},
 				"start": "Démarrer l'exécution",
 				"started": "{{name}} démarrée",
 				"pickPrompt": "Choisir un prompt",

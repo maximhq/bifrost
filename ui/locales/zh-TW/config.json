@@ -2455,6 +2455,12 @@
 				"problems": "開始此執行前需要修正的問題:{{count}}",
 				"provides": "執行提供的變數:{{variables}}",
 				"keysNote": "模型呼叫僅使用評估金鑰。",
+				"needs": "請選擇資料集和至少一個評估器後開始。",
+				"sections": {
+					"target": "測試對象",
+					"data": "測試資料",
+					"scoring": "評分"
+				},
 				"start": "開始執行",
 				"started": "已開始 {{name}}",
 				"pickPrompt": "選擇提示詞",

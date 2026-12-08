@@ -2455,6 +2455,12 @@
 				"problems": "이 실행을 시작하기 전에 수정할 항목: {{count}}",
 				"provides": "실행이 제공하는 변수: {{variables}}",
 				"keysNote": "모델 호출은 평가용 키만 사용합니다.",
+				"needs": "시작하려면 데이터세트와 평가기를 하나 이상 선택하세요.",
+				"sections": {
+					"target": "테스트 대상",
+					"data": "테스트 데이터",
+					"scoring": "채점"
+				},
 				"start": "실행 시작",
 				"started": "{{name}} 시작됨",
 				"pickPrompt": "프롬프트 선택",

@@ -2431,6 +2431,12 @@
 				"problems": "Things to fix before this run can start: {{count}}",
 				"provides": "The run provides: {{variables}}",
 				"keysNote": "Model calls use eval keys only.",
+				"needs": "Pick a dataset and at least one evaluator to start.",
+				"sections": {
+					"target": "What to test",
+					"data": "Test data",
+					"scoring": "Scoring"
+				},
 				"start": "Start run",
 				"started": "Started {{name}}",
 				"pickPrompt": "Choose a prompt",

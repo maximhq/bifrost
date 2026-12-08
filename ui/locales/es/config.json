@@ -2436,6 +2436,12 @@
 				"problems": "Cosas que corregir antes de iniciar esta ejecución: {{count}}",
 				"provides": "La ejecución proporciona: {{variables}}",
 				"keysNote": "Las llamadas a modelos usan solo claves de evaluación.",
+				"needs": "Elige un conjunto de datos y al menos un evaluador para empezar.",
+				"sections": {
+					"target": "Qué probar",
+					"data": "Datos de prueba",
+					"scoring": "Puntuación"
+				},
 				"start": "Iniciar ejecución",
 				"started": "Se inició {{name}}",
 				"pickPrompt": "Elige un prompt",

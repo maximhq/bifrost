@@ -2431,6 +2431,12 @@
 				"problems": "Da correggere prima di avviare questa esecuzione: {{count}}",
 				"provides": "L'esecuzione fornisce: {{variables}}",
 				"keysNote": "Le chiamate ai modelli usano solo chiavi di valutazione.",
+				"needs": "Scegli un dataset e almeno un valutatore per iniziare.",
+				"sections": {
+					"target": "Cosa testare",
+					"data": "Dati di test",
+					"scoring": "Valutazione"
+				},
 				"start": "Avvia esecuzione",
 				"started": "{{name}} avviata",
 				"pickPrompt": "Scegli un prompt",
