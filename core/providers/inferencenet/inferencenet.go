@@ -140,18 +140,36 @@ func (provider *InferenceNetProvider) ChatCompletionStream(ctx *schemas.BifrostC
 	)
 }
 
+func (provider *InferenceNetProvider) validateResponsesFallbackRequest(request *schemas.BifrostResponsesRequest, requestType schemas.RequestType) *schemas.BifrostError {
+	if request != nil && request.Params != nil && request.Params.PreviousResponseID != nil && strings.TrimSpace(*request.Params.PreviousResponseID) != "" {
+		bifrostErr := providerUtils.NewBifrostBadRequestError("previous_response_id is not supported by inferencenet because Responses requests fall back to chat completions")
+		bifrostErr.ExtraFields.Provider = provider.GetProviderKey()
+		bifrostErr.ExtraFields.RequestType = requestType
+		return bifrostErr
+	}
+	return nil
+}
+
 // Responses performs a responses request to the Inference.net API through chat completions.
 func (provider *InferenceNetProvider) Responses(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
+	if err := provider.validateResponsesFallbackRequest(request, schemas.ResponsesRequest); err != nil {
+		return nil, err
+	}
 	chatResponse, err := provider.ChatCompletion(ctx, key, request.ToChatRequest())
 	if err != nil {
 		return nil, err
 	}
 
-	return chatResponse.ToBifrostResponsesResponse(), nil
+	responsesResponse := chatResponse.ToBifrostResponsesResponse()
+	responsesResponse.ExtraFields.ConvertedRequestType = schemas.ChatCompletionRequest
+	return responsesResponse, nil
 }
 
 // ResponsesStream performs a streaming responses request to the Inference.net API through chat completions.
 func (provider *InferenceNetProvider) ResponsesStream(ctx *schemas.BifrostContext, postHookRunner schemas.PostHookRunner, postHookSpanFinalizer func(context.Context), key schemas.Key, request *schemas.BifrostResponsesRequest) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+	if err := provider.validateResponsesFallbackRequest(request, schemas.ResponsesStreamRequest); err != nil {
+		return nil, err
+	}
 	ctx.SetValue(schemas.BifrostContextKeyIsResponsesToChatCompletionFallback, true)
 	return provider.ChatCompletionStream(
 		ctx,

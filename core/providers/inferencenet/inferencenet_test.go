@@ -191,6 +191,9 @@ func TestInferenceNetRequestPaths(t *testing.T) {
 				if resp == nil || len(resp.Output) == 0 {
 					t.Fatalf("expected responses output, got %#v", resp)
 				}
+				if resp.ExtraFields.ConvertedRequestType != schemas.ChatCompletionRequest {
+					t.Errorf("ConvertedRequestType = %q, want %q", resp.ExtraFields.ConvertedRequestType, schemas.ChatCompletionRequest)
+				}
 			},
 		},
 		{
@@ -311,5 +314,37 @@ func TestInferenceNetUnsupportedOperations(t *testing.T) {
 	}
 	if reqs := captured(); len(reqs) != 0 {
 		t.Errorf("unsupported operations must not call upstream, got %d requests", len(reqs))
+	}
+}
+
+// TestInferenceNetResponsesRejectsPreviousResponseID checks that stateful continuation requests
+// fail fast with a 400 error instead of silently dropping previous_response_id on chat fallback.
+func TestInferenceNetResponsesRejectsPreviousResponseID(t *testing.T) {
+	provider, captured := newMockInferenceNet(t, nil)
+	req := &schemas.BifrostResponsesRequest{
+		Provider: schemas.InferenceNet,
+		Model:    "moonshotai/kimi-k3.1-pro",
+		Input:    []schemas.ResponsesMessage{llmtests.CreateBasicResponsesMessage("follow up")},
+		Params:   &schemas.ResponsesParameters{PreviousResponseID: schemas.Ptr("resp_prev_123")},
+	}
+
+	_, err := provider.Responses(testContext(t), testKey(), req)
+	if err == nil || err.StatusCode == nil || *err.StatusCode != 400 || err.Error == nil || !strings.Contains(err.Error.Message, "previous_response_id") {
+		t.Errorf("Responses error = %+v, want 400 mentioning previous_response_id", err)
+	}
+	if err != nil && err.ExtraFields.RequestType != schemas.ResponsesRequest {
+		t.Errorf("Responses RequestType = %q, want %q", err.ExtraFields.RequestType, schemas.ResponsesRequest)
+	}
+
+	_, err = provider.ResponsesStream(testContext(t), passThroughPostHook, nil, testKey(), req)
+	if err == nil || err.StatusCode == nil || *err.StatusCode != 400 || err.Error == nil || !strings.Contains(err.Error.Message, "previous_response_id") {
+		t.Errorf("ResponsesStream error = %+v, want 400 mentioning previous_response_id", err)
+	}
+	if err != nil && err.ExtraFields.RequestType != schemas.ResponsesStreamRequest {
+		t.Errorf("ResponsesStream RequestType = %q, want %q", err.ExtraFields.RequestType, schemas.ResponsesStreamRequest)
+	}
+
+	if reqs := captured(); len(reqs) != 0 {
+		t.Errorf("rejected previous_response_id must not call upstream, got %d requests", len(reqs))
 	}
 }
