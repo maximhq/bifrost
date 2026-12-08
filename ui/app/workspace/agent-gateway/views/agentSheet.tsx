@@ -279,8 +279,8 @@ export default function AgentSheet({ agent, onClose, onSaved }: AgentSheetProps)
 		setInspectionError(null);
 		try {
 			const result = await inspectCard({
-				agent_card_url: agentCardUrl.trim(),
-				discovery_auth: normalizeAuth(cardAuth),
+				name: agent?.name,
+				data: { agent_card_url: agentCardUrl.trim(), discovery_auth: normalizeAuth(cardAuth) },
 			}).unwrap();
 			setInspection(result);
 			applyRequirement(result, 0);

@@ -1079,6 +1079,8 @@ paths:
     $ref: "./paths/management/projects.yaml#/projects-member-by-id"
   /api/governance/users/{user_id}/projects:
     $ref: "./paths/management/projects.yaml#/users-projects"
+  /api/scim/providers/{name}/attribute-mappings/project:
+    $ref: "./paths/management/projects.yaml#/scim-provider-project-rules"
 
   # Deprecated Governance aliases (Enterprise compatibility; remove in the following major release)
   /api/virtual-keys/{vk_id}/users:
@@ -1342,6 +1344,8 @@ paths:
     $ref: "./paths/management/logging.yaml#/logs-user-agent-mappings"
   /api/logs/user-agent-mappings/{id}:
     $ref: "./paths/management/logging.yaml#/logs-user-agent-mappings-by-id"
+  /api/logs/app-icons:
+    $ref: "./paths/management/logging.yaml#/logs-app-icons"
 
   # MCP Logs
   /api/mcp-logs:
@@ -1504,6 +1508,8 @@ paths:
     $ref: "./paths/management/agents.yaml#/agent"
   /api/agents/inspect:
     $ref: "./paths/management/agents.yaml#/inspect-agent"
+  /api/agents/{name}/inspect:
+    $ref: "./paths/management/agents.yaml#/inspect-saved-agent"
   /api/agents/push-configs:
     $ref: "./paths/management/agents.yaml#/agent-push-configs"
   /api/agents/push-configs/{agent}/{task}/{config}:

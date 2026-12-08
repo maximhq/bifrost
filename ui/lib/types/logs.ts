@@ -520,6 +520,7 @@ export interface OutputCostDetails {
 	reasoning_cost?: number;
 	citation_cost?: number;
 	search_queries_cost?: number;
+	avatar_cost?: number; // Azure Voice Live avatar time
 }
 
 export interface AdditionalCostDetails {
@@ -1662,10 +1663,16 @@ export interface ModelRankingTrend {
 	throughput_trend: number;
 }
 
+// How model rankings and the model histogram group rows: per wire model and
+// provider, or merged across providers by canonical model name.
+export type ModelGroupBy = "model_provider" | "model";
+
 export interface ModelRankingEntry {
 	model: string;
 	canonical_model_name?: string;
 	provider: string;
+	// Sorted providers behind a row; set only for group_by=model, where provider is empty.
+	providers?: string[];
 	total_requests: number;
 	success_count: number;
 	success_rate: number;
